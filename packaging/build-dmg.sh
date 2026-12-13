@@ -89,7 +89,8 @@ cat > "$APP/Contents/Info.plist" <<EOF
 EOF
 
 RESOURCES="$APP/Contents/Resources"
-install -m 0644 "$PACKAGING/LICENSE" "$RESOURCES/LICENSE"
+install -m 0644 "$ROOT/LICENSE" "$RESOURCES/LICENSE"
+install -m 0644 "$ROOT/NOTICE" "$RESOURCES/NOTICE"
 install -m 0644 "$ROOT/ATTRIBUTION.md" "$RESOURCES/ATTRIBUTION.md"
 for license in "$ROOT"/assets/fonts/*-LICENSE.txt "$ROOT"/assets/icons/LICENSE-*.txt; do
     [ -f "$license" ] && install -m 0644 "$license" "$RESOURCES/$(basename "$license")"

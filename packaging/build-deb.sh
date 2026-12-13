@@ -32,8 +32,8 @@ mkdir -p "$DOC"
     echo
     echo "Files: *"
     echo "Copyright: 2026 Florian Schwarz"
-    echo "License: MIT"
-    sed 's/^$/./; s/^/ /' "$PACKAGING/LICENSE"
+    echo "License: Apache-2.0"
+    sed '/./,$!d; s/^$/./; s/^/ /' "$ROOT/LICENSE"
     echo
     echo "Comment: Bundled fonts, icons and linked Rust crates keep their own licenses;"
     echo " see /opt/Muxus/ATTRIBUTION.md and /opt/Muxus/THIRD_PARTY_LICENSES.txt."

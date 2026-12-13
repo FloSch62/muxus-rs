@@ -9,3 +9,9 @@ Work in progress. See [docs/architecture.md](docs/architecture.md) for the layou
 ```bash
 cargo run
 ```
+
+## License
+
+Apache License 2.0, see [LICENSE](LICENSE). Copies and derived works keep the [NOTICE](NOTICE)
+file, which names this project. Bundled third-party work is listed in
+[ATTRIBUTION.md](ATTRIBUTION.md).

@@ -52,12 +52,13 @@ install_icons() {
     done
 }
 
-# License and attribution files into <dir>: Muxus' own license, the attribution of bundled
-# assets, the font and icon licenses, and every linked crate's license.
+# License and attribution files into <dir>: Muxus' own license and notice, the attribution of
+# bundled assets, the font and icon licenses, and every linked crate's license.
 install_licenses() {
     local dir="$1"
     mkdir -p "$dir"
-    install -m 0644 "$PACKAGING/LICENSE" "$dir/LICENSE"
+    install -m 0644 "$ROOT/LICENSE" "$dir/LICENSE"
+    install -m 0644 "$ROOT/NOTICE" "$dir/NOTICE"
     install -m 0644 "$ROOT/ATTRIBUTION.md" "$dir/ATTRIBUTION.md"
     local license
     for license in "$ROOT"/assets/fonts/*-LICENSE.txt "$ROOT"/assets/icons/LICENSE-*.txt; do

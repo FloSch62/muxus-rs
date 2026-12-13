@@ -1,9 +1,10 @@
 # Attribution
 
-Muxus-rs is MIT licensed. It bundles or adapts the third-party work below.
-Crates pulled in through `Cargo.toml` keep their own license files and are
-not repeated here; this file lists what is copied into the repository or
-derived from someone else's code or design.
+Muxus-rs is licensed under the Apache License 2.0 (`LICENSE`, `NOTICE`). It
+bundles or adapts the third-party work below. Crates pulled in through
+`Cargo.toml` keep their own license files and are not repeated here; this file
+lists what is copied into the repository or derived from someone else's code or
+design.
 
 ## Fonts (`assets/fonts`)
 

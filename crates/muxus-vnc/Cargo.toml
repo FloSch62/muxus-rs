@@ -3,7 +3,7 @@ name = "muxus-vnc"
 description = "VNC transport"
 version.workspace = true
 edition.workspace = true
-license = "MIT AND MPL-2.0"
+license = "Apache-2.0 AND MPL-2.0"
 repository.workspace = true
 rust-version.workspace = true
 

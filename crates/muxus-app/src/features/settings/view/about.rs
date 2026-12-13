@@ -22,7 +22,7 @@ use super::window::SettingsWindow;
 
 const SOURCE: &str = "https://github.com/FloSch62/muxus";
 const ISSUES: &str = "https://github.com/FloSch62/muxus/issues/new";
-const LICENSE: &str = "https://github.com/FloSch62/muxus/blob/main/LICENSE";
+const LICENSE: &str = "https://github.com/FloSch62/muxus-rs/blob/main/LICENSE";
 const AUTHOR: &str = "https://flosch.me/";
 const AUTHOR_GITHUB: &str = "https://github.com/FloSch62";
 const AUTHOR_LINKEDIN: &str = "https://www.linkedin.com/in/florian-schwarz-812a34145/";
@@ -265,7 +265,7 @@ impl SettingsWindow {
                     .cursor_pointer()
                     .underline()
                     .on_click(|_, _, cx| cx.open_url(LICENSE))
-                    .child("MIT license"),
+                    .child("Apache License 2.0"),
             )
             .child(".");
         div()
