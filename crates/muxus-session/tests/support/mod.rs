@@ -6,6 +6,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use muxus_core::api::SessionHistorySettings;
 use muxus_session::{Backend, BackendOptions, RuntimeChoice, SessionEvent, SessionHandle};
 use serde::de::DeserializeOwned;
 use tempfile::TempDir;
@@ -33,6 +34,22 @@ impl Sandbox {
 
     pub fn ssh_config(&self) -> String {
         std::fs::read_to_string(self.home().join(".ssh").join("config")).unwrap()
+    }
+
+    /// Drop session history's free-space reserve (by default max(2 GiB, 5% of the disk)),
+    /// below which it prunes the oldest sessions and suspends logging: what a test checks
+    /// must not depend on this machine's free disk.
+    pub async fn without_free_space_reserve(&self) {
+        self.backend
+            .put_session_history_storage(SessionHistorySettings {
+                storage_location: None,
+                max_total_bytes: 5 * 1024 * 1024 * 1024,
+                min_free_bytes: 0,
+                min_free_percent: 0.0,
+                max_age_days: None,
+            })
+            .await
+            .expect("the history settings are saved");
     }
 
     pub async fn stop(self) {

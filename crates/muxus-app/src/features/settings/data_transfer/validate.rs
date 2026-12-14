@@ -233,24 +233,77 @@ fn validate_backup_data(data: &Map<String, Value>) -> Result<(), TransferError> 
             })
         })
     });
+    let records_valid = |key: &str, max: usize, valid: &dyn Fn(&Map<String, Value>) -> bool| {
+        data.get(key).is_none_or(|entries| {
+            bounded_array(Some(entries), max).is_some_and(|entries| {
+                entries
+                    .iter()
+                    .all(|entry| entry.as_object().is_some_and(valid))
+            })
+        })
+    };
+    let managers_valid = records_valid("passwordManagers", 100, &|entry| {
+        text(entry, "id")
+            && text(entry, "kind")
+            && entry.get("name").is_some_and(Value::is_string)
+            && entry.get("config").is_some_and(Value::is_object)
+    });
+    let workspaces_valid = records_valid("workspaces", 1_000, &|entry| {
+        text(entry, "id")
+            && text(entry, "name")
+            && entry.get("layout").is_some_and(Value::is_object)
+            && entry.get("multiExecGroups").is_some_and(Value::is_array)
+            && entry.get("isLocked").is_some_and(Value::is_boolean)
+            && entry.get("isStartup").is_some_and(Value::is_boolean)
+    });
+    let scripts_valid = records_valid("scripts", 5_000, &|entry| {
+        text(entry, "id") && text(entry, "name") && entry.get("body").is_some_and(Value::is_string)
+    });
+    let requests_valid = records_valid("managementRequests", 20_000, &|entry| {
+        text(entry, "id")
+            && matches!(
+                entry.get("protocol").and_then(Value::as_str),
+                Some("gnmi" | "netconf")
+            )
+            && (!entry.contains_key("profileId") || text(entry, "profileId"))
+            && text(entry, "name")
+            && entry.get("request").is_some_and(Value::is_object)
+    });
     if !tunnels_valid
         || !policies_valid
         || !history_valid
         || !log_files_valid
         || !folders_valid
         || !links_valid
+        || !managers_valid
+        || !workspaces_valid
+        || !scripts_valid
+        || !requests_valid
     {
         return Err(incomplete());
     }
-    let tunnel_ids: Vec<String> = tunnels
-        .iter()
-        .map(|tunnel| js_string(tunnel.get("id")))
-        .collect();
-    let policy_keys: Vec<String> = policies
-        .iter()
-        .map(|entry| js_string(entry.get("profileKey")))
-        .collect();
-    if has_duplicates(&tunnel_ids) || has_duplicates(&policy_keys) {
+    let ids = |key: &str, field: &str| -> Vec<String> {
+        data.get(key)
+            .and_then(Value::as_array)
+            .map(|entries| {
+                entries
+                    .iter()
+                    .map(|entry| js_string(entry.get(field)))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    if [
+        ids("tunnels", "id"),
+        ids("loggingPolicies", "profileKey"),
+        ids("passwordManagers", "id"),
+        ids("workspaces", "id"),
+        ids("scripts", "id"),
+        ids("managementRequests", "id"),
+    ]
+    .iter()
+    .any(|values| has_duplicates(values))
+    {
         return Err(TransferError::new(
             "The backup contains duplicate saved items.",
         ));

@@ -9,21 +9,6 @@ use crate::model::SshHostEntry;
 pub const SYSTEM_OPENSSH_UNAVAILABLE: &str = "Not available with system OpenSSH";
 pub const SYSTEM_OPENSSH_WINDOWS_UNAVAILABLE: &str = "Not available with system OpenSSH on Windows";
 
-/// Says so under a menu item that a system OpenSSH session cannot use.
-pub trait SystemOpenSshMenuItem: Sized {
-    fn unavailable_with_system_open_ssh(self, system_open_ssh: bool) -> Self;
-}
-
-impl SystemOpenSshMenuItem for muxus_ui::widgets::MenuItem {
-    fn unavailable_with_system_open_ssh(self, system_open_ssh: bool) -> Self {
-        if system_open_ssh {
-            self.detail(SYSTEM_OPENSSH_UNAVAILABLE)
-        } else {
-            self
-        }
-    }
-}
-
 /// A greyed-out action's name, for controls that show only one line of text.
 pub fn unavailable_with_system_open_ssh(label: &str) -> String {
     format!("{label} (not available with system OpenSSH)")

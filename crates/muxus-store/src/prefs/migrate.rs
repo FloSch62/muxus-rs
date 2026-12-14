@@ -24,7 +24,10 @@ use super::layout::{
     DEFAULT_SIDEBAR_WIDTH, MAX_INACTIVE_PANE_DIM_STRENGTH, MIN_ENVIRONMENTS_PANEL_WIDTH,
     MIN_INACTIVE_PANE_DIM_STRENGTH, PREVIOUS_DEFAULT_SIDEBAR_WIDTH, is_status_bar_item_list,
 };
-use super::state::{ENVIRONMENT_REFRESH_SECONDS, is_local_shell_profile_array};
+use super::state::{
+    ENVIRONMENT_REFRESH_SECONDS, HOST_MONITOR_INTERVALS_MS, HOSTS_TABLE_COLUMNS, MONITOR_COLUMNS,
+    is_local_shell_profile_array,
+};
 
 fn is_one_of(value: Option<&Value>, allowed: &[&str]) -> bool {
     value
@@ -58,6 +61,53 @@ fn is_folder_style_map(value: &Value) -> bool {
             })
         })
     })
+}
+
+/// `isMonitorColumnList`: known columns, each once.
+pub fn is_monitor_column_list(value: &Value) -> bool {
+    let Some(columns) = value.as_array() else {
+        return false;
+    };
+    let mut seen = std::collections::HashSet::new();
+    columns.iter().all(|column| {
+        column
+            .as_str()
+            .is_some_and(|column| MONITOR_COLUMNS.contains(&column) && seen.insert(column))
+    })
+}
+
+/// `isMonitorSort`: `{ key, descending }` with the host's name or a known column.
+pub fn is_monitor_sort(value: &Value) -> bool {
+    let Some(sort) = value.as_object() else {
+        return false;
+    };
+    is_bool(sort.get("descending"))
+        && sort
+            .get("key")
+            .and_then(Value::as_str)
+            .is_some_and(|key| key == "host" || MONITOR_COLUMNS.contains(&key))
+}
+
+/// `isMonitorInterval`: one of the intervals the monitor offers.
+pub fn is_monitor_interval(value: &Value) -> bool {
+    value.as_f64().is_some_and(|interval| {
+        HOST_MONITOR_INTERVALS_MS
+            .iter()
+            .any(|&allowed| f64::from(allowed) == interval)
+    })
+}
+
+/// `isHostsTableSort`: `{ descending }`, with a known `column` or none at all.
+pub fn is_hosts_table_sort(value: &Value) -> bool {
+    let Some(sort) = value.as_object() else {
+        return false;
+    };
+    is_bool(sort.get("descending"))
+        && sort.get("column").is_none_or(|column| {
+            column
+                .as_str()
+                .is_some_and(|column| HOSTS_TABLE_COLUMNS.contains(&column))
+        })
 }
 
 /// `delete state[key]` when `keep` says the value is unusable.
@@ -96,17 +146,36 @@ pub fn migrate_prefs_state(persisted: &Value, version: f64) -> Value {
     drop_unless(state, "tabNumberVisibility", |v| {
         is_one_of(v, &["shortcut", "always"])
     });
+    drop_unless(state, "macOptionAsMeta", |v| {
+        is_one_of(v, &["off", "left", "right", "both"])
+    });
     drop_unless(state, "sidebarPosition", |v| {
         is_one_of(v, &["left", "right"])
     });
     drop_unless(state, "commandBarPosition", |v| {
         is_one_of(v, &["top", "bottom"])
     });
-    drop_unless(state, "fileBrowserPosition", |v| {
-        is_one_of(v, &["pane", "sidebar"])
-    });
+    // The file browser once had a place beside its terminal and a width for it.
+    state.shift_remove("fileBrowserPosition");
+    state.shift_remove("sftpPanelWidth");
+    // Hiding the sidebar used to hide the hosts and nothing else. It now holds
+    // much more, so a window that hid it before meets it shown once.
+    if version < 18.0 {
+        state.shift_remove("sidebarCollapsed");
+    }
     drop_unless(state, "sidebarOpenGesture", |v| {
         is_one_of(v, &["click", "double-click"])
+    });
+    drop_unless(state, "sidebarRailPinned", is_bool);
+    drop_unless(state, "sidebarHostView", |v| {
+        is_one_of(v, &["tree", "list", "scope"])
+    });
+    drop_unless(state, "sidebarHostGrouping", |v| {
+        is_one_of(v, &["recent", "name", "kind"])
+    });
+    drop_unless(state, "hostsTabView", |v| is_one_of(v, &["cards", "table"]));
+    drop_unless(state, "hostsTabSort", |v| {
+        v.is_some_and(is_hosts_table_sort)
     });
     drop_unless(state, "terminalFileLinkActivation", |v| {
         is_one_of(v, &["direct", "alt", "ctrl", "meta"])
@@ -142,6 +211,16 @@ pub fn migrate_prefs_state(persisted: &Value, version: f64) -> Value {
     drop_unless(state, "showStatusBar", is_bool);
     drop_unless(state, "statusBarItems", |v| {
         v.is_some_and(is_status_bar_item_list)
+    });
+    drop_unless(state, "monitorColumns", |v| {
+        v.is_some_and(is_monitor_column_list)
+    });
+    drop_unless(state, "monitorSort", |v| v.is_some_and(is_monitor_sort));
+    drop_unless(state, "monitorIntervalMs", |v| {
+        v.is_some_and(is_monitor_interval)
+    });
+    drop_unless(state, "monitorKeptHosts", |v| {
+        v.is_some_and(is_string_array)
     });
     drop_unless(state, "rememberPasswordsByDefault", is_bool);
     drop_unless(state, "newSshHostStorage", |v| {

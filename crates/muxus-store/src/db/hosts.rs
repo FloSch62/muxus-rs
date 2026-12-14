@@ -2,7 +2,7 @@
 //! sidebar groups and order, saved management requests and pinned remote
 //! desktop identities.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use muxus_core::api::{
     AntiIdle, ExternalPasswordRef, HostKeywordHighlightConfig, LoginSequence, ManagedHostRef,
@@ -25,7 +25,9 @@ use crate::ids::nanoid;
 pub(super) const SAVED_HOST_KINDS_SQL: &str =
     "('ssh', 'serial', 'telnet', 'rdp', 'vnc', 'gnmi', 'netconf', 'web')";
 
-const METADATA_BY_ALIAS_SQL: &str = "
+macro_rules! open_ssh_metadata_sql {
+    () => {
+        "
       SELECT
         profiles.id,
         profiles.name,
@@ -60,8 +62,14 @@ const METADATA_BY_ALIAS_SQL: &str = "
         groups.name AS group_name
       FROM connection_profiles AS profiles
       LEFT JOIN connection_groups AS groups ON groups.id = profiles.group_id
-      WHERE profiles.kind = 'openssh' AND profiles.ssh_alias = ?
-    ";
+      WHERE profiles.kind = 'openssh'"
+    };
+}
+
+/// The host list wants every alias: one pass beats a lookup per host.
+const OPEN_SSH_METADATA_SQL: &str = open_ssh_metadata_sql!();
+const METADATA_BY_ALIAS_SQL: &str =
+    concat!(open_ssh_metadata_sql!(), " AND profiles.ssh_alias = ?");
 
 fn saved_host_sql(filter: &str) -> String {
     format!(
@@ -780,12 +788,26 @@ impl Database {
         &self,
         aliases: &[S],
     ) -> DbResult<Vec<(String, OpenSshProfileMetadata)>> {
+        let all = self.all_open_ssh_metadata()?;
+        Ok(aliases
+            .iter()
+            .filter_map(|alias| {
+                let alias = alias.as_ref();
+                Some((alias.to_owned(), all.get(alias)?.clone()))
+            })
+            .collect())
+    }
+
+    /// Muxus metadata of every OpenSSH alias, by alias, read in one query.
+    pub fn all_open_ssh_metadata(&self) -> DbResult<HashMap<String, OpenSshProfileMetadata>> {
         let conn = self.lock();
-        let mut result = Vec::new();
-        for alias in aliases {
-            let alias = alias.as_ref();
-            if let Some(row) = metadata_by_alias(&conn, alias)? {
-                result.push((alias.to_owned(), row.metadata(true)));
+        let mut statement = conn.prepare_cached(OPEN_SSH_METADATA_SQL)?;
+        let rows = statement.query_map([], metadata_row)?;
+        let mut result = HashMap::new();
+        for row in rows {
+            let row = row?;
+            if let Some(alias) = row.ssh_alias.clone() {
+                result.insert(alias, row.metadata(true));
             }
         }
         Ok(result)
@@ -812,6 +834,19 @@ impl Database {
             )
             .optional()?;
         Ok(optional_string(group.flatten()))
+    }
+
+    /// The shared sessions link a Muxus-owned host came from, if any.
+    pub fn shared_source_for_saved_host(&self, id: &str) -> DbResult<Option<String>> {
+        let source: Option<Option<String>> = self
+            .lock()
+            .query_row(
+                "SELECT shared_source_id FROM connection_profiles WHERE id = ?",
+                [id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(optional_string(source.flatten()))
     }
 
     /// Whether this OpenSSH alias must avoid SFTP and Unix shell probing.
@@ -1210,6 +1245,24 @@ impl Database {
         Ok(requests)
     }
 
+    /// Every saved request of every host and protocol, as a backup needs them.
+    pub fn list_all_management_requests(&self) -> DbResult<Vec<SavedManagementRequest>> {
+        let conn = self.lock();
+        let mut statement = conn.prepare(
+            "
+        SELECT id, protocol, profile_id, name, request_json, created_at, updated_at
+        FROM management_requests
+        ORDER BY protocol, name COLLATE NOCASE, created_at
+      ",
+        )?;
+        let rows = statement.query_map([], management_request_from_row)?;
+        let mut requests = Vec::new();
+        for row in rows {
+            requests.push(row??);
+        }
+        Ok(requests)
+    }
+
     /// Create or replace a saved request.
     pub fn save_management_request(
         &self,
@@ -1314,11 +1367,17 @@ impl Database {
     /// sequence on the host or on a folder means "none" and ends the search,
     /// so a folder's sequence can be switched off for one host or subfolder.
     pub fn resolve_login_sequence(&self, host: HostRef<'_>) -> DbResult<Option<LoginSequence>> {
+        // A folder's sequence may type vault secrets; a shared list changes without the user
+        // looking, so its hosts do not inherit one.
+        let listed = match host {
+            HostRef::ProfileId(id) => self.shared_source_for_saved_host(id)?.is_some(),
+            HostRef::Alias(_) => false,
+        };
         let Some(entry) = self.host_login_sequence(host)? else {
             return Ok(None);
         };
         let mut sequence = entry.login_sequence;
-        if sequence.is_none() {
+        if sequence.is_none() && !listed {
             for path in
                 muxus_core::folder_paths::folder_chain(entry.group.as_deref().unwrap_or_default())
             {
@@ -1331,5 +1390,58 @@ impl Database {
             }
         }
         Ok(sequence.filter(|sequence| !sequence.steps.is_empty()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use muxus_core::protocol::TelnetProfile;
+
+    fn patch(group: &str, color: Option<&str>) -> OpenSshMetadataPatch {
+        OpenSshMetadataPatch {
+            group: Patch::Set(group.into()),
+            color: color.map_or(Patch::Keep, |color| Patch::Set(color.into())),
+            ..Default::default()
+        }
+    }
+
+    /// database.test.ts: "reads the metadata of every OpenSSH host when no aliases are given".
+    #[test]
+    fn reads_the_metadata_of_every_openssh_host_at_once() {
+        let db = Database::open_in_memory().unwrap();
+        db.update_open_ssh_metadata("web", &patch("Prod", Some("#d32f2f")))
+            .unwrap();
+        db.update_open_ssh_metadata("db", &patch("Prod/EU", None))
+            .unwrap();
+        db.save_saved_host_profile(&SavedHostProfileInput {
+            id: None,
+            name: "Core router".into(),
+            profile: SavedHostSessionProfile::Telnet(TelnetProfile {
+                profile_id: None,
+                host: "router.example.test".into(),
+                port: 23,
+            }),
+        })
+        .unwrap();
+
+        let metadata = db.all_open_ssh_metadata().unwrap();
+        let mut aliases: Vec<&str> = metadata.keys().map(String::as_str).collect();
+        aliases.sort_unstable();
+        assert_eq!(aliases, ["db", "web"]);
+        assert_eq!(metadata["web"].group.as_deref(), Some("Prod"));
+        assert_eq!(metadata["web"].color.as_deref(), Some("#d32f2f"));
+        assert_eq!(metadata["db"].group.as_deref(), Some("Prod/EU"));
+        assert_eq!(
+            db.open_ssh_metadata(&["db", "missing", "web"])
+                .unwrap()
+                .into_iter()
+                .map(|(alias, metadata)| (alias, metadata.group))
+                .collect::<Vec<_>>(),
+            [
+                ("db".to_string(), Some("Prod/EU".to_string())),
+                ("web".to_string(), Some("Prod".to_string()))
+            ]
+        );
     }
 }

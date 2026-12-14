@@ -53,6 +53,7 @@ impl SourceStore for MemoryStore {
 
     fn create(
         &self,
+        id: Option<&str>,
         kind: PasswordManagerKind,
         name: &str,
         config: &PasswordManagerConfig,
@@ -63,7 +64,7 @@ impl SourceStore for MemoryStore {
         let mut next = self.next.lock().unwrap();
         *next += 1;
         let row = StoredSource {
-            id: format!("source-{next}"),
+            id: id.map_or_else(|| format!("source-{next}"), str::to_owned),
             kind: kind.as_str().to_owned(),
             name: name.trim().to_owned(),
             config: config.clone(),
@@ -180,6 +181,7 @@ fn managers(store: Arc<MemoryStore>) -> PasswordManagers {
 
 fn keepass(path: &Path) -> PasswordManagerInput {
     PasswordManagerInput {
+        id: None,
         kind: PasswordManagerKind::Keepass,
         name: None,
         config: PasswordManagerConfig {
@@ -202,6 +204,7 @@ async fn setup() -> Setup {
         .entries(&source.id, false)
         .await
         .unwrap()
+        .entries
         .into_iter()
         .find(|entry| entry.title == "web1")
         .unwrap();
@@ -400,6 +403,7 @@ async fn lists_the_connected_managers_with_where_each_stands() {
         .unwrap();
     let bitwarden = managers
         .create(&PasswordManagerInput {
+            id: None,
             kind: PasswordManagerKind::Bitwarden,
             name: None,
             config: PasswordManagerConfig {
@@ -464,6 +468,7 @@ async fn lists_the_connected_managers_with_where_each_stands() {
     // Only KeePass and Bitwarden are unlocked from Muxus.
     let onepassword = managers
         .create(&PasswordManagerInput {
+            id: None,
             kind: PasswordManagerKind::Onepassword,
             name: Some("Team".into()),
             config: PasswordManagerConfig::default(),
@@ -483,6 +488,45 @@ async fn lists_the_connected_managers_with_where_each_stands() {
         managers.unlock(&source_id, "wrong").await,
         Err(PasswordManagersError::Provider(error)) if error.problem == PasswordManagerProblem::InvalidUnlock
     ));
+}
+
+/// A restore connects a manager under the ID its hosts refer to, and that ID is the one
+/// it is read and unlocked under; an ID a connected manager has is refused.
+#[tokio::test]
+async fn connects_a_manager_under_the_id_a_restore_gives() {
+    let store = Arc::new(MemoryStore::default());
+    let managers = managers(store.clone());
+    let restored = managers
+        .create(&PasswordManagerInput {
+            id: Some("from-a-backup".into()),
+            ..keepass(&database())
+        })
+        .await
+        .unwrap();
+    assert_eq!(restored.id, "from-a-backup");
+    assert_eq!(restored.state, PasswordManagerState::Locked);
+    let unlocked = managers
+        .unlock("from-a-backup", DATABASE_PASSWORD)
+        .await
+        .unwrap();
+    assert_eq!(unlocked.state, PasswordManagerState::Ready);
+
+    assert_eq!(
+        managers
+            .create(&PasswordManagerInput {
+                id: Some("from-a-backup".into()),
+                ..keepass(&database())
+            })
+            .await,
+        Err(PasswordManagersError::SourceTaken)
+    );
+    let ids: Vec<String> = store
+        .list()
+        .unwrap()
+        .into_iter()
+        .map(|row| row.id)
+        .collect();
+    assert_eq!(ids, ["from-a-backup"]);
 }
 
 #[tokio::test]

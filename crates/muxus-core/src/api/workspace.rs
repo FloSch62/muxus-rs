@@ -51,9 +51,30 @@ pub struct WorkspaceConnectionTab {
     pub path: Option<String>,
 }
 
+/// A view of Muxus itself shown in a tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WorkspaceViewKind {
+    Monitor,
+    Hosts,
+}
+
+/// The host monitor or the hosts tab: a view of Muxus itself, with no session to restore.
+#[skip_serializing_none]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceViewTab {
+    pub id: String,
+    pub kind: WorkspaceViewKind,
+    pub title: String,
+    pub color: Option<String>,
+    pub pinned: Option<bool>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum WorkspaceTabLayout {
     Terminal(WorkspaceTerminalTab),
+    View(WorkspaceViewTab),
     Sftp(WorkspaceConnectionTab),
     Editor(WorkspaceConnectionTab),
 }
@@ -62,6 +83,7 @@ impl WorkspaceTabLayout {
     pub fn id(&self) -> &str {
         match self {
             WorkspaceTabLayout::Terminal(tab) => &tab.id,
+            WorkspaceTabLayout::View(tab) => &tab.id,
             WorkspaceTabLayout::Sftp(tab) | WorkspaceTabLayout::Editor(tab) => &tab.id,
         }
     }
@@ -106,6 +128,7 @@ impl Serialize for WorkspaceTabLayout {
                 offer_reconnect: tab.offer_reconnect,
             }
             .serialize(serializer),
+            WorkspaceTabLayout::View(tab) => tab.serialize(serializer),
             WorkspaceTabLayout::Sftp(tab) | WorkspaceTabLayout::Editor(tab) => Connection {
                 id: &tab.id,
                 kind: if matches!(self, WorkspaceTabLayout::Sftp(_)) {
@@ -125,14 +148,34 @@ impl Serialize for WorkspaceTabLayout {
 impl<'de> Deserialize<'de> for WorkspaceTabLayout {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         #[derive(Deserialize)]
+        struct View {
+            id: String,
+            title: String,
+            color: Option<String>,
+            pinned: Option<bool>,
+        }
+        #[derive(Deserialize)]
         #[serde(tag = "kind", rename_all = "lowercase")]
         enum Wire {
             Terminal(WorkspaceTerminalTab),
+            Monitor(View),
+            Hosts(View),
             Sftp(WorkspaceConnectionTab),
             Editor(WorkspaceConnectionTab),
         }
+        let view = |kind, tab: View| {
+            WorkspaceTabLayout::View(WorkspaceViewTab {
+                id: tab.id,
+                kind,
+                title: tab.title,
+                color: tab.color,
+                pinned: tab.pinned,
+            })
+        };
         Ok(match Wire::deserialize(deserializer)? {
             Wire::Terminal(tab) => WorkspaceTabLayout::Terminal(tab),
+            Wire::Monitor(tab) => view(WorkspaceViewKind::Monitor, tab),
+            Wire::Hosts(tab) => view(WorkspaceViewKind::Hosts, tab),
             Wire::Sftp(tab) => WorkspaceTabLayout::Sftp(tab),
             Wire::Editor(tab) => WorkspaceTabLayout::Editor(tab),
         })
@@ -259,6 +302,14 @@ impl<'de> Deserialize<'de> for LayoutVersion1 {
     }
 }
 
+/// How a tiled window lays its tabs out: side by side or stacked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WorkspaceTiling {
+    Columns,
+    Rows,
+}
+
 #[skip_serializing_none]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -269,6 +320,8 @@ pub struct WorkspaceLayoutV1 {
     #[serde(serialize_with = "serialize_root")]
     pub root: Option<WorkspaceNode>,
     pub active_pane_id: Option<String>,
+    /// Tabs kept tiled as they open and close; absent while they join the focused pane.
+    pub tiling: Option<WorkspaceTiling>,
 }
 
 fn serialize_root<S: serde::Serializer>(
@@ -288,6 +341,7 @@ impl WorkspaceLayoutV1 {
             version: LayoutVersion1,
             root: None,
             active_pane_id: None,
+            tiling: None,
         }
     }
 
@@ -413,6 +467,11 @@ impl Validate for WorkspaceTabLayout {
                 validate::string(&join(path, "id"), &tab.id, 1, usize::MAX)?;
                 validate::string(&join(path, "title"), &tab.title, 0, 500)?;
                 tab.profile.validate_at(&join(path, "profile"))?;
+                validate::opt_string(&join(path, "color"), &tab.color, 0, 32)
+            }
+            WorkspaceTabLayout::View(tab) => {
+                validate::string(&join(path, "id"), &tab.id, 1, usize::MAX)?;
+                validate::string(&join(path, "title"), &tab.title, 0, 500)?;
                 validate::opt_string(&join(path, "color"), &tab.color, 0, 32)
             }
             WorkspaceTabLayout::Sftp(tab) | WorkspaceTabLayout::Editor(tab) => {
@@ -605,6 +664,77 @@ mod tests {
             serde_json::to_string(&WorkspaceLayoutV1::empty()).unwrap(),
             r#"{"version":1,"root":null}"#
         );
+    }
+
+    /// The layout of `workspace-routes.test.ts`, as Electron stores it: zod's
+    /// key order, with a host monitor, a hosts tab and a tiled window.
+    const ELECTRON_LAYOUT: &str = r##"{"version":1,"root":{"id":"split-1","type":"split","direction":"horizontal","ratio":0.55,"children":[{"id":"pane-1","type":"pane","tabs":[{"id":"terminal-1","kind":"terminal","title":"Production","profile":{"kind":"ssh","target":"production"},"cwdHint":"/srv/app","pinned":true,"offerReconnect":true}],"activeTabId":"terminal-1"},{"id":"pane-2","type":"pane","tabs":[{"id":"monitor-1","kind":"monitor","title":"Host monitor","pinned":true},{"id":"hosts-1","kind":"hosts","title":"Hosts","color":"#42a5f5"},{"id":"sftp-1","kind":"sftp","title":"Logs","connection":{"source":"openssh","id":"production"},"path":"/var/log"}],"activeTabId":"sftp-1"}]},"activePaneId":"pane-1","tiling":"rows"}"##;
+
+    #[test]
+    fn round_trips_view_tabs_and_tiling_byte_for_byte() {
+        let layout: WorkspaceLayoutV1 = validate::parse_value(
+            serde_json::from_str::<serde_json::Value>(ELECTRON_LAYOUT).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(serde_json::to_string(&layout).unwrap(), ELECTRON_LAYOUT);
+        assert_eq!(layout.tiling, Some(WorkspaceTiling::Rows));
+        assert_eq!(
+            layout.tab_ids(),
+            vec!["terminal-1", "monitor-1", "hosts-1", "sftp-1"]
+        );
+        let Some(WorkspaceNode::Split(split)) = &layout.root else {
+            panic!("expected a split");
+        };
+        let WorkspaceNode::Pane(pane) = &split.children[1] else {
+            panic!("expected a pane");
+        };
+        assert_eq!(
+            pane.tabs[0],
+            WorkspaceTabLayout::View(WorkspaceViewTab {
+                id: "monitor-1".into(),
+                kind: WorkspaceViewKind::Monitor,
+                title: "Host monitor".into(),
+                color: None,
+                pinned: Some(true),
+            })
+        );
+    }
+
+    #[test]
+    fn keeps_a_tiled_window_tiling_and_rejects_an_unknown_tiling() {
+        let mut body = serde_json::json!({
+            "name": "Tiled",
+            "layout": serde_json::from_str::<serde_json::Value>(ELECTRON_LAYOUT).unwrap(),
+        });
+        let parsed: WorkspaceSaveRequest = validate::parse_value(body.clone()).unwrap();
+        assert_eq!(parsed.layout.tiling, Some(WorkspaceTiling::Rows));
+
+        body["layout"]["tiling"] = serde_json::json!("grid");
+        assert!(validate::parse_value::<WorkspaceSaveRequest>(body.clone()).is_err());
+
+        body["layout"].as_object_mut().unwrap().remove("tiling");
+        let untiled: WorkspaceSaveRequest = validate::parse_value(body).unwrap();
+        assert_eq!(untiled.layout.tiling, None);
+        assert!(
+            !serde_json::to_string(&untiled.layout)
+                .unwrap()
+                .contains("tiling")
+        );
+    }
+
+    #[test]
+    fn view_tabs_are_checked_like_the_other_tabs() {
+        let layout = |tab: serde_json::Value| serde_json::json!({"version": 1, "root": {"id": "p", "type": "pane", "tabs": [tab]}});
+        let ok = layout(serde_json::json!({"id": "m", "kind": "monitor", "title": "Host monitor"}));
+        assert!(validate::parse_value::<WorkspaceLayoutV1>(ok).is_ok());
+        for bad in [
+            serde_json::json!({"id": "", "kind": "hosts", "title": "Hosts"}),
+            serde_json::json!({"id": "h", "kind": "hosts", "title": "x".repeat(501)}),
+            serde_json::json!({"id": "h", "kind": "hosts", "title": "Hosts", "color": "c".repeat(33)}),
+            serde_json::json!({"id": "h", "kind": "graphs", "title": "Graphs"}),
+        ] {
+            assert!(validate::parse_value::<WorkspaceLayoutV1>(layout(bad)).is_err());
+        }
     }
 
     #[test]

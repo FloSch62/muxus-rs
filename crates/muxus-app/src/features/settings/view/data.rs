@@ -22,6 +22,7 @@ use super::super::hooks::{SessionImportSource, settings_hooks};
 use super::kit::{BODY2, CAPTION, DialogParts, dialog, group, page, row, secondary_text, snap};
 use super::state::SectionDialog;
 use super::window::SettingsWindow;
+use crate::features::workspaces::sync as workspace_sync;
 
 /// What the section is busy with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -268,7 +269,7 @@ impl SettingsWindow {
                         row(&theme, "SecureCRT")
                             .description_text(
                                 &theme,
-                                "Review and import SSH and serial sessions from a SecureCRT XML settings export.",
+                                "Review and import SSH, Telnet and serial sessions and button bars from a SecureCRT XML settings export.",
                             )
                             .control(import(
                                 SessionImportSource::SecureCrt,
@@ -404,11 +405,18 @@ impl SettingsWindow {
         let document = review.pending.document.clone();
         let (selection, conflicts) = (review.selection, review.conflicts);
         let backend = self.backend.clone();
+        // Asked of every window before the restore starts: a workspace one shows is left alone.
+        let bus = workspace_sync::workspace_bus(cx);
+        let open_workspaces = workspace_sync::open_workspace_ids(&bus);
         self.fetch(
             cx,
             async move {
                 Ok(data_transfer::restore_transfer_document(
-                    &backend, &document, selection, conflicts,
+                    &backend,
+                    &document,
+                    selection,
+                    conflicts,
+                    &open_workspaces,
                 )
                 .await)
             },
@@ -419,6 +427,10 @@ impl SettingsWindow {
                 match result {
                     Ok(result) => {
                         this.state.dialog = None;
+                        if selection.workspaces {
+                            let bus = workspace_sync::workspace_bus(cx);
+                            workspace_sync::announce_workspace_catalog_change(&bus);
+                        }
                         // What the restore wrote: preferences, policies, the summary.
                         if selection.preferences {
                             this.prefs.update(cx, |model, cx| model.reload(cx));
@@ -611,12 +623,10 @@ impl SettingsWindow {
         if selection.preferences || selection.logging {
             conflict_form = conflict_form.child(
                 div().mt(px(4.)).child(
-                    paragraph(
-                        "App and logging settings are replaced when selected; the choice above applies to saved connections and tunnels.",
-                    )
-                    .size(CAPTION)
-                    .line_height(snap(CAPTION * 1.66))
-                    .color(p.text.secondary),
+                    paragraph(transfer::CONFLICT_HINT)
+                        .size(CAPTION)
+                        .line_height(snap(CAPTION * 1.66))
+                        .color(p.text.secondary),
                 ),
             );
         }

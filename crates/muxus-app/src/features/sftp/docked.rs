@@ -1,129 +1,19 @@
-//! The file browser docked in the window sidebar (issue #222,
-//! `client/src/layout/Sidebar.tsx`): a rail of vertical tabs along the window
-//! edge switches the sidebar between the hosts and the active session's
-//! files. Behind the hosts tab the browser stays on the session it last
-//! showed, so an upload in flight or the folder it was in survives a look at
-//! the hosts.
+//! The file browser in the window sidebar (`SidebarFileBrowser` of
+//! `client/src/layout/Sidebar.tsx`): the active session's files. Behind another view
+//! the browser stays on the session it last showed, so an upload in flight or the
+//! folder it was in survives a look at the hosts.
 
 use muxus_ui::gpui_kit::{
-    AnyElement, App, AppContext, Context, ElementId, Entity, EventEmitter, FocusHandle,
-    InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render,
-    StatefulInteractiveElement, Styled, Subscription, Window, div, px,
+    AnyElement, AppContext, Context, Entity, EventEmitter, IntoElement, ParentElement, Render,
+    Styled, Subscription, Window, div, px,
 };
 use muxus_ui::icon::icon;
-use muxus_ui::label::{label, paragraph};
+use muxus_ui::label::paragraph;
 use muxus_ui::theme::{ActiveTheme, Theme};
-use muxus_ui::widgets::{IconButton, Placement, Tooltip};
+use muxus_ui::widgets::panel_header::PanelHeader;
 
 use super::panel::{SftpPanel, SftpPanelEvent, SftpPanelOptions};
-use super::placement::{BrowserTabFacts, SidebarView, file_browser_unavailable_reason};
-
-/// The rail's width, outside the sidebar's resizable width.
-pub const RAIL_WIDTH: f32 = 40.;
-
-const VIEWS: [(SidebarView, &str, &str); 2] = [
-    (SidebarView::Hosts, "Hosts", "DnsOutlined"),
-    (SidebarView::Files, "File browser", "FolderOutlined"),
-];
-
-/// The rail's next view for an arrow, Home or End key; `None` for other keys.
-pub fn rail_key_target(view: SidebarView, key: &str) -> Option<SidebarView> {
-    let index = VIEWS.iter().position(|(v, ..)| *v == view).unwrap_or(0);
-    let count = VIEWS.len();
-    let next = match key {
-        "down" => (index + 1) % count,
-        "up" => (index + count - 1) % count,
-        "home" => 0,
-        "end" => count - 1,
-        _ => return None,
-    };
-    Some(VIEWS[next].0)
-}
-
-type SelectView = std::rc::Rc<dyn Fn(SidebarView, &mut Window, &mut App)>;
-
-/// `SidebarRail`: the vertical tabs. `on_select` switches the sidebar view.
-pub fn sidebar_rail(
-    view: SidebarView,
-    on_right: bool,
-    focus: &FocusHandle,
-    on_select: impl Fn(SidebarView, &mut Window, &mut App) + 'static,
-    cx: &App,
-) -> impl IntoElement {
-    let theme = cx.theme();
-    let p = theme.palette;
-    let on_select: SelectView = std::rc::Rc::new(on_select);
-    let keys = on_select.clone();
-    let mut rail = div()
-        .id("sidebar-rail")
-        .track_focus(focus)
-        .key_context("SidebarRail")
-        .on_key_down(move |event: &KeyDownEvent, window, cx| {
-            // Arrow keys move between the tabs and open the one they land on.
-            if let Some(target) = rail_key_target(view, event.keystroke.key.as_str()) {
-                cx.stop_propagation();
-                keys(target, window, cx);
-            }
-        })
-        .flex()
-        .flex_col()
-        .flex_none()
-        .items_center()
-        .gap(px(4.))
-        .py(px(10.))
-        .w(px(RAIL_WIDTH))
-        .h_full()
-        .bg(p.sidebar)
-        .border_color(p.divider);
-    rail = if on_right {
-        rail.border_l_1()
-    } else {
-        rail.border_r_1()
-    };
-    for (entry, title, glyph) in VIEWS {
-        let selected = entry == view;
-        let select = on_select.clone();
-        let hover_bg = if selected {
-            p.action.selected
-        } else {
-            p.action.hover
-        };
-        let ink = if selected {
-            p.text.primary
-        } else {
-            p.text.secondary
-        };
-        let anchor = muxus_ui::widgets::AnchorBounds::default();
-        let mut tab = div()
-            .id(ElementId::Name(format!("sidebar-tab-{title}").into()))
-            .relative()
-            .flex()
-            .items_center()
-            .justify_center()
-            .size(px(30.))
-            .rounded(px(12.))
-            .cursor_pointer()
-            .text_color(ink)
-            .hover(move |s| s.bg(hover_bg))
-            .on_click(move |_, window, cx| select(entry, window, cx))
-            .child(icon(glyph, 18., ink))
-            .child(muxus_ui::widgets::bounds_probe(&anchor))
-            .tooltip(Tooltip::anchored(
-                title,
-                anchor,
-                if on_right {
-                    Placement::Left
-                } else {
-                    Placement::Right
-                },
-            ));
-        if selected {
-            tab = tab.bg(p.action.selected);
-        }
-        rail = rail.child(tab);
-    }
-    rail
-}
+use super::placement::{BrowserTabFacts, file_browser_unavailable_reason};
 
 /// The session the docked browser shows.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -141,16 +31,11 @@ pub struct DockedTab {
     pub lost_connection: bool,
 }
 
-/// What the docked browser asks of the app, with the tab it was showing.
+/// What the panel asks of the app, with the tab it was showing.
 #[derive(Clone, Debug, PartialEq)]
-pub enum DockedEvent {
-    /// The panel's own events.
-    Panel {
-        tab_id: String,
-        event: SftpPanelEvent,
-    },
-    /// "Move beside the terminal" without a session to show it for.
-    MoveToPane { tab_id: Option<String> },
+pub struct DockedEvent {
+    pub tab_id: String,
+    pub event: SftpPanelEvent,
 }
 
 /// `SidebarFileBrowser`.
@@ -163,7 +48,8 @@ pub struct DockedFileBrowser {
     panel: Option<(String, Entity<SftpPanel>, Subscription)>,
     /// The tab the panel was made for.
     panel_tab: Option<String>,
-    sidebar_on_left: bool,
+    /// Spread over the panes instead of keeping to the sidebar's width.
+    full: bool,
 }
 
 impl EventEmitter<DockedEvent> for DockedFileBrowser {}
@@ -176,7 +62,7 @@ impl DockedFileBrowser {
             active: None,
             panel: None,
             panel_tab: None,
-            sidebar_on_left: true,
+            full: false,
         }
     }
 
@@ -197,11 +83,21 @@ impl DockedFileBrowser {
         self.sync(window, cx);
     }
 
-    pub fn set_sidebar_on_left(&mut self, left: bool, cx: &mut Context<Self>) {
-        self.sidebar_on_left = left;
+    pub fn set_full(&mut self, full: bool, cx: &mut Context<Self>) {
+        self.full = full;
         if let Some((_, panel, _)) = &self.panel {
-            panel.update(cx, |panel, cx| panel.set_sidebar_on_left(left, cx));
+            panel.update(cx, |panel, cx| panel.set_full(full, cx));
         }
+    }
+
+    /// The browser of the session it shows, if it has one.
+    pub fn panel(&self) -> Option<Entity<SftpPanel>> {
+        self.panel.as_ref().map(|(_, panel, _)| panel.clone())
+    }
+
+    /// Whether the browser has files to show for its session.
+    pub fn available(&self) -> bool {
+        self.panel.is_some()
     }
 
     fn sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -251,13 +147,13 @@ impl DockedFileBrowser {
                     options.follow_terminal_folder = tab.follow_terminal_folder;
                     options.follow_toggle = true;
                     options.follow_terminal_folder_unavailable = tab.facts.system_open_ssh;
-                    options.movable = true;
+                    options.fullable = true;
+                    options.full = self.full;
                     options.opens_in_new_window = true;
-                    options.sidebar_on_left = self.sidebar_on_left;
                     let panel = cx.new(|cx| SftpPanel::new(options, window, cx));
                     let tab_id = tab.tab_id.clone();
                     let subscription = cx.subscribe(&panel, move |_, _, event, cx| {
-                        cx.emit(DockedEvent::Panel {
+                        cx.emit(DockedEvent {
                             tab_id: tab_id.clone(),
                             event: event.clone(),
                         })
@@ -274,51 +170,17 @@ impl DockedFileBrowser {
         cx.notify();
     }
 
-    fn render_unavailable(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+    fn render_unavailable(&self, theme: &Theme) -> AnyElement {
         let p = theme.palette;
-        let subtitle2 = theme.typography.subtitle2;
         let body2 = theme.typography.body2;
         let tab = self.held.clone().flatten();
         let reason = file_browser_unavailable_reason(tab.as_ref().map(|tab| &tab.facts));
-        let move_tab = tab
-            .as_ref()
-            .filter(|tab| tab.facts.profile_kind.as_deref() == Some("ssh"))
-            .map(|tab| tab.tab_id.clone());
         div()
             .flex()
             .flex_col()
             .flex_1()
             .min_h_0()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .px(px(10.))
-                    .pt(px(8.))
-                    .child(
-                        div()
-                            .mr(px(6.))
-                            .child(icon("FolderOpenOutlined", 18., p.primary.main)),
-                    )
-                    .child(
-                        label("File browser")
-                            .size(subtitle2.size)
-                            .weight(subtitle2.weight)
-                            .line_height(subtitle2.line_height)
-                            .color(p.text.primary)
-                            .grow(),
-                    )
-                    .child(
-                        IconButton::new("docked-move", "VerticalSplitOutlined")
-                            .icon_size(17.)
-                            .tooltip("Move beside the terminal")
-                            .on_click(cx.listener(move |_, _, _, cx| {
-                                cx.emit(DockedEvent::MoveToPane {
-                                    tab_id: move_tab.clone(),
-                                })
-                            })),
-                    ),
-            )
+            .child(PanelHeader::new("FolderOpenOutlined", "File browser"))
             .child(
                 div()
                     .flex()
@@ -349,37 +211,7 @@ impl Render for DockedFileBrowser {
         }
         match &self.panel {
             Some((_, panel, _)) => root.child(panel.clone()),
-            None => root.child(self.render_unavailable(&theme, cx)),
+            None => root.child(self.render_unavailable(&theme)),
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn arrow_keys_move_between_the_rail_tabs() {
-        assert_eq!(
-            rail_key_target(SidebarView::Hosts, "down"),
-            Some(SidebarView::Files)
-        );
-        assert_eq!(
-            rail_key_target(SidebarView::Files, "down"),
-            Some(SidebarView::Hosts)
-        );
-        assert_eq!(
-            rail_key_target(SidebarView::Hosts, "up"),
-            Some(SidebarView::Files)
-        );
-        assert_eq!(
-            rail_key_target(SidebarView::Files, "home"),
-            Some(SidebarView::Hosts)
-        );
-        assert_eq!(
-            rail_key_target(SidebarView::Hosts, "end"),
-            Some(SidebarView::Files)
-        );
-        assert_eq!(rail_key_target(SidebarView::Hosts, "left"), None);
     }
 }

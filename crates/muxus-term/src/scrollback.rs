@@ -1,6 +1,6 @@
 //! Persisted scrollback (port of `client/src/terminal/scrollback-snapshots.ts`). A snapshot is
-//! the serialized buffer, replayable by writing it back to a terminal; Muxus and Muxus-rs store
-//! and read the same format.
+//! the serialized buffer, replayable by writing it back to a terminal; Electron Muxus and this
+//! app store and read the same format.
 
 use std::sync::LazyLock;
 

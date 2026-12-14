@@ -53,6 +53,8 @@ pub struct Field {
     mono: Option<(SharedString, f32)>,
     disabled: bool,
     notch: Option<Hsla>,
+    /// The label rests inside an empty field until it is focused.
+    resting_label: bool,
     min_rows: usize,
 }
 
@@ -70,6 +72,7 @@ pub fn field(id: impl Into<ElementId>, input: impl Into<FieldInput>) -> Field {
         mono: None,
         disabled: false,
         notch: None,
+        resting_label: false,
         min_rows: 1,
     }
 }
@@ -80,6 +83,13 @@ impl Field {
     pub fn label(mut self, label: impl Into<SharedString>, notch: Hsla) -> Self {
         self.label = Some(label.into());
         self.notch = Some(notch);
+        self
+    }
+
+    /// A label without `shrink`: inside the empty field, on the outline once it
+    /// is focused or filled.
+    pub fn resting_label(mut self) -> Self {
+        self.resting_label = true;
         self
     }
 
@@ -162,7 +172,7 @@ impl Field {
             .error(self.error)
             .disabled(self.disabled);
         if let (Some(text), Some(notch)) = (self.label, self.notch) {
-            field = field.label(text).shrink(true).notch(notch);
+            field = field.label(text).shrink(!self.resting_label).notch(notch);
         }
         if let Some(helper) = self.helper {
             field = field.helper(helper);

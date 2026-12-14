@@ -88,17 +88,16 @@ fn save_and_start_lists_starts_and_carries_traffic(cx: &mut TestAppContext) {
     // Answer the dial's questions as the window's prompt dialogs would.
     cx.update(|cx| {
         cx.subscribe(&panel, |_, event: &ForwardingPanelEvent, _| {
-            if let ForwardingPanelEvent::Prompt { prompt, reply } = event {
-                let answer = match prompt {
-                    DialPrompt::HostKey(_) => DialAnswer::HostKey(true),
-                    DialPrompt::Auth(_) => DialAnswer::Auth(Some(AuthPromptResponse {
-                        answers: vec!["pw".into()],
-                        remember_password: None,
-                        skipped: None,
-                    })),
-                };
-                let _ = reply.try_send(answer);
-            }
+            let ForwardingPanelEvent::Prompt { prompt, reply } = event;
+            let answer = match prompt {
+                DialPrompt::HostKey(_) => DialAnswer::HostKey(true),
+                DialPrompt::Auth(_) => DialAnswer::Auth(Some(AuthPromptResponse {
+                    answers: vec!["pw".into()],
+                    remember_password: None,
+                    skipped: None,
+                })),
+            };
+            let _ = reply.try_send(answer);
         })
         .detach();
     });

@@ -749,3 +749,21 @@ fn run<T>(future: impl std::future::Future<Output = T>) -> T {
         .unwrap()
         .block_on(future)
 }
+
+#[test]
+fn reads_the_bundle_identifier_from_the_info_plist() {
+    let plist = "<dict>\n  <key>CFBundleName</key><string>Muxus</string>\n  \
+                 <key>CFBundleIdentifier</key>\n  <string>org.example.muxus</string>\n</dict>";
+    assert_eq!(
+        bundle_id_in_plist(plist).as_deref(),
+        Some("org.example.muxus")
+    );
+    assert_eq!(
+        bundle_id_in_plist("<key>CFBundleName</key><string>Muxus</string>"),
+        None
+    );
+    assert_eq!(
+        bundle_id_in_plist("<key>CFBundleIdentifier</key><string> </string>"),
+        None
+    );
+}

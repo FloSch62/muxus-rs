@@ -48,14 +48,14 @@ impl TerminalShell {
     }
 }
 
-/// Why a BREAK cannot go out on an SSH channel yet.
-pub const BREAK_UNSUPPORTED: &str = "the SSH engine cannot send BREAK requests yet";
+/// The answer to a BREAK on an SSH channel: the window offers BREAK on serial and Telnet lines
+/// only, and the SSH engine has no RFC 4335 `break` request.
+pub const BREAK_UNAVAILABLE: &str = "BREAK is not available over SSH.";
 
 /// Runs a session channel against the transport-facing ends until either side closes.
 ///
 /// The feedback counts each input once the channel window has taken it, and answers every BREAK
-/// (RFC 4335 `break` is not available in the SSH engine, so each one fails with
-/// [`BREAK_UNSUPPORTED`]).
+/// that arrives anyway with [`BREAK_UNAVAILABLE`].
 /// The feedback is declared when `pump` is called, so the terminal side sees it before the
 /// returned future first runs.
 pub fn pump(
@@ -95,10 +95,9 @@ async fn run_pump(mut channel: SessionChannel, ends: TransportEnds) {
                         )
                         .await;
                 }
-                Ok(TransportInput::Break { duration_ms }) => {
-                    // RFC 4335 break needs a channel request the SSH engine does not expose yet.
-                    tracing::warn!(duration_ms, "SSH break is not supported by this SSH engine");
-                    ends.feedback.break_sent(BreakOutcome::Failed(BREAK_UNSUPPORTED.into()));
+                Ok(TransportInput::Break { .. }) => {
+                    // A BREAK is never terminal input.
+                    ends.feedback.break_sent(BreakOutcome::Declined(BREAK_UNAVAILABLE.into()));
                 }
                 Ok(TransportInput::Close) | Err(_) => {
                     let _ = channel.channel.eof().await;

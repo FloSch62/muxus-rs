@@ -515,6 +515,15 @@ mod migrations {
         };
         assert_eq!(names(Some(&gnmi.id)), ["Counters", "System"]);
         assert_eq!(names(None), ["System"]);
+        // A backup reads them all at once, whatever host or protocol they belong to.
+        assert_eq!(
+            db.list_all_management_requests()
+                .unwrap()
+                .into_iter()
+                .map(|r| r.name)
+                .collect::<Vec<_>>(),
+            ["Counters", "System", "Running"]
+        );
         let renamed = SavedManagementRequestInput {
             id: Some(own.id.clone()),
             protocol: own.protocol,
@@ -3054,6 +3063,7 @@ mod password_managers {
         let db = Database::open(&path).unwrap();
         let keepass = db
             .create_password_manager_source(
+                None,
                 "keepass",
                 "  work  ",
                 &PasswordManagerConfig {
@@ -3065,9 +3075,9 @@ mod password_managers {
             .unwrap();
         assert_eq!(keepass.name, "work");
         assert_eq!(keepass.kind, "keepass");
-        db.create_password_manager_source("bitwarden", "Bitwarden", &Default::default())
+        db.create_password_manager_source(None, "bitwarden", "Bitwarden", &Default::default())
             .unwrap();
-        db.create_password_manager_source("pass", "pass", &Default::default())
+        db.create_password_manager_source(None, "pass", "pass", &Default::default())
             .unwrap();
         let names: Vec<String> = db
             .list_password_manager_sources()
@@ -3096,7 +3106,7 @@ mod password_managers {
     fn renames_and_removes_a_password_manager() {
         let db = memory();
         let source = db
-            .create_password_manager_source("onepassword", "1Password", &Default::default())
+            .create_password_manager_source(None, "onepassword", "1Password", &Default::default())
             .unwrap();
         let updated = db
             .update_password_manager_source(
@@ -3123,12 +3133,40 @@ mod password_managers {
             Err(DbError::Invalid(message)) if message == "name is required"
         ));
         assert!(matches!(
-            db.create_password_manager_source("pass", "", &Default::default()),
+            db.create_password_manager_source(None, "pass", "", &Default::default()),
             Err(DbError::Invalid(_))
         ));
         assert!(db.delete_password_manager_source(&source.id).unwrap());
         assert!(!db.delete_password_manager_source(&source.id).unwrap());
         assert_eq!(db.password_manager_source(&source.id).unwrap(), None);
+    }
+
+    #[test]
+    fn creates_a_password_manager_under_the_id_a_restore_gives() {
+        let db = memory();
+        let restored = db
+            .create_password_manager_source(
+                Some("from-a-backup"),
+                "pass",
+                "pass",
+                &Default::default(),
+            )
+            .unwrap();
+        assert_eq!(
+            (restored.id.as_str(), restored.kind.as_str()),
+            ("from-a-backup", "pass")
+        );
+        // An ID another manager has is refused.
+        assert!(
+            db.create_password_manager_source(
+                Some("from-a-backup"),
+                "bitwarden",
+                "Bitwarden",
+                &Default::default()
+            )
+            .is_err()
+        );
+        assert_eq!(db.list_password_manager_sources().unwrap().len(), 1);
     }
 
     #[test]

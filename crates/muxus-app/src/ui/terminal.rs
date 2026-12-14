@@ -49,7 +49,10 @@ use muxus_term_view::muxus_term::right_click::RightClickAction as TermRightClick
 use muxus_term_view::muxus_term::scrollback::terminal_history_divider;
 use muxus_term_view::muxus_term::terminal::CursorShape;
 use muxus_term_view::{TerminalSettings, TerminalView, TerminalViewEvent, new_terminal_view};
-use muxus_ui::gpui_kit::{AppContext, ClipboardItem, Context, Entity, Subscription, Task, Window};
+use muxus_ui::color::try_hex;
+use muxus_ui::gpui_kit::{
+    App, AppContext, ClipboardItem, Context, Entity, Hsla, Subscription, Task, Window,
+};
 use muxus_ui::theme::{ActiveTheme, Status};
 
 use crate::ui::shell::{AppShell, ShellMenu};
@@ -329,6 +332,41 @@ impl AppShell {
             ),
             ..TerminalSettings::default()
         }
+    }
+
+    /// `useDefaultTerminalBackground`: the background a terminal has unless its host says
+    /// otherwise, the scheme for the theme's mode with the color set in the settings over it.
+    pub fn default_terminal_background(&self, dark: bool) -> Option<Hsla> {
+        let prefs = &self.prefs;
+        let custom = custom_schemes(prefs);
+        let scheme_id = if dark {
+            prefs.dark_terminal_scheme.as_str()
+        } else {
+            prefs.light_terminal_scheme.as_str()
+        };
+        let scheme = terminal_scheme(Some(scheme_id), &custom);
+        let theme = theme_with_color_overrides(&scheme.theme, "", &prefs.background_color);
+        try_hex(&theme.background)
+    }
+
+    /// What a pane's sheet is painted with under its tab (`--pane-surface`): under a
+    /// terminal, the terminal's background, so no other color shows at the sheet's rounded
+    /// corners; until the terminal exists, the background it will most likely have. `None`
+    /// keeps the sheet color.
+    pub fn pane_surface(&self, tab: &TerminalTab, dark: bool, cx: &App) -> Option<Hsla> {
+        let terminal_in_front = tab.view.is_none()
+            && tab.editor_paths.is_empty()
+            && tab
+                .profile
+                .as_ref()
+                .is_some_and(|profile| profile.is_terminal());
+        if !terminal_in_front {
+            return None;
+        }
+        self.terminals
+            .get(&tab.id)
+            .and_then(|terminal| try_hex(&terminal.view.read(cx).settings().theme.background))
+            .or_else(|| self.default_terminal_background(dark))
     }
 
     /// Push the current preferences and theme to every terminal.
@@ -1051,18 +1089,6 @@ impl AppShell {
         let Some(terminal) = self.terminals.get_mut(tab_id) else {
             return false;
         };
-        terminal.snapshot_dirty = true;
-        terminal.snapshot_revision += 1;
-        // The interval alone would lose a command run seconds before the window closes.
-        let quiet_tab = tab_id.to_string();
-        terminal.snapshot_quiet = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(std::time::Duration::from_millis(
-                    muxus_term::scrollback::TERMINAL_SNAPSHOT_QUIET_MS,
-                ))
-                .await;
-            let _ = this.update(cx, |this, cx| this.persist_snapshot(&quiet_tab, cx));
-        }));
         let view = terminal.view.clone();
         let mut changed = false;
         let mut clear_transient = false;
@@ -1086,13 +1112,36 @@ impl AppShell {
             }
         }
         changed |= self.tabs.notify_output(tab_id);
+        let alt_before = view.read(cx).emulator().is_alt_screen();
         view.update(cx, |view, cx| {
             if clear_transient {
                 view.write_output(b"\r\x1b[2K", cx);
             }
             view.write_output(&data, cx);
         });
+        let alt_after = view.read(cx).emulator().is_alt_screen();
+        if output_changes_snapshot(alt_before, alt_after) {
+            self.mark_snapshot_dirty(tab_id, cx);
+        }
         changed
+    }
+
+    fn mark_snapshot_dirty(&mut self, tab_id: &str, cx: &mut Context<Self>) {
+        let Some(terminal) = self.terminals.get_mut(tab_id) else {
+            return;
+        };
+        terminal.snapshot_dirty = true;
+        terminal.snapshot_revision += 1;
+        // The interval alone would lose a command run seconds before the window closes.
+        let quiet_tab = tab_id.to_string();
+        terminal.snapshot_quiet = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(
+                    muxus_term::scrollback::TERMINAL_SNAPSHOT_QUIET_MS,
+                ))
+                .await;
+            let _ = this.update(cx, |this, cx| this.persist_snapshot(&quiet_tab, cx));
+        }));
     }
 
     fn clear_transient_status(&mut self, tab_id: &str, cx: &mut Context<Self>) {
@@ -2112,19 +2161,18 @@ impl AppShell {
         cx.write_to_clipboard(ClipboardItem::new_string(text));
     }
 
-    /// `sendBreak`: serial, Telnet and SSH sessions that are attached.
+    /// `sendBreak`: serial and Telnet sessions that are attached.
     pub fn send_break(&mut self, tab_id: &str, cx: &mut Context<Self>) -> bool {
         let Some(tab) = self.tabs.tab(tab_id) else {
             return false;
         };
         let supports = matches!(
             tab.profile.as_ref().map(SessionProfile::kind),
-            Some(ProfileKind::Serial | ProfileKind::Telnet | ProfileKind::Ssh)
+            Some(ProfileKind::Serial | ProfileKind::Telnet)
         );
         let attached = tab.status == TabStatus::Connected
             || (tab.status == TabStatus::Connecting && tab.conn_id.is_some());
-        // `ssh` only sends BREAK through an escape sequence, which its sessions here turn off.
-        if !supports || !attached || tab.system_open_ssh == Some(true) {
+        if !supports || !attached {
             return false;
         }
         self.send_to_session(
@@ -2195,5 +2243,32 @@ impl AppShell {
         // Dropping the link detaches; `shutdown` would end the session.
         drop(terminal);
         Some((terminal_id, buffer))
+    }
+}
+
+/// Whether output may alter the next snapshot (`watchSnapshotChanges`). Snapshots leave out
+/// the alt buffer, so what a full-screen program such as top or tmux redraws there changes
+/// nothing until it switches back to the normal buffer; a switch either way counts.
+fn output_changes_snapshot(alt_before: bool, alt_after: bool) -> bool {
+    !(alt_before && alt_after)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::output_changes_snapshot;
+
+    // Port of scrollback-snapshots.test.ts "snapshot changes"; the stand-in terminal becomes
+    // the alt-screen state before and after each write.
+    #[test]
+    fn counts_output_on_the_normal_buffer() {
+        assert!(output_changes_snapshot(false, false));
+    }
+
+    #[test]
+    fn skips_what_a_full_screen_program_redraws_until_it_switches_back() {
+        assert!(output_changes_snapshot(false, true));
+        assert!(!output_changes_snapshot(true, true));
+        assert!(!output_changes_snapshot(true, true));
+        assert!(output_changes_snapshot(true, false));
     }
 }

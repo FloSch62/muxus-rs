@@ -28,6 +28,7 @@
 //!    date, its Dock entries delivered like the launches of step 3.
 
 pub mod app_menu;
+pub mod console;
 pub mod events;
 pub mod launch;
 pub mod launch_menu;

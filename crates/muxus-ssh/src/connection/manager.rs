@@ -15,8 +15,8 @@ use russh::client::Msg;
 use tokio::sync::watch;
 
 use super::chain::{
-    ChainHop, ChainSources, DialPlanError, build_chain, find_metadata_alias, merge_config_forwards,
-    mux_key,
+    ChainHop, ChainSources, DialPlanError, build_chain, expanded_proxy_command,
+    find_metadata_alias, merge_config_forwards, mux_key,
 };
 use super::health::TransportHealth;
 use super::io::{ConnectIo, ExternalPasswordRef, LinkedPasswords, PasswordVault};
@@ -63,6 +63,8 @@ pub struct ManagerOptions {
     pub password_ref_for_profile: Option<Lookup<Option<ExternalPasswordRef>>>,
     /// Current database-owned SSH profile, keyed by stable profile ID.
     pub saved_ssh_profile: Option<Lookup<Option<SshProfile>>>,
+    /// The shared sessions link a database-owned host came from, if any.
+    pub shared_source_for_profile: Option<Lookup<Option<String>>>,
     /// Folder-inherited connection defaults per alias (Muxus sidebar folders).
     pub folder_auth: Option<Lookup<Option<FolderAuthDefaults>>>,
     /// Folder defaults for Muxus-owned profiles, keyed by stable profile ID.
@@ -104,6 +106,7 @@ impl ManagerOptions {
             password_ref_for_host: None,
             password_ref_for_profile: None,
             saved_ssh_profile: None,
+            shared_source_for_profile: None,
             folder_auth: None,
             profile_folder_auth: None,
             disable_sftp_for_host: None,
@@ -161,6 +164,8 @@ pub struct ManagedConnection {
     jump_route: Option<Arc<JumpHop>>,
     /// What the shell probe learned about this transport.
     shell_probe: ShellProbeMemo,
+    /// A shell here ran the probe and got no answer.
+    probe_unanswered: AtomicBool,
     /// The transport's X11 forwarding state (fake cookie, refusal).
     x11: Option<crate::x11::X11Transport>,
     sftp: tokio::sync::Mutex<Option<Arc<SftpChannel>>>,
@@ -276,6 +281,14 @@ impl ManagedConnection {
     /// a second channel asks for one.
     pub fn ran_command(&self) -> bool {
         self.shell_probe.ran_command()
+    }
+
+    /// Whether the server is known not to run commands for Muxus: a shell here asked and got no
+    /// answer, or the host is set to console compatibility. Such a host is left alone even when
+    /// the user asks for it by name.
+    pub fn commands_declined(&self) -> bool {
+        self.console_compatibility
+            || (self.probe_unanswered.load(Ordering::SeqCst) && !self.ran_command())
     }
 
     pub fn superseded(&self) -> bool {
@@ -461,7 +474,11 @@ impl ManagedConnection {
                 conn: self,
                 request,
             };
-            return open_remote_shell(&host, cwd, Some(&self.shell_probe)).await;
+            let channel = open_remote_shell(&host, cwd, Some(&self.shell_probe)).await?;
+            if !self.ran_command() {
+                self.probe_unanswered.store(true, Ordering::SeqCst);
+            }
+            return Ok(channel);
         }
         // Console compatibility drops SendEnv/SetEnv: an env request before pty-req is an order
         // some appliances answer with a protocol-error disconnect, and a serial console has no
@@ -774,6 +791,8 @@ impl SshConnectionManager {
                 port: c.port,
                 user: c.user.clone(),
                 metadata_alias: c.metadata_alias.clone(),
+                profile_id: c.profile.profile_id.clone(),
+                use_config: (c.profile.use_config == Some(false)).then_some(false),
                 sftp_available: c.sftp_available,
             })
             .collect()
@@ -858,6 +877,10 @@ impl SshConnectionManager {
         let profile_entry_fn = profile_entry
             .as_ref()
             .map(|f| f.as_ref() as &(dyn Fn(&str) -> Option<ExternalPasswordRef> + Send + Sync));
+        let shared_source = o.shared_source_for_profile.clone();
+        let shared_source_fn = shared_source
+            .as_ref()
+            .map(|f| f.as_ref() as &(dyn Fn(&str) -> Option<String> + Send + Sync));
         build_chain(
             doc,
             profile,
@@ -867,6 +890,7 @@ impl SshConnectionManager {
                 saved_profile: saved_fn,
                 password_ref_for_host: host_entry_fn,
                 password_ref_for_profile: profile_entry_fn,
+                shared_source_for_profile: shared_source_fn,
             },
         )
     }
@@ -874,7 +898,11 @@ impl SshConnectionManager {
     /// The hops `connect` dials for a profile, in dialing order, the target last.
     pub fn dial_plan(&self, profile: &SshProfile) -> Result<Vec<ChainHop>, DialPlanError> {
         let profile = self.resolve_profile(profile)?;
-        self.chain_for(&(self.inner.options.load_config)(), &profile)
+        let chain = self.chain_for(&(self.inner.options.load_config)(), &profile)?;
+        if let Some(first) = chain.first() {
+            expanded_proxy_command(first)?;
+        }
+        Ok(chain)
     }
 
     /// The ssh_config alias whose Muxus metadata a session to this profile uses, as `connect`
@@ -1125,6 +1153,7 @@ impl SshConnectionManager {
         } else {
             None
         };
+        expanded_proxy_command(&chain[0])?;
         let regular_key = mux_key(&chain, false, false);
         let console_compatibility =
             Self::lookup_bool(&o.console_compatibility_for_host, metadata_alias.as_deref())
@@ -1883,6 +1912,7 @@ impl SshConnectionManager {
             ending: AtomicBool::new(false),
             jump_route: route.clone(),
             shell_probe: ShellProbeMemo::default(),
+            probe_unanswered: AtomicBool::new(false),
             x11,
             sftp: tokio::sync::Mutex::new(None),
         });

@@ -32,8 +32,6 @@ use crate::error::ApiResult;
 pub const INSTALLED_DESKTOP_ID: &str = "muxus.desktop";
 /// Written for an AppImage or a development build, which install no desktop file.
 pub const GENERATED_DESKTOP_ID: &str = "muxus-url-handler.desktop";
-/// The macOS bundle identifier (`appId` of the Electron build).
-pub const BUNDLE_ID: &str = "io.github.flosch62.muxus";
 
 const XDG_MIME_MISSING: &str =
     "xdg-mime was not found. Install xdg-utils so Muxus can be chosen for links.";
@@ -1015,21 +1013,39 @@ impl LinkHandlers {
                     },
                 )))
             }
-            Platform::MacOs => Some(LinkHandlers::System(SystemLinkHandlers::new(
-                SystemLinkHandlerOptions {
+            // Launch Services names handlers by bundle identifier; a bundle without one
+            // cannot be registered.
+            Platform::MacOs => running_bundle_id().map(|bundle_id| {
+                LinkHandlers::System(SystemLinkHandlers::new(SystemLinkHandlerOptions {
                     platform,
                     api: Arc::new(MacProtocolClient {
-                        bundle_id: BUNDLE_ID.into(),
+                        bundle_id,
                         run,
                         env: env.clone(),
                     }),
                     windows_store: false,
                     executable,
-                },
-            ))),
+                }))
+            }),
             Platform::Other => None,
         }
     }
+}
+
+/// `CFBundleIdentifier` of the app bundle holding this executable (`Contents/MacOS/<exe>`).
+fn running_bundle_id() -> Option<String> {
+    let executable = std::env::current_exe().ok()?;
+    let plist = std::fs::read_to_string(executable.parent()?.parent()?.join("Info.plist")).ok()?;
+    bundle_id_in_plist(&plist)
+}
+
+/// Reads the identifier from an XML property list such as the one `build-dmg.sh` writes.
+fn bundle_id_in_plist(plist: &str) -> Option<String> {
+    let (_, after_key) = plist.split_once("<key>CFBundleIdentifier</key>")?;
+    let value = after_key.trim_start().strip_prefix("<string>")?;
+    let (id, _) = value.split_once("</string>")?;
+    let id = id.trim();
+    (!id.is_empty()).then(|| id.to_string())
 }
 
 impl Backend {

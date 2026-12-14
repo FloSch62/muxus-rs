@@ -4,9 +4,7 @@
 //! every open SSH connection, which can be saved as a tunnel or into the
 //! host's ssh config.
 //!
-//! The window mounts the panel on the right of its canvas while forwarding is
-//! toggled on and drops it on [`ForwardingPanelEvent::Close`]. Sign-in
-//! questions of a tunnel's dial arrive as [`ForwardingPanelEvent::Prompt`];
+//! The window shows the panel as a view of its sidebar. Sign-in questions of a tunnel's dial arrive as [`ForwardingPanelEvent::Prompt`];
 //! the window shows its auth or host-key dialog and sends the answer back on
 //! the event's channel (a dropped channel cancels the dial).
 
@@ -27,7 +25,7 @@ use muxus_ui::gpui_kit::{
 };
 use muxus_ui::icon::{SMALL, icon};
 use muxus_ui::label::{Label, label, paragraph};
-use muxus_ui::theme::{ActiveTheme, Status, Theme, fonts, layout, sizes, weight};
+use muxus_ui::theme::{ActiveTheme, Status, Theme, fonts, sizes, weight};
 use muxus_ui::widgets::dialog::{
     DialogWidth, dialog_actions, dialog_content, dialog_paper, dialog_title,
 };
@@ -35,6 +33,7 @@ use muxus_ui::widgets::display::divider;
 use muxus_ui::widgets::form_field::FormField;
 use muxus_ui::widgets::layer::{DIALOG_LAYER, modal_layer, window_layer};
 use muxus_ui::widgets::menu::{self, MenuItem, menu_divider};
+use muxus_ui::widgets::panel_header::PanelHeader;
 use muxus_ui::widgets::progress::CircularProgress;
 use muxus_ui::widgets::toggle_button::{ToggleButton, ToggleButtonGroup};
 use muxus_ui::widgets::tooltip::{AnchorBounds, Tooltip};
@@ -58,16 +57,13 @@ use crate::features::host_editor::logic::tunnel::TunnelEditorState;
 use crate::features::host_editor::widgets::visuals::diagram;
 use crate::features::launcher::kit::{show_error_toast, show_toast};
 use crate::features::sftp::dialogs::{ConfirmOptions, DialogQueue};
+use crate::features::sidebar_rail::refresh::{LIVE_STATE_POLL, forwards_poll_interval};
 
-/// How often the live lists are read again (`refetchInterval`).
-const POLL: Duration = Duration::from_secs(5);
 /// ssh_config is re-read less often (`useSshConfig`).
 const CONFIG_POLL: Duration = Duration::from_secs(15);
 
 /// What the panel tells its window.
 pub enum ForwardingPanelEvent {
-    /// The close button (`setForwardingOpen(false)`).
-    Close,
     /// A tunnel's dial asks a sign-in question; answer on `reply`.
     Prompt {
         prompt: DialPrompt,
@@ -151,7 +147,10 @@ impl ForwardingPanel {
                 if !alive {
                     break;
                 }
-                cx.background_executor().timer(POLL).await;
+                let poll = this
+                    .read_with(cx, |this, _| forwards_poll_interval(Some(&this.forwards)))
+                    .unwrap_or(LIVE_STATE_POLL);
+                cx.background_executor().timer(poll).await;
             }
         }));
         let config_backend = backend.clone();
@@ -664,15 +663,15 @@ const SPINNER_SIZE: f32 = 18.;
 /// The connection rows' rule column starts this far in (`pl: 3`).
 const NESTED_INSET: f32 = 3.;
 
-/// `SectionLabel`: dense, semibold, upper case, tracked.
+/// `SectionLabel`: the sidebar's own label type, a size down: said, not shouted.
 fn section_label(theme: &Theme, content: &str) -> impl IntoElement {
-    let size = sizes::TEXT_DENSE;
+    let size = sizes::TEXT_SMALL;
     div().px(Theme::spacing(1.5)).pb(Theme::spacing(0.5)).child(
-        label(content.to_uppercase())
+        label(content.to_string())
             .size(size)
-            .weight(weight::SEMIBOLD)
+            .weight(weight::EMPHASIS)
             .line_height(size * 1.5)
-            .tracking(sizes::OVERLINE_TRACKING)
+            .tracking(-0.1)
             .color(theme.palette.text.secondary),
     )
 }
@@ -1300,40 +1299,18 @@ impl Render for ForwardingPanel {
         }
 
         let entity = cx.entity().downgrade();
-        let (add, close) = (entity.clone(), entity.clone());
-        let header = div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(Theme::spacing(1.))
-            .px(Theme::spacing(1.5))
-            .py(Theme::spacing(1.))
-            .border_b_1()
-            .border_color(p.divider)
-            .child(icon("SwapHorizOutlined", SMALL, p.primary.main))
-            .child(
-                div().flex_1().min_w_0().child(
-                    label("Port forwarding")
-                        .variant(typography.subtitle2)
-                        .weight(weight::BOLD)
-                        .color(p.text.primary),
-                ),
-            )
-            .child(
+        let add = entity.clone();
+        let header = PanelHeader::new("SwapHorizOutlined", "Port forwarding").child(
+            div().mr(Theme::spacing(0.5)).child(
                 Button::new("forwarding-add-tunnel", "Tunnel")
-                    .contained()
+                    .outlined()
                     .start_icon("Add")
+                    .padding_y(2.)
                     .on_click(move |_, window, cx| {
                         let _ = add.update(cx, |this, cx| this.edit_tunnel(None, window, cx));
                     }),
-            )
-            .child(
-                IconButton::new("forwarding-close", "Close")
-                    .tooltip("Close forwarding panel")
-                    .on_click(move |_, _, cx| {
-                        let _ = close.update(cx, |_, cx| cx.emit(ForwardingPanelEvent::Close));
-                    }),
-            );
+            ),
+        );
 
         let empty_note = |text: &'static str| {
             div().px(Theme::spacing(1.5)).pb(Theme::spacing(1.)).child(
@@ -1382,14 +1359,11 @@ impl Render for ForwardingPanel {
             .render(|this: &mut Self| &mut this.dialogs, window, cx);
         div()
             .id("forwarding-panel")
-            .w(px(layout::FORWARDING_PANEL_WIDTH))
-            .flex_none()
-            .h_full()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
             .flex()
             .flex_col()
-            .bg(p.sidebar)
-            .border_l_1()
-            .border_color(p.divider)
             .font_family(fonts::UI)
             .child(header)
             .child(body)

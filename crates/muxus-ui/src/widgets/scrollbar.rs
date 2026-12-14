@@ -8,12 +8,18 @@
 //! the content with it (the point grabbed stays under the pointer), a press
 //! on the track above or below the thumb pages by 87.5% of the viewport
 //! toward it. The wheel still reaches the content through the overlay.
+//!
+//! [`gutter`] is the classic scrollbar of an `overflow-y: auto` box instead: the
+//! bar takes its 10px out of the content's width, only while the content
+//! overflows.
 
 use crate::zoom::{css, layout_px, px};
 use gpui_kit::{
-    App, Div, ElementId, EmptyView, EntityId, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, RenderOnce, ScrollHandle, StatefulInteractiveElement, Styled, Window, div,
-    point, relative,
+    AnyElement, App, AvailableSpace, Bounds, DefiniteLength, Div, Element, ElementId, EmptyView,
+    EntityId, GlobalElementId, InspectorElementId, InteractiveElement, IntoElement, LayoutId,
+    Length, MouseButton, ParentElement, Pixels, Refineable, RenderOnce, ScrollHandle,
+    StatefulInteractiveElement, Style, StyleRefinement, Styled, Window, canvas, div, point,
+    relative, size,
 };
 
 use crate::theme::{Theme, layout::SCROLLBAR_SIZE};
@@ -85,6 +91,7 @@ pub fn vertical(handle: &ScrollHandle, theme: &Theme) -> VerticalScrollbar {
         handle: handle.clone(),
         thumb: theme.components.scroll_thumb,
         thumb_hover: theme.components.scroll_thumb_hover,
+        docked: false,
     }
 }
 
@@ -95,6 +102,8 @@ pub struct VerticalScrollbar {
     handle: ScrollHandle,
     thumb: gpui_kit::Hsla,
     thumb_hover: gpui_kit::Hsla,
+    /// Laid out in a gutter of its own ([`gutter`]) rather than over the content.
+    docked: bool,
 }
 
 impl VerticalScrollbar {
@@ -114,6 +123,25 @@ fn measure(handle: &ScrollHandle) -> (f32, f32, f32) {
     )
 }
 
+/// The handle is measured while the scroll container lays out, after this overlay was
+/// built from the previous frame's numbers: content that grew or shrank (another page,
+/// a section opening) would leave the thumb missing or standing over content that fits
+/// until something else redraws. Painted after the container, this probe sees the new
+/// numbers and asks for the frame that draws them.
+fn remeasure(handle: &ScrollHandle, used: (f32, f32, f32)) -> impl IntoElement {
+    let handle = handle.clone();
+    canvas(
+        move |_, window, _| {
+            if measure(&handle) != used {
+                window.request_animation_frame();
+            }
+        },
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .size(px(0.))
+}
+
 fn scroll_to(handle: &ScrollHandle, scrolled: f32) {
     let offset = handle.offset();
     handle.set_offset(point(offset.x, layout_px(-scrolled)));
@@ -121,13 +149,14 @@ fn scroll_to(handle: &ScrollHandle, scrolled: f32) {
 
 impl RenderOnce for VerticalScrollbar {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let overlay = div()
-            .absolute()
-            .top(px(0.))
-            .right(px(0.))
-            .bottom(px(0.))
-            .w(px(SCROLLBAR_SIZE));
+        let overlay = if self.docked {
+            div().relative().h_full()
+        } else {
+            div().absolute().top(px(0.)).right(px(0.)).bottom(px(0.))
+        }
+        .w(px(SCROLLBAR_SIZE));
         let (viewport, max, scrolled) = measure(&self.handle);
+        let overlay = overlay.child(remeasure(&self.handle, (viewport, max, scrolled)));
         // In layout space (the viewport is measured), the minimum scaled.
         let min_thumb = css(20.);
         let Some((length, top)) = thumb_geometry(viewport, max, scrolled, min_thumb) else {
@@ -222,6 +251,182 @@ impl RenderOnce for VerticalScrollbar {
             })
             .child(thumb)
             .into_any_element()
+    }
+}
+
+/// A scroll container (`overflow_y_scroll` and `track_scroll(handle)`, sized to fill this
+/// element) whose scrollbar takes [`SCROLLBAR_SIZE`] from its width while the content
+/// overflows, as Chrome lays out a classic scrollbar. Size it as the container would be
+/// sized (`size_full`, `flex_1`), or give it a fixed width and an optional `max_h` to make
+/// it as tall as its content; give it the container's background, which shows through
+/// the track.
+///
+/// Chrome decides in one layout pass; so does this: in prepaint it lays the container
+/// out at the full width with an unbounded height to see whether the content overflows,
+/// then again at its final size, before anything of the frame is drawn. The thumb is
+/// built after the container's prepaint has measured the handle, in the same frame.
+pub fn gutter(handle: &ScrollHandle, theme: &Theme, container: impl IntoElement) -> Gutter {
+    let mut scrollbar = vertical(handle, theme);
+    scrollbar.docked = true;
+    Gutter {
+        style: StyleRefinement::default(),
+        container: Some(container.into_any_element()),
+        scrollbar: Some(scrollbar),
+    }
+}
+
+/// See [`gutter`].
+pub struct Gutter {
+    style: StyleRefinement,
+    container: Option<AnyElement>,
+    scrollbar: Option<VerticalScrollbar>,
+}
+
+impl Gutter {
+    /// An id of its own for the scrollbar, for two of them under one parent.
+    pub fn id(mut self, id: impl Into<ElementId>) -> Self {
+        self.scrollbar = self.scrollbar.map(|scrollbar| scrollbar.id(id));
+        self
+    }
+}
+
+impl Styled for Gutter {
+    fn style(&mut self) -> &mut StyleRefinement {
+        &mut self.style
+    }
+}
+
+impl IntoElement for Gutter {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+impl Element for Gutter {
+    type RequestLayoutState = ();
+    type PrepaintState = (Option<AnyElement>, Option<AnyElement>);
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let mut style = Style::default();
+        style.refine(&self.style);
+        // With a fixed width and no height, it is as tall as its content, up to its
+        // `max-height`: measured here, before the parent lays out.
+        if let (Length::Auto, Length::Definite(DefiniteLength::Absolute(width)), Some(container)) =
+            (style.size.height, style.size.width, self.container.as_mut())
+        {
+            let rem_size = window.rem_size();
+            let natural = container.layout_as_root(
+                size(
+                    AvailableSpace::Definite(width.to_pixels(rem_size)),
+                    AvailableSpace::MaxContent,
+                ),
+                window,
+                cx,
+            );
+            let height = match style.max_size.height {
+                Length::Definite(DefiniteLength::Absolute(max)) => {
+                    natural.height.min(max.to_pixels(rem_size))
+                }
+                _ => natural.height,
+            };
+            style.size.height = height.into();
+        }
+        (window.request_layout(style, [], cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        let Some(mut container) = self.container.take() else {
+            return (None, None);
+        };
+        let width = bounds.size.width;
+        let height = bounds.size.height;
+        // A height of `100%` resolves to `auto` against an unbounded height: the
+        // container's own content height.
+        let natural = container.layout_as_root(
+            size(AvailableSpace::Definite(width), AvailableSpace::MaxContent),
+            window,
+            cx,
+        );
+        let gutter = px(SCROLLBAR_SIZE).min(width);
+        let overflows = natural.height > height + layout_px(0.01);
+        let content_width = if overflows { width - gutter } else { width };
+        container.layout_as_root(
+            size(
+                AvailableSpace::Definite(content_width),
+                AvailableSpace::Definite(height),
+            ),
+            window,
+            cx,
+        );
+        container.prepaint_at(bounds.origin, window, cx);
+        let scrollbar = self
+            .scrollbar
+            .take()
+            .filter(|_| overflows)
+            .map(|scrollbar| {
+                let mut scrollbar = scrollbar.into_any_element();
+                scrollbar.layout_as_root(
+                    size(
+                        AvailableSpace::Definite(gutter),
+                        AvailableSpace::Definite(height),
+                    ),
+                    window,
+                    cx,
+                );
+                scrollbar.prepaint_at(
+                    point(bounds.origin.x + content_width, bounds.origin.y),
+                    window,
+                    cx,
+                );
+                scrollbar
+            });
+        (Some(container), scrollbar)
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut Self::RequestLayoutState,
+        (container, scrollbar): &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let mut style = Style::default();
+        style.refine(&self.style);
+        style.paint(bounds, window, cx, |window, cx| {
+            if let Some(container) = container {
+                container.paint(window, cx);
+            }
+            if let Some(scrollbar) = scrollbar {
+                scrollbar.paint(window, cx);
+            }
+        });
     }
 }
 

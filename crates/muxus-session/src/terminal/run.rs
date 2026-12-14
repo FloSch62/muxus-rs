@@ -578,6 +578,7 @@ impl Session {
         self.facade.on_close(move || drop(registration));
         let recorder = self.start_recorder(&profile, title).await?;
         lock(&self.io).recorder = Some(recorder.clone());
+        self.facade.set_recorder(recorder.clone());
         {
             let facade = self.facade.clone();
             recorder

@@ -156,6 +156,8 @@ impl RenderOnce for Popup {
         let mut surface = div().id("menu-surface").pr(px(16.));
         surface = match self.corner {
             Anchor::BottomLeft | Anchor::BottomRight | Anchor::BottomCenter => surface.pt(px(16.)),
+            // Centred on its point: room on one side only would move the menu off it.
+            Anchor::LeftCenter | Anchor::RightCenter => surface.py(px(16.)),
             _ => surface.pb(px(16.)),
         };
         if !self.modal {
@@ -526,12 +528,15 @@ impl RenderOnce for MenuItem {
     }
 }
 
-/// `ChordHint`: the trailing shortcut in a menu item, caption tier in the mono font.
+/// `ChordHint`: the trailing shortcut in a menu item, in the caption tier.
+/// Apple's key symbols carry less ink than letters, so macOS sets them 1.5px
+/// larger (`chordSx`).
 pub fn chord_hint(chord: impl Into<SharedString>, theme: &Theme) -> Div {
+    let size = if cfg!(target_os = "macos") { 12.5 } else { 11. };
     div()
         .ml(px(24.))
-        .font_family(fonts::MONO)
-        .text_size(px(11.))
+        .font_family(fonts::CHORD)
+        .text_size(px(size))
         .line_height(px(theme.typography.caption.line_height))
         .text_color(theme.palette.text.secondary)
         .whitespace_nowrap()

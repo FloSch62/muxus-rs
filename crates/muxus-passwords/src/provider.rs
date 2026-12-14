@@ -138,6 +138,14 @@ pub trait PasswordManagerProvider: Send + Sync {
     /// Every entry that can hold a login password.
     async fn entries(&self) -> PasswordManagerResult<Vec<PasswordManagerEntry>>;
 
+    /// [`Self::entries`], and the parts of the manager that had to be left out, such as one
+    /// vault of several, each named in a warning.
+    async fn entries_with_warnings(
+        &self,
+    ) -> PasswordManagerResult<(Vec<PasswordManagerEntry>, Vec<String>)> {
+        Ok((self.entries().await?, Vec::new()))
+    }
+
     async fn password(&self, entry_id: &str) -> PasswordManagerResult<String>;
 
     /// The provider is going away: drop what it holds in memory.

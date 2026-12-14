@@ -172,16 +172,26 @@ pub fn editor_shell(
             })
             .child(rail)
             .child(
-                div()
-                    .id("editor-content")
-                    .track_scroll(&props.scroll)
-                    .flex_1()
-                    .min_w_0()
-                    .overflow_y_scroll()
-                    .pt(Theme::spacing(1.5))
-                    .pr(Theme::spacing(0.5))
-                    .pb(Theme::spacing(1.))
-                    .child(content),
+                muxus_ui::widgets::scrollbar::gutter(
+                    &props.scroll,
+                    theme,
+                    div()
+                        .id("editor-content")
+                        .track_scroll(&props.scroll)
+                        .size_full()
+                        .overflow_y_scroll()
+                        .pt(Theme::spacing(1.5))
+                        .pr(Theme::spacing(0.5))
+                        .pb(Theme::spacing(1.))
+                        .pl(Theme::spacing(1.5))
+                        .child(content),
+                )
+                .flex_1()
+                .min_w_0()
+                // A switch or checkbox hangs 11px out to the left of its label's row, so
+                // its mark lines up with the text around it. The scroll box clips there:
+                // reach that far out, and pad the reach back.
+                .ml(-Theme::spacing(1.5)),
             ),
     );
 

@@ -21,8 +21,8 @@ use super::fields::field;
 use super::kit::{BODY2, CAPTION, group, page, row, secondary_text, snap};
 use super::window::SettingsWindow;
 
-/// `fontFamily: 'monospace'` as Chrome resolves it on Linux.
-const MONOSPACE: &str = "DejaVu Sans Mono";
+/// `fontFamily: 'monospace'` as Chrome resolves it on this platform.
+const MONOSPACE: &str = muxus_ui::theme::fonts::SYSTEM_MONO;
 
 /// A profile as the prefs store it, from the local crate's shape.
 fn to_store(profile: muxus_local::profile::LocalShellProfileConfig) -> LocalShellProfileConfig {

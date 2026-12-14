@@ -117,6 +117,8 @@ mod bundled {
     const START_TIMEOUT: Duration = Duration::from_secs(15);
     const READY_POLL: Duration = Duration::from_millis(100);
     const MAX_START_ATTEMPTS: usize = 3;
+    /// How much of VcXsrv's log is kept when it stops by itself.
+    const LOG_TAIL_LINES: usize = 8;
 
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct RunningXServer {
@@ -165,7 +167,8 @@ mod bundled {
         pub spawn_server: Option<SpawnServer>,
         pub port_in_use: Option<PortInUse>,
         pub probe_server: Option<ProbeServer>,
-        /// Where the private Xauthority file goes; default the system temp directory.
+        /// Where the private Xauthority file and VcXsrv's log go; default the system temp
+        /// directory.
         pub auth_directory: Option<PathBuf>,
         /// Display numbers held by sibling servers in this process, shared between them.
         pub claimed_displays: Option<ClaimedDisplays>,
@@ -209,6 +212,7 @@ mod bundled {
         running: Option<RunningXServer>,
         child: Option<ChildSlot>,
         auth_file: Option<PathBuf>,
+        log_file: Option<PathBuf>,
         /// Display number this server holds in the shared claim set.
         claimed: Option<u16>,
         closed: bool,
@@ -319,15 +323,20 @@ mod bundled {
             outcome
         }
 
-        /// Stop the server for good and remove its auth file.
+        /// Stop the server for good and remove its auth file and log.
         pub fn close(&self) {
-            let auth_file = {
+            let (auth_file, log_file) = {
                 let mut state = self.inner.lock();
                 state.closed = true;
                 stop(&self.inner.claimed_displays, &mut state);
-                state.auth_file.take()
+                (state.auth_file.take(), state.log_file.take())
             };
             if let Some(file) = auth_file {
+                let _ = std::fs::remove_file(file);
+            }
+            // Usually still open in the server just killed, which Windows refuses to remove;
+            // the exit watcher removes it then.
+            if let Some(file) = log_file {
                 let _ = std::fs::remove_file(file);
             }
         }
@@ -425,6 +434,9 @@ mod bundled {
                 "muxus-x11-{}-{display_number}.Xauthority",
                 std::process::id()
             ));
+            // One name per display: a log that outlives Muxus is overwritten by the next server on
+            // that display instead of piling up.
+            let log_file = auth_directory.join(format!("muxus-x11-{display_number}.log"));
             {
                 let mut state = self.lock();
                 if state.closed {
@@ -444,7 +456,11 @@ mod bundled {
                 data: auth.data.clone(),
             }])?;
             write_private_file(&auth_file, &record)?;
-            self.lock().auth_file = Some(auth_file.clone());
+            {
+                let mut state = self.lock();
+                state.auth_file = Some(auth_file.clone());
+                state.log_file = Some(log_file.clone());
+            }
 
             let args: Vec<String> = vec![
                 format!(":{display_number}"),
@@ -467,6 +483,9 @@ mod bundled {
                 // next to the waiting one: VcXsrv exits with error 1 ("another window manager
                 // is running") and drops every forwarded window.
                 "-noreset".into(),
+                // VcXsrv has no console; its log is the only place it says why it stopped.
+                "-logfile".into(),
+                log_file.to_string_lossy().into_owned(),
             ];
             let spawned = match &self.options.spawn_server {
                 Some(spawn) => spawn(&self.executable(), &args, &self.directory),
@@ -498,6 +517,7 @@ mod bundled {
             self.watch_exit(
                 id,
                 display_number,
+                log_file,
                 exited,
                 ready.clone(),
                 exit_reason.clone(),
@@ -559,6 +579,7 @@ mod bundled {
             self: &Arc<Self>,
             id: u64,
             display_number: u16,
+            log_file: PathBuf,
             exited: oneshot::Receiver<String>,
             ready: Arc<AtomicBool>,
             exit_reason: Arc<Mutex<Option<String>>>,
@@ -567,6 +588,8 @@ mod bundled {
             tokio::spawn(async move {
                 let reason = exited.await.unwrap_or_else(|_| "exited".to_string());
                 exit_reason.lock().unwrap().get_or_insert(reason.clone());
+                let server_log = read_log_tail(&log_file);
+                let _ = std::fs::remove_file(&log_file);
                 let Some(inner) = inner.upgrade() else {
                     return;
                 };
@@ -584,11 +607,25 @@ mod bundled {
                     tracing::warn!(
                         display = u32::from(display_number),
                         reason,
+                        server_log = ?server_log,
                         "bundled X server stopped"
                     );
                 }
             });
         }
+    }
+
+    /// The last lines of VcXsrv's log, which name the reason it stopped.
+    pub(crate) fn read_log_tail(file: &Path) -> Option<Vec<String>> {
+        let text = std::fs::read(file).ok()?;
+        let lines: Vec<String> = String::from_utf8_lossy(&text)
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(str::to_owned)
+            .collect();
+        let skip = lines.len().saturating_sub(LOG_TAIL_LINES);
+        (!lines.is_empty()).then(|| lines[skip..].to_vec())
     }
 
     /// The auth file holds the server's only credential: readable by this user alone.
@@ -827,6 +864,61 @@ mod tests {
         assert_eq!(server.ensure_running(false, true).await.unwrap(), running);
         assert_eq!(children.count(), 2);
         server.close();
+    }
+
+    #[tokio::test]
+    async fn keeps_what_vcxsrv_wrote_to_its_log_before_it_stopped() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(VCXSRV_EXECUTABLE), b"").unwrap();
+        let logs: Arc<Mutex<Vec<Option<Vec<String>>>>> = Arc::default();
+        let seen = logs.clone();
+        let options = BundledXServerOptions {
+            auth_directory: Some(dir.path().to_path_buf()),
+            port_in_use: Some(Arc::new(|_| Box::pin(async { false }))),
+            probe_server: Some(Arc::new(|_, _| Box::pin(async { XServerProbe::Down }))),
+            spawn_server: Some(Arc::new(move |_, args, _| {
+                let at = args.iter().position(|a| a == "-logfile").unwrap();
+                let log = std::path::PathBuf::from(&args[at + 1]);
+                std::fs::write(&log, "Welcome\r\n\r\nXKB: Failed to compile keymap\r\n").unwrap();
+                seen.lock().unwrap().push(read_log_tail(&log));
+                let (exit_tx, exit_rx) = tokio::sync::oneshot::channel();
+                tokio::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                    let _ = exit_tx.send("exited with code 1".to_string());
+                });
+                Ok(XServerProcess::new(|| {}, exit_rx))
+            })),
+            claimed_displays: None,
+            command_shell: None,
+        };
+        let server = BundledXServer::new(dir.path(), options);
+        let err = server.ensure_running(false, true).await.unwrap_err();
+        assert!(err.to_string().contains("failed to start"), "{err}");
+        assert_eq!(
+            logs.lock().unwrap().as_slice(),
+            &[Some(vec![
+                "Welcome".to_string(),
+                "XKB: Failed to compile keymap".to_string()
+            ])]
+        );
+        server.close();
+        // The exit watcher read it and removed it.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(!dir.path().join("muxus-x11-10.log").exists());
+    }
+
+    #[test]
+    fn keeps_the_last_lines_of_a_long_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("x.log");
+        let text: String = (1..=12).map(|n| format!("line {n}\n")).collect();
+        std::fs::write(&log, text).unwrap();
+        let tail = read_log_tail(&log).unwrap();
+        assert_eq!(tail.len(), 8);
+        assert_eq!(tail[0], "line 5");
+        std::fs::write(&log, "\r\n\n").unwrap();
+        assert_eq!(read_log_tail(&log), None);
+        assert_eq!(read_log_tail(&dir.path().join("missing.log")), None);
     }
 
     #[tokio::test]

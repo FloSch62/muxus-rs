@@ -11,6 +11,8 @@ use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
+use muxus_app::features::host_icons::managed_host_icon_name;
+use muxus_app::features::hosts_tab::table::host_folder_label;
 use muxus_app::features::shared_sessions::logic::folder_link_tooltip;
 use muxus_app::features::shared_sessions::store::{SharedSessions, link_for_folder};
 use muxus_app::hosts::tree::{BuildOptions, build_host_tree, flatten_visible_tree};
@@ -22,7 +24,10 @@ use muxus_app::model::Catalog;
 use muxus_app::sidebar::folder_icons::folder_icon_name;
 use muxus_app::sidebar::folder_prefs::FolderPrefs;
 use muxus_app::sidebar::host_details::host_detail_lines;
-use muxus_app::sidebar::kind_icon::host_kind_icon_name;
+use muxus_app::sidebar::host_views::{
+    HostDropTargets, HostListOptions, SidebarHostGrouping, SidebarHostView, build_host_list_tree,
+    build_host_scope_tree, host_drop_targets, is_section_key,
+};
 use muxus_app::sidebar::live_counts::LiveCounts;
 use muxus_app::sidebar::row_clicks::{
     HostActivation, HostClickOutcome, SidebarOpenGesture, click_opens_row, host_click_outcome,
@@ -45,17 +50,18 @@ use muxus_ui::gpui_kit::base::input::{InputEvent, InputState};
 use muxus_ui::gpui_kit::prelude::FluentBuilder;
 use muxus_ui::gpui_kit::{
     AnyElement, App, AppContext, Context, CursorStyle, ElementId, Entity, EventEmitter,
-    FocusHandle, Focusable, Hsla, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
-    MouseDownEvent, ParentElement, Pixels, Point, Render, ScrollHandle, SharedString,
-    StatefulInteractiveElement, Styled, Subscription, Transformation, Window, canvas, div, px,
-    radians,
+    FocusHandle, Focusable, HoverListenerMode, Hsla, InteractiveElement, IntoElement, KeyDownEvent,
+    MouseButton, MouseDownEvent, ParentElement, Pixels, Point, Render, ScrollHandle, SharedString,
+    StatefulInteractiveElement, Styled, Subscription, Task, Transformation, Window, canvas, div,
+    px, radians,
 };
 use muxus_ui::icon::icon;
 use muxus_ui::label::{Label, label, paragraph};
 use muxus_ui::text::TextStyleExt;
 use muxus_ui::theme::{ActiveTheme, Theme};
+use muxus_ui::widgets::form_field::FormField;
 use muxus_ui::widgets::{
-    Alert, AnchorBounds, Button, IconButton, Placement, TextField, Tooltip, bounds_probe, scrollbar,
+    Alert, AnchorBounds, Button, IconButton, Placement, Tooltip, bounds_probe, scrollbar,
 };
 
 use crate::ui::sidebar_keys::TypeAhead;
@@ -87,6 +93,8 @@ pub enum SidebarEvent {
     Copied(String),
     /// Dock the sidebar on the other side of the window.
     MoveSidebar,
+    /// "Open the hosts as a tab" (`app.hosts-tab`).
+    OpenHostsTab,
     /// A host or folder action the window carries out (dialogs, store writes).
     Action(SidebarAction),
 }
@@ -169,8 +177,12 @@ pub struct SessionSidebar {
     pub(crate) selection: Selection,
     pub(crate) anchor: Option<TreeSelectionAnchor>,
     pub(crate) focused_key: Option<String>,
+    /// The header's + button, which the add menu hangs from.
+    add_anchor: AnchorBounds,
     last_index: usize,
-    live: BTreeMap<String, LiveCounts>,
+    pub(crate) live: BTreeMap<String, LiveCounts>,
+    /// Every host in the catalog, searched or not, for the bar's summary.
+    pub(crate) host_total: usize,
     /// What each host runs, for the mark at the end of its row.
     pub(crate) environment_marks: crate::ui::environments::SidebarMarks,
     pub(crate) scroll: ScrollHandle,
@@ -198,6 +210,21 @@ pub struct SessionSidebar {
     writes: usize,
     /// The host whose open-sessions menu the window shows (`sessionsMenuKey`).
     sessions_menu_key: Option<String>,
+    /// The tree row under the pointer. GPUI drops hover on any key press until
+    /// the mouse moves again; CSS `:hover` keeps it, so typing into a session
+    /// just opened from a row leaves that row marked.
+    pub(crate) hovered_row: Option<String>,
+    /// How the hosts are laid out, kept in the preferences (`sidebarHostView`).
+    pub host_view: SidebarHostView,
+    /// What the flat list is grouped by (`sidebarHostGrouping`).
+    pub host_grouping: SidebarHostGrouping,
+    /// Folder the hosts are narrowed to in the folder view; '' is every host.
+    pub(crate) scope_path: String,
+    /// Sections of the flat list folded away; they start open and are never stored.
+    collapsed_sections: BTreeSet<String>,
+    /// "Today" has to roll over in a window that stays open for days.
+    now: i64,
+    _clock: Task<()>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -223,6 +250,7 @@ impl SessionSidebar {
             focused_key: None,
             last_index: 0,
             live: BTreeMap::new(),
+            host_total: 0,
             environment_marks: Default::default(),
             scroll: ScrollHandle::new(),
             tree_top: Rc::default(),
@@ -235,6 +263,7 @@ impl SessionSidebar {
             on_right: false,
             tree_focus: cx.focus_handle(),
             menu: None,
+            add_anchor: AnchorBounds::default(),
             tree: HostTree::default(),
             drag: Default::default(),
             click_position: None,
@@ -244,6 +273,29 @@ impl SessionSidebar {
             local_shells: LocalShells::default(),
             writes: 0,
             sessions_menu_key: None,
+            hovered_row: None,
+            host_view: SidebarHostView::default(),
+            host_grouping: SidebarHostGrouping::default(),
+            scope_path: String::new(),
+            collapsed_sections: BTreeSet::new(),
+            now: chrono::Utc::now().timestamp_millis(),
+            _clock: cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_secs(10 * 60))
+                        .await;
+                    let alive = this.update(cx, |this, cx| {
+                        this.now = chrono::Utc::now().timestamp_millis();
+                        if this.host_view == SidebarHostView::List {
+                            this.rebuild();
+                            cx.notify();
+                        }
+                    });
+                    if alive.is_err() {
+                        break;
+                    }
+                }
+            }),
             _subscriptions: vec![
                 subscription,
                 // A folder that follows a shared sessions link shows how the link is doing.
@@ -258,6 +310,10 @@ impl SessionSidebar {
     pub fn set_live(&mut self, live: BTreeMap<String, LiveCounts>, cx: &mut Context<Self>) {
         if self.live != live {
             self.live = live;
+            // Recent puts the hosts with a live session first.
+            if self.host_view == SidebarHostView::List {
+                self.rebuild();
+            }
             cx.notify();
         }
     }
@@ -323,6 +379,80 @@ impl SessionSidebar {
         self.on_right = on_right;
     }
 
+    /// The host layout from the preferences, without rebuilding (callers rebuild).
+    pub fn set_host_layout(&mut self, view: SidebarHostView, grouping: SidebarHostGrouping) {
+        self.host_view = view;
+        self.host_grouping = grouping;
+    }
+
+    /// The host layout chosen in the bar; the window stores it in the preferences.
+    pub(crate) fn choose_host_view(&mut self, view: SidebarHostView, cx: &mut Context<Self>) {
+        if self.host_view != view {
+            self.host_view = view;
+            self.rebuild();
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn choose_host_grouping(
+        &mut self,
+        grouping: SidebarHostGrouping,
+        cx: &mut Context<Self>,
+    ) {
+        if self.host_grouping != grouping {
+            self.host_grouping = grouping;
+            self.rebuild();
+            cx.notify();
+        }
+    }
+
+    /// Narrow the folder view to `path`; '' is every host.
+    pub(crate) fn set_scope_path(&mut self, path: String, cx: &mut Context<Self>) {
+        if self.scope_path != path {
+            self.scope_path = path;
+            self.rebuild();
+            cx.notify();
+        }
+    }
+
+    /// Backspace in the folder view: step out of the folder the list is narrowed to.
+    pub(crate) fn scope_up(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.host_view != SidebarHostView::Scope
+            || self.scope_path.is_empty()
+            || self.filtering()
+        {
+            return false;
+        }
+        let parent = muxus_app::hosts::tree::folder_parent_path(&self.scope_path);
+        self.set_scope_path(parent, cx);
+        true
+    }
+
+    /// The rows are a flat list in sections rather than nested folders: hosts drop
+    /// their indent and say where each one is filed.
+    pub(crate) fn flat(&self) -> bool {
+        self.host_view != SidebarHostView::Tree
+    }
+
+    /// Where a drag may land in the current layout.
+    pub(crate) fn drop_targets(&self) -> HostDropTargets {
+        host_drop_targets(self.host_view)
+    }
+
+    /// Said quietly at a flat row's end: the folder the host is in, below the
+    /// folder in scope.
+    fn host_detail(&self, host: &ManagedHost) -> Option<String> {
+        let below = match self.host_view {
+            SidebarHostView::Tree => return None,
+            SidebarHostView::List => 0,
+            SidebarHostView::Scope if self.filtering() => 0,
+            SidebarHostView::Scope => {
+                muxus_app::hosts::tree::folder_segments(Some(&self.scope_path)).len()
+            }
+        };
+        Some(host_folder_label(host, below)).filter(|label| !label.is_empty())
+    }
+
     pub(crate) fn normalized_filter(&self) -> String {
         self.filter.trim().to_lowercase()
     }
@@ -336,6 +466,11 @@ impl SessionSidebar {
     /// (`reorderEnabled`). Folder edits follow the same rule (`folderEditsEnabled`).
     pub(crate) fn reorder_enabled(&self) -> bool {
         !self.filtering() && self.writes == 0
+    }
+
+    /// An order or folder write is still on its way (`mutating`).
+    pub(crate) fn writing(&self) -> bool {
+        self.writes > 0
     }
 
     /// The host whose open-sessions menu the window shows, if any.
@@ -369,7 +504,16 @@ impl SessionSidebar {
         }
     }
 
+    /// Sections of the flat list fold in place. The folders of the folder view do
+    /// not unfold at all: opening one steps into it.
     pub(crate) fn is_expanded(&self, key: &str) -> bool {
+        if self.host_view != SidebarHostView::Tree {
+            return is_section_key(key) && !self.collapsed_sections.contains(key);
+        }
+        self.folder_expanded(key)
+    }
+
+    fn folder_expanded(&self, key: &str) -> bool {
         if self.filtering() {
             !self.search_collapsed.contains(key)
         } else {
@@ -399,10 +543,45 @@ impl SessionSidebar {
             },
         );
         let filtering = !needle.is_empty();
+        // The other two layouts are views over the same tree. A search looks
+        // everywhere, so it steps out of the folder the list is narrowed to.
+        let shown = match self.host_view {
+            SidebarHostView::Tree => None,
+            SidebarHostView::List => {
+                let live = &self.live;
+                let is_live = |key: &str| live.contains_key(key);
+                Some(build_host_list_tree(
+                    &self.tree,
+                    &HostListOptions {
+                        grouping: self.host_grouping,
+                        is_live: &is_live,
+                        now: self.now,
+                    },
+                ))
+            }
+            SidebarHostView::Scope => {
+                let scope = build_host_scope_tree(
+                    &self.tree,
+                    if filtering { "" } else { &self.scope_path },
+                );
+                // A folder in scope that is gone (deleted, renamed, emptied) leaves
+                // the list at the top; say so, or the bar would name a folder that no
+                // longer is.
+                if !filtering {
+                    self.scope_path = scope.path;
+                }
+                Some(scope.tree)
+            }
+        };
+        let tree_view = shown.is_none();
         let search_collapsed = &self.search_collapsed;
+        let collapsed_sections = &self.collapsed_sections;
         // Folders a drag opened to look inside count as open on top of the rest.
         let drag_expanded = &self.drag.expanded;
         let expanded = |key: &str| {
+            if !tree_view {
+                return is_section_key(key) && !collapsed_sections.contains(key);
+            }
             drag_expanded.contains(key)
                 || if filtering {
                     !search_collapsed.contains(key)
@@ -411,9 +590,10 @@ impl SessionSidebar {
                 }
         };
         let color = |key: &str| folders.folder_color(key);
-        self.rows = flatten_visible_tree(&self.tree, &expanded, &color);
+        self.rows = flatten_visible_tree(shown.as_ref().unwrap_or(&self.tree), &expanded, &color);
         // The host Enter would connect, scored against every host as typed.
         let all = self.all_hosts();
+        self.host_total = all.len();
         self.match_key = best_managed_host_match(&all, &needle).map(ManagedHost::key);
         // Deleting a host or collapsing its parent must not strand the tab stop.
         if let Some(current) = self.focused_key.clone() {
@@ -491,6 +671,20 @@ impl SessionSidebar {
     }
 
     pub(crate) fn set_expanded(&mut self, key: &str, expanded: bool, cx: &mut Context<Self>) {
+        if self.host_view != SidebarHostView::Tree {
+            if is_section_key(key) {
+                if expanded {
+                    self.collapsed_sections.remove(key);
+                } else {
+                    self.collapsed_sections.insert(key.to_string());
+                }
+            } else if let Some(folder) = self.tree.folder_by_key(key) {
+                self.scope_path = folder.path.clone();
+            }
+            self.rebuild();
+            cx.notify();
+            return;
+        }
         if self.filtering() {
             if expanded {
                 self.search_collapsed.remove(key);
@@ -670,14 +864,16 @@ impl Render for SessionSidebar {
         let p = theme.palette;
         let search_focus = self.search.read(cx).focus_handle(cx);
 
+        // As tall as the other panels' title rows and the tab strip beside them, so
+        // search, titles and tabs share one line.
         let header = div()
             .flex()
             .flex_none()
             .items_center()
-            .gap(px(8.))
-            .px(px(10.))
-            .pt(px(10.))
-            .pb(px(6.))
+            .gap(px(6.))
+            .h(px(muxus_ui::theme::layout::TAB_STRIP_HEIGHT))
+            .pl(px(10.))
+            .pr(px(6.))
             .child(
                 div()
                     .flex_1()
@@ -697,26 +893,38 @@ impl Render for SessionSidebar {
                         }
                     }))
                     .child(
-                        TextField::new("sidebar-search", &self.search)
-                            .start_icon("Search")
-                            .full_width(),
+                        // The small outlined field at the chrome's 13px, with a 17px icon.
+                        FormField::input("sidebar-search", &self.search)
+                            .compact(29., 13.)
+                            .keep_placeholder()
+                            .start(icon("Search", 17., p.action.active)),
                     ),
             )
             .child(
-                IconButton::new("add-host", "Add")
-                    .tooltip(if matches!(self.menu, Some(SidebarMenu::Add { .. })) {
-                        ""
-                    } else {
-                        "Add a host, folder or shared sessions link"
-                    })
-                    .on_click(cx.listener(
-                        |this, event: &muxus_ui::gpui_kit::ClickEvent, _, cx| {
-                            this.menu = Some(SidebarMenu::Add {
-                                position: event.mouse_position().unwrap_or_default(),
-                            });
-                            cx.notify();
-                        },
-                    )),
+                div()
+                    .relative()
+                    .child(bounds_probe(&self.add_anchor))
+                    .child(
+                        IconButton::new("add-host", "Add")
+                            .tooltip(if matches!(self.menu, Some(SidebarMenu::Add { .. })) {
+                                ""
+                            } else {
+                                "Add a host, folder or shared sessions link"
+                            })
+                            .on_click(cx.listener(
+                                |this, event: &muxus_ui::gpui_kit::ClickEvent, _, cx| {
+                                    // `anchorOrigin` and `transformOrigin` on the right: the menu
+                                    // opens under the button, its right edge on the button's.
+                                    this.menu = Some(SidebarMenu::Add {
+                                        position: this.add_anchor.get().map_or_else(
+                                            || event.mouse_position().unwrap_or_default(),
+                                            |bounds| bounds.bottom_right(),
+                                        ),
+                                    });
+                                    cx.notify();
+                                },
+                            )),
+                    ),
             );
 
         let mut list = div()
@@ -949,6 +1157,7 @@ impl Render for SessionSidebar {
             .flex_1()
             .min_h_0()
             .child(header)
+            .child(self.host_view_bar(&theme, cx))
             .child(
                 div()
                     .relative()
@@ -1018,16 +1227,35 @@ impl SessionSidebar {
             && self.tree_focus.is_focused(window)
             && window.last_input_was_keyboard();
         let pressed_key = row.key.clone();
+        let hover_key = row.key.clone();
+        let hovered = self.hovered_row.as_deref() == Some(row.key.as_str());
+        let flat_host = self.flat() && row.node.is_host();
         let mut shell = row_shell(
             ElementId::Name(row.key.clone().into()),
-            row.depth,
-            row.rail_color.as_deref(),
+            if flat_host { 0 } else { row.depth },
+            if flat_host {
+                None
+            } else {
+                row.rail_color.as_deref()
+            },
             theme,
         )
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(move |this, _, window, cx| this.focus_row(&pressed_key, window, cx)),
-        );
+        )
+        .hover_listener_mode(HoverListenerMode::InputModalityIndependent)
+        .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+            if *hovered {
+                this.hovered_row = Some(hover_key.clone());
+            } else if this.hovered_row.as_deref() == Some(hover_key.as_str()) {
+                this.hovered_row = None;
+            } else {
+                return;
+            }
+            cx.notify();
+        }))
+        .when_bg(hovered, theme.components.list_hover);
         shell = self.with_drag(shell, index, theme, cx);
         if focused {
             // MUI's focus-visible ring on a ListItemButton is the focus overlay.
@@ -1044,7 +1272,6 @@ impl SessionSidebar {
                     .and_then(try_hex);
                 let live = self.live.get(&key).copied().unwrap_or_default();
                 let title: SharedString = host.display_name().to_string().into();
-                let group_name: SharedString = format!("host-row-{key}").into();
                 // No chevron on a host: its icon starts where a folder's icon does.
                 let mut icon_box = div()
                     .relative()
@@ -1052,7 +1279,7 @@ impl SessionSidebar {
                     .flex_none()
                     .ml(px(TREE_CHEVRON_SLOT))
                     .child(icon(
-                        host_kind_icon_name(host.kind()),
+                        &managed_host_icon_name(host),
                         16.,
                         color.unwrap_or(p.text.secondary),
                     ));
@@ -1063,7 +1290,7 @@ impl SessionSidebar {
                         p.warning.main
                     };
                     // 7px dot at right -3 / bottom -2 of the icon, inside a 2px
-                    // ring in the sidebar color (MUI's box-shadow ring).
+                    // ring in the color of the sheet the hosts sit on (`sheetTheme`).
                     icon_box = icon_box.child(
                         div()
                             .absolute()
@@ -1071,7 +1298,7 @@ impl SessionSidebar {
                             .top(px(9.))
                             .size(px(11.))
                             .rounded(px(5.5))
-                            .bg(p.sidebar)
+                            .bg(p.sidebar_sheet)
                             .flex()
                             .items_center()
                             .justify_center()
@@ -1099,8 +1326,14 @@ impl SessionSidebar {
                 let host_for_button = host.clone();
                 // The row whose open-sessions menu shows is marked like the match.
                 let sessions_open = self.sessions_menu_key.as_deref() == Some(key.as_str());
+                let detail = self.host_detail(host);
+                // Beside a detail the name keeps its width: the detail gives way first.
+                let name = if detail.is_some() {
+                    div().flex_auto().min_w_0()
+                } else {
+                    div().flex_1().min_w_0()
+                };
                 let mut el = shell
-                    .group(group_name.clone())
                     .gap(px(6.))
                     // A host that can be dragged says so (`cursor: grab`).
                     .cursor(if self.reorder_enabled() {
@@ -1111,7 +1344,16 @@ impl SessionSidebar {
                     .when_bg(selected, p.action.selected)
                     .when_bg(is_match || sessions_open, p.action.selected)
                     .child(icon_box)
-                    .child(div().flex_1().min_w_0().child(label_row))
+                    .child(name.child(label_row))
+                    .children(detail.map(|detail| {
+                        // `flex: 0 100 auto`: it shrinks a hundred times faster than the name.
+                        div().flex_initial().min_w_0().flex_shrink(100.).child(
+                            label(detail)
+                                .size(11.5)
+                                .tracking(-0.1)
+                                .color(p.text.secondary),
+                        )
+                    }))
                     .children(self.environment_mark(&key, window, cx));
                 if is_match {
                     el = el.child(
@@ -1138,12 +1380,9 @@ impl SessionSidebar {
                     // row's gap), which goes to the name.
                     div()
                         .flex_none()
-                        .w(px(0.))
-                        .ml(px(-6.))
                         .mr(px(-3.))
                         .overflow_hidden()
-                        .invisible()
-                        .group_hover(group_name, |s| s.visible().w_auto().ml(px(0.)))
+                        .when(!hovered, |s| s.w(px(0.)).ml(px(-6.)).invisible())
                         .child(
                             IconButton::new(
                                 ElementId::Name(format!("host-menu-{key}").into()),
@@ -1271,7 +1510,6 @@ impl SessionSidebar {
                 };
                 let link_failing = link.as_ref().is_some_and(|(_, failing)| *failing);
                 let count = *descendant_host_count;
-                let group_name: SharedString = format!("folder-row-{key}").into();
                 let chevron = icon("ChevronRight", 16., p.text.disabled).with_transformation(
                     Transformation::rotate(radians(if chevron_open {
                         std::f32::consts::FRAC_PI_2
@@ -1282,82 +1520,89 @@ impl SessionSidebar {
                 let toggle_key = key.clone();
                 let menu_key = key.clone();
                 let button_key = key.clone();
+                // A heading of a flat list rather than a folder: no icon, no actions,
+                // and a quieter label. It still folds and still counts what is under it.
+                let section = is_section_key(&key);
                 let mut el = shell
-                    .group(group_name.clone())
                     .gap(px(4.))
                     .cursor_pointer()
                     .child(chevron)
-                    .child(icon(
-                        folder_icon_name(icon_id.as_deref(), expanded, link.is_some()),
-                        16.,
-                        color.unwrap_or(p.text.secondary),
-                    ))
-                    .child(label_text(label.clone().into(), p.sidebar_ink, 550.).grow())
-                    .children(link_failing.then(|| icon("ErrorOutlineOutlined", 14., p.error.main)))
-                    .child(
-                        div()
-                            .flex_none()
-                            .invisible()
-                            .group_hover(group_name.clone(), |s| s.visible())
-                            .child(
-                                IconButton::new(
-                                    ElementId::Name(format!("folder-launch-{key}").into()),
-                                    "PlayArrowOutlined",
-                                )
-                                .icon_size(14.)
-                                .padding(1.)
-                                .disabled(count == 0)
-                                .tooltip(if count > 0 {
-                                    format!("Launch all {count} hosts…")
-                                } else {
-                                    String::new()
-                                })
-                                .on_click(cx.listener({
-                                    let key = key.clone();
-                                    let label = label.clone();
-                                    move |this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        let hosts = this
-                                            .tree
-                                            .find_container(&key)
-                                            .map(|container| {
-                                                muxus_app::hosts::tree::collect_hosts(
-                                                    &this.tree, container,
-                                                )
-                                            })
-                                            .unwrap_or_default();
-                                        cx.emit(SidebarEvent::Action(SidebarAction::LaunchHosts {
-                                            label: label.clone(),
-                                            hosts,
-                                        }));
-                                    }
-                                })),
-                            ),
+                    .children((!section).then(|| {
+                        icon(
+                            folder_icon_name(icon_id.as_deref(), expanded, link.is_some()),
+                            16.,
+                            color.unwrap_or(p.text.secondary),
+                        )
+                    }))
+                    .child(if section {
+                        label_text(label.clone().into(), p.text.secondary, 550.)
+                            .size(12.)
+                            .line_height(18.)
+                            .grow()
+                    } else {
+                        label_text(label.clone().into(), p.sidebar_ink, 550.).grow()
+                    })
+                    .children(
+                        link_failing.then(|| icon("ErrorOutlineOutlined", 14., p.error.main)),
                     );
+                if !section {
+                    el = el.child(
+                        div().flex_none().when(!hovered, |s| s.invisible()).child(
+                            IconButton::new(
+                                ElementId::Name(format!("folder-launch-{key}").into()),
+                                "PlayArrowOutlined",
+                            )
+                            .icon_size(14.)
+                            .padding(1.)
+                            .disabled(count == 0)
+                            .tooltip(if count > 0 {
+                                format!("Launch all {count} hosts…")
+                            } else {
+                                String::new()
+                            })
+                            .on_click(cx.listener({
+                                let key = key.clone();
+                                let label = label.clone();
+                                move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    let hosts = this
+                                        .tree
+                                        .find_container(&key)
+                                        .map(|container| {
+                                            muxus_app::hosts::tree::collect_hosts(
+                                                &this.tree, container,
+                                            )
+                                        })
+                                        .unwrap_or_default();
+                                    cx.emit(SidebarEvent::Action(SidebarAction::LaunchHosts {
+                                        label: label.clone(),
+                                        hosts,
+                                    }));
+                                }
+                            })),
+                        ),
+                    );
+                }
                 if is_folder {
                     el = el.child(
-                        div()
-                            .flex_none()
-                            .invisible()
-                            .group_hover(group_name, |s| s.visible())
-                            .child(
-                                IconButton::new(
-                                    ElementId::Name(format!("folder-menu-{key}").into()),
-                                    "MoreVert",
-                                )
-                                .icon_size(14.)
-                                .padding(1.)
-                                .on_click(cx.listener(
-                                    move |this, event: &muxus_ui::gpui_kit::ClickEvent, _, cx| {
-                                        cx.stop_propagation();
-                                        this.menu = Some(SidebarMenu::Folder {
-                                            key: button_key.clone(),
-                                            position: event.mouse_position().unwrap_or_default(),
-                                        });
-                                        cx.notify();
-                                    },
-                                )),
-                            ),
+                        div().flex_none().when(!hovered, |s| s.invisible()).child(
+                            IconButton::new(
+                                ElementId::Name(format!("folder-menu-{key}").into()),
+                                "MoreVert",
+                            )
+                            .icon_size(14.)
+                            .padding(1.)
+                            .on_click(cx.listener(
+                                move |this, event: &muxus_ui::gpui_kit::ClickEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    this.menu = Some(SidebarMenu::Folder {
+                                        key: button_key.clone(),
+                                        position: event.mouse_position().unwrap_or_default(),
+                                    });
+                                    cx.notify();
+                                },
+                            )),
+                        ),
                     );
                 }
                 el = el.child(

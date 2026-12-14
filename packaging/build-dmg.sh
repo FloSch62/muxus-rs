@@ -8,6 +8,9 @@
 #   lipo -create -output target/muxus target/{aarch64,x86_64}-apple-darwin/release/muxus
 #   MUXUS_BINARY=target/muxus packaging/build-dmg.sh
 #
+# An arm64-only build for this machine: cargo build --release -p muxus-app, then run the script
+# as is. Muxus.app is left next to the disk image.
+#
 # Inputs (environment): MUXUS_BINARY, MUXUS_VERSION, MUXUS_PACKAGE_DIR, as for build-deb.sh.
 
 set -euo pipefail
@@ -29,10 +32,12 @@ OUT="${MUXUS_PACKAGE_DIR:-$(dirname "$BINARY")/packages}"
 [ -x "$BINARY" ] || die "no release binary at $BINARY"
 mkdir -p "$OUT"
 
+# The license list covers the crates linked for one target; a universal binary links the same
+# crates for both.
 case "$(lipo -archs "$BINARY")" in
-    *x86_64*arm64* | *arm64*x86_64*) ARCH_FILE=universal ;;
-    *arm64*) ARCH_FILE=arm64 ;;
-    *x86_64*) ARCH_FILE=x86_64 ;;
+    *x86_64*arm64* | *arm64*x86_64*) ARCH_FILE=universal LICENSE_TARGET=aarch64-apple-darwin ;;
+    *arm64*) ARCH_FILE=arm64 LICENSE_TARGET=aarch64-apple-darwin ;;
+    *x86_64*) ARCH_FILE=x86_64 LICENSE_TARGET=x86_64-apple-darwin ;;
     *) die "unexpected architectures in $BINARY" ;;
 esac
 
@@ -77,11 +82,16 @@ cat > "$APP/Contents/Info.plist" <<EOF
          Without this key the system blocks LAN and Tailscale addresses with "No route to host"
          instead of asking. -->
     <key>NSLocalNetworkUsageDescription</key><string>Muxus connects to SSH, Telnet, RDP, VNC and management hosts on your local network.</string>
+    <!-- One entry per protocol, as electron-builder writes the Electron app's. -->
     <key>CFBundleURLTypes</key>
     <array>
         <dict>
-            <key>CFBundleURLName</key><string>Remote shell</string>
-            <key>CFBundleURLSchemes</key><array><string>ssh</string><string>telnet</string></array>
+            <key>CFBundleURLName</key><string>SSH</string>
+            <key>CFBundleURLSchemes</key><array><string>ssh</string></array>
+        </dict>
+        <dict>
+            <key>CFBundleURLName</key><string>Telnet</string>
+            <key>CFBundleURLSchemes</key><array><string>telnet</string></array>
         </dict>
     </array>
 </dict>
@@ -96,9 +106,11 @@ for license in "$ROOT"/assets/fonts/*-LICENSE.txt "$ROOT"/assets/icons/LICENSE-*
     [ -f "$license" ] && install -m 0644 "$license" "$RESOURCES/$(basename "$license")"
 done
 python3 -I "$PACKAGING/third_party_licenses.py" "$RESOURCES/THIRD_PARTY_LICENSES.txt" \
-    --target aarch64-apple-darwin
+    --target "$LICENSE_TARGET"
 
 codesign --force --deep --sign - "$APP"
+rm -rf "$OUT/Muxus.app"
+ditto "$APP" "$OUT/Muxus.app"
 
 ln -s /Applications "$STAGE/dmg/Applications"
 DMG="$OUT/muxus-$VERSION-mac-$ARCH_FILE.dmg"

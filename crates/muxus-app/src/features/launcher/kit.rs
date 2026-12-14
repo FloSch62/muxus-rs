@@ -16,6 +16,8 @@ use muxus_ui::theme::{ActiveTheme, Status, TextVariant, Theme, fonts};
 use muxus_ui::widgets::typography::{self, VariantExt};
 use muxus_ui::widgets::{Button, ButtonColor, Chip, Dialog, DialogWidth, TextField};
 
+use crate::features::desktop::console::console_line;
+
 pub use muxus_ui::widgets::tooltip::follow_anchor;
 
 /// A line height on the device-pixel grid of a 2× display. GPUI rounds a
@@ -100,7 +102,7 @@ pub fn show_toast_with_details(
     let message = message.into();
     match cx.try_global::<ToastHook>().cloned() {
         Some(hook) => (hook.0)(status, message, details, cx),
-        None => eprintln!("[{status:?}] {message}"),
+        None => console_line(&format!("[{status:?}] {message}")),
     }
 }
 

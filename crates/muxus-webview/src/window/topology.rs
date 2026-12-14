@@ -63,29 +63,38 @@ macro_rules! viewer_assets {
     };
 }
 
-// `@containerlab/clab-viewer` 0.2.0's `dist`, less what the TypeScript client leaves out too
+// `@containerlab/clab-viewer` 0.4.0's `dist`, less what the TypeScript client leaves out too
 // (`clab-viewer-plugin.ts`: the web component, the bundler entry, type declarations and the
 // size report).
 viewer_assets!(
     "viewer.html" => HTML,
     "styles.css" => CSS,
-    "assets/AnnotationHandles-xyhAle_3.js" => JAVASCRIPT,
-    "assets/FreeShapeNode-CL8CkuAu.js" => JAVASCRIPT,
-    "assets/FreeTextNode-BJB9f8BH.js" => JAVASCRIPT,
-    "assets/GroupNode-DlybhYCK.js" => JAVASCRIPT,
-    "assets/NodeRuntimeBadge-DhYvw9xv.js" => JAVASCRIPT,
-    "assets/Popper-DjmgI9Ko.js" => JAVASCRIPT,
-    "assets/TrafficChart-7KtZMo0Y.js" => JAVASCRIPT,
-    "assets/TrafficRateNode-DGM69Czj.js" => JAVASCRIPT,
-    "assets/createSvgIcon-hCvh0sZE.js" => JAVASCRIPT,
-    "assets/jsx-runtime-BNakU3Ej.js" => JAVASCRIPT,
-    "assets/markdownRenderer-CaI551bR.js" => JAVASCRIPT,
-    "assets/mountViewer-QuEEYzuW.js" => JAVASCRIPT,
-    "assets/rolldown-runtime-hePW80VL.js" => JAVASCRIPT,
-    "assets/timeout-DVN2vp-7.js" => JAVASCRIPT,
-    "assets/types-CblE_Dqm.js" => JAVASCRIPT,
-    "assets/utils-QqGprQRV.js" => JAVASCRIPT,
-    "assets/viewer-DOAHIrmF.js" => JAVASCRIPT,
+    "assets/AnnotationHandles-D5pqbhhW.js" => JAVASCRIPT,
+    "assets/FreeShapeNode-DR5DPdrd.js" => JAVASCRIPT,
+    "assets/FreeTextNode-D8fUps9k.js" => JAVASCRIPT,
+    "assets/GroupNode-CxUh7amm.js" => JAVASCRIPT,
+    "assets/NodeRuntimeBadge-BevTstZU.js" => JAVASCRIPT,
+    "assets/Popper-B13MHwmQ.js" => JAVASCRIPT,
+    "assets/ScriptButtonNode-sRFf1Wi3.js" => JAVASCRIPT,
+    "assets/StopRounded-FJLv-ont.js" => JAVASCRIPT,
+    "assets/TrafficChart-AfLlyqMs.js" => JAVASCRIPT,
+    "assets/TrafficRateNode-D2yH4h7H.js" => JAVASCRIPT,
+    "assets/ViewerHoverCard-BXVhxW1X.js" => JAVASCRIPT,
+    "assets/autoLayout-1RF4oSq6.js" => JAVASCRIPT,
+    "assets/createSvgIcon-lQ6rS52v.js" => JAVASCRIPT,
+    "assets/dispatch-1efKFLvg.js" => JAVASCRIPT,
+    "assets/esm-BiAKAp9q.js" => JAVASCRIPT,
+    "assets/graphStore-jVyb62lV.js" => JAVASCRIPT,
+    "assets/jsx-runtime-DKj5X9O4.js" => JAVASCRIPT,
+    "assets/markdownRenderer-DxRU8PFn.js" => JAVASCRIPT,
+    "assets/mountViewer-ChR3_CjE.js" => JAVASCRIPT,
+    "assets/rolldown-runtime-Dd_uD5pT.js" => JAVASCRIPT,
+    "assets/timeout-D-VVAK9b.js" => JAVASCRIPT,
+    "assets/timer-CmKznpQO.js" => JAVASCRIPT,
+    "assets/topoViewerStore-DDeeBRGu.js" => JAVASCRIPT,
+    "assets/utils-CkIdl-yj.js" => JAVASCRIPT,
+    "assets/viewer-DxU-fXlT.js" => JAVASCRIPT,
+    "assets/with-selector-YuLSDsk5.js" => JAVASCRIPT,
 );
 
 /// What the scheme serves at `path`: the dialog page, the lab, or a file of the viewer.
@@ -348,7 +357,7 @@ mod tests {
         assert_eq!(kind, HTML);
         assert!(String::from_utf8_lossy(&viewer).contains("./assets/viewer-"));
         assert_eq!(
-            serve("/assets/viewer-DOAHIrmF.js", &lab).unwrap().1,
+            serve("/assets/viewer-DxU-fXlT.js", &lab).unwrap().1,
             JAVASCRIPT
         );
         assert!(serve("/../Cargo.toml", &lab).is_none());

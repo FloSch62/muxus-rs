@@ -22,4 +22,6 @@ pub mod view;
 pub use hooks::{SessionImportSource, SettingsHooks, set_settings_hooks};
 pub use prefs_model::{PrefsChanged, SettingsPrefs};
 pub use section::{SettingsSection, SettingsTarget};
-pub use view::{SettingsWindow, ShortcutsDialog, open_settings_window, open_shortcuts};
+pub use view::{
+    SettingsWindow, ShortcutsDialog, open_settings_window, open_shortcuts, show_settings_window,
+};

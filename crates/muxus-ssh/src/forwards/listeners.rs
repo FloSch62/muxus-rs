@@ -13,7 +13,7 @@ use tokio::task::AbortHandle;
 use super::socks::{self, SocksRequest};
 use crate::Problem;
 use crate::connection::ManagedConnection;
-use crate::connection::transport::ServerChannelSink;
+use crate::connection::transport::{ServerChannelSink, tunnel};
 
 /// All listeners bind 127.0.0.1 only — Muxus is a local single-user tool.
 const LOOPBACK: &str = "127.0.0.1";
@@ -78,7 +78,7 @@ pub(crate) async fn start_local(
 ) -> Result<(AbortHandle, u16), Problem> {
     let (listener, port) = listen(rule.bind_port).await?;
     let target = rule.clone();
-    let handle = serve(listener, rule, move |mut socket| {
+    let handle = serve(listener, rule, move |socket| {
         let conn = conn.clone();
         let target = target.clone();
         async move {
@@ -96,8 +96,7 @@ pub(crate) async fn start_local(
                 .await
             {
                 Ok(channel) => {
-                    let mut stream = channel.into_stream();
-                    let _ = tokio::io::copy_bidirectional(&mut socket, &mut stream).await;
+                    let _ = tunnel(channel.into_stream(), socket).await;
                 }
                 Err(err) => {
                     tracing::warn!(%err, forward = %target.id, "forwardOut failed");
@@ -138,8 +137,7 @@ pub(crate) async fn start_dynamic(
                         let _ = channel.close().await;
                         return;
                     }
-                    let mut stream = channel.into_stream();
-                    let _ = tokio::io::copy_bidirectional(&mut socket, &mut stream).await;
+                    let _ = tunnel(channel.into_stream(), socket).await;
                 }
                 Err(err) => {
                     tracing::debug!(%err, %host, port, "SOCKS connect through the forward failed");
@@ -177,10 +175,9 @@ impl ServerChannelSink for RemoteDispatch {
         };
         tokio::spawn(async move {
             match TcpStream::connect((host.as_str(), port)).await {
-                Ok(mut socket) => {
+                Ok(socket) => {
                     let _ = socket.set_nodelay(true);
-                    let mut stream = channel.into_stream();
-                    let _ = tokio::io::copy_bidirectional(&mut socket, &mut stream).await;
+                    let _ = tunnel(channel.into_stream(), socket).await;
                 }
                 Err(err) => {
                     tracing::debug!(

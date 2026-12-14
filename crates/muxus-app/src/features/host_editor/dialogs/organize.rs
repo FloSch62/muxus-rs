@@ -1,5 +1,5 @@
-//! "Organize host" (`HostOrganizationDialog.tsx`): display name, folder and
-//! color, without touching the connection.
+//! "Organize host" (`HostOrganizationDialog.tsx`): display name, folder,
+//! color and icon, without touching the connection.
 
 use std::rc::Rc;
 
@@ -20,9 +20,9 @@ use crate::features::host_editor::view::form::{self, Form};
 use crate::features::host_editor::widgets::inputs::{InputCache, Menus};
 use crate::features::host_editor::widgets::shell::{DIALOG_XS, form_dialog_frame};
 use crate::features::host_editor::widgets::visuals::host_color_picker;
+use crate::features::host_icons::{HostIconPicker, host_icon_name};
 use crate::hosts::managed::{ManagedHost, managed_host_address, managed_host_display_name};
 use crate::hosts::tree::folder_segments;
-use crate::sidebar::kind_icon::host_kind_icon_name;
 use muxus_ui::theme::Theme;
 use muxus_ui::widgets::Button;
 use muxus_ui::widgets::form_field::FormField;
@@ -43,6 +43,7 @@ pub struct OrganizeDialog {
     display_name: String,
     group: String,
     color: Option<String>,
+    icon: Option<String>,
     data: EditorData,
     busy: bool,
     inputs: InputCache,
@@ -69,7 +70,7 @@ impl Form for OrganizeDialog {
     }
 }
 
-/// Open "Organize & color…" for a host.
+/// Open "Organize, color & icon…" for a host.
 pub fn open_organize(
     window: &mut Window,
     cx: &mut App,
@@ -87,6 +88,7 @@ pub fn open_organize(
                 .unwrap_or_default(),
             group: metadata.and_then(|m| m.group.clone()).unwrap_or_default(),
             color: metadata.and_then(|m| m.color.clone()),
+            icon: metadata.and_then(|m| m.icon.clone()),
             host,
             data: EditorData::default(),
             busy: false,
@@ -124,6 +126,7 @@ impl OrganizeDialog {
             display_name: text_patch(&self.display_name),
             group: group_patch(&self.group),
             color: optional_patch(&self.color),
+            icon: optional_patch(&self.icon),
             ..OpenSshMetadataPatch::default()
         };
         let backend = self.backend.clone();
@@ -217,6 +220,16 @@ impl Render for OrganizeDialog {
                 });
             }),
         );
+        let entity = cx.entity().downgrade();
+        let icon_picker =
+            HostIconPicker::new("organize-icon", self.icon.as_deref(), move |icon, _, cx| {
+                let _ = entity.update(cx, |this, cx| {
+                    this.icon = icon;
+                    cx.notify();
+                });
+            })
+            .kind(self.host.kind())
+            .color(self.color.as_deref());
         let name = if self.display_name.trim().is_empty() {
             fallback.clone()
         } else {
@@ -245,7 +258,7 @@ impl Render for OrganizeDialog {
             .bg(p.sidebar)
             .when_accent(accent, theme.radius * 1.5)
             .child(icon(
-                host_kind_icon_name(self.host.kind()),
+                &host_icon_name(self.icon.as_deref(), self.host.kind()),
                 muxus_ui::icon::MEDIUM,
                 accent.unwrap_or(p.text.secondary),
             ))
@@ -261,7 +274,7 @@ impl Render for OrganizeDialog {
             .flex()
             .flex_col()
             .child(div().mb(Theme::spacing(2.5)).child(para(
-                "Display name, folder, and color are local to Muxus. Connection settings stay unchanged.",
+                "Display name, folder, color and icon are local to Muxus. Connection settings stay unchanged.",
                 body2(),
                 p.text.secondary,
             )))
@@ -278,6 +291,7 @@ impl Render for OrganizeDialog {
                     )
                     .child(folder)
                     .child(picker)
+                    .child(icon_picker)
                     .child(preview),
             );
         let entity = cx.entity().downgrade();

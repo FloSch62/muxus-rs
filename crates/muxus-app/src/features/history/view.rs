@@ -31,8 +31,10 @@ use muxus_ui::widgets::display::divider;
 use muxus_ui::widgets::list::{ListItemButton, list_item_text, pitch_correction};
 use muxus_ui::widgets::menu::{self, MenuItem};
 use muxus_ui::widgets::tooltip::AnchorBounds;
+use muxus_ui::widgets::typography::para;
 use muxus_ui::widgets::{Alert, Button, ButtonColor, Chip, IconButton, Select, Switch, TextField};
 
+use super::date_input::DateMask;
 use super::format::{
     MAX_PREVIEW_EVENTS, MAX_PREVIEW_MATCHES, SnippetPart, date_boundary, detail_subtitle,
     group_digits, list_secondary, match_caption, snippet_parts,
@@ -124,28 +126,6 @@ pub fn open_history(
 ) -> Entity<SessionHistoryDialog> {
     let query = initial_query.to_owned();
     cx.new(|cx| SessionHistoryDialog::new(backend, &query, initial_selected_id, window, cx))
-}
-
-/// A date input's value as Chrome shows it: `mm/dd/yyyy`.
-#[cfg(test)]
-fn date_display(value: &str) -> Option<String> {
-    let date = chrono::NaiveDate::parse_from_str(value, "%Y-%m-%d").ok()?;
-    Some(date.format("%m/%d/%Y").to_string())
-}
-
-/// Read what was typed into a date field (`mm/dd/yyyy` or `yyyy-mm-dd`) as
-/// the `yyyy-mm-dd` value a date input holds.
-fn parse_date_input(value: &str) -> String {
-    let value = js_trim(value);
-    if value.is_empty() {
-        return String::new();
-    }
-    for format in ["%m/%d/%Y", "%Y-%m-%d"] {
-        if let Ok(date) = chrono::NaiveDate::parse_from_str(value, format) {
-            return date.format("%Y-%m-%d").to_string();
-        }
-    }
-    String::new()
 }
 
 impl SessionHistoryDialog {
@@ -245,8 +225,8 @@ impl SessionHistoryDialog {
     }
 
     fn history_query(&self, cx: &App, cursor: Option<String>) -> SessionHistoryQuery {
-        let from = parse_date_input(&self.from_input.read(cx).value());
-        let to = parse_date_input(&self.to_input.read(cx).value());
+        let from = DateMask::system().parse(&self.from_input.read(cx).value());
+        let to = DateMask::system().parse(&self.to_input.read(cx).value());
         SessionHistoryQuery {
             query: (!self.query.is_empty()).then(|| self.query.clone()),
             profile_key: None,
@@ -648,7 +628,7 @@ fn mark(theme: &Theme, active: bool) -> HighlightStyle {
     }
 }
 
-/// A Chrome date input: its `mm/dd/yyyy` mask in the text color and the
+/// A Chrome date input: its locale's mask in the text color and the
 /// calendar glyph at its end.
 fn date_field(
     id: &'static str,
@@ -677,7 +657,7 @@ fn date_field(
         );
     TextField::new(id, input)
         .label(label)
-        .placeholder("mm/dd/yyyy")
+        .placeholder(DateMask::system().placeholder())
         .strong_placeholder()
         .end(glyph)
         .full_width()
@@ -756,7 +736,6 @@ impl SessionHistoryDialog {
             .id("history-list")
             .flex()
             .flex_col()
-            .flex_1()
             .min_h_0()
             .overflow_y_scroll()
             .track_scroll(&self.list_scroll);
@@ -1126,7 +1105,7 @@ impl Render for SessionHistoryDialog {
         let empty_line = |message: &str| {
             div()
                 .p(Theme::spacing(2.))
-                .child(text(message.to_owned(), t.body1, p.text.secondary))
+                .child(para(message.to_owned(), t.body1, p.text.secondary))
         };
         let mut left = div()
             .flex()
@@ -1312,17 +1291,4 @@ fn snippet_view(snippet: &str, theme: &Theme) -> impl IntoElement {
         .line_height(px(caption.line_height))
         .text_color(theme.palette.text.secondary)
         .child(StyledText::new(text).with_highlights(highlights))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn reads_typed_dates_like_a_date_input() {
-        assert_eq!(parse_date_input("07/25/2026"), "2026-07-25");
-        assert_eq!(parse_date_input("2026-07-25"), "2026-07-25");
-        assert_eq!(parse_date_input("07/25"), "");
-        assert_eq!(date_display("2026-07-25").as_deref(), Some("07/25/2026"));
-    }
 }

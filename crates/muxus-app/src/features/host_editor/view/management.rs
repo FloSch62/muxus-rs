@@ -19,6 +19,8 @@ use super::ssh::{row, stack};
 use crate::features::host_editor::logic::js::digits_only;
 use crate::features::host_editor::widgets::section::intro;
 use crate::features::host_editor::widgets::visuals::host_color_picker;
+use crate::features::host_icons::HostIconPicker;
+use crate::model::profile_kind_of;
 use muxus_ui::theme::Theme;
 use muxus_ui::widgets::Button;
 use muxus_ui::widgets::form_field::FormField;
@@ -149,6 +151,21 @@ impl HostEditor {
                     });
                 }),
             ))
+            .child({
+                let entity = cx.entity().downgrade();
+                HostIconPicker::new(
+                    "mgmt-icon",
+                    self.management.icon.as_deref(),
+                    move |icon, _, cx| {
+                        let _ = entity.update(cx, |this, cx| {
+                            this.management.icon = icon;
+                            this.changed(cx);
+                        });
+                    },
+                )
+                .kind(profile_kind_of(self.kind))
+                .color(self.management.color.as_deref())
+            })
             .child(para(
                 if gnmi {
                     "gNMI runs over gRPC, usually on port 57400 (SR Linux, Arista EOS) or 9339 (the IANA port). The session opens a workbench to browse, get, set and stream telemetry."

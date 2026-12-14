@@ -20,13 +20,13 @@ use muxus_ui::gpui_kit::{
 };
 use muxus_ui::icon::icon;
 use muxus_ui::label::label;
-use muxus_ui::theme::{ActiveTheme, Status, Theme, fonts};
+use muxus_ui::theme::{ActiveTheme, Status, Theme};
 use muxus_ui::widgets::{Alert, Button, ButtonColor, IconButton, Tooltip};
 
 use super::super::prefs_model::SettingsPrefs;
 use super::appearance::keybinding_overrides;
 use super::fields::field;
-use super::kit::{BODY2, CAPTION, snap};
+use super::kit::{BODY2, CAPTION, CHORD_FAMILY, chord_size, snap};
 use crate::keymap::bindings::{chords_are_default, command_chords, is_command_customized};
 use crate::keymap::chords::{
     IS_MAC, chord_from_event, chord_signature, chord_to_string, format_chord_string,
@@ -458,8 +458,8 @@ impl ShortcutsDialog {
                     .border_color(p.primary.main)
                     .child(
                         label("Press keys\u{2026}")
-                            .family(fonts::MONO)
-                            .size(11.)
+                            .family(CHORD_FAMILY)
+                            .size(chord_size(11.))
                             .weight(500.)
                             .line_height(16.5)
                             .color(p.primary.main),
@@ -592,8 +592,8 @@ fn chord_chip(
         .child(
             div().px(px(7.)).child(
                 label(text)
-                    .family(fonts::MONO)
-                    .size(11.)
+                    .family(CHORD_FAMILY)
+                    .size(chord_size(11.))
                     .weight(500.)
                     .line_height(16.5)
                     .color(ink)

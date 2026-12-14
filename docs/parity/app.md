@@ -29,7 +29,7 @@ Service store). To try it without touching the installed data, run it on the
 **development data folder**, `$XDG_CONFIG_HOME/Muxus-rs-development`:
 
 ```bash
-cd muxus-rs
+# from the repository root
 CARGO_TARGET_DIR=target-release cargo build --release -p muxus-app
 MUXUS_DEV=1 target-release/release/muxus          # release build on the development folder
 # or simply the debug build, which always uses the development folder:
@@ -132,7 +132,7 @@ keeps running (WAL included, automatic vault key copied, preferences copied).
 | Session history, log viewer, session import, forwarding panel, update notice | `SessionHistoryDialog`, `LogViewerDialog`, import dialogs, `ForwardingPanel`, `UpdateNotification` | done | top bar, launcher, settings hooks |
 | Tab menu, rename, overflow | `TabStrip.tsx` | done | every item of the client's menu (reconnect + tmux/screen, force reconnect, flags, multi-execution, logging, BREAK); rows scroll with arrows and the wheel |
 | Session logging controls | `TopBar.tsx`, `session-actions.ts` | done | start/stop, log to file (save dialog with the backend's suggestion), show, pause, input capture |
-| Open/move a tab in a new window, drag a tab out | `tab-transfer.ts`, `tab-drag.ts`, `electron/src/tab-detach.ts` | done | a move carries the live session over (checked end to end); a tab let go outside its window goes to the Muxus window under the pointer (where window positions are known: not on Wayland) or into a window of its own (`ui/tab_drag.rs`) |
+| Open/move a tab in a new window, drag a tab out | `tab-transfer.ts`, `tab-drag.ts`, `electron/src/tab-detach.ts` | done | a move keeps the tab's id and state and carries the live session over without redialing (checked end to end); a view tab moves as the view; a tab let go outside its window goes to the Muxus window under the pointer (where window positions are known: not on Wayland) or into a window of its own (`MainWindowLaunch::Transfer`, adopted into its active pane); the source closes its tab only once the other window has adopted it (`ui/tab_drag.rs`). Remote editors open on the tab are not asked about first (`confirmDiscardRemoteEditors`) |
 | Interface zoom | `applyInterfaceZoom` | done | Settings → Appearance "Interface scale" (80–150%), applied live to every window. `muxus_ui::zoom`: `px` scales CSS sizes, the rem follows, `layout_px`/`unzoom` convert values already in layout space, `window_px` keeps window geometry unscaled. Like Electron there is no chord for it; Ctrl+Shift+=/−/0 zoom the terminal font |
 | Secondary windows (settings, SFTP) | `BrowserWindow` frame | done | client decorations with the window controls on every window (`app_window_options`); the close button runs the window's close hooks (`on_close_request`) |
 | Keyboard shortcuts | `keymap/*` | done | every command id of the client is handled |
@@ -171,7 +171,8 @@ run is under "Final verification"; `terminal-perf.md` has the history.
   and management scenes (0.01–0.09%, clocks and timestamps). Three changed
   for the better: the dark management review dialog (its baseline caught an
   empty desktop) and the raw JSON editor, light and dark (see
-  `management-ui.md`). `hack/app-shots.sh`:
+  `management-ui.md`). `hack/app-shots.sh` (Linux, pre-0.16 screenshots; the 0.16 figures
+  are in `v0.16.6.md`):
   overview 1.82% / 1.71% against the docs screenshots (1.71% / 1.72%
   before); panes 6.08% / 5.97%, as the July reference predates the current
   demo catalog and the status bar; the unmaximized window edge check passes

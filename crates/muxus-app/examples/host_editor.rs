@@ -81,7 +81,8 @@ async fn seed_password_manager(backend: &muxus_session::Backend, unlocked: bool)
     let entries = backend
         .password_manager_entries(&source.id, false)
         .await
-        .expect("list the entries");
+        .expect("list the entries")
+        .entries;
     let entry = entries
         .iter()
         .find(|entry| entry.title == "web1")

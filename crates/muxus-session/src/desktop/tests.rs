@@ -319,6 +319,9 @@ fn certificate_der() -> CertificateDer<'static> {
     CertificateDer::from_pem_slice(TEST_CERTIFICATE.as_bytes()).unwrap()
 }
 
+// rustls deprecated its ring provider for lacking post-quantum key exchange; Muxus keeps
+// ring for TLS.
+#[allow(deprecated)]
 fn tls_acceptor() -> TlsAcceptor {
     let key = PrivateKeyDer::from_pem_slice(TEST_KEY.as_bytes()).unwrap();
     let config = rustls::ServerConfig::builder_with_provider(Arc::new(
@@ -988,6 +991,7 @@ async fn linked_vnc_host(sandbox: &Sandbox, port: u16) -> (String, serde_json::V
         .password_manager_entries(&source.id, false)
         .await
         .unwrap()
+        .entries
         .into_iter()
         .find(|entry| entry.title == "web1")
         .unwrap();

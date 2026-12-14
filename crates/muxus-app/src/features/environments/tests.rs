@@ -1,10 +1,13 @@
-//! `tests/unit/client/environments.test.ts` and `environment-hosts.test.ts`.
+//! `tests/unit/client/environments.test.ts`, `environment-hosts.test.ts` and
+//! `listening-ports.test.ts`.
 
+use muxus_core::api::{ForwardInfo, ForwardLifecycle, ForwardOrigin, ForwardStatus, ForwardType};
 use muxus_core::environments::{
-    ContainerInfo, ContainerRuntime, ContainerRuntimeEnvironment, ContainerlabEnvironment,
-    ContainerlabLab, ContainerlabLabels, ContainerlabNode, EnvironmentTarget, HostEnvironment,
-    KubernetesEnvironment, KubernetesOwner, KubernetesPod, LibvirtDomain, LibvirtEnvironment,
-    LibvirtUri, ProxmoxEnvironment, ProxmoxGuest, ProxmoxGuestType,
+    ContainerInfo, ContainerPort, ContainerRuntime, ContainerRuntimeEnvironment,
+    ContainerlabEnvironment, ContainerlabLab, ContainerlabLabels, ContainerlabNode,
+    EnvironmentTarget, HostEnvironment, KubernetesEnvironment, KubernetesOwner, KubernetesPod,
+    LibvirtDomain, LibvirtEnvironment, LibvirtUri, ListeningPort, ProxmoxEnvironment, ProxmoxGuest,
+    ProxmoxGuestType,
 };
 use muxus_store::prefs::state::NewSshHostStorage;
 use serde_json::json;
@@ -219,6 +222,7 @@ fn container(id: &str, name: &str, state: &str, lab: Option<&str>) -> ContainerI
             kind: "nokia_srlinux".into(),
             topology_file: None,
             owner: None,
+            internal: None,
         }),
     }
 }
@@ -233,6 +237,18 @@ fn counts_what_runs_leaving_lab_nodes_to_their_lab() {
                 container("1", "web", "running", None),
                 container("2", "old", "exited", None),
                 container("3", "clab-x-n1", "running", Some("x")),
+                // Containerlab's own helper for that node: counted nowhere.
+                ContainerInfo {
+                    containerlab: Some(ContainerlabLabels {
+                        lab: "x".into(),
+                        node: "n1-netns".into(),
+                        kind: "nokia_srlinux".into(),
+                        topology_file: None,
+                        owner: None,
+                        internal: Some(true),
+                    }),
+                    ..container("4", "clab-x-n1-netns", "running", None)
+                },
             ],
         }),
         HostEnvironment::Containerlab(ContainerlabEnvironment {
@@ -242,6 +258,7 @@ fn counts_what_runs_leaving_lab_nodes_to_their_lab() {
                 topology_file: None,
                 owner: None,
                 nodes: Vec::new(),
+                helpers: Some(1),
             }],
         }),
         HostEnvironment::Kubernetes(KubernetesEnvironment {
@@ -367,6 +384,7 @@ fn opens_network_os_lab_nodes_with_ssh_and_linux_nodes_with_exec() {
             node("leaf1", "nokia_srlinux", "172.20.20.4"),
             node("client1", "linux", "172.20.20.7"),
         ],
+        helpers: None,
     };
     let local = EnvironmentHost::local();
     assert_eq!(
@@ -830,4 +848,287 @@ fn offers_the_refresh_intervals_of_settings() {
             "Every 5 minutes",
         ]
     );
+}
+
+#[test]
+fn says_how_many_helper_containers_a_lab_hides() {
+    assert_eq!(lab_helpers_hint(None), None);
+    assert_eq!(lab_helpers_hint(Some(0)), None);
+    assert_eq!(
+        lab_helpers_hint(Some(1)).as_deref(),
+        Some("1 container, not listed")
+    );
+    assert_eq!(
+        lab_helpers_hint(Some(5)).as_deref(),
+        Some("5 containers, not listed")
+    );
+}
+
+// `tests/unit/client/listening-ports.test.ts`; where a forward connects to is in
+// `muxus_core::environments`.
+
+fn listening(port: u16, addresses: &[&str], process: Option<&str>) -> ListeningPort {
+    ListeningPort {
+        port,
+        addresses: addresses.iter().map(|a| (*a).to_string()).collect(),
+        process: process.map(Into::into),
+        pid: None,
+    }
+}
+
+#[test]
+fn words_who_can_reach_a_port() {
+    assert_eq!(
+        port_reach(&listening(5432, &["127.0.0.1"], None)),
+        "this host only"
+    );
+    assert_eq!(
+        port_reach(&listening(22, &["0.0.0.0", "::"], None)),
+        "all addresses"
+    );
+    assert_eq!(port_reach(&listening(80, &["*"], None)), "all addresses");
+    assert_eq!(
+        port_reach(&listening(9100, &["10.0.0.4", "10.0.1.4"], None)),
+        "10.0.0.4, 10.0.1.4"
+    );
+}
+
+#[test]
+fn filters_ports_by_number_program_and_address() {
+    let nginx = listening(8080, &["10.0.0.4"], Some("nginx"));
+    assert!(port_matches(&nginx, "", None));
+    assert!(port_matches(&nginx, "80", None));
+    assert!(port_matches(&nginx, "ngi", None));
+    assert!(port_matches(&nginx, "10.0", None));
+    assert!(!port_matches(&nginx, "postgres", None));
+}
+
+#[test]
+fn counts_what_a_filter_leaves() {
+    assert_eq!(port_count_label(1, 1), "1 port");
+    assert_eq!(port_count_label(14, 14), "14 ports");
+    assert_eq!(port_count_label(2, 14), "2 of 14 ports");
+}
+
+fn forward() -> ForwardInfo {
+    ForwardInfo {
+        id: "f1".into(),
+        conn_id: "c1".into(),
+        kind: ForwardType::Local,
+        bind_port: 8080,
+        target_host: Some("127.0.0.1".into()),
+        target_port: Some(8080),
+        origin: ForwardOrigin::Manual,
+        lifecycle: ForwardLifecycle::Session,
+        status: ForwardStatus::Active,
+        error: None,
+        tunnel_id: None,
+    }
+}
+
+#[test]
+fn matches_a_running_local_forward_to_the_same_place_on_the_same_connection() {
+    let nginx = listening(8080, &["0.0.0.0"], Some("nginx"));
+    let forwards = [forward()];
+    assert_eq!(
+        forward_for_port(&forwards, Some("c1"), &nginx).map(|f| f.id.as_str()),
+        Some("f1")
+    );
+}
+
+#[test]
+fn ignores_forwards_of_other_connections_kinds_targets_and_states() {
+    let nginx = listening(8080, &["0.0.0.0"], Some("nginx"));
+    let none = |forward: ForwardInfo, conn_id: Option<&str>| {
+        forward_for_port(&[forward], conn_id, &nginx).is_none()
+    };
+    assert!(none(
+        ForwardInfo {
+            conn_id: "c2".into(),
+            ..forward()
+        },
+        Some("c1")
+    ));
+    assert!(none(
+        ForwardInfo {
+            kind: ForwardType::Remote,
+            ..forward()
+        },
+        Some("c1")
+    ));
+    assert!(none(
+        ForwardInfo {
+            target_port: Some(9090),
+            ..forward()
+        },
+        Some("c1")
+    ));
+    assert!(none(
+        ForwardInfo {
+            target_host: Some("10.0.0.4".into()),
+            ..forward()
+        },
+        Some("c1")
+    ));
+    assert!(none(
+        ForwardInfo {
+            status: ForwardStatus::Reconnecting,
+            ..forward()
+        },
+        Some("c1")
+    ));
+    assert!(none(forward(), None));
+}
+
+fn published(host: Option<(&str, u16)>, container_port: u16, protocol: &str) -> ContainerPort {
+    ContainerPort {
+        host_ip: host.map(|(ip, _)| ip.into()),
+        host_port: host.map(|(_, port)| port),
+        container_port,
+        protocol: protocol.into(),
+    }
+}
+
+/// A lab host: its Grafana and Prometheus are lab nodes, the registry a plain container.
+fn lab_host() -> Vec<HostEnvironment> {
+    let node = |lab: &str, node: &str| ContainerlabLabels {
+        lab: lab.into(),
+        node: node.into(),
+        kind: "linux".into(),
+        topology_file: None,
+        owner: None,
+        internal: None,
+    };
+    vec![
+        HostEnvironment::Containers(ContainerRuntimeEnvironment {
+            runtime: ContainerRuntime::Docker,
+            version: None,
+            containers: vec![
+                ContainerInfo {
+                    id: "be691ece964b".into(),
+                    name: "grafana".into(),
+                    image: "grafana/grafana:13.0.1".into(),
+                    state: "running".into(),
+                    status: "Up 12 days".into(),
+                    ports: vec![published(Some(("0.0.0.0", 3000)), 3000, "tcp")],
+                    compose_project: None,
+                    containerlab: Some(node("st", "grafana")),
+                },
+                ContainerInfo {
+                    id: "e1f43460da1a".into(),
+                    name: "client2".into(),
+                    image: "ghcr.io/srl-labs/network-multitool".into(),
+                    state: "running".into(),
+                    status: "Up 12 days".into(),
+                    // Exposed by the image, published nowhere.
+                    ports: vec![published(None, 22, "tcp"), published(None, 80, "tcp")],
+                    compose_project: None,
+                    containerlab: Some(node("st", "client2")),
+                },
+                ContainerInfo {
+                    id: "0123456789ab".into(),
+                    name: "registry".into(),
+                    image: "registry:2".into(),
+                    state: "running".into(),
+                    status: "Up 2 hours".into(),
+                    ports: vec![
+                        published(Some(("127.0.0.1", 5000)), 5000, "tcp"),
+                        published(Some(("0.0.0.0", 5353)), 53, "udp"),
+                    ],
+                    compose_project: None,
+                    containerlab: None,
+                },
+            ],
+        }),
+        HostEnvironment::Containerlab(ContainerlabEnvironment { labs: Vec::new() }),
+    ]
+}
+
+#[test]
+fn finds_the_published_tcp_ports_of_one_container_lab_node_or_not() {
+    let environments = lab_host();
+    assert_eq!(
+        published_container_ports(&environments, ContainerRuntime::Docker, "grafana"),
+        vec![published(Some(("0.0.0.0", 3000)), 3000, "tcp")]
+    );
+    assert_eq!(
+        published_container_ports(&environments, ContainerRuntime::Docker, "client2"),
+        Vec::new()
+    );
+    assert_eq!(
+        published_container_ports(&environments, ContainerRuntime::Docker, "registry").len(),
+        1
+    );
+    assert_eq!(
+        published_container_ports(&environments, ContainerRuntime::Podman, "grafana"),
+        Vec::new()
+    );
+    assert_eq!(
+        published_container_ports(&environments, ContainerRuntime::Docker, "missing"),
+        Vec::new()
+    );
+}
+
+#[test]
+fn names_the_container_behind_a_host_port_with_its_lab() {
+    let publishers = port_publishers(&lab_host());
+    assert_eq!(publishers.keys().copied().collect::<Vec<_>>(), [3000, 5000]);
+    assert_eq!(
+        publishers.get(&3000),
+        Some(&PortPublisher {
+            container: "grafana".into(),
+            runtime: ContainerRuntime::Docker,
+            container_port: 3000,
+            host_ip: Some("0.0.0.0".into()),
+            lab: Some("st".into()),
+        })
+    );
+    let registry = publishers.get(&5000).expect("registry");
+    assert_eq!(registry.container, "registry");
+    assert_eq!(registry.host_ip.as_deref(), Some("127.0.0.1"));
+    assert_eq!(registry.lab, None);
+}
+
+#[test]
+fn lets_the_filter_find_a_port_by_its_container_which_the_host_only_knows_as_docker_proxy() {
+    let proxied = listening(3000, &["0.0.0.0", "::"], Some("docker-proxy"));
+    assert!(!port_matches(&proxied, "graf", None));
+    assert!(port_matches(&proxied, "graf", Some("grafana")));
+    assert!(port_matches(&proxied, "docker", Some("grafana")));
+}
+
+#[test]
+fn adds_published_ports_nothing_listens_on_as_on_an_engine_without_its_userland_proxy() {
+    let publishers = port_publishers(&lab_host());
+    let ports = [
+        listening(22, &["0.0.0.0"], Some("sshd")),
+        listening(3000, &["0.0.0.0"], Some("docker-proxy")),
+        listening(9100, &["*"], Some("node_exporter")),
+    ];
+    assert_eq!(
+        with_published_ports(&ports, &publishers),
+        vec![
+            listening(22, &["0.0.0.0"], Some("sshd")),
+            listening(3000, &["0.0.0.0"], Some("docker-proxy")),
+            // Published on loopback only, so the forward goes to loopback.
+            listening(5000, &["127.0.0.1"], None),
+            listening(9100, &["*"], Some("node_exporter")),
+        ]
+    );
+    assert_eq!(
+        with_published_ports(&ports, &Default::default()),
+        ports.to_vec()
+    );
+}
+
+/// `TreeLine`'s title (`flex-shrink: 1`) gives up a sliver whenever the detail
+/// (`flex-shrink: 100`) is cut, so Chrome ends it in an ellipsis too.
+#[test]
+fn a_line_shares_its_overflow_as_css_shrinks_the_title_and_detail() {
+    use super::tree::shrink_shares;
+    assert_eq!(shrink_shares(260., 90., 150.), None);
+    let (title, detail) = shrink_shares(230., 90., 150.).unwrap();
+    assert!(title < 90. && title > 89.9, "{title}");
+    assert!((title + detail - 230.).abs() < 1e-3);
+    assert_eq!(shrink_shares(50., 90., 10.), Some((50., 0.)));
 }

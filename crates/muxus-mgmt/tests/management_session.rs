@@ -818,6 +818,9 @@ async fn waits_for_the_connection_before_running_requests() {
 }
 
 /// A gNMI target behind TLS with a self-signed certificate for `localhost`.
+// rustls deprecated its ring provider for lacking post-quantum key exchange; Muxus keeps
+// ring for TLS.
+#[allow(deprecated)]
 async fn tls_target() -> u16 {
     use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
     let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();

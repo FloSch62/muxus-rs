@@ -9,10 +9,8 @@ use muxus_ui::gpui_kit::{
     AnyElement, Context, Div, InteractiveElement, IntoElement, ParentElement, Styled, Window, div,
     px,
 };
-use muxus_ui::icon::SMALL;
 use muxus_ui::label::label;
 use muxus_ui::theme::{ActiveTheme, layout};
-use muxus_ui::widgets::display::badge;
 use muxus_ui::widgets::menu::{self, MenuItem};
 use muxus_ui::widgets::{Button, ButtonColor, IconButton};
 
@@ -31,6 +29,22 @@ pub fn with_chord(label: &str, command: &str) -> String {
 }
 
 impl AppShell {
+    /// `updateActiveWorkspace` in `workspace-persistence.ts`: a saved workspace names the
+    /// window, an unsaved one leaves it "Muxus".
+    fn sync_window_title(&self, window: &mut Window, cx: &Context<Self>) {
+        let state = self
+            .workspaces
+            .as_ref()
+            .map(|workspaces| workspaces.read(cx).state());
+        let title = match state {
+            Some(state) if state.active_id.is_some() => format!("{} — Muxus", state.active_name),
+            _ => "Muxus".to_string(),
+        };
+        if window.window_title() != title {
+            window.set_window_title(&title);
+        }
+    }
+
     pub fn render_top_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let theme = *cx.theme();
         let p = theme.palette;
@@ -41,15 +55,12 @@ impl AppShell {
         };
         // The traffic lights stay centered in the bar, focus mode's shorter one included.
         muxus_ui::widgets::window_frame::place_traffic_lights(window, height);
-        let active_tab = self.tabs.active_tab().cloned();
-        let ssh_ready = active_tab
-            .as_ref()
-            .is_some_and(|tab| tab.conn_id.is_some() && tab.sftp_available != Some(false));
-        let terminal_ready = active_tab.as_ref().is_some_and(|tab| tab.profile.is_some());
-        // With the file browser docked in it, the sidebar is more than the hosts.
-        let sidebar_name = "hosts";
+        self.sync_window_title(window, cx);
+        let terminal_ready = self
+            .tabs
+            .active_tab()
+            .is_some_and(|tab| tab.profile.is_some());
         let collapsed = self.prefs.sidebar_collapsed;
-        let mode = self.prefs.theme_mode;
 
         let bar = div()
             .id("top-bar")
@@ -58,7 +69,7 @@ impl AppShell {
             .items_center()
             .gap(px(12.))
             .h(px(height))
-            .pl(px(traffic_light_inset(window).unwrap_or(16.)))
+            .pl(muxus_ui::zoom::window_px(traffic_light_inset(window).unwrap_or(0.)) + px(16.))
             .pr(px(16.));
         let mut bar = title_bar(bar);
 
@@ -70,10 +81,11 @@ impl AppShell {
                     div().mr(px(4.)).child(
                         IconButton::new("toggle-sidebar", "Menu")
                             .tooltip(with_chord(
-                                &format!(
-                                    "{} {sidebar_name}",
-                                    if collapsed { "Show" } else { "Hide" }
-                                ),
+                                if collapsed {
+                                    "Show sidebar"
+                                } else {
+                                    "Hide sidebar"
+                                },
                                 "app.sidebar",
                             ))
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -129,54 +141,6 @@ impl AppShell {
                             this.open_command_buttons(window, cx);
                         })),
                 );
-            if ssh_ready {
-                let shown = active_tab
-                    .as_ref()
-                    .is_some_and(|tab| self.file_browser_shown(&tab.id));
-                let tab_id = active_tab.as_ref().map(|tab| tab.id.clone());
-                bar = bar.child(
-                    IconButton::new("file-browser", "FolderOutlined")
-                        .tooltip(if shown {
-                            "Hide file browser"
-                        } else {
-                            "Show file browser (SFTP)"
-                        })
-                        .color(if shown {
-                            ButtonColor::Primary
-                        } else {
-                            ButtonColor::Default
-                        })
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if let Some(id) = &tab_id {
-                                this.toggle_file_browser(id, cx);
-                            }
-                        })),
-                );
-            }
-            bar = bar.children(self.environments_control(cx));
-            let forwarding_open = self.features.forwarding_open;
-            let summary = self.forwards;
-            let mut forwarding = IconButton::new("forwarding", "SwapHorizOutlined")
-                .tooltip(summary.tooltip())
-                .color(if forwarding_open {
-                    ButtonColor::Primary
-                } else {
-                    ButtonColor::Default
-                })
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.set_forwarding_open(!forwarding_open, cx);
-                }));
-            // MUI hides a badge whose content is 0; it turns amber while a forward is
-            // interrupted.
-            if summary.total > 0 {
-                let (fill, ink) = if summary.warns() {
-                    (p.warning.main, p.warning.contrast_text)
-                } else {
-                    (p.success.main, p.success.contrast_text)
-                };
-                forwarding = forwarding.badge(badge(summary.total.min(99), fill, ink, 5., SMALL));
-            }
-            bar = bar.child(forwarding);
             if terminal_ready {
                 bar = bar.child(
                     IconButton::new("terminal-actions", "Terminal")
@@ -192,39 +156,6 @@ impl AppShell {
                         )),
                 );
             }
-            bar = bar
-                .child(
-                    IconButton::new("history", "HistoryOutlined")
-                        .tooltip("Session history")
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.open_history("", None, window, cx);
-                        })),
-                )
-                .child(
-                    IconButton::new("appearance", theme_mode_icon(mode))
-                        .tooltip(format!("Appearance: {}", theme_mode_label(mode)))
-                        .track_bounds(&self.anchors.appearance)
-                        .on_click(cx.listener(
-                            |this, event: &muxus_ui::gpui_kit::ClickEvent, _, cx| {
-                                let position = menu::below(&this.anchors.appearance)
-                                    .unwrap_or_else(|| event.mouse_position().unwrap_or_default());
-                                this.menu = Some(ShellMenu::Appearance { position });
-                                cx.notify();
-                            },
-                        )),
-                )
-                .child(
-                    IconButton::new("shortcuts", "KeyboardOutlined")
-                        .tooltip("Keyboard shortcuts")
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.open_shortcuts(window, cx);
-                        })),
-                )
-                .child(
-                    IconButton::new("settings", "SettingsOutlined")
-                        .tooltip("Settings")
-                        .on_click(cx.listener(|this, _, _, cx| this.open_settings(None, cx))),
-                );
         }
         bar = bar.child(
             IconButton::new(
@@ -268,8 +199,6 @@ impl AppShell {
             .flex_none()
             .bg(p.sidebar)
             .rounded_t(px(radius))
-            .border_b_1()
-            .border_color(p.divider)
             .child(bar)
             .into_any_element()
     }
@@ -287,6 +216,12 @@ impl AppShell {
         };
         let (position, content): (_, Div) = match menu {
             ShellMenu::Appearance { position } => {
+                // Just past the rail's edge, level with the item it belongs to.
+                let corner = if self.prefs.sidebar_position == crate::ui::prefs::Side::Right {
+                    muxus_ui::gpui_kit::Anchor::RightCenter
+                } else {
+                    muxus_ui::gpui_kit::Anchor::LeftCenter
+                };
                 let current = self.prefs.theme_mode;
                 let mut paper = menu::paper(&theme);
                 for mode in THEME_MODE_OPTIONS {
@@ -305,7 +240,7 @@ impl AppShell {
                         )),
                     );
                 }
-                (position, paper)
+                return menu::popup_at(position, corner, dismiss, paper).into_any_element();
             }
             ShellMenu::TerminalActions { position } => (position, self.terminal_actions_menu(cx)),
             ShellMenu::Terminal {
@@ -315,6 +250,7 @@ impl AppShell {
             } => (position, self.terminal_menu(&tab_id, &selection, cx)),
             ShellMenu::Tab { tab_id, position } => (position, self.tab_menu(&tab_id, window, cx)),
             ShellMenu::Pane { pane_id, position } => (position, self.pane_menu(&pane_id, cx)),
+            ShellMenu::Layout { position } => (position, self.layout_menu(cx)),
             ShellMenu::AllTabs { pane_id, position } => {
                 (position, self.all_tabs_menu(&pane_id, window, cx))
             }

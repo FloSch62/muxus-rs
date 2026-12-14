@@ -162,7 +162,6 @@ impl Render for ActionBar {
             .gap(Theme::spacing(0.75))
             .px(Theme::spacing(1.))
             .bg(p.sidebar)
-            .border_color(p.divider)
             .on_mouse_down(MouseButton::Right, {
                 let weak = weak.clone();
                 move |event, _, cx| {
@@ -172,11 +171,6 @@ impl Render for ActionBar {
                     });
                 }
             });
-        bar = if at_bottom {
-            bar.border_t_1()
-        } else {
-            bar.border_b_1()
-        };
 
         if active.grouped() {
             let shown = active

@@ -17,12 +17,13 @@ use muxus_app::features::notices::tab_strip::{
     SLIDE_SETTLE, ScreenRect, TabSlides, point_inside_any_window, reveal_offset,
     should_detach_tab_drag,
 };
-use muxus_app::state::tabs::{Edge, TabPatch, TerminalTab};
+use muxus_app::state::tabs::{Edge, TabStatus, TerminalTab};
 use muxus_app::state::workspace_layout::flatten_pane_layout;
 use muxus_ui::gpui_kit::{
     AnyElement, Bounds, Context, DispatchPhase, Entity, IntoElement, MouseButton, MouseUpEvent,
     Pixels, Point, ScrollHandle, Styled, Window, canvas, point, px,
 };
+use muxus_ui::theme::Status;
 
 use crate::ui::shell::AppShell;
 
@@ -332,77 +333,94 @@ impl AppShell {
         };
         match window_under_pointer(position, window, cx) {
             Some((target, local)) => self.move_tab_to_window(&tab, &target, local, cx),
-            None => self.detach_tab(&tab, cx),
+            None => self.move_tab_to_new_window(&tab, cx),
         }
     }
 
-    /// A tab dragged out of the window: a window of its own, the live session moving along.
-    fn detach_tab(&mut self, tab: &TerminalTab, cx: &mut Context<Self>) {
-        if tab.profile.is_some() {
-            self.open_tab_in_new_window(tab, true, cx);
-        } else {
-            crate::ui::open_main_window(crate::ui::MainWindowLaunch::Blank, cx);
+    /// `moveTabToNewWindow` / `detachTabToNewWindow`: the tab moves into a window of its
+    /// own under its own id, a view as the view and a live session without redialing. It
+    /// leaves this window only once the new one has adopted it; otherwise its session
+    /// comes back here.
+    pub fn move_tab_to_new_window(&mut self, tab: &TerminalTab, cx: &mut Context<Self>) {
+        // The new window renders, and so starts the tab's terminal, while it opens: the
+        // session has to travel with the launch.
+        let transfer = self.detach_terminal(&tab.id, cx);
+        let opened = crate::ui::open_main_window_shell(
+            crate::ui::MainWindowLaunch::Transfer {
+                tab: Box::new(tab.clone()),
+                transfer: transfer.clone(),
+            },
+            cx,
+        );
+        let adopted = opened.is_some_and(|shell| shell.read(cx).tabs.tab(&tab.id).is_some());
+        if adopted {
             self.tabs.close(&tab.id);
             self.tabs_changed(cx);
+        } else if let Some(transfer) = transfer {
+            self.transfers.insert(tab.id.clone(), transfer);
+            cx.notify();
         }
     }
 
     /// A tab let go over another Muxus window: it moves there (`receiveTabTransfer`),
-    /// the live session along with it.
-    fn move_tab_to_window(
+    /// the live session along with it. A window that turns it away leaves it here.
+    pub(super) fn move_tab_to_window(
         &mut self,
         tab: &TerminalTab,
         target: &Entity<AppShell>,
         position: Point<Pixels>,
         cx: &mut Context<Self>,
     ) {
-        let transfer = self.detach_terminal(&tab.id, cx);
+        // The same test `detach_terminal` makes: the session is only let go of once the
+        // other window has taken the tab.
+        let live = tab.terminal_id.is_some() && self.terminals.contains_key(&tab.id);
         let moved = tab.clone();
-        target.update(cx, |shell, cx| {
-            shell.adopt_tab(moved, transfer, position, cx)
+        let adopted = target.update(cx, |shell, cx| {
+            shell.adopt_tab(moved, live, Some(position), cx)
         });
-        self.tabs.close(&tab.id);
-        self.tabs_changed(cx);
+        if adopted {
+            if let Some(transfer) = self.detach_terminal(&tab.id, cx) {
+                target.update(cx, |shell, _| {
+                    shell.transfers.insert(tab.id.clone(), transfer);
+                });
+            }
+            self.tabs.close(&tab.id);
+            self.tabs_changed(cx);
+        }
         if let Some(handle) = target.read(cx).window_handle {
             let _ = handle.update(cx, |_, window, _| window.activate_window());
         }
     }
 
-    /// `adoptTransferredTab`: a tab from another window, placed where it was let
-    /// go (beside the tab under `position`, else at the end of the strip or the
-    /// pane under it, else the active pane), active.
+    /// `adoptTransferredTab`: a tab from another window, under its own id, placed where
+    /// it was let go (beside the tab under `position`, else at the end of the strip or
+    /// the pane under it, else the active pane; without `position`, the active pane),
+    /// active. A view this window already shows comes to the front instead. `live`: its session follows into `transfers`.
+    /// False, with a warning, when this window already has a tab with its id.
     pub fn adopt_tab(
         &mut self,
         tab: TerminalTab,
-        transfer: Option<(String, String)>,
-        position: Point<Pixels>,
+        live: bool,
+        position: Option<Point<Pixels>>,
         cx: &mut Context<Self>,
-    ) {
-        let id = match tab.profile.clone() {
-            Some(profile) => self.tabs.open(profile, tab.title.clone()),
-            None => self.tabs.open_empty(),
-        };
-        if let Some(transfer) = transfer {
-            self.transfers.insert(id.clone(), transfer);
-        }
-        self.tabs.update(
-            &id,
-            TabPatch {
-                title: Some(tab.title.clone()),
-                color: Some(tab.color.clone()),
-                ..Default::default()
-            },
-        );
-        if tab.pinned {
-            self.tabs.set_pinned(&id, true);
-        }
-        let (pane, target, edge) = self.drop_place(position);
-        if let Some(pane) = pane {
+    ) -> bool {
+        let (pane, target, edge) = position
+            .map(|position| self.drop_place(position))
+            .unwrap_or((None, None, Edge::After));
+        let pane = pane.unwrap_or_else(|| self.tabs.active_pane_id.clone());
+        let adopted =
             self.tabs
-                .move_tab_to_pane(&id, &pane, target.as_deref(), edge);
+                .adopt_transferred(transferred_tab(tab, live), &pane, target.as_deref(), edge);
+        if adopted {
+            self.tabs_changed(cx);
+        } else {
+            self.show_toast(
+                Status::Warning,
+                "A tab with the same identity already exists in this window.",
+                cx,
+            );
         }
-        self.tabs.activate(&id);
-        self.tabs_changed(cx);
+        adopted
     }
 
     /// The pane, and the tab beside which, a tab let go at `position` lands.
@@ -438,6 +456,21 @@ impl AppShell {
         }
         (None, None, Edge::After)
     }
+}
+
+/// The tab as it arrives from another window (`receiveTabTransfer`): a live session
+/// attaches, a session still on its way dials again, and an ended one waits for a
+/// key press under its stored output.
+fn transferred_tab(mut tab: TerminalTab, live: bool) -> TerminalTab {
+    // The session itself moves in the shell's `transfers`, not on the tab.
+    tab.transfer_id = None;
+    if tab.profile.is_some() {
+        // A live session brings its buffer along; replaying the stored one too would
+        // print it twice.
+        tab.restored = !live;
+        tab.connect_on_mount = live || tab.status != TabStatus::Closed;
+    }
+    tab
 }
 
 /// The other Muxus window under a pointer at `position` in `window`, and the
@@ -481,7 +514,86 @@ fn window_under_pointer(
 
 #[cfg(test)]
 mod tests {
-    use super::tab_width;
+    use muxus_app::model::ssh_profile;
+    use muxus_app::state::tabs::{Edge, IdGen, TabStatus, TabView, TabsState};
+
+    use super::{tab_width, transferred_tab};
+
+    fn window_with_session() -> (TabsState, String) {
+        let mut tabs = TabsState::new(IdGen::sequential());
+        let id = tabs.open(ssh_profile("box"), "box");
+        (tabs, id)
+    }
+
+    /// `receiveTabTransfer`: the tab keeps its identity, flag, pin and noted paste; a live
+    /// session attaches without replaying its stored output over the buffer it brings.
+    #[test]
+    fn a_live_session_arrives_under_its_own_id_and_attaches() {
+        let (source, id) = window_with_session();
+        let mut tab = source.tab(&id).unwrap().clone();
+        tab.status = TabStatus::Connected;
+        tab.terminal_id = Some("term-1".into());
+        tab.connect_on_mount = false;
+        tab.restored = true;
+        tab.transfer_id = Some("stale".into());
+        tab.color = Some("red".into());
+        tab.pinned = true;
+        tab.paste_stop_noted = Some(7);
+
+        let arrived = transferred_tab(tab.clone(), true);
+        assert_eq!(arrived.id, tab.id);
+        assert_eq!(arrived.terminal_id.as_deref(), Some("term-1"));
+        assert!(arrived.connect_on_mount && !arrived.restored);
+        assert_eq!(arrived.transfer_id, None);
+        assert_eq!(arrived.color.as_deref(), Some("red"));
+        assert!(arrived.pinned);
+        assert_eq!(arrived.paste_stop_noted, Some(7));
+    }
+
+    #[test]
+    fn an_ended_session_arrives_under_its_stored_output_without_dialing() {
+        let (source, id) = window_with_session();
+        let mut tab = source.tab(&id).unwrap().clone();
+        tab.status = TabStatus::Closed;
+        tab.connect_on_mount = false;
+        let arrived = transferred_tab(tab, false);
+        assert!(arrived.restored && !arrived.connect_on_mount);
+
+        let mut dialing = source.tab(&id).unwrap().clone();
+        dialing.status = TabStatus::Connecting;
+        assert!(transferred_tab(dialing, false).connect_on_mount);
+    }
+
+    /// The window keeps one of each view: a hosts tab from another window brings the one
+    /// already here to the front, and a monitor tab arrives as the monitor, not a chooser.
+    #[test]
+    fn views_from_another_window_follow_the_one_per_window_rule() {
+        let mut source = TabsState::new(IdGen::sequential());
+        let hosts = source.open_hosts();
+        let monitor = source.open_monitor();
+        let mut target = TabsState::with_pane("pane-target", IdGen::timestamped());
+        let here = target.open_hosts();
+        target.open_empty();
+
+        let moved = transferred_tab(source.tab(&hosts).unwrap().clone(), false);
+        assert!(target.adopt_transferred(moved, "pane-target", None, Edge::After));
+        assert_eq!(target.active_id.as_deref(), Some(here.as_str()));
+        assert_eq!(
+            target
+                .tabs
+                .iter()
+                .filter(|tab| tab.view == Some(TabView::Hosts))
+                .count(),
+            1
+        );
+
+        let moved = transferred_tab(source.tab(&monitor).unwrap().clone(), false);
+        assert!(target.adopt_transferred(moved, "pane-target", None, Edge::After));
+        let arrived = target.active_tab().unwrap();
+        assert_eq!(arrived.id, monitor);
+        assert_eq!(arrived.view, Some(TabView::Monitor));
+        assert!(arrived.profile.is_none() && !arrived.restored);
+    }
 
     #[test]
     fn tabs_narrow_with_the_window_between_their_bounds() {

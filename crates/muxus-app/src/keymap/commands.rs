@@ -64,6 +64,17 @@ fn mac_only(is_mac: bool, chord: String) -> Vec<String> {
     if is_mac { vec![chord] } else { Vec::new() }
 }
 
+/// Chords on Alt alone over a character key. On macOS that is Option, which types with it:
+/// # is Option+3 on a British keyboard, { } | are Option+8, 9 and 7 on a German one. A
+/// default there would take the character away.
+fn except_mac(is_mac: bool, chord: &str) -> Vec<String> {
+    if is_mac {
+        Vec::new()
+    } else {
+        vec![chord.into()]
+    }
+}
+
 fn arrow(direction: PaneDirection) -> &'static str {
     match direction {
         PaneDirection::Left => "ArrowLeft",
@@ -101,10 +112,10 @@ fn hidden(mut command: KeyCommand) -> KeyCommand {
     command
 }
 
-fn split_command(direction: PaneDirection, extra_chords: &[&str]) -> KeyCommand {
+fn split_command(direction: PaneDirection, extra_chords: Vec<String>) -> KeyCommand {
     let name = direction.as_str();
     let mut chords = vec![format!("Mod+Shift+{}", arrow(direction))];
-    chords.extend(strings(extra_chords));
+    chords.extend(extra_chords);
     KeyCommand {
         id: format!("pane.split.{name}"),
         title: format!("Split pane {name}"),
@@ -156,7 +167,8 @@ fn select_tab_command(position: usize, id: Option<&str>, is_mac: bool) -> KeyCom
     let id = id.map_or_else(|| position.to_string(), str::to_owned);
     // Ctrl+2…Ctrl+8 are control characters (Ctrl+3 is Escape); leave them
     // to the terminal and take the Alt row that every terminal app uses.
-    let mut chords = vec![format!("Alt+Digit{position}")];
+    // macOS has Command free for the row, and Option types characters there.
+    let mut chords = except_mac(is_mac, &format!("Alt+Digit{position}"));
     chords.extend(mac_only(is_mac, format!("Mod+Digit{position}")));
     KeyCommand {
         id: format!("tab.select.{id}"),
@@ -190,10 +202,10 @@ pub(crate) fn build_commands_for(is_mac: bool) -> Vec<KeyCommand> {
 
     let mut commands = vec![
         // Panes
-        split_command(Right, &["Alt+Shift+Equal"]),
-        split_command(Down, &["Alt+Shift+Minus"]),
-        split_command(Left, &[]),
-        split_command(Up, &[]),
+        split_command(Right, except_mac(is_mac, "Alt+Shift+Equal")),
+        split_command(Down, except_mac(is_mac, "Alt+Shift+Minus")),
+        split_command(Left, Vec::new()),
+        split_command(Up, Vec::new()),
         focus_command(Left, is_mac),
         focus_command(Right, is_mac),
         focus_command(Up, is_mac),
@@ -239,6 +251,50 @@ pub(crate) fn build_commands_for(is_mac: bool) -> Vec<KeyCommand> {
             Panes,
             &[],
             &["balance", "reset", "equal", "layout"],
+        ),
+        command(
+            "pane.tile.vertical",
+            "Tile tabs vertically",
+            Panes,
+            &[],
+            &[
+                "arrange",
+                "layout",
+                "side by side",
+                "columns",
+                "left to right",
+                "grid",
+            ],
+        ),
+        command(
+            "pane.tile.horizontal",
+            "Tile tabs horizontally",
+            Panes,
+            &[],
+            &[
+                "arrange",
+                "layout",
+                "stack",
+                "rows",
+                "top to bottom",
+                "grid",
+            ],
+        ),
+        command(
+            "pane.tabs",
+            "Tabs",
+            Panes,
+            &[],
+            &[
+                "arrange",
+                "layout",
+                "gather",
+                "merge",
+                "join",
+                "untile",
+                "single pane",
+                "one pane",
+            ],
         ),
         command(
             "pane.close",
@@ -406,6 +462,36 @@ pub(crate) fn build_commands_for(is_mac: bool) -> Vec<KeyCommand> {
             &["erase", "reset"],
         ),
         command(
+            "terminal.save-output",
+            "Save terminal output as text…",
+            Terminal,
+            &[],
+            &[
+                "export",
+                "file",
+                "scrollback",
+                "buffer",
+                "download",
+                "txt",
+                "log",
+            ],
+        ),
+        command(
+            "terminal.save-output-html",
+            "Save terminal output as HTML…",
+            Terminal,
+            &[],
+            &[
+                "export",
+                "file",
+                "scrollback",
+                "buffer",
+                "download",
+                "colors",
+                "colours",
+            ],
+        ),
+        command(
             "terminal.multi-exec",
             "Toggle multi-execution",
             Terminal,
@@ -433,7 +519,7 @@ pub(crate) fn build_commands_for(is_mac: bool) -> Vec<KeyCommand> {
             Terminal,
             &[],
             &[
-                "break", "serial", "telnet", "ssh", "console", "rommon", "sysrq", "openboot",
+                "break", "serial", "telnet", "console", "rommon", "sysrq", "openboot",
             ],
         ),
         command(
@@ -491,7 +577,7 @@ pub(crate) fn build_commands_for(is_mac: bool) -> Vec<KeyCommand> {
         )),
         command(
             "app.sidebar",
-            "Toggle hosts sidebar",
+            "Toggle sidebar",
             App,
             &["Mod+B"],
             &["hosts", "sessions", "sidebar", "hide", "show"],
@@ -510,6 +596,40 @@ pub(crate) fn build_commands_for(is_mac: bool) -> Vec<KeyCommand> {
                 "uptime",
                 "hide",
                 "show",
+            ],
+        ),
+        command(
+            "app.hosts-tab",
+            "Open hosts tab",
+            App,
+            &[],
+            &[
+                "hosts",
+                "inventory",
+                "cards",
+                "table",
+                "all hosts",
+                "arrange",
+                "folders",
+            ],
+        ),
+        command(
+            "app.host-monitor",
+            "Open host monitor",
+            App,
+            &[],
+            &[
+                "monitor",
+                "statistics",
+                "cpu",
+                "memory",
+                "disk",
+                "network",
+                "latency",
+                "load",
+                "gpu",
+                "hosts",
+                "fleet",
             ],
         ),
         command(
@@ -572,6 +692,11 @@ pub fn key_command(id: &str) -> Option<&'static KeyCommand> {
 
 #[cfg(test)]
 mod tests {
+    use muxus_ui::gpui_kit::{Keystroke, Modifiers};
+
+    use super::super::bindings::{BindingIndex, KeybindingOverrides};
+    use super::super::chords::{ChordEvent, chord_signature, key_event, parse_chord_on};
+    use super::super::keystroke::chord_event;
     use super::*;
 
     #[test]
@@ -581,8 +706,9 @@ mod tests {
 
     #[test]
     fn catalog_matches_the_typescript_table() {
-        assert_eq!(KEY_COMMANDS.len(), 60);
-        let first = &KEY_COMMANDS[0];
+        assert_eq!(KEY_COMMANDS.len(), 67);
+        let linux = build_commands_for(false);
+        let first = &linux[0];
         assert_eq!(first.id, "pane.split.right");
         assert_eq!(first.title, "Split pane right");
         assert_eq!(
@@ -596,5 +722,153 @@ mod tests {
             key_command("app.shortcuts").unwrap().category.label(),
             "Application"
         );
+    }
+
+    // ---- Option on macOS (keymap.test.ts) ----
+
+    fn keymap_on(is_mac: bool) -> BindingIndex {
+        let commands = Box::leak(build_commands_for(is_mac).into_boxed_slice());
+        BindingIndex::for_catalog(commands, &KeybindingOverrides::new(), is_mac)
+    }
+
+    fn command_ids(index: &BindingIndex, event: &ChordEvent) -> Vec<String> {
+        index
+            .commands_for_event(event)
+            .iter()
+            .map(|command| command.id.clone())
+            .collect()
+    }
+
+    fn option(key: &str, code: &str) -> ChordEvent {
+        key_event(key, code, false, true, false, false)
+    }
+
+    fn option_shift(key: &str, code: &str) -> ChordEvent {
+        key_event(key, code, false, true, true, false)
+    }
+
+    /// The keystroke GPUI reports for an Option chord: the key and the character typed.
+    fn option_keystroke(key: &str, key_char: &str, shift: bool) -> Keystroke {
+        Keystroke {
+            modifiers: Modifiers {
+                alt: true,
+                shift,
+                ..Modifiers::default()
+            },
+            key: key.into(),
+            key_char: Some(key_char.into()),
+        }
+    }
+
+    #[test]
+    fn option_types_the_character_of_the_keyboard_layout_instead_of_selecting_a_tab() {
+        let mac = keymap_on(true);
+        // British: # is Option+3, € is Option+2.
+        assert!(command_ids(&mac, &option("#", "Digit3")).is_empty());
+        assert!(command_ids(&mac, &option("€", "Digit2")).is_empty());
+        // German: | { } are Option+7, 8 and 9.
+        assert!(command_ids(&mac, &option("|", "Digit7")).is_empty());
+        assert!(command_ids(&mac, &option("{", "Digit8")).is_empty());
+        assert!(command_ids(&mac, &option("}", "Digit9")).is_empty());
+        // French: { is Option+( on the 5 key.
+        assert!(command_ids(&mac, &option("{", "Digit5")).is_empty());
+        // US: ± and — are Option+Shift on = and -.
+        assert!(command_ids(&mac, &option_shift("±", "Equal")).is_empty());
+        assert!(command_ids(&mac, &option_shift("—", "Minus")).is_empty());
+    }
+
+    #[test]
+    fn option_digits_from_gpui_reach_the_terminal_on_british_and_german_layouts() {
+        let mac = keymap_on(true);
+        // Option+3, 5, 6, 7, 8, 9 on British and German Mac layouts.
+        for (key, typed) in [
+            ("3", "#"),
+            ("5", "["),
+            ("6", "]"),
+            ("7", "|"),
+            ("8", "{"),
+            ("9", "}"),
+        ] {
+            let event = chord_event(&option_keystroke(key, typed, false)).unwrap();
+            assert!(
+                command_ids(&mac, &event).is_empty(),
+                "Option+{key} → {typed}"
+            );
+        }
+        // GPUI reports Option+Shift+= as "+" without Shift.
+        let plus_minus = chord_event(&option_keystroke("+", "±", false)).unwrap();
+        assert!(command_ids(&mac, &plus_minus).is_empty());
+    }
+
+    #[test]
+    fn selects_numbered_tabs_with_command_on_macos() {
+        let mac = keymap_on(true);
+        let command = |digit: u8| {
+            let code = format!("Digit{digit}");
+            command_ids(
+                &mac,
+                &key_event(&digit.to_string(), &code, false, false, false, true),
+            )
+        };
+        assert_eq!(command(3), ["tab.select.3"]);
+        assert_eq!(command(9), ["tab.select.last"]);
+        let commands = build_commands_for(true);
+        let select_3 = commands
+            .iter()
+            .find(|command| command.id == "tab.select.3")
+            .unwrap();
+        assert_eq!(select_3.default_chords, ["Mod+Digit3"]);
+    }
+
+    #[test]
+    fn no_macos_default_chord_shadows_a_typed_character() {
+        // Keys Option cannot turn into a character.
+        let characterless = regex::Regex::new(
+            r"^(Arrow|Page|Home$|End$|Enter$|Tab$|Escape$|Backspace$|Delete$|Insert$|F\d)",
+        )
+        .unwrap();
+        let shadowing: Vec<String> = build_commands_for(true)
+            .iter()
+            .flat_map(|command| command.default_chords.clone())
+            .filter(|text| {
+                let chord = parse_chord_on(text, true).unwrap();
+                chord.alt && !chord.ctrl && !chord.meta && !characterless.is_match(&chord.code)
+            })
+            .collect();
+        assert!(shadowing.is_empty(), "{shadowing:?}");
+    }
+
+    #[test]
+    fn keeps_the_alt_row_and_the_alt_shift_splits_on_windows_and_linux() {
+        let other = keymap_on(false);
+        let command_ids = |text: &str| -> Vec<String> {
+            let chord = parse_chord_on(text, false).unwrap();
+            other
+                .get(&chord_signature(&chord))
+                .iter()
+                .map(|command| command.id.clone())
+                .collect()
+        };
+        assert_eq!(command_ids("Alt+Digit3"), ["tab.select.3"]);
+        assert_eq!(command_ids("Alt+Shift+Equal"), ["pane.split.right"]);
+        assert_eq!(command_ids("Alt+Shift+Minus"), ["pane.split.down"]);
+    }
+
+    /// `keymap.test.ts` (tab arrangement) and `save-output.test.ts`: unbound, and listed in
+    /// the launcher.
+    #[test]
+    fn the_arrange_and_save_output_commands_are_unbound_and_listed() {
+        for id in ["pane.tile.vertical", "pane.tile.horizontal", "pane.tabs"] {
+            let command = key_command(id).unwrap();
+            assert_eq!(command.category, CommandCategory::Panes, "{id}");
+            assert!(command.default_chords.is_empty(), "{id}");
+            assert!(command.palette, "{id}");
+        }
+        for id in ["terminal.save-output", "terminal.save-output-html"] {
+            let command = key_command(id).unwrap();
+            assert!(command.default_chords.is_empty(), "{id}");
+            assert!(command.palette, "{id}");
+            assert!(command.keywords.iter().any(|word| word == "export"), "{id}");
+        }
     }
 }

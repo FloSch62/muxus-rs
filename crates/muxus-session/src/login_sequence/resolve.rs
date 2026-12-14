@@ -27,6 +27,10 @@ pub trait LoginSequenceSource {
     fn host_login_sequence(&self, host: &LoginSequenceHost) -> Option<HostLoginSequence>;
     /// The login sequence a folder sets, if any.
     fn folder_login_sequence(&self, path: &str) -> Option<LoginSequence>;
+    /// The shared sessions link a saved host came from, if any.
+    fn shared_source_for_saved_host(&self, _id: &str) -> Option<String> {
+        None
+    }
 }
 
 /// The sequence a session to this host runs: the host's own, or else the
@@ -38,7 +42,14 @@ pub fn resolve_login_sequence(
     host: &LoginSequenceHost,
 ) -> Option<LoginSequence> {
     let entry = source.host_login_sequence(host)?;
+    // A folder's sequence may type vault secrets; a shared list changes without the user
+    // looking, so its hosts do not inherit one.
+    let listed = matches!(host, LoginSequenceHost::Profile(id)
+        if source.shared_source_for_saved_host(id).is_some());
     let sequence = entry.login_sequence.or_else(|| {
+        if listed {
+            return None;
+        }
         folder_chain(entry.group.as_deref().unwrap_or(""))
             .iter()
             .find_map(|path| source.folder_login_sequence(path))

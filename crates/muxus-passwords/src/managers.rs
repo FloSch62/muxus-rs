@@ -5,9 +5,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use async_trait::async_trait;
 use muxus_core::api::{
-    ExternalPasswordRef, PASSWORD_MANAGER_KINDS, PasswordManagerConfig, PasswordManagerEntry,
-    PasswordManagerInput, PasswordManagerKind, PasswordManagerSource, PasswordManagerState,
-    PasswordManagersResponse,
+    ExternalPasswordRef, PASSWORD_MANAGER_KINDS, PasswordManagerConfig,
+    PasswordManagerEntriesResponse, PasswordManagerInput, PasswordManagerKind,
+    PasswordManagerSource, PasswordManagerState, PasswordManagersResponse,
 };
 use muxus_core::protocol::{
     AuthPromptField, AuthPromptInfo, AuthPromptPurpose, AuthPromptResponse,
@@ -47,6 +47,7 @@ pub trait SourceStore: Send + Sync {
     fn get(&self, id: &str) -> Result<Option<StoredSource>, String>;
     fn create(
         &self,
+        id: Option<&str>,
         kind: PasswordManagerKind,
         name: &str,
         config: &PasswordManagerConfig,
@@ -67,6 +68,9 @@ pub enum PasswordManagersError {
     Provider(#[from] PasswordManagerError),
     #[error("The password manager is no longer connected.")]
     SourceMissing,
+    /// A restore asked for an ID that a connected manager already has.
+    #[error("That password manager is already connected.")]
+    SourceTaken,
     /// The database refused; the message is its own.
     #[error("{0}")]
     Store(String),
@@ -207,12 +211,21 @@ impl PasswordManagers {
         &self,
         input: &PasswordManagerInput,
     ) -> Result<PasswordManagerSource, PasswordManagersError> {
+        if let Some(id) = &input.id
+            && self
+                .store
+                .get(id)
+                .map_err(PasswordManagersError::Store)?
+                .is_some()
+        {
+            return Err(PasswordManagersError::SourceTaken);
+        }
         let config = input.config.cleaned();
         let name =
             trimmed(input.name.as_deref()).unwrap_or_else(|| default_name(input.kind, &config));
         let row = self
             .store
-            .create(input.kind, &name, &config)
+            .create(input.id.as_deref(), input.kind, &name, &config)
             .map_err(PasswordManagersError::Store)?;
         Ok(self.describe(row, input.kind).await)
     }
@@ -270,17 +283,21 @@ impl PasswordManagers {
     }
 
     /// The entries a login can use, after pulling changes from the manager's server
-    /// when `sync` asks for it.
+    /// when `sync` asks for it, and the parts of the manager that had to be left out.
     pub async fn entries(
         &self,
         id: &str,
         sync: bool,
-    ) -> Result<Vec<PasswordManagerEntry>, PasswordManagersError> {
+    ) -> Result<PasswordManagerEntriesResponse, PasswordManagersError> {
         let (_, _, provider) = self.require(id)?;
         if sync {
             provider.sync().await?;
         }
-        Ok(provider.entries().await?)
+        let (entries, warnings) = provider.entries_with_warnings().await?;
+        Ok(PasswordManagerEntriesResponse {
+            entries,
+            warnings: (!warnings.is_empty()).then_some(warnings),
+        })
     }
 
     /// The entry's password, or why it cannot be read.

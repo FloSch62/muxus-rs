@@ -7,13 +7,13 @@
 //! ([`bounds_probe`]) and the tooltip view offsets the bubble from the pointer
 //! to where MUI would put it.
 
-use std::cell::Cell;
-use std::rc::Rc;
+use std::cell::{Cell, RefCell};
+use std::rc::{Rc, Weak};
 
 use crate::zoom::{css, layout_px, px};
 use gpui_kit::{
-    AnyView, App, AppContext, Bounds, Context, FontWeight, IntoElement, ParentElement, Pixels,
-    Point, Render, SharedString, Styled, Window, canvas, div,
+    AnyView, App, AppContext, Bounds, Context, Div, FontWeight, IntoElement, ParentElement, Pixels,
+    Point, Render, SharedString, Stateful, StatefulInteractiveElement, Styled, Window, canvas, div,
 };
 
 use crate::icon::icon;
@@ -68,6 +68,56 @@ pub fn follow_anchor<V: 'static>(
     });
 }
 
+/// A tooltip centred on the element it is set on, with the arrow, the way
+/// every MUI `Tooltip` sits: the element records its bounds for the bubble.
+pub trait AnchoredTooltip: Sized {
+    fn anchored_tooltip(self, text: impl Into<SharedString>, placement: Placement) -> Self;
+}
+
+impl AnchoredTooltip for Stateful<Div> {
+    fn anchored_tooltip(self, text: impl Into<SharedString>, placement: Placement) -> Self {
+        let anchor = AnchorBounds::default();
+        self.child(bounds_probe(&anchor))
+            .tooltip(Tooltip::anchored(text, anchor, placement))
+    }
+}
+
+type WeakAnchor = Weak<Cell<Option<Bounds<Pixels>>>>;
+
+/// The title each anchored control asked for in its latest render. GPUI keeps
+/// an open tooltip's view and never calls the new builder, while a MUI tooltip
+/// shows its control's current title: a toggle relabels the open bubble.
+struct LiveTitles {
+    entries: Vec<(WeakAnchor, SharedString)>,
+    prune_at: usize,
+}
+
+thread_local! {
+    static LIVE_TITLES: RefCell<LiveTitles> = const {
+        RefCell::new(LiveTitles { entries: Vec::new(), prune_at: 64 })
+    };
+}
+
+fn record_title(anchor: &AnchorBounds, text: &SharedString) {
+    LIVE_TITLES.with_borrow_mut(|live| {
+        if live.entries.len() >= live.prune_at {
+            live.entries.retain(|(anchor, _)| anchor.strong_count() > 0);
+            live.prune_at = (live.entries.len() * 2).max(64);
+        }
+        live.entries.push((Rc::downgrade(anchor), text.clone()));
+    });
+}
+
+/// The latest title of a live control painted at `bounds` this frame.
+fn current_title(bounds: Bounds<Pixels>) -> Option<SharedString> {
+    LIVE_TITLES.with_borrow(|live| {
+        live.entries.iter().rev().find_map(|(anchor, text)| {
+            let anchor = anchor.upgrade()?;
+            (anchor.get() == Some(bounds)).then(|| text.clone())
+        })
+    })
+}
+
 /// MUI's gap between control and bubble, arrow included.
 const GAP: f32 = 14.;
 const ARROW_W: f32 = 12.;
@@ -117,6 +167,11 @@ impl Tooltip {
         anchor: Option<AnchorBounds>,
         placement: Placement,
     ) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+        if let Some(anchor) = &anchor
+            && lines.is_empty()
+        {
+            record_title(anchor, &text);
+        }
         move |window, cx| {
             let pointer = window.mouse_position();
             let anchor = anchor.as_ref().and_then(|cell| cell.get());
@@ -135,6 +190,11 @@ impl Tooltip {
 
 impl Render for Tooltip {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.lines.is_empty()
+            && let Some(text) = self.anchor.and_then(current_title)
+        {
+            self.text = text;
+        }
         let theme = cx.theme();
         let bg = theme.components.tooltip_bg;
         let mut bubble = div()
@@ -244,5 +304,26 @@ impl Render for Tooltip {
                 ),
         };
         div().size(px(0.)).child(slot)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui_kit::{point, size};
+
+    #[test]
+    fn an_open_bubble_takes_the_title_its_control_last_asked_for() {
+        let bounds = Bounds::new(point(px(10.), px(10.)), size(px(28.), px(28.)));
+        let before = AnchorBounds::default();
+        before.set(Some(bounds));
+        record_title(&before, &"Hide sidebar".into());
+        drop(before);
+        // The next render: a fresh anchor at the same place, with the new label.
+        let after = AnchorBounds::default();
+        record_title(&after, &"Show sidebar".into());
+        assert_eq!(current_title(bounds), None, "not painted yet");
+        after.set(Some(bounds));
+        assert_eq!(current_title(bounds), Some("Show sidebar".into()));
     }
 }

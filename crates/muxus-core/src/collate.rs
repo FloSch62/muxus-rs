@@ -90,10 +90,19 @@ fn base_numeric_collator() -> Option<Collator> {
     Collator::try_new_unstable(&RootCollation, preferences, options).ok()
 }
 
+/// The root collation as `new Intl.Collator(undefined, { numeric: true })` asks for it:
+/// tertiary strength, so accents and then case still break ties, and digits by their value.
+fn numeric_collator() -> Option<Collator> {
+    let mut preferences = CollatorPreferences::default();
+    preferences.numeric_ordering = Some(CollationNumericOrdering::True);
+    Collator::try_new_unstable(&RootCollation, preferences, CollatorOptions::default()).ok()
+}
+
 thread_local! {
     // A collator over static data is cheap to make, but not `Sync`: one per thread.
     static COLLATOR: Option<Collator> = root_collator();
     static BASE_NUMERIC: Option<Collator> = base_numeric_collator();
+    static NUMERIC: Option<Collator> = numeric_collator();
 }
 
 /// Compare two strings the way `a.localeCompare(b)` orders them (see the module docs).
@@ -113,9 +122,28 @@ pub fn base_numeric_compare(a: &str, b: &str) -> Ordering {
     })
 }
 
+/// Compare two strings the way `a.localeCompare(b, undefined, { numeric: true })` does:
+/// `5.15` before `6.1`, `kernel-9` before `kernel-10`, and accents and case still count.
+pub fn numeric_compare(a: &str, b: &str) -> Ordering {
+    NUMERIC.with(|collator| match collator {
+        Some(collator) => collator.as_borrowed().compare(a, b),
+        None => a.cmp(b),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_numeric_collation_reads_numbers_and_still_tells_accents_and_case_apart() {
+        assert!(numeric_collator().is_some());
+        assert_eq!(numeric_compare("kernel-9", "kernel-10"), Ordering::Less);
+        assert_eq!(numeric_compare("lab", "l\u{e1}b"), Ordering::Less);
+        assert_eq!(numeric_compare("lab", "Lab"), Ordering::Less);
+        assert_eq!(numeric_compare("lab", "lab"), Ordering::Equal);
+        assert_eq!(numeric_compare("l\u{e1}b", "lac"), Ordering::Less);
+    }
 
     #[test]
     fn the_base_collation_ignores_case_and_accents_and_reads_numbers() {

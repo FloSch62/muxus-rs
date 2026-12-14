@@ -36,6 +36,7 @@ pub fn label(text: impl Into<SharedString>) -> Label {
         tabular: false,
         nudge: 0.,
         strut: None,
+        ellipsis_font: None,
     }
 }
 
@@ -52,6 +53,7 @@ pub struct Label {
     tabular: bool,
     nudge: f32,
     strut: Option<f32>,
+    ellipsis_font: Option<(SharedString, f32)>,
 }
 
 impl Label {
@@ -112,6 +114,14 @@ impl Label {
         self
     }
 
+    /// Draw the ellipsis in this family and size: Chrome sets it in the font of the box that
+    /// has `text-overflow`, so a monospace span inside a UI-font line is cut with the UI
+    /// font's (narrower) "…".
+    pub fn ellipsis_font(mut self, family: impl Into<SharedString>, size: f32) -> Self {
+        self.ellipsis_font = Some((family.into(), size));
+        self
+    }
+
     /// Draw the whole line even when it overflows (no ellipsis).
     pub fn no_truncate(mut self) -> Self {
         self.truncate = false;
@@ -160,6 +170,7 @@ pub struct Shaped {
     /// Byte offset of every character boundary (including the end).
     boundaries: Vec<usize>,
     ellipsis: Arc<LineLayout>,
+    ellipsis_size: f32,
 }
 
 fn shape(text: &str, font: &Font, size: f32, color: Hsla, window: &Window) -> Arc<LineLayout> {
@@ -275,11 +286,22 @@ impl Element for Label {
         let layout = shape(&self.text, &font, self.size, self.color, window);
         let mut boundaries: Vec<usize> = self.text.char_indices().map(|(i, _)| i).collect();
         boundaries.push(self.text.len());
-        let ellipsis = shape("…", &font, self.size, self.color, window);
+        let (ellipsis_font, ellipsis_size) = match &self.ellipsis_font {
+            Some((family, size)) => (
+                Font {
+                    family: family.clone(),
+                    ..font.clone()
+                },
+                *size,
+            ),
+            None => (font, self.size),
+        };
+        let ellipsis = shape("…", &ellipsis_font, ellipsis_size, self.color, window);
         let shaped = Shaped {
             layout,
             boundaries,
             ellipsis,
+            ellipsis_size,
         };
         let total_chars = shaped.boundaries.len() - 1;
         let available = f32::from(bounds.size.width);
@@ -368,7 +390,7 @@ impl Element for Label {
                             origin,
                             run.font_id,
                             glyph.id,
-                            font_size,
+                            px(shaped.ellipsis_size),
                             self.color,
                         );
                     }

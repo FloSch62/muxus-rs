@@ -13,6 +13,7 @@
 //! ([`crate::features::command_buttons::run`]), and stopping a tunnel goes
 //! straight to the backend.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::Duration;
@@ -42,13 +43,14 @@ use muxus_ui::widgets::text_field::style_input;
 use muxus_ui::widgets::{Alert, Button, ButtonColor};
 
 use super::catalog::{
-    BreakState, CatalogInput, LauncherAction, LauncherPayload, LauncherResult,
+    ActiveLine, CatalogInput, LauncherAction, LauncherPayload, LauncherResult,
     build_action_results, build_catalog_results, build_query_results,
 };
 use super::kit::{chord_chip, kbd, show_error_toast, show_toast, text, text_weight};
 use super::search::{RESULT_LIMIT, select_quick_launcher_items};
 use crate::features::command_buttons::palette::command_button_ink;
 use crate::features::command_buttons::run::run_command_button;
+use crate::features::host_icons::managed_host_icon_name;
 use crate::features::settings::SettingsPrefs;
 use crate::features::settings::vault_secrets::find_vault_secret;
 use crate::features::workspaces::model::Workspaces;
@@ -361,7 +363,7 @@ impl QuickLauncher {
         self.actions = build_action_results(
             active_connected,
             active_ssh,
-            BreakState::of(active),
+            ActiveLine::of(active),
             &overrides(&prefs),
         );
         self.rebuild_query(cx);
@@ -759,9 +761,13 @@ enum Ink {
 }
 
 /// `ResultIcon`: the icon and its ink.
-fn result_icon(result: &LauncherResult, theme: &Theme) -> (&'static str, Ink) {
+fn result_icon(result: &LauncherResult, theme: &Theme) -> (Cow<'static, str>, Ink) {
     let p = &theme.palette;
-    match &result.payload {
+    // A host without an icon of its own shows its connection kind.
+    if let LauncherPayload::Host { host, .. } = &result.payload {
+        return (managed_host_icon_name(host), Ink::Color(p.primary.main));
+    }
+    let (name, ink) = match &result.payload {
         LauncherPayload::Tab {
             reconnect: true, ..
         } => ("PlayArrowOutlined", Ink::Color(p.warning.main)),
@@ -815,7 +821,8 @@ fn result_icon(result: &LauncherResult, theme: &Theme) -> (&'static str, Ink) {
             },
             Ink::Default,
         ),
-    }
+    };
+    (Cow::Borrowed(name), ink)
 }
 
 /// `HOTKEY_MOD_LABEL` + K.
@@ -898,7 +905,7 @@ fn result_row(
                     20.,
                 ),
             ),
-            _ => list_item_icon(38., icon(name, SMALL, ink)),
+            _ => list_item_icon(38., icon(&name, SMALL, ink)),
         })
         .child(list_item_text(
             text_weight(result.item.label.clone(), t.body2, 600., p.text.primary),

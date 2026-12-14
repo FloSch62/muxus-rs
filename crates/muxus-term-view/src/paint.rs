@@ -258,8 +258,9 @@ pub(crate) struct Frame {
 
 /// Width reserved at the right for the scrollbar and the overview ruler (`scrollbar.width`).
 pub(crate) const SCROLLBAR_WIDTH_CSS: f32 = 14.0;
-/// Padding of the `.xterm` element inside the bordered box.
-pub(crate) const INNER_PADDING_CSS: f32 = 4.0;
+/// Padding of the `.xterm` element (`p: '8px 6px 6px 10px'`): top, right, bottom, left. The
+/// terminal has no frame of its own; the pane's sheet is its edge.
+pub(crate) const PADDING_CSS: [f32; 4] = [8.0, 6.0, 6.0, 10.0];
 
 /// The scrollbar's width in layout space.
 pub(crate) fn scrollbar_width() -> f32 {
@@ -267,8 +268,20 @@ pub(crate) fn scrollbar_width() -> f32 {
 }
 
 /// The padding inside the terminal's box, in layout space.
-pub(crate) fn inner_padding() -> f32 {
-    css(INNER_PADDING_CSS)
+pub(crate) fn padding_top() -> f32 {
+    css(PADDING_CSS[0])
+}
+
+pub(crate) fn padding_right() -> f32 {
+    css(PADDING_CSS[1])
+}
+
+pub(crate) fn padding_bottom() -> f32 {
+    css(PADDING_CSS[2])
+}
+
+pub(crate) fn padding_left() -> f32 {
+    css(PADDING_CSS[3])
 }
 
 fn cell_x(origin: f32, col: usize, cell: CellSize) -> f32 {
@@ -282,8 +295,8 @@ pub(crate) fn paint_frame(
     window: &mut Window,
     cx: &mut App,
 ) {
-    let origin_x = f32::from(bounds.origin.x) + inner_padding();
-    let origin_y = f32::from(bounds.origin.y) + inner_padding();
+    let origin_x = f32::from(bounds.origin.x) + padding_left();
+    let origin_y = f32::from(bounds.origin.y) + padding_top();
     let cell = frame.cell;
     let line_height = px(cell.height);
     // xterm's WebGL renderer rasterizes glyphs with grayscale antialiasing. ClearType's colored
@@ -350,7 +363,7 @@ pub(crate) fn paint_frame(
     paint_ruler(frame, bounds, grid_height, window);
     if let Some(scrollbar) = &frame.scrollbar {
         let track_x =
-            f32::from(bounds.origin.x + bounds.size.width) - inner_padding() - scrollbar_width();
+            f32::from(bounds.origin.x + bounds.size.width) - padding_right() - scrollbar_width();
         window.paint_quad(fill(
             Bounds::new(
                 point(px(track_x), px(origin_y + scrollbar.top)),

@@ -468,7 +468,7 @@ pub struct ContainerPort {
     pub protocol: String,
 }
 
-/// Containerlab's labels on one lab node's container.
+/// Containerlab's labels on one container of a lab.
 #[skip_serializing_none]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -478,6 +478,10 @@ pub struct ContainerlabLabels {
     pub kind: String,
     pub topology_file: Option<String>,
     pub owner: Option<String>,
+    /// One of containerlab's own helper containers, such as the one that holds a
+    /// node's network namespace: part of the lab, not a node of its topology.
+    /// Only ever `Some(true)`.
+    pub internal: Option<bool>,
 }
 
 #[skip_serializing_none]
@@ -528,6 +532,8 @@ pub struct ContainerlabLab {
     pub topology_file: Option<String>,
     pub owner: Option<String>,
     pub nodes: Vec<ContainerlabNode>,
+    /// How many helper containers of containerlab's own the lab has; they are not listed.
+    pub helpers: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -804,11 +810,16 @@ pub struct EnvironmentActionResponse {
 
 /// Body of POST /api/environments/ssh/:connId/port: a port on the far side
 /// of an SSH host to open as a local listener (`portSchema`).
+#[skip_serializing_none]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct EnvironmentPortRequest {
     /// As seen from the SSH host: 127.0.0.1 for a published port, or a guest's address.
     pub host: String,
     pub port: u16,
+    /// Listen on the same port number here when it is free, as `ssh -L 8080:…:8080` would.
+    #[serde(default)]
+    pub same_port: Option<bool>,
 }
 
 /// `/^[A-Za-z0-9.:_-]+$/`: a name or an IPv4 or IPv6 address, nothing an
@@ -840,6 +851,75 @@ impl Validate for EnvironmentPortRequest {
 pub struct EnvironmentPortResponse {
     pub forward_id: String,
     pub local_port: u16,
+}
+
+// ---------------------------------------------------------------------------
+// Listening ports
+// ---------------------------------------------------------------------------
+
+/// A TCP port a host listens on.
+#[skip_serializing_none]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListeningPort {
+    pub port: u16,
+    /// Addresses it is bound to, without brackets or zone names. `*`, `0.0.0.0`
+    /// and `::` mean every address of their family and come first.
+    pub addresses: Vec<String>,
+    /// The program behind it, when the host tells: other users' programs need root.
+    pub process: Option<String>,
+    pub pid: Option<u32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ListeningPortsTool {
+    Ss,
+    Netstat,
+    Lsof,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "lowercase")]
+pub enum ListeningPortsResponse {
+    Ok {
+        tool: ListeningPortsTool,
+        ports: Vec<ListeningPort>,
+    },
+    /// The host has none of the tools, or none of them answered.
+    Unavailable { message: String },
+}
+
+/// Whether only the host itself can reach the port: every address it is bound to is loopback.
+pub fn is_loopback_only_port(port: &ListeningPort) -> bool {
+    port.addresses
+        .iter()
+        .all(|address| address == "::1" || address.starts_with("127."))
+}
+
+/// The address to reach a listening port at from the host itself, which is
+/// where an SSH forward connects from: loopback when the port accepts it,
+/// else the one address it is bound to.
+pub fn listening_port_target(port: &ListeningPort) -> String {
+    let addresses = &port.addresses;
+    if addresses
+        .iter()
+        .any(|address| address == "*" || address == "0.0.0.0")
+    {
+        return "127.0.0.1".into();
+    }
+    if let Some(loopback) = addresses.iter().find(|address| address.starts_with("127.")) {
+        return loopback.clone();
+    }
+    if addresses
+        .iter()
+        .any(|address| address == "::" || address == "::1")
+    {
+        return "::1".into();
+    }
+    addresses
+        .first()
+        .cloned()
+        .unwrap_or_else(|| "127.0.0.1".into())
 }
 
 #[cfg(test)]
@@ -883,6 +963,102 @@ mod tests {
         assert!(port(&"a".repeat(254), 80).is_err());
         assert!(port("host", 0).is_err());
         assert!(port("host", 65_536).is_err());
+    }
+
+    #[test]
+    fn asks_for_the_same_port_only_when_told() {
+        let request = EnvironmentPortRequest {
+            host: "127.0.0.1".into(),
+            port: 8080,
+            same_port: None,
+        };
+        assert_eq!(
+            serde_json::to_string(&request).unwrap(),
+            r#"{"host":"127.0.0.1","port":8080}"#
+        );
+        let request: EnvironmentPortRequest =
+            serde_json::from_str(r#"{"host":"::1","port":3000,"samePort":true}"#).unwrap();
+        assert_eq!(request.same_port, Some(true));
+    }
+
+    fn listening(port: u16, addresses: &[&str]) -> ListeningPort {
+        ListeningPort {
+            port,
+            addresses: addresses.iter().map(|a| (*a).to_string()).collect(),
+            process: None,
+            pid: None,
+        }
+    }
+
+    // `tests/unit/client/listening-ports.test.ts`: where a forward connects to.
+
+    #[test]
+    fn forwards_a_port_bound_to_every_address_to_loopback() {
+        assert_eq!(listening_port_target(&listening(80, &["*"])), "127.0.0.1");
+        assert_eq!(
+            listening_port_target(&listening(22, &["0.0.0.0", "::"])),
+            "127.0.0.1"
+        );
+    }
+
+    #[test]
+    fn forwards_to_the_loopback_address_the_port_is_bound_to() {
+        assert_eq!(
+            listening_port_target(&listening(5432, &["127.0.0.1"])),
+            "127.0.0.1"
+        );
+        assert_eq!(
+            listening_port_target(&listening(53, &["127.0.0.53"])),
+            "127.0.0.53"
+        );
+        assert_eq!(listening_port_target(&listening(6379, &["::1"])), "::1");
+    }
+
+    #[test]
+    fn forwards_a_port_that_only_listens_on_ipv6_to_ipv6_loopback() {
+        assert_eq!(listening_port_target(&listening(8080, &["::"])), "::1");
+    }
+
+    #[test]
+    fn forwards_to_the_one_address_a_port_is_bound_to_when_that_is_not_loopback() {
+        assert_eq!(
+            listening_port_target(&listening(9100, &["10.0.0.4"])),
+            "10.0.0.4"
+        );
+    }
+
+    #[test]
+    fn tells_ports_only_the_host_itself_can_reach() {
+        assert!(is_loopback_only_port(&listening(
+            5432,
+            &["127.0.0.1", "::1"]
+        )));
+        assert!(!is_loopback_only_port(&listening(22, &["0.0.0.0"])));
+        assert!(!is_loopback_only_port(&listening(
+            53,
+            &["127.0.0.53", "10.0.0.4"]
+        )));
+    }
+
+    #[test]
+    fn reads_the_listening_ports_shape() {
+        let response: ListeningPortsResponse = serde_json::from_value(serde_json::json!({
+            "status": "ok",
+            "tool": "ss",
+            "ports": [{ "port": 22, "addresses": ["0.0.0.0"], "process": "sshd", "pid": 1001 }]
+        }))
+        .unwrap();
+        assert_eq!(
+            response,
+            ListeningPortsResponse::Ok {
+                tool: ListeningPortsTool::Ss,
+                ports: vec![ListeningPort {
+                    process: Some("sshd".into()),
+                    pid: Some(1001),
+                    ..listening(22, &["0.0.0.0"])
+                }],
+            }
+        );
     }
 
     #[test]

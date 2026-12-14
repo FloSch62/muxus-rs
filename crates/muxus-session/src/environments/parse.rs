@@ -130,17 +130,49 @@ struct ClabFields {
 }
 
 fn clab_labels(fields: ClabFields) -> Option<ContainerlabLabels> {
-    // Containerlab's own helpers (sshx, gotty …) are not nodes of the topology.
-    if fields.internal.as_deref() == Some("true") {
+    let lab = fields.lab?;
+    // Containerlab's own helpers (a node's namespace holder, sshx, gotty …)
+    // belong to the lab without being nodes of its topology.
+    let internal = fields.internal.as_deref() == Some("true");
+    if fields.node.is_none() && !internal {
         return None;
     }
     Some(ContainerlabLabels {
-        lab: fields.lab?,
-        node: fields.node?,
+        lab,
+        node: fields.node.unwrap_or_default(),
         kind: fields.kind.unwrap_or_default(),
         topology_file: fields.topo,
         owner: fields.owner,
+        internal: internal.then_some(true),
     })
+}
+
+fn is_helper(container: &ContainerInfo) -> bool {
+    container
+        .containerlab
+        .as_ref()
+        .is_some_and(|labels| labels.internal == Some(true))
+}
+
+/// A lab's helper containers are hidden behind the lab they serve. One whose
+/// lab has no node here has nothing to hide behind, and stays an ordinary
+/// container so that it does not vanish from every list.
+fn without_stray_helpers(containers: &mut [ContainerInfo]) {
+    let labs: HashSet<String> = containers
+        .iter()
+        .filter(|container| !is_helper(container))
+        .filter_map(|container| Some(container.containerlab.as_ref()?.lab.clone()))
+        .collect();
+    for container in containers.iter_mut() {
+        if is_helper(container)
+            && container
+                .containerlab
+                .as_ref()
+                .is_some_and(|labels| !labs.contains(&labels.lab))
+        {
+            container.containerlab = None;
+        }
+    }
 }
 
 fn by_name(a: &ContainerInfo, b: &ContainerInfo) -> std::cmp::Ordering {
@@ -187,6 +219,7 @@ pub fn parse_docker_ps(output: &str) -> Vec<ContainerInfo> {
             containerlab,
         });
     }
+    without_stray_helpers(&mut containers);
     containers.sort_by(by_name);
     containers
 }
@@ -260,6 +293,7 @@ pub fn parse_podman_ps(output: &str) -> Vec<ContainerInfo> {
             containerlab,
         });
     }
+    without_stray_helpers(&mut containers);
     containers.sort_by(by_name);
     containers
 }
@@ -315,10 +349,15 @@ pub fn containerlab_labs(
     addresses: &HashMap<String, NodeAddress>,
 ) -> Vec<ContainerlabLab> {
     let mut labs: BTreeMap<String, ContainerlabLab> = BTreeMap::new();
+    let mut helpers: HashMap<&str, u32> = HashMap::new();
     for container in containers {
         let Some(labels) = &container.containerlab else {
             continue;
         };
+        if labels.internal == Some(true) {
+            *helpers.entry(labels.lab.as_str()).or_default() += 1;
+            continue;
+        }
         let lab = labs
             .entry(labels.lab.clone())
             .or_insert_with(|| ContainerlabLab {
@@ -327,6 +366,7 @@ pub fn containerlab_labs(
                 topology_file: labels.topology_file.clone(),
                 owner: labels.owner.clone(),
                 nodes: Vec::new(),
+                helpers: None,
             });
         let address = addresses.get(&container.name);
         lab.nodes.push(ContainerlabNode {
@@ -342,6 +382,7 @@ pub fn containerlab_labs(
     let mut labs: Vec<ContainerlabLab> = labs.into_values().collect();
     for lab in &mut labs {
         lab.nodes.sort_by(|a, b| locale_compare(&a.name, &b.name));
+        lab.helpers = helpers.get(lab.name.as_str()).copied();
     }
     labs.sort_by(|a, b| locale_compare(&a.name, &b.name));
     labs

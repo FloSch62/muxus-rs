@@ -237,10 +237,109 @@ fn reads_docker_ps_lines_with_compose_and_containerlab_labels() {
             kind: "nokia_srlinux".into(),
             topology_file: Some("/labs/evpn.clab.yml".into()),
             owner: None,
+            internal: None,
         })
     );
-    // Containerlab's own helpers are not nodes.
-    assert_eq!(containers[1].containerlab, None);
+    // Containerlab's own helpers belong to the lab without being nodes of it.
+    assert_eq!(
+        containers[1].containerlab,
+        Some(ContainerlabLabels {
+            lab: "evpn".into(),
+            node: "sshx".into(),
+            kind: String::new(),
+            topology_file: None,
+            owner: None,
+            internal: Some(true),
+        })
+    );
+}
+
+fn lab_line(name: &str, fields: serde_json::Value) -> String {
+    let mut line = json!({
+        "id": format!("{name}-0123456789"),
+        "name": name,
+        "image": "ghcr.io/nokia/srlinux:25.10",
+        "state": "running",
+        "status": "Up 12 days",
+        "ports": "",
+    });
+    for (key, value) in fields.as_object().expect("fields") {
+        line[key] = value.clone();
+    }
+    line.to_string()
+}
+
+#[test]
+fn hides_a_labs_helper_containers_behind_the_lab_and_counts_them() {
+    let containers = parse_docker_ps(
+        &[
+            lab_line("leaf1", json!({ "clab": "st", "clabNode": "leaf1", "clabKind": "nokia_srlinux" })),
+            // The container that holds leaf1's network namespace while the node restarts.
+            lab_line("leaf1-netns", json!({ "clab": "st", "clabNode": "leaf1-netns", "clabKind": "nokia_srlinux", "clabInternal": "true" })),
+            lab_line("spine1-netns", json!({ "clab": "st", "clabNode": "spine1-netns", "clabKind": "nokia_srlinux", "clabInternal": "true" })),
+            lab_line("buildkit", json!({})),
+        ]
+        .join("\n"),
+    );
+    // Neither a node of the lab …
+    let labs = containerlab_labs(ContainerRuntime::Docker, &containers, &HashMap::new());
+    assert_eq!(labs.len(), 1);
+    assert_eq!(labs[0].name, "st");
+    assert_eq!(labs[0].helpers, Some(2));
+    let nodes: Vec<(&str, &str)> = labs[0]
+        .nodes
+        .iter()
+        .map(|node| (node.name.as_str(), node.container.as_str()))
+        .collect();
+    assert_eq!(nodes, [("leaf1", "leaf1")]);
+    // … nor a container of its own: only what belongs to no lab is left for the runtime's list.
+    let plain: Vec<&str> = containers
+        .iter()
+        .filter(|container| container.containerlab.is_none())
+        .map(|container| container.name.as_str())
+        .collect();
+    assert_eq!(plain, ["buildkit"]);
+}
+
+#[test]
+fn keeps_a_helper_whose_lab_has_no_node_here_as_an_ordinary_container() {
+    let containers = parse_docker_ps(
+        &json!({
+            "id": "feedfacecafe0000",
+            "name": "clab-gone-gotty",
+            "image": "ghcr.io/srl-labs/network-multitool",
+            "state": "running",
+            "status": "Up 2 hours",
+            "ports": "0.0.0.0:8080->8080/tcp",
+            "clab": "gone",
+            "clabNode": "gotty",
+            "clabInternal": "true",
+        })
+        .to_string(),
+    );
+    // Hidden behind nothing, it would be in no list at all.
+    assert_eq!(containers[0].containerlab, None);
+    assert!(containerlab_labs(ContainerRuntime::Docker, &containers, &HashMap::new()).is_empty());
+}
+
+#[test]
+fn hides_podman_helpers_the_same_way() {
+    let containers = parse_podman_ps(
+        &json!([
+            { "Id": "a".repeat(16), "Names": ["leaf1"], "Image": "srl", "State": "running", "Status": "Up", "Labels": { "containerlab": "st", "clab-node-name": "leaf1", "clab-node-kind": "nokia_srlinux" } },
+            { "Id": "b".repeat(16), "Names": ["leaf1-netns"], "Image": "srl", "State": "running", "Status": "Up", "Labels": { "containerlab": "st", "clab-node-name": "leaf1-netns", "clab-internal-node": "true" } },
+        ])
+        .to_string(),
+    );
+    let helper = containers[1].containerlab.as_ref().expect("labels");
+    assert_eq!(helper.lab, "st");
+    assert_eq!(helper.internal, Some(true));
+    let labs = containerlab_labs(ContainerRuntime::Podman, &containers, &HashMap::new());
+    assert_eq!(labs.len(), 1);
+    assert_eq!(labs[0].name, "st");
+    assert_eq!(labs[0].helpers, Some(1));
+    assert_eq!(labs[0].nodes.len(), 1);
+    assert_eq!(labs[0].nodes[0].name, "leaf1");
 }
 
 #[test]
@@ -659,6 +758,45 @@ fn asks_for_lab_addresses_only_when_there_are_lab_nodes() {
 }
 
 #[test]
+fn leaves_a_labs_helper_containers_out_of_the_lab_and_out_of_the_address_lookup() {
+    let calls: Arc<Mutex<Vec<Vec<String>>>> = Arc::default();
+    let runner = fake_runner(
+        HashMap::from([(
+            "docker-ps",
+            ran(&[
+                json!({ "id": "a", "name": "leaf1", "state": "running", "clab": "st", "clabNode": "leaf1", "clabKind": "nokia_srlinux" }).to_string(),
+                json!({ "id": "b", "name": "leaf1-netns", "state": "running", "clab": "st", "clabNode": "leaf1-netns", "clabInternal": "true" }).to_string(),
+            ]
+            .join("\n")),
+        )]),
+        calls.clone(),
+    );
+    let found = block_on(discover_environments(&runner)).expect("discovered");
+    // Only the node's address is asked for.
+    let last = calls
+        .lock()
+        .expect("calls")
+        .last()
+        .cloned()
+        .expect("a call");
+    assert!(last.iter().any(|arg| arg == "leaf1"));
+    assert!(!last.iter().any(|arg| arg == "leaf1-netns"));
+    let labs = found
+        .environments
+        .iter()
+        .find_map(|environment| match environment {
+            HostEnvironment::Containerlab(lab) => Some(&lab.labs),
+            _ => None,
+        })
+        .expect("a containerlab environment");
+    assert_eq!(labs.len(), 1);
+    assert_eq!(labs[0].name, "st");
+    assert_eq!(labs[0].helpers, Some(1));
+    assert_eq!(labs[0].nodes.len(), 1);
+    assert_eq!(labs[0].nodes[0].name, "leaf1");
+}
+
+#[test]
 fn maps_actions_to_the_tools_that_perform_them() {
     let argv = |action: EnvironmentAction| action_argv(&action).expect("valid");
     assert_eq!(
@@ -721,4 +859,338 @@ fn passes_only_in_app_kubus_routes() {
     assert_eq!(kubus_url("//evil.example"), None);
     assert_eq!(kubus_url("https://evil.example"), None);
     assert_eq!(kubus_url("/a b"), None);
+}
+
+// `tests/unit/server/listening-ports.test.ts`.
+mod listening_ports {
+    use muxus_core::environments::{ListeningPort, ListeningPortsResponse, ListeningPortsTool};
+
+    use super::super::ports::{
+        Listener, listening_ports, merge_listeners, parse_lsof, parse_netstat, parse_ss,
+    };
+    use super::*;
+
+    const SS: &str = r#"State  Recv-Q Send-Q   Local Address:Port    Peer Address:Port Process
+LISTEN 0      4096     127.0.0.53%lo:53           0.0.0.0:*     users:(("systemd-resolve",pid=812,fd=15))
+LISTEN 0      128            0.0.0.0:22           0.0.0.0:*     users:(("sshd",pid=1001,fd=3))
+LISTEN 0      511                  *:80                 *:*     users:(("nginx",pid=1420,fd=6),("nginx",pid=1421,fd=6))
+LISTEN 0      128               [::]:22              [::]:*     users:(("sshd",pid=1001,fd=4))
+LISTEN 0      4096             [::1]:6379            [::]:*
+LISTEN 0      4096   [::ffff:127.0.0.1]:9200            *:*     users:(("java",pid=2200,fd=311))
+LISTEN 0      10     [fe80::1]%eth0:5355            [::]:*     users:(("my \"odd\" app",pid=7,fd=1))
+"#;
+
+    fn listener(address: &str, port: u16, program: Option<(&str, u32)>) -> Listener {
+        Listener {
+            address: address.into(),
+            port,
+            process: program.map(|(name, _)| name.into()),
+            pid: program.map(|(_, pid)| pid),
+        }
+    }
+
+    fn entry(port: u16, addresses: &[&str], program: Option<(&str, u32)>) -> ListeningPort {
+        ListeningPort {
+            port,
+            addresses: addresses.iter().map(|a| (*a).to_string()).collect(),
+            process: program.map(|(name, _)| name.into()),
+            pid: program.map(|(_, pid)| pid),
+        }
+    }
+
+    #[test]
+    fn reads_ss_addresses_of_every_shape_skipping_the_header() {
+        assert_eq!(
+            parse_ss(SS),
+            vec![
+                listener("127.0.0.53", 53, Some(("systemd-resolve", 812))),
+                listener("0.0.0.0", 22, Some(("sshd", 1001))),
+                listener("*", 80, Some(("nginx", 1420))),
+                listener("::", 22, Some(("sshd", 1001))),
+                listener("::1", 6379, None),
+                listener("127.0.0.1", 9200, Some(("java", 2200))),
+                listener("fe80::1", 5355, Some(("my \"odd\" app", 7))),
+            ]
+        );
+    }
+
+    #[test]
+    fn reads_the_ss_list_without_a_header_as_ss_h_prints_it() {
+        assert_eq!(
+            parse_ss("LISTEN 0 128 0.0.0.0:22 0.0.0.0:*\n"),
+            vec![listener("0.0.0.0", 22, None)]
+        );
+    }
+
+    #[test]
+    fn ignores_what_is_not_a_listening_socket() {
+        assert_eq!(
+            parse_ss("ESTAB 0 0 10.0.0.4:22 10.0.0.9:51234\nNetid State\n\n"),
+            Vec::new()
+        );
+    }
+
+    #[test]
+    fn reads_net_tools_and_busybox_netstat_with_programs_where_they_are_named() {
+        let output = "Active Internet connections (only servers)
+Proto Recv-Q Send-Q Local Address           Foreign Address         State       PID/Program name
+tcp        0      0 0.0.0.0:22              0.0.0.0:*               LISTEN      1001/sshd
+tcp        0      0 127.0.0.1:5432          0.0.0.0:*               LISTEN      -
+tcp6       0      0 :::8080                 :::*                    LISTEN      2311/docker-proxy
+tcp6       0      0 ::1:631                 :::*                    LISTEN      900/cupsd
+udp        0      0 0.0.0.0:68              0.0.0.0:*                           -
+";
+        assert_eq!(
+            parse_netstat(output),
+            vec![
+                listener("0.0.0.0", 22, Some(("sshd", 1001))),
+                listener("127.0.0.1", 5432, None),
+                listener("::", 8080, Some(("docker-proxy", 2311))),
+                listener("::1", 631, Some(("cupsd", 900))),
+            ]
+        );
+    }
+
+    #[test]
+    fn reads_the_bsd_and_macos_netstat_where_a_dot_precedes_the_port() {
+        let output = "Active Internet connections (including servers)
+Proto Recv-Q Send-Q  Local Address          Foreign Address        (state)
+tcp4       0      0  *.22                   *.*                    LISTEN
+tcp4       0      0  127.0.0.1.631          *.*                    LISTEN
+tcp6       0      0  ::1.631                *.*                    LISTEN
+tcp6       0      0  fe80::1%lo0.8021       *.*                    LISTEN
+tcp4       0      0  10.0.0.4.22            10.0.0.9.51234         ESTABLISHED
+";
+        assert_eq!(
+            parse_netstat(output),
+            vec![
+                listener("*", 22, None),
+                listener("127.0.0.1", 631, None),
+                listener("::1", 631, None),
+                listener("fe80::1", 8021, None),
+            ]
+        );
+    }
+
+    #[test]
+    fn reads_the_windows_netstat() {
+        let output = "
+Active Connections
+
+  Proto  Local Address          Foreign Address        State
+  TCP    0.0.0.0:135            0.0.0.0:0              LISTENING
+  TCP    [::]:445               [::]:0                 LISTENING
+  TCP    192.168.1.20:49712     52.1.2.3:443           ESTABLISHED
+";
+        assert_eq!(
+            parse_netstat(output),
+            vec![listener("0.0.0.0", 135, None), listener("::", 445, None)]
+        );
+    }
+
+    #[test]
+    fn reads_lsof_listening_sockets_with_their_programs() {
+        let output = r"COMMAND     PID   USER   FD   TYPE             DEVICE SIZE/OFF NODE NAME
+rapportd    612 alice    8u  IPv4 0x8a1b2c3d4e5f6071      0t0  TCP *:49152 (LISTEN)
+rapportd    612 alice    9u  IPv6 0x8a1b2c3d4e5f6072      0t0  TCP *:49152 (LISTEN)
+Code\x20Hel 990 alice   21u  IPv4 0x8a1b2c3d4e5f6073      0t0  TCP 127.0.0.1:3000 (LISTEN)
+postgres   1200 alice    7u  IPv6 0x8a1b2c3d4e5f6074      0t0  TCP [::1]:5432 (LISTEN)
+ssh        1300 alice    5u  IPv4 0x8a1b2c3d4e5f6075      0t0  TCP 10.0.0.4:51000->10.0.0.9:22 (ESTABLISHED)
+";
+        assert_eq!(
+            parse_lsof(output),
+            vec![
+                listener("*", 49152, Some(("rapportd", 612))),
+                listener("*", 49152, Some(("rapportd", 612))),
+                listener("127.0.0.1", 3000, Some(("Code Hel", 990))),
+                listener("::1", 5432, Some(("postgres", 1200))),
+            ]
+        );
+    }
+
+    #[test]
+    fn makes_one_entry_of_a_service_on_ipv4_and_ipv6_ordered_by_port() {
+        assert_eq!(
+            merge_listeners(&parse_ss(SS)),
+            vec![
+                entry(22, &["0.0.0.0", "::"], Some(("sshd", 1001))),
+                entry(53, &["127.0.0.53"], Some(("systemd-resolve", 812))),
+                entry(80, &["*"], Some(("nginx", 1420))),
+                entry(5355, &["fe80::1"], Some(("my \"odd\" app", 7))),
+                entry(6379, &["::1"], None),
+                entry(9200, &["127.0.0.1"], Some(("java", 2200))),
+            ]
+        );
+    }
+
+    #[test]
+    fn folds_a_socket_whose_program_is_hidden_into_the_named_one_on_that_port() {
+        assert_eq!(
+            merge_listeners(&[
+                listener("0.0.0.0", 443, Some(("nginx", 9))),
+                listener("::", 443, None),
+            ]),
+            vec![entry(443, &["0.0.0.0", "::"], Some(("nginx", 9)))]
+        );
+    }
+
+    #[test]
+    fn keeps_two_programs_sharing_a_port_apart() {
+        assert_eq!(
+            merge_listeners(&[
+                listener("10.0.0.1", 53, Some(("dnsmasq", 1))),
+                listener("127.0.0.53", 53, Some(("systemd-resolve", 2))),
+            ])
+            .len(),
+            2
+        );
+    }
+
+    fn ran_with(stdout: &str, exit_code: i32, stderr: &str) -> ProbeResult {
+        ProbeResult::ran(stdout, exit_code, stderr)
+    }
+
+    /// A host that answers each probe id with a fixed result and records the ids of each batch.
+    fn host_with(
+        results: Vec<(&'static str, ProbeResult)>,
+    ) -> (ProbeRunner, Arc<Mutex<Vec<Vec<String>>>>) {
+        let results: Arc<HashMap<&'static str, ProbeResult>> =
+            Arc::new(results.into_iter().collect());
+        let batches: Arc<Mutex<Vec<Vec<String>>>> = Arc::default();
+        let recorded = batches.clone();
+        let runner: ProbeRunner = Arc::new(move |probes: Vec<Probe>| {
+            let results = results.clone();
+            let batches = recorded.clone();
+            Box::pin(async move {
+                batches
+                    .lock()
+                    .expect("batches")
+                    .push(probes.iter().map(|probe| probe.id.clone()).collect());
+                Ok(probes
+                    .into_iter()
+                    .map(|probe| {
+                        let result = results
+                            .get(probe.id.as_str())
+                            .cloned()
+                            .unwrap_or(ProbeResult::Missing);
+                        (probe.id, result)
+                    })
+                    .collect())
+            })
+        });
+        (runner, batches)
+    }
+
+    fn list(runner: &ProbeRunner) -> ListeningPortsResponse {
+        block_on(listening_ports(runner)).expect("listed")
+    }
+
+    #[test]
+    fn asks_ss_alone_on_a_host_that_has_it() {
+        let (runner, batches) = host_with(vec![("ss", ran(SS))]);
+        let ListeningPortsResponse::Ok { tool, ports } = list(&runner) else {
+            panic!("ok response");
+        };
+        assert_eq!(tool, ListeningPortsTool::Ss);
+        let numbers: Vec<u16> = ports.iter().map(|port| port.port).collect();
+        assert_eq!(numbers, [22, 53, 80, 5355, 6379, 9200]);
+        assert_eq!(
+            *batches.lock().expect("batches"),
+            vec![vec!["ss".to_string()]]
+        );
+    }
+
+    #[test]
+    fn falls_back_to_netstat_with_program_names() {
+        let (runner, batches) = host_with(vec![(
+            "netstat-programs",
+            ran("tcp 0 0 0.0.0.0:22 0.0.0.0:* LISTEN 1001/sshd\n"),
+        )]);
+        assert_eq!(
+            list(&runner),
+            ListeningPortsResponse::Ok {
+                tool: ListeningPortsTool::Netstat,
+                ports: vec![entry(22, &["0.0.0.0"], Some(("sshd", 1001)))],
+            }
+        );
+        assert_eq!(batches.lock().expect("batches").len(), 2);
+    }
+
+    #[test]
+    fn uses_lsof_where_netstat_names_no_programs_as_on_macos() {
+        let (runner, _) = host_with(vec![
+            (
+                "netstat-programs",
+                ran_with("", 1, "netstat: option requires an argument -- p"),
+            ),
+            (
+                "lsof",
+                ran("sshd 99 root 3u IPv4 0x1 0t0 TCP *:22 (LISTEN)\n"),
+            ),
+            ("netstat-all", ran("tcp4 0 0 *.22 *.* LISTEN\n")),
+        ]);
+        assert_eq!(
+            list(&runner),
+            ListeningPortsResponse::Ok {
+                tool: ListeningPortsTool::Lsof,
+                ports: vec![entry(22, &["*"], Some(("sshd", 99)))],
+            }
+        );
+    }
+
+    #[test]
+    fn reads_lsof_as_an_empty_list_when_nothing_listens_it_exits_1_then() {
+        let (runner, _) = host_with(vec![("lsof", ran_with("", 1, ""))]);
+        assert_eq!(
+            list(&runner),
+            ListeningPortsResponse::Ok {
+                tool: ListeningPortsTool::Lsof,
+                ports: Vec::new(),
+            }
+        );
+    }
+
+    #[test]
+    fn settles_for_netstat_without_programs() {
+        let (runner, _) = host_with(vec![
+            (
+                "netstat-programs",
+                ran_with("", 1, "netstat: invalid option -- p"),
+            ),
+            ("netstat", ran("tcp 0 0 :::8080 :::* LISTEN\n")),
+        ]);
+        assert_eq!(
+            list(&runner),
+            ListeningPortsResponse::Ok {
+                tool: ListeningPortsTool::Netstat,
+                ports: vec![entry(8080, &["::"], None)],
+            }
+        );
+    }
+
+    #[test]
+    fn says_so_when_the_host_has_none_of_the_tools() {
+        let (runner, _) = host_with(Vec::new());
+        assert_eq!(
+            list(&runner),
+            ListeningPortsResponse::Unavailable {
+                message: "The host has no ss, netstat or lsof to list ports with.".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn passes_on_why_the_only_tool_there_failed() {
+        let (runner, _) = host_with(vec![(
+            "ss",
+            ran_with("", 255, "Cannot open netlink socket: Permission denied"),
+        )]);
+        assert_eq!(
+            list(&runner),
+            ListeningPortsResponse::Unavailable {
+                message: "Could not list ports: Cannot open netlink socket: Permission denied"
+                    .into(),
+            }
+        );
+    }
 }

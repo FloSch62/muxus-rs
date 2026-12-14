@@ -121,6 +121,9 @@ fn self_signed(name: &str) -> (CertificateDer<'static>, PrivateKeyDer<'static>, 
     (certified.cert.der().clone(), key, certified.cert.pem())
 }
 
+// rustls deprecated its ring provider for lacking post-quantum key exchange; Muxus keeps
+// ring for TLS.
+#[allow(deprecated)]
 async fn tls_target(alpn: &[&[u8]]) -> (TcpStream, u16, String) {
     let (certificate, key, pem) = self_signed("leaf1");
     let provider = Arc::new(rustls::crypto::ring::default_provider());

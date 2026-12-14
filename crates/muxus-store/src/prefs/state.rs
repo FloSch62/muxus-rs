@@ -15,8 +15,8 @@ use super::command_buttons::{
 };
 use super::custom_schemes::CustomTerminalScheme;
 use super::layout::{
-    DEFAULT_ENVIRONMENTS_PANEL_WIDTH, DEFAULT_INACTIVE_PANE_DIM_STRENGTH, DEFAULT_SFTP_PANEL_WIDTH,
-    DEFAULT_SIDEBAR_WIDTH, STATUS_BAR_ITEMS, StatusBarItem,
+    DEFAULT_ENVIRONMENTS_PANEL_WIDTH, DEFAULT_INACTIVE_PANE_DIM_STRENGTH, DEFAULT_SIDEBAR_WIDTH,
+    STATUS_BAR_ITEMS, StatusBarItem,
 };
 
 /// How often connected hosts are read again, in seconds; 0 reads them only
@@ -79,6 +79,18 @@ pub enum TabNumberVisibility {
     Always,
 }
 
+/// Which Option keys of a Mac send Meta (the shell's Alt) in the terminal.
+/// The others keep typing the characters of the keyboard layout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MacOptionAsMeta {
+    #[default]
+    Off,
+    Left,
+    Right,
+    Both,
+}
+
 /// Window edge the hosts sidebar docks against.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -97,14 +109,127 @@ pub enum CommandBarPosition {
     Bottom,
 }
 
-/// Beside each SSH terminal, or behind a tab in the window sidebar.
+/// How the sidebar lays the hosts out: the folder tree, one flat list, or one folder at a time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub enum FileBrowserPosition {
+pub enum SidebarHostView {
     #[default]
-    Pane,
-    Sidebar,
+    Tree,
+    List,
+    Scope,
 }
+
+/// What the flat host list is grouped by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SidebarHostGrouping {
+    #[default]
+    Recent,
+    Name,
+    Kind,
+}
+
+/// How the hosts tab shows the hosts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HostsTabView {
+    #[default]
+    Cards,
+    Table,
+}
+
+/// A column of the hosts tab's table (`HOSTS_TABLE_COLUMNS`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum HostsTableColumn {
+    Name,
+    Address,
+    Folder,
+    Via,
+    Kind,
+    LastUsed,
+}
+
+pub const HOSTS_TABLE_COLUMNS: [&str; 6] = ["name", "address", "folder", "via", "kind", "lastUsed"];
+
+/// How the hosts tab's table is sorted. No column means arranged by folder,
+/// in the sidebar's own order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub struct HostsTableSort {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub column: Option<HostsTableColumn>,
+    pub descending: bool,
+}
+
+/// The host monitor's columns after the host's name, in table order (`MONITOR_COLUMNS`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum MonitorColumn {
+    Latency,
+    Cpu,
+    Load,
+    Memory,
+    Swap,
+    Disk,
+    DiskIo,
+    Network,
+    Gpu,
+    Uptime,
+    Users,
+    Os,
+    Kernel,
+}
+
+pub const MONITOR_COLUMNS: [&str; 13] = [
+    "latency", "cpu", "load", "memory", "swap", "disk", "diskIo", "network", "gpu", "uptime",
+    "users", "os", "kernel",
+];
+
+/// Shown until the user chooses: the numbers one watches, without the ones that cost extra.
+pub const DEFAULT_MONITOR_COLUMNS: [MonitorColumn; 8] = [
+    MonitorColumn::Latency,
+    MonitorColumn::Cpu,
+    MonitorColumn::Load,
+    MonitorColumn::Memory,
+    MonitorColumn::Disk,
+    MonitorColumn::DiskIo,
+    MonitorColumn::Network,
+    MonitorColumn::Uptime,
+];
+
+/// What the host monitor is ordered by: the host's name or one of its columns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum MonitorSortKey {
+    Column(MonitorColumn),
+    Host(MonitorHostKey),
+}
+
+/// The `host` sort key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MonitorHostKey {
+    Host,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct MonitorSort {
+    pub key: MonitorSortKey,
+    pub descending: bool,
+}
+
+impl Default for MonitorSort {
+    fn default() -> Self {
+        Self {
+            key: MonitorSortKey::Host(MonitorHostKey::Host),
+            descending: false,
+        }
+    }
+}
+
+/// How often the host monitor may read each host, in milliseconds.
+pub const HOST_MONITOR_INTERVALS_MS: [u32; 5] = [2_000, 5_000, 10_000, 30_000, 60_000];
+pub const DEFAULT_HOST_MONITOR_INTERVAL_MS: u32 = 5_000;
 
 /// Click that opens a sidebar entry; with double-click, a single click selects.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -287,6 +412,8 @@ prefs_state! {
     split_inherits_session: bool = "splitInheritsSession" => true;
     /// When window-wide shortcut numbers are shown on terminal tabs.
     tab_number_visibility: TabNumberVisibility = "tabNumberVisibility" => TabNumberVisibility::Shortcut;
+    /// Option keys that send Meta in the terminal; only read on macOS.
+    mac_option_as_meta: MacOptionAsMeta = "macOptionAsMeta" => MacOptionAsMeta::Off;
     /// Draw a theme-accented border around focused and multi-exec panes in a split layout.
     active_pane_border: bool = "activePaneBorder" => false;
     /// Reduce the presentation opacity of panes that do not receive keyboard input.
@@ -311,6 +438,16 @@ prefs_state! {
     show_status_bar: bool = "showStatusBar" => true;
     /// What the status bar shows, in bar order.
     status_bar_items: Vec<StatusBarItem> = "statusBarItems" => STATUS_BAR_ITEMS.to_vec();
+    /// The host monitor's columns after the host's name, in table order.
+    monitor_columns: Vec<MonitorColumn> = "monitorColumns" => DEFAULT_MONITOR_COLUMNS.to_vec();
+    /// The column the host monitor is ordered by.
+    monitor_sort: MonitorSort = "monitorSort" => MonitorSort::default();
+    /// How often the host monitor reads each host, in milliseconds.
+    #[serde(with = "js::number")]
+    monitor_interval_ms: f64 = "monitorIntervalMs" => f64::from(DEFAULT_HOST_MONITOR_INTERVAL_MS);
+    /// Hosts, by their sidebar key, the monitor connects to by itself while it
+    /// is open. Every other host is only read while a session is connected.
+    monitor_kept_hosts: Vec<String> = "monitorKeptHosts" => Vec::new();
     /// Rules applied to every terminal; hosts may add to or replace these.
     keyword_highlights: Vec<KeywordHighlightRule> = "keywordHighlights" => Vec::new();
     /// Named rule sets referenced by saved-host highlighting metadata.
@@ -320,10 +457,18 @@ prefs_state! {
     sidebar_collapsed: bool = "sidebarCollapsed" => false;
     /// Which side of the window the hosts sidebar docks on.
     sidebar_position: SidebarPosition = "sidebarPosition" => SidebarPosition::Left;
-    /// Where the remote file browser opens: beside its terminal, or in the sidebar.
-    file_browser_position: FileBrowserPosition = "fileBrowserPosition" => FileBrowserPosition::Pane;
     /// Whether a sidebar entry opens on a single click or on a double-click.
     sidebar_open_gesture: SidebarOpenGesture = "sidebarOpenGesture" => SidebarOpenGesture::Click;
+    /// Whether the sidebar rail shows its labels beside the icons.
+    sidebar_rail_pinned: bool = "sidebarRailPinned" => false;
+    /// How the sidebar lays the hosts out.
+    sidebar_host_view: SidebarHostView = "sidebarHostView" => SidebarHostView::Tree;
+    /// What the sidebar's flat host list is grouped by.
+    sidebar_host_grouping: SidebarHostGrouping = "sidebarHostGrouping" => SidebarHostGrouping::Recent;
+    /// Cards or a table in the hosts tab.
+    hosts_tab_view: HostsTabView = "hostsTabView" => HostsTabView::Cards;
+    /// Column the hosts tab's table is sorted by; arranged by folder until one is picked.
+    hosts_tab_sort: HostsTableSort = "hostsTabSort" => HostsTableSort::default();
     /// Width of the sessions and hosts sidebar.
     #[serde(with = "js::number")]
     sidebar_width: f64 = "sidebarWidth" => DEFAULT_SIDEBAR_WIDTH;
@@ -339,9 +484,6 @@ prefs_state! {
     /// Folders the user created that hold no host yet; canonical paths, since
     /// an empty folder has no host to carry its label.
     sidebar_empty_folders: Vec<String> = "sidebarEmptyFolders" => Vec::new();
-    /// Width of the per-session remote file browser.
-    #[serde(with = "js::number")]
-    sftp_panel_width: f64 = "sftpPanelWidth" => DEFAULT_SFTP_PANEL_WIDTH;
     /// List names starting with a dot in every file browser.
     show_hidden_files: bool = "showHiddenFiles" => true;
     /// Width of the containers and VMs panel.

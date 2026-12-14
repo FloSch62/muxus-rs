@@ -9,6 +9,7 @@ use super::*;
 fn linux() -> SettingsSearchContext {
     SettingsSearchContext {
         desktop: true,
+        mac: false,
         platform: Some("linux".into()),
     }
 }
@@ -86,6 +87,13 @@ fn leaves_out_settings_that_do_not_exist_here() {
     };
     assert!(labels_in("ssh links", &browser).is_empty());
     assert_eq!(labels("ssh links"), ["SSH links"]);
+    // The Option key is a Mac keyboard's, whatever the backend runs on.
+    assert!(labels("option as meta").is_empty());
+    let mac = SettingsSearchContext {
+        mac: true,
+        ..linux()
+    };
+    assert_eq!(labels_in("option as meta", &mac), ["Option key"]);
 }
 
 #[test]

@@ -7,6 +7,7 @@
 //! ([`crate::data_source`]).
 
 pub mod demo;
+pub mod demo_readings;
 pub mod demo_shell;
 pub mod palette;
 pub mod session_logging;

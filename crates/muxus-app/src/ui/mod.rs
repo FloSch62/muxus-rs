@@ -2,8 +2,11 @@
 //!
 //! Development aids (read once at startup):
 //! - `MUXUS_THEME=light|dark|os` overrides the appearance preference.
-//! - `MUXUS_WINDOW=fullscreen|maximized|<w>x<h>` sets the initial window state;
-//!   `hack/shot.sh` uses `fullscreen` so a capture is exactly the viewport.
+//! - `MUXUS_WINDOW=fullscreen|maximized|<w>x<h>[@<display>]` sets the initial window state;
+//!   `hack/shot.sh` uses `fullscreen` so a capture is exactly the viewport. `@<display>`
+//!   centers it on that display (0 is the first), where no other window hides it: macOS
+//!   draws no frames for a covered window.
+//! - `MUXUS_FORCE_FRAMES=1` keeps such a window drawing (see [`force_frames`]).
 //! - `MUXUS_SCENE=…` opens the tabs a docs screenshot shows (see
 //!   `hack/capture.mjs` and [`scenes`]), on the demo catalog with the demo
 //!   hosts' shells run locally.
@@ -15,6 +18,10 @@ mod desktop;
 mod environments;
 mod features;
 mod host_actions;
+mod host_monitor;
+mod host_view_bar;
+mod hosts_view;
+mod hosts_view_items;
 mod launcher;
 mod overlays;
 mod panes;
@@ -55,6 +62,7 @@ mod window_features;
 use std::sync::Arc;
 
 use muxus_app::data_source::{BackendSource, DataSource, LocalSource, LoginEnvironment};
+use muxus_app::features::desktop::console::console_line;
 use muxus_app::features::desktop::events::{self as desktop_events, DesktopEvent};
 use muxus_app::features::desktop::launch_menu_os;
 use muxus_app::features::desktop::main_log::{
@@ -79,7 +87,8 @@ use shell::AppShell;
 
 /// Initial window state requested through `MUXUS_WINDOW`.
 enum InitialWindow {
-    Normal(f32, f32),
+    /// Width, height and the display to center on.
+    Normal(f32, f32, Option<usize>),
     Maximized,
     Fullscreen,
 }
@@ -88,12 +97,23 @@ fn initial_window() -> InitialWindow {
     match std::env::var("MUXUS_WINDOW").as_deref() {
         Ok("fullscreen") => InitialWindow::Fullscreen,
         Ok("maximized") => InitialWindow::Maximized,
-        Ok(value) => value
-            .split_once('x')
-            .and_then(|(w, h)| Some(InitialWindow::Normal(w.parse().ok()?, h.parse().ok()?)))
-            // The Electron app's first-run size.
-            .unwrap_or(InitialWindow::Normal(1440., 900.)),
-        Err(_) => InitialWindow::Normal(1440., 900.),
+        Ok(value) => {
+            let (size, display) = match value.split_once('@') {
+                Some((size, display)) => (size, display.parse().ok()),
+                None => (value, None),
+            };
+            size.split_once('x')
+                .and_then(|(w, h)| {
+                    Some(InitialWindow::Normal(
+                        w.parse().ok()?,
+                        h.parse().ok()?,
+                        display,
+                    ))
+                })
+                // The Electron app's first-run size.
+                .unwrap_or(InitialWindow::Normal(1440., 900., None))
+        }
+        Err(_) => InitialWindow::Normal(1440., 900., None),
     }
 }
 
@@ -177,10 +197,10 @@ pub fn run() {
     let development = location.paths.development;
     if use_backend {
         if let Err(error) = location.create_folder() {
-            eprintln!(
+            console_line(&format!(
                 "could not create {}: {error}",
                 location.paths.user_data.display()
-            );
+            ));
         }
         let log_file = init_main_log(&location.paths.user_data);
         // The backend's records (connections, sessions, file browser and tunnel errors)
@@ -197,6 +217,15 @@ pub fn run() {
             ),
             None,
         );
+        if let Some(pid) = single_instance::electron_instance(&location.paths.user_data) {
+            let message = format!(
+                "Muxus (Electron, process {pid}) is already running on {}; quit it first",
+                location.paths.user_data.display()
+            );
+            main_log(MainLogLevel::Error, &message, None);
+            console_line(&message);
+            return;
+        }
         match single_instance::acquire(&location.paths.user_data, &argv) {
             Ok(Acquired::Secondary { delivered }) => {
                 if !delivered {
@@ -260,82 +289,92 @@ pub fn run() {
     }
     let theme_mode = base_prefs.theme_mode;
 
-    muxus_ui::gpui_kit::application()
-        .with_assets(muxus_ui::assets::Assets)
-        .run(move |cx| {
-            let mode = if theme_mode == ThemeMode::Dark {
-                Mode::Dark
-            } else {
-                Mode::Light
-            };
-            muxus_ui::init(mode, cx);
-            muxus_app::features::desktop::app_menu::install(cx);
-            // The taskbar jump list (Windows) or Dock menu (macOS). Windows need the jump
-            // list's AppUserModelID before the first of them opens; the menu itself follows
-            // once the backend runs.
-            let launch_menu = launch_menu_os::launch_menu_kind(is_store_distribution(
-                &DistributionMetadata::built_in(),
-                running_from_windows_store(),
-            ));
-            let app_user_model_id = launch_menu_os::app_user_model_id(development);
-            if launch_menu == Some(launch_menu_os::LaunchMenuKind::JumpList) {
-                launch_menu_os::set_app_user_model_id(&app_user_model_id, cx);
+    let application = muxus_ui::gpui_kit::application().with_assets(muxus_ui::assets::Assets);
+    // macOS hands ssh:// and telnet:// links to the running app, including the link that
+    // started it, which may come before the first window. They wait in the instance's queue
+    // until the window is open and the queue is read.
+    if let Some(sender) = primary.as_ref().map(PrimaryInstance::sender) {
+        application.on_open_urls(move |urls| {
+            for url in urls {
+                sender.send(DesktopEvent::from_open_url(&url));
             }
-            if let Some(instance) = primary {
-                let events = instance.events();
-                cx.set_global(InstanceGuard(instance));
-                desktop::listen(events, cx);
+        });
+    }
+    application.run(move |cx| {
+        let mode = if theme_mode == ThemeMode::Dark {
+            Mode::Dark
+        } else {
+            Mode::Light
+        };
+        muxus_ui::init(mode, cx);
+        muxus_app::features::desktop::app_menu::install(cx);
+        // The taskbar jump list (Windows) or Dock menu (macOS). Windows need the jump
+        // list's AppUserModelID before the first of them opens; the menu itself follows
+        // once the backend runs.
+        let launch_menu = launch_menu_os::launch_menu_kind(is_store_distribution(
+            &DistributionMetadata::built_in(),
+            running_from_windows_store(),
+        ));
+        let app_user_model_id = launch_menu_os::app_user_model_id(development);
+        if launch_menu == Some(launch_menu_os::LaunchMenuKind::JumpList) {
+            launch_menu_os::set_app_user_model_id(&app_user_model_id, cx);
+        }
+        let desktop_events = primary.map(|instance| {
+            let events = instance.events();
+            cx.set_global(InstanceGuard(instance));
+            events
+        });
+        if let Some(backend) = backend.clone() {
+            // Every window reads the one preferences entity and applies its changes live.
+            SettingsPrefs::init(backend.clone(), base_prefs.clone(), cx);
+            cx.set_global(MainWindowEnv {
+                backend: backend.clone(),
+            });
+            features::install(&backend, cx);
+            if let Some(kind) = launch_menu {
+                launch_menu_os::start_launch_menu(
+                    backend.clone(),
+                    kind,
+                    app_user_model_id.clone(),
+                    |launch, cx| desktop::deliver(DesktopEvent::Launch(launch), cx),
+                    cx,
+                );
             }
-            if let Some(backend) = backend.clone() {
-                // Every window reads the one preferences entity and applies its changes live.
-                SettingsPrefs::init(backend.clone(), base_prefs.clone(), cx);
-                cx.set_global(MainWindowEnv {
-                    backend: backend.clone(),
-                });
-                features::install(&backend, cx);
-                if let Some(kind) = launch_menu {
-                    launch_menu_os::start_launch_menu(
-                        backend.clone(),
-                        kind,
-                        app_user_model_id.clone(),
-                        |launch, cx| desktop::deliver(DesktopEvent::Launch(launch), cx),
-                        cx,
-                    );
-                }
-                // The release feed still names the Electron builds; a Rust build offers
-                // updates only from a feed it is pointed at.
-                if std::env::var(UPDATE_FEED_VAR).is_ok_and(|feed| !feed.trim().is_empty()) {
-                    init_desktop_updates(&backend, DesktopUpdateInit::default(), cx);
-                }
+            // The release feed still names the Electron builds; a Rust build offers
+            // updates only from a feed it is pointed at.
+            if std::env::var(UPDATE_FEED_VAR).is_ok_and(|feed| !feed.trim().is_empty()) {
+                init_desktop_updates(&backend, DesktopUpdateInit::default(), cx);
             }
-            // Closing the last window quits, and the backend shuts down first
-            // (`onClose`: tunnels, sessions, the history writer).
-            if let Some(backend) = backend.clone() {
-                cx.on_app_quit(move |_| {
-                    let backend = backend.clone();
-                    async move { backend.shutdown().await }
-                })
-                .detach();
-            }
-            cx.on_window_closed(|cx, _| {
-                if cx.windows().is_empty() {
-                    cx.quit();
-                }
+        }
+        // Closing the last window quits, and the backend shuts down first
+        // (`onClose`: tunnels, sessions, the history writer).
+        if let Some(backend) = backend.clone() {
+            cx.on_app_quit(move |_| {
+                let backend = backend.clone();
+                async move { backend.shutdown().await }
             })
             .detach();
+        }
+        cx.on_window_closed(|cx, _| {
+            if cx.windows().is_empty() {
+                cx.quit();
+            }
+        })
+        .detach();
 
-            let options = main_window_options(&initial, cx);
-            let fullscreen = matches!(initial, InitialWindow::Fullscreen);
-            let scene = scene.clone();
-            let login = login.clone();
-            let backend = backend.clone();
-            let base_prefs = base_prefs.clone();
-            let backend_error = backend_error.clone();
-            let initial_launch = initial_launch.clone();
-            // The window's root is the app shell itself, without the component
-            // library's window wrapper, which would draw its own border around
-            // a floating window (the frame is `muxus_ui::widgets::window_frame`).
-            cx.open_window(options, move |window, cx| {
+        let options = main_window_options(&initial, cx);
+        let fullscreen = matches!(initial, InitialWindow::Fullscreen);
+        let scene = scene.clone();
+        let login = login.clone();
+        let backend = backend.clone();
+        let base_prefs = base_prefs.clone();
+        let backend_error = backend_error.clone();
+        let initial_launch = initial_launch.clone();
+        // The window's root is the app shell itself, without the component
+        // library's window wrapper, which would draw its own border around
+        // a floating window (the frame is `muxus_ui::widgets::window_frame`).
+        let handle = cx
+            .open_window(options, move |window, cx| {
                 if fullscreen {
                     window.toggle_fullscreen();
                 }
@@ -405,24 +444,66 @@ pub fn run() {
                 })
             })
             .expect("open the main window");
-            // Started from a terminal (`cargo run`, a script) rather than from the app bundle,
-            // macOS leaves the app in the background: its window opens behind the terminal
-            // without focus, and a background app's timers and frames are held back.
-            if cfg!(target_os = "macos") {
-                cx.activate(true);
+        if std::env::var_os("MUXUS_FORCE_FRAMES").is_some() {
+            force_frames(handle.into(), cx);
+        }
+        if let Some(events) = desktop_events {
+            desktop::listen(events, cx);
+        }
+        // Started from a terminal (`cargo run`, a script) rather than from the app bundle,
+        // macOS leaves the app in the background: its window opens behind the terminal
+        // without focus, and a background app's timers and frames are held back.
+        if cfg!(target_os = "macos") {
+            cx.activate(true);
+        }
+    });
+}
+
+/// `MUXUS_FORCE_FRAMES`: macOS draws no frames for a window it does not show (a locked
+/// screen, a window behind others), so a capture of it would show its first frame. A window
+/// whose size changes draws one at once: nudge it a point wider and back every second.
+fn force_frames(window: muxus_ui::gpui_kit::AnyWindowHandle, cx: &mut muxus_ui::gpui_kit::App) {
+    cx.spawn(async move |cx| {
+        let nudge = |cx: &mut muxus_ui::gpui_kit::AsyncApp, by: f32| {
+            window.update(cx, |_, window, _| {
+                let size = window.viewport_size();
+                window.resize(muxus_ui::gpui_kit::size(
+                    size.width + muxus_ui::gpui_kit::px(by),
+                    size.height,
+                ));
+            })
+        };
+        loop {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(1000))
+                .await;
+            if nudge(cx, 1.).is_err() {
+                return;
             }
-        });
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(150))
+                .await;
+            if nudge(cx, -1.).is_err() {
+                return;
+            }
+        }
+    })
+    .detach();
 }
 
 /// What a further main window opens with (`openHostInNewWindow`, a workspace in a new
 /// window).
 pub enum MainWindowLaunch {
-    /// A session of a tab opened (or moved) into a window of its own. A move carries the
-    /// live session (`transfer`: its terminal id and buffer).
+    /// A new session of a tab's profile in a window of its own (`openTabInNewWindow`).
     Session {
         profile: Box<muxus_app::model::SessionProfile>,
         title: String,
         color: Option<String>,
+    },
+    /// A tab moved into a window of its own (`tab-transfer`), with its live session if it
+    /// has one (`transfer`: its terminal id and buffer).
+    Transfer {
+        tab: Box<muxus_app::state::tabs::TerminalTab>,
         transfer: Option<(String, String)>,
     },
     Host(Box<muxus_app::hosts::ManagedHost>),
@@ -445,13 +526,19 @@ impl muxus_ui::gpui_kit::Global for MainWindowEnv {}
 
 /// Open another main window on the running backend.
 pub fn open_main_window(launch: MainWindowLaunch, cx: &mut muxus_ui::gpui_kit::App) {
-    let Some(env) = cx.try_global::<MainWindowEnv>().cloned() else {
-        return;
-    };
+    open_main_window_shell(launch, cx);
+}
+
+/// Open another main window on the running backend; its shell, once it is open.
+pub fn open_main_window_shell(
+    launch: MainWindowLaunch,
+    cx: &mut muxus_ui::gpui_kit::App,
+) -> Option<muxus_ui::gpui_kit::Entity<AppShell>> {
+    let env = cx.try_global::<MainWindowEnv>().cloned()?;
     let prefs = SettingsPrefs::global(cx)
         .map(|shared| shared.read(cx).prefs().clone())
         .unwrap_or_default();
-    let options = main_window_options(&InitialWindow::Normal(1440., 900.), cx);
+    let options = main_window_options(&InitialWindow::Normal(1440., 900., None), cx);
     let opened = cx.open_window(options, move |window, cx| {
         cx.new(|cx| {
             let folders = FolderPrefs {
@@ -482,6 +569,7 @@ pub fn open_main_window(launch: MainWindowLaunch, cx: &mut muxus_ui::gpui_kit::A
                 }
                 MainWindowLaunch::Host(_)
                 | MainWindowLaunch::Session { .. }
+                | MainWindowLaunch::Transfer { .. }
                 | MainWindowLaunch::Blank => {
                     muxus_app::features::workspaces::WorkspaceInitialSelection::Blank
                 }
@@ -491,20 +579,25 @@ pub fn open_main_window(launch: MainWindowLaunch, cx: &mut muxus_ui::gpui_kit::A
             shell
         })
     });
-    if let Err(error) = opened {
-        main_log(MainLogLevel::Error, "could not open a window", Some(&error));
+    match opened {
+        Ok(handle) => handle.entity(cx).ok(),
+        Err(error) => {
+            main_log(MainLogLevel::Error, "could not open a window", Some(&error));
+            None
+        }
     }
 }
 
 /// The main window's options: the Electron app's first-run size, its own frame, the app id
 /// the desktop file names.
 fn main_window_options(initial: &InitialWindow, cx: &mut muxus_ui::gpui_kit::App) -> WindowOptions {
-    let (width, height) = match initial {
-        InitialWindow::Normal(w, h) => (*w, *h),
-        _ => (1440., 900.),
+    let (width, height, display) = match initial {
+        InitialWindow::Normal(w, h, display) => (*w, *h, *display),
+        _ => (1440., 900., None),
     };
+    let display = display.and_then(|index| cx.displays().get(index).map(|display| display.id()));
     let bounds = Bounds::centered(
-        None,
+        display,
         size(
             muxus_ui::zoom::window_px(width),
             muxus_ui::zoom::window_px(height),

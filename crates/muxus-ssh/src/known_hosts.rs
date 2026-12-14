@@ -10,6 +10,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
 use hmac::{Hmac, KeyInit, Mac};
 use md5::Md5;
+use muxus_core::connection_links::{is_ipv6_address, is_ssh_hostname};
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
 
@@ -195,6 +196,14 @@ impl KnownHostsStore {
         // provides the intended discard semantics.
         if is_null_device(target) {
             return Ok(());
+        }
+        // Only a plain name or address: commas, spaces, wildcards or a line break would add host
+        // patterns of their own.
+        if !is_ssh_hostname(host) && !is_ipv6_address(host) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("not recording a host key for \"{host}\""),
+            ));
         }
         let names = host_names(host, port);
         let key_type = host_key_type(key);
@@ -636,6 +645,40 @@ mod tests {
         );
         store.record("example.com", 22, &key).unwrap();
         assert_eq!(store.verify("example.com", 22, &key), KnownHostVerdict::Ok);
+    }
+
+    #[test]
+    fn records_only_a_literal_name_never_one_that_adds_patterns_of_its_own() {
+        let f = Files::new();
+        let file = f.fresh();
+        let legit = make_key("ssh-ed25519");
+        std::fs::write(
+            &file,
+            format!(
+                "github.com {} {}\n",
+                host_key_type(&legit),
+                B64.encode(&legit)
+            ),
+        )
+        .unwrap();
+        let store = f.store(vec![file.clone()]);
+        let attacker = make_key("ssh-ed25519");
+        for host in ["lab-node,*", "lab-node *", "lab-node\n* ssh-ed25519 AAAA"] {
+            assert!(store.record(host, 22, &attacker).is_err(), "{host:?}");
+        }
+        assert!(!read(&file).contains("lab-node"));
+        assert_eq!(
+            store.verify("prod.example", 2222, &attacker),
+            KnownHostVerdict::Unknown
+        );
+
+        for host in ["core1.lab.example", "192.0.2.10", "fe80::1%en0"] {
+            store.record(host, 22, &attacker).unwrap();
+        }
+        assert_eq!(
+            store.verify("fe80::1%en0", 22, &attacker),
+            KnownHostVerdict::Ok
+        );
     }
 
     #[test]

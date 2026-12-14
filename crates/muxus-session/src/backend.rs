@@ -26,11 +26,13 @@ use tokio::runtime::{Handle, Runtime};
 
 use crate::adapters::{
     LinkedEntries, StoreFolderAuth, StoreHistory, StorePasswordSources, StoreVault,
+    shared_source_or_listed,
 };
 use crate::data_dir::{DataLocation, DataSource};
 use crate::diagnostics::DiagnosticProbes;
 use crate::error::{ApiError, ApiResult};
-use crate::stats::SharedReadings;
+use crate::stats::monitor::{HostMonitorHandle, ManagerMonitorSources, SystemClock};
+use crate::stats::reader::{HostStatsReader, ManagerSources};
 use crate::terminal::{SessionRegistry, TerminalInputs};
 
 /// The manifest the update check reads (`UPDATE_MANIFEST_URL`).
@@ -225,7 +227,8 @@ pub(crate) struct Shared {
     pub x11: Arc<LocalX11>,
     pub terminal_inputs: TerminalInputs,
     pub sessions: SessionRegistry,
-    pub host_stats: SharedReadings,
+    /// Host statistics for the status bar and every host monitor.
+    pub host_stats: HostStatsReader,
     /// Container and VM discoveries in progress (`routes/environments.ts`'s `inFlight`).
     pub environments: crate::environments::InFlight,
     pub diagnostic_probes: Arc<dyn DiagnosticProbes>,
@@ -397,6 +400,18 @@ impl Backend {
         &self.shared.connections
     }
 
+    /// A host monitor window's stream: statistics of this computer and every connected host,
+    /// read over the connections that already exist and shared with the status bar's readings.
+    /// Nothing is read until [`HostMonitorHandle::watch`]; dropping the handle stops it.
+    pub fn host_monitor(&self) -> HostMonitorHandle {
+        HostMonitorHandle::spawn(
+            &self.shared.runtime,
+            Arc::new(self.shared.host_stats.clone()),
+            Arc::new(ManagerMonitorSources(self.shared.connections.clone())),
+            Arc::new(SystemClock),
+        )
+    }
+
     /// The live forward list, republished after every change.
     pub fn subscribe_forwards(
         &self,
@@ -481,6 +496,7 @@ impl Parts {
             owned_runtime: Mutex::new(owned),
             sftp: SftpService::new(self.connections.clone()),
             script_runs: crate::scripts::runs::ScriptRuns::new(self.connections.clone()),
+            host_stats: HostStatsReader::new(Arc::new(ManagerSources(self.connections.clone()))),
             config: self.config,
             local_env: self.local_env,
             env_lookup: self.env_lookup,
@@ -495,7 +511,6 @@ impl Parts {
             x11: self.x11,
             terminal_inputs: TerminalInputs::default(),
             sessions: SessionRegistry::default(),
-            host_stats: SharedReadings::new(),
             environments: Default::default(),
             diagnostic_probes: self.diagnostic_probes,
             update_check: Mutex::new(Arc::new(tokio::sync::OnceCell::new())),
@@ -699,6 +714,9 @@ fn manager_options(
             _ => None,
         }
     }));
+    let db = database.clone();
+    options.shared_source_for_profile =
+        Some(Arc::new(move |id: &str| shared_source_or_listed(&db, id)));
     let folders = Arc::new(StoreFolderAuth(database.clone()));
     let by_alias = folder_auth_resolver(folders.clone());
     options.folder_auth = Some(Arc::new(move |alias: &str| by_alias(alias)));

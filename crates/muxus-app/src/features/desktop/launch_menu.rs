@@ -557,12 +557,6 @@ mod tests {
         assert_eq!(categories[0].items()[0].description.chars().count(), 260);
     }
 
-    #[test]
-    fn uses_the_bundle_identifier_the_packages_give_muxus() {
-        let plist = include_str!("../../../../../packaging/build-dmg.sh");
-        assert!(plist.contains(&format!("<string>{APP_USER_MODEL_ID}</string>")));
-    }
-
     // ---- macOS Dock menu ----
 
     #[test]

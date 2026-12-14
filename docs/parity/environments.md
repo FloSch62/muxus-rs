@@ -13,7 +13,7 @@ them, add them to the sidebar) and `693ee67` (one logo mark in the sidebar). Use
 - App: `crates/muxus-app/src/features/environments/` (logic, hub, panel, topology, viewer,
   logos) and the window wiring in `crates/muxus-app/src/ui/environments.rs`; the topology
   window in `crates/muxus-webview` (`topology.rs`, `window/topology.rs`, `assets/`).
-- Data (already in `76fd879`): `muxus_core::environments`, `environment` on local and SSH
+- Data: `muxus_core::environments`, `environment` on local and SSH
   profiles, the host field `discover_environments`, prefs `discoverEnvironments`,
   `environmentRefreshSeconds`, `environmentsPanelWidth`.
 

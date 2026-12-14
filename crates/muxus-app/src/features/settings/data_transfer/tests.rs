@@ -2,6 +2,7 @@
 //! `fetch`; these run against a sandbox backend (scratch data folder and
 //! home) and check what ends up stored, or the request a restore computes.
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 
 use futures_lite::future::block_on;
@@ -25,7 +26,7 @@ use super::section::{
 use super::*;
 
 struct Sandbox {
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
     home: PathBuf,
     backend: Backend,
 }
@@ -39,11 +40,7 @@ impl Sandbox {
         options.runtime = RuntimeChoice::Own { worker_threads: 1 };
         options.autostart_tunnels = false;
         let backend = Backend::start_blocking(options).unwrap();
-        Self {
-            _dir: dir,
-            home,
-            backend,
-        }
+        Self { dir, home, backend }
     }
 
     fn ssh_config_path(&self) -> PathBuf {
@@ -445,8 +442,11 @@ fn restores_the_log_file_settings_into_this_machines_log_folder() {
             connections: false,
             tunnels: false,
             logging: true,
+            workspaces: false,
+            library: false,
         },
         TransferConflictStrategy::Replace,
+        &HashSet::new(),
     ))
     .unwrap();
     assert_eq!(
@@ -488,12 +488,15 @@ fn restores_logging_policies() {
         connections: false,
         tunnels: false,
         logging: true,
+        workspaces: false,
+        library: false,
     };
     let result = block_on(restore_transfer_document(
         &sandbox.backend,
         &document,
         selection,
         TransferConflictStrategy::Keep,
+        &HashSet::new(),
     ))
     .unwrap();
     assert_eq!(result.updated, 2);
@@ -546,7 +549,6 @@ fn includes_display_and_update_notification_choices() {
             "showCommandBar": false,
             "commandBarPosition": "bottom",
             "sidebarPosition": "right",
-            "fileBrowserPosition": "sidebar",
             "sidebarOpenGesture": "double-click",
             "showStatusBar": true,
             "statusBarItems": ["memory", "network"],
@@ -568,7 +570,6 @@ fn includes_display_and_update_notification_choices() {
     assert_eq!(prefs["showCommandBar"], json!(false));
     assert_eq!(prefs["commandBarPosition"], json!("bottom"));
     assert_eq!(prefs["sidebarPosition"], json!("right"));
-    assert_eq!(prefs["fileBrowserPosition"], json!("sidebar"));
     assert_eq!(prefs["sidebarOpenGesture"], json!("double-click"));
     assert_eq!(prefs["showStatusBar"], json!(true));
     assert_eq!(prefs["statusBarItems"], json!(["memory", "network"]));
@@ -685,7 +686,7 @@ fn backup_carries_every_preference_key_in_order() {
     let sandbox = Sandbox::new();
     let document = sandbox.backup();
     let keys: Vec<&str> = document.preferences().keys().map(String::as_str).collect();
-    assert_eq!(keys, PREFERENCE_KEYS);
+    assert_eq!(keys, preference_keys().collect::<Vec<_>>());
     // The document is laid out as the TypeScript writes it.
     let top: Vec<&str> = document
         .as_value()
@@ -709,6 +710,10 @@ fn backup_carries_every_preference_key_in_order() {
             "logFileSettings",
             "folderSettings",
             "sharedSessionSources",
+            "passwordManagers",
+            "workspaces",
+            "scripts",
+            "managementRequests",
         ]
     );
     let text = document.to_file_text();
@@ -1099,21 +1104,53 @@ fn restores_command_button_groups_and_each_button_in_its_group() {
 }
 
 #[test]
-fn restores_the_layout_preferences() {
+fn restores_the_sidebar_side_and_the_command_bar_position() {
+    let restored = sanitize(json!({ "sidebarPosition": "right", "commandBarPosition": "bottom" }));
+    assert_eq!(restored["sidebarPosition"], json!("right"));
+    assert_eq!(restored["commandBarPosition"], json!("bottom"));
+}
+
+#[test]
+fn leaves_out_the_file_browser_dock_and_width_of_older_backups() {
     let restored = sanitize(json!({
+        "fileBrowserPosition": "pane",
+        "sftpPanelWidth": 420,
         "sidebarPosition": "right",
-        "fileBrowserPosition": "sidebar",
-        "commandBarPosition": "bottom",
     }));
     assert_eq!(restored["sidebarPosition"], json!("right"));
-    assert_eq!(restored["fileBrowserPosition"], json!("sidebar"));
-    assert_eq!(restored["commandBarPosition"], json!("bottom"));
+    assert!(!restored.contains_key("fileBrowserPosition"));
+    assert!(!restored.contains_key("sftpPanelWidth"));
+}
+
+#[test]
+fn drops_positions_it_does_not_know() {
+    let unknown = sanitize(json!({ "sidebarPosition": "top", "commandBarPosition": "left" }));
+    assert!(unknown.is_empty());
+}
+
+#[test]
+fn restores_the_sidebar_and_hosts_tab_layout_and_drops_what_it_does_not_know() {
+    let layout = json!({
+        "sidebarRailPinned": true,
+        "sidebarHostView": "list",
+        "sidebarHostGrouping": "name",
+        "hostsTabView": "table",
+        "hostsTabSort": { "column": "address", "descending": true },
+    });
+    assert_eq!(Value::Object(sanitize(layout.clone())), layout);
     let unknown = sanitize(json!({
-        "sidebarPosition": "top",
-        "fileBrowserPosition": "left",
-        "commandBarPosition": "left",
+        "sidebarRailPinned": 1,
+        "sidebarHostView": "grid",
+        "sidebarHostGrouping": "size",
+        "hostsTabView": "list",
+        "hostsTabSort": { "column": "owner", "descending": true },
     }));
     assert!(unknown.is_empty());
+    // Only the two fields of a sort come back.
+    assert_eq!(
+        sanitize(json!({ "hostsTabSort": { "descending": false, "extra": 1 } }))["hostsTabSort"],
+        json!({ "descending": false })
+    );
 }
 
 #[test]
@@ -1164,8 +1201,11 @@ fn restoring_preferences_merges_them_into_the_stored_ones() {
             connections: false,
             tunnels: false,
             logging: false,
+            workspaces: false,
+            library: false,
         },
         TransferConflictStrategy::Keep,
+        &HashSet::new(),
     ))
     .unwrap();
     assert_eq!(result.updated, 1);
@@ -1309,8 +1349,11 @@ fn restores_valid_sequences_and_drops_a_malformed_one_rather_than_the_folder() {
             connections: true,
             tunnels: false,
             logging: false,
+            workspaces: false,
+            library: false,
         },
         TransferConflictStrategy::Replace,
+        &HashSet::new(),
     ))
     .unwrap();
 
@@ -1927,7 +1970,7 @@ fn a_backup_restores_into_a_fresh_installation() {
     assert_eq!(options["port"], json!(22));
     assert_eq!(
         document.ssh_hosts()[0]["metadata"],
-        json!({ "displayName": "Prod", "group": "Work" })
+        json!({ "displayName": "Prod", "group": "Work", "passwordRef": null })
     );
     assert_eq!(
         document.host_order(),
@@ -1945,6 +1988,7 @@ fn a_backup_restores_into_a_fresh_installation() {
         &pending.document,
         RestoreSelection::default(),
         TransferConflictStrategy::Keep,
+        &HashSet::new(),
     ))
     .unwrap();
     // Two connections and a tunnel added; history limits, log files and preferences updated.
@@ -1982,8 +2026,11 @@ fn a_backup_restores_into_a_fresh_installation() {
             connections: true,
             tunnels: true,
             logging: false,
+            workspaces: false,
+            library: false,
         },
         TransferConflictStrategy::Keep,
+        &HashSet::new(),
     ))
     .unwrap();
     assert_eq!(
@@ -2035,7 +2082,7 @@ fn section_texts() {
     );
     assert_eq!(
         summary_line(None, false),
-        "Settings, connections, tunnels and logging policies"
+        "Settings, connections, workspaces, tunnels and logging policies"
     );
     assert_eq!(last_backup_line(None), "No backup yet.");
     assert_eq!(BACKUP_SAVED, "Backup saved.");
@@ -2115,7 +2162,7 @@ fn review_dialog_counts_the_categories_and_proxy_commands() {
     let rows = restore_categories(document);
     assert_eq!(
         rows.iter().map(|row| row.count).collect::<Vec<_>>(),
-        [None, Some(3), Some(0), Some(0)]
+        [None, Some(3), Some(0), Some(0), Some(0), Some(0)]
     );
     assert_eq!(rows[1].label, "Connections");
     let subtitle = review_subtitle(&pending);
@@ -2123,7 +2170,7 @@ fn review_dialog_counts_the_categories_and_proxy_commands() {
     assert!(subtitle.ends_with(" · Muxus 0.11.1"));
 
     let mut selection = RestoreSelection::default();
-    assert_eq!(selection.selected_count(), 4);
+    assert_eq!(selection.selected_count(), 6);
     for category in RestoreCategory::ALL {
         selection.set(category, false);
         assert!(!selection.get(category));
@@ -2218,8 +2265,11 @@ fn restore_links(
             connections: true,
             tunnels: false,
             logging: false,
+            workspaces: false,
+            library: false,
         },
         strategy,
+        &HashSet::new(),
     ))
     .unwrap()
 }
@@ -2381,4 +2431,1063 @@ fn refuses_a_backup_whose_links_are_malformed() {
         .remove("sharedSessionSources");
     let parsed = parse_transfer_document(&document.to_string()).unwrap();
     assert!(parsed.shared_session_sources().is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// which settings a backup carries
+// ---------------------------------------------------------------------------
+
+#[test]
+fn places_every_setting_in_a_backup_or_names_it_as_staying_on_this_computer() {
+    let mut placed: Vec<&str> = PREFERENCE_PLACEMENT.iter().map(|(key, _)| *key).collect();
+    placed.sort_unstable();
+    let mut settings = PrefsState::KEYS.to_vec();
+    settings.sort_unstable();
+    assert_eq!(placed, settings);
+    let local: Vec<&str> = PREFERENCE_PLACEMENT
+        .iter()
+        .filter(|(_, placement)| *placement == Placement::Local)
+        .map(|(key, _)| *key)
+        .collect();
+    // The two Electron keeps on one computer.
+    assert_eq!(local, ["interfaceZoom", "debugMode"]);
+}
+
+#[test]
+fn brings_back_every_setting_it_carries() {
+    let sandbox = Sandbox::new();
+    let document = sandbox.backup();
+
+    let keys: Vec<&str> = document.preferences().keys().map(String::as_str).collect();
+    assert_eq!(keys, preference_keys().collect::<Vec<_>>());
+    // A setting that is written but has no check on the way back would be lost here.
+    let mut restored: Vec<String> = sanitize_preferences(document.preferences())
+        .into_iter()
+        .map(|(key, _)| key)
+        .collect();
+    restored.sort_unstable();
+    let mut carried: Vec<&str> = preference_keys().collect();
+    carried.sort_unstable();
+    assert_eq!(restored, carried);
+}
+
+fn chosen_settings() -> Value {
+    json!({
+        "keybindings": { "app.quick-launcher": ["Mod+J"], "app.sidebar": [] },
+        "discoverEnvironments": false,
+        "environmentRefreshSeconds": 60,
+        "autoReconnectRemote": false,
+        "sshKeepaliveIntervalSeconds": 45,
+        "restoreScrollback": false,
+        "splitInheritsSession": false,
+        "tabNumberVisibility": "always",
+        "macOptionAsMeta": "left",
+        "x11Enabled": true,
+        "x11ForwardByDefault": null,
+        "x11ClipboardSharing": true,
+        "monitorIntervalMs": 10_000,
+        "monitorKeptHosts": ["ssh:web-01", "profile:edge"],
+        "environmentsPanelWidth": 520,
+    })
+}
+
+#[test]
+fn keeps_shortcuts_connection_behavior_x11_and_the_host_monitor() {
+    let sandbox = Sandbox::new();
+    let chosen = object(chosen_settings());
+    sandbox.set_prefs(|prefs| {
+        let mut map = prefs.to_json_map();
+        map.extend(chosen.clone());
+        *prefs = PrefsState::from_json_map(&map);
+    });
+
+    let document = sandbox.backup();
+    let restored = sanitize_preferences(document.preferences());
+
+    for (key, value) in &chosen {
+        assert_eq!(document.preferences().get(key), Some(value), "{key}");
+        assert_eq!(restored.get(key), Some(value), "{key}");
+    }
+}
+
+#[test]
+fn keeps_what_stays_on_this_computer_out_of_the_file() {
+    let sandbox = Sandbox::new();
+    sandbox.set_prefs(|prefs| {
+        prefs.interface_zoom = 1.25;
+        prefs.debug_mode = true;
+    });
+
+    let document = sandbox.backup();
+
+    assert!(!document.preferences().contains_key("interfaceZoom"));
+    assert!(!document.preferences().contains_key("debugMode"));
+}
+
+#[test]
+fn drops_a_malformed_value_and_keeps_the_rest() {
+    let restored = sanitize(json!({
+        "keybindings": { "app.sidebar": "Mod+B" },
+        "sshKeepaliveIntervalSeconds": -5,
+        "environmentRefreshSeconds": 7,
+        "tabNumberVisibility": "sometimes",
+        "macOptionAsMeta": true,
+        "x11Enabled": "yes",
+        "monitorIntervalMs": 1,
+        "monitorKeptHosts": [42],
+        "environmentsPanelWidth": 12,
+        "restoreScrollback": false,
+    }));
+
+    assert_eq!(
+        Value::Object(restored),
+        json!({ "restoreScrollback": false })
+    );
+}
+
+// ---------------------------------------------------------------------------
+// password managers and the links to their entries
+// ---------------------------------------------------------------------------
+
+fn entry_ref() -> Value {
+    json!({ "sourceId": "kp", "entryId": "entry-1", "title": "Edge router", "username": "admin" })
+}
+
+fn work_manager() -> Value {
+    json!({ "id": "kp", "kind": "keepass", "name": "Work", "config": { "path": "/home/test/work.kdbx" } })
+}
+
+fn telnet_host(id: &str, name: &str) -> Value {
+    json!({
+        "id": id,
+        "name": name,
+        "profile": { "kind": "telnet", "host": format!("{id}.example.test"), "port": 23 },
+    })
+}
+
+impl Sandbox {
+    /// Connected under the manager's own `id`, as a restore connects it.
+    fn connect_manager(&self, manager: Value) {
+        block_on(
+            self.backend
+                .create_password_manager(serde_json::from_value(manager).unwrap()),
+        )
+        .unwrap();
+    }
+
+    fn save_telnet(&self, id: &str, name: &str) {
+        let host = telnet_host(id, name);
+        self.save_saved_host(id, name, host["profile"].clone());
+    }
+}
+
+#[test]
+fn writes_where_a_manager_is_under_its_own_id_and_nothing_about_its_state() {
+    let sandbox = Sandbox::new();
+    sandbox.connect_manager(work_manager());
+    sandbox.save_telnet("edge", "Edge");
+    sandbox.patch_saved_metadata("edge", json!({ "passwordRef": entry_ref() }));
+    sandbox.save_telnet("plain", "Plain");
+
+    let document = sandbox.backup();
+
+    assert_eq!(document.data()["passwordManagers"], json!([work_manager()]));
+    let links: Vec<&Value> = document
+        .saved_hosts()
+        .iter()
+        .map(|host| &host["metadata"]["passwordRef"])
+        .collect();
+    assert_eq!(links, [&entry_ref(), &Value::Null]);
+}
+
+/// A backup with saved host `edge` carrying `metadata`, the Work manager and
+/// one of a later release.
+fn with_manager(metadata: Value) -> TransferDocument {
+    let mut edge = telnet_host("edge", "Edge");
+    edge["metadata"] = metadata;
+    parse_transfer_document(
+        &json!({
+            "format": BACKUP_FORMAT,
+            "version": TRANSFER_VERSION,
+            "createdAt": "2026-11-22T12:00:00.000Z",
+            "data": {
+                "sshHosts": [],
+                "savedHosts": [edge],
+                "hostOrder": [],
+                "preferences": {},
+                "tunnels": [],
+                "loggingPolicies": [],
+                "historySettings": history_settings(),
+                "passwordManagers": [
+                    work_manager(),
+                    { "id": "next", "kind": "a-manager-of-a-later-release", "name": "Later", "config": {} },
+                ],
+            },
+        })
+        .to_string(),
+    )
+    .unwrap()
+}
+
+fn only(category: RestoreCategory) -> RestoreSelection {
+    let mut selection = RestoreSelection::default();
+    for other in RestoreCategory::ALL {
+        selection.set(other, other == category);
+    }
+    selection
+}
+
+fn restore(
+    sandbox: &Sandbox,
+    document: &TransferDocument,
+    category: RestoreCategory,
+    conflicts: TransferConflictStrategy,
+) -> RestoreResult {
+    block_on(restore_transfer_document(
+        &sandbox.backend,
+        document,
+        only(category),
+        conflicts,
+        &HashSet::new(),
+    ))
+    .unwrap()
+}
+
+fn counts(added: usize, updated: usize, skipped: usize) -> RestoreResult {
+    RestoreResult {
+        added,
+        updated,
+        skipped,
+    }
+}
+
+#[test]
+fn connects_a_missing_manager_under_its_id_before_the_hosts_that_point_at_it() {
+    let sandbox = Sandbox::new();
+    let result = restore(
+        &sandbox,
+        &with_manager(json!({ "passwordRef": entry_ref() })),
+        RestoreCategory::Connections,
+        TransferConflictStrategy::Keep,
+    );
+
+    // One manager and one host added; the manager this release does not know is left out.
+    assert_eq!(result, counts(2, 0, 1));
+    let managers = block_on(sandbox.backend.password_managers_list()).unwrap();
+    assert_eq!(managers.sources.len(), 1);
+    let manager = &managers.sources[0];
+    assert_eq!((manager.id.as_str(), manager.name.as_str()), ("kp", "Work"));
+    assert_eq!(manager.config.path.as_deref(), Some("/home/test/work.kdbx"));
+    let edge = &sandbox.saved_hosts()[0];
+    assert_eq!(
+        serde_json::to_value(&edge.metadata.password_ref).unwrap(),
+        entry_ref()
+    );
+}
+
+/// The restored manager is the one its hosts' links name: it is reached under that ID,
+/// and the next backup writes the same ID back, as Electron 0.16.6 reads it.
+#[test]
+fn a_restored_manager_answers_under_the_id_its_links_name() {
+    let sandbox = Sandbox::new();
+    restore(
+        &sandbox,
+        &with_manager(json!({ "passwordRef": entry_ref() })),
+        RestoreCategory::Connections,
+        TransferConflictStrategy::Keep,
+    );
+
+    let link = sandbox.saved_hosts()[0]
+        .metadata
+        .password_ref
+        .clone()
+        .unwrap();
+    let locked = block_on(sandbox.backend.lock_password_manager(&link.source_id)).unwrap();
+    assert_eq!(locked.id, "kp");
+    let document = sandbox.backup();
+    assert_eq!(document.data()["passwordManagers"], json!([work_manager()]));
+    assert_eq!(
+        document.saved_hosts()[0]["metadata"]["passwordRef"],
+        entry_ref()
+    );
+}
+
+#[test]
+fn keeps_a_connected_manager_or_updates_it_when_replacing() {
+    let sandbox = Sandbox::new();
+    sandbox.connect_manager(
+        json!({ "id": "kp", "kind": "keepass", "name": "Mine", "config": { "path": "/home/test/mine.kdbx" } }),
+    );
+    sandbox.save_telnet("edge", "Edge");
+    let document = with_manager(json!({}));
+
+    assert_eq!(
+        restore(
+            &sandbox,
+            &document,
+            RestoreCategory::Connections,
+            TransferConflictStrategy::Keep
+        ),
+        counts(0, 0, 3)
+    );
+    let name = |sandbox: &Sandbox| {
+        block_on(sandbox.backend.password_managers_list())
+            .unwrap()
+            .sources[0]
+            .name
+            .clone()
+    };
+    assert_eq!(name(&sandbox), "Mine");
+
+    restore(
+        &sandbox,
+        &document,
+        RestoreCategory::Connections,
+        TransferConflictStrategy::Replace,
+    );
+    let managers = block_on(sandbox.backend.password_managers_list()).unwrap();
+    assert_eq!(managers.sources.len(), 1);
+    assert_eq!(managers.sources[0].name, "Work");
+    assert_eq!(
+        managers.sources[0].config.path.as_deref(),
+        Some("/home/test/work.kdbx")
+    );
+}
+
+#[test]
+fn takes_a_link_away_only_when_the_file_says_the_host_has_none() {
+    let link = |metadata: Value| metadata_patch(&metadata).unwrap().password_ref;
+    assert!(matches!(link(json!({ "passwordRef": null })), Patch::Clear));
+    // A backup from before the links were kept, and a malformed one, leave the host's link alone.
+    assert!(matches!(link(json!({})), Patch::Keep));
+    assert!(matches!(
+        link(json!({ "passwordRef": { "sourceId": "kp" } })),
+        Patch::Keep
+    ));
+    assert!(matches!(
+        link(json!({ "passwordRef": entry_ref() })),
+        Patch::Set(_)
+    ));
+
+    // Through a restore that replaces the host.
+    let sandbox = Sandbox::new();
+    sandbox.save_telnet("edge", "Edge");
+    sandbox.patch_saved_metadata("edge", json!({ "passwordRef": entry_ref() }));
+    let linked = |sandbox: &Sandbox| sandbox.saved_hosts()[0].metadata.password_ref.is_some();
+    for (metadata, kept) in [
+        (json!({}), true),
+        (json!({ "passwordRef": { "sourceId": "kp" } }), true),
+        (json!({ "passwordRef": null }), false),
+    ] {
+        restore(
+            &sandbox,
+            &with_manager(metadata),
+            RestoreCategory::Connections,
+            TransferConflictStrategy::Replace,
+        );
+        assert_eq!(linked(&sandbox), kept);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// workspaces, scripts and saved requests
+// ---------------------------------------------------------------------------
+
+fn layout() -> Value {
+    json!({
+        "version": 1,
+        "root": {
+            "id": "pane-1",
+            "type": "pane",
+            "tabs": [{
+                "id": "tab-1",
+                "kind": "terminal",
+                "title": "web-01",
+                "profile": { "kind": "ssh", "target": "web-01" },
+                "offerReconnect": true,
+            }],
+            "activeTabId": "tab-1",
+        },
+    })
+}
+
+fn workspace(id: &str, extra: Value) -> Value {
+    let mut workspace = json!({
+        "id": id,
+        "name": format!("Workspace {id}"),
+        "layout": layout(),
+        "multiExecGroups": [],
+        "isLocked": false,
+        "isStartup": false,
+    });
+    workspace.as_object_mut().unwrap().extend(object(extra));
+    workspace
+}
+
+fn script() -> Value {
+    json!({ "id": "s1", "name": "uptime", "body": "uptime\n" })
+}
+
+fn saved_request() -> Value {
+    json!({ "id": "r1", "protocol": "gnmi", "profileId": "leaf", "name": "interfaces", "request": { "path": "/interfaces" } })
+}
+
+/// A backup with no connections, plus `data`.
+fn library_backup(data: Value) -> TransferDocument {
+    let mut full = object(json!({
+        "sshHosts": [],
+        "savedHosts": [],
+        "hostOrder": [],
+        "preferences": {},
+        "tunnels": [],
+        "loggingPolicies": [],
+        "historySettings": history_settings(),
+    }));
+    full.extend(object(data));
+    parse_transfer_document(
+        &json!({
+            "format": BACKUP_FORMAT,
+            "version": TRANSFER_VERSION,
+            "createdAt": "2026-11-22T12:00:00.000Z",
+            "data": full,
+        })
+        .to_string(),
+    )
+    .unwrap()
+}
+
+impl Sandbox {
+    /// Store `workspace` as the backend saves one, then its lock and startup choice.
+    fn put_workspace(&self, workspace: &Value) {
+        let id = workspace["id"].as_str().unwrap();
+        block_on(self.backend.save_workspace(WorkspaceSaveRequest {
+            id: Some(id.to_owned()),
+            name: workspace["name"].as_str().unwrap().to_owned(),
+            layout: serde_json::from_value(workspace["layout"].clone()).unwrap(),
+            overwrite_locked: false,
+            create_if_missing: true,
+            allocate_default_name: false,
+            multi_exec_groups: Vec::new(),
+        }))
+        .unwrap();
+        if workspace["isLocked"] == json!(true) {
+            block_on(
+                self.backend
+                    .patch_workspace(id, WorkspacePatch::SetLocked(true)),
+            )
+            .unwrap();
+        }
+        if workspace["isStartup"] == json!(true) {
+            block_on(self.backend.set_startup_workspace(Some(id))).unwrap();
+        }
+    }
+
+    /// Pins a workspace's `updated_at`: the store lists newest first by a
+    /// one-second `CURRENT_TIMESTAMP`, so workspaces saved back to back can
+    /// land on either side of a second boundary.
+    fn stamp_workspace(&self, id: &str, updated_at: &str) {
+        let database = self.dir.path().join("data").join("muxus.sqlite3");
+        let changed = rusqlite::Connection::open(database)
+            .unwrap()
+            .execute(
+                "UPDATE workspaces SET updated_at = ?, last_opened_at = NULL WHERE id = ?",
+                [updated_at, id],
+            )
+            .unwrap();
+        assert_eq!(changed, 1);
+    }
+
+    /// `(id, name, locked, startup)` of every stored workspace.
+    fn stored_workspaces(&self) -> Vec<(String, String, bool, bool)> {
+        let mut workspaces: Vec<_> = block_on(self.backend.workspaces())
+            .unwrap()
+            .into_iter()
+            .map(|workspace| {
+                (
+                    workspace.id,
+                    workspace.name,
+                    workspace.is_locked,
+                    workspace.is_startup,
+                )
+            })
+            .collect();
+        workspaces.sort();
+        workspaces
+    }
+}
+
+#[test]
+fn writes_every_workspace_in_full_every_script_and_every_saved_request() {
+    let sandbox = Sandbox::new();
+    sandbox.put_workspace(&workspace(
+        "a",
+        json!({ "isLocked": true, "isStartup": true }),
+    ));
+    sandbox.put_workspace(&workspace("b", json!({})));
+    sandbox.stamp_workspace("a", "2026-01-02 00:00:00");
+    sandbox.stamp_workspace("b", "2026-01-01 00:00:00");
+    block_on(
+        sandbox
+            .backend
+            .save_script(serde_json::from_value(script()).unwrap()),
+    )
+    .unwrap();
+    block_on(sandbox.backend.save_management_request(saved_request())).unwrap();
+    block_on(sandbox.backend.save_management_request(
+        json!({ "id": "r2", "protocol": "netconf", "name": "running", "request": {} }),
+    ))
+    .unwrap();
+
+    let document = sandbox.backup();
+
+    assert_eq!(
+        document.data()["workspaces"],
+        json!([
+            workspace("a", json!({ "isLocked": true, "isStartup": true })),
+            workspace("b", json!({})),
+        ])
+    );
+    assert_eq!(document.data()["scripts"], json!([script()]));
+    assert_eq!(
+        document.data()["managementRequests"],
+        json!([
+            saved_request(),
+            { "id": "r2", "protocol": "netconf", "name": "running", "request": {} },
+        ])
+    );
+    // The file reads back as it was written.
+    let read = parse_transfer_document(&document.to_file_text()).unwrap();
+    assert_eq!(read.workspaces().len(), 2);
+}
+
+#[test]
+fn keeps_a_tiled_workspace_tiling_through_a_backup_and_back() {
+    let mut tiled_layout = layout();
+    tiled_layout["tiling"] = json!("rows");
+    let tiled = workspace("a", json!({ "layout": tiled_layout }));
+    let source = Sandbox::new();
+    source.put_workspace(&tiled);
+    let document = parse_transfer_document(&source.backup().to_file_text()).unwrap();
+    assert_eq!(document.workspaces()[0]["layout"]["tiling"], json!("rows"));
+
+    let target = Sandbox::new();
+    restore(
+        &target,
+        &document,
+        RestoreCategory::Workspaces,
+        TransferConflictStrategy::Keep,
+    );
+    let restored = block_on(target.backend.workspace("a")).unwrap();
+    assert_eq!(
+        serde_json::to_value(&restored.layout).unwrap()["tiling"],
+        json!("rows")
+    );
+}
+
+#[test]
+fn adds_missing_workspaces_with_their_lock_and_the_startup_choice() {
+    let sandbox = Sandbox::new();
+    let document = library_backup(json!({
+        "workspaces": [workspace("a", json!({ "isLocked": true, "isStartup": true }))],
+    }));
+
+    assert_eq!(
+        restore(
+            &sandbox,
+            &document,
+            RestoreCategory::Workspaces,
+            TransferConflictStrategy::Keep
+        ),
+        counts(1, 0, 0)
+    );
+    assert_eq!(
+        sandbox.stored_workspaces(),
+        [("a".into(), "Workspace a".into(), true, true)]
+    );
+    let stored = block_on(sandbox.backend.workspace("a")).unwrap();
+    assert_eq!(serde_json::to_value(&stored.layout).unwrap(), layout());
+}
+
+#[test]
+fn keeps_an_existing_workspace_or_writes_over_it_and_its_name_when_replacing() {
+    let existing = || {
+        let sandbox = Sandbox::new();
+        sandbox.put_workspace(&workspace(
+            "a",
+            json!({ "name": "Mine", "isLocked": true, "isStartup": true }),
+        ));
+        sandbox.put_workspace(&workspace("z", json!({})));
+        sandbox
+    };
+    let document = library_backup(json!({ "workspaces": [workspace("a", json!({}))] }));
+
+    let kept = existing();
+    assert_eq!(
+        restore(
+            &kept,
+            &document,
+            RestoreCategory::Workspaces,
+            TransferConflictStrategy::Keep
+        ),
+        counts(0, 0, 1)
+    );
+    assert_eq!(
+        kept.stored_workspaces()[0],
+        ("a".into(), "Mine".into(), true, true)
+    );
+
+    let replaced = existing();
+    assert_eq!(
+        restore(
+            &replaced,
+            &document,
+            RestoreCategory::Workspaces,
+            TransferConflictStrategy::Replace
+        ),
+        counts(0, 1, 0)
+    );
+    // The startup choice stays: the file's workspace is not the startup one.
+    assert_eq!(
+        replaced.stored_workspaces()[0],
+        ("a".into(), "Workspace a".into(), false, true)
+    );
+}
+
+#[test]
+fn leaves_a_workspace_that_is_open_in_a_window_as_it_is() {
+    let sandbox = Sandbox::new();
+    sandbox.put_workspace(&workspace("a", json!({ "name": "Mine" })));
+    let document = library_backup(json!({
+        "workspaces": [workspace("a", json!({})), workspace("b", json!({}))],
+    }));
+
+    let result = block_on(restore_transfer_document(
+        &sandbox.backend,
+        &document,
+        only(RestoreCategory::Workspaces),
+        TransferConflictStrategy::Replace,
+        &HashSet::from(["a".to_owned()]),
+    ))
+    .unwrap();
+
+    assert_eq!(result, counts(1, 0, 1));
+    assert_eq!(sandbox.stored_workspaces()[0].1, "Mine");
+}
+
+#[test]
+fn leaves_out_a_workspace_the_backend_does_not_take_and_restores_the_others() {
+    let sandbox = Sandbox::new();
+    let document = library_backup(json!({
+        "workspaces": [
+            workspace("a", json!({ "layout": { "version": 1, "root": { "id": "x", "type": "pane", "tabs": [{ "kind": "telescope" }] } } })),
+            workspace("b", json!({})),
+        ],
+    }));
+
+    assert_eq!(
+        restore(
+            &sandbox,
+            &document,
+            RestoreCategory::Workspaces,
+            TransferConflictStrategy::Replace
+        ),
+        counts(1, 0, 1)
+    );
+    assert_eq!(sandbox.stored_workspaces().len(), 1);
+}
+
+#[test]
+fn adds_missing_scripts_and_requests_and_keeps_or_replaces_the_ones_that_exist() {
+    let document = library_backup(json!({
+        "scripts": [script(), { "id": "s2", "name": "df", "body": "df -h" }],
+        "managementRequests": [saved_request()],
+    }));
+    let existing = || {
+        let sandbox = Sandbox::new();
+        block_on(sandbox.backend.save_script(
+            serde_json::from_value(json!({ "id": "s1", "name": "mine", "body": "id" })).unwrap(),
+        ))
+        .unwrap();
+        block_on(sandbox.backend.save_management_request(
+            json!({ "id": "r1", "protocol": "netconf", "name": "mine", "request": {} }),
+        ))
+        .unwrap();
+        sandbox
+    };
+    let scripts = |sandbox: &Sandbox| -> Vec<(String, String)> {
+        block_on(sandbox.backend.scripts())
+            .unwrap()
+            .scripts
+            .into_iter()
+            .map(|script| (script.id, script.body))
+            .collect()
+    };
+
+    let kept = existing();
+    assert_eq!(
+        restore(
+            &kept,
+            &document,
+            RestoreCategory::Library,
+            TransferConflictStrategy::Keep
+        ),
+        counts(1, 0, 2)
+    );
+    let mut stored = scripts(&kept);
+    stored.sort();
+    assert_eq!(
+        stored,
+        [("s1".into(), "id".into()), ("s2".into(), "df -h".into())]
+    );
+
+    let replaced = existing();
+    assert_eq!(
+        restore(
+            &replaced,
+            &document,
+            RestoreCategory::Library,
+            TransferConflictStrategy::Replace
+        ),
+        counts(1, 2, 0)
+    );
+    let requests = block_on(replaced.backend.all_management_requests()).unwrap();
+    assert_eq!(requests.len(), 1);
+    let request = &requests[0];
+    assert_eq!(
+        json!({
+            "id": request.id,
+            "protocol": request.protocol,
+            "profileId": request.profile_id,
+            "name": request.name,
+            "request": request.request,
+        }),
+        saved_request()
+    );
+}
+
+#[test]
+fn restores_nothing_of_a_part_that_is_not_selected_and_reads_a_backup_without_these_parts() {
+    let sandbox = Sandbox::new();
+    let document = library_backup(json!({
+        "workspaces": [workspace("a", json!({}))],
+        "scripts": [script()],
+        "managementRequests": [saved_request()],
+    }));
+    let mut nothing = RestoreSelection::default();
+    for category in RestoreCategory::ALL {
+        nothing.set(category, false);
+    }
+    let result = block_on(restore_transfer_document(
+        &sandbox.backend,
+        &document,
+        nothing,
+        TransferConflictStrategy::Replace,
+        &HashSet::new(),
+    ))
+    .unwrap();
+    assert_eq!(result, counts(0, 0, 0));
+    assert!(sandbox.stored_workspaces().is_empty());
+    assert!(
+        block_on(sandbox.backend.scripts())
+            .unwrap()
+            .scripts
+            .is_empty()
+    );
+
+    let older = library_backup(json!({}));
+    assert_eq!(
+        restore(
+            &sandbox,
+            &older,
+            RestoreCategory::Workspaces,
+            TransferConflictStrategy::Replace
+        ),
+        counts(0, 0, 0)
+    );
+}
+
+#[test]
+fn rejects_malformed_or_repeated_entries_before_a_restore_can_write() {
+    let parse = |data: Value| {
+        let mut full = object(json!({
+            "sshHosts": [], "savedHosts": [], "hostOrder": [], "preferences": {},
+            "tunnels": [], "loggingPolicies": [], "historySettings": history_settings(),
+        }));
+        full.extend(object(data));
+        parse_error(
+            &json!({
+                "format": BACKUP_FORMAT,
+                "version": TRANSFER_VERSION,
+                "createdAt": "2026-11-22T12:00:00.000Z",
+                "data": full,
+            })
+            .to_string(),
+        )
+    };
+    let mut snmp = saved_request();
+    snmp["protocol"] = json!("snmp");
+    for data in [
+        json!({ "workspaces": [{ "id": "a", "name": "A" }] }),
+        json!({ "scripts": [{ "id": "s1", "name": "x" }] }),
+        json!({ "managementRequests": [snmp] }),
+        json!({ "passwordManagers": [{ "id": "kp", "kind": "keepass", "name": "Work" }] }),
+    ] {
+        assert!(parse(data).contains("incomplete or too large"));
+    }
+    for data in [
+        json!({ "workspaces": [workspace("a", json!({})), workspace("a", json!({}))] }),
+        json!({ "scripts": [script(), script()] }),
+    ] {
+        assert!(parse(data).contains("duplicate saved items"));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// the algorithm lists of saved SSH hosts
+// ---------------------------------------------------------------------------
+
+fn route_server() -> Value {
+    json!({
+        "kind": "ssh",
+        "profileId": "route-server",
+        "target": "route-server.example.test",
+        "useConfig": false,
+        "kexAlgorithms": "+diffie-hellman-group14-sha1",
+        "hostKeyAlgorithms": "+ssh-rsa",
+    })
+}
+
+#[test]
+fn keeps_algorithm_lists_in_the_backup_file_and_gives_them_back_on_restore() {
+    let source = Sandbox::new();
+    source.save_saved_host("route-server", "Route server", route_server());
+    let read = parse_transfer_document(&source.backup().to_file_text()).unwrap();
+
+    let target = Sandbox::new();
+    restore(
+        &target,
+        &read,
+        RestoreCategory::Connections,
+        TransferConflictStrategy::Replace,
+    );
+
+    let SavedHostSessionProfile::Ssh(profile) = &target.saved_hosts()[0].profile else {
+        panic!("not an SSH host");
+    };
+    assert_eq!(
+        profile.kex_algorithms.as_deref(),
+        Some("+diffie-hellman-group14-sha1")
+    );
+    assert_eq!(profile.host_key_algorithms.as_deref(), Some("+ssh-rsa"));
+}
+
+#[test]
+fn writes_algorithm_lists_as_option_lines_in_an_openssh_export() {
+    let mut profile = route_server();
+    profile.as_object_mut().unwrap().remove("kind");
+    let saved = [saved_ssh(
+        "route-server",
+        "Route server",
+        profile,
+        json!({}),
+    )];
+
+    let requests = openssh_export_requests(&[], &saved, &[]);
+
+    assert_eq!(
+        serde_json::to_value(&requests[0].options.extras).unwrap(),
+        json!([
+            { "keyword": "KexAlgorithms", "value": "+diffie-hellman-group14-sha1" },
+            { "keyword": "HostKeyAlgorithms", "value": "+ssh-rsa" },
+        ])
+    );
+}
+
+// ---------------------------------------------------------------------------
+// backups between the Electron build and this one
+// ---------------------------------------------------------------------------
+
+/// `tests/fixtures/backup/`: `electron-0.16.6.muxus` was written by the TypeScript
+/// `createBackupDocument` of Electron 0.16.6, `native.muxus` by this build from it (both
+/// through `generate/run.sh`, which also restores the second with the TypeScript code).
+fn backup_fixture(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/backup")
+        .join(name)
+}
+
+/// A sandbox with the Electron backup restored in full.
+fn restored_from_electron() -> (Sandbox, TransferDocument, RestoreResult) {
+    let text = std::fs::read_to_string(backup_fixture("electron-0.16.6.muxus")).unwrap();
+    let document = parse_transfer_document(&text).unwrap();
+    let sandbox = Sandbox::new();
+    let result = block_on(restore_transfer_document(
+        &sandbox.backend,
+        &document,
+        RestoreSelection::default(),
+        TransferConflictStrategy::Keep,
+        &HashSet::new(),
+    ))
+    .unwrap();
+    (sandbox, document, result)
+}
+
+#[test]
+fn restores_a_backup_written_by_electron_0_16_6() {
+    let (sandbox, document, result) = restored_from_electron();
+    let backend = &sandbox.backend;
+
+    // A manager, two hosts, two workspaces, a script and two requests added; log
+    // settings and preferences replaced.
+    assert_eq!(result, counts(8, 3, 0));
+
+    let managers = block_on(backend.password_managers_list()).unwrap().sources;
+    assert_eq!(
+        managers
+            .iter()
+            .map(|source| (source.id.as_str(), source.name.as_str()))
+            .collect::<Vec<_>>(),
+        [("kp", "Work")]
+    );
+    let hosts = sandbox.saved_hosts();
+    let edge = hosts.iter().find(|host| host.id == "edge").unwrap();
+    assert_eq!(
+        serde_json::to_value(&edge.metadata.password_ref).unwrap(),
+        json!({ "sourceId": "kp", "entryId": "entry-1", "title": "Edge router", "username": "admin" })
+    );
+    assert_eq!(edge.metadata.icon.as_deref(), Some("nokia"));
+    let route_server = hosts.iter().find(|host| host.id == "route-server").unwrap();
+    let SavedHostSessionProfile::Ssh(profile) = &route_server.profile else {
+        panic!("not an SSH host");
+    };
+    assert_eq!(profile.host_key_algorithms.as_deref(), Some("+ssh-rsa"));
+
+    assert_eq!(
+        sandbox.stored_workspaces(),
+        [
+            ("lab".into(), "Lab".into(), false, false),
+            ("ops".into(), "Operations".into(), true, true),
+        ]
+    );
+    for entry in document.workspaces() {
+        let stored = block_on(backend.workspace(entry["id"].as_str().unwrap())).unwrap();
+        // Monitor and hosts tabs and the tiling come back as they were written.
+        assert_eq!(
+            serde_json::to_string(&stored.layout).unwrap(),
+            entry["layout"].to_string()
+        );
+        assert_eq!(
+            serde_json::to_value(&stored.multi_exec_groups).unwrap(),
+            entry["multiExecGroups"]
+        );
+    }
+    let scripts = block_on(backend.scripts()).unwrap().scripts;
+    assert_eq!(scripts[0].id, "s1");
+    let requests = block_on(backend.all_management_requests()).unwrap();
+    assert_eq!(
+        requests
+            .iter()
+            .map(|request| request.id.as_str())
+            .collect::<Vec<_>>(),
+        ["r1", "r2"]
+    );
+
+    let prefs = block_on(backend.prefs()).unwrap().to_json_map();
+    for (key, value) in document.preferences() {
+        assert_eq!(prefs.get(key), Some(value), "{key}");
+    }
+    let defaults = PrefsState::default();
+    assert_eq!(
+        block_on(backend.prefs()).unwrap().interface_zoom,
+        defaults.interface_zoom
+    );
+}
+
+#[test]
+fn backs_up_what_electron_wrote_as_electron_wrote_it() {
+    let (sandbox, electron, _) = restored_from_electron();
+    let document = block_on(create_backup_document(
+        &sandbox.backend,
+        electron.app_version(),
+    ))
+    .unwrap();
+
+    // Each item is written byte for byte as Electron writes it. Lists are compared as sets:
+    // workspaces are listed by when they were last saved, which a restore does not carry.
+    let items = |value: &Value| -> Vec<String> {
+        let mut items: Vec<String> = match value {
+            Value::Array(items) => items.iter().map(Value::to_string).collect(),
+            other => vec![other.to_string()],
+        };
+        items.sort();
+        items
+    };
+    for (key, value) in electron.data() {
+        let ours = &document.data()[key];
+        if ["savedHosts", "preferences"].contains(&key.as_str()) {
+            // Key order differs inside objects other parts own: a saved host's profile
+            // lists its own ID second here and last in the TypeScript server, and built-in
+            // highlighting rules order their fields differently.
+            assert_eq!(ours, value, "{key}");
+        } else {
+            assert_eq!(items(ours), items(value), "{key}");
+        }
+    }
+    assert_eq!(document.data().len(), electron.data().len());
+
+    let path = backup_fixture("native.muxus");
+    if std::env::var_os("MUXUS_WRITE_BACKUP_FIXTURE").is_some() {
+        std::fs::write(&path, document.to_file_text()).unwrap();
+    }
+    // The file the TypeScript check restores is this build's backup of today.
+    let written = parse_transfer_document(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(written.data(), document.data());
+}
+
+#[test]
+fn keeps_a_host_icon_in_the_backup_file_and_gives_it_back_on_restore() {
+    let source = Sandbox::new();
+    source.save_telnet("edge", "Edge");
+    source.patch_saved_metadata("edge", json!({ "color": "#4285f4", "icon": "nokia" }));
+    let document = source.backup();
+    let metadata = &document.saved_hosts()[0]["metadata"];
+    assert_eq!(
+        (&metadata["color"], &metadata["icon"]),
+        (&json!("#4285f4"), &json!("nokia"))
+    );
+
+    // Through the file as it is written and read back.
+    let read = parse_transfer_document(&document.to_file_text()).unwrap();
+    let connections: PortableConnections = serde_json::from_value(json!({
+        "sshHosts": [{
+            "alias": "web",
+            "aliases": ["web"],
+            "options": { "hostname": "web.example.test" },
+            "metadata": { "icon": "ubuntu" },
+        }],
+        "savedHosts": read.saved_hosts(),
+        "hostOrder": [],
+    }))
+    .unwrap();
+    let target = Sandbox::new();
+    let result = block_on(restore_imported_connections(
+        &target.backend,
+        &connections,
+        TransferConflictStrategy::Replace,
+    ))
+    .unwrap();
+
+    assert_eq!(result, counts(2, 0, 0));
+    let web = block_on(target.backend.ssh_config()).unwrap().hosts;
+    assert_eq!(
+        web[0]
+            .metadata
+            .as_ref()
+            .and_then(|metadata| metadata.icon.as_deref()),
+        Some("ubuntu")
+    );
+    assert_eq!(
+        target.saved_hosts()[0].metadata.icon.as_deref(),
+        Some("nokia")
+    );
 }

@@ -104,6 +104,7 @@ pub fn manager_input(
 ) -> PasswordManagerInput {
     let name = js_trim(name);
     PasswordManagerInput {
+        id: None,
         kind,
         name: (!name.is_empty()).then(|| name.to_owned()),
         config: config.clone(),

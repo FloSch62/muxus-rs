@@ -3,10 +3,12 @@
 //! can be read, their entries, and the summaries the sidebar and the launcher
 //! show. Pure data; [`super::hub`] does the reading.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
+use muxus_core::api::{ForwardInfo, ForwardStatus, ForwardType};
 use muxus_core::environments::{
-    ContainerInfo, ContainerRuntime, EnvironmentProblem, HostEnvironment, KubernetesPod,
+    ContainerInfo, ContainerPort, ContainerRuntime, EnvironmentProblem, HostEnvironment,
+    KubernetesPod, ListeningPort, is_loopback_only_port, listening_port_target,
 };
 
 use crate::hosts::managed::{ManagedHost, editable_managed_host_for_profile};
@@ -389,7 +391,8 @@ pub fn is_running(state: &str) -> bool {
     normalized == "running" || normalized == "up" || normalized.starts_with("up ")
 }
 
-/// Containers of a runtime that are not a lab's nodes; those are listed under their lab.
+/// Containers of a runtime that belong to no lab. A lab's nodes are listed
+/// under the lab, and containerlab's own helper containers are not listed.
 pub fn plain_containers(containers: &[ContainerInfo]) -> Vec<&ContainerInfo> {
     containers
         .iter()
@@ -471,6 +474,179 @@ pub fn environment_badges(environments: &[HostEnvironment]) -> Vec<EnvironmentCo
         }
     }
     badges
+}
+
+/// `Helpers: N containers, not listed`: containerlab's own containers of a lab,
+/// such as the ones holding a node's network namespace.
+pub fn lab_helpers_hint(helpers: Option<u32>) -> Option<String> {
+    let count = helpers.filter(|count| *count > 0)?;
+    Some(format!(
+        "{count} container{}, not listed",
+        if count == 1 { "" } else { "s" }
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// Listening ports (`client/src/listening-ports.ts`): how a port's reach is
+// worded, which container publishes it, which running forward already carries
+// it, and what the filter matches.
+// ---------------------------------------------------------------------------
+
+/// The TCP ports a container publishes on its host, as discovery read them.
+pub fn published_container_ports(
+    environments: &[HostEnvironment],
+    runtime: ContainerRuntime,
+    container: &str,
+) -> Vec<ContainerPort> {
+    for environment in environments {
+        let HostEnvironment::Containers(containers) = environment else {
+            continue;
+        };
+        if containers.runtime != runtime {
+            continue;
+        }
+        if let Some(found) = containers.containers.iter().find(|c| c.name == container) {
+            return found
+                .ports
+                .iter()
+                .filter(|port| port.host_port.is_some_and(|p| p != 0) && port.protocol == "tcp")
+                .cloned()
+                .collect();
+        }
+    }
+    Vec::new()
+}
+
+/// The container behind a port of its host.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PortPublisher {
+    pub container: String,
+    pub runtime: ContainerRuntime,
+    /// The port inside the container the host's port leads to.
+    pub container_port: u16,
+    /// Address the port is published on.
+    pub host_ip: Option<String>,
+    /// The Containerlab lab the container belongs to.
+    pub lab: Option<String>,
+}
+
+/// Host ports that containers publish, by number. On the host such a port
+/// belongs to `docker-proxy`, or to no program at all when the engine forwards
+/// it in the kernel, so the container is what tells the user which service it is.
+pub fn port_publishers(environments: &[HostEnvironment]) -> BTreeMap<u16, PortPublisher> {
+    let mut publishers = BTreeMap::new();
+    for environment in environments {
+        let HostEnvironment::Containers(containers) = environment else {
+            continue;
+        };
+        for container in &containers.containers {
+            for port in &container.ports {
+                let Some(host_port) = port.host_port.filter(|p| *p != 0) else {
+                    continue;
+                };
+                if port.protocol != "tcp" {
+                    continue;
+                }
+                publishers
+                    .entry(host_port)
+                    .or_insert_with(|| PortPublisher {
+                        container: container.name.clone(),
+                        runtime: containers.runtime,
+                        container_port: port.container_port,
+                        host_ip: port.host_ip.clone().filter(|ip| !ip.is_empty()),
+                        lab: container
+                            .containerlab
+                            .as_ref()
+                            .map(|labels| labels.lab.clone()),
+                    });
+            }
+        }
+    }
+    publishers
+}
+
+/// The host's listening ports plus the published container ports that nothing
+/// listens on: an engine without its userland proxy forwards those in the
+/// kernel, where `ss` does not see them.
+pub fn with_published_ports(
+    ports: &[ListeningPort],
+    publishers: &BTreeMap<u16, PortPublisher>,
+) -> Vec<ListeningPort> {
+    let mut all = ports.to_vec();
+    for (port, publisher) in publishers {
+        if !ports.iter().any(|listening| listening.port == *port) {
+            all.push(ListeningPort {
+                port: *port,
+                addresses: vec![
+                    publisher
+                        .host_ip
+                        .clone()
+                        .unwrap_or_else(|| "0.0.0.0".into()),
+                ],
+                process: None,
+                pid: None,
+            });
+        }
+    }
+    all.sort_by_key(|port| port.port);
+    all
+}
+
+/// Who can reach the port, in a few words.
+pub fn port_reach(port: &ListeningPort) -> String {
+    if is_loopback_only_port(port) {
+        return "this host only".into();
+    }
+    if port
+        .addresses
+        .iter()
+        .any(|address| matches!(address.as_str(), "*" | "0.0.0.0" | "::"))
+    {
+        return "all addresses".into();
+    }
+    port.addresses.join(", ")
+}
+
+/// Lower-cased `filter` against the port number, its program, its container and its addresses.
+pub fn port_matches(port: &ListeningPort, filter: &str, container: Option<&str>) -> bool {
+    filter.is_empty()
+        || port.port.to_string().contains(filter)
+        || port
+            .process
+            .as_ref()
+            .is_some_and(|process| process.to_lowercase().contains(filter))
+        || container.is_some_and(|container| container.to_lowercase().contains(filter))
+        || port
+            .addresses
+            .iter()
+            .any(|address| address.to_lowercase().contains(filter))
+}
+
+/// The running local forward that already carries a port of this connection.
+pub fn forward_for_port<'a>(
+    forwards: &'a [ForwardInfo],
+    conn_id: Option<&str>,
+    port: &ListeningPort,
+) -> Option<&'a ForwardInfo> {
+    let conn_id = conn_id?;
+    let target = listening_port_target(port);
+    forwards.iter().find(|forward| {
+        forward.conn_id == conn_id
+            && forward.kind == ForwardType::Local
+            && forward.status == ForwardStatus::Active
+            && forward.target_port == Some(port.port)
+            && forward.target_host.as_deref() == Some(target.as_str())
+    })
+}
+
+/// `3 ports`, or `2 of 14 ports` while a filter hides some.
+pub fn port_count_label(shown: usize, total: usize) -> String {
+    let noun = if total == 1 { "port" } else { "ports" };
+    if shown == total {
+        format!("{total} {noun}")
+    } else {
+        format!("{shown} of {total} {noun}")
+    }
 }
 
 /// The workload a pod belongs to: a ReplicaSet's pods belong to its Deployment (`podWorkload`).

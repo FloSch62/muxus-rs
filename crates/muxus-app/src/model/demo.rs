@@ -4,7 +4,8 @@
 //! It reproduces what the Muxus sidebar shows once `demo-env.mjs` has seeded
 //! its fake home: the ssh_config hosts with their folder metadata, the
 //! "showcase" host that is never dialled, the saved Telnet, serial, RDP and VNC
-//! hosts, and the folder colours and icons `capture.mjs` puts in the prefs.
+//! hosts with the icons `seed()` gives some of them, and the folder colours
+//! and icons `capture.mjs` puts in the prefs.
 //!
 //! `lab-leaf-01` and `lab-spine-01` are left out on purpose. The demo writes
 //! them to `~/.ssh/config.d/lab.conf`, but the `Include` that should pull that
@@ -108,11 +109,30 @@ fn local_forward(bind_port: u16, target_host: &str, target_port: u16) -> ConfigF
     }
 }
 
-fn metadata(profile_id: &str, group: &str, color: Option<&str>) -> HostMetadata {
+/// `DEMO_ICONS`: host icons, so the sidebar shows a few besides the
+/// connection kind's own.
+const DEMO_ICONS: [(&str, &str); 9] = [
+    ("web-01", "debian"),
+    ("web-02", "debian"),
+    ("cache-01", "ubuntu"),
+    ("bastion", "bastion"),
+    ("db-01", "database"),
+    ("db-primary", "database"),
+    ("build-01", "ubuntu"),
+    ("core-switch (console)", "switch"),
+    ("win-build", "windows"),
+];
+
+/// The metadata `seed()` patches onto the host named `name`.
+fn metadata(profile_id: &str, name: &str, group: &str, color: Option<&str>) -> HostMetadata {
     HostMetadata {
         profile_id: profile_id.into(),
         group: Some(group.into()),
         color: color.map(Into::into),
+        icon: DEMO_ICONS
+            .iter()
+            .find(|(host, _)| *host == name)
+            .map(|(_, icon)| (*icon).into()),
         ..Default::default()
     }
 }
@@ -164,6 +184,7 @@ fn demo_ssh_hosts() -> Vec<SshHostEntry> {
                 },
                 metadata: Some(metadata(
                     &format!("demo-ssh-{}", host.alias),
+                    host.alias,
                     host.folder,
                     host.color,
                 )),
@@ -199,7 +220,7 @@ fn demo_ssh_hosts() -> Vec<SshHostEntry> {
         },
         metadata: Some(HostMetadata {
             display_name: Some("db-primary (eu-central)".into()),
-            ..metadata("demo-ssh-db-primary", "Production/Data", None)
+            ..metadata("demo-ssh-db-primary", "db-primary", "Production/Data", None)
         }),
     });
     hosts
@@ -217,7 +238,7 @@ fn saved(
         kind: profile.kind(),
         name: name.into(),
         profile,
-        metadata: metadata(id, group, color),
+        metadata: metadata(id, name, group, color),
         created_at: "2026-07-25T09:00:00.000Z".into(),
         updated_at: "2026-07-25T09:00:00.000Z".into(),
     }
@@ -378,6 +399,34 @@ mod tests {
                 "  cache-01",
             ]
         );
+    }
+
+    #[test]
+    fn gives_the_demo_hosts_their_icons() {
+        let catalog = demo_catalog();
+        let icon = |name: &str| {
+            catalog
+                .ssh
+                .hosts
+                .iter()
+                .find(|host| host.alias == name)
+                .and_then(|host| host.metadata.as_ref()?.icon.clone())
+                .or_else(|| {
+                    catalog
+                        .profiles
+                        .iter()
+                        .find(|profile| profile.name == name)?
+                        .metadata
+                        .icon
+                        .clone()
+                })
+        };
+        assert_eq!(icon("web-01").as_deref(), Some("debian"));
+        assert_eq!(icon("db-primary").as_deref(), Some("database"));
+        assert_eq!(icon("core-switch (console)").as_deref(), Some("switch"));
+        assert_eq!(icon("win-build").as_deref(), Some("windows"));
+        assert_eq!(icon("design-vm"), None);
+        assert_eq!(icon("lab-console"), None);
     }
 
     #[test]

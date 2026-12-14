@@ -93,6 +93,9 @@ pub fn certificate_fingerprint(der: &[u8]) -> String {
     colon_hex(&Sha256::digest(der))
 }
 
+// rustls deprecated its ring provider for lacking post-quantum key exchange; Muxus keeps
+// ring for TLS.
+#[allow(deprecated)]
 pub(crate) fn crypto_provider() -> Arc<CryptoProvider> {
     static PROVIDER: OnceLock<Arc<CryptoProvider>> = OnceLock::new();
     PROVIDER

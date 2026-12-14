@@ -505,3 +505,56 @@ impl Database {
         Ok(saved)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use muxus_core::api::{WorkspaceSaveRequest, WorkspaceTabLayout, WorkspaceTiling};
+
+    use super::*;
+
+    /// A layout as Electron 0.16.6 stores it: a host monitor, a hosts tab and
+    /// a tiled window (`server/workspace-routes.test.ts`).
+    const ELECTRON_LAYOUT: &str = r#"{"version":1,"root":{"id":"split-1","type":"split","direction":"horizontal","ratio":0.55,"children":[{"id":"pane-1","type":"pane","tabs":[{"id":"terminal-1","kind":"terminal","title":"Production","profile":{"kind":"ssh","target":"production"},"cwdHint":"/srv/app","pinned":true,"offerReconnect":true}],"activeTabId":"terminal-1"},{"id":"pane-2","type":"pane","tabs":[{"id":"monitor-1","kind":"monitor","title":"Host monitor","pinned":true},{"id":"hosts-1","kind":"hosts","title":"Hosts"},{"id":"sftp-1","kind":"sftp","title":"Logs","connection":{"source":"openssh","id":"production"},"path":"/var/log"}],"activeTabId":"sftp-1"}]},"activePaneId":"pane-1","tiling":"rows"}"#;
+
+    #[test]
+    fn a_workspace_with_view_tabs_and_tiling_loads_and_saves_back_unchanged() {
+        let db = Database::open_in_memory().unwrap();
+        let stored = db
+            .save_workspace(
+                &WorkspaceInput {
+                    id: Some("daily".into()),
+                    name: "Daily work".into(),
+                    layout: serde_json::from_str(ELECTRON_LAYOUT).unwrap(),
+                    multi_exec_groups: None,
+                },
+                false,
+            )
+            .unwrap();
+        let record = stored.to_record().unwrap();
+        assert_eq!(record.layout.tiling, Some(WorkspaceTiling::Rows));
+        assert_eq!(
+            record.layout.tab_ids(),
+            ["terminal-1", "monitor-1", "hosts-1", "sftp-1"]
+        );
+
+        let request: WorkspaceSaveRequest = muxus_core::validate::parse_value(serde_json::json!({
+            "id": "daily",
+            "name": "Daily work",
+            "layout": record.layout,
+        }))
+        .unwrap();
+        let saved = db.put_workspace(&request).unwrap();
+        assert_eq!(
+            serde_json::to_string(&saved.layout).unwrap(),
+            ELECTRON_LAYOUT
+        );
+        let reread = db.workspace("daily").unwrap().unwrap().to_record().unwrap();
+        let Some(muxus_core::api::WorkspaceNode::Split(split)) = &reread.layout.root else {
+            panic!("expected a split");
+        };
+        let muxus_core::api::WorkspaceNode::Pane(pane) = &split.children[1] else {
+            panic!("expected a pane");
+        };
+        assert!(matches!(pane.tabs[1], WorkspaceTabLayout::View(_)));
+    }
+}

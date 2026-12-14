@@ -6,7 +6,7 @@ use std::rc::Rc;
 
 use muxus_core::api::{ForwardType, HostOptionExtra};
 use muxus_core::js::js_trim;
-use muxus_core::protocol::RequestTty;
+use muxus_core::protocol::{RequestTty, SAVED_HOST_ALGORITHMS};
 use muxus_ui::gpui_kit::{
     AnyElement, Context, InteractiveElement, IntoElement, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, Window, div, px,
@@ -18,7 +18,8 @@ use muxus_ui::widgets::{IconButton, Tooltip};
 use super::HostEditor;
 use super::form::{self, Choice};
 use crate::features::host_editor::logic::advanced_options::{
-    LegacyPresetState, apply_legacy_preset, legacy_preset_state, unsupported_entries,
+    LegacyPresetState, apply_legacy_preset, legacy_preset_state, option_value, unsupported_entries,
+    with_option_value,
 };
 use crate::features::host_editor::logic::draft::{
     ForwardX11Mode, RemoteCommandMode, Storage, draft_aliases,
@@ -30,6 +31,8 @@ use crate::features::host_editor::services::shorten_ssh_path;
 use crate::features::host_editor::widgets::section::caption_intro;
 use crate::features::host_editor::widgets::section::heading;
 use crate::features::host_editor::widgets::visuals::{diagram, host_color_picker};
+use crate::features::host_icons::HostIconPicker;
+use crate::model::ProfileKind;
 use muxus_ui::widgets::Button;
 use muxus_ui::widgets::Chip;
 use muxus_ui::widgets::display::divider;
@@ -399,9 +402,9 @@ impl HostEditor {
         col = col.child(startup).child(divider(&theme)).child(caption_block(
             &theme,
             if config_backed {
-                "Display name, group and color are local to Muxus — they never touch your ssh config."
+                "Display name, group, color and icon are local to Muxus — they never touch your ssh config."
             } else {
-                "Group and color are stored with this connection in Muxus app data."
+                "Group, color and icon are stored with this connection in Muxus app data."
             },
         ));
         if config_backed {
@@ -457,6 +460,17 @@ impl HostEditor {
                 });
             }),
         ));
+        let entity = cx.entity().downgrade();
+        col = col.child(
+            HostIconPicker::new("host-icon", self.ssh.icon.as_deref(), move |icon, _, cx| {
+                let _ = entity.update(cx, |this, cx| {
+                    this.ssh.icon = icon;
+                    this.changed(cx);
+                });
+            })
+            .kind(ProfileKind::Ssh)
+            .color(self.ssh.color.as_deref()),
+        );
         col.into_any_element()
     }
 
@@ -854,12 +868,9 @@ impl HostEditor {
                             )
                             .label("Value")
                             .error(!unsupported.is_empty())
-                            .helper_opt((!unsupported.is_empty()).then(|| {
-                                format!(
-                                    "Skipped when connecting — not supported by the SSH engine: {}",
-                                    unsupported.join(", ")
-                                )
-                            })),
+                            .helper_opt(
+                                (!unsupported.is_empty()).then(|| skipped_help(&unsupported)),
+                            ),
                         )
                         .child(
                             div()
@@ -893,36 +904,25 @@ impl HostEditor {
                         ),
                 );
             }
-            let legacy = legacy_preset_state(&self.ssh.extras);
-            let (add, preset) = (entity.clone(), entity.clone());
+            let add = entity.clone();
             extras = extras.child(
                 row(1.)
-                    .child(Button::new("extra-add", "Add option").start_icon("Add").on_click(move |_, _, cx| {
-                        let _ = add.update(cx, |this, cx| {
-                            this.ssh.extras.push(HostOptionExtra { keyword: String::new(), value: String::new() });
-                            this.extra_ids.push(this.next_row_id);
-                            this.next_row_id += 1;
-                            this.changed(cx);
-                        });
-                    }))
                     .child(
-                        div()
-                            .id("legacy-preset-tip")
-                            .tooltip(Tooltip::text(if legacy == LegacyPresetState::Conflict {
-                                "An algorithm list uses a removal (-) policy the preset will not rewrite. Adjust the lists manually."
-                            } else {
-                                "Adds the key exchange, host key and cipher options old console servers and network gear need. Merged into the modern defaults, so current hosts keep working."
-                            }))
-                            .child(Button::new("legacy-preset", "Legacy device algorithms").disabled(matches!(legacy, LegacyPresetState::Enabled | LegacyPresetState::Conflict)).start_icon("SettingsEthernet").on_click(move |_, _, cx| {
-                                    let _ = preset.update(cx, |this, cx| {
-                                        this.ssh.extras = apply_legacy_preset(&this.ssh.extras);
-                                        // Rows may have changed values: rebuild their inputs.
-                                        this.inputs.remove_prefix("extra-");
-                                        this.extra_ids.clear();
-                                        this.changed(cx);
+                        Button::new("extra-add", "Add option")
+                            .start_icon("Add")
+                            .on_click(move |_, _, cx| {
+                                let _ = add.update(cx, |this, cx| {
+                                    this.ssh.extras.push(HostOptionExtra {
+                                        keyword: String::new(),
+                                        value: String::new(),
                                     });
-                                })),
-                    ),
+                                    this.extra_ids.push(this.next_row_id);
+                                    this.next_row_id += 1;
+                                    this.changed(cx);
+                                });
+                            }),
+                    )
+                    .child(self.legacy_preset_button(cx)),
             );
             col = col.child(extras);
 
@@ -964,14 +964,87 @@ impl HostEditor {
                     ),
             );
         } else {
-            col = col.child(para(
-                "Raw ssh_config options are only available when a host is stored in OpenSSH config. The connection settings in the other sections are stored directly by Muxus.",
+            // A host in Muxus app data has no block; it gets the algorithm lists as fields of
+            // their own.
+            let tables = self
+                .data
+                .app_info
+                .as_ref()
+                .map(|i| i.ssh_algorithms.clone());
+            let mut algorithms = stack(1.)
+                .child(heading(&theme, "Algorithms", 600.))
+                .child(para(
+                    "Comma-separated, as in ssh_config: a leading + adds the names to the defaults, ^ puts them first, - removes them, and a list without one replaces the defaults.",
+                    body2(),
+                    p.text.secondary,
+                ));
+            for keyword in SAVED_HOST_ALGORITHMS {
+                let value = option_value(&self.ssh.extras, keyword).to_owned();
+                let unsupported = unsupported_entries(keyword, &value, tables.as_ref());
+                let input = form::text_input(
+                    self,
+                    format!("algorithm-{keyword}"),
+                    window,
+                    cx,
+                    value,
+                    move |this, v, cx| {
+                        this.ssh.extras = with_option_value(&this.ssh.extras, keyword, &v);
+                        this.changed(cx);
+                        None
+                    },
+                );
+                algorithms = algorithms.child(
+                    FormField::input(
+                        SharedString::from(format!("algorithm-field-{keyword}")),
+                        &input,
+                    )
+                    .label(keyword)
+                    .error(!unsupported.is_empty())
+                    .helper_opt((!unsupported.is_empty()).then(|| skipped_help(&unsupported))),
+                );
+            }
+            algorithms = algorithms.child(div().child(self.legacy_preset_button(cx)));
+            col = col.child(algorithms).child(para(
+                "Other ssh_config options are only available when a host is stored in OpenSSH config. The connection settings in the other sections are stored directly by Muxus.",
                 body2(),
                 p.text.secondary,
             ));
         }
         let _ = (SMALL, FieldBody::Value(SharedString::default()));
         col.into_any_element()
+    }
+
+    /// The Legacy device algorithms button of `AdvancedSection.tsx`, for the option rows of an
+    /// OpenSSH host and the algorithm fields of a saved one alike.
+    fn legacy_preset_button(&self, cx: &mut Context<Self>) -> AnyElement {
+        let legacy = legacy_preset_state(&self.ssh.extras);
+        let preset = cx.entity().downgrade();
+        div()
+            .id("legacy-preset-tip")
+            .tooltip(Tooltip::text(if legacy == LegacyPresetState::Conflict {
+                "An algorithm list uses a removal (-) policy the preset will not rewrite. Adjust the lists manually."
+            } else {
+                "Adds the key exchange, host key and cipher options old console servers and network gear need. Merged into the modern defaults, so current hosts keep working."
+            }))
+            .child(
+                Button::new("legacy-preset", "Legacy device algorithms")
+                    .disabled(matches!(
+                        legacy,
+                        LegacyPresetState::Enabled | LegacyPresetState::Conflict
+                    ))
+                    .start_icon("SettingsEthernet")
+                    .on_click(move |_, _, cx| {
+                        let _ = preset.update(cx, |this, cx| {
+                            this.ssh.extras = apply_legacy_preset(&this.ssh.extras);
+                            // Rows and fields may have changed values: rebuild their inputs.
+                            this.inputs.remove_prefix("extra-");
+                            this.inputs.remove_prefix("algorithm-");
+                            this.extra_ids.clear();
+                            this.changed(cx);
+                        });
+                    }),
+            )
+            .into_any_element()
     }
 
     /// "Containers & VMs" of `AdvancedSection.tsx`: the host's own choice to be read for
@@ -1021,4 +1094,12 @@ impl HostEditor {
             ))
             .into_any_element()
     }
+}
+
+/// The helper text of an algorithm list with names the SSH engine cannot offer.
+fn skipped_help(unsupported: &[String]) -> String {
+    format!(
+        "Skipped when connecting — not supported by the SSH engine: {}",
+        unsupported.join(", ")
+    )
 }

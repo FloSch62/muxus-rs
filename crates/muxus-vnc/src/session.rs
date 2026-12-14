@@ -1890,7 +1890,7 @@ mod auth_tests {
     use md5::{Digest, Md5};
     use num_bigint::BigUint;
     use rsa::traits::PublicKeyParts;
-    use rsa::{BoxedUint, Pkcs1v15Encrypt, RsaPrivateKey, RsaPublicKey};
+    use rsa::{BoxedUint, Pkcs1v15Encrypt, PrivateKey, PublicKey};
     use tokio::io::DuplexStream;
 
     #[derive(Default)]
@@ -2057,7 +2057,7 @@ mod auth_tests {
 
     async fn rsa_aes_server(
         mut server_end: DuplexStream,
-        server_key: RsaPrivateKey,
+        server_key: PrivateKey,
     ) -> (String, String) {
         greet(&mut server_end, 6).await;
         let bytes = 128usize;
@@ -2068,7 +2068,7 @@ mod auth_tests {
         // The client's key, then its random under our key.
         let client_public = read(&mut server_end, 4 + 512).await;
         assert_eq!(&client_public[..4], &2048u32.to_be_bytes());
-        let client_key = RsaPublicKey::new(
+        let client_key = PublicKey::new(
             BoxedUint::from_be_slice_vartime(&client_public[4..260]),
             BoxedUint::from_be_slice_vartime(&client_public[260..]),
         )
@@ -2124,7 +2124,7 @@ mod auth_tests {
     #[tokio::test]
     async fn signs_in_with_rsa_aes_after_the_key_is_trusted() {
         let server_key =
-            tokio::task::spawn_blocking(|| RsaPrivateKey::new(&mut rand::rng(), 1024).unwrap())
+            tokio::task::spawn_blocking(|| PrivateKey::new(&mut rand::rng(), 1024).unwrap())
                 .await
                 .unwrap();
         let (client_end, server_end) = tokio::io::duplex(1 << 16);

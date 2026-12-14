@@ -654,6 +654,62 @@ async fn reports_a_failing_proxy_command_with_its_output() {
 
 // --- x11-forwarding.test.ts (SSH parts) ---
 
+/// `engine/src/client.rs` `open_session`: OpenSSH's order of channel requests.
+#[cfg(unix)]
+#[tokio::test]
+async fn sends_the_channel_requests_in_the_order_openssh_does() {
+    use crate::x11::test_support::{FakeXServer, write_xauthority};
+    use crate::x11::{LocalX11, LocalX11Options, Platform};
+    let sandbox = Sandbox::new();
+    let x_server = FakeXServer::start(sandbox.dir.path(), "7", b"X11 ready");
+    let xauthority = sandbox.dir.path().join("Xauthority");
+    write_xauthority(&xauthority, "7", &[0x42; 16]);
+    let local = Arc::new(LocalX11::new(LocalX11Options {
+        display: Some(x_server.display.clone()),
+        xauthority: Some(xauthority),
+        env: Arc::new(|_: &str| None),
+        platform: Platform::Linux,
+        ..LocalX11Options::default()
+    }));
+    let server = start(ServerSpec::new().password(PASSWORD)).await;
+    write(
+        &sandbox,
+        &host_lines(
+            server.port(),
+            &[
+                "  StrictHostKeyChecking accept-new",
+                "  ForwardX11 yes",
+                "  SetEnv FOO=bar",
+            ],
+        ),
+    );
+    let mut options = sandbox.options();
+    options.x11 = Some(local);
+    let _shell = SshConnectionManager::new(options)
+        .connect_shell(
+            &SshProfile::new("lab"),
+            TestIo::accepting(PASSWORD),
+            80,
+            24,
+            "xterm",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let requests: Vec<String> = server
+        .events()
+        .into_iter()
+        .filter_map(|event| {
+            ["x11 ", "pty ", "env ", "shell"]
+                .iter()
+                .find(|prefix| event.starts_with(*prefix))
+                .map(|prefix| prefix.trim().to_string())
+        })
+        .collect();
+    assert_eq!(requests, ["x11", "pty", "env", "shell"]);
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn forwards_x11_to_the_local_server_with_the_real_cookie() {

@@ -45,6 +45,16 @@ pub mod layout {
     pub const STATUS_BAR_HEIGHT: f32 = 26.;
 }
 
+/// A sheet's geometry (`sheet` in theme.ts), shared by the sidebar's panel and
+/// the panes: the gap between a sheet and whatever is beside it, its corner
+/// radius, and the radius of the concave corners where a rail item or a tab
+/// runs into its sheet.
+pub mod sheet {
+    pub const GAP: f32 = 6.;
+    pub const RADIUS: f32 = 10.;
+    pub const FILLET: f32 = 10.;
+}
+
 /// One palette color with MUI's derived variants.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PaletteColor {
@@ -104,11 +114,21 @@ pub struct Palette {
     pub error: PaletteColor,
     pub info: PaletteColor,
     pub divider: Hsla,
-    /// Chrome surfaces (top bar, session sidebar, tab strip) share this background.
+    /// The window is a canvas with sheets on it, and this is the canvas: the
+    /// top bar, the rail, the tab strips, the status bar and the gutters
+    /// between the sheets all share it, with no lines between them.
     pub sidebar: Hsla,
     /// Label color for sidebar rows: in light mode it sits below text.primary,
     /// because a panel of near-black rows reads as a slab of ink.
     pub sidebar_ink: Hsla,
+    /// What sits on the canvas: the sidebar's panel and every pane. It equals
+    /// `background_default`, so a view never has to know which of the two it
+    /// is drawn on.
+    pub sidebar_sheet: Hsla,
+    /// The hairline around a sheet and around what grows out of one (a rail
+    /// item, a tab): the divider as a solid color, so outlines that meet or
+    /// cross never double up.
+    pub sidebar_edge: Hsla,
     pub background_default: Hsla,
     pub background_paper: Hsla,
     pub text: TextColors,
@@ -159,7 +179,8 @@ pub struct Components {
     pub tooltip_bg: Hsla,
     pub selected_pill: Hsla,
     pub selected_pill_hover: Hsla,
-    /// MuiListItemButton hover.
+    /// One hover tint for rows, rail items, tabs and segmented controls,
+    /// whichever surface they sit on (MuiListItemButton hover).
     pub list_hover: Hsla,
     /// MuiMenu / MuiAutocomplete paper shadow color (0 8px 28px).
     pub menu_shadow: Hsla,
@@ -335,8 +356,28 @@ pub mod fonts {
     pub const UI: &str = "Inter";
     pub const MONO: &str = "JetBrains Mono";
     pub const SYMBOLS: &str = "Pure Nerd Font";
-    /// CSS `monospace`: what Chromium resolves it to through fontconfig on
-    /// the usual Linux desktops (the session history transcript).
+    /// Keyboard chords (`chordSx`): JetBrains Mono has no ⌘⇧⌥⌃, so macOS sets
+    /// chords in the system font, which carries the symbols, like native menus.
+    #[cfg(target_os = "macos")]
+    pub const CHORD: &str = ".SystemUIFont";
+    #[cfg(not(target_os = "macos"))]
+    pub const CHORD: &str = MONO;
+    /// What text in a bare `<button>` renders in: MUI's `ButtonBase` does not reset the
+    /// user agent's `font: -webkit-small-control`, so it never gets the theme's Inter.
+    /// Electron Muxus draws it in Helvetica on macOS (glyph shapes and widths measured), and
+    /// in the system UI face elsewhere.
+    #[cfg(target_os = "macos")]
+    pub const BUTTON: &str = "Helvetica";
+    #[cfg(not(target_os = "macos"))]
+    pub const BUTTON: &str = ".SystemUIFont";
+    /// CSS `monospace`: what Chromium resolves it to (the session history
+    /// transcript, the log viewer). Its default monospace face on macOS and
+    /// Windows, through fontconfig on the usual Linux desktops.
+    #[cfg(target_os = "macos")]
+    pub const SYSTEM_MONO: &str = "Menlo";
+    #[cfg(windows)]
+    pub const SYSTEM_MONO: &str = "Consolas";
+    #[cfg(not(any(target_os = "macos", windows)))]
     pub const SYSTEM_MONO: &str = "DejaVu Sans Mono";
 }
 
@@ -380,9 +421,12 @@ struct Colors {
     bg_paper: &'static str,
     sidebar: &'static str,
     sidebar_ink: &'static str,
+    sidebar_sheet: &'static str,
+    sidebar_edge: &'static str,
     divider: Hsla,
     text_primary: &'static str,
     text_secondary: &'static str,
+    disabled_alpha: f32,
     success: &'static str,
     warning: &'static str,
     error: &'static str,
@@ -390,30 +434,38 @@ struct Colors {
     scroll_thumb: Hsla,
     scroll_thumb_hover: Hsla,
     tooltip_bg: &'static str,
+    hover: Hsla,
     selected_pill: Hsla,
     selected_pill_hover: Hsla,
 }
 
+// Dark surfaces step up from the canvas: canvas, sheet, paper. They sit well
+// above black on purpose: light text on a near-black ground glares, and
+// surfaces a shade apart cannot be told from each other.
 fn dark_colors() -> Colors {
     Colors {
-        primary: "#6e8bfb",
+        primary: "#7b95fc",
         secondary: "#2dd4bf",
-        bg_default: "#1b1b1f",
-        bg_paper: "#232328",
-        sidebar: "#151518",
-        sidebar_ink: "#e6e6ea",
-        divider: rgba8(255, 255, 255, 0.08),
-        text_primary: "#e6e6ea",
-        text_secondary: "#9d9da7",
+        bg_default: "#26262c",
+        bg_paper: "#2e2e35",
+        sidebar: "#1d1d22",
+        sidebar_ink: "#ececf0",
+        sidebar_sheet: "#26262c",
+        sidebar_edge: "#393941",
+        divider: rgba8(255, 255, 255, 0.1),
+        text_primary: "#ececf0",
+        text_secondary: "#b0b0bb",
+        disabled_alpha: 0.62,
         success: "#4ade80",
         warning: "#e7b341",
         error: "#f87171",
         info: "#60a5fa",
-        scroll_thumb: rgba8(255, 255, 255, 0.16),
-        scroll_thumb_hover: rgba8(255, 255, 255, 0.30),
-        tooltip_bg: "#2e2e34",
-        selected_pill: rgba8(255, 255, 255, 0.09),
-        selected_pill_hover: rgba8(255, 255, 255, 0.13),
+        scroll_thumb: rgba8(255, 255, 255, 0.18),
+        scroll_thumb_hover: rgba8(255, 255, 255, 0.32),
+        tooltip_bg: "#3d3d46",
+        hover: rgba8(255, 255, 255, 0.06),
+        selected_pill: rgba8(255, 255, 255, 0.1),
+        selected_pill_hover: rgba8(255, 255, 255, 0.14),
     }
 }
 
@@ -421,13 +473,16 @@ fn light_colors() -> Colors {
     Colors {
         primary: "#3b66f5",
         secondary: "#0d9488",
-        bg_default: "#fafafa",
+        bg_default: "#ffffff",
         bg_paper: "#ffffff",
-        sidebar: "#f4f4f5",
+        sidebar: "#f1f1f3",
         sidebar_ink: "#3f3f49",
-        divider: rgba8(0, 0, 0, 0.08),
+        sidebar_sheet: "#ffffff",
+        sidebar_edge: "#dbdbe0",
+        divider: rgba8(0, 0, 0, 0.09),
         text_primary: "#1c1c21",
-        text_secondary: "#6e6e78",
+        text_secondary: "#666670",
+        disabled_alpha: 0.68,
         success: "#16a34a",
         warning: "#b07a10",
         error: "#dc2626",
@@ -435,6 +490,7 @@ fn light_colors() -> Colors {
         scroll_thumb: rgba8(0, 0, 0, 0.18),
         scroll_thumb_hover: rgba8(0, 0, 0, 0.34),
         tooltip_bg: "#2e2e34",
+        hover: rgba8(0, 0, 0, 0.045),
         selected_pill: rgba8(0, 0, 0, 0.07),
         selected_pill_hover: rgba8(0, 0, 0, 0.10),
     }
@@ -449,11 +505,13 @@ impl Theme {
         // small text on the near-white backgrounds (see status_text_color).
         let pinned = |value: &str| if dark { None } else { Some(hex(value)) };
         let text_secondary = hex(c.text_secondary);
+        // One hover and one selection tint for rows, rail items, tabs and
+        // segmented controls, whichever surface they sit on; the rest are MUI's.
         let action = if dark {
             ActionColors {
                 active: hex("#fff"),
-                hover: rgba8(255, 255, 255, 0.08),
-                selected: rgba8(255, 255, 255, 0.16),
+                hover: c.hover,
+                selected: c.selected_pill,
                 disabled: rgba8(255, 255, 255, 0.3),
                 disabled_background: rgba8(255, 255, 255, 0.12),
                 focus: rgba8(255, 255, 255, 0.12),
@@ -463,8 +521,8 @@ impl Theme {
         } else {
             ActionColors {
                 active: rgba8(0, 0, 0, 0.54),
-                hover: rgba8(0, 0, 0, 0.04),
-                selected: rgba8(0, 0, 0, 0.08),
+                hover: c.hover,
+                selected: c.selected_pill,
                 disabled: rgba8(0, 0, 0, 0.26),
                 disabled_background: rgba8(0, 0, 0, 0.12),
                 focus: rgba8(0, 0, 0, 0.12),
@@ -484,12 +542,14 @@ impl Theme {
             divider: c.divider,
             sidebar: hex(c.sidebar),
             sidebar_ink: hex(c.sidebar_ink),
+            sidebar_sheet: hex(c.sidebar_sheet),
+            sidebar_edge: hex(c.sidebar_edge),
             background_default: hex(c.bg_default),
             background_paper: hex(c.bg_paper),
             text: TextColors {
                 primary: hex(c.text_primary),
                 secondary: text_secondary,
-                disabled: alpha(text_secondary, if dark { 0.55 } else { 0.6 }),
+                disabled: alpha(text_secondary, c.disabled_alpha),
             },
             action,
             common_white: hex("#fff"),
@@ -502,11 +562,7 @@ impl Theme {
             tooltip_bg: hex(c.tooltip_bg),
             selected_pill: c.selected_pill,
             selected_pill_hover: c.selected_pill_hover,
-            list_hover: if dark {
-                rgba8(255, 255, 255, 0.05)
-            } else {
-                rgba8(0, 0, 0, 0.04)
-            },
+            list_hover: c.hover,
             menu_shadow: if dark {
                 rgba8(0, 0, 0, 0.5)
             } else {
@@ -611,6 +667,16 @@ impl Theme {
     pub fn global(cx: &App) -> &Theme {
         cx.global::<Theme>()
     }
+
+    /// `sheetTheme`: in the sidebar's panel, "the canvas color" is the sheet's
+    /// own, so everything a view paints in it (a sticky header, the ring around
+    /// a status dot) matches the sheet it sits on. A pane keeps the canvas color
+    /// for its strips: the tab strip, and the toolbars under it.
+    pub fn sheet_theme(&self) -> Theme {
+        let mut theme = *self;
+        theme.palette.sidebar = self.palette.sidebar_sheet;
+        theme
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -650,16 +716,28 @@ mod tests {
     #[test]
     fn light_palette_matches_theme_ts() {
         let theme = Theme::new(Mode::Light);
-        assert_eq!(css(theme.palette.sidebar), "rgba(244, 244, 245, 1.00)");
-        assert_eq!(css(theme.palette.sidebar_ink), "rgba(63, 63, 73, 1.00)");
-        assert_eq!(
-            css(theme.palette.text.disabled),
-            "rgba(110, 110, 120, 0.60)"
-        );
-        assert_eq!(
-            css(theme.palette.primary.contrast_text),
-            "rgba(255, 255, 255, 1.00)"
-        );
+        let p = theme.palette;
+        let c = theme.components;
+        assert_eq!(css(p.primary.main), "rgba(59, 102, 245, 1.00)");
+        assert_eq!(css(p.background_default), "rgba(255, 255, 255, 1.00)");
+        assert_eq!(css(p.background_paper), "rgba(255, 255, 255, 1.00)");
+        assert_eq!(css(p.sidebar), "rgba(241, 241, 243, 1.00)");
+        assert_eq!(css(p.sidebar_ink), "rgba(63, 63, 73, 1.00)");
+        assert_eq!(css(p.sidebar_sheet), "rgba(255, 255, 255, 1.00)");
+        assert_eq!(css(p.sidebar_edge), "rgba(219, 219, 224, 1.00)");
+        assert_eq!(css(p.divider), "rgba(0, 0, 0, 0.09)");
+        assert_eq!(css(p.text.primary), "rgba(28, 28, 33, 1.00)");
+        assert_eq!(css(p.text.secondary), "rgba(102, 102, 112, 1.00)");
+        assert_eq!(css(p.text.disabled), "rgba(102, 102, 112, 0.68)");
+        assert!(p.action.hover.l.abs() < 1e-6 && (p.action.hover.a - 0.045).abs() < 1e-3);
+        assert_eq!(css(p.action.selected), "rgba(0, 0, 0, 0.07)");
+        assert_eq!(c.list_hover, p.action.hover);
+        assert_eq!(css(c.selected_pill), "rgba(0, 0, 0, 0.07)");
+        assert_eq!(css(c.selected_pill_hover), "rgba(0, 0, 0, 0.10)");
+        assert_eq!(css(c.scroll_thumb), "rgba(0, 0, 0, 0.18)");
+        assert_eq!(css(c.scroll_thumb_hover), "rgba(0, 0, 0, 0.34)");
+        assert_eq!(css(c.tooltip_bg), "rgba(46, 46, 52, 1.00)");
+        assert_eq!(css(p.primary.contrast_text), "rgba(255, 255, 255, 1.00)");
         assert_eq!(
             css(theme.status_text_color(Status::Success)),
             "rgba(21, 128, 61, 1.00)"
@@ -667,16 +745,59 @@ mod tests {
     }
 
     #[test]
-    fn dark_palette_uses_mains_for_status_text() {
+    fn dark_palette_matches_theme_ts() {
         let theme = Theme::new(Mode::Dark);
+        let p = theme.palette;
+        let c = theme.components;
+        assert_eq!(css(p.primary.main), "rgba(123, 149, 252, 1.00)");
+        assert_eq!(css(p.secondary.main), "rgba(45, 212, 191, 1.00)");
+        assert_eq!(css(p.background_default), "rgba(38, 38, 44, 1.00)");
+        assert_eq!(css(p.background_paper), "rgba(46, 46, 53, 1.00)");
+        assert_eq!(css(p.sidebar), "rgba(29, 29, 34, 1.00)");
+        assert_eq!(css(p.sidebar_ink), "rgba(236, 236, 240, 1.00)");
+        assert_eq!(css(p.sidebar_sheet), "rgba(38, 38, 44, 1.00)");
+        assert_eq!(css(p.sidebar_edge), "rgba(57, 57, 65, 1.00)");
+        assert_eq!(css(p.divider), "rgba(255, 255, 255, 0.10)");
+        assert_eq!(css(p.text.primary), "rgba(236, 236, 240, 1.00)");
+        assert_eq!(css(p.text.secondary), "rgba(176, 176, 187, 1.00)");
+        assert_eq!(css(p.text.disabled), "rgba(176, 176, 187, 0.62)");
+        assert_eq!(css(p.action.hover), "rgba(255, 255, 255, 0.06)");
+        assert_eq!(css(p.action.selected), "rgba(255, 255, 255, 0.10)");
+        assert_eq!(c.list_hover, p.action.hover);
+        assert_eq!(css(c.selected_pill), "rgba(255, 255, 255, 0.10)");
+        assert_eq!(css(c.selected_pill_hover), "rgba(255, 255, 255, 0.14)");
+        assert_eq!(css(c.scroll_thumb), "rgba(255, 255, 255, 0.18)");
+        assert_eq!(css(c.scroll_thumb_hover), "rgba(255, 255, 255, 0.32)");
+        assert_eq!(css(c.tooltip_bg), "rgba(61, 61, 70, 1.00)");
         assert_eq!(
             css(theme.status_text_color(Status::Warning)),
             "rgba(231, 179, 65, 1.00)"
         );
-        assert_eq!(
-            css(theme.palette.text.disabled),
-            "rgba(157, 157, 167, 0.55)"
-        );
+    }
+
+    #[test]
+    fn the_sheet_equals_the_default_background() {
+        for mode in [Mode::Light, Mode::Dark] {
+            let p = Theme::new(mode).palette;
+            assert_eq!(p.sidebar_sheet, p.background_default);
+        }
+    }
+
+    #[test]
+    fn sheet_theme_paints_the_canvas_in_the_sheet_color() {
+        for mode in [Mode::Light, Mode::Dark] {
+            let theme = Theme::new(mode);
+            let sheet = theme.sheet_theme();
+            assert_eq!(sheet.palette.sidebar, theme.palette.sidebar_sheet);
+            assert_eq!(sheet.palette.sidebar_edge, theme.palette.sidebar_edge);
+            assert_eq!(sheet.palette.text, theme.palette.text);
+        }
+    }
+
+    #[test]
+    fn sheet_geometry_matches_theme_ts() {
+        assert_eq!((sheet::GAP, sheet::RADIUS, sheet::FILLET), (6., 10., 10.));
+        assert_eq!(layout::TAB_STRIP_HEIGHT, 40.);
     }
 
     #[test]
@@ -691,6 +812,9 @@ mod tests {
     fn title_bar_dims_with_the_backdrop() {
         let theme = Theme::new(Mode::Light);
         let (bar, _) = theme.title_bar_colors(1.);
-        assert_eq!(css(bar), "rgba(122, 122, 123, 1.00)");
+        assert_eq!(css(bar), "rgba(121, 121, 122, 1.00)");
+        let (bar, ink) = Theme::new(Mode::Dark).title_bar_colors(0.);
+        assert_eq!(css(bar), "rgba(29, 29, 34, 1.00)");
+        assert_eq!(css(ink), "rgba(236, 236, 240, 1.00)");
     }
 }

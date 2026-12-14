@@ -229,6 +229,9 @@ impl From<hyper::Error> for RequestError {
 
 /// The TLS setup for reading lists. The operating system's authorities too: lab portals
 /// tend to use a company CA.
+// rustls deprecated its ring provider for lacking post-quantum key exchange; Muxus keeps
+// ring for TLS.
+#[allow(deprecated)]
 fn tls_config() -> Arc<rustls::ClientConfig> {
     static CONFIG: std::sync::OnceLock<Arc<rustls::ClientConfig>> = std::sync::OnceLock::new();
     CONFIG

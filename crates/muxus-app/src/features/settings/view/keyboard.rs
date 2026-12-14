@@ -1,7 +1,7 @@
-//! `KeyboardSection` of `SettingsDialog.tsx`: split behavior, numbered tabs
-//! and the entry point to the full shortcut editor.
+//! `KeyboardSection` of `SettingsDialog.tsx`: split behavior, numbered tabs,
+//! the Option key on macOS and the entry point to the full shortcut editor.
 
-use muxus_store::prefs::state::TabNumberVisibility;
+use muxus_store::prefs::state::{MacOptionAsMeta, TabNumberVisibility};
 use muxus_ui::gpui_kit::{
     AnyElement, AppContext, Context, IntoElement, ParentElement, Styled, Window, div, px,
 };
@@ -13,6 +13,7 @@ use super::super::texts;
 use super::kit::{BODY2, BODY2_LINE, chord_text, group, page, secondary_text, snap};
 use super::shortcuts::{ShortcutsDialog, ShortcutsEvent};
 use super::window::SettingsWindow;
+use crate::keymap::chords::IS_MAC;
 
 impl SettingsWindow {
     pub fn keyboard(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -26,7 +27,15 @@ impl SettingsWindow {
             "tab-numbers",
             200.,
             vec![
-                ("shortcut".into(), "While Alt is held".into()),
+                (
+                    "shortcut".into(),
+                    if IS_MAC {
+                        "While \u{2318} is held"
+                    } else {
+                        "While Alt is held"
+                    }
+                    .into(),
+                ),
                 ("always".into(), "Always".into()),
             ],
             match prefs.tab_number_visibility {
@@ -43,6 +52,37 @@ impl SettingsWindow {
                 this.set_prefs(cx, |p| p.tab_number_visibility = visibility);
             },
         );
+        let option_key = IS_MAC.then(|| {
+            self.select_row(
+                &theme,
+                "Option key",
+                Some("Meta is the shell's Alt key: Meta+B and Meta+F move by word, Meta+. inserts the last argument. An Option key that sends Meta no longer types the characters your keyboard layout puts on it, such as # or {."),
+                "option-key",
+                220.,
+                vec![
+                    ("off".into(), "Types characters".into()),
+                    ("left".into(), "Left Option is Meta".into()),
+                    ("right".into(), "Right Option is Meta".into()),
+                    ("both".into(), "Both are Meta".into()),
+                ],
+                match prefs.mac_option_as_meta {
+                    MacOptionAsMeta::Off => "off",
+                    MacOptionAsMeta::Left => "left",
+                    MacOptionAsMeta::Right => "right",
+                    MacOptionAsMeta::Both => "both",
+                },
+                cx,
+                |this, value, _, cx| {
+                    let mode = match value.as_str() {
+                        "left" => MacOptionAsMeta::Left,
+                        "right" => MacOptionAsMeta::Right,
+                        "both" => MacOptionAsMeta::Both,
+                        _ => MacOptionAsMeta::Off,
+                    };
+                    this.set_prefs(cx, |p| p.mac_option_as_meta = mode);
+                },
+            )
+        });
         let summary = |text: &str, chord: Option<String>| {
             div()
                 .flex()
@@ -91,6 +131,23 @@ impl SettingsWindow {
         )
         .start_icon("KeyboardOutlined")
         .on_click(cx.listener(|this, _, window, cx| this.open_shortcuts(window, cx)));
+        let mut groups = vec![
+            group("Panes & tabs")
+                .row(self.switch_row(
+                    &theme,
+                    "settings-split-inherits",
+                    "New splits continue the current session",
+                    Some("Splitting opens a second session on the same host (SSH reuses the live connection). Off: the new pane asks what to start. Serial consoles always ask."),
+                    prefs.split_inherits_session,
+                    |p, value| p.split_inherits_session = value,
+                ))
+                .row(numbers)
+                .render(&theme),
+        ];
+        if let Some(option_key) = option_key {
+            groups.push(group("Terminal input").row(option_key).render(&theme));
+        }
+        groups.push(group("Layout keys").action(all).rows(rows).render(&theme));
         page(
             &theme,
             "Keyboard",
@@ -98,20 +155,7 @@ impl SettingsWindow {
                 &theme,
                 "How splits and numbered tabs behave, and every shortcut in one place.",
             )),
-            vec![
-                group("Panes & tabs")
-                    .row(self.switch_row(
-                        &theme,
-                        "settings-split-inherits",
-                        "New splits continue the current session",
-                        Some("Splitting opens a second session on the same host (SSH reuses the live connection). Off: the new pane asks what to start. Serial consoles always ask."),
-                        prefs.split_inherits_session,
-                        |p, value| p.split_inherits_session = value,
-                    ))
-                    .row(numbers)
-                    .render(&theme),
-                group("Layout keys").action(all).rows(rows).render(&theme),
-            ],
+            groups,
         )
         .into_any_element()
     }

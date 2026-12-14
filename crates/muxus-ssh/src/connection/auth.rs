@@ -539,6 +539,33 @@ impl AuthLadder {
                         .security_key_attempt(handle, user, file, public_key, None)
                         .await;
                 }
+                if !self.private_keys.contains_key(file)
+                    && let Some(public_key) = encrypted_key_public(file)
+                {
+                    // Like ssh(1), ask the server about an encrypted key before its passphrase,
+                    // so a key the server would refuse never prompts.
+                    let hash = if public_key.algorithm().is_rsa() {
+                        handle
+                            .best_supported_rsa_hash()
+                            .await
+                            .map_err(transport)?
+                            .flatten()
+                    } else {
+                        None
+                    };
+                    match handle
+                        .authenticate_publickey_with(user, public_key, hash, &mut AcceptanceProbe)
+                        .await
+                    {
+                        Ok(result) => return Ok(result.into()),
+                        Err(ProbeOutcome::Accepted) => {}
+                        Err(ProbeOutcome::Closed) => {
+                            return Err(AuthError::Transport(
+                                "the SSH session closed during authentication".to_string(),
+                            ));
+                        }
+                    }
+                }
                 let Some(key) = self.load_private_key(file).await? else {
                     return Ok(Outcome::Unavailable);
                 };
@@ -1361,6 +1388,47 @@ async fn create_vault_for_save(
 }
 
 /// Signs certificate logins with a key file held in memory.
+/// The public half of an encrypted key file, from the file itself or its `.pub` sibling.
+fn encrypted_key_public(file: &str) -> Option<russh::keys::PublicKey> {
+    let content = std::fs::read(file).ok()?;
+    match russh::keys::decode_secret_key(&String::from_utf8_lossy(&content), None) {
+        Err(err) if is_passphrase_error(&err) => {}
+        _ => return None,
+    }
+    let blob = match crate::security_keys::read_openssh_key_file(&content) {
+        Some(key_file) => key_file.public_blob,
+        None => identity_file_blob(&std::fs::read(format!("{file}.pub")).ok()?)?,
+    };
+    russh::keys::PublicKey::from_bytes(&blob).ok()
+}
+
+/// Asked to sign only after the server's PK_OK, so its refusal to sign means "accepted".
+struct AcceptanceProbe;
+
+impl russh::Signer for AcceptanceProbe {
+    type Error = ProbeOutcome;
+
+    async fn auth_sign(
+        &mut self,
+        _key: &AgentIdentity,
+        _hash_alg: Option<HashAlg>,
+        _to_sign: Vec<u8>,
+    ) -> Result<Vec<u8>, Self::Error> {
+        Err(ProbeOutcome::Accepted)
+    }
+}
+
+enum ProbeOutcome {
+    Accepted,
+    Closed,
+}
+
+impl From<russh::SendError> for ProbeOutcome {
+    fn from(_: russh::SendError) -> Self {
+        ProbeOutcome::Closed
+    }
+}
+
 struct LocalSigner(Arc<PrivateKey>);
 
 impl russh::Signer for LocalSigner {

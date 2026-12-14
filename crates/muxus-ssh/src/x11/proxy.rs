@@ -7,6 +7,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use super::X11Error;
 use super::xauthority::{MIT_MAGIC_COOKIE, X11Auth};
+use crate::connection::transport::{copy_or_stall, write_or_stall};
 
 /// Setup requests carry two short strings; anything larger is not X11.
 pub const MAX_SETUP_BYTES: usize = 64 * 1024;
@@ -164,13 +165,15 @@ where
     };
     let mut first = rewrite_x11_setup(&pending, little_endian, auth);
     first.extend_from_slice(&pending[setup_length..]);
-    local.write_all(&first).await?;
+    write_or_stall(&mut local, &first).await?;
     local.flush().await?;
     relay(remote, local).await?;
     Ok(())
 }
 
 /// Copy both ways until the X server's side ends; a remote EOF only half-closes the X server.
+/// An X server that takes nothing for [`STALL_TIMEOUT`](crate::connection::transport::STALL_TIMEOUT)
+/// ends the connection, so it cannot hold up the other channels of the SSH connection.
 async fn relay<R, L>(remote: R, local: L) -> io::Result<()>
 where
     R: AsyncRead + AsyncWrite + Unpin,
@@ -178,10 +181,7 @@ where
 {
     let (mut remote_read, mut remote_write) = tokio::io::split(remote);
     let (mut local_read, mut local_write) = tokio::io::split(local);
-    let upstream = async {
-        tokio::io::copy(&mut remote_read, &mut local_write).await?;
-        local_write.shutdown().await
-    };
+    let upstream = copy_or_stall(&mut remote_read, &mut local_write);
     let downstream = async {
         tokio::io::copy(&mut local_read, &mut remote_write).await?;
         remote_write.shutdown().await

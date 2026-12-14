@@ -17,7 +17,7 @@ use md5::{Digest, Md5};
 use num_bigint::BigUint;
 use rand::Rng;
 use rsa::traits::PublicKeyParts;
-use rsa::{BoxedUint, Pkcs1v15Encrypt, RsaPrivateKey, RsaPublicKey};
+use rsa::{BoxedUint, Pkcs1v15Encrypt, PrivateKey, PublicKey};
 
 fn random_bytes(len: usize) -> Vec<u8> {
     let mut bytes = vec![0u8; len];
@@ -257,28 +257,28 @@ impl Ra2Cipher {
 }
 
 /// RSA public key from big-endian modulus and exponent.
-pub fn rsa_public_key(modulus: &[u8], exponent: &[u8]) -> Result<RsaPublicKey, String> {
-    RsaPublicKey::new(
+pub fn rsa_public_key(modulus: &[u8], exponent: &[u8]) -> Result<PublicKey, String> {
+    PublicKey::new(
         BoxedUint::from_be_slice_vartime(modulus),
         BoxedUint::from_be_slice_vartime(exponent),
     )
     .map_err(|err| format!("RA2: invalid server public key: {err}"))
 }
 
-pub fn rsa_encrypt(key: &RsaPublicKey, data: &[u8]) -> Result<Vec<u8>, String> {
+pub fn rsa_encrypt(key: &PublicKey, data: &[u8]) -> Result<Vec<u8>, String> {
     key.encrypt(&mut rand::rng(), Pkcs1v15Encrypt, data)
         .map_err(|err| format!("RA2: {err}"))
 }
 
 /// A fresh 2048-bit client key, as RSA-AES clients generate per connection (slow: call off
 /// the async runtime).
-pub fn rsa_client_key() -> Result<RsaPrivateKey, String> {
-    RsaPrivateKey::new(&mut rand::rng(), 2048).map_err(|err| format!("RA2: {err}"))
+pub fn rsa_client_key() -> Result<PrivateKey, String> {
+    PrivateKey::new(&mut rand::rng(), 2048).map_err(|err| format!("RA2: {err}"))
 }
 
 /// The client key as RSA-AES sends it: bit length, then modulus and exponent padded to the
 /// key size.
-pub fn rsa_public_blob(key: &RsaPrivateKey) -> Vec<u8> {
+pub fn rsa_public_blob(key: &PrivateKey) -> Vec<u8> {
     let bits = 2048u32;
     let bytes = (bits / 8) as usize;
     let pad = |value: Box<[u8]>| {
@@ -292,7 +292,7 @@ pub fn rsa_public_blob(key: &RsaPrivateKey) -> Vec<u8> {
     blob
 }
 
-pub fn rsa_decrypt(key: &RsaPrivateKey, data: &[u8]) -> Option<Vec<u8>> {
+pub fn rsa_decrypt(key: &PrivateKey, data: &[u8]) -> Option<Vec<u8>> {
     key.decrypt(Pkcs1v15Encrypt, data).ok()
 }
 

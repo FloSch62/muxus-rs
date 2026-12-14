@@ -2,11 +2,11 @@
 //! live SSH connection. Files open in the editor on double-click; explicit
 //! and outbound-drag downloads remain one gesture away.
 //!
-//! The panel is an entity the app embeds beside a terminal, docked in the
-//! sidebar ([`SftpPanelOptions::in_sidebar`]) or filling an SFTP window
-//! ([`SftpPanelOptions::fill`]). What it cannot do itself (open a file in the
-//! editor, move between sidebar and pane, open a window, remember the width
-//! or the follow choice) it reports as [`SftpPanelEvent`]s.
+//! The panel is an entity the app shows as a panel of the window sidebar
+//! ([`SftpPanelOptions::in_sidebar`]) or in an SFTP window, filling it
+//! ([`SftpPanelOptions::fill`]) or beside its editor. What it cannot do itself
+//! (open a file in the editor, fill the window, open a window, remember the
+//! follow choice) it reports as [`SftpPanelEvent`]s.
 
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
@@ -34,6 +34,7 @@ use muxus_ui::icon::icon;
 use muxus_ui::label::label;
 use muxus_ui::theme::{ActiveTheme, Status, Theme, fonts};
 use muxus_ui::widgets::menu::{self, MenuItem};
+use muxus_ui::widgets::panel_header::{PANEL_FIELD_HEIGHT, PanelHeader, header_action};
 use muxus_ui::widgets::table::{SortDirection, TableSortLabel};
 use muxus_ui::widgets::{Checkbox, IconButton};
 
@@ -76,26 +77,27 @@ pub struct SftpPanelOptions {
     pub terminal_path: Option<String>,
     /// Whether the browser follows terminal working-directory reports.
     pub follow_terminal_folder: bool,
-    /// Fill a standalone window instead of using the saved side-panel width.
+    /// Fill a standalone window instead of keeping a column beside its editor.
     pub fill: bool,
-    /// Docked in the window sidebar: it fills the sidebar and is titled with its session.
+    /// A panel of the window sidebar rather than a window of its own: it fills the
+    /// sidebar's card and is titled with its session.
     pub in_sidebar: bool,
     /// The session's name, for the sidebar title and messages about uploads.
     pub host_label: Option<String>,
     /// False while kept mounted out of sight, as in the sidebar behind the hosts.
     pub shown: bool,
-    /// Offer "Move to the sidebar" / "Move beside the terminal" (`onMove`).
-    pub movable: bool,
+    /// Offer the control that spreads the browser over the panes and back (`onFullChange`).
+    pub fullable: bool,
+    /// Spread over the panes instead of keeping to the sidebar's width.
+    pub full: bool,
     /// Offer "Open file browser in new window" (`onOpenInNewWindow`).
     pub opens_in_new_window: bool,
     /// Offer the "Follow terminal folder" box (`onFollowTerminalFolderChange`).
     pub follow_toggle: bool,
     /// The terminal has no shell integration to report its folder with (system OpenSSH).
     pub follow_terminal_folder_unavailable: bool,
-    /// `sftpPanelWidth` preference.
+    /// The column's width beside the SFTP window's editor.
     pub width: f32,
-    /// `sidebarPosition === 'left'`: mirrors the move-to-sidebar glyph.
-    pub sidebar_on_left: bool,
 }
 
 impl SftpPanelOptions {
@@ -109,12 +111,12 @@ impl SftpPanelOptions {
             in_sidebar: false,
             host_label: None,
             shown: true,
-            movable: false,
+            fullable: false,
+            full: false,
             opens_in_new_window: false,
             follow_toggle: false,
             follow_terminal_folder_unavailable: false,
             width: DEFAULT_SFTP_PANEL_WIDTH,
-            sidebar_on_left: true,
         }
     }
 }
@@ -124,13 +126,13 @@ impl SftpPanelOptions {
 pub enum SftpPanelEvent {
     /// Open the remote file in the editor (`onOpenFile`).
     OpenFile(String),
-    /// Move the browser between the sidebar and its terminal (`onMove`).
-    Move,
+    /// Spread the browser over the panes, or shrink it back (`onFullChange`).
+    FullChange(bool),
     /// Open a file browser window at this path (`onOpenInNewWindow`).
     OpenInNewWindow(String),
     /// The follow box changed (`onFollowTerminalFolderChange`).
     FollowTerminalFolder(bool),
-    /// The user resized the panel; store it as `sftpPanelWidth`.
+    /// The user resized the column beside the editor.
     WidthChanged(f32),
 }
 
@@ -179,6 +181,9 @@ struct ResizeDrag {
 
 #[derive(Clone, Copy, Default)]
 struct Columns {
+    /// The longest name's cell (Chrome's min-content of the flex name cell), which the
+    /// table never squeezes: a panel narrower than that scrolls sideways.
+    name: f32,
     size: f32,
     modified: f32,
 }
@@ -189,6 +194,7 @@ const ROW_HEIGHT: f32 = 27.;
 const HEAD_HEIGHT: f32 = 31.;
 const CELL_PX: f32 = 16.;
 const MIN_NAME_COLUMN: f32 = 64.;
+const NAME_GAP: f32 = 6.;
 
 /// The file browser.
 pub struct SftpPanel {
@@ -363,6 +369,12 @@ impl SftpPanel {
         self.select_with(name, SftpSelectGesture::Only, cx);
     }
 
+    /// A plain click on an entry's row: it is selected and the listing takes the keyboard.
+    pub fn click_row(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.listing_focus, cx);
+        self.select(name, cx);
+    }
+
     /// A click on an entry, with the gesture its modifiers make (`sftpSelectGesture`).
     pub fn select_with(&mut self, name: &str, gesture: SftpSelectGesture, cx: &mut Context<Self>) {
         self.selection = select_sftp_entry(&self.selection, name, gesture, &self.entry_names());
@@ -454,9 +466,20 @@ impl SftpPanel {
         cx.notify();
     }
 
-    pub fn set_sidebar_on_left(&mut self, left: bool, cx: &mut Context<Self>) {
-        self.options.sidebar_on_left = left;
-        cx.notify();
+    pub fn set_full(&mut self, full: bool, cx: &mut Context<Self>) {
+        if self.options.full != full {
+            self.options.full = full;
+            cx.notify();
+        }
+    }
+
+    /// The header's Fill the window button. Like the clicked button in a browser, the panel
+    /// keeps the keyboard, so Esc (handled by whatever holds it) shrinks it back.
+    pub fn set_filling_window(&mut self, full: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.focus.contains_focused(window, cx) {
+            window.focus(&self.focus, cx);
+        }
+        cx.emit(SftpPanelEvent::FullChange(full));
     }
 
     /// The width of the pane the panel sits in (defaults to the window's).
@@ -1182,7 +1205,13 @@ impl SftpPanel {
         }));
     }
 
-    fn upload_paths(&mut self, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+    /// Upload local files and folders into the current folder, as a drop does.
+    pub fn upload_paths(
+        &mut self,
+        paths: Vec<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.busy {
             Self::warn_busy(cx);
             return;
@@ -1256,7 +1285,8 @@ impl SftpPanel {
         })
     }
 
-    fn mkdir(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// New folder: ask for its name, then create it in the current folder.
+    pub fn mkdir(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy {
             Self::warn_busy(cx);
             return;
@@ -1293,7 +1323,8 @@ impl SftpPanel {
         .detach();
     }
 
-    fn rename(&mut self, entry: SftpEntry, window: &mut Window, cx: &mut Context<Self>) {
+    /// Ask for the entry's new name, then rename it.
+    pub fn rename(&mut self, entry: SftpEntry, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy {
             Self::warn_busy(cx);
             return;
@@ -1335,7 +1366,7 @@ impl SftpPanel {
     }
 
     /// Delete the entries, after asking once for all of them.
-    fn remove(&mut self, targets: Vec<SftpEntry>, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn remove(&mut self, targets: Vec<SftpEntry>, window: &mut Window, cx: &mut Context<Self>) {
         let Some(entry) = targets.first().cloned() else {
             return;
         };
@@ -1627,7 +1658,15 @@ impl SftpPanel {
         };
         let mut size = head("Size", window);
         let mut modified = head("Modified", window);
+        let mut name = MIN_NAME_COLUMN;
         for entry in &self.entries {
+            let icon = match entry.kind {
+                SftpEntryType::Dir => 20.,
+                SftpEntryType::Link => 19.,
+                SftpEntryType::File | SftpEntryType::Other => 21.,
+            };
+            let text = muxus_ui::text::measure_text(window, &entry.name, fonts::UI, 12., 400.);
+            name = name.max(2. * CELL_PX + icon + NAME_GAP + text);
             if entry.kind == SftpEntryType::File {
                 size = size.max(muxus_ui::text::measure_text(
                     window,
@@ -1646,6 +1685,7 @@ impl SftpPanel {
             ));
         }
         let columns = Columns {
+            name,
             size: (size + 2. * CELL_PX).max(72.),
             modified: (modified + 2. * CELL_PX).max(112.),
         };
@@ -1653,76 +1693,44 @@ impl SftpPanel {
         columns
     }
 
-    fn render_header(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = theme.palette;
-        let movable = self.options.movable;
+    fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let in_sidebar = self.options.in_sidebar;
         let title = match (&self.options.host_label, in_sidebar) {
             (Some(host), true) => host.clone(),
             _ => "File browser".into(),
         };
-        let subtitle2 = theme.typography.subtitle2;
-        let caption = theme.typography.caption;
-        let mut row = div()
-            .flex()
-            .items_center()
-            .px(px(10.))
-            .pt(px(8.))
-            .child(
-                div()
-                    .mr(px(6.))
-                    .child(icon("FolderOpenOutlined", 18., p.primary.main)),
-            )
-            .child(
-                label(title)
-                    .size(subtitle2.size)
-                    .weight(subtitle2.weight)
-                    .line_height(subtitle2.line_height)
-                    .color(p.text.primary)
-                    .grow(),
-            )
-            .child(
-                div().ml(px(6.)).child(
-                    label("SFTP")
-                        .size(caption.size)
-                        .line_height(caption.line_height)
-                        .color(p.text.secondary)
-                        .no_truncate(),
-                ),
-            );
-        if movable {
-            let (glyph, tip) = if in_sidebar {
-                ("VerticalSplitOutlined", "Move beside the terminal")
-            } else {
-                ("ViewSidebarOutlined", "Move to the sidebar")
-            };
-            // The glyph draws its panel on the right; mirrored, it shows the left.
-            let mirrored = !in_sidebar && self.options.sidebar_on_left;
-            let button = if mirrored {
-                mirrored_icon_button("sftp-move", glyph, tip, theme)
-                    .on_click(cx.listener(|_, _, _, cx| cx.emit(SftpPanelEvent::Move)))
-                    .into_any_element()
-            } else {
-                IconButton::new("sftp-move", glyph)
-                    .icon_size(17.)
-                    .tooltip(tip)
-                    .on_click(cx.listener(|_, _, _, cx| cx.emit(SftpPanelEvent::Move)))
-                    .into_any_element()
-            };
-            row = row.child(div().ml(px(4.)).child(button));
+        // Away from its terminal, the browser says whose files these are.
+        let mut row = PanelHeader::new("FolderOpenOutlined", title).caption("SFTP");
+        if self.options.fullable {
+            let full = self.options.full;
+            row = row.child(header_action(
+                IconButton::new(
+                    "sftp-full",
+                    if full {
+                        "CloseFullscreen"
+                    } else {
+                        "OpenInFull"
+                    },
+                )
+                .tooltip(if full {
+                    "Back to the sidebar (Esc)"
+                } else {
+                    "Fill the window"
+                })
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.set_filling_window(!full, window, cx)
+                })),
+            ));
         }
         if self.options.opens_in_new_window {
-            row = row.child(
-                div().ml(px(4.)).child(
-                    IconButton::new("sftp-new-window", "OpenInNewOutlined")
-                        .icon_size(17.)
-                        .tooltip("Open file browser in new window")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            let path = this.current_path();
-                            cx.emit(SftpPanelEvent::OpenInNewWindow(path))
-                        })),
-                ),
-            );
+            row = row.child(header_action(
+                IconButton::new("sftp-new-window", "OpenInNewOutlined")
+                    .tooltip("Open file browser in new window")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let path = this.current_path();
+                        cx.emit(SftpPanelEvent::OpenInNewWindow(path))
+                    })),
+            ));
         }
         row
     }
@@ -1753,9 +1761,17 @@ impl SftpPanel {
             )
             .child(
                 // The toolbar's path: MUI's small outlined field with the input in
-                // JetBrains Mono at 11.5px.
+                // JetBrains Mono at 11.5px. Fields in a sidebar panel are as dense as the
+                // rows under them.
                 FormField::input("sftp-path", &self.path_input)
-                    .compact(11.5 * 1.4375 + 17., 11.5)
+                    .compact(
+                        if self.options.in_sidebar {
+                            PANEL_FIELD_HEIGHT
+                        } else {
+                            11.5 * 1.4375 + 17.
+                        },
+                        11.5,
+                    )
                     .mono(11.5)
                     .flexible(),
             )
@@ -1879,7 +1895,14 @@ impl SftpPanel {
             }))
             .child(
                 FormField::input("sftp-filter", &self.filter_input)
-                    .compact(12. * 1.4375 + 17., 12.)
+                    .compact(
+                        if self.options.in_sidebar {
+                            PANEL_FIELD_HEIGHT
+                        } else {
+                            12. * 1.4375 + 17.
+                        },
+                        12.,
+                    )
                     .placeholder("Filter by name")
                     .start(icon("Search", 16., p.action.active))
                     .flexible(),
@@ -1936,12 +1959,12 @@ impl SftpPanel {
             .map(|bounds| muxus_ui::zoom::unzoom(bounds.size.width))
             .unwrap_or(self.options.width - 1.);
         let fixed = columns.size + if narrow { 0. } else { columns.modified };
-        // Chrome gives the name column what the fixed columns leave, down to
-        // a sliver; names longer than that run into its padding.
-        let table_width = available.max(fixed + MIN_NAME_COLUMN);
+        // Chrome gives the name column what the fixed columns leave, but never less than
+        // the longest name: the table then scrolls sideways.
+        let table_width = available.max(fixed + columns.name);
         let name_width = table_width - fixed;
         let head_bg = if self.options.in_sidebar {
-            p.sidebar
+            p.sidebar_sheet
         } else {
             p.background_default
         };
@@ -2122,7 +2145,7 @@ impl SftpPanel {
                     .pl(px(CELL_PX))
                     .flex()
                     .items_center()
-                    .gap(px(6.))
+                    .gap(px(NAME_GAP))
                     .child(file_type_icon(&entry.name, entry.kind))
                     .child(
                         label(entry.name.clone())
@@ -2617,31 +2640,6 @@ impl Render for DragPreview {
     }
 }
 
-/// A small `IconButton` whose 17px glyph is mirrored (`transform: scaleX(-1)`).
-fn mirrored_icon_button(
-    id: &'static str,
-    glyph: &'static str,
-    tip: &'static str,
-    theme: &Theme,
-) -> muxus_ui::gpui_kit::Stateful<muxus_ui::gpui_kit::Div> {
-    let ink = theme.palette.action.active;
-    let hover = alpha(ink, theme.palette.action.hover_opacity);
-    div()
-        .id(id)
-        .flex()
-        .flex_none()
-        .items_center()
-        .justify_center()
-        .size(px(27.))
-        .rounded(px(13.5))
-        .cursor_pointer()
-        .hover(move |s| s.bg(hover))
-        .tooltip(muxus_ui::widgets::Tooltip::text(tip))
-        .child(icon(glyph, 17., ink).with_transformation(
-            muxus_ui::gpui_kit::Transformation::scale(muxus_ui::gpui_kit::size(-1., 1.)),
-        ))
-}
-
 /// `saveDownload`: the save dialog Electron shows for a download, then the file. `name`
 /// comes from the server: it is cleaned, so it cannot point outside the downloads folder
 /// (the dialog's suggestion, or the folder itself when no dialog can be shown).
@@ -2715,7 +2713,7 @@ impl Render for SftpPanel {
             .flex_none()
             .h_full()
             .bg(if self.options.in_sidebar {
-                p.sidebar
+                p.sidebar_sheet
             } else {
                 p.background_paper
             })
@@ -2734,7 +2732,7 @@ impl Render for SftpPanel {
                 .child(self.render_resize_grip(&theme, cx))
         };
         root = root
-            .child(self.render_header(&theme, cx))
+            .child(self.render_header(cx))
             .child(self.render_toolbar(cx))
             .child(self.render_actions(&theme, narrow, compact, cx));
         if let Some(transfer) = &self.transfer {
@@ -2778,9 +2776,19 @@ impl Render for SftpPanel {
             .min_h_0()
             .overflow_hidden()
             .child(
-                canvas(move |bounds, _, _| probe.set(Some(bounds)), |_, _, _, _| {})
-                    .absolute()
-                    .size_full(),
+                canvas(
+                    move |bounds, window, _| {
+                        // The layout reads the width a frame late: a panel that just
+                        // changed size (filling the window) draws again at once.
+                        let before = probe.replace(Some(bounds));
+                        if before.map(|before| before.size.width) != Some(bounds.size.width) {
+                            window.request_animation_frame();
+                        }
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .size_full(),
             );
         if (self.listing.fetching || self.busy) && self.transfer.is_none() {
             body = body.child(

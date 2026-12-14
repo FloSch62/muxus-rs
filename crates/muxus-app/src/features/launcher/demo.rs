@@ -244,6 +244,7 @@ pub fn demo_pane_layout(name: &str, hosts: &[&str]) -> WorkspaceLayoutV1 {
             active_tab_id: first,
         })),
         active_pane_id: Some(format!("{slug}-pane")),
+        tiling: None,
     }
 }
 
@@ -349,7 +350,7 @@ pub fn run_demo(env: &DemoEnv, build: impl Fn(&mut Window, &mut App) -> AnyView 
                     cx.new(|_| DemoScene { content })
                 });
             if handle.is_err() {
-                eprintln!("the window did not open");
+                crate::features::desktop::console::console_line("the window did not open");
                 cx.quit();
             }
         });

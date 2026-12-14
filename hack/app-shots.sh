@@ -3,8 +3,9 @@
 #
 #   hack/app-shots.sh [--binary target/debug/muxus] [--out DIR]
 #
-# Fullscreen scenes (1420x880 at 2x, as the docs screenshots): overview and
-# panes (compared with ../muxus/docs/assets/screenshots/<scene>[-dark].png),
+# Fullscreen scenes (1420x880 at 2x, as the docs screenshots): overview,
+# panes, environments, host-monitor and hosts (compared with
+# ../muxus/docs/assets/screenshots/<scene>[-dark].png, hosts with hosts-tab),
 # local and localsplit (local shells, captured only). Unmaximized window on a
 # 1700x1100 monitor, light and dark: checked with hack/window_edge.py for a
 # light outline around the window (the frame must shade into the desktop the
@@ -31,15 +32,16 @@ mkdir -p "$out"
 out="$(realpath "$out")"
 refs="$root/../muxus/docs/assets/screenshots"
 
-for scene in overview panes local localsplit; do
+for scene in overview panes environments host-monitor hosts local localsplit; do
   for theme in light dark; do
     suffix=""; [[ $theme == dark ]] && suffix="-dark"
-    wait=7; [[ $scene == panes ]] && wait=11
+    wait=7; [[ $scene == panes || $scene == environments || $scene == host-monitor ]] && wait=11
+    ref=$scene; [[ $scene == hosts ]] && ref=hosts-tab
     timeout 200 "$here/shot.sh" --name app --wait "$wait" --step key:42 --step wait:0.5 \
       --env MUXUS_WINDOW=fullscreen --env MUXUS_SCENE=$scene --env MUXUS_THEME=$theme \
       "$out/$scene$suffix.png" -- "$binary" >/dev/null
-    if [[ -f "$refs/$scene$suffix.png" ]]; then
-      echo "$scene$suffix: $(python3 "$here/compare.py" "$out/$scene$suffix.png" "$refs/$scene$suffix.png" "$out/$scene$suffix-cmp" | grep differing)"
+    if [[ -f "$refs/$ref$suffix.png" ]]; then
+      echo "$scene$suffix: $(python3 "$here/compare.py" "$out/$scene$suffix.png" "$refs/$ref$suffix.png" "$out/$scene$suffix-cmp" | grep differing)"
     else
       echo "$scene$suffix: captured"
     fi

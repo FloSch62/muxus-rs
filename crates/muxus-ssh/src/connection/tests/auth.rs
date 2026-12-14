@@ -363,9 +363,29 @@ async fn never_asks_for_the_passphrase_of_a_default_key_the_agent_already_holds(
 }
 
 #[tokio::test]
-async fn tries_a_rejected_passphrase_again_then_skips_the_key_on_an_empty_answer() {
+async fn never_asks_for_the_passphrase_of_a_key_the_server_refuses() {
     let key = ed25519();
     let server = start(ServerSpec::new().password(PASSWORD)).await;
+    let sandbox = Sandbox::new();
+    write_key(
+        &sandbox.env.ssh_dir().join("id_ed25519"),
+        &key,
+        Some(PASSPHRASE),
+    );
+    lab(&sandbox, server.port(), &[]);
+    let io = TestIo::accepting(PASSWORD);
+    connect(&sandbox.manager(), io.clone()).await.unwrap();
+    let prompts = io.prompts.lock().unwrap().clone();
+    assert_eq!(prompts.len(), 1);
+    assert!(prompts[0].prompts[0].prompt.ends_with("'s password"));
+}
+
+#[tokio::test]
+async fn tries_a_rejected_passphrase_again_then_skips_the_key_on_an_empty_answer() {
+    let key = ed25519();
+    let mut spec = ServerSpec::new().password(PASSWORD);
+    spec.authorized_keys = vec![key.public_key().clone()];
+    let server = start(spec).await;
     let sandbox = Sandbox::new();
     let key_file = sandbox.dir.path().join("locked");
     write_key(&key_file, &key, Some(PASSPHRASE));

@@ -14,9 +14,11 @@
 //! once the window's own state is no longer borrowed.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::rc::{Rc, Weak};
 use std::time::{Duration, Instant};
+
+use muxus_ui::gpui_kit::{App, Global};
 
 /// How often a window re-announces itself and drops silent peers.
 pub const HEARTBEAT: Duration = Duration::from_secs(5);
@@ -461,6 +463,42 @@ impl Drop for WorkspaceWindowSync {
     }
 }
 
+/// One bus for every window of the process (`BroadcastChannel('muxus-workspaces-v1')`).
+struct GlobalWorkspaceBus(WorkspaceBus);
+
+impl Global for GlobalWorkspaceBus {}
+
+/// The bus every window of this process joins.
+pub fn workspace_bus(cx: &mut App) -> WorkspaceBus {
+    if let Some(bus) = cx.try_global::<GlobalWorkspaceBus>() {
+        return bus.0.clone();
+    }
+    let bus = WorkspaceBus::default();
+    cx.set_global(GlobalWorkspaceBus(bus.clone()));
+    bus
+}
+
+/// The workspaces open in a window of this app right now, asked on the bus by
+/// code that has no workspace of its own, such as a restore started from the
+/// settings window. Delivery on the bus is synchronous, so every window has
+/// answered when the request returns.
+pub fn open_workspace_ids(bus: &WorkspaceBus) -> HashSet<String> {
+    let sync = WorkspaceWindowSync::new(bus);
+    sync.start(|_| {});
+    let open = sync.open_window_counts().into_keys().collect();
+    sync.stop();
+    open
+}
+
+/// Have every window read the list of workspaces again, after a change made
+/// outside one.
+pub fn announce_workspace_catalog_change(bus: &WorkspaceBus) {
+    let sync = WorkspaceWindowSync::new(bus);
+    sync.start(|_| {});
+    sync.invalidate_catalog();
+    sync.stop();
+}
+
 #[cfg(test)]
 mod tests {
     use std::cell::{Cell, RefCell};
@@ -548,6 +586,51 @@ mod tests {
         assert_eq!(first_events.last_counts(), Some(HashMap::new()));
 
         first.stop();
+    }
+
+    /// An app window on `bus` showing `workspace_id`.
+    fn app_window(bus: &WorkspaceBus, workspace_id: &str) -> (WorkspaceWindowSync, Rc<Recorded>) {
+        let events = Rc::new(Recorded::default());
+        let sync = WorkspaceWindowSync::new(bus);
+        sync.set_active_workspace(Some(workspace_id));
+        sync.start(events.sink());
+        (sync, events)
+    }
+
+    #[test]
+    fn learns_which_workspaces_are_open_and_leaves_no_window_behind() {
+        let bus = WorkspaceBus::default();
+        let (window, _) = app_window(&bus, "operations");
+
+        let open = open_workspace_ids(&bus);
+
+        assert_eq!(open, HashSet::from(["operations".to_owned()]));
+        // Only the app window is left on the bus.
+        bus.inner
+            .borrow_mut()
+            .members
+            .retain(|member| member.strong_count() > 0);
+        assert_eq!(bus.inner.borrow().members.len(), 1);
+        assert_eq!(window.open_window_counts(), HashMap::new());
+        window.stop();
+    }
+
+    #[test]
+    fn has_every_window_read_the_list_of_workspaces_again() {
+        let bus = WorkspaceBus::default();
+        let (window, events) = app_window(&bus, "operations");
+
+        announce_workspace_catalog_change(&bus);
+
+        assert_eq!(events.count(&SyncEvent::CatalogChanged), 1);
+        window.stop();
+    }
+
+    #[test]
+    fn finds_nothing_open_where_there_is_no_window_to_ask() {
+        let bus = WorkspaceBus::default();
+        assert!(open_workspace_ids(&bus).is_empty());
+        announce_workspace_catalog_change(&bus);
     }
 
     #[test]

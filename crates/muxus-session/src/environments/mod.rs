@@ -1,12 +1,14 @@
 //! Containers, clusters, labs and VMs on the computer running Muxus and on the
 //! far end of live SSH connections (`server/src/environments`). Each request
-//! runs the host's own tools (docker, podman, kubectl, pvesh, virsh) over one
-//! exec channel of that connection; nothing is installed.
+//! runs the host's own tools (docker, podman, kubectl, pvesh, virsh, and ss,
+//! netstat or lsof for listening ports) over one exec channel of that
+//! connection; nothing is installed.
 //!
 //! The routes are `Backend` methods in [`crate::routes::environments`].
 
 pub mod discovery;
 pub mod parse;
+pub mod ports;
 pub mod probe;
 
 use std::collections::HashMap;

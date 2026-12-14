@@ -23,6 +23,8 @@ use muxus_ui::theme::{Status, Theme, fonts};
 use muxus_ui::widgets::focus::TabStop;
 use muxus_ui::widgets::{AnchorBounds, bounds_probe};
 
+use crate::keymap::chords::IS_MAC;
+
 pub type Handler = Rc<dyn Fn(&mut Window, &mut App)>;
 /// A choice by position (toggle groups).
 pub type IndexHandler = Rc<dyn Fn(usize, &mut Window, &mut App)>;
@@ -499,7 +501,7 @@ pub fn toggle_group(
             .color(ink)
             .no_truncate();
         button = button.child(if style.mono {
-            text.family("DejaVu Sans Mono").weight(700.)
+            text.family(fonts::SYSTEM_MONO).weight(700.)
         } else {
             text
         });
@@ -538,7 +540,6 @@ pub fn row_select(
         .relative()
         .flex()
         .items_center()
-        .w(px(width))
         .max_w(relative(1.))
         .h(px(line + 17.))
         .pl(px(14.))
@@ -569,6 +570,12 @@ pub fn row_select(
                 )),
         )
         .child(bounds_probe(anchor));
+    // A width of zero fills the row (a select under its own floating label).
+    field = if width > 0. {
+        field.w(px(width))
+    } else {
+        field.w_full()
+    };
     // The outline is an overlay (MUI's fieldset), so it never narrows the
     // text: a 150px select leaves 104px for its value, as in the browser.
     let outline_box = div().absolute().inset_0().rounded(px(8.));
@@ -747,12 +754,22 @@ pub fn skeleton(theme: &Theme, height: f32) -> Div {
     div().w(relative(1.)).h(px(height)).rounded(px(8.)).bg(tone)
 }
 
-/// A keyboard chord in the caption tier (`chordSx`): JetBrains Mono 11px.
+/// The face of a chord (`chordSx`).
+pub const CHORD_FAMILY: &str = fonts::CHORD;
+
+/// `chordSx(size)`: Apple's key symbols carry far less ink than letters, so
+/// macOS sets them 1.5px larger.
+pub fn chord_size(size: f32) -> f32 {
+    if IS_MAC { size + 1.5 } else { size }
+}
+
+/// A keyboard chord in the caption tier (`chordSx` on a caption).
 pub fn chord_text(text: impl Into<SharedString>, color: Hsla) -> AnyElement {
+    let size = chord_size(11.);
     label(text)
-        .family(fonts::MONO)
-        .size(11.)
-        .line_height(snap(CAPTION * 1.66))
+        .family(CHORD_FAMILY)
+        .size(size)
+        .line_height(snap(size * 1.66))
         .color(color)
         .no_truncate()
         .into_any_element()

@@ -22,10 +22,10 @@ use std::rc::Rc;
 use crate::zoom::px;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    AnyElement, App, BoxShadow, CursorStyle, Decorations, Div, ElementId, Hsla, InteractiveElement,
-    IntoElement, MouseButton, MouseDownEvent, ParentElement, ResizeEdge, SharedString, Size,
-    Stateful, StatefulInteractiveElement, Styled, TitlebarOptions, Window, WindowBounds,
-    WindowDecorations, WindowOptions, div, point,
+    AnyElement, App, Bounds, BoxShadow, CursorStyle, Decorations, Div, ElementId, Hsla,
+    InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ParentElement, Pixels,
+    ResizeEdge, SharedString, Size, Stateful, StatefulInteractiveElement, Styled, TitlebarOptions,
+    Window, WindowBounds, WindowDecorations, WindowOptions, div, point,
 };
 use gpui_kit::{Global, WindowId};
 
@@ -43,7 +43,7 @@ pub fn app_window_options(
     app_id: &str,
 ) -> WindowOptions {
     WindowOptions {
-        window_bounds: Some(bounds),
+        window_bounds: Some(whole_point_origin(bounds)),
         titlebar: Some(TitlebarOptions {
             title: Some(title.into()),
             appears_transparent: true,
@@ -64,15 +64,36 @@ pub fn app_window_options(
     }
 }
 
-/// Room the title bar leaves at its left end for the macOS traffic lights (placed at
-/// `traffic_light_position`, 16px in), as `TopBar.tsx` pads for them; `None` elsewhere and
-/// in fullscreen, where macOS hides them.
+/// `Bounds::centered` can put a window at half a point (an odd gap to share). AppKit widens
+/// such a frame to whole points on both edges, a point taller or wider than asked; Chromium
+/// centers in whole points (`ClampToCenteredSize` divides integers).
+fn whole_point_origin(bounds: WindowBounds) -> WindowBounds {
+    let snap = |bounds: Bounds<Pixels>| Bounds {
+        origin: point(bounds.origin.x.floor(), bounds.origin.y.floor()),
+        size: bounds.size,
+    };
+    match bounds {
+        WindowBounds::Windowed(bounds) => WindowBounds::Windowed(snap(bounds)),
+        WindowBounds::Maximized(bounds) => WindowBounds::Maximized(snap(bounds)),
+        WindowBounds::Fullscreen(bounds) => WindowBounds::Fullscreen(snap(bounds)),
+    }
+}
+
+/// `env(titlebar-area-x)` of a frameless Electron window on macOS: where the traffic lights'
+/// container ends, in window points (not scaled with the interface). Electron insets the
+/// buttons' union by `trafficLightPosition` on every side, so the area starts that far past
+/// the zoom button. `None` elsewhere and in fullscreen, where macOS hides them; title bars
+/// pad from there as their `calc(env(titlebar-area-x, 0px) + …)` does.
 pub fn traffic_light_inset(window: &Window) -> Option<f32> {
-    (cfg!(target_os = "macos") && !window.is_fullscreen()).then_some(80.)
+    (cfg!(target_os = "macos") && !window.is_fullscreen())
+        .then_some(TRAFFIC_LIGHT_X + TRAFFIC_LIGHTS_WIDTH + TRAFFIC_LIGHT_X)
 }
 
 /// Left inset of the macOS traffic lights.
 const TRAFFIC_LIGHT_X: f32 = 16.;
+/// From the close button's left edge to the zoom button's right edge: three 14pt buttons
+/// 23pt apart, as current macOS lays them out (measured; AppKit is not reachable from here).
+const TRAFFIC_LIGHTS_WIDTH: f32 = 60.;
 /// Height of the native button frame the macOS traffic lights are drawn in.
 const TRAFFIC_LIGHT_HEIGHT: f32 = 16.;
 
@@ -130,7 +151,24 @@ const FRAME_RADIUS: f32 = 8.;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui_kit::{Bounds, size};
+    use gpui_kit::size;
+
+    #[test]
+    fn opens_windows_at_whole_points_so_appkit_keeps_their_size() {
+        let centered = Bounds {
+            origin: point(gpui_kit::px(1180.), gpui_kit::px(600.5)),
+            size: size(gpui_kit::px(1000.), gpui_kit::px(720.)),
+        };
+        let WindowBounds::Windowed(placed) = whole_point_origin(WindowBounds::Windowed(centered))
+        else {
+            panic!("stays windowed");
+        };
+        assert_eq!(
+            placed.origin,
+            point(gpui_kit::px(1180.), gpui_kit::px(600.))
+        );
+        assert_eq!(placed.size, centered.size);
+    }
 
     #[test]
     fn centers_the_traffic_lights_in_the_regular_title_bar() {

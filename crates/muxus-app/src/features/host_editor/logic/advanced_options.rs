@@ -1,6 +1,6 @@
-//! Raw ssh_config option rows: the legacy-device algorithm preset and the
-//! algorithm entries the SSH engine cannot offer
-//! (`client/src/components/host-editor/advanced-options.ts`).
+//! Raw ssh_config option rows: the legacy-device algorithm preset, the
+//! algorithm entries the SSH engine cannot offer, and one option shown as a
+//! field of its own (`client/src/components/host-editor/advanced-options.ts`).
 
 use std::collections::{BTreeMap, HashSet};
 
@@ -37,10 +37,41 @@ pub enum LegacyPresetState {
     Conflict,
 }
 
+fn same_keyword(extra: &HostOptionExtra, keyword: &str) -> bool {
+    js_trim(&extra.keyword).to_lowercase() == keyword.to_lowercase()
+}
+
 fn find_row<'a>(extras: &'a [HostOptionExtra], keyword: &str) -> Option<&'a HostOptionExtra> {
-    extras
+    extras.iter().find(|extra| same_keyword(extra, keyword))
+}
+
+/// The value ssh_config uses for `keyword`: its first row's, `""` when there is none.
+pub fn option_value<'a>(extras: &'a [HostOptionExtra], keyword: &str) -> &'a str {
+    find_row(extras, keyword).map_or("", |extra| extra.value.as_str())
+}
+
+/// One `keyword` row holding `value`, where its first row was; a blank value removes it.
+pub fn with_option_value(
+    extras: &[HostOptionExtra],
+    keyword: &str,
+    value: &str,
+) -> Vec<HostOptionExtra> {
+    let at = extras.iter().position(|extra| same_keyword(extra, keyword));
+    let mut rest: Vec<HostOptionExtra> = extras
         .iter()
-        .find(|extra| js_trim(&extra.keyword).to_lowercase() == keyword.to_lowercase())
+        .filter(|extra| !same_keyword(extra, keyword))
+        .cloned()
+        .collect();
+    if !js_trim(value).is_empty() {
+        rest.insert(
+            at.unwrap_or(rest.len()),
+            HostOptionExtra {
+                keyword: keyword.to_owned(),
+                value: value.to_owned(),
+            },
+        );
+    }
+    rest
 }
 
 /// Whether the raw algorithm rows already provide the legacy-device preset.
@@ -199,12 +230,8 @@ mod tests {
             vec!["serpent-cbc"]
         );
         assert_eq!(
-            unsupported_entries(
-                "KexAlgorithms",
-                "sntrup761x25519-sha512@openssh.com",
-                Some(&tables)
-            ),
-            vec!["sntrup761x25519-sha512@openssh.com"]
+            unsupported_entries("KexAlgorithms", "curve448-sha512", Some(&tables)),
+            vec!["curve448-sha512"]
         );
     }
 
@@ -214,6 +241,46 @@ mod tests {
         assert!(unsupported_entries("Ciphers", "-*cbc", Some(&tables)).is_empty());
         assert!(unsupported_entries("Compression", "yes", Some(&tables)).is_empty());
         assert!(unsupported_entries("Ciphers", "serpent-cbc", None).is_empty());
+    }
+
+    #[test]
+    fn reads_the_first_row_of_a_keyword_whatever_its_case_as_ssh_config_does() {
+        let extras = field_rows();
+        assert_eq!(
+            option_value(&extras, "KexAlgorithms"),
+            "+diffie-hellman-group14-sha1"
+        );
+        assert_eq!(option_value(&extras, "Ciphers"), "");
+    }
+
+    #[test]
+    fn keeps_one_row_per_keyword_where_the_first_one_was_and_drops_it_when_blank() {
+        let extras = field_rows();
+        assert_eq!(
+            with_option_value(&extras, "KexAlgorithms", "^ecdh-sha2-nistp256"),
+            vec![
+                row("Compression", "yes"),
+                row("KexAlgorithms", "^ecdh-sha2-nistp256")
+            ]
+        );
+        let mut appended = extras.clone();
+        appended.push(row("Ciphers", "+aes128-cbc"));
+        assert_eq!(
+            with_option_value(&extras, "Ciphers", "+aes128-cbc"),
+            appended
+        );
+        assert_eq!(
+            with_option_value(&extras, "KexAlgorithms", " "),
+            vec![row("Compression", "yes")]
+        );
+    }
+
+    fn field_rows() -> Vec<HostOptionExtra> {
+        vec![
+            row("Compression", "yes"),
+            row("kexalgorithms", "+diffie-hellman-group14-sha1"),
+            row("KexAlgorithms", "+diffie-hellman-group1-sha1"),
+        ]
     }
 
     #[test]

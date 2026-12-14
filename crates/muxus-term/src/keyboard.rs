@@ -830,8 +830,14 @@ pub fn key_down(
     let Some(key) = result.key.filter(|key| !key.is_empty()) else {
         return keypress(ev);
     };
-    let plain_text =
-        !ev.ctrl && !ev.alt && !ev.meta && key_char == Some(key.as_str()) && ctx.kitty_flags == 0;
+    // A control character such as Tab is sent here: macOS turns it into a command
+    // (`insertTab:`), never into text for the input handler.
+    let plain_text = !ev.ctrl
+        && !ev.alt
+        && !ev.meta
+        && key_char == Some(key.as_str())
+        && !key.chars().any(char::is_control)
+        && ctx.kitty_flags == 0;
     if plain_text && text_input {
         return KeyAction::Text;
     }
@@ -1246,6 +1252,21 @@ mod tests {
         assert_eq!(bytes(send("e", Some("é"), NONE, ctx)), "é");
         let ev = KeyboardEvent::from_key("a", Some("a"), false, false, false, false);
         assert_eq!(key_down(&ev, Some("a"), &ctx, true), KeyAction::Text);
+    }
+
+    /// macOS hands Tab to the view as `insertTab:`, never as text, so waiting for the input
+    /// handler left shell completion dead.
+    #[test]
+    fn sends_tab_even_with_text_input() {
+        let ctx = KeyEncodeContext {
+            is_mac: true,
+            ..Default::default()
+        };
+        let ev = KeyboardEvent::from_key("tab", Some("\t"), false, false, false, false);
+        assert_eq!(
+            key_down(&ev, Some("\t"), &ctx, true),
+            KeyAction::Send("\t".into())
+        );
     }
 
     #[test]

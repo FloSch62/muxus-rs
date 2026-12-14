@@ -16,7 +16,7 @@ use muxus_app::keymap::bindings::{BindingIndex, KeybindingOverrides};
 use muxus_app::keymap::command_buttons::command_buttons_for_event;
 use muxus_app::keymap::keystroke::chord_event;
 use muxus_app::keymap::run::{CommandContext, CommandOutcome, run_tabs_command};
-use muxus_app::state::tabs::is_multi_exec_target;
+use muxus_app::state::tabs::{TabArrangement, is_multi_exec_target};
 use muxus_store::prefs::command_buttons::CommandButton;
 use muxus_ui::TERMINAL_KEY_CONTEXT;
 use muxus_ui::gpui_kit::{Context, KeyDownEvent, Window};
@@ -156,6 +156,14 @@ impl AppShell {
                 self.prefs_changed(cx);
                 true
             }
+            "app.hosts-tab" => {
+                self.tabs.open_hosts();
+                true
+            }
+            "app.host-monitor" => {
+                self.tabs.open_monitor();
+                true
+            }
             "app.focus-mode" => {
                 self.focus_mode = !self.focus_mode;
                 self.menu = None;
@@ -177,6 +185,9 @@ impl AppShell {
                 self.open_launcher(window, cx);
                 true
             }
+            "pane.tile.vertical" => self.arrange_open_tabs(TabArrangement::Columns, window, cx),
+            "pane.tile.horizontal" => self.arrange_open_tabs(TabArrangement::Rows, window, cx),
+            "pane.tabs" => self.arrange_open_tabs(TabArrangement::Tabs, window, cx),
             id => match self.run_ui_command(id, window, cx) {
                 Some(handled) => handled,
                 None => matches!(

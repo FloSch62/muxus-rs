@@ -139,6 +139,26 @@ fn passes_a_saved_hosts_settings_on_the_command_line_and_asks_for_gssapi() {
 }
 
 #[test]
+fn passes_a_saved_hosts_algorithm_lists_as_ssh_writes_them() {
+    let profile = SshProfile {
+        kex_algorithms: Some("+diffie-hellman-group14-sha1".into()),
+        macs: Some("^hmac-sha1".into()),
+        ..saved()
+    };
+    assert_eq!(
+        saved_host_options(&profile),
+        s(&[
+            "-o",
+            "KexAlgorithms=+diffie-hellman-group14-sha1",
+            "-o",
+            "MACs=^hmac-sha1",
+            "-o",
+            "GSSAPIAuthentication=yes",
+        ])
+    );
+}
+
+#[test]
 fn does_not_ask_for_gssapi_on_a_password_only_saved_host() {
     let profile = SshProfile {
         password_only: Some(true),
@@ -341,6 +361,31 @@ fn refuses_a_link_that_pins_a_host_key() {
         .start(&profile, true, &SessionTools::default())
         .unwrap_err();
     assert!(err.contains("pins a host key"), "{err}");
+}
+
+#[test]
+fn lists_running_sessions_oldest_first_with_what_each_dialed() {
+    let sessions = SystemOpenSshSessions::default();
+    let tools = SessionTools {
+        binary: Some(PathBuf::from("ssh")),
+        ..SessionTools::default()
+    };
+    let ids: Vec<String> = ["a", "b", "c", "d", "e"]
+        .iter()
+        .map(|target| {
+            sessions
+                .start(&SshProfile::new(*target), false, &tools)
+                .unwrap()
+                .id
+                .clone()
+        })
+        .collect();
+    let listed = sessions.list();
+    assert_eq!(
+        listed.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>(),
+        ids
+    );
+    assert_eq!(listed[1].1.target, "b");
 }
 
 // --- A session through the real ssh program ---------------------------------------------

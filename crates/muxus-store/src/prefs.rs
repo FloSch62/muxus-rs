@@ -4,7 +4,7 @@
 //! Everything lives in `client-state.json` in the app's data folder (see
 //! [`crate::paths::AppPaths::client_state_file`]): a JSON object of string
 //! items, the way the renderer's zustand storage sees it. The preferences are
-//! the `muxus-prefs` item, `{"state":{…},"version":17}`. [`PrefsStore`] reads
+//! the `muxus-prefs` item, `{"state":{…},"version":18}`. [`PrefsStore`] reads
 //! and writes them, running the same migrations as the TypeScript store, so
 //! either build can open what the other wrote.
 //!

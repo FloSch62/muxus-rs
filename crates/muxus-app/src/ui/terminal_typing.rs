@@ -7,7 +7,7 @@
 
 use std::path::PathBuf;
 
-use muxus_app::features::launcher::catalog::BreakState;
+use muxus_app::features::launcher::catalog::LineState;
 use muxus_app::session::LinkInput;
 use muxus_app::session::recovery::terminal_notice;
 use muxus_app::state::paste_progress::PasteProgress;
@@ -184,9 +184,9 @@ impl AppShell {
         true
     }
 
-    /// `canSendTextFile`: the serial, Telnet and SSH sessions that take BREAK, once attached.
+    /// `canSendTextFile`: a serial, Telnet or SSH session, once attached.
     pub fn can_send_text_file(&self, tab_id: &str) -> bool {
-        BreakState::of(self.tabs.tab(tab_id)) == BreakState::Ready
+        LineState::of(self.tabs.tab(tab_id)) == LineState::Ready
     }
 
     /// `requestSendTextFile`: ask for a local text file to type into the tab; false when the

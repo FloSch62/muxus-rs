@@ -4,6 +4,11 @@
 //!
 //! - `empty`: the demo sidebar, no tabs.
 //! - `emptytab`: web-01 connected and a blank tab beside it.
+//! - `hosts`: the hosts tab (`hosts-tab`).
+//! - `host-monitor`: web-01, web-02, cache-01 and build-01 connected, the host
+//!   monitor in front and the sidebar panel folded away.
+//! - `environments`: web-01 after `status`, with Containers & VMs open and its
+//!   listening ports unfolded.
 //! - `overview`: web-01, after `status` and `ll conf/`.
 //! - `panes`: web-01 split right (`tailaccess`) and down (`ll`).
 //! - `local`: one local shell.
@@ -12,10 +17,12 @@
 //! - `tabs:N`: N local shells in one pane.
 //!
 //! Commands are typed once the terminal shows a prompt, the way the capture
-//! script waits for `$ ` before typing.
+//! script waits for `$ ` before typing. Statistics, containers and ports are the
+//! invented readings of `model::demo_readings` (`hack/capture-fakes.mjs`).
 
 use std::time::Duration;
 
+use muxus_app::features::sidebar_rail::views::SidebarView;
 use muxus_app::hosts::ManagedHost;
 use muxus_app::model::Catalog;
 use muxus_app::state::workspace_layout::PaneDirection;
@@ -40,6 +47,10 @@ enum Step {
     Dump(usize),
     /// Open this many more local shells.
     OpenLocal(usize),
+    /// Open a demo host in a new tab.
+    Open(&'static str),
+    /// Change the window directly, as a click would.
+    Do(fn(&mut AppShell, &mut Context<AppShell>)),
     Quit,
 }
 
@@ -52,6 +63,55 @@ pub fn open_scene(shell: &mut AppShell, scene: &str, cx: &mut Context<AppShell>)
             shell.forwards.total = 1;
             shell.forwards.active = 1;
             vec![Step::Run("status", 900), Step::Run("ll conf/", 900)]
+        }
+        "hosts" => {
+            shell.workspace_name = "Workspace 1".into();
+            shell.forwards.total = 1;
+            shell.forwards.active = 1;
+            shell.tabs.open_hosts();
+            Vec::new()
+        }
+        "host-monitor" => {
+            open_demo_host(shell, "web-01", cx);
+            shell.workspace_name = "Workspace 1".into();
+            shell.forwards.total = 1;
+            shell.forwards.active = 1;
+            vec![
+                Step::Prompt,
+                Step::Open("web-02"),
+                Step::Wait(1500),
+                Step::Open("cache-01"),
+                Step::Wait(1500),
+                Step::Open("build-01"),
+                Step::Wait(1500),
+                Step::Do(|shell, cx| {
+                    shell.tabs.open_monitor();
+                    shell.tabs_changed(cx);
+                    // The table is wide; it gets the window with the hosts panel folded away.
+                    shell.change_sidebar(
+                        |views, collapsed| views.set_panel_open(collapsed, false),
+                        cx,
+                    );
+                }),
+            ]
+        }
+        "environments" => {
+            open_demo_host(shell, "web-01", cx);
+            shell.workspace_name = "Workspace 1".into();
+            shell.forwards.total = 1;
+            shell.forwards.active = 1;
+            shell.prefs.environments_panel_width = 560.;
+            vec![
+                Step::Run("status", 600),
+                Step::Do(|shell, cx| {
+                    shell.change_sidebar(
+                        |views, collapsed| views.set_view(collapsed, SidebarView::Environments),
+                        cx,
+                    );
+                }),
+                Step::Wait(1000),
+                Step::Do(|shell, cx| shell.open_environment_ports("web-01", cx)),
+            ]
         }
         "emptytab" => {
             open_demo_host(shell, "web-01", cx);
@@ -223,6 +283,12 @@ async fn run_steps(this: WeakEntity<AppShell>, steps: Vec<Step>, cx: &mut AsyncA
                         shell.open_local(None, cx);
                     }
                 });
+            }
+            Step::Open(alias) => {
+                let _ = this.update(cx, |shell, cx| open_demo_host(shell, alias, cx));
+            }
+            Step::Do(change) => {
+                let _ = this.update(cx, change);
             }
             Step::Quit => {
                 let _ = this.update(cx, |_, cx| cx.quit());

@@ -136,6 +136,23 @@ fn nokia_sros() -> Value {
             r"\b(?:Idle|Connect|OpenSent|OpenConfirm|IDLE|CONNECT|ACTIVE|OPENSENT|OPENCONFIRM)\b",
             &fg_cs(AMBER),
         ),
+        // "show router bgp summary" prints title-case states after the Up/Down
+        // timer ("0104d05h  Active"). Anchoring on the timer keeps "Active
+        // Routes" and other headers alone; Idle, Connect, OpenSent and
+        // OpenConfirm are covered above.
+        pattern(
+            "bgp-summary-active",
+            "BGP summary: Active session",
+            r"(?<=\d[dhms]\s+)Active\b",
+            &fg_cs(AMBER),
+        ),
+        // The same column shows Rcv/Act/Sent route counts once a session is established.
+        pattern(
+            "bgp-summary-established",
+            "BGP summary: established session counts",
+            r"(?<=\d[dhms]\s+)\d+/\d+/\d+\b",
+            &fg(GREEN),
+        ),
         pattern(
             "severity-major",
             "Critical and major alarms",
@@ -168,6 +185,37 @@ fn nokia_sros() -> Value {
         ),
         pattern("severity-info", "Info messages", r"\bINFO\b", &fg_cs(BLUE)),
         pattern("cli-error", "CLI errors", r"^Error:.*", &fg_cs(RED)),
+        // A real SR OS error line, e.g. "MINOR: CLI #2069: Invalid token". Only
+        // CLI messages: other classes ("BGP #2002") keep just their severity badge.
+        pattern(
+            "cli-error-line",
+            "CLI error and warning lines",
+            r"^(?:MINOR|MAJOR|CRITICAL|WARNING): CLI #\d+:.*",
+            &fg_cs(RED),
+        ),
+        pattern(
+            "cli-info-line",
+            "CLI info lines",
+            r"^INFO: CLI #\d+:.*",
+            &fg_cs(BLUE),
+        ),
+        // "A:admin@r1#" is the MD-CLI prompt. "*" (or "!") in front of the
+        // "(pr)[/]" context line above it marks uncommitted changes.
+        pattern(
+            "mdcli-prompt",
+            "MD-CLI user@node prompt",
+            r"^[AB]:[\w.-]+@[\w.-]+[#>$]",
+            &fg_cs(GREEN),
+        ),
+        pattern(
+            "mdcli-uncommitted",
+            "Uncommitted changes marker",
+            r"^[!*]+(?=\()",
+            &[
+                ("foreground", "#ffffff".into()),
+                ("background", "#b45309".into()),
+            ],
+        ),
         // The MD-CLI context line: "*(ex)[/configure]" means uncommitted
         // changes in an exclusive, private, global or read-only configuration session.
         pattern(

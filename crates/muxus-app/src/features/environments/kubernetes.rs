@@ -118,7 +118,9 @@ impl EnvironmentsPanel {
         let namespace = (!pods.namespace.is_empty()).then(|| pods.namespace.clone());
         let host = entry.host.clone();
         let source = self.hub.update(cx, |hub, cx| hub.source(&host, true, cx));
-        let backend = self.hub.read(cx).backend().clone();
+        let Some(backend) = self.hub.read(cx).backend().cloned() else {
+            return;
+        };
         let context = context.to_string();
         let task_key = key.clone();
         let task = cx.spawn(async move |this, cx| {
@@ -507,7 +509,7 @@ impl EnvironmentsPanel {
             )
             .hint("Containers", pod.containers.join(", "))
             .hint("Created", pod.created_at.clone());
-        spec.title_mono = true;
+        spec.title_mono = Some(12.);
         spec.dim = health == Health::Off;
         if running {
             spec = spec.action(self.line_action(

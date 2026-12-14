@@ -341,7 +341,7 @@ fn main() {
                 panel_options.host_label = Some("web-01".into());
                 panel_options.opens_in_new_window = true;
                 if sidebar {
-                    panel_options.movable = true;
+                    panel_options.fullable = true;
                     panel_options.in_sidebar = true;
                     panel_options.follow_toggle = true;
                     panel_options.follow_terminal_folder = true;

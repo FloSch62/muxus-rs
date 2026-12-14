@@ -53,7 +53,7 @@ pub fn summary_line(summary: Option<&DataSummary>, loading: bool) -> String {
             plural(summary.tunnels, "tunnel"),
         ]
         .join("  ·  "),
-        None => "Settings, connections, tunnels and logging policies".to_string(),
+        None => "Settings, connections, workspaces, tunnels and logging policies".to_string(),
     }
 }
 
@@ -160,14 +160,19 @@ pub enum RestoreCategory {
     Connections,
     Tunnels,
     Logging,
+    Workspaces,
+    /// Saved scripts and saved NETCONF and gNMI requests.
+    Library,
 }
 
 impl RestoreCategory {
-    pub const ALL: [RestoreCategory; 4] = [
+    pub const ALL: [RestoreCategory; 6] = [
         RestoreCategory::Preferences,
         RestoreCategory::Connections,
         RestoreCategory::Tunnels,
         RestoreCategory::Logging,
+        RestoreCategory::Workspaces,
+        RestoreCategory::Library,
     ];
 }
 
@@ -183,21 +188,21 @@ pub struct RestoreCategoryRow {
     pub count: Option<usize>,
 }
 
-/// The four rows of the review dialog, in order.
-pub fn restore_categories(document: &TransferDocument) -> [RestoreCategoryRow; 4] {
+/// The rows of the review dialog, in order.
+pub fn restore_categories(document: &TransferDocument) -> [RestoreCategoryRow; 6] {
     [
         RestoreCategoryRow {
             category: RestoreCategory::Preferences,
             icon: "SettingsOutlined",
             label: "App settings",
-            detail: "Appearance, terminal, behavior and global highlighting",
+            detail: "Appearance, terminal, behavior, shortcuts and global highlighting",
             count: None,
         },
         RestoreCategoryRow {
             category: RestoreCategory::Connections,
             icon: "DnsOutlined",
             label: "Connections",
-            detail: "SSH, Telnet, serial, RDP and VNC profiles",
+            detail: "Hosts of every kind, folder defaults and password manager links",
             count: Some(connection_count(document)),
         },
         RestoreCategoryRow {
@@ -213,6 +218,20 @@ pub fn restore_categories(document: &TransferDocument) -> [RestoreCategoryRow; 4
             label: "Logging settings",
             detail: "Policies and retention limits; no recordings",
             count: Some(document.logging_policies().len()),
+        },
+        RestoreCategoryRow {
+            category: RestoreCategory::Workspaces,
+            icon: "WorkspacesOutlined",
+            label: "Workspaces",
+            detail: "Saved layouts; one that is open in a window is left as it is",
+            count: Some(document.workspaces().len()),
+        },
+        RestoreCategoryRow {
+            category: RestoreCategory::Library,
+            icon: "TerminalOutlined",
+            label: "Scripts and saved requests",
+            detail: "Scripts for many hosts, saved NETCONF and gNMI requests",
+            count: Some(document.scripts().len() + document.management_requests().len()),
         },
     ]
 }
@@ -299,6 +318,9 @@ pub fn restore_complete_message(result: &RestoreResult) -> String {
         format!("Restore complete — {}.", parts.join(" · "))
     }
 }
+
+/// The hint under the conflict choice while app or logging settings are selected.
+pub const CONFLICT_HINT: &str = "App and logging settings are replaced when selected; the choice above applies to everything else.";
 
 /// The error alert of the review dialog after a restore stopped part way.
 pub fn restore_failed_message(error: &str) -> String {

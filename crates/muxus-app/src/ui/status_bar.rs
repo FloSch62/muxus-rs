@@ -1,8 +1,10 @@
 //! `client/src/components/StatusBar.tsx` and `api/host-stats.ts`: the active
 //! session's host at a glance along the bottom of the window. Only the tab in
-//! front is polled (every 3 s, the second reading after 1 s so rates appear
-//! at once); readings outlive the bar's attention, so switching back to a tab
-//! shows its last values at once.
+//! front is polled (every 3 s, every 15 s while another window has the focus,
+//! the second reading after 1 s so rates appear at once); readings outlive the
+//! bar's attention, so switching back to a tab shows its last values at once.
+//! The backend's one reader serves these readings and the host monitor's, so a
+//! host polled by both runs one exec channel.
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -32,8 +34,10 @@ use muxus_ui::widgets::{IconButton, Placement};
 use crate::ui::prefs::STATUS_BAR_ITEMS;
 use crate::ui::shell::{AppShell, ShellMenu};
 
-/// How often the bar refreshes.
+/// How often the bar refreshes while the window has focus.
 const POLL: Duration = Duration::from_secs(3);
+/// Without focus the bar stays visible but is rarely read.
+const UNFOCUSED_POLL: Duration = Duration::from_secs(15);
 /// The second reading comes sooner, so CPU and traffic appear right away.
 const FIRST_RATE: Duration = Duration::from_secs(1);
 const RETRY: Duration = Duration::from_secs(15);
@@ -90,11 +94,13 @@ impl HostStatsPoller {
             .map(|entry| &entry.state)
     }
 
-    /// Take one reading in; the delay before the next, or `None` to stop.
+    /// Take one reading in; the delay before the next, or `None` to stop. `focused`: the
+    /// window has the focus.
     fn store(
         &mut self,
         key: &str,
         response: Result<HostStatsResponse, ApiError>,
+        focused: bool,
     ) -> Option<Duration> {
         let entry = self
             .cache
@@ -123,7 +129,11 @@ impl HostStatsPoller {
                     stale: false,
                 };
                 entry.latest = Some(current);
-                Some(if previous.is_some() { POLL } else { FIRST_RATE })
+                Some(match (previous.is_some(), focused) {
+                    (false, _) => FIRST_RATE,
+                    (true, true) => POLL,
+                    (true, false) => UNFOCUSED_POLL,
+                })
             }
             Err(error) => {
                 match &mut entry.state {
@@ -476,9 +486,8 @@ impl AppShell {
             .h(px(layout::STATUS_BAR_HEIGHT))
             .pl(px(12.))
             .pr(px(4.))
+            // Part of the canvas, like the top bar: the sheets above end on their own edge.
             .bg(p.sidebar)
-            .border_t_1()
-            .border_color(p.divider)
             .ui_font(12., 450.)
             .line_height(px(18.))
             .whitespace_nowrap()
@@ -546,8 +555,10 @@ impl AppShell {
         if matches!(entry.state, HostStatsState::Unsupported) {
             return;
         }
-        // The demo source has no sampler: the bar keeps reading.
         let Some(backend) = self.data.backend() else {
+            if self.data.demo_readings() {
+                self.store_demo_stats(&source, &key);
+            }
             return;
         };
         self.host_stats.task = Some(cx.spawn(async move |this, cx| {
@@ -569,7 +580,7 @@ impl AppShell {
                     StatsSource::Ssh(conn_id) => backend.ssh_host_stats(conn_id).await,
                 };
                 let Ok(Some(delay)) = this.update(cx, |this, cx| {
-                    let delay = this.host_stats.store(&key, response);
+                    let delay = this.host_stats.store(&key, response, this.window_active);
                     cx.notify();
                     delay
                 }) else {
@@ -578,6 +589,42 @@ impl AppShell {
                 cx.background_executor().timer(delay).await;
             }
         }));
+    }
+
+    /// The demo's invented readings of the active tab's host: two of them, so rates show at
+    /// once (`hack/capture-fakes.mjs`).
+    fn store_demo_stats(&mut self, source: &StatsSource, key: &str) {
+        use muxus_app::model::demo_readings::{
+            DEMO_CLOCK_SECONDS, DEMO_INTERVAL_SECONDS, LOCAL, demo_host_stats,
+        };
+        // The readings are of one fixed moment: a host shown again keeps the ones it has.
+        if self
+            .host_stats
+            .cache
+            .get(key)
+            .is_some_and(|entry| entry.latest.is_some())
+        {
+            return;
+        }
+        let name = match source {
+            StatsSource::Local => LOCAL.to_string(),
+            StatsSource::Ssh(_) => {
+                match self.tabs.active_tab().and_then(|tab| tab.profile.as_ref()) {
+                    Some(SessionProfile::Ssh(profile)) => profile.target.clone(),
+                    _ => return,
+                }
+            }
+        };
+        for t in [
+            DEMO_CLOCK_SECONDS - DEMO_INTERVAL_SECONDS,
+            DEMO_CLOCK_SECONDS,
+        ] {
+            let response = HostStatsResponse::Ok {
+                sampled_at: (t * 1000.) as i64,
+                sample: demo_host_stats(&name, t),
+            };
+            self.host_stats.store(key, Ok(response), true);
+        }
     }
 
     pub fn status_bar_menu(&mut self, cx: &mut Context<Self>) -> Div {
@@ -685,11 +732,11 @@ mod tests {
     fn polls_faster_until_rates_exist() {
         let mut poller = HostStatsPoller::default();
         assert_eq!(
-            poller.store("local", Ok(sample(50., 100., 0, 10.))),
+            poller.store("local", Ok(sample(50., 100., 0, 10.)), true),
             Some(FIRST_RATE)
         );
         assert_eq!(
-            poller.store("local", Ok(sample(80., 200., 2048, 12.))),
+            poller.store("local", Ok(sample(80., 200., 2048, 12.)), true),
             Some(POLL)
         );
         poller.key = Some("local".into());
@@ -701,8 +748,33 @@ mod tests {
         assert_eq!(view.receive_rate, Some(1024.));
         // A gap of more than 30 s gives no rates.
         assert_eq!(
-            poller.store("local", Ok(sample(90., 300., 4096, 50.))),
+            poller.store("local", Ok(sample(90., 300., 4096, 50.)), true),
             Some(FIRST_RATE)
+        );
+    }
+
+    /// `unfocused-polling.test.ts`: the status bar.
+    #[test]
+    fn reads_the_host_every_3_seconds_while_the_window_has_focus_and_every_15_without() {
+        let mut focused = HostStatsPoller::default();
+        assert_eq!(
+            focused.store("ssh:in-front", Ok(sample(50., 100., 0, 10.)), true),
+            Some(FIRST_RATE)
+        );
+        assert_eq!(
+            focused.store("ssh:in-front", Ok(sample(80., 200., 0, 11.)), true),
+            Some(Duration::from_secs(3))
+        );
+
+        let mut behind = HostStatsPoller::default();
+        // The second reading still comes after a second, so rates appear.
+        assert_eq!(
+            behind.store("ssh:behind", Ok(sample(50., 100., 0, 10.)), false),
+            Some(FIRST_RATE)
+        );
+        assert_eq!(
+            behind.store("ssh:behind", Ok(sample(80., 200., 0, 11.)), false),
+            Some(Duration::from_secs(15))
         );
     }
 
@@ -713,12 +785,12 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            poller.store("ssh:c1", Err(ApiError::internal("boom"))),
+            poller.store("ssh:c1", Err(ApiError::internal("boom")), true),
             Some(RETRY)
         );
         assert!(matches!(poller.current(), Some(HostStatsState::Error(_))));
-        poller.store("ssh:c1", Ok(sample(1., 2., 0, 1.)));
-        poller.store("ssh:c1", Err(ApiError::internal("boom")));
+        poller.store("ssh:c1", Ok(sample(1., 2., 0, 1.)), true);
+        poller.store("ssh:c1", Err(ApiError::internal("boom")), true);
         assert!(matches!(
             poller.current(),
             Some(HostStatsState::Ok { stale: true, .. })
@@ -728,7 +800,8 @@ mod tests {
                 "ssh:c1",
                 Ok(HostStatsResponse::Unsupported {
                     message: "no shell".into()
-                })
+                }),
+                true
             ),
             None
         );

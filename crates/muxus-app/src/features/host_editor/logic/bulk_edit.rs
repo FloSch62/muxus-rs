@@ -241,6 +241,7 @@ fn strip<T>(summary: &BulkFieldSummary<T>) -> BulkFieldSummary<()> {
 bulk_fields! {
     group: String = Group, All;
     color: Option<String> = Color, All;
+    icon: Option<String> = Icon, All;
     user: String = User, Ssh;
     port: String = Port, Ssh;
     /// `None` inherits StrictHostKeyChecking.
@@ -365,6 +366,7 @@ pub fn bulk_values_for_host(
             metadata.and_then(|m| m.group.as_deref()),
         )),
         color: Some(metadata.and_then(|m| m.color.clone())),
+        icon: Some(metadata.and_then(|m| m.icon.clone())),
         ..BulkHostValues::default()
     };
     if is_terminal_host(host) {
@@ -667,6 +669,9 @@ fn metadata_patch(
     }
     if has(F::Color) {
         patch.color = set_or_clear(&changes.color);
+    }
+    if has(F::Icon) {
+        patch.icon = set_or_clear(&changes.icon);
     }
     if has(F::TerminalScheme) {
         patch.terminal_scheme = set_or_clear(&changes.terminal_scheme);
@@ -1509,6 +1514,59 @@ mod tests {
         assert_eq!(
             plan.field_counts,
             BTreeMap::from([(BulkHostField::User, 1), (BulkHostField::Color, 0)])
+        );
+    }
+
+    #[test]
+    fn gives_every_kind_of_host_an_icon_and_takes_it_away_again() {
+        let icon = |id: &str| OpenSshProfileMetadata {
+            icon: Some(id.into()),
+            ..meta()
+        };
+        let hosts = [
+            open_ssh("a", HostBlockOptions::default(), icon("ubuntu")),
+            telnet("t", meta()),
+            rdp("desk", icon("windows")),
+        ];
+
+        assert_eq!(
+            summarize_bulk_values(&hosts, &no_policies()).icon,
+            BulkFieldSummary::Mixed { count: 3 }
+        );
+
+        let set = bulk_edit_plan(
+            &hosts,
+            &BulkHostChanges {
+                icon: Some(Some("ubuntu".into())),
+                ..Default::default()
+            },
+            &no_policies(),
+        );
+        // The host that already shows it is left alone.
+        assert_eq!(
+            set.metadata
+                .iter()
+                .map(|(host, _)| managed_host_key(host))
+                .collect::<Vec<_>>(),
+            vec!["profile:t", "profile:desk"]
+        );
+        assert_eq!(
+            patch_json(&set),
+            vec![serde_json::json!({ "icon": "ubuntu" }); 2]
+        );
+        assert_eq!(set.field_counts, BTreeMap::from([(BulkHostField::Icon, 2)]));
+
+        let cleared = bulk_edit_plan(
+            &hosts,
+            &BulkHostChanges {
+                icon: Some(None),
+                ..Default::default()
+            },
+            &no_policies(),
+        );
+        assert_eq!(
+            patch_json(&cleared),
+            vec![serde_json::json!({ "icon": null }); 2]
         );
     }
 

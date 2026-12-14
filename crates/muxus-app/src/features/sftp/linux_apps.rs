@@ -342,6 +342,12 @@ pub fn file_url(path: &str) -> String {
     url
 }
 
+/// Whether `text` holds a character a shell acts on, which a file name may contain.
+fn is_shell_active(text: &str) -> bool {
+    text.chars()
+        .any(|c| "`$\\\"';&|<>()".contains(c) || c.is_control())
+}
+
 /// The argument vector that opens `target` with `application`, following the
 /// Exec field codes. Programs that take no file argument get it appended, as
 /// an explicit "Open with" asks them to open this file.
@@ -389,10 +395,17 @@ pub fn expand_exec(application: &DesktopApplication, target: &str) -> Option<Vec
             match code {
                 '%' => value.push('%'),
                 'f' | 'F' => {
+                    // The spec forbids field codes inside an argument; such an argument may be `sh -c "… %f"`.
+                    if is_shell_active(target) {
+                        return None;
+                    }
                     value.push_str(target);
                     target_used = true;
                 }
                 'u' | 'U' => {
+                    if is_shell_active(&uri) {
+                        return None;
+                    }
                     value.push_str(&uri);
                     target_used = true;
                 }
@@ -1434,6 +1447,24 @@ mod tests {
                 "/tmp/a.txt"
             ),
             Some(strings(&["env", "FOO=1", "/snap/bin/editor", "/tmp/a.txt"]))
+        );
+    }
+
+    #[test]
+    fn never_puts_a_name_a_shell_would_act_on_inside_a_longer_argument() {
+        let app = |exec: &str| DesktopApplication {
+            exec: exec.into(),
+            name: "Vi".into(),
+            file: "/apps/vi.desktop".into(),
+            ..DesktopApplication::default()
+        };
+        let target = "/home/u/Downloads/.muxus-open/open-AbC123/notes$(id).txt";
+        assert_eq!(expand_exec(&app(r#"sh -c "xterm -e vi %f""#), target), None);
+        assert_eq!(expand_exec(&app("viewer --url=%u"), target), None);
+        // As an argument of its own the name reaches the program untouched.
+        assert_eq!(
+            expand_exec(&app("vi %f"), target),
+            Some(strings(&["vi", target]))
         );
     }
 

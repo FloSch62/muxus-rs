@@ -136,7 +136,7 @@ impl AppShell {
                     && matches!(tab.profile, Some(SessionProfile::Ssh(_)))
                     && tab.conn_id.is_some()
                 {
-                    self.toggle_file_browser(&tab.id, cx);
+                    self.toggle_file_browser(cx);
                 }
             }
             LauncherAction::FindTerminal => self.tabs.request_search(),

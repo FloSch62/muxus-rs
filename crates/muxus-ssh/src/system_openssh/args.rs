@@ -193,6 +193,9 @@ pub fn saved_host_options(profile: &SshProfile) -> Vec<String> {
     if let Some(seconds) = profile.keepalive_interval_seconds.filter(|s| *s > 0) {
         args.extend(option("ServerAliveInterval", seconds));
     }
+    for (keyword, value) in profile.algorithm_options() {
+        args.extend(option(keyword, value));
+    }
     for forward in profile.forwards.iter().flatten() {
         match forward.kind {
             ForwardType::Dynamic => args.extend(["-D".to_string(), forward.bind_port.to_string()]),

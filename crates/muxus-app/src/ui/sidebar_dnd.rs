@@ -3,6 +3,10 @@
 //! folders opened while hovering them and the drop itself, which the window
 //! carries out.
 //!
+//! The drag itself is shared ([`SharedHostDrag`]): hosts picked up here can be
+//! dropped in the hosts tab or on a tab strip, and hosts picked up in the hosts
+//! tab can be dropped on a folder here.
+//!
 //! One set of listeners lives on the tree container rather than on every row, as
 //! in the client: the row under the pointer is resolved from geometry (every row
 //! has the same pitch), so the 1px gaps between rows, rows not mounted and the
@@ -17,6 +21,7 @@ use muxus_app::hosts::tree::{
     ContainerRef, TREE_ROOT_KEY, folder_key, root_folder_keys, sibling_folder_keys,
     sibling_host_keys,
 };
+use muxus_app::sidebar::host_views::HostDropTargets;
 use muxus_app::sidebar::row_style::{
     TREE_BASE_INSET, TREE_ROW_GAP, TREE_ROW_HEIGHT, TREE_ROW_PITCH, indent_px,
 };
@@ -24,8 +29,9 @@ use muxus_app::sidebar::tree_dnd::{
     DragSource, DropTarget, can_drop, container_for, drag_source_for_row, drop_target_for_row,
     dropped_folder_path, folder_order_after_drop, is_pure_reorder, same_target, target_path,
 };
+use muxus_app::state::host_drag::HostDrag;
 use muxus_ui::gpui_kit::{
-    AnyElement, App, AppContext, Context, DragMoveEvent, InteractiveElement, IntoElement,
+    AnyElement, App, AppContext, Context, DragMoveEvent, Global, InteractiveElement, IntoElement,
     ParentElement, Render, Stateful, StatefulInteractiveElement, Styled, Task, Window, div, px,
 };
 use muxus_ui::label::label;
@@ -39,16 +45,53 @@ const AUTO_EXPAND: Duration = Duration::from_millis(500);
 /// How far from a row the pointer may be and still mean that row (`nearestRow`).
 const ROW_SLACK: f32 = 4.;
 
-/// What travels with a dragged row. The drag's source itself is kept by the
-/// sidebar from the moment the drag starts.
+/// What travels with a dragged row or hosts tab card. What the drag picks up
+/// is kept in [`SharedHostDrag`] from the moment it starts.
 #[derive(Clone, Debug)]
 pub struct DraggedTreeRow {
     pub key: String,
 }
 
+/// What is being dragged, for every place that lists hosts or takes them
+/// (`useHostDragStore`).
+#[derive(Default)]
+pub struct SharedHostDrag(pub HostDrag);
+
+impl Global for SharedHostDrag {}
+
+impl SharedHostDrag {
+    pub fn source(cx: &App) -> Option<DragSource> {
+        cx.try_global::<Self>()
+            .and_then(|drag| drag.0.source.clone())
+    }
+
+    pub fn set(source: Option<DragSource>, cx: &mut App) {
+        if Self::source(cx) != source {
+            cx.default_global::<Self>().0.source = source;
+        }
+    }
+
+    pub fn dragging_hosts(cx: &App) -> bool {
+        matches!(Self::source(cx), Some(DragSource::Host { .. }))
+    }
+
+    /// A drag let go where nothing takes it leaves no source behind.
+    pub fn settle(cx: &mut App) {
+        if !cx.has_active_drag() && Self::source(cx).is_some() {
+            Self::set(None, cx);
+        }
+    }
+}
+
 /// The picture under the pointer while dragging.
 pub struct DragPreview {
     text: String,
+}
+
+impl DragPreview {
+    pub fn new(text: String) -> Self {
+        Self { text }
+    }
 }
 
 impl Render for DragPreview {
@@ -247,7 +290,8 @@ impl SessionSidebar {
             _ => label,
         };
         self.reset_drag();
-        self.drag.source = Some(source);
+        self.drag.source = Some(source.clone());
+        SharedHostDrag::set(Some(source), cx);
         cx.notify();
         Some(text)
     }
@@ -277,7 +321,7 @@ impl SessionSidebar {
 
     /// "Drop here for no folder", under the rows while something is dragged.
     pub(crate) fn root_drop_row(&self, theme: &Theme) -> Option<AnyElement> {
-        if !self.drag.active() {
+        if !self.drag.active() || self.drop_targets() != HostDropTargets::All {
             return None;
         }
         let p = theme.palette;
@@ -309,6 +353,11 @@ impl SessionSidebar {
 
     /// The pointer moved during a drag: `y` from the top of the tree, `None` outside it.
     pub(crate) fn drag_over(&mut self, y: Option<f32>, cx: &mut Context<Self>) {
+        // A drag from the hosts tab is adopted once it reaches the tree, so its
+        // rows dim and the root target shows as for a drag started here.
+        if self.drag.source.is_none() {
+            self.drag.source = SharedHostDrag::source(cx);
+        }
         let Some(source) = self.drag.source.clone() else {
             return;
         };
@@ -323,7 +372,13 @@ impl SessionSidebar {
             Some((index, ratio)) => drop_target_for_row(&self.rows[index], f64::from(ratio)),
             None => DropTarget::Root,
         };
-        if !can_drop(&source, &next, &self.tree) {
+        let targets = self.drop_targets();
+        let allowed = match targets {
+            HostDropTargets::All => true,
+            HostDropTargets::Folders => matches!(next, DropTarget::IntoFolder { .. }),
+            HostDropTargets::None => false,
+        };
+        if !allowed || !can_drop(&source, &next, &self.tree) {
             self.drag.expand_timer = None;
             if self.drag.target.take().is_some() {
                 cx.notify();
@@ -334,10 +389,14 @@ impl SessionSidebar {
             self.drag.target = Some(next.clone());
             cx.notify();
         }
-        // Hovering a collapsed folder opens it so its children become targets.
+        // Hovering a collapsed folder opens it so its children become targets,
+        // which only the tree shows.
         let DropTarget::IntoFolder { folder_key } = next else {
             return;
         };
+        if targets != HostDropTargets::All {
+            return;
+        }
         if self.drag.expanded.contains(&folder_key) || self.drag.expand_timer.is_some() {
             return;
         }
@@ -376,6 +435,7 @@ impl SessionSidebar {
         let source = self.drag.source.take();
         let target = self.drag.target.take();
         self.reset_drag();
+        SharedHostDrag::set(None, cx);
         cx.notify();
         let (Some(source), Some(target)) = (source, target) else {
             return;
@@ -465,7 +525,8 @@ impl SessionSidebar {
     }
 
     /// A drag that ended outside the tree leaves no markers or opened folders behind.
-    pub(crate) fn settle_drag(&mut self, cx: &App) {
+    pub(crate) fn settle_drag(&mut self, cx: &mut App) {
+        SharedHostDrag::settle(cx);
         let leftover = self.drag.source.is_some()
             || self.drag.target.is_some()
             || !self.drag.expanded.is_empty();

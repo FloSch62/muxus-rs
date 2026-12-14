@@ -4,8 +4,9 @@
 use std::rc::Rc;
 
 use muxus_core::api::{
-    PasswordManagerSource, PasswordManagerState, PasswordVaultCredential, PasswordVaultSecret,
-    PasswordVaultStatus, PasswordVaultUnlockPolicy, VaultSecretInput,
+    DEFAULT_PASSWORD_VAULT_UNLOCK_POLICY, PasswordManagerSource, PasswordManagerState,
+    PasswordVaultCredential, PasswordVaultSecret, PasswordVaultStatus, PasswordVaultUnlockPolicy,
+    VaultSecretInput,
 };
 use muxus_session::ApiError;
 use muxus_session::login_sequence::editor::{LoginSequenceOwner, login_sequences_using_secret};
@@ -244,7 +245,7 @@ impl SettingsWindow {
         if status.configured {
             let policy = status
                 .unlock_policy
-                .unwrap_or(PasswordVaultUnlockPolicy::Startup);
+                .unwrap_or(DEFAULT_PASSWORD_VAULT_UNLOCK_POLICY);
             vault_group = vault_group
                 .row(
                     row(&theme, "Ask for the master password")
@@ -847,8 +848,9 @@ impl SettingsWindow {
             .vault
             .ready()
             .and_then(|status| status.unlock_policy)
-            .unwrap_or(PasswordVaultUnlockPolicy::Startup);
-        let first = self.masked_input("master-current", window, cx);
+            .unwrap_or(DEFAULT_PASSWORD_VAULT_UNLOCK_POLICY);
+        // MUI's dialog takes the focus itself; no field is focused (no `autoFocus`).
+        let _ = self.masked_input("master-current", window, cx);
         let _ = self.masked_input("master-next", window, cx);
         let _ = self.masked_input("master-confirm", window, cx);
         // Enter submits from the field that ends the form.
@@ -867,7 +869,6 @@ impl SettingsWindow {
             error: None,
             saving: false,
         }));
-        first.update(cx, |state, cx| state.focus(window, cx));
         cx.notify();
     }
 
@@ -983,6 +984,7 @@ impl SettingsWindow {
                     },
                     paper,
                 )
+                .resting_label()
                 .render(theme, window, cx),
         );
         if creating || mode == MasterMode::Policy {
@@ -1014,6 +1016,7 @@ impl SettingsWindow {
             body = body.child(
                 field("master-next-field", &next)
                     .label("New master password", paper)
+                    .resting_label()
                     .render(theme, window, cx),
             );
         }
@@ -1021,6 +1024,7 @@ impl SettingsWindow {
             body = body.child(
                 field("master-confirm-field", &confirm)
                     .label("Confirm master password", paper)
+                    .resting_label()
                     .render(theme, window, cx),
             );
         }

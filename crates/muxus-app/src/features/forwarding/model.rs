@@ -480,6 +480,8 @@ mod tests {
             port,
             user: "deploy".into(),
             metadata_alias: Some(target.into()),
+            profile_id: None,
+            use_config: None,
             sftp_available: true,
         }
     }

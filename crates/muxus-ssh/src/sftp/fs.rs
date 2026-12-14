@@ -4,6 +4,7 @@ use std::collections::VecDeque;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::Poll;
 
 use russh_sftp::client::error::Error as ClientError;
 use russh_sftp::protocol::{FileAttributes, OpenFlags, Packet, StatusCode};
@@ -136,7 +137,7 @@ impl From<ClientError> for SftpError {
 pub(crate) type SftpResult<T> = Result<T, SftpError>;
 
 /// One outstanding read request: the data at its offset.
-type ReadTask = JoinHandle<Result<Vec<u8>, ClientError>>;
+type ReadRequest = BoxFuture<'static, Result<Vec<u8>, ClientError>>;
 
 /// Status-only results (rename, remove, ...) from a raw request.
 fn status_only<T>(result: Result<T, ClientError>) -> Result<(), ClientError> {
@@ -444,68 +445,63 @@ impl RemoteFs {
 
     async fn pump_reads(&self, handle: &str, start: u64, tx: &mpsc::Sender<SftpResult<Vec<u8>>>) {
         let session = self.channel();
-        let mut in_flight: VecDeque<(u64, ReadTask)> = VecDeque::new();
+        let mut in_flight: VecDeque<(u64, ReadRequest)> = VecDeque::new();
         let mut next = start;
         // Ramp up like a slow start, so small files cost one request plus the EOF probe.
         let mut window = 1usize;
-        let abort_all = |in_flight: &mut VecDeque<(u64, ReadTask)>| {
-            for (_, task) in in_flight.drain(..) {
-                task.abort();
-            }
-        };
         loop {
             while in_flight.len() < window {
                 let (session, handle) = (session.clone(), handle.to_string());
                 let offset = next;
-                in_flight.push_back((
-                    offset,
-                    tokio::spawn(async move {
-                        session
-                            .session
-                            .read(handle, offset, CHUNK as u32)
-                            .await
-                            .map(|data| data.data)
-                    }),
-                ));
+                let mut request: ReadRequest = Box::pin(async move {
+                    session
+                        .session
+                        .read(handle, offset, CHUNK as u32)
+                        .await
+                        .map(|data| data.data)
+                });
+                // The first poll puts the request on the wire. Doing it here, not in a task of
+                // its own, sends the reads in file order: a server that answers in turn never
+                // holds an earlier chunk, which is needed first, behind a later one.
+                let sent = std::future::poll_fn(|cx| Poll::Ready(request.as_mut().poll(cx))).await;
+                if let Poll::Ready(result) = sent {
+                    request = Box::pin(std::future::ready(result));
+                }
+                in_flight.push_back((offset, request));
                 next += CHUNK as u64;
             }
-            let Some((offset, task)) = in_flight.pop_front() else {
+            let Some((offset, request)) = in_flight.pop_front() else {
                 break;
             };
             let result = tokio::select! {
-                result = task => result,
+                result = request => result,
                 () = tx.closed() => break,
             };
             match result {
-                Ok(Ok(data)) if !data.is_empty() => {
+                Ok(data) if !data.is_empty() => {
                     let len = data.len();
                     if tx.send(Ok(data)).await.is_err() {
                         break;
                     }
                     if len < CHUNK {
                         // A short read: drop the requests beyond it and go on from the gap.
-                        abort_all(&mut in_flight);
+                        in_flight.clear();
                         next = offset + len as u64;
                         window = 1;
                     } else {
                         window = (window * 2).min(READ_WINDOW);
                     }
                 }
-                Ok(Ok(_)) => break,
-                Ok(Err(err)) => {
+                Ok(_) => break,
+                Err(err) => {
                     let err = SftpError::from(err);
                     if !err.is_eof() {
                         let _ = tx.send(Err(err)).await;
                     }
                     break;
                 }
-                Err(join) => {
-                    let _ = tx.send(Err(SftpError::Other(join.to_string()))).await;
-                    break;
-                }
             }
         }
-        abort_all(&mut in_flight);
     }
 
     /// Writes `body` into an open file from offset 0, keeping several writes in flight.

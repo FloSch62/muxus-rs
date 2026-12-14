@@ -18,13 +18,15 @@ use muxus_core::paste_prompt::{
     paste_prompt_wait_problem,
 };
 use muxus_core::protocol::{
-    RequestTty, SavedHostSessionProfile, SshProfile, StrictHostKeyChecking,
+    RequestTty, SAVED_HOST_ALGORITHMS, SavedHostSessionProfile, SshProfile, StrictHostKeyChecking,
+    is_algorithm_list,
 };
 use muxus_session::login_sequence::editor::{
     LoginSequenceDraft, login_sequence_draft, login_sequence_from_draft, login_sequence_problem,
 };
 use muxus_term::keywords::keyword_highlight_rules_problem;
 
+use super::advanced_options::option_value;
 use super::js::{non_empty, port_ok, split_words, to_port};
 use super::native_draft::{
     default_highlights, group_patch, highlights_patch, optional_patch, parse_host_target,
@@ -120,6 +122,8 @@ pub struct HostDraft {
     pub display_name: String,
     pub group: String,
     pub color: Option<String>,
+    /// Icon shown instead of the connection kind's; an id of the host icon catalog.
+    pub icon: Option<String>,
     /// Empty follows the application theme's terminal scheme preference.
     pub terminal_scheme: Option<String>,
     pub terminal_font_color: Option<String>,
@@ -201,6 +205,7 @@ pub fn blank_draft(prefill_target: &str, group: &str, storage: Storage) -> HostD
         display_name: String::new(),
         group: group.to_owned(),
         color: None,
+        icon: None,
         terminal_scheme: None,
         terminal_font_color: None,
         terminal_background_color: None,
@@ -311,6 +316,7 @@ pub fn draft_from_entry(entry: &SshHostEntry, duplicate: bool) -> HostDraft {
         },
         group: metadata.and_then(|m| m.group.clone()).unwrap_or_default(),
         color: metadata.and_then(|m| m.color.clone()),
+        icon: metadata.and_then(|m| m.icon.clone()),
         terminal_scheme: metadata.and_then(|m| m.terminal_scheme.clone()),
         terminal_font_color: metadata.and_then(|m| m.terminal_font_color.clone()),
         terminal_background_color: metadata.and_then(|m| m.terminal_background_color.clone()),
@@ -392,6 +398,7 @@ pub fn draft_from_saved_ssh_profile(
         },
         group: metadata.group.clone().unwrap_or_default(),
         color: metadata.color.clone(),
+        icon: metadata.icon.clone(),
         terminal_scheme: metadata.terminal_scheme.clone(),
         terminal_font_color: metadata.terminal_font_color.clone(),
         terminal_background_color: metadata.terminal_background_color.clone(),
@@ -431,7 +438,14 @@ pub fn draft_from_saved_ssh_profile(
         remote_command,
         request_tty: profile.request_tty,
         strict_host_key_checking: profile.strict_host_key_checking,
-        extras: Vec::new(),
+        extras: profile
+            .algorithm_options()
+            .into_iter()
+            .map(|(keyword, value)| HostOptionExtra {
+                keyword: keyword.to_owned(),
+                value: value.to_owned(),
+            })
+            .collect(),
         keyword_highlights: metadata
             .keyword_highlights
             .clone()
@@ -480,8 +494,21 @@ pub fn draft_problem(draft: &HostDraft) -> Option<String> {
         if js_trim(&draft.hostname).is_empty() {
             return Some("Enter a hostname or IP address.".into());
         }
-        if !draft.extras.is_empty() {
+        if draft.extras.iter().any(|extra| {
+            let keyword = js_trim(&extra.keyword).to_lowercase();
+            !SAVED_HOST_ALGORITHMS
+                .iter()
+                .any(|saved| saved.to_lowercase() == keyword)
+        }) {
             return Some("Additional ssh_config options require OpenSSH config storage.".into());
+        }
+        for keyword in SAVED_HOST_ALGORITHMS {
+            let value = js_trim(option_value(&draft.extras, keyword));
+            if !value.is_empty() && !is_algorithm_list(value) {
+                return Some(format!(
+                    "{keyword}: use comma-separated algorithm names, optionally starting with +, ^ or -, without spaces."
+                ));
+            }
         }
     }
     let aliases = draft_aliases(draft);
@@ -627,6 +654,10 @@ pub fn draft_to_saved_ssh_input(
             },
             request_tty: draft.request_tty,
             strict_host_key_checking: draft.strict_host_key_checking,
+            kex_algorithms: non_empty(option_value(&draft.extras, "KexAlgorithms")),
+            host_key_algorithms: non_empty(option_value(&draft.extras, "HostKeyAlgorithms")),
+            ciphers: non_empty(option_value(&draft.extras, "Ciphers")),
+            macs: non_empty(option_value(&draft.extras, "MACs")),
             ..SshProfile::default()
         }),
     }
@@ -683,6 +714,7 @@ pub fn draft_metadata_patch(draft: &HostDraft) -> OpenSshMetadataPatch {
         display_name: text_patch(&draft.display_name),
         group: group_patch(&draft.group),
         color: optional_patch(&draft.color),
+        icon: optional_patch(&draft.icon),
         terminal_scheme: optional_patch(&draft.terminal_scheme),
         terminal_font_color: optional_patch(&draft.terminal_font_color),
         terminal_background_color: optional_patch(&draft.terminal_background_color),
@@ -701,7 +733,6 @@ pub fn draft_metadata_patch(draft: &HostDraft) -> OpenSshMetadataPatch {
         login_sequence: optional_patch(&login_sequence_from_draft(&draft.login_sequence)),
         // No entry unlinks the one that was there.
         password_ref: optional_patch(&draft.password_ref),
-        icon: Patch::Keep,
         // ssh_config cannot hold fallback routes, so Muxus keeps them for the
         // alias; a Muxus host has them in its profile instead.
         proxy_jump_fallbacks: match draft.storage {
@@ -1056,6 +1087,107 @@ mod tests {
                     "proxyJump": ["bastion"],
                 },
             })
+        );
+    }
+
+    fn option(keyword: &str, value: &str) -> HostOptionExtra {
+        HostOptionExtra {
+            keyword: keyword.into(),
+            value: value.into(),
+        }
+    }
+
+    #[test]
+    fn loads_and_saves_the_algorithm_lists_of_a_self_contained_muxus_host() {
+        let saved = saved(
+            SshProfile {
+                profile_id: Some("route-server".into()),
+                target: "route-server.example.test".into(),
+                use_config: Some(false),
+                kex_algorithms: Some("+diffie-hellman-group14-sha1".into()),
+                macs: Some("hmac-sha1".into()),
+                ..SshProfile::default()
+            },
+            OpenSshProfileMetadata {
+                profile_id: "route-server".into(),
+                ..OpenSshProfileMetadata::default()
+            },
+            "Route server",
+        );
+        let draft = draft_from_saved_ssh_profile(&saved, false).unwrap();
+        assert_eq!(
+            draft.extras,
+            vec![
+                option("KexAlgorithms", "+diffie-hellman-group14-sha1"),
+                option("MACs", "hmac-sha1"),
+            ]
+        );
+        assert_eq!(draft_problem(&draft), None);
+        let SavedHostSessionProfile::Ssh(profile) =
+            draft_to_saved_ssh_input(&draft, Some(&saved.id)).profile
+        else {
+            panic!("expected an SSH profile");
+        };
+        assert_eq!(
+            profile.kex_algorithms.as_deref(),
+            Some("+diffie-hellman-group14-sha1")
+        );
+        assert_eq!(profile.macs.as_deref(), Some("hmac-sha1"));
+        assert_eq!(profile.host_key_algorithms, None);
+        assert_eq!(profile.ciphers, None);
+
+        // Muxus app data has a place for the algorithm lists only.
+        let mut other = draft.clone();
+        other.extras.push(option("Compression", "yes"));
+        assert_eq!(
+            draft_problem(&other).as_deref(),
+            Some("Additional ssh_config options require OpenSSH config storage.")
+        );
+        for value in [
+            "aes128-ctr, aes256-ctr",
+            "+",
+            "aes128-ctr,,aes256-ctr",
+            "!aes128-ctr",
+            "aes128-ctr;aes256-ctr",
+        ] {
+            let invalid = HostDraft {
+                extras: vec![option("Ciphers", value)],
+                ..draft.clone()
+            };
+            assert_eq!(
+                draft_problem(&invalid).as_deref(),
+                Some(
+                    "Ciphers: use comma-separated algorithm names, optionally starting with +, ^ or -, without spaces."
+                ),
+                "{value}"
+            );
+        }
+    }
+
+    #[test]
+    fn keeps_the_algorithm_lines_of_a_new_host_whichever_storage_it_is_saved_in() {
+        let draft = HostDraft {
+            alias_text: "route-server".into(),
+            hostname: "route-server.example.test".into(),
+            extras: vec![option("KexAlgorithms", "+diffie-hellman-group14-sha1")],
+            ..blank_draft("", "", Storage::Openssh)
+        };
+        assert_eq!(
+            draft_to_request(&draft, None).options.extras,
+            Some(draft.extras.clone())
+        );
+        let muxus = HostDraft {
+            storage: Storage::Muxus,
+            ..draft
+        };
+        assert_eq!(draft_problem(&muxus), None);
+        let SavedHostSessionProfile::Ssh(profile) = draft_to_saved_ssh_input(&muxus, None).profile
+        else {
+            panic!("expected an SSH profile");
+        };
+        assert_eq!(
+            profile.kex_algorithms.as_deref(),
+            Some("+diffie-hellman-group14-sha1")
         );
     }
 

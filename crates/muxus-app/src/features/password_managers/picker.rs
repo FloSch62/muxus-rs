@@ -17,6 +17,7 @@ use muxus_ui::gpui_kit::{
 };
 use muxus_ui::icon::icon;
 use muxus_ui::theme::{ActiveTheme, Status, Theme};
+use muxus_ui::widgets::display::{AlertVariant, alert_ink};
 use muxus_ui::widgets::form_field::{FieldBody, FormField};
 use muxus_ui::widgets::layer::modal_layer;
 use muxus_ui::widgets::list::ListItemButton;
@@ -64,6 +65,8 @@ pub struct PasswordEntryPicker {
     /// The manager `entries` belongs to.
     entries_of: Option<String>,
     entries: Entries,
+    /// What had to be left out of the entries, such as one vault of several.
+    warnings: Vec<String>,
     /// The entries are being read again.
     syncing: bool,
     unlock: Option<Entity<PasswordManagerUnlockForm>>,
@@ -142,6 +145,7 @@ impl PasswordEntryPicker {
             query,
             entries_of: None,
             entries: Entries::None,
+            warnings: Vec::new(),
             syncing: false,
             unlock: None,
             connecting: None,
@@ -289,7 +293,10 @@ impl PasswordEntryPicker {
                 }
                 this.syncing = false;
                 match result {
-                    Ok(entries) => this.entries = Entries::Ready(entries),
+                    Ok(listed) => {
+                        this.entries = Entries::Ready(listed.entries);
+                        this.warnings = listed.warnings.unwrap_or_default();
+                    }
                     Err(error) => {
                         this.entries = Entries::Failed(if error.message.is_empty() {
                             "The entries could not be read.".to_owned()
@@ -627,6 +634,20 @@ impl Render for PasswordEntryPicker {
                                                 cx.notify();
                                             });
                                         },
+                                    ),
+                                ),
+                            );
+                        }
+                        if matches!(self.entries, Entries::Ready(_)) && !self.warnings.is_empty() {
+                            let ink = alert_ink(&theme, Status::Warning, AlertVariant::Outlined);
+                            content = content.child(
+                                div().mt(Theme::spacing(1.5)).child(
+                                    Alert::new(Status::Warning, "").outlined().content(
+                                        div().flex().flex_col().children(
+                                            self.warnings
+                                                .iter()
+                                                .map(|warning| para(warning.clone(), body2(), ink)),
+                                        ),
                                     ),
                                 ),
                             );

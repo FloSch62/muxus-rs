@@ -18,17 +18,26 @@ design.
 
 | Asset | Source | License |
 |---|---|---|
-| `*.svg` except the files named below | Material icons as packaged by `@mui/icons-material` 9.5.0, extracted by `hack/extract_icons.mjs`. | MIT (`assets/icons/LICENSE-material-icons.txt`); the Material Design icons themselves are Apache License 2.0 by Google |
+| `*.svg` except the files named below and in the next table | Material icons as packaged by `@mui/icons-material` 9.5.0, extracted by `hack/extract_icons.mjs`. | MIT (`assets/icons/LICENSE-material-icons.txt`); the Material Design icons themselves are Apache License 2.0 by Google |
 | `muxus.svg` | The Muxus logo from the Muxus client (`client/public/muxus.svg`). | MIT, same author |
 | `TabPin.svg` | The pin glyph drawn inline in Muxus' `TabStrip.tsx`. | MIT, same author |
 | `WindowMinimize.svg`, `WindowMaximize.svg`, `WindowRestore.svg`, `WindowClose.svg` | Drawn for this project after the window controls the Electron build shows on Linux. | MIT |
 | `CodiconError.svg`, `CodiconWarning.svg`, `CodiconArrowDown.svg`, `CodiconArrowUp.svg`, `CodiconClose.svg` | Drawn for this project after the glyphs Monaco's problem widget shows (no codicon artwork copied). | MIT |
 
+### Host icons
+
+The marks a host can show as its icon, as the Muxus client vendors them (`client/src/vendor/host-icons`, pinned by `client/scripts/build-host-icons.mjs`), extracted by `hack/extract_host_icons.mjs`. The marks are trademarks of their owners and are shown only to say what a host runs (`assets/icons/README-host-icons.md`).
+
+| Asset | Source | License |
+|---|---|---|
+| `host-*.svg` except the three named below | Simple Icons 16.38.1; `host-nokia.svg` is one letter of its Nokia wordmark, cut out and scaled by the Muxus build script. | CC0 1.0 (`assets/icons/LICENSE-simple-icons.md`) |
+| `host-aws.svg`, `host-azure.svg`, `host-windows.svg`, `HostDatabase.svg` | Material Design Icons 7.4.47 (`@mdi/js`) by Pictogrammers. | Pictogrammers Free License, the icons Apache License 2.0 (`assets/icons/LICENSE-material-design-icons.txt`) |
+
 ## Web assets (`crates/muxus-webview/assets`)
 
 | Asset | Source | License |
 |---|---|---|
-| `clab-viewer/` (`viewer.html`, `styles.css`, `assets/*.js`) | The containerlab topology viewer, the `dist` build of `@containerlab/clab-viewer` 0.2.0 by SRL Labs, less the files the Muxus client leaves out too (`client/clab-viewer-plugin.ts`). Served by the topology window of a build with the `webview` feature. | MIT (`crates/muxus-webview/assets/clab-viewer/LICENSE`) |
+| `clab-viewer/` (`viewer.html`, `styles.css`, `assets/*.js`) | The containerlab topology viewer, the `dist` build of `@containerlab/clab-viewer` 0.4.0 by SRL Labs, less the files the Muxus client leaves out too (`client/clab-viewer-plugin.ts`). Served by the topology window of a build with the `webview` feature. | MIT (`crates/muxus-webview/assets/clab-viewer/LICENSE`) |
 
 ## Design and code
 

@@ -1,10 +1,9 @@
 //! What the user does to a terminal from menus and the keyboard: the
 //! terminal's context menu (`TerminalViewImpl.tsx`), the top bar's terminal
 //! actions menu (`TopBar.tsx`), the `terminal.*` keyboard commands
-//! (`keymap/commands.ts`), clipboard paste with its preview, and exports.
+//! (`keymap/commands.ts`), clipboard paste with its preview, and saving the output.
 
 use muxus_app::export::export_filename;
-use muxus_app::hosts::system_openssh::SystemOpenSshMenuItem;
 use muxus_app::keymap::bindings::KeybindingOverrides;
 use muxus_app::keymap::hints::chord_label;
 use muxus_app::model::{ProfileKind, SessionProfile};
@@ -21,6 +20,23 @@ use muxus_ui::widgets::MenuItem;
 use muxus_ui::widgets::menu::{self, menu_divider};
 
 use crate::ui::paste_dialog::{PasteDialog, PasteDialogEvent};
+
+/// How a terminal's output is saved (`TerminalOutputFormat`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OutputFormat {
+    Text,
+    /// HTML that keeps the colours.
+    Html,
+}
+
+impl OutputFormat {
+    fn extension(self) -> &'static str {
+        match self {
+            OutputFormat::Text => "txt",
+            OutputFormat::Html => "html",
+        }
+    }
+}
 
 /// The context menu's shortcut text: a caption 24px after the label.
 fn caption_hint(
@@ -147,26 +163,29 @@ impl AppShell {
         cx.notify();
     }
 
-    /// Save the terminal's text (or HTML with colors) through a save dialog.
-    pub fn export_terminal(&mut self, tab_id: &str, html: bool, cx: &mut Context<Self>) {
-        let Some(view) = self.terminal_of(tab_id) else {
-            return;
+    /// `saveTerminalOutput`: save what a terminal holds right now, scrollback and screen, as
+    /// plain text or as HTML that keeps the colours. It reads the terminal itself, so the
+    /// session needs no logging and may have ended. False for a tab without a terminal.
+    pub fn save_terminal_output(
+        &mut self,
+        tab_id: &str,
+        format: OutputFormat,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let (Some(tab), Some(view)) = (self.tabs.tab(tab_id), self.terminal_of(tab_id)) else {
+            return false;
         };
-        let title = self
-            .tabs
-            .tab(tab_id)
-            .map(|tab| tab.title.clone())
-            .unwrap_or_default();
+        let name = export_filename(&tab.title, format.extension());
         let content = {
             let view = view.read(cx);
-            if html {
-                let settings = view.settings();
-                serialize_as_html(view.emulator(), &settings.font_family, settings.font_size)
-            } else {
-                view.emulator().buffer_text()
+            match format {
+                OutputFormat::Html => {
+                    let settings = view.settings();
+                    serialize_as_html(view.emulator(), &settings.font_family, settings.font_size)
+                }
+                OutputFormat::Text => view.emulator().buffer_text(),
             }
         };
-        let name = export_filename(&title, if html { "html" } else { "txt" });
         let directory = std::env::var_os("HOME")
             .map(std::path::PathBuf::from)
             .map(|home| {
@@ -186,6 +205,7 @@ impl AppShell {
             }
         })
         .detach();
+        true
     }
 
     /// The terminal's right-click menu (`rightClickAction: menu`).
@@ -254,23 +274,23 @@ impl AppShell {
             )
             .child(menu_divider(&theme))
             .child(
-                MenuItem::new("terminal-export-text", "Export as text")
+                MenuItem::new("terminal-save-output", "Save output as text…")
                     .icon("DescriptionOutlined")
                     .on_click(cx.listener({
                         let id = id.clone();
                         move |this, _, window, cx| {
-                            this.export_terminal(&id, false, cx);
+                            this.save_terminal_output(&id, OutputFormat::Text, cx);
                             this.close_terminal_menu(&id, window, cx);
                         }
                     })),
             )
             .child(
-                MenuItem::new("terminal-export-html", "Export as HTML")
+                MenuItem::new("terminal-save-output-html", "Save output as HTML…")
                     .icon("CodeOutlined")
                     .on_click(cx.listener({
                         let id = id.clone();
                         move |this, _, window, cx| {
-                            this.export_terminal(&id, true, cx);
+                            this.save_terminal_output(&id, OutputFormat::Html, cx);
                             this.close_terminal_menu(&id, window, cx);
                         }
                     })),
@@ -319,18 +339,16 @@ impl AppShell {
             .terminal_of(&active)
             .map(|view| view.read(cx).zoom_percent())
             .unwrap_or(100);
-        let supports_break = matches!(
-            tab.as_ref()
-                .and_then(|tab| tab.profile.as_ref())
-                .map(SessionProfile::kind),
+        let kind = tab
+            .as_ref()
+            .and_then(|tab| tab.profile.as_ref())
+            .map(SessionProfile::kind);
+        let line_session = matches!(
+            kind,
             Some(ProfileKind::Serial | ProfileKind::Telnet | ProfileKind::Ssh)
         );
-        // `ssh` only sends BREAK through an escape sequence, which system OpenSSH sessions turn off.
-        let system_open_ssh = tab
-            .as_ref()
-            .is_some_and(|tab| tab.system_open_ssh == Some(true));
-        let can_break = supports_break
-            && !system_open_ssh
+        let supports_break = matches!(kind, Some(ProfileKind::Serial | ProfileKind::Telnet));
+        let attached = line_session
             && tab.as_ref().is_some_and(|tab| {
                 tab.status == TabStatus::Connected
                     || (tab.status == TabStatus::Connecting && tab.conn_id.is_some())
@@ -378,23 +396,25 @@ impl AppShell {
             )
             .child(menu_divider(&theme))
             .child(
-                MenuItem::new("export-text", "Export as text")
+                MenuItem::new("save-output", "Save output as text…")
                     .icon("DescriptionOutlined")
+                    .chord(chord("terminal.save-output"))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.menu = None;
                         if let Some(id) = this.tabs.active_id.clone() {
-                            this.export_terminal(&id, false, cx);
+                            this.save_terminal_output(&id, OutputFormat::Text, cx);
                         }
                         cx.notify();
                     })),
             )
             .child(
-                MenuItem::new("export-html", "Export as HTML (colors)")
+                MenuItem::new("save-output-html", "Save output as HTML…")
                     .icon("CodeOutlined")
+                    .chord(chord("terminal.save-output-html"))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.menu = None;
                         if let Some(id) = this.tabs.active_id.clone() {
-                            this.export_terminal(&id, true, cx);
+                            this.save_terminal_output(&id, OutputFormat::Html, cx);
                         }
                         cx.notify();
                     })),
@@ -405,13 +425,15 @@ impl AppShell {
                 paper = paper.child(item);
             }
         }
+        if line_session {
+            paper = paper.child(menu_divider(&theme));
+        }
         if supports_break {
-            paper = paper.child(menu_divider(&theme)).child(
+            paper = paper.child(
                 MenuItem::new("send-break", "Send BREAK")
                     .icon("PowerInputOutlined")
                     .chord(chord("terminal.send-break"))
-                    .unavailable_with_system_open_ssh(system_open_ssh)
-                    .disabled(!can_break)
+                    .disabled(!attached)
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.menu = None;
                         if let Some(id) = this.tabs.active_id.clone() {
@@ -420,11 +442,13 @@ impl AppShell {
                         cx.notify();
                     })),
             );
+        }
+        if line_session {
             paper = paper.child(
                 MenuItem::new("send-text-file", "Send text file…")
                     .icon("UploadFileOutlined")
                     .chord(chord("terminal.send-text-file"))
-                    .disabled(!can_break)
+                    .disabled(!attached)
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.menu = None;
                         if let Some(id) = this.tabs.active_id.clone() {
@@ -539,6 +563,18 @@ impl AppShell {
                         _ => view.zoom_reset(cx),
                     });
                     true
+                }
+                None => false,
+            },
+            "terminal.save-output" | "terminal.save-output-html" => match &active {
+                Some(tab_id) => {
+                    let tab_id = tab_id.clone();
+                    let format = if id == "terminal.save-output-html" {
+                        OutputFormat::Html
+                    } else {
+                        OutputFormat::Text
+                    };
+                    self.save_terminal_output(&tab_id, format, cx)
                 }
                 None => false,
             },

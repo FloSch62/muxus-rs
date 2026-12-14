@@ -63,7 +63,8 @@ for scene in ["workbench", "get", "table", "raw", "history", "device", "set", "r
               "security", "error"]:
     add(f"mgmt-{scene}", "management", [f"MGMT_SCENE={scene}"], ["--wait", "24"])
 add("remote-desktop", "remote_desktop")
-for scene in ["overview", "panes", "local", "localsplit", "emptytab"]:
+for scene in ["overview", "panes", "local", "localsplit", "emptytab", "hosts", "environments",
+              "host-monitor"]:
     add(f"app-{scene}", "@app", [f"MUXUS_SCENE={scene}"], ["--wait", "11"])
 
 

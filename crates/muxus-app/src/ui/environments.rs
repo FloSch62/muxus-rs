@@ -1,7 +1,11 @@
-//! The window's containers and VMs (`AppShell.tsx`'s `useEnvironmentDiscovery` and
-//! `EnvironmentsPanel` placement, the top bar control of `TopBar.tsx`): the hub that reads
-//! hosts as this window's tabs connect, the panel between the sidebar and the panes, and what
-//! they ask of the window (sessions, the host editor, sign-in questions).
+//! The window's containers and VMs (`AppShell.tsx`'s `useEnvironmentDiscovery` and the
+//! `EnvironmentsPanel` view of `Sidebar.tsx`): the hub that reads hosts as this window's tabs
+//! connect, the panel as a view of the sidebar, and what they ask of the window (sessions,
+//! the host editor, sign-in questions).
+//!
+//! The hub holds the panel's scope (`environmentsPanel`) and the sidebar's views hold which
+//! view is in front; each change on one side is carried to the other, so a host's badge, the
+//! panel's own controls and the rail all agree.
 //!
 //! Each window's hub and panel live in a global keyed by the window's shell, so the shell's own
 //! state stays as it was.
@@ -9,9 +13,7 @@
 use std::collections::HashMap;
 use std::time::Instant;
 
-use muxus_app::features::environments::hub::{
-    EnvironmentsHub, EnvironmentsHubEvent, HubInput, PanelScope,
-};
+use muxus_app::features::environments::hub::{EnvironmentsHub, EnvironmentsHubEvent, HubInput};
 use muxus_app::features::environments::launcher::{EnvironmentLaunch, EnvironmentLaunchItem};
 use muxus_app::features::environments::model::{
     EnvironmentCount, LiveTab, environment_host_for_managed,
@@ -26,7 +28,6 @@ use muxus_ui::gpui_kit::{
     AnyElement, App, AppContext, Context, Entity, EntityId, Global, IntoElement, Subscription,
     Window,
 };
-use muxus_ui::widgets::{ButtonColor, IconButton};
 
 use crate::ui::shell::AppShell;
 
@@ -63,7 +64,7 @@ pub enum EnvironmentsRequest {
 }
 
 impl AppShell {
-    /// This window's hub, created on first use (`None` without the backend).
+    /// This window's hub, created on first use (`None` without the backend or the demo).
     pub fn environments_hub(&mut self, cx: &mut Context<Self>) -> Option<Entity<EnvironmentsHub>> {
         let id = cx.entity_id();
         if let Some(slot) = cx
@@ -72,10 +73,20 @@ impl AppShell {
         {
             return Some(slot.hub.clone());
         }
-        let backend = self.data.backend()?;
-        let hub = cx.new(|_| EnvironmentsHub::new(backend));
+        let hub = match self.data.backend() {
+            Some(backend) => cx.new(|_| EnvironmentsHub::new(backend)),
+            None if self.data.demo_readings() => cx.new(|_| EnvironmentsHub::demo()),
+            None => return None,
+        };
         let subscriptions = vec![
-            cx.observe(&hub, |this, _, cx| {
+            cx.observe(&hub, |this, hub, cx| {
+                let scope = hub.read(cx).panel().clone();
+                if scope != this.sidebar_views.environments {
+                    this.change_sidebar(
+                        |views, collapsed| views.set_environments_panel(collapsed, scope),
+                        cx,
+                    );
+                }
                 this.push_environment_marks(cx);
                 cx.notify();
             }),
@@ -159,7 +170,8 @@ impl AppShell {
             discover: self.prefs.discover_environments,
             refresh_seconds: self.prefs.environment_refresh_seconds,
             keepalive_seconds: self.prefs.ssh_keepalive_interval_seconds,
-            visible: self.window_visible,
+            // Periodic reads wait while the window is hidden or another window has the focus.
+            visible: self.window_visible && self.window_active,
         };
         hub.update(cx, |hub, cx| hub.sync(input, cx));
     }
@@ -198,19 +210,41 @@ impl AppShell {
             .update(cx, |sidebar, cx| sidebar.set_environment_marks(marks, cx));
     }
 
-    /// Open the panel on everything, or close it (the top bar control and the launcher action).
-    pub fn toggle_environments_panel(&mut self, cx: &mut Context<Self>) {
+    /// Carry the sidebar's view of the containers panel to the hub.
+    pub fn push_environments_scope(&mut self, cx: &mut Context<Self>) {
         let Some(hub) = self.environments_hub(cx) else {
             return;
         };
-        hub.update(cx, |hub, cx| {
-            let scope = if hub.panel().is_open() {
-                PanelScope::Closed
-            } else {
-                PanelScope::All
-            };
-            hub.set_panel(scope, cx);
-        });
+        let scope = self.sidebar_views.environments.clone();
+        if *hub.read(cx).panel() != scope {
+            hub.update(cx, |hub, cx| hub.set_panel(scope, cx));
+        }
+    }
+
+    /// Whether the containers panel is widened to take what a usable workspace leaves.
+    pub fn environments_widened(&self, cx: &Context<Self>) -> bool {
+        self.environments_slot(cx, cx.entity_id())
+            .and_then(|slot| slot.panel.as_ref())
+            .is_some_and(|panel| panel.read(cx).widened())
+    }
+
+    /// Open the listening ports of the host labelled `label` in the panel, once both exist.
+    pub fn open_environment_ports(&mut self, label: &str, cx: &mut Context<Self>) {
+        let Some(slot) = self.environments_slot(cx, cx.entity_id()) else {
+            return;
+        };
+        let (hub, Some(panel)) = (slot.hub.clone(), slot.panel.clone()) else {
+            return;
+        };
+        let key = hub
+            .read(cx)
+            .store()
+            .entries()
+            .find(|entry| entry.host.label == label)
+            .map(|entry| format!("{}/ports", entry.host.key));
+        if let Some(key) = key {
+            panel.update(cx, |panel, cx| panel.set_open(&key, true, cx));
+        }
     }
 
     /// A sidebar row's request.
@@ -232,20 +266,14 @@ impl AppShell {
         }
     }
 
-    /// The panel while it is open (not in focus mode), created on first use.
+    /// The panel, created on first use.
     pub fn render_environments_panel(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        if self.focus_mode {
-            return None;
-        }
         let id = cx.entity_id();
         let hub = self.environments_hub(cx)?;
-        if !hub.read(cx).panel().is_open() {
-            return None;
-        }
         let existing = self
             .environments_slot(cx, id)
             .and_then(|slot| slot.panel.clone());
@@ -260,9 +288,12 @@ impl AppShell {
                         this.on_environments_panel_event(event, window, cx)
                     },
                 );
+                // Widening it changes the sidebar's width.
+                let widened = cx.observe(&panel, |_, _, cx| cx.notify());
                 if let Some(slot) = cx.default_global::<WindowEnvironments>().0.get_mut(&id) {
                     slot.panel = Some(panel.clone());
                     slot._subscriptions.push(subscription);
+                    slot._subscriptions.push(widened);
                 }
                 panel
             }
@@ -339,22 +370,5 @@ impl AppShell {
         };
         let entries = hub.read(cx).ready_entries();
         muxus_app::features::environments::launcher::environment_launch_items(&entries)
-    }
-
-    /// The top bar's containers and VMs control.
-    pub fn environments_control(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let hub = self.environments_hub(cx)?;
-        let open = hub.read(cx).panel().is_open();
-        Some(
-            IconButton::new("environments", "ViewInArOutlined")
-                .tooltip("Containers & VMs")
-                .color(if open {
-                    ButtonColor::Primary
-                } else {
-                    ButtonColor::Default
-                })
-                .on_click(cx.listener(|this, _, _, cx| this.toggle_environments_panel(cx)))
-                .into_any_element(),
-        )
     }
 }

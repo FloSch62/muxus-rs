@@ -137,6 +137,7 @@ impl SettingsWindow {
     fn search_context(&self) -> SettingsSearchContext {
         SettingsSearchContext {
             desktop: true,
+            mac: cfg!(target_os = "macos"),
             platform: self
                 .data
                 .app_info

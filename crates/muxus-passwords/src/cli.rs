@@ -263,7 +263,13 @@ static OP_ERROR_PREFIX: LazyLock<Regex> = LazyLock::new(|| {
         .expect("a valid pattern")
 });
 
-/// The last thing a program said on stderr, without log prefixes or colors.
+/// A line the program itself marked as the error: "error: …", "[ERROR] …".
+static MARKED_ERROR: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)^(?:\[ERROR\]|error:)").expect("a valid pattern"));
+
+/// What a program said went wrong on stderr, without log prefixes or colors: the last line
+/// it marked as an error, otherwise the last line. An argument parser follows its error with
+/// usage hints, which say nothing on their own.
 pub fn cli_message(result: &CliResult, fallback: &str) -> String {
     let stderr = muxus_core::js::js_trim(&result.stderr);
     let said = if stderr.is_empty() {
@@ -272,14 +278,19 @@ pub fn cli_message(result: &CliResult, fallback: &str) -> String {
         stderr
     };
     let plain = ANSI_COLORS.replace_all(said, "");
-    let Some(last) = plain
+    let lines: Vec<&str> = plain
         .split('\n')
         .map(muxus_core::js::js_trim)
-        .rfind(|line| !line.is_empty())
+        .filter(|line| !line.is_empty())
+        .collect();
+    let Some(text) = lines
+        .iter()
+        .rfind(|line| MARKED_ERROR.is_match(line))
+        .or(lines.last())
     else {
         return fallback.to_owned();
     };
-    let message = OP_ERROR_PREFIX.replace(last, "");
+    let message = OP_ERROR_PREFIX.replace(text, "");
     muxus_core::js::utf16_prefix(&message, 400).to_owned()
 }
 

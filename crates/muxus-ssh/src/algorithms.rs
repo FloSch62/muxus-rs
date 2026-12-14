@@ -6,7 +6,7 @@
 //! expand against the supported table.
 //!
 //! The config file is usually shared with OpenSSH, which implements algorithms the SSH engine
-//! lacks (sntrup761x25519, ...). Such entries are dropped and reported instead of failing the
+//! lacks (umac, ...). Such entries are dropped and reported instead of failing the
 //! dial: an extra algorithm OpenSSH would offer must not break a host Muxus could otherwise
 //! reach.
 //!
@@ -14,7 +14,7 @@
 //! gear that only speaks ECDH-NIST, CBC ciphers or SHA-1 MACs negotiates the same way: the
 //! defaults keep ecdh-sha2-nistp*, the SHA-1 MACs and ssh-rsa, and the legacy kex
 //! (diffie-hellman-group1-sha1, group14-sha1, gex-sha1), CBC/3DES ciphers and ssh-dss are
-//! available on request.
+//! available on request, as are the ML-KEM hybrids on the NIST curves.
 
 use std::borrow::Cow;
 
@@ -27,6 +27,9 @@ use crate::config::glob_match;
 /// first, then the ECDH and DH groups.
 pub const DEFAULT_KEX: &[&str] = &[
     "mlkem768x25519-sha256",
+    // The post-quantum exchange of OpenSSH servers older than 9.9, which have no ML-KEM.
+    "sntrup761x25519-sha512",
+    "sntrup761x25519-sha512@openssh.com",
     "curve25519-sha256",
     "curve25519-sha256@libssh.org",
     "ecdh-sha2-nistp256",
@@ -39,6 +42,9 @@ pub const DEFAULT_KEX: &[&str] = &[
     "diffie-hellman-group17-sha512",
     "diffie-hellman-group18-sha512",
 ];
+
+/// Post-quantum hybrids few servers have yet: not offered unless a host asks for them.
+const EXTRA_KEX: &[&str] = &["mlkem768nistp256-sha256", "mlkem1024nistp384-sha384"];
 
 /// Legacy key exchange available on request (old switches and console servers).
 const LEGACY_KEX: &[&str] = &[
@@ -120,15 +126,16 @@ impl Category {
 
     /// Every name the engine can negotiate, defaults first.
     pub fn supported(self) -> Vec<&'static str> {
-        let legacy: &[&str] = match self {
-            Category::Ciphers => LEGACY_CIPHER,
-            Category::KexAlgorithms => LEGACY_KEX,
-            Category::HostKeyAlgorithms => LEGACY_SERVER_HOST_KEY,
-            Category::Macs => &[],
+        let (extra, legacy): (&[&str], &[&str]) = match self {
+            Category::Ciphers => (&[], LEGACY_CIPHER),
+            Category::KexAlgorithms => (EXTRA_KEX, LEGACY_KEX),
+            Category::HostKeyAlgorithms => (&[], LEGACY_SERVER_HOST_KEY),
+            Category::Macs => (&[], &[]),
         };
         self.defaults()
             .iter()
-            .chain(legacy.iter())
+            .chain(extra)
+            .chain(legacy)
             .copied()
             .collect()
     }
@@ -353,12 +360,26 @@ impl From<&crate::config::ResolvedTarget> for AlgorithmSettings {
     }
 }
 
-/// An exact list in the config that leaves nothing the engine can offer.
+/// A list set for a host, in ssh_config or on a saved host, that leaves nothing the engine can
+/// offer.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("none of the {keyword} in the ssh config (\"{value}\") are supported by the SSH engine")]
-pub struct UnsupportedAlgorithms {
-    pub keyword: &'static str,
-    pub value: String,
+pub enum UnsupportedAlgorithms {
+    /// An exact list without one name the engine implements.
+    #[error(
+        "none of the {keyword} set for this host (\"{value}\") are supported by the SSH engine"
+    )]
+    NoneSupported {
+        keyword: &'static str,
+        value: String,
+    },
+    /// A removal that takes away every default.
+    #[error(
+        "the {keyword} set for this host (\"{value}\") leave nothing the SSH engine could offer"
+    )]
+    NothingLeft {
+        keyword: &'static str,
+        value: String,
+    },
 }
 
 /// Translates the config lists; fails when an exact list leaves no algorithm to offer at all.
@@ -442,7 +463,7 @@ fn translate_list(
     }
     if mode == Mode::Exact {
         if names.is_empty() {
-            return Err(UnsupportedAlgorithms {
+            return Err(UnsupportedAlgorithms::NoneSupported {
                 keyword: category.keyword(),
                 value: value.to_string(),
             });
@@ -452,11 +473,18 @@ fn translate_list(
     if names.is_empty() {
         return Ok(None);
     }
-    Ok(Some(match mode {
+    let change = match mode {
         Mode::Append => ListChange::Append(names),
         Mode::Prepend => ListChange::Prepend(names),
         _ => ListChange::Remove(names),
-    }))
+    };
+    if change.apply(category.defaults()).is_empty() {
+        return Err(UnsupportedAlgorithms::NothingLeft {
+            keyword: category.keyword(),
+            value: value.to_string(),
+        });
+    }
+    Ok(Some(change))
 }
 
 /// Expand one list entry against the supported table: exact name or `*`/`?` pattern.
@@ -545,8 +573,7 @@ mod tests {
     #[test]
     fn drops_entries_the_engine_does_not_implement_and_reports_them() {
         let out = connection_algorithms(&settings(|s| {
-            s.kex_algorithms =
-                Some("+sntrup761x25519-sha512@openssh.com,diffie-hellman-group14-sha1".into())
+            s.kex_algorithms = Some("+curve448-sha512,diffie-hellman-group14-sha1".into())
         }))
         .unwrap();
         assert_eq!(
@@ -555,13 +582,13 @@ mod tests {
         );
         assert_eq!(out.notes.len(), 1);
         assert!(out.notes[0].contains("KexAlgorithms"));
-        assert!(out.notes[0].contains("sntrup761x25519-sha512@openssh.com"));
+        assert!(out.notes[0].contains("curve448-sha512"));
     }
 
     #[test]
     fn omits_the_category_when_nothing_supported_remains_to_append() {
         let out = connection_algorithms(&settings(|s| {
-            s.kex_algorithms = Some("+sntrup761x25519-sha512".into())
+            s.kex_algorithms = Some("+curve448-sha512".into())
         }))
         .unwrap();
         assert!(out.is_default());
@@ -581,7 +608,20 @@ mod tests {
     fn rejects_an_exact_list_with_no_supported_entries() {
         let err = connection_algorithms(&settings(|s| s.ciphers = Some("chacha8-poly1305".into())))
             .unwrap_err();
-        assert!(err.to_string().contains("Ciphers"));
+        assert_eq!(
+            err.to_string(),
+            "none of the Ciphers set for this host (\"chacha8-poly1305\") are supported by the SSH engine"
+        );
+    }
+
+    #[test]
+    fn rejects_a_removal_that_leaves_nothing_to_offer() {
+        let err =
+            connection_algorithms(&settings(|s| s.macs = Some("-hmac-*".into()))).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "the MACs set for this host (\"-hmac-*\") leave nothing the SSH engine could offer"
+        );
     }
 
     #[test]
@@ -666,6 +706,34 @@ mod tests {
         for name in Category::HostKeyAlgorithms.supported() {
             assert!(host_key_algorithm(name).is_some(), "{name}");
         }
+    }
+
+    #[test]
+    fn leads_with_the_post_quantum_exchanges_and_keeps_the_nist_hybrids_for_a_request() {
+        assert_eq!(
+            DEFAULT_KEX[..3],
+            [
+                "mlkem768x25519-sha256",
+                "sntrup761x25519-sha512",
+                "sntrup761x25519-sha512@openssh.com"
+            ]
+        );
+        let supported = Category::KexAlgorithms.supported();
+        for name in EXTRA_KEX {
+            assert!(supported.contains(name), "{name}");
+            assert!(!DEFAULT_KEX.contains(name), "{name}");
+        }
+        let out = connection_algorithms(&settings(|s| {
+            s.kex_algorithms = Some("+mlkem768nistp256-sha256".into())
+        }))
+        .unwrap();
+        assert!(out.notes.is_empty());
+        assert!(
+            out.preferred()
+                .kex
+                .iter()
+                .any(|k| k.as_ref() == "mlkem768nistp256-sha256")
+        );
     }
 
     #[test]

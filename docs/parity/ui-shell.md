@@ -12,9 +12,11 @@ CARGO_TARGET_DIR=target cargo run -p muxus-app                   # the window
 hack/shot.sh --env MUXUS_WINDOW=fullscreen --env MUXUS_SCENE=emptytab out.png -- target/debug/muxus
 ```
 
-`MUXUS_THEME=light|dark|os`, `MUXUS_WINDOW=fullscreen|maximized|WxH` and
-`MUXUS_SCENE=empty|emptytab|overview|many` (the docs screenshots' demo
-catalog and tabs; `many` adds 800 hosts) are development aids read at startup.
+`MUXUS_THEME=light|dark|os`, `MUXUS_WINDOW=fullscreen|maximized|WxH[@display]`,
+`MUXUS_FORCE_FRAMES=1` and `MUXUS_SCENE` (the docs screenshots' demo catalog and tabs:
+`empty`, `emptytab`, `overview`, `panes`, `hosts`, `environments`, `host-monitor`, `local`,
+`localsplit`; `many` adds 800 hosts) are development aids read at startup (`ui/mod.rs`,
+`ui/scenes.rs`).
 
 ## Screenshot harness (`hack/`)
 
@@ -26,7 +28,7 @@ catalog and tabs; `many` adds 800 hosts) are development aids read at startup.
 
 The Electron build itself runs in the same harness (`electron --no-sandbox
 --ozone-platform=wayland`, with `--home` pointing at a seeded demo home), so
-muxus-rs can be compared with Electron pixel for pixel in one compositor.
+the native app can be compared with Electron pixel for pixel in one compositor.
 
 ## muxus-ui
 
@@ -59,7 +61,7 @@ muxus-rs can be compared with Electron pixel for pixel in one compositor.
 | Feature | TypeScript source | Status | Note |
 |---|---|---|---|
 | Host catalog model | shared/src/api-types.ts, ws-protocol.ts | done | `muxus_app::model` re-exports the `muxus_core::api` types plus small helpers |
-| Demo catalog | hack/demo-env.mjs, hack/capture.mjs | done | `model::demo` |
+| Demo catalog | hack/demo-env.mjs, hack/capture.mjs, hack/capture-fakes.mjs | done | `model::demo` (hosts, folders, icons), `model::demo_readings` (statistics, containers and ports the scenes show without a backend) |
 | Host grouping, display names, addresses, search text | host-organization.ts, managed-hosts.ts | done | |
 | Saved hosts helpers | saved-hosts.ts | done | display name, address, search, filter, jump hop labels and the export helper `open_ssh_jump_hops` (`openSshJumpHops`: the Settings → Data export's ProxyJump lines and the copied ssh commands); `saved-hosts.test.ts` ported, plus a jump-list test |
 | Search scoring, best match | host-search.ts | done | |
@@ -112,6 +114,9 @@ command-menu, send-secret and focus-mode `run()` side effects.
 | Preferences | state/prefs.ts | done | `muxus_store`'s `PrefsState`, read from and written to the backend (see `app.md`) |
 
 ## Measured differences
+
+Against the 0.16 screenshots on macOS: `v0.16.6.md`. The figures below are from Linux,
+against the pre-0.16 set.
 
 Reference shots: `docs/assets/screenshots/overview*.png` are from July and
 predate the status bar and two demo hosts, so the comparison used fresh

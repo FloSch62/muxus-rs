@@ -32,7 +32,7 @@ http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 regex = "1"
-russh = "0.65.1"
+russh = "0.66.1"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -51,10 +51,10 @@ libc = "0.2"
 
 [dev-dependencies]
 muxus-ssh = { workspace = true, features = ["testing"] }
-russh = "0.65.1"
+russh = "0.66.1"
 serialport = { version = "4.7", default-features = false }
 # The remote desktop tests run IronRDP's own server in process (same revision as muxus-rdp).
-ironrdp-server = { git = "https://github.com/Devolutions/IronRDP", rev = "13ccce6e1f9daeec5eda129780bfa294afe9a362", default-features = false }
+ironrdp-server = { git = "https://github.com/Devolutions/IronRDP", rev = "64e7e5af293e117e352512a9243f2941d90226b9", default-features = false }
 bytes = "1"
 futures-lite = "2"
 rusqlite = { version = "0.43", features = ["bundled"] }

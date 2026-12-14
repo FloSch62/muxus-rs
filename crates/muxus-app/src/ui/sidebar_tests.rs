@@ -387,3 +387,112 @@ fn the_selection_bar_follows_the_selection(cx: &mut TestAppContext) {
         .read_with(h.cx, |sidebar, _| sidebar.selection.len());
     assert_eq!(selected, 0);
 }
+
+fn labels(h: &mut Harness<'_>) -> Vec<String> {
+    h.sidebar.read_with(h.cx, |sidebar, _| {
+        sidebar
+            .rows
+            .iter()
+            .map(|row| row.node.label().to_string())
+            .collect()
+    })
+}
+
+fn choose(h: &mut Harness<'_>, view: muxus_app::sidebar::host_views::SidebarHostView) {
+    h.sidebar
+        .update(h.cx, |sidebar, cx| sidebar.choose_host_view(view, cx));
+    h.redraw();
+}
+
+/// The flat list lays every host out in sections, a section folds in place, and Alt+Arrow
+/// does nothing there: only the tree shows the hosts in their own order.
+#[gpui::test]
+fn the_flat_list_shows_every_host_in_sections(cx: &mut TestAppContext) {
+    use muxus_app::sidebar::host_views::{SidebarHostGrouping, SidebarHostView};
+    let mut h = harness(cx);
+    choose(&mut h, SidebarHostView::List);
+    h.sidebar.update(h.cx, |sidebar, cx| {
+        sidebar.choose_host_grouping(SidebarHostGrouping::Name, cx)
+    });
+    assert_eq!(
+        labels(&mut h),
+        ["All hosts", "alpha", "beta", "delta", "gamma"]
+    );
+    h.sidebar.update_in(h.cx, |sidebar, window, cx| {
+        sidebar.focus_index(0, window, cx)
+    });
+    h.cx.simulate_keystrokes("left");
+    assert_eq!(labels(&mut h), ["All hosts"]);
+    h.cx.simulate_keystrokes("right down alt-down");
+    assert!(h.actions().is_empty(), "nothing is reordered in the list");
+}
+
+/// The folder view steps into a folder rather than unfolding it, and Backspace steps out.
+#[gpui::test]
+fn the_folder_view_steps_into_folders_and_back_out(cx: &mut TestAppContext) {
+    use muxus_app::sidebar::host_views::SidebarHostView;
+    let mut h = harness(cx);
+    choose(&mut h, SidebarHostView::Scope);
+    assert_eq!(
+        labels(&mut h),
+        [
+            "Lab",
+            "Prod",
+            "All hosts",
+            "alpha",
+            "beta",
+            "delta",
+            "gamma"
+        ]
+    );
+    let prod = h.index_of("Prod");
+    h.sidebar.update_in(h.cx, |sidebar, window, cx| {
+        sidebar.focus_index(prod, window, cx)
+    });
+    h.cx.simulate_keystrokes("enter");
+    assert_eq!(labels(&mut h), ["Hosts", "alpha", "beta"]);
+    let scope = h
+        .sidebar
+        .read_with(h.cx, |sidebar, _| sidebar.scope_path.clone());
+    assert_eq!(scope, "Prod");
+    h.sidebar.update_in(h.cx, |sidebar, window, cx| {
+        sidebar.focus_index(0, window, cx)
+    });
+    h.cx.simulate_keystrokes("backspace");
+    assert_eq!(labels(&mut h)[..3], ["Lab", "Prod", "All hosts"]);
+}
+
+/// A drag in the flat list has nowhere to land in the sidebar.
+#[gpui::test]
+fn the_flat_list_takes_no_drops(cx: &mut TestAppContext) {
+    use muxus_app::sidebar::host_views::SidebarHostView;
+    let mut h = harness(cx);
+    choose(&mut h, SidebarHostView::List);
+    let from = h.row_point("delta", 0.5);
+    let to = h.row_point("alpha", 0.2);
+    h.drag(from, to);
+    assert!(h.actions().is_empty());
+}
+
+/// CSS `:hover` survives typing; GPUI's hover does not, so the row keeps its own:
+/// typing into a session just opened from a row leaves that row (and its ⋮) marked.
+#[gpui::test]
+fn a_row_stays_hovered_while_the_keyboard_is_used(cx: &mut TestAppContext) {
+    let mut h = harness(cx);
+    let gamma = h.key_of("gamma");
+    let over = h.row_point("gamma", 0.5);
+    h.cx.simulate_mouse_move(over, None, Modifiers::none());
+    h.redraw();
+    let hovered = |h: &mut Harness| {
+        h.sidebar
+            .read_with(h.cx, |sidebar, _| sidebar.hovered_row.clone())
+    };
+    assert_eq!(hovered(&mut h), Some(gamma.clone()));
+    h.cx.simulate_keystrokes("escape");
+    h.redraw();
+    assert_eq!(hovered(&mut h), Some(gamma));
+    let below = h.row_point("delta", 3.);
+    h.cx.simulate_mouse_move(below, None, Modifiers::none());
+    h.redraw();
+    assert_eq!(hovered(&mut h), None);
+}

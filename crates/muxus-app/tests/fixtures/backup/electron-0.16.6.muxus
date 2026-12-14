@@ -1,0 +1,651 @@
+{
+  "format": "muxus-backup",
+  "version": 2,
+  "createdAt": "2026-12-11T23:13:09.521Z",
+  "appVersion": "0.16.6",
+  "data": {
+    "sshHosts": [],
+    "savedHosts": [
+      {
+        "id": "edge",
+        "name": "Edge",
+        "profile": {
+          "kind": "telnet",
+          "host": "edge.example.test",
+          "port": 23,
+          "profileId": "edge"
+        },
+        "metadata": {
+          "color": "#4285f4",
+          "icon": "nokia",
+          "passwordRef": {
+            "sourceId": "kp",
+            "entryId": "entry-1",
+            "title": "Edge router",
+            "username": "admin"
+          }
+        }
+      },
+      {
+        "id": "route-server",
+        "name": "Route server",
+        "profile": {
+          "kind": "ssh",
+          "target": "route-server.example.test",
+          "useConfig": false,
+          "kexAlgorithms": "+diffie-hellman-group14-sha1",
+          "hostKeyAlgorithms": "+ssh-rsa",
+          "profileId": "route-server"
+        },
+        "metadata": {
+          "passwordRef": null
+        }
+      }
+    ],
+    "hostOrder": [
+      {
+        "kind": "profile",
+        "id": "edge"
+      },
+      {
+        "kind": "profile",
+        "id": "route-server"
+      }
+    ],
+    "preferences": {
+      "themeMode": "dark",
+      "monoFontSize": 14,
+      "fontFamily": "JetBrains Mono",
+      "lineHeight": 1,
+      "lightTerminalScheme": "vscode-light",
+      "darkTerminalScheme": "vscode-dark",
+      "customTerminalSchemes": [],
+      "fontColor": "",
+      "backgroundColor": "",
+      "activePaneBorder": false,
+      "dimInactivePanes": false,
+      "inactivePaneDimStrength": 0.15,
+      "scrollback": 10000,
+      "cursorBlink": true,
+      "cursorStyle": "block",
+      "webglRenderer": true,
+      "localShell": "auto",
+      "localShellProfiles": [],
+      "defaultLocalShellProfileId": "",
+      "showWslDistributions": true,
+      "copyOnSelect": false,
+      "allowOsc52ClipboardWrite": true,
+      "rightClickAction": "copy-paste",
+      "terminalFileLinkActivation": "alt",
+      "pasteWarnMultiline": true,
+      "pasteWarnLookalikes": true,
+      "pasteLineDelayMs": 0,
+      "pasteCharDelayMs": 0,
+      "confirmCloseConnected": true,
+      "closeTabOnCleanExit": false,
+      "showProgramStatus": true,
+      "discoverEnvironments": false,
+      "environmentRefreshSeconds": 60,
+      "autoReconnectRemote": false,
+      "sshKeepaliveIntervalSeconds": 45,
+      "sshSessionSummary": false,
+      "rememberPasswordsByDefault": false,
+      "newSshHostStorage": "openssh",
+      "x11Enabled": true,
+      "x11ForwardByDefault": null,
+      "x11ClipboardSharing": true,
+      "notifyOnNewVersion": true,
+      "restoreScrollback": false,
+      "splitInheritsSession": false,
+      "tabNumberVisibility": "always",
+      "macOptionAsMeta": "left",
+      "keybindings": {
+        "app.quick-launcher": [
+          "Mod+J"
+        ],
+        "app.sidebar": []
+      },
+      "commandButtons": [],
+      "commandButtonGroups": [
+        {
+          "id": "default",
+          "name": "Default"
+        }
+      ],
+      "selectedCommandButtonGroup": "default",
+      "showCommandBar": true,
+      "commandBarPosition": "top",
+      "showStatusBar": true,
+      "statusBarItems": [
+        "hostname",
+        "os",
+        "cpu",
+        "memory",
+        "disk",
+        "network",
+        "uptime",
+        "users"
+      ],
+      "monitorColumns": [
+        "cpu",
+        "memory",
+        "load"
+      ],
+      "monitorSort": {
+        "key": "cpu",
+        "descending": true
+      },
+      "monitorIntervalMs": 10000,
+      "monitorKeptHosts": [
+        "ssh:web-01",
+        "profile:edge"
+      ],
+      "keywordHighlights": [],
+      "keywordHighlightProfiles": [
+        {
+          "id": "muxus-nokia-sros",
+          "name": "Nokia SR OS",
+          "rules": [
+            {
+              "id": "ipv4",
+              "name": "IPv4 addresses",
+              "keyword": "(?<![\\d.])(?:\\d{1,3}\\.){3}\\d{1,3}(?:/\\d{1,2})?(?!\\.?\\d)",
+              "caseSensitive": false,
+              "wholeWord": false,
+              "regex": true,
+              "foreground": "#0891b2"
+            },
+            {
+              "id": "ipv6",
+              "name": "IPv6 addresses",
+              "keyword": "(?<![\\w:])(?:(?:[\\da-f]{1,4}:){7}[\\da-f]{1,4}|(?:[\\da-f]{1,4}:){1,7}:(?:[\\da-f]{1,4}(?::[\\da-f]{1,4}){0,6})?|::(?:[\\da-f]{1,4}(?::[\\da-f]{1,4}){0,6})?)(?:/\\d{1,3})?(?![\\w:]|\\.\\d)",
+              "caseSensitive": false,
+              "wholeWord": false,
+              "regex": true,
+              "foreground": "#0891b2"
+            },
+            {
+              "id": "mac",
+              "name": "MAC addresses",
+              "keyword": "\\b[\\da-f]{2}(?:[:-][\\da-f]{2}){5}\\b",
+              "caseSensitive": false,
+              "wholeWord": false,
+              "regex": true,
+              "foreground": "#a855f7"
+            },
+            {
+              "id": "port",
+              "name": "Ports and LAGs",
+              "keyword": "\\b\\d{1,2}/\\d{1,2}/(?:c\\d{1,3}(?:/\\d{1,3})?|\\d{1,3})\\b|\\blag-\\d+\\b",
+              "caseSensitive": false,
+              "wholeWord": false,
+              "regex": true,
+              "foreground": "#3b82f6"
+            },
+            {
+              "id": "state-up",
+              "name": "Up and enabled",
+              "keyword": "(?<![\\w-])(?:up|established|inservice|enabled?)(?![\\w-])",
+              "caseSensitive": false,
+              "wholeWord": false,
+              "regex": true,
+              "foreground": "#16a34a"
+            },
+            {
+              "id": "state-admin-down",
+              "name": "Administratively down",
+              "keyword": "(?<![\\w-])(?:disabled?|ghost)(?![\\w-])|(?<!no )\\bshutdown\\b",
+              "caseSensitive": false,
+              "wholeWord": false,
+              "regex": true,
+              "foreground": "#d97706"
+            },
+            {
+              "id": "state-down",
+              "name": "Down and failed",
+              "keyword": "(?<![\\w-])(?:down|outofservice|failed|failure)(?![\\w-])",
+              "caseSensitive": false,
+              "wholeWord": false,
+              "regex": true,
+              "foreground": "#dc2626"
+            },
+            {
+              "id": "bgp-transitional",
+              "name": "BGP sessions not established",
+              "keyword": "\\b(?:Idle|Connect|OpenSent|OpenConfirm|IDLE|CONNECT|ACTIVE|OPENSENT|OPENCONFIRM)\\b",
+              "caseSensitive": true,
+              "wholeWord": false,
+              "regex": true,
+              "foreground": "#d97706"
+            },
+            {
+              "id": "bgp-summary-active",
+              "name": "BGP summary: Active session",
+              "keyword": "(?<=\\d[dhms]\\s+)Active\\b",
+              "caseSensitive": true,
+              "wholeWord": false,
+              "regex": true,
+              "foreground": "#d97706"
+            },
+            {
+              "id": "bgp-summary-established",
+              "name": "BGP summary: established session counts",
+              "keyword": "(?<=\\d[dhms]\\s+)\\d+/\\d+/\\d+\\b",
+              "caseSensitive": false,
+              "wholeWord": false,
+              "regex": true,
+              "foreground": "#16a34a"
+            },
+            {
+              "id": "severity-major",
+              "name": "Critical and major alarms",
+              "keyword": "\\b(?:CRITICAL|MAJOR)\\b",
+              "caseSensitive": true,
+              "wholeWord": false,
+              "regex": true,
+              "foreground": "#ffffff",
+              "background": "#b91c1c"
+            },
+            {
+              "id": "severity-minor",
+              "name": "Minor alarms and warnings",
+              "keyword": "\\b(?:MINOR|WARNING)\\b",
+              "caseSensitive": true,
+              "wholeWord": false,
+              "regex": true,
+              "foreground": "#1c1917",
+              "background": "#f59e0b"
+            },
+            {
+              "id": "severity-cleared",
+              "name": "Cleared alarms",
+              "keyword": "\\bCLEARED\\b",
+              "caseSensitive": true,
+              "wholeWord": false,
+              "regex": true,
+              "foreground": "#ffffff",
+              "background": "#15803d"
+            },
+            {
+              "id": "severity-info",
+              "name": "Info messages",
+              "keyword": "\\bINFO\\b",
+              "caseSensitive": true,
+              "wholeWord": false,
+              "regex": true,
+              "foreground": "#3b82f6"
+            },
+            {
+              "id": "cli-error",
+              "name": "CLI errors",
+              "keyword": "^Error:.*",
+              "caseSensitive": true,
+              "wholeWord": false,
+              "regex": true,
+              "foreground": "#dc2626"
+            },
+            {
+              "id": "cli-error-line",
+              "name": "CLI error and warning lines",
+              "keyword": "^(?:MINOR|MAJOR|CRITICAL|WARNING): CLI #\\d+:.*",
+              "caseSensitive": true,
+              "wholeWord": false,
+              "regex": true,
+              "foreground": "#dc2626"
+            },
+            {
+              "id": "cli-info-line",
+              "name": "CLI info lines",
+              "keyword": "^INFO: CLI #\\d+:.*",
+              "caseSensitive": true,
+              "wholeWord": false,
+              "regex": true,
+              "foreground": "#3b82f6"
+            },
+            {
+              "id": "mdcli-prompt",
+              "name": "MD-CLI user@node prompt",
+              "keyword": "^[AB]:[\\w.-]+@[\\w.-]+[#>$]",
+              "caseSensitive": true,
+              "wholeWord": false,
+              "regex": true,
+              "foreground": "#16a34a"
+            },
+            {
+              "id": "mdcli-uncommitted",
+              "name": "Uncommitted changes marker",
+              "keyword": "^[!*]+(?=\\()",
+              "caseSensitive": false,
+              "wholeWord": false,
+              "regex": true,
+              "foreground": "#ffffff",
+              "background": "#b45309"
+            },
+            {
+              "id": "mdcli-config-mode",
+              "name": "MD-CLI configuration mode",
+              "keyword": "^[!*]*\\((?:ex|pr|gl|ro)\\)(?=\\[)",
+              "caseSensitive": false,
+              "wholeWord": false,
+              "regex": true,
+              "foreground": "#d97706"
+            }
+          ]
+        },
+        {
+          "id": "muxus-nokia-srlinux",
+          "name": "Nokia SR Linux",
+          "rules": [
+            {
+              "id": "ipv4",
+              "name": "IPv4 addresses",
+              "keyword": "(?<![\\d.])(?:\\d{1,3}\\.){3}\\d{1,3}(?:/\\d{1,2})?(?!\\.?\\d)",
+              "caseSensitive": false,
+              "wholeWord": false,
+              "regex": true,
+              "foreground": "#0891b2"
+            },
+            {
+              "id": "ipv6",
+              "name": "IPv6 addresses",
+              "keyword": "(?<![\\w:])(?:(?:[\\da-f]{1,4}:){7}[\\da-f]{1,4}|(?:[\\da-f]{1,4}:){1,7}:(?:[\\da-f]{1,4}(?::[\\da-f]{1,4}){0,6})?|::(?:[\\da-f]{1,4}(?::[\\da-f]{1,4}){0,6})?)(?:/\\d{1,3})?(?![\\w:]|\\.\\d)",
+              "caseSensitive": false,
+              "wholeWord": false,
+              "regex": true,
+              "foreground": "#0891b2"
+            },
+            {
+              "id": "mac",
+              "name": "MAC addresses",
+              "keyword": "\\b[\\da-f]{2}(?:[:-][\\da-f]{2}){5}\\b",
+              "caseSensitive": false,
+              "wholeWord": false,
+              "regex": true,
+              "foreground": "#a855f7"
+            },
+            {
+              "id": "interface",
+              "name": "Interfaces",
+              "keyword": "\\b(?:ethernet-\\d+/\\d+(?:/\\d+)?|mgmt\\d+|lag\\d+|irb\\d+|lo\\d+|system\\d+)(?:\\.\\d+)?\\b",
+              "caseSensitive": false,
+              "wholeWord": false,
+              "regex": true,
+              "foreground": "#3b82f6"
+            },
+            {
+              "id": "state-up",
+              "name": "Up and enabled",
+              "keyword": "(?<![\\w-])(?:up|enabled?|established)(?![\\w-])",
+              "caseSensitive": false,
+              "wholeWord": false,
+              "regex": true,
+              "foreground": "#16a34a"
+            },
+            {
+              "id": "state-admin-down",
+              "name": "Administratively down",
+              "keyword": "(?<![\\w-])(?:disabled?)(?![\\w-])",
+              "caseSensitive": false,
+              "wholeWord": false,
+              "regex": true,
+              "foreground": "#d97706"
+            },
+            {
+              "id": "state-down",
+              "name": "Down and failed",
+              "keyword": "(?<![\\w-])(?:down|failed|failure)(?![\\w-])",
+              "caseSensitive": false,
+              "wholeWord": false,
+              "regex": true,
+              "foreground": "#dc2626"
+            },
+            {
+              "id": "bgp-transitional",
+              "name": "BGP sessions not established",
+              "keyword": "(?<![\\w-])(?:idle|active|connect|opensent|openconfirm)(?![\\w-])",
+              "caseSensitive": true,
+              "wholeWord": false,
+              "regex": true,
+              "foreground": "#d97706"
+            },
+            {
+              "id": "severity-major",
+              "name": "Critical and major alarms",
+              "keyword": "(?<![\\w-])(?:critical|major)(?![\\w-])",
+              "caseSensitive": false,
+              "wholeWord": false,
+              "regex": true,
+              "foreground": "#ffffff",
+              "background": "#b91c1c"
+            },
+            {
+              "id": "severity-minor",
+              "name": "Minor alarms and warnings",
+              "keyword": "(?<![\\w-])(?:minor|warning)(?![\\w-])",
+              "caseSensitive": false,
+              "wholeWord": false,
+              "regex": true,
+              "foreground": "#1c1917",
+              "background": "#f59e0b"
+            },
+            {
+              "id": "cli-error",
+              "name": "CLI errors",
+              "keyword": "^Error:.*",
+              "caseSensitive": true,
+              "wholeWord": false,
+              "regex": true,
+              "foreground": "#dc2626"
+            },
+            {
+              "id": "cli-warning",
+              "name": "CLI warnings",
+              "keyword": "^Warning:.*",
+              "caseSensitive": true,
+              "wholeWord": false,
+              "regex": true,
+              "foreground": "#d97706"
+            },
+            {
+              "id": "commit-ok",
+              "name": "Commit succeeded",
+              "keyword": "All changes have been committed",
+              "foreground": "#16a34a",
+              "caseSensitive": true,
+              "wholeWord": false
+            },
+            {
+              "id": "prompt-context",
+              "name": "Prompt context",
+              "keyword": "^--\\{[^}]*\\}--\\[[^\\]]*\\]--",
+              "caseSensitive": false,
+              "wholeWord": false,
+              "regex": true,
+              "foreground": "#3b82f6"
+            },
+            {
+              "id": "prompt-candidate",
+              "name": "Candidate mode",
+              "keyword": "^--\\{[^}]*\\bcandidate\\b[^}]*\\}--",
+              "caseSensitive": false,
+              "wholeWord": false,
+              "regex": true,
+              "foreground": "#d97706"
+            }
+          ]
+        }
+      ],
+      "sidebarCollapsed": false,
+      "sidebarPosition": "left",
+      "sidebarOpenGesture": "click",
+      "sidebarRailPinned": true,
+      "sidebarHostView": "list",
+      "sidebarHostGrouping": "name",
+      "hostsTabView": "table",
+      "hostsTabSort": {
+        "column": "address",
+        "descending": true
+      },
+      "sidebarWidth": 288,
+      "sidebarCollapsedFolders": [],
+      "sidebarFolderStyles": {},
+      "sidebarFolderOrder": {},
+      "sidebarEmptyFolders": [],
+      "showHiddenFiles": true,
+      "environmentsPanelWidth": 520
+    },
+    "tunnels": [],
+    "loggingPolicies": [],
+    "historySettings": {
+      "maxTotalBytes": 5368709120,
+      "minFreeBytes": 2147483648,
+      "minFreePercent": 5
+    },
+    "logFileSettings": {
+      "filenamePattern": "{date}/{host}.log",
+      "timestamps": false
+    },
+    "folderSettings": [],
+    "sharedSessionSources": [],
+    "passwordManagers": [
+      {
+        "id": "kp",
+        "kind": "keepass",
+        "name": "Work",
+        "config": {
+          "path": "/home/test/work.kdbx"
+        }
+      }
+    ],
+    "workspaces": [
+      {
+        "id": "ops",
+        "name": "Operations",
+        "layout": {
+          "version": 1,
+          "root": {
+            "id": "split-1",
+            "type": "split",
+            "direction": "horizontal",
+            "ratio": 0.55,
+            "children": [
+              {
+                "id": "pane-1",
+                "type": "pane",
+                "tabs": [
+                  {
+                    "id": "t1",
+                    "kind": "terminal",
+                    "title": "web-01",
+                    "profile": {
+                      "kind": "ssh",
+                      "target": "web-01"
+                    },
+                    "offerReconnect": true
+                  },
+                  {
+                    "id": "t2",
+                    "kind": "terminal",
+                    "title": "web-02",
+                    "profile": {
+                      "kind": "ssh",
+                      "target": "web-02"
+                    },
+                    "offerReconnect": true
+                  }
+                ],
+                "activeTabId": "t1"
+              },
+              {
+                "id": "pane-2",
+                "type": "pane",
+                "tabs": [
+                  {
+                    "id": "monitor-1",
+                    "kind": "monitor",
+                    "title": "Host monitor",
+                    "pinned": true
+                  },
+                  {
+                    "id": "hosts-1",
+                    "kind": "hosts",
+                    "title": "Hosts",
+                    "color": "#42a5f5"
+                  }
+                ],
+                "activeTabId": "monitor-1"
+              }
+            ]
+          },
+          "activePaneId": "pane-1",
+          "tiling": "rows"
+        },
+        "multiExecGroups": [
+          {
+            "id": "group-1",
+            "name": "Web",
+            "tabIds": [
+              "t1",
+              "t2"
+            ]
+          }
+        ],
+        "isLocked": true,
+        "isStartup": true
+      },
+      {
+        "id": "lab",
+        "name": "Lab",
+        "layout": {
+          "version": 1,
+          "root": {
+            "id": "pane-1",
+            "type": "pane",
+            "tabs": [
+              {
+                "id": "tab-1",
+                "kind": "terminal",
+                "title": "leaf-1",
+                "profile": {
+                  "kind": "ssh",
+                  "target": "leaf-1"
+                },
+                "offerReconnect": true
+              }
+            ],
+            "activeTabId": "tab-1"
+          }
+        },
+        "multiExecGroups": [],
+        "isLocked": false,
+        "isStartup": false
+      }
+    ],
+    "scripts": [
+      {
+        "id": "s1",
+        "name": "uptime",
+        "body": "uptime\n"
+      }
+    ],
+    "managementRequests": [
+      {
+        "id": "r1",
+        "protocol": "gnmi",
+        "profileId": "route-server",
+        "name": "interfaces",
+        "request": {
+          "path": "/interfaces"
+        }
+      },
+      {
+        "id": "r2",
+        "protocol": "netconf",
+        "name": "running",
+        "request": {
+          "operation": "get-config"
+        }
+      }
+    ]
+  }
+}

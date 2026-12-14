@@ -120,7 +120,7 @@ pub fn open_settings_window(
     let areas: Vec<Rectangle> = cx
         .displays()
         .iter()
-        .map(|display| rect(display.bounds()))
+        .map(|display| rect(display.visible_bounds()))
         .collect();
     let left_size = saved.map_or(SETTINGS_WINDOW_SIZE, |placement| placement.size());
     let placed = window_bounds(left_size, owner, &areas);
@@ -177,6 +177,20 @@ pub fn open_settings_window(
     Some(handle)
 }
 
+/// [`open_settings_window`] once the current update has finished: a click or
+/// key in a window holds that window, and the settings window can only be
+/// centered over the active window while it can be read. Returns `false` when
+/// [`SettingsPrefs::init`] has not run.
+pub fn show_settings_window(target: Option<SettingsTarget>, cx: &mut App) -> bool {
+    if SettingsPrefs::global(cx).is_none() {
+        return false;
+    }
+    cx.defer(move |cx| {
+        open_settings_window(target, cx);
+    });
+    true
+}
+
 /// Remember the settings window's size (`saveSettingsWindowPlacement`).
 pub fn save_placement(window: &mut muxus_ui::gpui_kit::Window, cx: &mut App) {
     let Some(prefs) = SettingsPrefs::global(cx) else {
@@ -212,3 +226,6 @@ pub fn open_shortcuts(cx: &mut App) {
         });
     }
 }
+
+#[cfg(test)]
+mod tests;

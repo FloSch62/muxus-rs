@@ -19,6 +19,8 @@ use super::normalizer::TerminalTextNormalizer;
 
 const FLUSH_INTERVAL: Duration = Duration::from_millis(250);
 const MAX_BUFFERED_EVENT_BYTES: usize = 256 * 1024;
+/// Far beyond a busy writer's longest write; a terminal held this long is given back.
+const HISTORY_STALL: Duration = Duration::from_secs(5);
 
 /// One recorded event as session history stores it: the exact bytes and
 /// their normalized, searchable text.
@@ -84,6 +86,15 @@ pub trait HistorySink: Send + Sync {
     fn set_session_state(&self, session_id: &str, paused: bool, capture_input: bool);
     fn set_session_title(&self, session_id: &str, title: &str);
     fn finish_session(&self, session_id: &str, status: SessionEndStatus, ended_at: &str);
+    /// More than half the shared write queue is taken: recording terminals
+    /// wait before reading on, so a flood does not overflow it.
+    fn behind(&self) -> bool {
+        false
+    }
+    /// Writes are queued and none has finished for `duration`.
+    fn stalled_for(&self, _duration: Duration) -> bool {
+        false
+    }
     /// Called with a message when storing this session fails later on.
     fn on_session_failure(
         &self,
@@ -215,6 +226,7 @@ struct Inner {
     sequence: u64,
     terminal_ended: bool,
     pending: Vec<PendingEvent>,
+    pending_bytes: usize,
     first_pending_at: Option<Instant>,
     timer_scheduled: bool,
     failure_subscription: Option<FailureSubscription>,
@@ -280,6 +292,7 @@ impl SessionRecorder {
             sequence: 0,
             terminal_ended: false,
             pending: Vec::new(),
+            pending_bytes: 0,
             first_pending_at: None,
             timer_scheduled: false,
             failure_subscription: None,
@@ -328,6 +341,26 @@ impl SessionRecorder {
     /// Bytes the session printed.
     pub fn output(&self, data: &[u8]) {
         self.with(|shared, inner| shared.output(inner, data));
+    }
+
+    /// Whether the terminal should stop reading until history has written
+    /// what it was given, so a flood is recorded rather than suspended. When
+    /// the writer has stopped finishing writes, history is suspended instead
+    /// and the terminal goes on.
+    pub fn history_behind(&self) -> bool {
+        self.with(|shared, inner| {
+            if !inner.state.enabled || inner.state.paused || !shared.history.behind() {
+                return false;
+            }
+            if shared.history.stalled_for(HISTORY_STALL) {
+                shared.suspend(
+                    inner,
+                    "Session logging suspended: the history writer stopped responding.",
+                );
+                return false;
+            }
+            true
+        })
     }
 
     /// A status line for every active log.
@@ -483,6 +516,7 @@ impl Shared {
         inner.output_normalizer = TerminalTextNormalizer::new(4);
         inner.sequence = 0;
         inner.pending.clear();
+        inner.pending_bytes = 0;
         inner.first_pending_at = None;
         inner.state.enabled = true;
         let id = self.history.begin_session(
@@ -792,7 +826,9 @@ impl Shared {
             }
         }
         inner.first_pending_at.get_or_insert_with(Instant::now);
-        if raw.len() >= MAX_BUFFERED_EVENT_BYTES {
+        inner.pending_bytes += raw.len();
+        // Bounded batches: the terminal waits on the writer's queue, which must see a flood as it comes.
+        if inner.pending_bytes >= MAX_BUFFERED_EVENT_BYTES {
             self.flush(inner);
             return;
         }
@@ -857,6 +893,7 @@ impl Shared {
 
     fn flush(&self, inner: &mut Inner) {
         inner.first_pending_at = None;
+        inner.pending_bytes = 0;
         let events: Vec<HistoryEvent> = inner
             .pending
             .drain(..)
@@ -965,6 +1002,7 @@ impl Shared {
         }
         inner.state.warning = Some(message.to_string());
         inner.pending.clear();
+        inner.pending_bytes = 0;
         inner.first_pending_at = None;
         if let Some(id) = &inner.state.session_id {
             self.history

@@ -9,29 +9,28 @@
 //! [`PanelScope`] is open; sessions it opens and hosts it adds go to the window
 //! as [`EnvironmentsPanelEvent`]s.
 
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
+use muxus_core::api::ForwardInfo;
 use muxus_core::environments::{
     ContainerlabLab, EnvironmentAction, EnvironmentTarget, HostEnvironment, KubernetesPod,
-    LibvirtUri, ProxmoxGuestType,
+    LibvirtUri, ListeningPort, ProxmoxGuestType, listening_port_target,
 };
+use muxus_session::Backend;
 use muxus_session::environments::EnvironmentSource;
-use muxus_store::prefs::layout::{
-    DEFAULT_ENVIRONMENTS_PANEL_WIDTH, MIN_ENVIRONMENTS_PANEL_WIDTH, clamp_environments_panel_width,
-};
-use muxus_store::prefs::state::SidebarPosition;
 use muxus_ui::gpui_kit::base::input::{InputEvent, InputState};
 use muxus_ui::gpui_kit::{
-    AnyElement, App, AppContext, ClickEvent, ClipboardItem, Context, CursorStyle, ElementId,
-    Entity, EventEmitter, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render, SharedString,
-    StatefulInteractiveElement, Styled, Subscription, Task, Window, canvas, div, px,
+    AnyElement, App, AppContext, ClickEvent, ClipboardItem, Context, ElementId, Entity,
+    EventEmitter, InteractiveElement, IntoElement, ParentElement, Pixels, Point, Render,
+    SharedString, StatefulInteractiveElement, Styled, Subscription, Task, Window, div, px,
 };
-use muxus_ui::icon::{SMALL, icon};
+use muxus_ui::icon::icon;
 use muxus_ui::label::{label, paragraph};
-use muxus_ui::theme::{ActiveTheme, Status, Theme, fonts, layout, weight};
+use muxus_ui::theme::{ActiveTheme, Status, Theme, fonts, weight};
 use muxus_ui::widgets::menu::{self, MenuItem, menu_divider};
+use muxus_ui::widgets::panel_header::{PANEL_FIELD_HEIGHT, PanelHeader, header_action};
 use muxus_ui::widgets::progress::CircularProgress;
 use muxus_ui::widgets::search_field::search_field;
 use muxus_ui::widgets::{Button, ButtonColor, IconButton, Switch};
@@ -54,13 +53,12 @@ use super::topology::{TopologyDialog, TopologyEvent};
 use super::tree::{LineSpec, note_line, tree_line};
 use super::viewer;
 use crate::features::host_editor::logic::draft::HostDraft;
+use crate::features::host_icons::{chosen_host_icons, session_host_icon_name};
 use crate::features::launcher::kit::{show_error_toast, show_toast};
 use crate::features::settings::SettingsPrefs;
 use crate::features::sftp::dialogs::{ConfirmOptions, DialogQueue, PromptOptions};
+use crate::model::SessionProfile;
 use crate::state::tabs::SessionSetEntry;
-
-/// Room the panel leaves for the host sidebar beside it and a usable workspace when widened.
-const WIDENED_RESERVE: f32 = 560.;
 
 /// What the panel asks its window to do.
 pub enum EnvironmentsPanelEvent {
@@ -109,6 +107,15 @@ pub enum PanelAction {
         port: u16,
         scheme: &'static str,
     },
+    /// Forward a port an SSH host listens on to this computer, on the same number when that
+    /// is free here, then open it in the browser as `open` when given.
+    ForwardPort {
+        host: EnvironmentHost,
+        port: ListeningPort,
+        open: Option<&'static str>,
+    },
+    StopForward(String),
+    OpenUrl(String),
     Copy(String),
     AddEnter {
         host: EnvironmentHost,
@@ -133,6 +140,8 @@ pub enum PanelAction {
     Refresh(EnvironmentHost),
     Forget(String),
     ReloadPods(String),
+    /// Read a host's listening ports again, by host key.
+    ReloadPorts(String),
     Namespace(String, String),
     Toggle(String, bool),
 }
@@ -211,10 +220,42 @@ impl Default for ContextPods {
     }
 }
 
-struct WidthDrag {
-    start_x: f32,
-    start_width: f32,
-    width: f32,
+/// The listening ports of one host.
+pub(super) enum PortsState {
+    Loading,
+    Ready {
+        ports: Vec<ListeningPort>,
+        /// The connection they were read over; a forward goes over the same one.
+        conn_id: Option<String>,
+    },
+    Error(String),
+}
+
+/// A host's listening ports, read when their line opens, not with the rest of the host.
+pub(super) struct HostPorts {
+    pub state: PortsState,
+    pub generation: u64,
+    /// The read-again request the shown list is of; `None` while the line is closed.
+    pub requested: Option<u64>,
+    /// The host has answered once: reading it again keeps its list on screen until the new
+    /// one arrives.
+    pub answered: bool,
+    /// Ports whose forward is being started.
+    pub busy: HashSet<u16>,
+    pub _task: Option<Task<()>>,
+}
+
+impl Default for HostPorts {
+    fn default() -> Self {
+        Self {
+            state: PortsState::Loading,
+            generation: 0,
+            requested: None,
+            answered: false,
+            busy: HashSet::new(),
+            _task: None,
+        }
+    }
 }
 
 pub struct EnvironmentsPanel {
@@ -225,15 +266,18 @@ pub struct EnvironmentsPanel {
     widened: bool,
     expansion: HashMap<String, bool>,
     pub(super) pods: HashMap<String, ContextPods>,
+    pub(super) ports: HashMap<String, HostPorts>,
+    /// Every forward of every connection, as the backend publishes them.
+    pub(super) forwards: Vec<ForwardInfo>,
     menu: Option<OpenMenu>,
     dialogs: DialogQueue,
     topology: Option<(Entity<TopologyDialog>, Subscription)>,
     /// Remembered per host: the user each SSH to a guest last logged in as.
     last_users: HashMap<String, String>,
-    drag: Option<WidthDrag>,
     now: u64,
     _subscriptions: Vec<Subscription>,
     _clock: Task<()>,
+    _forwards: Task<()>,
 }
 
 impl EventEmitter<EnvironmentsPanelEvent> for EnvironmentsPanel {}
@@ -258,6 +302,26 @@ impl EnvironmentsPanel {
                 }
             }),
         ];
+        let watch = hub.read(cx).backend().map(Backend::subscribe_forwards);
+        let forwards = cx.spawn(async move |this, cx| {
+            let Some(mut watch) = watch else {
+                return;
+            };
+            loop {
+                let forwards = watch.borrow_and_update().clone();
+                let alive = this
+                    .update(cx, |this, cx| {
+                        if this.forwards != forwards {
+                            this.forwards = forwards;
+                            cx.notify();
+                        }
+                    })
+                    .is_ok();
+                if !alive || watch.changed().await.is_err() {
+                    return;
+                }
+            }
+        });
         let clock = cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
@@ -282,14 +346,16 @@ impl EnvironmentsPanel {
             widened: false,
             expansion: HashMap::new(),
             pods: HashMap::new(),
+            ports: HashMap::new(),
+            forwards: Vec::new(),
             menu: None,
             dialogs: DialogQueue::new(),
             topology: None,
             last_users: HashMap::new(),
-            drag: None,
             now: now_ms(),
             _subscriptions: subscriptions,
             _clock: clock,
+            _forwards: forwards,
         }
     }
 
@@ -297,6 +363,12 @@ impl EnvironmentsPanel {
     /// open the way their kind suggests (`useExpansion`).
     pub(super) fn is_open(&self, key: &str, fallback: bool) -> bool {
         self.expansion.get(key).copied().unwrap_or(fallback)
+    }
+
+    /// Open or fold one line by its key, such as `<host key>/ports`.
+    pub fn set_open(&mut self, key: &str, open: bool, cx: &mut Context<Self>) {
+        self.expansion.insert(key.to_string(), open);
+        cx.notify();
     }
 
     fn toggle(&mut self, key: &str, fallback: bool, cx: &mut Context<Self>) {
@@ -442,7 +514,9 @@ impl EnvironmentsPanel {
             }
             PanelAction::Vnc { host, uri, domain } => {
                 let source = self.source_task(&host, cx);
-                let backend = self.hub.read(cx).backend().clone();
+                let Some(backend) = self.hub.read(cx).backend().cloned() else {
+                    return;
+                };
                 cx.spawn(async move |this, cx| {
                     let result = match source.await {
                         Ok(Some(source)) => backend
@@ -479,6 +553,21 @@ impl EnvironmentsPanel {
                 port,
                 scheme,
             } => self.open_port(host, address, port, scheme, cx),
+            PanelAction::ForwardPort { host, port, open } => {
+                self.forward_port(host, port, open, cx)
+            }
+            PanelAction::StopForward(id) => {
+                let Some(backend) = self.hub.read(cx).backend().cloned() else {
+                    return;
+                };
+                cx.spawn(async move |_, cx| {
+                    if let Err(error) = backend.stop_forward(&id).await {
+                        cx.update(|cx| show_error_toast(error.message, cx));
+                    }
+                })
+                .detach();
+            }
+            PanelAction::OpenUrl(url) => cx.open_url(&url),
             PanelAction::Copy(text) => {
                 cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
                 show_toast(Status::Success, format!("Copied \"{text}\""), cx);
@@ -537,6 +626,11 @@ impl EnvironmentsPanel {
             PanelAction::ReloadPods(key) => {
                 if let Some(pods) = self.pods.get_mut(&key) {
                     pods.generation += 1;
+                }
+            }
+            PanelAction::ReloadPorts(key) => {
+                if let Some(ports) = self.ports.get_mut(&key) {
+                    ports.generation += 1;
                 }
             }
             PanelAction::Namespace(key, namespace) => {
@@ -604,7 +698,9 @@ impl EnvironmentsPanel {
         cx: &mut Context<Self>,
     ) -> Task<Option<Vec<String>>> {
         let source = self.source_task(host, cx);
-        let backend = self.hub.read(cx).backend().clone();
+        let Some(backend) = self.hub.read(cx).backend().cloned() else {
+            return Task::ready(None);
+        };
         let label = host.label.clone();
         cx.spawn(async move |_, cx| {
             let result = match source.await {
@@ -657,7 +753,9 @@ impl EnvironmentsPanel {
                 cx,
             )
         });
-        let backend = self.hub.read(cx).backend().clone();
+        let Some(backend) = self.hub.read(cx).backend().cloned() else {
+            return;
+        };
         cx.spawn(async move |this, cx| {
             if let Some(asked) = asked
                 && !asked.await.confirmed
@@ -710,7 +808,9 @@ impl EnvironmentsPanel {
             return;
         }
         let source = self.source_task(&host, cx);
-        let backend = self.hub.read(cx).backend().clone();
+        let Some(backend) = self.hub.read(cx).backend().cloned() else {
+            return;
+        };
         cx.spawn(async move |_, cx| {
             let result = match source.await {
                 Ok(Some(EnvironmentSource::Ssh { conn_id })) => backend
@@ -719,6 +819,7 @@ impl EnvironmentsPanel {
                         muxus_core::environments::EnvironmentPortRequest {
                             host: super::sessions::loopback_for(address.as_deref()),
                             port,
+                            same_port: None,
                         },
                     )
                     .await
@@ -731,6 +832,63 @@ impl EnvironmentsPanel {
                 Err(message) => {
                     show_error_toast(format!("Could not open port {port}: {message}"), cx)
                 }
+            });
+        })
+        .detach();
+    }
+
+    /// Forward a port an SSH host listens on to this computer, on the same port number when
+    /// that is free here; a forward that already carries the port is reused
+    /// (`forwardHostPort`). Opens it in the browser afterwards when `open` names a scheme.
+    fn forward_port(
+        &mut self,
+        host: EnvironmentHost,
+        port: ListeningPort,
+        open: Option<&'static str>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(backend) = self.hub.read(cx).backend().cloned() else {
+            return;
+        };
+        let key = host.key.clone();
+        if let Some(ports) = self.ports.get_mut(&key)
+            && !ports.busy.insert(port.port)
+        {
+            return;
+        }
+        let source = self.source_task(&host, cx);
+        cx.spawn(async move |this, cx| {
+            let number = port.port;
+            let result = match source.await {
+                Ok(Some(EnvironmentSource::Ssh { conn_id })) => backend
+                    .environment_port(
+                        &conn_id,
+                        muxus_core::environments::EnvironmentPortRequest {
+                            host: listening_port_target(&port),
+                            port: number,
+                            same_port: Some(true),
+                        },
+                    )
+                    .await
+                    .map_err(|error| error.message),
+                Ok(_) => Err(format!("{} is not connected", host.label)),
+                Err(message) => Err(message),
+            };
+            let _ = this.update(cx, |this, cx| {
+                if let Some(ports) = this.ports.get_mut(&key) {
+                    ports.busy.remove(&number);
+                }
+                match result {
+                    Ok(forward) => {
+                        if let Some(scheme) = open {
+                            cx.open_url(&forwarded_port_url(scheme, forward.local_port));
+                        }
+                    }
+                    Err(message) => {
+                        show_error_toast(format!("Could not forward port {number}: {message}"), cx)
+                    }
+                }
+                cx.notify();
             });
         })
         .detach();
@@ -793,7 +951,9 @@ impl EnvironmentsPanel {
         cx: &mut Context<Self>,
     ) {
         let source = self.source_task(&host, cx);
-        let backend = self.hub.read(cx).backend().clone();
+        let Some(backend) = self.hub.read(cx).backend().cloned() else {
+            return;
+        };
         let dialog = cx.new(|cx| TopologyDialog::new(host, lab, source, backend, window, cx));
         let subscription = cx.subscribe_in(
             &dialog,
@@ -882,143 +1042,9 @@ impl EnvironmentsPanel {
         }
     }
 
-    fn close(&mut self, cx: &mut Context<Self>) {
-        self.hub
-            .update(cx, |hub, cx| hub.set_panel(PanelScope::Closed, cx));
-    }
-
-    fn panel_width(&self, window: &Window, cx: &App) -> f32 {
-        let container = muxus_ui::zoom::unzoom(window.viewport_size().width);
-        if self.widened {
-            // Expanded, it takes what the sidebar and a usable workspace leave.
-            return (container - WIDENED_RESERVE)
-                .min(container * 0.75)
-                .max(MIN_ENVIRONMENTS_PANEL_WIDTH as f32);
-        }
-        if let Some(drag) = &self.drag {
-            return drag.width;
-        }
-        let stored = SettingsPrefs::global(cx)
-            .map(|prefs| prefs.read(cx).prefs().environments_panel_width)
-            .unwrap_or(DEFAULT_ENVIRONMENTS_PANEL_WIDTH);
-        clamp_environments_panel_width(stored, container as f64) as f32
-    }
-
-    fn sidebar_on_right(cx: &App) -> bool {
-        SettingsPrefs::global(cx)
-            .is_some_and(|prefs| prefs.read(cx).prefs().sidebar_position == SidebarPosition::Right)
-    }
-
-    /// The edge grip: the panel sits between the sidebar and the panes and grows toward the
-    /// panes (`PanelResizeHandle`).
-    fn render_grip(
-        &self,
-        width: f32,
-        on_right: bool,
-        theme: &Theme,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let group: SharedString = "environments-resize".into();
-        let dragging = self.drag.is_some();
-        let line = div()
-            .absolute()
-            .top_0()
-            .bottom_0()
-            .left(px(2.5))
-            .w(px(3.))
-            .bg(theme.palette.primary.main);
-        let grip = div()
-            .id("environments-resize")
-            .group(group.clone())
-            .absolute()
-            .top_0()
-            .bottom_0()
-            .w(px(8.))
-            .cursor(CursorStyle::ResizeLeftRight)
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                    cx.stop_propagation();
-                    if event.click_count == 2 {
-                        let default = DEFAULT_ENVIRONMENTS_PANEL_WIDTH;
-                        if let Some(prefs) = SettingsPrefs::global(cx) {
-                            prefs.update(cx, |prefs, cx| {
-                                prefs.update(cx, |state| state.environments_panel_width = default)
-                            });
-                        }
-                    } else {
-                        this.drag = Some(WidthDrag {
-                            start_x: muxus_ui::zoom::unzoom(event.position.x),
-                            start_width: width,
-                            width,
-                        });
-                    }
-                    cx.notify();
-                }),
-            )
-            .child(if dragging {
-                line
-            } else {
-                line.invisible().group_hover(group, |s| s.visible())
-            });
-        if on_right {
-            grip.left(px(-4.)).into_any_element()
-        } else {
-            grip.right(px(-4.)).into_any_element()
-        }
-    }
-
-    /// While resizing, follow the pointer anywhere in the window.
-    fn render_drag_tracker(&self, on_right: bool, cx: &mut Context<Self>) -> Option<AnyElement> {
-        self.drag.as_ref()?;
-        let entity = cx.entity().downgrade();
-        Some(
-            canvas(
-                |_, _, _| (),
-                move |_, _, window, _| {
-                    let moving = entity.clone();
-                    window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
-                        if !phase.bubble() {
-                            return;
-                        }
-                        let _ = moving.update(cx, |this, cx| {
-                            let container = muxus_ui::zoom::unzoom(window.viewport_size().width);
-                            if let Some(drag) = &mut this.drag {
-                                let delta = muxus_ui::zoom::unzoom(event.position.x) - drag.start_x;
-                                let direction = if on_right { -1. } else { 1. };
-                                drag.width = clamp_environments_panel_width(
-                                    (drag.start_width + delta * direction) as f64,
-                                    container as f64,
-                                ) as f32;
-                                cx.notify();
-                            }
-                        });
-                    });
-                    let ending = entity.clone();
-                    window.on_mouse_event(move |_: &MouseUpEvent, phase, _, cx| {
-                        if !phase.bubble() {
-                            return;
-                        }
-                        let _ = ending.update(cx, |this, cx| {
-                            if let Some(drag) = this.drag.take() {
-                                let width = f64::from(drag.width);
-                                if let Some(prefs) = SettingsPrefs::global(cx) {
-                                    prefs.update(cx, |prefs, cx| {
-                                        prefs.update(cx, |state| {
-                                            state.environments_panel_width = width
-                                        })
-                                    });
-                                }
-                                cx.notify();
-                            }
-                        });
-                    });
-                },
-            )
-            .absolute()
-            .size_0()
-            .into_any_element(),
-        )
+    /// Widened to take what a usable workspace leaves (the sidebar sizes the panel).
+    pub fn widened(&self) -> bool {
+        self.widened
     }
 
     fn render_menu(&self, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -1069,50 +1095,43 @@ impl EnvironmentsPanel {
     ) -> AnyElement {
         let p = theme.palette;
         let entity = cx.entity().downgrade();
-        let mut title = div().flex_1().min_w_0().child(
-            label(
-                scoped
-                    .map(|entry| entry.host.label.clone())
-                    .unwrap_or_else(|| "Containers & VMs".into()),
-            )
-            .variant(theme.typography.subtitle2)
-            .weight(weight::BOLD)
-            .color(p.text.primary),
-        );
-        if scoped.is_some() {
-            let hub = self.hub.clone();
-            title = title.child(
-                div()
-                    .id("environments-all-hosts")
-                    .cursor_pointer()
-                    .child(
-                        label("All hosts")
-                            .size(11.)
-                            .line_height(13.)
-                            .color(p.primary.main),
-                    )
-                    .on_click(move |_, _, cx| {
-                        hub.update(cx, |hub, cx| hub.set_panel(PanelScope::All, cx));
-                    }),
-            );
-        }
+        let mut header = match scoped {
+            Some(entry) => {
+                let hub = self.hub.clone();
+                let subtitle2 = theme.typography.subtitle2;
+                PanelHeader::new("ViewInArOutlined", entry.host.label.clone()).title_element(
+                    div()
+                        .child(
+                            label(entry.host.label.clone())
+                                .variant(subtitle2)
+                                .line_height(subtitle2.size * 1.25)
+                                .color(p.text.primary),
+                        )
+                        .child(
+                            div()
+                                .id("environments-all-hosts")
+                                .cursor_pointer()
+                                .child(
+                                    label("All hosts")
+                                        .size(11.)
+                                        .line_height(11. * 1.1)
+                                        .weight(weight::EMPHASIS)
+                                        .color(p.primary.main),
+                                )
+                                .on_click(move |_, _, cx| {
+                                    hub.update(cx, |hub, cx| hub.set_panel(PanelScope::All, cx));
+                                }),
+                        ),
+                )
+            }
+            None => PanelHeader::new("ViewInArOutlined", "Containers & VMs"),
+        };
         let refresh_hosts: Vec<EnvironmentHost> =
             hosts.iter().map(|entry| entry.host.clone()).collect();
         let hub = self.hub.clone();
-        let (widen, close) = (entity.clone(), entity);
-        div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(Theme::spacing(1.))
-            // As tall as the tab strip beside it, so their bottom lines meet.
-            .h(px(layout::TAB_STRIP_HEIGHT))
-            .px(Theme::spacing(1.5))
-            .border_b_1()
-            .border_color(p.divider)
-            .child(icon("ViewInArOutlined", SMALL, p.primary.main))
-            .child(title)
-            .child(
+        let widen = entity;
+        header = header
+            .child(header_action(
                 IconButton::new("environments-refresh", "RefreshOutlined")
                     .tooltip(match scoped {
                         Some(entry) => format!("Read {} again", entry.host.label),
@@ -1126,8 +1145,8 @@ impl EnvironmentsPanel {
                             }
                         });
                     }),
-            )
-            .child(
+            ))
+            .child(header_action(
                 IconButton::new(
                     "environments-widen",
                     if self.widened {
@@ -1147,15 +1166,8 @@ impl EnvironmentsPanel {
                         cx.notify();
                     });
                 }),
-            )
-            .child(
-                IconButton::new("environments-close", "Close")
-                    .tooltip("Close containers and VMs panel")
-                    .on_click(move |_, _, cx| {
-                        let _ = close.update(cx, |this, cx| this.close(cx));
-                    }),
-            )
-            .into_any_element()
+            ));
+        header.into_any_element()
     }
 
     fn render_filter(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
@@ -1168,12 +1180,12 @@ impl EnvironmentsPanel {
             .gap(Theme::spacing(1.))
             .px(Theme::spacing(1.5))
             .py(Theme::spacing(1.))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .child(search_field(&self.filter_input, 32., None, cx)),
-            )
+            .child(div().flex_1().min_w_0().child(search_field(
+                &self.filter_input,
+                PANEL_FIELD_HEIGHT,
+                None,
+                cx,
+            )))
             .child(
                 div()
                     .id("environments-stopped")
@@ -1199,6 +1211,7 @@ impl EnvironmentsPanel {
         &mut self,
         entry: &HostEnvironmentsEntry,
         scoped: bool,
+        chosen: &HashMap<String, String>,
         theme: &Theme,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1234,12 +1247,13 @@ impl EnvironmentsPanel {
             }
             EnvironmentStatus::Error => super::tree::small_text("failed", theme).into_any_element(),
         };
+        let host_icon_name = match &host.profile {
+            _ if local => Cow::Borrowed("ComputerOutlined"),
+            Some(profile) => session_host_icon_name(&SessionProfile::Ssh(profile.clone()), chosen),
+            None => Cow::Borrowed("DnsOutlined"),
+        };
         let host_icon = icon(
-            if local {
-                "ComputerOutlined"
-            } else {
-                "DnsOutlined"
-            },
+            &host_icon_name,
             17.,
             host.color
                 .as_deref()
@@ -1393,6 +1407,12 @@ impl EnvironmentsPanel {
             };
             card = card.children(section);
         }
+        // Any host that runs commands has ports worth a look, with or without containers.
+        if entry.status == EnvironmentStatus::Ready
+            || (entry.status == EnvironmentStatus::Loading && entry.sampled_at.is_some())
+        {
+            card = card.children(self.ports_section(entry, theme, cx));
+        }
         card.into_any_element()
     }
 
@@ -1436,8 +1456,6 @@ impl Render for EnvironmentsPanel {
                 })
                 .collect(),
         };
-        let on_right = Self::sidebar_on_right(cx);
-        let width = self.panel_width(window, cx);
         let header = self.render_header(scoped_entry.as_ref(), &hosts, &theme, cx);
         let filter = self.render_filter(&theme, cx);
         let mut tree = div()
@@ -1460,35 +1478,30 @@ impl Render for EnvironmentsPanel {
             );
         }
         let scoped = scope.host_key().is_some();
+        let chosen = {
+            let hub = self.hub.read(cx);
+            chosen_host_icons(hub.ssh_hosts(), hub.saved_profiles())
+        };
         for entry in &hosts {
-            let card = self.render_host(entry, scoped, &theme, window, cx);
+            let card = self.render_host(entry, scoped, &chosen, &theme, window, cx);
             tree = tree.child(card);
         }
         let menu = self.render_menu(&theme, cx);
         let dialogs = self
             .dialogs
             .render(|this: &mut Self| &mut this.dialogs, window, cx);
-        let grip = (!self.widened).then(|| self.render_grip(width, on_right, &theme, cx));
-        let tracker = self.render_drag_tracker(on_right, cx);
         div()
             .id("environments-panel")
             .relative()
-            .w(px(width))
-            .min_w(px(MIN_ENVIRONMENTS_PANEL_WIDTH as f32))
-            .flex_none()
-            .h_full()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
             .flex()
             .flex_col()
-            .bg(p.sidebar)
-            .border_l_1()
-            .border_r_1()
-            .border_color(p.divider)
             .font_family(fonts::UI)
             .child(header)
             .child(filter)
             .child(tree)
-            .children(grip)
-            .children(tracker)
             .children(menu)
             .children(
                 self.topology

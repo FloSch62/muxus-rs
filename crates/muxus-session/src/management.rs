@@ -79,6 +79,15 @@ impl Backend {
         })
     }
 
+    /// `GET /api/management/requests/all`: every saved request of every host and
+    /// protocol, as a backup needs them.
+    pub fn all_management_requests(
+        &self,
+    ) -> impl Future<Output = ApiResult<Vec<SavedManagementRequest>>> + Send + 'static {
+        let database = self.database().clone();
+        self.blocking(move |_| Ok(database.list_all_management_requests()?))
+    }
+
     /// `PUT /api/management/requests`: create or replace a saved request
     /// (`{ id?, protocol, profileId?, name, request }`).
     pub fn save_management_request(

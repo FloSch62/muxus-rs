@@ -3,7 +3,7 @@
 // resolve), with a scratch HOME:
 //   HOME=$(mktemp -d) ./node_modules/.bin/tsx <this file> <scratch dir>
 // then copy <scratch dir>/fixture/ to ts-root/. MUXUS_TS points at the
-// TypeScript checkout (default: a `muxus` directory beside `muxus-rs`).
+// TypeScript checkout (default: a `muxus` directory beside this repository).
 import { mkdirSync, readFileSync, rmSync, writeFileSync, readdirSync, cpSync } from 'node:fs';
 import path from 'node:path';
 import { zstdCompressSync } from 'node:zlib';

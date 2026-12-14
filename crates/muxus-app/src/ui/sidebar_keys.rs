@@ -56,6 +56,10 @@ impl SessionSidebar {
             .as_ref()
             .and_then(|key| self.rows.iter().position(|row| &row.key == key))
             .unwrap_or(0);
+        if keystroke.key == "backspace" && !command && !modifiers.alt && self.scope_up(cx) {
+            cx.stop_propagation();
+            return;
+        }
         if command && !modifiers.alt && !modifiers.shift && keystroke.key == "a" {
             self.anchor = None;
             self.selection = visible_host_keys(&self.rows);
@@ -209,10 +213,10 @@ impl SessionSidebar {
     }
 
     /// Alt+Arrow: a host swaps with its neighbour among its siblings, a folder with
-    /// the folder next to it. Only against the full, unfiltered list; whether the
-    /// row took the key.
+    /// the folder next to it. Only against the full, unfiltered list, and only in
+    /// the tree, which alone shows the siblings; whether the row took the key.
     fn move_row(&mut self, index: usize, delta: isize, cx: &mut Context<Self>) -> bool {
-        if !self.reorder_enabled() {
+        if !self.reorder_enabled() || self.flat() {
             return false;
         }
         let Some(row) = self.rows.get(index) else {

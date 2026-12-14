@@ -1,7 +1,9 @@
 //! RDP and VNC sections (`RemoteDesktopHostEditorContent.tsx`) and the SSH
 //! gateway picker they share with the management editor (`SshGatewayField.tsx`).
 
+use crate::features::host_icons::HostIconPicker;
 use crate::features::password_managers::field::password_entry_field;
+use crate::model::profile_kind_of;
 use muxus_core::js::js_trim;
 use std::rc::Rc;
 
@@ -255,6 +257,21 @@ impl HostEditor {
                 });
             }),
         ));
+        let entity = cx.entity().downgrade();
+        col = col.child(
+            HostIconPicker::new(
+                "desktop-icon",
+                self.desktop.icon.as_deref(),
+                move |icon, _, cx| {
+                    let _ = entity.update(cx, |this, cx| {
+                        this.desktop.icon = icon;
+                        this.changed(cx);
+                    });
+                },
+            )
+            .kind(profile_kind_of(self.kind))
+            .color(self.desktop.color.as_deref()),
+        );
         if !rdp && self.desktop.ssh_gateway.is_none() {
             col = col.child(Alert::new(
                 Status::Warning,

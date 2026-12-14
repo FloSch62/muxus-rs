@@ -1,6 +1,6 @@
 //! Serializing the buffer: the replayable ANSI form persisted as a scrollback snapshot, and the
-//! HTML export. Adapted from xterm.js's `SerializeAddon` (MIT), so snapshots written by Muxus and
-//! Muxus-rs replay the same way in both.
+//! HTML export. Adapted from xterm.js's `SerializeAddon` (MIT), so snapshots written by Electron
+//! Muxus and this app replay the same way in both.
 
 use crate::buffer::TextBuffer;
 use crate::style::{CellColor, CellStyle, StyledCell, UnderlineStyle};

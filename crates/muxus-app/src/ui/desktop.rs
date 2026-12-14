@@ -58,12 +58,8 @@ impl AppShell {
                 profile,
                 title,
                 color,
-                transfer,
             } => {
                 let id = self.tabs.open(*profile, title);
-                if let Some(transfer) = transfer {
-                    self.transfers.insert(id.clone(), transfer);
-                }
                 if color.is_some() {
                     self.tabs.update(
                         &id,
@@ -74,6 +70,16 @@ impl AppShell {
                     );
                 }
                 self.tabs_changed(cx);
+            }
+            // `receiveTabTransfer` into the active pane: the session has to wait in
+            // `transfers` before the window first renders, which starts the tab's terminal.
+            crate::ui::MainWindowLaunch::Transfer { tab, transfer } => {
+                let id = tab.id.clone();
+                if self.adopt_tab(*tab, transfer.is_some(), None, cx)
+                    && let Some(transfer) = transfer
+                {
+                    self.transfers.insert(id, transfer);
+                }
             }
             // The workspace runtime restores or creates it (its initial selection).
             crate::ui::MainWindowLaunch::Workspace { name, .. } => self.workspace_name = name,

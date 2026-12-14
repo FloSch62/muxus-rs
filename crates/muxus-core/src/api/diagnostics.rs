@@ -38,6 +38,28 @@ pub struct DiskStats {
     pub available_bytes: u64,
 }
 
+/// Bytes read and written since boot, summed over the whole disks (Linux).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiskIoStats {
+    pub read_bytes: u64,
+    pub written_bytes: u64,
+}
+
+/// One NVIDIA card, as nvidia-smi reports it.
+#[skip_serializing_none]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostGpuSample {
+    pub index: u32,
+    pub name: Option<String>,
+    /// Share of the last sample period the card was busy, 0–1.
+    pub utilization: Option<f64>,
+    pub memory_used_bytes: Option<u64>,
+    pub memory_total_bytes: Option<u64>,
+    pub temperature_celsius: Option<f64>,
+}
+
 /// One reading of a host's counters for the status bar. Every field is
 /// optional: a host reports what its platform exposes. Rates (CPU busy
 /// share, network throughput) come from the difference between two readings.
@@ -60,6 +82,8 @@ pub struct HostStatsSample {
     /// One user name per login session, as `who` lists them.
     pub users: Option<Vec<String>>,
     pub disk: Option<DiskStats>,
+    pub disk_io: Option<DiskIoStats>,
+    pub gpus: Option<Vec<HostGpuSample>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

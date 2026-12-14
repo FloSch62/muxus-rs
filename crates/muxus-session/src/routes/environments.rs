@@ -16,8 +16,8 @@ use muxus_core::environments::{
     EnvironmentAddressesResponse, EnvironmentPortRequest, EnvironmentPortResponse,
     EnvironmentsResponse, KUBE_CONTEXT_PATTERN, KUBE_NAME_PATTERN, KubernetesNamespacesResponse,
     KubernetesPodsResponse, LIBVIRT_DOMAIN_PATTERN, LibvirtDisplayResponse, LibvirtUri,
-    PROXMOX_MAX_VMID, PROXMOX_MIN_VMID, ProxmoxGuestType, is_kube_context, is_kube_name,
-    is_libvirt_domain,
+    ListeningPortsResponse, PROXMOX_MAX_VMID, PROXMOX_MIN_VMID, ProxmoxGuestType, is_kube_context,
+    is_kube_name, is_libvirt_domain,
 };
 use muxus_core::validate::Validate;
 use muxus_ssh::connection::ConnectionLeaseOwner;
@@ -30,6 +30,7 @@ use crate::environments::discovery::{
     containerlab_topology, discover_environments, kubernetes_namespaces, kubernetes_pods,
     libvirt_addresses, libvirt_display, proxmox_addresses, run_environment_action,
 };
+use crate::environments::ports::listening_ports;
 use crate::environments::probe::{
     ProbeRunner, local_probe_runner, remote_probe_runner, script_probe_runner,
 };
@@ -121,6 +122,16 @@ fn check_domain(domain: &str) -> ApiResult<()> {
     } else {
         Err(pattern_error("domain", LIBVIRT_DOMAIN_PATTERN))
     }
+}
+
+/// Ports below this need privileges to listen on.
+const FIRST_UNPRIVILEGED_PORT: u16 = 1024;
+
+/// Whether nothing listens on a loopback port yet.
+async fn local_port_free(port: u16) -> bool {
+    tokio::net::TcpListener::bind(("127.0.0.1", port))
+        .await
+        .is_ok()
 }
 
 /// A free loopback port for a new listener.
@@ -288,6 +299,18 @@ impl Backend {
         .await
     }
 
+    /// `GET …/ports`: the TCP ports the host listens on, with the program behind each where
+    /// the host tells.
+    pub async fn environment_listening_ports(
+        &self,
+        source: EnvironmentSource,
+    ) -> ApiResult<ListeningPortsResponse> {
+        self.with_environment_runner(source, move |run| async move {
+            listening_ports(&run).await.map_err(ApiError::internal)
+        })
+        .await
+    }
+
     /// `POST …/actions`: a power or lifecycle action.
     pub async fn environment_action(
         &self,
@@ -304,7 +327,8 @@ impl Backend {
 
     /// `POST /api/environments/ssh/:connId/ports`: open a port on the far side of an SSH host
     /// on this computer (a published container port, a hypervisor's web interface, a guest's
-    /// service). An existing forward to the same place is reused.
+    /// service). An existing forward to the same place is reused. `same_port` listens on the
+    /// port's own number here when that is free and needs no privileges.
     pub async fn environment_port(
         &self,
         conn_id: &str,
@@ -336,18 +360,34 @@ impl Backend {
                     local_port: existing.bind_port,
                 });
             }
-            let bind_port = free_local_port().await?;
+            let forward = |bind_port: u16| ForwardRequest {
+                conn_id: conn_id.clone(),
+                kind: ForwardType::Local,
+                bind_port,
+                target_host: Some(request.host.clone()),
+                target_port: Some(request.port),
+                tunnel_id: None,
+                independent: None,
+            };
+            if request.same_port == Some(true)
+                && request.port >= FIRST_UNPRIVILEGED_PORT
+                && local_port_free(request.port).await
+            {
+                match shared.forwards.start(forward(request.port)).await {
+                    Ok(info) => {
+                        return Ok(EnvironmentPortResponse {
+                            forward_id: info.id,
+                            local_port: info.bind_port,
+                        });
+                    }
+                    // Someone took the number meanwhile: any free one will do.
+                    Err(problem) if problem.status == 400 => {}
+                    Err(problem) => return Err(problem.into()),
+                }
+            }
             let info = shared
                 .forwards
-                .start(ForwardRequest {
-                    conn_id,
-                    kind: ForwardType::Local,
-                    bind_port,
-                    target_host: Some(request.host),
-                    target_port: Some(request.port),
-                    tunnel_id: None,
-                    independent: None,
-                })
+                .start(forward(free_local_port().await?))
                 .await?;
             Ok(EnvironmentPortResponse {
                 forward_id: info.id,

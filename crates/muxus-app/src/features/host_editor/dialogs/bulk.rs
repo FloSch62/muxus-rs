@@ -41,6 +41,7 @@ use crate::features::host_editor::widgets::shell::{
     DIALOG_MD, SectionTab, ShellProps, editor_shell,
 };
 use crate::features::host_editor::widgets::visuals::host_color_picker;
+use crate::features::host_icons::HostIconPicker;
 use crate::hosts::managed::{ManagedHost, managed_host_display_name, managed_host_key};
 use muxus_ui::widgets::Alert;
 use muxus_ui::widgets::Button;
@@ -77,9 +78,13 @@ const SECTIONS: [(Section, &str, &str, &str, &[BulkHostField]); 6] = [
     (
         Section::Organize,
         "organize",
-        "Folder & color",
+        "Folder, color & icon",
         "FolderOutlined",
-        &[BulkHostField::Group, BulkHostField::Color],
+        &[
+            BulkHostField::Group,
+            BulkHostField::Color,
+            BulkHostField::Icon,
+        ],
     ),
     (
         Section::Connection,
@@ -539,6 +544,12 @@ impl BulkEditDialog {
                     &self.changes.color,
                     &plan,
                 );
+                let host_icon = self.field(
+                    BulkHostField::Icon,
+                    &summary.icon,
+                    &self.changes.icon,
+                    &plan,
+                );
                 let known = self.data.known_folders();
                 let folder = form::folder_field(
                     self,
@@ -581,10 +592,27 @@ impl BulkEditDialog {
                         });
                     }),
                 );
+                let entity = cx.entity().downgrade();
+                let icon_picker = HostIconPicker::new(
+                    "bulk-icon",
+                    host_icon.value.as_ref().and_then(Option::as_deref),
+                    move |value, _, cx| {
+                        let _ = entity.update(cx, |this, cx| {
+                            this.set(BulkHostField::Icon, value, |s| &s.icon, |c| &mut c.icon, cx)
+                        });
+                    },
+                )
+                .mixed(host_icon.mixed)
+                .color(if color.mixed {
+                    None
+                } else {
+                    color.value.as_ref().and_then(Option::as_deref)
+                });
                 col()
-                    .child(intro(&theme, "Folder & color", "Display name, folder and color are local to Muxus — they never touch your ssh config."))
+                    .child(intro(&theme, "Folder, color & icon", "Folder, color and icon are local to Muxus — they never touch your ssh config."))
                     .child(div().child(folder).children(self.status(&theme, BulkHostField::Group, &group, true, None, false, cx)))
                     .child(div().child(picker).children(self.status(&theme, BulkHostField::Color, &color, false, None, false, cx)))
+                    .child(div().child(icon_picker).children(self.status(&theme, BulkHostField::Icon, &host_icon, false, None, false, cx)))
                     .into_any_element()
             }
             Section::Connection => {

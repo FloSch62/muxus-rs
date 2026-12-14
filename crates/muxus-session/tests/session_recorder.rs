@@ -446,7 +446,7 @@ fn applies_cursor_and_erase_operations() {
     // Absurd cursor moves are clamped instead of allocating without end.
     let mut huge = TerminalTextNormalizer::default();
     let committed = huge.write(b"x\x1b[999999999999B", now);
-    assert_eq!(committed.matches('\n').count(), 1_023 - 4);
+    assert_eq!(committed.matches('\n').count(), 4_096 - 4);
     assert_eq!(huge.finish(), "");
 }
 
@@ -456,12 +456,12 @@ fn repeated_huge_cursor_moves_stay_within_one_screen() {
     // Moving down again and again within one write stops at the screen edge.
     let mut down = TerminalTextNormalizer::default();
     let committed = down.write("\x1b[65535B".repeat(100).as_bytes(), now);
-    assert_eq!(committed.matches('\n').count(), 1_023 - 4);
+    assert_eq!(committed.matches('\n').count(), 4_096 - 4);
     // So does moving right before every character.
     let mut right = TerminalTextNormalizer::default();
     right.write("\x1b[65535Cx".repeat(100).as_bytes(), now);
     let line = right.finish();
-    assert_eq!(line.chars().count(), 1_024 + 99);
+    assert_eq!(line.chars().count(), 4_096 + 100);
     assert_eq!(line.trim_start(), "x".repeat(100));
     // Inserted blanks push text off the screen edge instead of widening the
     // line.
@@ -469,6 +469,112 @@ fn repeated_huge_cursor_moves_stay_within_one_screen() {
     insert.write("ab\x1b[1G\x1b[65535@".repeat(100).as_bytes(), now);
     insert.write(b"cd", now);
     assert_eq!(insert.finish(), "cd");
+}
+
+#[test]
+fn keeps_the_cursor_within_reach_of_a_screen_whatever_count_the_host_sends() {
+    let now = "2026-01-01T00:00:00.000Z";
+    for sequence in [
+        "\x1b[1000000@",
+        "\x1b[1000000C",
+        "\x1b[1000000B",
+        "\x1b[1000000;1000000H",
+    ] {
+        let mut normalizer = TerminalTextNormalizer::default();
+        let transcript =
+            normalizer.write(format!("a{sequence}b\r\n").as_bytes(), now) + &normalizer.finish();
+        assert!(transcript.len() < 10_000, "{sequence:?}");
+    }
+}
+
+/// The transcript of output read in these chunks, and where its timed lines start.
+fn normalized(chunks: &[&[u8]]) -> (String, Vec<u64>) {
+    let mut normalizer = TerminalTextNormalizer::default();
+    let mut transcript = String::new();
+    let mut line_offsets = Vec::new();
+    let mut take = |normalizer: &mut TerminalTextNormalizer, text: String| {
+        let base = transcript.encode_utf16().count() as u64;
+        line_offsets.extend(
+            normalizer
+                .take_line_timestamps()
+                .iter()
+                .map(|stamp| base + stamp.offset),
+        );
+        transcript.push_str(&text);
+    };
+    for chunk in chunks {
+        let text = normalizer.write(chunk, "2026-09-24T10:00:00.000Z");
+        take(&mut normalizer, text);
+    }
+    let text = normalizer.finish();
+    take(&mut normalizer, text);
+    (transcript, line_offsets)
+}
+
+fn assert_same_however_split(output: &str) {
+    let bytes = output.as_bytes();
+    let whole = normalized(&[bytes]);
+    for cut in 1..bytes.len() {
+        assert_eq!(
+            normalized(&[&bytes[..cut], &bytes[cut..]]),
+            whole,
+            "{output:?} cut at {cut}"
+        );
+    }
+    let single: Vec<&[u8]> = bytes.chunks(1).collect();
+    assert_eq!(normalized(&single), whole, "{output:?} byte by byte");
+}
+
+#[test]
+fn copies_runs_of_text_over_past_and_between_other_characters_as_a_screen_would() {
+    for (output, transcript) in [
+        (
+            "\x1b]0;title\x07\x1b[1;31;40;4mred\x1b[0m plain\r\n",
+            "red plain\n",
+        ),
+        ("abcdef\rXY\r\n", "XYcdef\n"),
+        ("ab\x7fcd\ta\x1b[5Cb\r\n", "abcd    a     b\n"),
+        (
+            "naïve café — 日本語 🎉!\x1b[2D?\r\n",
+            "naïve café — 日本語 ?!\n",
+        ),
+        ("\x1bP1$r0m\x1b\\after dcs\x1b[2 q\r\n", "after dcs\n"),
+        ("12345\x1b[3D\x1b[P\x1b[@-\x1b[X\r\n", "12- 5\n"),
+        ("abc\x1b[2Gx\x1b[5`y\x1b[sz\x1b[u!\r\n", "axc y!\n"),
+        ("top\r\nbottom\x1b[A\rT\x1b[B\rB\r\n", "Top\nBottom\n"),
+        ("one\r\ntwo\x1b[F1\x1b[E2\r\n", "1ne\n2wo\n"),
+        ("ab\r\ncd\x1b[1;2HX\x1b[2dY\x1b[fZ", "ZX\ncdY"),
+        ("ab\r\ncd\x1b[A\x1b[Jx\r\n", "abx\n"),
+        ("prompt$   \r\n", "prompt$\n"),
+    ] {
+        assert_eq!(normalized(&[output.as_bytes()]).0, transcript, "{output:?}");
+        assert_same_however_split(output);
+    }
+}
+
+#[test]
+fn dates_a_line_by_the_last_text_written_to_it() {
+    let mut normalizer = TerminalTextNormalizer::default();
+    normalizer.write(b"ab", "2026-09-24T10:00:01.000Z");
+    normalizer.write(b"c", "2026-09-24T10:00:02.000Z");
+    normalizer.write(b"\r\n", "2026-09-24T10:00:03.000Z");
+    assert_eq!(normalizer.finish(), "abc\n");
+    assert_eq!(
+        normalizer.take_line_timestamps(),
+        vec![stamp(0, "2026-09-24T10:00:02.000Z")]
+    );
+}
+
+#[test]
+fn reads_output_the_same_however_it_is_split_into_chunks() {
+    for output in [
+        "one\r\n\x1b[31mred\x1b[0m \x1b]0;secret title\x07two\r\nthree",
+        "~          14:10:57\r\n❯ lll\r\x1b[K❯ ll\r\ntotal 271M\r\n%                 \r~          14:10:59\r\n❯ ppwd\r\x1b[K❯ pwd\r\n/home/flschwar\r\n",
+        "prompt> status\r\nloading 1%\r\x1b[2Kready\r\n✓",
+        "Downloading 10%\rDownloading 100%\r\n",
+    ] {
+        assert_same_however_split(output);
+    }
 }
 
 #[test]
@@ -511,5 +617,37 @@ async fn flushes_coalesced_output_after_a_quarter_second_inside_a_runtime() {
     tokio::time::sleep(std::time::Duration::from_millis(400)).await;
     // One coalesced batch, written without any further call.
     assert_eq!(output_events(), 1);
+    recorder.end(SessionEndStatus::Completed);
+}
+
+#[test]
+fn hands_history_a_batch_as_soon_as_256_kib_of_output_is_buffered() {
+    let history = MemoryHistory::new();
+    let recorder = recorder(
+        &history,
+        policy(true, false),
+        &ssh("production"),
+        None,
+        Arc::new(SystemClock),
+    );
+    let id = recorder.state().session_id.unwrap();
+    let output_bytes = || -> usize {
+        history
+            .session(&id)
+            .unwrap()
+            .events
+            .iter()
+            .filter(|event| event.direction == SessionLogDirection::Output)
+            .map(|event| event.raw.len())
+            .sum()
+    };
+    let chunk = vec![b'x'; 64 * 1024];
+    for _ in 0..3 {
+        recorder.output(&chunk);
+    }
+    assert_eq!(output_bytes(), 0);
+    // No timer runs outside a runtime: only the size bound hands the batch over.
+    recorder.output(&chunk);
+    assert_eq!(output_bytes(), 256 * 1024);
     recorder.end(SessionEndStatus::Completed);
 }

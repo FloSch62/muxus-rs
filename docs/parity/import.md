@@ -16,9 +16,10 @@ the TypeScript itself. To regenerate it (TypeScript checkout at `../muxus`):
 
 ```bash
 T=$(mktemp -d /tmp/mxi-XXXX)   # tsx needs a short socket path
+REPO=$PWD                      # run from the repository root
 cd ../muxus/server && TMPDIR=$T ./node_modules/.bin/tsx \
-  --tsconfig ../../muxus-rs/crates/muxus-import/tests/fixtures/generate/tsconfig.json \
-  ../../muxus-rs/crates/muxus-import/tests/fixtures/generate/gen.ts
+  --tsconfig "$REPO/crates/muxus-import/tests/fixtures/generate/tsconfig.json" \
+  "$REPO/crates/muxus-import/tests/fixtures/generate/gen.ts"
 ```
 
 ## Status

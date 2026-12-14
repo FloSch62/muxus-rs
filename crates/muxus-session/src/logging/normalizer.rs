@@ -4,15 +4,13 @@ use muxus_core::api::SessionLineTimestamp;
 
 use super::utf8::Utf8Stream;
 
-/// Cursor arithmetic guard: a CSI parameter beyond any real screen is
-/// clamped, so a hostile `ESC[999999999B` cannot allocate rows without end.
-const MAX_CSI_PARAM: i64 = 65_535;
+/// Cursor positions and counts are clamped well beyond any real screen, so a
+/// corrupt or hostile sequence cannot make the reconciler allocate gigabytes.
+const MAX_CURSOR: usize = 4096;
 
-/// How far past the text already there an escape sequence may move the
-/// cursor (or insert blanks). No real screen is this tall or wide, and it
-/// keeps a repeated `ESC[65535B`, or `ESC[65535C` before each character,
-/// from growing the rows without end within one write.
-const MAX_SCREEN_EXTENT: usize = 1024;
+/// The CSI finals that move the cursor or edit cells; SGR and the other
+/// sequences that move nothing skip parameter parsing.
+const CURSOR_CSI_FINALS: &str = "ABCDEFG`HfdJKP@Xsu";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum State {
@@ -106,71 +104,91 @@ impl TerminalTextNormalizer {
     }
 
     fn process(&mut self, decoded: &str) {
-        for ch in decoded.chars() {
-            let code = ch as u32;
-            match self.state {
-                State::Text => match ch {
-                    '\x1b' => self.state = State::Escape,
-                    '\r' => self.cursor_col = 0,
-                    '\n' => {
-                        let row = self.cursor_row;
-                        if self.row_time(row).is_none() {
-                            self.set_row_time(row);
-                        }
-                        self.cursor_row += 1;
-                        self.ensure_row(self.cursor_row);
+        let bytes = decoded.as_bytes();
+        let mut index = 0;
+        while index < bytes.len() {
+            if self.state == State::Text && is_printable_ascii(bytes[index]) {
+                let end = bytes[index..]
+                    .iter()
+                    .position(|&byte| !is_printable_ascii(byte))
+                    .map_or(bytes.len(), |length| index + length);
+                self.put_run(&decoded[index..end]);
+                index = end;
+                continue;
+            }
+            let ch = decoded[index..]
+                .chars()
+                .next()
+                .expect("index is on a char boundary");
+            index += ch.len_utf8();
+            self.process_char(ch);
+        }
+    }
+
+    fn process_char(&mut self, ch: char) {
+        let code = ch as u32;
+        match self.state {
+            State::Text => match ch {
+                '\x1b' => self.state = State::Escape,
+                '\r' => self.cursor_col = 0,
+                '\n' => {
+                    let row = self.cursor_row;
+                    if self.row_time(row).is_none() {
+                        self.set_row_time(row);
                     }
-                    '\x08' => self.cursor_col = self.cursor_col.saturating_sub(1),
-                    '\t' => {
-                        let spaces = 8 - (self.cursor_col % 8);
-                        for _ in 0..spaces {
-                            self.put(' ');
-                        }
-                    }
-                    _ if code >= 0x20 && code != 0x7f => self.put(ch),
-                    _ => {}
-                },
-                State::Escape => {
-                    if ch == '[' {
-                        self.csi.clear();
-                        self.state = State::Csi;
-                    } else if matches!(ch, ']' | 'P' | '_' | '^') {
-                        self.state = State::String;
-                    } else if (0x20..=0x2f).contains(&code) {
-                        self.state = State::EscapeIntermediate;
-                    } else {
-                        self.handle_escape(ch);
-                        self.state = State::Text;
+                    self.cursor_row += 1;
+                    self.ensure_row(self.cursor_row);
+                }
+                '\x08' => self.cursor_col = self.cursor_col.saturating_sub(1),
+                '\t' => {
+                    let spaces = 8 - (self.cursor_col % 8);
+                    for _ in 0..spaces {
+                        self.put(' ');
                     }
                 }
-                State::EscapeIntermediate => {
-                    if (0x30..=0x7e).contains(&code) {
-                        self.state = State::Text;
-                    }
+                _ if code >= 0x20 && code != 0x7f => self.put(ch),
+                _ => {}
+            },
+            State::Escape => {
+                if ch == '[' {
+                    self.csi.clear();
+                    self.state = State::Csi;
+                } else if matches!(ch, ']' | 'P' | '_' | '^') {
+                    self.state = State::String;
+                } else if (0x20..=0x2f).contains(&code) {
+                    self.state = State::EscapeIntermediate;
+                } else {
+                    self.handle_escape(ch);
+                    self.state = State::Text;
                 }
-                State::Csi => {
-                    if (0x40..=0x7e).contains(&code) {
-                        self.handle_csi(ch);
-                        self.csi.clear();
-                        self.state = State::Text;
-                    } else {
-                        self.csi.push(ch);
-                    }
+            }
+            State::EscapeIntermediate => {
+                if (0x30..=0x7e).contains(&code) {
+                    self.state = State::Text;
                 }
-                State::String => {
-                    if code == 0x07 {
-                        self.state = State::Text;
-                    } else if code == 0x1b {
-                        self.state = State::StringEscape;
-                    }
+            }
+            State::Csi => {
+                if (0x40..=0x7e).contains(&code) {
+                    self.handle_csi(ch);
+                    self.csi.clear();
+                    self.state = State::Text;
+                } else {
+                    self.csi.push(ch);
                 }
-                State::StringEscape => {
-                    self.state = match ch {
-                        '\\' => State::Text,
-                        '\x1b' => State::StringEscape,
-                        _ => State::String,
-                    };
+            }
+            State::String => {
+                if code == 0x07 {
+                    self.state = State::Text;
+                } else if code == 0x1b {
+                    self.state = State::StringEscape;
                 }
+            }
+            State::StringEscape => {
+                self.state = match ch {
+                    '\\' => State::Text,
+                    '\x1b' => State::StringEscape,
+                    _ => State::String,
+                };
             }
         }
     }
@@ -202,12 +220,29 @@ impl TerminalTextNormalizer {
         self.cursor_col += 1;
     }
 
+    /// [`Self::put`] for each character of `text`, printable ASCII only.
+    fn put_run(&mut self, text: &str) {
+        let col = self.cursor_col;
+        let row_index = self.cursor_row;
+        let row = self.ensure_row(row_index);
+        while row.len() < col {
+            row.push(' ');
+        }
+        let overwritten = (row.len() - col).min(text.len());
+        let mut chars = text.chars();
+        for (cell, ch) in row[col..col + overwritten].iter_mut().zip(chars.by_ref()) {
+            *cell = ch;
+        }
+        row.extend(chars);
+        self.set_row_time(row_index);
+        self.cursor_col += text.len();
+    }
+
     fn handle_escape(&mut self, final_char: char) {
         match final_char {
             '7' => self.saved_cursor = (self.cursor_row, self.cursor_col),
             '8' => {
                 (self.cursor_row, self.cursor_col) = self.saved_cursor;
-                self.clamp_cursor();
                 self.ensure_row(self.cursor_row);
             }
             'D' => {
@@ -229,25 +264,22 @@ impl TerminalTextNormalizer {
     }
 
     fn handle_csi(&mut self, final_char: char) {
-        let private_mode = self.csi.starts_with(['?', '>']);
-        let raw = if private_mode {
-            &self.csi[1..]
-        } else {
-            self.csi.as_str()
-        };
+        if !CURSOR_CSI_FINALS.contains(final_char) {
+            return;
+        }
+        let raw = self.csi.strip_prefix(['?', '>']).unwrap_or(&self.csi);
         let params: Vec<i64> = raw.split(';').map(js_parse_int).collect();
         let first = params.first().copied().unwrap_or(0);
         let amount = first.max(1) as usize;
-        if private_mode && matches!(final_char, 'h' | 'l') {
-            return;
-        }
+        // A move never pulls the cursor back below where text already put it.
+        let forward = |from: usize| from.max((from + amount).min(MAX_CURSOR));
         match final_char {
             'A' => self.cursor_row = self.cursor_row.saturating_sub(amount),
-            'B' => self.cursor_row += amount,
-            'C' => self.cursor_col += amount,
+            'B' => self.cursor_row = forward(self.cursor_row),
+            'C' => self.cursor_col = forward(self.cursor_col),
             'D' => self.cursor_col = self.cursor_col.saturating_sub(amount),
             'E' => {
-                self.cursor_row += amount;
+                self.cursor_row = forward(self.cursor_row);
                 self.cursor_col = 0;
             }
             'F' => {
@@ -256,18 +288,12 @@ impl TerminalTextNormalizer {
             }
             'G' | '`' => self.cursor_col = amount - 1,
             'H' | 'f' => {
-                let row = params
-                    .first()
-                    .copied()
-                    .filter(|&value| value != 0)
-                    .unwrap_or(1);
-                let col = params
-                    .get(1)
-                    .copied()
-                    .filter(|&value| value != 0)
-                    .unwrap_or(1);
-                self.cursor_row = (row - 1).max(0) as usize;
-                self.cursor_col = (col - 1).max(0) as usize;
+                let position = |value: Option<i64>| {
+                    let value = value.filter(|&value| value != 0).unwrap_or(1);
+                    (value - 1).max(0) as usize
+                };
+                self.cursor_row = position(params.first().copied());
+                self.cursor_col = position(params.get(1).copied());
             }
             'd' => self.cursor_row = amount - 1,
             'J' => self.erase_display(first),
@@ -285,11 +311,11 @@ impl TerminalTextNormalizer {
                 self.set_row_time(self.cursor_row);
                 let col = self.cursor_col;
                 let row = self.ensure_row(self.cursor_row);
-                let at = col.min(row.len());
-                // Blanks push the text right but never past the screen edge.
-                let limit = row.len().max(MAX_SCREEN_EXTENT);
-                row.splice(at..at, std::iter::repeat_n(' ', amount.min(limit - at)));
-                row.truncate(limit);
+                let length = row.len();
+                let at = col.min(length);
+                row.splice(at..at, std::iter::repeat_n(' ', amount));
+                // Cells pushed past the right margin fall off, as on a screen.
+                row.truncate(MAX_CURSOR.max(length));
             }
             'X' => {
                 self.set_row_time(self.cursor_row);
@@ -303,17 +329,7 @@ impl TerminalTextNormalizer {
             'u' => (self.cursor_row, self.cursor_col) = self.saved_cursor,
             _ => {}
         }
-        self.clamp_cursor();
         self.ensure_row(self.cursor_row);
-    }
-
-    /// Keep an escape-driven cursor within the rows and columns already
-    /// written, or within a screen's extent from the top-left corner.
-    fn clamp_cursor(&mut self) {
-        let last_row = self.rows.len().max(MAX_SCREEN_EXTENT) - 1;
-        self.cursor_row = self.cursor_row.min(last_row);
-        let row_len = self.rows.get(self.cursor_row).map_or(0, Vec::len);
-        self.cursor_col = self.cursor_col.min(row_len.max(MAX_SCREEN_EXTENT - 1));
     }
 
     fn erase_display(&mut self, mode: i64) {
@@ -441,8 +457,12 @@ fn line_text(row: &[char]) -> String {
     row[..end].iter().collect()
 }
 
+fn is_printable_ascii(byte: u8) -> bool {
+    (0x20..0x7f).contains(&byte)
+}
+
 /// `Number.parseInt(value, 10)`, with an empty or unparsable value as 0 and
-/// the result clamped to a sane cursor range.
+/// the result clamped to [`MAX_CURSOR`], as every use clamps it.
 fn js_parse_int(value: &str) -> i64 {
     let trimmed = value.trim_start();
     let (negative, digits) = match trimmed.as_bytes().first() {
@@ -454,6 +474,9 @@ fn js_parse_int(value: &str) -> i64 {
     if digits.is_empty() {
         return 0;
     }
-    let magnitude = digits.parse::<i64>().unwrap_or(i64::MAX).min(MAX_CSI_PARAM);
+    let magnitude = digits
+        .parse::<i64>()
+        .unwrap_or(i64::MAX)
+        .min(MAX_CURSOR as i64);
     if negative { -magnitude } else { magnitude }
 }

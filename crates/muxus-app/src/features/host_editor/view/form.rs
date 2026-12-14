@@ -5,14 +5,14 @@ use std::rc::Rc;
 
 use muxus_ui::gpui_kit::base::input::InputState;
 use muxus_ui::gpui_kit::{
-    AnyElement, Context, Entity, Focusable, InteractiveElement, IntoElement, KeyDownEvent,
-    ParentElement, SharedString, Styled, Window, div,
+    AnyElement, Context, ElementId, Entity, Focusable, InteractiveElement, IntoElement,
+    KeyDownEvent, ParentElement, SharedString, Styled, Window, div, px,
 };
 use muxus_ui::theme::ActiveTheme;
 
-use muxus_ui::widgets::MenuItem;
 use muxus_ui::widgets::form_field::{FieldBody, FormField};
 use muxus_ui::widgets::listbox::{list_subheader, listbox_popup};
+use muxus_ui::widgets::{IconButton, MenuItem};
 
 use crate::features::host_editor::widgets::inputs::{Correction, InputCache, Menus};
 
@@ -307,7 +307,7 @@ pub fn autocomplete<V: Form>(
 
     let click_key = menu_key.clone();
     let entity = cx.entity().downgrade();
-    let field = field(input.clone())
+    let mut field = field(input.clone())
         .anchor(&anchor)
         .on_click(move |_, _, cx| {
             let _ = entity.update(cx, |this, cx| {
@@ -315,6 +315,43 @@ pub fn autocomplete<V: Form>(
                 cx.notify();
             });
         });
+    // MUI's clear indicator: a field with text shows it while focused or hovered,
+    // and keeps its room (`paddingRight` 26 + 4 + 9, plus the input's 4px) either way.
+    let group: SharedString = format!("host-autocomplete-{key}").into();
+    if !input.read(cx).value().is_empty() {
+        let entity = cx.entity().downgrade();
+        let clear_input = input.clone();
+        let on_clear = handlers.on_input.clone();
+        let button = IconButton::new(SharedString::from(format!("{key}-clear")), "Close")
+            .padding(4.)
+            .skip_tab()
+            .on_click(move |_, window, cx| {
+                clear_input.update(cx, |input, cx| input.set_value("", window, cx));
+                window.focus(&clear_input.read(cx).focus_handle(cx), cx);
+                let on_clear = on_clear.clone();
+                let _ = entity.update(cx, |this, cx| {
+                    on_clear(this, String::new(), cx);
+                    cx.notify();
+                });
+            });
+        let mut slot = div().flex().mr(px(-2.)).child(button);
+        if !focused {
+            slot = slot.invisible().group_hover(group.clone(), |s| s.visible());
+        }
+        let width = 4. * 2. + muxus_ui::icon::SMALL - 2.;
+        let gap = 39. + 4. - 2. - 7. - 8. - width;
+        field = field
+            .end(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .mr(px(7.))
+                    .ml(px(gap.max(0.)))
+                    .child(slot),
+            )
+            .end_edge();
+    }
 
     let count = shown.len();
     let nav_key = menu_key.clone();
@@ -324,6 +361,7 @@ pub fn autocomplete<V: Form>(
         .collect();
     let on_pick = handlers.on_pick.clone();
     let mut root = div()
+        .group(group)
         .w_full()
         .capture_key_down(
             cx.listener(move |this: &mut V, event: &KeyDownEvent, window, cx| {
@@ -468,19 +506,26 @@ pub fn folder_field<V: Form>(
     let placeholder = placeholder.unwrap_or("e.g. Production/EU").to_owned();
     let helper = helper
         .unwrap_or_else(|| "Use / to nest, e.g. Production/EU. Leave empty for no folder.".into());
+    let clearable = !value.is_empty();
     autocomplete(
         view,
         key,
         value.to_owned(),
         suggestions,
         move |input| {
-            FormField::input(SharedString::from(format!("{label}-field")), &input)
+            let field_id: ElementId = SharedString::from(format!("{label}-field")).into();
+            let field = FormField::input(field_id, &input)
                 .label(label.clone())
                 .placeholder(placeholder.clone())
                 .shrink(shrink)
                 .helper(helper.clone())
-                .error(error)
-                .padding_right(39.)
+                .error(error);
+            // The clear indicator of a field with text comes with `autocomplete`.
+            if clearable {
+                field
+            } else {
+                field.padding_right(39.)
+            }
         },
         AutocompleteHandlers {
             on_input: Rc::new(move |this: &mut V, text, cx| {

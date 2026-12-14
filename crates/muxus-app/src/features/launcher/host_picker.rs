@@ -22,10 +22,10 @@ use muxus_ui::widgets::menu::{self, popover_paper};
 use muxus_ui::widgets::{Button, ButtonColor, TextField};
 
 use super::kit::{snap, text};
+use crate::features::host_icons::managed_host_icon_name;
 use crate::hosts::managed::{
     ManagedHost, group_managed_hosts, managed_host_address, managed_host_display_name,
 };
-use crate::sidebar::kind_icon::host_kind_icon_name;
 
 /// What the picker asks the window to do.
 #[derive(Clone, Debug, PartialEq)]
@@ -200,7 +200,7 @@ impl HostPicker {
             // `<Icon sx={{ fontSize: 19 }} />` in a 34px column.
             .child(list_item_icon(
                 34.,
-                icon(host_kind_icon_name(host.kind()), 19., ink),
+                icon(&managed_host_icon_name(host), 19., ink),
             ))
             .child(list_item_text(
                 text(

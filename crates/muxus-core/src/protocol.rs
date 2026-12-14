@@ -139,10 +139,37 @@ pub struct SshProfile {
     /// saved host.
     pub environment: Option<EnvironmentTarget>,
     pub strict_host_key_checking: Option<StrictHostKeyChecking>,
+    /// KexAlgorithms, HostKeyAlgorithms, Ciphers and MACs, in ssh_config list
+    /// syntax ([`is_algorithm_list`]).
+    pub kex_algorithms: Option<String>,
+    pub host_key_algorithms: Option<String>,
+    pub ciphers: Option<String>,
+    pub macs: Option<String>,
     /// Host key the target must present, from an ssh:// link's fingerprint, in
     /// canonical form. It only tightens verification and is never saved with a host.
     pub host_key_fingerprint: Option<String>,
 }
+
+/// Upper bound for one algorithm list, in characters.
+pub const MAX_ALGORITHM_LIST_CHARS: usize = 4096;
+
+/// `ALGORITHM_LIST_PATTERN`: an algorithm list as ssh_config writes it, names
+/// or `*`/`?` patterns separated by commas, after an optional `+` (add to the
+/// defaults), `^` (put first) or `-` (remove from the defaults).
+pub fn is_algorithm_list(value: &str) -> bool {
+    let names = value.strip_prefix(['+', '^', '-']).unwrap_or(value);
+    names.split(',').all(|name| {
+        !name.is_empty()
+            && name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"_.@*?-".contains(&byte))
+    })
+}
+
+/// `SAVED_HOST_ALGORITHMS`: the ssh_config keywords of the algorithm lists a saved host keeps, in
+/// the order the editor shows them.
+pub const SAVED_HOST_ALGORITHMS: [&str; 4] =
+    ["KexAlgorithms", "HostKeyAlgorithms", "Ciphers", "MACs"];
 
 impl SshProfile {
     /// A profile that dials `target` through ssh_config.
@@ -151,6 +178,30 @@ impl SshProfile {
             target: target.into(),
             ..Self::default()
         }
+    }
+
+    /// The algorithm list this profile keeps for one of [`SAVED_HOST_ALGORITHMS`].
+    pub fn algorithm_list(&self, keyword: &str) -> Option<&str> {
+        match keyword {
+            "KexAlgorithms" => self.kex_algorithms.as_deref(),
+            "HostKeyAlgorithms" => self.host_key_algorithms.as_deref(),
+            "Ciphers" => self.ciphers.as_deref(),
+            "MACs" => self.macs.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// `savedHostAlgorithmOptions`: the algorithm lists this profile sets, as the ssh_config
+    /// options they stand for.
+    pub fn algorithm_options(&self) -> Vec<(&'static str, &str)> {
+        SAVED_HOST_ALGORITHMS
+            .into_iter()
+            .filter_map(|keyword| {
+                self.algorithm_list(keyword)
+                    .filter(|value| !value.is_empty())
+                    .map(|value| (keyword, value))
+            })
+            .collect()
     }
 }
 
@@ -776,6 +827,20 @@ impl Validate for SshProfile {
             32_768,
         )?;
         self.environment.validate_at(&join(path, "environment"))?;
+        for (key, list) in [
+            ("kexAlgorithms", &self.kex_algorithms),
+            ("hostKeyAlgorithms", &self.host_key_algorithms),
+            ("ciphers", &self.ciphers),
+            ("macs", &self.macs),
+        ] {
+            if let Some(list) = list {
+                let at = join(path, key);
+                validate::string(&at, list, 0, MAX_ALGORITHM_LIST_CHARS)?;
+                if !is_algorithm_list(list) {
+                    return Err(ValidationError::new(at, "invalid algorithm list"));
+                }
+            }
+        }
         if let Some(fingerprint) = &self.host_key_fingerprint {
             let at = join(path, "hostKeyFingerprint");
             validate::string(&at, fingerprint, 0, 200)?;
@@ -2253,6 +2318,50 @@ mod tests {
         assert!(profile(json!({ "kind": "serial", "path": "COM3", "baudRate": 0 })).is_err());
         assert!(profile(json!({ "kind": "serial", "path": "COM3", "dataBits": 9 })).is_err());
         assert!(profile(json!({ "kind": "serial", "path": "", "parity": "none" })).is_err());
+    }
+
+    #[test]
+    fn takes_algorithm_lists_in_ssh_config_syntax_and_nothing_else() {
+        for list in [
+            "+diffie-hellman-group14-sha1",
+            "^ssh-rsa,rsa-sha2-256",
+            "-*cbc",
+            "aes128-gcm@openssh.com,aes256-ctr",
+        ] {
+            let parsed = profile(json!({ "kind": "ssh", "target": "x", "kexAlgorithms": list }));
+            let Ok(SessionProfile::Ssh(ssh)) = parsed else {
+                panic!("{list} should parse");
+            };
+            assert_eq!(ssh.kex_algorithms.as_deref(), Some(list));
+        }
+        for list in [
+            "",
+            "+",
+            "aes128-ctr, aes256-ctr",
+            "aes128-ctr,,aes256-ctr",
+            "++aes128-ctr",
+            "aes128-ctr\nProxyCommand x",
+        ] {
+            assert!(profile(json!({ "kind": "ssh", "target": "x", "ciphers": list })).is_err());
+        }
+        let long = format!("hmac-sha1{}", ",hmac-sha1".repeat(500));
+        assert!(profile(json!({ "kind": "ssh", "target": "x", "macs": long })).is_err());
+    }
+
+    #[test]
+    fn writes_algorithm_lists_in_schema_order() {
+        let ssh = SshProfile {
+            kex_algorithms: Some("+diffie-hellman-group14-sha1".into()),
+            host_key_algorithms: Some("+ssh-rsa".into()),
+            ciphers: Some("^aes128-ctr".into()),
+            macs: Some("-hmac-sha2-512".into()),
+            strict_host_key_checking: Some(StrictHostKeyChecking::Yes),
+            ..SshProfile::new("route-server")
+        };
+        assert_eq!(
+            serde_json::to_string(&SessionProfile::Ssh(ssh)).unwrap(),
+            r#"{"kind":"ssh","target":"route-server","strictHostKeyChecking":"yes","kexAlgorithms":"+diffie-hellman-group14-sha1","hostKeyAlgorithms":"+ssh-rsa","ciphers":"^aes128-ctr","macs":"-hmac-sha2-512"}"#
+        );
     }
 
     #[test]

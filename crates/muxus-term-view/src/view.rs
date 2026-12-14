@@ -3,7 +3,7 @@
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use gpui_kit::{
@@ -63,7 +63,8 @@ const TOGGLE_WEIGHT: f32 = 550.0;
 use crate::keys::keyboard_event;
 use crate::paint::{
     CellSize, FontSet, Frame, FrameCursor, FrameImage, FramePreedit, ImageLayer, PaintCell,
-    RulerLane, RulerMark, Scrollbar, hsla, inner_padding, paint_frame, scrollbar_width,
+    RulerLane, RulerMark, Scrollbar, hsla, padding_bottom, padding_left, padding_right,
+    padding_top, paint_frame, scrollbar_width,
 };
 use crate::scrollbar::{
     MINIMUM_SLIDER_SIZE, POINTER_DRAG_RESET_DISTANCE, ScrollbarState, line_for_position,
@@ -76,8 +77,6 @@ use crate::{
 
 const MIN_FONT_SIZE: f32 = 6.0;
 const MAX_FONT_SIZE: f32 = 40.0;
-/// The terminal container's border width (`border: 1` on the client's Box).
-const CONTAINER_BORDER: f32 = 1.0;
 /// Quiet period a size has to hold before the terminal refits.
 const RESIZE_SETTLE: Duration = Duration::from_millis(90);
 /// xterm's cursor blink: half a second on, half off.
@@ -90,6 +89,12 @@ const OUTPUT_BATCH: usize = 64;
 /// An Alt+click moves the cursor only when released this soon (xterm's
 /// `ALT_CLICK_MOVE_CURSOR_TIME`).
 const ALT_CLICK_MOVE_CURSOR_TIME: Duration = Duration::from_millis(500);
+
+/// Asked before each keystroke on macOS: whether Option sends Meta for it rather than typing the
+/// keyboard layout's character. The preference and the side of the held Option key belong to the
+/// app ([`TerminalView::set_mac_option_is_meta`]); unset, Option types.
+type MacOptionIsMeta = Arc<dyn Fn() -> bool + Send + Sync>;
+static MAC_OPTION_IS_META: RwLock<Option<MacOptionIsMeta>> = RwLock::new(None);
 
 /// A slider drag in progress: where it was grabbed and the scrollbar as it was then.
 #[derive(Clone, Copy, Debug)]
@@ -207,6 +212,13 @@ impl Focusable for TerminalView {
     }
 }
 
+fn mac_option_is_meta() -> bool {
+    let slot = MAC_OPTION_IS_META
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    slot.as_ref().is_some_and(|is_meta| is_meta())
+}
+
 fn parse_color(value: &str) -> Rgba {
     parse_css_color(value).unwrap_or_default()
 }
@@ -226,6 +238,15 @@ fn with_edge_border(pixels: &[u8], width: usize, height: usize) -> Vec<u8> {
 }
 
 impl TerminalView {
+    /// How every terminal decides, per keystroke on macOS, whether Option sends Meta
+    /// (`macOptionIsMeta` set before each key in `TerminalViewImpl.tsx`).
+    pub fn set_mac_option_is_meta(is_meta: impl Fn() -> bool + Send + Sync + 'static) {
+        let mut slot = MAC_OPTION_IS_META
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *slot = Some(Arc::new(is_meta));
+    }
+
     /// A terminal on `channels`. Output arriving on the channels is shown; keystrokes, pastes and
     /// resizes go back on them.
     pub fn new(
@@ -1101,8 +1122,8 @@ impl TerminalView {
     fn grid_origin(&self) -> Option<Point<Pixels>> {
         let bounds = self.layout.get().bounds?;
         Some(point(
-            bounds.origin.x + layout_px(inner_padding()),
-            bounds.origin.y + layout_px(inner_padding()),
+            bounds.origin.x + layout_px(padding_left()),
+            bounds.origin.y + layout_px(padding_top()),
         ))
     }
 
@@ -1132,9 +1153,9 @@ impl TerminalView {
     /// the rows.
     fn scrollbar_offset(&self, position: Point<Pixels>) -> Option<f32> {
         let bounds = self.layout.get().bounds?;
-        let right = f32::from(bounds.origin.x + bounds.size.width) - inner_padding();
+        let right = f32::from(bounds.origin.x + bounds.size.width) - padding_right();
         let left = right - scrollbar_width();
-        let top = f32::from(bounds.origin.y) + inner_padding();
+        let top = f32::from(bounds.origin.y) + padding_top();
         let (visible, _, _) = self.scroll_dimensions();
         let (x, y) = (f32::from(position.x), f32::from(position.y));
         (x >= left && x < right && y >= top && y < top + visible).then_some(y - top)
@@ -1649,7 +1670,7 @@ impl TerminalView {
             application_cursor: self.emulator.application_cursor(),
             kitty_flags: self.emulator.kitty_keyboard_flags(),
             is_mac: self.settings.is_mac,
-            mac_option_is_meta: false,
+            mac_option_is_meta: self.settings.is_mac && mac_option_is_meta(),
             is_windows: cfg!(windows),
         }
     }
@@ -1923,8 +1944,8 @@ impl TerminalView {
         div()
             .id("terminal-search")
             .absolute()
-            .top(px(11.0))
-            .right(px(13.0))
+            .top(px(8.0))
+            .right(px(12.0))
             .flex()
             .items_center()
             .gap(px(2.0))
@@ -2364,24 +2385,6 @@ impl Render for TerminalView {
         let frame = self.build_frame();
         let colors = self.emulator.colors();
         let background = hsla(colors.background);
-        let scheme_light = self.settings.theme_is_light;
-        let border = if self.settings.app_dark && !scheme_light {
-            gpui_kit::transparent_black()
-        } else if self.settings.app_dark {
-            hsla(Rgba {
-                r: 255,
-                g: 255,
-                b: 255,
-                a: 20,
-            })
-        } else {
-            hsla(Rgba {
-                r: 0,
-                g: 0,
-                b: 0,
-                a: 20,
-            })
-        };
         let layout = self.layout.clone();
         let entity = cx.entity();
         let weak = entity.downgrade();
@@ -2402,13 +2405,9 @@ impl Render for TerminalView {
                 layout.set(Layout {
                     bounds: Some(bounds),
                 });
-                // FitAddon measures the container's computed size, which under
-                // MUI's `box-sizing: border-box` includes its 1px border on each
-                // side; the grid is fitted to that, as in the client.
-                let width = f32::from(bounds.size.width) + 2.0 * css(CONTAINER_BORDER)
-                    - 2.0 * inner_padding();
-                let height = f32::from(bounds.size.height) + 2.0 * css(CONTAINER_BORDER)
-                    - 2.0 * inner_padding();
+                // FitAddon takes the `.xterm` padding off the container's size.
+                let width = f32::from(bounds.size.width) - padding_left() - padding_right();
+                let height = f32::from(bounds.size.height) - padding_top() - padding_bottom();
                 if should_fit_terminal(Some((width, height))) {
                     let scrollbar = if scrollback == 0 {
                         0.0
@@ -2458,9 +2457,6 @@ impl Render for TerminalView {
         div()
             .relative()
             .size_full()
-            .pt(px(6.0))
-            .px(px(8.0))
-            .pb(px(8.0))
             .child(
                 div()
                     .id("terminal")
@@ -2468,9 +2464,6 @@ impl Render for TerminalView {
                     .track_focus(&self.focus)
                     .size_full()
                     .bg(background)
-                    .border_1()
-                    .border_color(border)
-                    .rounded(px(8.0))
                     .overflow_hidden()
                     .cursor(mouse_cursor)
                     .on_action(cx.listener(Self::action_copy))
@@ -2580,8 +2573,8 @@ impl EntityInputHandler for TerminalView {
         let row = cursor.line.checked_sub(self.emulator.viewport_top())?;
         let origin = element_bounds.origin
             + point(
-                layout_px(inner_padding() + cursor.col as f32 * self.cell.width),
-                layout_px(inner_padding() + row as f32 * self.cell.height),
+                layout_px(padding_left() + cursor.col as f32 * self.cell.width),
+                layout_px(padding_top() + row as f32 * self.cell.height),
             );
         Some(Bounds::new(
             origin,
@@ -2670,8 +2663,8 @@ mod tests {
             let bounds = view.layout.get().bounds.expect("laid out");
             point(
                 bounds.origin.x + bounds.size.width
-                    - layout_px(inner_padding() + scrollbar_width() / 2.0),
-                bounds.origin.y + layout_px(inner_padding() + y),
+                    - layout_px(padding_right() + scrollbar_width() / 2.0),
+                bounds.origin.y + layout_px(padding_top() + y),
             )
         })
     }
@@ -3088,6 +3081,64 @@ mod tests {
         assert_eq!(
             with_edge_border(&[a, b].concat(), 2, 1),
             [row.clone(), row.clone(), row].concat()
+        );
+    }
+
+    // ---- Option on macOS ----
+
+    /// What the terminal does with a keystroke as GPUI reports it on a Mac.
+    fn mac_key(key: &str, key_char: &str, modifiers: Modifiers, option_is_meta: bool) -> KeyAction {
+        let keystroke = gpui::Keystroke {
+            modifiers,
+            key: key.into(),
+            key_char: Some(key_char.into()),
+        };
+        let context = KeyEncodeContext {
+            is_mac: true,
+            mac_option_is_meta: option_is_meta,
+            ..KeyEncodeContext::default()
+        };
+        key_down(
+            &crate::keys::keyboard_event(&keystroke, false),
+            keystroke.key_char.as_deref(),
+            &context,
+            true,
+        )
+    }
+
+    #[test]
+    fn option_types_the_layout_characters_unless_it_is_meta() {
+        // British # and German [ ] | { } on Option+3, 5, 6, 7, 8, 9.
+        for (key, typed) in [
+            ("3", "#"),
+            ("5", "["),
+            ("6", "]"),
+            ("7", "|"),
+            ("8", "{"),
+            ("9", "}"),
+        ] {
+            assert_eq!(
+                mac_key(key, typed, alt(), false),
+                KeyAction::Text,
+                "{typed}"
+            );
+        }
+        assert_eq!(mac_key("b", "\u{222b}", alt(), false), KeyAction::Text);
+    }
+
+    #[test]
+    fn option_as_meta_sends_escape_and_the_key() {
+        assert_eq!(
+            mac_key("b", "\u{222b}", alt(), true),
+            KeyAction::Send("\x1bb".into())
+        );
+        assert_eq!(
+            mac_key(".", "\u{2265}", alt(), true),
+            KeyAction::Send("\x1b.".into())
+        );
+        assert_eq!(
+            mac_key("3", "#", alt(), true),
+            KeyAction::Send("\x1b3".into())
         );
     }
 }

@@ -23,7 +23,8 @@ use super::model::{
     discovery_enabled_for, environment_badges, live_connection_for,
 };
 use crate::features::forwarding::start::{DialAnswer, DialPrompt};
-use crate::model::{SavedHostProfile, SshHostEntry, SshProfile};
+use crate::model::{SavedHostProfile, SessionProfile, SshHostEntry, SshProfile};
+use muxus_core::api::{ForwardInfo, ForwardLifecycle, ForwardOrigin, ForwardStatus, ForwardType};
 
 /// What the hub reads of its window.
 #[derive(Clone, Debug, PartialEq)]
@@ -35,7 +36,8 @@ pub struct HubInput {
     pub refresh_seconds: f64,
     /// The SSH keepalive preference, sent with the panel's own dials.
     pub keepalive_seconds: f64,
-    /// A hidden window does not read again.
+    /// The window is on screen and has the focus. Otherwise nobody watches the badges, and
+    /// connected hosts are not read again.
     pub visible: bool,
 }
 
@@ -99,7 +101,8 @@ struct ReadOptions {
 }
 
 pub struct EnvironmentsHub {
-    backend: Backend,
+    /// `None` in the documentation scenes, which read [`crate::model::demo_readings`].
+    backend: Option<Backend>,
     store: EnvironmentsStore,
     /// Hosts being read now.
     reading: HashSet<String>,
@@ -119,6 +122,15 @@ impl EventEmitter<EnvironmentsHubEvent> for EnvironmentsHub {}
 
 impl EnvironmentsHub {
     pub fn new(backend: Backend) -> Self {
+        Self::with_backend(Some(backend))
+    }
+
+    /// A hub without a backend, reading the demo hosts' invented containers.
+    pub fn demo() -> Self {
+        Self::with_backend(None)
+    }
+
+    fn with_backend(backend: Option<Backend>) -> Self {
         Self {
             backend,
             store: EnvironmentsStore::default(),
@@ -139,8 +151,49 @@ impl EnvironmentsHub {
         }
     }
 
-    pub fn backend(&self) -> &Backend {
-        &self.backend
+    pub fn backend(&self) -> Option<&Backend> {
+        self.backend.as_ref()
+    }
+
+    /// Without a backend, the forwards the demo hosts' ssh_config starts with their sessions,
+    /// as the backend would run them.
+    pub fn demo_forwards(&self) -> Vec<ForwardInfo> {
+        if self.backend.is_some() {
+            return Vec::new();
+        }
+        let mut forwards = Vec::new();
+        for tab in self.input.tabs.iter().filter(|tab| tab.connected) {
+            let (Some(SessionProfile::Ssh(profile)), Some(conn_id)) = (&tab.profile, &tab.conn_id)
+            else {
+                continue;
+            };
+            let Some(host) = self
+                .ssh_hosts
+                .iter()
+                .find(|host| host.alias == profile.target)
+            else {
+                continue;
+            };
+            for forward in &host.resolved.forwards {
+                if forward.kind != ForwardType::Local {
+                    continue;
+                }
+                forwards.push(ForwardInfo {
+                    id: format!("demo-{conn_id}-{}", forward.bind_port),
+                    conn_id: conn_id.clone(),
+                    kind: ForwardType::Local,
+                    bind_port: forward.bind_port,
+                    target_host: forward.target_host.clone(),
+                    target_port: forward.target_port,
+                    origin: ForwardOrigin::Config,
+                    lifecycle: ForwardLifecycle::Session,
+                    status: ForwardStatus::Active,
+                    error: None,
+                    tunnel_id: None,
+                });
+            }
+        }
+        forwards
     }
 
     pub fn store(&self) -> &EnvironmentsStore {
@@ -304,16 +357,17 @@ impl EnvironmentsHub {
                 cx.background_executor()
                     .timer(Duration::from_secs_f64(seconds))
                     .await;
-                let alive = this.update(cx, |this, cx| {
-                    if this.input.visible {
-                        this.refresh_connected_hosts(cx);
-                    }
-                });
+                let alive = this.update(cx, |this, cx| this.refresh_connected_hosts(cx));
                 if alive.is_err() {
                     return;
                 }
             }
         }));
+    }
+
+    /// Whether a host is being read now.
+    pub fn is_reading(&self, key: &str) -> bool {
+        self.reading.contains(key)
     }
 
     /// The hosts a connected tab of the window can run commands on, by key.
@@ -348,9 +402,12 @@ impl EnvironmentsHub {
     }
 
     /// Read every host that can be read without connecting again, quietly. Hosts that run no
-    /// commands, and hosts found automatically whose discovery is now off, are left alone
-    /// (`refreshConnectedHosts`).
+    /// commands, and hosts found automatically whose discovery is now off, are left alone.
+    /// Nothing is read while the window is hidden or not focused (`refreshConnectedHosts`).
     pub fn refresh_connected_hosts(&mut self, cx: &mut Context<Self>) {
+        if !self.input.visible {
+            return;
+        }
         let due: Vec<(EnvironmentHost, bool)> = self
             .store
             .entries()
@@ -417,8 +474,10 @@ impl EnvironmentsHub {
             cx.notify();
             return;
         }
-        if !was_open && self.kubus.is_none() {
-            let backend = self.backend.clone();
+        if !was_open
+            && self.kubus.is_none()
+            && let Some(backend) = self.backend.clone()
+        {
             cx.spawn(async move |this, cx| {
                 let available = backend.kubus_available().await;
                 let _ = this.update(cx, |this, cx| {
@@ -533,9 +592,11 @@ impl EnvironmentsHub {
         if !interactive || !self.panel.is_open() {
             return Task::ready(Ok(None));
         }
+        let Some(backend) = self.backend.clone() else {
+            return Task::ready(Ok(None));
+        };
         let key = host.key.clone();
         let keepalive = self.input.keepalive_seconds;
-        let backend = self.backend.clone();
         cx.spawn(async move |this, cx| {
             let (handle, conn_id) = dial(&backend, &profile, keepalive, &this, cx).await?;
             let handle = Arc::new(handle);
@@ -608,7 +669,12 @@ impl EnvironmentsHub {
         };
         self.store.update(&host, patch);
         cx.notify();
-        let backend = self.backend.clone();
+        let Some(backend) = self.backend.clone() else {
+            self.reading.remove(&host.key);
+            self.store.update(&host, demo_patch(&host));
+            cx.notify();
+            return;
+        };
         cx.spawn(async move |this, cx| {
             let patch = read_host(&backend, &host, options, &this, cx).await;
             let _ = this.update(cx, |this, cx| {
@@ -621,6 +687,39 @@ impl EnvironmentsHub {
             });
         })
         .detach();
+    }
+}
+
+/// A host's name in the demo readings: `local` for this computer, else the dialled target.
+pub fn demo_name(host: &EnvironmentHost) -> String {
+    host.profile.as_ref().map_or_else(
+        || crate::model::demo_readings::LOCAL.to_string(),
+        |profile| profile.target.clone(),
+    )
+}
+
+/// What the documentation scenes read of a host (`hack/capture-fakes.mjs`).
+fn demo_patch(host: &EnvironmentHost) -> EntryPatch {
+    use crate::model::demo_readings::demo_environments;
+    // Read now, as the panel's age of a reading says.
+    let sampled_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_millis() as u64);
+    match demo_environments(&demo_name(host), sampled_at) {
+        EnvironmentsResponse::Ok {
+            sampled_at,
+            environments,
+            problems,
+        } => EntryPatch {
+            status: Some(EnvironmentStatus::Ready),
+            environments: Some(environments),
+            problems: Some(problems),
+            sampled_at: Some(Some(sampled_at)),
+            ..EntryPatch::default()
+        },
+        EnvironmentsResponse::Unsupported { message } => {
+            EntryPatch::status(EnvironmentStatus::Unsupported, Some(message))
+        }
     }
 }
 

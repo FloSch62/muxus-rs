@@ -56,7 +56,7 @@ fn writes_back_exactly_when_zustand_migrates() {
         let (_, migrated) = rust_write(stored);
         let expected = matches!(
             case.name.as_str(),
-            "legacy-v0" | "legacy-v8" | "v15-seeded-builtins" | "newer-v18"
+            "legacy-v0" | "legacy-v8" | "v15-seeded-builtins" | "v17-sidebar-hidden" | "newer-v19"
         );
         assert_eq!(migrated, expected, "{}", case.name);
     }
@@ -94,7 +94,7 @@ fn defaults_match_the_typescript_store() {
 fn keeps_unvalidated_values_of_a_current_snapshot() {
     let case = cases()
         .into_iter()
-        .find(|case| case.name == "current-v17-unvalidated")
+        .find(|case| case.name == "current-v18-unvalidated")
         .unwrap();
     let rehydration = PrefsDocument::rehydrate(case.stored.as_deref());
     let state = rehydration.document.state_map();
@@ -112,7 +112,7 @@ fn keeps_unvalidated_values_of_a_current_snapshot() {
 fn updates_rewrite_only_changed_fields() {
     let case = cases()
         .into_iter()
-        .find(|case| case.name == "current-v17-unvalidated")
+        .find(|case| case.name == "current-v18-unvalidated")
         .unwrap();
     let mut document = PrefsDocument::rehydrate(case.stored.as_deref()).document;
     let mut prefs = document.prefs();

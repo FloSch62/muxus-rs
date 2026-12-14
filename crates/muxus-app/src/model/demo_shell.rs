@@ -44,7 +44,28 @@ alias ls='ls --color=auto'
 # The scratch files belong to whoever runs the capture; screenshots should not
 # say so, and the demo host has its own user anyway.
 ll() {{
-  command ls -lh --color=auto "$@" | sed -E "s/ $(id -un) +$(id -gn) / {user} {user} /"
+  if [ "$(uname)" = Darwin ]; then
+    # BSD ls counts 512-byte blocks, suffixes bytes with B, marks extended attributes and
+    # sizes folders by their entries: list the way GNU ls on the demo hosts' ext4 does.
+    command ls -l "$@" | awk -v who={user} '
+      function human(b, u, i) {{
+        if (b < 1024) return b
+        split("K M G T", u, " "); i = 0
+        while (b >= 1024 && i < 4) {{ b = b / 1024; i++ }}
+        if (b < 10) return sprintf("%.1f%s", int(b * 10 + 0.999) / 10, u[i])
+        return sprintf("%d%s", int(b + 0.999), u[i])
+      }}
+      /^total / {{ next }}
+      {{ m = $1; sub(/[@+]$/, "", m); dir = substr(m, 1, 1) == "d"
+        bytes = dir ? 4096 : $5; blocks += int((bytes + 4095) / 4096) * 4
+        n++; mode[n] = m; links[n] = dir ? 2 : $2; size[n] = human(bytes)
+        date[n] = $6 " " $7 " " $8; nm = $9; for (i = 10; i <= NF; i++) nm = nm " " $i; file[n] = nm
+        if (length(links[n]) > lw) lw = length(links[n]); if (length(size[n]) > sw) sw = length(size[n]) }}
+      END {{ print "total " human(blocks * 1024)
+        for (i = 1; i <= n; i++) printf "%s %" lw "s %s %s %" sw "s %s %s\n", mode[i], links[i], who, who, size[i], date[i], file[i] }}'
+  else
+    command ls -lh --color=auto "$@" | sed -E "s/ $(id -un) +$(id -gn) / {user} {user} /"
+  fi
 }}
 printf '\e[2J\e[H'
 "#
@@ -184,11 +205,11 @@ http {
     ]
 }
 
-/// The moment the documentation's demo files carry (Jul 25 20:17, shown in
+/// The moment the documentation's demo files carry (Nov 22 16:18, shown in
 /// UTC by the demo shell), so `ll` lists the same dates.
 fn demo_mtime() -> SystemTime {
-    // 2026-07-25T20:17:00Z
-    SystemTime::UNIX_EPOCH + Duration::from_secs(1_785_010_620)
+    // 2026-11-22T16:18:00Z
+    SystemTime::UNIX_EPOCH + Duration::from_secs(1_795_364_280)
 }
 
 fn write_file(path: &Path, content: &str, executable: bool) -> io::Result<()> {
@@ -196,10 +217,12 @@ fn write_file(path: &Path, content: &str, executable: bool) -> io::Result<()> {
         fs::create_dir_all(parent)?;
     }
     fs::write(path, content)?;
+    // The modes the demo hosts' umask (002) gives, whatever the capturing user's is.
     #[cfg(unix)]
-    if executable {
+    {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;
+        let mode = if executable { 0o775 } else { 0o664 };
+        fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
     }
     #[cfg(not(unix))]
     let _ = executable;
@@ -260,6 +283,11 @@ pub fn build_demo_home(base: &Path, alias: &str) -> io::Result<Option<PathBuf>> 
         }
     }
     for dir in directories(&root) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o775));
+        }
         if let Ok(file) = fs::File::open(&dir) {
             let _ = file.set_modified(mtime);
         }
@@ -375,6 +403,10 @@ impl DataSource for DemoSource {
 
     fn supports(&self, profile: &TerminalProfile) -> bool {
         matches!(profile, TerminalProfile::Local(_) | TerminalProfile::Ssh(_))
+    }
+
+    fn demo_readings(&self) -> bool {
+        true
     }
 }
 

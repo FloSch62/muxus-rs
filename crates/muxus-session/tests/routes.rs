@@ -889,6 +889,7 @@ fn seed_session(sandbox: &Sandbox) -> String {
 #[tokio::test]
 async fn session_history_searches_and_exports_transcripts() {
     let sandbox = start().await;
+    sandbox.without_free_space_reserve().await;
     let backend = &sandbox.backend;
     let id = seed_session(&sandbox);
     let found = backend
@@ -1019,6 +1020,7 @@ async fn session_history_reports_storage_and_validates_retention() {
 #[tokio::test]
 async fn session_history_pins_and_names_sessions() {
     let sandbox = start().await;
+    sandbox.without_free_space_reserve().await;
     let backend = &sandbox.backend;
     let id = seed_session(&sandbox);
     assert!(backend.set_session_log_pinned(&id, true).await.unwrap());

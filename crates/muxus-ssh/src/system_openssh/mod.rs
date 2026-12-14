@@ -13,7 +13,7 @@ mod args;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
@@ -97,6 +97,8 @@ pub struct SystemOpenSshSession {
     pub mux_key: String,
     /// Whether the file browser, statistics and commands can share the terminal's login.
     pub sftp_available: bool,
+    /// Start order, so listings come oldest first as the TypeScript `Map` keeps them.
+    started: u64,
     profile: SshProfile,
     binary: PathBuf,
     extra_args: Vec<String>,
@@ -563,6 +565,8 @@ impl Drop for SystemOpenSshLease {
     }
 }
 
+static NEXT_START: AtomicU64 = AtomicU64::new(0);
+
 /// The live sessions by the connId their tabs were given.
 #[derive(Clone, Default)]
 pub struct SystemOpenSshSessions {
@@ -628,6 +632,7 @@ impl SystemOpenSshSessions {
             id: format!("system-ssh-{}", random_suffix(10)),
             mux_key: system_openssh_mux_key(profile),
             sftp_available,
+            started: NEXT_START.fetch_add(1, Ordering::Relaxed),
             profile: profile.clone(),
             binary,
             extra_args: tools.extra_args.clone(),
@@ -657,6 +662,16 @@ impl SystemOpenSshSessions {
 
     pub fn get(&self, conn_id: &str) -> Option<Arc<SystemOpenSshSession>> {
         lock(&self.sessions).get(conn_id).cloned()
+    }
+
+    /// Running sessions and what each was dialed with, oldest first.
+    pub fn list(&self) -> Vec<(String, SshProfile)> {
+        let mut sessions: Vec<_> = lock(&self.sessions).values().cloned().collect();
+        sessions.sort_by_key(|session| session.started);
+        sessions
+            .into_iter()
+            .map(|session| (session.id.clone(), session.profile.clone()))
+            .collect()
     }
 
     /// End every session at once (application shutdown).

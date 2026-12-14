@@ -75,6 +75,9 @@ pub struct HyperHttp {
 
 impl HyperHttp {
     /// `version` goes into the User-Agent (`Muxus/<version>`).
+    // rustls deprecated its ring provider for lacking post-quantum key exchange; Muxus keeps
+    // ring for TLS.
+    #[allow(deprecated)]
     pub fn new(version: &str) -> Self {
         let mut roots = rustls::RootCertStore::empty();
         roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());

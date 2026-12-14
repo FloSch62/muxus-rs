@@ -8,12 +8,19 @@ use muxus_store::prefs::layout::{
     DEFAULT_INACTIVE_PANE_DIM_STRENGTH, DEFAULT_SIDEBAR_WIDTH, MONO_FONT_FALLBACK,
     clamp_inactive_pane_dim_strength, pane_focus_opacity, terminal_font_stack,
 };
-use muxus_store::prefs::state::{
-    CommandBarPosition, EffectiveThemeMode, FileBrowserPosition, NewSshHostStorage,
-    SidebarOpenGesture, SidebarPosition, TabNumberVisibility, TerminalFileLinkActivation,
-    ThemeMode, is_local_shell_profile_array,
+use muxus_store::prefs::migrate::{
+    is_hosts_table_sort, is_monitor_column_list, is_monitor_interval, is_monitor_sort,
 };
-use muxus_store::prefs::{PrefsState, merge_persisted_prefs, migrate_prefs_state};
+use muxus_store::prefs::state::{
+    CommandBarPosition, DEFAULT_MONITOR_COLUMNS, EffectiveThemeMode, HostsTabView,
+    HostsTableColumn, HostsTableSort, MONITOR_COLUMNS, MacOptionAsMeta, MonitorColumn, MonitorSort,
+    MonitorSortKey, NewSshHostStorage, SidebarHostGrouping, SidebarHostView, SidebarOpenGesture,
+    SidebarPosition, TabNumberVisibility, TerminalFileLinkActivation, ThemeMode,
+    is_local_shell_profile_array,
+};
+use muxus_store::prefs::{
+    PREFS_VERSION, PrefsDocument, PrefsState, merge_persisted_prefs, migrate_prefs_state,
+};
 use serde_json::{Value, json};
 
 fn migrate(state: Value, version: u32) -> Value {
@@ -240,14 +247,173 @@ fn appearance_preference() {
 fn layout_preferences() {
     let initial = PrefsState::default();
     assert_eq!(initial.sidebar_position, SidebarPosition::Left);
-    assert_eq!(initial.file_browser_position, FileBrowserPosition::Pane);
     assert_eq!(initial.command_bar_position, CommandBarPosition::Top);
-    let valid = json!({ "sidebarPosition": "right", "fileBrowserPosition": "sidebar", "commandBarPosition": "bottom" });
+    let valid = json!({ "sidebarPosition": "right", "commandBarPosition": "bottom" });
     assert_eq!(migrate(valid.clone(), 16), valid);
     assert_eq!(
         migrate(
-            json!({ "sidebarPosition": "bottom", "fileBrowserPosition": "left", "commandBarPosition": "left", "monoFontSize": 16 }),
+            json!({ "sidebarPosition": "bottom", "commandBarPosition": "left", "monoFontSize": 16 }),
             16
+        ),
+        json!({ "monoFontSize": 16 })
+    );
+}
+
+#[test]
+fn shows_a_sidebar_that_was_hidden_before_it_held_the_rail_once() {
+    assert_eq!(
+        migrate(json!({ "sidebarCollapsed": true, "monoFontSize": 16 }), 17),
+        json!({ "monoFontSize": 16 })
+    );
+    // Hidden again in the new layout, it stays hidden.
+    assert_eq!(
+        migrate(json!({ "sidebarCollapsed": true }), 18),
+        json!({ "sidebarCollapsed": true })
+    );
+}
+
+#[test]
+fn forgets_where_the_file_browser_used_to_dock_and_how_wide_it_was_there() {
+    for position in ["pane", "sidebar"] {
+        assert_eq!(
+            migrate(
+                json!({ "fileBrowserPosition": position, "sftpPanelWidth": 420, "monoFontSize": 16 }),
+                17
+            ),
+            json!({ "monoFontSize": 16 })
+        );
+    }
+    let defaults = PrefsState::default().to_json_map();
+    assert!(!defaults.contains_key("fileBrowserPosition"));
+    assert!(!defaults.contains_key("sftpPanelWidth"));
+}
+
+#[test]
+fn sidebar_layout_preferences() {
+    let initial = PrefsState::default();
+    assert!(!initial.sidebar_rail_pinned);
+    assert_eq!(initial.sidebar_host_view, SidebarHostView::Tree);
+    assert_eq!(initial.sidebar_host_grouping, SidebarHostGrouping::Recent);
+    assert_eq!(initial.hosts_tab_view, HostsTabView::Cards);
+    assert_eq!(
+        serde_json::to_value(initial.hosts_tab_sort).unwrap(),
+        json!({ "descending": false })
+    );
+
+    let saved = json!({
+        "sidebarRailPinned": true,
+        "sidebarHostView": "scope",
+        "sidebarHostGrouping": "kind",
+        "hostsTabView": "table",
+        "hostsTabSort": { "column": "lastUsed", "descending": true },
+    });
+    assert_eq!(migrate(saved.clone(), 17), saved);
+    let read = PrefsState::from_json_map(saved.as_object().unwrap());
+    assert_eq!(
+        read.hosts_tab_sort,
+        HostsTableSort {
+            column: Some(HostsTableColumn::LastUsed),
+            descending: true
+        }
+    );
+    assert_eq!(read.sidebar_host_view, SidebarHostView::Scope);
+
+    assert_eq!(
+        migrate(
+            json!({
+                "sidebarRailPinned": "yes",
+                "sidebarHostView": "grid",
+                "sidebarHostGrouping": "color",
+                "hostsTabView": "list",
+                "hostsTabSort": { "column": "owner", "descending": false },
+                "monoFontSize": 16,
+            }),
+            17
+        ),
+        json!({ "monoFontSize": 16 })
+    );
+}
+
+#[test]
+fn hosts_table_sort_validation() {
+    assert!(is_hosts_table_sort(&json!({ "descending": false })));
+    assert!(is_hosts_table_sort(
+        &json!({ "column": "address", "descending": true })
+    ));
+    assert!(!is_hosts_table_sort(
+        &json!({ "column": "owner", "descending": true })
+    ));
+    assert!(!is_hosts_table_sort(&json!({ "column": "name" })));
+}
+
+#[test]
+fn host_monitor_preferences() {
+    let initial = PrefsState::default();
+    assert_eq!(initial.monitor_columns, DEFAULT_MONITOR_COLUMNS.to_vec());
+    assert_eq!(
+        serde_json::to_value(initial.monitor_sort).unwrap(),
+        json!({ "key": "host", "descending": false })
+    );
+    assert_eq!(initial.monitor_interval_ms, 5000.0);
+    assert!(initial.monitor_kept_hosts.is_empty());
+
+    assert!(is_monitor_column_list(
+        &serde_json::to_value(DEFAULT_MONITOR_COLUMNS).unwrap()
+    ));
+    assert!(is_monitor_column_list(&json!([])));
+    assert!(!is_monitor_column_list(&json!(["cpu", "cpu"])));
+    assert!(!is_monitor_column_list(&json!(["cpu", "temperature"])));
+    assert!(!is_monitor_column_list(&json!("cpu")));
+    assert!(is_monitor_interval(&json!(5000)));
+    assert!(!is_monitor_interval(&json!(1234)));
+    assert!(is_monitor_sort(
+        &json!({ "key": "host", "descending": false })
+    ));
+    for key in MONITOR_COLUMNS {
+        assert!(is_monitor_sort(&json!({ "key": key, "descending": true })));
+    }
+    assert!(!is_monitor_sort(
+        &json!({ "key": "temperature", "descending": true })
+    ));
+    assert!(!is_monitor_sort(&json!({ "key": "cpu" })));
+    assert!(!is_monitor_sort(&Value::Null));
+
+    let saved = json!({
+        "monitorColumns": ["cpu", "gpu", "diskIo"],
+        "monitorSort": { "key": "diskIo", "descending": true },
+        "monitorIntervalMs": 30000,
+        "monitorKeptHosts": ["host:web-01", "openssh:db"],
+    });
+    assert_eq!(migrate(saved.clone(), 17), saved);
+    let read = PrefsState::from_json_map(saved.as_object().unwrap());
+    assert_eq!(
+        read.monitor_columns,
+        vec![
+            MonitorColumn::Cpu,
+            MonitorColumn::Gpu,
+            MonitorColumn::DiskIo
+        ]
+    );
+    assert_eq!(
+        read.monitor_sort,
+        MonitorSort {
+            key: MonitorSortKey::Column(MonitorColumn::DiskIo),
+            descending: true
+        }
+    );
+    assert_eq!(read.monitor_interval_ms, 30000.0);
+    assert_eq!(PrefsState::from_json_map(&read.to_json_map()), read);
+
+    assert_eq!(
+        migrate(
+            json!({
+                "monitorColumns": ["cpu", "cpu"],
+                "monitorSort": { "key": "temperature", "descending": true },
+                "monitorIntervalMs": 1234,
+                "monitorKeptHosts": ["host:web-01", 7],
+                "monoFontSize": 16,
+            }),
+            17
         ),
         json!({ "monoFontSize": 16 })
     );
@@ -391,6 +557,24 @@ fn new_host_and_password_prompt_defaults() {
         ),
         json!({ "monoFontSize": 16 })
     );
+}
+
+#[test]
+fn option_as_meta_preference() {
+    assert_eq!(
+        PrefsState::default().mac_option_as_meta,
+        MacOptionAsMeta::Off
+    );
+    for value in ["off", "left", "right", "both"] {
+        assert_eq!(
+            migrate(json!({ "macOptionAsMeta": value }), 9),
+            json!({ "macOptionAsMeta": value })
+        );
+    }
+    assert_eq!(migrate(json!({ "macOptionAsMeta": true }), 9), json!({}));
+    assert_eq!(migrate(json!({ "macOptionAsMeta": "meta" }), 9), json!({}));
+    let read = PrefsState::from_json_map(json!({ "macOptionAsMeta": "left" }).as_object().unwrap());
+    assert_eq!(read.mac_option_as_meta, MacOptionAsMeta::Left);
 }
 
 #[test]
@@ -704,4 +888,29 @@ fn migration_of_non_objects_returns_them_unchanged() {
     assert_eq!(migrate(json!(5), 3), json!(5));
     // An array spreads into an object of its indices, as `{ ...array }` does.
     assert_eq!(migrate(json!(["a"]), 3), json!({ "0": "a" }));
+}
+
+#[test]
+fn a_version_17_document_shows_the_sidebar_and_is_written_back_at_18() {
+    let stored = r#"{"state":{"sidebarCollapsed":true,"fileBrowserPosition":"sidebar","sftpPanelWidth":420,"monoFontSize":16},"version":17}"#;
+    let rehydrated = PrefsDocument::rehydrate(Some(stored));
+    assert!(rehydrated.migrated);
+    let prefs = rehydrated.document.prefs();
+    assert!(!prefs.sidebar_collapsed);
+    assert_eq!(prefs.mono_font_size, 16.0);
+    let written: Value = serde_json::from_str(&rehydrated.document.to_envelope_json()).unwrap();
+    assert_eq!(written["version"], json!(PREFS_VERSION));
+    assert_eq!(PREFS_VERSION, 18);
+    let state = written["state"].as_object().unwrap();
+    assert_eq!(state["sidebarCollapsed"], json!(false));
+    assert!(!state.contains_key("fileBrowserPosition"));
+    assert!(!state.contains_key("sftpPanelWidth"));
+
+    // At version 18 a hidden sidebar is the user's choice in the new layout.
+    let current = r#"{"state":{"sidebarCollapsed":true,"macOptionAsMeta":"both"},"version":18}"#;
+    let rehydrated = PrefsDocument::rehydrate(Some(current));
+    assert!(!rehydrated.migrated);
+    let prefs = rehydrated.document.prefs();
+    assert!(prefs.sidebar_collapsed);
+    assert_eq!(prefs.mac_option_as_meta, MacOptionAsMeta::Both);
 }

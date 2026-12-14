@@ -29,8 +29,8 @@ use super::kit::{
 use super::window::SettingsWindow;
 
 const MIB: u64 = 1024 * 1024;
-/// `fontFamily: 'monospace'` as Chrome resolves it on Linux.
-const MONOSPACE: &str = "DejaVu Sans Mono";
+/// `fontFamily: 'monospace'` as Chrome resolves it on this platform.
+const MONOSPACE: &str = muxus_ui::theme::fonts::SYSTEM_MONO;
 
 /// Which policy form a control belongs to.
 #[derive(Clone, Copy, PartialEq, Eq)]

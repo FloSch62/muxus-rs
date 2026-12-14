@@ -21,11 +21,12 @@ pub enum EntryKind {
     Group,
 }
 
-/// Settings that only exist in the desktop app or on Windows.
+/// Settings that only exist in the desktop app, on Windows, or on a Mac keyboard.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Only {
     Desktop,
     Windows,
+    Mac,
 }
 
 /// One searchable setting: a row in a Settings section, or a group whose
@@ -141,14 +142,16 @@ pub static SETTINGS_SEARCH_INDEX: &[SettingsSearchEntry] = &[
     row(
         Appearance,
         "Layout",
-        "Hosts sidebar",
-        &["left", "right", "position", "dock"],
-    ),
-    row(
-        Appearance,
-        "Layout",
-        "File browser",
-        &["sftp", "position", "dock", "sidebar"],
+        "Sidebar",
+        &[
+            "left",
+            "right",
+            "position",
+            "dock",
+            "rail",
+            "hosts",
+            "file browser",
+        ],
     ),
     row(
         Appearance,
@@ -539,6 +542,24 @@ pub static SETTINGS_SEARCH_INDEX: &[SettingsSearchEntry] = &[
         "Show tab numbers",
         &["numbered tabs", "alt"],
     ),
+    only(
+        row(
+            Keyboard,
+            "Terminal input",
+            "Option key",
+            &[
+                "meta",
+                "alt",
+                "option as meta",
+                "escape",
+                "readline",
+                "word",
+                "special characters",
+                "keyboard layout",
+            ],
+        ),
+        Only::Mac,
+    ),
     group(
         Keyboard,
         "Layout keys",
@@ -698,6 +719,8 @@ pub static SETTINGS_SEARCH_INDEX: &[SettingsSearchEntry] = &[
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SettingsSearchContext {
     pub desktop: bool,
+    /// The keyboard is a Mac's, wherever the backend runs.
+    pub mac: bool,
     /// The backend's platform, e.g. "win32"; unknown until the app info arrives.
     pub platform: Option<String>,
 }
@@ -785,6 +808,7 @@ pub fn search_entries<'a>(
         .filter(|entry| match entry.only {
             Some(Only::Desktop) => context.desktop,
             Some(Only::Windows) => context.platform.as_deref() == Some("win32"),
+            Some(Only::Mac) => context.mac,
             None => true,
         })
         .filter_map(|entry| rank(entry, &normalized, &words).map(|rank| (rank, entry)))

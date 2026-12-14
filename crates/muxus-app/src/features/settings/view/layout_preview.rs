@@ -1,8 +1,8 @@
 //! `components/LayoutPreview.tsx`: a miniature of the window that follows the
-//! layout preferences, so moving the sidebar, the file browser or the command
-//! bar is visible before Settings close. Purely decorative.
+//! layout preferences, so moving the sidebar or the command bar is visible before
+//! Settings close. Purely decorative.
 
-use muxus_store::prefs::state::{CommandBarPosition, FileBrowserPosition, SidebarPosition};
+use muxus_store::prefs::state::{CommandBarPosition, SidebarPosition};
 use muxus_ui::color::alpha;
 use muxus_ui::gpui_kit::{Div, Hsla, ParentElement, Styled, div, px, relative};
 use muxus_ui::theme::Theme;
@@ -17,9 +17,8 @@ const INNER_HEIGHT: f32 = HEIGHT - 2.;
 const TOP_BAR: f32 = 13.;
 const COMMAND_BAR: f32 = 11.;
 const SIDEBAR: f32 = 58.;
-/// The vertical tabs that appear with the file browser docked in the sidebar.
+/// The rail of icons along the window edge, which the sidebar's panel grows out of.
 const RAIL: f32 = 10.;
-const FILE_PANEL: f32 = 46.;
 const TAB_STRIP: f32 = 10.;
 
 /// How strong a stroke of "text" is, per theme.
@@ -64,13 +63,11 @@ fn dot(size: f32, color: Hsla) -> Div {
 pub fn layout_preview(
     theme: &Theme,
     sidebar: SidebarPosition,
-    file_browser: FileBrowserPosition,
     command_bar: CommandBarPosition,
 ) -> Div {
     let p = &theme.palette;
     let on_right = sidebar == SidebarPosition::Right;
-    let files_in_sidebar = file_browser == FileBrowserPosition::Sidebar;
-    let rail = if files_in_sidebar { RAIL } else { 0. };
+    let rail = RAIL;
     let bar_at_bottom = command_bar == CommandBarPosition::Bottom;
     let main_top = TOP_BAR + if bar_at_bottom { 0. } else { COMMAND_BAR };
     let main_bottom = if bar_at_bottom { COMMAND_BAR } else { 0. };
@@ -131,47 +128,65 @@ pub fn layout_preview(
     }
     bar = bar.child(div().flex_1()).child(dot(4., ink(theme, 0.22)));
 
-    // Vertical tabs at the window edge: hosts in front, the file browser behind.
-    let rail_strip = files_in_sidebar.then(|| {
-        let strip = div()
-            .absolute()
-            .top(px(main_top))
-            .bottom(px(main_bottom))
-            .left(px(if on_right { INNER_WIDTH - RAIL } else { 0. }))
-            .w(px(RAIL))
-            .flex()
-            .flex_col()
-            .items_center()
-            .gap(px(3.))
-            .pt(px(5.))
-            .bg(p.sidebar)
-            .border_color(p.divider)
-            .child(div().size(px(5.)).rounded(px(4.)).bg(ink(theme, 0.34)))
-            .child(div().size(px(5.)).rounded(px(4.)).bg(ink(theme, 0.14)));
-        if on_right {
-            strip.border_l_1()
-        } else {
-            strip.border_r_1()
-        }
-    });
-
-    // Hosts sidebar: search box, then a short tree with one live host.
-    let mut hosts = div()
+    // The rail at the window edge: the hosts in front, the other panels below.
+    let mark = |color: Hsla| div().size(px(5.)).rounded(px(4.)).bg(color);
+    let mut rail_strip = div()
         .absolute()
         .top(px(main_top))
         .bottom(px(main_bottom))
         .left(px(if on_right {
-            INNER_WIDTH - rail - SIDEBAR
+            INNER_WIDTH - RAIL - SIDEBAR
+        } else {
+            0.
+        }))
+        .w(px(RAIL + SIDEBAR))
+        .bg(p.sidebar)
+        .border_color(p.divider)
+        .child({
+            let icons = div()
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .w(px(RAIL))
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(3.))
+                .pt(px(6.))
+                .child(mark(p.primary.main))
+                .children((0..3).map(|_| mark(ink(theme, 0.14))));
+            if on_right {
+                icons.right_0()
+            } else {
+                icons.left_0()
+            }
+        });
+    rail_strip = if on_right {
+        rail_strip.border_l_1()
+    } else {
+        rail_strip.border_r_1()
+    };
+
+    // The hosts panel, a card beside the rail: search box, then a short tree with one
+    // live host.
+    let hosts = div()
+        .absolute()
+        .top(px(main_top + 2.))
+        .bottom(px(main_bottom + 2.))
+        .left(px(if on_right {
+            INNER_WIDTH - rail - SIDEBAR + 2.
         } else {
             rail
         }))
-        .w(px(SIDEBAR))
+        .w(px(SIDEBAR - 3.))
         .flex()
         .flex_col()
         .gap(px(4.))
-        .p(px(5.))
-        .bg(p.sidebar)
-        .border_color(p.divider)
+        .p(px(4.))
+        .bg(p.sidebar_sheet)
+        .border_1()
+        .border_color(p.sidebar_edge)
+        .rounded(px(3.))
         .child(
             div()
                 .h(px(6.))
@@ -194,11 +209,6 @@ pub fn layout_preview(
         )
         .child(line(Width::Fraction(0.6), text, 0.))
         .child(line(Width::Fraction(0.44), text, 5.));
-    hosts = if on_right {
-        hosts.border_l_1()
-    } else {
-        hosts.border_r_1()
-    };
 
     // Pane canvas: a tab strip over a terminal with a prompt and cursor.
     let strip = div()
@@ -242,47 +252,6 @@ pub fn layout_preview(
                 .child(line(Width::Px(22.), text, 0.))
                 .child(div().w(px(3.)).h(px(5.)).bg(p.primary.main).opacity(0.8)),
         );
-    // The file browser beside its terminal: a path, then a few files.
-    let files = (!files_in_sidebar).then(|| {
-        div()
-            .w(px(FILE_PANEL))
-            .flex_none()
-            .flex()
-            .flex_col()
-            .gap(px(4.))
-            .p(px(5.))
-            .bg(p.background_paper)
-            .border_l_1()
-            .border_color(p.divider)
-            .child(
-                div()
-                    .h(px(6.))
-                    .mb(px(2.))
-                    .rounded(px(4.))
-                    .border_1()
-                    .border_color(field_border)
-                    .flex_none(),
-            )
-            .children(
-                [70., 55., 80., 48.]
-                    .into_iter()
-                    .enumerate()
-                    .map(|(index, width)| {
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(2.))
-                            .child(div().size(px(3.)).rounded(px(2.)).flex_none().bg(
-                                if index < 2 {
-                                    alpha(p.primary.main, 0.7)
-                                } else {
-                                    ink(theme, 0.22)
-                                },
-                            ))
-                            .child(line(Width::Fraction(width / 100.), text, 0.))
-                    }),
-            )
-    });
     let panes = div()
         .absolute()
         .top(px(main_top))
@@ -292,14 +261,7 @@ pub fn layout_preview(
         .flex()
         .flex_col()
         .child(strip)
-        .child(
-            div()
-                .flex_1()
-                .min_h_0()
-                .flex()
-                .child(terminal)
-                .children(files),
-        );
+        .child(div().flex_1().min_h_0().flex().child(terminal));
 
     div()
         .relative()
@@ -318,7 +280,7 @@ pub fn layout_preview(
                 .inset_0()
                 .child(top)
                 .child(bar)
-                .children(rail_strip)
+                .child(rail_strip)
                 .child(hosts)
                 .child(panes),
         )

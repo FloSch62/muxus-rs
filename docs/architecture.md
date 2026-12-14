@@ -16,7 +16,8 @@ TypeScript disagree, the TypeScript wins.
 - **Async backend:** tokio, owned by `muxus-session`. The UI never blocks on I/O. It talks to the
   backend through executor-agnostic channels (`async-channel`), so GPUI's executor and tokio never need
   to share a runtime.
-- **SSH:** `russh` (with its `dsa` and `des` features for legacy network gear).
+- **SSH:** `russh` 0.66 (with its `key-dsa` and `cipher-3des` features for legacy network gear,
+  `kex-sntrup` for the post-quantum key exchange).
 - **Terminal emulation:** `par-term-emu-core-rust` (kitty graphics, Sixel, iTerm2 images, kitty
   keyboard). Rendering is ours, in `muxus-term-view`.
 - **Storage:** SQLite through `rusqlite` with the `bundled` feature.
@@ -53,9 +54,9 @@ In TypeScript the client talks to the server over HTTP routes (`server/src/route
 
 ## Data compatibility
 
-Muxus-rs reads and writes the same on-disk data as Muxus: the SQLite database, its schema, the
-`~/.ssh/config` edits, `known_hosts` and keyring entries. Both apps must be able to run on the same
-data. Muxus-rs never runs a schema migration that Muxus does not know.
+This app reads and writes the same on-disk data as Electron Muxus: the SQLite database, its
+schema, the `~/.ssh/config` edits, `known_hosts` and keyring entries. Both apps must be able to run
+on the same data. It never runs a schema migration that Electron Muxus does not know.
 
 Tests and manual runs never touch the real home directory. Point `HOME` (and the `XDG_*` variables)
 at a scratch directory, the way `../muxus/hack/demo-env.mjs` does.
@@ -71,10 +72,14 @@ literals outside those files and on generic widget types defined outside `muxus-
 
 ## Look
 
-The reference is the Electron app. `../muxus/docs/assets/screenshots/*.png` holds 66 screenshots
-(1420×880 at 2×, light and `-dark` variants), produced by `../muxus/hack/capture.mjs` from the demo
-sandbox in `../muxus/hack/demo-env.mjs`. Tokens come from `client/src/theme.ts` and the MUI defaults
-it builds on. Fonts: Inter (variable), JetBrains Mono and the Nerd Font symbols the client bundles.
+The reference is the Electron app. `../muxus/docs/assets/screenshots/*.png` holds 70 screenshots
+(35 views, 1420×880 at 2×, light and `-dark` variants), produced by `../muxus/hack/capture.mjs`
+from the demo sandbox in `../muxus/hack/demo-env.mjs`, with the readings of
+`../muxus/hack/capture-fakes.mjs`. `MUXUS_SCENE` rebuilds the main-window views on the same demo
+catalog and readings without a backend (`ui/scenes.rs`, `model/demo.rs`, `model/demo_readings.rs`);
+the measured differences are in `docs/parity/v0.16.6.md`. Tokens come from `client/src/theme.ts`
+and the MUI defaults it builds on. Fonts: Inter (variable), JetBrains Mono and the Nerd Font
+symbols the client bundles.
 
 Chrome type is dense: weight 450, -0.1 tracking, 26 px sidebar rows with 13 px labels (folders 550),
 softer light-mode ink (`#3f3f49`). No colored row stripes; a host color only tints its icon. The
@@ -102,6 +107,34 @@ cargo xtask ci                  # fmt, clippy, tests, layering, style
 The Linux packages build with `--features webview`, and Windows builds always have it (WebView2 comes
 with Windows); without it saved web pages open in the system
 browser, lab topologies are drawn natively, and nothing needs WebKitGTK.
+
+## Building on macOS
+
+The Command Line Tools are enough; Xcode is not needed. GPUI's Metal shaders are compiled at run
+time (`runtime_shaders`), so the build never calls `xcrun metal`, and every C dependency builds
+with the system clang. Tests that open pseudo-terminals or local sockets fail inside a sandboxed
+shell.
+
+```bash
+cargo test --workspace                         # as in CI (.github/workflows/macos.yml)
+cargo build --release -p muxus-app
+packaging/build-dmg.sh                         # Muxus.app and the disk image in target/release/packages
+```
+
+Run the app on a scratch data folder and home:
+
+```bash
+tmp=$(mktemp -d)
+env -i HOME="$tmp" CFFIXED_USER_HOME="$tmp" MUXUS_DATA_DIR="$tmp/data" TMPDIR="$tmp" \
+    PATH=/usr/bin:/bin target/release/muxus >"$tmp/out.log" 2>"$tmp/err.log"
+```
+
+A release build without `MUXUS_DATA_DIR` opens the installed Muxus data, the folder the Electron
+app uses, and a debug build seeds `Muxus-rs-development` from it. It does not start while Electron
+Muxus runs on the same folder (Chromium's `SingletonLock`). The app bundle has the Electron app's
+bundle id, `io.github.flosch62.muxus`, and link registration reads it from the running bundle's
+`Info.plist`. Launch Services, the default handler, Local Network permission and Keychain access
+cannot tell the two apps apart, so install one of them at a time.
 
 ## Checking Windows and macOS code from Linux
 

@@ -63,6 +63,7 @@ pub struct DesktopHostDraft {
     pub name: String,
     pub group: String,
     pub color: Option<String>,
+    pub icon: Option<String>,
     pub host: String,
     pub port: String,
     pub username: String,
@@ -84,6 +85,7 @@ pub fn blank_desktop_draft(prefill_target: &str, group: &str) -> DesktopHostDraf
         name: String::new(),
         group: group.to_owned(),
         color: None,
+        icon: None,
         host: target.host,
         port: target.port.unwrap_or_default(),
         username: target.user.unwrap_or_default(),
@@ -115,6 +117,7 @@ pub fn desktop_draft_from_profile(
     };
     let group = saved.metadata.group.clone().unwrap_or_default();
     let color = saved.metadata.color.clone();
+    let icon = saved.metadata.icon.clone();
     let password_ref = saved.metadata.password_ref.clone();
     let port = |port: u16, kind: DesktopKind| {
         if port == kind.default_port() {
@@ -128,6 +131,7 @@ pub fn desktop_draft_from_profile(
             name,
             group,
             color,
+            icon,
             host: profile.host.clone(),
             port: port(profile.port, DesktopKind::Rdp),
             username: profile.username.clone().unwrap_or_default(),
@@ -143,6 +147,7 @@ pub fn desktop_draft_from_profile(
             name,
             group,
             color,
+            icon,
             host: profile.host.clone(),
             port: port(profile.port, DesktopKind::Vnc),
             username: profile.username.clone().unwrap_or_default(),
@@ -230,6 +235,7 @@ pub fn desktop_draft_metadata_patch(draft: &DesktopHostDraft) -> OpenSshMetadata
     OpenSshMetadataPatch {
         group: group_patch(&draft.group),
         color: optional_patch(&draft.color),
+        icon: optional_patch(&draft.icon),
         // No entry unlinks the one that was there.
         password_ref: optional_patch(&draft.password_ref),
         ..OpenSshMetadataPatch::default()
@@ -317,6 +323,7 @@ mod tests {
                 profile_id: "win".into(),
                 group: Some("Lab".into()),
                 color: Some("#3b82f6".into()),
+                icon: Some("windows".into()),
                 ..OpenSshProfileMetadata::default()
             },
             created_at: String::new(),
@@ -333,6 +340,7 @@ mod tests {
         let patch = desktop_draft_metadata_patch(&draft);
         assert_eq!(patch.group, Patch::Set("Lab".into()));
         assert_eq!(patch.color, Patch::Set("#3b82f6".into()));
+        assert_eq!(patch.icon, Patch::Set("windows".into()));
         assert_eq!(patch.password_ref, Patch::Clear);
 
         let entry = ExternalPasswordRef {

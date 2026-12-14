@@ -9,6 +9,7 @@
 //! `muxus-passwords`, the way `server/src/app.ts` wired the TypeScript server.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use muxus_core::api::{
@@ -63,6 +64,18 @@ impl FolderAuthSource for StoreFolderAuth {
     fn group_for_saved_host(&self, id: &str) -> Option<String> {
         self.0.group_for_saved_host(id).ok().flatten()
     }
+
+    fn shared_source_for_saved_host(&self, id: &str) -> Option<String> {
+        shared_source_or_listed(&self.0, id)
+    }
+}
+
+/// The shared sessions link of a saved host; an unreadable row counts as a listed host, so it
+/// gets no more than one.
+pub(crate) fn shared_source_or_listed(database: &Database, id: &str) -> Option<String> {
+    database
+        .shared_source_for_saved_host(id)
+        .unwrap_or_else(|_| Some(String::new()))
 }
 
 // --- external password managers --------------------------------------------------------------
@@ -98,12 +111,13 @@ impl SourceStore for StorePasswordSources {
 
     fn create(
         &self,
+        id: Option<&str>,
         kind: PasswordManagerKind,
         name: &str,
         config: &PasswordManagerConfig,
     ) -> Result<StoredSource, String> {
         self.0
-            .create_password_manager_source(kind.as_str(), name, config)
+            .create_password_manager_source(id, kind.as_str(), name, config)
             .map(stored_source)
             .map_err(|error| error.to_string())
     }
@@ -385,6 +399,14 @@ impl HistorySink for StoreHistory {
         self.0.finish_session(session_id, status, ended_at);
     }
 
+    fn behind(&self) -> bool {
+        self.0.behind()
+    }
+
+    fn stalled_for(&self, duration: Duration) -> bool {
+        self.0.stalled_for(duration)
+    }
+
     fn on_session_failure(
         &self,
         session_id: &str,
@@ -420,6 +442,10 @@ impl LoginSequenceSource for StoreLoginSequences {
             .ok()
             .flatten()
             .and_then(|row| row.login_sequence)
+    }
+
+    fn shared_source_for_saved_host(&self, id: &str) -> Option<String> {
+        shared_source_or_listed(&self.0, id)
     }
 }
 
@@ -477,7 +503,9 @@ pub fn diagnostic_hops(plan: &[ChainHop]) -> Vec<DiagnosticHop> {
             hostname: hop.resolved.hostname.clone(),
             port: hop.port,
             user: hop.user.clone(),
-            proxy_command: expanded_proxy_command(hop),
+            // The dial plan already refused a first hop whose names a ProxyCommand must not
+            // receive; later hops are reached through the one before and never run theirs.
+            proxy_command: expanded_proxy_command(hop).ok().flatten(),
             password_only: hop.resolved.password_only,
             identity_files: hop.resolved.identity_files.clone(),
             identity_agent: hop.resolved.identity_agent.clone(),

@@ -646,43 +646,62 @@ pub fn build_query_results(
     results
 }
 
-/// Whether the active tab can take a BREAK (`supportsBreak` / `canSendBreak`).
+/// Whether the active tab is a line session text can be typed into (`isLineSession` /
+/// `sessionAttached`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum BreakState {
-    /// Send BREAK and Send text file only exist for serial, Telnet and SSH tabs.
+pub enum LineState {
+    /// Not a serial, Telnet or SSH tab.
     None,
     Waiting,
     Ready,
-    /// A system OpenSSH session: `ssh` only sends BREAK through an escape sequence, which its
-    /// sessions here turn off.
-    SystemOpenSsh,
 }
 
-impl BreakState {
+impl LineState {
     pub fn of(tab: Option<&TerminalTab>) -> Self {
         let Some(tab) = tab else {
-            return BreakState::None;
+            return LineState::None;
         };
-        let supports = tab.profile.as_ref().is_some_and(|profile| {
+        let line = tab.profile.as_ref().is_some_and(|profile| {
             matches!(
                 profile.kind(),
                 ProfileKind::Serial | ProfileKind::Telnet | ProfileKind::Ssh
             )
         });
-        if !supports {
-            return BreakState::None;
-        }
-        if tab.system_open_ssh == Some(true) {
-            return BreakState::SystemOpenSsh;
+        if !line {
+            return LineState::None;
         }
         // An SSH console that has printed nothing yet still counts: a silent
-        // console is exactly when BREAK is wanted.
+        // console is exactly when a file is sent to it.
         if tab.status == TabStatus::Connected
             || (tab.status == TabStatus::Connecting && tab.conn_id.is_some())
         {
-            BreakState::Ready
+            LineState::Ready
         } else {
-            BreakState::Waiting
+            LineState::Waiting
+        }
+    }
+}
+
+/// What the line commands and the file browser need to know of the active tab.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ActiveLine {
+    /// Send text file only exists for serial, Telnet and SSH tabs.
+    pub line: LineState,
+    /// Send BREAK only exists for serial and Telnet tabs.
+    pub breaks: bool,
+    pub system_open_ssh: bool,
+}
+
+impl ActiveLine {
+    pub fn of(tab: Option<&TerminalTab>) -> Self {
+        Self {
+            line: LineState::of(tab),
+            breaks: tab
+                .and_then(|tab| tab.profile.as_ref())
+                .is_some_and(|profile| {
+                    matches!(profile.kind(), ProfileKind::Serial | ProfileKind::Telnet)
+                }),
+            system_open_ssh: tab.is_some_and(|tab| tab.system_open_ssh == Some(true)),
         }
     }
 }
@@ -708,7 +727,7 @@ fn action_result(
 pub fn build_action_results(
     active_connected: bool,
     active_ssh: bool,
-    active_break: BreakState,
+    active: ActiveLine,
     keybindings: &KeybindingOverrides,
 ) -> Vec<LauncherResult> {
     let mut results = vec![
@@ -797,7 +816,7 @@ pub fn build_action_results(
         &["files", "upload", "download"],
     );
     sftp.disabled_reason = (!active_ssh).then(|| {
-        if active_break == BreakState::SystemOpenSsh {
+        if active.system_open_ssh {
             "Not available for this system OpenSSH session".into()
         } else {
             "Select a connected SSH session first".into()
@@ -819,9 +838,12 @@ pub fn build_action_results(
         if !command.palette {
             continue;
         }
-        let sends_break =
+        let for_line =
             command.id == "terminal.send-break" || command.id == "terminal.send-text-file";
-        if sends_break && active_break == BreakState::None {
+        if for_line && active.line == LineState::None {
+            continue;
+        }
+        if command.id == "terminal.send-break" && !active.breaks {
             continue;
         }
         let chords = chord_labels(&command.id, keybindings);
@@ -841,12 +863,8 @@ pub fn build_action_results(
                 chord: chords.first().cloned(),
             },
         );
-        entry.disabled_reason = if sends_break && active_break == BreakState::SystemOpenSsh {
-            Some(crate::hosts::system_openssh::SYSTEM_OPENSSH_UNAVAILABLE.into())
-        } else {
-            (sends_break && active_break == BreakState::Waiting)
-                .then(|| "Wait for the session to connect first".into())
-        };
+        entry.disabled_reason = (for_line && active.line == LineState::Waiting)
+            .then(|| "Wait for the session to connect first".into());
         results.push(entry);
     }
 
@@ -1203,7 +1221,7 @@ mod tests {
         all.extend(build_action_results(
             true,
             true,
-            BreakState::Ready,
+            line_tab(LineState::Ready, true),
             &HashMap::new(),
         ));
         let ids: Vec<&str> = select_quick_launcher_items(&all, "web", RESULT_LIMIT)
@@ -1271,29 +1289,84 @@ mod tests {
         assert_eq!(folder_detail(None), "");
     }
 
+    fn line_tab(line: LineState, breaks: bool) -> ActiveLine {
+        ActiveLine {
+            line,
+            breaks,
+            system_open_ssh: false,
+        }
+    }
+
+    fn find_result<'a>(results: &'a [LauncherResult], id: &str) -> Option<&'a LauncherResult> {
+        results.iter().find(|result| result.item.id == id)
+    }
+
     #[test]
     fn hides_send_break_for_sessions_without_it() {
-        let none = build_action_results(false, false, BreakState::None, &HashMap::new());
-        assert!(
-            none.iter()
-                .all(|result| result.item.id != "keymap:terminal.send-break")
+        let none = build_action_results(
+            false,
+            false,
+            line_tab(LineState::None, false),
+            &HashMap::new(),
         );
-        let waiting = build_action_results(false, false, BreakState::Waiting, &HashMap::new());
-        let entry = waiting
-            .iter()
-            .find(|result| result.item.id == "keymap:terminal.send-break")
-            .expect("send break listed");
+        assert!(find_result(&none, "keymap:terminal.send-break").is_none());
+        assert!(find_result(&none, "keymap:terminal.send-text-file").is_none());
+        let waiting = build_action_results(
+            false,
+            false,
+            line_tab(LineState::Waiting, true),
+            &HashMap::new(),
+        );
+        let entry = find_result(&waiting, "keymap:terminal.send-break").expect("send break listed");
         assert_eq!(
             entry.disabled_reason.as_deref(),
             Some("Wait for the session to connect first")
         );
-        let sftp = waiting
-            .iter()
-            .find(|result| result.item.id == "action:sftp")
-            .unwrap();
+        let sftp = find_result(&waiting, "action:sftp").unwrap();
         assert_eq!(
             sftp.disabled_reason.as_deref(),
             Some("Select a connected SSH session first")
         );
+    }
+
+    #[test]
+    fn offers_an_ssh_session_a_text_file_but_no_break() {
+        for system_open_ssh in [false, true] {
+            let results = build_action_results(
+                true,
+                !system_open_ssh,
+                ActiveLine {
+                    line: LineState::Ready,
+                    breaks: false,
+                    system_open_ssh,
+                },
+                &HashMap::new(),
+            );
+            assert!(find_result(&results, "keymap:terminal.send-break").is_none());
+            let text_file = find_result(&results, "keymap:terminal.send-text-file")
+                .expect("send text file listed");
+            assert_eq!(text_file.disabled_reason, None);
+        }
+    }
+
+    #[test]
+    fn lists_the_arrange_and_save_output_commands_for_any_tab() {
+        let results = build_action_results(
+            false,
+            false,
+            line_tab(LineState::None, false),
+            &HashMap::new(),
+        );
+        for (id, title) in [
+            ("pane.tile.vertical", "Tile tabs vertically"),
+            ("pane.tile.horizontal", "Tile tabs horizontally"),
+            ("pane.tabs", "Tabs"),
+            ("terminal.save-output", "Save terminal output as text…"),
+            ("terminal.save-output-html", "Save terminal output as HTML…"),
+        ] {
+            let entry = find_result(&results, &format!("keymap:{id}")).expect(id);
+            assert_eq!(entry.item.label, title);
+            assert_eq!(entry.disabled_reason, None);
+        }
     }
 }

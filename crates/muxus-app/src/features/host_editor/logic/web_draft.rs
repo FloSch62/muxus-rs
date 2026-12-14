@@ -13,6 +13,7 @@ pub struct WebHostDraft {
     pub url: String,
     pub group: String,
     pub color: Option<String>,
+    pub icon: Option<String>,
     /// SSH host whose SOCKS5 proxy carries the page; `None` connects directly.
     pub ssh_gateway: Option<SshGateway>,
 }
@@ -33,6 +34,7 @@ pub fn blank_web_draft(
         },
         group: group.to_owned(),
         color: None,
+        icon: None,
         ssh_gateway,
     }
 }
@@ -51,6 +53,7 @@ pub fn web_draft_from_profile(saved: &SavedHostProfile, duplicate: bool) -> Opti
         url: profile.url.clone(),
         group: saved.metadata.group.clone().unwrap_or_default(),
         color: saved.metadata.color.clone(),
+        icon: saved.metadata.icon.clone(),
         ssh_gateway: profile.ssh_gateway.clone(),
     })
 }
@@ -113,6 +116,7 @@ pub fn web_draft_metadata_patch(draft: &WebHostDraft) -> OpenSshMetadataPatch {
     OpenSshMetadataPatch {
         group: group_patch(&draft.group),
         color: optional_patch(&draft.color),
+        icon: optional_patch(&draft.icon),
         ..OpenSshMetadataPatch::default()
     }
 }

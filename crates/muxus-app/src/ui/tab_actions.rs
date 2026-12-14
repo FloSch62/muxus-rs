@@ -2,9 +2,10 @@
 //! `TopBar.tsx`, `session-actions.ts`): renaming, session logging, reconnects and the
 //! per-tab switches.
 
+use std::f32::consts::FRAC_PI_4;
+
 use muxus_app::features::notices::tab_strip::{RenameTabEvent, open_rename_tab_dialog};
 use muxus_app::hosts::managed::editable_managed_host_for_profile;
-use muxus_app::hosts::system_openssh::SystemOpenSshMenuItem;
 use muxus_app::model::{ProfileKind, SessionProfile};
 use muxus_app::session::LinkInput;
 use muxus_app::state::tabs::{
@@ -14,12 +15,13 @@ use muxus_app::state::tabs::{
 use muxus_core::protocol::TerminalClientMessage;
 use muxus_ui::color::try_hex;
 use muxus_ui::gpui_kit::{
-    Context, Div, ElementId, InteractiveElement, ParentElement, StatefulInteractiveElement, Styled,
-    Window, div, px,
+    Context, Div, ElementId, InteractiveElement, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, Transformation, Window, div, px, radians,
 };
-use muxus_ui::icon::icon;
+use muxus_ui::icon::{SMALL, icon};
 use muxus_ui::text::TextStyleExt;
 use muxus_ui::theme::{ActiveTheme, Status, TAB_FLAG_COLORS};
+use muxus_ui::widgets::display::divider;
 use muxus_ui::widgets::menu::{self, MenuItem, menu_divider};
 use muxus_ui::widgets::{AnchorBounds, Tooltip};
 
@@ -27,6 +29,7 @@ use muxus_app::features::host_editor::view::HostEditorTarget;
 use muxus_app::state::workspace_layout::PaneDirection;
 
 use crate::ui::shell::AppShell;
+use crate::ui::terminal_actions::OutputFormat;
 
 /// Which logging switch a menu item flips.
 #[derive(Clone, Copy, Debug)]
@@ -180,7 +183,7 @@ impl AppShell {
             .icon(if enabled {
                 "StopCircleOutlined"
             } else {
-                "PlayCircleOutline"
+                "PlayCircleOutlineOutlined"
             })
             .on_click(cx.listener({
                 let id = id.clone();
@@ -244,9 +247,9 @@ impl AppShell {
                     },
                 )
                 .icon(if paused {
-                    "PlayCircleOutline"
+                    "PlayCircleOutlineOutlined"
                 } else {
-                    "PauseCircleOutline"
+                    "PauseCircleOutlineOutlined"
                 })
                 .on_click(cx.listener({
                     let id = id.clone();
@@ -380,19 +383,20 @@ impl AppShell {
                     })),
             )
             .child(
-                item(
-                    "tab-pin",
-                    if pinned { "Unpin tab" } else { "Pin tab" },
-                    "PushPinOutlined",
-                )
-                .on_click(cx.listener({
-                    let id = id.clone();
-                    move |this, _, _, cx| {
-                        this.tabs.set_pinned(&id, !pinned);
-                        this.menu = None;
-                        this.tabs_changed(cx);
-                    }
-                })),
+                MenuItem::new("tab-pin", if pinned { "Unpin tab" } else { "Pin tab" })
+                    .leading(
+                        icon("TabPin", SMALL, theme.palette.action.active).with_transformation(
+                            Transformation::rotate(radians(if pinned { FRAC_PI_4 } else { 0. })),
+                        ),
+                    )
+                    .on_click(cx.listener({
+                        let id = id.clone();
+                        move |this, _, _, cx| {
+                            this.tabs.set_pinned(&id, !pinned);
+                            this.menu = None;
+                            this.tabs_changed(cx);
+                        }
+                    })),
             )
             .child(
                 item("tab-duplicate", "Duplicate (new session)", "ContentCopy")
@@ -492,29 +496,38 @@ impl AppShell {
         if reconnectable {
             let reconnect = |key: &'static str,
                              text: &'static str,
+                             glyph: &'static str,
                              mode: Option<ReattachMode>,
                              cx: &mut Context<Self>| {
                 let id = id.clone();
                 MenuItem::new(key, text)
-                    .icon("Refresh")
+                    .icon(glyph)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.tabs.reconnect(&[id.as_str()], mode);
                         this.menu = None;
                         this.tabs_changed(cx);
                     }))
             };
-            paper = paper.child(reconnect("tab-reconnect", "Reconnect", None, cx));
+            paper = paper.child(reconnect(
+                "tab-reconnect",
+                "Reconnect",
+                "ReplayOutlined",
+                None,
+                cx,
+            ));
             if ssh {
                 paper = paper
                     .child(reconnect(
                         "tab-reconnect-tmux",
                         "Reconnect + tmux",
+                        "Terminal",
                         Some(ReattachMode::Tmux),
                         cx,
                     ))
                     .child(reconnect(
                         "tab-reconnect-screen",
                         "Reconnect + screen",
+                        "Terminal",
                         Some(ReattachMode::Screen),
                         cx,
                     ));
@@ -525,7 +538,7 @@ impl AppShell {
                 item(
                     "tab-force-reconnect",
                     "Force reconnect (new connection)",
-                    "Refresh",
+                    "RestartAltOutlined",
                 )
                 .on_click(cx.listener({
                     let id = id.clone();
@@ -625,7 +638,8 @@ impl AppShell {
                 .selected_ids
                 .iter()
                 .any(|selected| selected == &id);
-            paper = paper.child(menu_divider(&theme)).child(
+            // MUI only spaces a divider that follows a menu item; this one follows the flags.
+            paper = paper.child(divider(&theme)).child(
                 item(
                     "tab-multi-exec",
                     if selected {
@@ -679,7 +693,7 @@ impl AppShell {
                         if enabled {
                             "StopCircleOutlined"
                         } else {
-                            "PlayCircleOutline"
+                            "PlayCircleOutlineOutlined"
                         },
                     )
                     .disabled(!connected)
@@ -720,34 +734,52 @@ impl AppShell {
                             cx.notify();
                         }
                     })),
-                );
-        }
-        if let Some(kind) = tab.profile.as_ref().map(SessionProfile::kind)
-            && matches!(
-                kind,
-                ProfileKind::Serial | ProfileKind::Telnet | ProfileKind::Ssh
-            )
-        {
-            let attached = tab.status == TabStatus::Connected
-                || (tab.status == TabStatus::Connecting && tab.conn_id.is_some());
-            let system_open_ssh = tab.system_open_ssh == Some(true);
-            paper = paper.child(
-                item("tab-send-break", "Send BREAK", "PowerInputOutlined")
+                )
+                .child(
+                    item(
+                        "tab-save-output",
+                        "Save output as text…",
+                        "DescriptionOutlined",
+                    )
                     .chord(muxus_app::keymap::hints::chord_label(
-                        "terminal.send-break",
+                        "terminal.save-output",
                         &Default::default(),
                     ))
-                    .unavailable_with_system_open_ssh(system_open_ssh)
-                    .disabled(!attached || system_open_ssh)
                     .on_click(cx.listener({
                         let id = id.clone();
                         move |this, _, _, cx| {
                             this.menu = None;
-                            this.send_break(&id, cx);
+                            this.save_terminal_output(&id, OutputFormat::Text, cx);
                             cx.notify();
                         }
                     })),
-            );
+                );
+        }
+        let kind = tab.profile.as_ref().map(SessionProfile::kind);
+        if matches!(
+            kind,
+            Some(ProfileKind::Serial | ProfileKind::Telnet | ProfileKind::Ssh)
+        ) {
+            let attached = tab.status == TabStatus::Connected
+                || (tab.status == TabStatus::Connecting && tab.conn_id.is_some());
+            if matches!(kind, Some(ProfileKind::Serial | ProfileKind::Telnet)) {
+                paper = paper.child(
+                    item("tab-send-break", "Send BREAK", "PowerInputOutlined")
+                        .chord(muxus_app::keymap::hints::chord_label(
+                            "terminal.send-break",
+                            &Default::default(),
+                        ))
+                        .disabled(!attached)
+                        .on_click(cx.listener({
+                            let id = id.clone();
+                            move |this, _, _, cx| {
+                                this.menu = None;
+                                this.send_break(&id, cx);
+                                cx.notify();
+                            }
+                        })),
+                );
+            }
             paper = paper.child(
                 item(
                     "tab-send-text-file",
@@ -810,37 +842,29 @@ impl AppShell {
             )
     }
 
-    /// `openTabInNewWindow` / `moveTabToNewWindow`: the session in a window of its own (a
-    /// new session there; a move closes this tab once the new one is open).
+    /// `openTabInNewWindow` / `moveTabToNewWindow`: a new session of the tab's profile in
+    /// a window of its own, or the tab itself moved there.
     pub fn open_tab_in_new_window(
         &mut self,
         tab: &TerminalTab,
         moving: bool,
         cx: &mut Context<Self>,
     ) {
+        if moving {
+            self.move_tab_to_new_window(tab, cx);
+            return;
+        }
         let Some(profile) = tab.profile.clone() else {
             return;
-        };
-        // A move takes the live session along (the new window attaches to it); without one
-        // (or for a copy) the new window starts its own.
-        let transfer = if moving {
-            self.detach_terminal(&tab.id, cx)
-        } else {
-            None
         };
         crate::ui::open_main_window(
             crate::ui::MainWindowLaunch::Session {
                 profile: Box::new(profile),
                 title: tab.title.clone(),
                 color: tab.color.clone(),
-                transfer,
             },
             cx,
         );
-        if moving {
-            self.tabs.close(&tab.id);
-            self.tabs_changed(cx);
-        }
     }
 }
 
@@ -890,6 +914,7 @@ impl AppShell {
                 .text_color(p.text.secondary)
                 .child(header),
         );
+        let chosen = self.chosen_host_icons();
         for tab in sessions {
             let detail = match tab.status {
                 TabStatus::Connected => tab.terminal_cwd.clone(),
@@ -926,20 +951,21 @@ impl AppShell {
                         .recent_lines(PREVIEW_LINES)
                 })
                 .unwrap_or_default();
-            let glyph = tab
+            let glyph: SharedString = tab
                 .profile
                 .as_ref()
                 .map(|profile| {
                     if let Some(icon) = muxus_app::sidebar::kind_icon::environment_tab_icon(profile)
                     {
-                        icon
+                        icon.into()
                     } else if profile.kind() == ProfileKind::Local {
-                        "Terminal"
+                        "Terminal".into()
                     } else {
-                        muxus_app::sidebar::kind_icon::host_kind_icon_name(profile.kind())
+                        muxus_app::features::host_icons::session_host_icon_name(profile, &chosen)
+                            .into()
                     }
                 })
-                .unwrap_or("Terminal");
+                .unwrap_or("Terminal".into());
             let glyph_ink = tab
                 .color
                 .as_deref()
@@ -955,7 +981,7 @@ impl AppShell {
                 .flex()
                 .flex_none()
                 .mt(px(2.))
-                .child(icon(glyph, 16., glyph_ink))
+                .child(icon(&glyph, 16., glyph_ink))
                 .child(
                     div()
                         .absolute()

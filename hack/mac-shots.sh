@@ -161,6 +161,9 @@ shot app-overview muxus 7 MUXUS_SCENE=overview
 shot app-panes muxus 11 MUXUS_SCENE=panes
 shot app-local muxus 6 MUXUS_SCENE=local
 shot app-localsplit muxus 7 MUXUS_SCENE=localsplit
+shot app-hosts muxus 5 MUXUS_SCENE=hosts
+shot app-environments muxus 10 MUXUS_SCENE=environments
+shot app-host-monitor muxus 12 MUXUS_SCENE=host-monitor
 # The examples, each a part of the app on a sandboxed backend.
 shot settings settings 4
 shot settings-terminal settings 4 MUXUS_SETTINGS_SECTION=terminal

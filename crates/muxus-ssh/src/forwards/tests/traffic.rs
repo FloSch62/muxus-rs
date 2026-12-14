@@ -68,6 +68,72 @@ async fn a_local_forward_carries_traffic_to_its_target() {
     assert!(echo_through(port, "x").await.is_err());
 }
 
+/// Port of "closes a tunnel whose client stops reading, so the other channels keep working"
+/// (`tests/openssh/forwards.test.ts`). Runs for the whole stall timeout.
+#[tokio::test]
+async fn closes_a_tunnel_whose_client_stops_reading_so_the_other_channels_keep_working() {
+    let (_lab, first, manager) = lab_with_manager().await;
+    // A target that sends far more than the channel windows and socket buffers hold.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target = listener.local_addr().unwrap().port();
+    let source = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let chunk = vec![0x5a; 64 * 1024];
+        for _ in 0..640 {
+            if socket.write_all(&chunk).await.is_err() {
+                break;
+            }
+        }
+    });
+    let port = free_port();
+    manager
+        .start(ForwardRequest::to(
+            &first.connection().id,
+            ForwardType::Local,
+            port,
+            "127.0.0.1",
+            target,
+        ))
+        .await
+        .unwrap();
+
+    // A client that asks for the download and then never reads a byte of it.
+    let mut stalled = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    // Give the download time to back up behind the client.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let started = std::time::Instant::now();
+    // Without the stall timeout the connection never answers, not even to open the channel.
+    let answer = tokio::time::timeout(
+        Duration::from_secs(20),
+        first
+            .connection()
+            .exec("echo still-answering", Duration::from_secs(20)),
+    )
+    .await
+    .expect("the connection still answers")
+    .unwrap();
+    assert!(!answer.timed_out);
+    assert_eq!(
+        String::from_utf8_lossy(&answer.stdout),
+        "ran: echo still-answering\n"
+    );
+    // The tunnel is given ten seconds; the connection is not held longer than that.
+    assert!(started.elapsed() < Duration::from_secs(20));
+
+    // The tunnel is gone: what the client finally reads ends.
+    let mut sink = vec![0u8; 1 << 20];
+    let ended = tokio::time::timeout(Duration::from_secs(20), async {
+        while let Ok(read) = stalled.read(&mut sink).await {
+            if read == 0 {
+                break;
+            }
+        }
+    })
+    .await;
+    assert!(ended.is_ok());
+    source.abort();
+}
+
 #[tokio::test]
 async fn a_remote_forward_routes_server_connections_to_the_local_target() {
     let (lab, first, manager) = lab_with_manager().await;

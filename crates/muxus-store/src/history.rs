@@ -28,6 +28,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak, mpsc};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use muxus_core::api::{
     SessionEndStatus, SessionHistoryResponse, SessionHistorySettings, SessionHistoryStorageStatus,
@@ -145,10 +146,16 @@ struct Shared {
     listeners: Mutex<HashMap<String, Vec<(u64, Listener)>>>,
     next_listener: AtomicU64,
     pending_write_bytes: AtomicU64,
+    /// When a queued write last finished, or the queue last started to fill.
+    write_progress_at: Mutex<Instant>,
     closed: AtomicBool,
 }
 
 impl Shared {
+    fn mark_write_progress(&self) {
+        *self.write_progress_at.lock().expect("progress lock") = Instant::now();
+    }
+
     fn notify_failure(&self, session_id: &str, message: &str) {
         let listeners: Vec<Listener> = self
             .listeners
@@ -284,6 +291,7 @@ impl SessionHistoryStore {
                 listeners: Mutex::new(HashMap::new()),
                 next_listener: AtomicU64::new(1),
                 pending_write_bytes: AtomicU64::new(0),
+                write_progress_at: Mutex::new(Instant::now()),
                 closed: AtomicBool::new(false),
             }),
         };
@@ -325,14 +333,17 @@ impl SessionHistoryStore {
             Ordering::SeqCst,
             |pending| (pending + bytes <= MAX_PENDING_WRITE_BYTES).then_some(pending + bytes),
         );
-        if reserved.is_err() {
-            return false;
+        match reserved {
+            Ok(0) => self.shared.mark_write_progress(),
+            Ok(_) => {}
+            Err(_) => return false,
         }
         let shared = self.shared.clone();
         let id = session_id.to_owned();
         let job_id = id.clone();
         let queued = self.post(&id, move |worker| {
             let outcome = worker.append(&job_id, &events, policy).map(drop);
+            shared.mark_write_progress();
             shared
                 .pending_write_bytes
                 .fetch_sub(bytes, Ordering::SeqCst);
@@ -344,6 +355,25 @@ impl SessionHistoryStore {
                 .fetch_sub(bytes, Ordering::SeqCst);
         }
         true
+    }
+
+    /// More than half the write queue, which every session shares, is taken. A
+    /// terminal that records here then waits before reading on, as it waits for
+    /// a full window, so the queue does not overflow and suspend its logging.
+    pub fn behind(&self) -> bool {
+        self.shared.pending_write_bytes.load(Ordering::SeqCst) > MAX_PENDING_WRITE_BYTES / 2
+    }
+
+    /// Whether writes are queued and none has finished for `duration`: the
+    /// worker or its disk is stuck.
+    pub fn stalled_for(&self, duration: Duration) -> bool {
+        self.stalled_at(Instant::now(), duration)
+    }
+
+    fn stalled_at(&self, now: Instant, duration: Duration) -> bool {
+        let since = *self.shared.write_progress_at.lock().expect("progress lock");
+        self.shared.pending_write_bytes.load(Ordering::SeqCst) > 0
+            && now.saturating_duration_since(since) > duration
     }
 
     /// Pause/resume recording or change input capture for a live session.
@@ -610,5 +640,89 @@ mod tests {
         };
         assert_eq!(resolve_path(Path::new(path)), PathBuf::from(resolved));
         assert_eq!(resolve_path(Path::new(root)), PathBuf::from(root));
+    }
+
+    fn block_on<F: std::future::Future>(future: F) -> F::Output {
+        struct Unpark(std::thread::Thread);
+        impl std::task::Wake for Unpark {
+            fn wake(self: Arc<Self>) {
+                self.0.unpark();
+            }
+        }
+        let waker = std::task::Waker::from(Arc::new(Unpark(std::thread::current())));
+        let mut context = std::task::Context::from_waker(&waker);
+        let mut future = std::pin::pin!(future);
+        loop {
+            match future.as_mut().poll(&mut context) {
+                std::task::Poll::Ready(value) => return value,
+                std::task::Poll::Pending => std::thread::park(),
+            }
+        }
+    }
+
+    #[test]
+    fn tells_writers_when_its_queue_is_half_full_and_when_queued_writes_stopped_finishing() {
+        let root = tempfile::tempdir().unwrap();
+        let store = block_on(SessionHistoryStore::open(HistoryOpenOptions {
+            root: Some(root.path().to_path_buf()),
+            settings: SessionHistorySettings {
+                storage_location: None,
+                max_total_bytes: 5 * 1024 * 1024 * 1024,
+                min_free_bytes: 0,
+                min_free_percent: 0.0,
+                max_age_days: None,
+            },
+            legacy_database_path: None,
+        }))
+        .unwrap();
+        let policy = PartPolicy {
+            max_part_bytes: 64 * 1024 * 1024,
+            max_parts: 2,
+        };
+        let time = "2026-09-24T10:00:00.000Z";
+        let id = store.begin_session(
+            &SessionLogCreateInput {
+                profile_key: "local".into(),
+                title: "Local".into(),
+                kind: muxus_core::protocol::ProfileKind::Local,
+                host: "local".into(),
+                started_at: time.into(),
+                capture_input: false,
+            },
+            policy,
+        );
+        // The worker is held, so the write below stays queued while the test looks at it.
+        let (release, held) = mpsc::channel::<()>();
+        store.post(&id, move |_| {
+            let _ = held.recv();
+            Ok(())
+        });
+        let stall = Duration::from_secs(5);
+        let later = || Instant::now() + Duration::from_secs(6);
+
+        assert!(!store.behind());
+        assert!(store.append(
+            &id,
+            vec![HistoryEvent {
+                sequence: 1,
+                recorded_at: time.into(),
+                elapsed_ms: 0,
+                direction: SessionLogDirection::Output,
+                raw: vec![b'x'; 5 * 1024 * 1024],
+                text: String::new(),
+                line_timestamps: None,
+            }],
+            policy,
+        ));
+        assert!(store.behind());
+        assert!(!store.stalled_for(stall));
+        assert!(store.stalled_at(later(), stall));
+
+        release.send(()).unwrap();
+        // The worker answers in order: by the next answer the write has finished.
+        block_on(store.session_log(&id, None, None)).unwrap();
+        assert!(!store.behind());
+        assert!(!store.stalled_at(later(), stall));
+        block_on(store.close()).unwrap();
     }
 }

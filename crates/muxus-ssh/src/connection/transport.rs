@@ -10,7 +10,7 @@ use std::time::Duration;
 use russh::client::{Config, Handle, Msg, Session};
 use russh::keys::PublicKeyOrCertificate;
 use russh::{Channel, ChannelOpenFailure, Disconnect};
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::watch;
 
 use super::auth::{AuthContext, AuthError, AuthLadder, AuthReport, commit_remembered_password};
@@ -44,6 +44,61 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> TransportStream for T {}
 
 pub type BoxedStream = Box<dyn TransportStream>;
 
+/// A forwarded channel whose local end takes nothing for this long is closed. While one
+/// channel's queue is full the SSH engine stops reading the connection, so a stuck local client
+/// would otherwise hold up every other channel of it.
+pub const STALL_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Write all of `data` to a forwarded channel's local end, failing once it has taken nothing
+/// for [`STALL_TIMEOUT`].
+pub(crate) async fn write_or_stall<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    data: &[u8],
+) -> std::io::Result<()> {
+    match tokio::time::timeout(STALL_TIMEOUT, writer.write_all(data)).await {
+        Ok(result) => result,
+        Err(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "the local end stopped reading",
+        )),
+    }
+}
+
+/// Copy a forwarded channel's data to its local end until the channel's end of file, then
+/// half-close the local end.
+pub(crate) async fn copy_or_stall<R, W>(remote: &mut R, local: &mut W) -> std::io::Result<()>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let mut buffer = vec![0u8; 32 * 1024];
+    loop {
+        let read = remote.read(&mut buffer).await?;
+        if read == 0 {
+            return local.shutdown().await;
+        }
+        write_or_stall(local, &buffer[..read]).await?;
+    }
+}
+
+/// Carry bytes both ways between a forwarded channel and its local end, as
+/// `copy_bidirectional` does, until both sides are done or either fails. A local end that stops
+/// reading fails it after [`STALL_TIMEOUT`]; dropping the channel then closes it.
+pub(crate) async fn tunnel<R, L>(remote: R, local: L) -> std::io::Result<()>
+where
+    R: AsyncRead + AsyncWrite + Unpin,
+    L: AsyncRead + AsyncWrite + Unpin,
+{
+    let (mut remote_read, mut remote_write) = tokio::io::split(remote);
+    let (mut local_read, mut local_write) = tokio::io::split(local);
+    let to_local = copy_or_stall(&mut remote_read, &mut local_write);
+    let to_remote = async {
+        tokio::io::copy(&mut local_read, &mut remote_write).await?;
+        remote_write.shutdown().await
+    };
+    tokio::try_join!(to_local, to_remote).map(|_| ())
+}
+
 pub use muxus_core::protocol::AgentForwardingState as AgentForwarding;
 
 /// What one dialed hop learned while connecting, kept for the session summary.
@@ -52,6 +107,7 @@ pub struct HandshakeFacts {
     /// Server software from its identification string.
     pub server_software: Option<String>,
     pub kex: Option<String>,
+    /// Client-to-server cipher.
     pub cipher: Option<String>,
     /// Client-to-server compression as negotiated.
     pub compression: Option<String>,
@@ -199,7 +255,7 @@ impl russh::client::Handler for ClientHandler {
     ) -> Result<(), Self::Error> {
         *lock(&self.shared.names) = Some((
             names.kex.as_ref().to_string(),
-            names.cipher.as_ref().to_string(),
+            names.client_cipher.as_ref().to_string(),
             match names.client_compression {
                 russh::compression::Compression::None => "none".to_string(),
                 russh::compression::Compression::Zlib => "zlib".to_string(),
@@ -289,11 +345,10 @@ impl russh::client::Handler for ClientHandler {
         reply.accept().await;
         // Agent forwarding is a transparent stream to the local agent.
         tokio::spawn(async move {
-            let Ok(mut local) = connect_local_agent(&socket).await else {
+            let Ok(local) = connect_local_agent(&socket).await else {
                 return;
             };
-            let mut remote = channel.into_stream();
-            let _ = tokio::io::copy_bidirectional(&mut remote, &mut local).await;
+            let _ = tunnel(channel.into_stream(), local).await;
         });
         Ok(())
     }
@@ -446,8 +501,8 @@ async fn verify_host_key(v: &HostKeyVerifier, key: &[u8]) -> bool {
             StrictHostKeyChecking::AcceptNew | StrictHostKeyChecking::No
         )
     {
-        if let Err(err) = v.store.record(host, port, key) {
-            tracing::warn!(%err, "could not record the host key");
+        if !record_host_key(v, host, port, key) {
+            return false;
         }
         v.io.status(
             &format!(
@@ -477,10 +532,23 @@ async fn verify_host_key(v: &HostKeyVerifier, key: &[u8]) -> bool {
         .unwrap_or(false);
     v.deadline.resume();
     tracing::debug!(host, port, accepted, "host key decision from the user");
-    if accepted && let Err(err) = v.store.record(host, port, key) {
-        tracing::warn!(%err, "could not record the host key");
+    accepted && record_host_key(v, host, port, key)
+}
+
+/// Record an accepted key. One that cannot be recorded refuses the connection, as a host name
+/// known_hosts cannot hold as written never gets past the check.
+fn record_host_key(v: &HostKeyVerifier, host: &str, port: u16, key: &[u8]) -> bool {
+    match v.store.record(host, port, key) {
+        Ok(()) => true,
+        Err(err) => {
+            tracing::warn!(%err, "could not record the host key");
+            v.io.status(
+                &format!("Could not record the host key: {err} — refusing to connect."),
+                false,
+            );
+            false
+        }
     }
-    accepted
 }
 
 /// One authenticated SSH connection to one hop.
@@ -767,7 +835,9 @@ pub(crate) async fn dial_hop(
     let work = async {
         let stream: BoxedStream = match sock {
             Some(sock) => sock,
-            None => match expanded_proxy_command(hop) {
+            None => match expanded_proxy_command(hop)
+                .map_err(|e| ConnectError::other(e.to_string()))?
+            {
                 Some(command) => {
                     let stream = ProxyCommandStream::spawn(&command).map_err(|e| {
                         ConnectError::other(format!("ProxyCommand could not start: {e}"))
@@ -999,11 +1069,14 @@ pub fn friendly_connect_error(
         .to_lowercase()
         .starts_with("handshake failed: no matching")
     {
+        let fix = if hop.saved_host {
+            "set KexAlgorithms/Ciphers/HostKeyAlgorithms for this host (Advanced → Algorithms in the host editor)"
+        } else {
+            "add KexAlgorithms/Ciphers/HostKeyAlgorithms lines to this host's ssh config (Advanced options in the host editor)"
+        };
         return ConnectError::new(
             ConnectErrorKind::Negotiation,
-            format!(
-                "{msg} — if {where_} only speaks legacy algorithms, add KexAlgorithms/Ciphers/HostKeyAlgorithms lines to this host's ssh config (Advanced options in the host editor)"
-            ),
+            format!("{msg} — if {where_} only speaks legacy algorithms, {fix}"),
         );
     }
     err
@@ -1057,7 +1130,6 @@ impl ProxyCommandStream {
             let sink = stderr.clone();
             let closed = stderr_closed.clone();
             tokio::spawn(async move {
-                use tokio::io::AsyncReadExt;
                 let mut buf = [0u8; 1024];
                 while let Ok(n) = pipe.read(&mut buf).await {
                     if n == 0 {
@@ -1174,5 +1246,56 @@ impl AsyncWrite for ProxyCommandStream {
     }
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         Pin::new(&mut self.stdin).poll_shutdown(cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::connection::leases::ConnectionLeaseOwner;
+    use crate::connection::manager::ConnectOptions;
+    use crate::connection::profile::SshProfile;
+    use crate::connection::tests::{Sandbox, TestIo};
+    use crate::testing::server::{ServerSpec, start};
+
+    #[tokio::test]
+    async fn refuses_the_connection_when_the_accepted_host_key_cannot_be_recorded() {
+        let server = start(ServerSpec::new().password("secret")).await;
+        let sandbox = Sandbox::new();
+        // A known_hosts path under a regular file cannot be written.
+        let blocker = sandbox.dir.path().join("not-a-directory");
+        std::fs::write(&blocker, "").unwrap();
+        let known_hosts = format!("  UserKnownHostsFile {}/known_hosts", blocker.display());
+        sandbox.write_config(&[
+            "Host lab",
+            "  HostName 127.0.0.1",
+            "  User tester",
+            &format!("  Port {}", server.port()),
+            "  StrictHostKeyChecking accept-new",
+            &known_hosts,
+        ]);
+        let io = TestIo::accepting("secret");
+        let err = sandbox
+            .manager()
+            .connect(
+                &SshProfile::new("lab"),
+                io.clone(),
+                ConnectionLeaseOwner::Terminal,
+                ConnectOptions::default(),
+            )
+            .await
+            .map(drop)
+            .expect_err("the connection is refused");
+        assert!(
+            io.statuses()
+                .iter()
+                .any(|s| s.starts_with("Could not record the host key")),
+            "{err}: {:?}",
+            io.statuses()
+        );
+        assert!(
+            !io.statuses()
+                .iter()
+                .any(|s| s.starts_with("Automatically accepted"))
+        );
     }
 }

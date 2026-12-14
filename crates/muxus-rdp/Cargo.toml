@@ -14,12 +14,12 @@ async-channel = "2"
 # RDP6-orientation and bulk-decompression fixes that xrdp and Windows servers
 # depend on. The TypeScript build compiles 9b151c4c to WebAssembly
 # (client/scripts/build-ironrdp.mjs); that commit pins picky =7.0.0-rc.25,
-# whose curve25519-dalek =5.0.0-rc.1 cannot resolve next to russh. 13ccce6e is
-# IronRDP master of 2026-11-20 (sspi 0.23.1, picky rc.27 on the final RustCrypto
-# releases, the same rsa and pkcs1 prereleases russh 0.65.1 pins): 334 commits ahead of
-# 9b151c4c and none behind, so it keeps those fixes. Do not move back to a
-# revision that pins picky =7.0.0-rc.25.
-ironrdp = { git = "https://github.com/Devolutions/IronRDP", rev = "13ccce6e1f9daeec5eda129780bfa294afe9a362", features = [
+# whose curve25519-dalek =5.0.0-rc.1 cannot resolve next to russh. 64e7e5af is
+# the IronRDP master commit of 2026-12-10 that moves to sspi 0.24 and picky
+# rc.31, the first picky on the final rsa 0.10 that russh 0.66 requires (earlier
+# picky releases pin rsa =0.10.0-rc.18). It descends from 9b151c4c, so it keeps
+# those fixes. Do not move back to a revision that pins sspi 0.23 or older.
+ironrdp = { git = "https://github.com/Devolutions/IronRDP", rev = "64e7e5af293e117e352512a9243f2941d90226b9", features = [
     "cliprdr",
     "connector",
     "displaycontrol",
@@ -29,7 +29,7 @@ ironrdp = { git = "https://github.com/Devolutions/IronRDP", rev = "13ccce6e1f9da
     "session",
     "svc",
 ] }
-ironrdp-tokio = { git = "https://github.com/Devolutions/IronRDP", rev = "13ccce6e1f9daeec5eda129780bfa294afe9a362" }
+ironrdp-tokio = { git = "https://github.com/Devolutions/IronRDP", rev = "64e7e5af293e117e352512a9243f2941d90226b9" }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 rustls-native-certs = "0.8"
 sha2 = "0.11"
@@ -43,7 +43,7 @@ x509-parser = "0.18"
 [dev-dependencies]
 async-trait = "0.1"
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring", "pem"] }
-ironrdp-server = { git = "https://github.com/Devolutions/IronRDP", rev = "13ccce6e1f9daeec5eda129780bfa294afe9a362", default-features = false }
+ironrdp-server = { git = "https://github.com/Devolutions/IronRDP", rev = "64e7e5af293e117e352512a9243f2941d90226b9", default-features = false }
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
 
 [lints]

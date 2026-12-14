@@ -33,6 +33,9 @@ pub fn certificate_der() -> CertificateDer<'static> {
     CertificateDer::from_pem_slice(TEST_CERTIFICATE.as_bytes()).expect("test certificate")
 }
 
+// rustls deprecated its ring provider for lacking post-quantum key exchange; Muxus keeps
+// ring for TLS.
+#[allow(deprecated)]
 pub fn tls_acceptor() -> TlsAcceptor {
     let key = PrivateKeyDer::from_pem_slice(TEST_KEY.as_bytes()).expect("test key");
     let config = rustls::ServerConfig::builder_with_provider(Arc::new(

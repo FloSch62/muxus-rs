@@ -6,6 +6,7 @@
 
 use std::collections::HashMap;
 
+use super::tabs::TabView;
 use crate::model::SessionProfile;
 
 /// One pane: a tab strip plus the tab it shows.
@@ -148,6 +149,45 @@ pub struct PersistableTerminalTab {
     pub pinned: bool,
 }
 
+/// A tab that shows a view of Muxus itself, such as the host monitor.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PersistableViewTab {
+    pub id: String,
+    pub pane_id: String,
+    pub title: String,
+    pub view: TabView,
+    pub color: Option<String>,
+    pub pinned: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum PersistableTab {
+    Terminal(Box<PersistableTerminalTab>),
+    View(PersistableViewTab),
+}
+
+impl PersistableTab {
+    pub fn id(&self) -> &str {
+        match self {
+            PersistableTab::Terminal(tab) => &tab.id,
+            PersistableTab::View(tab) => &tab.id,
+        }
+    }
+
+    pub fn pane_id(&self) -> &str {
+        match self {
+            PersistableTab::Terminal(tab) => &tab.pane_id,
+            PersistableTab::View(tab) => &tab.pane_id,
+        }
+    }
+}
+
+impl From<PersistableTerminalTab> for PersistableTab {
+    fn from(tab: PersistableTerminalTab) -> Self {
+        PersistableTab::Terminal(Box::new(tab))
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct RestoredTerminalTab {
     pub id: String,
@@ -158,6 +198,28 @@ pub struct RestoredTerminalTab {
     pub pinned: bool,
     /// Local shells start fresh immediately; remote sessions dial only when the restore opts in.
     pub connect_on_mount: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum RestoredTab {
+    Terminal(Box<RestoredTerminalTab>),
+    View(PersistableViewTab),
+}
+
+impl RestoredTab {
+    pub fn id(&self) -> &str {
+        match self {
+            RestoredTab::Terminal(tab) => &tab.id,
+            RestoredTab::View(tab) => &tab.id,
+        }
+    }
+}
+
+/// How a tiled window lays its tabs out: side by side or stacked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Tiling {
+    Columns,
+    Rows,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -543,6 +605,14 @@ pub enum WorkspaceTabLayout {
         /// Restoring a layout may offer a fresh connection; it never resumes a process.
         offer_reconnect: bool,
     },
+    /// The host monitor or the hosts tab, with no session to restore.
+    View {
+        id: String,
+        view: TabView,
+        title: String,
+        color: Option<String>,
+        pinned: Option<bool>,
+    },
     Sftp {
         id: String,
         title: String,
@@ -561,6 +631,7 @@ impl WorkspaceTabLayout {
     pub fn id(&self) -> &str {
         match self {
             WorkspaceTabLayout::Terminal { id, .. }
+            | WorkspaceTabLayout::View { id, .. }
             | WorkspaceTabLayout::Sftp { id, .. }
             | WorkspaceTabLayout::Editor { id, .. } => id,
         }
@@ -589,20 +660,46 @@ pub enum WorkspaceNode {
 pub struct WorkspaceLayout {
     pub root: Option<WorkspaceNode>,
     pub active_pane_id: Option<String>,
+    /// Tabs kept tiled as they open and close; `None` while they join the focused pane.
+    pub tiling: Option<Tiling>,
 }
 
 pub fn serialize_workspace(
     root: &PaneNode,
-    tabs: &[PersistableTerminalTab],
+    tabs: &[PersistableTab],
     active_pane_id: &str,
+    tiling: Option<Tiling>,
 ) -> WorkspaceLayout {
-    let mut by_pane: HashMap<&str, Vec<&PersistableTerminalTab>> = HashMap::new();
+    let mut by_pane: HashMap<&str, Vec<&PersistableTab>> = HashMap::new();
     for tab in tabs {
-        by_pane.entry(tab.pane_id.as_str()).or_default().push(tab);
+        by_pane.entry(tab.pane_id()).or_default().push(tab);
+    }
+    fn serialize_tab(tab: &PersistableTab) -> WorkspaceTabLayout {
+        match tab {
+            PersistableTab::Terminal(tab) => WorkspaceTabLayout::Terminal {
+                id: tab.id.clone(),
+                title: tab.title.clone(),
+                profile: Box::new(tab.profile.clone()),
+                cwd_hint: match &tab.profile {
+                    SessionProfile::Local(local) => local.cwd.clone(),
+                    _ => None,
+                },
+                color: tab.color.clone(),
+                pinned: tab.pinned.then_some(true),
+                offer_reconnect: true,
+            },
+            PersistableTab::View(tab) => WorkspaceTabLayout::View {
+                id: tab.id.clone(),
+                view: tab.view,
+                title: tab.title.clone(),
+                color: tab.color.clone(),
+                pinned: tab.pinned.then_some(true),
+            },
+        }
     }
     fn serialize_node(
         node: &PaneNode,
-        by_pane: &HashMap<&str, Vec<&PersistableTerminalTab>>,
+        by_pane: &HashMap<&str, Vec<&PersistableTab>>,
     ) -> WorkspaceNode {
         match node {
             PaneNode::Split(split) => WorkspaceNode::Split {
@@ -621,29 +718,15 @@ pub fn serialize_workspace(
                     .unwrap_or(&[]);
                 let active_tab_id = if pane_tabs
                     .iter()
-                    .any(|tab| Some(&tab.id) == pane.active_tab_id.as_ref())
+                    .any(|tab| Some(tab.id()) == pane.active_tab_id.as_deref())
                 {
                     pane.active_tab_id.clone()
                 } else {
-                    pane_tabs.first().map(|tab| tab.id.clone())
+                    pane_tabs.first().map(|tab| tab.id().to_owned())
                 };
                 WorkspaceNode::Pane {
                     id: pane.id.clone(),
-                    tabs: pane_tabs
-                        .iter()
-                        .map(|tab| WorkspaceTabLayout::Terminal {
-                            id: tab.id.clone(),
-                            title: tab.title.clone(),
-                            profile: Box::new(tab.profile.clone()),
-                            cwd_hint: match &tab.profile {
-                                SessionProfile::Local(local) => local.cwd.clone(),
-                                _ => None,
-                            },
-                            color: tab.color.clone(),
-                            pinned: tab.pinned.then_some(true),
-                            offer_reconnect: true,
-                        })
-                        .collect(),
+                    tabs: pane_tabs.iter().map(|tab| serialize_tab(tab)).collect(),
                     active_tab_id,
                 }
             }
@@ -652,15 +735,17 @@ pub fn serialize_workspace(
     WorkspaceLayout {
         root: Some(serialize_node(root, &by_pane)),
         active_pane_id: Some(active_pane_id.to_owned()),
+        tiling,
     }
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct RestoredWorkspace {
     pub root: PaneNode,
-    pub tabs: Vec<RestoredTerminalTab>,
+    pub tabs: Vec<RestoredTab>,
     pub active_pane_id: String,
     pub active_id: Option<String>,
+    pub tiling: Option<Tiling>,
 }
 
 pub fn restore_workspace(
@@ -672,7 +757,7 @@ pub fn restore_workspace(
     fn restore_node(
         node: &WorkspaceNode,
         options: RestoreWorkspaceOptions,
-        tabs: &mut Vec<RestoredTerminalTab>,
+        tabs: &mut Vec<RestoredTab>,
     ) -> PaneNode {
         match node {
             WorkspaceNode::Split {
@@ -690,8 +775,27 @@ pub fn restore_workspace(
                 tabs: pane_tabs,
                 active_tab_id,
             } => {
-                let mut terminal_ids = Vec::new();
+                let mut restored_ids = Vec::new();
                 for tab in pane_tabs {
+                    if let WorkspaceTabLayout::View {
+                        id: tab_id,
+                        view,
+                        title,
+                        color,
+                        pinned,
+                    } = tab
+                    {
+                        restored_ids.push(tab_id.clone());
+                        tabs.push(RestoredTab::View(PersistableViewTab {
+                            id: tab_id.clone(),
+                            pane_id: id.clone(),
+                            title: title.clone(),
+                            view: *view,
+                            color: color.clone(),
+                            pinned: pinned.unwrap_or(false),
+                        }));
+                        continue;
+                    }
                     let WorkspaceTabLayout::Terminal {
                         id: tab_id,
                         title,
@@ -709,8 +813,8 @@ pub fn restore_workspace(
                     // override is already gone by the time a layout reaches this point.
                     let connect_on_mount = matches!(**profile, SessionProfile::Local(_))
                         || (options.connect_remote && *offer_reconnect);
-                    terminal_ids.push(tab_id.clone());
-                    tabs.push(RestoredTerminalTab {
+                    restored_ids.push(tab_id.clone());
+                    tabs.push(RestoredTab::Terminal(Box::new(RestoredTerminalTab {
                         id: tab_id.clone(),
                         pane_id: id.clone(),
                         title: title.clone(),
@@ -718,15 +822,15 @@ pub fn restore_workspace(
                         color: color.clone(),
                         pinned: pinned.unwrap_or(false),
                         connect_on_mount,
-                    });
+                    })));
                 }
-                let active = if terminal_ids
+                let active = if restored_ids
                     .iter()
                     .any(|tab_id| Some(tab_id) == active_tab_id.as_ref())
                 {
                     active_tab_id.clone()
                 } else {
-                    terminal_ids.first().cloned()
+                    restored_ids.first().cloned()
                 };
                 PaneNode::Pane(PaneLeaf {
                     id: id.clone(),
@@ -746,6 +850,7 @@ pub fn restore_workspace(
         tabs,
         active_pane_id: active_pane.id,
         active_id: active_pane.active_tab_id,
+        tiling: layout.tiling,
     })
 }
 
@@ -816,6 +921,7 @@ mod tests {
 
     #[test]
     fn updates_one_leaf_and_clamps_divider_ratios() {
+        assert_eq!(update_split_ratio(&root(), "split-right", 0.5), root());
         let activated = set_active_tab(&root(), "pane-top", Some("tab-c".into()));
         let resized = update_split_ratio(&activated, "split-right", 0.99);
         let right = split_of(&split_of(&resized).children[1]);
@@ -956,7 +1062,7 @@ mod tests {
         assert_eq!(split_of(&split.children[1]).ratio, 0.5);
     }
 
-    fn tab(
+    fn terminal_tab(
         id: &str,
         pane_id: &str,
         title: &str,
@@ -969,6 +1075,17 @@ mod tests {
             profile,
             color: None,
             pinned: false,
+        }
+    }
+
+    fn tab(id: &str, pane_id: &str, title: &str, profile: SessionProfile) -> PersistableTab {
+        terminal_tab(id, pane_id, title, profile).into()
+    }
+
+    fn terminal(tab: &RestoredTab) -> &RestoredTerminalTab {
+        match tab {
+            RestoredTab::Terminal(tab) => tab,
+            RestoredTab::View(_) => panic!("expected a terminal tab"),
         }
     }
 
@@ -992,7 +1109,7 @@ mod tests {
 
     #[test]
     fn round_trips_pinned_tabs_in_their_strip_order() {
-        let mut pinned = tab(
+        let mut pinned = terminal_tab(
             "pinned-tab",
             "pane",
             "Pinned",
@@ -1002,7 +1119,7 @@ mod tests {
         let layout = serialize_workspace(
             &pane("pane", Some("regular-tab")),
             &[
-                pinned,
+                pinned.into(),
                 tab(
                     "regular-tab",
                     "pane",
@@ -1011,6 +1128,7 @@ mod tests {
                 ),
             ],
             "pane",
+            None,
         );
         let (tabs, _) = pane_tabs(layout.root.as_ref().unwrap());
         assert!(
@@ -1024,7 +1142,7 @@ mod tests {
         let pins: Vec<_> = restored
             .tabs
             .iter()
-            .map(|tab| (tab.id.as_str(), tab.pinned))
+            .map(|tab| (tab.id(), terminal(tab).pinned))
             .collect();
         assert_eq!(pins, vec![("pinned-tab", true), ("regular-tab", false)]);
     }
@@ -1040,6 +1158,7 @@ mod tests {
                 crate::model::ssh_profile("production"),
             )],
             "pane",
+            None,
         );
         let (tabs, active) = pane_tabs(layout.root.as_ref().unwrap());
         assert_eq!(active, Some("session-tab"));
@@ -1060,6 +1179,7 @@ mod tests {
                 tab("tab-b", "pane-bottom", "Local", local_in("/srv/app")),
             ],
             "pane-bottom",
+            None,
         )
     }
 
@@ -1092,6 +1212,7 @@ mod tests {
         let tabs: Vec<_> = restored
             .tabs
             .iter()
+            .map(terminal)
             .map(|tab| (tab.id.as_str(), tab.pane_id.as_str(), tab.connect_on_mount))
             .collect();
         assert_eq!(
@@ -1115,6 +1236,7 @@ mod tests {
         let tabs: Vec<_> = restored
             .tabs
             .iter()
+            .map(terminal)
             .map(|tab| (tab.id.as_str(), tab.connect_on_mount))
             .collect();
         assert_eq!(tabs, vec![("tab-a", true), ("tab-b", true)]);
@@ -1142,12 +1264,13 @@ mod tests {
                 ),
             ],
             "pane",
+            None,
         );
         let restored = restore_workspace(&layout, RestoreWorkspaceOptions::default()).unwrap();
         let profiles: Vec<_> = restored
             .tabs
             .iter()
-            .map(|tab| tab.profile.clone())
+            .map(|tab| terminal(tab).profile.clone())
             .collect();
         assert_eq!(
             profiles,
@@ -1155,6 +1278,106 @@ mod tests {
                 crate::model::ssh_profile("router"),
                 crate::model::ssh_profile("screen-host")
             ]
+        );
+    }
+
+    fn view_tab(id: &str, view: TabView, title: &str) -> PersistableViewTab {
+        PersistableViewTab {
+            id: id.into(),
+            pane_id: "pane".into(),
+            title: title.into(),
+            view,
+            color: None,
+            pinned: true,
+        }
+    }
+
+    #[test]
+    fn keeps_the_host_monitor_in_its_place_in_the_strip_pinned_or_coloured_as_it_was() {
+        let monitor = PersistableViewTab {
+            color: Some("#42a5f5".into()),
+            ..view_tab("monitor-tab", TabView::Monitor, "Host monitor")
+        };
+        let layout = serialize_workspace(
+            &pane("pane", Some("monitor-tab")),
+            &[
+                PersistableTab::View(monitor.clone()),
+                tab(
+                    "ssh-tab",
+                    "pane",
+                    "Router",
+                    crate::model::ssh_profile("router"),
+                ),
+            ],
+            "pane",
+            None,
+        );
+        let (tabs, active) = pane_tabs(layout.root.as_ref().unwrap());
+        assert_eq!(active, Some("monitor-tab"));
+        assert_eq!(
+            tabs[0],
+            WorkspaceTabLayout::View {
+                id: "monitor-tab".into(),
+                view: TabView::Monitor,
+                title: "Host monitor".into(),
+                color: Some("#42a5f5".into()),
+                pinned: Some(true),
+            }
+        );
+        assert!(matches!(&tabs[1], WorkspaceTabLayout::Terminal { id, .. } if id == "ssh-tab"));
+
+        let restored = restore_workspace(&layout, RestoreWorkspaceOptions::default()).unwrap();
+        assert_eq!(restored.active_id.as_deref(), Some("monitor-tab"));
+        assert_eq!(restored.tabs[0], RestoredTab::View(monitor));
+        let ssh = terminal(&restored.tabs[1]);
+        assert_eq!(ssh.profile, crate::model::ssh_profile("router"));
+        assert!(!ssh.connect_on_mount);
+    }
+
+    #[test]
+    fn saves_the_hosts_tab_and_brings_it_back_as_the_hosts_tab() {
+        let hosts = view_tab("hosts-tab", TabView::Hosts, "Hosts");
+        let layout = serialize_workspace(
+            &pane("pane", Some("ssh-tab")),
+            &[
+                PersistableTab::View(hosts.clone()),
+                tab(
+                    "ssh-tab",
+                    "pane",
+                    "Router",
+                    crate::model::ssh_profile("router"),
+                ),
+            ],
+            "pane",
+            None,
+        );
+        let (tabs, _) = pane_tabs(layout.root.as_ref().unwrap());
+        assert!(matches!(
+            &tabs[0],
+            WorkspaceTabLayout::View { id, view: TabView::Hosts, pinned: Some(true), .. } if id == "hosts-tab"
+        ));
+        let restored = restore_workspace(&layout, RestoreWorkspaceOptions::default()).unwrap();
+        assert_eq!(restored.tabs[0], RestoredTab::View(hosts));
+        assert_eq!(restored.tabs[1].id(), "ssh-tab");
+    }
+
+    #[test]
+    fn keeps_a_window_tiling_and_writes_nothing_more_for_one_that_is_not() {
+        let empty = pane("pane", None);
+        let tiled = serialize_workspace(&empty, &[], "pane", Some(Tiling::Columns));
+        assert_eq!(
+            restore_workspace(&tiled, RestoreWorkspaceOptions::default())
+                .unwrap()
+                .tiling,
+            Some(Tiling::Columns)
+        );
+        let untiled = serialize_workspace(&empty, &[], "pane", None);
+        assert_eq!(untiled.tiling, None);
+        assert_eq!(
+            restore_workspace(&untiled, RestoreWorkspaceOptions::default())
+                .unwrap()
+                .tiling,
+            None
         );
     }
 }

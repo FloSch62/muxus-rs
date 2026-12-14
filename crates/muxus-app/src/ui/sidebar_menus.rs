@@ -11,8 +11,8 @@ use muxus_app::hosts::tree::{
 };
 use muxus_store::prefs::state::LocalShellProfileConfig;
 use muxus_ui::gpui_kit::{
-    AnyElement, App, ClickEvent, ClipboardItem, Context, IntoElement, ParentElement, Pixels, Point,
-    Window,
+    Anchor, AnyElement, App, ClickEvent, ClipboardItem, Context, Div, EventEmitter, IntoElement,
+    ParentElement, Pixels, Point, Window, point,
 };
 use muxus_ui::theme::Theme;
 use muxus_ui::widgets::menu::{self, MenuItem, menu_divider};
@@ -150,242 +150,27 @@ impl SessionSidebar {
                 } else {
                     0
                 };
-                let for_selection = selected > 1;
-                let targets = if for_selection {
+                let targets = if selected > 1 {
                     self.selected_hosts()
                 } else {
                     vec![host.clone()]
                 };
-                let copy = managed_host_copy_command(&host, &self.catalog.profiles);
-                let ssh = match &host {
-                    ManagedHost::Ssh(_) => true,
-                    ManagedHost::Profile(entry) => {
-                        entry.kind == muxus_app::model::SavedHostKind::Ssh
-                    }
+                let spec = HostMenuSpec {
+                    move_up: can_up.then(|| SidebarAction::MoveHost {
+                        key: key.clone(),
+                        delta: -1,
+                    }),
+                    move_down: can_down.then(|| SidebarAction::MoveHost {
+                        key: key.clone(),
+                        delta: 1,
+                    }),
+                    host,
+                    selected,
+                    targets,
+                    profiles: &self.catalog.profiles,
+                    live_environments: &self.environment_marks.live,
                 };
-                let connect = host.clone();
-                let mut paper = menu::paper(theme)
-                    .child(
-                        MenuItem::new("host-connect", "Connect")
-                            .icon("PlayArrowOutlined")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.menu = None;
-                                cx.emit(SidebarEvent::OpenHost {
-                                    host: connect.clone(),
-                                    new_session: true,
-                                    repeat: false,
-                                    anchor: None,
-                                });
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        MenuItem::new("host-new-window", "Open in new window")
-                            .icon("OpenInNewOutlined")
-                            .on_click(Self::action(
-                                SidebarAction::OpenInNewWindow(host.clone()),
-                                cx,
-                            )),
-                    );
-                if muxus_app::features::scripts::is_script_host(&host) {
-                    let system =
-                        muxus_app::hosts::system_openssh::managed_host_uses_system_open_ssh(&host);
-                    let mut item = MenuItem::new(
-                        "host-run-script",
-                        if for_selection {
-                            format!("Run script on {selected} selected hosts…")
-                        } else {
-                            "Run script…".into()
-                        },
-                    )
-                    .icon("TerminalOutlined")
-                    .disabled(system && !for_selection)
-                    .on_click(Self::action(
-                        SidebarAction::RunScript {
-                            hosts: targets.clone(),
-                            what: if for_selection {
-                                "The selection"
-                            } else {
-                                "This host"
-                            }
-                            .into(),
-                        },
-                        cx,
-                    ));
-                    if system && !for_selection {
-                        item = item
-                            .detail(muxus_app::hosts::system_openssh::SYSTEM_OPENSSH_UNAVAILABLE);
-                    }
-                    paper = paper.child(item);
-                }
-                if managed_host_supports_sftp(&host) {
-                    // Windows OpenSSH cannot share a login, so nothing runs beside its terminal.
-                    let system_on_windows =
-                        muxus_app::hosts::system_openssh::managed_host_uses_system_open_ssh(&host)
-                            && muxus_core::platform::Platform::current()
-                                == muxus_core::platform::Platform::Windows;
-                    let mut item = MenuItem::new("host-sftp", "Open SFTP file browser")
-                        .icon("FolderOpenOutlined")
-                        .disabled(system_on_windows)
-                        .on_click(Self::action(SidebarAction::OpenSftp(host.clone()), cx));
-                    if system_on_windows {
-                        item = item.detail(
-                            muxus_app::hosts::system_openssh::SYSTEM_OPENSSH_WINDOWS_UNAVAILABLE,
-                        );
-                    }
-                    paper = paper.child(item);
-                }
-                if let Some(environment_host) =
-                    muxus_app::features::environments::model::environment_host_for_managed(&host)
-                {
-                    // These hosts are only read over a terminal's login; nothing can dial one
-                    // just for this.
-                    let system = environment_host.uses_system_open_ssh();
-                    let unavailable = if system
-                        && muxus_core::platform::Platform::current()
-                            == muxus_core::platform::Platform::Windows
-                    {
-                        Some(muxus_app::hosts::system_openssh::SYSTEM_OPENSSH_WINDOWS_UNAVAILABLE)
-                    } else if system && !self.environment_marks.live.contains(&environment_host.key)
-                    {
-                        Some("Connect a terminal to this host first")
-                    } else {
-                        None
-                    };
-                    let mut item = MenuItem::new("host-environments", "Containers & VMs")
-                        .icon("ViewInArOutlined")
-                        .disabled(unavailable.is_some())
-                        .on_click(Self::action(
-                            SidebarAction::Environments(
-                                crate::ui::environments::EnvironmentsRequest::Show(host.clone()),
-                            ),
-                            cx,
-                        ));
-                    if let Some(reason) = unavailable {
-                        item = item.detail(reason);
-                    }
-                    paper = paper.child(item);
-                }
-                paper = paper
-                    .child(
-                        MenuItem::new("host-up", "Move up")
-                            .icon("KeyboardArrowUp")
-                            .disabled(!can_up)
-                            .on_click(Self::action(
-                                SidebarAction::MoveHost {
-                                    key: key.clone(),
-                                    delta: -1,
-                                },
-                                cx,
-                            )),
-                    )
-                    .child(
-                        MenuItem::new("host-down", "Move down")
-                            .icon("KeyboardArrowDown")
-                            .disabled(!can_down)
-                            .on_click(Self::action(
-                                SidebarAction::MoveHost {
-                                    key: key.clone(),
-                                    delta: 1,
-                                },
-                                cx,
-                            )),
-                    )
-                    .child(menu_divider(theme))
-                    .child(
-                        MenuItem::new(
-                            "host-move",
-                            if for_selection {
-                                format!("Move {selected} selected hosts…")
-                            } else {
-                                "Move to folder…".into()
-                            },
-                        )
-                        .icon("DriveFileMoveOutlined")
-                        .on_click(Self::action(SidebarAction::MoveHosts(targets.clone()), cx)),
-                    )
-                    .child(
-                        MenuItem::new("host-organize", "Organize & color…")
-                            .icon("PaletteOutlined")
-                            .on_click(Self::action(SidebarAction::Organize(host.clone()), cx)),
-                    )
-                    .child(
-                        MenuItem::new("host-edit", "Edit host")
-                            .icon("EditOutlined")
-                            .on_click(Self::action(
-                                SidebarAction::EditHosts(vec![host.clone()]),
-                                cx,
-                            )),
-                    );
-                if for_selection {
-                    paper = paper.child(
-                        MenuItem::new(
-                            "host-edit-selected",
-                            format!("Edit {selected} selected hosts…"),
-                        )
-                        .icon("EditNoteOutlined")
-                        .on_click(Self::action(SidebarAction::EditHosts(targets.clone()), cx)),
-                    );
-                }
-                paper = paper.child(
-                    MenuItem::new("host-duplicate", "Duplicate")
-                        .icon("LibraryAddOutlined")
-                        .on_click(Self::action(SidebarAction::Duplicate(host.clone()), cx)),
-                );
-                if ssh && !for_selection {
-                    paper = paper
-                        .child(
-                            MenuItem::new("host-gnmi", "Add gNMI host for it…")
-                                .icon("SensorsOutlined")
-                                .on_click(Self::action(
-                                    SidebarAction::NewHost(management_host_prefill(
-                                        &host,
-                                        true,
-                                        &self.catalog.profiles,
-                                    )),
-                                    cx,
-                                )),
-                        )
-                        .child(
-                            MenuItem::new("host-netconf", "Add NETCONF host for it…")
-                                .icon("AccountTreeOutlined")
-                                .on_click(Self::action(
-                                    SidebarAction::NewHost(management_host_prefill(
-                                        &host,
-                                        false,
-                                        &self.catalog.profiles,
-                                    )),
-                                    cx,
-                                )),
-                        );
-                }
-                let text = copy.text.clone();
-                paper = paper
-                    .child(
-                        MenuItem::new("host-copy", copy.label)
-                            .icon("ContentCopy")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.menu = None;
-                                cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
-                                cx.emit(SidebarEvent::Copied(text.clone()));
-                                cx.notify();
-                            })),
-                    )
-                    .child(menu_divider(theme))
-                    .child(
-                        MenuItem::new(
-                            "host-delete",
-                            if for_selection {
-                                format!("Delete {selected} selected hosts")
-                            } else {
-                                "Delete host".into()
-                            },
-                        )
-                        .icon("DeleteOutlined")
-                        .destructive()
-                        .on_click(Self::action(SidebarAction::DeleteHosts(targets), cx)),
-                    );
-                (position, paper)
+                (position, host_menu_paper(spec, theme, cx))
             }
             SidebarMenu::Folder { key, position } => {
                 let count = self
@@ -668,7 +453,17 @@ impl SessionSidebar {
                             .icon("FolderSharedOutlined")
                             .on_click(Self::action(SidebarAction::FollowLink { source: None }, cx)),
                     );
-                (position, paper)
+                let sidebar = cx.entity().downgrade();
+                // The popup keeps 16px of room on its far side.
+                return menu::popup_at(
+                    position + point(Theme::spacing(2.), Theme::spacing(0.)),
+                    Anchor::TopRight,
+                    move |_, cx| {
+                        let _ = sidebar.update(cx, |this, cx| this.close_menu(cx));
+                    },
+                    paper,
+                )
+                .into_any_element();
             }
             SidebarMenu::LocalShell {
                 position,
@@ -724,4 +519,286 @@ impl SessionSidebar {
         };
         menu::popup(position, dismiss, paper).into_any_element()
     }
+}
+
+/// What the host context menu offers for one host (`HostContextMenu.tsx`): the
+/// sidebar and the hosts tab each work out where the host can move and what
+/// is selected, and share the rest.
+pub(crate) struct HostMenuSpec<'a> {
+    pub host: ManagedHost,
+    /// `None` where the host cannot move that way.
+    pub move_up: Option<SidebarAction>,
+    pub move_down: Option<SidebarAction>,
+    /// How many hosts are selected, when the host is one of them; 0 otherwise.
+    pub selected: usize,
+    /// The hosts the selection-wide items act on: the selection, or the host alone.
+    pub targets: Vec<ManagedHost>,
+    pub profiles: &'a [muxus_app::model::SavedHostProfile],
+    pub live_environments: &'a std::collections::BTreeSet<String>,
+}
+
+/// A view that shows the host context menu and hands its choices to the window.
+pub(crate) trait HostMenuOwner: EventEmitter<SidebarEvent> + Sized + 'static {
+    fn dismiss_host_menu(&mut self);
+}
+
+impl HostMenuOwner for SessionSidebar {
+    fn dismiss_host_menu(&mut self) {
+        self.menu = None;
+    }
+}
+
+fn host_menu_action<V: HostMenuOwner>(
+    action: SidebarAction,
+    cx: &mut Context<V>,
+) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
+    cx.listener(move |this, _: &ClickEvent, _, cx| {
+        this.dismiss_host_menu();
+        cx.emit(SidebarEvent::Action(action.clone()));
+        cx.notify();
+    })
+}
+
+fn host_move_item<V: HostMenuOwner>(
+    id: &'static str,
+    text: &'static str,
+    icon: &'static str,
+    action: Option<SidebarAction>,
+    cx: &mut Context<V>,
+) -> MenuItem {
+    let item = MenuItem::new(id, text).icon(icon);
+    match action {
+        Some(action) => item.on_click(host_menu_action(action, cx)),
+        None => item.disabled(true),
+    }
+}
+
+pub(crate) fn host_menu_paper<V: HostMenuOwner>(
+    spec: HostMenuSpec<'_>,
+    theme: &Theme,
+    cx: &mut Context<V>,
+) -> Div {
+    let HostMenuSpec {
+        host,
+        selected,
+        targets,
+        ..
+    } = &spec;
+    let (host, selected, targets) = (host.clone(), *selected, targets.clone());
+    let for_selection = selected > 1;
+    let copy = managed_host_copy_command(&host, spec.profiles);
+    let ssh = match &host {
+        ManagedHost::Ssh(_) => true,
+        ManagedHost::Profile(entry) => entry.kind == muxus_app::model::SavedHostKind::Ssh,
+    };
+    let connect = host.clone();
+    let mut paper = menu::paper(theme)
+        .child(
+            MenuItem::new("host-connect", "Connect")
+                .icon("PlayArrowOutlined")
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.dismiss_host_menu();
+                    cx.emit(SidebarEvent::OpenHost {
+                        host: connect.clone(),
+                        new_session: true,
+                        repeat: false,
+                        anchor: None,
+                    });
+                    cx.notify();
+                })),
+        )
+        .child(
+            MenuItem::new("host-new-window", "Open in new window")
+                .icon("OpenInNewOutlined")
+                .on_click(host_menu_action(
+                    SidebarAction::OpenInNewWindow(host.clone()),
+                    cx,
+                )),
+        );
+    if muxus_app::features::scripts::is_script_host(&host) {
+        let system = muxus_app::hosts::system_openssh::managed_host_uses_system_open_ssh(&host);
+        let mut item = MenuItem::new(
+            "host-run-script",
+            if for_selection {
+                format!("Run script on {selected} selected hosts…")
+            } else {
+                "Run script…".into()
+            },
+        )
+        .icon("TerminalOutlined")
+        .disabled(system && !for_selection)
+        .on_click(host_menu_action(
+            SidebarAction::RunScript {
+                hosts: targets.clone(),
+                what: if for_selection {
+                    "The selection"
+                } else {
+                    "This host"
+                }
+                .into(),
+            },
+            cx,
+        ));
+        if system && !for_selection {
+            item = item.detail(muxus_app::hosts::system_openssh::SYSTEM_OPENSSH_UNAVAILABLE);
+        }
+        paper = paper.child(item);
+    }
+    if managed_host_supports_sftp(&host) {
+        // Windows OpenSSH cannot share a login, so nothing runs beside its terminal.
+        let system_on_windows =
+            muxus_app::hosts::system_openssh::managed_host_uses_system_open_ssh(&host)
+                && muxus_core::platform::Platform::current()
+                    == muxus_core::platform::Platform::Windows;
+        let mut item = MenuItem::new("host-sftp", "Open SFTP file browser")
+            .icon("FolderOpenOutlined")
+            .disabled(system_on_windows)
+            .on_click(host_menu_action(SidebarAction::OpenSftp(host.clone()), cx));
+        if system_on_windows {
+            item =
+                item.detail(muxus_app::hosts::system_openssh::SYSTEM_OPENSSH_WINDOWS_UNAVAILABLE);
+        }
+        paper = paper.child(item);
+    }
+    if let Some(environment_host) =
+        muxus_app::features::environments::model::environment_host_for_managed(&host)
+    {
+        // These hosts are only read over a terminal's login; nothing can dial one
+        // just for this.
+        let system = environment_host.uses_system_open_ssh();
+        let unavailable = if system
+            && muxus_core::platform::Platform::current() == muxus_core::platform::Platform::Windows
+        {
+            Some(muxus_app::hosts::system_openssh::SYSTEM_OPENSSH_WINDOWS_UNAVAILABLE)
+        } else if system && !spec.live_environments.contains(&environment_host.key) {
+            Some("Connect a terminal to this host first")
+        } else {
+            None
+        };
+        let mut item = MenuItem::new("host-environments", "Containers & VMs")
+            .icon("ViewInArOutlined")
+            .disabled(unavailable.is_some())
+            .on_click(host_menu_action(
+                SidebarAction::Environments(crate::ui::environments::EnvironmentsRequest::Show(
+                    host.clone(),
+                )),
+                cx,
+            ));
+        if let Some(reason) = unavailable {
+            item = item.detail(reason);
+        }
+        paper = paper.child(item);
+    }
+    paper = paper
+        .child(host_move_item(
+            "host-up",
+            "Move up",
+            "KeyboardArrowUp",
+            spec.move_up,
+            cx,
+        ))
+        .child(host_move_item(
+            "host-down",
+            "Move down",
+            "KeyboardArrowDown",
+            spec.move_down,
+            cx,
+        ))
+        .child(menu_divider(theme))
+        .child(
+            MenuItem::new(
+                "host-move",
+                if for_selection {
+                    format!("Move {selected} selected hosts…")
+                } else {
+                    "Move to folder…".into()
+                },
+            )
+            .icon("DriveFileMoveOutlined")
+            .on_click(host_menu_action(
+                SidebarAction::MoveHosts(targets.clone()),
+                cx,
+            )),
+        )
+        .child(
+            MenuItem::new("host-organize", "Organize, color & icon…")
+                .icon("PaletteOutlined")
+                .on_click(host_menu_action(SidebarAction::Organize(host.clone()), cx)),
+        )
+        .child(
+            MenuItem::new("host-edit", "Edit host")
+                .icon("EditOutlined")
+                .on_click(host_menu_action(
+                    SidebarAction::EditHosts(vec![host.clone()]),
+                    cx,
+                )),
+        );
+    if for_selection {
+        paper = paper.child(
+            MenuItem::new(
+                "host-edit-selected",
+                format!("Edit {selected} selected hosts…"),
+            )
+            .icon("EditNoteOutlined")
+            .on_click(host_menu_action(
+                SidebarAction::EditHosts(targets.clone()),
+                cx,
+            )),
+        );
+    }
+    paper = paper.child(
+        MenuItem::new("host-duplicate", "Duplicate")
+            .icon("LibraryAddOutlined")
+            .on_click(host_menu_action(SidebarAction::Duplicate(host.clone()), cx)),
+    );
+    if ssh && !for_selection {
+        paper = paper
+            .child(
+                MenuItem::new("host-gnmi", "Add gNMI host for it…")
+                    .icon("SensorsOutlined")
+                    .on_click(host_menu_action(
+                        SidebarAction::NewHost(management_host_prefill(&host, true, spec.profiles)),
+                        cx,
+                    )),
+            )
+            .child(
+                MenuItem::new("host-netconf", "Add NETCONF host for it…")
+                    .icon("AccountTreeOutlined")
+                    .on_click(host_menu_action(
+                        SidebarAction::NewHost(management_host_prefill(
+                            &host,
+                            false,
+                            spec.profiles,
+                        )),
+                        cx,
+                    )),
+            );
+    }
+    let text = copy.text.clone();
+    paper = paper
+        .child(
+            MenuItem::new("host-copy", copy.label)
+                .icon("ContentCopy")
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.dismiss_host_menu();
+                    cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+                    cx.emit(SidebarEvent::Copied(text.clone()));
+                    cx.notify();
+                })),
+        )
+        .child(menu_divider(theme))
+        .child(
+            MenuItem::new(
+                "host-delete",
+                if for_selection {
+                    format!("Delete {selected} selected hosts")
+                } else {
+                    "Delete host".into()
+                },
+            )
+            .icon("DeleteOutlined")
+            .destructive()
+            .on_click(host_menu_action(SidebarAction::DeleteHosts(targets), cx)),
+        );
+    paper
 }

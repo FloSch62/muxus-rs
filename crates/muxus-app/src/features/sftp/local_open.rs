@@ -419,6 +419,28 @@ pub fn run_opener(command: &str, args: &[&str], timeout: Duration) -> Result<(),
     }
 }
 
+/// Tag a copy as downloaded from the internet, as a browser would, so
+/// Gatekeeper, SmartScreen and Office Protected View treat it like any other download.
+/// Best effort: a copy the mark cannot be written to still opens.
+pub fn mark_as_downloaded(file: &Path) {
+    if cfg!(target_os = "macos") {
+        let seconds = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_secs());
+        let flag = format!("0081;{seconds:x};Muxus;");
+        let path = file.to_string_lossy();
+        let _ = run_opener(
+            "/usr/bin/xattr",
+            &["-w", "com.apple.quarantine", &flag, &path],
+            Duration::from_secs(10),
+        );
+    } else if cfg!(windows) {
+        let mut stream = file.as_os_str().to_owned();
+        stream.push(":Zone.Identifier");
+        let _ = fs::write(stream, "[ZoneTransfer]\r\nZoneId=3\r\n");
+    }
+}
+
 /// Open a local copy with the desktop's default program, or the one picked.
 pub fn open_local_copy(file: &Path, target: &LocalOpenTarget) -> Result<(), String> {
     let path = file.to_string_lossy().into_owned();
@@ -579,6 +601,8 @@ pub fn open_downloaded_file(download: DownloadedFile, target: LocalOpenTarget, c
             ));
         }
         drop(copy.handle);
+        mark_as_downloaded(&copy.file);
+        // Taken before the program starts, so whatever it saves counts as a change.
         let signature = file_signature(&copy.file).map_err(|error| error.to_string())?;
         open_local_copy(&copy.file, &target)
             .map_err(|message| format!("Could not open {}: {message}", download.name))?;
@@ -843,6 +867,27 @@ mod tests {
         }
         #[cfg(not(windows))]
         File::open(path).unwrap()
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn marks_a_copy_as_downloaded_so_gatekeeper_checks_it() {
+        let scratch = tempfile::tempdir().unwrap();
+        let file = scratch.path().join("settings.terminal");
+        fs::write(&file, "").unwrap();
+        mark_as_downloaded(&file);
+        let output = Command::new("/usr/bin/xattr")
+            .args(["-p", "com.apple.quarantine"])
+            .arg(&file)
+            .output()
+            .unwrap();
+        let flag = String::from_utf8(output.stdout).unwrap();
+        let flag = flag.trim();
+        let stamp = flag
+            .strip_prefix("0081;")
+            .and_then(|rest| rest.strip_suffix(";Muxus;"))
+            .unwrap_or_else(|| panic!("unexpected quarantine flag {flag:?}"));
+        assert!(!stamp.is_empty() && stamp.chars().all(|c| c.is_ascii_hexdigit()));
     }
 
     #[test]

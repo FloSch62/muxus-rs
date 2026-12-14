@@ -14,6 +14,8 @@ use super::ssh::stack;
 use crate::features::host_editor::logic::web_draft::normalize_web_url;
 use crate::features::host_editor::widgets::section::intro;
 use crate::features::host_editor::widgets::visuals::host_color_picker;
+use crate::features::host_icons::HostIconPicker;
+use crate::model::ProfileKind;
 
 const ADDRESS: &str = "web-url";
 
@@ -109,6 +111,17 @@ impl HostEditor {
                 });
             }),
         ));
+        let entity = cx.entity().downgrade();
+        col = col.child(
+            HostIconPicker::new("web-icon", self.web.icon.as_deref(), move |icon, _, cx| {
+                let _ = entity.update(cx, |this, cx| {
+                    this.web.icon = icon;
+                    this.changed(cx);
+                });
+            })
+            .kind(ProfileKind::Web)
+            .color(self.web.color.as_deref()),
+        );
         col.into_any_element()
     }
 

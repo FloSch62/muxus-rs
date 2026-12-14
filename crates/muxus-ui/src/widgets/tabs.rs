@@ -14,7 +14,6 @@ use gpui_kit::{
     RenderOnce, SharedString, StatefulInteractiveElement, Styled, Window, div,
 };
 
-use crate::color::alpha;
 use crate::icon::{SMALL, icon};
 use crate::theme::{ActiveTheme, Theme, fonts};
 use crate::widgets::focus::{self, TabStop};
@@ -194,9 +193,6 @@ impl RenderOnce for Tab {
                     .bottom(px(self.indicator_offset))
                     .h(px(2.))
             });
-        } else {
-            let hover = alpha(p.text.primary, 1.);
-            tab = tab.hover(move |s| s.text_color(hover));
         }
         if let Some(handler) = self.on_click {
             tab = tab

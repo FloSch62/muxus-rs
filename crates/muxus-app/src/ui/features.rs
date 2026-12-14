@@ -2,6 +2,7 @@
 //! once at startup), the registry of main windows, and the window's openers for the feature
 //! dialogs (`App.tsx`, `AppShell.tsx`).
 
+use muxus_app::features::desktop::console::console_line;
 use muxus_app::features::import::dialog::{SessionImportEvent, open_session_import};
 use muxus_app::features::logs::view::{LogViewerEvent, open_log_viewer};
 use muxus_app::features::settings::hooks::{
@@ -9,7 +10,7 @@ use muxus_app::features::settings::hooks::{
 };
 use muxus_app::features::settings::view::shortcuts::{ShortcutsDialog, ShortcutsEvent};
 use muxus_app::features::settings::{
-    PrefsChanged, SettingsPrefs, SettingsTarget, open_settings_window,
+    PrefsChanged, SettingsPrefs, SettingsTarget, show_settings_window,
 };
 use muxus_import::review::ImportVendor;
 use muxus_session::Backend;
@@ -93,7 +94,7 @@ pub fn toast_with_details(
         Some(shell) => shell.update(cx, |shell, cx| {
             shell.show_toast_with_details(status, message, details, cx)
         }),
-        None => eprintln!("{message}"),
+        None => console_line(&message),
     }
 }
 
@@ -147,13 +148,7 @@ pub fn install(backend: &Backend, cx: &mut App) {
     }
     muxus_app::features::sftp::services::init(
         backend.clone(),
-        std::rc::Rc::new(|status, message, details, cx| {
-            let message = match details {
-                Some(details) => SharedString::from(format!("{message} {details}")),
-                None => message,
-            };
-            toast(status, message, cx);
-        }),
+        std::rc::Rc::new(toast_with_details),
         cx,
     );
     muxus_app::features::remote_desktop::init(cx);
@@ -265,7 +260,7 @@ impl AppShell {
 
     /// `setSettingsOpen(true)`: the settings window, at `target` when given.
     pub fn open_settings(&mut self, target: Option<SettingsTarget>, cx: &mut Context<Self>) {
-        if open_settings_window(target, cx).is_none() {
+        if !show_settings_window(target, cx) {
             self.show_toast(
                 Status::Info,
                 "Settings need the Muxus backend, which is not running.",

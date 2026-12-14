@@ -7,9 +7,11 @@ use std::cell::Cell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
+use muxus_app::features::command_buttons::multi_exec::multi_exec_pane_ids;
+use muxus_app::features::host_icons::{chosen_host_icons, session_host_icon_name};
 use muxus_app::model::SessionProfile;
-use muxus_app::sidebar::kind_icon::host_kind_icon_name;
-use muxus_app::state::tabs::{Edge, TabStatus, TerminalTab};
+use muxus_app::state::host_drag::{HostDrag, open_dragged_hosts};
+use muxus_app::state::tabs::{Edge, TabArrangement, TabStatus, TabView, TerminalTab};
 use muxus_app::state::workspace_layout::{
     FlatDivider, LayoutRect, PaneDirection, SplitDirection, flatten_pane_layout,
 };
@@ -17,27 +19,35 @@ use muxus_ui::color::{alpha, over, try_hex};
 use muxus_ui::gpui_kit::prelude::FluentBuilder;
 use muxus_ui::gpui_kit::{
     Animation, AnimationExt, AnyElement, App, AppContext, Bounds, BoxShadow, ClickEvent, Context,
-    CursorStyle, Div, DragMoveEvent, ElementId, FontWeight, Hsla, InteractiveElement, IntoElement,
-    MouseButton, MouseDownEvent, ParentElement, Pixels, Point, Render, SharedString,
+    CursorStyle, Div, DragMoveEvent, ElementId, Entity, FontWeight, Hsla, InteractiveElement,
+    IntoElement, MouseButton, MouseDownEvent, ParentElement, Pixels, Point, Render, SharedString,
     StatefulInteractiveElement, Styled, Transformation, Window, canvas, div, linear_color_stop,
     linear_gradient, point, px, relative, size,
 };
 use muxus_ui::icon::icon;
 use muxus_ui::label::{label, paragraph};
 use muxus_ui::text::TextStyleExt;
-use muxus_ui::theme::{ActiveTheme, Status, Theme, layout};
+use muxus_ui::theme::{ActiveTheme, Status, Theme, layout, sheet};
 use muxus_ui::widgets::display::vertical_divider;
 use muxus_ui::widgets::menu::{self, MenuItem, menu_divider};
 use muxus_ui::widgets::{IconButton, Tooltip};
 
+use crate::ui::hosts_view::{HostsLayoutChanged, HostsView};
 use crate::ui::paste_progress::tab_paste_progress;
 use crate::ui::prefs::TabNumberVisibility;
 use crate::ui::shell::{AppShell, ShellMenu};
+use crate::ui::sidebar::SidebarEvent;
+use crate::ui::sidebar_dnd::{DraggedTreeRow, SharedHostDrag};
 use crate::ui::tab_drag::{tab_width, viewport_width};
 use crate::ui::top_bar::with_chord;
 use muxus_app::features::notices::tab_strip::{
     TabScrollState, earlier_tabs_button, later_tabs_button, scroll_row_by, scroll_step, wheel_delta,
 };
+
+// Only the pane canvas draws view tabs, so their module hangs off this one.
+#[path = "view_tabs.rs"]
+mod view_tabs;
+use view_tabs::{render_view_tab, view_tab_icon, view_tab_status};
 
 const MIN_SPLIT_RATIO: f64 = 0.1;
 const MAX_SPLIT_RATIO: f64 = 0.9;
@@ -47,7 +57,7 @@ const MAX_SPLIT_RATIO: f64 = 0.9;
 pub struct DraggedTab {
     pub tab_id: String,
     pub title: SharedString,
-    pub icon: &'static str,
+    pub icon: SharedString,
 }
 
 /// The drag image: the tab as it looks in the strip.
@@ -68,7 +78,7 @@ impl Render for DraggedTabView {
             .border_1()
             .border_color(p.divider)
             .opacity(0.9)
-            .child(icon(self.0.icon, 15., p.text.secondary))
+            .child(icon(&self.0.icon, 15., p.text.secondary))
             .child(
                 div()
                     .ui_font(13., 450.)
@@ -95,22 +105,102 @@ pub struct SplitDrag {
     pub bounds: LayoutRect,
 }
 
-fn tab_icon(tab: &TerminalTab) -> &'static str {
+/// Each of two panes gives half the gap between their sheets.
+const HALF_GAP: f32 = sheet::GAP / 2.;
+const EDGE_EPSILON: f64 = 1e-6;
+/// How far the canvas-colored ring that rounds a sheet's corners reaches past its edge: past
+/// the corner of the square the radius cuts (√2 · radius from the arc's center) and short of
+/// the next sheet, a gap away.
+const CORNER_RING: f32 = 5.;
+const _: () = assert!(
+    sheet::RADIUS + CORNER_RING > sheet::RADIUS * std::f32::consts::SQRT_2
+        && CORNER_RING < sheet::GAP
+);
+
+/// What a pane's sheet keeps clear inside its box, in CSS px.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Insets {
+    top: f32,
+    right: f32,
+    bottom: f32,
+    left: f32,
+}
+
+impl Insets {
+    const NONE: Insets = Insets {
+        top: 0.,
+        right: 0.,
+        bottom: 0.,
+        left: 0.,
+    };
+
+    /// Place `element` in its pane's box, inset by these.
+    fn place(self, element: Div) -> Div {
+        element
+            .absolute()
+            .top(px(self.top))
+            .right(px(self.right))
+            .bottom(px(self.bottom))
+            .left(px(self.left))
+    }
+
+    fn outset(self, by: f32) -> Insets {
+        Insets {
+            top: self.top - by,
+            right: self.right - by,
+            bottom: self.bottom - by,
+            left: self.left - by,
+        }
+    }
+}
+
+/// The gap a pane leaves toward its neighbors; none toward the canvas's own edge.
+fn gutter_insets(rect: &LayoutRect) -> Insets {
+    let gap = |toward_neighbor: bool| if toward_neighbor { HALF_GAP } else { 0. };
+    Insets {
+        top: gap(rect.y > EDGE_EPSILON),
+        right: gap(rect.x + rect.width < 1. - EDGE_EPSILON),
+        bottom: gap(rect.y + rect.height < 1. - EDGE_EPSILON),
+        left: gap(rect.x > EDGE_EPSILON),
+    }
+}
+
+/// The canvas color over a sheet's rounded corners, drawn above what the sheet holds: GPUI
+/// clips children to rectangles only, so a tab strip or a terminal would otherwise paint into
+/// the corners. A ring whose inner edge is the sheet's own rounded outline does it.
+fn sheet_corners(insets: Insets, canvas: Hsla) -> Div {
+    insets
+        .outset(CORNER_RING)
+        .place(div())
+        .rounded(px(sheet::RADIUS + CORNER_RING))
+        .border(px(CORNER_RING))
+        .border_color(canvas)
+}
+
+/// A host's tab shows the icon chosen for the host, read from the host lists
+/// (`chosen`, see [`chosen_host_icons`]) so a new icon reaches open tabs.
+fn tab_icon(tab: &TerminalTab, chosen: &HashMap<String, String>) -> SharedString {
+    if let Some(view) = tab.view {
+        return view_tab_icon(view).into();
+    }
     if let Some(icon) = tab
         .profile
         .as_ref()
         .and_then(muxus_app::sidebar::kind_icon::environment_tab_icon)
     {
-        return icon;
+        return icon.into();
     }
     match &tab.profile {
-        None => "Add",
-        Some(SessionProfile::Local { .. }) => "Terminal",
-        Some(profile) => host_kind_icon_name(profile.kind()),
+        None => "Add".into(),
+        Some(SessionProfile::Local { .. }) => "Terminal".into(),
+        Some(profile) => session_host_icon_name(profile, chosen).into(),
     }
 }
 
 fn tab_status_label(tab: &TerminalTab) -> String {
+    if let Some(view) = tab.view {
+        return view_tab_status(view).into();
+    }
     if tab.profile.is_none() {
         return "Choose a session".into();
     }
@@ -139,6 +229,11 @@ fn status_dot(status: TabStatus) -> Option<Status> {
 }
 
 impl AppShell {
+    /// The icon chosen for each listed host, by the key a session finds its host with.
+    pub fn chosen_host_icons(&self) -> HashMap<String, String> {
+        chosen_host_icons(&self.catalog.ssh.hosts, &self.catalog.profiles)
+    }
+
     pub fn render_pane_canvas(
         &mut self,
         window: &mut Window,
@@ -164,6 +259,15 @@ impl AppShell {
                 .absolute()
                 .size_full(),
             );
+        let hide_chrome = self.focus_mode;
+        let dark = theme.mode.is_dark();
+        let canvas_color = theme.palette.sidebar;
+        let mut highlighted = multi_exec_pane_ids(
+            &self.tabs.root,
+            &self.multi_exec.read(cx).state().selected_ids,
+        );
+        highlighted.insert(active_pane.clone());
+        let outline_highlighted = self.prefs.active_pane_border && multi && zoomed.is_none();
         for flat_pane in &flat.panes {
             let pane_id = flat_pane.pane.id.clone();
             let is_zoomed = zoomed.as_deref() == Some(pane_id.as_str());
@@ -181,17 +285,25 @@ impl AppShell {
                 flat_pane.rect
             };
             let focused = pane_id == active_pane;
-            let opacity = crate::ui::prefs::pane_opacity(&self.prefs, focused);
+            let emphasized = highlighted.contains(&pane_id);
+            let opacity = crate::ui::prefs::pane_opacity(&self.prefs, emphasized);
+            let insets = if is_zoomed || hide_chrome {
+                Insets::NONE
+            } else {
+                gutter_insets(&rect)
+            };
             // The pane's width last frame (CSS px), for its container queries.
-            let pane_width =
-                muxus_ui::zoom::unzoom(self.geometry.canvas.get().size.width) * rect.width as f32;
-            let content = self.render_pane_content(
-                &pane_id,
-                flat_pane.pane.active_tab_id.as_deref(),
-                pane_width,
-                window,
-                cx,
-            );
+            let pane_width = muxus_ui::zoom::unzoom(self.geometry.canvas.get().size.width)
+                * rect.width as f32
+                - insets.left
+                - insets.right;
+            let active_tab_id = flat_pane.pane.active_tab_id.as_deref();
+            let surface = active_tab_id
+                .and_then(|id| self.tabs.tab(id))
+                .filter(|tab| tab.pane_id == pane_id)
+                .and_then(|tab| self.pane_surface(tab, dark, cx))
+                .unwrap_or(theme.palette.sidebar_sheet);
+            let content = self.render_pane_content(&pane_id, active_tab_id, pane_width, window, cx);
             let focus_id = pane_id.clone();
             let mut pane = div()
                 .id(ElementId::Name(format!("pane-{pane_id}").into()))
@@ -200,10 +312,6 @@ impl AppShell {
                 .top(relative(rect.y as f32))
                 .w(relative(rect.width as f32))
                 .h(relative(rect.height as f32))
-                .flex()
-                .flex_col()
-                .overflow_hidden()
-                .opacity(opacity)
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _, _, cx| {
@@ -214,21 +322,37 @@ impl AppShell {
                     }),
                 );
             if is_zoomed {
-                pane = pane.bg(theme.palette.background_default);
+                // A zoomed pane covers the others, gaps included.
+                pane = pane.bg(canvas_color);
             }
-            if !self.focus_mode {
-                pane = pane.child(
+            let mut sheet = insets
+                .place(div())
+                .flex()
+                .flex_col()
+                .overflow_hidden()
+                .bg(surface)
+                .opacity(opacity);
+            if !hide_chrome {
+                // Inside the edge the overlay draws, as a CSS border holds its content.
+                sheet = sheet.rounded(px(sheet::RADIUS)).p(px(1.)).child(
                     self.render_tab_strip(&pane_id, focused, is_zoomed, pane_width, window, cx),
                 );
             }
-            pane = pane.child(div().flex_1().min_h_0().child(content));
-            if self.prefs.active_pane_border && multi && zoomed.is_none() && focused {
-                pane = pane.child(
-                    div()
-                        .absolute()
-                        .inset_0()
+            sheet = sheet.child(div().flex_1().min_h_0().child(content));
+            pane = pane.child(sheet);
+            if !hide_chrome {
+                let edge = if outline_highlighted && emphasized {
+                    alpha(theme.palette.primary.main, 0.85)
+                } else {
+                    theme.palette.sidebar_edge
+                };
+                pane = pane.child(sheet_corners(insets, canvas_color)).child(
+                    insets
+                        .place(div())
+                        .rounded(px(sheet::RADIUS))
                         .border_1()
-                        .border_color(alpha(theme.palette.primary.main, 0.8)),
+                        .border_color(edge)
+                        .opacity(opacity),
                 );
             }
             container = container.child(pane);
@@ -293,9 +417,13 @@ impl AppShell {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let b = divider.bounds;
-        let hover = theme.palette.primary.main;
-        let line = theme.palette.divider;
+        let primary = theme.palette.primary.main;
+        let flush = self.focus_mode;
         let group: SharedString = format!("divider-{}", divider.split_id).into();
+        let dragging = self
+            .split_drag
+            .as_ref()
+            .is_some_and(|drag| drag.split_id == divider.split_id);
         let drag = SplitDrag {
             split_id: divider.split_id.clone(),
             direction: divider.direction,
@@ -312,6 +440,7 @@ impl AppShell {
                 MouseButton::Left,
                 cx.listener(move |this, event: &MouseDownEvent, _, cx| {
                     cx.stop_propagation();
+                    // Only moving resizes, so a plain click leaves the split as it is.
                     if event.click_count == 2 {
                         this.tabs.resize_split(&reset_id, 0.5);
                     } else {
@@ -320,43 +449,51 @@ impl AppShell {
                     cx.notify();
                 }),
             );
-        let el = match divider.direction {
-            SplitDirection::Horizontal => el
-                .left(relative((b.x + b.width * divider.ratio) as f32))
-                .ml(px(-3.))
+        let horizontal = divider.direction == SplitDirection::Horizontal;
+        let el = if horizontal {
+            el.left(relative((b.x + b.width * divider.ratio) as f32))
+                .ml(px(-HALF_GAP))
                 .top(relative(b.y as f32))
-                .w(px(6.))
+                .w(px(sheet::GAP))
                 .h(relative(b.height as f32))
                 .cursor(CursorStyle::ResizeLeftRight)
-                .child(
-                    div()
-                        .absolute()
-                        .top_0()
-                        .bottom_0()
-                        .left(px(3.))
-                        .w(px(1.))
-                        .bg(line)
-                        .group_hover(group, move |s| s.bg(hover)),
-                ),
-            SplitDirection::Vertical => el
-                .top(relative((b.y + b.height * divider.ratio) as f32))
-                .mt(px(-3.))
+        } else {
+            el.top(relative((b.y + b.height * divider.ratio) as f32))
+                .mt(px(-HALF_GAP))
                 .left(relative(b.x as f32))
-                .h(px(6.))
+                .h(px(sheet::GAP))
                 .w(relative(b.width as f32))
                 .cursor(CursorStyle::ResizeUpDown)
-                .child(
-                    div()
-                        .absolute()
-                        .left_0()
-                        .right_0()
-                        .top(px(3.))
-                        .h(px(1.))
-                        .bg(line)
-                        .group_hover(group, move |s| s.bg(hover)),
-                ),
         };
-        el.into_any_element()
+        let line = if flush {
+            // Panes that touch are parted by a hairline.
+            let line = div().absolute().bg(theme.palette.sidebar_edge);
+            if horizontal {
+                line.top_0().bottom_0().left(px(HALF_GAP)).w(px(1.))
+            } else {
+                line.left_0().right_0().top(px(HALF_GAP)).h(px(1.))
+            }
+        } else {
+            // The gap between two sheets is the handle; it only shows when reached for.
+            let line = div()
+                .absolute()
+                .rounded(px(1.))
+                .bg(primary)
+                .opacity(if dragging { 1. } else { 0. })
+                .group_hover(group, |s| s.opacity(1.));
+            if horizontal {
+                line.top(px(sheet::RADIUS))
+                    .bottom(px(sheet::RADIUS))
+                    .left(px(HALF_GAP - 1.))
+                    .w(px(2.))
+            } else {
+                line.left(px(sheet::RADIUS))
+                    .right(px(sheet::RADIUS))
+                    .top(px(HALF_GAP - 1.))
+                    .h(px(2.))
+            }
+        };
+        el.child(line).into_any_element()
     }
 
     fn render_pane_content(
@@ -364,7 +501,7 @@ impl AppShell {
         pane_id: &str,
         active_tab_id: Option<&str>,
         pane_width: f32,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = *cx.theme();
@@ -374,6 +511,12 @@ impl AppShell {
             .cloned();
         match tab {
             None => self.render_empty_pane(pane_id, None, pane_width, &theme, cx),
+            // The hosts tab draws straight on the pane's sheet.
+            Some(tab) if tab.view == Some(TabView::Hosts) => {
+                let view = self.hosts_view(window, cx);
+                view.into_any_element()
+            }
+            Some(tab) if let Some(view) = tab.view => render_view_tab(&tab, view, &theme),
             Some(tab) if tab.profile.is_none() => {
                 self.render_empty_pane(pane_id, Some(tab.id.clone()), pane_width, &theme, cx)
             }
@@ -388,10 +531,55 @@ impl AppShell {
                 }
                 None => match self.session_views.get(&tab.id) {
                     Some(view) => div().size_full().child(view.any_view()).into_any_element(),
-                    None => session_placeholder(&tab, &theme),
+                    None => session_placeholder(),
                 },
             },
         }
+    }
+
+    /// The hosts tab's view, made the first time one is shown and kept in step with
+    /// the preferences.
+    fn hosts_view(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<HostsView> {
+        let (view, sort) = (self.prefs.hosts_tab_view, self.prefs.hosts_tab_sort);
+        if let Some((entity, _)) = &self.hosts_view {
+            let entity = entity.clone();
+            entity.update(cx, |hosts, cx| hosts.set_layout(view, sort, cx));
+            return entity;
+        }
+        let sidebar = self.sidebar.clone();
+        let entity = cx.new(|cx| HostsView::new(sidebar, view, sort, window, cx));
+        let subscriptions = [
+            cx.subscribe_in(
+                &entity,
+                window,
+                |this, _, event: &SidebarEvent, window, cx| {
+                    let sidebar = this.sidebar.clone();
+                    this.on_sidebar_event(&sidebar, event, window, cx);
+                },
+            ),
+            cx.subscribe(&entity, |this, _, event: &HostsLayoutChanged, cx| {
+                this.prefs.hosts_tab_view = event.view;
+                this.prefs.hosts_tab_sort = event.sort;
+                this.prefs_changed(cx);
+            }),
+        ];
+        self.hosts_view = Some((entity.clone(), subscriptions));
+        entity
+    }
+
+    /// Hosts dragged from the sidebar or the hosts tab and dropped on a pane's tab
+    /// strip open there (`openDraggedHosts`).
+    fn drop_hosts_on_pane(&mut self, pane_id: &str, cx: &mut Context<Self>) {
+        let mut drag = HostDrag {
+            source: SharedHostDrag::source(cx),
+        };
+        SharedHostDrag::set(None, cx);
+        let hosts = self.sidebar.read(cx).all_hosts();
+        let opened = open_dragged_hosts(&mut drag, &mut self.tabs, pane_id, &hosts);
+        for host in &opened {
+            self.connect_host(host, None, cx);
+        }
+        self.tabs_changed(cx);
     }
 
     /// `EmptyPane`: "Start a session" with the three launch cards.
@@ -628,11 +816,29 @@ impl AppShell {
                     this.drop_tab(&dragged.tab_id, &drop_pane, None, Edge::After, cx);
                 }));
         }
+        // Hosts in the air, from the sidebar or the hosts tab, open in the pane they
+        // are dropped on.
+        {
+            let pane = pane_id.to_string();
+            let primary = p.primary.main;
+            strip = strip
+                .drag_over::<DraggedTreeRow>(move |style, _, _, cx| {
+                    if SharedHostDrag::dragging_hosts(cx) {
+                        style.bg(alpha(primary, 0.14)).border_color(primary)
+                    } else {
+                        style
+                    }
+                })
+                .on_drop(cx.listener(move |this, _: &DraggedTreeRow, _, cx| {
+                    this.drop_hosts_on_pane(&pane, cx);
+                }));
+        }
         let drop = self
             .tab_motion
             .drop
             .clone()
             .filter(|drop| drop.pane_id == pane_id);
+        let chosen = self.chosen_host_icons();
         for tab in &tabs {
             let active = active_id.as_deref() == Some(tab.id.as_str());
             let indicator = drop
@@ -642,6 +848,7 @@ impl AppShell {
             row = row.child(
                 self.render_tab(
                     tab,
+                    tab_icon(tab, &chosen),
                     TabLook {
                         active,
                         width: tab_width(active, viewport),
@@ -708,8 +915,7 @@ impl AppShell {
                     .on_click(cx.listener({
                         let pane = pane.clone();
                         move |this, _, _, cx| {
-                            this.tabs.focus_pane(&pane);
-                            this.tabs.open_empty();
+                            this.tabs.open_empty_in(&pane);
                             this.tabs_changed(cx);
                         }
                     })),
@@ -785,6 +991,22 @@ impl AppShell {
                         let pane = pane.clone();
                         move |this, _, _, cx| this.split_pane(&pane, PaneDirection::Down, cx)
                     })),
+                )
+                .child(
+                    IconButton::new(
+                        ElementId::Name(format!("arrange-tabs-{pane_id}").into()),
+                        "ViewQuiltOutlined",
+                    )
+                    .icon_size(17.)
+                    .tooltip("Arrange tabs")
+                    .on_click(cx.listener(
+                        |this, event: &ClickEvent, _, cx| {
+                            this.menu = Some(ShellMenu::Layout {
+                                position: click_position(event),
+                            });
+                            cx.notify();
+                        },
+                    )),
                 );
         }
         if can_close_pane && !compact {
@@ -850,6 +1072,76 @@ impl AppShell {
             .and_then(|entry| entry.pane.active_tab_id)
     }
 
+    /// `arrangeOpenTabs`: lay the window's open tabs out again, with the keyboard back in the
+    /// focused terminal. False when they are laid out that way already.
+    pub fn arrange_open_tabs(
+        &mut self,
+        layout: TabArrangement,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.tabs.arrange_tabs(layout) {
+            return false;
+        }
+        if let Some(id) = self.tabs.active_id.clone() {
+            self.focus_terminal(&id, window, cx);
+        }
+        true
+    }
+
+    /// The layouts of the window's tabs, the current one checked; for both menus that offer
+    /// them.
+    fn layout_items(&self, cx: &mut Context<Self>) -> Vec<MenuItem> {
+        const LAYOUTS: [(TabArrangement, &str, &str); 3] = [
+            (TabArrangement::Tabs, "Tabs", "TabOutlined"),
+            (
+                TabArrangement::Columns,
+                "Tile tabs vertically",
+                "ViewColumnOutlined",
+            ),
+            (
+                TabArrangement::Rows,
+                "Tile tabs horizontally",
+                "TableRowsOutlined",
+            ),
+        ];
+        let theme = *cx.theme();
+        let tiling = self.tabs.tiling;
+        let can_close_pane = !self.tabs.root.is_pane();
+        let few_tabs = self.tabs.tabs.len() < 2;
+        LAYOUTS
+            .into_iter()
+            .map(|(layout, text, glyph)| {
+                let current = layout.tiling() == tiling;
+                MenuItem::new(SharedString::from(format!("layout-{glyph}")), text)
+                    .icon(glyph)
+                    .disabled(
+                        layout == TabArrangement::Tabs
+                            && tiling.is_none()
+                            && (!can_close_pane || few_tabs),
+                    )
+                    .when(current, |item| {
+                        item.trailing(div().ml(px(8.)).child(icon(
+                            "Check",
+                            18.,
+                            theme.palette.text.primary,
+                        )))
+                    })
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.menu = None;
+                        this.arrange_open_tabs(layout, window, cx);
+                        this.tabs_changed(cx);
+                    }))
+            })
+            .collect()
+    }
+
+    /// The Arrange tabs button's menu.
+    pub fn layout_menu(&mut self, cx: &mut Context<Self>) -> Div {
+        let theme = *cx.theme();
+        menu::paper(&theme).children(self.layout_items(cx))
+    }
+
     fn split_pane(&mut self, pane_id: &str, direction: PaneDirection, cx: &mut Context<Self>) {
         self.tabs.focus_pane(pane_id);
         self.tabs
@@ -860,6 +1152,7 @@ impl AppShell {
     fn render_tab(
         &mut self,
         tab: &TerminalTab,
+        tab_icon_name: SharedString,
         look: TabLook,
         theme: &Theme,
         cx: &mut Context<Self>,
@@ -874,7 +1167,6 @@ impl AppShell {
         } = look;
         let p = theme.palette;
         let unread = self.tabs.unread_output_ids.contains(&tab.id);
-        let tab_icon_name = tab_icon(tab);
         let icon_ink = if unread {
             p.info.main
         } else if active && focused {
@@ -901,10 +1193,10 @@ impl AppShell {
         };
         let group: SharedString = format!("tab-{}", tab.id).into();
 
-        // Tab numbers stand in for the icons while Alt is held (or always).
+        // Tab numbers stand in for the icons while the tab modifier is held (or always).
         let show_number = match self.prefs.tab_number_visibility {
             TabNumberVisibility::Always => true,
-            TabNumberVisibility::Shortcut => self.alt_held,
+            TabNumberVisibility::Shortcut => self.tab_modifier_held,
         } && number.is_some();
         let mut icon_box = div().relative().flex().flex_none().w(px(18.)).h(px(15.));
         if show_number {
@@ -918,7 +1210,7 @@ impl AppShell {
                     .no_truncate(),
             );
         } else {
-            icon_box = icon_box.child(icon(tab_icon_name, 15., icon_ink));
+            icon_box = icon_box.child(icon(&tab_icon_name, 15., icon_ink));
         }
         if let Some(status) = (tab.profile.is_some())
             .then(|| status_dot(tab.status))
@@ -1318,6 +1610,7 @@ impl AppShell {
                         cx.notify();
                     })),
             )
+            .children(self.layout_items(cx))
             .child(menu_divider(&theme))
             .child(
                 MenuItem::new("close-pane", "Close pane")
@@ -1343,6 +1636,7 @@ impl AppShell {
             .flex_col()
             .max_h(px(max_height.max(48.)))
             .overflow_y_scroll();
+        let chosen = self.chosen_host_icons();
         for tab in self
             .tabs
             .pane_tabs(pane_id)
@@ -1379,7 +1673,7 @@ impl AppShell {
                     tab.title.clone(),
                 )
                 .detail(tab_status_label(&tab))
-                .icon(tab_icon(&tab))
+                .icon(tab_icon(&tab, &chosen))
                 .icon_color(glyph_ink)
                 .selected(is_active)
                 .trailing(
@@ -1589,27 +1883,11 @@ fn click_position(event: &ClickEvent) -> Point<Pixels> {
     }
 }
 
-/// The framed surface a session view stands on, empty, for the frame
-/// before the tab's terminal or session view is created.
-fn session_placeholder(tab: &TerminalTab, theme: &Theme) -> AnyElement {
-    let p = theme.palette;
-    let surface = theme.components.session_surface;
-    let _ = tab;
-    div()
-        .size_full()
-        .pt(px(6.))
-        .px(px(8.))
-        .pb(px(8.))
-        .child(
-            div()
-                .size_full()
-                .rounded(px(8.))
-                .border_1()
-                .border_color(p.divider)
-                .bg(surface)
-                .overflow_hidden(),
-        )
-        .into_any_element()
+/// What a session's tab shows for the frame before its terminal or session view is
+/// created: nothing, so the pane's sheet (in the color the terminal will most likely paint)
+/// shows through.
+fn session_placeholder() -> AnyElement {
+    div().size_full().into_any_element()
 }
 
 /// `PinIcon`: the pin glyph TabStrip.tsx draws (assets/icons/TabPin.svg).
@@ -1619,3 +1897,48 @@ fn svg_pin(size: f32, color: Hsla) -> impl IntoElement {
 
 #[allow(dead_code)]
 fn _types(_: Point<Pixels>, _: FontWeight, _: Rc<()>) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rect(x: f64, y: f64, width: f64, height: f64) -> LayoutRect {
+        LayoutRect {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    #[test]
+    fn a_lone_pane_keeps_no_gap() {
+        assert_eq!(gutter_insets(&rect(0., 0., 1., 1.)), Insets::NONE);
+    }
+
+    #[test]
+    fn panes_give_half_the_gap_toward_their_neighbors_only() {
+        let left = gutter_insets(&rect(0., 0., 0.5, 1.));
+        assert_eq!(
+            left,
+            Insets {
+                top: 0.,
+                right: 3.,
+                bottom: 0.,
+                left: 0.,
+            }
+        );
+        let lower_right = gutter_insets(&rect(0.5, 0.5, 0.5, 0.5));
+        assert_eq!(
+            lower_right,
+            Insets {
+                top: 3.,
+                right: 0.,
+                bottom: 0.,
+                left: 3.,
+            }
+        );
+        // Two neighbors' halves make one gap.
+        assert_eq!(left.right + lower_right.left, sheet::GAP);
+    }
+}

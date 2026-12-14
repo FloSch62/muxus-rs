@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Terminal throughput, frame pacing and memory of muxus-rs, repeatably.
+# Terminal throughput, frame pacing and memory of the native app, repeatably.
 #
 #   hack/perf.sh [--binary target/release/muxus] [--out DIR]
 #

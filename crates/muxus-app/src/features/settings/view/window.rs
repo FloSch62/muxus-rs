@@ -641,6 +641,11 @@ impl SettingsWindow {
         if self.search_shortcut(event, window, cx) {
             return;
         }
+        if is_close_window_chord(event) {
+            cx.stop_propagation();
+            self.request_close(window, cx);
+            return;
+        }
         if event.keystroke.key != "escape" {
             return;
         }
@@ -709,7 +714,9 @@ impl SettingsWindow {
                 .flex_none()
                 .items_center()
                 .h(px(layout::TOP_BAR_HEIGHT + 1.))
-                .pl(px(window_frame::traffic_light_inset(window).unwrap_or(20.)))
+                .pl(muxus_ui::zoom::window_px(
+                    window_frame::traffic_light_inset(window).unwrap_or(0.),
+                ) + px(20.))
                 .bg(bar)
                 .border_b_1()
                 .border_color(p.divider),
@@ -1105,6 +1112,18 @@ impl SettingsWindow {
     }
 }
 
+/// Electron's stock File (macOS) and Window menus close the focused window on
+/// Cmd/Ctrl+W, and the settings window has no tabs to take the chord first.
+fn is_close_window_chord(event: &KeyDownEvent) -> bool {
+    let modifiers = event.keystroke.modifiers;
+    let primary = if cfg!(target_os = "macos") {
+        modifiers.platform
+    } else {
+        modifiers.control
+    };
+    primary && !modifiers.shift && !modifiers.alt && event.keystroke.key.eq_ignore_ascii_case("w")
+}
+
 /// MUI's `sm` breakpoint: narrower windows trade the section list for a picker.
 const NARROW_WIDTH: f32 = 600.;
 
@@ -1137,23 +1156,23 @@ impl Render for SettingsWindow {
         let section = self.render_section(window, cx);
         drop(focus);
         self.follow_search_focus(window, cx);
-        let content = div()
-            .relative()
-            .flex_1()
-            .min_w_0()
-            .h_full()
-            .child(
-                div()
-                    .id("settings-content")
-                    .size_full()
-                    .overflow_y_scroll()
-                    .track_scroll(&self.scroll)
-                    .bg(p.background_default)
-                    .px(px(if narrow { 16. } else { 28. }))
-                    .py(px(24.))
-                    .child(page.child(div().max_w(px(760.)).child(section))),
-            )
-            .child(muxus_ui::widgets::scrollbar::vertical(&self.scroll, &theme));
+        let content = muxus_ui::widgets::scrollbar::gutter(
+            &self.scroll,
+            &theme,
+            div()
+                .id("settings-content")
+                .size_full()
+                .overflow_y_scroll()
+                .track_scroll(&self.scroll)
+                .bg(p.background_default)
+                .px(px(if narrow { 16. } else { 28. }))
+                .py(px(24.))
+                .child(page.child(div().max_w(px(760.)).child(section))),
+        )
+        .flex_1()
+        .min_w_0()
+        .h_full()
+        .bg(p.background_default);
         let menu = self.render_menu(cx);
         let confirm = self.render_confirm(cx);
         let toast = self.render_toast(cx);

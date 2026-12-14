@@ -8,9 +8,7 @@ use muxus_store::prefs::layout::{
     MAX_INACTIVE_PANE_DIM_STRENGTH, MIN_INACTIVE_PANE_DIM_STRENGTH, STATUS_BAR_ITEMS,
     clamp_inactive_pane_dim_strength, clamp_interface_zoom, js_round, with_status_bar_item,
 };
-use muxus_store::prefs::state::{
-    CommandBarPosition, FileBrowserPosition, SidebarPosition, ThemeMode,
-};
+use muxus_store::prefs::state::{CommandBarPosition, SidebarPosition, ThemeMode};
 use muxus_term::palette::terminal_scheme;
 use muxus_ui::color::{hex, try_hex};
 use muxus_ui::gpui_kit::{
@@ -128,8 +126,7 @@ impl SettingsWindow {
         })
     }
 
-    /// Where the hosts sidebar, the file browser and the command bar dock,
-    /// beside a live miniature.
+    /// Where the sidebar and the command bar dock, beside a live miniature.
     fn layout_settings(
         &mut self,
         theme: &Theme,
@@ -151,23 +148,6 @@ impl SettingsWindow {
             ToggleStyle::LAYOUT,
             self.pref_toggle(|p, index| {
                 p.sidebar_position = [SidebarPosition::Left, SidebarPosition::Right][index];
-            }),
-        );
-        let files = toggle_group(
-            "layout-files",
-            theme,
-            vec![
-                ToggleItem::icon("Terminal", "VerticalSplitOutlined", false),
-                ToggleItem::icon("Sidebar", "ViewSidebarOutlined", sidebar_left),
-            ],
-            Some(match prefs.file_browser_position {
-                FileBrowserPosition::Pane => 0,
-                FileBrowserPosition::Sidebar => 1,
-            }),
-            ToggleStyle::LAYOUT,
-            self.pref_toggle(|p, index| {
-                p.file_browser_position =
-                    [FileBrowserPosition::Pane, FileBrowserPosition::Sidebar][index];
             }),
         );
         let bar = toggle_group(
@@ -195,18 +175,12 @@ impl SettingsWindow {
             .flex_basis(px(300.))
             .min_w_0()
             .child(
-                row(theme, "Hosts sidebar")
-                    .description_text(theme, "The saved hosts and folders.")
-                    .control(sidebar)
-                    .render(),
-            )
-            .child(
-                row(theme, "File browser")
+                row(theme, "Sidebar")
                     .description_text(
                         theme,
-                        "Beside each SSH terminal, or as a tab in the sidebar that follows the active session.",
+                        "The rail and its panels: hosts, files, containers and tunnels.",
                     )
-                    .control(files)
+                    .control(sidebar)
                     .render(),
             )
             .child(
@@ -222,7 +196,6 @@ impl SettingsWindow {
             .child(div().p(px(16.)).pr(px(4.)).child(layout_preview(
                 theme,
                 prefs.sidebar_position,
-                prefs.file_browser_position,
                 prefs.command_bar_position,
             )))
             .child(rows);
@@ -232,7 +205,7 @@ impl SettingsWindow {
             .child(group("Layout").flush().row(body).render(theme))
             .child(div().mt(px(8.)).child(caption(
                 theme,
-                "Right-click empty space in the sidebar, or the command bar itself, to move either one without opening Settings. The file browser moves with the button in its header.",
+                "Right-click empty space in the sidebar, or the command bar itself, to move either one without opening Settings.",
                 1.66,
             )))
             .into_any_element()

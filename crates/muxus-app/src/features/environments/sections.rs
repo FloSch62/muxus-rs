@@ -1,32 +1,42 @@
 //! One section per tool a host has (`components/environments/EnvironmentSections.tsx`):
 //! Docker and Podman containers grouped by Compose project, Containerlab labs,
-//! Proxmox guests and libvirt domains, each line with its actions.
+//! Proxmox guests and libvirt domains, each line with its actions; and at the end
+//! of every host its listening ports (`PortsSection.tsx`).
 
 use std::collections::BTreeMap;
 use std::sync::LazyLock;
 
 use muxus_core::environments::{
-    ComposeAction, ContainerAction, ContainerInfo, ContainerRuntimeEnvironment, ContainerShell,
-    ContainerlabEnvironment, ContainerlabLab, EnvironmentAction, EnvironmentTarget, LibvirtAction,
-    LibvirtDomain, LibvirtEnvironment, LibvirtUri, ProxmoxAction, ProxmoxEnvironment, ProxmoxGuest,
-    ProxmoxGuestType, environment_command_line,
+    ComposeAction, ContainerAction, ContainerInfo, ContainerPort, ContainerRuntimeEnvironment,
+    ContainerShell, ContainerlabEnvironment, ContainerlabLab, EnvironmentAction, EnvironmentTarget,
+    HostEnvironment, LibvirtAction, LibvirtDomain, LibvirtEnvironment, LibvirtUri, ListeningPort,
+    ProxmoxAction, ProxmoxEnvironment, ProxmoxGuest, ProxmoxGuestType, environment_command_line,
+    listening_port_target,
 };
+use muxus_session::environments::EnvironmentSource;
 use muxus_ui::gpui_kit::{
-    AnyElement, Context, ElementId, InteractiveElement, IntoElement, ParentElement,
-    StatefulInteractiveElement, Styled, Window, div, px,
+    AnyElement, Context, Div, ElementId, InteractiveElement, IntoElement, ParentElement,
+    SharedString, StatefulInteractiveElement, Styled, Window, div, px,
 };
 use muxus_ui::icon::icon;
 use muxus_ui::label::label;
-use muxus_ui::theme::{Theme, fonts};
+use muxus_ui::theme::{Status, Theme, fonts};
 use muxus_ui::widgets::Tooltip;
+use muxus_ui::widgets::progress::CircularProgress;
 use regex::Regex;
 
 use super::hosts::JumpHostOptions;
+use super::hub::demo_name;
 use super::model::{
-    EnvironmentHost, EnvironmentKind, HostEnvironmentsEntry, is_running, plain_containers,
+    EnvironmentHost, EnvironmentKind, HostEnvironmentsEntry, PortPublisher, forward_for_port,
+    is_running, lab_helpers_hint, plain_containers, port_count_label, port_matches,
+    port_publishers, port_reach, published_container_ports, with_published_ports,
 };
-use super::panel::{EnvironmentsPanel, GuestRef, MenuEntry, PanelAction};
-use super::sessions::{NODE_USER, containerlab_node_entry, node_uses_ssh, port_scheme};
+use super::panel::{EnvironmentsPanel, GuestRef, HostPorts, MenuEntry, PanelAction, PortsState};
+use super::sessions::{
+    NODE_USER, containerlab_node_entry, forwarded_port_url, local_port_url, node_uses_ssh,
+    port_scheme,
+};
 use super::tree::{Health, LEVEL, LineSpec, note_line, small_text, status_dot, tree_line};
 
 /// How Muxus says a feature needs the built-in SSH client (`unavailableWithSystemOpenSsh`).
@@ -146,7 +156,83 @@ fn port_chip(
     chip.into_any_element()
 }
 
+/// The row of port chips under an item (`ChipRow`).
+fn chip_row(depth: usize) -> Div {
+    div()
+        .flex()
+        .flex_wrap()
+        .gap(px(4.))
+        .pl(px(8. + depth as f32 * LEVEL + 16. + 6. + 14.))
+        .pr(px(8.))
+        .pb(px(6.))
+}
+
+/// `8080→80/tcp` for each published port, as a line's hint lists them.
+fn published_hint(ports: &[ContainerPort]) -> String {
+    ports
+        .iter()
+        .map(|port| {
+            format!(
+                "{}→{}/{}",
+                port.host_port.unwrap_or_default(),
+                port.container_port,
+                port.protocol
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 impl EnvironmentsPanel {
+    /// A chip per published TCP port that opens it in the browser, through a forward on a
+    /// remote host.
+    fn published_chips(
+        &self,
+        host: &EnvironmentHost,
+        id: &str,
+        depth: usize,
+        ports: &[&ContainerPort],
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let system = host.uses_system_open_ssh();
+        let mut row = chip_row(depth);
+        for port in ports {
+            let host_port = port.host_port.unwrap_or_default();
+            let scheme = port_scheme(host_port);
+            let title = if system {
+                unavailable_with_system_open_ssh("Open this port")
+            } else {
+                format!(
+                    "Open {scheme}://…:{host_port}{}",
+                    if host.profile.is_some() {
+                        format!(", forwarded from {}", host.label)
+                    } else {
+                        String::new()
+                    }
+                )
+            };
+            let action = PanelAction::Port {
+                host: host.clone(),
+                address: port.host_ip.clone(),
+                port: host_port,
+                scheme,
+            };
+            // MUI wraps the chip in a `<span>` for its tooltip. In the row that span is a
+            // line box with the body text's strut (Inter 14.857px on a 22.29px line): the
+            // 20px chip sits on its baseline, 2.14px down, and the line sets the height.
+            row = row.child(div().flex_none().h(px(22.29)).pt(px(2.14)).child(port_chip(
+                format!("env-port-{id}-{host_port}-{}", port.container_port),
+                format!("{host_port} → {}", port.container_port),
+                title,
+                system,
+                self.on(action, cx),
+                theme,
+            )));
+        }
+        row.into_any_element()
+    }
+
     // -----------------------------------------------------------------------
     // Docker and Podman
     // -----------------------------------------------------------------------
@@ -461,45 +547,7 @@ impl EnvironmentsPanel {
             .filter(|port| port.host_port.is_some() && port.protocol == "tcp")
             .collect();
         if up && !published.is_empty() {
-            let system = host.uses_system_open_ssh();
-            let mut row = div()
-                .flex()
-                .flex_wrap()
-                .gap(px(4.))
-                .pl(px(8. + depth as f32 * LEVEL + 16. + 6. + 14.))
-                .pr(px(8.))
-                .pb(px(6.));
-            for port in published {
-                let host_port = port.host_port.unwrap_or_default();
-                let scheme = port_scheme(host_port);
-                let title = if system {
-                    unavailable_with_system_open_ssh("Open this port")
-                } else {
-                    format!(
-                        "Open {scheme}://…:{host_port}{}",
-                        if host.profile.is_some() {
-                            format!(", forwarded from {}", host.label)
-                        } else {
-                            String::new()
-                        }
-                    )
-                };
-                let action = PanelAction::Port {
-                    host: host.clone(),
-                    address: port.host_ip.clone(),
-                    port: host_port,
-                    scheme,
-                };
-                row = row.child(port_chip(
-                    format!("env-port-{id}-{host_port}-{}", port.container_port),
-                    format!("{host_port} → {}", port.container_port),
-                    title,
-                    system,
-                    self.on(action, cx),
-                    theme,
-                ));
-            }
-            lines.push(row.into_any_element());
+            lines.push(self.published_chips(host, &id, depth, &published, theme, cx));
         }
         lines
     }
@@ -548,7 +596,7 @@ impl EnvironmentsPanel {
         let mut lines = vec![tree_line(spec, theme, click)];
         if open {
             for lab in labs {
-                lines.extend(self.lab_lines(host, lab, theme, cx));
+                lines.extend(self.lab_lines(host, &entry.environments, lab, theme, cx));
             }
         }
         lines
@@ -557,6 +605,7 @@ impl EnvironmentsPanel {
     fn lab_lines(
         &mut self,
         host: &EnvironmentHost,
+        environments: &[HostEnvironment],
         lab: &ContainerlabLab,
         theme: &Theme,
         cx: &mut Context<Self>,
@@ -604,6 +653,8 @@ impl EnvironmentsPanel {
             .hint("Topology", lab.topology_file.clone())
             .hint("Owner", lab.owner.clone())
             .hint("Nodes", format!("{running} of {} running", lab.nodes.len()))
+            // Containerlab's own containers, such as the ones holding a node's network namespace.
+            .hint("Helpers", lab_helpers_hint(lab.helpers))
             .open(open)
             .action(self.line_action(
                 format!("env-topology-{key}"),
@@ -626,6 +677,7 @@ impl EnvironmentsPanel {
         for node in &nodes {
             let up = is_running(&node.state);
             let ssh = node_uses_ssh(node);
+            let published = published_container_ports(environments, lab.runtime, &node.container);
             let open_node = PanelAction::Open(containerlab_node_entry(host, lab, node));
             let container_target = EnvironmentTarget::Container {
                 runtime: lab.runtime,
@@ -704,6 +756,7 @@ impl EnvironmentsPanel {
                 Some(ipv4) => label(ipv4.clone())
                     .size(11.)
                     .family(fonts::MONO)
+                    .ellipsis_font(fonts::UI, 11.)
                     .color(theme.palette.text.secondary)
                     .into_any_element(),
                 None => small_text(node.state.clone(), theme).into_any_element(),
@@ -718,6 +771,7 @@ impl EnvironmentsPanel {
                 .hint("IPv4", node.ipv4.clone())
                 .hint("IPv6", node.ipv6.clone())
                 .hint("Container", node.container.clone())
+                .hint("Ports", published_hint(&published))
                 .action(self.line_action(
                     format!("env-node-{id}"),
                     main_label,
@@ -741,6 +795,11 @@ impl EnvironmentsPanel {
             }
             let click = self.line_click(None, (up && !(ssh && system)).then_some(open_node), cx);
             lines.push(tree_line(spec, theme, click));
+            // A node that publishes ports, such as a lab's Grafana, opens them like any container.
+            if up && !published.is_empty() {
+                let published: Vec<&ContainerPort> = published.iter().collect();
+                lines.push(self.published_chips(host, &id, 3, &published, theme, cx));
+            }
         }
         lines.extend(hidden_note(3, matching.len() - nodes.len(), "node", theme));
         lines
@@ -1167,5 +1226,346 @@ impl EnvironmentsPanel {
         }
         lines.extend(hidden_note(2, domains.len() - visible.len(), "VM", theme));
         lines
+    }
+
+    // -----------------------------------------------------------------------
+    // Listening ports
+    // -----------------------------------------------------------------------
+
+    /// Start reading a host's listening ports, unless the shown list is of this read-again
+    /// request already.
+    fn ensure_ports(&mut self, host: &EnvironmentHost, cx: &mut Context<Self>) {
+        let key = host.key.clone();
+        let ports = self.ports.entry(key.clone()).or_default();
+        if ports.requested == Some(ports.generation) {
+            return;
+        }
+        if !ports.answered {
+            ports.state = PortsState::Loading;
+        }
+        ports.requested = Some(ports.generation);
+        let host = host.clone();
+        let source = self.hub.update(cx, |hub, cx| hub.source(&host, true, cx));
+        let backend = self.hub.read(cx).backend().cloned();
+        let task_key = key.clone();
+        let task = cx.spawn(async move |this, cx| {
+            let (state, answered) = match source.await {
+                Ok(Some(source)) if backend.is_none() => {
+                    let conn_id = match &source {
+                        EnvironmentSource::Ssh { conn_id } => Some(conn_id.clone()),
+                        EnvironmentSource::Local => None,
+                    };
+                    match crate::model::demo_readings::demo_listening_ports(&demo_name(&host)) {
+                        muxus_core::environments::ListeningPortsResponse::Ok { ports, .. } => {
+                            (PortsState::Ready { ports, conn_id }, true)
+                        }
+                        muxus_core::environments::ListeningPortsResponse::Unavailable {
+                            message,
+                        } => (PortsState::Error(message), true),
+                    }
+                }
+                Ok(Some(source)) => {
+                    let conn_id = match &source {
+                        EnvironmentSource::Ssh { conn_id } => Some(conn_id.clone()),
+                        EnvironmentSource::Local => None,
+                    };
+                    let Some(backend) = backend else {
+                        return;
+                    };
+                    match backend.environment_listening_ports(source).await {
+                        Ok(muxus_core::environments::ListeningPortsResponse::Ok {
+                            ports, ..
+                        }) => (PortsState::Ready { ports, conn_id }, true),
+                        Ok(muxus_core::environments::ListeningPortsResponse::Unavailable {
+                            message,
+                        }) => (PortsState::Error(message), true),
+                        Err(error) => (PortsState::Error(error.message), false),
+                    }
+                }
+                Ok(None) => (
+                    PortsState::Error(format!("{} is not connected", host.label)),
+                    false,
+                ),
+                Err(message) => (PortsState::Error(message), false),
+            };
+            let _ = this.update(cx, |this, cx| {
+                if let Some(ports) = this.ports.get_mut(&key) {
+                    ports.state = state;
+                    ports.answered |= answered;
+                }
+                cx.notify();
+            });
+        });
+        if let Some(ports) = self.ports.get_mut(&task_key) {
+            ports._task = Some(task);
+        }
+    }
+
+    /// The TCP ports a host listens on and the program behind each. A port of an SSH host is
+    /// forwarded to this computer with one click, and then opens in the browser from its own
+    /// line. The list is read when the section opens, not with the rest of the host
+    /// (`PortsSection`).
+    pub(super) fn ports_section(
+        &mut self,
+        entry: &HostEnvironmentsEntry,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let host = &entry.host;
+        let key = format!("{}/ports", host.key);
+        let open = self.is_open(&key, false);
+        if open {
+            self.ensure_ports(host, cx);
+        } else if let Some(ports) = self.ports.get_mut(&host.key) {
+            // Opening the line again reads the ports again.
+            ports.requested = None;
+        }
+        // A port a container publishes is named after the container, not after the engine's
+        // proxy that holds it on the host.
+        let publishers = port_publishers(&entry.environments);
+        let filter = self.filter.clone();
+        let (ready, conn_id, ports) = match self.ports.get(&host.key).map(|ports| &ports.state) {
+            Some(PortsState::Ready { ports, conn_id }) => (
+                true,
+                conn_id.clone(),
+                with_published_ports(ports, &publishers),
+            ),
+            _ => (false, None, Vec::new()),
+        };
+        let shown: Vec<&ListeningPort> = ports
+            .iter()
+            .filter(|port| {
+                port_matches(
+                    port,
+                    &filter,
+                    publishers.get(&port.port).map(|p| p.container.as_str()),
+                )
+            })
+            .collect();
+        if !filter.is_empty() && ready && shown.is_empty() {
+            return Vec::new();
+        }
+        let state = self.ports.get(&host.key).map(|ports| &ports.state);
+        let mut spec = LineSpec::new(key.clone(), 1, "Listening ports")
+            .icon(icon("LanOutlined", 16., theme.palette.text.secondary))
+            .open(open);
+        if open {
+            spec = match state {
+                Some(PortsState::Ready { .. }) => {
+                    spec.status_text(port_count_label(shown.len(), ports.len()), theme)
+                }
+                Some(PortsState::Error(_)) => spec.status_text("failed", theme),
+                Some(PortsState::Loading) | None => spec.status(CircularProgress::new(
+                    SharedString::from(format!("env-ports-loading-{}", host.key)),
+                    12.,
+                    theme.palette.primary.main,
+                )),
+            };
+            spec = spec.action(self.line_action(
+                format!("env-ports-refresh-{}", host.key),
+                "Read the ports again",
+                "RefreshOutlined",
+                PanelAction::ReloadPorts(host.key.clone()),
+                false,
+                cx,
+            ));
+        }
+        let click = self.line_click(Some((key, false)), None, cx);
+        let mut lines = vec![tree_line(spec, theme, click)];
+        if !open {
+            return lines;
+        }
+        match self.ports.get(&host.key).map(|ports| &ports.state) {
+            Some(PortsState::Error(message)) => lines.push(note_line(
+                2,
+                message.clone(),
+                theme.status_text_color(Status::Error),
+            )),
+            Some(PortsState::Ready { .. }) if ports.is_empty() => lines.push(note_line(
+                2,
+                "Nothing listens on a TCP port.",
+                theme.palette.text.secondary,
+            )),
+            _ => {}
+        }
+        for port in shown {
+            let line = self.port_line(
+                host,
+                port,
+                publishers.get(&port.port),
+                conn_id.as_deref(),
+                theme,
+                cx,
+            );
+            lines.push(line);
+        }
+        lines
+    }
+
+    /// One listening port (`PortLine`).
+    fn port_line(
+        &mut self,
+        host: &EnvironmentHost,
+        port: &ListeningPort,
+        publisher: Option<&PortPublisher>,
+        conn_id: Option<&str>,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let remote = host.profile.is_some();
+        let target = listening_port_target(port);
+        let scheme = port_scheme(port.port);
+        let other = if scheme == "http" { "https" } else { "http" };
+        let forward = if remote {
+            forward_for_port(&self.forwards, conn_id, port)
+                .cloned()
+                .or_else(|| {
+                    forward_for_port(&self.hub.read(cx).demo_forwards(), conn_id, port).cloned()
+                })
+        } else {
+            None
+        };
+        let busy = self
+            .ports
+            .get(&host.key)
+            .is_some_and(|ports: &HostPorts| ports.busy.contains(&port.port));
+        let open = |as_scheme: &'static str| match (&forward, remote) {
+            (_, false) => PanelAction::Port {
+                host: host.clone(),
+                address: Some(target.clone()),
+                port: port.port,
+                scheme: as_scheme,
+            },
+            (Some(forward), true) => {
+                PanelAction::OpenUrl(forwarded_port_url(as_scheme, forward.bind_port))
+            }
+            (None, true) => PanelAction::ForwardPort {
+                host: host.clone(),
+                port: port.clone(),
+                open: Some(as_scheme),
+            },
+        };
+        let blocked = remote && host.uses_system_open_ssh();
+        let service = publisher
+            .map(|publisher| publisher.container.clone())
+            .or_else(|| port.process.clone());
+        let local = forward
+            .as_ref()
+            .map(|forward| format!("127.0.0.1:{}", forward.bind_port));
+        let mut menu = vec![
+            MenuEntry::new(format!("Open as {scheme}://"), open(scheme)).disabled(blocked),
+            MenuEntry::new(format!("Open as {other}://"), open(other))
+                .disabled(blocked)
+                .divider(),
+        ];
+        if let Some(local) = &local {
+            menu.push(MenuEntry::new(
+                "Copy forwarded address",
+                PanelAction::Copy(local.clone()),
+            ));
+        }
+        menu.push(MenuEntry::new(
+            "Copy port",
+            PanelAction::Copy(port.port.to_string()),
+        ));
+        let id = format!(
+            "{}/ports/{}/{}",
+            host.key,
+            port.port,
+            port.process.as_deref().unwrap_or("")
+        );
+        let mut spec = LineSpec::new(id.clone(), 2, port.port.to_string())
+            .icon(status_dot(
+                if forward.is_some() {
+                    Health::Up
+                } else {
+                    Health::Off
+                },
+                theme,
+            ))
+            .maybe_detail(service.clone())
+            .hint(
+                "Container",
+                publisher.map(|publisher| {
+                    if publisher.container_port == port.port {
+                        publisher.container.clone()
+                    } else {
+                        format!(
+                            "{}, its port {}",
+                            publisher.container, publisher.container_port
+                        )
+                    }
+                }),
+            )
+            .hint("Lab", publisher.and_then(|publisher| publisher.lab.clone()))
+            .hint("Program", port.process.clone())
+            .hint("PID", port.pid.map(|pid| pid.to_string()))
+            .hint("Listens on", port.addresses.join(", "))
+            .hint("Forwarded to", local);
+        spec.title_mono = Some(13.);
+        spec = match &forward {
+            Some(forward) => {
+                let open_chip = self.on(open(scheme), cx);
+                spec.status(port_chip(
+                    format!("env-forwarded-{id}"),
+                    format!("localhost:{}", forward.bind_port),
+                    format!("Open {}", forwarded_port_url(scheme, forward.bind_port)),
+                    false,
+                    // A double click on the chip is two clicks on it, not the line's own action.
+                    move |event, window, cx| {
+                        cx.stop_propagation();
+                        open_chip(event, window, cx);
+                    },
+                    theme,
+                ))
+            }
+            None => spec.status_text(port_reach(port), theme),
+        };
+        spec = if !remote {
+            spec.action(self.line_action(
+                format!("env-port-open-{id}"),
+                format!("Open {}", local_port_url(scheme, Some(&target), port.port)),
+                "OpenInNewOutlined",
+                open(scheme),
+                false,
+                cx,
+            ))
+        } else if let Some(forward) = &forward {
+            spec.action(self.line_action(
+                format!("env-port-stop-{id}"),
+                "Stop forwarding",
+                "LinkOffOutlined",
+                PanelAction::StopForward(forward.id.clone()),
+                false,
+                cx,
+            ))
+        } else {
+            spec.action(self.line_action(
+                format!("env-port-forward-{id}"),
+                if blocked {
+                    unavailable_with_system_open_ssh("Forward to this computer")
+                } else {
+                    "Forward to this computer".to_string()
+                },
+                "SwapHorizOutlined",
+                PanelAction::ForwardPort {
+                    host: host.clone(),
+                    port: port.clone(),
+                    open: None,
+                },
+                blocked || busy,
+                cx,
+            ))
+        };
+        if let Some(menu) = self.line_menu(
+            format!("env-port-menu-{id}"),
+            format!("More actions for port {}", port.port),
+            menu,
+            cx,
+        ) {
+            spec = spec.action(menu);
+        }
+        let click = self.line_click(None, (!blocked).then(|| open(scheme)), cx);
+        tree_line(spec, theme, click)
     }
 }

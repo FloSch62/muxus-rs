@@ -43,6 +43,7 @@ pub struct NativeHostDraft {
     pub group: String,
     /// Muxus row color, applied with the same metadata patch.
     pub color: Option<String>,
+    pub icon: Option<String>,
     /// Empty follows the application theme's terminal scheme preference.
     pub terminal_scheme: Option<String>,
     pub terminal_font_color: Option<String>,
@@ -127,6 +128,7 @@ pub fn blank_native_draft(prefill_target: &str, group: &str) -> NativeHostDraft 
         name: String::new(),
         group: group.to_owned(),
         color: None,
+        icon: None,
         terminal_scheme: None,
         terminal_font_color: None,
         terminal_background_color: None,
@@ -172,6 +174,7 @@ pub fn native_draft_from_profile(
     };
     draft.group = metadata.group.clone().unwrap_or_default();
     draft.color = metadata.color.clone();
+    draft.icon = metadata.icon.clone();
     draft.terminal_scheme = metadata.terminal_scheme.clone();
     draft.terminal_font_color = metadata.terminal_font_color.clone();
     draft.terminal_background_color = metadata.terminal_background_color.clone();
@@ -278,6 +281,7 @@ pub fn native_draft_metadata_patch(draft: &NativeHostDraft) -> OpenSshMetadataPa
     let mut patch = OpenSshMetadataPatch {
         group: group_patch(&draft.group),
         color: optional_patch(&draft.color),
+        icon: optional_patch(&draft.icon),
         terminal_scheme: optional_patch(&draft.terminal_scheme),
         terminal_font_color: optional_patch(&draft.terminal_font_color),
         terminal_background_color: optional_patch(&draft.terminal_background_color),
@@ -685,6 +689,7 @@ mod tests {
             serde_json::json!({
                 "group": null,
                 "color": null,
+                "icon": null,
                 "terminalScheme": null,
                 "terminalFontColor": null,
                 "terminalBackgroundColor": null,
@@ -708,6 +713,7 @@ mod tests {
             serde_json::json!({
                 "group": "Lab",
                 "color": null,
+                "icon": null,
                 "terminalScheme": "gruvbox-dark",
                 "terminalFontColor": "#ebdbb2",
                 "terminalBackgroundColor": "#282828",
@@ -929,14 +935,23 @@ mod tests {
     }
 
     #[test]
-    fn carries_the_row_color_chosen_in_the_editor() {
+    fn carries_the_row_color_and_icon_chosen_in_the_editor() {
         let draft = NativeHostDraft {
             color: Some("#4285f4".into()),
+            icon: Some("switch".into()),
             ..blank_native_draft("", "")
         };
+        let patch = native_draft_metadata_patch(&draft);
+        assert_eq!(patch.color, Patch::Set("#4285f4".into()));
+        assert_eq!(patch.icon, Patch::Set("switch".into()));
+        let mut host = serial_host();
+        host.metadata.icon = Some("cisco".into());
         assert_eq!(
-            native_draft_metadata_patch(&draft).color,
-            Patch::Set("#4285f4".into())
+            native_draft_from_profile(&host, false)
+                .unwrap()
+                .icon
+                .as_deref(),
+            Some("cisco")
         );
         let mut host = serial_host();
         host.metadata.color = Some("#ef5350".into());

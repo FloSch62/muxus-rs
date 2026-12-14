@@ -7,7 +7,7 @@ list.
 
 > **The pull request is still open.** It adds migration 39 (`shared-sessions`). A database
 > this build has opened is refused by a Muxus build without that migration, and the
-> migration may still change before it is merged. `docs/architecture.md` asks that Muxus-rs
+> migration may still change before it is merged. `docs/architecture.md` asks that this app
 > never runs a schema migration Muxus does not know; this port is ahead of that rule until
 > #381 lands.
 

@@ -143,6 +143,9 @@ pub struct PasswordManagersResponse {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PasswordManagerInput {
+    /// Only a restore sends one (`createSchema`): the manager comes back under the ID its
+    /// hosts and folders refer to. An update keeps the ID in its address.
+    pub id: Option<String>,
     pub kind: PasswordManagerKind,
     pub name: Option<String>,
     pub config: PasswordManagerConfig,
@@ -162,10 +165,13 @@ pub struct PasswordManagerEntry {
     pub group: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[skip_serializing_none]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PasswordManagerEntriesResponse {
     pub entries: Vec<PasswordManagerEntry>,
+    /// Parts of the manager that could not be read, such as one vault of several.
+    pub warnings: Option<Vec<String>>,
 }
 
 /// Points a host or folder at one password-manager entry. Only the reference is stored; the

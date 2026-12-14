@@ -15,8 +15,9 @@ use super::builtin_highlight_profiles::{builtin_highlight_profiles_json, is_trut
 use super::migrate::{merge_persisted_prefs, migrate_prefs_state};
 use super::state::PrefsState;
 
-/// The preferences store's persist version.
-pub const PREFS_VERSION: u32 = 17;
+/// The preferences store's persist version. 18 dropped the file browser's
+/// dock beside the terminal and shows a sidebar hidden before it became the rail.
+pub const PREFS_VERSION: u32 = 18;
 
 /// The default state object, as the TypeScript store writes it.
 pub fn default_state_map() -> Map<String, Value> {

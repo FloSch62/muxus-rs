@@ -507,6 +507,9 @@ impl ironrdp_tokio::NetworkClient for NoNetworkClient {
     }
 }
 
+// IronRDP deprecated `enable_audio_playback` for `audio_playback_mode` but still requires the
+// field in the struct literal.
+#[allow(deprecated)]
 fn connector_config(options: &RdpConnectOptions) -> connector::Config {
     let logon = rdp_logon(&options.username, options.domain.as_deref());
     let (width, height) = rdp_desktop_size(options.width, options.height);
@@ -553,6 +556,7 @@ fn connector_config(options: &RdpConnectOptions) -> connector::Config {
         autologon: true,
         enable_audio_playback: false,
         enable_audio_capture: false,
+        audio_playback_mode: None,
         request_data: None,
         pointer_software_rendering: false,
         multitransport_flags: None,
@@ -1208,7 +1212,11 @@ impl SessionLoop {
             | ActiveStageOutput::LogonErrors(_)
             | ActiveStageOutput::MultitransportRequest(_)
             | ActiveStageOutput::AutoDetect(_)
-            | ActiveStageOutput::AutoReconnectCookie(_) => {}
+            | ActiveStageOutput::AutoReconnectCookie(_)
+            | ActiveStageOutput::KeyboardIndicators(_)
+            | ActiveStageOutput::KeyboardImeStatus(_)
+            | ActiveStageOutput::PlaySound(_)
+            | ActiveStageOutput::ServerStatus(_) => {}
         }
         Flow::Continue
     }

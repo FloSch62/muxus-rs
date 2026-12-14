@@ -515,6 +515,9 @@ fn saved_ssh_copy_command(options: &SshProfile, saved_profiles: &[SavedHostProfi
             format!("StrictHostKeyChecking={}", wire_name(strict)),
         ]);
     }
+    for (keyword, value) in options.algorithm_options() {
+        args.extend(["-o".into(), format!("{keyword}={value}")]);
+    }
     args.push(match user {
         Some(user) => format!("{user}@{target}"),
         None => target.clone(),
@@ -912,6 +915,19 @@ pub(crate) mod tests {
         assert_eq!(
             managed_host_copy_command(&ManagedHost::profile(proxied), &[]).text,
             "ssh -p 2222 -o 'ProxyCommand=cloudflared access ssh --hostname %h' admin@core.example.test"
+        );
+    }
+
+    #[test]
+    fn passes_a_saved_hosts_algorithm_lists_in_the_copied_ssh_command() {
+        let legacy = with_ssh(&native_ssh_host("core"), |profile| {
+            profile.kex_algorithms = Some("+diffie-hellman-group14-sha1".into());
+            profile.ciphers = Some("^aes128-cbc".into());
+        });
+        assert_eq!(
+            managed_host_copy_command(&ManagedHost::profile(legacy), &[]).text,
+            "ssh -p 2222 -o KexAlgorithms=+diffie-hellman-group14-sha1 -o 'Ciphers=^aes128-cbc' \
+             admin@core.example.test"
         );
     }
 

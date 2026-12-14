@@ -1,4 +1,4 @@
-//! Status bar statistics (`server/src/stats/host-stats.ts`, `server/src/routes/host-stats.ts`).
+//! Host statistics for the status bar and the host monitor (`server/src/stats/host-stats.ts`).
 //!
 //! Read by running one fixed POSIX sh script: over an exec channel on the
 //! live SSH transport, or locally for local terminals. Nothing is installed
@@ -8,22 +8,24 @@
 //! from /proc; macOS and the BSDs fall back to sysctl, vm_stat, route and
 //! netstat for what they have.
 
+pub mod monitor;
+pub mod reader;
 pub mod view;
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use muxus_core::api::{
-    CpuTime, DiskStats, HostStatsResponse, HostStatsSample, MemoryStats, NetworkStats,
+    CpuTime, DiskIoStats, DiskStats, HostGpuSample, HostStatsSample, MemoryStats, NetworkStats,
 };
 use regex::Regex;
 use tokio::io::{AsyncRead, AsyncReadExt};
-use tokio::sync::OnceCell;
 
-/// The probe, fed to `sh -s` on stdin.
-pub const HOST_STATS_SCRIPT: &str = r#"LC_ALL=C
+/// The status bar's part of the probe, fed to `sh -s` on stdin.
+macro_rules! script_head {
+    () => {
+        r#"LC_ALL=C
 PATH="$PATH:/usr/bin:/bin:/usr/sbin:/sbin"
 export LC_ALL PATH
 muxus_section() { printf '\n@@muxus:%s\n' "$1"; }
@@ -51,8 +53,53 @@ else
   muxus_section bsd-route; route -n get default 2>/dev/null
   muxus_section netstat; netstat -ibn 2>/dev/null
 fi
-muxus_section end
+"#
+    };
+}
+
+macro_rules! script_tail {
+    () => {
+        "muxus_section end\n"
+    };
+}
+
+/// Disk counters. /sys/block names the whole disks, which /proc/diskstats mixes with their
+/// partitions.
+const SCRIPT_DISK_IO: &str = r#"if [ -r /proc/diskstats ]; then
+  muxus_section blockdevs; ls /sys/block 2>/dev/null
+  muxus_section diskstats; cat /proc/diskstats 2>/dev/null
+fi
 "#;
+
+/// NVIDIA cards, where the driver's own tool is installed.
+const SCRIPT_GPU: &str = r#"if command -v nvidia-smi >/dev/null 2>&1; then
+  muxus_section gpu; nvidia-smi --query-gpu=index,name,utilization.gpu,memory.used,memory.total,temperature.gpu --format=csv,noheader,nounits 2>/dev/null
+fi
+"#;
+
+/// The status bar's script: the cheapest reading.
+pub const HOST_STATS_SCRIPT: &str = concat!(script_head!(), script_tail!());
+
+/// What a reading asks for beyond the status bar's items.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
+pub struct HostStatsDetail {
+    /// Disk read and write counters (Linux).
+    pub disk_io: bool,
+    /// GPU load from nvidia-smi, which takes a moment to answer on some hosts.
+    pub gpu: bool,
+}
+
+pub fn host_stats_script(detail: HostStatsDetail) -> String {
+    let mut script = String::from(script_head!());
+    if detail.disk_io {
+        script.push_str(SCRIPT_DISK_IO);
+    }
+    if detail.gpu {
+        script.push_str(SCRIPT_GPU);
+    }
+    script.push_str(script_tail!());
+    script
+}
 
 pub const SCRIPT_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_OUTPUT: usize = 256 * 1024;
@@ -60,9 +107,14 @@ const MAX_OUTPUT: usize = 256 * 1024;
 /// One reading of a host.
 #[derive(Debug, Clone, PartialEq)]
 pub enum HostStatsReading {
-    Supported(Box<HostStatsSample>),
-    /// The probe printed none of its markers: no POSIX shell answered it.
-    Unsupported,
+    Supported {
+        sample: Box<HostStatsSample>,
+        /// How long the host took to start answering, in milliseconds.
+        latency_ms: Option<f64>,
+    },
+    /// The probe printed none of its markers: no POSIX shell answered it. `timed_out` tells a
+    /// host that said nothing in time from one that answered with something else.
+    Unsupported { timed_out: bool },
 }
 
 /// Split script output into its marked sections; text before the first marker is dropped.
@@ -398,6 +450,95 @@ fn df_disk(lines: &[String]) -> Option<DiskStats> {
     })
 }
 
+/// Devices that are views of other disks or hold no data of their own.
+static VIRTUAL_BLOCK_DEVICE: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+    Regex::new(r"^(?:dm-|loop|ram|zram|md|sr|fd|nbd|zd)\d").expect("valid regex")
+});
+/// A partition's name, for hosts where /sys/block could not be listed.
+static PARTITION_NAME: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+    Regex::new(r"^(?:(?:sd|vd|xvd|hd)[a-z]+\d+|(?:nvme\d+n\d+|mmcblk\d+)p\d+)$")
+        .expect("valid regex")
+});
+/// /proc/diskstats counts sectors of 512 bytes whatever the disk's own sector size is.
+const DISKSTATS_SECTOR_BYTES: f64 = 512.0;
+
+/// Bytes read and written since boot, summed over whole disks. Partitions would count their
+/// disk's traffic a second time, and device-mapper, RAID and loop devices that of the disks
+/// beneath them.
+fn disk_io(lines: &[String], block_devices: &[String]) -> Option<DiskIoStats> {
+    let whole: std::collections::HashSet<&str> = block_devices
+        .iter()
+        .flat_map(|line| whitespace_fields(line))
+        .collect();
+    let (mut read_bytes, mut written_bytes, mut disks) = (0.0, 0.0, 0);
+    for line in lines {
+        // major minor name reads merged sectors-read ms writes merged sectors-written …
+        let fields = whitespace_fields(line);
+        let Some(name) = fields.get(2).copied() else {
+            continue;
+        };
+        if fields.len() < 10 || VIRTUAL_BLOCK_DEVICE.is_match(name) {
+            continue;
+        }
+        let skipped = if whole.is_empty() {
+            PARTITION_NAME.is_match(name)
+        } else {
+            !whole.contains(name)
+        };
+        if skipped {
+            continue;
+        }
+        let (Some(read), Some(written)) = (finite(Some(fields[5])), finite(Some(fields[9]))) else {
+            continue;
+        };
+        read_bytes += read * DISKSTATS_SECTOR_BYTES;
+        written_bytes += written * DISKSTATS_SECTOR_BYTES;
+        disks += 1;
+    }
+    (disks > 0).then_some(DiskIoStats {
+        read_bytes: read_bytes as u64,
+        written_bytes: written_bytes as u64,
+    })
+}
+
+const MEBIBYTE: f64 = 1024.0 * 1024.0;
+
+/// A value nvidia-smi could read; one it cannot is "[N/A]" or "[Not Supported]".
+fn gpu_number(value: Option<&str>) -> Option<f64> {
+    static NUMBER: std::sync::LazyLock<Regex> =
+        std::sync::LazyLock::new(|| Regex::new(r"^\d+(\.\d+)?$").expect("valid regex"));
+    value
+        .filter(|value| NUMBER.is_match(value))
+        .and_then(|value| value.parse().ok())
+}
+
+/// nvidia-smi CSV rows: index, name, utilization %, memory used MiB, memory total MiB,
+/// temperature °C.
+fn nvidia_gpus(lines: &[String]) -> Option<Vec<HostGpuSample>> {
+    let mut gpus = Vec::new();
+    for line in lines {
+        let fields: Vec<&str> = line.split(',').map(js_trim).collect();
+        if fields.len() < 6 {
+            continue;
+        }
+        let Some(index) = gpu_number(Some(fields[0])).filter(|index| index.fract() == 0.0) else {
+            continue;
+        };
+        // The name may hold commas of its own; the numbers are counted from the end.
+        let tail = &fields[fields.len() - 4..];
+        let name = fields[1..fields.len() - 4].join(", ");
+        gpus.push(HostGpuSample {
+            index: index as u32,
+            name: (!name.is_empty()).then_some(name),
+            utilization: gpu_number(Some(tail[0])).map(|value| (value / 100.0).min(1.0)),
+            memory_used_bytes: gpu_number(Some(tail[1])).map(|value| (value * MEBIBYTE) as u64),
+            memory_total_bytes: gpu_number(Some(tail[2])).map(|value| (value * MEBIBYTE) as u64),
+            temperature_celsius: gpu_number(Some(tail[3])),
+        });
+    }
+    (!gpus.is_empty()).then_some(gpus)
+}
+
 /// Turn the script's output into a sample; `None` when no marker came back.
 pub fn parse_host_stats(output: &str) -> Option<HostStatsSample> {
     let parts = sections(output);
@@ -474,19 +615,35 @@ pub fn parse_host_stats(output: &str) -> Option<HostStatsSample> {
         network,
         users,
         disk: df_disk(lines("df")),
+        disk_io: disk_io(lines("diskstats"), lines("blockdevs")),
+        gpus: nvidia_gpus(lines("gpu")),
     };
     Some(sample)
 }
 
+/// What a script run printed.
+pub struct CollectedOutput {
+    pub output: String,
+    /// When the first byte arrived.
+    pub first_byte_at: Option<Instant>,
+    /// The run was stopped before the stream ended.
+    pub timed_out: bool,
+}
+
 /// Collect a script run's stdout, giving up on a host that never finishes.
-pub async fn collect_output(mut reader: impl AsyncRead + Unpin, timeout: Duration) -> String {
+pub async fn collect_output(
+    mut reader: impl AsyncRead + Unpin,
+    timeout: Duration,
+) -> CollectedOutput {
     let mut output = Vec::new();
+    let mut first_byte_at = None;
     let mut buffer = vec![0u8; 16 * 1024];
     let reading = async {
         loop {
             match reader.read(&mut buffer).await {
                 Ok(0) | Err(_) => break,
                 Ok(read) => {
+                    first_byte_at.get_or_insert_with(Instant::now);
                     if output.len() < MAX_OUTPUT {
                         output.extend_from_slice(&buffer[..read]);
                     }
@@ -494,8 +651,12 @@ pub async fn collect_output(mut reader: impl AsyncRead + Unpin, timeout: Duratio
             }
         }
     };
-    let _ = tokio::time::timeout(timeout, reading).await;
-    String::from_utf8_lossy(&output).into_owned()
+    let timed_out = tokio::time::timeout(timeout, reading).await.is_err();
+    CollectedOutput {
+        output: String::from_utf8_lossy(&output).into_owned(),
+        first_byte_at,
+        timed_out,
+    }
 }
 
 /// Runs a command on a remote host over its live transport.
@@ -515,30 +676,46 @@ pub trait RemoteCommand: Send + Sync {
 /// syntax, so fish or tcsh users are covered too. Channel failures (a refused
 /// exec, MaxSessions reached) are errors; a host that answers without the
 /// markers is reported as unsupported.
+///
+/// The time until the host starts answering is the reading's latency: opening a channel,
+/// starting a shell and the way there and back, with none of the script's own work in it.
 pub async fn read_remote_host_stats(
     remote: &dyn RemoteCommand,
+    script: &str,
 ) -> Result<HostStatsReading, String> {
-    let stdout = remote
-        .exec("sh -s", HOST_STATS_SCRIPT.as_bytes().to_vec())
-        .await?;
-    let output = collect_output(stdout, SCRIPT_TIMEOUT).await;
-    Ok(match parse_host_stats(&output) {
-        Some(sample) => HostStatsReading::Supported(Box::new(sample)),
-        None => HostStatsReading::Unsupported,
+    let started_at = Instant::now();
+    let stdout = remote.exec("sh -s", script.as_bytes().to_vec()).await?;
+    let collected = collect_output(stdout, SCRIPT_TIMEOUT).await;
+    Ok(match parse_host_stats(&collected.output) {
+        Some(sample) => HostStatsReading::Supported {
+            sample: Box::new(sample),
+            latency_ms: collected
+                .first_byte_at
+                .map(|at| at.saturating_duration_since(started_at).as_secs_f64() * 1000.0),
+        },
+        None => HostStatsReading::Unsupported {
+            timed_out: collected.timed_out,
+        },
     })
 }
 
 /// The same reading through anything that can feed a script to the host's sh (a system
 /// OpenSSH session's shared login).
-pub async fn read_host_stats_with<F, Fut>(run_script: F) -> Result<HostStatsReading, String>
+pub async fn read_host_stats_with<F, Fut>(
+    run_script: F,
+    script: &str,
+) -> Result<HostStatsReading, String>
 where
     F: FnOnce(String) -> Fut,
     Fut: Future<Output = Result<String, String>>,
 {
-    let output = run_script(HOST_STATS_SCRIPT.to_string()).await?;
+    let output = run_script(script.to_string()).await?;
     Ok(match parse_host_stats(&output) {
-        Some(sample) => HostStatsReading::Supported(Box::new(sample)),
-        None => HostStatsReading::Unsupported,
+        Some(sample) => HostStatsReading::Supported {
+            sample: Box::new(sample),
+            latency_ms: None,
+        },
+        None => HostStatsReading::Unsupported { timed_out: false },
     })
 }
 
@@ -546,9 +723,10 @@ where
 /// system (`muxus_os::machine`, Node's `os` module in TS). Elsewhere the script runs locally,
 /// and a reading without CPU time (macOS has no cumulative counters in the script) takes it
 /// from the system too.
-pub async fn read_local_host_stats() -> HostStatsSample {
+pub async fn read_local_host_stats(script: String) -> HostStatsSample {
     #[cfg(windows)]
     {
+        let _ = script;
         tokio::task::spawn_blocking(muxus_os::machine::windows_host_stats)
             .await
             .unwrap_or_default()
@@ -567,10 +745,10 @@ pub async fn read_local_host_stats() -> HostStatsSample {
         let mut sample = match child {
             Ok(mut child) => {
                 if let Some(mut stdin) = child.stdin.take() {
-                    let _ = stdin.write_all(HOST_STATS_SCRIPT.as_bytes()).await;
+                    let _ = stdin.write_all(script.as_bytes()).await;
                 }
                 let output = match child.stdout.take() {
-                    Some(stdout) => collect_output(stdout, SCRIPT_TIMEOUT).await,
+                    Some(stdout) => collect_output(stdout, SCRIPT_TIMEOUT).await.output,
                     None => String::new(),
                 };
                 let _ = child.start_kill();
@@ -586,6 +764,7 @@ pub async fn read_local_host_stats() -> HostStatsSample {
     }
     #[cfg(not(any(unix, windows)))]
     {
+        let _ = script;
         HostStatsSample::default()
     }
 }
@@ -603,62 +782,4 @@ fn local_hostname() -> Option<String> {
         .position(|&byte| byte == 0)
         .unwrap_or(buffer.len());
     Some(String::from_utf8_lossy(&buffer[..end]).into_owned()).filter(|name| !name.is_empty())
-}
-
-/// The status bar answer for one reading.
-pub fn host_stats_response(reading: &HostStatsReading, sampled_at_ms: i64) -> HostStatsResponse {
-    match reading {
-        HostStatsReading::Supported(sample) => HostStatsResponse::Ok {
-            sampled_at: sampled_at_ms,
-            sample: sample.as_ref().clone(),
-        },
-        HostStatsReading::Unsupported => HostStatsResponse::Unsupported {
-            message: "The host does not run the statistics command.".into(),
-        },
-    }
-}
-
-type SharedReading = Arc<OnceCell<Result<HostStatsReading, String>>>;
-
-/// Several windows polling the same host share one reading (one exec
-/// channel) instead of opening one each.
-#[derive(Default)]
-pub struct SharedReadings {
-    in_flight: Mutex<HashMap<String, SharedReading>>,
-}
-
-impl SharedReadings {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// The reading for `key`: joins one in progress, or starts `read`.
-    pub async fn read<F, Fut>(&self, key: &str, read: F) -> Result<HostStatsReading, String>
-    where
-        F: FnOnce() -> Fut,
-        Fut: Future<Output = Result<HostStatsReading, String>>,
-    {
-        let (cell, owner) = {
-            let mut in_flight = self
-                .in_flight
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            match in_flight.get(key) {
-                Some(cell) => (cell.clone(), false),
-                None => {
-                    let cell: SharedReading = Arc::default();
-                    in_flight.insert(key.to_string(), cell.clone());
-                    (cell, true)
-                }
-            }
-        };
-        let result = cell.get_or_init(read).await.clone();
-        if owner {
-            self.in_flight
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .remove(key);
-        }
-        result
-    }
 }

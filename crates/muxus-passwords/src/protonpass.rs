@@ -16,12 +16,17 @@ use crate::cli::{
 };
 use crate::host::HostEnv;
 use crate::provider::{
-    PasswordManagerError, PasswordManagerProvider, PasswordManagerResult, ProviderStatus,
-    sort_entries, trimmed, without_line_ending,
+    PasswordManagerError, PasswordManagerProblem, PasswordManagerProvider, PasswordManagerResult,
+    ProviderStatus, sort_entries, trimmed, without_line_ending,
 };
 
 const SIGNED_OUT: &str =
     "The Proton Pass CLI is not logged in. Run “pass-cli login” in a terminal first.";
+/// What can be wrong with one vault alone; being signed out or unanswered is not.
+const VAULT_PROBLEMS: [PasswordManagerProblem; 2] = [
+    PasswordManagerProblem::Failed,
+    PasswordManagerProblem::EntryMissing,
+];
 
 static LOGGED_OUT: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new("(?i)not logged in|log ?in|session|unauthori[sz]ed").expect("a valid pattern")
@@ -30,6 +35,8 @@ static GONE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new("(?i)not found").expect("a valid pattern"));
 static REFERENCE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new("^(share|vault):([^/]+)/([^/]+)$").expect("a valid pattern"));
+
+const ITEM_MISSING: &str = "The item is no longer in Proton Pass.";
 
 /// What `encodeURIComponent` leaves as it is.
 const URI_COMPONENT: &AsciiSet = &NON_ALPHANUMERIC
@@ -51,6 +58,10 @@ struct Vault {
 /// Proton Pass through its `pass-cli` program, which keeps its own login session. Items
 /// are listed one vault at a time, because an item ID is only unique together with its
 /// vault's share ID.
+///
+/// Share and item IDs are base64url and vault names are free text, so any of them can start
+/// with a hyphen. They are passed as `--option=value`: in an argument of its own, `pass-cli`
+/// reads such a value as further options.
 pub struct ProtonPassProvider {
     program: String,
     host: HostEnv,
@@ -64,10 +75,12 @@ impl ProtonPassProvider {
         }
     }
 
+    /// Run `pass-cli`; `missing` says what a "not found" means for this run.
     async fn run(
         &self,
         args: &[&str],
         timeout: std::time::Duration,
+        missing: &str,
     ) -> PasswordManagerResult<CliResult> {
         let result = run_cli(
             &self.host,
@@ -84,11 +97,74 @@ impl ProtonPassProvider {
             return Err(PasswordManagerError::signed_out(SIGNED_OUT));
         }
         if GONE.is_match(&message) {
-            return Err(PasswordManagerError::entry_missing(
-                "The item is no longer in Proton Pass.",
-            ));
+            return Err(PasswordManagerError::entry_missing(missing));
         }
         Err(PasswordManagerError::failed(message))
+    }
+
+    async fn vault_entries(
+        &self,
+        vault: &Vault,
+    ) -> PasswordManagerResult<Vec<PasswordManagerEntry>> {
+        let scope = match &vault.share_id {
+            Some(share_id) => format!("--share-id={share_id}"),
+            None => format!("--vault-name={}", vault.name),
+        };
+        let result = self
+            .run(
+                &[
+                    "item",
+                    "list",
+                    &scope,
+                    "--filter-type",
+                    "login",
+                    "--filter-state",
+                    "active",
+                    "--output",
+                    "json",
+                ],
+                LIST_TIMEOUT,
+                "The vault is no longer in Proton Pass.",
+            )
+            .await?;
+        let parsed = parse_json("pass-cli", &result.stdout, Some("{}"))?;
+        let mut entries = Vec::new();
+        for item in list_of(&parsed, "items") {
+            if !item.is_object() {
+                continue;
+            }
+            let Some(id) = text(item.get("id")).or_else(|| text(item.get("item_id"))) else {
+                continue;
+            };
+            let share_id = text(item.get("share_id")).or_else(|| vault.share_id.clone());
+            let content = item.get("content").filter(|content| content.is_object());
+            let login = content
+                .and_then(|content| content.get("content"))
+                .and_then(|content| content.get("Login"))
+                .filter(|login| login.is_object());
+            let field = |name: &str| login.and_then(|login| text(login.get(name)));
+            let url = login
+                .and_then(|login| login.get("urls"))
+                .and_then(Value::as_array)
+                .and_then(|urls| urls.iter().find_map(|url| text(Some(url))));
+            entries.push(PasswordManagerEntry {
+                id: match share_id {
+                    Some(share_id) => format!("share:{share_id}/{id}"),
+                    None => format!(
+                        "vault:{}/{id}",
+                        utf8_percent_encode(&vault.name, URI_COMPONENT)
+                    ),
+                },
+                title: content
+                    .and_then(|content| text(content.get("title")))
+                    .or_else(|| text(item.get("title")))
+                    .unwrap_or_else(|| "Untitled item".to_owned()),
+                username: field("username").or_else(|| field("email")),
+                url,
+                group: (!vault.name.is_empty()).then(|| vault.name.clone()),
+            });
+        }
+        Ok(entries)
     }
 }
 
@@ -114,70 +190,48 @@ impl PasswordManagerProvider for ProtonPassProvider {
     }
 
     async fn entries(&self) -> PasswordManagerResult<Vec<PasswordManagerEntry>> {
+        Ok(self.entries_with_warnings().await?.0)
+    }
+
+    async fn entries_with_warnings(
+        &self,
+    ) -> PasswordManagerResult<(Vec<PasswordManagerEntry>, Vec<String>)> {
         let listed = self
-            .run(&["vault", "list", "--output", "json"], LIST_TIMEOUT)
+            .run(
+                &["vault", "list", "--output", "json"],
+                LIST_TIMEOUT,
+                ITEM_MISSING,
+            )
             .await?;
+        let vaults = vaults_of(&parse_json("pass-cli", &listed.stdout, Some("{}"))?);
         let mut entries = Vec::new();
-        for vault in vaults_of(&parse_json("pass-cli", &listed.stdout, Some("{}"))?) {
-            let scope = match &vault.share_id {
-                Some(share_id) => ["--share-id", share_id.as_str()],
-                None => ["--vault-name", vault.name.as_str()],
-            };
-            let result = self
-                .run(
-                    &[
-                        "item",
-                        "list",
-                        scope[0],
-                        scope[1],
-                        "--filter-type",
-                        "login",
-                        "--filter-state",
-                        "active",
-                        "--output",
-                        "json",
-                    ],
-                    LIST_TIMEOUT,
-                )
-                .await?;
-            let parsed = parse_json("pass-cli", &result.stdout, Some("{}"))?;
-            for item in list_of(&parsed, "items") {
-                if !item.is_object() {
-                    continue;
+        let mut unread = Vec::new();
+        for vault in &vaults {
+            match self.vault_entries(vault).await {
+                Ok(listed) => entries.extend(listed),
+                // A vault that cannot be listed must not hide the entries of the others.
+                Err(error) if VAULT_PROBLEMS.contains(&error.problem) => {
+                    unread.push((vault, error));
                 }
-                let Some(id) = text(item.get("id")).or_else(|| text(item.get("item_id"))) else {
-                    continue;
-                };
-                let share_id = text(item.get("share_id")).or_else(|| vault.share_id.clone());
-                let content = item.get("content").filter(|content| content.is_object());
-                let login = content
-                    .and_then(|content| content.get("content"))
-                    .and_then(|content| content.get("Login"))
-                    .filter(|login| login.is_object());
-                let field = |name: &str| login.and_then(|login| text(login.get(name)));
-                let url = login
-                    .and_then(|login| login.get("urls"))
-                    .and_then(Value::as_array)
-                    .and_then(|urls| urls.iter().find_map(|url| text(Some(url))));
-                entries.push(PasswordManagerEntry {
-                    id: match share_id {
-                        Some(share_id) => format!("share:{share_id}/{id}"),
-                        None => format!(
-                            "vault:{}/{id}",
-                            utf8_percent_encode(&vault.name, URI_COMPONENT)
-                        ),
-                    },
-                    title: content
-                        .and_then(|content| text(content.get("title")))
-                        .or_else(|| text(item.get("title")))
-                        .unwrap_or_else(|| "Untitled item".to_owned()),
-                    username: field("username").or_else(|| field("email")),
-                    url,
-                    group: (!vault.name.is_empty()).then(|| vault.name.clone()),
-                });
+                Err(error) => return Err(error),
             }
         }
-        Ok(sort_entries(entries))
+        // With nothing read at all, the first failure is the answer.
+        if !unread.is_empty() && unread.len() == vaults.len() {
+            return Err(unread.swap_remove(0).1);
+        }
+        let warnings = unread
+            .into_iter()
+            .map(|(vault, error)| {
+                let vault = if vault.name.is_empty() {
+                    "A vault".to_owned()
+                } else {
+                    format!("The vault “{}”", vault.name)
+                };
+                format!("{vault} could not be read: {}", error.message)
+            })
+            .collect();
+        Ok((sort_entries(entries), warnings))
     }
 
     async fn password(&self, entry_id: &str) -> PasswordManagerResult<String> {
@@ -193,23 +247,17 @@ impl PasswordManagerProvider for ProtonPassProvider {
                 .map_err(|_| invalid())?
                 .into_owned()
         };
+        let scope = if scope == "share" {
+            format!("--share-id={container}")
+        } else {
+            format!("--vault-name={container}")
+        };
+        let item = format!("--item-id={item}");
         let result = self
             .run(
-                &[
-                    "item",
-                    "view",
-                    if scope == "share" {
-                        "--share-id"
-                    } else {
-                        "--vault-name"
-                    },
-                    &container,
-                    "--item-id",
-                    item,
-                    "--field",
-                    "password",
-                ],
+                &["item", "view", &scope, &item, "--field", "password"],
                 APPROVAL_TIMEOUT,
+                ITEM_MISSING,
             )
             .await?;
         Ok(without_line_ending(&result.stdout).to_owned())

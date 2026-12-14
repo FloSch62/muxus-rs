@@ -3,8 +3,8 @@
 //! password, which is read on the backend at the moment a login needs it.
 
 use muxus_core::api::{
-    PasswordManagerConfig, PasswordManagerEntry, PasswordManagerInput, PasswordManagerKind,
-    PasswordManagerSource, PasswordManagersResponse,
+    PasswordManagerConfig, PasswordManagerEntriesResponse, PasswordManagerInput,
+    PasswordManagerKind, PasswordManagerSource, PasswordManagersResponse,
 };
 use muxus_core::js::{js_trim, utf16_len};
 use muxus_passwords::{PasswordManagerProblem, PasswordManagersError};
@@ -37,6 +37,9 @@ fn api_error(error: PasswordManagersError) -> ApiError {
         PasswordManagersError::SourceMissing => {
             ApiError::with_code(404, error.to_string(), "password-manager-missing")
         }
+        PasswordManagersError::SourceTaken => {
+            ApiError::with_code(409, error.to_string(), "password-manager-exists")
+        }
         PasswordManagersError::Store(message) => ApiError::internal(message),
     }
 }
@@ -54,11 +57,15 @@ fn valid_config(config: &PasswordManagerConfig) -> bool {
 
 /// `sourceSchema`, and the database a KeePass source cannot do without.
 fn check(input: &PasswordManagerInput) -> ApiResult<()> {
+    let valid_id = input
+        .id
+        .as_deref()
+        .is_none_or(|id| (1..=200).contains(&utf16_len(id)));
     let valid_name = input
         .name
         .as_deref()
         .is_none_or(|name| utf16_len(name) <= 200);
-    if !valid_name || !valid_config(&input.config) {
+    if !valid_id || !valid_name || !valid_config(&input.config) {
         return Err(ApiError::bad_request(
             "A valid password manager is required.",
         ));
@@ -82,7 +89,9 @@ impl Backend {
             .await
     }
 
-    /// `POST /api/password-managers`.
+    /// `POST /api/password-managers`. An `id`, which only a restore sends, brings the
+    /// manager back under the ID its hosts and folders refer to; one already connected
+    /// under it is a 409.
     pub async fn create_password_manager(
         &self,
         input: PasswordManagerInput,
@@ -160,7 +169,7 @@ impl Backend {
         &self,
         id: &str,
         sync: bool,
-    ) -> ApiResult<Vec<PasswordManagerEntry>> {
+    ) -> ApiResult<PasswordManagerEntriesResponse> {
         let id = id.to_owned();
         self.run(|shared| async move {
             shared

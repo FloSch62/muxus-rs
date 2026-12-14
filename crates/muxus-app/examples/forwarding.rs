@@ -175,10 +175,8 @@ fn main() {
                 }
                 let panel = cx.new(|cx| ForwardingPanel::new(backend.clone(), cx));
                 window
-                    .subscribe(&panel, cx, |_, event: &ForwardingPanelEvent, _, _| {
-                        if let ForwardingPanelEvent::Prompt { .. } = event {
-                            eprintln!("the demo tunnels need no sign-in");
-                        }
+                    .subscribe(&panel, cx, |_, _: &ForwardingPanelEvent, _, _| {
+                        eprintln!("the demo tunnels need no sign-in");
                     })
                     .detach();
                 if scene != "panel" {

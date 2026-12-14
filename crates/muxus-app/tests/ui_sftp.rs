@@ -311,6 +311,7 @@ fn downloads_a_folder_with_everything_in_it_beside_the_selected_files(cx: &mut T
         std::fs::create_dir_all(root.join("logs/empty")).unwrap();
         std::fs::write(root.join("logs/app.log"), "app").unwrap();
         std::fs::write(root.join("logs/2024/jan.log"), "january").unwrap();
+        #[cfg(unix)]
         std::os::unix::fs::symlink("app.log", root.join("logs/current")).unwrap();
     });
     allow_backend_threads(cx);
@@ -421,14 +422,9 @@ fn continues_an_interrupted_download_on_the_next_connection(cx: &mut TestAppCont
     });
     start(&window, cx);
     // The bar is updated ten times a second at most, so the server says how far it got.
-    // Requests overtake each other on their way, so the last ones before the cut may wait
-    // behind one that is never answered.
-    wait_until(
-        cx,
-        Duration::from_secs(20),
-        "most of the first megabyte",
-        |_| served(&fx) >= CUT / 2,
-    );
+    wait_until(cx, Duration::from_secs(20), "the first megabyte", |_| {
+        served(&fx) >= CUT
+    });
     settle(cx, Duration::from_millis(300));
     fx.runtime.block_on(fx.server.disconnect_all());
     wait_until(cx, Duration::from_secs(20), "the failure", |_| {
@@ -504,8 +500,9 @@ fn says_why_a_download_stopped(cx: &mut TestAppContext) {
                 panel.download_into(targets, picked, window, cx);
             })
             .unwrap();
+        // Reads go out in file order, so the server answers every one before the cut.
         wait_until(cx, Duration::from_secs(20), "the stall", |_| {
-            served(&fx) >= CUT / 2
+            served(&fx) >= CUT
         });
         // What the server sent is on its way to the window.
         settle(cx, Duration::from_millis(300));
@@ -529,4 +526,121 @@ fn says_why_a_download_stopped(cx: &mut TestAppContext) {
     );
     assert!(kept(cx));
     notes.borrow_mut().clear();
+}
+
+/// New folder, rename, upload and delete, answered with the keyboard as a user does: the
+/// typed name confirmed with Enter, the deletion with its button. Each lands on the server
+/// and in the listing; a folder that already exists is refused with the server's message,
+/// its status and body kept out of it for the toast's Details.
+#[gpui::test]
+fn creates_renames_uploads_and_deletes_with_the_keyboard(cx: &mut TestAppContext) {
+    let fx = Fixture::start(|root| {
+        std::fs::write(root.join("old.txt"), "old").unwrap();
+    });
+    allow_backend_threads(cx);
+    let notes = cx.update(|cx| init_ui(&fx.backend, cx));
+    let window = panel_at_root(&fx, &fx.conn_id, cx);
+    let root = fx.remote.clone();
+    wait_until(cx, Duration::from_secs(20), "the listing", |cx| {
+        names(&window, cx) == ["old.txt"]
+    });
+    let question = |cx: &mut TestAppContext| {
+        window
+            .update(cx, |panel, _, _| panel.question().map(str::to_string))
+            .unwrap()
+    };
+    let answer = |cx: &mut TestAppContext, text: &str| {
+        wait_until(cx, Duration::from_secs(5), "the prompt", |cx| {
+            question(cx).is_some()
+        });
+        cx.simulate_input(window.into(), text);
+        cx.simulate_keystrokes(window.into(), "enter");
+    };
+
+    window
+        .update(cx, |panel, window, cx| panel.mkdir(window, cx))
+        .unwrap();
+    answer(cx, "made");
+    wait_until(cx, Duration::from_secs(20), "the new folder", |cx| {
+        names(&window, cx).contains(&"made".to_string())
+    });
+    assert!(root.join("made").is_dir());
+    assert_eq!(question(cx), None);
+
+    let old = window
+        .update(cx, |panel, _, _| {
+            panel
+                .entries()
+                .iter()
+                .find(|entry| entry.name == "old.txt")
+                .cloned()
+                .unwrap()
+        })
+        .unwrap();
+    window
+        .update(cx, |panel, window, cx| panel.rename(old, window, cx))
+        .unwrap();
+    answer(cx, "new.txt");
+    wait_until(cx, Duration::from_secs(20), "the renamed file", |cx| {
+        names(&window, cx).contains(&"new.txt".to_string())
+    });
+    assert_eq!(
+        std::fs::read_to_string(root.join("new.txt")).unwrap(),
+        "old"
+    );
+    assert!(!root.join("old.txt").exists());
+
+    let local = fx.scratch.path().join("up.txt");
+    std::fs::write(&local, "uploaded").unwrap();
+    window
+        .update(cx, |panel, window, cx| {
+            panel.upload_paths(vec![local.clone()], window, cx)
+        })
+        .unwrap();
+    wait_until(cx, Duration::from_secs(20), "the upload", |cx| {
+        names(&window, cx).contains(&"up.txt".to_string())
+    });
+    assert_eq!(
+        std::fs::read_to_string(root.join("up.txt")).unwrap(),
+        "uploaded"
+    );
+
+    let targets = window
+        .update(cx, |panel, _, _| {
+            panel
+                .entries()
+                .iter()
+                .filter(|entry| entry.name == "new.txt" || entry.name == "made")
+                .cloned()
+                .collect::<Vec<_>>()
+        })
+        .unwrap();
+    window
+        .update(cx, |panel, window, cx| panel.remove(targets, window, cx))
+        .unwrap();
+    assert_eq!(question(cx).as_deref(), Some("Delete 2 items?"));
+    window
+        .update(cx, |panel, window, cx| {
+            panel.answer_question(true, window, cx)
+        })
+        .unwrap();
+    wait_until(cx, Duration::from_secs(20), "the deletion", |cx| {
+        names(&window, cx) == ["up.txt"]
+    });
+    assert!(!root.join("made").exists() && !root.join("new.txt").exists());
+
+    std::fs::create_dir(root.join("taken")).unwrap();
+    notes.borrow_mut().clear();
+    window
+        .update(cx, |panel, window, cx| panel.mkdir(window, cx))
+        .unwrap();
+    answer(cx, "taken");
+    wait_until(cx, Duration::from_secs(20), "the refusal", |_| {
+        !notes.borrow().is_empty()
+    });
+    let refusal = notes.borrow()[0].clone();
+    assert!(
+        !refusal.is_empty() && !refusal.contains("HTTP"),
+        "{refusal}"
+    );
 }

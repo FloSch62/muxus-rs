@@ -10,16 +10,20 @@
 //!
 //! What `App.tsx` does on every change is done here too: the application
 //! theme follows `themeMode`, and the X11 switches and the debug log level
-//! are sent to the backend.
+//! are sent to the backend. Terminals learn which Option keys send Meta.
 
 use muxus_core::api::X11SettingsUpdate;
+use muxus_os::mac_option::{OptionKeys, held_option_keys, option_is_meta};
 use muxus_session::Backend;
 use muxus_store::prefs::PrefsState;
-use muxus_store::prefs::state::ThemeMode;
+use muxus_store::prefs::state::{MacOptionAsMeta, ThemeMode};
+use muxus_term_view::TerminalView;
 use muxus_ui::gpui_kit::{
     App, AppContext, Context, Entity, EventEmitter, Global, WindowAppearance,
 };
 use muxus_ui::theme::{Mode, Theme};
+
+use crate::features::desktop::console::console_line;
 
 /// The preferences changed. Both states are whole snapshots, so a listener
 /// can check just the fields it cares about with [`PrefsChanged::changed`].
@@ -62,6 +66,22 @@ pub fn effective_mode(mode: ThemeMode, appearance: WindowAppearance) -> Mode {
             WindowAppearance::Dark | WindowAppearance::VibrantDark => Mode::Dark,
             WindowAppearance::Light | WindowAppearance::VibrantLight => Mode::Light,
         },
+    }
+}
+
+/// The Option keys `macOptionAsMeta` makes Meta. Only macOS terminals ask.
+fn meta_option_keys(mode: MacOptionAsMeta) -> OptionKeys {
+    match mode {
+        MacOptionAsMeta::Off => OptionKeys::NONE,
+        MacOptionAsMeta::Left => OptionKeys {
+            left: true,
+            right: false,
+        },
+        MacOptionAsMeta::Right => OptionKeys {
+            left: false,
+            right: true,
+        },
+        MacOptionAsMeta::Both => OptionKeys::BOTH,
     }
 }
 
@@ -167,6 +187,12 @@ impl SettingsPrefs {
         if previous.is_none_or(|previous| previous.theme_mode != self.prefs.theme_mode) {
             self.apply_theme(cx);
         }
+        if previous
+            .is_none_or(|previous| previous.mac_option_as_meta != self.prefs.mac_option_as_meta)
+        {
+            let meta = meta_option_keys(self.prefs.mac_option_as_meta);
+            TerminalView::set_mac_option_is_meta(move || option_is_meta(meta, held_option_keys()));
+        }
         let backend = self.backend.clone();
         if changed(|p| {
             (
@@ -208,7 +234,7 @@ impl SettingsPrefs {
             let mut snapshot = first;
             loop {
                 if let Err(error) = backend.set_prefs(snapshot).await {
-                    eprintln!("could not save the preferences: {error}");
+                    console_line(&format!("could not save the preferences: {error}"));
                 }
                 let next = this
                     .update(cx, |model, _| {
@@ -260,5 +286,15 @@ mod tests {
         let change = PrefsChanged { previous, current };
         assert!(change.changed(|p| p.mono_font_size));
         assert!(!change.changed(|p| p.font_family.clone()));
+    }
+
+    #[test]
+    fn option_as_meta_names_the_keys_that_send_meta() {
+        let left = meta_option_keys(MacOptionAsMeta::Left);
+        assert!(left.left && !left.right);
+        let right = meta_option_keys(MacOptionAsMeta::Right);
+        assert!(!right.left && right.right);
+        assert_eq!(meta_option_keys(MacOptionAsMeta::Off), OptionKeys::NONE);
+        assert_eq!(meta_option_keys(MacOptionAsMeta::Both), OptionKeys::BOTH);
     }
 }

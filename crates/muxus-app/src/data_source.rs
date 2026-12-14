@@ -50,6 +50,12 @@ pub trait DataSource: Send + Sync + 'static {
     fn backend(&self) -> Option<Backend> {
         None
     }
+
+    /// Whether statistics, containers and listening ports are the invented readings of
+    /// [`crate::model::demo_readings`] rather than nothing (the demo source, no backend).
+    fn demo_readings(&self) -> bool {
+        false
+    }
 }
 
 /// Everything from the backend: hosts, sessions of every kind, preferences.

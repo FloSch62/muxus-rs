@@ -8,10 +8,10 @@ use std::collections::{HashMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::workspace_layout::{
-    Branch, PaneDirection, PaneLeaf, PaneNode, RestoreWorkspaceOptions, SplitDirection,
-    WorkspaceLayout, equalize_splits, find_pane, first_pane, neighbor_pane_id, panes_in_order,
-    parent_split, places_pane_first, remove_pane, restore_workspace, set_active_tab, split_axis,
-    update_pane, update_split_ratio,
+    Branch, LayoutRect, PaneDirection, PaneLeaf, PaneNode, RestoreWorkspaceOptions, RestoredTab,
+    SplitDirection, Tiling, WorkspaceLayout, equalize_splits, find_pane, first_pane,
+    flatten_pane_layout, neighbor_pane_id, panes_in_order, parent_split, places_pane_first,
+    remove_pane, restore_workspace, set_active_tab, split_axis, update_pane, update_split_ratio,
 };
 use crate::model::{ProfileKind, SessionProfile};
 
@@ -51,6 +51,26 @@ pub struct LoginSequenceProgress {
     pub detail: String,
 }
 
+pub const HOST_MONITOR_TAB_TITLE: &str = "Host monitor";
+pub const HOSTS_TAB_TITLE: &str = "Hosts";
+
+/// Tabs that show a view of Muxus itself instead of a session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TabView {
+    Monitor,
+    Hosts,
+}
+
+impl TabView {
+    /// The title a newly opened view tab gets.
+    pub fn title(self) -> &'static str {
+        match self {
+            TabView::Monitor => HOST_MONITOR_TAB_TITLE,
+            TabView::Hosts => HOSTS_TAB_TITLE,
+        }
+    }
+}
+
 /// Which side of a drop target a tab lands on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Edge {
@@ -58,14 +78,17 @@ pub enum Edge {
     After,
 }
 
-/// One tab: a session (`SessionTab`) or the blank session chooser (`EmptyTab`,
-/// `profile: None` with status [`TabStatus::Idle`]).
+/// One tab: a session (`SessionTab`), the blank session chooser (`EmptyTab`,
+/// `profile: None` with status [`TabStatus::Idle`]) or a view of Muxus itself
+/// (`ViewTab`: no profile, idle, with a `view`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct TerminalTab {
     pub id: String,
     pub pane_id: String,
     pub title: String,
     pub profile: Option<SessionProfile>,
+    /// What a tab without a session shows instead of the session chooser.
+    pub view: Option<TabView>,
     pub status: TabStatus,
     /// Whether this tab should establish its session when the terminal view mounts.
     pub connect_on_mount: bool,
@@ -134,6 +157,7 @@ impl TerminalTab {
             pane_id,
             title,
             profile,
+            view: None,
             status: if blank {
                 TabStatus::Idle
             } else {
@@ -171,9 +195,15 @@ impl TerminalTab {
         }
     }
 
-    /// The blank session chooser, rather than a session.
+    /// The blank session chooser, rather than a session or a view (`isEmptyTab`).
     pub fn is_empty(&self) -> bool {
-        self.profile.is_none()
+        self.profile.is_none() && self.view.is_none()
+    }
+
+    fn fresh_view(id: String, pane_id: String, title: String, view: TabView) -> Self {
+        let mut tab = TerminalTab::fresh(id, pane_id, title, None);
+        tab.view = Some(view);
+        tab
     }
 
     /// Shared patch for dialing a replacement session into an existing tab. An
@@ -306,6 +336,42 @@ pub enum SessionSetLayout {
     Grid,
 }
 
+/// The open tabs all in one pane, or one pane each, stacked or side by side.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TabArrangement {
+    Tabs,
+    Columns,
+    Rows,
+}
+
+impl TabArrangement {
+    /// The window mode the arrangement leaves on: none for Tabs.
+    pub fn tiling(self) -> Option<Tiling> {
+        match self {
+            TabArrangement::Tabs => None,
+            TabArrangement::Columns => Some(Tiling::Columns),
+            TabArrangement::Rows => Some(Tiling::Rows),
+        }
+    }
+}
+
+impl From<Tiling> for TabArrangement {
+    fn from(tiling: Tiling) -> Self {
+        match tiling {
+            Tiling::Columns => TabArrangement::Columns,
+            Tiling::Rows => TabArrangement::Rows,
+        }
+    }
+}
+
+/// The canvas laid out again by [`TabsState::arrange_canvas`]; the zoom always ends.
+struct ArrangedCanvas {
+    tabs: Vec<TerminalTab>,
+    root: PaneNode,
+    active_pane_id: String,
+    active_id: Option<String>,
+}
+
 /// Generates tab, pane and split ids: `<prefix>-<stamp>-<n>`, where the stamp
 /// is the creation time in base 36, as the TypeScript does. Tests use
 /// [`IdGen::sequential`] for predictable ids.
@@ -378,6 +444,8 @@ pub struct TabsState {
     pub active_id: Option<String>,
     /// Pane temporarily filling the canvas; siblings stay mounted underneath.
     pub zoomed_pane_id: Option<String>,
+    /// Tabs kept tiled as they open and close; `None` while new tabs join the focused pane.
+    pub tiling: Option<Tiling>,
     pub ids: IdGen,
 }
 
@@ -566,6 +634,7 @@ impl TabsState {
             active_pane_id: pane_id,
             active_id: None,
             zoomed_pane_id: None,
+            tiling: None,
             ids,
         }
     }
@@ -590,8 +659,17 @@ impl TabsState {
         self.tabs.iter_mut().find(|tab| tab.id == id)
     }
 
-    /// The pane new tabs go to: the focused one, or the first if it is gone.
+    /// A tab opened without a pane of its own joins the focused pane, or comes last while
+    /// tiling (`newTabPane`).
     fn target_pane_id(&self) -> String {
+        match panes_in_order(&self.root).pop() {
+            Some(last) if self.tiling.is_some() => last.id.clone(),
+            _ => self.focused_pane_id(),
+        }
+    }
+
+    /// The focused pane, or the first if it is gone.
+    fn focused_pane_id(&self) -> String {
         find_pane(&self.root, &self.active_pane_id)
             .unwrap_or_else(|| first_pane(&self.root))
             .id
@@ -621,14 +699,105 @@ impl TabsState {
     pub fn open(&mut self, profile: SessionProfile, title: impl Into<String>) -> String {
         let id = self.ids.next("tab");
         let pane_id = self.target_pane_id();
-        self.push_and_focus(TerminalTab::fresh(id, pane_id, title.into(), Some(profile)))
+        let id = self.push_and_focus(TerminalTab::fresh(id, pane_id, title.into(), Some(profile)));
+        self.retile();
+        id
     }
 
     /// Open the blank session chooser in the focused pane.
     pub fn open_empty(&mut self) -> String {
         let id = self.ids.next("tab");
         let pane_id = self.target_pane_id();
-        self.push_and_focus(TerminalTab::fresh(id, pane_id, "New tab".into(), None))
+        let id = self.push_and_focus(TerminalTab::fresh(id, pane_id, "New tab".into(), None));
+        self.retile();
+        id
+    }
+
+    /// A pane's own +: the blank chooser goes to that pane and tiling ends
+    /// (`openEmptyTab(paneId)` in `client/src/session-actions.ts`).
+    pub fn open_empty_in(&mut self, pane_id: &str) -> String {
+        self.focus_pane(pane_id);
+        self.stop_tiling();
+        self.open_empty()
+    }
+
+    /// Open a view of Muxus itself, or bring the one this window already has to
+    /// the front: a window shows each view once.
+    pub fn open_view(&mut self, view: TabView) -> String {
+        if let Some(existing) = self.tabs.iter().find(|tab| tab.view == Some(view)) {
+            let id = existing.id.clone();
+            self.activate(&id);
+            return id;
+        }
+        let id = self.ids.next("tab");
+        let pane_id = self.target_pane_id();
+        let mut tab =
+            TerminalTab::fresh_view(id.clone(), pane_id.clone(), view.title().into(), view);
+        // An untouched "New tab" in front is what the view was opened into.
+        let shown = find_pane(&self.root, &pane_id).and_then(|pane| pane.active_tab_id.clone());
+        match shown.and_then(|shown| self.tabs.iter().position(|tab| tab.id == shown)) {
+            Some(index) if self.tabs[index].is_empty() => {
+                tab.pinned = self.tabs[index].pinned;
+                self.tabs[index] = tab;
+                self.root = set_active_tab(&self.root, &pane_id, Some(id.clone()));
+                self.active_pane_id = pane_id;
+                self.active_id = Some(id.clone());
+            }
+            _ => {
+                self.push_and_focus(tab);
+            }
+        }
+        self.retile();
+        id
+    }
+
+    /// Show the host monitor: the window's one monitor tab, opened if there is none.
+    pub fn open_monitor(&mut self) -> String {
+        self.open_view(TabView::Monitor)
+    }
+
+    /// Open the hosts as a tab, or bring the one this window has to the front.
+    pub fn open_hosts(&mut self) -> String {
+        self.open_view(TabView::Hosts)
+    }
+
+    /// `adoptTransferredTab`: a tab from another window joins `pane_id` beside
+    /// `target_id`. A view this window already shows is brought to the front
+    /// instead, so the window keeps one of each.
+    pub fn adopt_transferred(
+        &mut self,
+        tab: TerminalTab,
+        pane_id: &str,
+        target_id: Option<&str>,
+        edge: Edge,
+    ) -> bool {
+        if let Some(view) = tab.view
+            && let Some(present) = self
+                .tabs
+                .iter()
+                .find(|candidate| candidate.view == Some(view))
+        {
+            let id = present.id.clone();
+            self.activate(&id);
+            return true;
+        }
+        if self.tab(&tab.id).is_some()
+            || find_pane(&self.root, pane_id).is_none()
+            || target_id.is_some_and(|target_id| {
+                !self
+                    .tabs
+                    .iter()
+                    .any(|candidate| candidate.id == target_id && candidate.pane_id == pane_id)
+            })
+        {
+            return false;
+        }
+        let id = tab.id.clone();
+        self.tabs = insert_into_pane(&self.tabs, &tab, pane_id, target_id, edge);
+        // Dropped on a pane, the tab joins it: the layout is the user's from now on.
+        self.tiling = None;
+        self.activate(&id);
+        true
     }
 
     /// Turn a blank chooser into a session; false when `id` is not a chooser.
@@ -638,7 +807,7 @@ impl TabsState {
         profile: SessionProfile,
         title: impl Into<String>,
     ) -> bool {
-        let Some(tab) = self.tab_mut(id).filter(|tab| tab.profile.is_none()) else {
+        let Some(tab) = self.tab_mut(id).filter(|tab| tab.is_empty()) else {
             return false;
         };
         tab.title = title.into();
@@ -650,6 +819,11 @@ impl TabsState {
     }
 
     pub fn close(&mut self, id: &str) {
+        self.close_tab(id);
+        self.retile();
+    }
+
+    fn close_tab(&mut self, id: &str) {
         let Some(closing) = self.tab(id).cloned() else {
             return;
         };
@@ -880,6 +1054,7 @@ impl TabsState {
         self.clear_visible_output();
         self.active_pane_id = pane_id.to_owned();
         self.active_id = Some(id.to_owned());
+        self.tiling = None;
         true
     }
 
@@ -931,6 +1106,7 @@ impl TabsState {
         self.clear_visible_output();
         self.active_pane_id = pane_id_new.clone();
         self.active_id = None;
+        self.tiling = None;
         Some(pane_id_new)
     }
 
@@ -987,6 +1163,11 @@ impl TabsState {
 
     /// Close a pane and every tab in it; the last pane of the canvas stays.
     pub fn close_pane(&mut self, pane_id: &str) {
+        self.close_pane_tabs(pane_id);
+        self.retile();
+    }
+
+    fn close_pane_tabs(&mut self, pane_id: &str) {
         let Some((root, focus)) = collapse_pane(&self.root, pane_id) else {
             return;
         };
@@ -1094,7 +1275,15 @@ impl TabsState {
     }
 
     pub fn resize_split(&mut self, split_id: &str, ratio: f64) {
-        self.root = update_split_ratio(&self.root, split_id, ratio);
+        self.set_resized_root(update_split_ratio(&self.root, split_id, ratio));
+    }
+
+    /// A divider the user moved ends the window's tiling.
+    fn set_resized_root(&mut self, root: PaneNode) {
+        if root != self.root {
+            self.root = root;
+            self.tiling = None;
+        }
     }
 
     /// Grow or shrink the focused pane inside its nearest split.
@@ -1109,7 +1298,7 @@ impl TabsState {
                 -delta
             };
         let split_id = split.id.clone();
-        self.root = update_split_ratio(&self.root, &split_id, ratio);
+        self.set_resized_root(update_split_ratio(&self.root, &split_id, ratio));
         true
     }
 
@@ -1119,7 +1308,145 @@ impl TabsState {
             return false;
         }
         self.root = equalize_splits(&self.root);
+        self.tiling = None;
         true
+    }
+
+    /// Tile the open tabs in tab order and keep them tiled, or gather them in one pane.
+    /// False, changing nothing, when they are laid out that way already.
+    pub fn arrange_tabs(&mut self, layout: TabArrangement) -> bool {
+        let tiling = layout.tiling();
+        let zoomed_pane_id = self.zoomed_pane_id.clone();
+        let arranged = self.arrange_canvas(layout, zoomed_pane_id.as_deref());
+        if arranged.is_none() && self.tiling == tiling {
+            return false;
+        }
+        if let Some(arranged) = arranged {
+            self.apply_arranged(arranged);
+        }
+        self.tiling = tiling;
+        true
+    }
+
+    /// Keep the layout as it is: new tabs join the focused pane again.
+    pub fn stop_tiling(&mut self) {
+        self.tiling = None;
+    }
+
+    /// While the window tiles, lay its tabs out again once one opens or closes.
+    fn retile(&mut self) {
+        let Some(tiling) = self.tiling else {
+            return;
+        };
+        // A zoom stays while the grid does, if it still shows the focused pane.
+        let zoomed_pane_id = self
+            .zoomed_pane_id
+            .clone()
+            .filter(|zoomed| *zoomed != self.active_pane_id);
+        if let Some(arranged) = self.arrange_canvas(tiling.into(), zoomed_pane_id.as_deref()) {
+            self.apply_arranged(arranged);
+        }
+    }
+
+    fn apply_arranged(&mut self, arranged: ArrangedCanvas) {
+        self.tabs = arranged.tabs;
+        self.root = arranged.root;
+        self.active_pane_id = arranged.active_pane_id;
+        self.active_id = arranged.active_id;
+        self.zoomed_pane_id = None;
+        self.clear_visible_output();
+    }
+
+    /// The canvas with its tabs laid out again in tab order, or `None` when nothing changes
+    /// (`arrangeCanvas`).
+    fn arrange_canvas(
+        &mut self,
+        layout: TabArrangement,
+        zoomed_pane_id: Option<&str>,
+    ) -> Option<ArrangedCanvas> {
+        let ordered: Vec<TerminalTab> = tabs_in_order(&self.root, &self.tabs)
+            .into_iter()
+            .cloned()
+            .collect();
+        if ordered.len() < 2 {
+            return None;
+        }
+        let (tabs, root) = match layout.tiling() {
+            None => {
+                if self.root.is_pane() {
+                    return None;
+                }
+                let pane_id = self.focused_pane_id();
+                // Appended in tab order; pinned tabs still lead the strip.
+                let tabs = ordered.iter().fold(Vec::new(), |strip, tab| {
+                    insert_into_pane(&strip, tab, &pane_id, None, Edge::After)
+                });
+                let active_id = self.active_id.clone().unwrap_or_else(|| tabs[0].id.clone());
+                (tabs, PaneNode::pane(pane_id, Some(&active_id)))
+            }
+            Some(tiling) => {
+                // A pane keeps its first tab; every other tab gets a pane of its own.
+                let mut kept = HashSet::new();
+                let placed: Vec<(String, String)> = ordered
+                    .iter()
+                    .map(|tab| {
+                        let pane_id = if kept.insert(tab.pane_id.as_str()) {
+                            tab.pane_id.clone()
+                        } else {
+                            self.ids.next("pane")
+                        };
+                        (tab.id.clone(), pane_id)
+                    })
+                    .collect();
+                let leaves: Vec<PaneNode> = placed
+                    .iter()
+                    .map(|(tab_id, pane_id)| PaneNode::pane(pane_id.clone(), Some(tab_id)))
+                    .collect();
+                // With r = ⌊√n⌋, rows wrap into r columns and columns into ⌊n / r⌋.
+                let side = leaves.len().isqrt();
+                let column_count = match tiling {
+                    Tiling::Rows => side,
+                    Tiling::Columns => leaves.len() / side,
+                };
+                let root = build_tile_tree(&mut self.ids, leaves, column_count);
+                let current = flatten_pane_layout(&self.root).panes;
+                let target = flatten_pane_layout(&root).panes;
+                // Already laid out this way: the same panes in the same places.
+                let unchanged = zoomed_pane_id.is_none()
+                    && current.len() == target.len()
+                    && current.iter().zip(&target).all(|(current, target)| {
+                        current.pane.id == target.pane.id && same_rect(current.rect, target.rect)
+                    });
+                if unchanged {
+                    return None;
+                }
+                let pane_ids: HashMap<String, String> = placed.into_iter().collect();
+                // Tabs keep their slots in the list, so no terminal moves within the page.
+                let tabs = self
+                    .tabs
+                    .iter()
+                    .map(|tab| match pane_ids.get(&tab.id) {
+                        Some(pane_id) if *pane_id != tab.pane_id => TerminalTab {
+                            pane_id: pane_id.clone(),
+                            ..tab.clone()
+                        },
+                        _ => tab.clone(),
+                    })
+                    .collect();
+                (tabs, root)
+            }
+        };
+        let active_pane = panes_in_order(&root)
+            .into_iter()
+            .find(|pane| self.active_id.is_some() && pane.active_tab_id == self.active_id)
+            .unwrap_or_else(|| first_pane(&root))
+            .clone();
+        Some(ArrangedCanvas {
+            tabs,
+            root,
+            active_pane_id: active_pane.id,
+            active_id: active_pane.active_tab_id,
+        })
     }
 
     pub fn request_search(&mut self) {
@@ -1215,6 +1542,7 @@ impl TabsState {
             self.active_pane_id = pane_id;
             self.active_id = None;
             self.zoomed_pane_id = None;
+            self.tiling = None;
             return;
         }
         let Some(restored) = restore_workspace(layout, options) else {
@@ -1224,11 +1552,22 @@ impl TabsState {
         self.active_pane_id = restored.active_pane_id;
         self.active_id = restored.active_id;
         self.zoomed_pane_id = None;
+        self.tiling = restored.tiling;
         self.unread_output_ids = HashSet::new();
         self.tabs = restored
             .tabs
             .into_iter()
             .map(|tab| {
+                let tab = match tab {
+                    RestoredTab::View(tab) => {
+                        let mut restored_tab =
+                            TerminalTab::fresh_view(tab.id, tab.pane_id, tab.title, tab.view);
+                        restored_tab.color = tab.color;
+                        restored_tab.pinned = tab.pinned;
+                        return restored_tab;
+                    }
+                    RestoredTab::Terminal(tab) => *tab,
+                };
                 let mut restored_tab =
                     TerminalTab::fresh(tab.id, tab.pane_id, tab.title, Some(tab.profile));
                 restored_tab.color = tab.color;
@@ -1317,6 +1656,7 @@ impl TabsState {
         self.active_pane_id = active_pane.id;
         self.active_id = active_pane.active_tab_id;
         self.zoomed_pane_id = None;
+        self.tiling = None;
         ids
     }
 
@@ -1425,6 +1765,41 @@ fn build_session_set_tree(
     let first = build_session_set_tree(ids, first, direction, grid, depth + 1);
     let second = build_session_set_tree(ids, second, direction, grid, depth + 1);
     PaneNode::split(id, split_direction, ratio, first, second)
+}
+
+/// Equal columns of even stacks, filled column by column; the longer columns come last.
+fn build_tile_tree(ids: &mut IdGen, leaves: Vec<PaneNode>, column_count: usize) -> PaneNode {
+    let shorter = leaves.len() / column_count;
+    let longer = leaves.len() % column_count;
+    let mut leaves = leaves.into_iter();
+    let mut columns = Vec::with_capacity(column_count);
+    for column in 0..column_count {
+        let size = if column < column_count - longer {
+            shorter
+        } else {
+            shorter + 1
+        };
+        let stack: Vec<PaneNode> = leaves.by_ref().take(size).collect();
+        columns.push(build_session_set_tree(
+            ids,
+            stack,
+            SplitDirection::Vertical,
+            false,
+            0,
+        ));
+    }
+    build_session_set_tree(ids, columns, SplitDirection::Horizontal, false, 0)
+}
+
+fn same_rect(a: LayoutRect, b: LayoutRect) -> bool {
+    [
+        (a.x, b.x),
+        (a.y, b.y),
+        (a.width, b.width),
+        (a.height, b.height),
+    ]
+    .iter()
+    .all(|(a, b)| (a - b).abs() < 1e-6)
 }
 
 #[cfg(test)]
@@ -1623,6 +1998,7 @@ mod tests {
                 active_tab_id: active.map(str::to_owned),
             }),
             active_pane_id: active.map(|_| "pane-restored".into()),
+            tiling: None,
         }
     }
 
@@ -1962,6 +2338,7 @@ mod tests {
             &WorkspaceLayout {
                 root: None,
                 active_pane_id: None,
+                tiling: None,
             },
             RestoreWorkspaceOptions::default(),
         );
@@ -2609,5 +2986,856 @@ mod tests {
         assert_eq!(to_base36(0), "0");
         assert_eq!(to_base36(35), "z");
         assert_eq!(to_base36(36), "10");
+    }
+
+    fn views(state: &TabsState) -> Vec<Option<TabView>> {
+        state.tabs.iter().map(|tab| tab.view).collect()
+    }
+
+    #[test]
+    fn opens_the_host_monitor_once_per_window() {
+        let mut state = store();
+        let first = state.open_monitor();
+        let session = state.open(local(), "Shell");
+        assert_eq!(state.active_id.as_deref(), Some(session.as_str()));
+
+        let second = state.open_monitor();
+
+        assert_eq!(second, first);
+        assert_eq!(views(&state), vec![Some(TabView::Monitor), None]);
+        assert_eq!(state.active_id.as_deref(), Some(first.as_str()));
+        let monitor = &state.tabs[0];
+        assert_eq!(monitor.title, "Host monitor");
+        assert_eq!(monitor.profile, None);
+        assert_eq!(monitor.status, TabStatus::Idle);
+    }
+
+    #[test]
+    fn opens_the_hosts_as_a_tab_of_their_own_once_per_window_beside_the_monitor() {
+        let mut state = store();
+        let monitor = state.open_monitor();
+        let hosts = state.open_hosts();
+        assert_ne!(hosts, monitor);
+        state.activate(&monitor);
+
+        assert_eq!(state.open_hosts(), hosts);
+
+        assert_eq!(state.active_id.as_deref(), Some(hosts.as_str()));
+        assert_eq!(
+            views(&state),
+            vec![Some(TabView::Monitor), Some(TabView::Hosts)]
+        );
+        let tab = &state.tabs[1];
+        assert_eq!(
+            (tab.title.as_str(), tab.profile.is_none(), tab.status),
+            ("Hosts", true, TabStatus::Idle)
+        );
+        assert!(!tab.is_empty());
+    }
+
+    #[test]
+    fn a_view_takes_the_place_of_an_untouched_new_tab_in_front() {
+        let mut state = store();
+        let empty = state.open_empty();
+        let monitor = state.open_monitor();
+        assert_eq!(ids(&state), vec![monitor.clone()]);
+        assert!(state.tab(&empty).is_none());
+        assert_eq!(active_of(&state.root), Some(monitor.as_str()));
+    }
+
+    #[test]
+    fn a_view_is_not_a_tab_still_choosing_its_session() {
+        let mut state = store();
+        let monitor = state.open_monitor();
+        assert!(!state.tabs[0].is_empty());
+        assert!(!state.replace_empty(&monitor, local(), "Shell"));
+
+        let session = crate::state::session_actions::connect_target(
+            &mut state,
+            &mut crate::state::session_actions::LaunchGuard::default(),
+            "web-01",
+            "web-01",
+            None,
+            std::time::Instant::now(),
+        );
+
+        assert_ne!(session, monitor);
+        let kinds: Vec<_> = state
+            .tabs
+            .iter()
+            .map(|tab| (tab.view, tab.profile.as_ref().map(SessionProfile::kind)))
+            .collect();
+        assert_eq!(
+            kinds,
+            vec![
+                (Some(TabView::Monitor), None),
+                (None, Some(ProfileKind::Ssh))
+            ]
+        );
+    }
+
+    #[test]
+    fn a_view_comes_back_from_a_saved_layout_as_a_view_not_as_a_session() {
+        let mut state = store();
+        state.restore(
+            &WorkspaceLayout {
+                tiling: Some(Tiling::Rows),
+                ..single_pane(
+                    vec![
+                        WorkspaceTabLayout::View {
+                            id: "monitor-tab".into(),
+                            view: TabView::Monitor,
+                            title: "Host monitor".into(),
+                            color: None,
+                            pinned: Some(true),
+                        },
+                        terminal("ssh-tab", "web-01", ssh("web-01")),
+                    ],
+                    Some("monitor-tab"),
+                )
+            },
+            RestoreWorkspaceOptions::default(),
+        );
+        assert_eq!(state.active_id.as_deref(), Some("monitor-tab"));
+        assert_eq!(state.tiling, Some(Tiling::Rows));
+        let monitor = &state.tabs[0];
+        assert_eq!(
+            (
+                monitor.id.as_str(),
+                monitor.view,
+                monitor.profile.is_none(),
+                monitor.status,
+                monitor.pinned,
+                monitor.restored
+            ),
+            (
+                "monitor-tab",
+                Some(TabView::Monitor),
+                true,
+                TabStatus::Idle,
+                true,
+                false
+            )
+        );
+        let ssh_tab = &state.tabs[1];
+        assert_eq!(
+            (ssh_tab.status, ssh_tab.restored),
+            (TabStatus::Closed, true)
+        );
+        // Asking for the monitor afterwards finds the restored one.
+        assert_eq!(state.open_monitor(), "monitor-tab");
+    }
+
+    #[test]
+    fn a_view_tab_moves_and_closes_like_any_other_tab() {
+        let mut state = store();
+        let monitor = state.open_monitor();
+        let session = state.open(local(), "Shell");
+        let right = state.split("pane-test", PaneDirection::Right).unwrap();
+        assert!(state.move_tab_to_pane(&monitor, &right, None, Edge::After));
+        assert_eq!(state.tab(&monitor).unwrap().pane_id, right);
+        assert_eq!(state.tab(&monitor).unwrap().view, Some(TabView::Monitor));
+        state.close(&monitor);
+        assert!(state.tab(&monitor).is_none());
+        assert_eq!(ids(&state), vec![session]);
+        // Closed, it opens afresh.
+        assert_ne!(state.open_monitor(), monitor);
+    }
+
+    /// `tab-transfer.test.ts`: a host monitor arriving from another window.
+    #[test]
+    fn joins_a_host_monitor_arriving_from_another_window_with_the_one_already_here() {
+        let mut source = TabsState::with_pane("pane-source", IdGen::sequential());
+        source.open_monitor();
+        let incoming = TerminalTab {
+            id: "monitor-from-window".into(),
+            ..source.tabs[0].clone()
+        };
+
+        // A window without a monitor takes the tab as it is.
+        let mut state = store();
+        assert!(state.adopt_transferred(incoming.clone(), "pane-test", None, Edge::After));
+        assert_eq!(ids(&state), vec!["monitor-from-window".to_owned()]);
+        assert_eq!(state.tabs[0].view, Some(TabView::Monitor));
+
+        // A window that has one keeps a single monitor and shows it.
+        state.open(local(), "Shell");
+        let second = TerminalTab {
+            id: "second-monitor".into(),
+            ..incoming.clone()
+        };
+        assert!(state.adopt_transferred(second, "pane-test", None, Edge::After));
+        assert_eq!(
+            views(&state)
+                .iter()
+                .filter(|view| **view == Some(TabView::Monitor))
+                .count(),
+            1
+        );
+        assert_eq!(state.active_id.as_deref(), Some("monitor-from-window"));
+
+        // Another view is no duplicate of the monitor: the hosts tab arrives beside it.
+        let hosts = TerminalTab {
+            id: "hosts-from-window".into(),
+            title: "Hosts".into(),
+            view: Some(TabView::Hosts),
+            ..incoming
+        };
+        assert!(state.adopt_transferred(hosts.clone(), "pane-test", None, Edge::After));
+        let second_hosts = TerminalTab {
+            id: "second-hosts".into(),
+            ..hosts
+        };
+        assert!(state.adopt_transferred(second_hosts, "pane-test", None, Edge::After));
+        let mut shown: Vec<_> = views(&state).into_iter().flatten().collect();
+        shown.sort_by_key(|view| view.title());
+        assert_eq!(shown, vec![TabView::Monitor, TabView::Hosts]);
+        assert_eq!(state.active_id.as_deref(), Some("hosts-from-window"));
+    }
+
+    #[test]
+    fn a_manual_split_move_or_resize_ends_the_tiling() {
+        let tiled = |state: &mut TabsState| state.tiling = Some(Tiling::Columns);
+        let mut state = store();
+        let first = state.open(local(), "One");
+        tiled(&mut state);
+        let right = state.split("pane-test", PaneDirection::Right).unwrap();
+        assert_eq!(state.tiling, None);
+
+        tiled(&mut state);
+        state.resize_split("missing", 0.3);
+        assert_eq!(state.tiling, Some(Tiling::Columns), "nothing moved");
+        let split = state.root.id().to_owned();
+        state.resize_split(&split, 0.3);
+        assert_eq!(state.tiling, None);
+
+        tiled(&mut state);
+        assert!(state.equalize_panes());
+        assert_eq!(state.tiling, None);
+
+        tiled(&mut state);
+        assert!(state.move_tab_to_pane(&first, &right, None, Edge::After));
+        assert_eq!(state.tiling, None);
+    }
+
+    // arranging open tabs
+
+    /// Tabs 1 and 2 on the left, tab 3 on the right above an empty pane. They are opened in
+    /// the order 1, 3, 2, and tab 2 has the focus.
+    fn open_split_layout(state: &mut TabsState) -> Vec<String> {
+        let first = state.open(local(), "First");
+        let right_pane = state.split("pane-test", PaneDirection::Right).unwrap();
+        let third = state.open(ssh("router"), "Third");
+        state.split(&right_pane, PaneDirection::Down);
+        state.focus_pane("pane-test");
+        let second = state.open(local(), "Second");
+        vec![first, second, third]
+    }
+
+    fn open_tabs(state: &mut TabsState, count: usize) -> Vec<String> {
+        (1..=count)
+            .map(|index| state.open(local(), format!("Tab {index}")))
+            .collect()
+    }
+
+    fn without_pane(tabs: &[TerminalTab]) -> Vec<TerminalTab> {
+        tabs.iter()
+            .map(|tab| TerminalTab {
+                pane_id: String::new(),
+                ..tab.clone()
+            })
+            .collect()
+    }
+
+    fn order(state: &TabsState) -> Vec<String> {
+        tabs_in_order(&state.root, &state.tabs)
+            .into_iter()
+            .map(|tab| tab.id.clone())
+            .collect()
+    }
+
+    /// Panes per column, left to right.
+    fn column_sizes(state: &TabsState) -> Vec<usize> {
+        let mut sizes: Vec<(f64, usize)> = Vec::new();
+        for flat in flatten_pane_layout(&state.root).panes {
+            match sizes
+                .iter_mut()
+                .find(|(x, _)| (*x - flat.rect.x).abs() < 1e-9)
+            {
+                Some((_, count)) => *count += 1,
+                None => sizes.push((flat.rect.x, 1)),
+            }
+        }
+        sizes.into_iter().map(|(_, count)| count).collect()
+    }
+
+    fn assert_close(actual: f64, expected: f64, what: &str) {
+        assert!(
+            (actual - expected).abs() < 1e-6,
+            "{what}: {actual} ≠ {expected}"
+        );
+    }
+
+    #[test]
+    fn tiles_rows_and_columns_an_equal_pane_for_each_tab_in_tab_order() {
+        for (layout, direction, columns) in [
+            (TabArrangement::Rows, SplitDirection::Vertical, false),
+            (TabArrangement::Columns, SplitDirection::Horizontal, true),
+        ] {
+            let mut state = store();
+            let ids = open_split_layout(&mut state);
+
+            assert!(state.arrange_tabs(layout));
+
+            let flat = flatten_pane_layout(&state.root);
+            let shown: Vec<_> = flat
+                .panes
+                .iter()
+                .map(|flat| flat.pane.active_tab_id.clone().unwrap())
+                .collect();
+            assert_eq!(shown, ids);
+            for flat in &flat.panes {
+                let in_pane: Vec<_> = state
+                    .pane_tabs(&flat.pane.id)
+                    .into_iter()
+                    .map(|tab| tab.id.clone())
+                    .collect();
+                assert_eq!(in_pane, vec![flat.pane.active_tab_id.clone().unwrap()]);
+                let (shared, full) = if columns {
+                    (flat.rect.width, flat.rect.height)
+                } else {
+                    (flat.rect.height, flat.rect.width)
+                };
+                assert_close(shared, 1. / 3., "shared extent");
+                assert_eq!(full, 1.);
+            }
+            let directions: Vec<_> = flat.dividers.iter().map(|d| d.direction).collect();
+            assert_eq!(directions, vec![direction, direction]);
+            assert_eq!(state.active_pane_id, flat.panes[1].pane.id);
+            assert_eq!(state.active_id.as_deref(), Some(ids[1].as_str()));
+            assert_eq!(state.zoomed_pane_id, None);
+        }
+    }
+
+    /// Tab count, then the column sizes tiled as columns (vertically) and as rows
+    /// (horizontally).
+    const GRIDS: [(usize, &[usize], &[usize]); 11] = [
+        (2, &[1, 1], &[2]),
+        (3, &[1, 1, 1], &[3]),
+        (4, &[2, 2], &[2, 2]),
+        (5, &[2, 3], &[2, 3]),
+        (6, &[2, 2, 2], &[3, 3]),
+        (7, &[2, 2, 3], &[3, 4]),
+        (8, &[2, 2, 2, 2], &[4, 4]),
+        (9, &[3, 3, 3], &[3, 3, 3]),
+        (10, &[3, 3, 4], &[3, 3, 4]),
+        (11, &[3, 4, 4], &[3, 4, 4]),
+        (12, &[3, 3, 3, 3], &[4, 4, 4]),
+    ];
+
+    #[test]
+    fn tiles_up_to_twelve_tabs_into_the_grid_shapes_column_by_column() {
+        for (count, columns, rows) in GRIDS {
+            for (layout, sizes) in [
+                (TabArrangement::Columns, columns),
+                (TabArrangement::Rows, rows),
+            ] {
+                let mut state = store();
+                let ids = open_tabs(&mut state, count);
+
+                assert!(state.arrange_tabs(layout));
+
+                let expected: Vec<LayoutRect> = sizes
+                    .iter()
+                    .enumerate()
+                    .flat_map(|(column, &size)| {
+                        (0..size).map(move |row| LayoutRect {
+                            x: column as f64 / sizes.len() as f64,
+                            y: row as f64 / size as f64,
+                            width: 1. / sizes.len() as f64,
+                            height: 1. / size as f64,
+                        })
+                    })
+                    .collect();
+                let panes = flatten_pane_layout(&state.root).panes;
+                let shown: Vec<_> = panes
+                    .iter()
+                    .map(|flat| flat.pane.active_tab_id.clone().unwrap())
+                    .collect();
+                assert_eq!(shown, ids, "{layout:?} of {count}");
+                for (index, flat) in panes.iter().enumerate() {
+                    let what = format!("{layout:?} of {count}, tab {}", index + 1);
+                    assert!(
+                        same_rect(flat.rect, expected[index]),
+                        "{what}: {:?}",
+                        flat.rect
+                    );
+                }
+                assert_eq!(order(&state), ids);
+                assert!(!state.arrange_tabs(layout), "{layout:?} of {count} again");
+            }
+        }
+    }
+
+    #[test]
+    fn keeps_tiling_as_sessions_open_each_one_last_and_the_grid_laid_out_by_the_same_rule() {
+        for (layout, tiling) in [
+            (TabArrangement::Columns, Tiling::Columns),
+            (TabArrangement::Rows, Tiling::Rows),
+        ] {
+            let mut state = store();
+            let mut ids = open_tabs(&mut state, 1);
+            assert!(state.arrange_tabs(layout));
+            for (count, columns, rows) in GRIDS {
+                ids.push(state.open(local(), format!("Tab {count}")));
+                let expected = if tiling == Tiling::Columns {
+                    columns
+                } else {
+                    rows
+                };
+                assert_eq!(column_sizes(&state), expected, "{count} tabs");
+                assert_eq!(order(&state), ids);
+                assert_eq!(self::ids(&state), ids);
+                assert_eq!(state.active_id.as_ref(), ids.last());
+                assert_eq!(state.tiling, Some(tiling));
+            }
+        }
+    }
+
+    #[test]
+    fn puts_a_new_session_last_even_while_an_earlier_tile_has_the_focus() {
+        let mut state = store();
+        let mut ids = open_tabs(&mut state, 3);
+        state.arrange_tabs(TabArrangement::Rows);
+        state.activate(&ids[0]);
+
+        let later = state.open(local(), "Later");
+
+        ids.push(later.clone());
+        assert_eq!(order(&state), ids);
+        assert_eq!(state.active_id, Some(later));
+    }
+
+    #[test]
+    fn closes_the_grid_up_by_the_same_rule_when_a_tab_or_its_pane_closes() {
+        let mut state = store();
+        let ids = open_tabs(&mut state, 7);
+        state.arrange_tabs(TabArrangement::Columns);
+        assert_eq!(column_sizes(&state), [2, 2, 3]);
+
+        state.close(&ids[2]);
+        assert_eq!(column_sizes(&state), [2, 2, 2]);
+        let first_pane = state.tabs[0].pane_id.clone();
+        state.close_pane(&first_pane);
+        assert_eq!(column_sizes(&state), [2, 3]);
+
+        let mut expected = vec![ids[1].clone()];
+        expected.extend_from_slice(&ids[3..]);
+        assert_eq!(order(&state), expected);
+        assert_eq!(state.tiling, Some(Tiling::Columns));
+    }
+
+    #[test]
+    fn gives_the_host_monitor_and_a_new_tab_a_tile_of_their_own_while_tiling() {
+        let mut state = store();
+        open_tabs(&mut state, 1);
+        state.arrange_tabs(TabArrangement::Columns);
+        let monitor = state.open_monitor();
+        let empty = state.open_empty();
+
+        assert_eq!(column_sizes(&state), [1, 1, 1]);
+        assert_eq!(order(&state)[1..], [monitor, empty]);
+    }
+
+    #[test]
+    fn ends_tiling_when_a_panes_own_plus_adds_a_tab_there_which_keeps_the_layout() {
+        let mut state = store();
+        let ids = open_tabs(&mut state, 3);
+        state.arrange_tabs(TabArrangement::Columns);
+        let first_pane = state.tab(&ids[0]).unwrap().pane_id.clone();
+
+        let added = state.open_empty_in(&first_pane);
+        state.open(local(), "Later");
+
+        assert_eq!(state.tiling, None);
+        assert_eq!(column_sizes(&state), [1, 1, 1]);
+        let in_pane: Vec<_> = state
+            .pane_tabs(&first_pane)
+            .into_iter()
+            .map(|tab| tab.id.clone())
+            .collect();
+        assert_eq!(
+            in_pane,
+            vec![ids[0].clone(), added, state.active_id.clone().unwrap()]
+        );
+    }
+
+    #[test]
+    fn keeps_tiling_when_a_divider_is_let_go_where_it_was() {
+        let mut state = store();
+        open_tabs(&mut state, 3);
+        state.arrange_tabs(TabArrangement::Columns);
+        let root = state.root.clone();
+        let split = split_of(&root);
+
+        state.resize_split(&split.id, split.ratio);
+
+        assert_eq!(state.root, root);
+        assert_eq!(state.tiling, Some(Tiling::Columns));
+    }
+
+    #[test]
+    fn keeps_tiling_when_growing_a_pane_changes_nothing_at_its_limit() {
+        let mut state = store();
+        open_tabs(&mut state, 1);
+        state.split("pane-test", PaneDirection::Right);
+        state.focus_pane("pane-test");
+        state.resize_active_pane(0.5);
+        state.arrange_tabs(TabArrangement::Rows);
+        let root = state.root.clone();
+        assert_eq!(split_of(&root).ratio, 0.9);
+
+        assert!(state.resize_active_pane(0.04));
+
+        assert_eq!(state.root, root);
+        assert_eq!(state.tiling, Some(Tiling::Rows));
+    }
+
+    #[test]
+    fn drops_a_zoom_on_another_tile_when_a_view_takes_the_focus_in_the_last_one() {
+        let mut state = store();
+        let ids = open_tabs(&mut state, 2);
+        state.arrange_tabs(TabArrangement::Columns);
+        state.open_empty();
+        state.activate(&ids[0]);
+        assert!(state.toggle_zoom(None));
+
+        let monitor = state.open_monitor();
+
+        assert_eq!(state.active_id, Some(monitor));
+        assert_eq!(state.zoomed_pane_id, None);
+        assert_eq!(state.tiling, Some(Tiling::Columns));
+        assert_eq!(column_sizes(&state), [1, 1, 1]);
+    }
+
+    #[test]
+    fn keeps_a_zoom_when_a_session_opens_or_closes_without_changing_the_grid() {
+        let mut state = store();
+        open_tabs(&mut state, 2);
+        state.open_empty();
+        state.arrange_tabs(TabArrangement::Columns);
+        assert!(state.toggle_zoom(None));
+        let zoomed = state.zoomed_pane_id.clone();
+
+        // The host monitor takes the untouched new tab's place.
+        state.open_monitor();
+        state.close("missing-tab");
+
+        assert_eq!(state.zoomed_pane_id, zoomed);
+        assert_eq!(state.tiling, Some(Tiling::Columns));
+        assert_eq!(column_sizes(&state), [1, 1, 1]);
+    }
+
+    type Edit = (&'static str, fn(&mut TabsState));
+
+    #[test]
+    fn ends_tiling_on_a_split_a_move_a_resize_evening_out_or_a_host_group_launch() {
+        let edits: [Edit; 6] = [
+            ("a split", |state| {
+                let pane = state.active_pane_id.clone();
+                state.split(&pane, PaneDirection::Down);
+            }),
+            ("a tab moved to another pane", |state| {
+                let (first, second) = (state.tabs[0].id.clone(), state.tabs[1].pane_id.clone());
+                state.move_tab_to_pane(&first, &second, None, Edge::After);
+            }),
+            ("a dragged divider", |state| {
+                let split = state.root.id().to_owned();
+                state.resize_split(&split, 0.3);
+            }),
+            ("a grown pane", |state| {
+                state.resize_active_pane(0.1);
+            }),
+            ("evened-out panes", |state| {
+                state.equalize_panes();
+            }),
+            ("a host group launch", |state| {
+                let entry = SessionSetEntry {
+                    profile: local(),
+                    title: "Set".into(),
+                    color: None,
+                };
+                state.launch_set(&[entry], SessionSetLayout::Tabs);
+            }),
+        ];
+        for (name, edit) in edits {
+            let mut state = store();
+            open_tabs(&mut state, 3);
+            state.arrange_tabs(TabArrangement::Columns);
+
+            edit(&mut state);
+
+            assert_eq!(state.tiling, None, "{name}");
+        }
+    }
+
+    #[test]
+    fn keeps_tiling_through_a_zoom_which_the_next_session_drops() {
+        let mut state = store();
+        open_tabs(&mut state, 3);
+        state.arrange_tabs(TabArrangement::Columns);
+        assert!(state.toggle_zoom(None));
+        assert_eq!(state.tiling, Some(Tiling::Columns));
+
+        state.open(local(), "Tab 4");
+
+        assert_eq!(state.zoomed_pane_id, None);
+        assert_eq!(state.tiling, Some(Tiling::Columns));
+        assert_eq!(column_sizes(&state), [2, 2]);
+    }
+
+    #[test]
+    fn puts_new_sessions_in_the_focused_pane_again_after_tabs() {
+        let mut state = store();
+        open_tabs(&mut state, 3);
+        state.arrange_tabs(TabArrangement::Rows);
+        state.arrange_tabs(TabArrangement::Tabs);
+        state.open(local(), "Tab 4");
+
+        assert!(state.root.is_pane());
+        let root_id = state.root.id().to_owned();
+        assert!(state.tabs.iter().all(|tab| tab.pane_id == root_id));
+        assert_eq!(state.tiling, None);
+    }
+
+    #[test]
+    fn lays_four_tabs_out_as_the_same_two_by_two_grid_either_way_switching_only_the_mode() {
+        let mut state = store();
+        open_tabs(&mut state, 4);
+
+        assert!(state.arrange_tabs(TabArrangement::Rows));
+        let grid = state.root.clone();
+        assert!(state.arrange_tabs(TabArrangement::Columns));
+        assert_eq!(state.root, grid);
+        assert_eq!(state.tiling, Some(Tiling::Columns));
+        assert!(!state.arrange_tabs(TabArrangement::Columns));
+    }
+
+    #[test]
+    fn moves_tabs_between_panes_only_same_tabs_sessions_numbers_and_list_slots() {
+        let mut state = store();
+        let ids = open_split_layout(&mut state);
+        let before = state.tabs.clone();
+
+        state.arrange_tabs(TabArrangement::Rows);
+
+        assert_eq!(without_pane(&state.tabs), without_pane(&before));
+        assert_eq!(order(&state), ids);
+        // The first tab of a pane stays where it was.
+        assert_eq!(state.tabs[0], before[0]);
+    }
+
+    #[test]
+    fn gathers_every_tab_into_the_focused_pane_in_tab_order() {
+        let mut state = store();
+        let ids = open_split_layout(&mut state);
+        state.arrange_tabs(TabArrangement::Columns);
+        let focused_pane = state.active_pane_id.clone();
+        let tiled = state.tabs.clone();
+
+        assert!(state.arrange_tabs(TabArrangement::Tabs));
+
+        assert_eq!(
+            state.root,
+            PaneNode::pane(focused_pane.clone(), Some(&ids[1]))
+        );
+        let placed: Vec<_> = state
+            .tabs
+            .iter()
+            .map(|tab| (tab.id.clone(), tab.pane_id.clone()))
+            .collect();
+        let expected: Vec<_> = ids
+            .iter()
+            .map(|id| (id.clone(), focused_pane.clone()))
+            .collect();
+        assert_eq!(placed, expected);
+        let in_order: Vec<TerminalTab> = ids
+            .iter()
+            .map(|id| tiled.iter().find(|tab| &tab.id == id).unwrap().clone())
+            .collect();
+        assert_eq!(without_pane(&state.tabs), without_pane(&in_order));
+        assert_eq!(state.active_pane_id, focused_pane);
+        assert_eq!(state.active_id.as_deref(), Some(ids[1].as_str()));
+    }
+
+    #[test]
+    fn arranges_the_host_monitor_the_hosts_tab_and_a_new_tab_like_any_other_tab() {
+        let mut state = store();
+        let session = state.open(local(), "Local");
+        let monitor = state.open_monitor();
+        let hosts = state.open_hosts();
+        let empty = state.open_empty();
+        let ids = vec![session, monitor, hosts, empty.clone()];
+        let before = state.tabs.clone();
+
+        assert!(state.arrange_tabs(TabArrangement::Columns));
+        let shown: Vec<_> = panes_in_order(&state.root)
+            .into_iter()
+            .map(|pane| pane.active_tab_id.clone().unwrap())
+            .collect();
+        assert_eq!(shown, ids);
+        assert_eq!(state.active_id, Some(empty));
+
+        assert!(state.arrange_tabs(TabArrangement::Tabs));
+        assert_eq!(without_pane(&state.tabs), without_pane(&before));
+        assert!(state.tabs[3].is_empty());
+    }
+
+    #[test]
+    fn keeps_pinned_tabs_at_the_head_of_the_gathered_strip() {
+        let mut state = store();
+        let first = state.open(local(), "First");
+        state.split("pane-test", PaneDirection::Right);
+        let pinned = state.open(local(), "Pinned");
+        state.set_pinned(&pinned, true);
+
+        assert!(state.arrange_tabs(TabArrangement::Tabs));
+        let strip: Vec<_> = state
+            .tabs
+            .iter()
+            .map(|tab| (tab.id.clone(), tab.pinned))
+            .collect();
+        assert_eq!(strip, vec![(pinned, true), (first, false)]);
+    }
+
+    #[test]
+    fn with_a_single_tab_only_turns_the_mode_on_or_off() {
+        let mut state = store();
+        state.open(local(), "Only");
+        state.split("pane-test", PaneDirection::Down);
+        let root = state.root.clone();
+
+        assert!(!state.arrange_tabs(TabArrangement::Tabs));
+        assert!(state.arrange_tabs(TabArrangement::Rows));
+        assert!(!state.arrange_tabs(TabArrangement::Rows));
+        assert!(state.arrange_tabs(TabArrangement::Tabs));
+        assert_eq!(state.root, root);
+        assert_eq!(state.tiling, None);
+    }
+
+    #[test]
+    fn declines_when_the_tabs_are_already_laid_out_that_way() {
+        let mut state = store();
+        state.open(local(), "First");
+        let second = state.open(local(), "Second");
+        assert!(!state.arrange_tabs(TabArrangement::Tabs));
+
+        // Two tabs stacked by hand already have the layout: only the mode turns on.
+        assert!(state.move_tab_to_new_pane(&second, PaneDirection::Down));
+        let stacked = state.root.clone();
+        assert!(state.arrange_tabs(TabArrangement::Rows));
+        assert_eq!(state.root, stacked);
+        assert!(!state.arrange_tabs(TabArrangement::Rows));
+
+        assert!(state.arrange_tabs(TabArrangement::Columns));
+        let tiled = state.root.clone();
+        assert!(!state.arrange_tabs(TabArrangement::Columns));
+        assert_eq!(state.root, tiled);
+
+        // A dragged divider ends tiling; tiling again evens the panes out.
+        state.resize_split(tiled.id(), 0.3);
+        assert_eq!(state.tiling, None);
+        assert!(state.arrange_tabs(TabArrangement::Columns));
+        let split = split_of(&state.root);
+        assert_eq!(
+            (split.direction, split.ratio),
+            (SplitDirection::Horizontal, 0.5)
+        );
+        assert_eq!(state.active_id, Some(second));
+    }
+
+    #[test]
+    fn drops_a_zoom_even_on_tabs_that_are_already_tiled() {
+        let mut state = store();
+        open_split_layout(&mut state);
+        state.toggle_zoom(None);
+
+        assert!(state.arrange_tabs(TabArrangement::Rows));
+        assert_eq!(state.zoomed_pane_id, None);
+
+        state.toggle_zoom(None);
+        assert!(state.arrange_tabs(TabArrangement::Rows));
+        assert_eq!(state.zoomed_pane_id, None);
+    }
+
+    #[test]
+    fn clears_the_unread_mark_of_a_tab_it_brings_into_view() {
+        let mut state = store();
+        let ids = open_split_layout(&mut state);
+        state.notify_output(&ids[0]);
+        assert_eq!(state.unread_output_ids, set(&[&ids[0]]));
+
+        state.arrange_tabs(TabArrangement::Columns);
+
+        assert!(state.unread_output_ids.is_empty());
+    }
+
+    #[test]
+    fn saves_a_tiled_layout_and_restores_it_as_it_was_still_tiling() {
+        use super::super::workspace_layout::{PersistableTerminalTab, serialize_workspace};
+
+        let mut state = store();
+        let ids = open_split_layout(&mut state);
+        state.arrange_tabs(TabArrangement::Rows);
+        let root = state.root.clone();
+        let active_pane = state.active_pane_id.clone();
+        let kept: Vec<_> = state
+            .tabs
+            .iter()
+            .map(|tab| {
+                PersistableTerminalTab {
+                    id: tab.id.clone(),
+                    pane_id: tab.pane_id.clone(),
+                    title: tab.title.clone(),
+                    profile: tab.profile.clone().unwrap(),
+                    color: None,
+                    pinned: false,
+                }
+                .into()
+            })
+            .collect();
+        let layout = serialize_workspace(&root, &kept, &active_pane, state.tiling);
+        state.stop_tiling();
+
+        state.restore(&layout, RestoreWorkspaceOptions::default());
+
+        assert_eq!(state.root, root);
+        assert_eq!(order(&state), ids);
+        assert_eq!(state.active_pane_id, active_pane);
+        assert_eq!(state.active_id.as_deref(), Some(ids[1].as_str()));
+        assert_eq!(state.tiling, Some(Tiling::Rows));
+    }
+
+    /// `tab-transfer.test.ts`: a tab dropped from another window joins the pane and ends tiling.
+    #[test]
+    fn adopts_a_transferred_tab_where_it_is_dropped_and_ends_tiling() {
+        let mut state = store();
+        state.tiling = Some(Tiling::Columns);
+        let existing = state.open(local(), "Existing");
+        let incoming = TerminalTab {
+            id: "tab-from-window".into(),
+            pinned: true,
+            ..state.tab(&existing).unwrap().clone()
+        };
+
+        assert!(state.adopt_transferred(incoming.clone(), "pane-test", None, Edge::After));
+
+        assert_eq!(
+            self::ids(&state),
+            vec!["tab-from-window".to_owned(), existing]
+        );
+        assert_eq!(state.active_id.as_deref(), Some("tab-from-window"));
+        assert_eq!(state.tiling, None);
+        assert!(!state.adopt_transferred(incoming, "pane-test", None, Edge::After));
     }
 }

@@ -60,15 +60,18 @@ impl Database {
             .optional()?)
     }
 
+    /// `id` is given by a restore, so the hosts and folders that point at the manager
+    /// still do; an ID already taken is refused by the primary key.
     pub fn create_password_manager_source(
         &self,
+        id: Option<&str>,
         kind: &str,
         name: &str,
         config: &PasswordManagerConfig,
     ) -> DbResult<PasswordManagerSourceRow> {
         require_non_empty(name, "name")?;
         let config = config_json(config)?;
-        let id = nanoid();
+        let id = id.map_or_else(nanoid, str::to_owned);
         let conn = self.lock();
         conn.execute(
             "INSERT INTO password_manager_sources(id, kind, name, config_json) VALUES (?, ?, ?, ?)",

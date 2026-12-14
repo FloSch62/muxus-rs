@@ -204,8 +204,8 @@ pub struct SessionRequest {
     pub command: Option<String>,
 }
 
-/// Opens a session channel and runs the requests ssh2 sends for a shell or exec: env, x11-req,
-/// agent forwarding, pty-req, then shell/exec.
+/// Opens a session channel and runs the requests OpenSSH sends for a shell or exec, in its
+/// order: x11-req, agent forwarding, pty-req, env, then shell/exec.
 pub async fn open_session(
     handle: &russh::client::Handle<super::transport::ClientHandler>,
     request: &SessionRequest,
@@ -217,14 +217,6 @@ pub async fn open_session(
         x11_forwarded: false,
     };
     let sent = |r: Result<(), russh::Error>| r.map_err(|_| ChannelError::NotConnected);
-    for (name, value) in request.env.iter().flatten() {
-        sent(
-            session
-                .channel
-                .set_env(false, name.as_str(), value.as_str())
-                .await,
-        )?;
-    }
     if let Some(x11) = &request.x11 {
         sent(
             session
@@ -268,6 +260,14 @@ pub async fn open_session(
             let _ = session.channel.close().await;
             return Err(ChannelError::PtyRejected);
         }
+    }
+    for (name, value) in request.env.iter().flatten() {
+        sent(
+            session
+                .channel
+                .set_env(false, name.as_str(), value.as_str())
+                .await,
+        )?;
     }
     match &request.command {
         Some(command) => {

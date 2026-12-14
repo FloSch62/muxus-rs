@@ -3,7 +3,8 @@
 
 use muxus_core::paste_pacing::MAX_PACED_PASTE_LENGTH;
 
-pub use crate::send_break::can_send_break as can_send_text_file;
+/// A file goes to a serial, Telnet or SSH session, once attached.
+pub use crate::send_break::session_attached as can_send_text_file;
 
 /// A file's text, or why it cannot be typed. NUL bytes or invalid UTF-8 mean binary; a UTF-8 BOM
 /// is dropped. Line breaks stay as they are: typing sends CRLF, LF and CR each as one press of

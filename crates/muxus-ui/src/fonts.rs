@@ -50,6 +50,11 @@ pub fn bundled() -> Vec<Cow<'static, [u8]>> {
 /// Register the bundled fonts with the application's text system.
 pub fn register(cx: &mut App) {
     if let Err(error) = cx.text_system().add_fonts(bundled()) {
-        eprintln!("muxus: could not load the bundled fonts: {error:#}");
+        // Not `eprintln!`, which panics once nobody reads stderr any more (a closed pipe).
+        use std::io::Write;
+        let _ = writeln!(
+            std::io::stderr(),
+            "muxus: could not load the bundled fonts: {error:#}"
+        );
     }
 }

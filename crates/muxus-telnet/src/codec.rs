@@ -19,6 +19,8 @@ const TERMINAL_TYPE_IS: u8 = 0;
 const TERMINAL_TYPE_SEND: u8 = 1;
 /// The terminal type announced in TERMINAL-TYPE sub-negotiation.
 pub const DEFAULT_TERMINAL_TYPE: &str = "xterm-256color";
+/// Only TERMINAL-TYPE SEND is read, a few bytes; a server never ending one must not grow memory.
+const MAX_SUBNEGOTIATION_BYTES: usize = 4096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ParserState {
@@ -110,12 +112,12 @@ impl TelnetCodec {
                     if byte == IAC {
                         self.state = ParserState::SbIac;
                     } else {
-                        self.sub_data.push(byte);
+                        self.push_subnegotiation_byte(byte);
                     }
                 }
                 ParserState::SbIac => {
                     if byte == IAC {
-                        self.sub_data.push(IAC);
+                        self.push_subnegotiation_byte(IAC);
                         self.state = ParserState::SbData;
                     } else if byte == SE {
                         let data = std::mem::take(&mut self.sub_data);
@@ -234,6 +236,12 @@ impl TelnetCodec {
         subnegotiation(OPT_NAWS, &size)
     }
 
+    fn push_subnegotiation_byte(&mut self, byte: u8) {
+        if self.sub_data.len() < MAX_SUBNEGOTIATION_BYTES {
+            self.sub_data.push(byte);
+        }
+    }
+
     fn push_application_byte(&mut self, byte: u8, output: &mut Vec<u8>) {
         if self.remote_enabled[OPT_BINARY as usize] {
             if self.pending_cr {
@@ -272,4 +280,34 @@ fn subnegotiation(option: u8, data: &[u8]) -> Vec<u8> {
     }
     frame.extend_from_slice(&[IAC, SE]);
     frame
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Port of telnet-transport.test.ts "keeps only the start of a sub-negotiation the server
+    // never ends"; it reads the codec's buffer, so it lives beside the codec.
+    #[test]
+    fn keeps_only_the_start_of_a_sub_negotiation_the_server_never_ends() {
+        let mut codec = TelnetCodec::new(80, 24);
+        let mut terminal = Vec::new();
+        codec.feed(&[IAC, DO, OPT_TERMINAL_TYPE, IAC, SB, OPT_TERMINAL_TYPE, 1]);
+        let data = vec![0x41; 1024 * 1024];
+        // Doubled IACs are one data byte each.
+        let escaped_iacs = vec![IAC; 64 * 1024];
+        for i in 0..16 {
+            let chunk = if i % 2 == 1 { &escaped_iacs } else { &data };
+            terminal.extend(codec.feed(chunk).terminal);
+        }
+        assert_eq!(codec.sub_data.len(), MAX_SUBNEGOTIATION_BYTES);
+
+        // IAC SE still ends it, and the terminal gets what follows.
+        terminal.extend(
+            codec
+                .feed(&[[IAC, SE].as_slice(), b"login:"].concat())
+                .terminal,
+        );
+        assert_eq!(String::from_utf8(terminal).unwrap(), "login:");
+    }
 }

@@ -180,7 +180,10 @@ impl Render for SftpWindow {
             .items_center()
             .gap(px(10.))
             .h(px(layout::TOP_BAR_HEIGHT))
-            .pl(px(window_frame::traffic_light_inset(window).unwrap_or(16.)))
+            .pl(
+                muxus_ui::zoom::window_px(window_frame::traffic_light_inset(window).unwrap_or(0.))
+                    + px(16.),
+            )
             .pr(px(if controls.is_some() { 0. } else { 16. }))
             .bg(p.sidebar)
             .border_b_1()

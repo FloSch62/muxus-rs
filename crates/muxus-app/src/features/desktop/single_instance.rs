@@ -59,6 +59,10 @@ pub fn event_for_payload(payload: &InstancePayload) -> DesktopEvent {
     }
 }
 
+/// The length of a socket's file name: `muxus-rs-<16 hex digits>.sock`.
+#[cfg(unix)]
+const SOCKET_FILE_LEN: usize = "muxus-rs-".len() + 16 + ".sock".len();
+
 /// Lock and socket names for one data folder: `muxus-rs-<hash>`.
 pub fn instance_name(data_dir: &Path) -> String {
     let canonical = std::fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
@@ -70,20 +74,46 @@ pub fn instance_name(data_dir: &Path) -> String {
     format!("muxus-rs-{hex}")
 }
 
+/// The longest path a Unix socket can be bound at: `sockaddr_un.sun_path` holds 104 bytes on
+/// macOS and the BSDs (108 on Linux), the terminating NUL included.
+#[cfg(unix)]
+const MAX_SOCKET_PATH: usize = 103;
+
+/// Where the lock and the socket go when the usual folder is too deep for a socket path.
+#[cfg(unix)]
+const SHORT_RUNTIME_BASE: &str = "/tmp";
+
+/// Whether the instance socket of every data folder fits under `dir`.
+#[cfg(unix)]
+fn socket_fits(dir: &Path) -> bool {
+    dir.as_os_str().len() + 1 + SOCKET_FILE_LEN <= MAX_SOCKET_PATH
+}
+
+/// `preferred`, or `short` when a socket path under `preferred` would be too long to bind
+/// (a long `$TMPDIR`), so the lock is never given up for want of a socket.
+#[cfg(unix)]
+fn runtime_dir_within(preferred: PathBuf, short: PathBuf) -> PathBuf {
+    if socket_fits(&preferred) {
+        preferred
+    } else {
+        short
+    }
+}
+
 /// The per-user folder for the lock and the socket: `$XDG_RUNTIME_DIR`, else a private
-/// folder in the temporary directory.
+/// folder in the temporary directory, else (when either is too deep for a socket) a private
+/// folder in `/tmp`.
 pub fn runtime_dir() -> PathBuf {
     #[cfg(unix)]
     {
-        if let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR")
-            .map(PathBuf::from)
-            .filter(|dir| dir.is_absolute() && dir.is_dir())
-        {
-            return dir;
-        }
         // SAFETY: getuid has no preconditions.
         let uid = unsafe { libc::getuid() };
-        std::env::temp_dir().join(format!("muxus-rs-{uid}"))
+        let folder = format!("muxus-rs-{uid}");
+        let preferred = std::env::var_os("XDG_RUNTIME_DIR")
+            .map(PathBuf::from)
+            .filter(|dir| dir.is_absolute() && dir.is_dir())
+            .unwrap_or_else(|| std::env::temp_dir().join(&folder));
+        runtime_dir_within(preferred, Path::new(SHORT_RUNTIME_BASE).join(folder))
     }
     #[cfg(not(unix))]
     {
@@ -158,6 +188,44 @@ fn process_alive(pid: u32) -> bool {
     }
 }
 
+/// Chromium's process singleton in the data folder: a symlink to `<host>-<pid>`.
+const ELECTRON_SINGLETON_LOCK: &str = "SingletonLock";
+
+/// The process id of an Electron Muxus that runs on `data_dir`, if one does. Both apps would
+/// otherwise write the same database and client state at once. Read as Chromium reads its own
+/// lock: a live process on this host holds it; a lock left by a crash or by another host does
+/// not.
+pub fn electron_instance(data_dir: &Path) -> Option<u32> {
+    let target = std::fs::read_link(data_dir.join(ELECTRON_SINGLETON_LOCK)).ok()?;
+    let target = target.to_string_lossy();
+    let (host, pid) = parse_singleton_lock(&target)?;
+    (Some(host) == host_name().as_deref() && pid != std::process::id() && process_alive(pid))
+        .then_some(pid)
+}
+
+fn parse_singleton_lock(target: &str) -> Option<(&str, u32)> {
+    let (host, pid) = target.rsplit_once('-')?;
+    Some((host, pid.parse().ok()?))
+}
+
+fn host_name() -> Option<String> {
+    #[cfg(unix)]
+    {
+        let mut buffer = [0u8; 256];
+        // SAFETY: the buffer is writable for its whole length.
+        let result = unsafe { libc::gethostname(buffer.as_mut_ptr().cast(), buffer.len()) };
+        if result != 0 {
+            return None;
+        }
+        let end = buffer.iter().position(|&byte| byte == 0)?;
+        String::from_utf8(buffer[..end].to_vec()).ok()
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
+}
+
 /// Become the running instance for `data_dir`, or hand `argv` to the one that is.
 pub fn acquire(data_dir: &Path, argv: &[String]) -> std::io::Result<Acquired> {
     acquire_in(&runtime_dir(), data_dir, argv)
@@ -183,12 +251,23 @@ pub fn acquire_in(runtime: &Path, data_dir: &Path, argv: &[String]) -> std::io::
         argv: argv.to_vec(),
         launch: parse_command_line_launch(argv),
     };
-    match lock.try_lock() {
-        Ok(()) => listen(runtime, &name, lock),
-        Err(std::fs::TryLockError::WouldBlock) => Ok(Acquired::Secondary {
-            delivered: hand_over(runtime, &name, &payload),
-        }),
-        Err(std::fs::TryLockError::Error(error)) => Err(error),
+    // The lock is checked again between attempts to reach its holder: a process spawned
+    // while the holder ran shares its open lock until that process execs, so the lock can
+    // outlast an instance that has just quit by as long as such a spawn takes.
+    let deadline = Instant::now() + CONNECT_PATIENCE;
+    loop {
+        match lock.try_lock() {
+            Ok(()) => return listen(runtime, &name, lock),
+            Err(std::fs::TryLockError::WouldBlock) => {}
+            Err(std::fs::TryLockError::Error(error)) => return Err(error),
+        }
+        if let Some(delivered) = hand_over(runtime, &name, &payload) {
+            return Ok(Acquired::Secondary { delivered });
+        }
+        if Instant::now() >= deadline {
+            return Ok(Acquired::Secondary { delivered: false });
+        }
+        std::thread::sleep(Duration::from_millis(100));
     }
 }
 
@@ -197,7 +276,14 @@ fn create_private_dir(dir: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        let meta = std::fs::metadata(dir)?;
+        // A shared base such as /tmp lets anyone plant a link where the folder should be.
+        let meta = std::fs::symlink_metadata(dir)?;
+        if meta.file_type().is_symlink() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("{} is a symbolic link", dir.display()),
+            ));
+        }
         // SAFETY: getuid has no preconditions.
         if meta.uid() != unsafe { libc::getuid() } {
             return Err(std::io::Error::new(
@@ -205,7 +291,9 @@ fn create_private_dir(dir: &Path) -> std::io::Result<()> {
                 format!("{} belongs to another user", dir.display()),
             ));
         }
-        if meta.mode() & 0o077 != 0 && dir.starts_with(std::env::temp_dir()) {
+        let shared_base =
+            dir.starts_with(std::env::temp_dir()) || dir.starts_with(SHORT_RUNTIME_BASE);
+        if meta.mode() & 0o077 != 0 && shared_base {
             std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
         }
     }
@@ -262,21 +350,14 @@ fn listen(runtime: &Path, name: &str, lock: File) -> std::io::Result<Acquired> {
     }))
 }
 
+/// Send `payload` to the running instance: whether it answered, or `None` when it could not
+/// be reached (still starting, or gone).
 #[cfg(unix)]
-fn hand_over(runtime: &Path, name: &str, payload: &InstancePayload) -> bool {
+fn hand_over(runtime: &Path, name: &str, payload: &InstancePayload) -> Option<bool> {
     use std::os::unix::net::UnixStream;
-    let socket = runtime.join(format!("{name}.sock"));
-    let deadline = Instant::now() + CONNECT_PATIENCE;
-    loop {
-        if let Ok(stream) = UnixStream::connect(&socket) {
-            let _ = stream.set_read_timeout(Some(CONNECT_PATIENCE));
-            return send_payload(stream, payload);
-        }
-        if Instant::now() >= deadline {
-            return false;
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
+    let stream = UnixStream::connect(runtime.join(format!("{name}.sock"))).ok()?;
+    let _ = stream.set_read_timeout(Some(CONNECT_PATIENCE));
+    Some(send_payload(stream, payload))
 }
 
 fn send_payload(mut stream: impl Read + Write, payload: &InstancePayload) -> bool {
@@ -359,22 +440,13 @@ fn listen(_runtime: &Path, name: &str, lock: File) -> std::io::Result<Acquired> 
 }
 
 #[cfg(windows)]
-fn hand_over(_runtime: &Path, name: &str, payload: &InstancePayload) -> bool {
-    let pipe = pipe_name(name);
-    let deadline = Instant::now() + CONNECT_PATIENCE;
-    loop {
-        if let Ok(stream) = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&pipe)
-        {
-            return send_payload(stream, payload);
-        }
-        if Instant::now() >= deadline {
-            return false;
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
+fn hand_over(_runtime: &Path, name: &str, payload: &InstancePayload) -> Option<bool> {
+    let stream = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(pipe_name(name))
+        .ok()?;
+    Some(send_payload(stream, payload))
 }
 
 #[cfg(test)]
@@ -432,6 +504,8 @@ mod tests {
     fn names_one_instance_per_data_folder() {
         let one = instance_name(Path::new("/scratch/one"));
         assert!(one.starts_with("muxus-rs-") && one.len() == "muxus-rs-".len() + 16);
+        #[cfg(unix)]
+        assert_eq!(format!("{one}.sock").len(), SOCKET_FILE_LEN);
         assert_eq!(one, instance_name(Path::new("/scratch/one")));
         assert_ne!(one, instance_name(Path::new("/scratch/two")));
     }
@@ -486,6 +560,33 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn takes_over_a_lock_that_outlasts_its_instance() {
+        let runtime = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        // What a process spawned as the instance quit still holds until it execs: the lock,
+        // and nobody serving the socket.
+        let lingering = File::create(
+            runtime
+                .path()
+                .join(format!("{}.lock", instance_name(data.path()))),
+        )
+        .unwrap();
+        lingering.try_lock().unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            drop(lingering);
+        });
+        let started = Instant::now();
+        assert!(matches!(
+            acquire_in(runtime.path(), data.path(), &argv(&[])).unwrap(),
+            Acquired::Primary(_)
+        ));
+        assert!(started.elapsed() < CONNECT_PATIENCE);
+        release.join().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn ignores_garbage_on_the_socket() {
         use std::os::unix::net::UnixStream;
         let runtime = tempfile::tempdir().unwrap();
@@ -504,14 +605,17 @@ mod tests {
         let _ = BufReader::new(&stream).read_line(&mut reply);
         assert_eq!(reply, "", "no answer to garbage");
         // A real launch still gets through afterwards.
-        assert!(hand_over(
-            runtime.path(),
-            &instance_name(data.path()),
-            &InstancePayload {
-                argv: argv(&["--workspace", "Lab"]),
-                launch: None
-            }
-        ));
+        assert_eq!(
+            hand_over(
+                runtime.path(),
+                &instance_name(data.path()),
+                &InstancePayload {
+                    argv: argv(&["--workspace", "Lab"]),
+                    launch: None
+                }
+            ),
+            Some(true)
+        );
         assert_eq!(
             primary.events().recv_blocking(),
             Some(DesktopEvent::Launch(CommandLineLaunch::Workspace {
@@ -537,5 +641,68 @@ mod tests {
         let started = Instant::now();
         wait_for_exit(pid, Duration::from_secs(5));
         assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn falls_back_to_a_short_folder_when_the_socket_path_would_be_too_long() {
+        let short = PathBuf::from("/tmp/muxus-rs-501");
+        let usual = PathBuf::from("/var/folders/zz/zyxvpxvq6csfxvn_n0000000000000/T/muxus-rs-501");
+        assert_eq!(runtime_dir_within(usual.clone(), short.clone()), usual);
+        let deep = PathBuf::from(format!("/private/tmp/{}/muxus-rs-501", "nested/".repeat(8)));
+        assert_eq!(runtime_dir_within(deep, short.clone()), short);
+        assert!(socket_fits(&short));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_socket_at_the_longest_path_that_fits_binds() {
+        // The test's own temporary folder may already be too deep; start from /tmp.
+        let base = tempfile::tempdir_in(SHORT_RUNTIME_BASE).unwrap();
+        let pad = MAX_SOCKET_PATH - base.path().as_os_str().len() - SOCKET_FILE_LEN - 2;
+        let runtime = base.path().join("d".repeat(pad));
+        assert!(socket_fits(&runtime));
+        assert!(!socket_fits(&runtime.join("x")));
+        let data = tempfile::tempdir().unwrap();
+        assert!(matches!(
+            acquire_in(&runtime, data.path(), &argv(&[])).unwrap(),
+            Acquired::Primary(_)
+        ));
+    }
+
+    #[test]
+    fn reads_chromiums_singleton_lock() {
+        assert_eq!(
+            parse_singleton_lock("Mac-mini.local-4242"),
+            Some(("Mac-mini.local", 4242))
+        );
+        assert_eq!(parse_singleton_lock("no-pid-here"), None);
+        assert_eq!(parse_singleton_lock("4242"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn notices_an_electron_instance_on_the_same_data_folder() {
+        let data = tempfile::tempdir().unwrap();
+        assert_eq!(electron_instance(data.path()), None);
+
+        let host = host_name().expect("host name");
+        let lock = data.path().join(ELECTRON_SINGLETON_LOCK);
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        std::os::unix::fs::symlink(format!("{host}-{}", child.id()), &lock).unwrap();
+        assert_eq!(electron_instance(data.path()), Some(child.id()));
+
+        // Left behind by a crash: the process is gone.
+        let _ = child.kill();
+        let _ = child.wait();
+        assert_eq!(electron_instance(data.path()), None);
+
+        // Held on another host that shares the folder: its pid says nothing here.
+        std::fs::remove_file(&lock).unwrap();
+        std::os::unix::fs::symlink("elsewhere.invalid-1", &lock).unwrap();
+        assert_eq!(electron_instance(data.path()), None);
     }
 }

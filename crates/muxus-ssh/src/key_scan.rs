@@ -373,4 +373,23 @@ mod tests {
         assert_eq!(response.keys[1].comment.as_deref(), Some("locked@laptop"));
         assert_eq!(response.keys[1].key_type.as_deref(), Some("ssh-ed25519"));
     }
+
+    /// certificates.test.ts: "reads a key file that is not text as invalid instead of taking the
+    /// app down".
+    #[tokio::test]
+    async fn reads_a_key_file_that_is_not_text_as_invalid_without_a_panic() {
+        // Each byte that is not UTF-8 decodes to a three-byte replacement character.
+        let mut file = b"-----BEGIN OPENSSH PRIVATE KEY-----\nA".to_vec();
+        file.extend([0x80; 60]);
+        file.extend(b"\n-----END OPENSSH PRIVATE KEY-----\n");
+
+        assert_eq!(read_openssh_key_file(&file), None);
+        let err = russh::keys::decode_secret_key(&String::from_utf8_lossy(&file), None)
+            .expect_err("not a key");
+        assert!(!is_passphrase_error(&err), "{err}");
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("id_broken"), &file).unwrap();
+        assert!(list_ssh_keys(dir.path(), None).await.keys.is_empty());
+    }
 }

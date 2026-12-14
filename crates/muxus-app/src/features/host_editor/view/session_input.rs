@@ -118,6 +118,23 @@ fn pattern(text: &str) -> String {
     utf16_prefix(text, MAX_PASTE_PATTERN_LENGTH).to_string()
 }
 
+/// A switch with its label, hanging into the gutter so its mark lines up with the text around it.
+fn switch_label<V: Form>(
+    id: impl Into<SharedString>,
+    checked: bool,
+    label: &str,
+    theme: &Theme,
+    cx: &mut Context<V>,
+    on_toggle: impl Fn(&mut V, &mut Context<V>) + 'static,
+) -> FormControlLabel {
+    let entity = cx.entity().downgrade();
+    FormControlLabel::new(id.into(), FormControl::Switch(checked), "")
+        .label_element(para(label.to_owned(), body1(), theme.palette.text.primary))
+        .on_click(move |_, _, cx| {
+            let _ = entity.update(cx, |this, cx| on_toggle(this, cx));
+        })
+}
+
 /// A switch with its label, flush with the text under it.
 fn switch_row<V: Form>(
     id: impl Into<SharedString>,
@@ -127,13 +144,8 @@ fn switch_row<V: Form>(
     cx: &mut Context<V>,
     on_toggle: impl Fn(&mut V, &mut Context<V>) + 'static,
 ) -> AnyElement {
-    let entity = cx.entity().downgrade();
-    FormControlLabel::new(id.into(), FormControl::Switch(checked), "")
-        .label_element(para(label.to_owned(), body1(), theme.palette.text.primary))
+    switch_label(id, checked, label, theme, cx, on_toggle)
         .flush()
-        .on_click(move |_, _, cx| {
-            let _ = entity.update(cx, |this, cx| on_toggle(this, cx));
-        })
         .into_any_element()
 }
 
@@ -268,7 +280,8 @@ pub fn anti_idle_fields<V: Form>(
     let theme = *cx.theme();
     let p = theme.palette;
     let toggle = access.clone();
-    let mut col = stack(1.5).child(switch_row(
+    // Lined up with the other switches of the section, as a flex gap leaves its margin alone.
+    let mut col = stack(1.5).child(switch_label(
         format!("{key}-anti-idle"),
         value.enabled,
         "Type into idle sessions",

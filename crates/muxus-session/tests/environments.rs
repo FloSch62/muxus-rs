@@ -25,6 +25,7 @@ async fn needs_a_live_connection() {
             EnvironmentPortRequest {
                 host: "127.0.0.1".into(),
                 port: 8080,
+                same_port: None,
             },
         )
         .await
@@ -62,6 +63,7 @@ async fn validates_names_before_running_anything() {
             EnvironmentPortRequest {
                 host: "-oProxyCommand=x".into(),
                 port: 22,
+                same_port: None,
             },
         )
         .await

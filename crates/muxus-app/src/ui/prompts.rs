@@ -272,22 +272,20 @@ impl PromptDialog {
                 )));
             }
             stack = stack.child(
-                // The notched label sits above the field's top edge.
-                div().pt(px(6.)).child(
-                    TextField::new(SharedString::from(format!("auth-prompt-{index}")), input)
-                        .label(label)
-                        .full_width(),
-                ),
+                TextField::new(SharedString::from(format!("auth-prompt-{index}")), input)
+                    .label(label)
+                    .full_width(),
             );
         }
         if let Some(offer) = &info.remember_password {
             let checked = self.remember;
             let toggle = entity.clone();
             stack = stack.child(
+                // MUI's Stack resets FormControlLabel's -11px margin, so the
+                // checkbox's padding stays inside the column.
                 div()
                     .flex()
                     .items_center()
-                    .ml(px(-11.))
                     .child(
                         Checkbox::new("auth-remember", checked).on_click(move |_, _, cx| {
                             let _ = toggle.update(cx, |this, cx| {
@@ -549,7 +547,15 @@ impl PromptDialog {
             } => stack
                 .child(field("Issued to", subject.clone(), false))
                 .child(field("Issued by", issuer.clone(), false))
-                .child(field("Valid", format!("{valid_from} – {valid_to}"), false)),
+                // HTML collapses the padded day of OpenSSL's dates ("Dec  8").
+                .child(field(
+                    "Valid",
+                    format!("{valid_from} – {valid_to}")
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" "),
+                    false,
+                )),
         };
         stack = stack.child(field(
             "SHA-256 fingerprint",

@@ -18,6 +18,8 @@ use crate::features::host_editor::logic::js::digits_only;
 use crate::features::host_editor::logic::native_draft::{COMMON_BAUD_RATES, platform_path_example};
 use crate::features::host_editor::widgets::section::intro;
 use crate::features::host_editor::widgets::visuals::host_color_picker;
+use crate::features::host_icons::HostIconPicker;
+use crate::model::profile_kind_of;
 use muxus_ui::theme::Theme;
 use muxus_ui::widgets::form_field::FormField;
 use muxus_ui::widgets::typography::{body1, text};
@@ -129,6 +131,21 @@ impl HostEditor {
                 });
             }),
         ));
+        let entity = cx.entity().downgrade();
+        col = col.child(
+            HostIconPicker::new(
+                "native-icon",
+                self.native.icon.as_deref(),
+                move |icon, _, cx| {
+                    let _ = entity.update(cx, |this, cx| {
+                        this.native.icon = icon;
+                        this.changed(cx);
+                    });
+                },
+            )
+            .kind(profile_kind_of(self.kind))
+            .color(self.native.color.as_deref()),
+        );
         if telnet {
             col = col.child(Alert::new(
                 Status::Warning,

@@ -21,12 +21,25 @@ pub struct ChainHop {
     pub port: u16,
     /// Display label for prompts when this is an intermediate hop.
     pub hop_label: Option<String>,
+    /// A host saved in Muxus app data: its settings live in the host editor, not in ssh_config.
+    pub saved_host: bool,
     /// The password-manager entry this host itself logs in with.
     pub password_ref: Option<ExternalPasswordRef>,
     /// Folder passwords this hop may fall back to, nearest first.
     pub folder_passwords: Option<Vec<FolderPasswordRef>>,
     /// Target only: the host key an ssh:// link pinned, in canonical form.
     pub host_key_fingerprint: Option<String>,
+    /// Which of its names came from outside ssh_config and the user's own saved hosts, such as
+    /// a shared list's or one given to connect: like the names on OpenSSH's command line, they
+    /// reach a ProxyCommand only if no shell would act on them.
+    pub outside_names: OutsideNames,
+}
+
+/// See [`ChainHop::outside_names`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct OutsideNames {
+    pub host: bool,
+    pub user: bool,
 }
 
 impl ChainHop {
@@ -47,6 +60,8 @@ pub type FolderLookup<'a> = &'a (dyn Fn(&str) -> Option<FolderAuthDefaults> + Se
 pub type SavedProfileLookup<'a> = &'a (dyn Fn(&str) -> Option<SshProfile> + Send + Sync);
 /// The password-manager entry linked to an alias or to a saved profile ID.
 pub type PasswordRefLookup<'a> = &'a (dyn Fn(&str) -> Option<ExternalPasswordRef> + Send + Sync);
+/// The shared sessions link a saved host came from, by profile ID.
+pub type SharedSourceLookup<'a> = &'a (dyn Fn(&str) -> Option<String> + Send + Sync);
 
 /// Lookups the dial plan needs from the store.
 #[derive(Default, Clone, Copy)]
@@ -61,6 +76,8 @@ pub struct ChainSources<'a> {
     pub password_ref_for_host: Option<PasswordRefLookup<'a>>,
     /// The password-manager entry linked to a saved profile, by its ID.
     pub password_ref_for_profile: Option<PasswordRefLookup<'a>>,
+    /// The shared sessions link a saved profile came from, by its ID.
+    pub shared_source_for_profile: Option<SharedSourceLookup<'a>>,
 }
 
 /// Why a dial plan could not be built.
@@ -184,6 +201,20 @@ impl Walker<'_> {
             .or_else(|| spec.user.clone())
             .or_else(|| base.user.clone())
             .unwrap_or_else(|| self.doc.env.username.clone());
+        // OpenSSH checks only the names on its command line (CVE-2023-51385), not those of the
+        // user's own configuration.
+        let own_saved_host = owner_id.as_deref().is_some_and(|id| {
+            self.sources
+                .shared_source_for_profile
+                .and_then(|f| f(id))
+                .is_none()
+        });
+        let outside_names = OutsideNames {
+            host: !own_saved_host
+                && !(from_config && find_metadata_alias(self.doc, &spec.host).is_some()),
+            user: !own_saved_host
+                && (owner.as_ref().and_then(|o| o.user.as_ref()).is_some() || spec.user.is_some()),
+        };
         let resolved = match &owner {
             Some(owner) => overlay_profile(base, owner, &user, self.doc),
             None => base,
@@ -224,6 +255,7 @@ impl Walker<'_> {
             .unwrap_or(resolved.port);
         self.chain.push(ChainHop {
             hop_label: (!is_final).then(|| spec.host.clone()),
+            saved_host: !from_config && owner_id.is_some(),
             password_ref,
             folder_passwords: folder.map(|f| f.passwords),
             host_key_fingerprint: if is_final {
@@ -231,6 +263,7 @@ impl Walker<'_> {
             } else {
                 None
             },
+            outside_names,
             spec,
             resolved,
             user,
@@ -292,6 +325,16 @@ fn overlay_profile(
         strict_host_key_checking: profile
             .strict_host_key_checking
             .or(base.strict_host_key_checking),
+        kex_algorithms: profile
+            .kex_algorithms
+            .clone()
+            .or_else(|| base.kex_algorithms.clone()),
+        host_key_algorithms: profile
+            .host_key_algorithms
+            .clone()
+            .or_else(|| base.host_key_algorithms.clone()),
+        ciphers: profile.ciphers.clone().or_else(|| base.ciphers.clone()),
+        macs: profile.macs.clone().or_else(|| base.macs.clone()),
         ..base
     }
 }
@@ -332,7 +375,12 @@ pub fn mux_key(chain: &[ChainHop], disable_sftp: bool, console_compatibility: bo
             )
         })
         .collect();
-    let proxy = chain.first().and_then(expanded_proxy_command);
+    // The key is an identity, not a command: names go in as written, and route plans refuse the
+    // ones a ProxyCommand must not receive before they dial.
+    let proxy = chain.first().and_then(|hop| {
+        let command = hop.resolved.proxy_command.as_ref()?;
+        expand_proxy_command(command, &proxy_command_tokens(hop), OutsideNames::default()).ok()
+    });
     let mut key = match proxy {
         Some(proxy) => std::iter::once(format!("proxy({proxy})"))
             .chain(hops)
@@ -387,8 +435,46 @@ pub struct ProxyCommandTokens<'a> {
     pub user: &'a str,
 }
 
-/// Expand the tokens accepted by OpenSSH's ProxyCommand directive.
-pub fn expand_proxy_command(command: &str, tokens: &ProxyCommandTokens<'_>) -> String {
+/// JavaScript's `\s`, as the Electron app checks: Unicode white space and U+FEFF.
+fn is_space(c: char) -> bool {
+    c.is_whitespace() || c == '\u{feff}'
+}
+
+/// Whether OpenSSH refuses this host name from its command line (ssh.c `valid_hostname`).
+fn unsafe_host_name(name: &str) -> bool {
+    name.starts_with('-')
+        || name
+            .chars()
+            .any(|c| is_space(c) || c.is_control() || "'`\"$\\;&<>|(){}".contains(c))
+}
+
+/// And this user name (`valid_ruser`), which keeps `$` and an inner `\`, as in `DOMAIN\user`.
+fn unsafe_user_name(name: &str) -> bool {
+    let chars: Vec<char> = name.chars().collect();
+    name.starts_with('-')
+        || name.ends_with('\\')
+        || chars.windows(2).any(|w| is_space(w[0]) && w[1] == '-')
+        || chars
+            .iter()
+            .any(|&c| c.is_control() || "'`\";&<>|(){}".contains(c))
+}
+
+/// Expand the tokens accepted by OpenSSH's ProxyCommand directive. Names from outside the user's
+/// own configuration pass OpenSSH's command-line checks first.
+pub fn expand_proxy_command(
+    command: &str,
+    tokens: &ProxyCommandTokens<'_>,
+    outside: OutsideNames,
+) -> Result<String, DialPlanError> {
+    let checked = |value: &str, refuse: bool| {
+        if refuse {
+            Err(DialPlanError(format!(
+                "\"{value}\" cannot be passed to a ProxyCommand"
+            )))
+        } else {
+            Ok(value.to_string())
+        }
+    };
     let mut out = String::with_capacity(command.len());
     let mut chars = command.chars().peekable();
     while let Some(c) = chars.next() {
@@ -397,10 +483,19 @@ pub fn expand_proxy_command(command: &str, tokens: &ProxyCommandTokens<'_>) -> S
         {
             let replacement = match next {
                 '%' => Some("%".to_string()),
-                'h' => Some(tokens.hostname.to_string()),
-                'n' => Some(tokens.original_host.to_string()),
+                'h' => Some(checked(
+                    tokens.hostname,
+                    outside.host && unsafe_host_name(tokens.hostname),
+                )?),
+                'n' => Some(checked(
+                    tokens.original_host,
+                    outside.host && unsafe_host_name(tokens.original_host),
+                )?),
                 'p' => Some(tokens.port.to_string()),
-                'r' => Some(tokens.user.to_string()),
+                'r' => Some(checked(
+                    tokens.user,
+                    outside.user && unsafe_user_name(tokens.user),
+                )?),
                 _ => None,
             };
             if let Some(replacement) = replacement {
@@ -411,21 +506,24 @@ pub fn expand_proxy_command(command: &str, tokens: &ProxyCommandTokens<'_>) -> S
         }
         out.push(c);
     }
-    out
+    Ok(out)
+}
+
+fn proxy_command_tokens(hop: &ChainHop) -> ProxyCommandTokens<'_> {
+    ProxyCommandTokens {
+        hostname: &hop.resolved.hostname,
+        original_host: &hop.spec.host,
+        port: hop.port,
+        user: &hop.user,
+    }
 }
 
 /// A hop's ProxyCommand with its tokens filled in, if it has one.
-pub fn expanded_proxy_command(hop: &ChainHop) -> Option<String> {
-    let command = hop.resolved.proxy_command.as_ref()?;
-    Some(expand_proxy_command(
-        command,
-        &ProxyCommandTokens {
-            hostname: &hop.resolved.hostname,
-            original_host: &hop.spec.host,
-            port: hop.port,
-            user: &hop.user,
-        },
-    ))
+pub fn expanded_proxy_command(hop: &ChainHop) -> Result<Option<String>, DialPlanError> {
+    let Some(command) = hop.resolved.proxy_command.as_ref() else {
+        return Ok(None);
+    };
+    expand_proxy_command(command, &proxy_command_tokens(hop), hop.outside_names).map(Some)
 }
 
 /// Ad-hoc targets never masquerade as OpenSSH-backed database profiles. Same answer as looking

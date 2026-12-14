@@ -526,6 +526,22 @@ fn nokia_sros() -> KeywordHighlightProfile {
             r"\b(?:Idle|Connect|OpenSent|OpenConfirm|IDLE|CONNECT|ACTIVE|OPENSENT|OPENCONFIRM)\b",
             AMBER,
         )),
+        // "show router bgp summary" prints title-case states after the Up/Down timer
+        // ("0104d05h  Active"). Anchoring on the timer keeps "Active Routes" and other headers
+        // alone; Idle, Connect, OpenSent and OpenConfirm are covered above.
+        case_sensitive(pattern(
+            "bgp-summary-active",
+            "BGP summary: Active session",
+            r"(?<=\d[dhms]\s+)Active\b",
+            AMBER,
+        )),
+        // The same column shows Rcv/Act/Sent route counts once a session is established.
+        pattern(
+            "bgp-summary-established",
+            "BGP summary: established session counts",
+            r"(?<=\d[dhms]\s+)\d+/\d+/\d+\b",
+            GREEN,
+        ),
         case_sensitive(badge(
             pattern(
                 "severity-major",
@@ -553,6 +569,38 @@ fn nokia_sros() -> KeywordHighlightProfile {
         )),
         case_sensitive(pattern("severity-info", "Info messages", r"\bINFO\b", BLUE)),
         case_sensitive(pattern("cli-error", "CLI errors", r"^Error:.*", RED)),
+        // A real SR OS error line, e.g. "MINOR: CLI #2069: Invalid token". Only CLI messages:
+        // other classes ("BGP #2002") keep just their severity badge.
+        case_sensitive(pattern(
+            "cli-error-line",
+            "CLI error and warning lines",
+            r"^(?:MINOR|MAJOR|CRITICAL|WARNING): CLI #\d+:.*",
+            RED,
+        )),
+        case_sensitive(pattern(
+            "cli-info-line",
+            "CLI info lines",
+            r"^INFO: CLI #\d+:.*",
+            BLUE,
+        )),
+        // "A:admin@r1#" is the MD-CLI prompt. "*" (or "!") in front of the "(pr)[/]" context line
+        // above it marks uncommitted changes.
+        case_sensitive(pattern(
+            "mdcli-prompt",
+            "MD-CLI user@node prompt",
+            r"^[AB]:[\w.-]+@[\w.-]+[#>$]",
+            GREEN,
+        )),
+        badge(
+            pattern(
+                "mdcli-uncommitted",
+                "Uncommitted changes marker",
+                r"^[!*]+(?=\()",
+                "",
+            ),
+            "#ffffff",
+            "#b45309",
+        ),
         // The MD-CLI context line: "*(ex)[/configure]" means uncommitted changes in an exclusive,
         // private, global or read-only configuration session.
         pattern(
@@ -1199,9 +1247,58 @@ mod tests {
                 &sros,
                 "*(ex)[/configure router \"Base\" interface \"to-pe2\"]"
             ),
-            pairs(&[("mdcli-config-mode", "*(ex)")])
+            pairs(&[("mdcli-uncommitted", "*"), ("mdcli-config-mode", "*(ex)")])
+        );
+        assert_eq!(
+            highlights(&sros, "(ex)[/]"),
+            pairs(&[("mdcli-config-mode", "(ex)")])
         );
         assert_eq!(highlights(&sros, "[/]"), pairs(&[]));
+    }
+
+    #[test]
+    fn builtin_profiles_highlight_the_bgp_summary_state_column_and_the_md_cli_prompt() {
+        let sros = nokia_sros();
+        assert_eq!(
+            highlights(&sros, "Def. Inst       65001       0    0 0104d05h  Active"),
+            pairs(&[("bgp-summary-active", "Active")])
+        );
+        assert_eq!(
+            highlights(
+                &sros,
+                "Def. Inst       65001     120    0 00h12m30s 10/10/5"
+            ),
+            pairs(&[("port", "10/10/5"), ("bgp-summary-established", "10/10/5")])
+        );
+        assert_eq!(highlights(&sros, "Active Routes: 12"), pairs(&[]));
+        assert_eq!(
+            highlights(&sros, "MINOR: CLI #2069: Invalid token 'foo'"),
+            pairs(&[
+                ("severity-minor", "MINOR"),
+                ("cli-error-line", "MINOR: CLI #2069: Invalid token 'foo'")
+            ])
+        );
+        assert_eq!(
+            highlights(&sros, "A:admin@r135# show router bgp summary all"),
+            pairs(&[("mdcli-prompt", "A:admin@r135#")])
+        );
+        assert_eq!(
+            highlights(&sros, "*(pr)[/]"),
+            pairs(&[("mdcli-uncommitted", "*"), ("mdcli-config-mode", "*(pr)")])
+        );
+        assert_eq!(
+            highlights(
+                &sros,
+                "INFO: CLI #2070: Entering private configuration mode"
+            ),
+            pairs(&[
+                ("severity-info", "INFO"),
+                (
+                    "cli-info-line",
+                    "INFO: CLI #2070: Entering private configuration mode"
+                )
+            ])
+        );
     }
 
     #[test]

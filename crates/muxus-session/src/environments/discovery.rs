@@ -148,9 +148,14 @@ pub async fn discover_environments(runner: &ProbeRunner) -> Result<DiscoveryResu
     }
 
     // Containerlab labels its nodes; their management addresses need one inspect.
+    let is_node = |c: &&ContainerInfo| {
+        c.containerlab
+            .as_ref()
+            .is_some_and(|labels| labels.internal != Some(true))
+    };
     let lab_runtimes: Vec<&(ContainerRuntime, Vec<ContainerInfo>)> = runtimes
         .iter()
-        .filter(|(_, containers)| containers.iter().any(|c| c.containerlab.is_some()))
+        .filter(|(_, containers)| containers.iter().any(|c| is_node(&c)))
         .collect();
     if !lab_runtimes.is_empty() {
         let probes = lab_runtimes
@@ -165,7 +170,7 @@ pub async fn discover_environments(runner: &ProbeRunner) -> Result<DiscoveryResu
                 argv.extend(
                     containers
                         .iter()
-                        .filter(|c| c.containerlab.is_some())
+                        .filter(is_node)
                         .take(MAX_INSPECTED)
                         .map(|c| c.name.clone()),
                 );

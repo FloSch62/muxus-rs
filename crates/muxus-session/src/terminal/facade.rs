@@ -11,6 +11,7 @@ use muxus_core::protocol::{TerminalClientMessage, TerminalServerMessage};
 use tokio::runtime::Handle;
 
 use super::{SessionEvent, SessionHandle, SessionInput};
+use crate::logging::SessionRecorder;
 
 /// Control messages a newly attached window receives again (latest of each, in this order).
 pub const REPLAYED_CONTROL_OPS: [&str; 9] = [
@@ -88,6 +89,8 @@ pub(crate) struct Facade {
     input: async_channel::Sender<(u64, SessionInput)>,
     registry: Weak<RegistryInner>,
     paused: AtomicBool,
+    /// The session's recorder, whose history writer also holds the transport back.
+    recorder: Mutex<Option<SessionRecorder>>,
 }
 
 impl Facade {
@@ -113,6 +116,7 @@ impl Facade {
             input: input_tx,
             registry: Arc::downgrade(&registry.inner),
             paused: AtomicBool::new(false),
+            recorder: Mutex::new(None),
         });
         let handle = facade.new_attachment(&mut facade.state());
         let pump = facade.clone();
@@ -158,6 +162,23 @@ impl Facade {
             return;
         }
         state.close_listeners.push(Box::new(listener));
+    }
+
+    /// Hold the transport back while this recorder's history writer is behind as well.
+    pub fn set_recorder(&self, recorder: SessionRecorder) {
+        *self
+            .recorder
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(recorder);
+    }
+
+    fn history_behind(&self) -> bool {
+        let recorder = self
+            .recorder
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        recorder.is_some_and(|recorder| recorder.history_behind())
     }
 
     pub fn is_closed(&self) -> bool {
@@ -266,16 +287,19 @@ impl Facade {
             + state.buffered_bytes
     }
 
-    /// Flow control: a runaway `cat hugefile` must not balloon the window's queue. Called after
-    /// each chunk of output; returns once the transport may be read again.
+    /// Flow control: a runaway `cat hugefile` must neither balloon the window's queue nor
+    /// outrun session history. Called after each chunk of output; returns once the transport
+    /// may be read again.
     pub async fn wait_for_room(&self) {
         if !self.paused.load(Ordering::SeqCst) {
-            if self.pending_output() <= BACKPRESSURE_HIGH {
+            if self.pending_output() <= BACKPRESSURE_HIGH && !self.history_behind() {
                 return;
             }
             self.paused.store(true, Ordering::SeqCst);
         }
-        while !self.is_closed() && self.pending_output() >= BACKPRESSURE_HIGH / 2 {
+        while !self.is_closed()
+            && (self.pending_output() >= BACKPRESSURE_HIGH / 2 || self.history_behind())
+        {
             tokio::time::sleep(BACKPRESSURE_POLL).await;
         }
         self.paused.store(false, Ordering::SeqCst);
@@ -388,16 +412,22 @@ impl Facade {
             }
             state.transfer_buffer.clear();
             state.buffered_bytes = 0;
+            // Whoever sees `Closed` may look the session up right away: it must be gone.
+            if let Some(registry) = self.registry.upgrade() {
+                registry.remove(&self.terminal_id);
+            }
             if let Some(current) = state.current.take() {
                 let _ = current.events.try_send(SessionEvent::Closed { reason });
             }
             state.listener = None;
             std::mem::take(&mut state.close_listeners)
         };
+        // The recorder's state listener holds this facade.
+        self.recorder
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
         self.input.close();
-        if let Some(registry) = self.registry.upgrade() {
-            registry.remove(&self.terminal_id);
-        }
         for listener in listeners {
             listener();
         }
@@ -447,5 +477,239 @@ impl SessionRegistry {
         for facade in sessions {
             facade.close();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! The session history half of `tests/unit/server/terminal-socket-flood.test.ts`. Every
+    //! transport (local shell, SSH, Telnet, serial) waits on [`Facade::wait_for_room`] after
+    //! each chunk, so the pause is tested here once, with the output the transport would pass.
+
+    use std::path::PathBuf;
+    use std::sync::atomic::AtomicU64;
+
+    use muxus_core::api::{
+        SessionEndStatus, SessionLogCreateInput, SessionLogFileSettings, SessionLoggingPolicy,
+    };
+    use muxus_core::protocol::ProfileKind;
+
+    use super::*;
+    use crate::logging::SystemClock;
+    use crate::logging::recorder::{
+        FailureSubscription, HistoryEvent, HistorySink, PartLimits, RecorderConfig,
+        SessionIdentity, SessionLoggingState,
+    };
+
+    const MIB: u64 = 1024 * 1024;
+
+    /// Session history whose writer keeps what it is given until `drain`, in an 8 MiB queue
+    /// like the store's.
+    #[derive(Default)]
+    struct SlowHistory {
+        queued: AtomicU64,
+        stalled: AtomicBool,
+        finished: Mutex<Vec<(String, SessionEndStatus)>>,
+    }
+
+    impl SlowHistory {
+        fn drain(&self) {
+            self.queued.store(0, Ordering::SeqCst);
+        }
+
+        fn finished(&self) -> Vec<(String, SessionEndStatus)> {
+            self.finished.lock().unwrap().clone()
+        }
+    }
+
+    impl HistorySink for SlowHistory {
+        fn begin_session(&self, _input: SessionLogCreateInput, _limits: PartLimits) -> String {
+            "session-1".into()
+        }
+
+        fn append(
+            &self,
+            _session_id: &str,
+            events: Vec<HistoryEvent>,
+            _limits: PartLimits,
+        ) -> bool {
+            let bytes: u64 = events.iter().map(|event| event.raw.len() as u64).sum();
+            self.queued
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |queued| {
+                    (queued + bytes <= 8 * MIB).then_some(queued + bytes)
+                })
+                .is_ok()
+        }
+
+        fn set_session_state(&self, _session_id: &str, _paused: bool, _capture_input: bool) {}
+
+        fn set_session_title(&self, _session_id: &str, _title: &str) {}
+
+        fn finish_session(&self, session_id: &str, status: SessionEndStatus, _ended_at: &str) {
+            self.finished
+                .lock()
+                .unwrap()
+                .push((session_id.to_string(), status));
+        }
+
+        fn behind(&self) -> bool {
+            self.queued.load(Ordering::SeqCst) > 4 * MIB
+        }
+
+        fn stalled_for(&self, _duration: Duration) -> bool {
+            self.stalled.load(Ordering::SeqCst)
+        }
+
+        fn on_session_failure(
+            &self,
+            _session_id: &str,
+            _listener: Box<dyn Fn(String) + Send + Sync>,
+        ) -> FailureSubscription {
+            FailureSubscription::none()
+        }
+    }
+
+    struct Terminal {
+        facade: Arc<Facade>,
+        recorder: SessionRecorder,
+        states: Arc<Mutex<Vec<SessionLoggingState>>>,
+        _handle: SessionHandle,
+        _registry: SessionRegistry,
+    }
+
+    /// A recording terminal, wired as `run.rs` wires one.
+    fn recording_terminal(history: &Arc<SlowHistory>) -> Terminal {
+        let registry = SessionRegistry::default();
+        let (facade, handle) = Facade::new(
+            "terminal-1".into(),
+            Duration::ZERO,
+            Handle::current(),
+            &registry,
+        );
+        let recorder = SessionRecorder::start(RecorderConfig {
+            history: history.clone(),
+            policy: SessionLoggingPolicy {
+                profile_key: "*".into(),
+                enabled: true,
+                capture_input: false,
+                max_part_bytes: 64 * MIB,
+                max_parts: 10,
+                log_to_file: false,
+                overridden: false,
+            },
+            file_settings: Arc::new(|| SessionLogFileSettings {
+                directory: Some("/nonexistent/muxus-test".into()),
+                filename_pattern: "{host}.log".into(),
+                timestamps: false,
+            }),
+            home: PathBuf::from("/nonexistent/home"),
+            identity: SessionIdentity {
+                profile_key: "local".into(),
+                host: "Local shell".into(),
+                kind: ProfileKind::Local,
+            },
+            title: None,
+            clock: Arc::new(SystemClock),
+        });
+        let states: Arc<Mutex<Vec<SessionLoggingState>>> = Arc::default();
+        let sink = states.clone();
+        recorder.on_state_change(move |state| sink.lock().unwrap().push(state));
+        facade.set_recorder(recorder.clone());
+        Terminal {
+            facade,
+            recorder,
+            states,
+            _handle: handle,
+            _registry: registry,
+        }
+    }
+
+    /// Whether the transport may read on within a moment.
+    async fn reads_on(facade: &Facade) -> bool {
+        tokio::time::timeout(Duration::from_millis(20), facade.wait_for_room())
+            .await
+            .is_ok()
+    }
+
+    /// 64 KiB at a time, until the transport is held back or 16 MiB went out. Returns
+    /// whether it was held back.
+    async fn flood(terminal: &Terminal) -> bool {
+        let chunk = vec![b'x'; 64 * 1024];
+        for _ in 0..256 {
+            terminal.recorder.output(&chunk);
+            if !reads_on(&terminal.facade).await {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[tokio::test]
+    async fn pauses_the_transport_until_history_has_written_its_output_instead_of_suspending() {
+        let history = Arc::new(SlowHistory::default());
+        let terminal = recording_terminal(&history);
+
+        assert!(flood(&terminal).await);
+        assert!(history.finished().is_empty());
+        assert!(terminal.recorder.state().enabled);
+
+        let facade = terminal.facade.clone();
+        let waiting = tokio::spawn(async move { facade.wait_for_room().await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!waiting.is_finished());
+        history.drain();
+        tokio::time::timeout(Duration::from_secs(1), waiting)
+            .await
+            .expect("the transport reads on once history caught up")
+            .unwrap();
+        assert!(terminal.recorder.state().enabled);
+        terminal.facade.close();
+    }
+
+    #[tokio::test]
+    async fn suspends_history_and_lets_the_transport_go_on_when_the_writer_stops_answering() {
+        let history = Arc::new(SlowHistory::default());
+        let terminal = recording_terminal(&history);
+        assert!(flood(&terminal).await);
+
+        let facade = terminal.facade.clone();
+        let waiting = tokio::spawn(async move { facade.wait_for_room().await });
+        history.stalled.store(true, Ordering::SeqCst);
+        tokio::time::timeout(Duration::from_secs(1), waiting)
+            .await
+            .expect("the transport reads on once history is suspended")
+            .unwrap();
+
+        assert_eq!(
+            history.finished(),
+            vec![("session-1".to_string(), SessionEndStatus::Failed)]
+        );
+        let message = "Session logging suspended: the history writer stopped responding.";
+        assert_eq!(terminal.recorder.state().warning.as_deref(), Some(message));
+        assert!(
+            terminal
+                .states
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|state| !state.enabled && state.warning.as_deref() == Some(message))
+        );
+        terminal.facade.close();
+    }
+
+    #[tokio::test]
+    async fn keeps_recording_while_a_slow_write_holds_no_terminal_back() {
+        let history = Arc::new(SlowHistory::default());
+        history.stalled.store(true, Ordering::SeqCst);
+        let terminal = recording_terminal(&history);
+
+        terminal.recorder.output(b"$ ");
+        assert!(reads_on(&terminal.facade).await);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(reads_on(&terminal.facade).await);
+
+        assert!(history.finished().is_empty());
+        assert!(terminal.recorder.state().enabled);
+        terminal.facade.close();
     }
 }

@@ -402,6 +402,7 @@ async fn vault_secrets_are_typed_into_live_sessions_without_reaching_the_logs() 
 #[tokio::test]
 async fn session_logging_records_the_session_into_history() {
     let sandbox = start().await;
+    sandbox.without_free_space_reserve().await;
     let console = Console::start().await;
     let handle = sandbox.backend.open_session(connect(console.profile()));
     events_until(&handle, is_ready).await;
@@ -630,6 +631,7 @@ async fn an_ssh_session_signs_in_exchanges_bytes_and_reports_its_exit() {
         404
     );
 
+    // The window offers no BREAK for SSH; a request that arrives anyway gets an answer.
     handle.send(TerminalClientMessage::SendBreak);
     let answer = events_until(&handle, |event| {
         matches!(
@@ -642,9 +644,7 @@ async fn an_ssh_session_signs_in_exchanges_bytes_and_reports_its_exit() {
         message(answer.last().unwrap()),
         Some(&TerminalServerMessage::BreakResult {
             ok: false,
-            message: Some(
-                "Could not send BREAK: the SSH engine cannot send BREAK requests yet".into()
-            )
+            message: Some("BREAK is not available over SSH.".into())
         })
     );
 

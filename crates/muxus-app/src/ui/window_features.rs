@@ -30,9 +30,10 @@ use muxus_app::features::vault::startup_unlock::{
     VaultStartupEvent, VaultStartupUnlock, vault_startup_unlock,
 };
 use muxus_app::features::workspaces::layout::{layout_from_core, window_snapshot};
+use muxus_app::features::workspaces::sync::workspace_bus;
 use muxus_app::features::workspaces::{
-    WorkspaceBus, WorkspaceDialogContext, WorkspaceDialogEvent, WorkspaceInitialSelection,
-    WorkspaceLayoutHost, Workspaces, open_workspaces,
+    WorkspaceDialogContext, WorkspaceDialogEvent, WorkspaceInitialSelection, WorkspaceLayoutHost,
+    Workspaces, open_workspaces,
 };
 use muxus_app::session::LinkInput;
 use muxus_app::state::tabs::{TabStatus, TabsState};
@@ -40,26 +41,12 @@ use muxus_app::state::workspace_layout::{PaneNode, RestoreWorkspaceOptions};
 use muxus_core::api::{WorkspaceLayoutV1, WorkspaceMultiExecGroup};
 use muxus_store::prefs::state::CommandBarPosition;
 use muxus_ui::gpui_kit::{
-    AnyElement, App, AppContext, Context, Entity, Global, IntoElement, Pixels, Point, Subscription,
-    Task, WeakEntity, Window,
+    AnyElement, App, AppContext, Context, Entity, IntoElement, Pixels, Point, Subscription, Task,
+    WeakEntity, Window,
 };
 use muxus_ui::theme::Status;
 
 use crate::ui::shell::AppShell;
-
-/// One bus for every window of the process (`BroadcastChannel('muxus-workspaces-v1')`).
-struct GlobalWorkspaceBus(WorkspaceBus);
-
-impl Global for GlobalWorkspaceBus {}
-
-fn workspace_bus(cx: &mut App) -> WorkspaceBus {
-    if let Some(bus) = cx.try_global::<GlobalWorkspaceBus>() {
-        return bus.0.clone();
-    }
-    let bus = WorkspaceBus::default();
-    cx.set_global(GlobalWorkspaceBus(bus.clone()));
-    bus
-}
 
 /// What the workspace runtime reads of the window, kept current by the window itself so the
 /// runtime never has to read the shell while the shell is being updated.
@@ -140,7 +127,6 @@ pub struct WindowFeatures {
     pub action_bar: Option<Entity<ActionBar>>,
     pub multi_exec_control: Option<Entity<MultiExecControl>>,
     pub forwarding: Option<Entity<ForwardingPanel>>,
-    pub forwarding_open: bool,
     pub dialog_host: Option<Entity<DialogHost>>,
     pub update_notice: Option<Entity<UpdateNotification>>,
     pub secret_sender: Option<Entity<SecretSender>>,
@@ -164,7 +150,6 @@ impl Default for WindowFeatures {
             action_bar: None,
             multi_exec_control: None,
             forwarding: None,
-            forwarding_open: false,
             dialog_host: None,
             update_notice: None,
             secret_sender: None,
@@ -186,10 +171,17 @@ impl AppShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Multi-execution needs no backend: the demo window has it as well.
+        let control = multi_exec_control(self.multi_exec.clone(), window, cx);
+        let mut subscriptions = vec![cx.observe(&self.multi_exec, |this, _, cx| {
+            this.publish_layout(cx);
+            cx.notify();
+        })];
+        self.features.multi_exec_control = Some(control);
         let Some(backend) = self.data.backend() else {
+            self.features._subscriptions = subscriptions;
             return;
         };
-        let mut subscriptions = Vec::new();
         self.watch_forwards(backend.clone(), cx);
 
         // Command buttons, the bar and mirrored input.
@@ -202,14 +194,8 @@ impl AppShell {
                 ActionBarEvent::ManageCommands => this.open_command_buttons(window, cx),
             },
         ));
-        let control = multi_exec_control(self.multi_exec.clone(), window, cx);
-        subscriptions.push(cx.observe(&self.multi_exec, |this, _, cx| {
-            this.publish_layout(cx);
-            cx.notify();
-        }));
         self.features.command_buttons = Some(model);
         self.features.action_bar = Some(bar);
-        self.features.multi_exec_control = Some(control);
 
         // The window's own question host (SFTP and local-copy questions, update restarts).
         let host = cx.new(|_| DialogHost::new());
@@ -631,19 +617,26 @@ impl AppShell {
         view.read(cx).cursor_anchor()
     }
 
-    /// The forwarding panel beside the canvas.
+    /// `setForwardingOpen`: the forwarding view of the sidebar.
     pub fn set_forwarding_open(&mut self, open: bool, cx: &mut Context<Self>) {
-        self.features.forwarding_open = open;
-        if open && self.features.forwarding.is_none() {
-            let Some(backend) = self.data.backend() else {
-                return;
-            };
+        self.change_sidebar(
+            |views, collapsed| views.set_forwarding_open(collapsed, open),
+            cx,
+        );
+    }
+
+    /// The forwarding panel, made on first use (`None` without the backend).
+    pub fn ensure_forwarding_panel(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<ForwardingPanel>> {
+        if self.features.forwarding.is_none() {
+            let backend = self.data.backend()?;
             let panel = forwarding_panel(backend, cx);
             let subscription =
                 cx.subscribe(
                     &panel,
                     |this, _, event: &ForwardingPanelEvent, cx| match event {
-                        ForwardingPanelEvent::Close => this.set_forwarding_open(false, cx),
                         ForwardingPanelEvent::Prompt { prompt, reply } => {
                             use muxus_app::features::forwarding::start::DialPrompt;
                             let prompt = match prompt.clone() {
@@ -668,7 +661,7 @@ impl AppShell {
             self.features._subscriptions.push(subscription);
             self.features.forwarding = Some(panel);
         }
-        cx.notify();
+        self.features.forwarding.clone()
     }
 
     /// Forwards changed elsewhere (a tunnel started from the launcher).
