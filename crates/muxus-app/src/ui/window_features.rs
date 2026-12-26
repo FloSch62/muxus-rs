@@ -153,6 +153,8 @@ pub struct WindowFeatures {
     pub background_transfers: Option<Entity<BackgroundTransferProgress>>,
     /// The vault's startup question is on screen: it has the keyboard.
     pub vault_blocking: bool,
+    /// Where the window stands with its unsaved files while it closes (`ui::closing`).
+    pub leaving: crate::ui::closing::Leaving,
     /// The window's script job (`ui::scripts`), made on first use.
     pub scripts: Option<(
         Entity<muxus_app::features::scripts::ScriptJobs>,
@@ -177,6 +179,7 @@ impl Default for WindowFeatures {
             vault_unlock: None,
             background_transfers: None,
             vault_blocking: false,
+            leaving: Default::default(),
             scripts: None,
             _subscriptions: Vec::new(),
             _tasks: Vec::new(),
@@ -313,10 +316,14 @@ impl AppShell {
                 workspaces.update(cx, |workspaces, _| workspaces.window_focused());
             }
         }));
-        // Closing the window saves its layout and its terminals' output first.
+        // Closing the window asks about its unsaved files, then saves its layout and its
+        // terminals' output.
         let closing = cx.entity().downgrade();
-        muxus_ui::widgets::window_frame::on_close_request(window, cx, move |_, cx| {
+        muxus_ui::widgets::window_frame::on_close_request(window, cx, move |window, cx| {
             if let Some(shell) = closing.upgrade() {
+                if !shell.update(cx, |shell, cx| shell.close_when_settled(window, cx)) {
+                    return false;
+                }
                 shell.update(cx, |shell, cx| shell.flush_snapshots(cx));
                 let workspaces = shell.read(cx).workspaces.clone();
                 if let Some(workspaces) = workspaces {

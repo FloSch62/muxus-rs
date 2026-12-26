@@ -7,7 +7,8 @@
 use std::rc::Rc;
 
 use muxus_app::features::sftp::editor::registry::{
-    ClosingContext, HostQuestions, confirm_discard_remote_editors,
+    ClosingContext, HostQuestions, confirm_discard_all_remote_editors,
+    confirm_discard_remote_editors, has_unsaved_files,
 };
 use muxus_app::state::session_actions::{
     CLOSE_PANE_TITLE, DontAskAgain, Question, close_tabs_title, ending_live_sessions,
@@ -15,12 +16,76 @@ use muxus_app::state::session_actions::{
 };
 use muxus_app::state::tab_titles::tab_title;
 use muxus_app::state::tabs::is_remote_session_tab;
-use muxus_ui::gpui_kit::{AppContext, Context, Entity, Window};
+use muxus_ui::gpui_kit::{AppContext, Context, Entity, Task, Window};
+use muxus_ui::widgets::window_frame::request_close;
 
 use crate::ui::confirm::{ConfirmAction, ConfirmDialog, ConfirmEvent, ConfirmRequest};
 use crate::ui::shell::AppShell;
 
+/// Where a window stands with its unsaved files while it closes (`UnsavedFiles` of
+/// `electron/src/unsaved-files.ts`, for one window).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Leaving {
+    /// Nothing was asked.
+    #[default]
+    No,
+    /// The question is open.
+    Asking,
+    /// Asked, and the window may close (`released`).
+    Released,
+}
+
 impl AppShell {
+    /// `UnsavedFiles.mayLeave`: whether the text in this window may go with it, which the
+    /// person is asked where there is any that is not saved (the window comes forward for
+    /// it). What would take every window away (quit, a restart to update) awaits this for
+    /// each window, and the first to stay keeps them all.
+    pub fn may_leave(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Task<bool> {
+        let key = window.window_handle().window_id().as_u64();
+        if !has_unsaved_files(Some(key)) {
+            return Task::ready(true);
+        }
+        let Some(context) = self.closing_context(cx) else {
+            return Task::ready(true);
+        };
+        window.activate_window();
+        cx.spawn_in(window, async move |_, _| {
+            confirm_discard_all_remote_editors(Some(key), context).await
+        })
+    }
+
+    /// `UnsavedFiles.closeWhenSettled`, from the window's close: true lets it close now.
+    /// A window that holds unsaved files stays and asks, and closes once it may go.
+    pub fn close_when_settled(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let key = window.window_handle().window_id().as_u64();
+        match self.features.leaving {
+            Leaving::Released => return true,
+            Leaving::Asking => {
+                window.activate_window();
+                return false;
+            }
+            Leaving::No if !has_unsaved_files(Some(key)) => return true,
+            Leaving::No => {}
+        }
+        self.features.leaving = Leaving::Asking;
+        let leave = self.may_leave(window, cx);
+        cx.spawn_in(window, async move |this, cx| {
+            let leave = leave.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.features.leaving = if leave {
+                    Leaving::Released
+                } else {
+                    Leaving::No
+                };
+                if leave {
+                    request_close(window, cx);
+                }
+            });
+        })
+        .detach();
+        false
+    }
+
     /// `confirmEndingLiveSessions`: what closing `targets` asks under the preferences as they
     /// are now. `None` where nothing live ends, or the question was switched off.
     fn ending_live_sessions(&self, targets: &[String], title: &str) -> Option<Question> {
