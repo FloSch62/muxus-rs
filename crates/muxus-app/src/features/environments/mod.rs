@@ -20,6 +20,7 @@ pub mod hosts;
 pub mod hub;
 pub mod kubernetes;
 pub mod launcher;
+pub mod listening_ports;
 pub mod logos;
 pub mod model;
 pub mod panel;
@@ -28,6 +29,7 @@ pub mod sessions;
 pub mod topology;
 pub mod tree;
 pub mod viewer;
+pub mod workload_groups;
 
 use muxus_ui::gpui_kit::{
     AnyElement, App, ClickEvent, ElementId, InteractiveElement, IntoElement, ParentElement,

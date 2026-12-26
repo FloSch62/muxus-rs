@@ -6,7 +6,8 @@
 use std::collections::HashMap;
 
 use muxus_core::environments::{
-    ContainerInfo, ContainerRuntime, EnvironmentProblem, HostEnvironment, KubernetesPod,
+    ContainerInfo, ContainerRuntime, EnvironmentProblem, EnvironmentProvider, HostEnvironment,
+    KubernetesPod,
 };
 
 use crate::hosts::managed::{ManagedHost, editable_managed_host_for_profile};
@@ -29,6 +30,11 @@ pub struct EnvironmentHost {
     pub discover: Option<bool>,
     /// It connects with the computer's `ssh` program, so no feature can dial it or jump through it.
     pub system_open_ssh: Option<bool>,
+    /// The icon chosen for the host, by its id; its kind's icon when none was.
+    pub icon: Option<String>,
+    /// A WSL distribution: what it runs is read through `wsl.exe`, and sessions into it
+    /// start there. It has no `profile`.
+    pub wsl: Option<String>,
 }
 
 impl EnvironmentHost {
@@ -43,6 +49,17 @@ impl EnvironmentHost {
 
     pub fn is_local(&self) -> bool {
         self.profile.is_none()
+    }
+
+    /// A WSL distribution as a place workloads run (`wslEnvironmentHost`). The hosts
+    /// feature lists the distributions; this is what it hands the hub for one that runs.
+    pub fn wsl(distribution: &str) -> Self {
+        Self {
+            key: format!("wsl:{}", distribution.to_lowercase()),
+            label: distribution.to_string(),
+            wsl: Some(distribution.to_string()),
+            ..Self::default()
+        }
     }
 
     pub fn uses_system_open_ssh(&self) -> bool {
@@ -189,6 +206,8 @@ pub fn environment_host_for_managed(host: &ManagedHost) -> Option<EnvironmentHos
                 .as_ref()
                 .and_then(|m| m.discover_environments),
             system_open_ssh: entry.metadata.as_ref().and_then(|m| m.system_open_ssh),
+            icon: entry.metadata.as_ref().and_then(|m| m.icon.clone()),
+            wsl: None,
         }),
         ManagedHost::Profile(entry) => {
             let SavedHostSessionProfile::Ssh(profile) = &entry.profile else {
@@ -204,6 +223,8 @@ pub fn environment_host_for_managed(host: &ManagedHost) -> Option<EnvironmentHos
                 color: entry.metadata.color.clone(),
                 discover: entry.metadata.discover_environments,
                 system_open_ssh: entry.metadata.system_open_ssh,
+                icon: entry.metadata.icon.clone(),
+                wsl: None,
             })
         }
     }
@@ -367,6 +388,19 @@ impl EnvironmentKind {
             EnvironmentKind::Libvirt => "LIBVIRT",
             EnvironmentKind::Rex => "REX",
             EnvironmentKind::Tmux => "TMUX",
+        }
+    }
+
+    /// The kind a tool that did not answer belongs to.
+    pub fn provider(provider: EnvironmentProvider) -> Self {
+        match provider {
+            EnvironmentProvider::Docker => EnvironmentKind::Docker,
+            EnvironmentProvider::Podman => EnvironmentKind::Podman,
+            EnvironmentProvider::Kubernetes => EnvironmentKind::Kubernetes,
+            EnvironmentProvider::Proxmox => EnvironmentKind::Proxmox,
+            EnvironmentProvider::Libvirt => EnvironmentKind::Libvirt,
+            EnvironmentProvider::Rex => EnvironmentKind::Rex,
+            EnvironmentProvider::Tmux => EnvironmentKind::Tmux,
         }
     }
 
