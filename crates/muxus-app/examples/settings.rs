@@ -318,76 +318,88 @@ fn main() {
                 cx,
             );
             SettingsPrefs::init(backend.clone(), prefs.clone(), cx);
-            let Some((handle, view)) =
-                open_settings_window(Some(SettingsTarget::section(section)), cx)
+            let Some(opening) = open_settings_window(Some(SettingsTarget::section(section)), cx)
             else {
                 eprintln!("the settings window did not open");
                 cx.quit();
                 return;
             };
-            // The demo sandbox shows the Windows app's built-in X server.
-            view.update(cx, |view: &mut SettingsWindow, cx| {
-                view.pin_x11_status(X11Status {
-                    enabled: true,
-                    forward_by_default: true,
-                    clipboard: false,
-                    source: X11Source::Bundled,
-                    display: None,
-                    defaults: X11Defaults {
-                        enabled: true,
-                        forward_by_default: true,
-                    },
-                });
-                cx.notify();
-            });
-            let _ = handle.update(cx, |_, window, cx| {
-                if fullscreen {
-                    window.toggle_fullscreen();
-                }
-                if shortcuts {
-                    view.update(cx, |view, cx| view.open_shortcuts(window, cx));
-                }
-            });
-            if let Some(dialog) = password_managers.clone().filter(|dialog| dialog != "1") {
-                // Once the list of managers is in: the dialogs start from it.
-                let view = view.downgrade();
-                let backend = backend.clone();
-                cx.spawn(async move |cx| {
-                    let Ok(listed) = backend.password_managers_list().await else {
-                        return;
-                    };
-                    cx.background_executor()
-                        .timer(Duration::from_millis(800))
-                        .await;
-                    let database = listed.sources.into_iter().find(|source| {
-                        source.kind == muxus_core::api::PasswordManagerKind::Keepass
-                    });
-                    let _ = handle.update(cx, |_, window, cx| {
-                        let _ = view.update(cx, |view, cx| match (dialog.as_str(), database) {
-                            ("edit", Some(database)) => {
-                                view.open_password_manager(Some(database), window, cx)
-                            }
-                            ("unlock", Some(database)) => {
-                                view.open_password_manager_unlock(database, window, cx)
-                            }
-                            _ => view.open_password_manager(None, window, cx),
+            let backend = backend.clone();
+            let password_managers = password_managers.clone();
+            cx.spawn(async move |cx| {
+                let Some((handle, view)) = opening.await else {
+                    eprintln!("the settings window did not open");
+                    cx.update(|cx| cx.quit());
+                    return;
+                };
+                cx.update(|cx| {
+                    // The demo sandbox shows the Windows app's built-in X server.
+                    view.update(cx, |view: &mut SettingsWindow, cx| {
+                        view.pin_x11_status(X11Status {
+                            enabled: true,
+                            forward_by_default: true,
+                            clipboard: false,
+                            source: X11Source::Bundled,
+                            display: None,
+                            defaults: X11Defaults {
+                                enabled: true,
+                                forward_by_default: true,
+                            },
                         });
-                    });
-                })
-                .detach();
-            }
-            if scroll > 0. {
-                let view = view.downgrade();
-                cx.spawn(async move |cx| {
-                    cx.background_executor()
-                        .timer(Duration::from_millis(1500))
-                        .await;
-                    let _ = view.update(cx, |view, cx| {
-                        view.scroll.set_offset(point(px(0.), px(-scroll)));
                         cx.notify();
                     });
-                })
-                .detach();
-            }
+                    let _ = handle.update(cx, |_, window, cx| {
+                        if fullscreen {
+                            window.toggle_fullscreen();
+                        }
+                        if shortcuts {
+                            view.update(cx, |view, cx| view.open_shortcuts(window, cx));
+                        }
+                    });
+                    if let Some(dialog) = password_managers.clone().filter(|dialog| dialog != "1") {
+                        // Once the list of managers is in: the dialogs start from it.
+                        let view = view.downgrade();
+                        let backend = backend.clone();
+                        cx.spawn(async move |cx| {
+                            let Ok(listed) = backend.password_managers_list().await else {
+                                return;
+                            };
+                            cx.background_executor()
+                                .timer(Duration::from_millis(800))
+                                .await;
+                            let database = listed.sources.into_iter().find(|source| {
+                                source.kind == muxus_core::api::PasswordManagerKind::Keepass
+                            });
+                            let _ = handle.update(cx, |_, window, cx| {
+                                let _ =
+                                    view.update(cx, |view, cx| match (dialog.as_str(), database) {
+                                        ("edit", Some(database)) => {
+                                            view.open_password_manager(Some(database), window, cx)
+                                        }
+                                        ("unlock", Some(database)) => {
+                                            view.open_password_manager_unlock(database, window, cx)
+                                        }
+                                        _ => view.open_password_manager(None, window, cx),
+                                    });
+                            });
+                        })
+                        .detach();
+                    }
+                    if scroll > 0. {
+                        let view = view.downgrade();
+                        cx.spawn(async move |cx| {
+                            cx.background_executor()
+                                .timer(Duration::from_millis(1500))
+                                .await;
+                            let _ = view.update(cx, |view, cx| {
+                                view.scroll.set_offset(point(px(0.), px(-scroll)));
+                                cx.notify();
+                            });
+                        })
+                        .detach();
+                    }
+                });
+            })
+            .detach();
         });
 }

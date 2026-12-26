@@ -339,8 +339,7 @@ pub fn run_demo(env: &DemoEnv, build: impl Fn(&mut Window, &mut App) -> AnyView 
         .run(move |cx| {
             muxus_ui::init(if dark { Mode::Dark } else { Mode::Light }, cx);
             crate::features::settings::SettingsPrefs::init(backend.clone(), prefs.clone(), cx);
-            let build = &build;
-            let handle =
+            let opening =
                 muxus_ui::gpui_kit::open_window(WindowOptions::default(), cx, move |window, cx| {
                     if fullscreen {
                         window.toggle_fullscreen();
@@ -348,9 +347,12 @@ pub fn run_demo(env: &DemoEnv, build: impl Fn(&mut Window, &mut App) -> AnyView 
                     let content = build(window, cx);
                     cx.new(|_| DemoScene { content })
                 });
-            if handle.is_err() {
-                eprintln!("the window did not open");
-                cx.quit();
-            }
+            cx.spawn(async move |cx| {
+                if opening.await.is_err() {
+                    eprintln!("the window did not open");
+                    cx.update(|cx| cx.quit());
+                }
+            })
+            .detach();
         });
 }

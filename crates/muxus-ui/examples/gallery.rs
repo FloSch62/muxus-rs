@@ -187,7 +187,7 @@ fn main() {
         .with_assets(muxus_ui::assets::Assets)
         .run(move |cx| {
             muxus_ui::init(mode, cx);
-            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+            let opening = gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
                 window.toggle_fullscreen();
                 let search =
                     cx.new(|cx| InputState::new(window, cx).placeholder("Search or user@host ⏎"));
@@ -204,7 +204,7 @@ fn main() {
                     hosts,
                     picked,
                 })
-            })
-            .expect("open window");
+            });
+            muxus_ui::widgets::window_frame::open_or_quit(opening, cx);
         });
 }

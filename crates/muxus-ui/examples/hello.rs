@@ -20,7 +20,8 @@ impl Render for Hello {
 fn main() {
     gpui_kit::application().run(|cx| {
         gpui_kit::init(cx);
-        gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| cx.new(|_| Hello))
-            .expect("open window");
+        let opening =
+            gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| cx.new(|_| Hello));
+        muxus_ui::widgets::window_frame::open_or_quit(opening, cx);
     });
 }

@@ -15,8 +15,8 @@ use std::sync::Arc;
 use crate::zoom::{css, layout_px, px};
 use gpui_kit::{
     App, Bounds, Element, ElementId, Font, FontFeatures, FontStyle, FontWeight, GlobalElementId,
-    Hsla, InspectorElementId, IntoElement, LayoutId, LineLayout, Pixels, SharedString, Size, Style,
-    TextRun, Window, point, relative,
+    Hsla, InspectorElementId, LayoutId, LineLayout, Pixels, SharedString, Size, Style, TextRun,
+    Window, point, relative,
 };
 
 use crate::theme::fonts;
@@ -204,14 +204,6 @@ impl Shaped {
             .copied()
             .unwrap_or(self.layout.len);
         self.x_at(byte) + tracking * chars as f32
-    }
-}
-
-impl IntoElement for Label {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
     }
 }
 
@@ -475,14 +467,6 @@ fn wrap_text(
         .shape_text(text.clone(), px(size), &[run], width, None)
         .ok()
         .and_then(|mut lines| (!lines.is_empty()).then(|| lines.remove(0)))
-}
-
-impl IntoElement for Paragraph {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
 }
 
 impl Element for Paragraph {

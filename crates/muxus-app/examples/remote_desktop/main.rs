@@ -245,9 +245,6 @@ fn main() {
                     _events: events,
                 })
             });
-            if let Err(error) = opened {
-                eprintln!("could not open the window: {error}");
-                cx.quit();
-            }
+            muxus_ui::widgets::window_frame::open_or_quit(opened, cx);
         });
 }
