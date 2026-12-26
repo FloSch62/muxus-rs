@@ -17,7 +17,9 @@
 //!   `picker-locked`, `picker-empty` (no password manager connected); the kinds of a new
 //!   host: `new-telnet`, `new-serial`, `new-rdp`, `new-vnc`, `new-netconf`, `new-web`,
 //!   `new-muxus` (an SSH host saved in app data), `rex` (Rex / tmux, on a stand-in for the
-//!   Rex feature); `icon` (the icon picker open) and `discard` (the question Cancel asks)
+//!   Rex feature); `icon` (the icon picker open) and `discard` (the question Cancel asks);
+//!   `web-route` (a new web page through bastion, then web-02) and `picker-warnings` (a
+//!   password manager that could not read one of its vaults)
 //! - `MUXUS_EDITOR_SECTION=<id>` opens that section instead of the scene's own
 //! - `MUXUS_EDITOR_MENU=<key>` opens the list of that field
 //! - `MUXUS_EDITOR_SCROLL=<px>` scrolls the section down that far
@@ -171,6 +173,54 @@ async fn seed_password_manager(backend: &muxus_session::Backend, unlocked: bool)
     }
 }
 
+/// An SSH host of the demo's ssh_config as a gateway.
+fn gateway(alias: &str) -> muxus_core::protocol::SshGateway {
+    muxus_core::protocol::SshGateway {
+        target: alias.into(),
+        profile_id: None,
+    }
+}
+
+/// Only a Unix shell runs the stand-in.
+#[cfg(not(unix))]
+async fn seed_half_read_manager(_: &muxus_session::Backend, _: &std::path::Path) {}
+
+/// Connect a stand-in for the Proton Pass CLI with two vaults, one of which it cannot list.
+#[cfg(unix)]
+async fn seed_half_read_manager(backend: &muxus_session::Backend, scratch: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let program = scratch.join("pass-cli");
+    std::fs::write(
+        &program,
+        r#"#!/bin/sh
+case "$1" in
+  info) printf '{}'; exit 0 ;;
+  vault) printf '%s' '{"vaults":[{"name":"Personal","share_id":"ok"},{"name":"Shared","share_id":"broken"}]}'; exit 0 ;;
+esac
+for arg in "$@"; do
+  if [ "$arg" = "--share-id=ok" ]; then
+    printf '%s' '{"items":[{"id":"item1","content":{"title":"web1","content":{"Login":{"username":"deploy"}}}},{"id":"item2","content":{"title":"jump host","content":{"Login":{"username":"ops"}}}}]}'
+    exit 0
+  fi
+done
+printf 'error: the vault key could not be opened\n' >&2
+exit 1
+"#,
+    )
+    .expect("write the stand-in");
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755))
+        .expect("make the stand-in runnable");
+    backend
+        .create_password_manager(
+            serde_json::from_value(serde_json::json!({
+                "kind": "protonpass", "config": {"program": program.to_string_lossy()},
+            }))
+            .expect("a password manager"),
+        )
+        .await
+        .expect("connect the stand-in");
+}
+
 pub fn main() {
     let dark = std::env::var("MUXUS_THEME").as_deref() == Ok("dark");
     let scene = std::env::var("MUXUS_EDITOR_SCENE").unwrap_or_else(|_| "general".into());
@@ -202,6 +252,7 @@ pub fn main() {
                 seed_password_manager(&backend, false).await
             }
             "picker" => seed_password_manager(&backend, true).await,
+            "picker-warnings" => seed_half_read_manager(&backend, &scratch).await,
             _ => {}
         }
         (
@@ -236,9 +287,8 @@ pub fn main() {
         "route" => (HostEditorTarget::Edit(ssh("db-primary")), Section::Route),
         "forwards" => (HostEditorTarget::Edit(ssh("db-primary")), Section::Forwards),
         "advanced" => (HostEditorTarget::Edit(ssh("db-primary")), Section::Advanced),
-        "auth" | "auth-linked" | "picker" | "picker-locked" | "picker-empty" => {
-            (HostEditorTarget::Edit(ssh("db-primary")), Section::Auth)
-        }
+        "auth" | "auth-linked" | "picker" | "picker-locked" | "picker-empty"
+        | "picker-warnings" => (HostEditorTarget::Edit(ssh("db-primary")), Section::Auth),
         "rdp-logon" => (HostEditorTarget::Edit(profile("win-build")), Section::Logon),
         "appearance" => (
             HostEditorTarget::Edit(ssh("db-primary")),
@@ -299,6 +349,14 @@ pub fn main() {
             Section::General,
         ),
         "icon" => (HostEditorTarget::Edit(ssh("db-primary")), Section::General),
+        "web-route" => (
+            HostEditorTarget::New(NewHost {
+                kind: Some(SavedHostKind::Web),
+                prefill_gateway: Some(gateway("bastion")),
+                ..NewHost::default()
+            }),
+            Section::Route,
+        ),
         "new-gnmi" => (
             HostEditorTarget::New(NewHost {
                 kind: Some(SavedHostKind::Gnmi),
@@ -330,8 +388,9 @@ pub fn main() {
                     if fullscreen {
                         window.toggle_fullscreen();
                     }
+                    // A stand-in for the Rex feature, so a new host offers Rex / tmux.
+                    set_rex_hosts(std::rc::Rc::new(DemoRexHosts), cx);
                     let editor = if scene == "rex" {
-                        set_rex_hosts(std::rc::Rc::new(DemoRexHosts), cx);
                         let HostEditorTarget::New(new) = target.clone() else {
                             unreachable!("the Rex scene adds a host");
                         };
@@ -346,6 +405,16 @@ pub fn main() {
                         }
                         if scene == "discard" {
                             editor.ask_discard(cx);
+                        }
+                        if scene == "web-route" {
+                            editor.edit_web_draft(
+                                |page| {
+                                    page.name = "Grafana".into();
+                                    page.url = "https://grafana.internal:3000".into();
+                                    page.ssh_gateway_fallbacks.push(gateway("web-02"));
+                                },
+                                cx,
+                            );
                         }
                         // The demo sandbox shows the Windows app's built-in X server, as the docs do.
                         editor.pin_x11_status(X11Status {
