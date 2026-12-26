@@ -64,7 +64,10 @@ pub fn refused_message(host: &SavedHostProfile) -> String {
 pub fn gateway_dial(gateway: &SshGateway) -> TerminalClientMessage {
     let mut profile = SshProfile::new(gateway.target.clone());
     profile.profile_id = gateway.profile_id.clone();
-    TerminalClientMessage::Dial { profile }
+    TerminalClientMessage::Dial {
+        profile,
+        quiet: None,
+    }
 }
 
 /// The SOCKS5 forward a page goes through: on a free local port, independent of terminal tabs
@@ -139,6 +142,9 @@ mod tests {
                 profile_id: None,
                 url: "https://grafana.internal:3000".into(),
                 ssh_gateway: gateway,
+                direct_first: None,
+                open_in_browser: None,
+                ssh_gateway_fallbacks: None,
             }),
             metadata: OpenSshProfileMetadata::default(),
             created_at: String::new(),
