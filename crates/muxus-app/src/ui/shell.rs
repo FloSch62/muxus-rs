@@ -156,6 +156,8 @@ pub struct AppShell {
     pub bars: crate::ui::top_bar::BarsState,
     /// The sidebar: what its panel shows, and its rail (`ui::rail`).
     pub rail: crate::ui::rail::RailState,
+    /// The pages of the tabs and panes that are still to be filled (`ui::new_tab`).
+    pub new_tab: crate::ui::new_tab::NewTabState,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -268,6 +270,7 @@ impl AppShell {
             body_focus: cx.focus_handle(),
             bars: Default::default(),
             rail: Default::default(),
+            new_tab: Default::default(),
             _subscriptions: subscriptions,
         };
         shell.sync_tab_grouping(cx);

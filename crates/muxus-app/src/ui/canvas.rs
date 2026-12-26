@@ -51,8 +51,6 @@ const _: () = assert!(sheet::GAP == 2. * HALF_GAP);
 pub struct PaneGeometry {
     pub canvas: Cell<Bounds<Pixels>>,
     pub tabs: RefCell<HashMap<String, Bounds<Pixels>>>,
-    /// Each empty pane's "Saved host" card, which the host picker hangs from.
-    pub picker_cards: RefCell<HashMap<String, Bounds<Pixels>>>,
 }
 
 /// A divider being dragged.
@@ -382,7 +380,7 @@ impl AppShell {
         };
         let shown = TabShown { width };
         let content = match &active_tab {
-            _ if empty => self.render_new_tab_page(&pane_id, None, width, cx),
+            _ if empty => self.render_new_tab_page(&pane_id, None, width, window, cx),
             Some(tab) => self.render_tab_content(tab, shown, window, cx),
             None => div().into_any_element(),
         };
@@ -756,7 +754,7 @@ impl AppShell {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         match tab_content(tab) {
-            TabContent::Pending => self.render_pending_pane(tab, shown, cx),
+            TabContent::Pending => self.render_pending_pane(tab, shown, window, cx),
             TabContent::Desktop => self.render_remote_desktop(tab, shown, cx),
             TabContent::Management => self.render_management_session(tab, shown, cx),
             TabContent::Web => self.render_web_page(tab, shown, cx),
@@ -766,9 +764,13 @@ impl AppShell {
             },
             TabContent::Monitor => self.render_host_monitor_tab(tab, shown, cx),
             TabContent::Hosts => self.render_hosts_tab(tab, shown, cx),
-            TabContent::NewTab => {
-                self.render_new_tab_page(&tab.pane_id, Some(tab.id.clone()), shown.width, cx)
-            }
+            TabContent::NewTab => self.render_new_tab_page(
+                &tab.pane_id,
+                Some(tab.id.clone()),
+                shown.width,
+                window,
+                cx,
+            ),
         }
     }
 
@@ -779,22 +781,23 @@ impl AppShell {
         pane_id: &str,
         replace: Option<String>,
         width: f32,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let theme = *cx.theme();
-        self.render_empty_pane(pane_id, replace, width, &theme, cx)
+        self.render_empty_pane(pane_id, replace, width, window, cx)
     }
 
-    /// A pane that still asks what it should show of its host (`EmptyPane pending`). The new
-    /// tab page stands in, and what is picked there takes the tab's place; the page that
-    /// offers the host's own terminal and tools plugs in here, with the tab as `pending`.
+    /// A pane that still asks what it should show of its host (`EmptyPane pending`): the
+    /// page that offers the host's own terminal and tools first (`ui::new_tab`), and what is
+    /// picked there takes the tab's place.
     fn render_pending_pane(
         &mut self,
         tab: &TerminalTab,
         shown: TabShown,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        self.render_new_tab_page(&tab.pane_id, Some(tab.id.clone()), shown.width, cx)
+        self.render_pending_pane_page(tab, shown.width, window, cx)
     }
 
     /// A session with a terminal (`TerminalView` under `RemoteEditorWorkspace`): a local
@@ -930,14 +933,17 @@ impl AppShell {
         view_fallback(cx.theme())
     }
 
-    /// Give the keyboard to what a tab shows (`focusTab`): its terminal, where it has one.
+    /// Give the keyboard to what a tab shows (`focusTab`): its terminal, where it has one, or
+    /// the search field of a tab that is still to be filled.
     pub(crate) fn focus_tab_content(
         &mut self,
         tab_id: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.focus_terminal(tab_id, window, cx);
+        if !self.focus_new_tab_page(tab_id, window, cx) {
+            self.focus_terminal(tab_id, window, cx);
+        }
     }
 }
 

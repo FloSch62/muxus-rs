@@ -1,5 +1,4 @@
-//! The quick launcher (`QuickLauncherDialog.tsx`), the empty pane's host picker
-//! (`HostPickerPopover.tsx`) and starting saved tunnels from either.
+//! The quick launcher (`QuickLauncherDialog.tsx`) and starting saved tunnels from it.
 
 use std::time::Instant;
 
@@ -8,13 +7,11 @@ use muxus_app::features::launcher::catalog::LauncherAction;
 use muxus_app::features::launcher::sessions::{
     open_default_local_terminal, open_local_shell_profile,
 };
-use muxus_app::features::launcher::{
-    HostPickerEvent, LauncherContext, LauncherEvent, open_host_picker, open_quick_launcher,
-};
+use muxus_app::features::launcher::{LauncherContext, LauncherEvent, open_quick_launcher};
 use muxus_app::model::SessionProfile;
 use muxus_app::state::session_actions::connect_target;
 use muxus_core::api::TunnelRecord;
-use muxus_ui::gpui_kit::{Context, Pixels, Point, Window};
+use muxus_ui::gpui_kit::{Context, Window};
 use muxus_ui::theme::Status;
 
 use crate::ui::prompts::{PromptReply, SessionPrompt};
@@ -188,42 +185,6 @@ impl AppShell {
             });
         })
         .detach();
-    }
-
-    /// The empty pane's "Saved host" card: the host picker below it.
-    pub fn open_host_picker(
-        &mut self,
-        position: Point<Pixels>,
-        replace_tab_id: Option<String>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(backend) = self.data.backend() else {
-            return;
-        };
-        let picker = open_host_picker(backend, position, replace_tab_id, window, cx);
-        self.mount_layer(
-            "host-picker",
-            picker,
-            true,
-            window,
-            cx,
-            |this, _, event: &HostPickerEvent, window, cx| match event.clone() {
-                HostPickerEvent::Close => this.close_overlay("host-picker", window, cx),
-                HostPickerEvent::Connect {
-                    host,
-                    replace_tab_id,
-                } => {
-                    this.close_overlay("host-picker", window, cx);
-                    this.connect_host(&host, replace_tab_id.as_deref(), cx);
-                    this.tabs_changed(cx);
-                }
-                HostPickerEvent::AddHost => {
-                    this.close_overlay("host-picker", window, cx);
-                    this.add_host(None, window, cx);
-                }
-            },
-        );
     }
 
     /// `openLocalTerminal`: the default local shell (in place of a blank tab).
