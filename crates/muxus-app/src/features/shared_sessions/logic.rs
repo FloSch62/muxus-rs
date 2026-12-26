@@ -19,7 +19,7 @@ pub const FOLDER_HELPER: &str = "Use / to nest, e.g. Teams/Lab.";
 /// What to do with a list once it is saved.
 pub const SHARE_STEPS: [&str; 3] = [
     "Put the file on a web server, in a Git repository or on a shared drive.",
-    "Others choose + → Shared sessions link… and enter its address or path.",
+    "Others choose + → Shared hosts link… and enter its address or path.",
     "To update the list, share again and replace the file.",
 ];
 
@@ -148,7 +148,7 @@ pub fn refresh_failed_message(name: &str, error: &str) -> String {
     format!(
         "{name}: {}",
         if error.is_empty() {
-            "the shared sessions could not be read."
+            "the shared hosts could not be read."
         } else {
             error
         }
@@ -173,11 +173,11 @@ pub fn source_caption(source: &SharedSessionSource) -> String {
 pub fn folder_link_tooltip(source: &SharedSessionSource) -> (String, bool) {
     let (tone, text) = shared_sessions_state(source);
     if tone == Status::Error {
-        (format!("Shared sessions not updated: {text}"), true)
+        (format!("Shared hosts not updated: {text}"), true)
     } else {
         (
             format!(
-                "Shared sessions from {} · {text}",
+                "Shared hosts from {} · {text}",
                 shared_sessions_origin(&source.url)
             ),
             false,
@@ -190,7 +190,7 @@ pub fn folder_link_tooltip(source: &SharedSessionSource) -> (String, bool) {
 pub fn shared_host_caption(name: Option<&str>) -> String {
     let link = match name {
         Some(name) => format!("“{name}”"),
-        None => "a shared sessions link".to_owned(),
+        None => "a shared hosts link".to_owned(),
     };
     format!("Follows {link} — your changes stay unless the list changes the same setting")
 }
@@ -203,19 +203,24 @@ pub fn stop_following_title(source: &SharedSessionSource) -> String {
 pub fn stop_following_description(source: &SharedSessionSource) -> Option<String> {
     (source.host_count > 0).then(|| {
         format!(
-            "Its {} in “{}” are deleted.",
+            "Its {} in “{}” {} deleted.",
             shared_host_count(source.host_count),
-            source.folder
+            source.folder,
+            if source.host_count == 1 { "is" } else { "are" }
         )
     })
 }
 
 pub fn keep_hosts_label(source: &SharedSessionSource) -> Option<String> {
     (source.host_count > 0).then(|| {
-        format!(
-            "Keep the {} as hosts of my own",
-            shared_host_count(source.host_count)
-        )
+        if source.host_count == 1 {
+            "Keep it as a host of my own".to_owned()
+        } else {
+            format!(
+                "Keep the {} as hosts of my own",
+                shared_host_count(source.host_count)
+            )
+        }
     })
 }
 
@@ -305,7 +310,7 @@ mod tests {
         assert_eq!(
             folder_link_tooltip(&link),
             (
-                format!("Shared sessions from portal.example.net · {text}"),
+                format!("Shared hosts from portal.example.net · {text}"),
                 false
             )
         );
@@ -321,7 +326,7 @@ mod tests {
         assert_eq!(
             folder_link_tooltip(&link),
             (
-                "Shared sessions not updated: portal.example.net answered 403 Forbidden.".into(),
+                "Shared hosts not updated: portal.example.net answered 403 Forbidden.".into(),
                 true
             )
         );
@@ -357,7 +362,7 @@ mod tests {
         );
         assert_eq!(
             refresh_failed_message("Lab hosts", ""),
-            "Lab hosts: the shared sessions could not be read."
+            "Lab hosts: the shared hosts could not be read."
         );
     }
 
@@ -416,6 +421,17 @@ mod tests {
             keep_hosts_label(&link).as_deref(),
             Some("Keep the 12 hosts as hosts of my own")
         );
+        // One host is not "the 1 hosts".
+        let mut one = source();
+        one.host_count = 1;
+        assert_eq!(
+            stop_following_description(&one).as_deref(),
+            Some("Its 1 host in “Teams/Lab” is deleted.")
+        );
+        assert_eq!(
+            keep_hosts_label(&one).as_deref(),
+            Some("Keep it as a host of my own")
+        );
         let mut empty = source();
         empty.host_count = 0;
         assert_eq!(stop_following_description(&empty), None);
@@ -446,7 +462,7 @@ mod tests {
         );
         assert_eq!(
             shared_host_caption(None),
-            "Follows a shared sessions link — your changes stay unless the list changes the same setting"
+            "Follows a shared hosts link — your changes stay unless the list changes the same setting"
         );
     }
 
