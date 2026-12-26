@@ -8,7 +8,7 @@
 //! (preferences, the sidebar view, each tab's `sftpOpen`) belongs to the app;
 //! it reaches them through [`FileBrowserStores`].
 
-use muxus_core::api::SftpEntry;
+use muxus_core::api::{SftpEntry, SftpEntryType};
 use muxus_core::js::js_trim;
 
 /// `fileBrowserPosition` preference: beside each tab's terminal (`Pane`) or docked in the
@@ -156,6 +156,66 @@ pub fn initial_sftp_path(
         Some(path) if follow_terminal_folder && !path.is_empty() => path.to_string(),
         _ => initial_path.to_string(),
     }
+}
+
+/// Where a file browser is, kept so it is there again after showing another session's files.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SftpPlace {
+    pub path: String,
+    /// Folders open in the tree, by their names within `path`.
+    pub expanded: Vec<String>,
+    /// The terminal folder it last went to; absent while it does not follow the terminal.
+    pub followed_path: Option<String>,
+}
+
+impl SftpPlace {
+    pub fn at(path: impl Into<String>) -> Self {
+        Self {
+            path: path.into(),
+            ..Self::default()
+        }
+    }
+}
+
+/// Where a file browser opens: where it was left, unless it follows a terminal that is in
+/// another folder by now (`startingSftpPlace`).
+pub fn starting_sftp_place(
+    initial_path: &str,
+    terminal_path: Option<&str>,
+    follow_terminal_folder: bool,
+    left: Option<&SftpPlace>,
+) -> SftpPlace {
+    let followed = terminal_path.filter(|path| follow_terminal_folder && !path.is_empty());
+    if let Some(left) = left
+        && (followed.is_none() || followed == left.followed_path.as_deref())
+    {
+        return left.clone();
+    }
+    match followed {
+        Some(path) => SftpPlace {
+            path: path.to_string(),
+            expanded: Vec::new(),
+            followed_path: Some(path.to_string()),
+        },
+        None => SftpPlace::at(initial_path),
+    }
+}
+
+/// A folder, or a symbolic link that leads to one: what a double-click opens as a folder.
+pub fn is_folder_entry(entry: &SftpEntry) -> bool {
+    entry.kind == SftpEntryType::Dir
+        || (entry.kind == SftpEntryType::Link && entry.target == Some(SftpEntryType::Dir))
+}
+
+/// A file, or a symbolic link that leads to one.
+pub fn is_file_entry(entry: &SftpEntry) -> bool {
+    entry.kind == SftpEntryType::File
+        || (entry.kind == SftpEntryType::Link && entry.target == Some(SftpEntryType::File))
+}
+
+/// What a listing is called, for whoever cannot see which side it is on.
+pub fn files_list_label(local: bool) -> &'static str {
+    if local { "Local files" } else { "Remote files" }
 }
 
 /// The rows on show: dotfiles only when asked for, and names containing `filter`, ignoring
@@ -450,6 +510,79 @@ mod tests {
     #[test]
     fn falls_back_to_the_requested_initial_path_before_a_terminal_directory_is_reported() {
         assert_eq!(initial_sftp_path("/uploads", None, true), "/uploads");
+    }
+
+    #[test]
+    fn opens_where_it_was_left_unless_the_terminal_it_follows_has_moved() {
+        let place = |path: &str, followed: Option<&str>| SftpPlace {
+            path: path.into(),
+            expanded: Vec::new(),
+            followed_path: followed.map(str::to_string),
+        };
+        assert_eq!(
+            starting_sftp_place(".", Some("/srv/project"), true, None),
+            place("/srv/project", Some("/srv/project"))
+        );
+        assert_eq!(
+            starting_sftp_place(".", Some("/srv/project"), false, None),
+            place(".", None)
+        );
+        // Before a terminal directory is reported.
+        assert_eq!(
+            starting_sftp_place("/uploads", None, true, None),
+            place("/uploads", None)
+        );
+
+        // While it does not follow the terminal.
+        let left = SftpPlace {
+            expanded: vec!["/var/log/nginx".into()],
+            ..place("/var/log", None)
+        };
+        assert_eq!(
+            starting_sftp_place(".", Some("/srv/project"), false, Some(&left)),
+            left
+        );
+        assert_eq!(starting_sftp_place(".", None, false, Some(&left)), left);
+
+        // While the terminal it follows has not moved.
+        let left = place("/var/log", Some("/srv/project"));
+        assert_eq!(
+            starting_sftp_place(".", Some("/srv/project"), true, Some(&left)),
+            left
+        );
+        // A session that is back from a lost connection has not reported its folder yet.
+        assert_eq!(starting_sftp_place(".", None, true, Some(&left)), left);
+        // It has moved meanwhile.
+        assert_eq!(
+            starting_sftp_place(".", Some("/etc"), true, Some(&left)),
+            place("/etc", Some("/etc"))
+        );
+    }
+
+    #[test]
+    fn an_entry_opens_as_a_folder_or_a_file_and_a_link_as_what_it_leads_to() {
+        use SftpEntryType::{Dir, File, Link, Other};
+        let of = |kind, target| SftpEntry {
+            target,
+            ..entry("x", kind)
+        };
+        assert!(is_folder_entry(&of(Dir, None)));
+        assert!(is_folder_entry(&of(Link, Some(Dir))));
+        assert!(!is_folder_entry(&of(Link, Some(File))));
+        assert!(!is_folder_entry(&of(Link, None)));
+        assert!(!is_folder_entry(&of(File, None)));
+
+        assert!(is_file_entry(&of(File, None)));
+        assert!(is_file_entry(&of(Link, Some(File))));
+        assert!(!is_file_entry(&of(Link, Some(Dir))));
+        assert!(!is_file_entry(&of(Link, None)));
+        assert!(!is_file_entry(&of(Other, None)));
+    }
+
+    #[test]
+    fn names_the_listing_by_whose_files_it_shows() {
+        assert_eq!(files_list_label(true), "Local files");
+        assert_eq!(files_list_label(false), "Remote files");
     }
 
     fn entry(name: &str, kind: muxus_core::api::SftpEntryType) -> SftpEntry {

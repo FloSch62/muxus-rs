@@ -28,6 +28,8 @@ pub struct SftpServices {
     pub notify: Notify,
     pub listings: Entity<SftpListings>,
     pub uploads: Entity<SftpUploads>,
+    /// The file transfers under way, which outlive the file browser they were started in.
+    pub transfers: Entity<super::file_transfers::FileTransfers>,
     pub local_copies: Entity<super::local_copies::LocalCopies>,
     /// What downloads that stopped early received, so that the next download of the file
     /// asks only for the rest.
@@ -40,12 +42,14 @@ impl Global for SftpServices {}
 pub fn init(backend: Backend, notify: Notify, cx: &mut App) {
     let listings = cx.new(|_| SftpListings::default());
     let uploads = cx.new(|_| SftpUploads::default());
+    let transfers = cx.new(|_| super::file_transfers::FileTransfers::default());
     let local_copies = cx.new(|_| super::local_copies::LocalCopies::default());
     cx.set_global(SftpServices {
         backend,
         notify,
         listings,
         uploads,
+        transfers,
         local_copies,
         downloads: Default::default(),
     });
