@@ -150,7 +150,7 @@ impl SrLanguageDownloads {
 
 impl Render for SrLanguageDownloads {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme().clone();
+        let theme = *cx.theme();
         let p = theme.palette;
         let status = match &self.known {
             Known::Failed => {
