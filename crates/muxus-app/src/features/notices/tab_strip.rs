@@ -149,8 +149,12 @@ fn arrow_button(
     let sidebar = theme.palette.sidebar;
     let anchor = AnchorBounds::default();
     let listed = anchor.clone();
+    let selector = id.clone();
     div()
+        .debug_selector(move || selector)
         .rounded_full()
+        // Over the tabs: a click on the arrow is not one on the tab beneath it.
+        .occlude()
         .shadow(vec![BoxShadow {
             color: alpha(sidebar, ARROW_SHADOW_ALPHA),
             offset: point(px(shadow_x), px(0.)),

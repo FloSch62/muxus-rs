@@ -37,6 +37,7 @@ use muxus_ui::text::TextStyleExt;
 use muxus_ui::theme::tab_style::{GroupSurface, group_surface};
 use muxus_ui::theme::{ActiveTheme, Theme};
 use muxus_ui::widgets::menu::{self, MenuItem, menu_divider};
+use muxus_ui::widgets::tooltip::Placement as TipPlacement;
 use muxus_ui::widgets::typography::{caption, text};
 use muxus_ui::widgets::{AnchorBounds, IconButton, Tooltip, bounds_probe};
 
@@ -44,6 +45,7 @@ use crate::ui::shell::{AppShell, ShellMenu};
 use crate::ui::strip::{
     ACTION_SIZE, ActionsRow, DraggedTab, DraggedTabView, GroupSpot, ROW_HEIGHT, RowContext,
     SHARED_TAB_HEIGHT, SMALL_BUTTON, StripMenu, click_position, glyph_asset, glyph_icon, ring,
+    tip_below,
 };
 
 /// The name of a group is at most this wide (`maxWidth: 224`).
@@ -276,6 +278,7 @@ impl AppShell {
         let whole = count > 1;
         let name_button = div()
             .id(ElementId::Name(format!("tab-group-label-{front}").into()))
+            .debug_selector(|| format!("tab-group-label-{front}"))
             .relative()
             .flex()
             .flex_none()
@@ -316,7 +319,11 @@ impl AppShell {
                 )
             })
             .child(bounds_probe(&label_anchor))
-            .tooltip(Tooltip::text(group.tip.clone()))
+            .tooltip(Tooltip::anchored(
+                group.tip.clone(),
+                label_anchor.clone(),
+                TipPlacement::Bottom,
+            ))
             .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
             .on_click(cx.listener({
                 let front = front.clone();
@@ -362,6 +369,7 @@ impl AppShell {
             .child(name_button);
         if !group.expanded && count > 1 {
             let (row, key) = (ctx.key.clone(), group.key.clone());
+            let (count_tip, count_probe) = tip_below(format!("Show all {count} tabs"));
             header = header.child(
                 div()
                     .id(ElementId::Name(format!("tab-group-count-{front}").into()))
@@ -373,7 +381,7 @@ impl AppShell {
                     .rounded(px(5.))
                     .cursor_pointer()
                     .hover(move |s| s.bg(hover))
-                    .tooltip(Tooltip::text(format!("Show all {count} tabs")))
+                    .tooltip(count_tip)
                     .child(
                         label(count.to_string())
                             .size(12.)
@@ -381,6 +389,7 @@ impl AppShell {
                             .no_truncate(),
                     )
                     .child(icon("KeyboardDoubleArrowRight", 14., p.text.secondary))
+                    .child(count_probe)
                     .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.strip.toggle_group(&row, &key, false);
@@ -459,6 +468,7 @@ impl AppShell {
 
         let mut field = div()
             .id(ElementId::Name(format!("tab-group-{front}").into()))
+            .debug_selector(|| format!("tab-group-{front}"))
             .relative()
             .flex()
             .flex_none()
@@ -692,6 +702,11 @@ impl AppShell {
             let on = self.tabs.group_headers;
             let over = alpha(p.action.active, p.action.hover_opacity);
             let focus = alpha(p.text.primary, 0.5);
+            let (switch_tip, switch_probe) = tip_below(if on {
+                "Show all tabs ungrouped"
+            } else {
+                "Show tab groups"
+            });
             let switch = div()
                 .id(id("strip-groups"))
                 .flex()
@@ -706,16 +721,13 @@ impl AppShell {
                 .tab_stop(true)
                 .focusable()
                 .focus_visible(move |s| s.shadow(vec![ring(focus)]))
-                .tooltip(Tooltip::text(if on {
-                    "Show all tabs ungrouped"
-                } else {
-                    "Show tab groups"
-                }))
+                .tooltip(switch_tip)
                 .child(if on {
                     icon("ViewWeekOutlined", 17., p.primary.main)
                 } else {
                     icon("LayersOutlined", 17., p.action.active)
                 })
+                .child(switch_probe)
                 .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                     this.tabs.toggle_group_headers();

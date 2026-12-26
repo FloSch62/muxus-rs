@@ -406,9 +406,9 @@ impl AppShell {
                     tab_title(&tab).to_owned(),
                 )
                 // The folder tells the terminals of one host apart.
-                .detail(running_tab_folder(&tab).unwrap_or_else(|| tab_status_label(&tab)))
-                // `ListItemIcon sx={{ minWidth: 30 }}` and the row's 8px gap.
-                .leading(div().flex().min_w(px(38.)).child(glyph_icon(
+                .secondary(running_tab_folder(&tab).unwrap_or_else(|| tab_status_label(&tab)))
+                // The icon's column, 28px as the theme sets it, and the row's 8px gap.
+                .leading(div().flex().min_w(px(36.)).child(glyph_icon(
                     &glyph,
                     muxus_ui::icon::SMALL,
                     ink,

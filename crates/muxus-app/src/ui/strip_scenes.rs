@@ -8,12 +8,14 @@
 //!   with the tab groups shown, `strip-colors-pinned` with the first tab pinned,
 //!   `strip-colors-panes` in the row of a pane of its own.
 //! - `strip-full`: more tabs than the row has room for; `strip-full-first` with the first of
-//!   them in front.
+//!   them in front, `strip-full-unread` with the output of the others not seen yet.
 //! - `strip-split`: web-02, and web-01 with its file browser in a pane beside it, the tab
 //!   groups not shown: the tabs of a split under their shared outline.
 //! - `strip-narrow`: web-01 and web-02, for a window too narrow for all the buttons.
 //! - `strip-panes`: web-01 and web-02 in the row of a pane; `strip-panes-wide`: web-01 above
 //!   a second pane, each wide enough for the button that arranges the tabs.
+
+use std::time::Duration;
 
 use muxus_app::state::pane_actions::{self, ToolSource};
 use muxus_app::state::tabs::TabPatch;
@@ -81,6 +83,20 @@ pub fn arrange(shell: &mut AppShell, cx: &mut Context<AppShell>) {
             shell.tabs.tabs.first().map(|tab| tab.id.clone()),
         ) {
             shell.tabs.activate(&first);
+        }
+        // In the original each copy was in front while its shell greeted. Here they open at
+        // once, so what they print behind the tab in front counts as seen once it is there.
+        if scene != "strip-full-unread" {
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(2500))
+                    .await;
+                let _ = this.update(cx, |shell, cx| {
+                    shell.tabs.unread_output_ids.clear();
+                    shell.tabs_changed(cx);
+                });
+            })
+            .detach();
         }
     }
     if scene == "strip-split" {

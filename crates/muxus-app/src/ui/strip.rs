@@ -27,7 +27,7 @@ use muxus_app::state::workspace_layout::{PaneDirection, PaneNode, flatten_pane_l
 use muxus_ui::color::{alpha, try_hex};
 use muxus_ui::gpui_kit::prelude::FluentBuilder;
 use muxus_ui::gpui_kit::{
-    Animation, AnimationExt, AnyElement, App, AppContext, BoxShadow, ClickEvent, Context,
+    Animation, AnimationExt, AnyElement, AnyView, App, AppContext, BoxShadow, ClickEvent, Context,
     CursorStyle, Div, DragMoveEvent, ElementId, Hsla, InteractiveElement, IntoElement,
     KeyDownEvent, MouseButton, MouseDownEvent, ParentElement, Pixels, Point, Render, SharedString,
     StatefulInteractiveElement, Styled, Window, canvas, div, img, point, px,
@@ -96,6 +96,22 @@ pub(crate) fn glyph_asset(glyph: &TabGlyph) -> &'static str {
         TabGlyph::Host { chosen, kind } => host_icon_asset(chosen.as_deref()).unwrap_or(kind),
         TabGlyph::Kept(_) => "Terminal",
     }
+}
+
+/// A tooltip under the middle of its control, with the arrow that points at it, as MUI
+/// places one: what the control takes as its tooltip, and the probe it takes as its last
+/// child to say where it is.
+pub(crate) fn tip_below(
+    text: impl Into<SharedString>,
+) -> (
+    impl Fn(&mut Window, &mut App) -> AnyView + 'static,
+    AnyElement,
+) {
+    let anchor = AnchorBounds::default();
+    (
+        Tooltip::anchored(text, anchor.clone(), TipPlacement::Bottom),
+        bounds_probe(&anchor).into_any_element(),
+    )
 }
 
 /// A tab's icon `size` px wide. The mark of a Rex or tmux session keeps its own colors.
@@ -200,6 +216,11 @@ impl StripState {
         }
         self.hovered = over.then(|| id.to_owned());
         true
+    }
+
+    /// Whether the pointer is over the tab `id`.
+    pub fn is_hovered(&self, id: &str) -> bool {
+        self.hovered.as_deref() == Some(id)
     }
 
     /// `data-muxus-layout` under the pointer: the split whose tabs wear its color.
@@ -854,7 +875,7 @@ impl AppShell {
         let in_front = pane.is_some_and(|pane| self.active_tab_of(&pane).as_deref() == Some(id));
         self.tabs.activate(id);
         if in_front {
-            self.focus_terminal(id, window, cx);
+            self.focus_tab_content(id, window, cx);
         }
         cx.notify();
     }
@@ -1021,8 +1042,10 @@ impl AppShell {
                     .child(glyph),
             );
         if show_number {
+            let selector = format!("tab-number-{}", tab.id);
             mark = mark.child(
                 div()
+                    .debug_selector(move || selector)
                     .absolute()
                     .inset_0()
                     .flex()
@@ -1064,7 +1087,8 @@ impl AppShell {
             );
         }
         if tab.status != TabStatus::Idle {
-            mark = mark.tooltip(Tooltip::text(tab_status_label(tab)));
+            let (tip, probe) = tip_below(tab_status_label(tab));
+            mark = mark.tooltip(tip).child(probe);
         }
 
         // A long host name is cut in its middle, except in a tab with room for hardly more
@@ -1194,12 +1218,6 @@ impl AppShell {
                             .bg(seam),
                     );
                 }
-                let hovered = id.clone();
-                el = el.on_hover(cx.listener(move |this, over: &bool, _, cx| {
-                    if this.strip.hover(&hovered, *over) {
-                        cx.notify();
-                    }
-                }));
             }
             None => {
                 if let Some(radius) = surface.radius {
@@ -1216,38 +1234,29 @@ impl AppShell {
                 }
             }
         }
-        // Its menu is open (`aria-expanded`).
+        // The tabs of a split wear its color with the pointer on one of them, and a tab of
+        // equal width lends the room of its close button to its title until then: both
+        // change what is laid out, which the pointer alone does not.
+        let hovered = id.clone();
+        el = el.on_hover(cx.listener(move |this, over: &bool, _, cx| {
+            if this.strip.hover(&hovered, *over) {
+                cx.notify();
+            }
+        }));
+        // The pointer is on the tab, or on the heading of its pane (`StripState::hover`).
+        let pointed = self.strip.is_hovered(&tab.id);
+        // Its menu is open (`aria-expanded`), or (`tabLinksSx`) it is the tab of a pane on
+        // screen and the pointer is on either of the two: the pane's sheet is outlined with it.
         let menu_open =
             matches!(&self.menu, Some(ShellMenu::Tab { tab_id, .. }) if *tab_id == tab.id);
-        if menu_open {
+        if menu_open || (on_screen && pointed) {
             shadows.push(ring(p.primary.main));
         }
         if !shadows.is_empty() {
             el = el.shadow(shadows.clone());
         }
-        // `tabLinksSx`: the tab of a pane on screen is outlined while the pointer is on it or
-        // on the heading of its pane, as the pane's sheet is.
-        let linked = on_screen.then(|| {
-            let mut all = shadows.clone();
-            all.push(ring(p.primary.main));
-            all
-        });
-        if let Some(linked) = linked.clone() {
-            el = el.group_hover(crate::ui::canvas::heading_group(&tab.id), move |s| {
-                s.shadow(linked)
-            });
-        }
-        if hover_bg.is_some() || linked.is_some() {
-            el = el.hover(move |s| {
-                let s = match hover_bg {
-                    Some(bg) => s.bg(bg),
-                    None => s,
-                };
-                match linked {
-                    Some(linked) => s.shadow(linked),
-                    None => s,
-                }
-            });
+        if let Some(bg) = hover_bg {
+            el = el.hover(move |s| s.bg(bg));
         }
         el = el.focus_visible({
             let focus = alpha(p.text.primary, 0.5);
@@ -1267,47 +1276,56 @@ impl AppShell {
                 },
                 Extra::Badge => el.children(self.program_status_badge(&tab.id, theme)),
                 Extra::Login => match &tab.login_sequence {
-                    Some(login) => el.child(
-                        div()
-                            .id(ElementId::Name(format!("tab-login-{}", tab.id).into()))
-                            .flex()
-                            .flex_none()
-                            .tooltip(Tooltip::text(format!(
-                                "Login sequence, step {} of {}: {}",
-                                login.step, login.steps, login.detail
-                            )))
-                            .child(icon("LoginOutlined", 14., p.info.main).with_animation(
-                                ElementId::Name(format!("tab-login-pulse-{}", tab.id).into()),
-                                Animation::new(std::time::Duration::from_millis(1200)).repeat(),
-                                // `muxus-pulse`: down to 0.35 halfway, ease-in-out.
-                                |icon, delta| {
-                                    let wave = (1. - (delta * std::f32::consts::TAU).cos()) / 2.;
-                                    icon.opacity(1. - 0.65 * wave)
-                                },
-                            )),
-                    ),
+                    Some(login) => {
+                        let (tip, probe) = tip_below(format!(
+                            "Login sequence, step {} of {}: {}",
+                            login.step, login.steps, login.detail
+                        ));
+                        el.child(
+                            div()
+                                .id(ElementId::Name(format!("tab-login-{}", tab.id).into()))
+                                .flex()
+                                .flex_none()
+                                .tooltip(tip)
+                                .child(icon("LoginOutlined", 14., p.info.main).with_animation(
+                                    ElementId::Name(format!("tab-login-pulse-{}", tab.id).into()),
+                                    Animation::new(std::time::Duration::from_millis(1200)).repeat(),
+                                    // `muxus-pulse`: down to 0.35 halfway, ease-in-out.
+                                    |icon, delta| {
+                                        let wave =
+                                            (1. - (delta * std::f32::consts::TAU).cos()) / 2.;
+                                        icon.opacity(1. - 0.65 * wave)
+                                    },
+                                ))
+                                .child(probe),
+                        )
+                    }
                     None => el,
                 },
-                Extra::MultiExec(mirroring) => el.child(
-                    div()
-                        .id(ElementId::Name(format!("tab-multi-exec-{}", tab.id).into()))
-                        .flex()
-                        .flex_none()
-                        .tooltip(Tooltip::text(if *mirroring {
-                            "Input is mirrored with this terminal"
-                        } else {
-                            "Selected for multi-execution"
-                        }))
-                        .child(icon(
-                            "PodcastsOutlined",
-                            14.,
-                            if *mirroring {
-                                p.warning.main
-                            } else {
-                                p.action.disabled
-                            },
-                        )),
-                ),
+                Extra::MultiExec(mirroring) => {
+                    let (tip, probe) = tip_below(if *mirroring {
+                        "Input is mirrored with this terminal"
+                    } else {
+                        "Selected for multi-execution"
+                    });
+                    el.child(
+                        div()
+                            .id(ElementId::Name(format!("tab-multi-exec-{}", tab.id).into()))
+                            .flex()
+                            .flex_none()
+                            .tooltip(tip)
+                            .child(icon(
+                                "PodcastsOutlined",
+                                14.,
+                                if *mirroring {
+                                    p.warning.main
+                                } else {
+                                    p.action.disabled
+                                },
+                            ))
+                            .child(probe),
+                    )
+                }
             };
         }
 
@@ -1333,13 +1351,12 @@ impl AppShell {
             .items_center()
             .h(px(22.));
         // At a fixed tab width, the hidden close button's space is lent to the title.
-        end = if flat && !active {
-            end.w(px(if unread { 12. } else { 0. }))
-                .group_hover(group.clone(), |s| s.w(px(22.)))
-        } else {
-            end.w(px(22.))
-        };
-        if unread && !active {
+        end = end.w(px(match (flat && !active && !pointed, unread) {
+            (true, true) => 12.,
+            (true, false) => 0.,
+            (false, _) => 22.,
+        }));
+        if unread && !active && !pointed {
             end = end.child(
                 div()
                     .absolute()
@@ -1347,7 +1364,6 @@ impl AppShell {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .group_hover(group.clone(), |s| s.invisible())
                     .child(div().size(px(7.)).rounded_full().bg(p.primary.main)),
             );
         }
@@ -1358,8 +1374,7 @@ impl AppShell {
                 div()
                     .flex()
                     .flex_none()
-                    .invisible()
-                    .group_hover(group, |s| s.visible())
+                    .when(!pointed, |close| close.invisible())
                     .child(close.skip_tab()),
             )
         };
