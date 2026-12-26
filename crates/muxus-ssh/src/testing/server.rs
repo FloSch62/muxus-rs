@@ -51,6 +51,9 @@ pub struct ServerSpec {
     pub drop_on_exec: Arc<std::sync::atomic::AtomicBool>,
     /// Never answer exec requests in time (the probe times out).
     pub exec_output: Option<String>,
+    /// The first exec of a connection that has no pty ends only once SFTP has been asked for
+    /// too. Read at each exec, so a test can turn it on for a later connection.
+    pub probe_waits_for_sftp: Arc<std::sync::atomic::AtomicBool>,
     /// Serve the `sftp` subsystem from this directory.
     pub sftp_root: Option<std::path::PathBuf>,
     /// Let anyone in without credentials (the `none` method), as a test sshd for the `ssh`
@@ -113,6 +116,7 @@ impl ServerSpec {
             disconnect_on_exec: false,
             drop_on_exec: Arc::default(),
             exec_output: None,
+            probe_waits_for_sftp: Arc::default(),
             sftp_root: None,
             accept_none: false,
             refuse_direct_tcpip: false,
@@ -237,6 +241,8 @@ pub async fn start(spec: ServerSpec) -> TestServer {
                 ptys: HashMap::new(),
                 x11: HashMap::new(),
                 pending_exec: HashMap::new(),
+                asked_for_sftp: false,
+                held_exec: None,
             };
             let config = config.clone();
             let log_for_session = server_log.clone();
@@ -272,11 +278,32 @@ struct ServerHandler {
     x11: HashMap<ChannelId, String>,
     /// Exec requests waiting for their input's EOF: the command and the input so far.
     pending_exec: HashMap<ChannelId, (String, Vec<u8>)>,
+    asked_for_sftp: bool,
+    /// An exec whose answer waits for the SFTP request ([`ServerSpec::probe_waits_for_sftp`]).
+    held_exec: Option<(ChannelId, String)>,
 }
 
 impl ServerHandler {
     fn event(&self, event: String) {
         self.log.lock().unwrap().events.push(event);
+    }
+
+    /// Send an exec's output and end its channel.
+    fn answer_exec(
+        &mut self,
+        channel: ChannelId,
+        output: String,
+        session: &mut Session,
+    ) -> Result<(), russh::Error> {
+        session.data(channel, output.into_bytes())?;
+        session.exit_status_request(channel, 0)?;
+        session.eof(channel)?;
+        session.close(channel)?;
+        // The channel is gone as far as session limits go.
+        if self.channels.remove(&channel).is_some() {
+            self.sessions = self.sessions.saturating_sub(1);
+        }
+        Ok(())
     }
 
     /// The required methods still to pass that the server advertises.
@@ -689,15 +716,15 @@ impl Handler for ServerHandler {
             .exec_output
             .clone()
             .unwrap_or_else(|| format!("ran: {command}\n"));
-        session.data(channel, output.into_bytes())?;
-        session.exit_status_request(channel, 0)?;
-        session.eof(channel)?;
-        session.close(channel)?;
-        // The channel is gone as far as session limits go.
-        if self.channels.remove(&channel).is_some() {
-            self.sessions = self.sessions.saturating_sub(1);
+        let waits = self
+            .spec
+            .probe_waits_for_sftp
+            .load(std::sync::atomic::Ordering::SeqCst);
+        if waits && !self.asked_for_sftp && !self.ptys.contains_key(&channel) {
+            self.held_exec = Some((channel, output));
+            return Ok(());
         }
-        Ok(())
+        self.answer_exec(channel, output, session)
     }
 
     async fn subsystem_request(
@@ -707,6 +734,12 @@ impl Handler for ServerHandler {
         session: &mut Session,
     ) -> Result<(), Self::Error> {
         self.event(format!("subsystem {name}"));
+        if name == "sftp" {
+            self.asked_for_sftp = true;
+            if let Some((held, output)) = self.held_exec.take() {
+                self.answer_exec(held, output, session)?;
+            }
+        }
         if name == "sftp"
             && let Some(root) = self.spec.sftp_root.clone()
             && let Some(ch) = self.channels.remove(&channel)

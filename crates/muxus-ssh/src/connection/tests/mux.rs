@@ -147,6 +147,153 @@ async fn collapses_concurrent_dials_into_one_connection_and_one_auth_round_trip(
     );
 }
 
+/// An io whose first question waits until it is released.
+struct Held {
+    io: Arc<TestIo>,
+    prompted: tokio::sync::watch::Sender<bool>,
+    released: tokio::sync::watch::Sender<bool>,
+}
+
+impl Held {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            io: TestIo::accepting(PASSWORD),
+            prompted: tokio::sync::watch::Sender::new(false),
+            released: tokio::sync::watch::Sender::new(false),
+        })
+    }
+
+    async fn prompted(&self) {
+        let mut prompted = self.prompted.subscribe();
+        tokio::time::timeout(Duration::from_secs(10), prompted.wait_for(|asked| *asked))
+            .await
+            .expect("the dial asks its question")
+            .unwrap();
+    }
+
+    fn release(&self) {
+        self.released.send_replace(true);
+    }
+}
+
+impl ConnectIo for Held {
+    fn status(&self, message: &str, transient: bool) {
+        self.io.status(message, transient);
+    }
+    fn prompt(&self, info: AuthPromptInfo) -> BoxFuture<'_, Result<AuthPromptResponse, Cancelled>> {
+        Box::pin(async move {
+            self.prompted.send_replace(true);
+            let mut released = self.released.subscribe();
+            let _ = released.wait_for(|released| *released).await;
+            self.io.prompt(info).await
+        })
+    }
+    fn host_key(&self, challenge: HostKeyChallenge) -> BoxFuture<'_, Result<bool, Cancelled>> {
+        self.io.host_key(challenge)
+    }
+}
+
+fn background() -> ConnectOptions {
+    ConnectOptions {
+        unattended: true,
+        ..ConnectOptions::default()
+    }
+}
+
+fn dial_in_background(
+    manager: &SshConnectionManager,
+    io: Arc<dyn ConnectIo>,
+    options: ConnectOptions,
+) -> tokio::task::JoinHandle<crate::connection::manager::MuxedConnectionLease> {
+    let manager = manager.clone();
+    tokio::spawn(async move {
+        manager
+            .connect(
+                &SshProfile::new("lab"),
+                io,
+                ConnectionLeaseOwner::Dial,
+                options,
+            )
+            .await
+            .unwrap()
+    })
+}
+
+async fn waits_for_the_dial(io: &TestIo) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while !io
+        .statuses()
+        .iter()
+        .any(|status| status.starts_with("Waiting for the SSH connection"))
+    {
+        assert!(tokio::time::Instant::now() < deadline, "nobody waited");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[tokio::test]
+async fn lets_nobody_who_can_be_asked_wait_on_a_background_dial() {
+    let server = start(spec()).await;
+    let sandbox = Sandbox::new();
+    write(&sandbox, &[host("lab", server.port(), &[])]);
+    let manager = sandbox.manager();
+
+    // A background dial gives up at the first question; here it is parked at one, as it is for
+    // the moment before it does.
+    let quiet = Held::new();
+    let first = dial_in_background(&manager, quiet.clone(), background());
+    quiet.prompted().await;
+
+    // Another background request waits on it rather than dialing a second time.
+    let waiting = TestIo::accepting(PASSWORD);
+    let second = dial_in_background(&manager, waiting.clone(), background());
+    waits_for_the_dial(&waiting).await;
+
+    // A person's session dials for itself and is asked.
+    let asked = TestIo::accepting(PASSWORD);
+    let own = manager
+        .connect(
+            &SshProfile::new("lab"),
+            asked.clone(),
+            ConnectionLeaseOwner::Terminal,
+            ConnectOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert!(!own.reused);
+    assert!(asked.prompt_count() > 0);
+    assert_eq!(waiting.prompt_count(), 0);
+    assert_eq!(server.connections(), 2);
+
+    quiet.release();
+    let (first, joined) = (first.await.unwrap(), second.await.unwrap());
+    assert_eq!(joined.connection().id, first.connection().id);
+    assert!(joined.reused);
+    assert_eq!(server.connections(), 2);
+}
+
+#[tokio::test]
+async fn lets_a_background_request_wait_on_a_dial_a_person_is_answering() {
+    let server = start(spec()).await;
+    let sandbox = Sandbox::new();
+    write(&sandbox, &[host("lab", server.port(), &[])]);
+    let manager = sandbox.manager();
+
+    let person = Held::new();
+    let theirs = dial_in_background(&manager, person.clone(), ConnectOptions::default());
+    person.prompted().await;
+
+    let quiet = TestIo::accepting(PASSWORD);
+    let joined = dial_in_background(&manager, quiet.clone(), background());
+    waits_for_the_dial(&quiet).await;
+    person.release();
+    let (first, joined) = (theirs.await.unwrap(), joined.await.unwrap());
+
+    assert_eq!(joined.connection().id, first.connection().id);
+    assert_eq!(quiet.prompt_count(), 0);
+    assert_eq!(server.connections(), 1);
+}
+
 #[tokio::test]
 async fn falls_back_to_a_dedicated_transport_when_the_shared_one_refuses_another_session() {
     let mut s = spec();
@@ -399,6 +546,51 @@ async fn keeps_integration_for_a_host_that_ran_the_probe_when_a_later_connection
     assert!(next.lease.connection().ran_command());
     assert_eq!(server.connections(), 3);
     assert_eq!(server.log.lock().unwrap().execs.len(), 3);
+}
+
+#[tokio::test]
+async fn opens_sftp_beside_the_probe_only_on_a_host_that_took_both_before() {
+    let root = tempfile::tempdir().unwrap();
+    let mut s = spec();
+    s.sftp_root = Some(root.path().to_path_buf());
+    s.exec_output = Some(
+        "__MUXUS_SHELL__=/bin/bash\n__MUXUS_ZDOTDIR__=\n__MUXUS_HOME__=/home/tester\n__MUXUS_UID__=\n__MUXUS_MACHINE__=\n"
+            .into(),
+    );
+    let probe_waits_for_sftp = s.probe_waits_for_sftp.clone();
+    let server = start(s).await;
+    let sandbox = Sandbox::new();
+    write(&sandbox, &[host("box", server.port(), &[])]);
+    let manager = sandbox.manager();
+    let sftp_requests = || {
+        let events = server.events();
+        events.iter().filter(|e| *e == "subsystem sftp").count()
+    };
+    let shells = || server.events().iter().filter(|e| *e == "shell").count();
+    let execs = || server.log.lock().unwrap().execs.len();
+    let connect = async || {
+        let opened = shell(&manager, "box").await;
+        let connection = opened.lease.connection().clone();
+        drop(opened);
+        connection.closed().await;
+    };
+
+    // The probe, then the terminal's own command: an integrated shell.
+    connect().await;
+    assert_eq!(
+        (server.connections(), execs(), sftp_requests(), shells()),
+        (1, 2, 1, 0)
+    );
+
+    // Now SFTP is asked for before the probe has answered; otherwise this waits in vain.
+    probe_waits_for_sftp.store(true, std::sync::atomic::Ordering::SeqCst);
+    tokio::time::timeout(Duration::from_secs(10), connect())
+        .await
+        .expect("SFTP is asked for beside the probe");
+    assert_eq!(
+        (server.connections(), execs(), sftp_requests(), shells()),
+        (2, 4, 2, 0)
+    );
 }
 
 #[tokio::test]
