@@ -264,7 +264,10 @@ impl AgentHooks for SecurityKeyHooks {
     fn resume_deadline(&self) {
         self.deadline.resume();
     }
-    fn on_security_key(&self, key: &PublicKey) {
+    fn on_security_key(&self, key: &PublicKey) -> Result<(), String> {
+        if self.io.unattended() {
+            return Err(crate::connection::transport::SECURITY_KEY_UNATTENDED.into());
+        }
         let label = security_key_label(key.algorithm().as_str(), &public_key_blob(key));
         self.io.status(
             &format!(
@@ -273,6 +276,7 @@ impl AgentHooks for SecurityKeyHooks {
             ),
             true,
         );
+        Ok(())
     }
 }
 

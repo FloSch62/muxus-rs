@@ -58,6 +58,9 @@ pub struct ServerSpec {
     /// Answer `direct-streamlocal@openssh.com` requests with a refusal, as an sshd with
     /// `AllowStreamLocalForwarding no` does.
     pub refuse_direct_streamlocal: bool,
+    /// Never answer a `direct-tcpip` request to this port, as a jump host does whose target
+    /// drops what it is sent. Shared, so a test sets it once its other connections are up.
+    pub silent_forward_port: Arc<Mutex<Option<u16>>>,
     /// Run exec requests through this: it gets the command and everything the client sent
     /// before EOF, and answers with output and exit status, or `None` for 127.
     pub exec_handler: Option<ExecHandler>,
@@ -110,6 +113,7 @@ impl ServerSpec {
             accept_none: false,
             refuse_direct_tcpip: false,
             refuse_direct_streamlocal: false,
+            silent_forward_port: Arc::default(),
             exec_handler: None,
             exec_shell: false,
             exec_env: Vec::new(),
@@ -721,6 +725,13 @@ impl Handler for ServerHandler {
             reply
                 .reject(russh::ChannelOpenFailure::AdministrativelyProhibited)
                 .await;
+            return Ok(());
+        }
+        if *self.spec.silent_forward_port.lock().unwrap() == u16::try_from(port_to_connect).ok() {
+            tokio::spawn(async move {
+                let _unanswered = (channel, reply);
+                std::future::pending::<()>().await;
+            });
             return Ok(());
         }
         let target = format!("{host_to_connect}:{port_to_connect}");

@@ -35,8 +35,11 @@ pub trait AgentHooks: Send + Sync {
     fn resume_deadline(&self) {}
     /// Called once when an operation takes long enough to need user action.
     fn on_waiting(&self, _operation: AgentOperation) {}
-    /// Called as a signature with a security key starts; it waits for a touch.
-    fn on_security_key(&self, _key: &PublicKey) {}
+    /// Called as a signature with a security key starts; it waits for a touch. An error leaves
+    /// the key out: nothing is sent to the agent, and the error is why the key did not sign.
+    fn on_security_key(&self, _key: &PublicKey) -> Result<(), String> {
+        Ok(())
+    }
     /// Called with the signature algorithm of every signature the agent made.
     fn on_signature(&self, _algorithm: &str) {}
 }
@@ -178,8 +181,8 @@ impl ResponsiveAgent {
     ) -> Result<Vec<u8>, AgentError> {
         let key = identity_public_key(identity);
         let security_key = is_security_key_type(key.algorithm().as_str());
-        if security_key {
-            self.options.hooks.on_security_key(&key);
+        if security_key && let Err(message) = self.options.hooks.on_security_key(&key) {
+            return Err(AgentError::new(message, false));
         }
         let limits = security_key.then_some((None, self.options.security_key_timeout));
         let owned = identity.clone();

@@ -673,6 +673,18 @@ pub(crate) struct DialContext {
     pub agent_operation_timeout: Duration,
     pub agent_wait_status: Option<Duration>,
     pub security_key_tools: crate::security_key_agent::OpenSshTools,
+    /// A background attempt, repeated while a host is out of reach: its failures are no
+    /// warnings.
+    pub unattended: bool,
+}
+
+/// Logs why a dial failed: the raw error, before `friendly_connect_error` rewrites it.
+fn log_dial_failure(cx: &DialContext, hop: &ChainHop, err: &ConnectError) {
+    if cx.unattended {
+        tracing::debug!(err = %err, host = %hop.resolved.hostname, port = hop.port, user = %hop.user, "ssh dial failed");
+    } else {
+        tracing::warn!(err = %err, host = %hop.resolved.hostname, port = hop.port, user = %hop.user, "ssh dial failed");
+    }
 }
 
 /// Agent hooks that pause the dial deadline and narrate waits.
@@ -702,7 +714,12 @@ impl AgentHooks for DialAgentHooks {
             true,
         );
     }
-    fn on_security_key(&self, key: &russh::keys::PublicKey) {
+    fn on_security_key(&self, key: &russh::keys::PublicKey) -> Result<(), String> {
+        // Nobody is there to touch it, and a key that blinks for a connection nobody asked for
+        // would be a puzzle.
+        if self.io.unattended() {
+            return Err(SECURITY_KEY_UNATTENDED.into());
+        }
         let label = crate::security_keys::security_key_label(
             key.algorithm().as_str(),
             &crate::security_keys::public_key_blob(key),
@@ -715,6 +732,7 @@ impl AgentHooks for DialAgentHooks {
             ),
             true,
         );
+        Ok(())
     }
     fn on_signature(&self, algorithm: &str) {
         *lock(&self.signature) = Some(algorithm.to_string());
@@ -882,7 +900,7 @@ pub(crate) async fn dial_hop(
                     None => err,
                 }
             };
-            tracing::warn!(err = %err, host = %hop.resolved.hostname, port = hop.port, user = %hop.user, "ssh dial failed");
+            log_dial_failure(cx, hop, &err);
             return Err(friendly_connect_error(err, hop, None));
         }
     };
@@ -901,7 +919,7 @@ pub(crate) async fn dial_hop(
                         ConnectErrorKind::Authentication,
                         "All configured authentication methods failed",
                     );
-                    tracing::warn!(err = %err, host = %hop.resolved.hostname, "ssh dial failed");
+                    log_dial_failure(cx, hop, &err);
                     return Err(friendly_connect_error(
                         err,
                         hop,
@@ -910,7 +928,7 @@ pub(crate) async fn dial_hop(
                 }
                 AuthError::Transport(message) => ConnectError::other(message),
             };
-            tracing::warn!(err = %err, host = %hop.resolved.hostname, "ssh dial failed");
+            log_dial_failure(cx, hop, &err);
             return Err(friendly_connect_error(err, hop, None));
         }
     };
@@ -963,6 +981,18 @@ pub(crate) async fn dial_hop(
 
 /// What a dial fails with when the user was shown a host key and did not accept it.
 pub const HOST_KEY_NOT_ACCEPTED: &str = "the host key was not accepted";
+
+/// What an attempt fails with once everyone who waited for it has given it up
+/// (`DIAL_CANCELLED`).
+pub const DIAL_CANCELLED: &str = "connection cancelled";
+
+/// Why a security key does not sign for a connection nobody asked for.
+pub const SECURITY_KEY_UNATTENDED: &str = "A security key is not used for a background connection.";
+
+/// The failure of an attempt that was given up.
+pub(crate) fn dial_cancelled() -> ConnectError {
+    ConnectError::new(ConnectErrorKind::Cancelled, DIAL_CANCELLED)
+}
 
 /// A network failure in the words the user reads (`friendlyConnectError`); `None` for
 /// anything else.

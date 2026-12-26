@@ -2,6 +2,7 @@
 
 mod algorithms;
 mod auth;
+mod cancel;
 mod fallbacks;
 mod linked_passwords;
 mod mux;
