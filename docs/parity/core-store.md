@@ -71,7 +71,7 @@ CARGO_TARGET_DIR=target-core cargo test -p muxus-store --test vault -- --ignored
 | Credential refs, vault header, sealed values | database.ts | done | WAL checkpoint / VACUUM after deletes, as in TypeScript |
 | `assertSecretFree` | database.ts | done | |
 | Password vault (crypto, policies, secrets) | server/src/security/password-vault.ts | done | scrypt + AES-256-GCM + HMAC key check; TypeScript vaults open in Rust and Rust vaults open in TypeScript (fixtures + `verify.mts`) |
-| OS credential store | server/src/security/vault-key-store.ts | partial | same service/account and the same store crates as `@napi-rs/keyring` (Secret Service, then keyutils; Keychain on macOS, Credential Manager on Windows); the real-keyring smoke test is opt-in (`MUXUS_OS_KEYRING_SMOKE=1`) and was not run; the macOS and Windows backends (`key_store.rs` with `apple-native-keyring-store` 1.0.2 / `windows-native-keyring-store` 1.1.0) are clippy-clean for `x86_64-apple-darwin` and `x86_64-pc-windows-gnu` through `hack/cross-check.sh`, never run there |
+| OS credential store | server/src/security/vault-key-store.ts | partial | same service/account and the same store crates as `@napi-rs/keyring` (Secret Service, then keyutils; Keychain on macOS, Credential Manager on Windows); the real-keyring smoke test is opt-in (`MUXUS_OS_KEYRING_SMOKE=1`); with `zbus-secret-service-keyring-store` 2.0.0 it passed on a GNOME Keyring in a container (2026-12-26), where `@napi-rs/keyring` 2.1.3 and `key_store.rs` also read, overwrote and deleted each other's entries (items with the attributes `service` and `username`); the macOS and Windows backends (`key_store.rs` with `apple-native-keyring-store` 1.0.3 / `windows-native-keyring-store` 1.1.0) are clippy-clean for `x86_64-apple-darwin` and `x86_64-pc-windows-gnu` through `hack/cross-check.sh`, never run there |
 | Typing vault secrets | server/src/security/vault-secret-input.ts | done | writers are closures; `TerminalInputs` lives in muxus-session |
 | Development database seeding | electron/src/development-database.ts | done | backup API, vault id namespacing, key copy |
 | Session history store (async facade, worker thread) | session-logging/history-store.ts | done | async-channel facade, failure listeners, 8 MiB backpressure |
@@ -121,7 +121,8 @@ CARGO_TARGET_DIR=target-core cargo test -p muxus-store --test vault -- --ignored
 - The store is synchronous (`Database` is `Send + Sync`, one connection behind a mutex); the vault blocks
   on scrypt and the keyring. Async callers use `spawn_blocking`. The history store is async.
 - The OS keyring is chosen like `@napi-rs/keyring` 2.1: Secret Service through the same keyring-rs store
-  family (zbus flavour, no libdbus), else kernel keyutils.
+  family (zbus flavour, no libdbus), else kernel keyutils. A key is stored as bytes, so the store files
+  it as `application/octet-stream` (the binding files `text/plain`); neither reads the content type.
 
 ## Public API (for other crates)
 
