@@ -6,6 +6,9 @@
 //!
 //! - `overview`: web-01, after `status` and `ll conf/`.
 //! - `sidebar`: web-01 after `status`, the sidebar 300 wide (the picture hovers db-primary).
+//!   `sidebar-list`, `sidebar-names`, `sidebar-kinds`, `sidebar-scope` and `sidebar-active`
+//!   are the Hosts panel's other layouts on the same window (`ui/sidebar_scenes.rs`).
+//! - `hosts-tab`: the hosts tab in front: every saved host, nothing open.
 //! - `grouped-panes`: web-02 and web-01 with the tab groups shown; web-01 after `status` and
 //!   `ll conf/`, with its file browser in a pane on the right.
 //! - `tab-views`: web-01 after `tailaccess` in a tab view of its own on the left, widened;
@@ -87,7 +90,8 @@ enum Step {
 /// What a scene needs of the preferences, on top of `BASE_PREFS` of capture.mjs.
 pub fn scene_prefs(scene: &str, prefs: &mut Prefs) {
     prefs.sidebar_width = match scene {
-        "sidebar" => 300.,
+        "hosts-tab" => 300.,
+        scene if scene == "sidebar" || scene.starts_with("sidebar-") => 300.,
         "tab-views" => 240.,
         _ => 286.,
     };
@@ -127,10 +131,20 @@ pub fn open_scene(shell: &mut AppShell, scene: &str, cx: &mut Context<AppShell>)
                 Step::Do(caret_between_blinks),
             ]
         }
-        "sidebar" => {
+        // The documentation's picture of the Hosts panel: web-01 open, the pointer on a row;
+        // and the panel's other layouts on the same window (`ui::sidebar_scenes`).
+        "sidebar" | "sidebar-list" | "sidebar-names" | "sidebar-kinds" | "sidebar-scope"
+        | "sidebar-active" => {
             reference_window(shell);
+            crate::ui::sidebar_scenes::set_up(shell, scene, cx);
             open_demo_host(shell, "web-01", cx);
             vec![Step::Run("status", 700), Step::Do(caret_between_blinks)]
+        }
+        // The documentation's picture of the hosts tab: every saved host, nothing open.
+        "hosts-tab" => {
+            reference_window(shell);
+            shell.tabs.open_hosts();
+            Vec::new()
         }
         // The sidebar on the other side of the window: its rail, its labels and the edge
         // of its panel mirrored.

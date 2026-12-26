@@ -37,7 +37,7 @@ impl SessionSidebar {
                 .flex()
                 .flex_none()
                 .items_center()
-                .gap(px(4.))
+                .gap(px(2.))
                 .px(px(10.))
                 .py(px(6.))
                 .border_t_1()
@@ -53,7 +53,8 @@ impl SessionSidebar {
                 .child(
                     Button::new("selection-edit", "Edit…")
                         .contained()
-                        .start_icon("EditOutlined")
+                        // No wider than its label (`minWidth: 0`).
+                        .min_width(0.)
                         .on_click(action(SidebarAction::EditHosts(hosts.clone()), cx)),
                 )
                 .child(

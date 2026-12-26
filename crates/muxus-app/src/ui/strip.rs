@@ -50,7 +50,9 @@ use crate::ui::group_controls::GroupLook;
 use crate::ui::paste_progress::tab_paste_progress;
 use crate::ui::prefs::TabNumberVisibility;
 use crate::ui::shell::{AppShell, ShellMenu};
+use crate::ui::sidebar_dnd::DraggedTreeRow;
 use crate::ui::tab_drag::viewport_width;
+use muxus_app::features::hosts_tab::DraggedHosts;
 
 /// A tab being dragged within or between rows of tabs.
 #[derive(Clone, Debug)]
@@ -737,6 +739,16 @@ impl AppShell {
                 )
                 .on_drop(cx.listener(move |this, dragged: &DraggedTab, _, cx| {
                     this.drop_tab(&dragged.tab_id, &drop_pane, None, Edge::After, cx);
+                }));
+            // Hosts dragged out of the Hosts panel or the hosts tab open in this pane.
+            let hosts_pane = ctx.pane_id.clone();
+            let tab_hosts_pane = ctx.pane_id.clone();
+            strip = strip
+                .on_drop(cx.listener(move |this, _: &DraggedTreeRow, _, cx| {
+                    this.drop_sidebar_hosts(&hosts_pane, None, cx);
+                }))
+                .on_drop(cx.listener(move |this, dragged: &DraggedHosts, _, cx| {
+                    this.drop_tab_hosts(dragged, &tab_hosts_pane, None, cx);
                 }));
         }
         let drop = self
@@ -1433,6 +1445,8 @@ impl AppShell {
         let (click_id, middle_id, menu_id, key_id, drop_id) =
             (id.clone(), id.clone(), id.clone(), id.clone(), id.clone());
         let drop_pane = ctx.pane_id.clone();
+        let (hosts_target, tab_hosts_target) = (id.clone(), id.clone());
+        let (hosts_pane, tab_hosts_pane) = (ctx.pane_id.clone(), ctx.pane_id.clone());
         el.on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                 this.show_tab(&click_id, window, cx);
@@ -1473,6 +1487,16 @@ impl AppShell {
                 cx.stop_propagation();
                 let edge = geometry_edge(&this.geometry, &drop_id, window);
                 this.drop_tab(&dragged.tab_id, &drop_pane, Some(&drop_id), edge, cx);
+            }))
+            // Hosts dragged out of the Hosts panel or the hosts tab are shown beside the tab
+            // they land on.
+            .on_drop(cx.listener(move |this, _: &DraggedTreeRow, _, cx| {
+                cx.stop_propagation();
+                this.drop_sidebar_hosts(&hosts_pane, Some(&hosts_target), cx);
+            }))
+            .on_drop(cx.listener(move |this, dragged: &DraggedHosts, _, cx| {
+                cx.stop_propagation();
+                this.drop_tab_hosts(dragged, &tab_hosts_pane, Some(&tab_hosts_target), cx);
             }))
             .into_any_element()
     }

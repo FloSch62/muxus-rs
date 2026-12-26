@@ -1,0 +1,100 @@
+# Parity: the hosts tab
+
+The hosts as a tab (v0.18.0, `client/src/components/hosts/*`): every saved host as a card or as
+a row of a table that sorts by any column, one section per folder, with a search, a filter per
+kind of host, what runs on each host listed beneath it, and hosts dragged from one folder to
+another. `features::hosts_tab` is a view of the library; the window mounts it in a tab
+(`ViewKind::Hosts`), feeds it and does what its events ask. The rules it draws on were ported
+before it and are tracked elsewhere (`hosts::{sections,table,navigation,drop,sidebar_sessions}`,
+`sidebar::{open_host,row_clicks,host_drag}`).
+
+```bash
+cargo test -p muxus-app --lib -- features::hosts_tab        # 50 tests
+cargo build -p muxus-app --example scenes
+# The tab where the window's pane shows it in the `hosts-tab` screenshot (hack/capture.mjs):
+hack/shot.sh --env MUXUS_WINDOW=fullscreen out.png -- target/debug/examples/scenes hosts_tab
+python3 hack/compare.py out.png ../muxus/docs/assets/screenshots/hosts-tab.png cmp --crop 334,97,1079,750
+# MUXUS_THEME=dark; MUXUS_HOSTS_TAB_SCENE=table | running | table-running | empty
+```
+
+## Design
+
+- `model.rs` holds every decision of `HostsViewImpl.tsx` that needs no window: what the search
+  and the kinds leave, the sections and the sorted rows, the selection and its clicks, the keys
+  of the list, what Enter in the search does, the folds of what a host lists, the menu's "Move
+  up/down", the + of a host (`NewOnHost.tsx`), the last column of the table.
+- `layout.rs` places every card, row and heading from the list's width (`HostListItem.tsx`,
+  the CSS grids of the cards and of `TABLE_COLUMNS`) and answers from those boxes what the arrow
+  keys, a drag's drop line (`hitTest` of `useHostsDnd.ts`) and the drawing need. The client
+  mounts a card when it scrolls near and draws an outline before; here only the boxes within
+  600px of what shows are drawn at all, and nothing has to be measured afterwards.
+- `view.rs` is the view (`HostsTab`), `controls.rs`, `card.rs`, `table.rs` and `rows.rs` draw
+  its parts, `dnd.rs` is the drag. The view owns the search, the kind filter, the selection, the
+  keyboard focus and the scroll position; the catalog, the folders' styles and order, the
+  window's tabs and kept sessions, the live counts and the preferences are set from outside.
+- Menus, dialogs, opening and writing are the window's: the tab emits `HostsTabEvent`s (open a
+  host with its gesture and the box its session list belongs to, a row beneath a host, the menus
+  with their position, add/edit/move/delete/run a script, `hostsTabView`/`hostsTabSort`, a
+  drop's `SectionDropPlan`, the start and end of a drag).
+
+## Features
+
+| Feature | TypeScript | State | Notes |
+|---|---|---|---|
+| Search: narrows by name, address and what runs on a host; Enter opens the best match or dials `[user@]host[:port]`, Shift+Enter another session, Escape clears, Down goes to the list, the clear button | `HostsViewImpl.tsx` | done | `search_match`, `search_enter`; `OpenHost { from_search }`, `QuickConnect` |
+| Kind filters with counts, in the order of `HOST_KIND_LABELS`; a kind whose last host is gone stops filtering | `HostsViewImpl.tsx`, `KindChip` | done | `kind_counts`, `settled_kind`, `pressed_kind` |
+| Cards / table toggle, "Arrange by folder", "Add host…" | `HostsViewImpl.tsx`, `LayoutToggle` | done | `SetView`, `SetSort`, `AddHost` |
+| Sections: the hosts in no folder first and without a heading, a folder's icon in its colour, its path and count, the menu of a folder on its heading, empty folders ("Add host…", "Drop here" during a drag) | `HostListControls.tsx` | done | `shown_sections`, `section_rendered`; `FolderMenu` with the hosts a search leaves |
+| Cards: icon tile with the live dot, name (cut in its middle), ×n, address, hover border, selected look, focus outline, the menu button | `HostCard.tsx` | done | On whole pixels like the client's grid (`card_slot`); the text keeps the track's width (`card_spare`) |
+| This computer's card and row ("Local terminal", "Shell on this computer") | `RunCard`, `RunTableRow` | done | `OpenLocalTerminal`, `LocalMenu` |
+| Table: sticky header, select-all box, six columns that sort, rows with box, icon, dot, cells, "Open" in green or when it was last used | `HostTable.tsx` | done | Columns sized like the CSS grid (`table_columns`); least width 860px, then it scrolls sideways |
+| What runs on a host beneath it: tabs, kept sessions and their terminals, status, where, fold, close, menu; a host found by its rows stays listed | `CardRows`, `TableRunningRows`, `SessionRow.tsx` | done | Rows of tmux sessions and of tabs; see below for Rex |
+| The + and × of a host that runs something | `RunningActions`, `NewOnHost.tsx` | done | `new_on_host`: opens what new terminals are set to be, or `NewSessionMenu` where that is asked |
+| Clicks: open or select by the sidebar's gesture, Ctrl/Cmd toggles, Shift selects a range, middle click another session, right click and ⋮ the menu (the selection's when the host is in it) | `HostsViewImpl.tsx` | done | `HostSelection::activate`, `menu_moves` |
+| Keys: arrows over the cards as they wrap or the rows, Shift extends, Home/End, Enter, Shift+Enter, Space, Ctrl+A, Escape, Delete; one tab stop | `HostsViewImpl.tsx`, `host-navigation.ts` | done | `list_key`, `key_activation`, `tab_stop`; the focused host scrolls into view under the header |
+| Selection bar: count, Edit…, move, run a script, delete, clear | `SelectionBar` | done | `EditHosts`, `MoveHosts`, `RunScript`, `DeleteHosts` |
+| Empty states: "No saved hosts yet." with its two actions, nothing matching with "Add …" | `EmptyState` | done | `empty_list` |
+| Environment marks on a host | `EnvironmentBadges` | done | `set_environment_marks`, `Environments` |
+| Dragging hosts: to a place among a section's hosts with the line where they land, onto a heading or an empty folder, a selection as one, scrolling near the edges; not while filtered, sorted or writing | `useHostsDnd.ts` | done in the tab | `hit_test`, `edge_scroll`, `DropHosts(plan_section_drop)`; out of the tab: see below |
+
+## Pictures
+
+`hosts-tab.png` / `hosts-tab-dark.png`, the pane's region (1079×750 at 334,97), at two device
+pixels per px: **1.46%** (light) and **1.76%** (dark) of the pixels differ by more than 24/255.
+
+- At one device pixel per px every box is on the pixel the capture has it on (field 111–149,
+  cards at 354/616/878/1139 and 254 wide, rows of cards at 167, 263, 359 …). The capture is that
+  layout doubled (its browser emulates the scale); a window at 2× places halves of a px: the
+  search field is 38.36px tall, so the list starts one device pixel lower than in the capture,
+  and a card's name another one. With the list moved up by that pixel 1.08% and 1.01% differ.
+- The kind filters are `ButtonBase`s whose sx names no font family, so the capture shows them in
+  the capturing computer's own font for controls. Here they are in Inter like the rest, with the
+  tabular figures the sx asks for: the six are 9.5px wider together, which the search field
+  gives up (342px against 351.5px).
+- Icons on their tiles and the buttons of the bar are one device pixel off (the capture's SVG
+  snapping, see `ui-shell.md`); the rest is glyph edges.
+
+## Not ported / differences
+
+- **WSL distributions as hosts** (`host.kind === 'wsl'`): their cards, state line and shell menu.
+- **Rex**: the Rex mark and notes of a host (`RexHostMark`, `RexHostNotes`, a stale listing in
+  `RunningLine`), the group "Session hosts not saved" with "Save as host", and moving a Rex
+  session among its neighbours. The place is kept: a card's line ends with its actions, its marks
+  and its menu, and `empty_list` takes the number of unsaved hosts.
+- The rows beneath a host are no keyboard stops of their own; they are reached with the pointer.
+- While a drag scrolls the list near an edge, it scrolls as the pointer moves, not on a timer.
+- **In the window** (`ui/hosts_tab.rs`): a tab of the hosts gets its view when the window is next
+  drawn (`AppShell::sync_hosts_tabs`, called with what the Hosts panel is fed), and
+  `on_hosts_tab_event` does for it what the window does for the panel: `open_host_as`, the rows
+  beneath a host, the editors, the deletes, the script dialog, `hostsTabView` and `hostsTabSort`.
+  The menus of a host, a folder, this computer and a row are the panel's, drawn over the tab
+  (`SessionSidebar::open_menu_outside`), so they show with the panel folded away too. The
+  folder's menu acts on the whole folder, not on what a search left of it; the + of a host
+  starts a session without asking which kind; "Move up" and "Move down" follow the panel's order.
+- **Drags across the tab's edge**: hosts picked up in the tab are filed by a drop on the panel's
+  folders and open on the tab strip they are dropped on (`DraggedHosts`, `DragStarted`); hosts
+  picked up in the panel are filed where they are dropped in the tab (`set_host_drag`,
+  `drag_moved`, `drag_left`, `drop_dragged`). These paths have no test that presses, moves and
+  lets go: the screenshot harness cannot. The panes and the sides of the window take no hosts
+  yet (see `ui-shell.md`).
+- `OpenGesture::position` of a click on a table row is given in the window's coordinates.

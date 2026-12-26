@@ -763,7 +763,11 @@ impl AppShell {
                 None => self.render_terminal_session(tab, shown, cx),
             },
             TabContent::Monitor => self.render_host_monitor_tab(tab, shown, cx),
-            TabContent::Hosts => self.render_hosts_tab(tab, shown, cx),
+            // The hosts tab (`HostsView`, `ViewKind::Hosts`): the hosts package's view
+            // (`ui/hosts_tab.rs`); until it is there, what upstream shows while it loads.
+            TabContent::Hosts => self
+                .render_hosts_tab(&tab.id, cx)
+                .unwrap_or_else(|| view_fallback(cx.theme())),
             TabContent::NewTab => self.render_new_tab_page(
                 &tab.pane_id,
                 Some(tab.id.clone()),
@@ -920,17 +924,6 @@ impl AppShell {
             Some(view) => div().size_full().child(view).into_any_element(),
             None => view_fallback(cx.theme()),
         }
-    }
-
-    /// The hosts tab (`HostsView`, `ViewKind::Hosts`). It is not built yet: what upstream
-    /// shows while it loads stands in, and the view plugs in here.
-    fn render_hosts_tab(
-        &mut self,
-        _tab: &TerminalTab,
-        _shown: TabShown,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        view_fallback(cx.theme())
     }
 
     /// Give the keyboard to what a tab shows (`focusTab`): its terminal, where it has one, or

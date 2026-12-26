@@ -19,6 +19,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use crate::zoom::{css, layout_px, px};
+use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     AnyView, App, AppContext, Bounds, Context, FontWeight, IntoElement, ParentElement, Pixels,
     Point, Render, SharedString, Styled, Window, canvas, div,
@@ -113,6 +114,10 @@ pub struct Tooltip {
     placement: Placement,
     /// Nothing to say: the label it would spell out is not cut.
     hidden: bool,
+    /// A small line above the title of a card: where the thing is filed.
+    overline: Option<SharedString>,
+    /// What a card says below its lines, set a little apart from them.
+    details: Vec<SharedString>,
 }
 
 impl Tooltip {
@@ -159,6 +164,36 @@ impl Tooltip {
         Self::build(title.into(), lines, anchor, placement, None)
     }
 
+    /// A card that says where the thing is filed above its bold title, what it is
+    /// beneath it, and then the rest a little apart (the hover card of a host).
+    pub fn filed_card(
+        overline: Option<SharedString>,
+        title: impl Into<SharedString>,
+        lines: Vec<SharedString>,
+        details: Vec<SharedString>,
+        anchor: Option<AnchorBounds>,
+        placement: Placement,
+    ) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+        let title = title.into();
+        move |window, cx| {
+            let pointer = window.mouse_position();
+            let anchor = anchor.as_ref().and_then(|cell| cell.get());
+            let (text, lines) = (title.clone(), lines.clone());
+            let (overline, details) = (overline.clone(), details.clone());
+            cx.new(|_| Tooltip {
+                text,
+                lines,
+                anchor,
+                pointer,
+                placement,
+                hidden: false,
+                overline,
+                details,
+            })
+            .into()
+        }
+    }
+
     fn build(
         text: SharedString,
         lines: Vec<SharedString>,
@@ -178,6 +213,8 @@ impl Tooltip {
                 pointer,
                 placement,
                 hidden,
+                overline: None,
+                details: Vec::new(),
             })
             .into()
         }
@@ -200,6 +237,8 @@ impl Tooltip {
         };
         std::iter::once(&self.text)
             .chain(&self.lines)
+            .chain(&self.overline)
+            .chain(&self.details)
             .map(|line| {
                 let run = gpui_kit::TextRun {
                     len: line.len(),
@@ -246,7 +285,42 @@ impl Render for Tooltip {
             .line_height(px(18.));
         // A line longer than MUI's 300px wraps, and the bubble is that wide.
         let wraps = self.lines.is_empty() && self.widest_line(window) > css(300. - 20.);
-        bubble = if wraps {
+        let filed = self.overline.is_some() || !self.details.is_empty();
+        bubble = if filed {
+            // `Stack spacing={0.25} sx={{ py: 0.25 }}`: the line above the title is smaller
+            // and paler, and what follows the address stands 4px further down.
+            bubble.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .py(px(2.))
+                    .children(
+                        self.overline
+                            .iter()
+                            .map(|line| div().opacity(0.6).text_size(px(11.)).child(line.clone())),
+                    )
+                    .child(div().font_weight(FontWeight(600.)).child(self.text.clone()))
+                    .children(
+                        self.lines
+                            .iter()
+                            .map(|line| div().opacity(0.7).child(line.clone())),
+                    )
+                    .when(!self.details.is_empty(), |card| {
+                        card.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.))
+                                .pt(px(4.))
+                                .opacity(0.7)
+                                .children(
+                                    self.details.iter().map(|line| div().child(line.clone())),
+                                ),
+                        )
+                    }),
+            )
+        } else if wraps {
             bubble.w(px(300.)).child(self.text.clone())
         } else if self.lines.is_empty() {
             bubble.child(
