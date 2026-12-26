@@ -791,6 +791,7 @@ mod window_dial_prompts {
 /// The window's bars: `layout/TopBar.tsx`, `components/WorkspaceMenu.tsx` and
 /// `components/StatusBar.tsx`.
 mod bars {
+    use gpui::{Modifiers, MouseButton, VisualTestContext};
     use muxus_core::api::{CpuTime, DiskStats, HostStatsSample, MemoryStats, NetworkStats};
     use muxus_store::prefs::layout::StatusBarItem;
     use muxus_ui::gpui_kit::{point, px, size};
@@ -1232,18 +1233,67 @@ mod bars {
             .unwrap();
         cx.run_until_parked();
     }
+
+    /// `keepFocusOnPress` of the two bars: a press on a bar is no reason to take the
+    /// keyboard out of the terminal. The top bar's main button moves the window and goes
+    /// no further; its secondary button and a press on the status bar are held back.
+    #[gpui::test]
+    fn a_press_on_a_bar_leaves_the_keyboard_in_the_terminal(cx: &mut TestAppContext) {
+        let fx = Fixture::start(|_| {});
+        let window = main_window(&fx, cx);
+        let tab_id = window
+            .update(cx, |shell, window, cx| {
+                let id = shell.tabs.open(muxus_app::model::local_profile(), "bash");
+                shell.tabs_changed(cx);
+                window.refresh();
+                id
+            })
+            .unwrap();
+        wait_connected(&window, &tab_id, cx);
+        window
+            .update(cx, |shell, window, cx| {
+                shell.focus_terminal(&tab_id, window, cx);
+                window.refresh();
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let (in_terminal, area) = window
+            .update(cx, |_, window, cx| {
+                (window.focused(cx), window.viewport_size())
+            })
+            .unwrap();
+        assert!(in_terminal.is_some(), "the terminal has the keyboard");
+
+        // Between the workspace's name and the buttons at the right; and on the status bar.
+        let top = point(area.width / 2., px(26.));
+        let bottom = point(area.width / 2., area.height - px(13.));
+        // (The main button on the top bar starts the platform's window move, which the
+        // test platform does not have.)
+        for (at, button) in [(top, MouseButton::Right), (bottom, MouseButton::Left)] {
+            let mut visual = VisualTestContext::from_window(window.into(), cx);
+            visual.simulate_mouse_down(at, button, Modifiers::none());
+            visual.simulate_mouse_up(at, button, Modifiers::none());
+            cx.run_until_parked();
+            let focused = window
+                .update(cx, |_, window, cx| window.focused(cx))
+                .unwrap();
+            assert_eq!(focused, in_terminal, "a press of {button:?} at {at:?}");
+        }
+    }
 }
 
 /// The pane canvas: `layout/PaneCanvas.tsx`, `layout/SplitDivider.tsx`, `PaneHeading` of
 /// `components/GroupControls.tsx` and `components/ToolPane.tsx`.
 mod canvas {
-    use gpui::{Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, VisualTestContext};
+    use gpui::{Entity, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, VisualTestContext};
+    use muxus_app::features::host_monitor::view::HostMonitorEvent;
+    use muxus_app::features::sftp::panel::{SftpPanel, SftpPanelEvent};
     use muxus_app::state::pane_actions::{self, ToolSource};
     use muxus_app::state::pane_canvas::{
         CanvasPlan, PaneHeader, ToolPaneShows, plan_canvas, tool_pane_shows,
     };
     use muxus_app::state::tab_views::TabViewPlace;
-    use muxus_app::state::tabs::TabStatus;
+    use muxus_app::state::tabs::{TabPatch, TabStatus};
     use muxus_app::state::window_prefs;
     use muxus_app::state::workspace_layout::{PaneDirection, PaneTool, ViewSide};
     use muxus_core::protocol::AuthPromptResponse;
@@ -2076,6 +2126,298 @@ mod canvas {
             })
             .unwrap();
     }
+
+    /// A pane with `tool` of this computer, in the folder `cwd`.
+    fn local_tool(
+        window: &WindowHandle<AppShell>,
+        tool: PaneTool,
+        cwd: Option<String>,
+        cx: &mut TestAppContext,
+    ) -> String {
+        let id = window
+            .update(cx, |shell, _, cx| {
+                let id = pane_actions::open_tool(
+                    &mut shell.tabs,
+                    &muxus_app::model::local_profile(),
+                    tool,
+                    "This computer",
+                    None,
+                    None,
+                    None,
+                )
+                .expect("the tool pane");
+                shell.tabs.update(
+                    &id,
+                    TabPatch {
+                        terminal_cwd: Some(cwd),
+                        ..TabPatch::default()
+                    },
+                );
+                shell.tabs_changed(cx);
+                id
+            })
+            .unwrap();
+        frames(window, cx);
+        id
+    }
+
+    /// Wait until the file browser of the files pane `tool` lists `name`.
+    fn lists(
+        window: &WindowHandle<AppShell>,
+        tool: &str,
+        name: &str,
+        cx: &mut TestAppContext,
+    ) -> Entity<SftpPanel> {
+        wait_until(cx, Duration::from_secs(30), "the listing", |cx| {
+            cx.executor().advance_clock(Duration::from_millis(10));
+            cx.run_until_parked();
+            window
+                .update(cx, |shell, window, cx| {
+                    window.refresh();
+                    shell.files_pane(tool).is_some_and(|panel| {
+                        panel
+                            .read(cx)
+                            .entry_names()
+                            .iter()
+                            .any(|entry| entry == name)
+                    })
+                })
+                .unwrap()
+        });
+        window
+            .update(cx, |shell, _, _| shell.files_pane(tool))
+            .unwrap()
+            .expect("the browser")
+    }
+
+    fn place_of(
+        window: &WindowHandle<AppShell>,
+        tab: &str,
+        cx: &mut TestAppContext,
+    ) -> Option<String> {
+        window
+            .update(cx, |shell, _, _| {
+                let place = shell.tabs.tab(tab)?.sftp_place.as_ref()?;
+                Some(place.path.clone())
+            })
+            .unwrap()
+    }
+
+    /// `Files` of `ToolPane`: the file browser lists over the pane's own connection, the
+    /// pane's heading wears the browser's actions, where the browser is, is kept on its tab
+    /// (`keepPlace`), and a file picked in it opens above the pane.
+    #[gpui::test]
+    fn a_files_pane_browses_over_its_connection_and_keeps_its_place(cx: &mut TestAppContext) {
+        let fx = Fixture::start(|root| {
+            std::fs::create_dir(root.join("logs")).unwrap();
+            std::fs::write(root.join("notes.txt"), "x").unwrap();
+        });
+        let window = canvas_window(&fx, cx);
+        let [a] = idle_tabs(&window, cx);
+        let target = format!("tester@127.0.0.1:{}", fx.server.port());
+        let tool = tool_pane(&window, &target, &a, cx);
+        answer_until(&window, "the pane's connection", cx, |shell| {
+            shell.tabs.tab(&tool).unwrap().status == TabStatus::Connected
+        });
+        let panel = lists(&window, &tool, "logs", cx);
+        frames(&window, cx);
+        assert!(
+            painted(&window, format!("pane-actions-{tool}"), cx).is_some(),
+            "the browser's actions stand in the pane's heading"
+        );
+        let root = panel.read_with(cx, |panel, _| panel.current_path());
+        assert_eq!(place_of(&window, &tool, cx), Some(root.clone()));
+
+        let logs = format!("{}/logs", root.trim_end_matches('/'));
+        window
+            .update(cx, |_, window, cx| {
+                panel.update(cx, |panel, cx| panel.navigate_to(logs.clone(), window, cx))
+            })
+            .unwrap();
+        wait_until(cx, Duration::from_secs(30), "the place to be kept", |cx| {
+            cx.executor().advance_clock(Duration::from_millis(10));
+            cx.run_until_parked();
+            place_of(&window, &tool, cx).as_deref() == Some(logs.as_str())
+        });
+
+        let notes = format!("{}/notes.txt", root.trim_end_matches('/'));
+        panel.update(cx, |_, cx| cx.emit(SftpPanelEvent::OpenFile(notes.clone())));
+        cx.run_until_parked();
+        window
+            .update(cx, |shell, _, _| {
+                let tab = shell.tabs.tab(&tool).unwrap();
+                assert_eq!(tab.active_editor_path.as_deref(), Some(notes.as_str()));
+            })
+            .unwrap();
+    }
+
+    /// A local session's files are this computer's: the pane needs no connection, starts in
+    /// the folder of its session, and opens a file under the name this computer has for it.
+    #[gpui::test]
+    fn a_files_pane_of_a_local_session_shows_this_computers_files(cx: &mut TestAppContext) {
+        let fx = Fixture::start(|_| {});
+        std::fs::write(fx.scratch.path().join("here.txt"), "x").unwrap();
+        let window = canvas_window(&fx, cx);
+        let folder = fx.scratch.path().to_string_lossy().into_owned();
+        let tool = local_tool(&window, PaneTool::Files, Some(folder.clone()), cx);
+        let panel = lists(&window, &tool, "here.txt", cx);
+        assert!(panel.read_with(cx, |panel, _| panel.is_local()));
+        assert_eq!(place_of(&window, &tool, cx), Some(folder.clone()));
+
+        let file = format!("{folder}/here.txt");
+        panel.update(cx, |_, cx| {
+            cx.emit(SftpPanelEvent::PreviewFile(file.clone()))
+        });
+        cx.run_until_parked();
+        window
+            .update(cx, |shell, _, _| {
+                let tab = shell.tabs.tab(&tool).unwrap();
+                assert_eq!(tab.active_editor_path.as_deref(), Some(file.as_str()));
+            })
+            .unwrap();
+    }
+
+    /// `HostStatsPane connId visible`: the readings of a host are taken while its pane is
+    /// looked at, and the pane goes with its tab.
+    #[gpui::test]
+    fn a_statistics_pane_reads_while_it_is_looked_at(cx: &mut TestAppContext) {
+        let fx = Fixture::start(|_| {});
+        let window = canvas_window(&fx, cx);
+        let tool = local_tool(&window, PaneTool::Stats, None, cx);
+        let pane = window
+            .update(cx, |shell, _, _| shell.stats_pane(&tool))
+            .unwrap()
+            .expect("the readings");
+        assert!(pane.read_with(cx, |pane, _| pane.state().is_some()));
+
+        // Behind another tab it reads nothing.
+        let [other] = idle_tabs(&window, cx);
+        assert!(pane.read_with(cx, |pane, _| pane.state().is_none()));
+        change(&window, cx, |shell| shell.tabs.activate(&tool));
+        assert!(pane.read_with(cx, |pane, _| pane.state().is_some()));
+
+        change(&window, cx, |shell| shell.tabs.close(&tool));
+        window
+            .update(cx, |shell, _, _| {
+                assert!(shell.stats_pane(&tool).is_none());
+                assert_eq!(shell.tabs.active_id.as_deref(), Some(other.as_str()));
+            })
+            .unwrap();
+    }
+
+    /// The monitor tab shows the host monitor of `features::host_monitor`: it reads the
+    /// window's preferences, the window keeps what is changed in it and goes to the tab it
+    /// names, and the monitor goes with its tab.
+    #[gpui::test]
+    fn the_monitor_tab_shows_the_host_monitor(cx: &mut TestAppContext) {
+        let fx = Fixture::start(|_| {});
+        let window = canvas_window(&fx, cx);
+        let [a] = idle_tabs(&window, cx);
+        let monitor = window
+            .update(cx, |shell, _, cx| {
+                shell.prefs.monitor_interval_ms = 10_000.;
+                shell.open_host_monitor(cx);
+                shell.tabs.active_id.clone().expect("the monitor's tab")
+            })
+            .unwrap();
+        frames(&window, cx);
+        let view = window
+            .update(cx, |shell, _, _| shell.monitor_of(&monitor))
+            .unwrap()
+            .expect("the monitor");
+        let mut prefs = view.read_with(cx, |view, _| view.prefs().clone());
+        assert_eq!(prefs.interval_ms, 10_000);
+
+        prefs.interval_ms = 30_000;
+        view.update(cx, |_, cx| cx.emit(HostMonitorEvent::PrefsChanged(prefs)));
+        cx.run_until_parked();
+        window
+            .update(cx, |shell, _, _| {
+                assert_eq!(shell.prefs.monitor_interval_ms, 30_000.)
+            })
+            .unwrap();
+
+        view.update(cx, |_, cx| {
+            cx.emit(HostMonitorEvent::ActivateTab(a.clone()))
+        });
+        frames(&window, cx);
+        window
+            .update(cx, |shell, _, _| {
+                assert_eq!(shell.tabs.active_id.as_deref(), Some(a.as_str()))
+            })
+            .unwrap();
+
+        change(&window, cx, |shell| shell.tabs.close(&monitor));
+        window
+            .update(cx, |shell, _, _| {
+                assert!(shell.monitor_of(&monitor).is_none())
+            })
+            .unwrap();
+    }
+
+    /// `comeToFront('unattended', …)`: a tab that comes to the front because the one before
+    /// it closed by itself leaves the keyboard with whoever types elsewhere. Where the
+    /// keyboard was in the tab that went, nobody types elsewhere, and the next tab has it.
+    #[gpui::test]
+    fn a_tab_that_closes_by_itself_leaves_the_keyboard_where_someone_types(
+        cx: &mut TestAppContext,
+    ) {
+        let fx = Fixture::start(|_| {});
+        let window = canvas_window(&fx, cx);
+        let [a, b, c] = idle_tabs(&window, cx);
+        let elsewhere = window
+            .update(cx, |_, window, cx| {
+                let handle = cx.focus_handle();
+                window.focus(&handle, cx);
+                handle
+            })
+            .unwrap();
+        frames(&window, cx);
+        let closes_by_itself = |tab: &str, cx: &mut TestAppContext| {
+            window
+                .update(cx, |shell, window, cx| {
+                    shell.tab_closes_by_itself(tab, window, cx);
+                    shell.request_close_tabs(vec![tab.to_owned()], window, cx);
+                })
+                .unwrap();
+            frames(&window, cx);
+        };
+        let has_keyboard = |tab: &str, cx: &mut TestAppContext| {
+            window
+                .update(cx, |shell, window, cx| {
+                    let terminal = shell.terminal_of(tab).expect("the terminal");
+                    terminal.read(cx).focus_handle().is_focused(window)
+                })
+                .unwrap()
+        };
+
+        closes_by_itself(&c, cx);
+        let front = window
+            .update(cx, |shell, window, _| {
+                assert!(shell.tabs.tab(&c).is_none());
+                assert!(elsewhere.is_focused(window), "the typing goes on elsewhere");
+                shell.tabs.active_id.clone().expect("a tab in front")
+            })
+            .unwrap();
+        assert!(!has_keyboard(&front, cx));
+
+        // The keyboard is in the tab that goes.
+        window
+            .update(cx, |shell, window, cx| {
+                shell.focus_terminal(&front, window, cx)
+            })
+            .unwrap();
+        frames(&window, cx);
+        assert!(has_keyboard(&front, cx));
+        closes_by_itself(&front, cx);
+        let last = if front == a { b } else { a };
+        window
+            .update(cx, |shell, _, _| {
+                assert_eq!(shell.tabs.active_id.as_deref(), Some(last.as_str()))
+            })
+            .unwrap();
+        assert!(has_keyboard(&last, cx));
+    }
 }
 
 /// The questions before a tab or a pane closes and before a session is replaced
@@ -2443,7 +2785,7 @@ mod rail {
     use gpui::{KeyUpEvent, Keystroke, Modifiers, MouseButton, VisualTestContext};
     use muxus_app::features::environments::hub::PanelScope;
     use muxus_app::state::flow_geometry::{RAIL_PINNED_WIDTH, RAIL_WIDTH, rail_height};
-    use muxus_app::state::sidebar_rail::{RailButton, RailItemId};
+    use muxus_app::state::sidebar_rail::{RailAction, RailItemId};
     use muxus_app::state::ui::SidebarView;
     use muxus_app::state::window_prefs;
     use muxus_ui::gpui_kit::{point, px, size};
@@ -2562,7 +2904,7 @@ mod rail {
         // presses an item when it is let go.
         let enter = |cx: &mut TestAppContext| {
             cx.simulate_keystrokes(window.into(), "enter");
-            VisualTestContext::from_window((*window).into(), cx).simulate_event(KeyUpEvent {
+            VisualTestContext::from_window(window.into(), cx).simulate_event(KeyUpEvent {
                 keystroke: Keystroke::parse("enter").unwrap(),
             });
             frames(&window, cx);
@@ -2578,7 +2920,7 @@ mod rail {
     fn the_pin_shows_the_names_beside_the_icons_and_is_remembered(cx: &mut TestAppContext) {
         let fx = Fixture::start(|_| {});
         let window = rail_window(&fx, cx);
-        let pin = RailItemId::Button(RailButton::Pin);
+        let pin = RailItemId::Button(RailAction::Pin);
         let width = |cx: &mut TestAppContext| {
             window
                 .update(cx, |shell, _, _| {
@@ -2622,7 +2964,7 @@ mod rail {
                         .unwrap();
                     let bottom = shell
                         .rail
-                        .item_bounds(RailItemId::Button(RailButton::Pin))
+                        .item_bounds(RailItemId::Button(RailAction::Pin))
                         .unwrap();
                     f32::from(bottom.bottom() - top.top()) + 12.
                 })
@@ -2630,21 +2972,21 @@ mod rail {
         assert!(left_out(around + rail_height(11), cx).is_empty());
         assert_eq!(
             left_out(around + rail_height(11) - 1., cx),
-            [RailButton::Pin]
+            [RailAction::Pin]
         );
         assert_eq!(
             left_out(around + rail_height(9), cx),
-            [RailButton::Pin, RailButton::Shortcuts]
+            [RailAction::Pin, RailAction::Shortcuts]
         );
         // The views and the settings always stay.
         assert_eq!(
             left_out(around + 100., cx),
             [
-                RailButton::Pin,
-                RailButton::Shortcuts,
-                RailButton::Appearance,
-                RailButton::History,
-                RailButton::Monitor
+                RailAction::Pin,
+                RailAction::Shortcuts,
+                RailAction::Appearance,
+                RailAction::History,
+                RailAction::Monitor
             ]
         );
     }
@@ -2728,7 +3070,7 @@ mod rail {
     fn the_keyboard_leaves_the_sidebar_when_it_is_put_away(cx: &mut TestAppContext) {
         let fx = Fixture::start(|_| {});
         let window = rail_window(&fx, cx);
-        let settings = RailItemId::Button(RailButton::Settings);
+        let settings = RailItemId::Button(RailAction::Settings);
         window
             .update(cx, |shell, window, cx| {
                 let focus = shell.rail_focus(settings, cx);
@@ -2765,14 +3107,14 @@ mod rail {
         let before = width(cx);
         // The grip is the last 8px of the panel's frame, which starts a pixel inside the rail.
         let grip = point(px(RAIL_WIDTH - 1. + before as f32 - 4.), px(400.));
-        let mut visual = VisualTestContext::from_window((*window).into(), cx);
+        let mut visual = VisualTestContext::from_window(window.into(), cx);
         visual.simulate_mouse_down(grip, MouseButton::Left, Modifiers::none());
         let dragged = point(grip.x + px(60.), grip.y);
         visual.simulate_mouse_move(dragged, MouseButton::Left, Modifiers::none());
         frames(&window, cx);
         // While it is dragged the panel follows, and nothing is written yet.
         assert_eq!(width(cx), before);
-        let mut visual = VisualTestContext::from_window((*window).into(), cx);
+        let mut visual = VisualTestContext::from_window(window.into(), cx);
         visual.simulate_mouse_up(dragged, MouseButton::Left, Modifiers::none());
         frames(&window, cx);
         assert_eq!(width(cx), before + 60.);
@@ -2782,7 +3124,7 @@ mod rail {
             .update(cx, |shell, _, _| shell.prefs.environments_panel_width)
             .unwrap();
         let grip = point(px(RAIL_WIDTH - 1. + workloads as f32 - 4.), px(400.));
-        let mut visual = VisualTestContext::from_window((*window).into(), cx);
+        let mut visual = VisualTestContext::from_window(window.into(), cx);
         visual.simulate_mouse_down(grip, MouseButton::Left, Modifiers::none());
         let dragged = point(grip.x - px(40.), grip.y);
         visual.simulate_mouse_move(dragged, MouseButton::Left, Modifiers::none());
@@ -2847,7 +3189,7 @@ mod rail {
     ) {
         let fx = Fixture::start(|_| {});
         let window = rail_window(&fx, cx);
-        click(&window, cx, RailItemId::Button(RailButton::Appearance));
+        click(&window, cx, RailItemId::Button(RailAction::Appearance));
         let open = window
             .update(cx, |shell, _, _| {
                 matches!(

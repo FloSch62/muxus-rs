@@ -87,7 +87,7 @@ pub fn view_meta(view: SidebarView) -> ViewMeta {
 /// The rail's buttons that are no views: the host monitor under the views, and the group at
 /// the rail's lower end.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum RailButton {
+pub enum RailAction {
     Monitor,
     History,
     Appearance,
@@ -100,22 +100,22 @@ pub enum RailButton {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum RailItemId {
     View(SidebarView),
-    Button(RailButton),
+    Button(RailAction),
 }
 
 /// `RAIL_SPARE_ITEMS`: what the rail leaves out in a window too short for all of it, the
 /// first one first. All but the pin are in the launcher or the settings as well.
-pub const RAIL_SPARE_ITEMS: [RailButton; 5] = [
-    RailButton::Pin,
-    RailButton::Shortcuts,
-    RailButton::Appearance,
-    RailButton::History,
-    RailButton::Monitor,
+pub const RAIL_SPARE_ITEMS: [RailAction; 5] = [
+    RailAction::Pin,
+    RailAction::Shortcuts,
+    RailAction::Appearance,
+    RailAction::History,
+    RailAction::Monitor,
 ];
 
 /// `useRailItemsLeftOut`: the spare items a rail `height` px tall with `views` views leaves
 /// out. The settings are the one item beside the views that always stays.
-pub fn rail_items_left_out(height: f32, views: usize) -> &'static [RailButton] {
+pub fn rail_items_left_out(height: f32, views: usize) -> &'static [RailAction] {
     let over = rail_items_over(height, views + 1 + RAIL_SPARE_ITEMS.len());
     &RAIL_SPARE_ITEMS[..over.min(RAIL_SPARE_ITEMS.len())]
 }
@@ -148,7 +148,7 @@ pub struct RailEntry {
 pub fn rail_entries(
     views: &[SidebarView],
     connected: Option<SidebarView>,
-    left_out: &[RailButton],
+    left_out: &[RailAction],
 ) -> (Vec<RailEntry>, Vec<RailEntry>) {
     let connected_index = connected.and_then(|view| views.iter().position(|v| *v == view));
     // A label carved beside the joined item ends flat on its edge instead of cutting into it.
@@ -156,7 +156,7 @@ pub fn rail_entries(
         Some(index) if Some(index) == connected_index => RailCarveEnd::Flat,
         _ => RailCarveEnd::Shoulder,
     };
-    let shown = |button: RailButton| !left_out.contains(&button);
+    let shown = |button: RailAction| !left_out.contains(&button);
     let mut upper: Vec<RailEntry> = views
         .iter()
         .enumerate()
@@ -171,18 +171,18 @@ pub fn rail_entries(
             below: carve_end(Some(index + 1)),
         })
         .collect();
-    if shown(RailButton::Monitor) {
+    if shown(RailAction::Monitor) {
         upper.push(RailEntry {
-            id: RailItemId::Button(RailButton::Monitor),
+            id: RailItemId::Button(RailAction::Monitor),
             above: carve_end(views.len().checked_sub(1)),
             below: RailCarveEnd::Shoulder,
         });
     }
     let mut lower = Vec::new();
     for button in [
-        RailButton::History,
-        RailButton::Appearance,
-        RailButton::Shortcuts,
+        RailAction::History,
+        RailAction::Appearance,
+        RailAction::Shortcuts,
     ] {
         if shown(button) {
             lower.push(RailEntry {
@@ -193,18 +193,18 @@ pub fn rail_entries(
         }
     }
     lower.push(RailEntry {
-        id: RailItemId::Button(RailButton::Settings),
+        id: RailItemId::Button(RailAction::Settings),
         above: RailCarveEnd::Shoulder,
         // The last one without the pin below it.
-        below: if shown(RailButton::Pin) {
+        below: if shown(RailAction::Pin) {
             RailCarveEnd::Shoulder
         } else {
             RailCarveEnd::Open
         },
     });
-    if shown(RailButton::Pin) {
+    if shown(RailAction::Pin) {
         lower.push(RailEntry {
-            id: RailItemId::Button(RailButton::Pin),
+            id: RailItemId::Button(RailAction::Pin),
             above: RailCarveEnd::Shoulder,
             // The last item stands at the bottom of the sheet beside the rail.
             below: RailCarveEnd::Open,
@@ -472,21 +472,21 @@ mod tests {
         assert!(rail_items_left_out(rail_height(11), views).is_empty());
         assert_eq!(
             rail_items_left_out(rail_height(11) - 1., views),
-            [RailButton::Pin]
+            [RailAction::Pin]
         );
         assert_eq!(
             rail_items_left_out(rail_height(8), views),
             [
-                RailButton::Pin,
-                RailButton::Shortcuts,
-                RailButton::Appearance
+                RailAction::Pin,
+                RailAction::Shortcuts,
+                RailAction::Appearance
             ]
         );
         // However short, the views and the settings stay.
         assert_eq!(rail_items_left_out(10., views), RAIL_SPARE_ITEMS);
         let (upper, lower) = rail_entries(&view_order(true), None, &RAIL_SPARE_ITEMS);
         assert_eq!(upper.len(), 5);
-        assert_eq!(ids(&lower), [RailItemId::Button(RailButton::Settings)]);
+        assert_eq!(ids(&lower), [RailItemId::Button(RailAction::Settings)]);
         // The last one without the pin below it stands at the end of the sheet.
         assert_eq!(lower[0].below, RailCarveEnd::Open);
     }
@@ -503,17 +503,17 @@ mod tests {
                 RailItemId::View(SidebarView::SourceControl),
                 RailItemId::View(SidebarView::Environments),
                 RailItemId::View(SidebarView::Forwarding),
-                RailItemId::Button(RailButton::Monitor),
+                RailItemId::Button(RailAction::Monitor),
             ]
         );
         assert_eq!(
             ids(&lower),
             [
-                RailItemId::Button(RailButton::History),
-                RailItemId::Button(RailButton::Appearance),
-                RailItemId::Button(RailButton::Shortcuts),
-                RailItemId::Button(RailButton::Settings),
-                RailItemId::Button(RailButton::Pin),
+                RailItemId::Button(RailAction::History),
+                RailItemId::Button(RailAction::Appearance),
+                RailItemId::Button(RailAction::Shortcuts),
+                RailItemId::Button(RailAction::Settings),
+                RailItemId::Button(RailAction::Pin),
             ]
         );
         // The neighbors of the joined item carve their labels flat toward it.

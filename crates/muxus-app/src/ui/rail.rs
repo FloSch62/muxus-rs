@@ -21,7 +21,7 @@ use muxus_app::state::flow_geometry::{
 };
 use muxus_app::state::rail_outline::{Outline, Seg, carve_half, connector};
 use muxus_app::state::sidebar_rail::{
-    CONNECTOR_SLIDE_MS, RAIL_LABEL_OFFSET, RailButton, RailCarveEnd, RailEntry, RailItemId,
+    CONNECTOR_SLIDE_MS, RAIL_LABEL_OFFSET, RailAction, RailCarveEnd, RailEntry, RailItemId,
     appearance_label, badge_text, forwarding_label, pin_label, rail_ease, rail_entries,
     rail_items_left_out, rail_key_target, revealed_width, roving_view, shown_view, transition,
     view_meta, view_order,
@@ -199,7 +199,7 @@ fn rail_label(text: impl Into<SharedString>, ink: Hsla) -> muxus_ui::label::Labe
 }
 
 /// The count on an icon's corner (`RailBadge`).
-struct Badge {
+struct CornerCount {
     text: String,
     bg: Hsla,
     ink: Hsla,
@@ -217,7 +217,7 @@ struct Item {
     connected: bool,
     /// What it leads to is in front.
     active: bool,
-    badge: Option<Badge>,
+    badge: Option<CornerCount>,
     drag: Option<RailDrag>,
     /// Whether Tab stops here: every button, and one of the views.
     tab_stop: bool,
@@ -226,12 +226,12 @@ struct Item {
 fn item_key(id: RailItemId) -> &'static str {
     match id {
         RailItemId::View(view) => view.as_str(),
-        RailItemId::Button(RailButton::Monitor) => "monitor",
-        RailItemId::Button(RailButton::History) => "history",
-        RailItemId::Button(RailButton::Appearance) => "appearance",
-        RailItemId::Button(RailButton::Shortcuts) => "shortcuts",
-        RailItemId::Button(RailButton::Settings) => "settings",
-        RailItemId::Button(RailButton::Pin) => "pin",
+        RailItemId::Button(RailAction::Monitor) => "monitor",
+        RailItemId::Button(RailAction::History) => "history",
+        RailItemId::Button(RailAction::Appearance) => "appearance",
+        RailItemId::Button(RailAction::Shortcuts) => "shortcuts",
+        RailItemId::Button(RailAction::Settings) => "settings",
+        RailItemId::Button(RailAction::Pin) => "pin",
     }
 }
 
@@ -426,14 +426,14 @@ impl AppShell {
         self.rail.suppressed = Some(id);
         match id {
             RailItemId::View(view) => self.toggle_sidebar_view(view, cx),
-            RailItemId::Button(RailButton::Monitor) => self.open_host_monitor(cx),
-            RailItemId::Button(RailButton::History) => self.open_history("", None, window, cx),
-            RailItemId::Button(RailButton::Appearance) => {
+            RailItemId::Button(RailAction::Monitor) => self.open_host_monitor(cx),
+            RailItemId::Button(RailAction::History) => self.open_history("", None, window, cx),
+            RailItemId::Button(RailAction::Appearance) => {
                 self.menu = Some(ShellMenu::RailAppearance);
             }
-            RailItemId::Button(RailButton::Shortcuts) => self.open_shortcuts(window, cx),
-            RailItemId::Button(RailButton::Settings) => self.open_settings(None, cx),
-            RailItemId::Button(RailButton::Pin) => {
+            RailItemId::Button(RailAction::Shortcuts) => self.open_shortcuts(window, cx),
+            RailItemId::Button(RailAction::Settings) => self.open_settings(None, cx),
+            RailItemId::Button(RailAction::Pin) => {
                 let pinned = self.rail_pinned();
                 window_prefs::set_sidebar_rail_pinned(&mut self.prefs, !pinned);
                 self.prefs_changed(cx);
@@ -451,7 +451,7 @@ impl AppShell {
 
     /// What the rail leaves out because the window is too short for all of it
     /// (`useRailItemsLeftOut`); nothing until the rail has been drawn once.
-    pub fn rail_left_out(&self) -> &'static [RailButton] {
+    pub fn rail_left_out(&self) -> &'static [RailAction] {
         let height = self.rail.height.get().unwrap_or(f32::INFINITY);
         rail_items_left_out(height, self.rail_views().len())
     }
@@ -482,7 +482,7 @@ impl AppShell {
                             } else {
                                 p.success
                             };
-                            Badge {
+                            CornerCount {
                                 text,
                                 bg: tone.main,
                                 ink: tone.contrast_text,
@@ -506,21 +506,21 @@ impl AppShell {
             RailItemId::Button(button) => {
                 let (label, short, icon, active, drag): (String, Option<&'static str>, _, _, _) =
                     match button {
-                        RailButton::Monitor => (
+                        RailAction::Monitor => (
                             "Host monitor".into(),
                             None,
                             "MonitorHeartOutlined",
                             monitor_active,
                             Some(RailDrag::Monitor),
                         ),
-                        RailButton::History => (
+                        RailAction::History => (
                             "Session history".into(),
                             None,
                             "HistoryOutlined",
                             false,
                             None,
                         ),
-                        RailButton::Appearance => (
+                        RailAction::Appearance => (
                             appearance_label(chosen.map(|theme| theme.name)),
                             Some("Appearance"),
                             match self.prefs.theme_mode {
@@ -531,17 +531,17 @@ impl AppShell {
                             appearance_open,
                             None,
                         ),
-                        RailButton::Shortcuts => (
+                        RailAction::Shortcuts => (
                             "Keyboard shortcuts".into(),
                             None,
                             "KeyboardOutlined",
                             false,
                             None,
                         ),
-                        RailButton::Settings => {
+                        RailAction::Settings => {
                             ("Settings".into(), None, "SettingsOutlined", false, None)
                         }
-                        RailButton::Pin => (
+                        RailAction::Pin => (
                             pin_label(pinned).into(),
                             None,
                             if pinned { "PushPin" } else { "PushPinOutlined" },
@@ -1055,7 +1055,7 @@ impl AppShell {
         let height = 2. * (menu::LIST_PADDING + 1.) + rows * item_height + 2. * divider;
         let anchor = self
             .rail
-            .item_bounds(RailItemId::Button(RailButton::Appearance))
+            .item_bounds(RailItemId::Button(RailAction::Appearance))
             .unwrap_or_default();
         let top = anchor.center().y - px(height / 2.);
         let (position, corner) = if on_right {
