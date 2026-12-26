@@ -328,6 +328,7 @@ pub struct Button {
     start_icon_gap: f32,
     dashed: bool,
     max_width: Option<f32>,
+    shrink: bool,
     font_size: Option<f32>,
     end_icon_turned: bool,
     mono: bool,
@@ -358,6 +359,7 @@ impl Button {
             start_icon_gap: 8.,
             dashed: false,
             max_width: None,
+            shrink: false,
             font_size: None,
             end_icon_turned: false,
             mono: false,
@@ -431,6 +433,15 @@ impl Button {
     /// `sx={{ maxWidth }}`: the label ellipsizes beyond it.
     pub fn max_width(mut self, width: f32) -> Self {
         self.max_width = Some(width);
+        self
+    }
+
+    /// Give up width when the row has no room for the whole button
+    /// (`flex-shrink: 1`, what a button in a flex row of the client does
+    /// unless told otherwise): with [`Button::max_width`], whose label ends
+    /// in the dots, for a button whose text is as long as the user made it.
+    pub fn shrink(mut self) -> Self {
+        self.shrink = true;
         self
     }
 
@@ -606,6 +617,9 @@ impl RenderOnce for Button {
         }
         if let Some(width) = self.max_width {
             button = button.max_w(px(width)).min_w_0();
+        }
+        if self.shrink {
+            button = button.flex_shrink(1.);
         }
         if self.variant == ButtonVariant::Contained && !self.disabled && !self.flat {
             button = button.shadow(elevation(2, theme));

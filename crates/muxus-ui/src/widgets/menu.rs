@@ -206,6 +206,14 @@ impl RenderOnce for Popup {
         ) {
             position.y = position.y.max(px(16.));
         }
+        // And one that opens upward from a point near the bottom edge (the status
+        // bar's menu at the pointer) ends 16px above that edge.
+        if matches!(
+            self.corner,
+            Anchor::BottomLeft | Anchor::BottomRight | Anchor::BottomCenter
+        ) {
+            position.y = position.y.min(size.height - px(16.));
+        }
         let placed = anchored().anchor(self.corner).position(position);
         let placed = if inset > px(0.) {
             placed.snap_to_window_with_margin(Edges::all(-inset))
