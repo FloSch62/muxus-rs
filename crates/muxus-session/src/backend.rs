@@ -252,6 +252,8 @@ pub(crate) struct Shared {
     pub environments: crate::environments::InFlight,
     /// The tmux of this computer and of the connected hosts (`ctx.tmux`).
     pub tmux: crate::tmux::TmuxSessions,
+    /// The git readings under way and the queue of actions of each repository.
+    pub source_control: Arc<crate::source_control::State>,
     pub diagnostic_probes: Arc<dyn DiagnosticProbes>,
     pub update_check: Mutex<Arc<tokio::sync::OnceCell<muxus_core::api::UpdateCheckResult>>>,
     closed: AtomicBool,
@@ -549,6 +551,7 @@ impl Parts {
             host_stats: SharedReadings::new(),
             environments: Default::default(),
             tmux: crate::tmux::TmuxSessions::new(),
+            source_control: Arc::default(),
             diagnostic_probes: self.diagnostic_probes,
             update_check: Mutex::new(Arc::new(tokio::sync::OnceCell::new())),
             closed: AtomicBool::new(false),
