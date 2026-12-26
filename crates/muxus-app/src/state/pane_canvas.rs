@@ -204,6 +204,16 @@ impl CanvasPlan {
     pub fn panes_in_view(&self) -> usize {
         self.panes.iter().filter(|pane| pane.in_view).count()
     }
+
+    /// The tabs on screen: the one each pane in view has in front (`visible` of
+    /// `TabPanel`). What a tab shows reads less, or nothing, while it is not among them.
+    pub fn tabs_in_view(&self) -> HashSet<String> {
+        self.panes
+            .iter()
+            .filter(|pane| pane.in_view)
+            .filter_map(|pane| pane.pane.active_tab_id.clone())
+            .collect()
+    }
 }
 
 /// Place every box of the canvas (`applyLayout` and what `PaneCanvas` derives for it) from the
@@ -636,6 +646,27 @@ mod tests {
         assert!(!box_of(&plan, "pane-test").in_view);
         assert!(plan.dividers.is_empty());
         assert_eq!(plan.panes_in_view(), 1);
+    }
+
+    #[test]
+    fn the_tabs_on_screen_are_the_ones_in_front_of_the_panes_in_view() {
+        let mut state = independent();
+        let behind = state.open(ssh("a"), "a");
+        let front = state.open(ssh("b"), "b");
+        let right = state.split("pane-test", PaneDirection::Right).unwrap();
+        let beside = state.open(ssh("c"), "c");
+        let plan = plan_canvas(&state, None, false);
+        assert_eq!(
+            plan.tabs_in_view(),
+            HashSet::from([front.clone(), beside.clone()])
+        );
+        assert!(!plan.tabs_in_view().contains(&behind));
+        // A pane that fills its tab view covers the tab beside it.
+        assert!(state.toggle_zoom(Some(&right)));
+        assert_eq!(
+            plan_canvas(&state, None, false).tabs_in_view(),
+            HashSet::from([beside])
+        );
     }
 
     #[test]
