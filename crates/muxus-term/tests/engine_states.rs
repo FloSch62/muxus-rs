@@ -1,0 +1,1098 @@
+//! The emulator's state after a corpus of short streams, written out to compare two versions of
+//! the engine with each other and with xterm.js (`hack/term-oracle.mjs`):
+//!
+//! ```text
+//! MUXUS_TERM_STATES=/tmp/states/engine.txt cargo test -p muxus-term --test engine_states -- --ignored
+//! node hack/term-oracle.mjs /tmp/states
+//! ```
+//!
+//! `engine.txt` holds every step of every case in full (cells with their styles and wrap flags,
+//! cursor, modes, replies, events, images), and the hash of the lines after a tenth of each
+//! `throughput` stream and two resizes: diff the files of two engine versions. `engine.txt.grid`
+//! is the text grid alone and `engine.txt.corpus` the streams, both for the oracle.
+
+#[path = "../examples/throughput/streams.rs"]
+mod streams;
+
+use std::fmt::Write as _;
+use std::hash::{Hash, Hasher};
+
+use base64::Engine as _;
+use muxus_term::buffer::TextBuffer;
+use muxus_term::palette::terminal_scheme;
+use muxus_term::style::CellStyle;
+use muxus_term::terminal::{Emulator, EmulatorConfig, EmulatorEvent};
+
+fn emulator(cols: u16, rows: u16, scrollback: usize) -> Emulator {
+    let mut term = Emulator::new(
+        EmulatorConfig {
+            cols,
+            rows,
+            scrollback,
+        },
+        &terminal_scheme(None, &[]).theme,
+    );
+    term.set_cell_size(8.0, 16.0);
+    term
+}
+
+fn events(term: &mut Emulator, out: &mut String) {
+    for event in term.take_events() {
+        match event {
+            EmulatorEvent::Reply(bytes) => {
+                let _ = writeln!(out, "  reply {:?}", String::from_utf8_lossy(&bytes));
+            }
+            other => {
+                let _ = writeln!(out, "  event {other:?}");
+            }
+        }
+    }
+}
+
+fn dump(term: &Emulator, out: &mut String, full: bool) {
+    let cursor = term.cursor();
+    let _ = writeln!(
+        out,
+        "  size {}x{} scrollback {} trimmed {} cursor {:?} alt {} appcursor {} paste {} focus {} kitty {} mouse {:?}/{:?} title {:?} offset {}",
+        term.cols(),
+        term.rows(),
+        term.scrollback_len(),
+        term.lines_trimmed(),
+        (
+            cursor.line,
+            cursor.col,
+            cursor.visible,
+            cursor.shape,
+            cursor.blink
+        ),
+        term.is_alt_screen(),
+        term.application_cursor(),
+        term.bracketed_paste(),
+        term.focus_reporting(),
+        term.kitty_keyboard_flags(),
+        term.mouse_protocol(),
+        term.mouse_encoding(),
+        term.title(),
+        term.display_offset(),
+    );
+    let total = term.scrollback_len() + term.rows();
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    for line in 0..total {
+        let cells = term.styled_line(line).unwrap_or_default();
+        let wrapped = term.is_wrapped(line);
+        let mut text = String::new();
+        let mut styles = String::new();
+        let mut last = CellStyle::default();
+        let mut last_link = None;
+        for (col, cell) in cells.iter().enumerate() {
+            match cell.width {
+                0 => text.push('<'),
+                _ if cell.text.is_empty() => text.push('.'),
+                _ => text.push_str(&cell.text.replace(' ', "_")),
+            }
+            if cell.style != last || cell.hyperlink != last_link {
+                let _ = write!(styles, " {col}:{:?}", cell.style);
+                if let Some(id) = cell.hyperlink {
+                    let _ = write!(styles, " link={:?}", term.hyperlink_url(id));
+                }
+                last = cell.style;
+                last_link = cell.hyperlink;
+            }
+        }
+        let row = format!(
+            "{line:>4} {} |{text}| n={}{styles}",
+            if wrapped { 'w' } else { ' ' },
+            cells.len()
+        );
+        row.hash(&mut hasher);
+        if full {
+            let short = row
+                .replace("CellStyle ", "")
+                .replace("underline_color: None, ", "")
+                .replace("underline: None, ", "")
+                .replace("bold: false, ", "")
+                .replace("dim: false, ", "")
+                .replace("italic: false, ", "")
+                .replace("blink: false, ", "")
+                .replace("inverse: false, ", "")
+                .replace("invisible: false, ", "")
+                .replace("strikethrough: false, ", "")
+                .replace("overline: false", "");
+            let _ = writeln!(out, "  {short}");
+        }
+    }
+    let _ = writeln!(out, "  lines-hash {:016x}", hasher.finish());
+    let mut images: Vec<_> = term
+        .images()
+        .iter()
+        .map(|image| {
+            (
+                image.line,
+                image.col,
+                image.width,
+                image.height,
+                image.cells,
+                image.z_index,
+                image.pixels.len(),
+            )
+        })
+        .collect();
+    images.sort();
+    if !images.is_empty() {
+        let _ = writeln!(out, "  images {images:?}");
+    }
+    let _ = writeln!(out, "  failed {:?}", term.failed_command_lines());
+}
+
+struct Case {
+    name: &'static str,
+    cols: u16,
+    rows: u16,
+    /// Steps: bytes to write, or a resize.
+    steps: Vec<Step>,
+}
+
+enum Step {
+    Write(Vec<u8>),
+    Resize(u16, u16),
+}
+
+fn w(text: &str) -> Step {
+    Step::Write(text.as_bytes().to_vec())
+}
+
+fn r(cols: u16, rows: u16) -> Step {
+    Step::Resize(cols, rows)
+}
+
+fn case(name: &'static str, cols: u16, rows: u16, steps: Vec<Step>) -> Case {
+    Case {
+        name,
+        cols,
+        rows,
+        steps,
+    }
+}
+
+fn kitty(args: &str, side: usize) -> String {
+    let pixels = base64::engine::general_purpose::STANDARD.encode(vec![200u8; side * side * 4]);
+    format!("\x1b_G{args},f=32,s={side},v={side};{pixels}\x1b\\")
+}
+
+const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==";
+
+fn iterm() -> String {
+    let size = base64::engine::general_purpose::STANDARD
+        .decode(PNG)
+        .unwrap()
+        .len();
+    format!("\x1b]1337;File=inline=1;size={size}:{PNG}\x07")
+}
+
+fn lines(count: usize) -> String {
+    (0..count).map(|n| format!("line {n}\r\n")).collect()
+}
+
+fn corpus() -> Vec<Case> {
+    let long = "The quick brown fox jumps over the lazy dog and keeps running";
+    vec![
+        case(
+            "wrap-basic",
+            20,
+            6,
+            vec![
+                w(long),
+                w("\r\nnext"),
+                r(30, 6),
+                r(12, 6),
+                r(20, 4),
+                r(20, 9),
+            ],
+        ),
+        case(
+            "pending-wrap-cr-lf",
+            10,
+            4,
+            vec![w("0123456789"), w("\r\nab"), w("0123456789"), w("X")],
+        ),
+        case(
+            "pending-wrap-home",
+            10,
+            4,
+            vec![w("0123456789\x1b[HX"), w("\r\n0123456789\x1b[2;5HY")],
+        ),
+        case(
+            "pending-wrap-decstbm",
+            10,
+            4,
+            vec![w("0123456789\x1b[1;3rX"), w("\x1b[r")],
+        ),
+        case(
+            "pending-wrap-decom",
+            10,
+            4,
+            vec![w("\x1b[2;3r0123456789\x1b[?6hX\x1b[?6l\x1b[r")],
+        ),
+        case("pending-wrap-ed0", 10, 4, vec![w("0123456789\x1b[JX")]),
+        case("pending-wrap-ed1", 10, 4, vec![w("0123456789\x1b[1JX")]),
+        case(
+            "pending-wrap-el",
+            10,
+            4,
+            vec![w("0123456789\x1b[KX"), w("\r\n0123456789\x1b[1KY")],
+        ),
+        case(
+            "pending-wrap-autowrap-off",
+            10,
+            4,
+            vec![w("0123456789\x1b[?7lXY\x1b[?7hZW")],
+        ),
+        case(
+            "pending-wrap-altscreen",
+            10,
+            4,
+            vec![w("0123456789\x1b[?1049hA\x1b[?1049lB")],
+        ),
+        case(
+            "pending-wrap-cursor-moves",
+            10,
+            4,
+            vec![
+                w("0123456789\x1b[DX"),
+                w("\r\n0123456789\x1b[CY"),
+                w("\r\n0123456789\x1b[AZ"),
+            ],
+        ),
+        case(
+            "pending-wrap-resize",
+            10,
+            4,
+            vec![w("0123456789"), r(12, 4), w("X"), r(8, 4), w("Y")],
+        ),
+        case(
+            "pending-wrap-tab-bs",
+            10,
+            4,
+            vec![w("0123456789\tX"), w("\r\n0123456789\x08Y")],
+        ),
+        case(
+            "decsc-decrc-pending-wrap",
+            10,
+            4,
+            vec![w("0123456789\x1b7\x1b[2;2Hq\x1b8X")],
+        ),
+        case(
+            "decsc-decrc-sgr-charset",
+            20,
+            4,
+            vec![w(
+                "\x1b[1;31m\x1b(0\x1b7\x1b[0m\x1b(Bqqq\x1b8qqq\x1b[0m\x1b(B",
+            )],
+        ),
+        case(
+            "decsc-decrc-origin",
+            20,
+            6,
+            vec![w(
+                "\x1b[2;4r\x1b[?6h\x1b[2;3H\x1b7\x1b[?6l\x1b[1;1HA\x1b8B\x1b[?6l\x1b[r",
+            )],
+        ),
+        case(
+            "decrc-nothing-saved",
+            20,
+            4,
+            vec![w("\x1b[1;31mabc\r\ndef\x1b8X")],
+        ),
+        case("csi-s-u", 20, 4, vec![w("ab\x1b[scd\r\nef\x1b[uX")]),
+        case(
+            "alt-1049-decsc-inside",
+            20,
+            4,
+            vec![w("abc\x1b[?1049h\x1b[2;2H\x1b7zz\x1b[?1049lX"), w("\x1b8Y")],
+        ),
+        case(
+            "alt-1049-twice",
+            20,
+            4,
+            vec![w("abc\x1b[?1049hfull\x1b[?1049hQ"), w("\x1b[?1049lR")],
+        ),
+        case(
+            "alt-47-1047-1048",
+            20,
+            4,
+            vec![
+                w("abc\x1b[?47hone\x1b[?47l1"),
+                w("\x1b[?1047htwo\x1b[?1047l2"),
+                w("\x1b[?1048h\r\nq\x1b[?1048l3"),
+            ],
+        ),
+        case(
+            "alt-cursor-style",
+            20,
+            4,
+            vec![w(
+                "\x1b[4 q\x1b[?25l\x1b[?1049h\x1b[2 q\x1b[?25h\x1b[?1049l",
+            )],
+        ),
+        case(
+            "ind-nel-ri-region",
+            20,
+            6,
+            vec![
+                w(&lines(5)),
+                w("\x1b[2;4r\x1b[4;1H\x1bDind\x1bEnel\x1b[2;1H\x1bMri"),
+                w("\x1b[6;1H\x1bDbelow\x1b[1;1H\x1bMabove\x1b[r"),
+            ],
+        ),
+        case(
+            "cuu-cud-region",
+            20,
+            6,
+            vec![
+                w(&lines(5)),
+                w("\x1b[2;4r\x1b[3;1H\x1b[9AA\x1b[9BB\x1b[6;1H\x1b[9AC\x1b[1;1H\x1b[9BD\x1b[r"),
+            ],
+        ),
+        case("vt-ff", 20, 6, vec![w("a\x0bb\x0cc\r\nd")]),
+        case("rep", 10, 4, vec![w("a\x1b[3bX"), w("\r\nb\x1b[1000bY")]),
+        case(
+            "cht-cbt",
+            30,
+            4,
+            vec![w("a\x1b[2IX\x1b[1ZY\x1b[99IZ\x1b[99ZW")],
+        ),
+        case(
+            "tabs",
+            30,
+            4,
+            vec![
+                w("\x1b[3g\x1b[1;5H\x1bH\x1b[1;11H\x1bH\ra\tb\tc\td"),
+                w("\r\n\x1b[?5W1\t2\t3"),
+            ],
+        ),
+        case(
+            "decslrm",
+            20,
+            6,
+            vec![
+                w("\x1b[?69h\x1b[5;10sabcdefghijklmnop"),
+                w("\x1b[2;1H\x1b[2@X\x1b[?69l"),
+                w("\r\nafter"),
+            ],
+        ),
+        case("sync-complete", 20, 4, vec![w("a\x1b[?2026hb\x1b[?2026lc")]),
+        case(
+            "sync-open",
+            20,
+            4,
+            vec![
+                w("a\x1b[?2026hbc"),
+                w("def"),
+                w("\x1b[?2026$p"),
+                w("\x1b[?2026lg"),
+            ],
+        ),
+        case(
+            "sync-query",
+            20,
+            4,
+            vec![
+                w("\x1b[?2026$p\x1b[?2026h\x1b[?2026$p"),
+                w("\x1b[?2026l\x1b[?2026$p"),
+            ],
+        ),
+        case(
+            "wide-last-col",
+            6,
+            4,
+            vec![w("abcde中x"), w("\r\nabcd中中y")],
+        ),
+        case("emoji", 20, 4, vec![w("a❤️b👨‍💻c🇩🇪d✈️e☺f"), w("\r\n1️⃣x👍🏽y")]),
+        case(
+            "combining",
+            20,
+            4,
+            vec![
+                w("e\u{301}a\u{308}\u{301}o"),
+                w(&format!("\r\nz{}x", "\u{301}".repeat(40))),
+            ],
+        ),
+        case(
+            "jamo",
+            20,
+            4,
+            vec![
+                w("\u{1100}\u{1161}\u{11a8}x한y"),
+                w("\r\n\u{1100}x\u{1161}y"),
+            ],
+        ),
+        case(
+            "wide-overwrite",
+            10,
+            4,
+            vec![
+                w("中中中中\x1b[1;2HX\x1b[1;6HY"),
+                w("\x1b[2;1H中中中\x1b[2;2H\x1b[P"),
+                w("\x1b[3;1H中中中\x1b[3;2H\x1b[@"),
+            ],
+        ),
+        case(
+            "sgr-colors",
+            30,
+            4,
+            vec![
+                w(
+                    "\x1b[31ma\x1b[38;5;200mb\x1b[38;2;1;2;3mc\x1b[38;5;300md\x1b[38;2;300;0;0me\x1b[37mf\x1b[40mg\x1b[0mh",
+                ),
+                w(
+                    "\r\n\x1b[38:2::9:8:7mi\x1b[58:5:9m\x1b[4:3mj\x1b[0m\x1b[4:5mk\x1b[21ml\x1b[0m\x1b[53mm\x1b[9mn\x1b[2mo\x1b[8mp\x1b[5mq\x1b[7mr\x1b[0m",
+                ),
+            ],
+        ),
+        case(
+            "sgr-private",
+            30,
+            4,
+            vec![w("\x1b[>4;2ma\x1b[?4mb\x1b[>4mc\x1b[=1md")],
+        ),
+        case(
+            "csi-private-forms",
+            30,
+            4,
+            vec![w(
+                "a\x1b[?5W\x1b[>0q\x1b[=c\x1b[>c\x1b[c\x1b[?1;2J\x1b[>2Kb\x1b[<1Tc\x1b[?2Kd",
+            )],
+        ),
+        case(
+            "erase-wrapped",
+            10,
+            6,
+            vec![w("0123456789abcdefghij0123\x1b[2;3H\x1b[J"), r(20, 6)],
+        ),
+        case(
+            "erase-wrapped-ed1",
+            10,
+            6,
+            vec![w("0123456789abcdefghij0123\x1b[2;3H\x1b[1J"), r(20, 6)],
+        ),
+        case(
+            "erase-el-ech",
+            10,
+            4,
+            vec![w(
+                "0123456789\r\n\x1b[41m\x1b[K\x1b[0mab\x1b[3X\x1b[1;4H\x1b[1K\x1b[1;8H\x1b[0K",
+            )],
+        ),
+        case(
+            "decsca-decsed",
+            10,
+            4,
+            vec![
+                w("ab\x1b[1\"qCD\x1b[0\"qef\x1b[?2Jg"),
+                w("\r\nab\x1b[1\"qCD\x1b[0\"qef\x1b[?2K"),
+                w("\x1b[H\x1b[2K"),
+            ],
+        ),
+        case(
+            "ed2-scrolls",
+            20,
+            4,
+            vec![
+                w("one\r\ntwo\x1b[2Jthree"),
+                w("\x1b[3J"),
+                w("\x1b[?1049hx\x1b[2Jy\x1b[?1049l"),
+            ],
+        ),
+        case(
+            "osc8",
+            30,
+            4,
+            vec![w(
+                "\x1b]8;;https://a.example/x;y\x1b\\link\x1b]8;;\x1b\\ plain \x1b]8;id=1;https://b.example\x07two\x1b]8;;\x07",
+            )],
+        ),
+        case(
+            "titles",
+            30,
+            4,
+            vec![w(
+                "\x1b]0;both\x07\x1b]2;title\x1b\\\x1b]1;icon\x07\x1b[22t\x1b]2;pushed\x07\x1b[23t\x07",
+            )],
+        ),
+        case(
+            "reports",
+            30,
+            6,
+            vec![
+                w(
+                    "\x1b[c\x1b[>c\x1b[=c\x1b[5n\x1b[6n\x1b[?6n\x1b[>q\x1b[?u\x1b[18t\x1b[14t\x1b[16t\x1b[?25$p\x1b[?7$p\x1b[4$p\x1b[20$p\x1b[?1049$p\x1b[?2004$p\x1b[?1$p\x1b[?12$p\x1b[?69$p\x1b[?1004$p\x1b[?2027$p\x1b[?2031$p\x1b[?996n\x1b[?15n\x1b[?26n\x1b[x\x1b[1x",
+                ),
+                w("\x1b[3;5H\x1b[6n\x1b[2;4r\x1b[?6h\x1b[2;2H\x1b[6n\x1b[?6n\x1b[?6l\x1b[r"),
+                w("\x1bP$qm\x1b\\\x1bP$qr\x1b\\\x1bP$q q\x1b\\\x1bP+q544e\x1b\\\x1bP$qs\x1b\\"),
+                w("\x1b]10;?\x07\x1b]11;?\x07\x1b]12;?\x07\x1b]4;1;?\x07\x1b]52;c;?\x07\x1b[#R"),
+            ],
+        ),
+        case(
+            "kitty-keyboard",
+            30,
+            4,
+            vec![
+                w(
+                    "\x1b[?u\x1b[>1u\x1b[?u\x1b[>8u\x1b[?u\x1b[<u\x1b[?u\x1b[=5;1u\x1b[?u\x1b[<9u\x1b[?u",
+                ),
+                w("\x1b[?1049h\x1b[?u\x1b[>3u\x1b[?u\x1b[?1049l\x1b[?u"),
+            ],
+        ),
+        case(
+            "modes",
+            30,
+            4,
+            vec![
+                w("\x1b[?1h\x1b[?2004h\x1b[?1004h\x1b[?1000h\x1b[?1006h\x1b[?25l\x1b[5 q"),
+                w("\x1b[?1l\x1b[?1003h\x1b[?1016h"),
+                w("\x1bc"),
+            ],
+        ),
+        case(
+            "ris-split",
+            20,
+            4,
+            vec![w("abc\x1b[31m\x1bc\x1b["), w("32mgreen")],
+        ),
+        case(
+            "scroll-region-scrollback",
+            20,
+            6,
+            vec![
+                w(&lines(10)),
+                w("\x1b[2;5r\x1b[5;1H\r\na\r\nb\r\nc\x1b[r\x1b[6;1H\r\nd\r\ne"),
+            ],
+        ),
+        case(
+            "il-dl-su-sd",
+            20,
+            6,
+            vec![
+                w(&lines(5)),
+                w("\x1b[2;1H\x1b[2L\x1b[4;1H\x1b[M\x1b[2S\x1b[T"),
+                w("\x1b[3;5r\x1b[4;1H\x1b[L\x1b[2S\x1b[r"),
+            ],
+        ),
+        case(
+            "ich-dch-insert",
+            20,
+            4,
+            vec![w("abcdef\x1b[1;3H\x1b[2@\x1b[1;6H\x1b[P\x1b[4hXY\x1b[4lZ")],
+        ),
+        case(
+            "charsets",
+            20,
+            4,
+            vec![w("\x1b(0lqk\x1b(B lqk \x1b)0\x0elqk\x0flqk")],
+        ),
+        case(
+            "decaln-misc",
+            10,
+            4,
+            vec![w("\x1b#8\x1b[2;2Hx\x1b[1;1H\x1b[4;1H\n")],
+        ),
+        case("lnm-c1", 20, 4, vec![w("a\nb\x1b[20hc\nd\x1b[20le\nf")]),
+        case("bell-bs-cr", 20, 4, vec![w("abc\x08\x08X\rY\x07\x07")]),
+        case(
+            "resize-cursor-wrapped-line",
+            20,
+            6,
+            vec![
+                w("short\r\n"),
+                w(long),
+                r(12, 6),
+                w("!"),
+                r(40, 6),
+                w("?"),
+                r(20, 6),
+            ],
+        ),
+        case(
+            "prompt-first-row-wider",
+            20,
+            6,
+            vec![
+                w("line 0\r\nline 1\r\n$ abcdefghijklmnopqrstuvwxyz0123"),
+                w("\x1b[3;5H"),
+                r(40, 6),
+                w("#"),
+            ],
+        ),
+        case(
+            "prompt-first-row-narrower",
+            20,
+            6,
+            vec![
+                w("line 0\r\nline 1\r\n$ abcdefghijklmnopqrstuvwxyz0123"),
+                w("\x1b[3;5H"),
+                r(12, 6),
+                w("#"),
+            ],
+        ),
+        case(
+            "prompt-end-wider",
+            20,
+            6,
+            vec![
+                w("line 0\r\nline 1\r\n$ abcdefghijklmnopqrstuvwxyz0123"),
+                r(40, 6),
+                w("#"),
+            ],
+        ),
+        case(
+            "prompt-end-narrower",
+            20,
+            6,
+            vec![
+                w("line 0\r\nline 1\r\n$ abcdefghijklmnopqrstuvwxyz0123"),
+                r(12, 6),
+                w("#"),
+            ],
+        ),
+        case(
+            "prompt-short-narrower",
+            20,
+            6,
+            vec![
+                w("line 0\r\nline 1\r\n$ abcdefghijkl"),
+                r(12, 6),
+                w("#"),
+                r(20, 6),
+            ],
+        ),
+        case(
+            "resize-cursor-mid",
+            20,
+            6,
+            vec![
+                w(&lines(4)),
+                w(long),
+                w("\x1b[2;3H"),
+                r(10, 6),
+                w("#"),
+                r(25, 6),
+            ],
+        ),
+        case(
+            "resize-scrollback",
+            20,
+            4,
+            vec![
+                w(&format!("{}{long}\r\n{long}{long}\r\n$ ", lines(8))),
+                r(11, 4),
+                r(33, 7),
+                r(20, 2),
+                r(20, 12),
+                r(7, 3),
+                r(20, 4),
+            ],
+        ),
+        case(
+            "resize-saved-cursor",
+            20,
+            6,
+            vec![
+                w(&lines(3)),
+                w(long),
+                w("\x1b7\r\nmore"),
+                r(10, 6),
+                w("\x1b8S"),
+                r(30, 6),
+            ],
+        ),
+        case(
+            "resize-alt",
+            20,
+            6,
+            vec![
+                w(&lines(8)),
+                w("\x1b[?1049h\x1b[H0123456789abcdefghij\r\nrow2\r\nrow3\r\nrow4\r\nrow5\r\nrow6"),
+                r(10, 4),
+                w("X"),
+                r(25, 8),
+                w("\x1b[?1049l"),
+                w("back"),
+            ],
+        ),
+        case(
+            "resize-alt-saved",
+            20,
+            6,
+            vec![
+                w("\x1b[?1049h\x1b[6;18H\x1b7"),
+                r(10, 3),
+                w("\x1b8X\x1b[?1049l"),
+            ],
+        ),
+        case(
+            "resize-shorter-taller",
+            20,
+            10,
+            vec![
+                w(&lines(8)),
+                w("$ "),
+                r(20, 4),
+                w("ls"),
+                r(20, 10),
+                r(20, 3),
+                r(20, 20),
+            ],
+        ),
+        case(
+            "resize-wide-chars",
+            10,
+            6,
+            vec![
+                w("\x1b[31;44m中中中中中中中中\x1b[0m\r\nab中中中中中x"),
+                r(7, 6),
+                r(9, 6),
+                r(16, 6),
+            ],
+        ),
+        case(
+            "resize-marks",
+            20,
+            6,
+            vec![
+                w("\x1b]133;A\x07$ false\r\n\x1b]133;C\x07out\r\n\x1b]133;D;1\x07\x1b]133;A\x07$ "),
+                w(long),
+                w("\r\n\x1b]133;D;2\x07\x1b]133;A\x07$ "),
+                r(10, 6),
+                r(30, 6),
+            ],
+        ),
+        case(
+            "osc7-133",
+            30,
+            4,
+            vec![w(
+                "\x1b]7;file://host/tmp/a%20b\x07\x1b]133;A\x07$ \x1b]133;B\x07ls\r\n\x1b]133;C\x07\x1b]133;D;0\x07\x1b]633;P;Cwd=/x\x07",
+            )],
+        ),
+        case(
+            "sixel",
+            20,
+            6,
+            vec![
+                w("a\r\n\x1bPq#0;2;100;0;0#0~~~~-~~~~\x1b\\b"),
+                w("\r\n\r\n\r\n\r\n\r\n\r\nz"),
+                r(10, 6),
+            ],
+        ),
+        case(
+            "sixel-tall",
+            20,
+            6,
+            vec![w(&format!(
+                "\x1bPq#0;2;0;100;0#0{}\x1b\\X",
+                "!30~-".repeat(8)
+            ))],
+        ),
+        case(
+            "kitty-basic",
+            20,
+            6,
+            vec![
+                w(&format!("x\r\n{}y", kitty("a=T", 2))),
+                w(&format!("\r\n{}z", kitty("a=T,i=7,c=4,r=2", 4))),
+                w(&format!("\r\n{}q", kitty("a=T,i=8,C=1,z=-5", 4))),
+                w("\r\n\r\n\r\n\r\n\r\n\r\n\r\n"),
+                r(12, 6),
+            ],
+        ),
+        case(
+            "kitty-alt-screen",
+            20,
+            6,
+            vec![
+                w(&format!("p{}", kitty("a=T,i=1", 2))),
+                w(&format!("\x1b[?1049h{}", kitty("a=T,i=2", 2))),
+                w("\x1b[?1049l"),
+                w("\x1b[?1049h"),
+                w("\x1b[?1049l"),
+            ],
+        ),
+        case(
+            "kitty-delete",
+            20,
+            6,
+            vec![
+                w(&format!(
+                    "{}\r\n\r\n{}\x1b[5;10H{}",
+                    kitty("a=T,i=1", 2),
+                    kitty("a=T,i=2", 2),
+                    kitty("a=T,i=3", 2)
+                )),
+                w("\x1b_Ga=d,d=x,x=1\x1b\\"),
+                w("\x1b_Ga=d,d=y,y=5\x1b\\"),
+                w("\x1b_Ga=d,d=p,x=1,y=3\x1b\\"),
+                w("\x1b_Ga=d,d=a\x1b\\"),
+            ],
+        ),
+        case(
+            "kitty-delete-id",
+            20,
+            6,
+            vec![
+                w(&format!("{}{}", kitty("a=T,i=1", 2), kitty("a=T,i=2", 2))),
+                w("\x1b_Ga=d,d=i,i=1\x1b\\"),
+                w("\x1b_Ga=d,d=I,i=2\x1b\\"),
+            ],
+        ),
+        case(
+            "kitty-query-frames",
+            20,
+            6,
+            vec![
+                w(&kitty("a=q,i=31", 1)),
+                w(&kitty("a=t,i=5", 2)),
+                w("\x1b_Ga=p,i=5,c=2,r=1\x1b\\"),
+                w(&kitty("a=f,i=5,r=1", 2)),
+                w(&kitty("a=f,i=5", 2)),
+                w("\x1b_Ga=a,i=5,c=2\x1b\\"),
+            ],
+        ),
+        case(
+            "kitty-chunked",
+            20,
+            6,
+            vec![w(
+                "\x1b_Ga=T,i=9,f=32,s=1,v=1,m=1;/////\x1b\\\x1b_Gm=0;w==\x1b\\k",
+            )],
+        ),
+        case(
+            "kitty-scroll-region",
+            20,
+            6,
+            vec![
+                w(&format!("{}\x1b[2;1H{}", lines(5), kitty("a=T,i=1", 2))),
+                w("\x1b[2;4r\x1b[4;1H\r\n\r\n\x1b[r"),
+                w("\x1b[2S"),
+                w("\x1b[6;1H\r\n\r\n"),
+            ],
+        ),
+        case(
+            "iterm",
+            20,
+            6,
+            vec![
+                w(&format!("i{}j", iterm())),
+                w(&format!(
+                    "\r\n\x1b]1337;File=inline=1;width=3;height=2;preserveAspectRatio=0:{PNG}\x07k"
+                )),
+                w("\r\n\r\n\r\n\r\n\r\n\r\n"),
+            ],
+        ),
+        case(
+            "image-erase",
+            20,
+            6,
+            vec![
+                w(&format!(
+                    "{}\r\n\r\n{}",
+                    kitty("a=T,i=1", 2),
+                    kitty("a=T,i=2", 2)
+                )),
+                w("\x1b[2J"),
+                w("\x1b[3J"),
+                w(&kitty("a=T,i=3", 2)),
+                w("\x1bc"),
+            ],
+        ),
+        case("scrollback-limit", 20, 4, vec![w(&lines(200)), w(long)]),
+        case(
+            "long-osc",
+            20,
+            4,
+            vec![
+                w(&format!("a\x1b]2;{}\x07b", "t".repeat(5000))),
+                w(&format!(
+                    "\x1b]8;;https://x.example/{}\x07c\x1b]8;;\x07",
+                    "u".repeat(3000)
+                )),
+            ],
+        ),
+        case(
+            "dcs-apc-pm-sos",
+            20,
+            4,
+            vec![w(
+                "a\x1bPunknown\x1b\\b\x1b_unknown\x1b\\c\x1b^pm\x1b\\d\x1bXsos\x1b\\e",
+            )],
+        ),
+        case(
+            "decfra-deccra",
+            20,
+            6,
+            vec![
+                w("\x1b[88;1;1;3;10$x"),
+                w("\x1b[1;1;2;5;1;4;8;1$v"),
+                w("\x1b[2;2;3;4$z"),
+                w("\x1b[27;1;1;1;3$x"),
+            ],
+        ),
+        case(
+            "decdhl-decscnm",
+            20,
+            4,
+            vec![w("\x1b[?5h\x1b#3top\r\n\x1b#4top\x1b[?5l")],
+        ),
+        case(
+            "utf8-invalid",
+            20,
+            4,
+            vec![
+                Step::Write(b"a\xffb\xc3(c\xe2\x82d\xf0\x9f\x98".to_vec()),
+                Step::Write(b"\x80e".to_vec()),
+            ],
+        ),
+        case(
+            "c1-8bit",
+            20,
+            4,
+            vec![Step::Write(b"a\xc2\x9b31mb\xc2\x85c".to_vec())],
+        ),
+    ]
+}
+
+/// The grid alone, in a form xterm.js can be dumped in too.
+fn grid(term: &Emulator, out: &mut String) {
+    let cursor = term.cursor();
+    let _ = writeln!(out, "  cur {} {}", cursor.line, cursor.col);
+    for line in 0..term.scrollback_len() + term.rows() {
+        let cells = term.styled_line(line).unwrap_or_default();
+        let mut text = String::new();
+        for cell in &cells {
+            match cell.width {
+                0 => text.push('<'),
+                _ if cell.text.is_empty() => text.push('.'),
+                _ => text.push_str(&cell.text.replace(' ', "_")),
+            }
+        }
+        // Short scrollback lines read as padded.
+        for _ in cells.len()..term.cols() {
+            text.push('.');
+        }
+        let _ = writeln!(
+            out,
+            "  {}|{text}|",
+            if term.is_wrapped(line) { 'w' } else { ' ' }
+        );
+    }
+}
+
+fn run_grid(case: &Case, out: &mut String) {
+    let mut term = emulator(case.cols, case.rows, 50);
+    for (index, step) in case.steps.iter().enumerate() {
+        match step {
+            Step::Write(bytes) => term.write(bytes),
+            Step::Resize(cols, rows) => term.resize(*cols, *rows),
+        }
+        let _ = term.take_events();
+        let _ = writeln!(out, " step {index}");
+        grid(&term, out);
+    }
+}
+
+fn run(case: &Case, split: bool, out: &mut String, full: bool) {
+    let mut term = emulator(case.cols, case.rows, 50);
+    for (index, step) in case.steps.iter().enumerate() {
+        match step {
+            Step::Write(bytes) => {
+                if split {
+                    for byte in bytes {
+                        term.write(std::slice::from_ref(byte));
+                    }
+                } else {
+                    term.write(bytes);
+                }
+                let _ = writeln!(out, " step {index} write {} bytes", bytes.len());
+            }
+            Step::Resize(cols, rows) => {
+                term.resize(*cols, *rows);
+                let _ = writeln!(out, " step {index} resize {cols}x{rows}");
+            }
+        }
+        events(&mut term, out);
+        dump(&term, out, full);
+    }
+}
+
+#[test]
+#[ignore = "writes the states to the file MUXUS_TERM_STATES names; see the module comment"]
+fn write_the_states() {
+    let path = std::env::var("MUXUS_TERM_STATES").expect("MUXUS_TERM_STATES names the file");
+    let mut out = String::new();
+    for case in corpus() {
+        let _ = writeln!(out, "== {} ({}x{})", case.name, case.cols, case.rows);
+        run(&case, false, &mut out, true);
+        let mut whole = String::new();
+        run(&case, false, &mut whole, false);
+        let mut split = String::new();
+        run(&case, true, &mut split, false);
+        let _ = writeln!(out, " split-equals-whole {}", whole == split);
+        if whole != split {
+            let _ = writeln!(out, " -- split run:");
+            run(&case, true, &mut out, true);
+        }
+    }
+    // The benchmark streams, at the benchmark's size and at a resize.
+    for name in ["seq", "log", "ansi-log", "ls", "htop", "vim"] {
+        let data = match name {
+            "seq" => streams::seq(),
+            "log" => streams::plain_log(),
+            "ansi-log" => streams::ansi_log(),
+            "ls" => streams::ls_la(),
+            "htop" => streams::htop(200, 50),
+            _ => streams::vim(200, 50),
+        };
+        // A tenth is plenty for a state comparison in a debug build.
+        let data = &data[..data.len() / 10];
+        let mut term = emulator(200, 50, 10_000);
+        for chunk in data.chunks(16 * 1024) {
+            term.write(chunk);
+            let _ = term.take_events();
+        }
+        let _ = writeln!(out, "== stream {name}");
+        dump(&term, &mut out, false);
+        term.resize(150, 50);
+        dump(&term, &mut out, false);
+        term.resize(200, 43);
+        dump(&term, &mut out, false);
+    }
+    std::fs::write(&path, out).unwrap();
+    let mut grids = String::new();
+    let mut list = String::new();
+    for case in corpus() {
+        let _ = writeln!(grids, "== {}", case.name);
+        run_grid(&case, &mut grids);
+        let steps: Vec<String> = case
+            .steps
+            .iter()
+            .map(|step| match step {
+                Step::Write(bytes) => {
+                    format!(
+                        "w:{}",
+                        bytes.iter().map(|b| format!("{b:02x}")).collect::<String>()
+                    )
+                }
+                Step::Resize(cols, rows) => format!("r:{cols}x{rows}"),
+            })
+            .collect();
+        let _ = writeln!(
+            list,
+            "{}\t{}\t{}\t{}",
+            case.name,
+            case.cols,
+            case.rows,
+            steps.join(";")
+        );
+    }
+    std::fs::write(format!("{path}.grid"), grids).unwrap();
+    std::fs::write(format!("{path}.corpus"), list).unwrap();
+}

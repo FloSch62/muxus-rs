@@ -17,8 +17,9 @@ Tests: `cargo test -p muxus-term -p muxus-term-view` (357 + 19; the view's point
 
 ## Emulator decisions
 
-`par-term-emu-core-rust` (=0.98.0, default features off) is the engine. Muxus-specific and
-xterm-specific behaviour sits in `muxus_term::filter::StreamFilter`, a streaming pre-parser that
+`par-term-emu-core-rust` (=0.98.0, default features off) is the engine; `terminal-perf.md`
+("Engine 0.98.0") says why not a newer one and how to compare engine versions. Muxus-specific
+and xterm-specific behaviour sits in `muxus_term::filter::StreamFilter`, a streaming pre-parser that
 splits the output at the sequences Muxus handles itself:
 
 - **Default colors.** The engine stores SGR 37/40 exactly like the default colors (ANSI white and

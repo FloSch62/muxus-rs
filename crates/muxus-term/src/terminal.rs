@@ -1831,6 +1831,50 @@ mod tests {
     }
 
     #[test]
+    fn a_resize_leaves_the_line_the_cursor_is_on_to_the_program() {
+        // xterm.js does not reflow the logical line the cursor is on (`reflowCursorLine` is
+        // off): the shell redraws its prompt after the resize. Its rows are cut or padded and
+        // the cursor keeps its row. Engine 0.100.0 and later reflow that line too.
+        let prompt = b"line 0\r\nline 1\r\n$ abcdefghijklmnopqrstuvwxyz0123";
+
+        // Wider, with the cursor at the end of the wrapped command line.
+        let mut term = emulator(20, 6);
+        term.write(prompt);
+        term.resize(40, 6);
+        assert_eq!(
+            screen(&term)[2..4],
+            ["$ abcdefghijklmnopqr", "stuvwxyz0123"]
+        );
+        assert!(term.is_wrapped(3));
+        assert_eq!((term.cursor().line, term.cursor().col), (3, 12));
+
+        // Narrower: the rows are cut at the new width.
+        let mut term = emulator(20, 6);
+        term.write(prompt);
+        term.resize(12, 6);
+        assert_eq!(screen(&term)[2..4], ["$ abcdefghij", "stuvwxyz0123"]);
+        assert_eq!((term.cursor().line, term.cursor().col), (3, 11));
+
+        // The cursor on the first row of its line stays on that row.
+        let mut term = emulator(20, 6);
+        term.write(prompt);
+        term.write(b"\x1b[3;5H");
+        term.resize(40, 6);
+        assert_eq!((term.cursor().line, term.cursor().col), (2, 4));
+        term.write(b"#");
+        assert_eq!(screen(&term)[1..3], ["line 1", "$ ab#defghijklmnopqr"]);
+
+        // A prompt on one row, narrower than its text and back: cut, the cursor on its row.
+        let mut term = emulator(20, 6);
+        term.write(b"line 0\r\nline 1\r\n$ abcdefghijkl");
+        term.resize(12, 6);
+        assert_eq!(screen(&term)[2..4], ["$ abcdefghij", ""]);
+        term.resize(20, 6);
+        assert_eq!(screen(&term)[2..4], ["$ abcdefghij", ""]);
+        assert_eq!(term.cursor().line, 2);
+    }
+
+    #[test]
     fn a_taller_screen_brings_lines_back_from_the_scrollback() {
         let mut term = emulator(10, 3);
         term.write(b"one\r\ntwo\r\nthree\r\nfour\r\n$ ");
