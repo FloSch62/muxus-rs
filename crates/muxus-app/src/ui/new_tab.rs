@@ -46,6 +46,7 @@ use muxus_ui::widgets::search_field::input_base;
 use muxus_ui::zoom::unzoom;
 
 use crate::ui::shell::AppShell;
+use crate::ui::sidebar_feed::kept_hosts;
 use crate::ui::strip::tip_below;
 
 /// The widest the page gets (`maxWidth: 720`), its padding and the gap between its parts.
@@ -261,12 +262,17 @@ impl AppShell {
     }
 
     /// The hosts on which something keeps sessions running, with their sessions as they were
-    /// last read, in the order they were found (`useRexHostsStore((s) => s.hosts)`). The store
-    /// of these records belongs to the lists of hosts, which do not keep it in the window
-    /// yet: until they do the page knows of none, lists no "Sessions" and offers tmux only
-    /// where a host was not read. The store's records plug in here.
-    pub(crate) fn kept_host_records(&self, _cx: &App) -> Vec<TmuxHostRecord> {
-        Vec::new()
+    /// last read, in the order they were found (`useRexHostsStore((s) => s.hosts)`): the
+    /// store the Hosts panel lists from. Nothing in the window reads the servers yet
+    /// (`features::tmux::actions::look_for_sessions`, then `KeptHosts::remember`), so until
+    /// something does the store is empty: the page lists no "Sessions" and offers tmux
+    /// only where a host was not read.
+    pub(crate) fn kept_host_records(&self, cx: &mut App) -> Vec<TmuxHostRecord> {
+        let kept = kept_hosts(cx);
+        let found = kept.order.iter();
+        found
+            .filter_map(|key| kept.hosts.get(key).cloned())
+            .collect()
     }
 
     /// The shells that enter the WSL distributions of this computer, each with its

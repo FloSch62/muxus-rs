@@ -27,6 +27,8 @@
 //! - `new-tab`: web-01 after `status` and `ll conf/`, and a "New tab" in front: the page
 //!   that asks what to open (`ui/new_tab.rs`).
 //! - `new-pane`: the same web-01 with a pane added to its right that still asks what to show.
+//! - `new-tab-sessions`: the page of `new-tab` once build-01 was found to keep two tmux
+//!   sessions: its "Sessions" list.
 //! - `search`: web-01 after `tailaccess`, with Find open on "healthz" (`terminal-search`).
 //! - `graphics`: build-01 showing what the file `MUXUS_SCENE_FEED` names as its program's
 //!   output: a picture, for comparing where it lands with `kitty-graphics`.
@@ -236,6 +238,20 @@ pub fn open_scene(shell: &mut AppShell, scene: &str, cx: &mut Context<AppShell>)
                 Step::Do(open_new_tab),
             ]
         }
+        // The page with sessions to come back to. Nothing in the window reads the servers
+        // yet, so the scene puts what a reading of build-01 would leave in the store.
+        "new-tab-sessions" => {
+            reference_window(shell);
+            open_demo_host(shell, "web-01", cx);
+            if let Some(record) = demo_kept_host() {
+                crate::ui::sidebar_feed::kept_hosts(cx).keep(record);
+            }
+            vec![
+                Step::Run("status", 900),
+                Step::Run("ll conf/", 900),
+                Step::Do(open_new_tab),
+            ]
+        }
         // The same page in a pane added beside the session: its host's own cards first.
         "new-pane" => {
             reference_window(shell);
@@ -350,6 +366,35 @@ fn show_tab_groups(shell: &mut AppShell, cx: &mut Context<AppShell>) {
         shell.tabs.toggle_group_headers();
     }
     shell.tabs_changed(cx);
+}
+
+/// What reading build-01 leaves among the hosts that keep sessions (`RexHostRecord`): its
+/// tmux, with a session of two terminals and one of one.
+pub(crate) fn demo_kept_host() -> Option<muxus_app::features::tmux::records::TmuxHostRecord> {
+    let pane = |id: &str| serde_json::json!({ "id": id, "label": "bash", "process": "bash" });
+    let session = |id: &str, label: &str, panes: &[&str]| {
+        serde_json::json!({
+            "id": id,
+            "label": label,
+            "server": "tmux",
+            "activeWindow": format!("{id}@0"),
+            "windows": [{
+                "id": format!("{id}@0"),
+                "label": "bash",
+                "terminals": panes.iter().map(|id| pane(id)).collect::<Vec<_>>(),
+            }],
+        })
+    };
+    serde_json::from_value(serde_json::json!({
+        "key": "ssh:build-01",
+        "label": "build-01",
+        "running": false,
+        "servers": ["tmux"],
+        "sessions": [session("$0", "deploy", &["%0", "%1"]), session("$1", "logs", &["%5"])],
+        "seenAt": 0,
+        "profile": { "kind": "ssh", "target": "build-01" },
+    }))
+    .ok()
 }
 
 /// "New tab": a tab in front that asks what to open.

@@ -59,7 +59,7 @@ fn shown_icon(tab: &TerminalTab) -> Option<&'static str> {
     environment_tab_icon(profile)
 }
 
-fn kept_hosts(cx: &mut App) -> &mut KeptHosts {
+pub(crate) fn kept_hosts(cx: &mut App) -> &mut KeptHosts {
     &mut cx.default_global::<KeptHostsStore>().0
 }
 

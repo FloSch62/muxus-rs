@@ -4443,6 +4443,51 @@ mod new_tab_page {
         assert_eq!(tools_of(&window, cx), [Some(PaneTool::Stats)]);
     }
 
+    /// The sessions a host keeps are listed from the store the Hosts panel lists from
+    /// (`useRexHostsStore`), and one of them comes back in the tab's place.
+    #[gpui::test]
+    fn the_sessions_a_host_keeps_are_listed_and_come_back(cx: &mut TestAppContext) {
+        let fx = Fixture::start(|_| {});
+        let window = page_window(&fx, cx);
+        let tab = ask(&window, None, cx);
+        assert!(shown(&window, &tab, cx).page.sessions.is_empty());
+        window
+            .update(cx, |_, _, cx| {
+                let record = crate::ui::scenes::demo_kept_host().expect("the record");
+                crate::ui::sidebar_feed::kept_hosts(cx).keep(record);
+                cx.notify();
+            })
+            .unwrap();
+        frames(&window, cx);
+        let page = shown(&window, &tab, cx);
+        let sessions = page.page.sessions.iter();
+        let labels: Vec<&str> = sessions.map(|row| row.label.as_str()).collect();
+        assert_eq!(labels, ["deploy", "logs"]);
+        let logs = &page.page.sessions[1];
+        assert!(painted(&window, format!("new-pane-entry-{}", logs.key), cx).is_some());
+        // The host's row says what was found on it.
+        assert!(painted(&window, "New tmux session on build-01", cx).is_some());
+
+        let pick = logs.pick.clone();
+        let kept = window
+            .update(cx, |shell, window, cx| {
+                shell.run_new_pane_pick(&page.place, pick, window, cx);
+                // Nothing dials in a test.
+                for tab in &mut shell.tabs.tabs {
+                    tab.connect_on_mount = false;
+                }
+                let tabs = shell.tabs.tabs.iter();
+                tabs.filter_map(|tab| {
+                    muxus_app::state::tab_groups::kept_session(tab.profile.as_ref())
+                        .and_then(|kept| kept.session.clone())
+                })
+                .collect::<Vec<_>>()
+            })
+            .unwrap();
+        assert_eq!(kept, ["$1"]);
+        assert_eq!(tabs_of(&window, cx).len(), 1);
+    }
+
     /// The window's shortcuts go on working while the search field has the keyboard
     /// (`data-app-shortcuts`), and the keyboard stays in the field.
     #[gpui::test]
