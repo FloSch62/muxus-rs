@@ -1,11 +1,25 @@
 //! `MUXUS_SCENE`: the windows the documentation screenshots show
 //! (`hack/capture.mjs`), rebuilt on the demo catalog for side-by-side
-//! comparison, plus a few scenes for performance checks.
+//! comparison (`hack/app-shots.sh`), plus a few scenes for performance checks.
+//!
+//! The scenes of the reference pictures, each set up the way its shot is:
+//!
+//! - `overview`: web-01, after `status` and `ll conf/`.
+//! - `sidebar`: web-01 after `status`, the sidebar 300 wide (the picture hovers db-primary).
+//! - `grouped-panes`: web-02 and web-01 with the tab groups shown; web-01 after `status` and
+//!   `ll conf/`, with its file browser in a pane on the right.
+//! - `tab-views`: web-01 after `tailaccess` in a tab view of its own on the left, widened;
+//!   web-02 and cache-01 (after `status`) in the one on the right. The sidebar is 240 wide.
+//! - `panes`: a strip on every pane (`groupTabs` off): web-01 split right (`tailaccess`) and
+//!   down (`ll`).
+//! - `tab-menu`: web-01 with its tab's menu open (the picture hovers **Send special key**).
+//! - `host-key`: build-01 asking whether to trust its key.
+//! - `auth-prompt`: the bastion asking for its one-time code.
+//!
+//! Others:
 //!
 //! - `empty`: the demo sidebar, no tabs.
 //! - `emptytab`: web-01 connected and a blank tab beside it.
-//! - `overview`: web-01, after `status` and `ll conf/`.
-//! - `panes`: web-01 split right (`tailaccess`) and down (`ll`).
 //! - `search`: web-01 after `tailaccess`, with Find open on "healthz" (`terminal-search`).
 //! - `graphics`: build-01 showing what the file `MUXUS_SCENE_FEED` names as its program's
 //!   output: a picture, for comparing where it lands with `kitty-graphics`.
@@ -15,16 +29,25 @@
 //! - `tabs:N`: N local shells in one pane.
 //!
 //! Commands are typed once the terminal shows a prompt, the way the capture
-//! script waits for `$ ` before typing.
+//! script waits for `$ ` before typing. A scene changes the window through the
+//! model (`muxus_app::state`), as the menus and buttons the capture clicks do.
+//!
+//! Adding a scene: an arm in [`open_scene`] that opens what the window starts
+//! with and returns the steps that follow; what it needs of the preferences
+//! goes in [`scene_prefs`].
 
 use std::time::Duration;
 
 use muxus_app::hosts::ManagedHost;
 use muxus_app::model::Catalog;
-use muxus_app::state::workspace_layout::PaneDirection;
-use muxus_ui::gpui_kit::{App, AsyncApp, Context, WeakEntity};
+use muxus_app::state::pane_actions::{self, ToolSource};
+use muxus_app::state::tab_views::TabViewPlace;
+use muxus_app::state::window_prefs;
+use muxus_app::state::workspace_layout::{PaneDirection, PaneTool, ViewSide, view_split_id};
+use muxus_ui::gpui_kit::{App, AsyncApp, Context, WeakEntity, point, px};
 
-use crate::ui::shell::AppShell;
+use crate::ui::prefs::Prefs;
+use crate::ui::shell::{AppShell, ShellMenu};
 
 /// One step of a scene, run after the previous one.
 #[derive(Clone, Debug)]
@@ -49,17 +72,101 @@ enum Step {
     /// Open this many more local shells.
     OpenLocal(usize),
     Quit,
+    /// Connect to a demo host, as a click on its row in the sidebar does, and wait for its
+    /// prompt (`connect` of capture.mjs).
+    Connect(&'static str),
+    /// Anything else the capture does with the window between two commands.
+    Do(fn(&mut AppShell, &mut Context<AppShell>)),
+}
+
+/// What a scene needs of the preferences, on top of `BASE_PREFS` of capture.mjs.
+pub fn scene_prefs(scene: &str, prefs: &mut Prefs) {
+    prefs.sidebar_width = match scene {
+        "sidebar" => 300.,
+        "tab-views" => 240.,
+        _ => 286.,
+    };
+    if scene == "panes" {
+        window_prefs::set_group_tabs(prefs, false);
+    }
+}
+
+/// What every reference picture has around its tabs: the workspace's name, the one port
+/// forward the demo has running, and one strip of tabs or one on every pane, as the
+/// preferences say.
+fn reference_window(shell: &mut AppShell) {
+    shell.workspace_name = "Workspace 1".into();
+    shell.forwards.total = 1;
+    shell.forwards.active = 1;
+    shell
+        .tabs
+        .set_grouped(window_prefs::group_tabs(&shell.prefs));
 }
 
 /// Set a scene up and start its steps.
 pub fn open_scene(shell: &mut AppShell, scene: &str, cx: &mut Context<AppShell>) {
     let steps: Vec<Step> = match scene {
         "overview" => {
+            reference_window(shell);
             open_demo_host(shell, "web-01", cx);
-            shell.workspace_name = "Workspace 1".into();
-            shell.forwards.total = 1;
-            shell.forwards.active = 1;
             vec![Step::Run("status", 900), Step::Run("ll conf/", 900)]
+        }
+        "sidebar" => {
+            reference_window(shell);
+            open_demo_host(shell, "web-01", cx);
+            vec![Step::Run("status", 700)]
+        }
+        "grouped-panes" => {
+            reference_window(shell);
+            open_demo_host(shell, "web-02", cx);
+            vec![
+                Step::Prompt,
+                Step::Wait(700),
+                Step::Connect("web-01"),
+                Step::Do(show_tab_groups),
+                Step::Run("status", 900),
+                Step::Run("ll conf/", 900),
+                // The pane that asks what to show (the tab's menu, Pane layout, Add pane to
+                // the right), and its File browser card.
+                Step::Do(add_pane_to_the_right),
+                Step::Wait(300),
+                Step::Do(pick_file_browser),
+            ]
+        }
+        "tab-views" => {
+            reference_window(shell);
+            open_demo_host(shell, "web-01", cx);
+            vec![
+                Step::Run("tailaccess", 900),
+                Step::Connect("web-02"),
+                Step::Connect("cache-01"),
+                // The log gets a tab view of its own. The other two hosts stay tabs of the first.
+                Step::Do(move_first_tab_to_a_view_on_the_left),
+                Step::Wait(600),
+                // The edge between the two tab views gives the log the room its lines need.
+                Step::Do(widen_the_first_tab_view),
+                Step::Wait(400),
+                // The focus goes back to the tab view on the right.
+                Step::Do(focus_the_last_tab),
+                Step::Run("status", 900),
+            ]
+        }
+        "tab-menu" => {
+            reference_window(shell);
+            open_demo_host(shell, "web-01", cx);
+            vec![Step::Prompt, Step::Wait(700), Step::Do(open_tab_menu)]
+        }
+        // The host asks before its shell starts (`DemoSource::for_scene`): the question comes
+        // over the session and opens the dialog as a real one does.
+        "host-key" => {
+            reference_window(shell);
+            open_demo_host(shell, "build-01", cx);
+            Vec::new()
+        }
+        "auth-prompt" => {
+            reference_window(shell);
+            open_demo_host(shell, "bastion", cx);
+            Vec::new()
         }
         "emptytab" => {
             open_demo_host(shell, "web-01", cx);
@@ -70,10 +177,8 @@ pub fn open_scene(shell: &mut AppShell, scene: &str, cx: &mut Context<AppShell>)
             Vec::new()
         }
         "panes" => {
+            reference_window(shell);
             open_demo_host(shell, "web-01", cx);
-            shell.workspace_name = "Workspace 1".into();
-            shell.forwards.total = 1;
-            shell.forwards.active = 1;
             vec![
                 Step::Run("status", 600),
                 Step::Split(PaneDirection::Right),
@@ -157,6 +262,100 @@ pub fn open_scene(shell: &mut AppShell, scene: &str, cx: &mut Context<AppShell>)
         cx.spawn(async move |this, cx| run_steps(this, steps, cx).await)
             .detach();
     }
+}
+
+/// "Show tab groups", the switch at the end of the row of tabs.
+fn show_tab_groups(shell: &mut AppShell, cx: &mut Context<AppShell>) {
+    if !shell.tabs.group_headers {
+        shell.tabs.toggle_group_headers();
+    }
+    shell.tabs_changed(cx);
+}
+
+/// "Add pane to the right" of the tab in focus: a pane beside it that asks what to show.
+fn add_pane_to_the_right(shell: &mut AppShell, cx: &mut Context<AppShell>) {
+    let source = shell.tabs.active_id.clone();
+    pane_actions::choose_pane(&mut shell.tabs, source.as_deref(), PaneDirection::Right);
+    shell.tabs_changed(cx);
+}
+
+/// The File browser card of the pane that asks (`NewPane` of `EmptyPane.tsx`): the host's
+/// files take the pane's place.
+fn pick_file_browser(shell: &mut AppShell, cx: &mut Context<AppShell>) {
+    let asking = shell
+        .tabs
+        .tabs
+        .iter()
+        .find(|tab| tab.tool == Some(PaneTool::New))
+        .cloned();
+    let Some(asking) = asking else {
+        return;
+    };
+    let (Some(profile), Some(place)) = (asking.profile.as_ref(), asking.new_pane.as_ref()) else {
+        return;
+    };
+    pane_actions::open_tool(
+        &mut shell.tabs,
+        profile,
+        PaneTool::Files,
+        &asking.title,
+        asking.color.clone(),
+        Some(&ToolSource {
+            source: place.source.clone(),
+            direction: Some(place.direction),
+        }),
+        Some(&asking.id),
+    );
+    shell.tabs_changed(cx);
+}
+
+/// "Move to a new tab view on the left" of the first tab's menu.
+fn move_first_tab_to_a_view_on_the_left(shell: &mut AppShell, cx: &mut Context<AppShell>) {
+    let Some(first) = shell.tabs.tabs.first().map(|tab| tab.id.clone()) else {
+        return;
+    };
+    shell.tabs.move_tab_to_new_view(
+        &first,
+        &TabViewPlace::Beside {
+            side: ViewSide::Left,
+            beside: None,
+        },
+    );
+    shell.tabs_changed(cx);
+}
+
+/// The capture drags the edge after the first tab view 44 px to the right. The tab views
+/// have 1128 px between them there, so the edge comes to stand at 564 + 44 of them.
+fn widen_the_first_tab_view(shell: &mut AppShell, cx: &mut Context<AppShell>) {
+    let Some(first) = shell.tabs.tab_views.first().map(|view| view.id.clone()) else {
+        return;
+    };
+    shell
+        .tabs
+        .resize_split(&view_split_id(&first), (564. + 44.) / 1128.);
+    shell.tabs_changed(cx);
+}
+
+/// A click on the last tab, in the tab view on the right.
+fn focus_the_last_tab(shell: &mut AppShell, cx: &mut Context<AppShell>) {
+    let Some(last) = shell.tabs.tabs.last().map(|tab| tab.id.clone()) else {
+        return;
+    };
+    shell.tabs.activate(&last);
+    shell.tabs_changed(cx);
+}
+
+/// A right click on the tab in focus. In the picture its menu opens with the corner at
+/// 422, 95 of the 1140 × 700 window.
+fn open_tab_menu(shell: &mut AppShell, cx: &mut Context<AppShell>) {
+    let Some(tab_id) = shell.tabs.active_id.clone() else {
+        return;
+    };
+    shell.menu = Some(ShellMenu::Tab {
+        tab_id,
+        position: point(px(422.), px(95.)),
+    });
+    cx.notify();
 }
 
 fn open_demo_host(shell: &mut AppShell, alias: &str, cx: &mut Context<AppShell>) {
@@ -255,6 +454,21 @@ async fn run_steps(this: WeakEntity<AppShell>, steps: Vec<Step>, cx: &mut AsyncA
                 });
             }
             Step::Prompt => await_prompt(&this, cx).await,
+            Step::Connect(alias) => {
+                // A click on a second host comes after the first one's prompt, and is past
+                // the guard against a double click.
+                await_prompt(&this, cx).await;
+                let _ = this.update(cx, |shell, cx| {
+                    shell.launch_guard = Default::default();
+                    open_demo_host(shell, alias, cx);
+                });
+                pause(100).await;
+                await_prompt(&this, cx).await;
+                pause(700).await;
+            }
+            Step::Do(change) => {
+                let _ = this.update(cx, |shell, cx| change(shell, cx));
+            }
             Step::Find(query) => {
                 let _ = this.update(cx, |shell, cx| {
                     let (Some(view), Some(window)) = (shell.active_terminal(), cx.active_window())

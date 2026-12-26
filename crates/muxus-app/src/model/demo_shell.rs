@@ -470,9 +470,7 @@ impl AskingReader {
                     self.queued.extend(refused("Host key verification failed."));
                     self.done = true;
                 }
-                TerminalClientMessage::AuthResponse(response)
-                    if response.skipped == Some(true) =>
-                {
+                TerminalClientMessage::AuthResponse(response) if response.skipped == Some(true) => {
                     self.queued.extend(refused("Authentication was cancelled."));
                     self.done = true;
                 }
@@ -839,8 +837,8 @@ mod tests {
 
     fn source(scene: &str) -> (tempfile::TempDir, DemoSource) {
         let base = tempfile::tempdir().unwrap();
-        let source =
-            DemoSource::new(base.path().to_path_buf(), LoginEnvironment::current()).for_scene(scene);
+        let source = DemoSource::new(base.path().to_path_buf(), LoginEnvironment::current())
+            .for_scene(scene);
         (base, source)
     }
 
@@ -888,9 +886,12 @@ mod tests {
         assert_eq!(challenge.key_type, "ssh-ed25519");
         // Nothing more until the answer; a no ends the session as a refused dial does.
         assert_eq!(link.reader.try_next_event(), None);
-        block_on(link.writer.send(LinkInput::message(
-            TerminalClientMessage::HostKeyResponse { accept: false },
-        )));
+        block_on(
+            link.writer
+                .send(LinkInput::message(TerminalClientMessage::HostKeyResponse {
+                    accept: false,
+                })),
+        );
         assert!(matches!(
             message(link.reader.try_next_event()),
             TerminalServerMessage::Exit {
