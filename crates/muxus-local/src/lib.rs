@@ -6,12 +6,16 @@
 //! - [`profile`]: local session profiles and saved shell launch profiles.
 //! - [`wsl`]: installed WSL distributions (Windows).
 //! - [`login_env`]: the login shell environment a GUI launch should adopt.
+//! - [`terminal_locale`]: the locale a terminal gets on macOS when the app started without one.
+//! - [`windows_executable`]: where Windows keeps a program named without a folder.
 
 pub mod login_env;
 pub mod platform;
 pub mod profile;
 pub mod pty;
 pub mod shell_integration;
+pub mod terminal_locale;
+pub mod windows_executable;
 pub mod wsl;
 
 pub use platform::Platform;

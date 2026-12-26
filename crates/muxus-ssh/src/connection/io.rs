@@ -37,6 +37,60 @@ pub trait ConnectIo: Send + Sync {
     fn prompt(&self, info: AuthPromptInfo) -> BoxFuture<'_, Result<AuthPromptResponse, Cancelled>>;
     /// Ask the user to accept a new or changed host key.
     fn host_key(&self, challenge: HostKeyChallenge) -> BoxFuture<'_, Result<bool, Cancelled>>;
+    /// Set by a connection nobody asked for. Called where the login would need the person
+    /// without a prompt to answer (a security key to touch); `true` leaves that step out.
+    fn unattended(&self) -> bool {
+        false
+    }
+    /// Resolves once whoever asked for the connection has given it up (`signal`). An attempt is
+    /// given up as well when the future that makes it is dropped.
+    fn cancelled(&self) -> BoxFuture<'_, ()> {
+        Box::pin(std::future::pending())
+    }
+}
+
+/// `io` for the sign-in to a jump host, whose questions name where the connection is going
+/// (`jumpHostIo`).
+pub fn jump_host_io(io: Arc<dyn ConnectIo>, destination: &str) -> Arc<dyn ConnectIo> {
+    Arc::new(JumpHostIo {
+        io,
+        destination: destination.to_string(),
+    })
+}
+
+struct JumpHostIo {
+    io: Arc<dyn ConnectIo>,
+    destination: String,
+}
+
+impl ConnectIo for JumpHostIo {
+    fn status(&self, message: &str, transient: bool) {
+        self.io.status(message, transient);
+    }
+
+    fn prompt(
+        &self,
+        mut info: AuthPromptInfo,
+    ) -> BoxFuture<'_, Result<AuthPromptResponse, Cancelled>> {
+        // A question without a host, such as the vault's, is not the jump host's.
+        if info.host.is_some() {
+            info.destination = Some(self.destination.clone());
+        }
+        self.io.prompt(info)
+    }
+
+    fn host_key(&self, mut challenge: HostKeyChallenge) -> BoxFuture<'_, Result<bool, Cancelled>> {
+        challenge.destination = Some(self.destination.clone());
+        self.io.host_key(challenge)
+    }
+
+    fn unattended(&self) -> bool {
+        self.io.unattended()
+    }
+
+    fn cancelled(&self) -> BoxFuture<'_, ()> {
+        self.io.cancelled()
+    }
 }
 
 /// The external password managers linked entries are read from (KeePass, 1Password,

@@ -68,6 +68,8 @@ pub enum X11Error {
     StartFailed(String),
     #[error("the bundled X server did not start in time")]
     StartTimeout,
+    #[error("could not copy the bundled X server to {0}")]
+    CopyFailed(String),
     #[error("{0}")]
     Io(Arc<io::Error>),
 }

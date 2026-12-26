@@ -23,8 +23,9 @@ impl AgentHooks for Recorder {
     fn resume_deadline(&self) {
         self.0.lock().unwrap().push("resume".into());
     }
-    fn on_security_key(&self, _key: &PublicKey) {
+    fn on_security_key(&self, _key: &PublicKey) -> Result<(), String> {
         self.0.lock().unwrap().push("touch".into());
+        Ok(())
     }
     fn on_signature(&self, algorithm: &str) {
         self.0.lock().unwrap().push(format!("signed {algorithm}"));

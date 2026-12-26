@@ -6,6 +6,14 @@
 //! out at the pointer, so controls record their bounds while painting
 //! ([`bounds_probe`]) and the tooltip view offsets the bubble from the pointer
 //! to where MUI would put it.
+//!
+//! The pointer passes through a tooltip (`disableInteractive`, the theme's
+//! default since 0.18): the bubble has no hit area of its own, so it goes
+//! away as the pointer leaves its control and never takes a click meant for
+//! what is under it.
+//!
+//! [`Tooltip::truncated`] is `TruncationTooltip.tsx`: the whole text of a
+//! label, under its start, only while the label is cut.
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -28,6 +36,27 @@ pub enum Placement {
     Top,
     Left,
     Right,
+    /// Under the control, the bubble's left edge on the control's
+    /// (`bottom-start`).
+    BottomStart,
+    /// Above the control, the bubble's left edge on the control's (`top-start`).
+    TopStart,
+}
+
+/// How far the arrow of a bubble aligned with its control's edge stays from
+/// the bubble's corners (Popper's arrow padding).
+const ARROW_INSET: f32 = 4.;
+
+/// Where the arrow of a `-start` bubble sits, from the bubble's left edge:
+/// under the control's middle, within the bubble.
+pub fn start_arrow_left(
+    control_width: f32,
+    bubble_width: f32,
+    arrow_width: f32,
+    inset: f32,
+) -> f32 {
+    let most = (bubble_width - arrow_width - inset).max(inset);
+    (control_width / 2. - arrow_width / 2.).clamp(inset, most)
 }
 
 /// Shared slot a control writes its painted bounds into.
@@ -82,14 +111,33 @@ pub struct Tooltip {
     anchor: Option<Bounds<Pixels>>,
     pointer: Point<Pixels>,
     placement: Placement,
+    /// Nothing to say: the label it would spell out is not cut.
+    hidden: bool,
 }
 
 impl Tooltip {
+    /// `TruncationTooltip`: all of `text` under the start of the control that
+    /// recorded `anchor`, only while the label that writes to `cut`
+    /// ([`crate::label::Label::truncation`]) does not show all of it.
+    pub fn truncated(
+        text: impl Into<SharedString>,
+        cut: &crate::label::Truncation,
+        anchor: AnchorBounds,
+    ) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+        Self::build(
+            text.into(),
+            Vec::new(),
+            Some(anchor),
+            Placement::BottomStart,
+            Some(cut.clone()),
+        )
+    }
+
     /// Builder for `.tooltip(...)`: bubble at the pointer (no recorded anchor).
     pub fn text(
         text: impl Into<SharedString>,
     ) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
-        Self::build(text.into(), Vec::new(), None, Placement::Bottom)
+        Self::build(text.into(), Vec::new(), None, Placement::Bottom, None)
     }
 
     /// Builder for a control that records its bounds into `anchor`.
@@ -98,7 +146,7 @@ impl Tooltip {
         anchor: AnchorBounds,
         placement: Placement,
     ) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
-        Self::build(text.into(), Vec::new(), Some(anchor), placement)
+        Self::build(text.into(), Vec::new(), Some(anchor), placement, None)
     }
 
     /// A multi-line card: a bold first line, then dimmer detail lines (the host hover card).
@@ -108,7 +156,7 @@ impl Tooltip {
         anchor: Option<AnchorBounds>,
         placement: Placement,
     ) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
-        Self::build(title.into(), lines, anchor, placement)
+        Self::build(title.into(), lines, anchor, placement, None)
     }
 
     fn build(
@@ -116,25 +164,69 @@ impl Tooltip {
         lines: Vec<SharedString>,
         anchor: Option<AnchorBounds>,
         placement: Placement,
+        only_when: Option<crate::label::Truncation>,
     ) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
         move |window, cx| {
             let pointer = window.mouse_position();
             let anchor = anchor.as_ref().and_then(|cell| cell.get());
             let (text, lines) = (text.clone(), lines.clone());
+            let hidden = only_when.as_ref().is_some_and(|cut| !cut.get());
             cx.new(|_| Tooltip {
                 text,
                 lines,
                 anchor,
                 pointer,
                 placement,
+                hidden,
             })
             .into()
         }
     }
+
+    /// The width of the bubble, as far as its text decides it: the widest
+    /// line at the bubble's type, up to MUI's 300px, with the 10px beside it.
+    fn bubble_width(&self, window: &Window) -> f32 {
+        let font = gpui_kit::Font {
+            family: fonts::UI.into(),
+            features: gpui_kit::FontFeatures::default(),
+            fallbacks: None,
+            weight: FontWeight(500.),
+            style: gpui_kit::FontStyle::Normal,
+        };
+        let widest = std::iter::once(&self.text)
+            .chain(&self.lines)
+            .map(|line| {
+                let run = gpui_kit::TextRun {
+                    len: line.len(),
+                    font: font.clone(),
+                    color: gpui_kit::Hsla::default(),
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                };
+                let shaped = window
+                    .text_system()
+                    .layout_line(line, px(12.), &[run], None);
+                f32::from(shaped.width)
+            })
+            .fold(0., f32::max);
+        widest.min(css(300. - 20.)) + css(20.)
+    }
 }
 
 impl Render for Tooltip {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.hidden {
+            return div();
+        }
+        let start_arrow = self.anchor.map(|anchor| {
+            start_arrow_left(
+                f32::from(anchor.size.width),
+                self.bubble_width(window),
+                css(ARROW_W),
+                css(ARROW_INSET),
+            )
+        });
         let theme = cx.theme();
         let bg = theme.components.tooltip_bg;
         let mut bubble = div()
@@ -208,6 +300,38 @@ impl Render for Tooltip {
                 .items_center()
                 .child(bubble)
                 .child(arrow(std::f32::consts::PI)),
+            Placement::BottomStart => div()
+                .absolute()
+                .left(layout_px(f32::from(anchor.left() - origin.x)))
+                .top(layout_px(
+                    f32::from(anchor.bottom() - origin.y) + css(GAP - ARROW_H),
+                ))
+                .w(px(SLOT))
+                .flex()
+                .flex_col()
+                .items_start()
+                .child(
+                    div()
+                        .ml(layout_px(start_arrow.unwrap_or_default()))
+                        .child(arrow(0.)),
+                )
+                .child(bubble),
+            Placement::TopStart => div()
+                .absolute()
+                .left(layout_px(f32::from(anchor.left() - origin.x)))
+                .bottom(layout_px(
+                    f32::from(origin.y - anchor.top()) + css(GAP - ARROW_H),
+                ))
+                .w(px(SLOT))
+                .flex()
+                .flex_col()
+                .items_start()
+                .child(bubble)
+                .child(
+                    div()
+                        .ml(layout_px(start_arrow.unwrap_or_default()))
+                        .child(arrow(std::f32::consts::PI)),
+                ),
             Placement::Right => div()
                 .absolute()
                 .left(layout_px(
@@ -244,5 +368,20 @@ impl Render for Tooltip {
                 ),
         };
         div().size(px(0.)).child(slot)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_arrow_of_a_start_bubble_points_at_the_controls_middle_within_the_bubble() {
+        // A wide bubble under a narrow control: under the control's middle.
+        assert_eq!(start_arrow_left(60., 200., 12., 4.), 24.);
+        // A control wider than the bubble: as far right as the bubble goes.
+        assert_eq!(start_arrow_left(400., 100., 12., 4.), 84.);
+        // A control narrower than the arrow: 4px from the bubble's corner.
+        assert_eq!(start_arrow_left(10., 100., 12., 4.), 4.);
     }
 }

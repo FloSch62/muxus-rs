@@ -54,7 +54,9 @@ pub fn listbox_popup(
         )));
     }
     list = list.children(items);
-    let paper = menu::paper(theme).min_w(bounds.size.width).child(list);
+    let paper = menu::select_paper(theme)
+        .min_w(bounds.size.width)
+        .child(list);
     let position = point(bounds.origin.x, bounds.origin.y + bounds.size.height);
     // MUI's Autocomplete listbox is a Popper, not a modal menu: a press outside
     // closes it and still lands (the field the user moves to takes the focus).

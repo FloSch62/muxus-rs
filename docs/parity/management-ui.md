@@ -7,8 +7,8 @@ Folder: `crates/muxus-app/src/features/management/`. Ports
 `crates/muxus-session/src/management.rs`.
 
 ```bash
-CARGO_TARGET_DIR=target cargo test -p muxus-app --lib features::management   # 74 tests
-CARGO_TARGET_DIR=target cargo test -p muxus-session --lib management          # 3 tests
+cargo test -p muxus-app --lib features::management   # 74 tests
+cargo test -p muxus-session --lib management          # 3 tests
 MUXUS_DATA_DIR=<scratch> cargo run -p muxus-app --example scenes -- management
 cargo run -p muxus-app --example scenes -- management_device 57400                   # the fake device alone
 hack/shot.sh --env MUXUS_WINDOW=fullscreen --env MGMT_SCENE=get \
