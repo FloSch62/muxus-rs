@@ -15,8 +15,8 @@ use russh::client::Msg;
 use tokio::sync::watch;
 
 use super::chain::{
-    ChainHop, ChainSources, DialPlanError, build_chain, find_metadata_alias, merge_config_forwards,
-    mux_key,
+    ChainHop, ChainSources, DialPlanError, build_chain, checked_proxy_command, find_metadata_alias,
+    merge_config_forwards, mux_key,
 };
 use super::health::TransportHealth;
 use super::io::{ConnectIo, ExternalPasswordRef, LinkedPasswords, PasswordVault};
@@ -63,6 +63,8 @@ pub struct ManagerOptions {
     pub password_ref_for_profile: Option<Lookup<Option<ExternalPasswordRef>>>,
     /// Current database-owned SSH profile, keyed by stable profile ID.
     pub saved_ssh_profile: Option<Lookup<Option<SshProfile>>>,
+    /// The shared list a saved host came from, by profile ID; `None` for the user's own hosts.
+    pub shared_source_for_profile: Option<Lookup<Option<String>>>,
     /// Folder-inherited connection defaults per alias (Muxus sidebar folders).
     pub folder_auth: Option<Lookup<Option<FolderAuthDefaults>>>,
     /// Folder defaults for Muxus-owned profiles, keyed by stable profile ID.
@@ -104,6 +106,7 @@ impl ManagerOptions {
             password_ref_for_host: None,
             password_ref_for_profile: None,
             saved_ssh_profile: None,
+            shared_source_for_profile: None,
             folder_auth: None,
             profile_folder_auth: None,
             disable_sftp_for_host: None,
@@ -865,6 +868,10 @@ impl SshConnectionManager {
                 folder_auth: folder_fn,
                 profile_folder_auth: profile_folder_fn,
                 saved_profile: saved_fn,
+        let shared_source = o.shared_source_for_profile.clone();
+        let shared_source_fn = shared_source
+            .as_ref()
+            .map(|f| f.as_ref() as &(dyn Fn(&str) -> Option<String> + Send + Sync));
                 password_ref_for_host: host_entry_fn,
                 password_ref_for_profile: profile_entry_fn,
             },
@@ -874,6 +881,7 @@ impl SshConnectionManager {
     /// The hops `connect` dials for a profile, in dialing order, the target last.
     pub fn dial_plan(&self, profile: &SshProfile) -> Result<Vec<ChainHop>, DialPlanError> {
         let profile = self.resolve_profile(profile)?;
+                shared_source: shared_source_fn,
         self.chain_for(&(self.inner.options.load_config)(), &profile)
     }
 
@@ -1132,6 +1140,10 @@ impl SshConnectionManager {
                     &o.console_compatibility_for_profile,
                     profile.profile_id.as_deref(),
                 )
+        // A name no shell may see ends the attempt before anything is dialled or shared.
+        if let Some(first) = chain.first() {
+            checked_proxy_command(first)?;
+        }
                 || lock(&self.inner.automatic_plain_shell_keys).contains(&regular_key)
                 || opts.force_plain_shell;
         let disable_sftp = console_compatibility
@@ -2032,7 +2044,7 @@ fn is_network_failure(err: &ConnectError) -> bool {
         "could not resolve",
         "timed out",
         "connection reset",
-        "no route to host",
+        "no route to",
         "network is unreachable",
         "broken pipe",
         "econnreset",

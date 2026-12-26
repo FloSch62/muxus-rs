@@ -16,7 +16,10 @@ hmac = "0.13"
 libc = "0.2"
 md-5 = "0.11"
 rand = "0.10"
-russh = { version = "0.67.1", features = ["cipher-3des", "key-dsa"] }
+# `kex-sntrup`: sntrup761x25519, the post-quantum key exchange of OpenSSH servers before 9.9.
+# russh keeps it behind a feature because the sntrup-kem crate it builds on is a release
+# candidate.
+russh = { version = "0.67.1", features = ["cipher-3des", "kex-sntrup", "key-dsa"] }
 russh-sftp = "4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
