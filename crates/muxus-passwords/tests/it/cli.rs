@@ -8,9 +8,9 @@ use std::time::Duration;
 
 use muxus_core::api::{PasswordManagerConfig, PasswordManagerEntry, PasswordManagerState};
 use muxus_passwords::{
-    BitwardenProvider, CliOptions, DashlaneProvider, HostEnv, LastPassProvider,
+    BitwardenProvider, CliOptions, CliResult, DashlaneProvider, HostEnv, LastPassProvider,
     OnePasswordProvider, PassProvider, PasswordManagerProblem, PasswordManagerProvider,
-    PasswordManagerResult, ProtonPassProvider, ProviderStatus, run_cli,
+    PasswordManagerResult, ProtonPassProvider, ProviderStatus, cli_message, run_cli,
 };
 use serde_json::json;
 
@@ -633,44 +633,189 @@ async fn dashlane_reports_a_cli_that_is_logged_out_or_locked() {
     );
 }
 
+// --- what a failed program said ------------------------------------------------------------
+
+fn said(stderr: &str, stdout: &str) -> String {
+    cli_message(
+        &CliResult {
+            code: 1,
+            stdout: stdout.to_owned(),
+            stderr: stderr.to_owned(),
+        },
+        "fallback",
+    )
+}
+
+#[test]
+fn what_a_failed_program_said_is_the_line_marked_as_the_error_not_the_usage_hints_after_it() {
+    assert_eq!(
+        said(
+            &[
+                "error: unexpected argument '-k' found",
+                "",
+                "  tip: to pass '-k' as a value, use '-- -k'",
+                "",
+                "Usage: pass-cli item list [OPTIONS] [VAULT_NAME]",
+                "",
+                "For more information, try '--help'.",
+                "",
+            ]
+            .join("\n"),
+            ""
+        ),
+        "error: unexpected argument '-k' found"
+    );
+    assert_eq!(
+        said(
+            "\u{1b}[1;31mError\u{1b}[0m: Could not find specified account(s).\n",
+            ""
+        ),
+        "Error: Could not find specified account(s)."
+    );
+    assert_eq!(
+        said(
+            "[ERROR] 2026/01/02 03:04:05 first\n[ERROR] 2026/01/02 03:04:06 second\nhint\n",
+            ""
+        ),
+        "second"
+    );
+}
+
+#[test]
+fn what_a_failed_program_said_is_the_last_line_when_none_is_marked() {
+    assert_eq!(
+        said(
+            "gpg: public key decryption failed\ngpg: decryption failed: No secret key\n",
+            ""
+        ),
+        "gpg: decryption failed: No secret key"
+    );
+    // From stdout when stderr is empty.
+    assert_eq!(said("", "Vault is locked.\n"), "Vault is locked.");
+    assert_eq!(said(" \n", ""), "fallback");
+}
+
 // --- Proton Pass ---------------------------------------------------------------------------
 
-fn pass_cli() -> Fake {
-    Fake::new(
+/// The name of the file a stand-in keeps for one vault or item: its key in hex, since a
+/// share ID or vault name can hold any character.
+fn hex(key: &str) -> String {
+    key.bytes().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// A login item as pass-cli lists it.
+fn login(id: &str, title: &str, username: &str, more: serde_json::Value) -> serde_json::Value {
+    let mut login = json!({ "username": username });
+    if let (Some(login), Some(more)) = (login.as_object_mut(), more.as_object()) {
+        login.extend(more.clone());
+    }
+    json!({ "id": id, "content": { "title": title, "content": { "Login": login } } })
+}
+
+/// What a stand-in pass-cli does when asked to list one vault.
+enum Listing {
+    Items(Vec<serde_json::Value>),
+    Fails(&'static str),
+}
+
+/// A pass-cli holding `vaults`. `items` gives, under a vault's share ID or name, the items
+/// it lists or the error it fails with; `passwords` are keyed "<share ID or name>/<item ID>".
+fn pass_cli(
+    vaults: serde_json::Value,
+    items: Vec<(&str, Listing)>,
+    passwords: &[(&str, &str)],
+) -> Fake {
+    // Arguments as clap reads them: "--option=value", or the value in an argument of its
+    // own, which is taken for more options when it starts with a hyphen.
+    let mut fake = Fake::new(
         "pass-cli",
-        r#"if [ "$1" = info ]; then printf 'Email: me@proton.me\n'; exit 0; fi
-if has vault list; then cat "$DIR/vaults.json"; exit 0; fi
-if has item list --share-id share1; then cat "$DIR/personal.json"; exit 0; fi
-if has item list --vault-name 'Work Stuff'; then cat "$DIR/work.json"; exit 0; fi
-if has item view --share-id share1 --item-id item1 --field password; then printf 'pp-password\n'; exit 0; fi
-if has item view --vault-name 'Work Stuff' --item-id item3; then printf 'by-name-password\n'; exit 0; fi
-if has item view; then fail 'Item not found'; fi"#,
+        r#"words=''; vault=''; item=''; field=''; ftype=''; fstate=''; output=''
+while [ $# -gt 0 ]; do
+  arg=$1; shift
+  case "$arg" in
+    --*=*) name=${arg%%=*}; name=${name#--}; value=${arg#*=} ;;
+    --*)
+      name=${arg#--}; value=${1-}
+      if [ $# -gt 0 ]; then shift; fi
+      case "$value" in
+        -*)
+          flag=$(printf '%s' "$value" | cut -c1-2)
+          printf "error: unexpected argument '%s' found\n\n  tip: to pass '%s' as a value, use '-- %s'\n\nUsage: pass-cli %s [OPTIONS]\n\nFor more information, try '--help'.\n" "$flag" "$flag" "$flag" "$words" >&2
+          exit 2 ;;
+      esac ;;
+    *) words="${words:+$words }$arg"; continue ;;
+  esac
+  case "$name" in
+    share-id|vault-name) vault=$value ;;
+    item-id) item=$value ;;
+    field) field=$value ;;
+    filter-type) ftype=$value ;;
+    filter-state) fstate=$value ;;
+    output) output=$value ;;
+  esac
+done
+key() { printf '%s' "$1" | od -An -tx1 | tr -d ' \n'; }
+case "$words" in
+  info) printf 'Email: me@proton.me\n'; exit 0 ;;
+  'vault list') if [ "$output" = json ]; then cat "$DIR/vaults.json"; exit 0; fi ;;
+  'item list')
+    if [ "$ftype" != login ] || [ "$fstate" != active ] || [ "$output" != json ]; then fail 'bad list arguments' 64; fi
+    listed="$DIR/items-$(key "$vault")"
+    if [ -f "$listed.json" ]; then cat "$listed.json"; exit 0; fi
+    if [ -f "$listed.err" ]; then cat "$listed.err" >&2; exit 1; fi
+    fail 'Vault not found' ;;
+  'item view')
+    if [ "$field" = password ]; then
+      password="$DIR/password-$(key "$vault/$item")"
+      if [ -f "$password" ]; then cat "$password"; printf '\n'; exit 0; fi
+      fail 'Item not found'
+    fi ;;
+esac"#,
     )
-    .file(
-        "vaults.json",
-        &json!({ "vaults": [{ "name": "Personal", "share_id": "share1" }, { "name": "Work Stuff" }] })
-            .to_string(),
-    )
-    .file(
-        "personal.json",
-        &json!({ "folders": [], "items": [
-            { "id": "item1", "content": { "title": "jump host", "content": { "Login": { "username": "", "email": "ops@example.com", "urls": ["ssh://jump"] } } } },
-        ] })
-        .to_string(),
-    )
-    .file(
-        "work.json",
-        &json!({ "items": [
-            { "id": "item2", "share_id": "share2", "content": { "title": "db", "content": { "Login": { "username": "dba" } } } },
-            { "id": "item3", "content": { "title": "by name", "content": { "Login": { "username": "u" } } } },
-        ] })
-        .to_string(),
-    )
+    .file("vaults.json", &json!({ "vaults": vaults }).to_string());
+    for (vault, listing) in items {
+        fake = match listing {
+            Listing::Items(listed) => fake.file(
+                &format!("items-{}.json", hex(vault)),
+                &json!({ "folders": [], "items": listed }).to_string(),
+            ),
+            Listing::Fails(said) => {
+                fake.file(&format!("items-{}.err", hex(vault)), &format!("{said}\n"))
+            }
+        };
+    }
+    for (key, password) in passwords {
+        fake = fake.file(&format!("password-{}", hex(key)), password);
+    }
+    fake
 }
 
 #[tokio::test]
 async fn proton_pass_lists_logins_vault_by_vault_and_reads_by_share_and_item_id() {
-    let pass_cli = pass_cli();
+    let mut second = login("item2", "db", "dba", json!({}));
+    second["share_id"] = json!("share2");
+    let pass_cli = pass_cli(
+        json!([{ "name": "Personal", "share_id": "share1" }, { "name": "Work Stuff" }]),
+        vec![
+            (
+                "share1",
+                Listing::Items(vec![login(
+                    "item1",
+                    "jump host",
+                    "",
+                    json!({ "email": "ops@example.com", "urls": ["ssh://jump"] }),
+                )]),
+            ),
+            (
+                "Work Stuff",
+                Listing::Items(vec![second, login("item3", "by name", "u", json!({}))]),
+            ),
+        ],
+        &[
+            ("share1/item1", "pp-password"),
+            ("Work Stuff/item3", "by-name-password"),
+        ],
+    );
     let provider = ProtonPassProvider::new(&pass_cli.config(), &host());
     assert_eq!(provider.status().await.unwrap(), ProviderStatus::ready());
     assert_eq!(
@@ -723,6 +868,164 @@ async fn proton_pass_lists_logins_vault_by_vault_and_reads_by_share_and_item_id(
     assert!(pass_cli.calls().iter().any(|call| {
         call.iter().any(|arg| arg == "--filter-type") && call.iter().any(|arg| arg == "login")
     }));
+}
+
+#[tokio::test]
+async fn proton_pass_reads_vaults_and_items_whose_id_or_name_starts_with_a_hyphen() {
+    let pass_cli = pass_cli(
+        json!([{ "name": "Team", "share_id": "-kFJjshare==" }, { "name": "-archive" }]),
+        vec![
+            (
+                "-kFJjshare==",
+                Listing::Items(vec![login("-item9==", "edge", "net", json!({}))]),
+            ),
+            (
+                "-archive",
+                Listing::Items(vec![login("-old1", "old", "root", json!({}))]),
+            ),
+        ],
+        &[
+            ("-kFJjshare==/-item9==", "hyphen-password"),
+            ("-archive/-old1", "archive-password"),
+        ],
+    );
+    let provider = ProtonPassProvider::new(&pass_cli.config(), &host());
+    assert_eq!(
+        provider.entries().await.unwrap(),
+        [
+            entry(
+                "vault:-archive/-old1",
+                "old",
+                Some("root"),
+                None,
+                Some("-archive")
+            ),
+            entry(
+                "share:-kFJjshare==/-item9==",
+                "edge",
+                Some("net"),
+                None,
+                Some("Team")
+            ),
+        ]
+    );
+    assert_eq!(
+        provider
+            .password("share:-kFJjshare==/-item9==")
+            .await
+            .unwrap(),
+        "hyphen-password"
+    );
+    assert_eq!(
+        provider.password("vault:-archive/-old1").await.unwrap(),
+        "archive-password"
+    );
+    let view = [
+        "item",
+        "view",
+        "--share-id=-kFJjshare==",
+        "--item-id=-item9==",
+        "--field",
+        "password",
+    ];
+    assert!(pass_cli.calls().iter().any(|call| call == &view));
+}
+
+#[tokio::test]
+async fn proton_pass_leaves_out_a_vault_it_cannot_list_and_says_which_one() {
+    let pass_cli = pass_cli(
+        json!([
+            { "name": "Personal", "share_id": "share1" },
+            { "name": "Shared", "share_id": "share2" },
+            { "share_id": "share3" },
+        ]),
+        vec![
+            (
+                "share1",
+                Listing::Items(vec![login("item1", "jump host", "ops", json!({}))]),
+            ),
+            (
+                "share2",
+                Listing::Fails(
+                    "error: the vault key could not be opened\n\nFor more information, try '--help'.",
+                ),
+            ),
+            ("share3", Listing::Fails("not JSON at all")),
+        ],
+        &[],
+    );
+    let provider = ProtonPassProvider::new(&pass_cli.config(), &host());
+    let warnings = std::sync::Mutex::new(Vec::new());
+    let listed = provider
+        .entries_naming_unread(&|warning| warnings.lock().unwrap().push(warning))
+        .await
+        .unwrap();
+    assert_eq!(
+        listed,
+        [entry(
+            "share:share1/item1",
+            "jump host",
+            Some("ops"),
+            None,
+            Some("Personal")
+        )]
+    );
+    assert_eq!(
+        *warnings.lock().unwrap(),
+        [
+            "The vault “Shared” could not be read: error: the vault key could not be opened",
+            "A vault could not be read: not JSON at all",
+        ]
+    );
+    // Without anyone to tell, the listing is the same.
+    assert_eq!(provider.entries().await.unwrap(), listed);
+}
+
+#[tokio::test]
+async fn proton_pass_fails_when_no_vault_can_be_listed_or_the_cli_turns_out_to_be_signed_out() {
+    let vaults = json!([{ "name": "A", "share_id": "a" }, { "name": "B", "share_id": "b" }]);
+    let none = pass_cli(
+        vaults.clone(),
+        vec![
+            ("a", Listing::Fails("error: first")),
+            ("b", Listing::Fails("error: second")),
+        ],
+        &[],
+    );
+    let error = ProtonPassProvider::new(&none.config(), &host())
+        .entries()
+        .await
+        .unwrap_err();
+    assert_eq!(error.problem, PasswordManagerProblem::Failed);
+    assert_eq!(error.message, "error: first");
+
+    let gone = pass_cli(json!([vaults[0]]), vec![], &[]);
+    let error = ProtonPassProvider::new(&gone.config(), &host())
+        .entries()
+        .await
+        .unwrap_err();
+    assert_eq!(error.problem, PasswordManagerProblem::EntryMissing);
+    assert_eq!(error.message, "The vault is no longer in Proton Pass.");
+
+    let signed_out = pass_cli(
+        vaults,
+        vec![
+            (
+                "a",
+                Listing::Items(vec![login("item1", "jump host", "ops", json!({}))]),
+            ),
+            ("b", Listing::Fails("Error: not logged in")),
+        ],
+        &[],
+    );
+    assert_eq!(
+        problem_of(
+            ProtonPassProvider::new(&signed_out.config(), &host())
+                .entries()
+                .await
+        ),
+        Some(PasswordManagerProblem::SignedOut)
+    );
 }
 
 #[tokio::test]

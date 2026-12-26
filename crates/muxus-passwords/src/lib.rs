@@ -36,5 +36,5 @@ pub use pass::PassProvider;
 pub use protonpass::ProtonPassProvider;
 pub use provider::{
     PasswordManagerError, PasswordManagerProblem, PasswordManagerProvider, PasswordManagerResult,
-    ProviderStatus, sort_entries, without_line_ending,
+    ProviderStatus, Warn, sort_entries, without_line_ending,
 };
