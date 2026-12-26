@@ -10,15 +10,18 @@ design.
 
 | Asset | Source | License |
 |---|---|---|
-| `Inter-{400,450,500,550,600,650,700,800}.ttf` | Inter 4.x by Rasmus Andersson, from `@fontsource-variable/inter` 5.3.0. Static instances cut from the variable font and its script subsets merged, by `hack/build_fonts.py`. | SIL Open Font License 1.1 (`assets/fonts/Inter-LICENSE.txt`) |
-| `JetBrainsMono-{400,500,700}.ttf`, `JetBrainsMono-{400,700}-Italic.ttf` | JetBrains Mono by JetBrains, from `@fontsource/jetbrains-mono` 5.3.0, script subsets merged by `hack/build_fonts.py`. | SIL Open Font License 1.1 (`assets/fonts/JetBrainsMono-LICENSE.txt`) |
+| `Inter-{400,450,500,550,600,650,700,800}.ttf` | Inter 4.x by Rasmus Andersson, from `@fontsource-variable/inter` 5.3.2 (the same faces as 5.3.0, which these were built from). Static instances cut from the variable font and its script subsets merged, by `hack/build_fonts.py`. | SIL Open Font License 1.1 (`assets/fonts/Inter-LICENSE.txt`) |
+| `JetBrainsMono-{400,500,700}.ttf`, `JetBrainsMono-{400,700}-Italic.ttf` | JetBrains Mono by JetBrains, from `@fontsource/jetbrains-mono` 5.3.1 (the same faces as 5.3.0, which these were built from), script subsets merged by `hack/build_fonts.py`. | SIL Open Font License 1.1 (`assets/fonts/JetBrainsMono-LICENSE.txt`) |
 | `PureNerdFont.ttf` | `@azurity/pure-nerd-font` 3.0.5 (the Nerd Fonts icon glyphs only), converted from WOFF2. | MIT; the icon sets inside keep the licenses listed in the Nerd Fonts license audit (`assets/fonts/PureNerdFont-LICENSE.txt`) |
 
 ## Icons (`assets/icons`)
 
 | Asset | Source | License |
 |---|---|---|
-| `*.svg` except the files named below | Material icons as packaged by `@mui/icons-material` 9.5.0, extracted by `hack/extract_icons.mjs`. | MIT (`assets/icons/LICENSE-material-icons.txt`); the Material Design icons themselves are Apache License 2.0 by Google |
+| `*.svg` except the files named below | Material icons as packaged by `@mui/icons-material` 9.6.0, extracted by `hack/extract_icons.mjs`. | MIT (`assets/icons/LICENSE-material-icons.txt`); the Material Design icons themselves are Apache License 2.0 by Google |
+| `host-*.svg` except the three named in the next row (60 marks of operating systems, platforms, network vendors and clouds a host can show as its icon) | [Simple Icons](https://simpleicons.org) 16.38.1, as vendored by the Muxus client (`client/src/vendor/host-icons/logos.ts`) and written out by `hack/extract_host_icons.mts`; `host-nokia.svg` is cut down to one letter of the wordmark there. The marks are trademarks of their owners and are shown only to say what a host runs. | CC0 1.0 (`assets/icons/LICENSE-simple-icons.md`) |
+| `host-windows.svg`, `host-azure.svg`, `host-aws.svg`, `HostDatabase.svg` | [Material Design Icons](https://pictogrammers.com/library/mdi/) 7.4.47 by Pictogrammers, as vendored by the Muxus client (`logos.ts`, `glyphs.ts`). The three marks are trademarks of their owners. | Apache License 2.0 (`assets/icons/LICENSE-material-design-icons.txt`) |
+| `env-*.svg` (the logos of the tools the containers and VMs panel finds) | The Muxus client's `client/src/components/environments/logos`, copied by `hack/extract_icons.mjs`; each file's origin is in `assets/icons/README-env-logos.md`: Simple Icons 15.0.0 (docker, kubernetes, proxmox), the marks the podman, containerlab and libvirt projects publish, and the rex and tmux tiles drawn for Muxus. | CC0 1.0 for the Simple Icons marks; MIT, same author, for the drawn tiles; every other mark belongs to its project and is shown only to say what was found on a host |
 | `muxus.svg` | The Muxus logo from the Muxus client (`client/public/muxus.svg`). | MIT, same author |
 | `TabPin.svg` | The pin glyph drawn inline in Muxus' `TabStrip.tsx`. | MIT, same author |
 | `WindowMinimize.svg`, `WindowMaximize.svg`, `WindowRestore.svg`, `WindowClose.svg` | Drawn for this project after the window controls the Electron build shows on Linux. | MIT |

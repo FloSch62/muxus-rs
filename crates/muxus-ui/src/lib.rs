@@ -9,6 +9,7 @@ pub mod assets;
 pub mod color;
 pub mod composition;
 pub mod fonts;
+pub mod host_icon;
 pub mod host_name;
 pub mod icon;
 pub mod label;
