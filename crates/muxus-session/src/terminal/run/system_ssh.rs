@@ -12,7 +12,7 @@ use muxus_ssh::system_openssh::{SSH_OWN_FAILURE, SSH_OWN_FAILURE_MESSAGE, Sessio
 use super::{Finisher, LoggingControl, Session, clamp, lock};
 use crate::logging::SessionRecorder;
 use crate::login_sequence::LoginSequenceHost;
-use crate::terminal::link::TransportLink;
+use crate::terminal::link::{TransportLink, TransportOutput};
 
 /// `ssh` only sends BREAK through an escape sequence, which these sessions turn off.
 const NO_BREAK: &str = "BREAK is not available with system OpenSSH.";
@@ -111,7 +111,8 @@ impl Session {
             let login = login.clone();
             let session = session.clone();
             async move {
-                while let Ok(event) = events.recv().await {
+                let mut events = TransportOutput::new(events);
+                while let Some(event) = events.next().await {
                     match event {
                         TransportEvent::Data(data) => {
                             recorder.output(&data);

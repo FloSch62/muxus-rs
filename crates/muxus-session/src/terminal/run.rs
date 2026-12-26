@@ -25,7 +25,7 @@ use super::anti_idle::{AntiIdleIo, AntiIdleTimer};
 use super::connect_io::SessionConnectIo;
 use super::control::ControlChannel;
 use super::facade::{Facade, Frame};
-use super::link::{TransportLink, break_result};
+use super::link::{TransportLink, TransportOutput, break_result};
 use super::paste::{PastePacer, PasteProgress, PasteRequest};
 use super::{SessionHandle, TerminalEnterKeyReader, TerminalInputWriter};
 use crate::Backend;
@@ -816,7 +816,8 @@ impl Session {
         let pump = {
             let facade = self.facade.clone();
             async move {
-                while let Ok(event) = events.recv().await {
+                let mut events = TransportOutput::new(events);
+                while let Some(event) = events.next().await {
                     match event {
                         TransportEvent::Data(data) => {
                             recorder.output(&data);
@@ -1004,7 +1005,8 @@ impl Session {
             let facade = self.facade.clone();
             let login = login.clone();
             async move {
-                while let Ok(event) = events.recv().await {
+                let mut events = TransportOutput::new(events);
+                while let Some(event) = events.next().await {
                     match event {
                         TransportEvent::Data(data) => {
                             recorder.output(&data);
@@ -1240,7 +1242,8 @@ impl Session {
             let login = login.clone();
             let finisher = finisher.clone();
             async move {
-                while let Ok(event) = events.recv().await {
+                let mut events = TransportOutput::new(events);
+                while let Some(event) = events.next().await {
                     match event {
                         TransportEvent::Data(data) => {
                             recorder.output(&data);

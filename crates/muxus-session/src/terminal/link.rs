@@ -116,3 +116,93 @@ pub(crate) fn break_result(outcome: Option<BreakOutcome>) -> (bool, Option<Strin
         ),
     }
 }
+
+/// The most output that goes on as one piece.
+const GATHERED_BYTES: usize = 64 * 1024;
+
+/// A transport's events with the output that is ready taken together. A flood from a pty
+/// arrives a hundred or so bytes at a time, and recording and handing on every piece by itself
+/// costs more than its bytes. Nothing waits for more: only what the transport has already
+/// handed over is gathered, so a key's echo is as early as it was.
+pub(crate) struct TransportOutput {
+    events: async_channel::Receiver<TransportEvent>,
+    /// The event that ended the last gathering.
+    held: Option<TransportEvent>,
+}
+
+impl TransportOutput {
+    pub fn new(events: async_channel::Receiver<TransportEvent>) -> Self {
+        Self { events, held: None }
+    }
+
+    /// The next event, or none once the transport is gone.
+    pub async fn next(&mut self) -> Option<TransportEvent> {
+        let event = match self.held.take() {
+            Some(event) => event,
+            None => self.events.recv().await.ok()?,
+        };
+        let TransportEvent::Data(mut data) = event else {
+            return Some(event);
+        };
+        while data.len() < GATHERED_BYTES {
+            match self.events.try_recv() {
+                Ok(TransportEvent::Data(more)) if data.len() + more.len() <= GATHERED_BYTES => {
+                    data.extend_from_slice(&more);
+                }
+                Ok(event) => {
+                    self.held = Some(event);
+                    break;
+                }
+                Err(_) => break,
+            }
+        }
+        Some(TransportEvent::Data(data))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn output_that_is_ready_goes_on_together_and_in_order() {
+        let (sender, receiver) = async_channel::unbounded();
+        let mut output = TransportOutput::new(receiver);
+        for piece in ["one\r\n", "two\r\n", "three\r\n"] {
+            sender
+                .try_send(TransportEvent::Data(piece.as_bytes().to_vec()))
+                .unwrap();
+        }
+        let exit = TransportEvent::Exit {
+            code: Some(0),
+            signal: None,
+        };
+        sender.try_send(exit.clone()).unwrap();
+        assert_eq!(
+            output.next().await,
+            Some(TransportEvent::Data(b"one\r\ntwo\r\nthree\r\n".to_vec()))
+        );
+        assert_eq!(output.next().await, Some(exit));
+
+        // A piece that would make more than 64 KiB starts the next one.
+        sender
+            .try_send(TransportEvent::Data(vec![b'a'; GATHERED_BYTES - 1]))
+            .unwrap();
+        sender
+            .try_send(TransportEvent::Data(b"bc".to_vec()))
+            .unwrap();
+        sender
+            .try_send(TransportEvent::Data(b"d".to_vec()))
+            .unwrap();
+        drop(sender);
+        assert_eq!(
+            output.next().await,
+            Some(TransportEvent::Data(vec![b'a'; GATHERED_BYTES - 1]))
+        );
+        assert_eq!(
+            output.next().await,
+            Some(TransportEvent::Data(b"bcd".to_vec()))
+        );
+        assert_eq!(output.next().await, None);
+    }
+}
