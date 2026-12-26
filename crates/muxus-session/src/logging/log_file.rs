@@ -338,6 +338,8 @@ impl SessionLogFile {
             return;
         }
         queue.pending.push_str(&chunk);
+        // The writer sleeps without a timer while nothing waits: the first text wakes it.
+        let first = queue.first_pending_at.is_none();
         queue.first_pending_at.get_or_insert_with(Instant::now);
         if queue.pending.len() > MAX_QUEUED_BYTES {
             // A stalled disk must not grow memory without bound.
@@ -346,7 +348,7 @@ impl SessionLogFile {
             queue.failure = Some("the disk is not keeping up".into());
             self.closed = true;
             self.shared.wake.notify_all();
-        } else if queue.pending.len() >= FLUSH_CHARS {
+        } else if first || queue.pending.len() >= FLUSH_CHARS {
             self.shared.wake.notify_all();
         }
     }
@@ -375,14 +377,20 @@ fn write_loop(shared: &Shared, mut file: File) {
                 if queue.closing || queue.pending.len() >= FLUSH_CHARS || due {
                     break;
                 }
-                let wait = queue.first_pending_at.map_or(FLUSH_INTERVAL, |at| {
-                    FLUSH_INTERVAL.saturating_sub(at.elapsed())
-                });
-                queue = shared
-                    .wake
-                    .wait_timeout(queue, wait)
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .0;
+                queue = match queue.first_pending_at {
+                    // An idle log sets no timer: it is woken by the next text, or the end.
+                    None => shared
+                        .wake
+                        .wait(queue)
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()),
+                    Some(at) => {
+                        shared
+                            .wake
+                            .wait_timeout(queue, FLUSH_INTERVAL.saturating_sub(at.elapsed()))
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .0
+                    }
+                };
             }
             if queue.failed {
                 let failure = queue.failure.take();

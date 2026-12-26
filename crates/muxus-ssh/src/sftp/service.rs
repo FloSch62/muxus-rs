@@ -371,6 +371,7 @@ impl SftpService {
                     owner,
                     group,
                     download_ticket,
+                    target: None,
                 }
             })
             .collect();

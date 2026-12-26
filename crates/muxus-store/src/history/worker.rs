@@ -3,7 +3,7 @@
 //! `history-worker.js`). Filesystem, compression, SQLite, quota and search
 //! work all happen on its thread; the facade only copies bounded batches.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -19,7 +19,7 @@ use muxus_core::js;
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params, params_from_iter};
 
-use super::disk::{DiskStatus, disk_status};
+use super::disk::{DiskStatus, directory_size, disk_status, size_if_present};
 use super::schema;
 use super::search::{decode_cursor, encode_cursor, escape_like, fts_expression, sql_string};
 use super::segment::{SEGMENT_HEADER, decode_segment, encode_frame, part_name, safe_session_name};
@@ -29,6 +29,8 @@ use super::{HistoryEvent, PartPolicy, SessionHistoryQuery, resolve_path};
 const QUOTA_CHECK_BYTES: u64 = 1024 * 1024;
 /// …or after this long, whichever comes first.
 const QUOTA_CHECK_INTERVAL: Duration = Duration::from_millis(2_000);
+/// How long the size of the recordings nothing writes to counts as measured.
+const SETTLED_SIZE: Duration = Duration::from_secs(60);
 /// Leading context retained before the first match when anchoring a preview.
 const MATCH_CONTEXT_CHUNKS: usize = 50;
 /// How often idle retention and WAL maintenance run.
@@ -97,6 +99,10 @@ pub(crate) struct Worker {
     db: Connection,
     settings: SessionHistorySettings,
     writers: HashMap<String, Writer>,
+    /// Size of the recordings nothing is writing to, and when it was measured. A long-used
+    /// install has thousands, and stating every file for each megabyte recorded costs more
+    /// than the recording. Measured again once a minute, for files changed from outside.
+    settled: Option<(Instant, u64)>,
     bytes_since_quota_check: u64,
     last_quota_check: Option<Instant>,
     quota_suspended: bool,
@@ -141,6 +147,7 @@ impl Worker {
             db,
             settings,
             writers: HashMap::new(),
+            settled: None,
             bytes_since_quota_check: 0,
             last_quota_check: None,
             quota_suspended: false,
@@ -397,7 +404,14 @@ impl Worker {
         status: SessionEndStatus,
         ended_at: &str,
     ) -> Outcome<bool> {
+        let recording = self.writers.contains_key(session_id);
         self.finalize_writer(session_id)?;
+        if recording && self.settled.is_some() {
+            let size = size_if_present(&self.session_directory(session_id), &HashSet::new())?;
+            if let Some((_, bytes)) = &mut self.settled {
+                *bytes += size;
+            }
+        }
         let status = SessionLogStatus::from(status);
         self.db.execute(
             "
@@ -1050,7 +1064,14 @@ impl Worker {
                 safe_session_name(id),
                 chrono::Utc::now().timestamp_millis()
             ));
+            let size = match self.settled {
+                Some(_) => directory_size(&directory, &HashSet::new())?,
+                None => 0,
+            };
             fs::rename(&directory, &trash)?;
+            if let Some((_, bytes)) = &mut self.settled {
+                *bytes = bytes.saturating_sub(size);
+            }
             self.db.execute(
                 "DELETE FROM session_logs WHERE id = ? AND status <> ?",
                 params![id, "active"],
@@ -1163,6 +1184,8 @@ impl Worker {
         &mut self,
         configured_location: Option<&str>,
     ) -> Outcome<SessionHistoryStorageStatus> {
+        // What the settings show is measured, not remembered.
+        self.settled = None;
         self.enforce_retention(false)?;
         let disk = self.disk_status()?;
         Ok(SessionHistoryStorageStatus {
@@ -1180,8 +1203,34 @@ impl Worker {
         })
     }
 
-    fn disk_status(&self) -> Outcome<DiskStatus> {
-        Ok(disk_status(&self.root)?)
+    fn disk_status(&mut self) -> Outcome<DiskStatus> {
+        let usage = self.history_size()?;
+        Ok(disk_status(&self.root, usage)?)
+    }
+
+    /// Bytes under the history root: the recordings being written and everything beside the
+    /// recordings are measured each time, the finished recordings once a minute.
+    fn history_size(&mut self) -> io::Result<u64> {
+        let active: HashSet<PathBuf> = self
+            .writers
+            .keys()
+            .map(|id| self.session_directory(id))
+            .collect();
+        let settled = match self.settled {
+            Some((at, bytes)) if at.elapsed() <= SETTLED_SIZE => bytes,
+            _ => {
+                let bytes = size_if_present(&self.sessions_root, &active)?;
+                self.settled = Some((Instant::now(), bytes));
+                bytes
+            }
+        };
+        let nothing = HashSet::new();
+        let mut total =
+            settled + directory_size(&self.root, &HashSet::from([self.sessions_root.clone()]))?;
+        for directory in &active {
+            total += size_if_present(directory, &nothing)?;
+        }
+        Ok(total)
     }
 
     /// Close sessions a crash left active: finalize every partial segment

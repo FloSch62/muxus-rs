@@ -21,12 +21,14 @@ mod scrollbar;
 mod view;
 
 pub use muxus_term;
-pub use view::{TerminalView, new_terminal_view};
+pub use view::{LineActions, TerminalView, new_terminal_view};
 
 use muxus_core::input_modes::TerminalInputModes;
 use muxus_core::stream::TerminalSize;
 use muxus_term::keywords::KeywordHighlightRule;
-use muxus_term::links::LinkActivation;
+use muxus_term::links::{EditorPosition, LinkActivation};
+use muxus_term::mac_option_key::MacOptionAsMeta;
+use muxus_term::middle_click::MiddleClickAction;
 use muxus_term::palette::{TERMINAL_MINIMUM_CONTRAST_RATIO, TerminalTheme, terminal_scheme};
 use muxus_term::right_click::RightClickAction;
 use muxus_term::terminal::CursorShape;
@@ -41,8 +43,10 @@ gpui_kit::actions!(
         SelectAll,
         /// Open find in terminal.
         Find,
-        FindNext,
-        FindPrevious,
+        /// The match above the current one (Enter in the search box).
+        FindOlder,
+        /// The match below the current one (Shift+Enter).
+        FindNewer,
         CloseFind,
         /// Clear the screen and scrollback, keeping the prompt line.
         ClearScrollback,
@@ -77,6 +81,12 @@ pub struct TerminalSettings {
     pub app_dark: bool,
     pub copy_on_select: bool,
     pub right_click: RightClickAction,
+    /// What a middle click does (`middleClickAction`).
+    pub middle_click: MiddleClickAction,
+    /// The system pastes the text that was last selected on a middle click (Linux).
+    pub primary_selection: bool,
+    /// Which Option key sends Meta instead of the layout's characters (`macOptionAsMeta`).
+    pub mac_option_as_meta: MacOptionAsMeta,
     pub link_activation: LinkActivation,
     /// File paths are clickable (local shells, SSH sessions with SFTP).
     pub file_links: bool,
@@ -112,6 +122,9 @@ impl Default for TerminalSettings {
             app_dark: true,
             copy_on_select: false,
             right_click: RightClickAction::CopyPaste,
+            middle_click: MiddleClickAction::Paste,
+            primary_selection: cfg!(any(target_os = "linux", target_os = "freebsd")),
+            mac_option_as_meta: MacOptionAsMeta::Off,
             link_activation: LinkActivation::Alt,
             file_links: false,
             allow_osc52_write: true,
@@ -136,8 +149,12 @@ pub enum TerminalViewEvent {
     CwdChanged(String),
     /// Open an http(s) URL in the browser (the configured link gesture on a web or OSC 8 link).
     OpenUrl(String),
-    /// Open a file path as displayed; resolve it with `muxus_term::links::resolve_terminal_file_path`.
-    OpenFile(String),
+    /// Open a file path as displayed, at the place its link names; resolve the path with
+    /// `muxus_term::links::resolve_terminal_file_path`.
+    OpenFile {
+        path: String,
+        position: Option<EditorPosition>,
+    },
     /// Right click in context-menu mode: show the menu at this window position. The selection is
     /// the one that existed at the click.
     ContextMenu {
@@ -153,9 +170,14 @@ pub enum TerminalViewEvent {
     /// The clipboard held no text (an image, or nothing): the app may upload an image and paste
     /// its path.
     ClipboardWithoutText,
-    /// The user asked to paste the clipboard (a right click, or the view's paste action) and the
-    /// app pastes it ([`TerminalView::set_app_pastes`]).
+    /// Words that act were clicked ([`TerminalView::set_line_actions`]): the action they name.
+    LineAction(String),
+    /// The user asked to paste the clipboard (a right or a middle click, or the view's paste
+    /// action) and the app pastes it ([`TerminalView::set_app_pastes`]).
     PasteRequested,
+    /// The user asked to paste this text (the selection Linux pastes on a middle click) and the
+    /// app pastes it as its paste command pastes text ([`TerminalView::set_app_pastes`]).
+    PasteTextRequested(String),
     /// The grid changed size (sent to the transport as well).
     Resized(TerminalSize),
     /// The user typed this, already sent to the session with the host's keys; the bytes are the

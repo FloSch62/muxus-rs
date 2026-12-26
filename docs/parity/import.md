@@ -7,19 +7,24 @@ the conflict-safe restore (as a plan of store writes), local MobaXterm discovery
 and the desktop executable's argument parsing and target resolution.
 
 ```bash
-CARGO_TARGET_DIR=target-import cargo test -p muxus-import
-CARGO_TARGET_DIR=target-import cargo clippy -p muxus-import --all-targets -- -D warnings
+cargo test -p muxus-import
+cargo clippy -p muxus-import --all-targets -- -D warnings
 ```
 
 The golden fixture `crates/muxus-import/tests/fixtures/golden.json` is written by
-the TypeScript itself. To regenerate it (TypeScript checkout at `../muxus`):
+the TypeScript itself (v0.18.0). To regenerate it, run the generator with the
+checkout's own loader from its `server` directory, with a scratch `HOME` and
+`TMPDIR` (`$SCRATCH` is any empty directory of yours):
 
 ```bash
-T=$(mktemp -d /tmp/mxi-XXXX)   # tsx needs a short socket path
-cd ../muxus/server && TMPDIR=$T ./node_modules/.bin/tsx \
-  --tsconfig ../../muxus-rs/crates/muxus-import/tests/fixtures/generate/tsconfig.json \
-  ../../muxus-rs/crates/muxus-import/tests/fixtures/generate/gen.ts
+G=$PWD/crates/muxus-import/tests/fixtures/generate
+cd ../muxus/server && HOME=$SCRATCH TMPDIR=$SCRATCH MUXUS_TS_ROOT=$PWD/.. \
+  TSX_TSCONFIG_PATH=$G/tsconfig.json node --import tsx $G/gen.mts
 ```
+
+`tsconfig.json` maps `@muxus/shared` for a checkout beside this repository; from
+a worktree, point `TSX_TSCONFIG_PATH` at a copy that names the checkout's
+`shared/src`.
 
 ## Status
 
@@ -31,13 +36,19 @@ cd ../muxus/server && TMPDIR=$T ./node_modules/.bin/tsx \
 | MobaXterm "Execute command" with `__PTVIRG__`/`__PIPE__`/`__EQUAL__`/`__DIEZE__` and "do not exit" | mobaxterm-import.ts `startupCommand` | done | |
 | MobaXterm skipped-session report and size limit (10 MB) | mobaxterm-import.ts | done | |
 | Shared sessions: the list behind a link (MobaXterm file, Muxus session list, Muxus backup) and a folder written as a list | client/src/shared-sessions.ts, shared-sessions-export.ts | done | `shared_sessions`, `shared_sessions_export`; see `shared-sessions.md` |
-| SecureCRT XML export: nested folders, SSH2 (host, user, port, auth intent), serial (port, baud, data/stop bits, parity, flow control) | client/src/securecrt-import.ts | done | golden: 11 documents; `roxmltree` instead of `DOMParser` |
+| SecureCRT XML export: nested folders, SSH2 (host, user, port, auth intent), serial (port, baud, data/stop bits, parity, flow control) | client/src/securecrt-import.ts | done | golden: 17 documents; `roxmltree` instead of `DOMParser` |
+| SecureCRT Telnet sessions | securecrt-import.ts | done | `ImportedSession::Telnet`; a session without a hostname is skipped with its reason |
+| SecureCRT Local Shell sessions (0.16) | securecrt-import.ts, session-import.ts | done | `ImportedSession::Local` with the initial folder; they become local shell profiles in the preferences (`merge_imported_local_shell_profiles`), not hosts |
+| SecureCRT session templates (`Default`, `Default_<protocol>`) left out | securecrt-import.ts `isSessionTemplate` | done | only at the top level, as in the TypeScript |
+| SecureCRT button bars (`ButtonBarV<n>`): bars, buttons, send strings with their escapes, the bar a session names | securecrt-import.ts `parseSecureCrtButtonBars`, `parseSecureCrtButton`, `secureCrtSendString` | done | `ImportedCommandBar`, `ImportedCommandButton`, `SkippedImportedCommand`; golden: 11 button lines and 15 send strings |
+| Button bars as command button groups: IDs, keep or replace, the limits on groups and buttons, what was dropped | client/src/command-button-import.ts | done | `command_bars::{merge_imported_command_bars, imported_command_bar_group, imported_command_button_id, CommandBarMerge}`; command-button-import.test.ts ported (`tests/it/command_bars.rs`) |
 | SecureCRT DTD/entity refusal, size limit (20 MB), root/Sessions checks | securecrt-import.ts | done | see "Known differences" for the malformed-XML message |
 | Reviewed-session model, stable IDs (FNV-1a per code point, base 36), alias/name/folder cleaning | client/src/session-import.ts | done | golden helper cases, non-BMP included |
 | Conversion to portable connections: ssh_config Host blocks or saved Muxus hosts, "<source> jump hosts" folder, `muxus-host:` hops, desktop SSH gateways | session-import.ts `importedConnections` | done | |
 | Portable connection types | client/src/data-transfer.ts (`PortableConnections`, `PortableSshHost`, `PortableSavedHost`, `PortableHostMetadata`) | done | types and `metadataPatch` only; backup documents are not part of this crate |
-| Conflict-safe restore: keep/replace, added/replaced/kept counts, metadata patch, host order | data-transfer.ts `restoreImportedConnections` / `restoreConnections` | done | returned as a `RestorePlan`; applying it is `muxus-session` work |
+| Conflict-safe restore: keep/replace, added/replaced/kept counts, metadata patch, host order | data-transfer.ts `restoreImportedConnections` / `restoreConnections` | done | returned as a `RestorePlan`; applying it is `muxus-session` work. `ExistingHosts::with_prefs` adds the local shell profiles and button groups the preferences hold, so their conflicts are counted too |
 | Import dialog model: vendor copy, size check, file decoding, selection, search, storage choice, conflicts, row details, skipped-list paging, toasts | client/src/components/SessionImportDialog.tsx, MobaXtermImportDialog.tsx, SecureCrtImportDialog.tsx | done | drawing belongs to `muxus-app` |
+| Import dialog model for button bars: selection, conflicts with existing groups, details and notes of a bar, the finished message | SessionImportDialog.tsx | partial | the model is here (`ImportReview::{command_bars, toggle_bar, is_bar_selected, selected_bar_count, included_bars, is_bar_conflict, conflicting_bar_count}`, `review::{command_bar_details, command_bar_notes}`); the dialog of `muxus-app` imports every bar of the file and does not list them yet |
 | Reading a chosen file (size first, BOM-stripping decode, parse off the async threads) | SessionImportDialog.tsx `readFile` | done | `ImportReview::read_file` |
 | Files in the Windows ANSI code page: strict UTF-8 first, Windows-1252 when the bytes are not UTF-8 | shared/src/text-decoding.ts `decodeImportedText` | done | `muxus_core::text_decoding` (the WHATWG windows-1252 table); used for chosen files and the portable `MobaXterm.ini`. text-decoding.test.ts ported |
 | Local MobaXterm discovery: registry through the same PowerShell script, then `%APPDATA%\MobaXterm\MobaXterm.ini` | electron/src/mobaxterm.ts | partial | INI path and the non-Windows refusal are tested; the registry path (PowerShell, 15 s timeout, hidden window) is Windows-only: clippy-clean for `x86_64-pc-windows-gnu` (`hack/cross-check.sh`), never run on Windows |
@@ -51,18 +62,21 @@ cd ../muxus/server && TMPDIR=$T ./node_modules/.bin/tsx \
 
 ## Tests
 
-87 tests, all passing:
+137 tests, all passing:
 
-- `tests/it/golden.rs` (5): every importer, conversion, helper, the collation and the
-  command-line parser against the TypeScript-recorded fixture.
-- `tests/it/mobaxterm_import.rs` (13): `mobaxterm-import.test.ts`, plus the 10 MB limit.
-- `tests/it/securecrt_import.rs` (7): `securecrt-import.test.ts`.
-- `tests/it/command_line.rs` (18): `tests/unit/electron/command-line.test.ts`.
-- `tests/it/command_line_launch.rs` (9): `command-line-launch.test.ts`, plus the
+- `tests/it/golden.rs` (6): every importer, conversion, helper, the SecureCRT buttons
+  and send strings, the collation and the command-line parser against the
+  TypeScript-recorded fixture.
+- `tests/it/mobaxterm_import.rs` (14): `mobaxterm-import.test.ts`, plus the 10 MB limit.
+- `tests/it/securecrt_import.rs` (18): `securecrt-import.test.ts` at v0.18.0.
+- `tests/it/command_bars.rs` (13): `command-button-import.test.ts`.
+- `tests/it/command_line.rs` (22): `tests/unit/electron/command-line.test.ts`.
+- `tests/it/command_line_launch.rs` (10): `command-line-launch.test.ts`, plus the
   launch handler's decisions and messages.
 - `tests/it/connection_link_launch.rs` (11): `connection-link-launch.test.ts`.
 - `tests/it/review.rs` (11): the dialog model, restore plans, file reading.
-- Unit tests in `src/` (13): header/section/path parsing, declarations, JS
+- `tests/it/shared_sessions.rs` (18): see `shared-sessions.md`.
+- Unit tests in `src/` (14): header/section/path parsing, declarations, JS
   `parseInt`, IDs, discovery against a scratch `%APPDATA%`.
 
 ## Known differences
@@ -86,7 +100,15 @@ cd ../muxus/server && TMPDIR=$T ./node_modules/.bin/tsx \
 
 - `muxus_import::{parse_mobaxterm_sessions, parse_securecrt_sessions}` →
   `Result<ImportedSessionParseResult, ImportError>`; `ImportedSession`
-  (`Ssh` / `Rdp` / `Vnc` / `Serial`), `ImportedJumpHost`, `SkippedImportedSession`.
+  (`Ssh` / `Rdp` / `Vnc` / `Serial` / `Telnet` / `Local`), `ImportedJumpHost`,
+  `SkippedImportedSession`; the result also carries the button bars
+  (`ImportedCommandBar`, `ImportedCommandButton`, `SkippedImportedCommand`).
+- `muxus_import::{merge_imported_command_bars, imported_command_bar_group,
+  imported_command_button_id, CommandBarMerge}` and
+  `muxus_import::{merge_imported_local_shell_profiles, LocalShellProfileMerge}`: what an
+  import adds to the preferences. `muxus-app` writes the result
+  (`features/import/apply.rs`).
+- `muxus_import::{parse_securecrt_button, securecrt_send_string, SecureCrtSendString}`.
 - `muxus_import::{imported_connections, mobaxterm_connections, securecrt_connections}`
   with `ImportedSshStorage::{Openssh, Muxus}` → `PortableConnections`
   (`PortableSshHost` carries a `HostBlockOptions`, `PortableSavedHost` a
@@ -113,5 +135,7 @@ cd ../muxus/server && TMPDIR=$T ./node_modules/.bin/tsx \
 ## Attribution
 
 No third-party code was adapted. Everything here is ported from Muxus itself
-(MIT). Dependencies used as libraries: `roxmltree`, `base64`,
+(MIT). The command buttons and local shell profiles an import builds are the
+stored shapes of `muxus_core::preferences`, so the crate depends on `muxus-core`
+alone. Dependencies used as libraries: `roxmltree`, `base64`,
 `unicode-normalization`, `regex` (all MIT/Apache-2.0).

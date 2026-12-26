@@ -139,6 +139,65 @@ async fn saved_hosts_store_ssh_settings_without_touching_ssh_config() {
 }
 
 #[tokio::test]
+async fn saved_hosts_store_the_algorithm_lists_of_an_ssh_host_and_refuse_malformed_ones() {
+    let sandbox = start().await;
+    let backend = &sandbox.backend;
+    let algorithms = json!({
+        "kexAlgorithms": "+diffie-hellman-group14-sha1",
+        "hostKeyAlgorithms": "+ssh-rsa",
+        "ciphers": "^aes128-ctr",
+        "macs": "-hmac-sha2-512",
+    });
+    let stored_algorithms = |profile: &serde_json::Value| {
+        let mut stored = serde_json::Map::new();
+        for key in algorithms.as_object().unwrap().keys() {
+            stored.insert(key.clone(), profile[key].clone());
+        }
+        serde_json::Value::Object(stored)
+    };
+    let mut profile = json!({
+        "kind": "ssh", "target": "route-server.example.test", "useConfig": false,
+    });
+    profile
+        .as_object_mut()
+        .unwrap()
+        .extend(algorithms.as_object().unwrap().clone());
+    backend
+        .save_saved_host(body(json!({
+            "id": "route-server", "name": "Route server", "profile": profile,
+        })))
+        .await
+        .unwrap();
+    let listed = serde_json::to_value(backend.saved_hosts().await.unwrap()).unwrap();
+    assert_eq!(
+        stored_algorithms(&listed["profiles"][0]["profile"]),
+        algorithms
+    );
+
+    let spaced = backend
+        .save_saved_host(body(json!({
+            "id": "route-server",
+            "name": "Route server",
+            "profile": {
+                "kind": "ssh", "target": "route-server.example.test", "useConfig": false,
+                "kexAlgorithms": "+diffie-hellman-group14-sha1, diffie-hellman-group1-sha1",
+            },
+        })))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        (spaced.status, spaced.message.as_str()),
+        (400, "invalid algorithm list")
+    );
+    let kept = serde_json::to_value(backend.saved_hosts().await.unwrap()).unwrap();
+    assert_eq!(
+        stored_algorithms(&kept["profiles"][0]["profile"]),
+        algorithms
+    );
+    sandbox.stop().await;
+}
+
+#[tokio::test]
 async fn saved_hosts_keep_desktop_options_and_refuse_bad_ports() {
     let sandbox = start().await;
     let backend = &sandbox.backend;
@@ -1137,16 +1196,24 @@ fn layout() -> serde_json::Value {
                     "tabs": [{
                         "id": "terminal-1", "kind": "terminal", "title": "Production",
                         "profile": { "kind": "ssh", "target": "production" },
-                        "cwdHint": "/srv/app", "pinned": true, "offerReconnect": true,
+                        "cwdHint": "/srv/app", "autoTitle": "production", "pinned": true,
+                        "offerReconnect": true,
                     }],
                 },
                 {
                     "id": "pane-2", "type": "pane", "activeTabId": "sftp-1",
-                    "tabs": [{
-                        "id": "sftp-1", "kind": "sftp", "title": "Logs",
-                        "connection": { "source": "openssh", "id": "production" },
-                        "path": "/var/log",
-                    }],
+                    "tabs": [
+                        {
+                            "id": "monitor-1", "kind": "monitor", "title": "Graphs",
+                            "autoTitle": "Host monitor", "pinned": true,
+                        },
+                        { "id": "hosts-1", "kind": "hosts", "title": "Hosts" },
+                        {
+                            "id": "sftp-1", "kind": "sftp", "title": "Logs",
+                            "connection": { "source": "openssh", "id": "production" },
+                            "path": "/var/log",
+                        },
+                    ],
                 },
             ],
         },
@@ -1227,6 +1294,127 @@ async fn workspaces_lock_rename_open_and_delete() {
 }
 
 #[tokio::test]
+async fn workspaces_say_when_they_were_used_in_utc_not_in_a_time_without_a_zone() {
+    let sandbox = start().await;
+    let backend = &sandbox.backend;
+    let before = chrono::Utc::now().timestamp();
+    let saved = backend
+        .save_workspace(save_request(json!({ "name": "Shift", "layout": layout() })))
+        .await
+        .unwrap();
+    backend.open_workspace(&saved.id).await.unwrap();
+    let listed = backend.workspaces().await.unwrap();
+    let workspace = &listed[0];
+    let times = [
+        workspace.created_at.clone(),
+        workspace.updated_at.clone(),
+        workspace.last_opened_at.clone().expect("it was opened"),
+    ];
+    for time in times {
+        // YYYY-MM-DDTHH:MM:SSZ
+        let shape: String = time
+            .chars()
+            .map(|c| if c.is_ascii_digit() { '0' } else { c })
+            .collect();
+        assert_eq!(shape, "0000-00-00T00:00:00Z", "{time}");
+        let at = chrono::DateTime::parse_from_rfc3339(&time)
+            .unwrap()
+            .timestamp();
+        assert!(
+            at >= before && at <= chrono::Utc::now().timestamp(),
+            "{time}"
+        );
+    }
+    sandbox.stop().await;
+}
+
+/// Whether a save of this body is refused as invalid, by its shape or by its values.
+async fn refuses_workspace(backend: &muxus_session::Backend, value: serde_json::Value) -> bool {
+    match serde_json::from_value::<WorkspaceSaveRequest>(value) {
+        Err(_) => true,
+        Ok(request) => backend
+            .save_workspace(request)
+            .await
+            .is_err_and(|error| error.status == 400),
+    }
+}
+
+fn layout_with(key: &str, value: serde_json::Value) -> serde_json::Value {
+    let mut layout = layout();
+    layout[key] = value;
+    layout
+}
+
+#[tokio::test]
+async fn workspaces_keep_a_tiled_window_tiling_and_reject_an_unknown_tiling() {
+    let sandbox = start().await;
+    let backend = &sandbox.backend;
+    let saved = backend
+        .save_workspace(save_request(json!({
+            "name": "Tiled", "layout": layout_with("tiling", json!("rows")),
+        })))
+        .await
+        .unwrap();
+    let read = backend.workspace(&saved.id).await.unwrap();
+    assert_eq!(
+        serde_json::to_value(&read.layout).unwrap()["tiling"],
+        "rows"
+    );
+    assert!(
+        refuses_workspace(
+            backend,
+            json!({ "name": "Odd", "layout": layout_with("tiling", json!("grid")) }),
+        )
+        .await
+    );
+    sandbox.stop().await;
+}
+
+#[tokio::test]
+async fn workspaces_keep_the_tab_views_of_a_window_and_reject_ones_out_of_bounds() {
+    let sandbox = start().await;
+    let backend = &sandbox.backend;
+    let view = json!({ "tabIds": ["terminal-1"], "share": 0.35, "front": "terminal-1" });
+    let tab_views = json!([view, { "tabIds": ["terminal-2", "terminal-3"], "share": 0.65 }]);
+    let saved = backend
+        .save_workspace(save_request(json!({
+            "name": "Tab views", "layout": layout_with("tabViews", tab_views.clone()),
+        })))
+        .await
+        .unwrap();
+    let read = backend.workspace(&saved.id).await.unwrap();
+    assert_eq!(
+        serde_json::to_value(&read.layout).unwrap()["tabViews"],
+        tab_views
+    );
+
+    let with = |key: &str, value: serde_json::Value| {
+        let mut odd = view.clone();
+        odd[key] = value;
+        odd
+    };
+    let odd = [
+        json!([with("share", json!(0.99))]),
+        json!([with("share", json!(0))]),
+        json!([with("tabIds", json!([""]))]),
+        json!([with("front", json!(""))]),
+        json!([view, view, view, view, view]),
+        view.clone(),
+    ];
+    for bad in odd {
+        assert!(
+            refuses_workspace(
+                backend,
+                json!({ "name": "Odd", "layout": layout_with("tabViews", bad.clone()) }),
+            )
+            .await,
+            "{bad}"
+        );
+    }
+    sandbox.stop().await;
+}
+
+#[tokio::test]
 async fn workspaces_resist_stale_windows() {
     let sandbox = start().await;
     let backend = &sandbox.backend;
@@ -1301,6 +1489,75 @@ async fn workspaces_resist_stale_windows() {
 async fn closed_port() -> u16 {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     listener.local_addr().unwrap().port()
+}
+
+// `POST /api/diagnostics/reachable`
+
+#[tokio::test]
+async fn says_whether_something_accepts_connections_at_an_address() {
+    let sandbox = start().await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let open = sandbox.backend.reachable("127.0.0.1", port).await.unwrap();
+    assert!(open.reachable);
+    assert_eq!(
+        serde_json::to_value(open).unwrap(),
+        json!({ "reachable": true })
+    );
+    // A bracketed IPv6 literal, as a URL writes it.
+    let listener6 = tokio::net::TcpListener::bind("[::1]:0").await;
+    if let Ok(listener6) = listener6 {
+        let port = listener6.local_addr().unwrap().port();
+        assert!(
+            sandbox
+                .backend
+                .reachable("[::1]", port)
+                .await
+                .unwrap()
+                .reachable
+        );
+    }
+    drop(listener);
+    let closed = sandbox
+        .backend
+        .reachable("127.0.0.1", closed_port().await)
+        .await
+        .unwrap();
+    assert!(!closed.reachable);
+    sandbox.stop().await;
+}
+
+#[tokio::test]
+async fn says_no_for_a_name_that_does_not_exist() {
+    let sandbox = start().await;
+    let missing = sandbox
+        .backend
+        .reachable("no-such-host.invalid", 443)
+        .await
+        .unwrap();
+    assert!(!missing.reachable);
+    sandbox.stop().await;
+}
+
+#[tokio::test]
+async fn refuses_a_reachability_request_without_a_usable_address() {
+    let sandbox = start().await;
+    for (host, port) in [("", 443), ("  ", 443), ("ilo.lab", 0)] {
+        let refused = sandbox.backend.reachable(host, port).await.unwrap_err();
+        assert_eq!(refused.status, 400);
+        assert_eq!(refused.message, "invalid reachability request");
+    }
+    let long = "a".repeat(254);
+    assert_eq!(
+        sandbox
+            .backend
+            .reachable(&long, 443)
+            .await
+            .unwrap_err()
+            .status,
+        400
+    );
+    sandbox.stop().await;
 }
 
 #[tokio::test]

@@ -1,23 +1,40 @@
-//! Port of the persistence parts of `tests/unit/client/prefs.test.ts`.
+//! Port of the persistence parts of `tests/unit/client/prefs.test.ts` and
+//! `tests/unit/client/appearance-preferences.test.ts`.
+
+use muxus_store::prefs::appearance::{DarkTheme, LightTheme};
 
 use muxus_store::prefs::builtin_highlight_profiles::{
     builtin_highlight_profiles, builtin_highlight_profiles_json, nokia_srlinux_highlight_profile,
     nokia_sros_highlight_profile,
 };
+use muxus_store::prefs::hosts_table_sort::DEFAULT_HOSTS_TABLE_SORT;
 use muxus_store::prefs::layout::{
     DEFAULT_INACTIVE_PANE_DIM_STRENGTH, DEFAULT_SIDEBAR_WIDTH, MONO_FONT_FALLBACK,
     clamp_inactive_pane_dim_strength, pane_focus_opacity, terminal_font_stack,
 };
+use muxus_store::prefs::monitor::{
+    DEFAULT_MONITOR_COLUMNS, DEFAULT_MONITOR_SORT, MonitorColumn, PREVIOUS_DEFAULT_MONITOR_COLUMNS,
+};
 use muxus_store::prefs::state::{
-    CommandBarPosition, EffectiveThemeMode, FileBrowserPosition, NewSshHostStorage,
-    SidebarOpenGesture, SidebarPosition, TabNumberVisibility, TerminalFileLinkActivation,
-    ThemeMode, is_local_shell_profile_array,
+    CommandBarPosition, EffectiveThemeMode, FileBrowserView, FileOpenGesture, HostsTabView,
+    KeptTabCloseAction, MacOptionAsMeta, MiddleClickAction, NewSshHostStorage, NewTerminalKind,
+    RexOpenLinks, SidebarHostGrouping, SidebarHostView, SidebarOpenGesture, SidebarPosition,
+    TabNumberVisibility, TerminalFileLinkActivation, ThemeMode, WorkloadGrouping,
+    is_local_shell_profile_array, is_source_control_host_list, sanitize_wsl_host_placement,
 };
 use muxus_store::prefs::{PrefsState, merge_persisted_prefs, migrate_prefs_state};
 use serde_json::{Value, json};
 
 fn migrate(state: Value, version: u32) -> Value {
     migrate_prefs_state(&state, f64::from(version))
+}
+
+/// `mergePersistedPrefs(persisted, usePrefsStore.getInitialState())`, read back typed.
+fn merged(persisted: Value) -> PrefsState {
+    PrefsState::from_json_map(&merge_persisted_prefs(
+        &persisted,
+        &muxus_store::prefs::default_state_map(),
+    ))
 }
 
 fn ubuntu_profile() -> Value {
@@ -223,7 +240,14 @@ fn paste_pacing_preferences() {
 
 #[test]
 fn appearance_preference() {
-    assert_eq!(PrefsState::default().theme_mode, ThemeMode::Os);
+    // New installations follow the system appearance.
+    let initial = PrefsState::default();
+    assert_eq!(initial.theme_mode, ThemeMode::Os);
+    assert_eq!(
+        initial.theme_id_for_mode(EffectiveThemeMode::Light),
+        "light"
+    );
+    assert_eq!(initial.theme_id_for_mode(EffectiveThemeMode::Dark), "dark");
     for mode in ["light", "dark"] {
         assert_eq!(
             migrate(json!({ "themeMode": mode }), 0)["themeMode"],
@@ -237,19 +261,507 @@ fn appearance_preference() {
 }
 
 #[test]
+fn app_theme_preferences() {
+    // Upgrading keeps the original palettes, whatever the appearance was.
+    for theme_mode in ["light", "dark", "os"] {
+        let saved = json!({ "themeMode": theme_mode, "lightTerminalScheme": "vscode-light", "darkTerminalScheme": "vscode-dark" });
+        let prefs = merged(migrate(saved.clone(), 19));
+        assert_eq!(
+            serde_json::to_value(prefs.theme_mode).unwrap(),
+            json!(theme_mode)
+        );
+        assert_eq!(prefs.light_theme, LightTheme::Light);
+        assert_eq!(prefs.dark_theme, DarkTheme::Dark);
+        assert_eq!(
+            prefs.terminal_scheme_id_for_mode(EffectiveThemeMode::Light),
+            "vscode-light"
+        );
+        assert_eq!(
+            prefs.terminal_scheme_id_for_mode(EffectiveThemeMode::Dark),
+            "vscode-dark"
+        );
+        let mut with_theme = saved;
+        with_theme["darkTheme"] = json!("nord");
+        assert_eq!(migrate(with_theme, 19)["darkTheme"], json!("nord"));
+    }
+
+    // The old Cloud and Dark pair is updated only once.
+    for dark_theme in ["graphite", "classic", "dark"] {
+        let saved = json!({ "themeMode": "light", "lightTheme": "cloud", "darkTheme": dark_theme, "lightTerminalScheme": "paper" });
+        assert_eq!(
+            migrate(saved.clone(), 20),
+            json!({ "themeMode": "light", "lightTheme": "light", "darkTheme": "dark", "lightTerminalScheme": "paper" })
+        );
+        let mut later = saved;
+        later["darkTheme"] = json!("dark");
+        assert_eq!(migrate(later.clone(), 21), later);
+    }
+
+    // Custom pairs stay, and removed themes are replaced independently.
+    let custom = json!({ "darkTheme": "nord", "lightTheme": "cloud" });
+    assert_eq!(migrate(custom.clone(), 20), custom);
+    assert_eq!(
+        migrate(
+            json!({ "lightTheme": "latte", "darkTheme": "graphite" }),
+            20
+        ),
+        json!({ "lightTheme": "latte", "darkTheme": "dark" })
+    );
+
+    // The original Dark palette stays selected after the rename.
+    let restored = merged(json!({ "themeMode": "dark", "darkTheme": "classic" }));
+    assert_eq!(restored.dark_theme, DarkTheme::Dark);
+    assert_eq!(restored.dark_theme.name(), "Dark");
+
+    // Each mode is remembered independently; wrong-mode or unknown themes are ignored.
+    let prefs = json!({ "lightTheme": "linen", "darkTheme": "fjord" });
+    assert_eq!(migrate(prefs.clone(), 19), prefs);
+    let mut chosen = merged(prefs);
+    chosen.light_theme = LightTheme::Cloud;
+    assert_eq!(
+        (chosen.light_theme, chosen.dark_theme),
+        (LightTheme::Cloud, DarkTheme::Fjord)
+    );
+    let invalid = json!({ "lightTheme": "fjord", "darkTheme": "missing" });
+    assert_eq!(migrate(invalid.clone(), 19), json!({}));
+    let fallen_back = merged(invalid);
+    assert_eq!(
+        fallen_back.theme_id_for_mode(EffectiveThemeMode::Light),
+        "light"
+    );
+    assert_eq!(
+        fallen_back.theme_id_for_mode(EffectiveThemeMode::Dark),
+        "dark"
+    );
+    // An appearance that is none of the three keeps the live one when merged.
+    assert_eq!(
+        merged(json!({ "themeMode": "sepia" })).theme_mode,
+        ThemeMode::Os
+    );
+}
+
+#[test]
 fn layout_preferences() {
     let initial = PrefsState::default();
     assert_eq!(initial.sidebar_position, SidebarPosition::Left);
-    assert_eq!(initial.file_browser_position, FileBrowserPosition::Pane);
     assert_eq!(initial.command_bar_position, CommandBarPosition::Top);
-    let valid = json!({ "sidebarPosition": "right", "fileBrowserPosition": "sidebar", "commandBarPosition": "bottom" });
+    let valid = json!({ "sidebarPosition": "right", "commandBarPosition": "bottom" });
     assert_eq!(migrate(valid.clone(), 16), valid);
+    // A sidebar that was hidden before it held the rail is shown, once.
+    assert_eq!(
+        migrate(json!({ "sidebarCollapsed": true, "monoFontSize": 16 }), 17),
+        json!({ "monoFontSize": 16 })
+    );
+    // Hidden again in the new layout, it stays hidden.
+    assert_eq!(
+        migrate(json!({ "sidebarCollapsed": true }), 18),
+        json!({ "sidebarCollapsed": true })
+    );
+    // Where the file browser used to dock, and how wide it was there, is forgotten.
+    for position in ["pane", "sidebar"] {
+        assert_eq!(
+            migrate(
+                json!({ "fileBrowserPosition": position, "sftpPanelWidth": 420, "monoFontSize": 16 }),
+                17
+            ),
+            json!({ "monoFontSize": 16 })
+        );
+    }
     assert_eq!(
         migrate(
-            json!({ "sidebarPosition": "bottom", "fileBrowserPosition": "left", "commandBarPosition": "left", "monoFontSize": 16 }),
+            json!({ "sidebarPosition": "bottom", "commandBarPosition": "left", "monoFontSize": 16 }),
             16
         ),
         json!({ "monoFontSize": 16 })
+    );
+}
+
+#[test]
+fn sidebar_layout_preferences() {
+    // An unpinned rail, the folder tree and cards arranged by folder.
+    let initial = PrefsState::default();
+    assert!(!initial.sidebar_rail_pinned);
+    assert_eq!(initial.sidebar_host_view, SidebarHostView::Tree);
+    assert_eq!(initial.sidebar_host_grouping, SidebarHostGrouping::Recent);
+    assert_eq!(initial.hosts_tab_view, HostsTabView::Cards);
+    assert_eq!(initial.hosts_tab_sort, DEFAULT_HOSTS_TABLE_SORT);
+    assert_eq!(
+        muxus_store::prefs::default_state_map()["hostsTabSort"],
+        json!({ "descending": false })
+    );
+    let saved = json!({
+        "sidebarRailPinned": true,
+        "sidebarHostView": "scope",
+        "sidebarHostGrouping": "kind",
+        "hostsTabView": "table",
+        "hostsTabSort": { "column": "lastUsed", "descending": true },
+    });
+    assert_eq!(migrate(saved.clone(), 17), saved);
+    assert_eq!(
+        migrate(
+            json!({
+                "sidebarRailPinned": "yes",
+                "sidebarHostView": "grid",
+                "sidebarHostGrouping": "color",
+                "hostsTabView": "list",
+                "hostsTabSort": { "column": "owner", "descending": false },
+                "monoFontSize": 16,
+            }),
+            17
+        ),
+        json!({ "monoFontSize": 16 })
+    );
+    // Workloads are browsed by host until chosen otherwise.
+    assert_eq!(initial.workload_grouping, WorkloadGrouping::Host);
+    assert_eq!(
+        migrate(json!({ "workloadGrouping": "tool" }), 17),
+        json!({ "workloadGrouping": "tool" })
+    );
+    assert_eq!(
+        migrate(json!({ "workloadGrouping": "kind" }), 17),
+        json!({})
+    );
+}
+
+#[test]
+fn file_browser_preferences() {
+    // Files and folders open on a single click by default, hidden files are listed and a
+    // folder is one list of details, also for preferences saved before these existed.
+    let initial = PrefsState::default();
+    assert_eq!(initial.file_browser_open_gesture, FileOpenGesture::Click);
+    assert!(initial.show_hidden_files);
+    assert_eq!(initial.file_browser_view, FileBrowserView::Details);
+    assert!(!initial.file_browser_local_side);
+    let old = merged(json!({ "sftpPanelWidth": 420 }));
+    assert_eq!(old.file_browser_open_gesture, FileOpenGesture::Click);
+    assert!(old.show_hidden_files);
+    assert_eq!(old.file_browser_view, FileBrowserView::Details);
+    assert!(!old.file_browser_local_side);
+
+    for gesture in ["click", "double-click"] {
+        assert_eq!(
+            migrate(json!({ "fileBrowserOpenGesture": gesture }), 18),
+            json!({ "fileBrowserOpenGesture": gesture })
+        );
+    }
+    assert_eq!(
+        migrate(
+            json!({ "fileBrowserOpenGesture": "hover", "monoFontSize": 16 }),
+            18
+        ),
+        json!({ "monoFontSize": 16 })
+    );
+    for view in ["details", "tree", "icons", "large-icons"] {
+        let kept = json!({ "fileBrowserView": view, "fileBrowserLocalSide": true });
+        assert_eq!(migrate(kept.clone(), 18), kept);
+    }
+    assert_eq!(
+        migrate(
+            json!({ "fileBrowserView": "columns", "fileBrowserLocalSide": "yes", "monoFontSize": 16 }),
+            18
+        ),
+        json!({ "monoFontSize": 16 })
+    );
+}
+
+#[test]
+fn option_as_meta_preference() {
+    // Option types characters by default.
+    assert_eq!(
+        PrefsState::default().mac_option_as_meta,
+        MacOptionAsMeta::Off
+    );
+    for value in ["off", "left", "right", "both"] {
+        assert_eq!(
+            migrate(json!({ "macOptionAsMeta": value }), 9),
+            json!({ "macOptionAsMeta": value })
+        );
+    }
+    assert_eq!(migrate(json!({ "macOptionAsMeta": true }), 9), json!({}));
+    assert_eq!(migrate(json!({ "macOptionAsMeta": "meta" }), 9), json!({}));
+}
+
+#[test]
+fn ssh_session_preferences() {
+    // Open tabs reconnect by default; remembered Rex and tmux hosts stay offline.
+    let defaults = PrefsState::default();
+    assert!(defaults.auto_reconnect_remote);
+    assert!(!defaults.rex_stay_connected);
+    let old = merged(migrate(
+        json!({ "rexStayConnected": true, "autoReconnectRemote": false }),
+        21,
+    ));
+    assert!(!old.rex_stay_connected);
+    assert!(!old.auto_reconnect_remote);
+    assert_eq!(
+        migrate(json!({ "rexStayConnected": true }), 22),
+        json!({ "rexStayConnected": true })
+    );
+    assert_eq!(migrate(json!({ "rexStayConnected": "yes" }), 22), json!({}));
+}
+
+#[test]
+fn desktop_and_device_disconnect_confirmation() {
+    // The former shared preference is preserved when upgrading; afterwards the two are
+    // independent choices.
+    assert!(PrefsState::default().confirm_disconnect_on_close);
+    assert_eq!(
+        migrate(json!({ "confirmCloseConnected": false }), 18),
+        json!({ "confirmCloseConnected": false, "confirmDisconnectOnClose": false })
+    );
+    let saved = json!({ "confirmCloseConnected": true, "confirmDisconnectOnClose": false });
+    assert_eq!(migrate(saved.clone(), 18), saved);
+    assert_eq!(
+        migrate(json!({ "confirmDisconnectOnClose": 1 }), 19),
+        json!({})
+    );
+    // Nothing is copied from a switch that was itself unreadable, or once v19 wrote both.
+    assert_eq!(
+        migrate(json!({ "confirmCloseConnected": "no" }), 18),
+        json!({})
+    );
+    assert_eq!(
+        migrate(json!({ "confirmCloseConnected": false }), 19),
+        json!({ "confirmCloseConnected": false })
+    );
+}
+
+#[test]
+fn rex_and_tmux_preferences() {
+    let initial = PrefsState::default();
+    // The close button of a Rex or tmux tab asks by default, even if the existing end
+    // confirmation was disabled.
+    assert_eq!(initial.kept_tab_close_action, KeptTabCloseAction::Ask);
+    assert_eq!(
+        merged(json!({ "confirmRexEnd": false })).kept_tab_close_action,
+        KeptTabCloseAction::Ask
+    );
+    assert_eq!(
+        merged(json!({ "keptTabCloseAction": "detach" })).kept_tab_close_action,
+        KeptTabCloseAction::Detach
+    );
+    assert_eq!(
+        migrate(json!({ "keptTabCloseAction": "kill" }), 17),
+        json!({})
+    );
+    for action in ["ask", "detach", "end"] {
+        assert_eq!(
+            migrate(json!({ "keptTabCloseAction": action }), 17),
+            json!({ "keptTabCloseAction": action })
+        );
+    }
+
+    // Asking before a Rex session or terminal is ended is on by default, also for
+    // preferences saved before it existed.
+    assert!(initial.confirm_rex_end);
+    assert!(merged(json!({ "confirmCloseConnected": false })).confirm_rex_end);
+    assert!(!merged(json!({ "confirmRexEnd": false })).confirm_rex_end);
+    assert_eq!(migrate(json!({ "confirmRexEnd": "no" }), 17), json!({}));
+    assert_eq!(
+        migrate(json!({ "confirmRexEnd": false }), 17),
+        json!({ "confirmRexEnd": false })
+    );
+
+    // Links a program in a Rex terminal asks to open are asked about first.
+    assert_eq!(initial.rex_open_links, RexOpenLinks::Ask);
+    assert_eq!(
+        merged(json!({ "confirmRexEnd": false })).rex_open_links,
+        RexOpenLinks::Ask
+    );
+    assert_eq!(
+        merged(json!({ "rexOpenLinks": "never" })).rex_open_links,
+        RexOpenLinks::Never
+    );
+    assert_eq!(migrate(json!({ "rexOpenLinks": "always" }), 17), json!({}));
+    assert_eq!(migrate(json!({ "rexOpenLinks": true }), 17), json!({}));
+    for choice in ["ask", "open", "never"] {
+        assert_eq!(
+            migrate(json!({ "rexOpenLinks": choice }), 17),
+            json!({ "rexOpenLinks": choice })
+        );
+    }
+
+    // What a new terminal is, is asked for at the + by default.
+    assert_eq!(initial.new_terminals, NewTerminalKind::Ask);
+    assert_eq!(
+        merged(json!({ "confirmRexEnd": false })).new_terminals,
+        NewTerminalKind::Ask
+    );
+    assert_eq!(
+        merged(json!({ "newTerminals": "rex" })).new_terminals,
+        NewTerminalKind::Rex
+    );
+    assert_eq!(
+        merged(json!({ "newTerminals": "normal" })).new_terminals,
+        NewTerminalKind::Normal
+    );
+    assert_eq!(migrate(json!({ "newTerminals": "screen" }), 17), json!({}));
+    assert_eq!(migrate(json!({ "newTerminals": true }), 17), json!({}));
+    for kind in ["normal", "rex", "tmux", "ask"] {
+        assert_eq!(
+            migrate(json!({ "newTerminals": kind }), 17),
+            json!({ "newTerminals": kind })
+        );
+    }
+}
+
+#[test]
+fn monitor_preferences() {
+    let initial = PrefsState::default();
+    assert_eq!(initial.monitor_columns, DEFAULT_MONITOR_COLUMNS);
+    assert_eq!(initial.monitor_sort, DEFAULT_MONITOR_SORT);
+    assert_eq!(initial.monitor_interval_ms, 5000.0);
+    assert!(initial.monitor_kept_hosts.is_empty());
+    let previous_default = json!(PREVIOUS_DEFAULT_MONITOR_COLUMNS);
+
+    // Uptime is hidden for those who never chose columns.
+    for persisted in [json!({}), json!({ "monitorColumns": previous_default })] {
+        assert_eq!(
+            merged(migrate(persisted, 22)).monitor_columns,
+            DEFAULT_MONITOR_COLUMNS
+        );
+    }
+    // Chosen columns stay as they are, and Uptime once it is turned on again.
+    let mut with_os = PREVIOUS_DEFAULT_MONITOR_COLUMNS.to_vec();
+    with_os.push("os");
+    for columns in [json!(["cpu", "uptime"]), json!(with_os), json!([])] {
+        assert_eq!(
+            migrate(json!({ "monitorColumns": columns }), 22),
+            json!({ "monitorColumns": columns })
+        );
+    }
+    assert_eq!(
+        migrate(json!({ "monitorColumns": previous_default }), 23),
+        json!({ "monitorColumns": previous_default })
+    );
+    assert_eq!(
+        merged(json!({ "monitorColumns": ["cpu", "uptime"] })).monitor_columns,
+        [MonitorColumn::Cpu, MonitorColumn::Uptime]
+    );
+
+    // The rest of what the monitor keeps: read when it has its shape, dropped otherwise.
+    let kept = json!({
+        "monitorSort": { "key": "cpu", "descending": true },
+        "monitorIntervalMs": 30000,
+        "monitorKeptHosts": ["ssh:edge", "profile:abc"],
+    });
+    assert_eq!(migrate(kept.clone(), 22), kept);
+    assert_eq!(
+        migrate(
+            json!({
+                "monitorColumns": ["cpu", "cpu"],
+                "monitorSort": { "key": "host" },
+                "monitorIntervalMs": 1000,
+                "monitorKeptHosts": ["ssh:edge", 7],
+                "monoFontSize": 16,
+            }),
+            22
+        ),
+        json!({ "monoFontSize": 16 })
+    );
+}
+
+#[test]
+fn source_control_preferences() {
+    let initial = PrefsState::default();
+    assert!(initial.source_control_enabled);
+    assert!(initial.source_control_remote);
+    assert_eq!(initial.source_control_refresh_seconds, 10.0);
+    assert!(initial.source_control_off_hosts.is_empty());
+    let kept = json!({
+        "sourceControlEnabled": false,
+        "sourceControlRemote": false,
+        "sourceControlRefreshSeconds": 0,
+        "sourceControlOffHosts": [{ "key": "ssh:edge", "label": "edge" }],
+        "srLanguageServer": false,
+    });
+    assert_eq!(migrate(kept.clone(), 22), kept);
+    for seconds in [0, 5, 10, 30, 60] {
+        assert_eq!(
+            migrate(json!({ "sourceControlRefreshSeconds": seconds }), 22),
+            json!({ "sourceControlRefreshSeconds": seconds })
+        );
+    }
+    assert_eq!(
+        migrate(
+            json!({
+                "sourceControlEnabled": "no",
+                "sourceControlRemote": 0,
+                "sourceControlRefreshSeconds": 15,
+                "sourceControlOffHosts": [{ "key": "ssh:edge" }],
+                "srLanguageServer": "off",
+                "monoFontSize": 16,
+            }),
+            22
+        ),
+        json!({ "monoFontSize": 16 })
+    );
+    assert!(is_source_control_host_list(&json!([])));
+    assert!(!is_source_control_host_list(&json!([null])));
+    assert!(!is_source_control_host_list(
+        &json!({ "key": "a", "label": "b" })
+    ));
+    let many: Vec<Value> = (0..501)
+        .map(|index| json!({ "key": format!("ssh:{index}"), "label": "host" }))
+        .collect();
+    assert!(!is_source_control_host_list(&json!(many)));
+    assert!(is_source_control_host_list(&json!(many[..500])));
+    assert!(initial.sr_language_server);
+}
+
+#[test]
+fn wsl_host_placement_preference() {
+    assert!(PrefsState::default().wsl_host_placement.is_empty());
+    assert_eq!(
+        muxus_store::prefs::default_state_map()["wslHostPlacement"],
+        json!({})
+    );
+    // Only a folder or a place under a WSL host key is kept; a map with nothing left
+    // stays a map, and anything else is dropped.
+    assert_eq!(
+        migrate(
+            json!({ "wslHostPlacement": {
+                "wsl:Ubuntu": { "group": "Lab / WSL", "sortOrder": 2, "colour": "red" },
+                "wsl:Debian": { "sortOrder": 1.5 },
+                "wsl:Alpine": { "group": "   " },
+                "wsl:Void": { "group": "x".repeat(301), "sortOrder": "3" },
+                "ssh:edge": { "group": "Lab" },
+                "wsl:Arch": null,
+            } }),
+            22
+        ),
+        json!({ "wslHostPlacement": {
+            "wsl:Ubuntu": { "group": "Lab / WSL", "sortOrder": 2 },
+            "wsl:Debian": { "sortOrder": 1.5 },
+        } })
+    );
+    assert_eq!(
+        migrate(
+            json!({ "wslHostPlacement": { "ssh:edge": { "group": "Lab" } } }),
+            22
+        ),
+        json!({ "wslHostPlacement": {} })
+    );
+    for wrong in [json!(["wsl:Ubuntu"]), json!("wsl:Ubuntu"), Value::Null] {
+        assert_eq!(migrate(json!({ "wslHostPlacement": wrong }), 22), json!({}));
+        assert!(sanitize_wsl_host_placement(&wrong).is_none());
+    }
+}
+
+#[test]
+fn switches_the_migration_leaves_alone() {
+    // Neither is checked on the way in; a value of the wrong type reads as the default.
+    let initial = PrefsState::default();
+    assert_eq!(initial.middle_click_action, MiddleClickAction::Paste);
+    assert!(initial.group_tabs);
+    let odd = json!({ "middleClickAction": "menu", "groupTabs": "yes" });
+    assert_eq!(migrate(odd.clone(), 22), odd);
+    let read = merged(odd);
+    assert_eq!(read.middle_click_action, MiddleClickAction::Paste);
+    assert!(read.group_tabs);
+    assert_eq!(
+        merged(json!({ "middleClickAction": "none", "groupTabs": false })).middle_click_action,
+        MiddleClickAction::None
     );
 }
 
@@ -415,9 +927,70 @@ fn tab_number_visibility_preference() {
 
 #[test]
 fn terminal_color_scheme_preferences() {
+    // New installations get matching light and dark schemes: nothing is pinned, and each
+    // mode follows its window theme.
     let initial = PrefsState::default();
-    assert_eq!(initial.light_terminal_scheme, "vscode-light");
-    assert_eq!(initial.dark_terminal_scheme, "vscode-dark");
+    assert_eq!(initial.light_terminal_scheme, "");
+    assert_eq!(initial.dark_terminal_scheme, "");
+    assert_eq!(
+        initial.terminal_scheme_id_for_mode(EffectiveThemeMode::Light),
+        "vscode-light"
+    );
+    assert_eq!(
+        initial.terminal_scheme_id_for_mode(EffectiveThemeMode::Dark),
+        "vscode-dark"
+    );
+    let mut changed = PrefsState {
+        light_theme: LightTheme::Linen,
+        dark_theme: DarkTheme::Fjord,
+        ..PrefsState::default()
+    };
+    assert_eq!(
+        changed.terminal_scheme_id_for_mode(EffectiveThemeMode::Light),
+        "paper"
+    );
+    assert_eq!(
+        changed.terminal_scheme_id_for_mode(EffectiveThemeMode::Dark),
+        "nord"
+    );
+    changed.dark_terminal_scheme = "dracula".into();
+    assert_eq!(
+        changed.terminal_scheme_id_for_mode(EffectiveThemeMode::Dark),
+        "dracula"
+    );
+    // The Dracula and Nord themes bring their terminal along unless a scheme is pinned.
+    for dark_theme in [DarkTheme::Dracula, DarkTheme::Nord] {
+        let mut prefs = PrefsState {
+            light_theme: LightTheme::Latte,
+            dark_theme,
+            ..PrefsState::default()
+        };
+        assert_eq!(
+            prefs.terminal_scheme_id_for_mode(EffectiveThemeMode::Light),
+            "catppuccin-latte"
+        );
+        assert_eq!(
+            prefs.terminal_scheme_id_for_mode(EffectiveThemeMode::Dark),
+            dark_theme.id()
+        );
+        prefs.dark_terminal_scheme = "monokai".into();
+        assert_eq!(
+            prefs.terminal_scheme_id_for_mode(EffectiveThemeMode::Dark),
+            "monokai"
+        );
+    }
+    // The old default pair moves to automatic matching; pinned schemes are preserved.
+    let defaults =
+        json!({ "lightTerminalScheme": "vscode-light", "darkTerminalScheme": "vscode-dark" });
+    assert_eq!(
+        migrate(defaults.clone(), 19),
+        json!({ "lightTerminalScheme": "", "darkTerminalScheme": "" })
+    );
+    assert_eq!(migrate(defaults.clone(), 20), defaults);
+    let customized =
+        json!({ "lightTerminalScheme": "vscode-light", "darkTerminalScheme": "scheme-custom" });
+    assert_eq!(migrate(customized.clone(), 19), customized);
+
     let mut prefs = PrefsState {
         light_terminal_scheme: "paper".into(),
         dark_terminal_scheme: "dracula".into(),
@@ -465,12 +1038,12 @@ fn terminal_color_scheme_preferences() {
     prefs.dark_terminal_scheme = "scheme-custom".into();
     prefs.without_custom_terminal_scheme("scheme-custom");
     assert_eq!(prefs.custom_terminal_schemes.len(), 1);
-    assert_eq!(prefs.dark_terminal_scheme, "vscode-dark");
+    assert_eq!(prefs.dark_terminal_scheme, "");
     assert_eq!(prefs.light_terminal_scheme, "scheme-other");
     prefs.dark_terminal_scheme = "dracula".into();
     prefs.without_custom_terminal_scheme("scheme-other");
     assert!(prefs.custom_terminal_schemes.is_empty());
-    assert_eq!(prefs.light_terminal_scheme, "vscode-light");
+    assert_eq!(prefs.light_terminal_scheme, "");
     assert_eq!(prefs.dark_terminal_scheme, "dracula");
 }
 

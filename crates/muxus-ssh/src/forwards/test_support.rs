@@ -349,6 +349,7 @@ impl ForwardConnections for ScriptedConnections {
                         state: HostKeyState::Mismatch,
                         previous: None,
                         hop: None,
+                        destination: None,
                     };
                     let accepted = io.host_key(challenge).await.unwrap_or(false);
                     lock(&self.host_key_answers).push(accepted);

@@ -50,6 +50,7 @@ pub mod scripts;
 pub mod shared_sessions;
 pub mod stats;
 pub mod terminal;
+pub mod tmux;
 pub mod updater;
 
 pub use backend::{

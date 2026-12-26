@@ -83,6 +83,34 @@ where
     Some(not_available("store"))
 }
 
+/// Where a Store package keeps the copy of the bundled X server it runs
+/// (`x11ServerRunDirectory` in `main.ts`): inside the package VcXsrv cannot run its keymap
+/// compiler, so it runs from a copy outside of it. `None` for every other installation.
+pub fn x11_server_run_directory(
+    metadata: &DistributionMetadata,
+    windows_store: bool,
+    local_app_data: Option<std::path::PathBuf>,
+    home: &std::path::Path,
+) -> Option<std::path::PathBuf> {
+    if !cfg!(windows) || !is_store_distribution(metadata, windows_store) {
+        return None;
+    }
+    Some(store_x11_directory(local_app_data, home))
+}
+
+/// `%LOCALAPPDATA%\Muxus\vcxsrv`, or the same below the home folder where the variable is
+/// not set.
+fn store_x11_directory(
+    local_app_data: Option<std::path::PathBuf>,
+    home: &std::path::Path,
+) -> std::path::PathBuf {
+    local_app_data
+        .filter(|directory| !directory.as_os_str().is_empty())
+        .unwrap_or_else(|| home.join("AppData").join("Local"))
+        .join("Muxus")
+        .join("vcxsrv")
+}
+
 /// Whether this process runs from a Store package (`process.windowsStore`).
 pub fn running_from_windows_store() -> bool {
     cfg!(windows)
@@ -458,6 +486,34 @@ mod tests {
             update_mode: Some("store".into()),
             store_product_id: Some("9MUXUS000000".into()),
         }
+    }
+
+    #[test]
+    fn a_store_package_runs_its_x_server_from_a_copy_in_local_app_data() {
+        use std::path::{Path, PathBuf};
+        let home = Path::new("home");
+        assert_eq!(
+            store_x11_directory(Some(PathBuf::from("local")), home),
+            Path::new("local").join("Muxus").join("vcxsrv")
+        );
+        for unset in [None, Some(PathBuf::new())] {
+            assert_eq!(
+                store_x11_directory(unset, home),
+                home.join("AppData")
+                    .join("Local")
+                    .join("Muxus")
+                    .join("vcxsrv")
+            );
+        }
+        // Every other installation runs the server where it ships.
+        assert_eq!(
+            x11_server_run_directory(&DistributionMetadata::default(), false, None, home),
+            None
+        );
+        assert_eq!(
+            x11_server_run_directory(&metadata(), false, None, home).is_some(),
+            cfg!(windows)
+        );
     }
 
     // `store-updates.test.ts`

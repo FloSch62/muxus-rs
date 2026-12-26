@@ -1,6 +1,6 @@
 // Opens a vault this build exported (see `exports_a_vault_for_the_typescript_build`)
 // with the TypeScript PasswordVault and checks every value.
-//   [MUXUS_TS_ROOT=/path/to/muxus] HOME=/tmp/scratch ./node_modules/.bin/tsx verify.mts <dir>
+//   [MUXUS_TS_ROOT=/path/to/muxus] HOME=/path/to/scratch node --import tsx verify.mts <dir>
 import path from 'node:path';
 import { readFileSync } from 'node:fs';
 

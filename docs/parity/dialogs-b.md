@@ -6,10 +6,10 @@ Every read and write goes through `muxus_session::Backend`; the views use the
 `muxus-ui` widget kit and theme tokens only.
 
 ```bash
-CARGO_TARGET_DIR=target-ui-b cargo test -p muxus-app --lib -- \
+cargo test -p muxus-app --lib -- \
   features::import features::forwarding features::logs features::vault features::notices   # 38 tests
-CARGO_TARGET_DIR=target-ui-b cargo build -p muxus-app --example scenes
-hack/shot.sh --env MUXUS_WINDOW=fullscreen --env MUXUS_SCENE=review out.png -- target-ui-b/debug/examples/scenes import
+cargo build -p muxus-app --example scenes
+hack/shot.sh --env MUXUS_WINDOW=fullscreen --env MUXUS_SCENE=review out.png -- target/debug/examples/scenes import
 ```
 
 Examples (`MUXUS_THEME=dark` for the dark variants): `import` (`mobaxterm`,
@@ -24,7 +24,7 @@ in-process SSH server reached through a `ProxyCommand`, so its ssh_config
 
 | Feature | TypeScript source | Status | Note |
 |---|---|---|---|
-| Applying an import (fresh existing hosts, keep/replace, ssh_config upsert + metadata patch, saved host put + metadata patch, host order) | data-transfer.ts `restoreImportedConnections` | done | `import::apply`; uses existing Backend methods (no `import_apply.rs` needed); tests import a MobaXterm file into Muxus storage and into ssh_config, then keep and replace on a second run |
+| Applying an import (fresh existing hosts, keep/replace, ssh_config upsert + metadata patch, saved host put + metadata patch, host order) | data-transfer.ts `restoreImportedConnections` | done | `import::apply`; uses existing Backend methods (no `import_apply.rs` needed); the local shell profiles and button bars of a SecureCRT file go into the preferences (the dialog imports every bar and does not list them yet, see `import.md`); tests import a MobaXterm file into Muxus storage and into ssh_config, then keep and replace on a second run |
 | Import dialog model (vendor copy, size check, selection, search, conflicts, skipped paging, toasts) | SessionImportDialog.tsx | done (elsewhere) | `muxus_import::review` (import crate) |
 | Forwarding panel rules (grouping, tunnel row state, status lines, tooltips, delete confirmation, connection text, bookmark into ssh_config, save as tunnel, switch toggles, ad-hoc request, connection reuse) | ForwardingPanel.tsx, api/tunnels.ts | done | `forwarding::model`, 6 tests |
 | Tunnel start (reuse a live config connection, else dial with status/auth/host-key round trips, 404 fallback, dial lease released after the forward starts) | api/tunnels.ts `startTunnel`, api/dial.ts `dialConnection` | done | `forwarding::start`; tests against the in-process SSH server: dial with host key + password prompts and traffic through the forward, a dismissed prompt cancels, a live connection is ridden without a second dial |

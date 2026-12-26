@@ -1,0 +1,25 @@
+[package]
+name = "muxus-tmux"
+description = "tmux sessions through a control client (port of server/src/tmux)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[features]
+# A tmux server that lives in the test: what a control client and the commands run beside
+# it see of one, for the tests of this crate and of the crates that wire it up.
+testing = []
+
+[dependencies]
+muxus-core = { workspace = true }
+thiserror = "2"
+tokio = { version = "1", features = ["io-util", "macros", "rt", "sync", "time"] }
+
+[dev-dependencies]
+serde_json = { version = "1", features = ["preserve_order"] }
+tokio = { version = "1", features = ["io-util", "macros", "rt", "rt-multi-thread", "sync", "test-util", "time"] }
+
+[lints]
+workspace = true

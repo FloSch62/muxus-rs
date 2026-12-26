@@ -104,6 +104,9 @@ pub fn web_draft_to_input(
             profile_id: None,
             url: normalize_web_url(&draft.url),
             ssh_gateway: draft.ssh_gateway.clone(),
+            direct_first: None,
+            open_in_browser: None,
+            ssh_gateway_fallbacks: None,
         }),
     }
 }
@@ -210,6 +213,9 @@ mod tests {
                 target: "bastion-a".into(),
                 profile_id: Some("p2".into()),
             }),
+            direct_first: None,
+            open_in_browser: None,
+            ssh_gateway_fallbacks: None,
         });
         let saved = SavedHostProfile {
             id: "w1".into(),

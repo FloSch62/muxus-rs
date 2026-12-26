@@ -145,6 +145,9 @@ impl KnownHostsStore {
         let mut previous: Option<String> = None;
 
         for file in self.user_files.iter().chain(self.global_files.iter()) {
+            if is_null_device(file) {
+                continue;
+            }
             let Ok(text) = std::fs::read(file) else {
                 continue;
             };
@@ -190,11 +193,20 @@ impl KnownHostsStore {
         let Some(target) = self.user_files.first() else {
             return Ok(()); // UserKnownHostsFile none: nowhere to remember it
         };
-        // OpenSSH users commonly select the null device to accept host keys without persisting
-        // them. Our atomic sibling-file rewrite cannot apply there, and the device already
+        // Our atomic sibling-file rewrite cannot apply to the null device, which already
         // provides the intended discard semantics.
         if is_null_device(target) {
             return Ok(());
+        }
+        // Only a plain name or address: commas, spaces, wildcards or a line break would add host
+        // patterns of their own.
+        if !muxus_core::connection_links::is_ssh_hostname(host)
+            && !muxus_core::connection_links::is_ipv6_address(host)
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("not recording a host key for \"{host}\""),
+            ));
         }
         let names = host_names(host, port);
         let key_type = host_key_type(key);
@@ -234,15 +246,21 @@ impl KnownHostsStore {
     }
 }
 
+/// OpenSSH users commonly select the null device to accept host keys without persisting them.
+/// On Windows that is `NUL`, but `ssh` there reads `/dev/null` as it too, where a file of that
+/// name would otherwise be looked up on the drive. A config file's `\\.\NUL` has lost a backslash
+/// to its quoting by the time it gets here.
+pub fn is_null_device_name(file: &str, windows: bool) -> bool {
+    if !windows {
+        return file == "/dev/null";
+    }
+    let lower = file.to_ascii_lowercase();
+    lower == "/dev/null" || lower == "nul" || lower == r"\.\nul" || lower == r"\\.\nul"
+}
+
 fn is_null_device(path: &Path) -> bool {
-    #[cfg(windows)]
-    {
-        path.as_os_str().eq_ignore_ascii_case(r"\\.\nul")
-    }
-    #[cfg(not(windows))]
-    {
-        path == Path::new("/dev/null")
-    }
+    path.to_str()
+        .is_some_and(|file| is_null_device_name(file, cfg!(windows)))
 }
 
 fn create_private_dir(dir: &Path) -> std::io::Result<()> {
@@ -476,6 +494,18 @@ mod tests {
     }
 
     #[test]
+    fn knows_the_null_device_by_every_name_a_config_on_windows_gives_it() {
+        for name in ["NUL", "nul", "/dev/null", r"\\.\nul", r"\.\nul"] {
+            assert!(is_null_device_name(name, true), "{name}");
+        }
+        for name in [r"C:\Users\nul.txt", "~/nul", "null", "/dev/null.old"] {
+            assert!(!is_null_device_name(name, true), "{name}");
+        }
+        assert!(is_null_device_name("/dev/null", false));
+        assert!(!is_null_device_name("NUL", false));
+    }
+
+    #[test]
     fn stores_non_22_ports_in_bracket_notation() {
         let f = Files::new();
         let file = f.fresh();
@@ -636,6 +666,70 @@ mod tests {
         );
         store.record("example.com", 22, &key).unwrap();
         assert_eq!(store.verify("example.com", 22, &key), KnownHostVerdict::Ok);
+    }
+
+    #[test]
+    fn lets_a_revoked_line_win_after_a_trusting_one_and_from_the_global_file() {
+        let f = Files::new();
+        let key = make_key("ssh-ed25519");
+        let trusting = format!(
+            "prod.example {} {}\n",
+            host_key_type(&key),
+            B64.encode(&key)
+        );
+        let revoked = format!("@revoked * {} {}\n", host_key_type(&key), B64.encode(&key));
+        let file = f.fresh();
+        std::fs::write(&file, format!("{trusting}{revoked}")).unwrap();
+        assert_eq!(
+            f.store(vec![file]).verify("prod.example", 22, &key),
+            KnownHostVerdict::Revoked
+        );
+
+        let (user, global) = (f.fresh(), f.fresh());
+        std::fs::write(&user, &trusting).unwrap();
+        std::fs::write(&global, &revoked).unwrap();
+        assert_eq!(
+            KnownHostsStore::new(vec![user], vec![global]).verify("prod.example", 22, &key),
+            KnownHostVerdict::Revoked
+        );
+    }
+
+    #[test]
+    fn records_only_a_literal_name_never_one_that_adds_patterns_of_its_own() {
+        let f = Files::new();
+        let file = f.fresh();
+        let legit = make_key("ssh-ed25519");
+        std::fs::write(
+            &file,
+            format!(
+                "github.com {} {}\n",
+                host_key_type(&legit),
+                B64.encode(&legit)
+            ),
+        )
+        .unwrap();
+        let store = f.store(vec![file.clone()]);
+        let attacker = make_key("ssh-ed25519");
+        for host in ["lab-node,*", "lab-node *", "lab-node\n* ssh-ed25519 AAAA"] {
+            let err = store.record(host, 22, &attacker).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                format!("not recording a host key for \"{host}\"")
+            );
+        }
+        assert!(!read(&file).contains("lab-node"));
+        assert_eq!(
+            store.verify("prod.example", 2222, &attacker),
+            KnownHostVerdict::Unknown
+        );
+
+        for host in ["core1.lab.example", "192.0.2.10", "fe80::1%en0"] {
+            store.record(host, 22, &attacker).unwrap();
+        }
+        assert_eq!(
+            store.verify("fe80::1%en0", 22, &attacker),
+            KnownHostVerdict::Ok
+        );
     }
 
     #[test]

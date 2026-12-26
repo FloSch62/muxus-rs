@@ -65,6 +65,9 @@ fn opens_a_distribution_in_its_linux_home_directory() {
         name: "Ubuntu-24.04".into(),
         is_default: true,
         icon: None,
+        kept: None,
+        running: None,
+        sessions: None,
     });
     assert_eq!(
         profile,
@@ -128,11 +131,17 @@ fn offers_only_the_distributions_no_saved_profile_covers() {
                 name: "Ubuntu".into(),
                 is_default: true,
                 icon: None,
+                kept: None,
+                running: None,
+                sessions: None,
             },
             WslDistribution {
                 name: "Debian".into(),
                 is_default: false,
                 icon: None,
+                kept: None,
+                running: None,
+                sessions: None,
             },
         ],
         &[saved("wsl.exe", &["-d", "Ubuntu"])],

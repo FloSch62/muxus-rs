@@ -238,6 +238,175 @@ async fn a_local_shell_runs_commands_and_reports_its_exit() {
     sandbox.stop().await;
 }
 
+/// `terminal-socket-local-exit`: a real local PTY. The shell is paused while the window takes
+/// nothing, prints its last line and exits; nothing of it is lost, and the exit comes last.
+#[cfg(unix)]
+#[tokio::test]
+async fn sends_the_last_output_of_a_shell_that_exits_while_the_window_is_behind() {
+    const FILL_BYTES: usize = 6 * 1024 * 1024;
+    let sandbox = start().await;
+    let program = format!(
+        "printf 'first\\n'; head -c {FILL_BYTES} /dev/zero | tr '\\0' x; sleep 0.3; printf '\\nlast\\n'"
+    );
+    let handle = sandbox.backend.open_session(connect(
+        json!({ "kind": "local", "shell": "/bin/sh", "args": ["-c", program] }),
+    ));
+    // Far more than the window lets wait for it: the shell stands still until it reads.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let mut output = Vec::new();
+    let exit = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            match handle.next_event().await.expect("an exit comes first") {
+                SessionEvent::Data(data) => output.extend_from_slice(&data),
+                event if is_exit(&event) => break event,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("the shell exits");
+    let (code, _, reason) = exit_of(&[exit]);
+    assert_eq!((code, reason), (Some(0), ExitReason::Completed));
+    let text = String::from_utf8_lossy(&output);
+    assert!(
+        text.starts_with("first"),
+        "{:?}",
+        &text[..text.len().min(80)]
+    );
+    assert!(
+        text.trim_end().ends_with("last"),
+        "{:?}",
+        &text[text.len().saturating_sub(80)..]
+    );
+    assert!(output.iter().filter(|byte| **byte == b'x').count() == FILL_BYTES);
+    sandbox.stop().await;
+}
+
+/// The backend starts while the login shell is still being read: what a window asks first is
+/// answered at once, and a local terminal waits for the environment it starts from.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_local_shell_waits_for_an_environment_that_is_still_being_read() {
+    let (ready, wait) = std::sync::mpsc::channel::<()>();
+    let wait = Mutex::new(wait);
+    let sandbox = support::start_with(move |options| {
+        let environment = options.local_environment.take().unwrap();
+        options.local_environment_source = Some(Arc::new(move || {
+            let _ = wait.lock().unwrap().recv();
+            let mut environment = environment.clone();
+            environment
+                .vars
+                .insert("MUXUS_TEST_READ_LATE".into(), "late-42".into());
+            environment
+        }));
+    })
+    .await;
+    // Not held up by the environment.
+    let info = tokio::time::timeout(Duration::from_secs(5), sandbox.backend.app_info())
+        .await
+        .expect("answered at once")
+        .unwrap();
+    assert_eq!(info.name, "Muxus");
+    let handle = sandbox
+        .backend
+        .open_session(connect(json!({ "kind": "local", "shell": "/bin/sh" })));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let mut early = Vec::new();
+    while let Some(event) = handle.try_next_event() {
+        early.push(event);
+    }
+    assert!(!early.iter().any(is_ready), "{early:?}");
+    ready.send(()).unwrap();
+    events_until(&handle, is_ready).await;
+    handle.send_data(b"echo $MUXUS_TEST_READ_LATE-seen\r".to_vec());
+    output_until(&handle, "late-42-seen").await;
+    handle.close();
+    sandbox.stop().await;
+}
+
+/// `terminal-socket-flood`: session history under a flood. The shell is read no faster than
+/// history writes, so the whole flood is recorded and logging is not suspended.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_flooding_local_shell_is_recorded_in_full_instead_of_suspending_logging() {
+    const FLOOD_BYTES: u64 = 48 * 1024 * 1024;
+    let sandbox = start().await;
+    sandbox
+        .backend
+        .put_session_logging_policy(
+            "*",
+            body(json!({
+                "enabled": true,
+                "captureInput": false,
+                "maxPartBytes": 64 * 1024 * 1024,
+                "maxParts": 10,
+            })),
+        )
+        .await
+        .unwrap();
+    let handle = sandbox
+        .backend
+        .open_session(connect(json!({ "kind": "local", "shell": "/bin/sh" })));
+    let setup = events_until(&handle, is_ready).await;
+    let session_id = setup
+        .iter()
+        .find_map(|event| match message(event) {
+            Some(TerminalServerMessage::LoggingState { session_id, .. }) => session_id.clone(),
+            _ => None,
+        })
+        .expect("the session is recorded from its start");
+    handle.send_data(
+        format!("stty -echo; yes 0123456789abcdef0123456789abcdef | head -c {FLOOD_BYTES}; exit\r")
+            .into_bytes(),
+    );
+    let mut received = 0u64;
+    let mut warnings = Vec::new();
+    let flood = async {
+        loop {
+            match handle
+                .next_event()
+                .await
+                .expect("the session is still open")
+            {
+                SessionEvent::Data(data) => received += data.len() as u64,
+                SessionEvent::Message(TerminalServerMessage::LoggingState {
+                    warning: Some(warning),
+                    ..
+                }) => warnings.push(warning),
+                SessionEvent::Message(_) => {}
+                SessionEvent::Closed { .. } => return,
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(120), flood)
+        .await
+        .expect("the flood ends");
+    assert_eq!(warnings, Vec::<String>::new());
+    // Every line gains a carriage return on its way through the terminal.
+    assert!(received >= FLOOD_BYTES, "{received}");
+
+    let recorded = tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            let page = sandbox
+                .backend
+                .session_history(SessionHistoryQuery::default())
+                .await
+                .unwrap();
+            if let Some(summary) = page.sessions.into_iter().find(|s| s.id == session_id)
+                && summary.status != muxus_core::api::SessionLogStatus::Active
+            {
+                return summary;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the record finishes");
+    assert_eq!(recorded.status, SessionEndStatus::Completed.into());
+    assert!(recorded.raw_bytes >= FLOOD_BYTES, "{}", recorded.raw_bytes);
+    sandbox.stop().await;
+}
+
 #[tokio::test]
 async fn a_first_message_other_than_connect_dial_or_attach_ends_the_handle() {
     let sandbox = start().await;
@@ -364,6 +533,42 @@ async fn paced_pastes_wait_for_the_telnet_socket_and_report_progress() {
     sandbox.stop().await;
 }
 
+/// `terminal-socket-paste`: "sends focus reports and keys that come inside a bracketed paste
+/// once it has closed" and "sends keys at once while a paste without a bracket is typed".
+#[tokio::test]
+async fn keys_and_focus_reports_inside_a_bracketed_paste_follow_its_end_marker() {
+    let sandbox = start().await;
+    let console = Console::start().await;
+    let handle = sandbox.backend.open_session(connect(console.profile()));
+    events_until(&handle, is_ready).await;
+    handle.send(body(json!({
+        "op": "paste", "text": "one\ntwo\nthree",
+        "bracketed": true, "lineDelayMs": 150, "charDelayMs": 0,
+    })));
+    console.wait_for(b"\x1b[200~one\r").await;
+    // The terminal has its focus back from the paste preview while line one is out.
+    handle.send_data(b"\x1b[I".to_vec());
+    handle.send_data(b"\x1b[O".to_vec());
+    handle.send_data(b"x".to_vec());
+    console.wait_for(b"three\x1b[201~\x1b[I\x1b[Ox").await;
+    let received = String::from_utf8_lossy(&console.received()).replace("\r\n", "\r");
+    assert_eq!(received, "\x1b[200~one\rtwo\rthree\x1b[201~\x1b[I\x1b[Ox");
+    handle.send_data(b"y".to_vec());
+    console.wait_for(b"\x1b[Oxy").await;
+
+    // Without a bracket the program reads keys as keys: they go out at once.
+    handle.send(body(json!({
+        "op": "paste", "text": "four\nfive\n",
+        "bracketed": false, "lineDelayMs": 300, "charDelayMs": 0,
+    })));
+    console.wait_for(b"four\r\n").await;
+    handle.send_data(b"\x03".to_vec());
+    console.wait_for(b"four\r\n\x03").await;
+    console.wait_for(b"\x03five\r\n").await;
+    handle.close();
+    sandbox.stop().await;
+}
+
 #[tokio::test]
 async fn vault_secrets_are_typed_into_live_sessions_without_reaching_the_logs() {
     let sandbox = start().await;
@@ -445,6 +650,119 @@ async fn session_logging_records_the_session_into_history() {
     .unwrap();
     assert_eq!(found.title, "Core switch");
     assert_eq!(found.status, SessionEndStatus::Disconnected.into());
+    sandbox.stop().await;
+}
+
+/// `cancelled-dial` and "tells the login when the window closes the terminal": a terminal
+/// closed while it connects gives the attempt up, and a host that hangs is hung up on at once
+/// instead of when the handshake times out.
+#[tokio::test]
+async fn closing_a_connecting_terminal_hangs_up_on_a_host_that_does_not_answer() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let sandbox = start().await;
+    let handle = sandbox.backend.open_session(connect(json!({
+        "kind": "ssh",
+        "target": format!("root@127.0.0.1:{port}"),
+        "useConfig": false,
+    })));
+    let (mut socket, _) = tokio::time::timeout(Duration::from_secs(10), listener.accept())
+        .await
+        .expect("the host is dialed")
+        .unwrap();
+    handle.close();
+    let hung_up = tokio::time::timeout(Duration::from_secs(3), async {
+        let mut buffer = [0u8; 256];
+        // The client's own greeting may still be on its way.
+        while !matches!(socket.read(&mut buffer).await, Ok(0) | Err(_)) {}
+    })
+    .await;
+    assert!(
+        hung_up.is_ok(),
+        "the attempt went on after the terminal closed"
+    );
+
+    // The next attempt dials anew and waits for nothing that was given up.
+    let again = sandbox.backend.open_session(connect(json!({
+        "kind": "ssh",
+        "target": format!("root@127.0.0.1:{port}"),
+        "useConfig": false,
+    })));
+    tokio::time::timeout(Duration::from_secs(10), listener.accept())
+        .await
+        .expect("the host is dialed again")
+        .unwrap();
+    let mut statuses = Vec::new();
+    while let Some(event) = again.try_next_event() {
+        if let Some(TerminalServerMessage::Status { message, .. }) = message(&event) {
+            statuses.push(message.clone());
+        }
+    }
+    assert!(
+        statuses
+            .iter()
+            .all(|status| !status.starts_with("Waiting for the SSH connection")),
+        "{statuses:?}"
+    );
+    again.close();
+    sandbox.stop().await;
+}
+
+/// A tab redialed after a drop sends the logging its session had: the new session goes on
+/// paused, recording input and writing the same file, whatever the stored policy says.
+#[tokio::test]
+async fn a_redial_goes_on_with_the_logging_of_the_dropped_session() {
+    let sandbox = start().await;
+    let console = Console::start().await;
+    let file = sandbox.dir.path().join("carried.log");
+    std::fs::write(&file, "earlier session").unwrap();
+    let handle = sandbox.backend.open_session(body(json!({
+        "op": "connect",
+        "profile": console.profile(),
+        "logging": {
+            "enabled": true,
+            "paused": true,
+            "captureInput": true,
+            "logFilePath": file.to_string_lossy(),
+        },
+        "cols": 80,
+        "rows": 24,
+    })));
+    let setup = events_until(&handle, is_ready).await;
+    let state = setup
+        .iter()
+        .find_map(|event| match message(event) {
+            Some(TerminalServerMessage::LoggingState {
+                enabled,
+                paused,
+                capture_input,
+                file_path,
+                ..
+            }) => Some((*enabled, *paused, *capture_input, file_path.clone())),
+            _ => None,
+        })
+        .expect("the logging state");
+    assert_eq!(
+        state,
+        (true, true, true, Some(file.to_string_lossy().into_owned()))
+    );
+    handle.close();
+    let text = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let text = std::fs::read_to_string(&file).unwrap();
+            if text.contains("Logging to file ended") {
+                return text;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        text.starts_with("earlier session\nLogging to file started: "),
+        "{text}"
+    );
+    assert!(text.contains("Session logging paused.\n"), "{text}");
     sandbox.stop().await;
 }
 
@@ -643,9 +961,7 @@ async fn an_ssh_session_signs_in_exchanges_bytes_and_reports_its_exit() {
         message(answer.last().unwrap()),
         Some(&TerminalServerMessage::BreakResult {
             ok: false,
-            message: Some(
-                "Could not send BREAK: the SSH engine cannot send BREAK requests yet".into()
-            )
+            message: Some("BREAK is not available over SSH.".into())
         })
     );
 
@@ -715,7 +1031,12 @@ async fn the_ssh_summary_lists_the_config_forwards_that_started() {
     assert_eq!(summary.forwards[0].bind_port, free);
     assert_eq!(summary.forwards[0].target_port, Some(9));
     assert_eq!(sandbox.backend.forwards(None).await.unwrap().len(), 1);
-    // The session's forwards stop with the last terminal on the connection.
+    // The session's forwards stop with the last terminal on the connection, even while a
+    // background login shares the transport.
+    let background = sandbox.backend.open_session(body(json!({
+        "op": "dial", "profile": { "kind": "ssh", "target": "lab" }, "quiet": true,
+    })));
+    events_until(&background, is_ready).await;
     handle.close();
     tokio::time::timeout(Duration::from_secs(10), async {
         while !sandbox.backend.forwards(None).await.unwrap().is_empty() {
@@ -724,6 +1045,8 @@ async fn the_ssh_summary_lists_the_config_forwards_that_started() {
     })
     .await
     .unwrap();
+    assert!(background.try_next_event().is_none());
+    background.close();
     drop(blocker);
     sandbox.stop().await;
 }
@@ -771,6 +1094,45 @@ async fn a_dial_announces_readiness_and_hands_the_transport_to_a_forward() {
     assert_eq!(connections.len(), 1);
     assert_eq!(connections[0].id, conn_id);
     sandbox.backend.stop_forward(&forward.id).await.unwrap();
+    sandbox.stop().await;
+}
+
+/// `terminal-socket-dial`: a shell-less login is let go with its window, where a terminal
+/// waits for a window to come back.
+#[tokio::test]
+async fn a_background_login_is_released_at_once_when_its_window_goes_away() {
+    let (sandbox, _server) = ssh_lab(&["  StrictHostKeyChecking accept-new"]).await;
+    let dial = sandbox.backend.open_session(body(json!({
+        "op": "dial", "profile": { "kind": "ssh", "target": "lab" },
+    })));
+    sign_in(&dial).await;
+    assert_eq!(
+        sandbox
+            .backend
+            .connections_list()
+            .await
+            .unwrap()
+            .connections
+            .len(),
+        1
+    );
+    dial.detach();
+    // Far inside the fifteen seconds a terminal is kept for.
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !sandbox.backend.terminal_ids().is_empty()
+            || !sandbox
+                .backend
+                .connections_list()
+                .await
+                .unwrap()
+                .connections
+                .is_empty()
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the login and its connection are let go");
     sandbox.stop().await;
 }
 
@@ -902,6 +1264,86 @@ async fn saved_tunnels_start_with_the_backend_from_a_vault_password() {
     let mut reply = [0u8; 7];
     socket.read_exact(&mut reply).await.unwrap();
     assert_eq!(&reply, b"through");
+    sandbox.stop().await;
+}
+
+/// What a quiet dial ended with: the window's questions it was sent, and its exit.
+async fn quiet_dial(
+    sandbox: &Sandbox,
+    target: serde_json::Value,
+) -> (usize, Option<TerminalServerMessage>) {
+    let dial = sandbox.backend.open_session(body(json!({
+        "op": "dial", "profile": target, "quiet": true,
+    })));
+    let events = events_until(&dial, |event| matches!(event, SessionEvent::Closed { .. })).await;
+    let questions = events
+        .iter()
+        .filter(|event| {
+            matches!(
+                message(event),
+                Some(TerminalServerMessage::HostKey(_) | TerminalServerMessage::AuthPrompt(_))
+            )
+        })
+        .count();
+    let exit = events.iter().rev().find_map(|event| match message(event) {
+        Some(exit @ TerminalServerMessage::Exit { .. }) => Some(exit.clone()),
+        _ => None,
+    });
+    (questions, exit)
+}
+
+/// `a quiet dial`: a connection nobody asked for puts no question to anybody. It ends where
+/// the login would ask one and says that an answer was wanted.
+#[tokio::test]
+async fn a_quiet_dial_asks_nobody_and_says_that_an_answer_was_wanted() {
+    let unanswered = TerminalServerMessage::Exit {
+        code: Some(1),
+        message: Some("The login asks for something only you can give.".into()),
+        reason: ExitReason::Failed,
+        unanswered: Some(true),
+    };
+    let lab = json!({ "kind": "ssh", "target": "lab" });
+    // A host key nobody has accepted: it is not trusted by itself.
+    let (sandbox, _server) = ssh_lab(&[]).await;
+    assert_eq!(
+        quiet_dial(&sandbox, lab.clone()).await,
+        (0, Some(unanswered.clone()))
+    );
+    sandbox.stop().await;
+    // A password nobody has saved.
+    let (sandbox, _server) = ssh_lab(&["  StrictHostKeyChecking accept-new"]).await;
+    assert_eq!(
+        quiet_dial(&sandbox, lab.clone()).await,
+        (0, Some(unanswered))
+    );
+
+    // A host that cannot be reached is no question of answers: the window is told why.
+    let closed = {
+        let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        probe.local_addr().unwrap().port()
+    };
+    let (questions, exit) = quiet_dial(
+        &sandbox,
+        json!({ "kind": "ssh", "target": format!("root@127.0.0.1:{closed}"), "useConfig": false }),
+    )
+    .await;
+    assert_eq!(questions, 0);
+    match exit {
+        Some(TerminalServerMessage::Exit {
+            code: Some(1),
+            message: Some(message),
+            reason: ExitReason::Failed,
+            unanswered: None,
+        }) => assert!(!message.is_empty() && !message.contains("only you can give")),
+        other => panic!("{other:?}"),
+    }
+
+    // A person's dial is asked.
+    let dial = sandbox
+        .backend
+        .open_session(body(json!({ "op": "dial", "profile": lab })));
+    sign_in(&dial).await;
+    dial.close();
     sandbox.stop().await;
 }
 

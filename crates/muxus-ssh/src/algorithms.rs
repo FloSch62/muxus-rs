@@ -1,20 +1,18 @@
 //! Translate the ssh_config algorithm lists (Ciphers, KexAlgorithms, HostKeyAlgorithms, MACs)
-//! into the client's preferred-algorithm lists.
+//! into the lists a connection offers.
 //!
 //! OpenSSH list syntax: a leading `+` appends to the default set, `^` moves to its head, `-`
 //! removes from it, and a bare list replaces it entirely. Entries may be `*`/`?` patterns; they
 //! expand against the supported table.
 //!
 //! The config file is usually shared with OpenSSH, which implements algorithms the SSH engine
-//! lacks (sntrup761x25519, ...). Such entries are dropped and reported instead of failing the
-//! dial: an extra algorithm OpenSSH would offer must not break a host Muxus could otherwise
-//! reach.
+//! lacks (umac, ...). Such entries are dropped and reported instead of failing the dial: an
+//! extra algorithm OpenSSH would offer must not break a host Muxus could otherwise reach.
 //!
-//! The default and supported tables mirror what Muxus's TypeScript engine offered, so old network
-//! gear that only speaks ECDH-NIST, CBC ciphers or SHA-1 MACs negotiates the same way: the
-//! defaults keep ecdh-sha2-nistp*, the SHA-1 MACs and ssh-rsa, and the legacy kex
-//! (diffie-hellman-group1-sha1, group14-sha1, gex-sha1), CBC/3DES ciphers and ssh-dss are
-//! available on request.
+//! The tables are the ones of Muxus's SSH engine (`engine/src/algorithms.rs`): the defaults
+//! lead with the post-quantum hybrid key exchanges and keep what old network gear needs
+//! (ECDH-NIST, SHA-1 MACs, ssh-rsa). The legacy key exchanges, CBC and 3DES ciphers and
+//! ssh-dss stay available on request, as do the ML-KEM hybrids on the NIST curves.
 
 use std::borrow::Cow;
 
@@ -23,10 +21,12 @@ use russh::{Preferred, cipher, compression, kex, mac};
 
 use crate::config::glob_match;
 
-/// Key exchange the client offers when the config says nothing. Post-quantum and Curve25519
-/// first, then the ECDH and DH groups.
+/// Key exchange the client offers when the config says nothing.
 pub const DEFAULT_KEX: &[&str] = &[
     "mlkem768x25519-sha256",
+    // The post-quantum exchange of OpenSSH servers older than 9.9, which have no ML-KEM.
+    "sntrup761x25519-sha512",
+    "sntrup761x25519-sha512@openssh.com",
     "curve25519-sha256",
     "curve25519-sha256@libssh.org",
     "ecdh-sha2-nistp256",
@@ -40,11 +40,14 @@ pub const DEFAULT_KEX: &[&str] = &[
     "diffie-hellman-group18-sha512",
 ];
 
+/// Post-quantum hybrids few servers have yet: not offered unless a host asks for them.
+const EXTRA_KEX: &[&str] = &["mlkem768nistp256-sha256", "mlkem1024nistp384-sha384"];
+
 /// Legacy key exchange available on request (old switches and console servers).
 const LEGACY_KEX: &[&str] = &[
     "diffie-hellman-group-exchange-sha1",
-    "diffie-hellman-group14-sha1", // REQUIRED
-    "diffie-hellman-group1-sha1",  // REQUIRED
+    "diffie-hellman-group14-sha1",
+    "diffie-hellman-group1-sha1",
 ];
 
 pub const DEFAULT_SERVER_HOST_KEY: &[&str] = &[
@@ -109,6 +112,7 @@ impl Category {
         }
     }
 
+    /// The names offered when the config says nothing.
     pub fn defaults(self) -> &'static [&'static str] {
         match self {
             Category::Ciphers => DEFAULT_CIPHER,
@@ -120,15 +124,15 @@ impl Category {
 
     /// Every name the engine can negotiate, defaults first.
     pub fn supported(self) -> Vec<&'static str> {
-        let legacy: &[&str] = match self {
-            Category::Ciphers => LEGACY_CIPHER,
-            Category::KexAlgorithms => LEGACY_KEX,
-            Category::HostKeyAlgorithms => LEGACY_SERVER_HOST_KEY,
+        let on_request: &[&[&str]] = match self {
+            Category::Ciphers => &[LEGACY_CIPHER],
+            Category::KexAlgorithms => &[EXTRA_KEX, LEGACY_KEX],
+            Category::HostKeyAlgorithms => &[LEGACY_SERVER_HOST_KEY],
             Category::Macs => &[],
         };
         self.defaults()
             .iter()
-            .chain(legacy.iter())
+            .chain(on_request.iter().flat_map(|names| names.iter()))
             .copied()
             .collect()
     }
@@ -142,125 +146,72 @@ pub fn supported_algorithms() -> Vec<(&'static str, Vec<&'static str>)> {
         .collect()
 }
 
-/// How a config list changes the defaults.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ListChange {
-    /// A bare list: exactly these, in order.
-    Exact(Vec<String>),
-    /// `+list`: the defaults, then these.
-    Append(Vec<String>),
-    /// `^list`: these first, then the rest of the defaults.
-    Prepend(Vec<String>),
-    /// `-list`: the defaults without these.
-    Remove(Vec<String>),
-}
-
-impl ListChange {
-    /// The final list applied to `defaults`.
-    pub fn apply(&self, defaults: &[&str]) -> Vec<String> {
-        let defaults: Vec<String> = defaults.iter().map(|s| s.to_string()).collect();
-        match self {
-            ListChange::Exact(names) => names.clone(),
-            ListChange::Append(names) => {
-                let mut out = defaults;
-                for name in names {
-                    if !out.contains(name) {
-                        out.push(name.clone());
-                    }
-                }
-                out
-            }
-            ListChange::Prepend(names) => {
-                let mut out = names.clone();
-                out.extend(defaults.into_iter().filter(|d| !names.contains(d)));
-                out
-            }
-            ListChange::Remove(names) => defaults
-                .into_iter()
-                .filter(|d| !names.contains(d))
-                .collect(),
-        }
-    }
-}
-
-/// The algorithm settings for one dial.
+/// The lists a connection offers; an absent category keeps the engine's default.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ConnectionAlgorithms {
-    pub cipher: Option<ListChange>,
-    pub kex: Option<ListChange>,
-    pub server_host_key: Option<ListChange>,
-    pub hmac: Option<ListChange>,
-    pub compress: Option<Vec<String>>,
+    pub kex: Option<Vec<String>>,
+    pub host_key: Option<Vec<String>>,
+    pub cipher: Option<Vec<String>>,
+    pub mac: Option<Vec<String>>,
+    pub compression: Option<Vec<String>>,
     /// User-facing notices about config entries that had to be skipped.
     pub notes: Vec<String>,
 }
 
+fn names<'a>(requested: &'a Option<Vec<String>>, defaults: &'a [&'a str]) -> Vec<&'a str> {
+    match requested {
+        Some(list) => list.iter().map(String::as_str).collect(),
+        None => defaults.to_vec(),
+    }
+}
+
 impl ConnectionAlgorithms {
-    /// Whether the config asked for anything at all.
+    /// Whether the config asked for nothing that changes the defaults.
     pub fn is_default(&self) -> bool {
         self.cipher.is_none()
             && self.kex.is_none()
-            && self.server_host_key.is_none()
-            && self.hmac.is_none()
-            && self.compress.is_none()
+            && self.host_key.is_none()
+            && self.mac.is_none()
+            && self.compression.is_none()
     }
 
-    fn final_list(&self, category: Category) -> Vec<String> {
-        let change = match category {
-            Category::Ciphers => &self.cipher,
-            Category::KexAlgorithms => &self.kex,
-            Category::HostKeyAlgorithms => &self.server_host_key,
-            Category::Macs => &self.hmac,
-        };
-        match change {
-            Some(change) => change.apply(category.defaults()),
-            None => category.defaults().iter().map(|s| s.to_string()).collect(),
-        }
-    }
-
-    /// The negotiation lists for the client.
+    /// The negotiation lists for the client. Names the engine does not know are left out; the
+    /// user has already been told about them.
     pub fn preferred(&self) -> Preferred {
-        let mut kex: Vec<kex::Name> = self
-            .final_list(Category::KexAlgorithms)
-            .iter()
-            .filter_map(|n| kex::Name::try_from(n.as_str()).ok())
+        let mut kex: Vec<kex::Name> = names(&self.kex, DEFAULT_KEX)
+            .into_iter()
+            .filter_map(|n| kex::Name::try_from(n).ok())
             .collect();
-        // Extension markers every client kex list carries (RFC 8308 ext-info, OpenSSH strict
-        // kex).
+        // Markers every client list carries: RFC 8308 extension info and OpenSSH's strict kex.
         kex.push(kex::EXTENSION_SUPPORT_AS_CLIENT);
         kex.push(kex::EXTENSION_OPENSSH_STRICT_KEX_AS_CLIENT);
-        let key: Vec<Algorithm> = self
-            .final_list(Category::HostKeyAlgorithms)
-            .iter()
-            .filter_map(|n| host_key_algorithm(n))
-            .collect();
-        let cipher: Vec<cipher::Name> = self
-            .final_list(Category::Ciphers)
-            .iter()
-            .filter_map(|n| cipher::Name::try_from(n.as_str()).ok())
-            .collect();
-        let mac: Vec<mac::Name> = self
-            .final_list(Category::Macs)
-            .iter()
-            .filter_map(|n| mac::Name::try_from(n.as_str()).ok())
-            .collect();
-        let compress: Vec<compression::Name> = match &self.compress {
-            Some(list) => list
-                .iter()
-                .filter_map(|n| compression::Name::try_from(n.as_str()).ok())
-                .collect(),
-            None => DEFAULT_COMPRESSION
-                .iter()
-                .filter_map(|n| compression::Name::try_from(*n).ok())
-                .collect(),
-        };
         Preferred {
             kex: Cow::Owned(kex),
-            key: Cow::Owned(key),
+            key: Cow::Owned(
+                names(&self.host_key, DEFAULT_SERVER_HOST_KEY)
+                    .into_iter()
+                    .filter_map(host_key_algorithm)
+                    .collect(),
+            ),
             host_key_certificates: Cow::Borrowed(&[]),
-            cipher: Cow::Owned(cipher),
-            mac: Cow::Owned(mac),
-            compression: Cow::Owned(compress),
+            cipher: Cow::Owned(
+                names(&self.cipher, DEFAULT_CIPHER)
+                    .into_iter()
+                    .filter_map(|n| cipher::Name::try_from(n).ok())
+                    .collect(),
+            ),
+            mac: Cow::Owned(
+                names(&self.mac, DEFAULT_MAC)
+                    .into_iter()
+                    .filter_map(|n| mac::Name::try_from(n).ok())
+                    .collect(),
+            ),
+            compression: Cow::Owned(
+                names(&self.compression, DEFAULT_COMPRESSION)
+                    .into_iter()
+                    .filter_map(|n| compression::Name::try_from(n).ok())
+                    .collect(),
+            ),
         }
     }
 }
@@ -353,15 +304,29 @@ impl From<&crate::config::ResolvedTarget> for AlgorithmSettings {
     }
 }
 
-/// An exact list in the config that leaves nothing the engine can offer.
+/// A list in the config that leaves nothing the engine could offer.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("none of the {keyword} in the ssh config (\"{value}\") are supported by the SSH engine")]
-pub struct UnsupportedAlgorithms {
-    pub keyword: &'static str,
-    pub value: String,
+pub enum UnsupportedAlgorithms {
+    /// An exact list without one supported name.
+    #[error(
+        "none of the {keyword} set for this host (\"{value}\") are supported by the SSH engine"
+    )]
+    NoneSupported {
+        keyword: &'static str,
+        value: String,
+    },
+    /// A removal that takes every default away.
+    #[error(
+        "the {keyword} set for this host (\"{value}\") leave nothing the SSH engine could offer"
+    )]
+    NothingLeft {
+        keyword: &'static str,
+        value: String,
+    },
 }
 
-/// Translates the config lists; fails when an exact list leaves no algorithm to offer at all.
+/// Translates the config lists; fails when a list leaves no algorithm the engine could offer at
+/// all.
 pub fn connection_algorithms(
     settings: &AlgorithmSettings,
 ) -> Result<ConnectionAlgorithms, UnsupportedAlgorithms> {
@@ -376,18 +341,18 @@ pub fn connection_algorithms(
         let Some(value) = value.as_deref().filter(|v| !v.is_empty()) else {
             continue;
         };
-        let translated = translate_list(value, category, &mut out.notes)?;
+        let list = final_list(value, category, &mut out.notes)?;
         match category {
-            Category::Ciphers => out.cipher = translated,
-            Category::KexAlgorithms => out.kex = translated,
-            Category::HostKeyAlgorithms => out.server_host_key = translated,
-            Category::Macs => out.hmac = translated,
+            Category::Ciphers => out.cipher = list,
+            Category::KexAlgorithms => out.kex = list,
+            Category::HostKeyAlgorithms => out.host_key = list,
+            Category::Macs => out.mac = list,
         }
     }
     if let Some(compression) = settings.compression {
-        // `Compression yes` prefers zlib the way `ssh -C` does; `no` pins none but stops a
-        // zlib-preferring server from winning.
-        out.compress = Some(if compression {
+        // `Compression yes` prefers zlib the way `ssh -C` does; `no` stops a zlib-preferring
+        // server from winning.
+        out.compression = Some(if compression {
             vec!["zlib@openssh.com".into(), "zlib".into(), "none".into()]
         } else {
             vec!["none".into()]
@@ -396,11 +361,12 @@ pub fn connection_algorithms(
     Ok(out)
 }
 
-fn translate_list(
+/// The list one config value leaves of a category; `None` when it changes nothing.
+fn final_list(
     value: &str,
     category: Category,
     notes: &mut Vec<String>,
-) -> Result<Option<ListChange>, UnsupportedAlgorithms> {
+) -> Result<Option<Vec<String>>, UnsupportedAlgorithms> {
     #[derive(PartialEq)]
     enum Mode {
         Exact,
@@ -415,7 +381,8 @@ fn translate_list(
         _ => (Mode::Exact, value),
     };
     let supported = category.supported();
-    let mut names: Vec<String> = Vec::new();
+    let defaults = category.defaults();
+    let mut names: Vec<&str> = Vec::new();
     let mut dropped: Vec<String> = Vec::new();
     for token in list
         .split(',')
@@ -428,8 +395,8 @@ fn translate_list(
             dropped.push(token.clone());
         }
         for name in matches {
-            if !names.iter().any(|n| n == name) {
-                names.push(name.to_string());
+            if !names.contains(&name) {
+                names.push(name);
             }
         }
     }
@@ -440,23 +407,44 @@ fn translate_list(
             dropped.join(", ")
         ));
     }
+    let owned = |list: Vec<&str>| list.into_iter().map(str::to_string).collect::<Vec<_>>();
     if mode == Mode::Exact {
         if names.is_empty() {
-            return Err(UnsupportedAlgorithms {
+            return Err(UnsupportedAlgorithms::NoneSupported {
                 keyword: category.keyword(),
                 value: value.to_string(),
             });
         }
-        return Ok(Some(ListChange::Exact(names)));
+        return Ok(Some(owned(names)));
     }
-    if names.is_empty() {
+    let result: Vec<&str> = match mode {
+        Mode::Append => defaults
+            .iter()
+            .copied()
+            .chain(names.iter().copied().filter(|n| !defaults.contains(n)))
+            .collect(),
+        // `^` moves an algorithm that is already offered to the head, as in OpenSSH.
+        Mode::Prepend => names
+            .iter()
+            .copied()
+            .chain(defaults.iter().copied().filter(|d| !names.contains(d)))
+            .collect(),
+        _ => defaults
+            .iter()
+            .copied()
+            .filter(|d| !names.contains(d))
+            .collect(),
+    };
+    if result == defaults {
         return Ok(None);
     }
-    Ok(Some(match mode {
-        Mode::Append => ListChange::Append(names),
-        Mode::Prepend => ListChange::Prepend(names),
-        _ => ListChange::Remove(names),
-    }))
+    if result.is_empty() {
+        return Err(UnsupportedAlgorithms::NothingLeft {
+            keyword: category.keyword(),
+            value: value.to_string(),
+        });
+    }
+    Ok(Some(owned(result)))
 }
 
 /// Expand one list entry against the supported table: exact name or `*`/`?` pattern.
@@ -485,6 +473,21 @@ mod tests {
         names.iter().map(|s| s.to_string()).collect()
     }
 
+    /// The defaults of a category, then `more`.
+    fn defaults_and(category: Category, more: &[&str]) -> Vec<String> {
+        v(&[category.defaults(), more].concat())
+    }
+
+    /// The defaults of a category without the names `drop` picks.
+    fn defaults_without(category: Category, drop: impl Fn(&str) -> bool) -> Vec<String> {
+        category
+            .defaults()
+            .iter()
+            .filter(|name| !drop(name))
+            .map(|name| name.to_string())
+            .collect()
+    }
+
     #[test]
     fn returns_no_override_when_the_config_sets_nothing() {
         let out = connection_algorithms(&AlgorithmSettings::default()).unwrap();
@@ -493,75 +496,92 @@ mod tests {
     }
 
     #[test]
-    fn maps_a_bare_list_to_an_exact_list_order_preserved() {
+    fn maps_a_bare_list_to_exactly_that_list_order_preserved() {
         let out = connection_algorithms(&settings(|s| {
             s.ciphers = Some("aes128-cbc,aes256-ctr".into())
         }))
         .unwrap();
+        assert_eq!(out.cipher, Some(v(&["aes128-cbc", "aes256-ctr"])));
         assert_eq!(
-            out.cipher,
-            Some(ListChange::Exact(v(&["aes128-cbc", "aes256-ctr"])))
+            out,
+            ConnectionAlgorithms {
+                cipher: out.cipher.clone(),
+                ..ConnectionAlgorithms::default()
+            }
         );
-        assert!(out.notes.is_empty());
     }
 
     #[test]
-    fn maps_prefixes_to_append_prepend_remove_on_the_defaults() {
+    fn applies_prefixes_to_the_defaults() {
         let out = connection_algorithms(&settings(|s| {
             s.kex_algorithms =
                 Some("+diffie-hellman-group14-sha1,diffie-hellman-group-exchange-sha1".into());
-            s.host_key_algorithms = Some("^ssh-ed25519".into());
+            s.host_key_algorithms = Some("^ssh-rsa".into());
             s.macs = Some("-hmac-sha1".into());
         }))
         .unwrap();
         assert_eq!(
             out.kex,
-            Some(ListChange::Append(v(&[
-                "diffie-hellman-group14-sha1",
-                "diffie-hellman-group-exchange-sha1"
-            ])))
+            Some(defaults_and(
+                Category::KexAlgorithms,
+                &[
+                    "diffie-hellman-group14-sha1",
+                    "diffie-hellman-group-exchange-sha1"
+                ]
+            ))
         );
+        // `^` moves an algorithm that is already offered to the head, as in OpenSSH.
+        let mut host_key = v(&["ssh-rsa"]);
+        host_key.extend(defaults_without(Category::HostKeyAlgorithms, |n| {
+            n == "ssh-rsa"
+        }));
+        assert_eq!(out.host_key, Some(host_key));
         assert_eq!(
-            out.server_host_key,
-            Some(ListChange::Prepend(v(&["ssh-ed25519"])))
+            out.mac,
+            Some(defaults_without(Category::Macs, |n| n == "hmac-sha1"))
         );
-        assert_eq!(out.hmac, Some(ListChange::Remove(v(&["hmac-sha1"]))));
+        assert_eq!(out.cipher, None);
     }
 
     #[test]
     fn expands_wildcard_patterns_against_the_supported_table() {
-        let out = connection_algorithms(&settings(|s| s.ciphers = Some("-*cbc".into()))).unwrap();
+        let out = connection_algorithms(&settings(|s| s.ciphers = Some("+*cbc".into()))).unwrap();
         assert_eq!(
             out.cipher,
-            Some(ListChange::Remove(v(&[
-                "aes256-cbc",
-                "aes192-cbc",
-                "aes128-cbc",
-                "3des-cbc"
-            ])))
+            Some(defaults_and(
+                Category::Ciphers,
+                &["aes256-cbc", "aes192-cbc", "aes128-cbc", "3des-cbc"]
+            ))
+        );
+        let out = connection_algorithms(&settings(|s| s.ciphers = Some("-*ctr".into()))).unwrap();
+        assert_eq!(
+            out.cipher,
+            Some(defaults_without(Category::Ciphers, |n| n.ends_with("-ctr")))
         );
     }
 
     #[test]
     fn drops_entries_the_engine_does_not_implement_and_reports_them() {
         let out = connection_algorithms(&settings(|s| {
-            s.kex_algorithms =
-                Some("+sntrup761x25519-sha512@openssh.com,diffie-hellman-group14-sha1".into())
+            s.kex_algorithms = Some("+curve448-sha512,diffie-hellman-group14-sha1".into())
         }))
         .unwrap();
         assert_eq!(
             out.kex,
-            Some(ListChange::Append(v(&["diffie-hellman-group14-sha1"])))
+            Some(defaults_and(
+                Category::KexAlgorithms,
+                &["diffie-hellman-group14-sha1"]
+            ))
         );
         assert_eq!(out.notes.len(), 1);
         assert!(out.notes[0].contains("KexAlgorithms"));
-        assert!(out.notes[0].contains("sntrup761x25519-sha512@openssh.com"));
+        assert!(out.notes[0].contains("curve448-sha512"));
     }
 
     #[test]
     fn omits_the_category_when_nothing_supported_remains_to_append() {
         let out = connection_algorithms(&settings(|s| {
-            s.kex_algorithms = Some("+sntrup761x25519-sha512".into())
+            s.kex_algorithms = Some("+curve448-sha512".into())
         }))
         .unwrap();
         assert!(out.is_default());
@@ -569,7 +589,19 @@ mod tests {
     }
 
     #[test]
-    fn silently_ignores_removals_of_algorithms_never_offered() {
+    fn omits_the_category_when_a_list_changes_nothing_about_the_defaults() {
+        let out = connection_algorithms(&settings(|s| {
+            s.kex_algorithms = Some("+curve25519-sha256".into())
+        }))
+        .unwrap();
+        assert_eq!(out, ConnectionAlgorithms::default());
+        // Nothing ending in cbc is offered unless a host asks for it.
+        let out = connection_algorithms(&settings(|s| s.ciphers = Some("-*cbc".into()))).unwrap();
+        assert_eq!(out, ConnectionAlgorithms::default());
+    }
+
+    #[test]
+    fn silently_ignores_removals_of_algorithms_the_engine_never_offers() {
         let out =
             connection_algorithms(&settings(|s| s.macs = Some("-umac-64@openssh.com".into())))
                 .unwrap();
@@ -581,19 +613,34 @@ mod tests {
     fn rejects_an_exact_list_with_no_supported_entries() {
         let err = connection_algorithms(&settings(|s| s.ciphers = Some("chacha8-poly1305".into())))
             .unwrap_err();
-        assert!(err.to_string().contains("Ciphers"));
+        assert_eq!(
+            err.to_string(),
+            "none of the Ciphers set for this host (\"chacha8-poly1305\") are supported by the SSH engine"
+        );
     }
 
     #[test]
-    fn maps_compression_yes_no_and_leaves_unset_alone() {
+    fn rejects_a_removal_that_leaves_nothing_to_offer() {
+        let err = connection_algorithms(&settings(|s| s.macs = Some("-*".into()))).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "the MACs set for this host (\"-*\") leave nothing the SSH engine could offer"
+        );
+    }
+
+    #[test]
+    fn maps_compression_yes_no_to_a_compression_preference_and_leaves_unset_alone() {
         let yes = connection_algorithms(&settings(|s| s.compression = Some(true))).unwrap();
-        assert_eq!(yes.compress, Some(v(&["zlib@openssh.com", "zlib", "none"])));
+        assert_eq!(
+            yes.compression,
+            Some(v(&["zlib@openssh.com", "zlib", "none"]))
+        );
         let no = connection_algorithms(&settings(|s| s.compression = Some(false))).unwrap();
-        assert_eq!(no.compress, Some(v(&["none"])));
+        assert_eq!(no.compression, Some(v(&["none"])));
         assert!(
             connection_algorithms(&AlgorithmSettings::default())
                 .unwrap()
-                .compress
+                .compression
                 .is_none()
         );
     }
@@ -604,20 +651,23 @@ mod tests {
             s.ciphers = Some("aes128-cbc".into());
             s.kex_algorithms =
                 Some("+diffie-hellman-group14-sha1,diffie-hellman-group-exchange-sha1".into());
-            s.host_key_algorithms = Some("+ssh-rsa".into());
+            s.host_key_algorithms = Some("+ssh-dss".into());
         }))
         .unwrap();
-        assert_eq!(out.cipher, Some(ListChange::Exact(v(&["aes128-cbc"]))));
+        assert_eq!(out.cipher, Some(v(&["aes128-cbc"])));
         assert_eq!(
             out.kex,
-            Some(ListChange::Append(v(&[
-                "diffie-hellman-group14-sha1",
-                "diffie-hellman-group-exchange-sha1"
-            ])))
+            Some(defaults_and(
+                Category::KexAlgorithms,
+                &[
+                    "diffie-hellman-group14-sha1",
+                    "diffie-hellman-group-exchange-sha1"
+                ]
+            ))
         );
         assert_eq!(
-            out.server_host_key,
-            Some(ListChange::Append(v(&["ssh-rsa"])))
+            out.host_key,
+            Some(defaults_and(Category::HostKeyAlgorithms, &["ssh-dss"]))
         );
         assert!(out.notes.is_empty());
         // The final lists are what the client offers.
@@ -640,51 +690,112 @@ mod tests {
     }
 
     #[test]
-    fn keeps_ssh_dss_and_every_legacy_algorithm_available() {
+    fn keeps_what_old_network_gear_needs_within_reach() {
         let supported = supported_algorithms();
         let get = |k: &str| supported.iter().find(|(kw, _)| *kw == k).unwrap().1.clone();
-        assert!(get("HostKeyAlgorithms").contains(&"ssh-dss"));
         for kex in [
             "diffie-hellman-group1-sha1",
             "diffie-hellman-group14-sha1",
             "diffie-hellman-group-exchange-sha1",
+            "ecdh-sha2-nistp256",
         ] {
-            assert!(get("KexAlgorithms").contains(&kex));
+            assert!(get("KexAlgorithms").contains(&kex), "{kex}");
         }
-        assert!(get("Ciphers").contains(&"3des-cbc"));
-        assert!(get("MACs").contains(&"hmac-sha1"));
-        // Every supported name is one the engine really implements.
+        for cipher in ["aes128-cbc", "3des-cbc", "aes256-ctr"] {
+            assert!(get("Ciphers").contains(&cipher), "{cipher}");
+        }
+        for mac in ["hmac-sha1", "hmac-sha2-256"] {
+            assert!(get("MACs").contains(&mac), "{mac}");
+        }
+        for key in ["ssh-rsa", "ssh-dss", "ssh-ed25519"] {
+            assert!(get("HostKeyAlgorithms").contains(&key), "{key}");
+        }
+    }
+
+    #[test]
+    fn offers_ssh_dss_only_to_a_host_that_asks_for_it() {
+        assert!(!DEFAULT_SERVER_HOST_KEY.contains(&"ssh-dss"));
+        assert!(Category::HostKeyAlgorithms.supported().contains(&"ssh-dss"));
+    }
+
+    #[test]
+    fn every_supported_name_is_one_the_engine_negotiates() {
         for name in Category::Ciphers.supported() {
-            assert!(cipher::Name::try_from(name).is_ok(), "{name}");
+            assert!(cipher::Name::try_from(name).is_ok(), "cipher {name}");
         }
         for name in Category::KexAlgorithms.supported() {
-            assert!(kex::Name::try_from(name).is_ok(), "{name}");
+            assert!(kex::Name::try_from(name).is_ok(), "kex {name}");
         }
         for name in Category::Macs.supported() {
-            assert!(mac::Name::try_from(name).is_ok(), "{name}");
+            assert!(mac::Name::try_from(name).is_ok(), "mac {name}");
+        }
+        for name in DEFAULT_COMPRESSION {
+            assert!(
+                compression::Name::try_from(*name).is_ok(),
+                "compression {name}"
+            );
         }
         for name in Category::HostKeyAlgorithms.supported() {
-            assert!(host_key_algorithm(name).is_some(), "{name}");
+            assert!(host_key_algorithm(name).is_some(), "host key {name}");
         }
     }
 
     #[test]
-    fn prepend_moves_an_offered_algorithm_to_the_head() {
-        let change = ListChange::Prepend(v(&["ssh-rsa"]));
-        let list = change.apply(DEFAULT_SERVER_HOST_KEY);
-        assert_eq!(list[0], "ssh-rsa");
-        assert_eq!(list.iter().filter(|n| *n == "ssh-rsa").count(), 1);
+    fn the_post_quantum_exchanges_lead_the_defaults_and_the_nist_hybrids_wait_for_a_request() {
+        assert_eq!(
+            DEFAULT_KEX[..3],
+            [
+                "mlkem768x25519-sha256",
+                "sntrup761x25519-sha512",
+                "sntrup761x25519-sha512@openssh.com"
+            ]
+        );
+        let supported = Category::KexAlgorithms.supported();
+        for name in EXTRA_KEX {
+            assert!(supported.contains(name), "{name}");
+            assert!(!DEFAULT_KEX.contains(name), "{name}");
+        }
+        // What is gone with the old engine stays gone.
+        for (category, name) in [
+            (Category::Ciphers, "arcfour"),
+            (Category::Ciphers, "blowfish-cbc"),
+            (Category::Ciphers, "cast128-cbc"),
+            (Category::Macs, "hmac-md5"),
+            (Category::Macs, "hmac-sha1-96"),
+            (Category::Macs, "hmac-md5-96"),
+            (Category::Macs, "hmac-ripemd160"),
+        ] {
+            assert!(!category.supported().contains(&name), "{name}");
+        }
     }
 
     #[test]
-    fn spells_out_a_host_key_preference() {
+    fn a_requested_list_replaces_the_default_and_keeps_its_order() {
+        let preferred = ConnectionAlgorithms {
+            cipher: Some(v(&["3des-cbc", "aes128-ctr", "nope"])),
+            ..ConnectionAlgorithms::default()
+        }
+        .preferred();
+        let ciphers: Vec<&str> = preferred.cipher.iter().map(|c| c.as_ref()).collect();
+        assert_eq!(ciphers, ["3des-cbc", "aes128-ctr"]);
+        assert_eq!(preferred.mac.len(), DEFAULT_MAC.len());
+    }
+
+    #[test]
+    fn asks_a_pinned_host_for_its_key_type_first_and_keeps_the_usual_order_after_it() {
+        let mut expected = vec!["ecdsa-sha2-nistp256".to_string()];
+        expected.extend(defaults_without(Category::HostKeyAlgorithms, |n| {
+            n == "ecdsa-sha2-nistp256"
+        }));
+        assert_eq!(
+            host_key_algorithms_preferring("ecdsa-sha2-nistp256")
+                .split(',')
+                .collect::<Vec<_>>(),
+            expected
+        );
         assert_eq!(
             host_key_algorithms_preferring("ssh-rsa"),
             "rsa-sha2-512,rsa-sha2-256,ssh-rsa,ssh-ed25519,ecdsa-sha2-nistp256,ecdsa-sha2-nistp384,ecdsa-sha2-nistp521"
-        );
-        assert!(
-            host_key_algorithms_preferring("ecdsa-sha2-nistp384")
-                .starts_with("ecdsa-sha2-nistp384,ssh-ed25519,")
         );
     }
 

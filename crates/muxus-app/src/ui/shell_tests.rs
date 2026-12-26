@@ -656,3 +656,131 @@ fn the_command_menu_opens_over_a_connected_terminal(cx: &mut TestAppContext) {
         .unwrap();
     assert!(mounted);
 }
+
+/// `tests/unit/client/dial-prompts.test.ts`. The window's prompt host is its queue of
+/// questions: one that a dial outside any tab asks is answered over its reply
+/// (`AppShell::queue_prompt`), and a dial that gives up takes its questions back
+/// (`AppShell::close_prompts_of`), which drops the reply: its asker reads that as a cancel.
+mod window_dial_prompts {
+    use async_channel::{Receiver, TryRecvError};
+    use muxus_app::features::forwarding::start::DialAnswer;
+    use muxus_core::protocol::AuthPromptResponse;
+
+    use super::*;
+    use crate::ui::prompts::{PromptAnswer, PromptReply, SessionPrompt};
+
+    fn request() -> SessionPrompt {
+        let request = serde_json::json!({
+            "name": "Sign in",
+            "instructions": "",
+            "prompts": [{ "prompt": "Password:", "echo": false }],
+        });
+        SessionPrompt::Auth(serde_json::from_value(request).unwrap())
+    }
+
+    fn key() -> SessionPrompt {
+        let key = serde_json::json!({
+            "host": "h",
+            "port": 22,
+            "fingerprint": "SHA256:test",
+            "keyType": "ed25519",
+            "state": "new",
+        });
+        SessionPrompt::HostKey(serde_json::from_value(key).unwrap())
+    }
+
+    /// Ask the window a question as the dial named `dial` does; its answer arrives on what
+    /// is returned.
+    fn ask(
+        window: &WindowHandle<AppShell>,
+        dial: &str,
+        prompt: SessionPrompt,
+        cx: &mut TestAppContext,
+    ) -> Receiver<DialAnswer> {
+        let (reply, answer) = async_channel::bounded(1);
+        window
+            .update(cx, |shell, _, cx| {
+                shell.queue_prompt(dial.into(), prompt, Some(PromptReply::Tunnel(reply)), cx);
+            })
+            .unwrap();
+        answer
+    }
+
+    /// The questions that wait in the window, oldest first.
+    fn shown(window: &WindowHandle<AppShell>, cx: &mut TestAppContext) -> Vec<SessionPrompt> {
+        window
+            .update(cx, |shell, _, _| {
+                shell
+                    .prompts
+                    .iter()
+                    .map(|(_, prompt)| prompt.clone())
+                    .collect()
+            })
+            .unwrap()
+    }
+
+    /// Answer the question on screen, as its dialog does.
+    fn resolve(window: &WindowHandle<AppShell>, answer: PromptAnswer, cx: &mut TestAppContext) {
+        window
+            .update(cx, |shell, window, cx| {
+                shell.sync_prompt_dialog(window, cx);
+                let (dialog, _) = shell.prompt_dialog.as_ref().expect("a question on screen");
+                dialog.clone().update(cx, |_, cx| cx.emit(answer));
+            })
+            .unwrap();
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn queues_a_prompt_and_passes_the_answer_back(cx: &mut TestAppContext) {
+        let fx = Fixture::start(|_| {});
+        let window = main_window(&fx, cx);
+        let answer = ask(&window, "dial", request(), cx);
+        let waiting = shown(&window, cx);
+        assert_eq!(waiting.len(), 1);
+        assert!(matches!(waiting[0], SessionPrompt::Auth(_)));
+        let response = AuthPromptResponse {
+            answers: vec!["x".into()],
+            ..AuthPromptResponse::default()
+        };
+        resolve(&window, PromptAnswer::Auth(Some(response.clone())), cx);
+        assert_eq!(answer.try_recv(), Ok(DialAnswer::Auth(Some(response))));
+    }
+
+    #[gpui::test]
+    fn closing_one_panel_leaves_a_different_panels_prompt_answerable(cx: &mut TestAppContext) {
+        let fx = Fixture::start(|_| {});
+        let window = main_window(&fx, cx);
+        let cancelled = ask(&window, "panel", request(), cx);
+        let other = ask(&window, "other", key(), cx);
+        window
+            .update(cx, |shell, _, cx| shell.close_prompts_of("panel", cx))
+            .unwrap();
+        assert_eq!(cancelled.try_recv(), Err(TryRecvError::Closed));
+        let waiting = shown(&window, cx);
+        assert_eq!(waiting.len(), 1);
+        assert!(matches!(waiting[0], SessionPrompt::HostKey(_)));
+        resolve(&window, PromptAnswer::HostKey(true), cx);
+        assert_eq!(other.try_recv(), Ok(DialAnswer::HostKey(true)));
+    }
+
+    /// A dial asks one question at a time here, so the one that waits is taken back, where the
+    /// TypeScript test has two of one dial waiting. And a dial that gave up asks nothing more:
+    /// the window has no question of it to refuse.
+    #[gpui::test]
+    fn takes_back_waiting_prompts_and_answers_them_as_cancelled_when_the_dial_gives_up(
+        cx: &mut TestAppContext,
+    ) {
+        let fx = Fixture::start(|_| {});
+        let window = main_window(&fx, cx);
+        let auth = ask(&window, "dial", request(), cx);
+        assert_eq!(shown(&window, cx).len(), 1);
+
+        window
+            .update(cx, |shell, _, cx| shell.close_prompts_of("dial", cx))
+            .unwrap();
+
+        assert_eq!(auth.try_recv(), Err(TryRecvError::Closed));
+        assert_eq!(shown(&window, cx).len(), 0);
+    }
+}

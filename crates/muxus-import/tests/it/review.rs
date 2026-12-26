@@ -323,6 +323,7 @@ fn restore_writes_host_order_only_when_replacing() {
         host_order: vec![ManagedHostRef::Profile {
             id: "p1".to_owned(),
         }],
+        local_shell_profiles: Vec::new(),
     };
     let existing = ExistingHosts::new(
         &[],

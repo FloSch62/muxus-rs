@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 
 use muxus_local::Platform;
 use muxus_local::shell_integration::{
-    BASH_INIT, SHELL_CWD_REPORT, ShellIntegration, ZSHENV, ZSHRC, integration_dir,
-    shell_integration, write_integration_files,
+    BASH_INIT, POWERSHELL_CWD_REPORT, SHELL_CWD_REPORT, ShellIntegration, ZPROFILE, ZSHENV, ZSHRC,
+    integration_dir, powershell_takes_startup_command, shell_integration, write_integration_files,
 };
 
 fn written() -> (tempfile::TempDir, PathBuf) {
@@ -33,9 +33,19 @@ fn env(pairs: &[(&str, &str)]) -> HashMap<String, String> {
 fn generated_files_match_the_typescript_output_byte_for_byte() {
     let (_dir, root) = written();
     let golden = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/shell-integration");
-    for rel in ["zsh/.zshenv", "zsh/.zshrc", "bash-init.bash"] {
+    for rel in [
+        "zsh/.zshenv",
+        "zsh/.zprofile",
+        "zsh/.zshrc",
+        "bash-init.bash",
+    ] {
         assert_eq!(read(&root, rel), read(&golden, rel), "{rel} differs");
     }
+    assert_eq!(read(&golden, "zsh/.zprofile"), *ZPROFILE);
+    assert_eq!(
+        read(&golden, "powershell-cwd-report.txt"),
+        POWERSHELL_CWD_REPORT
+    );
     assert!(ZSHRC.contains(SHELL_CWD_REPORT));
     assert!(BASH_INIT.contains(SHELL_CWD_REPORT));
     assert_eq!(read(&golden, "zsh/.zshenv"), ZSHENV);
@@ -69,6 +79,7 @@ fn emits_osc_133_command_reports_from_the_zsh_shim() {
 fn sources_the_user_zsh_startup_files_before_hooking() {
     let (_dir, root) = written();
     assert!(read(&root, "zsh/.zshenv").contains("${ZDOTDIR:-$HOME}/.zshenv"));
+    assert!(read(&root, "zsh/.zprofile").contains("${ZDOTDIR:-$HOME}/.zprofile"));
     assert!(read(&root, "zsh/.zshrc").contains("${ZDOTDIR:-$HOME}/.zshrc"));
 }
 
@@ -92,6 +103,7 @@ fn redirects_zsh_through_the_shim_zdotdir() {
         &HashMap::new(),
         Some(&root),
         Platform::Linux,
+        &[],
     );
     assert!(result.args.is_empty());
     assert_eq!(
@@ -108,6 +120,7 @@ fn carries_the_user_zdotdir_through_for_the_shim_to_restore() {
         &env(&[("ZDOTDIR", "/home/u/.config/zsh")]),
         Some(&root),
         Platform::Linux,
+        &[],
     );
     assert_eq!(
         result.env,
@@ -121,7 +134,13 @@ fn carries_the_user_zdotdir_through_for_the_shim_to_restore() {
 #[test]
 fn starts_bash_with_the_init_file_shim() {
     let (_dir, root) = written();
-    let result = shell_integration("/bin/bash", &HashMap::new(), Some(&root), Platform::Linux);
+    let result = shell_integration(
+        "/bin/bash",
+        &HashMap::new(),
+        Some(&root),
+        Platform::Linux,
+        &[],
+    );
     assert_eq!(
         result.args,
         vec![
@@ -139,6 +158,7 @@ fn prefixes_the_native_cmd_prompt_with_a_live_windows_cwd_report() {
         &env(&[("PROMPT", "$S$P$G")]),
         None,
         Platform::Windows,
+        &[],
     );
     assert!(result.args.is_empty());
     assert_eq!(
@@ -154,7 +174,8 @@ fn reads_the_cmd_prompt_under_any_casing() {
             "cmd.exe",
             &env(&[("Prompt", "$S$P$G")]),
             None,
-            Platform::Windows
+            Platform::Windows,
+            &[],
         )
         .env,
         env(&[("PROMPT", r"$E]133;P;CwdRaw=$P$E\$S$P$G")])
@@ -164,15 +185,143 @@ fn reads_the_cmd_prompt_under_any_casing() {
 #[test]
 fn uses_the_standard_visible_cmd_prompt_when_none_was_configured() {
     assert_eq!(
-        shell_integration("cmd.exe", &HashMap::new(), None, Platform::Windows).env,
+        shell_integration("cmd.exe", &HashMap::new(), None, Platform::Windows, &[]).env,
         env(&[("PROMPT", r"$E]133;P;CwdRaw=$P$E\$P$G")])
     );
 }
 
+fn strings(args: &[&str]) -> Vec<String> {
+    args.iter().map(|arg| arg.to_string()).collect()
+}
+
+#[test]
+fn starts_powershell_with_a_startup_command_that_reports_its_folder() {
+    for shell in [
+        "pwsh.exe",
+        "powershell",
+        r"C:\Program Files\PowerShell\7\pwsh.exe",
+        r"C:\Windows\System32\WindowsPowerShell\v1.0\PowerShell.EXE",
+    ] {
+        assert_eq!(
+            shell_integration(
+                shell,
+                &env(&[("PROMPT", "$P$G")]),
+                None,
+                Platform::Windows,
+                &[]
+            ),
+            ShellIntegration {
+                last_args: strings(&["-NoExit", "-Command", POWERSHELL_CWD_REPORT]),
+                ..ShellIntegration::default()
+            },
+            "{shell}"
+        );
+    }
+}
+
+#[test]
+fn puts_the_powershell_startup_command_after_arguments_that_leave_the_shell_interactive() {
+    let cases: [&[&str]; 6] = [
+        &["-NoLogo"],
+        &["-nol", "-NoProfile", "-noe"],
+        &["/NoLogo", "--noprofile"],
+        &["-ExecutionPolicy", "Bypass", "-NoLogo"],
+        &[
+            "-ep",
+            "RemoteSigned",
+            "-WorkingDirectory",
+            r"C:\work",
+            "-wd",
+            "~",
+        ],
+        &["-Login", "-Interactive", "-NoProfileLoadTime", "-STA"],
+    ];
+    for own_args in cases {
+        let own_args = strings(own_args);
+        assert!(powershell_takes_startup_command(&own_args), "{own_args:?}");
+        let integration = shell_integration(
+            "pwsh.exe",
+            &HashMap::new(),
+            None,
+            Platform::Windows,
+            &own_args,
+        );
+        assert_eq!(integration.last_args[1], "-Command");
+    }
+}
+
+#[test]
+fn leaves_a_powershell_profile_that_runs_something_of_its_own_or_is_not_understood_as_written() {
+    let cases: [&[&str]; 14] = [
+        &["-Command", "Get-Date"],
+        &["-NoExit", "-c", "Import-Module posh-git"],
+        &["-File", "setup.ps1"],
+        &["-NoLogo", "setup.ps1"],
+        &["-EncodedCommand", "RwBlAHQALQBEAGEAdABlAA=="],
+        &["-e", "RwBlAHQALQBEAGEAdABlAA=="],
+        &["-CommandWithArgs", "$args", "one"],
+        &["-NonInteractive"],
+        &["-Version", "2"],
+        &["-Help"],
+        &["-n"],
+        &["-NoLogoo"],
+        &["-ExecutionPolicy"],
+        &["-"],
+    ];
+    for own_args in cases {
+        let own_args = strings(own_args);
+        assert!(!powershell_takes_startup_command(&own_args), "{own_args:?}");
+        assert_eq!(
+            shell_integration(
+                "powershell.exe",
+                &HashMap::new(),
+                None,
+                Platform::Windows,
+                &own_args
+            ),
+            ShellIntegration::default()
+        );
+    }
+}
+
+#[test]
+fn keeps_the_powershell_startup_command_one_command_line_argument_that_needs_no_escaping() {
+    assert!(!POWERSHELL_CWD_REPORT.contains(['"', '\r', '\n']));
+    assert!(!POWERSHELL_CWD_REPORT.ends_with('\\'));
+    assert!(POWERSHELL_CWD_REPORT.contains("']133;P;Cwd='"));
+    assert!(POWERSHELL_CWD_REPORT.contains("function global:prompt {"));
+    assert!(POWERSHELL_CWD_REPORT.contains("function global:PSConsoleHostReadLine {"));
+}
+
+#[test]
+fn leaves_powershell_elsewhere_untouched() {
+    let (_dir, root) = written();
+    for (shell, platform) in [
+        ("/usr/bin/pwsh", Platform::Linux),
+        ("/usr/local/bin/pwsh", Platform::MacOs),
+    ] {
+        assert_eq!(
+            shell_integration(shell, &HashMap::new(), Some(&root), platform, &[]),
+            ShellIntegration::default()
+        );
+    }
+}
+
 #[test]
 fn leaves_other_windows_shells_untouched() {
+    let (_dir, root) = written();
     assert_eq!(
-        shell_integration("powershell.exe", &HashMap::new(), None, Platform::Windows),
+        shell_integration("nu.exe", &HashMap::new(), None, Platform::Windows, &[]),
+        ShellIntegration::default()
+    );
+    assert_eq!(
+        shell_integration(
+            r"C:\Program Files\Git\bin\bash.exe",
+            &HashMap::new(),
+            Some(&root),
+            Platform::Windows,
+            &[]
+        ),
         ShellIntegration::default()
     );
 }
@@ -185,7 +334,8 @@ fn leaves_other_shells_untouched() {
             "/usr/bin/fish",
             &HashMap::new(),
             Some(&root),
-            Platform::Linux
+            Platform::Linux,
+            &[]
         ),
         ShellIntegration::default()
     );
@@ -194,7 +344,7 @@ fn leaves_other_shells_untouched() {
 #[test]
 fn degrades_to_no_integration_when_the_shim_dir_is_unavailable() {
     assert_eq!(
-        shell_integration("/bin/zsh", &HashMap::new(), None, Platform::Linux),
+        shell_integration("/bin/zsh", &HashMap::new(), None, Platform::Linux, &[]),
         ShellIntegration::default()
     );
 }

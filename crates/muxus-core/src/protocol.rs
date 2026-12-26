@@ -139,6 +139,11 @@ pub struct SshProfile {
     /// saved host.
     pub environment: Option<EnvironmentTarget>,
     pub strict_host_key_checking: Option<StrictHostKeyChecking>,
+    /// KexAlgorithms, HostKeyAlgorithms, Ciphers and MACs, in ssh_config list syntax.
+    pub kex_algorithms: Option<String>,
+    pub host_key_algorithms: Option<String>,
+    pub ciphers: Option<String>,
+    pub macs: Option<String>,
     /// Host key the target must present, from an ssh:// link's fingerprint, in
     /// canonical form. It only tightens verification and is never saved with a host.
     pub host_key_fingerprint: Option<String>,
@@ -386,18 +391,25 @@ pub struct NetconfProfile {
     pub ssh_gateway_fallbacks: Option<Vec<SshGateway>>,
 }
 
-/// A web page, opened in a Muxus browser window. With an SSH gateway the
-/// window's traffic goes through a SOCKS proxy on that gateway, so names and
-/// addresses only the gateway can reach work, and HTTPS stays end to end.
-/// Saved hosts only: it has no session of its own.
+/// A web page, shown in a tab of its own. With an SSH gateway the page's
+/// traffic goes through a SOCKS proxy on that gateway, so names and addresses
+/// only the gateway can reach work, and HTTPS stays end to end.
 #[skip_serializing_none]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WebProfile {
     /// Stable Muxus database profile when this is a saved host.
     pub profile_id: Option<String>,
     pub url: String,
     pub ssh_gateway: Option<SshGateway>,
+    /// Other gateways to try, in order, when `ssh_gateway` cannot be reached.
+    pub ssh_gateway_fallbacks: Option<Vec<SshGateway>>,
+    /// Try the address from this computer before any gateway. Off by default:
+    /// a private address can belong to another device on the local network.
+    pub direct_first: Option<bool>,
+    /// Opening the page starts a browser of this computer instead of a tab.
+    /// A page that is given a place in a window still opens there.
+    pub open_in_browser: Option<bool>,
 }
 
 /// `/^https?:\/\/[^\s/]+/i`: an http:// or https:// address with a host.
@@ -432,8 +444,7 @@ pub enum ProfileKind {
     Vnc,
     Gnmi,
     Netconf,
-    /// A saved web page. No [`SessionProfile`] has this kind: a web host
-    /// opens a browser window, not a session.
+    /// A web page, shown in a tab of its own.
     Web,
 }
 
@@ -502,11 +513,13 @@ pub enum SessionProfile {
     Vnc(VncProfile),
     Gnmi(GnmiProfile),
     Netconf(NetconfProfile),
+    Web(WebProfile),
 }
 
 impl SessionProfile {
     pub fn kind(&self) -> ProfileKind {
         match self {
+            SessionProfile::Web(_) => ProfileKind::Web,
             SessionProfile::Local(_) => ProfileKind::Local,
             SessionProfile::Ssh(_) => ProfileKind::Ssh,
             SessionProfile::Telnet(_) => ProfileKind::Telnet,
@@ -530,10 +543,16 @@ impl SessionProfile {
         self.kind().is_terminal()
     }
 
+    /// A web page (`isWebProfile`).
+    pub fn is_web(&self) -> bool {
+        self.kind().is_web()
+    }
+
     /// The saved host this profile was opened from, if any.
     pub fn profile_id(&self) -> Option<&str> {
         match self {
             SessionProfile::Local(_) => None,
+            SessionProfile::Web(p) => p.profile_id.as_deref(),
             SessionProfile::Ssh(p) => p.profile_id.as_deref(),
             SessionProfile::Telnet(p) => p.profile_id.as_deref(),
             SessionProfile::Serial(p) => p.profile_id.as_deref(),
@@ -653,10 +672,41 @@ impl SavedHostSessionProfile {
         }
     }
 
-    /// The session this host opens; `None` for a web page, which opens a
-    /// browser window instead.
+    /// The terminal, remote desktop or management session this host opens;
+    /// `None` for a web page, which has no backend session of its own.
     pub fn session_profile(&self) -> Option<SessionProfile> {
         SessionProfile::try_from(self.clone()).ok()
+    }
+
+    /// This host's profile as the profile of a tab, a web page included
+    /// (`SavedHostSessionProfile` is every `SessionProfile` but a local shell).
+    pub fn to_session_profile(&self) -> SessionProfile {
+        match self.clone() {
+            SavedHostSessionProfile::Ssh(p) => SessionProfile::Ssh(p),
+            SavedHostSessionProfile::Telnet(p) => SessionProfile::Telnet(p),
+            SavedHostSessionProfile::Serial(p) => SessionProfile::Serial(p),
+            SavedHostSessionProfile::Rdp(p) => SessionProfile::Rdp(p),
+            SavedHostSessionProfile::Vnc(p) => SessionProfile::Vnc(p),
+            SavedHostSessionProfile::Gnmi(p) => SessionProfile::Gnmi(p),
+            SavedHostSessionProfile::Netconf(p) => SessionProfile::Netconf(p),
+            SavedHostSessionProfile::Web(p) => SessionProfile::Web(p),
+        }
+    }
+
+    /// The saved-host profile of a tab's profile; `None` for a local shell,
+    /// which no saved host holds.
+    pub fn from_session_profile(profile: SessionProfile) -> Option<Self> {
+        Some(match profile {
+            SessionProfile::Local(_) => return None,
+            SessionProfile::Ssh(p) => SavedHostSessionProfile::Ssh(p),
+            SessionProfile::Telnet(p) => SavedHostSessionProfile::Telnet(p),
+            SessionProfile::Serial(p) => SavedHostSessionProfile::Serial(p),
+            SessionProfile::Rdp(p) => SavedHostSessionProfile::Rdp(p),
+            SessionProfile::Vnc(p) => SavedHostSessionProfile::Vnc(p),
+            SessionProfile::Gnmi(p) => SavedHostSessionProfile::Gnmi(p),
+            SessionProfile::Netconf(p) => SavedHostSessionProfile::Netconf(p),
+            SessionProfile::Web(p) => SavedHostSessionProfile::Web(p),
+        })
     }
 
     /// Set (or clear) the stored profile id.
@@ -674,8 +724,9 @@ impl SavedHostSessionProfile {
     }
 }
 
-/// A saved host's profile as a session profile; a web page has none and
-/// comes back as the error.
+/// A saved host's profile as the profile of a backend session; a web page has
+/// none and comes back as the error ([`SavedHostSessionProfile::to_session_profile`]
+/// keeps it, for a tab).
 impl TryFrom<SavedHostSessionProfile> for SessionProfile {
     type Error = WebProfile;
 
@@ -776,6 +827,16 @@ impl Validate for SshProfile {
             32_768,
         )?;
         self.environment.validate_at(&join(path, "environment"))?;
+        for (key, list) in [
+            ("kexAlgorithms", &self.kex_algorithms),
+            ("hostKeyAlgorithms", &self.host_key_algorithms),
+            ("ciphers", &self.ciphers),
+            ("macs", &self.macs),
+        ] {
+            if let Some(list) = list {
+                crate::api::validate_algorithm_list(&join(path, key), list)?;
+            }
+        }
         if let Some(fingerprint) = &self.host_key_fingerprint {
             let at = join(path, "hostKeyFingerprint");
             validate::string(&at, fingerprint, 0, 200)?;
@@ -901,7 +962,8 @@ impl Validate for WebProfile {
                 "Enter an http:// or https:// address",
             ));
         }
-        self.ssh_gateway.validate_at(&join(path, "sshGateway"))
+        self.ssh_gateway.validate_at(&join(path, "sshGateway"))?;
+        gateway_fallbacks(path, &mut self.ssh_gateway_fallbacks)
     }
 }
 
@@ -916,6 +978,7 @@ impl Validate for SessionProfile {
             SessionProfile::Vnc(p) => p.validate_at(path),
             SessionProfile::Gnmi(p) => p.validate_at(path),
             SessionProfile::Netconf(p) => p.validate_at(path),
+            SessionProfile::Web(p) => p.validate_at(path),
         }
     }
 }
@@ -1008,6 +1071,8 @@ pub struct AuthPromptInfo {
     pub instructions: Option<String>,
     /// Which host in the connection chain is asking ("bastion", "user@web1").
     pub host: Option<String>,
+    /// Set when a jump host is asking: the host the connection is for.
+    pub destination: Option<String>,
     pub prompts: Vec<AuthPromptField>,
     pub purpose: Option<AuthPromptPurpose>,
     pub remember_password: Option<RememberPasswordOffer>,
@@ -1055,6 +1120,8 @@ pub struct HostKeyChallenge {
     pub previous: Option<String>,
     /// Set when this is an intermediate ProxyJump hop, not the final target.
     pub hop: Option<String>,
+    /// Set for a jump host: the host the connection is for.
+    pub destination: Option<String>,
 }
 
 /// One palette entry of [`TerminalColors`]; the ANSI colors are 0 to 15.
@@ -2391,6 +2458,38 @@ mod tests {
     }
 
     #[test]
+    fn takes_algorithm_lists_in_ssh_config_syntax_and_nothing_else() {
+        for list in [
+            "+diffie-hellman-group14-sha1",
+            "^ssh-rsa,rsa-sha2-256",
+            "-*cbc",
+            "aes128-gcm@openssh.com,aes256-ctr",
+        ] {
+            let parsed =
+                profile(json!({ "kind": "ssh", "target": "x", "kexAlgorithms": list })).unwrap();
+            let SessionProfile::Ssh(ssh) = parsed else {
+                panic!("ssh")
+            };
+            assert_eq!(ssh.kex_algorithms.as_deref(), Some(list));
+        }
+        for list in [
+            "",
+            "+",
+            "aes128-ctr, aes256-ctr",
+            "aes128-ctr,,aes256-ctr",
+            "++aes128-ctr",
+            "aes128-ctr\nProxyCommand x",
+        ] {
+            assert!(
+                profile(json!({ "kind": "ssh", "target": "x", "ciphers": list })).is_err(),
+                "{list:?}"
+            );
+        }
+        let long = format!("hmac-sha1{}", ",hmac-sha1".repeat(500));
+        assert!(profile(json!({ "kind": "ssh", "target": "x", "macs": long })).is_err());
+    }
+
+    #[test]
     fn rejects_out_of_range_ports() {
         assert!(profile(json!({ "kind": "ssh", "target": "x", "port": 0 })).is_err());
         assert!(profile(json!({ "kind": "ssh", "target": "x", "port": 65536 })).is_err());
@@ -2579,6 +2678,7 @@ mod tests {
             state: TrustState::New,
             previous: None,
             hop: None,
+            destination: None,
         });
         assert_eq!(
             serde_json::to_string(&host_key).unwrap(),
@@ -2669,6 +2769,168 @@ mod tests {
                 json!({ "op": "gnmi-get", "id": "1", "paths": [] })
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn accepts_a_web_page_with_its_routes() {
+        let page = json!({
+            "kind": "web",
+            "url": "https://ilo.lab/",
+            "profileId": "w1",
+            "sshGateway": { "target": "bastion-a" },
+            "sshGatewayFallbacks": [{ "target": "bastion-b", "profileId": "p2" }],
+            "directFirst": true,
+            "openInBrowser": true,
+        });
+        let parsed = profile(page.clone()).unwrap();
+        assert!(parsed.is_web());
+        assert_eq!(serde_json::to_value(&parsed).unwrap(), page);
+        assert!(profile(json!({ "kind": "web", "url": "https://ilo.lab/" })).is_ok());
+        assert!(profile(json!({ "kind": "web", "url": "file:///etc/passwd" })).is_err());
+        assert!(
+            profile(json!({ "kind": "web", "url": "https://ilo.lab/", "directFirst": "yes" }))
+                .is_err()
+        );
+        assert!(
+            profile(json!({ "kind": "web", "url": "https://ilo.lab/", "openInBrowser": 1 }))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn carries_the_logging_of_a_dropped_session_into_its_redial() {
+        let logging = json!({
+            "enabled": true,
+            "paused": true,
+            "captureInput": false,
+            "logFilePath": "/home/user/router.log",
+        });
+        let parsed = message(json!({
+            "op": "connect", "profile": { "kind": "local" }, "unattended": true,
+            "logging": logging, "cols": 80, "rows": 24,
+        }))
+        .unwrap();
+        let written = serde_json::to_value(&parsed).unwrap();
+        assert_eq!(written["logging"], logging);
+        assert_eq!(written["unattended"], json!(true));
+        assert!(
+            message(json!({
+                "op": "connect", "profile": { "kind": "local" },
+                "logging": { "paused": true }, "cols": 80, "rows": 24,
+            }))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn terminal_colors_carry_hex_colors_and_palette_entries() {
+        assert!(
+            message(json!({
+                "op": "colors",
+                "foreground": "#d6deeb",
+                "background": "#011627",
+                "palette": [{ "index": 0, "color": "#000000" }, { "index": 255, "color": "#FFFFFF" }],
+            }))
+            .is_ok()
+        );
+        assert!(message(json!({ "op": "colors" })).is_ok());
+    }
+
+    #[test]
+    fn terminal_colors_refuse_anything_that_is_not_a_plain_color() {
+        for refused in [
+            json!({ "op": "colors", "background": "red" }),
+            json!({ "op": "colors", "background": "#fff" }),
+            json!({ "op": "colors", "foreground": "#11223344" }),
+            json!({ "op": "colors", "cursor": "#112233\u{1b}]0;x" }),
+            json!({ "op": "colors", "palette": [{ "index": 256, "color": "#000000" }] }),
+            json!({ "op": "colors", "palette": [{ "index": 1, "color": "1=#000000" }] }),
+        ] {
+            assert!(message(refused.clone()).is_err(), "{refused}");
+        }
+    }
+
+    #[test]
+    fn rex_targets_name_a_terminal_a_session_the_first_session_or_one_of_their_own() {
+        let session = "session:01a25722-cfb3-7ca1-9fc8-365903e81072";
+        let block = "block:01a25722-cfb4-736a-afb7-d802d1ed0e19";
+        for target in [
+            json!({ "kind": "rex" }),
+            json!({ "kind": "rex", "name": "deploys" }),
+            json!({ "kind": "rex", "startNew": true }),
+            json!({ "kind": "rex", "session": session }),
+            json!({ "kind": "rex", "session": session, "block": block, "name": "deploys eu-1" }),
+        ] {
+            let ssh = json!({ "kind": "ssh", "target": "build-01", "environment": target });
+            assert_eq!(
+                serde_json::to_value(profile(ssh.clone()).unwrap()).unwrap(),
+                ssh
+            );
+            assert!(profile(json!({ "kind": "local", "environment": target })).is_ok());
+        }
+        for environment in [
+            json!({ "kind": "rex", "block": block }),
+            json!({ "kind": "rex", "session": "not an id" }),
+            json!({ "kind": "rex", "session": "session:../../etc" }),
+            json!({ "kind": "rex", "session": session, "block": "block:a b" }),
+            json!({ "kind": "rex", "session": format!("session:{}", "a".repeat(200)) }),
+            json!({ "kind": "rex", "name": "two\nlines" }),
+            json!({ "kind": "rex", "name": "" }),
+            json!({ "kind": "rex", "name": "x".repeat(200) }),
+            json!({ "kind": "rex", "startNew": "yes" }),
+        ] {
+            let refused =
+                profile(json!({ "kind": "ssh", "target": "build-01", "environment": environment }));
+            assert!(refused.is_err(), "{environment}");
+        }
+    }
+
+    #[test]
+    fn kept_terminals_and_reports_keep_their_wire_shape() {
+        let ready = TerminalServerMessage::Ready {
+            conn_id: "c1".into(),
+            host: None,
+            user: None,
+            sftp_available: None,
+            system_open_ssh: None,
+            summary: None,
+            kept: Some(KeptAttachment {
+                session: "session:a".into(),
+                block: "block:b".into(),
+                name: Some("deploys".into()),
+            }),
+            wsl: Some(WslSessionInfo {
+                distribution: "Ubuntu".into(),
+                home: "/home/me".into(),
+                cwd: "/home/me/src".into(),
+            }),
+        };
+        let written = serde_json::to_value(&ready).unwrap();
+        assert_eq!(
+            written["kept"],
+            json!({ "session": "session:a", "block": "block:b", "name": "deploys" })
+        );
+        assert_eq!(
+            written["wsl"],
+            json!({ "distribution": "Ubuntu", "home": "/home/me", "cwd": "/home/me/src" })
+        );
+        for text in [
+            r#"{"op":"kept-session","name":"deploys"}"#,
+            r#"{"op":"kept-session"}"#,
+            r#"{"op":"terminal-size","cols":120,"rows":40}"#,
+            r#"{"op":"terminal-cwd","cwd":"/srv"}"#,
+            r#"{"op":"rex-open","id":"1","url":"https://example.test/"}"#,
+            r#"{"op":"exit","code":1,"reason":"failed","unanswered":true}"#,
+        ] {
+            let parsed: TerminalServerMessage = serde_json::from_str(text).unwrap();
+            assert_eq!(serde_json::to_string(&parsed).unwrap(), text);
+        }
+        assert!(message(json!({ "op": "rex-open-result", "id": "1", "ok": true })).is_ok());
+        assert!(message(json!({ "op": "rex-open-result", "id": "", "ok": true })).is_err());
+        assert!(
+            message(json!({ "op": "rex-open-result", "id": "1", "ok": false, "message": "x".repeat(501) }))
+                .is_err()
         );
     }
 }

@@ -81,8 +81,9 @@ pub struct KeywordMatch<'r, R> {
 
 pub const MAX_KEYWORD_DECORATIONS: usize = 500;
 
+// Letters and digits of any language (`/[\p{L}\p{N}_]/u`): "ber" is no whole word in "über".
 fn is_word_character(c: Option<char>) -> bool {
-    c.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+    c.is_some_and(|c| c.is_alphanumeric() || c == '_')
 }
 
 fn is_whole_word(text: &str, start: usize, end: usize) -> bool {
@@ -274,6 +275,11 @@ pub fn subscribe_slow_keyword_patterns(
     SlowPatternSubscription(id)
 }
 
+/// Whether a pattern is one the matcher can run. One that is still being typed may not be.
+pub fn keyword_pattern_compiles(keyword: &str) -> bool {
+    compile(keyword, true).is_ok()
+}
+
 /// Why a regex rule cannot match, so editors can flag it; literals never fail.
 pub fn keyword_pattern_error(keyword: &str, regex: bool) -> Option<String> {
     if !regex || keyword.is_empty() {
@@ -439,6 +445,23 @@ pub fn match_keyword_lines<R: KeywordMatcher>(
         }
     }
     flat
+}
+
+/// How many leading lines of [`match_keyword_lines`] output hold every match they can show. A
+/// rule that reached the limit may have dropped matches from the line it reached it on and from
+/// every later line; the first line is complete either way, since no line shows more than
+/// `limit` matches.
+pub fn complete_keyword_lines(flat: &[usize], line_count: usize, limit: usize) -> usize {
+    let mut counts: HashMap<usize, usize> = HashMap::new();
+    let mut complete = line_count;
+    for quad in flat.as_chunks::<4>().0 {
+        let count = counts.entry(quad[1]).or_insert(0);
+        *count += 1;
+        if *count == limit {
+            complete = complete.min(quad[0].max(1));
+        }
+    }
+    complete
 }
 
 /// Turn [`match_keyword_lines`] output back into per-line matches in rule order, as
@@ -827,6 +850,32 @@ mod tests {
     fn caps_each_rule_so_a_busy_pattern_cannot_flood_the_result() {
         let flat = match_keyword_lines(&[rule("a", "a")], &["a a a", "a a"], |_| {}, 4);
         assert_eq!(flat.len() / 4, 4);
+    }
+
+    #[test]
+    fn reports_the_leading_lines_a_capped_rule_left_complete() {
+        let a = [rule("a", "a")];
+        let complete = |lines: &[&str]| {
+            complete_keyword_lines(&match_keyword_lines(&a, lines, |_| {}, 4), lines.len(), 4)
+        };
+        assert_eq!(complete(&["a a", "a a a", "a"]), 1);
+        assert_eq!(complete(&["a", "a", "a"]), 3);
+        // A line can never show more than the limit, so the first line is always complete.
+        assert_eq!(complete(&["a a a a a", "a"]), 1);
+    }
+
+    #[test]
+    fn takes_letters_of_any_language_as_part_of_a_word() {
+        let word = KeywordHighlightRule {
+            whole_word: true,
+            ..rule("ber", "ber")
+        };
+        let starts: Vec<usize> = spans("über ber berät", &[word])
+            .iter()
+            .map(|span| span.0)
+            .collect();
+        // Byte offsets: "ü" takes two.
+        assert_eq!(starts, [6]);
     }
 
     #[test]

@@ -63,6 +63,10 @@ impl FolderAuthSource for StoreFolderAuth {
     fn group_for_saved_host(&self, id: &str) -> Option<String> {
         self.0.group_for_saved_host(id).ok().flatten()
     }
+
+    fn shared_source_for_saved_host(&self, id: &str) -> Option<String> {
+        self.0.shared_source_for_saved_host(id).ok().flatten()
+    }
 }
 
 // --- external password managers --------------------------------------------------------------
@@ -98,12 +102,13 @@ impl SourceStore for StorePasswordSources {
 
     fn create(
         &self,
+        id: Option<&str>,
         kind: PasswordManagerKind,
         name: &str,
         config: &PasswordManagerConfig,
     ) -> Result<StoredSource, String> {
         self.0
-            .create_password_manager_source(kind.as_str(), name, config)
+            .create_password_manager_source(id, kind.as_str(), name, config)
             .map(stored_source)
             .map_err(|error| error.to_string())
     }
@@ -393,6 +398,19 @@ impl HistorySink for StoreHistory {
         let subscription = self.0.on_session_failure(session_id, listener);
         FailureSubscription::new(move || drop(subscription))
     }
+
+    fn behind(&self) -> bool {
+        self.0.behind()
+    }
+
+    fn stalled_for(&self, limit: std::time::Duration) -> bool {
+        self.0.stalled_for(limit)
+    }
+
+    fn on_caught_up(&self, listener: Box<dyn Fn() + Send + Sync>) -> FailureSubscription {
+        let subscription = self.0.on_caught_up(listener);
+        FailureSubscription::new(move || drop(subscription))
+    }
 }
 
 // --- login sequences -------------------------------------------------------------------------
@@ -421,6 +439,10 @@ impl LoginSequenceSource for StoreLoginSequences {
             .flatten()
             .and_then(|row| row.login_sequence)
     }
+
+    fn shared_source_for_saved_host(&self, id: &str) -> Option<String> {
+        self.0.shared_source_for_saved_host(id).ok().flatten()
+    }
 }
 
 // --- host statistics -------------------------------------------------------------------------
@@ -438,6 +460,7 @@ impl RemoteCommand for ConnectionCommand {
     ) -> Result<Box<dyn AsyncRead + Send + Unpin>, String> {
         let request = SessionRequest {
             command: Some(command.to_string()),
+            agent_forward: self.0.forwards_agent(),
             ..SessionRequest::default()
         };
         let mut session = open_session(self.0.handle(), &request)

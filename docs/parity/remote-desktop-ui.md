@@ -7,10 +7,10 @@ and `desktop-passwords.ts` (in `muxus-session`, module `desktop`) and the view o
 `remote-desktop.md`).
 
 ```bash
-CARGO_TARGET_DIR=target-ui-c cargo test -p muxus-session --lib desktop     # 15 tests
-CARGO_TARGET_DIR=target-ui-c cargo test -p muxus-app --lib remote_desktop  # 14 tests
-CARGO_TARGET_DIR=target-ui-c cargo build -p muxus-app --example scenes
-hack/shot.sh --env MUXUS_WINDOW=fullscreen out.png -- target-ui-c/debug/examples/scenes remote_desktop
+cargo test -p muxus-session --lib desktop     # 15 tests
+cargo test -p muxus-app --lib remote_desktop  # 14 tests
+cargo build -p muxus-app --example scenes
+hack/shot.sh --env MUXUS_WINDOW=fullscreen out.png -- target/debug/examples/scenes remote_desktop
 ```
 
 The example serves the documentation's invented desktop (`hack/demo-vnc.mjs`, ported) from an

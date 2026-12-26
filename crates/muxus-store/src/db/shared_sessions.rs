@@ -22,7 +22,10 @@ use super::hosts::{
     SAVED_HOST_KINDS_SQL, delete_saved_host_on, group_id_for_name, save_saved_host_on,
     saved_host_on, update_saved_host_metadata_on,
 };
-use super::{Database, DbError, DbResult, optional_string, require_non_empty};
+use super::{
+    Database, DbError, DbResult, optional_string, optional_timestamp, require_non_empty,
+    utc_timestamp,
+};
 use crate::ids::nanoid;
 
 const SOURCE_SELECT: &str = "
@@ -42,11 +45,11 @@ fn source_from_row(row: &Row<'_>) -> rusqlite::Result<SharedSessionSource> {
             .get::<_, i64>("refresh_minutes")?
             .clamp(0, i64::from(u32::MAX)) as u32,
         host_count: row.get::<_, i64>("host_count")?.max(0) as u64,
-        last_checked_at: optional_string(row.get("last_checked_at")?),
-        last_synced_at: optional_string(row.get("last_synced_at")?),
+        last_checked_at: optional_timestamp(row.get("last_checked_at")?),
+        last_synced_at: optional_timestamp(row.get("last_synced_at")?),
         last_error: optional_string(row.get("last_error")?),
-        created_at: row.get("created_at")?,
-        updated_at: row.get("updated_at")?,
+        created_at: utc_timestamp(row.get("created_at")?),
+        updated_at: utc_timestamp(row.get("updated_at")?),
     })
 }
 
@@ -321,7 +324,7 @@ impl Database {
             }
         }
         source_on(&conn, &id)?
-            .ok_or_else(|| DbError::NotFound("shared sessions link not found".into()))
+            .ok_or_else(|| DbError::NotFound("shared hosts link not found".into()))
     }
 
     /// A link's folder follows when it, or a folder around it, is renamed or moved in the
@@ -400,7 +403,7 @@ impl Database {
             "UPDATE shared_session_sources SET last_error = ? WHERE id = ?",
             params![
                 if said.is_empty() {
-                    "The shared sessions could not be read."
+                    "The shared hosts could not be read."
                 } else {
                     said
                 },
@@ -431,7 +434,7 @@ impl Database {
             for host in hosts {
                 if !seen.insert(host.id.as_str()) {
                     return Err(DbError::Invalid(format!(
-                        "The shared sessions list “{}” twice.",
+                        "The shared list names “{}” twice.",
                         host.name
                     )));
                 }
@@ -448,7 +451,7 @@ impl Database {
                     && other != source_id
                 {
                     return Err(DbError::Invalid(format!(
-                        "“{}” already belongs to another shared sessions link.",
+                        "“{}” already belongs to another shared hosts link.",
                         host.name
                     )));
                 }

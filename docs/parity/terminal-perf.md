@@ -386,7 +386,7 @@ show:
 
 - **DECSEL and DECSED** (`CSI ? Ps K`, `CSI ? Ps J`) leave cells protected with DECSCA alone,
   as xterm.js does; 0.84.1 ran them as plain EL and ED (engine 0.93.0). Test
-  `selective_erase_keeps_protected_cells` (`tests/engine_write.rs`).
+  `selective_erase_keeps_protected_cells` (`tests/it/engine_write.rs`).
 - **kitty graphics:** a chunked transmission survives a command sent between its chunks, and
   chunks of two images sent in turns no longer merge into one (0.92.0, 0.93.0).
 - XTVERSION (`CSI > q`) answers with the engine's version, so `par-term(0.98.0)`.
@@ -394,7 +394,7 @@ show:
   Muxus does not.
 
 Checked beyond the tests (372 + 6 in `muxus-term`, 29 in the view): the emulator's state after
-the 91 short streams of `tests/engine_states.rs`, fed whole and byte by byte (pending wraps,
+the 91 short streams of `tests/it/engine_states.rs`, fed whole and byte by byte (pending wraps,
 DECSC/DECRC, the alternate screens, scroll regions, margins, tabs, REP, erases, wide and
 combining characters, SGR forms, reports, kitty keyboard, OSC 8, kitty/Sixel/iTerm2 images,
 resizes in every direction), and after a tenth of each benchmark stream with two resizes: every
@@ -476,12 +476,12 @@ screenful.
 
 ### Comparing engine versions
 
-`crates/muxus-term/tests/engine_states.rs` (ignored unless asked for) writes the emulator's
+`crates/muxus-term/tests/it/engine_states.rs` (ignored unless asked for) writes the emulator's
 state after each step of its corpus, and `hack/term-oracle.mjs` runs the same streams through
 the xterm.js build of the Muxus checkout and names the cases that read differently:
 
 ```bash
-MUXUS_TERM_STATES=/tmp/states/engine.txt cargo test -p muxus-term --test engine_states -- --ignored
+MUXUS_TERM_STATES=/tmp/states/engine.txt cargo test -p muxus-term --test it engine_states:: -- --ignored
 node hack/term-oracle.mjs /tmp/states
 ```
 
@@ -489,3 +489,111 @@ On 0.98.0, 49 of the 91 cases read as in xterm.js (text, wrap flags and cursor; 
 image cases run without the image addon, which needs a browser, so most of them differ). Diff
 `engine.txt` of two engine versions to see what a bump changes, and the oracle's lists to see
 in which direction. From a worktree, give the oracle the Muxus checkout as its second argument.
+
+## The session's side of a flood (0.16.3 to 0.18)
+
+Upstream's work between 0.16.3 and 0.18 on large amounts of output is on the server side of
+the terminal: `ws/local-terminal.ts` and `transports/output-burst.ts` (a local shell's output
+gathered for a millisecond, flow control for node-pty), `terminal-socket.ts` (`GATHER_BYTES`,
+128 KiB frames), `session-logging/terminal-text-normalizer.ts` (30 to 50 percent less CPU) and
+the history store ("recorded for less"). Each was measured here before anything changed. The
+app end to end (`hack/perf.sh`) was not run for this pass: it needs the release app and a
+desktop session, and the changes are below the window's pump.
+
+### The session pump
+
+`crates/muxus-session/tests/it/flood_throughput.rs` (ignored unless asked for) opens a local
+`/bin/sh` through `Backend::open_session` in a sandbox, reads as fast as it can, and prints
+MB/s and the number of pieces the window was handed, with session logging off and on:
+
+```bash
+hack/cargo-gate.sh test --release -p muxus-session --test it -- --ignored --nocapture --test-threads 1 flood_throughput
+```
+
+Release, best of three per run, one run before and two after:
+
+| Stream | Logging | Before | After (two runs) | Pieces before | Pieces after |
+|---|---|---|---|---|---|
+| `seq 1 2000000` (13.9 MB) | off | 12.6 MB/s | 15.7 / 13.8 MB/s | 108 212 (156 B each) | 20 405 / 22 044 |
+| `seq 1 2000000` | on | 9.2 MB/s | 10.0 / 10.1 MB/s | 133 443 | 19 341 / 20 513 |
+| `cat` of 52.9 MB | off | 89.0 MB/s | 83.4 / 107.6 MB/s | 13 499 (3 921 B each) | 8 419 / 6 914 |
+| `cat` of 52.9 MB | on | 20.4 MB/s | 31.2 / 33.6 MB/s | 13 678 | 1 689 / 1 344 |
+
+"After" is `terminal::link::TransportOutput`: output a transport has already queued is joined
+into one piece of at most 64 KiB before it is recorded and handed to the window. Nothing waits
+for more output, so an echo is as prompt as before; upstream's 1 ms gathering of a local
+shell's output was not taken over, because a wait backs the session up (the window's pump
+tried it, see "Integration pass"). `seq` is bound by the shell that writes it a line at a time
+(about 156 bytes a piece from the pty), which is why its rate moves little while the pieces
+drop to a fifth; with logging on, a `cat` is recorded in an eighth of the pieces and half
+again as fast.
+
+Flow control for a local shell needed nothing: the pty reader thread writes into a bounded
+channel, so a session that waits for the window stops the reader and the shell with it.
+
+### Recording a flood
+
+Before: a 48 MiB `yes | head -c` in a local shell with history on ended in "Session logging
+suspended: the history write queue is full.", as upstream did before 0.16.3. After: the pump waits for the history writer while its queue is half full, and the
+recording is complete (`a_flooding_local_shell_is_recorded_in_full_instead_of_suspending_logging`,
+48 MiB in about 3 s in a debug build). The recorder hands history a batch as soon as 256 KiB are
+waiting, besides its 250 ms timer, so the queue shows a flood as it comes.
+
+### The text normalizer
+
+`logging::normalizer` turns output into the text of a log file and of the history's search
+index, for every recorded byte. A stand-alone harness over the file (`rustc -O`, 50 MB per
+stream, best of three, the same checksums before and after), in MB/s:
+
+| Stream | 512-byte pieces: before → after | 16 KiB pieces: before → after |
+|---|---|---|
+| plain log lines | 38.5 → 174.7 | 35.8 → 191.3 |
+| colored log lines (SGR, wide characters) | 50.4 → 172.9 | 50.2 → 150.3 |
+| `seq` | 29.5 → 64.6 | 35.3 → 69.8 |
+| progress lines (carriage-return redraws) | 61.1 → 549.1 | 62.0 → 559.8 |
+
+It appended a character at a time; it now takes the plain text between two controls as one
+run and reconciles the line once per run (upstream's change in 0.16.5, 30 to 50 percent there).
+With it came upstream's bounds from 0.16.4: cursor positions beyond 4096 are clamped and a CSI
+longer than 4096 bytes is dropped, so one escape sequence cannot make a recorder allocate a
+line of millions of blanks.
+
+### Idle sessions
+
+An idle session sets no timer: the pumps wait on their channels, the window's room is polled
+only while the session is paused (every 50 ms), history only while it is behind, the
+recorder's 250 ms timer runs once per batch, and anti-idle only where a host asks for it. One
+timer was left and is gone: the writer thread of a session log file woke every 250 ms whether
+or not anything was to be written.
+
+## The terminal's port of 0.16 to 0.18 (before and after)
+
+`hack/perf.sh` with the release binary of the base commit (97eeb59) and of the terminal
+branch with the port branch merged (the session's gathering of output included), run by
+turns on the shared machine while other builds ran, so single runs scatter:
+
+| | Before (5 runs) | After (3 runs) |
+|---|---|---|
+| `seq 1 2000000`, wall | 3.44 / 3.53 / 3.63 / 3.78 / 5.16 s | 3.23 / 3.27 / 4.33 s |
+| 50 MB `cat`, wall | 4.81 / 5.04 / 5.52 / 5.59 / 5.86 s | 2.76 / 5.45 / 6.03 s |
+| Frames during `seq` | 25.5 to 28.0 /s | 25.2 to 27.0 /s |
+| Frames during `cat` | 27.6 to 31.5 /s | 25.4 to 31.5 /s |
+| Worst frame gap during `cat` | 49 to 81 ms | 34 to 72 ms |
+| Idle, focused, cursor blinking | 2.0 frames/s, gaps of 496 ms | the same from the second second on |
+| CPU while idle (one core) | 1.4 to 2.9 % | 1.8 to 2.9 % |
+| RSS, one tab / ten tabs | 301 to 304 / 304 to 306 MiB | 304 to 305 / 306 to 308 MiB |
+| Opening 9 tabs, longest UI block | 29 to 39 ms (once 100) | 20 to 66 ms |
+
+Nothing moved beyond what the runs scatter by themselves. What the port changed on this path:
+
+- A cell is 8 px wide at 14 px JetBrains Mono, not 8.4 (see `terminal.md`, cell metrics), so
+  the same pane holds about 5% more columns and a frame that many more cells.
+- Output on the alternate screen no longer marks a tab's stored output as changed, so a
+  full-screen program that redraws starts no snapshot.
+- An idle terminal draws only the blink of its cursor (two frames a second, the painted rows
+  reused), and nothing while the cursor is hidden, scrolled out of view or the session has
+  ended. In the first half second of the idle window this branch draws three frames more than
+  the base (five against two), about half a second after the first prompt; the cause was not
+  looked for (the port branch is merged into the binary that was measured).
+- Typed keys showing sooner and floods costing less are the session's doing in 0.18 (what
+  arrives together is handed on together): see "The session's side of a flood".

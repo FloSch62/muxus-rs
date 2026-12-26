@@ -8,10 +8,10 @@ Preferences are owned by `muxus_session::Backend` (`prefs`, `set_prefs`,
 `client_state_item`).
 
 ```bash
-CARGO_TARGET_DIR=target-ui-a cargo test -p muxus-app --lib features::settings   # 117 tests
-CARGO_TARGET_DIR=target-ui-a cargo build -p muxus-app --example scenes
+cargo test -p muxus-app --lib features::settings   # 117 tests
+cargo build -p muxus-app --example scenes
 hack/shot.sh --size 1000x720 --env MUXUS_WINDOW=fullscreen --env MUXUS_THEME=dark \
-  --env MUXUS_SETTINGS_SECTION=terminal out.png -- target-ui-a/debug/examples/scenes settings
+  --env MUXUS_SETTINGS_SECTION=terminal out.png -- target/debug/examples/scenes settings
 ```
 
 The example (`examples/scenes/settings.rs`) starts a sandboxed backend (scratch data folder and HOME),
@@ -60,7 +60,7 @@ opens the window. `MUXUS_SETTINGS_SECTION`, `MUXUS_SETTINGS_SCROLL`, `MUXUS_SETT
 | Passwords: vault status and actions, master-password dialog (create, change, repair, unlock, policy), saved passwords (view/edit, forget), secrets (add, view/edit, delete with command-button and login-sequence warnings), remember-by-default | PasswordVaultSection.tsx, VaultSecretDialog.tsx | done | |
 | Passwords → Password managers: connected managers with their state, Connect and edit dialog (per-kind fields, Browse, missing program), Unlock dialog, Lock, Check again, Disconnect with confirmation | PasswordManagersGroup.tsx, password-managers/PasswordManagerDialog.tsx, PasswordManagerUnlockForm.tsx | done | `features::password_managers` (`connect`, `unlock`, `logic` with the texts and their tests); the list is shared with the host editor through `store::PasswordManagerList`. In the settings search index |
 | Backup & data → Shared sessions: the links with their state, Add link, Refresh now, Edit, Stop following; links travel in a backup | SharedSessionsGroup.tsx, data-transfer.ts | done | `view/shared_sessions.rs` on `features::shared_sessions`; see `shared-sessions.md`. In the settings search index |
-| Backup & data: summary, create backup, restore review dialog (categories, conflict strategy, ProxyCommand warning), drop a file, OpenSSH export, import hooks | DataTransferSection.tsx, data-transfer.ts | done | logic in `data_transfer` (71 tests, every data-transfer.test.ts case); dates use en-US formatting; the MobaXterm/SecureCRT dialogs are the importer's (hook) |
+| Backup & data: summary, create backup, restore review dialog (categories, conflict strategy, ProxyCommand warning), drop a file, OpenSSH export, import hooks | DataTransferSection.tsx, data-transfer.ts | done | logic in `data_transfer` (119 tests: the cases of data-transfer.test.ts and of the transfer-hosts, -layout, -library and -preferences tests of v0.18.0; what a backup holds is listed in `core-store.md`). v0.18.0 calls the section "Backup & import"; the view still says "Backup & data"; dates use en-US formatting; the MobaXterm/SecureCRT dialogs are the importer's (hook) |
 | Debug: verbose logging, view logs (hook), export logs | `DebugSection` | done | `files.rs` (export name, log lines; tests) |
 | About: hero, update check, in-app updater row, installation facts, copy diagnostics, links | AboutSection.tsx, DesktopUpdateControls.tsx, app-facts.ts | done | the row shows when `SettingsHooks::desktop_update` reports a state; `desktop::updates` installs that hook only when `MUXUS_UPDATE_FEED` is set (`desktop.md`), otherwise the row says no updates are published for this build. The documentation and release notes are at `https://muxus.app/` (`DOCS_URL`), and the update manifest at `https://muxus.app/latest.json` |
 | macOS app menu: About Muxus opens Settings → About | electron/src/main.ts `buildMenu` (v0.15 7a4be79) | done (not run) | `features::desktop::app_menu`: About, Services, Hide, Hide Others, Show All, Quit (⌘H, ⌥⌘H, ⌘Q), set with `cx.set_menus` on macOS only. Compiled and its structure tested on Linux; never run on a Mac. Electron's other stock menus (File, Edit, View, Window) have no Rust counterpart. |

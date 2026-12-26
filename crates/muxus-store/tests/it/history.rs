@@ -526,6 +526,95 @@ fn applies_retention_at_open_before_answering_any_later_request() {
 }
 
 #[test]
+fn evicts_only_as_many_of_the_oldest_recordings_as_the_quota_asks_for() {
+    let root = temp_root();
+    let store = open(root.path(), settings());
+    let policy = PartPolicy {
+        max_part_bytes: 4 * 1024 * 1024,
+        max_parts: 2,
+    };
+    let mut ids = Vec::new();
+    for index in 0..8 {
+        let time = format!("2026-01-0{}T10:00:00.000Z", index + 1);
+        let id = store.begin_session(&input("local", "Local", "local", "local", &time), policy);
+        let mut raw = vec![0u8; 1_000_000];
+        muxus_store::ids::random_bytes(&mut raw);
+        assert!(store.append(&id, vec![event(1, &time, 0, &raw, "")], policy));
+        store.finish_session(&id, SessionEndStatus::Completed, &time);
+        ids.push(id);
+    }
+    let before = block_on(store.storage_status(None)).unwrap();
+    assert!(before.usage_bytes > 8_000_000);
+
+    let max_total_bytes = before.usage_bytes - 500_000;
+    block_on(store.update_settings(SessionHistorySettings {
+        max_total_bytes,
+        ..settings()
+    }))
+    .unwrap();
+    // 85% of the limit: two recordings go, and the third stays.
+    let mut kept = ids[2..].to_vec();
+    kept.sort();
+    assert_eq!(entries(&root.path().join("sessions")), kept);
+    let after = block_on(store.storage_status(None)).unwrap();
+    assert!((after.usage_bytes as f64) < max_total_bytes as f64 * 0.85);
+    block_on(store.close()).unwrap();
+}
+
+/// The size of finished recordings is remembered between quota checks, and still follows
+/// every recording that ends or is deleted.
+#[test]
+fn counts_finished_and_deleted_recordings_without_measuring_them_all_again() {
+    let root = temp_root();
+    let store = open(root.path(), settings());
+    let policy = PartPolicy {
+        max_part_bytes: 4 * 1024 * 1024,
+        max_parts: 2,
+    };
+    let record = |time: &str, bytes: usize| {
+        let id = store.begin_session(&input("local", "Local", "local", "local", time), policy);
+        let mut raw = vec![0u8; bytes];
+        muxus_store::ids::random_bytes(&mut raw);
+        assert!(store.append(&id, vec![event(1, time, 0, &raw, "")], policy));
+        id
+    };
+    let first = record("2026-01-01T10:00:00.000Z", 600_000);
+    store.finish_session(
+        &first,
+        SessionEndStatus::Completed,
+        "2026-01-01T10:00:00.000Z",
+    );
+    let measured = block_on(store.storage_status(None)).unwrap().usage_bytes;
+    assert!(measured > 600_000);
+
+    // A recording still being written counts as it grows; a quota check sees it at once.
+    let second = record("2026-01-02T10:00:00.000Z", 900_000);
+    block_on(store.update_settings(SessionHistorySettings {
+        max_total_bytes: measured + 400_000,
+        ..settings()
+    }))
+    .unwrap();
+    // The finished one went to make room; the active one is never evicted.
+    assert_eq!(entries(&root.path().join("sessions")), vec![second.clone()]);
+    store.finish_session(
+        &second,
+        SessionEndStatus::Completed,
+        "2026-01-02T10:00:00.000Z",
+    );
+    block_on(store.update_settings(settings())).unwrap();
+    let third = record("2026-01-03T10:00:00.000Z", 300_000);
+    store.finish_session(
+        &third,
+        SessionEndStatus::Completed,
+        "2026-01-03T10:00:00.000Z",
+    );
+    assert!(block_on(store.delete_session(&second)).unwrap());
+    let usage = block_on(store.storage_status(None)).unwrap().usage_bytes;
+    assert!(usage > 300_000 && usage < 900_000, "{usage}");
+    block_on(store.close()).unwrap();
+}
+
+#[test]
 fn never_evicts_an_active_session_and_reports_quota_suspension() {
     let root = temp_root();
     let store = open(root.path(), settings());

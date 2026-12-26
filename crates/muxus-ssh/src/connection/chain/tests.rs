@@ -470,6 +470,55 @@ fn applies_the_saved_jump_host_folder_defaults_not_its_config_block() {
 }
 
 #[test]
+fn dials_each_saved_host_with_its_own_algorithm_lists() {
+    let f = Fixture::new();
+    let mut hosts = saved_hosts();
+    hosts.get_mut("edge").unwrap().host_key_algorithms = Some("+ssh-dss".into());
+    let c = with_saved(
+        &f.doc(&lines(&[
+            "Host configured-jump",
+            "  KexAlgorithms +diffie-hellman-group1-sha1",
+        ])),
+        SshProfile {
+            profile_id: Some("app".into()),
+            use_config: Some(false),
+            kex_algorithms: Some("+diffie-hellman-group14-sha1".into()),
+            ciphers: Some("+aes128-cbc".into()),
+            proxy_jump: Some(vec![saved_host_hop("edge")]),
+            ..p("app.internal")
+        },
+        &hosts,
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        c.iter()
+            .map(|hop| (hop.spec.host.as_str(), hop.saved_host))
+            .collect::<Vec<_>>(),
+        vec![
+            ("configured-jump", false),
+            ("edge.example.com", true),
+            ("app.internal", true),
+        ]
+    );
+    assert_eq!(
+        c[0].resolved.kex_algorithms.as_deref(),
+        Some("+diffie-hellman-group1-sha1")
+    );
+    assert_eq!(c[1].resolved.kex_algorithms, None);
+    assert_eq!(
+        c[1].resolved.host_key_algorithms.as_deref(),
+        Some("+ssh-dss")
+    );
+    assert_eq!(
+        c[2].resolved.kex_algorithms.as_deref(),
+        Some("+diffie-hellman-group14-sha1")
+    );
+    assert_eq!(c[2].resolved.host_key_algorithms, None);
+    assert_eq!(c[2].resolved.ciphers.as_deref(), Some("+aes128-cbc"));
+}
+
+#[test]
 fn names_a_missing_saved_jump_host() {
     let f = Fixture::new();
     let err = with_saved(
@@ -532,6 +581,126 @@ fn expands_openssh_destination_tokens_at_dial_time() {
             }
         ),
         "proxy % real.internal alias 2222 deploy %x"
+    );
+}
+
+#[test]
+fn refuses_names_from_outside_the_users_configuration_that_a_shell_would_act_on_as_openssh_does() {
+    let outside = OutsideNames {
+        host: true,
+        user: true,
+    };
+    let tokens = |hostname: &'static str, original_host: &'static str, user: &'static str| {
+        ProxyCommandTokens {
+            hostname,
+            original_host,
+            port: 22,
+            user,
+        }
+    };
+    for unsafe_names in [
+        tokens("jump$(id>/tmp/pwned).corp.example", "alias", "deploy"),
+        tokens("real.internal", "alias;id", "deploy"),
+        tokens("real.internal", "alias", "`id`"),
+        tokens("real.internal", "alias", "deploy\\"),
+        tokens("-oProxyCommand=id", "alias", "deploy"),
+        tokens("a b", "alias", "deploy"),
+    ] {
+        let err =
+            expand_outside_proxy_command("nc %h %p %n %r", &unsafe_names, outside).unwrap_err();
+        assert!(
+            err.0.contains("cannot be passed to a ProxyCommand"),
+            "{err}"
+        );
+    }
+    // Only the names the command uses matter, and a user name may hold `$` and `\`.
+    assert_eq!(
+        expand_outside_proxy_command(
+            "nc %h %p",
+            &tokens("real.internal", "alias", "`id`"),
+            outside
+        )
+        .unwrap(),
+        "nc real.internal 22"
+    );
+    assert_eq!(
+        expand_outside_proxy_command(
+            "nc %h %p %r",
+            &tokens("real.internal", "alias", "CORP\\$tester"),
+            outside
+        )
+        .unwrap(),
+        "nc real.internal 22 CORP\\$tester"
+    );
+}
+
+#[test]
+fn passes_the_names_of_the_users_own_ssh_config_as_written_like_openssh() {
+    let f = Fixture::new();
+    let c = chain(
+        &f,
+        &lines(&[
+            "Host lab-pc-domain",
+            "  HostName 127.0.0.1",
+            "  Port 2201",
+            "  User CORP\\tester",
+            "  ProxyCommand /bin/sh -c 'exec /usr/bin/nc \"$1\" \"$2\"' proxy %h %p %r",
+        ]),
+        p("lab-pc-domain"),
+    );
+    assert_eq!(
+        checked_proxy_command(&c[0]).unwrap().as_deref(),
+        Some("/bin/sh -c 'exec /usr/bin/nc \"$1\" \"$2\"' proxy 127.0.0.1 2201 CORP\\tester")
+    );
+}
+
+#[test]
+fn checks_every_name_a_shared_list_brought_and_none_of_the_users_own_saved_hosts() {
+    let f = Fixture::new();
+    let doc = f.doc("Host *.corp.example\n  ProxyCommand nc -X 5 -x 127.0.0.1:9 %h %p");
+    let listed = |id: &str| (id == "from-list").then(|| "source-1".to_string());
+    let chain = |profile: SshProfile| {
+        build_chain(
+            &doc,
+            &profile,
+            ChainSources {
+                shared_source: Some(&listed),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    };
+    let saved = |id: &str, target: &str| SshProfile {
+        profile_id: Some(id.into()),
+        use_config: Some(false),
+        ..p(target)
+    };
+
+    let jump = chain(SshProfile {
+        proxy_jump: Some(vec!["jump$(id).corp.example".into()]),
+        ..saved("from-list", "node.lab")
+    });
+    assert!(
+        checked_proxy_command(&jump[0])
+            .unwrap_err()
+            .0
+            .contains("cannot be passed to a ProxyCommand")
+    );
+    let own = |id: &str| SshProfile {
+        proxy_command: Some("nc %h %p".into()),
+        ..saved(id, "odd$name")
+    };
+    assert_eq!(
+        checked_proxy_command(&chain(own("mine"))[0])
+            .unwrap()
+            .as_deref(),
+        Some("nc odd$name 22")
+    );
+    assert!(
+        checked_proxy_command(&chain(own("from-list"))[0])
+            .unwrap_err()
+            .0
+            .contains("cannot be passed to a ProxyCommand")
     );
 }
 

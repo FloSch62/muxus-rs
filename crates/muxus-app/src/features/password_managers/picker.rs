@@ -289,7 +289,7 @@ impl PasswordEntryPicker {
                 }
                 this.syncing = false;
                 match result {
-                    Ok(entries) => this.entries = Entries::Ready(entries),
+                    Ok(listed) => this.entries = Entries::Ready(listed.entries),
                     Err(error) => {
                         this.entries = Entries::Failed(if error.message.is_empty() {
                             "The entries could not be read.".to_owned()

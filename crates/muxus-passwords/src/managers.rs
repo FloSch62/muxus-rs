@@ -5,9 +5,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use async_trait::async_trait;
 use muxus_core::api::{
-    ExternalPasswordRef, PASSWORD_MANAGER_KINDS, PasswordManagerConfig, PasswordManagerEntry,
-    PasswordManagerInput, PasswordManagerKind, PasswordManagerSource, PasswordManagerState,
-    PasswordManagersResponse,
+    ExternalPasswordRef, PASSWORD_MANAGER_KINDS, PasswordManagerConfig,
+    PasswordManagerEntriesResponse, PasswordManagerEntry, PasswordManagerInput,
+    PasswordManagerKind, PasswordManagerSource, PasswordManagerState, PasswordManagersResponse,
 };
 use muxus_core::protocol::{
     AuthPromptField, AuthPromptInfo, AuthPromptPurpose, AuthPromptResponse,
@@ -45,8 +45,10 @@ pub struct StoredSource {
 pub trait SourceStore: Send + Sync {
     fn list(&self) -> Result<Vec<StoredSource>, String>;
     fn get(&self, id: &str) -> Result<Option<StoredSource>, String>;
+    /// `id` is the one a restored backup gives the manager; a new one gets its own.
     fn create(
         &self,
+        id: Option<&str>,
         kind: PasswordManagerKind,
         name: &str,
         config: &PasswordManagerConfig,
@@ -67,6 +69,9 @@ pub enum PasswordManagersError {
     Provider(#[from] PasswordManagerError),
     #[error("The password manager is no longer connected.")]
     SourceMissing,
+    /// A restore asked for an ID that a connected password manager already has.
+    #[error("That password manager is already connected.")]
+    SourceTaken,
     /// The database refused; the message is its own.
     #[error("{0}")]
     Store(String),
@@ -207,12 +212,22 @@ impl PasswordManagers {
         &self,
         input: &PasswordManagerInput,
     ) -> Result<PasswordManagerSource, PasswordManagersError> {
+        let id = input.id.as_deref().filter(|id| !id.is_empty());
+        if let Some(id) = id
+            && self
+                .store
+                .get(id)
+                .map_err(PasswordManagersError::Store)?
+                .is_some()
+        {
+            return Err(PasswordManagersError::SourceTaken);
+        }
         let config = input.config.cleaned();
         let name =
             trimmed(input.name.as_deref()).unwrap_or_else(|| default_name(input.kind, &config));
         let row = self
             .store
-            .create(input.kind, &name, &config)
+            .create(id, input.kind, &name, &config)
             .map_err(PasswordManagersError::Store)?;
         Ok(self.describe(row, input.kind).await)
     }
@@ -276,11 +291,35 @@ impl PasswordManagers {
         id: &str,
         sync: bool,
     ) -> Result<Vec<PasswordManagerEntry>, PasswordManagersError> {
+        Ok(self.entries_response(id, sync).await?.entries)
+    }
+
+    /// [`Self::entries`] with each part of the manager that had to be left out, such as
+    /// one vault of several, named in `warnings`.
+    pub async fn entries_response(
+        &self,
+        id: &str,
+        sync: bool,
+    ) -> Result<PasswordManagerEntriesResponse, PasswordManagersError> {
         let (_, _, provider) = self.require(id)?;
         if sync {
             provider.sync().await?;
         }
-        Ok(provider.entries().await?)
+        let warnings = Mutex::new(Vec::new());
+        let warn = |message: String| {
+            warnings
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(message);
+        };
+        let entries = provider.entries_naming_unread(&warn).await?;
+        let warnings = warnings
+            .into_inner()
+            .unwrap_or_else(PoisonError::into_inner);
+        Ok(PasswordManagerEntriesResponse {
+            entries,
+            warnings: (!warnings.is_empty()).then_some(warnings),
+        })
     }
 
     /// The entry's password, or why it cannot be read.

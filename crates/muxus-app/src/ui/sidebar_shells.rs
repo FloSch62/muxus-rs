@@ -337,6 +337,9 @@ mod tests {
             name: name.into(),
             is_default: false,
             icon: None,
+            kept: None,
+            running: None,
+            sessions: None,
         }
     }
 

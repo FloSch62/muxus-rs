@@ -36,7 +36,9 @@ impl Backend {
     pub async fn app_info(&self) -> ApiResult<AppInfo> {
         let shared = self.shared.clone();
         self.blocking(move |_| {
-            let environment = shared.local_environment();
+            // Asked before anything in the window runs: answered without waiting for a login
+            // shell that is still being read.
+            let environment = shared.local_environment_at_once();
             let ssh_algorithms: BTreeMap<String, Vec<String>> =
                 muxus_ssh::algorithms::supported_algorithms()
                     .into_iter()

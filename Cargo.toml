@@ -19,6 +19,7 @@ muxus-store = { path = "crates/muxus-store" }
 muxus-ssh = { path = "crates/muxus-ssh" }
 muxus-local = { path = "crates/muxus-local" }
 muxus-telnet = { path = "crates/muxus-telnet" }
+muxus-tmux = { path = "crates/muxus-tmux" }
 muxus-serial = { path = "crates/muxus-serial" }
 muxus-rex = { path = "crates/muxus-rex" }
 muxus-rdp = { path = "crates/muxus-rdp" }
@@ -40,10 +41,17 @@ unsafe_op_in_unsafe_fn = "deny"
 dbg_macro = "warn"
 todo = "warn"
 
+# Dev builds carry no debug info: a panic still names its file and line, and a backtrace still
+# names every function (the symbol table stays), only the callers' line numbers are gone. With
+# line tables the `muxus` binary was 491 MB instead of 413, and so was everything else that
+# links the app; build times are the same. For a debugger or full backtraces, once:
+# `CARGO_PROFILE_DEV_DEBUG=line-tables-only cargo run` (or `=full`).
+#
+# Measured and not taken (the numbers are in the commit that wrote this): dependencies at
+# opt-level 1 (binary 300 MB, but a first build of 210 s instead of 112), incremental = false
+# (target directory a quarter smaller, but 25 s instead of 12 to rebuild after an edit),
+# split-debuginfo and fewer codegen units (no gain).
 [profile.dev]
-debug = "line-tables-only"
-
-[profile.dev.package."*"]
 debug = false
 
 [profile.release]

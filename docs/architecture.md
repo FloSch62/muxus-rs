@@ -34,7 +34,7 @@ A crate may depend only on crates in lower layers. `cargo xtask layering` enforc
 |---|---|---|
 | L0 | `muxus-core` | `shared/src` |
 | L1 | `muxus-store` | `server/src/persistence`, `server/src/security` (secret storage), settings/prefs |
-| L2 | `muxus-ssh`, `muxus-local`, `muxus-telnet`, `muxus-serial`, `muxus-rex`, `muxus-rdp`, `muxus-vnc`, `muxus-mgmt`, `muxus-import`, `muxus-passwords`, `muxus-term`, `muxus-os` | `server/src/{ssh,forwards,x11,local,telnet,serial,rex,remote-desktop,management,password-managers}`, client import modules, `client/src/terminal`; `muxus-os`: the Windows/macOS calls Node and Electron made (`os.cpus()`, `app.setJumpList`) |
+| L2 | `muxus-ssh`, `muxus-local`, `muxus-telnet`, `muxus-serial`, `muxus-rex`, `muxus-tmux`, `muxus-rdp`, `muxus-vnc`, `muxus-mgmt`, `muxus-import`, `muxus-passwords`, `muxus-term`, `muxus-os` | `server/src/{ssh,forwards,x11,local,telnet,serial,rex,tmux,remote-desktop,management,password-managers}`, client import modules, `client/src/terminal`; `muxus-os`: the Windows/macOS calls Node and Electron made (`os.cpus()`, `app.setJumpList`) |
 | L3 | `muxus-session` | `server/src/{ws,routes,session-logging,login-sequence,diagnostics,stats}` |
 | L4 | `muxus-ui` | `client/src/theme.ts`, the shared MUI look |
 | L5 | `muxus-term-view`, `muxus-webview` | `client/src/components/TerminalViewImpl.tsx` and its addons; `electron/src/web-windows.ts` |
@@ -99,13 +99,38 @@ active tab is not bolded.
 ```bash
 cargo run                       # the app (default member: muxus-app)
 cargo run -p muxus-app --features webview  # with web page windows (needs libwebkit2gtk-4.1-dev)
-cargo test -p muxus-ssh         # one crate
-cargo xtask ci                  # fmt, clippy, tests, layering, style
+cargo test -p muxus-ssh --lib --tests          # one crate: its unit tests and tests/it
+cargo test -p muxus-store --test it vault::    # one module of a crate's integration tests
+cargo run -p muxus-app --example scenes -- settings   # a feature on demo data (screenshots)
+cargo xtask ci                  # fmt, clippy, tests, layering, style, targets
 ```
 
 The Linux packages build with `--features webview`, and Windows builds always have it (WebView2 comes
 with Windows); without it saved web pages open in the system
 browser, lab topologies are drawn natively, and nothing needs WebKitGTK.
+
+### Keeping builds small
+
+An unoptimized `muxus` is about 410 MB, and so is every other binary that links the app; the
+dependencies take 5 GB of a target directory before anything of ours is built. So:
+
+- A crate has one integration test binary, `tests/it/main.rs`, with the test files as its
+  modules, and one example binary with the features as its modules (`scenes` in `muxus-app`,
+  `ui_scenes` in `muxus-ui`; the first argument picks the feature). `cargo xtask targets`
+  fails when a crate grows a second one.
+- Ask for tests by kind, `--lib --tests`. A plain `cargo test` also links the examples.
+- Builds that run side by side go through `hack/cargo-gate.sh <cargo arguments>`: three at
+  once on the machine, each with a third of the cores. Every checkout keeps its one `target`
+  directory; do not give builds their own with `CARGO_TARGET_DIR`.
+- Cargo never removes what it built before, so the directory grows with every renamed target
+  and every dependency or toolchain update. `cargo clean --workspace` removes what was built
+  from this workspace's crates (their binaries and incremental data, the bulk of it) and
+  keeps the dependencies: the next build takes about a minute. The dependencies' own builds
+  lie under `target/debug/build/<package>/<hash>`, one folder per version, feature set and
+  profile, with nothing that says which are still in use: after a round of dependency
+  updates, `cargo clean` and one full build is the way to drop the old ones.
+- Dev builds carry no debug info (`[profile.dev]` in `Cargo.toml` says why and what was
+  measured). For a debugger: `CARGO_PROFILE_DEV_DEBUG=full cargo build`.
 
 ## Checking Windows and macOS code from Linux
 
@@ -115,6 +140,3 @@ compiles the platform modules of the other crates on their own. Crates that buil
 ring, aws-lc, libz, tree-sitter, GPUI's shaders) cannot be checked that way, so new Windows or macOS
 code goes into a checkable crate (`muxus-os` holds what has no better home) or into a module the
 harness includes. It proves the code compiles, not that it works: none of it runs here.
-
-`.cargo/config.toml` caps build jobs. Use `CARGO_TARGET_DIR` to give independent builds their own
-target directory.

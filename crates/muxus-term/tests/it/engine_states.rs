@@ -2,7 +2,7 @@
 //! the engine with each other and with xterm.js (`hack/term-oracle.mjs`):
 //!
 //! ```text
-//! MUXUS_TERM_STATES=/tmp/states/engine.txt cargo test -p muxus-term --test engine_states -- --ignored
+//! MUXUS_TERM_STATES=/tmp/states/engine.txt cargo test -p muxus-term --test it engine_states:: -- --ignored
 //! node hack/term-oracle.mjs /tmp/states
 //! ```
 //!
@@ -11,7 +11,7 @@
 //! `throughput` stream and two resizes: diff the files of two engine versions. `engine.txt.grid`
 //! is the text grid alone and `engine.txt.corpus` the streams, both for the oracle.
 
-#[path = "../examples/throughput/streams.rs"]
+#[path = "../../examples/throughput/streams.rs"]
 mod streams;
 
 use std::fmt::Write as _;

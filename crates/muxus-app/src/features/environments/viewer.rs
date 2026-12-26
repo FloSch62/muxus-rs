@@ -286,6 +286,7 @@ mod tests {
                 node("client", "linux", "running", Some("172.20.20.3")),
                 node("old", "nokia_srlinux", "exited", Some("172.20.20.4")),
             ],
+            helpers: None,
         }
     }
 

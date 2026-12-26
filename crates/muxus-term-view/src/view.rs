@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui_kit::{
-    App, AppContext, Bounds, ClipboardItem, Context, CursorStyle, DispatchPhase,
+    App, AppContext, Bounds, ClipboardEntry, ClipboardItem, Context, CursorStyle, DispatchPhase,
     ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable,
     InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, ParentElement, Pixels, Point, Render, RenderImage, ScrollDelta, ScrollEvent,
@@ -18,27 +18,31 @@ use muxus_core::input_modes::{keyboard_input_data, local_echo_text};
 use muxus_core::stream::{TerminalSize, TransportChannels, TransportEvent, TransportInput};
 use muxus_term::buffer::TextBuffer;
 use muxus_term::color::{Rgba, parse_css_color};
+use muxus_term::find::{
+    self, CURRENT_MATCH_BACKGROUND, CURRENT_MATCH_OVERVIEW_RULER, Find, FindOptions, FindTerminal,
+    MATCH_BACKGROUND, MATCH_OVERVIEW_RULER, MAX_FIND_MATCHES, can_search_for,
+};
 use muxus_term::fit::{
     FontMetrics, cell_metrics, chromium_font_height, fit_grid, should_fit_terminal,
 };
 use muxus_term::font_catalog::terminal_font_stack;
 use muxus_term::keyboard::{KeyAction, KeyEncodeContext, key_down};
 use muxus_term::keywords::{KeywordDecoration, keyword_decorations};
+use muxus_term::links::{ActionWords, LinkActivation, action_links_at};
 use muxus_term::links::{
     BufferLink, LinkClick, LinkTarget, alt_click_moves_cursor, link_activation_for_platform,
-    link_activation_matches, link_at,
+    link_activation_matches, link_at, terminal_file_target, terminal_link_hint, web_link_target,
 };
+use muxus_term::mac_option_key::{HeldOptionKeys, option_is_meta};
+use muxus_term::middle_click::{TerminalMiddleClick, terminal_middle_click};
 use muxus_term::mouse::{
     MouseAction, MouseButton as ReportButton, MouseReport, MouseReporter, protocol_active,
 };
 use muxus_term::move_to_cell::{MoveToCell, move_to_cell_sequence};
 use muxus_term::paste::{flag_paste_characters, requires_paste_confirmation, terminal_paste_data};
 use muxus_term::right_click::{
-    RightClickIntent, right_click_selects_word, terminal_right_click_intent,
-};
-use muxus_term::search::{
-    ACTIVE_MATCH_BACKGROUND, ACTIVE_MATCH_OVERVIEW_RULER, MATCH_BACKGROUND, MATCH_OVERVIEW_RULER,
-    SearchOptions, SearchResult, TerminalSearch,
+    RightClickContext, RightClickIntent, right_click_owned_by_program, right_click_selects_word,
+    right_click_taken_from_program, terminal_right_click_intent,
 };
 use muxus_term::selection::{BufferPoint, Selection, SelectionMode};
 use muxus_term::shell_integration::ERROR_MARK_COLOR;
@@ -63,21 +67,19 @@ const TOGGLE_WEIGHT: f32 = 550.0;
 use crate::keys::keyboard_event;
 use crate::paint::{
     CellSize, FontSet, Frame, FrameCursor, FrameImage, FramePreedit, ImageLayer, PaintCell,
-    RulerLane, RulerMark, Scrollbar, hsla, inner_padding, paint_frame, scrollbar_width,
+    RulerLane, RulerMark, Scrollbar, hsla, padding, paint_frame, scrollbar_width,
 };
 use crate::scrollbar::{
     MINIMUM_SLIDER_SIZE, POINTER_DRAG_RESET_DISTANCE, ScrollbarState, line_for_position,
 };
 use crate::{
-    ClearScrollback, CloseFind, Copy, Find, FindNext, FindPrevious, Paste, ScrollPageDown,
-    ScrollPageUp, ScrollToBottom, ScrollToTop, SelectAll, TerminalSettings, TerminalViewEvent,
-    ZoomIn, ZoomOut, ZoomReset,
+    ClearScrollback, CloseFind, Copy, Find as FindAction, FindNewer, FindOlder, Paste,
+    ScrollPageDown, ScrollPageUp, ScrollToBottom, ScrollToTop, SelectAll, TerminalSettings,
+    TerminalViewEvent, ZoomIn, ZoomOut, ZoomReset,
 };
 
 const MIN_FONT_SIZE: f32 = 6.0;
 const MAX_FONT_SIZE: f32 = 40.0;
-/// The terminal container's border width (`border: 1` on the client's Box).
-const CONTAINER_BORDER: f32 = 1.0;
 /// Quiet period a size has to hold before the terminal refits.
 const RESIZE_SETTLE: Duration = Duration::from_millis(90);
 /// xterm's cursor blink: half a second on, half off.
@@ -90,6 +92,9 @@ const OUTPUT_BATCH: usize = 64;
 /// An Alt+click moves the cursor only when released this soon (xterm's
 /// `ALT_CLICK_MOVE_CURSOR_TIME`).
 const ALT_CLICK_MOVE_CURSOR_TIME: Duration = Duration::from_millis(500);
+
+/// Finds the words of a line that act when clicked.
+pub type LineActions = Rc<dyn Fn(&str) -> Vec<ActionWords>>;
 
 /// A slider drag in progress: where it was grabbed and the scrollbar as it was then.
 #[derive(Clone, Copy, Debug)]
@@ -110,7 +115,8 @@ struct RowsKey {
     alt: bool,
     colors: EffectiveColors,
     selection: Option<Selection>,
-    search: Option<(String, SearchOptions, isize, usize)>,
+    /// Counts what Find did, while it is open.
+    find: Option<u64>,
     hovered: Option<BufferLink>,
     focused: bool,
     /// The blink phase, only when a cell blinks.
@@ -158,13 +164,27 @@ pub struct TerminalView {
     /// The tab is the one shown in the focused pane (`active` in the client).
     active: bool,
     lines_trimmed: u64,
-    search: TerminalSearch,
+    find: Find,
+    /// Bumped whenever Find marked or moved, for the rows cache.
+    find_version: u64,
+    /// Bumped with every output while Find is open; the matches are marked again once it rests.
+    find_output: u64,
+    find_task: Option<Task<()>>,
     search_term: String,
-    search_options: SearchOptions,
+    search_options: FindOptions,
     search_open: bool,
     search_input: Option<Entity<InputState>>,
     _search_subscription: Option<gpui_kit::Subscription>,
     hovered_link: Option<BufferLink>,
+    /// What hovering the link says: the gesture that opens it, or where an OSC 8 link leads.
+    link_hint: Option<SharedString>,
+    /// A press on a link was kept from the program that reads the mouse; its release opens it.
+    link_press: bool,
+    /// Finds the words of the line above the cursor that act when clicked
+    /// ([`Self::set_line_actions`]).
+    line_actions: Option<LineActions>,
+    /// The middle button went down here and was not the program's.
+    middle_press: bool,
     mouse: MouseReporter,
     reporting_button: Option<ReportButton>,
     blink_started: Instant,
@@ -324,13 +344,20 @@ impl TerminalView {
             slider_hovered: false,
             active: true,
             lines_trimmed: 0,
-            search: TerminalSearch::new(),
+            find: Find::new(),
+            find_version: 0,
+            find_output: 0,
+            find_task: None,
             search_term: String::new(),
-            search_options: SearchOptions::default(),
+            search_options: FindOptions::default(),
             search_open: false,
             search_input: None,
             _search_subscription: None,
             hovered_link: None,
+            link_hint: None,
+            link_press: false,
+            line_actions: None,
+            middle_press: false,
             mouse: MouseReporter::default(),
             reporting_button: None,
             blink_started: Instant::now(),
@@ -376,9 +403,7 @@ impl TerminalView {
         // The scrollback size is live too (xterm trims the oldest lines when it shrinks).
         self.emulator.set_scrollback_limit(settings.scrollback);
         self.sync_trimmed_lines();
-        if self.search_open && !self.search_term.is_empty() {
-            self.search.refresh(&self.emulator);
-        }
+        self.find_after_output(cx);
         self.settings = settings;
         self.settings_version += 1;
         self.metrics_key = None;
@@ -601,11 +626,12 @@ impl TerminalView {
                             let options = view.search_options;
                             view.set_search(&term, options, cx);
                         }
+                        // Enter goes up from the newest match, Shift+Enter back down.
                         InputEvent::PressEnter { shift, .. } => {
                             if *shift {
-                                view.find_previous(cx);
+                                view.find_newer(cx);
                             } else {
-                                view.find_next(cx);
+                                view.find_older(cx);
                             }
                         }
                         _ => {}
@@ -615,7 +641,13 @@ impl TerminalView {
                 input
             }
         };
-        input.update(cx, |input, cx| input.focus(window, cx));
+        // Asked for again while it is open, Find takes the keyboard back. A new word replaces
+        // the last one.
+        input.update(cx, |input, cx| {
+            input.focus(window, cx);
+            input.select_all(window, cx);
+        });
+        self.apply_search(cx);
         cx.emit(TerminalViewEvent::SearchOpened);
         cx.notify();
     }
@@ -624,7 +656,7 @@ impl TerminalView {
     pub fn set_search_query(
         &mut self,
         query: &str,
-        options: SearchOptions,
+        options: FindOptions,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -636,17 +668,18 @@ impl TerminalView {
         self.set_search(query, options, cx);
     }
 
-    /// Close the search box; the highlights go and the terminal takes the focus back.
+    /// Close the search box; the marks go and the terminal takes the focus back. Find remembers
+    /// the match it was on, for the next search to go on from.
     pub fn close_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.search_open = false;
-        self.search.clear();
+        self.apply_search(cx);
         window.focus(&self.focus, cx);
         cx.notify();
     }
 
     fn toggle_search_option(
         &mut self,
-        toggle: impl FnOnce(&mut SearchOptions),
+        toggle: impl FnOnce(&mut FindOptions),
         cx: &mut Context<Self>,
     ) {
         let mut options = self.search_options;
@@ -659,51 +692,115 @@ impl TerminalView {
         self.search_open
     }
 
-    /// Update the query as the user types: the match grows in place (xterm's incremental find).
-    pub fn set_search(&mut self, term: &str, options: SearchOptions, cx: &mut Context<Self>) {
+    /// Update the query as the user types. A word that goes on from the last one is looked for
+    /// from the current match on; any other starts at the newest match.
+    pub fn set_search(&mut self, term: &str, options: FindOptions, cx: &mut Context<Self>) {
         self.search_term = term.to_string();
         self.search_options = options;
-        if term.is_empty() {
-            self.search.clear();
-            cx.notify();
-            return;
-        }
-        let selection = self.selection_range();
-        let result = self
-            .search
-            .find_next(&self.emulator, term, &options, selection);
-        self.select_result(result, cx);
+        self.apply_search(cx);
     }
 
-    /// Next match (Enter in the search box).
-    pub fn find_next(&mut self, cx: &mut Context<Self>) {
+    /// Whether the field holds something to search for. A pattern may not be finished yet.
+    fn can_search(&self) -> bool {
+        can_search_for(&self.search_term, self.search_options.regex)
+    }
+
+    /// Search for what the field says now, or take the marks away (the client's effect on
+    /// `searchOpen`, the query and the options).
+    fn apply_search(&mut self, cx: &mut Context<Self>) {
+        let searching = self.search_open && self.can_search();
         let (term, options) = (self.search_term.clone(), self.search_options);
-        if term.is_empty() {
-            return;
-        }
-        let selection = self.selection_range();
-        let result = self
-            .search
-            .find_next(&self.emulator, &term, &options, selection);
-        self.select_result(result, cx);
+        self.with_find(cx, |find, terminal| {
+            if searching {
+                find.start(terminal, &term, options);
+            } else {
+                find.clear(terminal);
+            }
+        });
     }
 
-    /// Previous match (Shift+Enter).
-    pub fn find_previous(&mut self, cx: &mut Context<Self>) {
-        let (term, options) = (self.search_term.clone(), self.search_options);
-        if term.is_empty() {
-            return;
-        }
-        let selection = self.selection_range();
-        let result = self
-            .search
-            .find_previous(&self.emulator, &term, &options, selection);
-        self.select_result(result, cx);
+    /// Run Find on this terminal and its selection, and paint what it did.
+    fn with_find(
+        &mut self,
+        cx: &mut Context<Self>,
+        run: impl FnOnce(&mut Find, &mut FindTerminal),
+    ) {
+        let mut terminal = FindTerminal {
+            emulator: &mut self.emulator,
+            selection: &mut self.selection,
+        };
+        run(&mut self.find, &mut terminal);
+        self.find_version += 1;
+        cx.notify();
     }
 
-    /// `(active index, match count)` for the "3/12" label; index -1 when nothing is selected.
-    pub fn search_result_index(&self) -> (isize, usize) {
-        self.search.result_index()
+    /// The match above the current one (Enter in the search box). After the oldest comes the
+    /// newest.
+    pub fn find_older(&mut self, cx: &mut Context<Self>) {
+        if self.search_open && self.can_search() {
+            self.with_find(cx, |find, terminal| find.older(terminal));
+        }
+    }
+
+    /// The match below the current one (Shift+Enter). After the newest comes the oldest.
+    pub fn find_newer(&mut self, cx: &mut Context<Self>) {
+        if self.search_open && self.can_search() {
+            self.with_find(cx, |find, terminal| find.newer(terminal));
+        }
+    }
+
+    /// Which of the counted matches is the current one, and how many are counted.
+    pub fn search_result(&self) -> find::FindResult {
+        self.find.result()
+    }
+
+    /// Whether the selection is the match Find is on, which it selected itself.
+    pub fn find_selected(&mut self) -> bool {
+        let terminal = FindTerminal {
+            emulator: &mut self.emulator,
+            selection: &mut self.selection,
+        };
+        self.find.selected(&terminal)
+    }
+
+    /// Drop the selection; one that Find made stays for the next search to go on from
+    /// (`clearSelection` of the client's terminal handle).
+    pub fn clear_selection_unless_found(&mut self, cx: &mut Context<Self>) {
+        if !self.find_selected() {
+            self.clear_selection(cx);
+        }
+    }
+
+    /// Output arrived or lines were trimmed: while Find is open, its matches are marked again
+    /// once the output has rested. One timer follows a flood instead of one per chunk, so the
+    /// marks come between one and two rests after the last output.
+    fn find_after_output(&mut self, cx: &mut Context<Self>) {
+        if !self.find.on_output() {
+            return;
+        }
+        self.find_output += 1;
+        if self.find_task.is_some() {
+            return;
+        }
+        self.find_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                let Ok(seen) = this.update(cx, |view, _| view.find_output) else {
+                    return;
+                };
+                cx.background_executor().timer(find::SETTLE).await;
+                let settled = this.update(cx, |view, cx| {
+                    if view.find_output != seen {
+                        return false;
+                    }
+                    view.find_task = None;
+                    view.with_find(cx, |find, terminal| find.after_output(terminal));
+                    true
+                });
+                if !matches!(settled, Ok(false)) {
+                    return;
+                }
+            }
+        }));
     }
 
     pub fn focus_handle(&self) -> &FocusHandle {
@@ -752,9 +849,7 @@ impl TerminalView {
             }
         }
         self.sync_trimmed_lines();
-        if self.search_open && !self.search_term.is_empty() {
-            self.search.refresh(&self.emulator);
-        }
+        self.find_after_output(cx);
         self.restart_blink();
     }
 
@@ -886,8 +981,10 @@ impl TerminalView {
             // The lines moved under the selection (the scrollback reflows with the width);
             // xterm clears it when the rows change.
             self.selection = None;
-            if self.search_open && !self.search_term.is_empty() {
-                self.search.refresh(&self.emulator);
+            // The matches are on other rows now: mark them where they are, and stay on the
+            // current one.
+            if self.find.on_resize() {
+                self.with_find(cx, |find, terminal| find.after_output(terminal));
             }
         }
         if size != self.size {
@@ -911,7 +1008,7 @@ impl TerminalView {
     /// nothing animates.
     fn next_tick_delay(&self) -> Option<Duration> {
         let mut next: Option<Duration> = None;
-        if self.focused && self.cursor_blink() {
+        if self.blink_animates() {
             let elapsed = self.blink_started.elapsed().as_millis();
             let period = BLINK_INTERVAL.as_millis();
             let left = period - elapsed % period;
@@ -963,6 +1060,26 @@ impl TerminalView {
         if changed {
             cx.notify();
         }
+    }
+
+    /// Whether a blink phase would change what is painted: a focused terminal whose cursor
+    /// blinks and is shown, or one with blinking text. A hidden cursor, one scrolled out of
+    /// view and an ended session leave the timer off, so an idle terminal draws no frames.
+    fn blink_animates(&self) -> bool {
+        if !(self.focused && self.cursor_blink()) {
+            return false;
+        }
+        let cursor = self.emulator.cursor();
+        let top = self.emulator.viewport_top();
+        let shown = cursor.visible
+            && !self.closed
+            && cursor.line >= top
+            && cursor.line < top + self.emulator.rows();
+        shown
+            || self
+                .rows_cache
+                .as_ref()
+                .is_some_and(|cache| cache.has_blink)
     }
 
     fn cursor_blink(&self) -> bool {
@@ -1019,33 +1136,6 @@ impl TerminalView {
 
     // ---- selection and search ----------------------------------------------------------
 
-    fn selection_range(&self) -> Option<(BufferPoint, BufferPoint)> {
-        self.selection
-            .as_ref()
-            .and_then(|s| s.range(&self.emulator))
-    }
-
-    fn select_result(&mut self, result: Option<SearchResult>, cx: &mut Context<Self>) {
-        if let Some(result) = result {
-            let cols = self.emulator.cols();
-            let (start, end) = result.range(cols);
-            let mut selection = Selection::begin(&self.emulator, SelectionMode::Normal, start)
-                .expect("normal selection");
-            selection.extend(&self.emulator, end);
-            self.selection = Some(selection);
-            // Bring the match into view, centred, when it is outside the viewport.
-            let top = self.emulator.viewport_top();
-            let rows = self.emulator.rows();
-            if result.row < top || result.row >= top + rows {
-                self.emulator
-                    .scroll_to_line(result.row.saturating_sub(rows / 2));
-            }
-        } else {
-            self.selection = None;
-        }
-        cx.notify();
-    }
-
     fn copy_selection(&mut self, cx: &mut Context<Self>) -> bool {
         let text = self.selection_text();
         if text.is_empty() {
@@ -1061,6 +1151,13 @@ impl TerminalView {
     /// pastes them itself, unpaced, as xterm does.
     pub fn set_app_pastes(&mut self, on: bool) {
         self.app_pastes = on;
+    }
+
+    /// Leave what programs ask of the terminal unanswered: the server that keeps this
+    /// terminal has answered already (see `Emulator::set_replies_muted`). Keys, pastes and
+    /// clicks are sent as ever.
+    pub fn set_replies_muted(&mut self, muted: bool) {
+        self.emulator.set_replies_muted(muted);
     }
 
     fn paste_clipboard(&mut self, cx: &mut Context<Self>) {
@@ -1101,8 +1198,8 @@ impl TerminalView {
     fn grid_origin(&self) -> Option<Point<Pixels>> {
         let bounds = self.layout.get().bounds?;
         Some(point(
-            bounds.origin.x + layout_px(inner_padding()),
-            bounds.origin.y + layout_px(inner_padding()),
+            bounds.origin.x + layout_px(padding().left),
+            bounds.origin.y + layout_px(padding().top),
         ))
     }
 
@@ -1132,9 +1229,9 @@ impl TerminalView {
     /// the rows.
     fn scrollbar_offset(&self, position: Point<Pixels>) -> Option<f32> {
         let bounds = self.layout.get().bounds?;
-        let right = f32::from(bounds.origin.x + bounds.size.width) - inner_padding();
+        let right = f32::from(bounds.origin.x + bounds.size.width) - padding().right;
         let left = right - scrollbar_width();
-        let top = f32::from(bounds.origin.y) + inner_padding();
+        let top = f32::from(bounds.origin.y) + padding().top;
         let (visible, _, _) = self.scroll_dimensions();
         let (x, y) = (f32::from(position.x), f32::from(position.y));
         (x >= left && x < right && y >= top && y < top + visible).then_some(y - top)
@@ -1254,9 +1351,30 @@ impl TerminalView {
         ))
     }
 
-    fn mouse_reporting(&self, shift: bool) -> bool {
-        // Shift forces a selection while a program reads the mouse.
-        protocol_active(self.emulator.mouse_protocol()) && !shift
+    /// Whether a program that reads the mouse gets this click or movement (`programOwnsClick`):
+    /// it does unless the modifier that keeps the pointer for the terminal's own selection is
+    /// held, which is Shift on Windows and Linux.
+    fn mouse_reporting(&self, modifiers: &gpui_kit::Modifiers) -> bool {
+        right_click_owned_by_program(RightClickContext {
+            mouse_tracking: protocol_active(self.emulator.mouse_protocol()),
+            shift: modifiers.shift,
+            alt: modifiers.alt,
+            is_mac: self.settings.is_mac,
+            // xterm's `macOptionClickForcesSelection`, which Muxus leaves off.
+            mac_option_click_forces_selection: false,
+        })
+    }
+
+    /// The clipboard holds a picture and no text, so a program that pastes on a right click
+    /// would find nothing in it.
+    fn clipboard_holds_only_image(cx: &App) -> bool {
+        cx.read_from_clipboard().is_some_and(|item| {
+            item.text().is_none_or(|text| text.is_empty())
+                && item
+                    .entries()
+                    .iter()
+                    .any(|entry| matches!(entry, ClipboardEntry::Image(_)))
+        })
     }
 
     fn report_mouse(
@@ -1309,11 +1427,38 @@ impl TerminalView {
         }
     }
 
-    /// The link under a cell: web and file links, then OSC 8 hyperlinks.
-    fn link_under(&self, point: BufferPoint) -> Option<BufferLink> {
-        if let Some(link) = link_at(&self.emulator, point, self.settings.file_links) {
-            return Some(link);
+    /// The link under a cell, and what hovering it says: an OSC 8 hyperlink first, as xterm
+    /// asks its own link provider first, then web and file links.
+    fn link_under(&self, point: BufferPoint) -> Option<(BufferLink, Option<SharedString>)> {
+        // The last line of an ended session is always the one above the cursor.
+        if let Some(words) = &self.line_actions
+            && let Some(prompt) = self.emulator.cursor().line.checked_sub(1)
+            && let Some((link, hint)) =
+                action_links_at(&self.emulator, prompt, point.line, |text| words(text))
+                    .into_iter()
+                    .find(|(link, _)| link.contains(point))
+        {
+            return Some((link, Some(hint.into())));
         }
+        if let Some(link) = self.hyperlink_under(point) {
+            // An OSC 8 label can be unrelated to its destination: the hint is the real target.
+            let hint = SharedString::from(link.text.clone());
+            return Some((link, Some(hint)));
+        }
+        let mouse_tracking = protocol_active(self.emulator.mouse_protocol());
+        let link = link_at(
+            &self.emulator,
+            point,
+            self.settings.file_links,
+            mouse_tracking,
+        )?;
+        let hint = terminal_link_hint(self.settings.link_activation, self.settings.is_mac);
+        Some((link, hint.map(SharedString::from)))
+    }
+
+    /// An OSC 8 hyperlink under a cell. It leads to a file when its target names one this
+    /// session's editor could open, and to the web otherwise.
+    fn hyperlink_under(&self, point: BufferPoint) -> Option<BufferLink> {
         let cells = self.emulator.styled_line(point.line)?;
         let id = cells.get(point.col)?.hyperlink?;
         let url = self.emulator.hyperlink_url(id)?;
@@ -1325,11 +1470,83 @@ impl TerminalView {
             .take_while(|c| cells[*c].hyperlink == Some(id))
             .last()?;
         Some(BufferLink {
-            target: LinkTarget::Web(url.clone()),
+            target: match terminal_file_target(&url) {
+                Some(file) => LinkTarget::File(file),
+                None => LinkTarget::Web(url.clone()),
+            },
             start: BufferPoint::new(point.line, start),
             end: BufferPoint::new(point.line, end),
             text: url,
         })
+    }
+
+    /// Whether the click is the gesture that opens the link (`terminalLinkActivationMatches`):
+    /// the one of the preference, and a plain click for words that act.
+    fn link_gesture(
+        &self,
+        link: &BufferLink,
+        button: MouseButton,
+        modifiers: &gpui_kit::Modifiers,
+    ) -> bool {
+        let activation = match link.target {
+            LinkTarget::Action(_) => LinkActivation::Direct,
+            _ => link_activation_for_platform(self.settings.link_activation, self.settings.is_mac),
+        };
+        link_activation_matches(Self::link_click(button, modifiers), activation)
+    }
+
+    /// Whether the link can be opened here: a web address, a file where this session's files
+    /// can be opened, or words that act.
+    fn link_opens(&self, link: &BufferLink) -> bool {
+        match &link.target {
+            LinkTarget::Web(url) => web_link_target(url).is_some(),
+            LinkTarget::File(_) => self.settings.file_links,
+            LinkTarget::Action(_) => true,
+        }
+    }
+
+    /// Make words of the line above the cursor do something with a plain click
+    /// ([`TerminalViewEvent::LineAction`]), as the last line of an ended session offers what its
+    /// keys do. `words` finds them in that line's text; the older lines further up stay text.
+    pub fn set_line_actions(&mut self, words: Option<LineActions>, cx: &mut Context<Self>) {
+        self.line_actions = words;
+        self.hovered_link = None;
+        self.link_hint = None;
+        cx.notify();
+    }
+
+    /// Open the link under the pointer when the click is the gesture for it.
+    fn activate_link(
+        &mut self,
+        position: Point<Pixels>,
+        button: MouseButton,
+        modifiers: &gpui_kit::Modifiers,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((link, _)) = self
+            .buffer_point(position, false)
+            .and_then(|point| self.link_under(point))
+        else {
+            return;
+        };
+        if !self.link_gesture(&link, button, modifiers) || !self.link_opens(&link) {
+            return;
+        }
+        match link.target {
+            // A drag that ends on the words has selected text.
+            LinkTarget::Action(_) if self.has_selection() => {}
+            LinkTarget::Action(action) => cx.emit(TerminalViewEvent::LineAction(action)),
+            LinkTarget::Web(url) => {
+                if let Some(url) = web_link_target(&url) {
+                    self.selection = None;
+                    cx.emit(TerminalViewEvent::OpenUrl(url));
+                }
+            }
+            LinkTarget::File(file) => cx.emit(TerminalViewEvent::OpenFile {
+                path: file.path,
+                position: file.position,
+            }),
+        }
     }
 
     fn on_mouse_down(
@@ -1343,20 +1560,37 @@ impl TerminalView {
         if event.button == MouseButton::Left && self.press_scrollbar(event, cx) {
             return;
         }
+        let owned = self.mouse_reporting(&event.modifiers);
         if event.button == MouseButton::Right {
+            let had_selection = self.has_selection();
+            // A program that reads the mouse and pastes on a right click reads the clipboard as
+            // text. A copied picture is kept from it and pasted here, as its path.
+            let intent =
+                terminal_right_click_intent(self.settings.right_click, &self.selection_text());
+            let taken = right_click_taken_from_program(
+                owned,
+                &intent,
+                owned
+                    && matches!(intent, RightClickIntent::Paste)
+                    && Self::clipboard_holds_only_image(cx),
+            );
             // macOS selects the word under the pointer for the context menu (xterm's
             // `rightClickSelectsWord`), only when the menu would otherwise have no selection.
             if right_click_selects_word(
                 self.settings.is_mac,
                 self.settings.right_click,
-                self.has_selection(),
+                had_selection,
+                owned,
             ) && let Some(point) = self.buffer_point(event.position, false)
             {
                 self.selection = Selection::begin(&self.emulator, SelectionMode::Word, point);
                 cx.notify();
             }
-            self.on_right_click(event, cx);
-            if self.mouse_reporting(event.modifiers.shift) {
+            if !owned || taken {
+                self.on_right_click(event, cx);
+            } else if !had_selection {
+                // The click is the program's alone: acting on it here as well would paste
+                // twice. A right click on a selection is not sent to it either, as in xterm.
                 self.reporting_button = Some(ReportButton::Right);
                 self.report_mouse(
                     event.position,
@@ -1372,12 +1606,29 @@ impl TerminalView {
             MouseButton::Middle => ReportButton::Middle,
             _ => return,
         };
-        if self.mouse_reporting(event.modifiers.shift) {
+        // A press on a link with the gesture that opens it is kept from the program, which
+        // would otherwise get a button down without the release that opening the link takes.
+        if event.button == MouseButton::Left
+            && protocol_active(self.emulator.mouse_protocol())
+            && self
+                .buffer_point(event.position, false)
+                .and_then(|point| self.link_under(point))
+                .is_some_and(|(link, _)| {
+                    self.link_gesture(&link, event.button, &event.modifiers)
+                        && self.link_opens(&link)
+                })
+        {
+            self.link_press = true;
+            return;
+        }
+        if owned {
             self.reporting_button = Some(button);
             self.report_mouse(event.position, button, MouseAction::Down, &event.modifiers);
             return;
         }
-        if event.button != MouseButton::Left {
+        if event.button == MouseButton::Middle {
+            // Its release pastes ([`Self::on_middle_click`]).
+            self.middle_press = true;
             return;
         }
         let Some(point) = self.buffer_point(event.position, true) else {
@@ -1427,6 +1678,31 @@ impl TerminalView {
         }
     }
 
+    /// A middle click that was not a program's: it pastes the clipboard, or on Linux the text
+    /// that was last selected, unless the preference turns it off. Both go the way of any
+    /// other paste, so several lines are shown first.
+    fn on_middle_click(&mut self, modifiers: &gpui_kit::Modifiers, cx: &mut Context<Self>) {
+        match terminal_middle_click(
+            self.settings.middle_click,
+            self.mouse_reporting(modifiers),
+            self.settings.primary_selection,
+        ) {
+            TerminalMiddleClick::Paste => self.paste_clipboard(cx),
+            TerminalMiddleClick::Selection => {
+                // With nothing selected anywhere, nothing is pasted.
+                let Some(text) = primary_selection_text(cx).filter(|text| !text.is_empty()) else {
+                    return;
+                };
+                if self.app_pastes {
+                    cx.emit(TerminalViewEvent::PasteTextRequested(text));
+                } else {
+                    self.paste(&text, cx);
+                }
+            }
+            TerminalMiddleClick::Nothing => {}
+        }
+    }
+
     fn on_mouse_move(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
         if let Some(drag) = self.scrollbar_drag {
             if event.pressed_button == Some(MouseButton::Left) {
@@ -1471,7 +1747,7 @@ impl TerminalView {
             cx.notify();
             return;
         }
-        if event.pressed_button.is_none() && self.mouse_reporting(event.modifiers.shift) {
+        if event.pressed_button.is_none() && self.mouse_reporting(&event.modifiers) {
             self.report_mouse(
                 event.position,
                 ReportButton::None,
@@ -1484,14 +1760,17 @@ impl TerminalView {
             .get()
             .bounds
             .is_some_and(|b| b.contains(&event.position));
-        let link = if inside {
+        let (link, hint) = if inside {
             self.buffer_point(event.position, false)
                 .and_then(|p| self.link_under(p))
+                .unzip()
         } else {
-            None
+            (None, None)
         };
-        if link != self.hovered_link {
+        let hint = hint.flatten();
+        if link != self.hovered_link || hint != self.link_hint {
             self.hovered_link = link;
+            self.link_hint = hint;
             cx.notify();
         }
     }
@@ -1513,6 +1792,25 @@ impl TerminalView {
         }
         if let Some(button) = self.reporting_button.take() {
             self.report_mouse(event.position, button, MouseAction::Up, &event.modifiers);
+            return;
+        }
+        let inside = self
+            .layout
+            .get()
+            .bounds
+            .is_some_and(|b| b.contains(&event.position));
+        if event.button == MouseButton::Middle && std::mem::take(&mut self.middle_press) {
+            // Only a middle click of the terminal's own pastes into it.
+            if inside {
+                self.on_middle_click(&event.modifiers, cx);
+            }
+            return;
+        }
+        if event.button == MouseButton::Left && std::mem::take(&mut self.link_press) {
+            if inside {
+                self.activate_link(event.position, event.button, &event.modifiers, cx);
+                cx.notify();
+            }
             return;
         }
         if event.button != MouseButton::Left || !self.selecting {
@@ -1542,29 +1840,15 @@ impl TerminalView {
         if !self.has_selection() {
             self.selection = None;
             // A click without a drag: open a link under the configured gesture.
-            if let Some(point) = self.buffer_point(event.position, false)
-                && let Some(link) = self.link_under(point)
-            {
-                let activation = link_activation_for_platform(
-                    self.settings.link_activation,
-                    self.settings.is_mac,
-                );
-                if link_activation_matches(
-                    Self::link_click(event.button, &event.modifiers),
-                    activation,
-                ) {
-                    match link.target {
-                        LinkTarget::Web(url) => {
-                            if let Some(url) = muxus_term::links::web_link_target(&url) {
-                                cx.emit(TerminalViewEvent::OpenUrl(url));
-                            }
-                        }
-                        LinkTarget::File(path) => cx.emit(TerminalViewEvent::OpenFile(path)),
-                    }
-                }
+            self.activate_link(event.position, event.button, &event.modifiers, cx);
+        } else {
+            // Linux pastes the text that was last selected on a middle click.
+            if self.settings.primary_selection {
+                write_primary_selection(self.selection_text(), cx);
             }
-        } else if self.settings.copy_on_select {
-            self.copy_selection(cx);
+            if self.settings.copy_on_select {
+                self.copy_selection(cx);
+            }
         }
         cx.notify();
     }
@@ -1602,7 +1886,7 @@ impl TerminalView {
             return;
         }
         let up = amount > 0;
-        if self.mouse_reporting(event.modifiers.shift)
+        if self.mouse_reporting(&event.modifiers)
             && self.emulator.mouse_protocol() != muxus_term::mouse::MouseProtocol::X10
         {
             for _ in 0..amount.unsigned_abs() {
@@ -1649,7 +1933,13 @@ impl TerminalView {
             application_cursor: self.emulator.application_cursor(),
             kitty_flags: self.emulator.kitty_keyboard_flags(),
             is_mac: self.settings.is_mac,
-            mac_option_is_meta: false,
+            mac_option_is_meta: self.settings.is_mac && {
+                let (left, right) = muxus_os::keys::held_option_keys();
+                option_is_meta(
+                    self.settings.mac_option_as_meta,
+                    HeldOptionKeys { left, right },
+                )
+            },
             is_windows: cfg!(windows),
         }
     }
@@ -1688,7 +1978,8 @@ impl TerminalView {
 
     fn action_copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
         if self.copy_selection(cx) {
-            self.selection = None;
+            // The next right click pastes again; the match Find is on stays for it to go on from.
+            self.clear_selection_unless_found(cx);
             cx.notify();
         } else {
             cx.propagate();
@@ -1703,16 +1994,16 @@ impl TerminalView {
         self.select_all(cx);
     }
 
-    fn action_find(&mut self, _: &Find, window: &mut Window, cx: &mut Context<Self>) {
+    fn action_find(&mut self, _: &FindAction, window: &mut Window, cx: &mut Context<Self>) {
         self.open_search(window, cx);
     }
 
-    fn action_find_next(&mut self, _: &FindNext, _: &mut Window, cx: &mut Context<Self>) {
-        self.find_next(cx);
+    fn action_find_older(&mut self, _: &FindOlder, _: &mut Window, cx: &mut Context<Self>) {
+        self.find_older(cx);
     }
 
-    fn action_find_previous(&mut self, _: &FindPrevious, _: &mut Window, cx: &mut Context<Self>) {
-        self.find_previous(cx);
+    fn action_find_newer(&mut self, _: &FindNewer, _: &mut Window, cx: &mut Context<Self>) {
+        self.find_newer(cx);
     }
 
     fn action_close_find(&mut self, _: &CloseFind, window: &mut Window, cx: &mut Context<Self>) {
@@ -1828,20 +2119,30 @@ impl TerminalView {
     }
 
     /// The "Find in terminal" box: an elevated Paper at the top right with the query field (search
-    /// icon, "3/12" or "No matches"), the case/word/regex toggles and previous/next/close buttons.
+    /// icon, "3/12", "1000+", "No matches" or "Invalid pattern"), the case/word/regex toggles and
+    /// the older/newer/close buttons.
     fn render_search_bar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let theme = *cx.theme();
         let p = theme.palette;
-        let (index, count) = self.search.result_index();
+        let result = self.find.result();
+        let can_search = self.can_search();
         let count_label = (!self.search_term.is_empty()).then(|| {
-            if count > 0 {
-                format!("{}/{}", index + 1, count)
-            } else {
+            if !can_search {
+                "Invalid pattern".to_string()
+            } else if result.count == 0 {
                 "No matches".to_string()
+            } else if result.count < MAX_FIND_MATCHES {
+                // A current match that is not among the counted ones reads "0/n", as in the client.
+                format!(
+                    "{}/{}",
+                    result.index.map_or(0, |index| index + 1),
+                    result.count
+                )
+            } else {
+                format!("{MAX_FIND_MATCHES}+")
             }
         });
         let options = self.search_options;
-        let has_query = !self.search_term.is_empty();
         // `<ToggleButton size="small" sx={{ px: 0.75, py: 0.25, fontSize: 12, border: 0 }}>`
         // with the theme's 550 weight, in a tooltip.
         let toggle = |id: &'static str,
@@ -1849,7 +2150,7 @@ impl TerminalView {
                       tooltip: &'static str,
                       selected: bool,
                       cx: &mut Context<Self>,
-                      apply: fn(&mut SearchOptions)| {
+                      apply: fn(&mut FindOptions)| {
             let selected_bg = alpha(p.text.primary, p.action.selected_opacity);
             let hover = alpha(
                 p.text.primary,
@@ -1908,7 +2209,7 @@ impl TerminalView {
         let mut field = TextField::new("terminal-search-field", &self.search_input_state())
             .placeholder("Find in terminal")
             .start(muxus_ui::icon::icon("Search", 17.0, p.action.active))
-            .width(240.0);
+            .full_width();
         if let Some(count_label) = count_label {
             field = field.end(
                 label(count_label)
@@ -1918,12 +2219,12 @@ impl TerminalView {
                     .no_truncate(),
             );
         }
-        div()
+        let paper = div()
             .id("terminal-search")
-            .absolute()
-            .top(px(11.0))
-            .right(px(13.0))
+            // `maxWidth: 'calc(100% - 24px)'`: the room between the two margins.
+            .max_w(gpui_kit::relative(1.0))
             .flex()
+            .flex_wrap()
             .items_center()
             .gap(px(2.0))
             .p(px(4.0))
@@ -1940,52 +2241,72 @@ impl TerminalView {
                     view.close_search(window, cx);
                 }
             }))
-            .child(field)
-            .child(toggle(
-                "search-case",
-                "Aa",
-                "Match case",
-                options.case_sensitive,
-                cx,
-                |o| o.case_sensitive = !o.case_sensitive,
-            ))
-            .child(toggle(
-                "search-word",
-                "W",
-                "Whole word",
-                options.whole_word,
-                cx,
-                |o| o.whole_word = !o.whole_word,
-            ))
-            .child(toggle(
-                "search-regex",
-                ".*",
-                "Regular expression",
-                options.regex,
-                cx,
-                |o| o.regex = !o.regex,
-            ))
-            .child(button(
-                "search-previous",
-                "KeyboardArrowUp",
-                Some("Previous match (Shift+Enter)"),
-                has_query,
-                |view, _, cx| view.find_previous(cx),
-            ))
-            .child(button(
-                "search-next",
-                "KeyboardArrowDown",
-                Some("Next match (Enter)"),
-                has_query,
-                |view, _, cx| view.find_next(cx),
-            ))
-            .child(button(
-                "search-close",
-                "Close",
-                None,
-                true,
-                |view, window, cx| view.close_search(window, cx),
-            ))
+            // `sx={{ width: 240, flexGrow: 1 }}`
+            .child(div().w(px(240.0)).flex_grow(1.0).child(field))
+            // A pane too narrow for one row has these below the field.
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .justify_end()
+                    .items_center()
+                    .gap(px(2.0))
+                    .ml_auto()
+                    .child(toggle(
+                        "search-case",
+                        "Aa",
+                        "Match case",
+                        options.case_sensitive,
+                        cx,
+                        |o| o.case_sensitive = !o.case_sensitive,
+                    ))
+                    .child(toggle(
+                        "search-word",
+                        "W",
+                        "Whole word",
+                        options.whole_word,
+                        cx,
+                        |o| o.whole_word = !o.whole_word,
+                    ))
+                    .child(toggle(
+                        "search-regex",
+                        ".*",
+                        "Regular expression",
+                        options.regex,
+                        cx,
+                        |o| o.regex = !o.regex,
+                    ))
+                    .child(button(
+                        "search-older",
+                        "KeyboardArrowUp",
+                        Some("Older match (Enter)"),
+                        can_search,
+                        |view, _, cx| view.find_older(cx),
+                    ))
+                    .child(button(
+                        "search-newer",
+                        "KeyboardArrowDown",
+                        Some("Newer match (Shift+Enter)"),
+                        can_search,
+                        |view, _, cx| view.find_newer(cx),
+                    ))
+                    .child(button(
+                        "search-close",
+                        "Close",
+                        None,
+                        true,
+                        |view, window, cx| view.close_search(window, cx),
+                    )),
+            );
+        // `top: 8, right: 12`; the Paper is as wide as what is in it.
+        div()
+            .absolute()
+            .top(px(8.0))
+            .left(px(12.0))
+            .right(px(12.0))
+            .flex()
+            .justify_end()
+            .child(paper)
     }
 
     /// The composition at the cursor, while the cursor's line is in view (xterm's
@@ -2019,10 +2340,6 @@ impl TerminalView {
     /// so a blink of the cursor (the only change while a terminal idles) reuses
     /// the rows instead of resolving every cell again.
     fn rows_key(&self) -> RowsKey {
-        let search = self.search_open.then(|| {
-            let (index, count) = self.search.result_index();
-            (self.search_term.clone(), self.search_options, index, count)
-        });
         RowsKey {
             content: self.emulator.content_generation(),
             top: self.emulator.viewport_top(),
@@ -2031,7 +2348,7 @@ impl TerminalView {
             alt: self.emulator.is_alt_screen(),
             colors: self.emulator.colors(),
             selection: self.selection.clone(),
-            search,
+            find: self.find.is_open().then_some(self.find_version),
             hovered: self.hovered_link.clone(),
             focused: self.focused,
             blink: None,
@@ -2079,24 +2396,15 @@ impl TerminalView {
             } else {
                 keyword_decorations(&self.emulator, top, rows, &self.settings.keyword_rules)
             };
-        // Only the matches that reach the viewport are looked at per cell.
-        let matches: Vec<&SearchResult> = if self.search_open {
-            let cols = self.emulator.cols().max(1);
-            self.search
-                .results()
-                .iter()
-                .filter(|m| m.row + (m.col + m.size) / cols >= top && m.row < top + rows)
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let active_match = if self.search_open {
-            self.search.active().cloned()
-        } else {
-            None
-        };
+        // Only the marks in the viewport are looked at per cell.
+        let marks: Vec<find::FindMark> = self
+            .find
+            .marks(&self.emulator)
+            .into_iter()
+            .filter(|mark| mark.row >= top && mark.row < top + rows)
+            .collect();
         let match_bg = parse_color(MATCH_BACKGROUND);
-        let active_bg = parse_color(ACTIVE_MATCH_BACKGROUND);
+        let current_bg = parse_color(CURRENT_MATCH_BACKGROUND);
         let mut frame_rows = Vec::with_capacity(rows);
         let mut has_blink = false;
         for row in 0..rows {
@@ -2121,14 +2429,17 @@ impl TerminalView {
                     decoration_top: false,
                     minimum_contrast_ratio: self.settings.minimum_contrast_ratio,
                 };
-                if active_match
-                    .as_ref()
-                    .is_some_and(|m| m.contains(point, cols))
-                {
-                    context.decoration_bg = Some(active_bg);
-                    context.decoration_top = true;
-                } else if matches.iter().any(|m| m.contains(point, cols)) {
-                    context.decoration_bg = Some(match_bg);
+                let mut marked = marks.iter().filter(|mark| {
+                    mark.row == line && col >= mark.column && col < mark.column + mark.width
+                });
+                // The current match is drawn over the others.
+                match marked.clone().find(|mark| mark.current).or(marked.next()) {
+                    Some(mark) if mark.current => {
+                        context.decoration_bg = Some(current_bg);
+                        context.decoration_top = true;
+                    }
+                    Some(_) => context.decoration_bg = Some(match_bg),
+                    None => {}
                 }
                 let resolved = resolve_cell(cell, &colors, &context);
                 let link = self
@@ -2181,11 +2492,6 @@ impl TerminalView {
         let rows = self.emulator.rows();
         let top = self.emulator.viewport_top();
         let focused = self.focused;
-        let active_match = if self.search_open {
-            self.search.active().cloned()
-        } else {
-            None
-        };
         let frame_rows = self.frame_rows();
         let state = self.emulator.cursor();
         let cursor =
@@ -2302,25 +2608,20 @@ impl TerminalView {
                     color: hsla(parse_color(ERROR_MARK_COLOR)),
                 });
             }
-            for line in self
-                .search
-                .highlighted_lines()
-                .into_iter()
-                .filter(|_| self.search_open)
-            {
+            // The current match comes last, so it is drawn over the others.
+            for mark in self.find.marks(&self.emulator) {
+                if !mark.in_ruler {
+                    continue;
+                }
                 ruler.push(RulerMark {
-                    start: fraction(line),
-                    end: fraction(line),
+                    start: fraction(mark.row),
+                    end: fraction(mark.row),
                     lane: RulerLane::Center,
-                    color: hsla(parse_color(MATCH_OVERVIEW_RULER)),
-                });
-            }
-            if let Some(active) = &active_match {
-                ruler.push(RulerMark {
-                    start: fraction(active.row),
-                    end: fraction(active.row),
-                    lane: RulerLane::Center,
-                    color: hsla(parse_color(ACTIVE_MATCH_OVERVIEW_RULER)),
+                    color: hsla(parse_color(if mark.current {
+                        CURRENT_MATCH_OVERVIEW_RULER
+                    } else {
+                        MATCH_OVERVIEW_RULER
+                    })),
                 });
             }
         }
@@ -2336,6 +2637,33 @@ impl TerminalView {
             buffer_lines: length,
             preedit: self.frame_preedit(),
         }
+    }
+}
+
+/// The text that was last selected anywhere, which Linux pastes on a middle click. Other systems
+/// have no such selection.
+fn primary_selection_text(cx: &App) -> Option<String> {
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    {
+        cx.read_from_primary().and_then(|item| item.text())
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+    {
+        let _ = cx;
+        None
+    }
+}
+
+/// Make the terminal's selection the text Linux pastes on a middle click, as Chromium does for
+/// the text xterm selects.
+fn write_primary_selection(text: String, cx: &mut App) {
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    if !text.is_empty() {
+        cx.write_to_primary(ClipboardItem::new_string(text));
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+    {
+        let _ = (text, cx);
     }
 }
 
@@ -2360,26 +2688,11 @@ impl Render for TerminalView {
             cx.drop_image(image, Some(window));
         }
         let frame = self.build_frame();
+        // The frame may have brought a blinking cursor or blinking text into view.
+        self.schedule_tick(cx);
+        let link_hint = self.link_hint.clone();
         let colors = self.emulator.colors();
         let background = hsla(colors.background);
-        let scheme_light = self.settings.theme_is_light;
-        let border = if self.settings.app_dark && !scheme_light {
-            gpui_kit::transparent_black()
-        } else if self.settings.app_dark {
-            hsla(Rgba {
-                r: 255,
-                g: 255,
-                b: 255,
-                a: 20,
-            })
-        } else {
-            hsla(Rgba {
-                r: 0,
-                g: 0,
-                b: 0,
-                a: 20,
-            })
-        };
         let layout = self.layout.clone();
         let entity = cx.entity();
         let weak = entity.downgrade();
@@ -2400,13 +2713,10 @@ impl Render for TerminalView {
                 layout.set(Layout {
                     bounds: Some(bounds),
                 });
-                // FitAddon measures the container's computed size, which under
-                // MUI's `box-sizing: border-box` includes its 1px border on each
-                // side; the grid is fitted to that, as in the client.
-                let width = f32::from(bounds.size.width) + 2.0 * css(CONTAINER_BORDER)
-                    - 2.0 * inner_padding();
-                let height = f32::from(bounds.size.height) + 2.0 * css(CONTAINER_BORDER)
-                    - 2.0 * inner_padding();
+                // FitAddon fits the grid into the container without the `.xterm` padding.
+                let padding = padding();
+                let width = f32::from(bounds.size.width) - padding.left - padding.right;
+                let height = f32::from(bounds.size.height) - padding.top - padding.bottom;
                 if should_fit_terminal(Some((width, height))) {
                     let scrollbar = if scrollback == 0 {
                         0.0
@@ -2453,12 +2763,10 @@ impl Render for TerminalView {
 
         let search_bar =
             (self.search_open && self.search_input.is_some()).then(|| self.render_search_bar(cx));
+        // No frame of its own: the pane's sheet is the terminal's edge.
         div()
             .relative()
             .size_full()
-            .pt(px(6.0))
-            .px(px(8.0))
-            .pb(px(8.0))
             .child(
                 div()
                     .id("terminal")
@@ -2466,17 +2774,17 @@ impl Render for TerminalView {
                     .track_focus(&self.focus)
                     .size_full()
                     .bg(background)
-                    .border_1()
-                    .border_color(border)
-                    .rounded(px(8.0))
                     .overflow_hidden()
                     .cursor(mouse_cursor)
+                    // How the link under the pointer opens, or where an OSC 8 link leads
+                    // (the `title` the client sets on the terminal).
+                    .when_some(link_hint, |el, hint| el.tooltip(Tooltip::text(hint)))
                     .on_action(cx.listener(Self::action_copy))
                     .on_action(cx.listener(Self::action_paste))
                     .on_action(cx.listener(Self::action_select_all))
                     .on_action(cx.listener(Self::action_find))
-                    .on_action(cx.listener(Self::action_find_next))
-                    .on_action(cx.listener(Self::action_find_previous))
+                    .on_action(cx.listener(Self::action_find_older))
+                    .on_action(cx.listener(Self::action_find_newer))
                     .on_action(cx.listener(Self::action_close_find))
                     .on_action(cx.listener(Self::action_clear))
                     .on_action(cx.listener(Self::action_zoom_in))
@@ -2578,8 +2886,8 @@ impl EntityInputHandler for TerminalView {
         let row = cursor.line.checked_sub(self.emulator.viewport_top())?;
         let origin = element_bounds.origin
             + point(
-                layout_px(inner_padding() + cursor.col as f32 * self.cell.width),
-                layout_px(inner_padding() + row as f32 * self.cell.height),
+                layout_px(padding().left + cursor.col as f32 * self.cell.width),
+                layout_px(padding().top + row as f32 * self.cell.height),
             );
         Some(Bounds::new(
             origin,
@@ -2613,7 +2921,7 @@ mod tests {
 
     use gpui::{Modifiers, TestAppContext, VisualTestContext};
     use muxus_core::stream::TransportEnds;
-    use muxus_term::links::LinkActivation;
+    use muxus_term::middle_click::MiddleClickAction;
     use muxus_term::right_click::RightClickAction;
 
     use super::*;
@@ -2662,14 +2970,25 @@ mod tests {
             )
     }
 
+    /// The window position just inside a cell's left edge, where a selection begins or ends
+    /// with that cell.
+    fn cell_edge(
+        view: &Entity<TerminalView>,
+        cx: &mut VisualTestContext,
+        col: usize,
+        row: usize,
+    ) -> Point<Pixels> {
+        cell(view, cx, col, row) - point(layout_px(4.0), layout_px(0.0))
+    }
+
     /// The window position `y` px down the scrollbar's track.
     fn track(view: &Entity<TerminalView>, cx: &mut VisualTestContext, y: f32) -> Point<Pixels> {
         view.read_with(cx, |view, _| {
             let bounds = view.layout.get().bounds.expect("laid out");
             point(
                 bounds.origin.x + bounds.size.width
-                    - layout_px(inner_padding() + scrollbar_width() / 2.0),
-                bounds.origin.y + layout_px(inner_padding() + y),
+                    - layout_px(padding().right + scrollbar_width() / 2.0),
+                bounds.origin.y + layout_px(padding().top + y),
             )
         })
     }
@@ -2773,6 +3092,72 @@ mod tests {
     }
 
     #[gpui::test]
+    fn find_starts_at_the_newest_match_and_enter_goes_up(cx: &mut TestAppContext) {
+        let (view, _ends, cx) = terminal(cx, TerminalSettings::default(), 40, 6);
+        write(&view, cx, "error 1\r\nerror 2\r\nerror 3\r\n$ ");
+        // The window fits the grid to itself a moment after it drew: let that pass first.
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        place(&view, cx, 40, 6);
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.set_search_query("error", FindOptions::default(), window, cx)
+            })
+        });
+        cx.run_until_parked();
+        let result = |view: &Entity<TerminalView>, cx: &mut VisualTestContext| {
+            let result = view.read_with(cx, |view, _| view.search_result());
+            (result.index, result.count)
+        };
+        let selected = |view: &Entity<TerminalView>, cx: &mut VisualTestContext| {
+            view.read_with(cx, |view, _| {
+                let range = view.selection.as_ref()?.range(&view.emulator)?;
+                Some((range.0.line, view.selection_text()))
+            })
+        };
+        assert_eq!(result(&view, cx), (Some(2), 3));
+        assert_eq!(selected(&view, cx), Some((2, "error".to_string())));
+        // Enter goes up, Shift+Enter back down; after the oldest comes the newest.
+        view.update(cx, |view, cx| view.find_older(cx));
+        assert_eq!(result(&view, cx), (Some(1), 3));
+        view.update(cx, |view, cx| view.find_newer(cx));
+        assert_eq!(result(&view, cx), (Some(2), 3));
+        view.update(cx, |view, cx| {
+            view.find_older(cx);
+            view.find_older(cx);
+            view.find_older(cx);
+        });
+        assert_eq!(result(&view, cx), (Some(2), 3));
+        // What is printed later is marked once the output rests.
+        write(&view, cx, "error 4\r\n");
+        assert_eq!(result(&view, cx), (Some(2), 3));
+        cx.executor().advance_clock(find::SETTLE * 2);
+        cx.run_until_parked();
+        assert_eq!(result(&view, cx), (Some(2), 4));
+        // A pattern that is not finished is not searched for.
+        view.update(cx, |view, cx| {
+            view.set_search(
+                "err(",
+                FindOptions {
+                    regex: true,
+                    ..FindOptions::default()
+                },
+                cx,
+            )
+        });
+        assert_eq!(result(&view, cx), (None, 0));
+        view.update(cx, |view, cx| {
+            view.set_search("error", FindOptions::default(), cx)
+        });
+        assert_eq!(result(&view, cx).1, 4);
+        // Closing takes the marks and the match's selection away.
+        cx.update(|window, cx| view.update(cx, |view, cx| view.close_search(window, cx)));
+        assert_eq!(result(&view, cx), (None, 0));
+        assert_eq!(selected(&view, cx), None);
+        assert!(view.read_with(cx, |view, _| view.find.marks(&view.emulator).is_empty()));
+    }
+
+    #[gpui::test]
     fn a_right_click_on_macos_selects_the_word_for_the_menu(cx: &mut TestAppContext) {
         let settings = TerminalSettings {
             right_click: RightClickAction::Menu,
@@ -2870,6 +3255,371 @@ mod tests {
             view.on_mouse_up(&up(at, MouseButton::Right, Modifiers::default()), cx)
         });
         assert_eq!(sent(&ends, cx), "\x1b[<2;3;2M\x1b[<2;3;2m");
+    }
+
+    fn shift() -> Modifiers {
+        Modifiers {
+            shift: true,
+            ..Modifiers::default()
+        }
+    }
+
+    /// Every event the view emits from here on, as its debug text.
+    fn record(
+        view: &Entity<TerminalView>,
+        cx: &mut VisualTestContext,
+    ) -> (Rc<RefCell<Vec<String>>>, gpui::Subscription) {
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let seen = events.clone();
+        let subscription = cx.update(|_, cx| {
+            cx.subscribe(view, move |_, event: &TerminalViewEvent, _| {
+                seen.borrow_mut().push(format!("{event:?}"));
+            })
+        });
+        (events, subscription)
+    }
+
+    fn release(
+        view: &Entity<TerminalView>,
+        cx: &mut VisualTestContext,
+        position: Point<Pixels>,
+        button: MouseButton,
+    ) {
+        view.update(cx, |view, cx| {
+            view.on_mouse_up(&up(position, button, Modifiers::default()), cx)
+        });
+    }
+
+    #[gpui::test]
+    fn a_right_click_is_the_programs_alone_when_it_reads_the_mouse(cx: &mut TestAppContext) {
+        let settings = TerminalSettings {
+            right_click: RightClickAction::Paste,
+            is_mac: false,
+            ..TerminalSettings::default()
+        };
+        let (view, ends, cx) = terminal(cx, settings, 40, 5);
+        write(&view, cx, "\x1b[?1000h\x1b[?1006h");
+        place(&view, cx, 40, 5);
+        sent(&ends, cx);
+        cx.update(|_, cx| cx.write_to_clipboard(ClipboardItem::new_string("ls".into())));
+        let at = cell(&view, cx, 2, 1);
+        // It used to paste twice: once here and once by the program.
+        press(
+            &view,
+            cx,
+            down(at, MouseButton::Right, Modifiers::default()),
+        );
+        release(&view, cx, at, MouseButton::Right);
+        assert_eq!(sent(&ends, cx), "\x1b[<2;3;2M\x1b[<2;3;2m");
+        // Shift gives the click to Muxus, which pastes and reports nothing.
+        press(&view, cx, down(at, MouseButton::Right, shift()));
+        release(&view, cx, at, MouseButton::Right);
+        assert_eq!(sent(&ends, cx), "ls");
+    }
+
+    #[gpui::test]
+    fn a_right_click_with_a_copied_picture_is_kept_from_the_program(cx: &mut TestAppContext) {
+        let settings = TerminalSettings {
+            is_mac: false,
+            ..TerminalSettings::default()
+        };
+        let (view, ends, cx) = terminal(cx, settings, 40, 5);
+        write(&view, cx, "\x1b[?1000h\x1b[?1006h");
+        place(&view, cx, 40, 5);
+        sent(&ends, cx);
+        view.update(cx, |view, _| view.set_app_pastes(true));
+        let (events, _subscription) = record(&view, cx);
+        let picture = gpui::Image::from_bytes(gpui::ImageFormat::Png, vec![1, 2, 3]);
+        cx.update(|_, cx| cx.write_to_clipboard(ClipboardItem::new_image(&picture)));
+        let at = cell(&view, cx, 2, 1);
+        press(
+            &view,
+            cx,
+            down(at, MouseButton::Right, Modifiers::default()),
+        );
+        release(&view, cx, at, MouseButton::Right);
+        // The app pastes the picture's path; the program, which reads text, gets no click.
+        assert_eq!(sent(&ends, cx), "");
+        assert_eq!(*events.borrow(), ["PasteRequested"]);
+    }
+
+    #[gpui::test]
+    fn a_right_click_on_a_selection_is_not_sent_to_the_program(cx: &mut TestAppContext) {
+        let settings = TerminalSettings {
+            is_mac: false,
+            ..TerminalSettings::default()
+        };
+        let (view, ends, cx) = terminal(cx, settings, 40, 5);
+        write(&view, cx, "hello world\x1b[?1003h\x1b[?1006h");
+        place(&view, cx, 40, 5);
+        sent(&ends, cx);
+        // Shift selects in a program that reads the mouse.
+        let (from, to) = (cell_edge(&view, cx, 0, 0), cell_edge(&view, cx, 5, 0));
+        press(&view, cx, down(from, MouseButton::Left, shift()));
+        view.update(cx, |view, cx| {
+            view.on_mouse_move(&moved(to, Some(MouseButton::Left)), cx);
+            view.on_mouse_up(&up(to, MouseButton::Left, shift()), cx);
+        });
+        assert_eq!(view.read_with(cx, |view, _| view.selection_text()), "hello");
+        sent(&ends, cx);
+        // The pointer moving on is reported, and the text stays selected.
+        view.update(cx, |view, cx| view.on_mouse_move(&moved(from, None), cx));
+        assert_eq!(sent(&ends, cx), "\x1b[<35;1;1M");
+        assert_eq!(view.read_with(cx, |view, _| view.selection_text()), "hello");
+        press(
+            &view,
+            cx,
+            down(to, MouseButton::Right, Modifiers::default()),
+        );
+        release(&view, cx, to, MouseButton::Right);
+        assert_eq!(sent(&ends, cx), "");
+        // With Shift the click is Muxus's, which copies the selection.
+        press(&view, cx, down(to, MouseButton::Right, shift()));
+        let copied = cx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()));
+        assert_eq!(copied.as_deref(), Some("hello"));
+    }
+
+    #[gpui::test]
+    fn a_middle_click_pastes_unless_the_setting_turns_it_off(cx: &mut TestAppContext) {
+        let settings = TerminalSettings {
+            primary_selection: false,
+            is_mac: false,
+            ..TerminalSettings::default()
+        };
+        let (view, ends, cx) = terminal(cx, settings.clone(), 40, 5);
+        cx.update(|_, cx| cx.write_to_clipboard(ClipboardItem::new_string("ls".into())));
+        let at = cell(&view, cx, 2, 1);
+        let middle_click =
+            |view: &Entity<TerminalView>, cx: &mut VisualTestContext, to: Point<Pixels>| {
+                press(
+                    view,
+                    cx,
+                    down(at, MouseButton::Middle, Modifiers::default()),
+                );
+                release(view, cx, to, MouseButton::Middle);
+            };
+        middle_click(&view, cx, at);
+        assert_eq!(sent(&ends, cx), "ls");
+        // Only a click of the terminal's own pastes: one that ends elsewhere does not, and
+        // neither does a release whose press was somewhere else.
+        middle_click(&view, cx, point(layout_px(-50.0), layout_px(-50.0)));
+        release(&view, cx, at, MouseButton::Middle);
+        assert_eq!(sent(&ends, cx), "");
+        // Several lines go the way of any other paste and are shown first.
+        let (events, _subscription) = record(&view, cx);
+        cx.update(|_, cx| cx.write_to_clipboard(ClipboardItem::new_string("a\nb".into())));
+        middle_click(&view, cx, at);
+        assert_eq!(sent(&ends, cx), "");
+        assert_eq!(*events.borrow(), ["ConfirmPaste(\"a\\nb\")"]);
+        cx.update(|_, cx| cx.write_to_clipboard(ClipboardItem::new_string("ls".into())));
+        // A program that reads the mouse gets the click, and nothing is pasted.
+        write(&view, cx, "\x1b[?1000h\x1b[?1006h");
+        place(&view, cx, 40, 5);
+        sent(&ends, cx);
+        middle_click(&view, cx, at);
+        assert_eq!(sent(&ends, cx), "\x1b[<1;3;2M\x1b[<1;3;2m");
+        write(&view, cx, "\x1b[?1000l");
+        place(&view, cx, 40, 5);
+        view.update(cx, |view, cx| {
+            let settings = TerminalSettings {
+                middle_click: MiddleClickAction::None,
+                ..settings
+            };
+            view.set_settings(settings, cx);
+        });
+        place(&view, cx, 40, 5);
+        sent(&ends, cx);
+        middle_click(&view, cx, at);
+        assert_eq!(sent(&ends, cx), "");
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    #[gpui::test]
+    fn a_middle_click_on_linux_pastes_the_text_that_was_last_selected(cx: &mut TestAppContext) {
+        let settings = TerminalSettings {
+            primary_selection: true,
+            is_mac: false,
+            ..TerminalSettings::default()
+        };
+        let (view, ends, cx) = terminal(cx, settings, 40, 5);
+        write(&view, cx, "hello world");
+        place(&view, cx, 40, 5);
+        sent(&ends, cx);
+        cx.update(|_, cx| cx.write_to_clipboard(ClipboardItem::new_string("ls".into())));
+        let at = cell(&view, cx, 2, 1);
+        // With nothing selected anywhere, nothing is pasted.
+        press(
+            &view,
+            cx,
+            down(at, MouseButton::Middle, Modifiers::default()),
+        );
+        release(&view, cx, at, MouseButton::Middle);
+        assert_eq!(sent(&ends, cx), "");
+        // What is selected in the terminal is what the next middle click pastes.
+        let (from, to) = (cell_edge(&view, cx, 0, 0), cell_edge(&view, cx, 5, 0));
+        press(
+            &view,
+            cx,
+            down(from, MouseButton::Left, Modifiers::default()),
+        );
+        view.update(cx, |view, cx| {
+            view.on_mouse_move(&moved(to, Some(MouseButton::Left)), cx);
+            view.on_mouse_up(&up(to, MouseButton::Left, Modifiers::default()), cx);
+        });
+        press(
+            &view,
+            cx,
+            down(at, MouseButton::Middle, Modifiers::default()),
+        );
+        release(&view, cx, at, MouseButton::Middle);
+        assert_eq!(sent(&ends, cx), "hello");
+    }
+
+    #[gpui::test]
+    fn a_link_press_is_kept_from_a_program_that_reads_the_mouse(cx: &mut TestAppContext) {
+        let settings = TerminalSettings {
+            link_activation: LinkActivation::Direct,
+            is_mac: false,
+            ..TerminalSettings::default()
+        };
+        let (view, ends, cx) = terminal(cx, settings, 40, 5);
+        write(
+            &view,
+            cx,
+            "see https://example.com/x here\x1b[?1000h\x1b[?1006h",
+        );
+        place(&view, cx, 40, 5);
+        sent(&ends, cx);
+        let (events, _subscription) = record(&view, cx);
+        // The program would get a button down without the release that opening the link takes.
+        let at = cell(&view, cx, 8, 0);
+        click(&view, cx, at, Modifiers::default());
+        assert_eq!(sent(&ends, cx), "");
+        assert_eq!(*events.borrow(), ["OpenUrl(\"https://example.com/x\")"]);
+        // Beside the link the click is the program's.
+        let at = cell(&view, cx, 1, 0);
+        click(&view, cx, at, Modifiers::default());
+        assert_eq!(sent(&ends, cx), "\x1b[<0;2;1M\x1b[<0;2;1m");
+        assert_eq!(events.borrow().len(), 1);
+    }
+
+    #[gpui::test]
+    fn hovering_a_link_says_how_it_opens_or_where_it_leads(cx: &mut TestAppContext) {
+        let settings = TerminalSettings {
+            link_activation: LinkActivation::Alt,
+            file_links: true,
+            is_mac: false,
+            ..TerminalSettings::default()
+        };
+        let (view, _ends, cx) = terminal(cx, settings, 60, 5);
+        write(
+            &view,
+            cx,
+            "https://example.com \x1b]8;;file:///srv/app/main.rs#L12\x1b\\the source\x1b]8;;\x1b\\ end",
+        );
+        place(&view, cx, 60, 5);
+        let hint = |view: &Entity<TerminalView>, cx: &mut VisualTestContext, col: usize| {
+            let at = cell(view, cx, col, 0);
+            view.update(cx, |view, cx| view.on_mouse_move(&moved(at, None), cx));
+            view.read_with(cx, |view, _| view.link_hint.clone())
+        };
+        assert_eq!(
+            hint(&view, cx, 3).as_deref(),
+            Some("Alt + left click to open")
+        );
+        // An OSC 8 label can be unrelated to its destination: the hint is the real target.
+        assert_eq!(
+            hint(&view, cx, 22).as_deref(),
+            Some("file:///srv/app/main.rs#L12")
+        );
+        assert_eq!(hint(&view, cx, 32), None);
+        // Its file opens at the line it names.
+        let (events, _subscription) = record(&view, cx);
+        let at = cell(&view, cx, 22, 0);
+        click(&view, cx, at, alt());
+        let events = events.borrow();
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert!(events[0].starts_with("OpenFile"), "{events:?}");
+        assert!(
+            events[0].contains("path: \"/srv/app/main.rs\""),
+            "{events:?}"
+        );
+        assert!(events[0].contains("line_number: 12"), "{events:?}");
+    }
+
+    #[gpui::test]
+    fn the_words_of_the_line_above_the_cursor_act_on_a_plain_click(cx: &mut TestAppContext) {
+        let settings = TerminalSettings {
+            link_activation: LinkActivation::Alt,
+            is_mac: false,
+            ..TerminalSettings::default()
+        };
+        let (view, _ends, cx) = terminal(cx, settings, 40, 6);
+        write(
+            &view,
+            cx,
+            "press any key to go\r\nthe report\r\npress any key to go\r\n",
+        );
+        place(&view, cx, 40, 6);
+        let words: LineActions = Rc::new(|line: &str| {
+            line.find("any key")
+                .map(|start| ActionWords {
+                    action: "go".into(),
+                    hint: "Click to go".into(),
+                    start,
+                    end: line.len(),
+                })
+                .into_iter()
+                .collect()
+        });
+        view.update(cx, |view, cx| view.set_line_actions(Some(words), cx));
+        let (events, _subscription) = record(&view, cx);
+        // The older line further up stays text.
+        let older = cell(&view, cx, 8, 0);
+        click(&view, cx, older, Modifiers::default());
+        assert!(events.borrow().is_empty());
+        let at = cell(&view, cx, 8, 2);
+        view.update(cx, |view, cx| view.on_mouse_move(&moved(at, None), cx));
+        assert_eq!(
+            view.read_with(cx, |view, _| view.link_hint.clone())
+                .as_deref(),
+            Some("Click to go")
+        );
+        // Another key held is not the plain click the words take.
+        click(&view, cx, at, shift());
+        click(&view, cx, at, alt());
+        assert!(events.borrow().is_empty());
+        click(&view, cx, at, Modifiers::default());
+        assert_eq!(*events.borrow(), ["LineAction(\"go\")"]);
+        // Before the words the line is text as well.
+        let before = cell(&view, cx, 2, 2);
+        click(&view, cx, before, Modifiers::default());
+        assert_eq!(events.borrow().len(), 1);
+    }
+
+    #[gpui::test]
+    fn a_hidden_cursor_leaves_the_blink_timer_off(cx: &mut TestAppContext) {
+        let settings = TerminalSettings {
+            cursor_blink: true,
+            ..TerminalSettings::default()
+        };
+        let (view, _ends, cx) = terminal(cx, settings, 40, 5);
+        // The window of a test is not the active one, so the view is told it has the keyboard.
+        let ticks = |view: &Entity<TerminalView>, cx: &mut VisualTestContext| {
+            view.update(cx, |view, _| {
+                view.focused = true;
+                view.next_tick_delay().is_some()
+            })
+        };
+        assert!(ticks(&view, cx));
+        // A full-screen program hides the cursor: nothing blinks, so no frame is drawn.
+        write(&view, cx, "\x1b[?25l");
+        assert!(!ticks(&view, cx));
+        write(&view, cx, "\x1b[?25h");
+        assert!(ticks(&view, cx));
+        // An ended session shows no cursor either.
+        view.update(cx, |view, _| view.closed = true);
+        assert!(!ticks(&view, cx));
     }
 
     #[gpui::test]
@@ -3076,6 +3826,64 @@ mod tests {
             assert_eq!(view.retired_images.len(), 1);
             assert!(Arc::ptr_eq(&view.retired_images[0], &first));
         });
+    }
+
+    /// The frames of `hack/terminal-graphics.test.mjs` at a display scale of 125%: a picture a
+    /// full-screen program crops and moves covers the cells it asked for, those alone, and
+    /// leaves nothing behind where it was.
+    #[gpui::test]
+    fn a_picture_that_is_cropped_and_moved_covers_the_cells_it_asked_for(cx: &mut TestAppContext) {
+        let graphics = |command: &str, data: &str| format!("\x1b_G{command},q=2;{data}\x1b\\");
+        let place = |rows: usize, send: bool| {
+            if send {
+                graphics(&format!("a=T,i=1,C=1,c=60,r={rows},f=24,s=1,v=1"), "/wAA")
+            } else {
+                graphics(&format!("a=p,i=1,C=1,c=60,r={rows}"), "")
+            }
+        };
+        let remove = |selector: &str| graphics(&format!("a=d,d={selector},i=1"), "");
+        let (view, _ends, cx) = terminal(cx, TerminalSettings::default(), 100, 25);
+        let frame =
+            |cx: &mut VisualTestContext, name: &str, top: usize, rows: usize, data: String| {
+                write(
+                    &view,
+                    cx,
+                    &format!("\x1b[?2026h\x1b[{};3H{data}\x1b[?2026l", top + 1),
+                );
+                view.update(cx, |view, _| {
+                    view.scale_factor = 1.25;
+                    let cell = view.cell;
+                    let frame = view.build_frame();
+                    let shown: Vec<_> = frame
+                        .images
+                        .iter()
+                        .map(|image| (image.row, image.col, image.width, image.height))
+                        .collect();
+                    let expected: Vec<_> = (rows > 0)
+                        .then_some((
+                            top as isize,
+                            2,
+                            60.0 * cell.width,
+                            rows as f32 * cell.height,
+                        ))
+                        .into_iter()
+                        .collect();
+                    assert_eq!(shown, expected, "{name}");
+                    // Only the picture that is shown keeps a sprite.
+                    assert_eq!(view.images.len(), expected.len(), "{name}");
+                });
+            };
+        frame(
+            cx,
+            "initial",
+            0,
+            17,
+            format!("\x1b[?1049h\x1b[1;3H{}", place(17, true)),
+        );
+        frame(cx, "crop", 0, 14, remove("I") + &place(14, true));
+        frame(cx, "move down", 4, 14, remove("i") + &place(14, false));
+        frame(cx, "move up", 1, 14, remove("a") + &place(14, false));
+        frame(cx, "release", 0, 0, remove("I") + &place(14, false));
     }
 
     #[test]

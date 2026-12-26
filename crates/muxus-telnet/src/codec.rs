@@ -19,6 +19,8 @@ const TERMINAL_TYPE_IS: u8 = 0;
 const TERMINAL_TYPE_SEND: u8 = 1;
 /// The terminal type announced in TERMINAL-TYPE sub-negotiation.
 pub const DEFAULT_TERMINAL_TYPE: &str = "xterm-256color";
+/// Only TERMINAL-TYPE SEND is read, a few bytes; a server never ending one must not grow memory.
+const MAX_SUBNEGOTIATION_BYTES: usize = 4096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ParserState {
@@ -73,7 +75,11 @@ impl TelnetCodec {
 
     /// Consume bytes from the server.
     pub fn feed(&mut self, chunk: &[u8]) -> Fed {
-        let mut fed = Fed::default();
+        let mut fed = Fed {
+            // Room for every byte and a CR held back from the previous chunk.
+            terminal: Vec::with_capacity(chunk.len() + 1),
+            replies: Vec::new(),
+        };
         for &byte in chunk {
             match self.state {
                 ParserState::Data => {
@@ -110,12 +116,12 @@ impl TelnetCodec {
                     if byte == IAC {
                         self.state = ParserState::SbIac;
                     } else {
-                        self.sub_data.push(byte);
+                        self.push_subnegotiation_byte(byte);
                     }
                 }
                 ParserState::SbIac => {
                     if byte == IAC {
-                        self.sub_data.push(IAC);
+                        self.push_subnegotiation_byte(IAC);
                         self.state = ParserState::SbData;
                     } else if byte == SE {
                         let data = std::mem::take(&mut self.sub_data);
@@ -225,6 +231,12 @@ impl TelnetCodec {
         replies.push(subnegotiation(OPT_TERMINAL_TYPE, &payload));
     }
 
+    fn push_subnegotiation_byte(&mut self, byte: u8) {
+        if self.sub_data.len() < MAX_SUBNEGOTIATION_BYTES {
+            self.sub_data.push(byte);
+        }
+    }
+
     fn window_size(&self) -> Vec<u8> {
         let cols = self.cols.max(1);
         let rows = self.rows.max(1);
@@ -235,22 +247,15 @@ impl TelnetCodec {
     }
 
     fn push_application_byte(&mut self, byte: u8, output: &mut Vec<u8>) {
-        if self.remote_enabled[OPT_BINARY as usize] {
-            if self.pending_cr {
-                output.push(b'\r');
-                self.pending_cr = false;
-            }
-            output.push(byte);
-            return;
-        }
+        let binary = self.remote_enabled[OPT_BINARY as usize];
         if self.pending_cr {
             output.push(b'\r');
             self.pending_cr = false;
-            if byte == 0 {
+            if byte == 0 && !binary {
                 return;
             }
         }
-        if byte == b'\r' {
+        if byte == b'\r' && !binary {
             self.pending_cr = true;
         } else {
             output.push(byte);
@@ -272,4 +277,37 @@ fn subnegotiation(option: u8, data: &[u8]) -> Vec<u8> {
     }
     frame.extend_from_slice(&[IAC, SE]);
     frame
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keeps_only_the_start_of_a_sub_negotiation_the_server_never_ends() {
+        let mut codec = TelnetCodec::new(80, 24);
+        let mut terminal = Vec::new();
+        terminal.extend(
+            codec
+                .feed(&[IAC, DO, OPT_TERMINAL_TYPE, IAC, SB, OPT_TERMINAL_TYPE, 1])
+                .terminal,
+        );
+        let data = vec![0x41u8; 1024 * 1024];
+        // Doubled IACs are one data byte each.
+        let escaped_iacs = vec![IAC; 64 * 1024];
+        for round in 0..16 {
+            let chunk = if round % 2 == 1 { &escaped_iacs } else { &data };
+            terminal.extend(codec.feed(chunk).terminal);
+        }
+        assert_eq!(codec.sub_data.len(), 4096);
+        assert!(codec.sub_data.capacity() <= 2 * 4096);
+
+        // IAC SE still ends it, and the terminal gets what follows.
+        terminal.extend(
+            codec
+                .feed(&[[IAC, SE].as_slice(), b"login:"].concat())
+                .terminal,
+        );
+        assert_eq!(terminal, b"login:");
+    }
 }

@@ -368,15 +368,15 @@ fn refuses_what_cannot_be_used() {
         ("", "The link returned nothing."),
         (
             "<!DOCTYPE html><html><body>Sign in</body></html>",
-            "The link returned a web page instead of a session list. It may need a sign-in.",
+            "The link returned a web page instead of a host list. It may need a sign-in.",
         ),
         (
             "not found",
-            "The link returned neither a MobaXterm session file nor a Muxus session list.",
+            "The link returned neither a MobaXterm session file nor a Muxus host list.",
         ),
         (
             r#"{"format":"something-else","data":{}}"#,
-            "The link returned JSON that is neither a Muxus session list nor a Muxus backup.",
+            "The link returned JSON that is neither a Muxus host list nor a Muxus backup.",
         ),
         (
             r#"{"format":"#,
@@ -384,7 +384,7 @@ fn refuses_what_cannot_be_used() {
         ),
         (
             r#"{"format":"muxus-backup","data":{"savedHosts":[]}}"#,
-            "The shared sessions list has no hosts.",
+            "The shared list has no hosts.",
         ),
         (
             "[Bookmarks]\nSubRep=\n",
@@ -786,7 +786,7 @@ mod following_a_shared_folder {
         .unwrap_err();
         assert_eq!(
             error.to_string(),
-            "This session list was written by a newer Muxus. Update Muxus to follow it."
+            "This host list was written by a newer Muxus. Update Muxus to follow it."
         );
     }
 

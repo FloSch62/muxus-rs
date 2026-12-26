@@ -9,6 +9,7 @@
 //!
 //! One module's tests: `cargo test -p muxus-import --test it command_line::`.
 
+mod command_bars;
 mod command_line;
 mod command_line_launch;
 mod connection_link_launch;
