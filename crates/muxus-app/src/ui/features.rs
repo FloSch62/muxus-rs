@@ -2,6 +2,7 @@
 //! once at startup), the registry of main windows, and the window's openers for the feature
 //! dialogs (`App.tsx`, `AppShell.tsx`).
 
+use muxus_app::features::import::apply::{ImportPrefs, store_imported_prefs};
 use muxus_app::features::import::dialog::{SessionImportEvent, open_session_import};
 use muxus_app::features::logs::view::{LogViewerEvent, open_log_viewer};
 use muxus_app::features::settings::hooks::{
@@ -318,6 +319,8 @@ impl AppShell {
             return;
         };
         let dialog = open_session_import(backend, vendor, window, cx);
+        let prefs = ImportPrefs::of(&self.prefs);
+        dialog.update(cx, |dialog, cx| dialog.set_prefs(prefs, cx));
         self.mount_overlay(
             "session-import",
             dialog,
@@ -325,7 +328,12 @@ impl AppShell {
             cx,
             |this, _, event: &SessionImportEvent, window, cx| match event {
                 SessionImportEvent::Close => this.close_overlay("session-import", window, cx),
-                SessionImportEvent::Imported(_) => {
+                SessionImportEvent::Imported(plan) => {
+                    // Local shell profiles and button groups are preferences.
+                    if store_imported_prefs(plan, &mut this.prefs) {
+                        this.sync_sidebar_shells(cx);
+                        this.prefs_changed(cx);
+                    }
                     this.load_catalog(cx);
                     this.close_overlay("session-import", window, cx);
                 }
