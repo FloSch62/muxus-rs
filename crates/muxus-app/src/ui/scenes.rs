@@ -517,7 +517,7 @@ async fn run_steps(this: WeakEntity<AppShell>, steps: Vec<Step>, cx: &mut AsyncA
                 pause(700).await;
             }
             Step::Do(change) => {
-                let _ = this.update(cx, |shell, cx| change(shell, cx));
+                let _ = this.update(cx, change);
             }
             Step::Find(query) => {
                 let _ = this.update(cx, |shell, cx| {
