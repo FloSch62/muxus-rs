@@ -12,4 +12,6 @@
 mod local_shell_profile;
 mod pty_manager;
 mod shell_integration;
+mod terminal_locale;
+mod windows_executable;
 mod wsl;

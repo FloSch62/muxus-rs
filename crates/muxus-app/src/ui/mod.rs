@@ -113,10 +113,14 @@ fn screenshot_prefs(prefs: &mut Prefs) {
 /// when it cannot start; the window then offers local shells only.
 fn start_backend(login: &LoginEnvironment) -> Result<Backend, String> {
     let mut options = BackendOptions::from_process();
-    options.local_environment = Some(muxus_local::LocalEnvironment {
-        vars: login.vars(),
-        ..muxus_local::LocalEnvironment::current()
-    });
+    // Read while the app starts: what needs PATH waits for it, the window and the host list
+    // do not.
+    let login = login.clone();
+    options.local_environment_source =
+        Some(std::sync::Arc::new(move || muxus_local::LocalEnvironment {
+            vars: login.vars(),
+            ..muxus_local::LocalEnvironment::current()
+        }));
     if options.x11_server_directory.is_none() {
         options.x11_server_directory = bundled_x11_server_directory();
     }

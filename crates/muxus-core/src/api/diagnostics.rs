@@ -96,6 +96,12 @@ pub struct ConnectionCheck {
     pub detail: String,
 }
 
+/// Whether an address accepted a TCP connection from this computer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReachableResponse {
+    pub reachable: bool,
+}
+
 /// Network checks run from this computer against the first host a session
 /// dials: name resolution, ICMP echo, a TCP connect per address and, for
 /// SSH, the server's greeting. Hosts behind a jump host or ProxyCommand are

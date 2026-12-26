@@ -414,6 +414,195 @@ async fn gives_up_when_the_transport_fails_a_write() {
 const PROMPT: &str = "R1(config)#";
 const REJECTED: &str = "% Invalid input detected at '^' marker.";
 
+const FOCUS_IN: &[u8] = b"\x1b[I";
+const FOCUS_OUT: &[u8] = b"\x1b[O";
+
+#[tokio::test(start_paused = true)]
+async fn keeps_what_comes_inside_an_open_bracket_for_right_behind_the_end_marker() {
+    let r = recording_pacer(None);
+    assert!(!r.pacer.hold(FOCUS_IN));
+
+    r.pacer.enqueue(paste("one\ntwo\nthree", 100, 0, true));
+    // The terminal has its focus back from the paste preview: reports, not pasted text.
+    assert!(r.pacer.hold(FOCUS_IN));
+    advance(150).await;
+    assert!(r.pacer.hold(FOCUS_OUT));
+    assert!(r.pacer.hold(FOCUS_IN));
+    run_all_timers().await;
+
+    assert_eq!(
+        r.writes(),
+        vec![
+            at(0, "\x1b[200~one\r"),
+            at(100, "two\r"),
+            at(200, "three\x1b[201~"),
+            at(200, "\x1b[I\x1b[O\x1b[I"),
+        ]
+    );
+    assert!(!r.pacer.hold(FOCUS_IN));
+}
+
+#[tokio::test(start_paused = true)]
+async fn keeps_nothing_while_a_paste_without_a_bracket_is_typed() {
+    let r = recording_pacer(None);
+    r.pacer.enqueue(paste("one\ntwo\n", 100, 0, false));
+    advance(50).await;
+    assert!(!r.pacer.hold(FOCUS_IN));
+    run_all_timers().await;
+    assert_eq!(r.data(), vec!["one\r".to_string(), "two\r".into()]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn writes_what_it_kept_in_the_same_turn_as_the_end_marker_ahead_of_input_that_comes_next() {
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+    let release_rx = Arc::new(Mutex::new(Some(release_rx)));
+    let custom: Custom = Arc::new(move |data: &str, _| {
+        if !data.ends_with("\x1b[201~") {
+            return None;
+        }
+        let rx = release_rx.lock().unwrap().take()?;
+        Some(Box::pin(async move {
+            let _ = rx.await;
+            Ok(())
+        }))
+    });
+    let r = recording_pacer(Some(custom));
+
+    r.pacer.enqueue(paste("one\ntwo", 100, 0, true));
+    r.pacer.hold(FOCUS_IN);
+    advance(100).await;
+
+    // The transport is still sending the end marker, and the bracket is closed all the same.
+    assert_eq!(
+        r.data(),
+        vec![
+            "\x1b[200~one\r".to_string(),
+            "two\x1b[201~".into(),
+            "\x1b[I".into()
+        ]
+    );
+    assert!(!r.pacer.hold(FOCUS_OUT));
+    assert!(r.pacer.running());
+    release_tx.send(()).unwrap();
+    run_all_timers().await;
+    assert!(!r.pacer.running());
+}
+
+#[tokio::test(start_paused = true)]
+async fn writes_what_it_kept_behind_the_end_marker_of_a_cancelled_paste() {
+    let r = recording_pacer(None);
+    r.pacer.enqueue(paste("a\nb\nc\n", 100, 0, true));
+    advance(50).await;
+    r.pacer.hold(b"x");
+    r.pacer.cancel();
+    run_all_timers().await;
+    assert_eq!(
+        r.data(),
+        vec!["\x1b[200~a\r".to_string(), "\x1b[201~".into(), "x".into()]
+    );
+    assert!(!r.pacer.hold(b"y"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn writes_what_it_kept_before_the_paste_queued_behind_starts() {
+    let r = recording_pacer(None);
+    r.pacer.enqueue(paste("a\nb", 100, 0, true));
+    r.pacer.enqueue(paste("c\nd", 100, 0, true));
+    advance(50).await;
+    r.pacer.hold(b"x");
+    advance(100).await;
+    r.pacer.hold(b"y");
+    run_all_timers().await;
+    assert_eq!(
+        r.data(),
+        vec![
+            "\x1b[200~a\r".to_string(),
+            "b\x1b[201~".into(),
+            "x".into(),
+            "\x1b[200~c\r".into(),
+            "d\x1b[201~".into(),
+            "y".into(),
+        ]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn drops_what_it_kept_once_the_session_is_gone_or_its_transport_has_failed() {
+    let gone = recording_pacer(None);
+    gone.pacer.enqueue(paste("a\nb\n", 100, 0, true));
+    advance(50).await;
+    gone.pacer.hold(b"x");
+    gone.pacer.close();
+    run_all_timers().await;
+    assert_eq!(gone.data(), vec!["\x1b[200~a\r".to_string()]);
+    assert!(!gone.pacer.hold(b"y"));
+
+    let custom: Custom = Arc::new(|data: &str, _| {
+        (data == "b\r").then(|| Box::pin(async { Err("port closed".to_string()) }) as WriteResult)
+    });
+    let failing = recording_pacer(Some(custom));
+    failing.pacer.enqueue(paste("a\nb\nc\n", 100, 0, true));
+    failing.pacer.hold(b"x");
+    run_all_timers().await;
+    assert_eq!(
+        failing.data(),
+        vec!["\x1b[200~a\r".to_string(), "b\r".into()]
+    );
+    assert!(!failing.pacer.hold(b"y"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn keeps_at_most_64_kib_and_drops_what_comes_beyond() {
+    let r = recording_pacer(None);
+    r.pacer.enqueue(paste("a\nb", 100, 0, true));
+    assert!(r.pacer.hold(&[b'k'; 64 * 1024]));
+    assert!(r.pacer.hold(b"late"));
+    run_all_timers().await;
+    let writes = r.data();
+    assert_eq!(writes.len(), 3);
+    assert_eq!(writes[2], "k".repeat(64 * 1024));
+}
+
+/// A paste cancelled before its start marker went out has no bracket to wait for: what was
+/// kept for it is typed as it is.
+#[tokio::test(start_paused = true)]
+async fn types_what_it_kept_for_a_paste_cancelled_before_it_started() {
+    let r = recording_pacer(None);
+    r.pacer.enqueue(paste("a\nb", 100, 0, true));
+    assert!(r.pacer.hold(b"x"));
+    r.pacer.cancel();
+    run_all_timers().await;
+    assert_eq!(r.data(), vec!["x".to_string()]);
+    assert!(!r.pacer.hold(b"y"));
+}
+
+/// Input handed over with its own writer is written at once outside a bracket, and kept
+/// inside one.
+#[tokio::test(start_paused = true)]
+async fn writes_other_input_itself_unless_a_bracket_is_open() {
+    let r = recording_pacer(None);
+    let typed: Arc<Mutex<Vec<Vec<u8>>>> = Arc::default();
+    let sink = typed.clone();
+    let write = move |data: Vec<u8>| sink.lock().unwrap().push(data);
+    r.pacer.write_or_hold(b"before".to_vec(), write.clone());
+    r.pacer.enqueue(paste("a\nb", 100, 0, true));
+    r.pacer.write_or_hold(b"inside".to_vec(), write.clone());
+    run_all_timers().await;
+    r.pacer.write_or_hold(b"after".to_vec(), write);
+    assert_eq!(
+        *typed.lock().unwrap(),
+        vec![b"before".to_vec(), b"after".to_vec()]
+    );
+    assert_eq!(
+        r.data(),
+        vec![
+            "\x1b[200~a\r".to_string(),
+            "b\x1b[201~".into(),
+            "inside".into()
+        ]
+    );
+}
+
 fn prompted(timeout_ms: u32) -> PastePromptWait {
     PastePromptWait {
         prompt_pattern: DEFAULT_PASTE_PROMPT_PATTERN.into(),

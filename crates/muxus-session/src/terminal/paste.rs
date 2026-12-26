@@ -20,6 +20,8 @@ use super::paste_prompt::{PastePromptWatch, PromptWatchResult, pasted_line_text}
 
 /// Least time between two progress reports of a running paste.
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(200);
+/// Most input kept for after an open bracket, in bytes; what comes beyond it is dropped.
+const MAX_HELD_INPUT_BYTES: usize = 64 * 1024;
 
 /// A paste to type.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -48,10 +50,11 @@ pub struct PasteProgress {
     pub stop_id: Option<u64>,
 }
 
-/// Writes one step; settles once the transport has taken it. An error means the transport
+/// A write on its way: settles once the transport has taken it. An error means the transport
 /// failed underneath.
-pub type PasteWrite =
-    Arc<dyn Fn(Vec<u8>) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send>> + Send + Sync>;
+pub type PasteWriting = Pin<Box<dyn Future<Output = Result<(), String>> + Send>>;
+/// Writes one step, queueing it for the transport before it returns.
+pub type PasteWrite = Arc<dyn Fn(Vec<u8>) -> PasteWriting + Send + Sync>;
 /// Receives progress reports.
 pub type PasteReport = Arc<dyn Fn(PasteProgress) + Send + Sync>;
 
@@ -78,6 +81,12 @@ struct State {
     /// Reads output while a paste that waits for the prompt runs.
     watch: Option<PastePromptWatch>,
     stops: u64,
+    /// The start marker of a bracketed paste went out and its end marker has not.
+    bracket_open: bool,
+    /// A run has started for a bracketed paste whose start marker is about to go out.
+    bracket_due: bool,
+    /// Input that came while a bracket was open, for right behind its end marker.
+    held: Vec<u8>,
 }
 
 impl State {
@@ -90,6 +99,9 @@ impl State {
 
 struct Inner {
     state: Mutex<State>,
+    /// Held while a step, or input that is not part of the paste, is handed to the transport:
+    /// what is written and whether a bracket is open change together.
+    order: Mutex<()>,
     /// Wakes a read of the answer when output arrives.
     output: Notify,
     write: PasteWrite,
@@ -100,7 +112,8 @@ struct Inner {
 /// run on backend timers, which a hidden or throttled window does not slow down, and each one
 /// starts once the transport has taken the write before it, so a slow link cannot eat into the
 /// delay. A paste that waits for the prompt reads the session's output after each line instead,
-/// and stops at the first line the device rejects. Must be used inside a tokio runtime.
+/// and stops at the first line the device rejects. Other input that comes while a bracket is
+/// open is kept for after it. Must be used inside a tokio runtime.
 #[derive(Clone)]
 pub struct PastePacer {
     inner: Arc<Inner>,
@@ -111,6 +124,7 @@ impl PastePacer {
         Self {
             inner: Arc::new(Inner {
                 state: Mutex::new(State::default()),
+                order: Mutex::new(()),
                 output: Notify::new(),
                 write,
                 report,
@@ -185,6 +199,50 @@ impl PastePacer {
         self.cancel();
     }
 
+    /// Take input that is not part of the paste: keys, and what the terminal sends by itself,
+    /// such as a focus report. The program reads everything inside an open bracket as pasted
+    /// text, so input that comes there is kept and written, in the order it came, right behind
+    /// the end marker. False when no bracket is open and the caller writes the input itself.
+    pub fn hold(&self, data: &[u8]) -> bool {
+        let mut state = self.state();
+        if !state.bracket_open && !state.bracket_due {
+            return false;
+        }
+        if state.held.len() + data.len() <= MAX_HELD_INPUT_BYTES {
+            state.held.extend_from_slice(data);
+        }
+        true
+    }
+
+    /// Hand input that is not part of the paste to `write`, unless a bracket is open and it is
+    /// kept. No step of a paste goes out between the two, so the input cannot overtake a start
+    /// marker it came before, nor land behind one.
+    pub fn write_or_hold(&self, data: Vec<u8>, write: impl FnOnce(Vec<u8>)) {
+        let _order = self.order();
+        if !self.hold(&data) {
+            write(data);
+        }
+    }
+
+    fn order(&self) -> MutexGuard<'_, ()> {
+        self.inner
+            .order
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// The end marker has been written: write the input kept for after it. Called with the
+    /// order held from before that write, so input that comes next cannot overtake it.
+    fn close_bracket(&self) -> Option<PasteWriting> {
+        let held = {
+            let mut state = self.state();
+            state.bracket_open = false;
+            state.bracket_due = false;
+            std::mem::take(&mut state.held)
+        };
+        (!held.is_empty()).then(|| (self.inner.write)(held))
+    }
+
     /// Output from the session; only a paste waiting for the prompt reads it.
     pub fn output(&self, data: &[u8]) {
         let mut state = self.state();
@@ -200,6 +258,9 @@ impl PastePacer {
     fn start_run(&self, state: &mut State) {
         let (tx, rx) = watch::channel(false);
         state.controller = Some(tx);
+        // The TypeScript run writes its first step before `enqueue` returns; this one is a task
+        // that has yet to run, and input that comes until then is behind the paste all the same.
+        state.bracket_due = state.queue.front().is_some_and(|paste| paste.bracketed);
         let pacer = self.clone();
         tokio::spawn(async move { pacer.run(rx).await });
     }
@@ -259,7 +320,6 @@ impl PastePacer {
         let aborted = || *signal.borrow();
         // Why the paste stopped by itself.
         let mut stopped: Option<String> = None;
-        let mut bracket_open = false;
         let mut failed = false;
         // A paste sent in the same tick as a cancel stays queued for the next run.
         'pastes: while !aborted() {
@@ -297,20 +357,26 @@ impl PastePacer {
                 let last = steps.peek().is_none();
                 // Steps split prepared text at CR; the Enter key only changes what goes out.
                 let mut data = with_enter_key(&step.data, paste.enter_key);
-                if paste.bracketed && !bracket_open {
-                    data = format!("{BRACKETED_PASTE_START}{data}");
-                    bracket_open = true;
-                }
-                if paste.bracketed && last {
-                    data.push_str(BRACKETED_PASTE_END);
-                    bracket_open = false;
-                }
-                // Only output from here on answers this line.
-                let watched = step.line_end && {
-                    let mut state = self.state();
-                    state.watch.as_mut().map(PastePromptWatch::reset).is_some()
+                let closes_bracket = paste.bracketed && last;
+                let (watched, write) = {
+                    let _order = self.order();
+                    let watched = {
+                        let mut state = self.state();
+                        if paste.bracketed && !state.bracket_open {
+                            data = format!("{BRACKETED_PASTE_START}{data}");
+                            state.bracket_open = true;
+                            state.bracket_due = false;
+                        }
+                        // Only output from here on answers this line.
+                        step.line_end && state.watch.as_mut().map(PastePromptWatch::reset).is_some()
+                    };
+                    if closes_bracket {
+                        data.push_str(BRACKETED_PASTE_END);
+                    }
+                    let write = (self.inner.write)(data.into_bytes());
+                    let kept = closes_bracket.then(|| self.close_bracket()).flatten();
+                    (watched, both(write, kept))
                 };
-                let write = (self.inner.write)(data.into_bytes());
                 let mut abort = signal.clone();
                 // Settle with the write, or as soon as the paste is stopped.
                 let written = tokio::select! {
@@ -366,9 +432,30 @@ impl PastePacer {
             }
         }
         let cancelled = aborted() || failed;
-        let closed = self.state().closed;
-        if cancelled && bracket_open && !closed && !failed {
-            let _ = (self.inner.write)(BRACKETED_PASTE_END.as_bytes().to_vec()).await;
+        let last_writes = {
+            let _order = self.order();
+            let (closed, bracket_open) = {
+                let state = self.state();
+                (state.closed, state.bracket_open)
+            };
+            let writes = if closed || failed {
+                None
+            } else if cancelled && bracket_open {
+                let write = (self.inner.write)(BRACKETED_PASTE_END.as_bytes().to_vec());
+                Some(both(write, self.close_bracket()))
+            } else {
+                // A run stopped before its start marker went out: what it kept is plain input.
+                self.close_bracket()
+            };
+            // A session that is ending takes nothing more, kept input included.
+            let mut state = self.state();
+            state.bracket_open = false;
+            state.bracket_due = false;
+            state.held = Vec::new();
+            writes
+        };
+        if let Some(writes) = last_writes {
+            let _ = writes.await;
         }
         let progress = {
             let mut state = self.state();
@@ -464,6 +551,18 @@ impl PastePacer {
                 () = woken => {}
             }
         }
+    }
+}
+
+/// Settle once both writes have, with the first failure.
+fn both(first: PasteWriting, second: Option<PasteWriting>) -> PasteWriting {
+    match second {
+        None => first,
+        Some(second) => Box::pin(async move {
+            let first = first.await;
+            let second = second.await;
+            first.and(second)
+        }),
     }
 }
 
