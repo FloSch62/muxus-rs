@@ -6,6 +6,10 @@
 //! reported back as [`CommandOutcome::NeedsUi`] for the UI to perform.
 
 use super::commands::key_command;
+use crate::state::pane_actions::choose_in_tab_view;
+use crate::state::session_actions::split_tab_view;
+use crate::state::tab_state::TabArrangement;
+use crate::state::tab_views::can_add_tab_view;
 use crate::state::tabs::{PANE_RESIZE_STEP, TabsState};
 use crate::state::workspace_layout::PaneDirection;
 
@@ -76,6 +80,32 @@ pub fn run_tabs_command(tabs: &mut TabsState, id: &str, context: CommandContext)
         "pane.grow" => tabs.resize_active_pane(PANE_RESIZE_STEP),
         "pane.shrink" => tabs.resize_active_pane(-PANE_RESIZE_STEP),
         "pane.equalize" => tabs.equalize_panes(),
+        "pane.tile.vertical" => tabs.arrange_tabs(TabArrangement::Columns),
+        "pane.tile.horizontal" => tabs.arrange_tabs(TabArrangement::Rows),
+        "pane.tabs" => tabs.arrange_tabs(TabArrangement::Tabs),
+        "tab-view.new" => choose_in_tab_view(tabs).is_some(),
+        "tab-view.split" => {
+            if can_add_tab_view(&tabs.tab_views) {
+                let active = tabs.active_id.clone();
+                split_tab_view(
+                    tabs,
+                    active.as_deref(),
+                    context.split_inherits_session,
+                    None,
+                );
+                true
+            } else {
+                false
+            }
+        }
+        "app.hosts-tab" => {
+            tabs.open_hosts();
+            true
+        }
+        "app.host-monitor" => {
+            tabs.open_monitor();
+            true
+        }
         "tab.new" => {
             tabs.open_empty();
             true
@@ -160,5 +190,47 @@ mod tests {
             run_tabs_command(&mut tabs, "no.such.command", context),
             CommandOutcome::Unknown
         );
+    }
+
+    /// keymap.test.ts, "tab arrangement": the commands leave the key alone when nothing
+    /// would change.
+    #[test]
+    fn arranges_the_tabs_and_leaves_the_key_alone_when_nothing_would_change() {
+        let mut tabs = TabsState::with_pane("pane-test", IdGen::sequential());
+        let context = CommandContext::default();
+        tabs.open(crate::model::local_profile(), "Only");
+        let ran = |tabs: &mut TabsState, id: &str| run_tabs_command(tabs, id, context);
+        assert_eq!(ran(&mut tabs, "pane.tabs"), CommandOutcome::Ran(false));
+        // With one tab, tiling only turns the mode on for the tabs to come.
+        assert_eq!(
+            ran(&mut tabs, "pane.tile.vertical"),
+            CommandOutcome::Ran(true)
+        );
+        assert_eq!(
+            ran(&mut tabs, "pane.tile.vertical"),
+            CommandOutcome::Ran(false)
+        );
+        assert_eq!(ran(&mut tabs, "pane.tabs"), CommandOutcome::Ran(true));
+    }
+
+    #[test]
+    fn opens_the_hosts_and_the_host_monitor_as_tabs() {
+        let mut tabs = TabsState::with_pane("pane-test", IdGen::sequential());
+        let context = CommandContext::default();
+        assert_eq!(
+            run_tabs_command(&mut tabs, "app.hosts-tab", context),
+            CommandOutcome::Ran(true)
+        );
+        assert_eq!(
+            run_tabs_command(&mut tabs, "app.host-monitor", context),
+            CommandOutcome::Ran(true)
+        );
+        assert_eq!(tabs.tabs.len(), 2);
+        // The one the window has comes to the front instead of a second one.
+        assert_eq!(
+            run_tabs_command(&mut tabs, "app.hosts-tab", context),
+            CommandOutcome::Ran(true)
+        );
+        assert_eq!(tabs.tabs.len(), 2);
     }
 }
