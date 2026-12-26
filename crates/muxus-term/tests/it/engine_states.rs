@@ -1256,9 +1256,9 @@ impl Kept {
             }
         }
         self.frames += 1;
-        for row in 0..term.rows() {
+        for (row, kept) in self.rows.iter().enumerate() {
             assert!(
-                self.rows[row] == read(term, row),
+                *kept == read(term, row),
                 "{what}: row {row} changed and was not named"
             );
         }

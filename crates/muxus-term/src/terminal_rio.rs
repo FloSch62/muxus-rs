@@ -207,7 +207,7 @@ impl Emulator {
             usize::from(config.cols.max(2)),
             usize::from(config.rows.max(1)),
             config.scrollback,
-            (cell_size.0 as u32, cell_size.1 as u32),
+            cell_size,
         );
         Self {
             core,
@@ -311,10 +311,7 @@ impl Emulator {
     /// The cell size in logical pixels, for CSI 14/16 t reports and images.
     pub fn set_cell_size(&mut self, width: f32, height: f32) {
         self.cell_size = (width, height);
-        self.core.set_cell_size(
-            width.round().max(1.0) as u32,
-            height.round().max(1.0) as u32,
-        );
+        self.core.set_cell_size(width, height);
     }
 
     pub fn scrollback_limit(&self) -> usize {
@@ -456,6 +453,8 @@ impl Emulator {
                 Segment::Erase { above: false } => self.core.erase_below(),
                 Segment::Erase { above: true } => self.core.erase_above(),
                 Segment::BackTab(count) => self.core.back_tab(count),
+                Segment::Overline(on) => self.core.set_overline(on),
+                Segment::Picture(picture) => self.core.picture_placed(picture),
                 Segment::ScrollUp {
                     count,
                     at_cursor: false,
@@ -2388,5 +2387,251 @@ mod tests {
             term.buffer_text()
                 .ends_with("line 999 of the log\none more\n")
         );
+    }
+
+    /// The engine has no overline: the emulator keeps it in a bit of the style's flags that
+    /// the engine leaves alone.
+    #[test]
+    fn an_overline_is_drawn_where_it_was_written_and_goes_where_the_pen_goes() {
+        let mut term = emulator(20, 4);
+        let overlined = |term: &Emulator, row: usize| -> String {
+            term.styled_line(term.scrollback_len() + row)
+                .unwrap()
+                .iter()
+                .map(|cell| if cell.style.overline { '^' } else { '.' })
+                .collect::<String>()
+                .trim_end_matches('.')
+                .to_string()
+        };
+        term.write(b"a\x1b[1;53;31mbc\x1b[55md\x1b[53me\x1b[0mf\x1b[6mg");
+        assert_eq!(overlined(&term, 0), ".^^.^");
+        let cells = term.styled_line(term.scrollback_len()).unwrap();
+        assert!(cells[1].style.bold && cells[1].style.fg == CellColor::Palette(1));
+        assert!(cells[4].style.bold && !cells[5].style.bold);
+        // SGR 6 is no blinking in xterm.js, and no overline here.
+        assert!(!cells[6].style.blink && !cells[6].style.overline);
+
+        // The pen is saved and restored with it, and the alternate screen starts with it.
+        term.write(b"\r\n\x1b[53m\x1b7\x1b[0mx\x1b8y\x1b[?1049hz\x1b[?1049l");
+        // The restored pen wrote `y` over the `x`.
+        assert_eq!(overlined(&term, 1), "^");
+        // Erased cells take the pen's background and nothing else of it.
+        term.write(b"\r\n\x1b[53m\x1b[44mgone\x1b[2K\x1b[5X\x1b[0m\r");
+        assert_eq!(overlined(&term, 2), "");
+        // A rewrap takes it along, and a snapshot writes it out and reads it back.
+        term.write(b"\x1b[53mlong \x1b[0m\r\n");
+        term.resize(3, 4);
+        term.resize(20, 4);
+        let lines = |term: &Emulator| -> Vec<String> {
+            (0..term.length())
+                .map(|line| {
+                    term.styled_line(line)
+                        .unwrap()
+                        .iter()
+                        .map(|cell| if cell.style.overline { '^' } else { '.' })
+                        .collect::<String>()
+                        .trim_end_matches('.')
+                        .to_string()
+                })
+                .filter(|line| !line.is_empty())
+                .collect()
+        };
+        assert_eq!(lines(&term), [".^^.^", "^", "^^^^^"]);
+        let snapshot = crate::serialize::snapshot(&term, None).unwrap();
+        let mut restored = emulator(20, 4);
+        restored.write(snapshot.as_bytes());
+        assert_eq!(lines(&restored), [".^^.^", "^", "^^^^^"]);
+    }
+
+    /// A Sixel image of one color.
+    fn sixel_image(width: usize, height: usize) -> String {
+        let mut text = format!("\x1bPq\"1;1;{width};{height}#0;2;100;0;0");
+        for _ in 0..height.div_ceil(6) {
+            text += &format!("#0!{width}~-");
+        }
+        text + "\x1b\\"
+    }
+
+    /// A PNG of one color, written without compression.
+    fn png(width: u32, height: u32) -> Vec<u8> {
+        fn crc(bytes: &[u8]) -> u32 {
+            let mut crc = !0u32;
+            for &byte in bytes {
+                crc ^= u32::from(byte);
+                for _ in 0..8 {
+                    crc = if crc & 1 == 1 {
+                        (crc >> 1) ^ 0xEDB8_8320
+                    } else {
+                        crc >> 1
+                    };
+                }
+            }
+            !crc
+        }
+        fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+            out.extend((data.len() as u32).to_be_bytes());
+            let body = [kind.as_slice(), data].concat();
+            out.extend_from_slice(&body);
+            out.extend(crc(&body).to_be_bytes());
+        }
+        // Each row: the filter (none), then its pixels.
+        let row = [vec![0], [200, 60, 60].repeat(width as usize)].concat();
+        let rows = row.repeat(height as usize);
+        let mut data = vec![0x78, 0x01];
+        let mut blocks = rows.chunks(0xFFFF).peekable();
+        while let Some(block) = blocks.next() {
+            data.push(u8::from(blocks.peek().is_none()));
+            data.extend((block.len() as u16).to_le_bytes());
+            data.extend((!(block.len() as u16)).to_le_bytes());
+            data.extend_from_slice(block);
+        }
+        let (mut low, mut high) = (1u32, 0u32);
+        for &byte in &rows {
+            low = (low + u32::from(byte)) % 65521;
+            high = (high + low) % 65521;
+        }
+        data.extend((high << 16 | low).to_be_bytes());
+        let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+        let header = [
+            width.to_be_bytes().as_slice(),
+            height.to_be_bytes().as_slice(),
+            &[8, 2, 0, 0, 0],
+        ]
+        .concat();
+        chunk(&mut out, b"IHDR", &header);
+        chunk(&mut out, b"IDAT", &data);
+        chunk(&mut out, b"IEND", &[]);
+        out
+    }
+
+    fn iterm_image(width: u32, height: u32, arguments: &str) -> String {
+        use base64::Engine;
+        let file = base64::engine::general_purpose::STANDARD.encode(png(width, height));
+        format!("\x1b]1337;File=inline=1{arguments}:{file}\x07")
+    }
+
+    fn kitty_png(width: u32, height: u32, keys: &str) -> String {
+        use base64::Engine;
+        let file = base64::engine::general_purpose::STANDARD.encode(png(width, height));
+        let chunks: Vec<&str> = file
+            .as_bytes()
+            .chunks(4096)
+            .map(|chunk| std::str::from_utf8(chunk).unwrap())
+            .collect();
+        let mut text = String::new();
+        for (index, chunk) in chunks.iter().enumerate() {
+            let more = u8::from(index + 1 < chunks.len());
+            let keys = if index == 0 {
+                format!("a=T,f=100,q=2{keys},")
+            } else {
+                String::new()
+            };
+            text += &format!("\x1b_G{keys}m={more};{chunk}\x1b\\");
+        }
+        text
+    }
+
+    /// Where the cursor is after `image` came on the second row of a screen of 80 by 24,
+    /// first row and column 0, and the buffer line the image is on.
+    fn after_image(cell: (f32, f32), image: &str) -> ((usize, usize), isize) {
+        let mut term = emulator(80, 24);
+        term.set_cell_size(cell.0, cell.1);
+        term.write(b"$ show\r\n");
+        term.write(image.as_bytes());
+        let images = term.images();
+        assert_eq!(images.len(), 1);
+        let cursor = term.cursor();
+        ((cursor.line, cursor.col), images[0].line)
+    }
+
+    /// xterm.js's image addon gives an image at the size of its pixels `ceil(pixels / cell)`
+    /// rows and columns, with the cell as it is drawn (`ImageStorage.addImage`: `cols`,
+    /// `rows`), and leaves the cursor on the last row: in the image's first column after a
+    /// Sixel image, in the first column after the image otherwise (`cursorPos`, and
+    /// `KittyGraphicsHandler._decodeAndDisplay`). On a display scaled by two a cell is often
+    /// half a pixel short of a whole number, 19.5 pixels here; the engine counts with 20.
+    #[test]
+    fn an_image_ends_on_the_last_row_it_reaches_into_when_a_cell_is_not_whole_pixels() {
+        const HALF: (f32, f32) = (8.0, 19.5);
+        // 120 pixels are 6.15 rows: the image reaches into a seventh.
+        assert_eq!(after_image(HALF, &sixel_image(240, 120)), ((7, 0), 1));
+        // 78 pixels are four rows, and no more.
+        assert_eq!(after_image(HALF, &sixel_image(240, 78)), ((4, 0), 1));
+        // 160 pixels are 8.2 rows.
+        assert_eq!(after_image(HALF, &iterm_image(320, 160, "")), ((9, 40), 1));
+        assert_eq!(after_image(HALF, &kitty_png(320, 160, "")), ((9, 40), 1));
+        // With cells of whole pixels the engine counts as the addon does.
+        const WHOLE: (f32, f32) = (8.0, 20.0);
+        assert_eq!(after_image(WHOLE, &sixel_image(240, 120)), ((6, 0), 1));
+        assert_eq!(after_image(WHOLE, &iterm_image(320, 160, "")), ((8, 40), 1));
+        assert_eq!(after_image(WHOLE, &kitty_png(320, 160, "")), ((8, 40), 1));
+        // Columns too: 320 pixels are 37.6 columns of 8.5.
+        const NARROW: (f32, f32) = (8.5, 20.0);
+        assert_eq!(after_image(NARROW, &sixel_image(240, 120)), ((6, 0), 1));
+        assert_eq!(
+            after_image(NARROW, &iterm_image(320, 160, "")),
+            ((8, 38), 1)
+        );
+        assert_eq!(after_image(NARROW, &kitty_png(320, 160, "")), ((8, 38), 1));
+        // A third of a pixel, as on a display scaled by one and a half: 58 pixels are three
+        // rows of 58/3.
+        assert_eq!(
+            after_image((8.0, 58.0 / 3.0), &sixel_image(8, 60)),
+            ((4, 0), 1)
+        );
+        assert_eq!(
+            after_image((8.0, 58.0 / 3.0), &kitty_png(8, 58, "")),
+            ((3, 1), 1)
+        );
+    }
+
+    #[test]
+    fn an_image_sized_in_cells_or_told_to_leave_the_cursor_keeps_the_engines_count() {
+        const HALF: (f32, f32) = (8.0, 19.5);
+        // kitty's `c` and `r`: the image is stretched over the cells.
+        assert_eq!(
+            after_image(HALF, &kitty_png(320, 160, ",c=20,r=5")),
+            ((5, 20), 1)
+        );
+        // `C=1` and `doNotMoveCursor`: the cursor stays.
+        assert_eq!(after_image(HALF, &kitty_png(320, 160, ",C=1")), ((1, 0), 1));
+        assert_eq!(
+            after_image(HALF, &iterm_image(320, 160, ";doNotMoveCursor=1")),
+            ((1, 0), 1)
+        );
+        // An iTerm2 image given a size in cells covers them.
+        assert_eq!(
+            after_image(
+                HALF,
+                &iterm_image(320, 160, ";width=20;height=5;preserveAspectRatio=0")
+            ),
+            ((5, 20), 1)
+        );
+    }
+
+    #[test]
+    fn the_rows_an_image_reaches_into_scroll_the_screen_as_its_other_rows_do() {
+        let mut term = emulator(80, 8);
+        term.set_cell_size(8.0, 19.5);
+        term.write(b"one\r\ntwo\r\nthree\r\n");
+        // Seven rows from the fourth row of eight: two scroll away, and the text after the
+        // image is on the row below its last.
+        term.write(sixel_image(240, 120).as_bytes());
+        term.write(b"\r\nafter");
+        assert_eq!(term.scrollback_len(), 3);
+        assert_eq!(term.images()[0].line, 3);
+        let cursor = term.cursor();
+        assert_eq!((cursor.line, cursor.col), (10, 5));
+        assert_eq!(line_text(&term, 10).unwrap(), "after");
+        // The image arrives in pieces as well as in one.
+        let mut pieces = emulator(80, 8);
+        pieces.set_cell_size(8.0, 19.5);
+        pieces.write(b"one\r\ntwo\r\nthree\r\n");
+        for piece in sixel_image(240, 120).as_bytes().chunks(7) {
+            pieces.write(piece);
+        }
+        pieces.write(b"\r\nafter");
+        assert_eq!(screen(&pieces), screen(&term));
+        assert_eq!(pieces.cursor(), term.cursor());
     }
 }

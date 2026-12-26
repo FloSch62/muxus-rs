@@ -24,6 +24,8 @@ use rio_vt::performer::handler::Processor;
 use crate::buffer::CellText;
 use crate::style::{CellColor, CellStyle, StyledCell, UnderlineStyle};
 
+use crate::filter::Picture;
+
 pub(crate) use images::ImageData;
 pub(crate) use resize::LineMap;
 
@@ -89,8 +91,16 @@ pub(crate) struct Core {
     term: Crosswords<Listener>,
     parser: Processor,
     listener: Listener,
-    /// Cell size in pixels, for image placement and the engine's own size reports.
+    /// Cell size in pixels as the engine counts it, in whole pixels, for image placement and
+    /// the engine's own size reports.
     cell: (u32, u32),
+    /// The cell size as it is drawn, which need not be whole pixels.
+    cell_px: (f32, f32),
+    /// The last Sixel or iTerm2 image [`Core::picture_placed`] looked at, by the engine's
+    /// count of them.
+    pictures_seen: u64,
+    /// Image data came in since [`Core::settle`].
+    pictures_changed: bool,
     /// Grows whenever cells changed, see [`Core::generation`].
     generation: u64,
     /// The rows of the screen that changed since [`Core::take_changed_rows`], and whether
@@ -114,6 +124,12 @@ pub(crate) struct Core {
     images: images::Store,
 }
 
+/// The cell size the engine gets: whole pixels, and never fewer than the cell has, so that it
+/// never counts more rows for an image than the image covers.
+fn whole_cell(cell: (f32, f32)) -> (u32, u32) {
+    (cell.0.max(1.0).ceil() as u32, cell.1.max(1.0).ceil() as u32)
+}
+
 fn size(cols: usize, rows: usize, cell: (u32, u32)) -> CrosswordsSize {
     CrosswordsSize::new_with_dimensions(
         cols,
@@ -126,7 +142,8 @@ fn size(cols: usize, rows: usize, cell: (u32, u32)) -> CrosswordsSize {
 }
 
 impl Core {
-    pub fn new(cols: usize, rows: usize, scrollback: usize, cell: (u32, u32)) -> Self {
+    pub fn new(cols: usize, rows: usize, scrollback: usize, cell_px: (f32, f32)) -> Self {
+        let cell = whole_cell(cell_px);
         let listener = Listener(Arc::new(Mutex::new(Outbox::default())));
         let mut term = Crosswords::new(
             size(cols, rows, cell),
@@ -147,6 +164,9 @@ impl Core {
             parser: Processor::default(),
             listener,
             cell,
+            cell_px,
+            pictures_seen: 0,
+            pictures_changed: false,
             generation: 0,
             changed: Vec::new(),
             changed_all: true,
@@ -199,15 +219,8 @@ impl Core {
             }
         };
         self.term.reset_damage();
-        // Image data: what the engine sent its frontend while it worked, and what it holds.
-        let mut graphics = std::mem::take(&mut self.listener.outbox().graphics);
-        graphics.extend(self.term.graphics.take_queues());
-        let placed = std::mem::take(&mut self.term.graphics.kitty_graphics_dirty);
-        if !graphics.is_empty() || placed {
-            for queues in graphics {
-                self.images.update(queues);
-            }
-            self.images.sync(&mut self.term);
+        self.take_pictures();
+        if std::mem::take(&mut self.pictures_changed) {
             changed = true;
             self.changed_all = true;
         }
@@ -227,6 +240,84 @@ impl Core {
             self.history = history;
             self.generation += 1;
         }
+    }
+
+    /// Image data: what the engine sent its frontend while it worked, and what it holds.
+    /// Whether there was any.
+    fn take_pictures(&mut self) -> bool {
+        let mut graphics = std::mem::take(&mut self.listener.outbox().graphics);
+        graphics.extend(self.term.graphics.take_queues());
+        let placed = std::mem::take(&mut self.term.graphics.kitty_graphics_dirty);
+        if graphics.is_empty() && !placed {
+            return false;
+        }
+        for queues in graphics {
+            self.images.update(queues);
+        }
+        self.images.sync(&mut self.term);
+        self.pictures_changed = true;
+        true
+    }
+
+    /// A string that can carry an image has ended, and the engine has taken it in. An image
+    /// painted at the size of its pixels covers `ceil(pixels / cell)` rows and columns, and
+    /// xterm.js's image addon counts them with the cell size as it is drawn
+    /// (`ImageStorage.addImage`), which on a scaled display is often not whole pixels. The
+    /// engine counts in whole pixels and so comes out rows short for a tall image: the text
+    /// after the image would be written over its last rows. This moves the cursor on to where
+    /// the addon leaves it: the last row the image reaches into, and for iTerm2 and kitty images
+    /// the first column after it.
+    pub fn picture_placed(&mut self, kind: Picture) {
+        let changed = self.take_pictures();
+        let newest = self.term.graphics.last_id;
+        let new = std::mem::replace(&mut self.pictures_seen, newest) != newest;
+        if (self.cell.0 as f32, self.cell.1 as f32) == self.cell_px {
+            return;
+        }
+        let cursor = self.term.grid.cursor.pos;
+        let line = self.term.lines_evicted() as i64
+            + self.term.history_size() as i64
+            + i64::from(cursor.row.0);
+        let last_column = self.term.columns() - 1;
+        let image = match kind {
+            // Drawn from the top-left corner of the screen (DECSDM), an image leaves the cursor
+            // alone.
+            Picture::Sixel if self.term.mode().contains(Mode::SIXEL_DISPLAY) => None,
+            Picture::Sixel | Picture::Iterm if new => self.images.natural(&self.term, newest),
+            Picture::Kitty if changed => {
+                images::natural_kitty(&self.term, line, cursor.col.0, self.cell_px)
+            }
+            _ => None,
+        };
+        let Some(image) = image else {
+            return;
+        };
+        // Only where the engine left the cursor for this image: a program can ask for it to
+        // stay where it was.
+        let after = (image.col + image.columns).min(last_column);
+        let left_at = match kind {
+            Picture::Sixel => image.col,
+            Picture::Iterm | Picture::Kitty => after,
+        };
+        if image.rows == 0 || line != image.line + image.rows as i64 - 1 || cursor.col.0 != left_at
+        {
+            return;
+        }
+        // A cell size like 58/3 does not divide evenly; a hair over a whole number of rows is
+        // that number.
+        let cells = |pixels: u32, cell: f32| ((pixels as f32 / cell) - 1e-3).ceil().max(1.0);
+        let rows = cells(image.height, self.cell_px.1) as usize;
+        let columns = cells(image.width, self.cell_px.0) as usize;
+        for _ in image.rows..rows {
+            // IND: down a row, scrolling at the bottom as the rows of the image did.
+            self.process(b"\x1bD");
+        }
+        let col = match kind {
+            Picture::Sixel => image.col,
+            Picture::Iterm | Picture::Kitty => (image.col + columns).min(last_column),
+        };
+        self.term.grid.cursor.pos.col = Column(col);
+        self.term.grid.cursor.should_wrap = false;
     }
 
     /// The rows of the screen whose cells changed since this was last asked, first row 0;
@@ -267,15 +358,22 @@ impl Core {
         (self.term.columns(), self.term.screen_lines())
     }
 
-    /// The cell size in pixels: where images go and how many cells they cover.
-    pub fn set_cell_size(&mut self, width: u32, height: u32) {
-        let cell = (width.max(1), height.max(1));
-        if cell == self.cell {
+    /// The cell size in pixels as it is drawn: where images go and how many cells they cover.
+    pub fn set_cell_size(&mut self, width: f32, height: f32) {
+        let cell_px = (width.max(1.0), height.max(1.0));
+        if cell_px == self.cell_px {
             return;
         }
-        self.cell = cell;
-        let (cols, rows) = self.size();
-        self.term.resize(size(cols, rows, cell));
+        self.cell_px = cell_px;
+        let cell = whole_cell(cell_px);
+        if cell != self.cell {
+            self.cell = cell;
+            let (cols, rows) = self.size();
+            self.term.resize(size(cols, rows, cell));
+        }
+        // Images are laid out by it.
+        self.changed_all = true;
+        self.generation += 1;
         self.settle();
     }
 
@@ -536,6 +634,13 @@ impl Core {
         }
         self.term.mark_fully_damaged();
         true
+    }
+
+    /// SGR 53 and 55: the pen draws a line over what it writes, or stops.
+    pub fn set_overline(&mut self, on: bool) {
+        self.term
+            .grid
+            .update_template_style(|style| style.flags.set(OVERLINE, on));
     }
 
     /// CBT, back by tab stops. xterm.js leaves a cursor that waits to wrap where it is.
@@ -836,7 +941,7 @@ impl Core {
 
     /// The images on the active screen and its scrollback.
     pub fn images(&self) -> Vec<ImageData> {
-        self.images.placements(&self.term)
+        self.images.placements(&self.term, self.cell_px)
     }
 
     /// Pixels the stored images hold.
@@ -896,6 +1001,12 @@ fn cell_text(marks: &Marks, col: usize, square: Square) -> CellText {
     }
 }
 
+/// SGR 53, an overline. The engine has no flag for it; it is kept in a bit of a style's flags
+/// the engine does not use. Styles are stored, compared and reset whole, so the bit goes
+/// where the style goes: onto the cells written with it, through DECSC and DECRC, and away
+/// with SGR 0.
+const OVERLINE: StyleFlags = StyleFlags::from_bits_retain(1 << 15);
+
 fn cell_style(style: &Style) -> CellStyle {
     let flags = style.flags;
     CellStyle {
@@ -913,12 +1024,12 @@ fn cell_style(style: &Style) -> CellStyle {
         bold: flags.contains(StyleFlags::BOLD),
         dim: flags.contains(StyleFlags::DIM),
         italic: flags.contains(StyleFlags::ITALIC),
-        blink: flags.intersects(StyleFlags::SLOW_BLINK | StyleFlags::RAPID_BLINK),
+        // SGR 5; xterm.js has no SGR 6, the engine's second kind of blinking.
+        blink: flags.contains(StyleFlags::SLOW_BLINK),
         inverse: flags.contains(StyleFlags::INVERSE),
         invisible: flags.contains(StyleFlags::HIDDEN),
         strikethrough: flags.contains(StyleFlags::STRIKEOUT),
-        // The engine keeps no overline.
-        overline: false,
+        overline: flags.contains(OVERLINE),
     }
 }
 
@@ -938,4 +1049,16 @@ fn plain_color(color: AnsiColor) -> CellColor {
 /// A position in the engine's grid.
 fn pos(line: i32, col: usize) -> Pos {
     Pos::new(Line(line), Column(col))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A release of the engine that takes the bit for a flag of its own shows here.
+    #[test]
+    fn the_overline_bit_is_none_of_the_engines_flags() {
+        assert!(!OVERLINE.is_empty());
+        assert!((StyleFlags::all() & OVERLINE).is_empty());
+    }
 }

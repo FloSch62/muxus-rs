@@ -65,8 +65,8 @@ impl Picture {
             pixels
         } else if pixels.len() >= count * 3 {
             let mut rgba = Vec::with_capacity(count * 4);
-            for pixel in pixels[..count * 3].chunks_exact(3) {
-                rgba.extend_from_slice(&[pixel[0], pixel[1], pixel[2], 255]);
+            for [red, green, blue] in pixels[..count * 3].as_chunks::<3>().0 {
+                rgba.extend_from_slice(&[*red, *green, *blue, 255]);
             }
             rgba
         } else {
@@ -297,8 +297,34 @@ impl Store {
         true
     }
 
-    /// The images on the active screen and its scrollback.
-    pub fn placements<L: EventListener>(&self, term: &Crosswords<L>) -> Vec<ImageData> {
+    /// The Sixel or iTerm2 image with the engine's number `id`, when it is painted at the
+    /// size of its pixels: all of it, in its own pixels.
+    pub fn natural<L: EventListener>(&self, term: &Crosswords<L>, id: u64) -> Option<Natural> {
+        let key = ATLAS_KEYS + id;
+        let picture = self.atlas.get(&key)?;
+        let pieces = &term.graphics.atlas_placements;
+        let piece = pieces.iter().rev().find(|piece| piece.image_key == key)?;
+        let total = (piece.total_width, piece.total_height);
+        let whole = (piece.src_x, piece.src_y) == (0, 0)
+            && (piece.src_width, piece.src_height) == total
+            && (total.0 as usize, total.1 as usize) == (picture.width, picture.height);
+        whole.then_some(Natural {
+            line: piece.abs_row,
+            col: piece.col,
+            width: total.0,
+            height: total.1,
+            columns: piece.columns,
+            rows: piece.rows,
+        })
+    }
+
+    /// The images on the active screen and its scrollback. `cell` is the size of a cell as
+    /// it is drawn.
+    pub fn placements<L: EventListener>(
+        &self,
+        term: &Crosswords<L>,
+        cell: (f32, f32),
+    ) -> Vec<ImageData> {
         let graphics = &term.graphics;
         if graphics.kitty_placements.is_empty()
             && graphics.atlas_placements.is_empty()
@@ -307,7 +333,8 @@ impl Store {
             return Vec::new();
         }
         let alternate = term.mode().contains(Mode::ALT_SCREEN);
-        let cell = (graphics.cell_width.max(1.0), graphics.cell_height.max(1.0));
+        // The cell the engine counts with, in whole pixels.
+        let engine_cell = (graphics.cell_width.max(1.0), graphics.cell_height.max(1.0));
         let mut crops = self.crops.lock().unwrap_or_else(PoisonError::into_inner);
         let mut placed = Placed {
             images: Vec::new(),
@@ -393,7 +420,7 @@ impl Store {
             // for pixel. A piece, or an image after the cells changed size, covers its cells.
             let whole = (x0, y0, x1, y1) == (0, 0, picture.width, picture.height)
                 && total == (picture.width, picture.height)
-                && insert_cell == (cell.0.round(), cell.1.round());
+                && insert_cell == engine_cell;
             let cells = (!whole).then_some((
                 piece.src_width as f32 / insert_cell.0,
                 piece.src_height as f32 / insert_cell.1,
@@ -441,6 +468,51 @@ impl Store {
         crops.retain(|key, _| used.contains(key));
         images
     }
+}
+
+/// An image painted at the size of its pixels, as the engine placed it.
+pub(super) struct Natural {
+    /// Absolute line and column of its first cell.
+    pub line: i64,
+    pub col: usize,
+    /// The pixels it covers, from the top-left corner of that cell.
+    pub width: u32,
+    pub height: u32,
+    /// The cells the engine took it to cover.
+    pub columns: usize,
+    pub rows: usize,
+}
+
+/// The kitty image without a size in cells that the engine left the cursor at: on its last row,
+/// `line`, in the column `col` after it (the last one when the image reaches it).
+pub(super) fn natural_kitty<L: EventListener>(
+    term: &Crosswords<L>,
+    line: i64,
+    col: usize,
+    cell: (f32, f32),
+) -> Option<Natural> {
+    let last_column = term.columns() - 1;
+    term.graphics
+        .kitty_placements
+        .values()
+        .filter(|placement| {
+            placement.requested_columns == 0
+                && placement.requested_rows == 0
+                && placement.rows > 0
+                && placement.dest_row + i64::from(placement.rows) - 1 == line
+                && (placement.dest_col + placement.columns as usize).min(last_column) == col
+        })
+        // The one a program sent last, should two end in the same cell.
+        .max_by_key(|placement| (placement.transmit_time, placement.placement_id))
+        .map(|placement| Natural {
+            line: placement.dest_row,
+            col: placement.dest_col,
+            // `KittyGraphicsHandler`: the image starts `X`, `Y` pixels into its first cell.
+            width: placement.pixel_width + placement.cell_x_offset.min((cell.0 - 1.0) as u32),
+            height: placement.pixel_height + placement.cell_y_offset.min((cell.1 - 1.0) as u32),
+            columns: placement.columns as usize,
+            rows: placement.rows as usize,
+        })
 }
 
 /// Rows of placeholder cells below each other that show one rectangle of an image.
