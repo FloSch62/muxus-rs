@@ -53,15 +53,15 @@ cd ../muxus/server && TMPDIR=$T ./node_modules/.bin/tsx \
 
 87 tests, all passing:
 
-- `tests/golden.rs` (5): every importer, conversion, helper, the collation and the
+- `tests/it/golden.rs` (5): every importer, conversion, helper, the collation and the
   command-line parser against the TypeScript-recorded fixture.
-- `tests/mobaxterm_import.rs` (13): `mobaxterm-import.test.ts`, plus the 10 MB limit.
-- `tests/securecrt_import.rs` (7): `securecrt-import.test.ts`.
-- `tests/command_line.rs` (18): `tests/unit/electron/command-line.test.ts`.
-- `tests/command_line_launch.rs` (9): `command-line-launch.test.ts`, plus the
+- `tests/it/mobaxterm_import.rs` (13): `mobaxterm-import.test.ts`, plus the 10 MB limit.
+- `tests/it/securecrt_import.rs` (7): `securecrt-import.test.ts`.
+- `tests/it/command_line.rs` (18): `tests/unit/electron/command-line.test.ts`.
+- `tests/it/command_line_launch.rs` (9): `command-line-launch.test.ts`, plus the
   launch handler's decisions and messages.
-- `tests/connection_link_launch.rs` (11): `connection-link-launch.test.ts`.
-- `tests/review.rs` (11): the dialog model, restore plans, file reading.
+- `tests/it/connection_link_launch.rs` (11): `connection-link-launch.test.ts`.
+- `tests/it/review.rs` (11): the dialog model, restore plans, file reading.
 - Unit tests in `src/` (13): header/section/path parsing, declarations, JS
   `parseInt`, IDs, discovery against a scratch `%APPDATA%`.
 

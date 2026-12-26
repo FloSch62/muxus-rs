@@ -23,11 +23,11 @@ The work is spread over the layers the TypeScript spreads it over:
 
 ```bash
 cargo test -p muxus-core shared_session
-cargo test -p muxus-store --test db_repositories shared_sessions
-cargo test -p muxus-store --test db_ts_fixture
-cargo test -p muxus-import --test shared_sessions
-cargo test -p muxus-session --test shared_sessions
-cargo test -p muxus-app --test ui_shared_sessions
+cargo test -p muxus-store --test it db_repositories::shared_sessions
+cargo test -p muxus-store --test it db_ts_fixture::
+cargo test -p muxus-import --test it shared_sessions::
+cargo test -p muxus-session --test it shared_sessions::
+cargo test -p muxus-app --test it ui_shared_sessions::
 # Against a real web server (nginx: redirects, a Windows code page, https with a company
 # authority and with a certificate nobody vouches for):
 docker build -t muxusrs-e2e-portal hack/e2e/containers/portal
@@ -35,7 +35,7 @@ docker run -d --name muxusrs-e2e-portal -p 127.0.0.1:28080:80 -p 127.0.0.1:28443
   -p 127.0.0.1:28444:444 muxusrs-e2e-portal
 mkdir -p target/e2e-portal && curl -s -o target/e2e-portal/ca.pem http://127.0.0.1:28080/ca.pem
 SSL_CERT_FILE=$PWD/target/e2e-portal/ca.pem MUXUS_E2E_PORTAL=127.0.0.1 \
-  cargo test -p muxus-session --test shared_sessions_portal -- --ignored
+  cargo test -p muxus-session --test it shared_sessions_portal:: -- --ignored
 docker rm -f muxusrs-e2e-portal
 ```
 
@@ -44,7 +44,7 @@ docker rm -f muxusrs-e2e-portal
 | Migration 39: `shared_session_sources`, `shared_source_id` and `shared_entry_json` on hosts | `database.ts` | done | SQL verbatim; fixtures regenerated from the pull request's branch |
 | Links: list by name with host counts, follow, change (another address is read at once, another folder takes the hosts along), remove with or without the hosts | `database.ts` | done | `db::shared_sessions` |
 | When a link is due: its interval, a quarter of an hour at most after a failure, never when it is only read on request; one read claimed per interval | `api-types.ts` `sharedSessionSourceDue`, `beginSharedSessionCheck` | done | `shared_session_source_due`, `begin_shared_session_check` |
-| Applying a list: new hosts added, missing ones deleted, an unchanged entry left alone, a changed one bringing over only the settings the list changed; a host of another link refused; a host restored from a backup taken over | `database.ts` `applySharedSessions`, `mergedSharedProfile`, `canonicalJson` | done | The stored entry is the same text in both builds (keys in JavaScript's order), so a list the Electron build applied reads as unchanged here: `tests/db_ts_fixture.rs` |
+| Applying a list: new hosts added, missing ones deleted, an unchanged entry left alone, a changed one bringing over only the settings the list changed; a host of another link refused; a host restored from a backup taken over | `database.ts` `applySharedSessions`, `mergedSharedProfile`, `canonicalJson` | done | The stored entry is the same text in both builds (keys in JavaScript's order), so a list the Electron build applied reads as unchanged here: `tests/it/db_ts_fixture.rs` |
 | A folder renamed or moved in the sidebar takes its link along | `routes/folders.ts`, `moveSharedSessionFolders` | done | |
 | Where a link points: http and https, no user name or password, `file://`, `~`, full paths, `\\server\share` | `fetch.ts` `sharedSessionsLocation` | done | The `url` crate parses addresses as Node's `URL` does |
 | Reading a link: redirects (five at most, never into a file), 10 MB, 20 seconds, Windows-1252 files, the operating system's certificate authorities, errors that name the host or the file and never the link | `fetch.ts` | done | hyper over rustls with the roots of `muxus-rdp` (bundled and the system's) |
@@ -69,18 +69,18 @@ docker rm -f muxusrs-e2e-portal
 
 ## Tests
 
-- `muxus-store`: `tests/db_repositories.rs` (`shared_sessions`: when a link is due, an
-  address that changed, listing, folder moves, removal), `tests/db_ts_fixture.rs` (the
+- `muxus-store`: `tests/it/db_repositories.rs` (`shared_sessions`: when a link is due, an
+  address that changed, listing, folder moves, removal), `tests/it/db_ts_fixture.rs` (the
   links and their hosts as the TypeScript wrote them, and its applied list read as
   unchanged), unit tests of the stored entry text and the merge.
-- `muxus-import`: `tests/shared_sessions.rs`, every case of `shared-sessions.test.ts` and
+- `muxus-import`: `tests/it/shared_sessions.rs`, every case of `shared-sessions.test.ts` and
   `shared-sessions-export.test.ts`.
-- `muxus-session`: `tests/shared_sessions.rs`, every route case of
+- `muxus-session`: `tests/it/shared_sessions.rs`, every route case of
   `shared-session-routes.test.ts` against a web server on this machine, plus whole checks
-  through `sync_shared_sessions`; `tests/shared_sessions_portal.rs` (ignored unless asked
+  through `sync_shared_sessions`; `tests/it/shared_sessions_portal.rs` (ignored unless asked
   for) against the nginx of `hack/e2e/containers/portal`.
 - `muxus-app`: the texts (`features/shared_sessions/logic.rs`), which links the app reads
-  (`store.rs`), the backup cases of `data-transfer.test.ts`, and `tests/ui_shared_sessions.rs`
+  (`store.rs`), the backup cases of `data-transfer.test.ts`, and `tests/it/ui_shared_sessions.rs`
   (the dialogs against a sandboxed backend, and a shared folder followed by a second one).
 
 ## Known differences

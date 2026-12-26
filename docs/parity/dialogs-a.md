@@ -9,7 +9,7 @@ multi-execution (`CommandButtonsDialog.tsx`, `CommandButtonMenu.tsx`, `ActionBar
 `command-button-groups.ts`, `MultiExecControl.tsx`, `state/multi-exec.ts`). Every read and
 write goes through `muxus_session::Backend`; the command button list logic itself is
 `muxus_store::prefs::command_buttons` (its 21 ports of `command-buttons.test.ts` live in
-`crates/muxus-store/tests/prefs_command_buttons.rs`).
+`crates/muxus-store/tests/it/prefs_command_buttons.rs`).
 
 ```bash
 CARGO_TARGET_DIR=target-ui-c cargo test -p muxus-app --lib -- features::launcher \
