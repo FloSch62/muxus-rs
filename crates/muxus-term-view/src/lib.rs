@@ -21,7 +21,7 @@ mod scrollbar;
 mod view;
 
 pub use muxus_term;
-pub use view::{TerminalView, new_terminal_view};
+pub use view::{LineActions, TerminalView, new_terminal_view};
 
 use muxus_core::input_modes::TerminalInputModes;
 use muxus_core::stream::TerminalSize;
@@ -170,6 +170,8 @@ pub enum TerminalViewEvent {
     /// The clipboard held no text (an image, or nothing): the app may upload an image and paste
     /// its path.
     ClipboardWithoutText,
+    /// Words that act were clicked ([`TerminalView::set_line_actions`]): the action they name.
+    LineAction(String),
     /// The user asked to paste the clipboard (a right or a middle click, or the view's paste
     /// action) and the app pastes it ([`TerminalView::set_app_pastes`]).
     PasteRequested,

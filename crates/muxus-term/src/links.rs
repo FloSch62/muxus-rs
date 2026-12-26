@@ -791,6 +791,9 @@ pub enum LinkTarget {
     /// A path as displayed (decoded), with the place in it; resolve the path with
     /// [`resolve_terminal_file_path`].
     File(FileTarget),
+    /// Words that do something when clicked, named by whoever put them there (the last line
+    /// of an ended session: "any other key to reconnect").
+    Action(String),
 }
 
 /// A link found in the buffer, with the cells it covers.
@@ -809,6 +812,50 @@ impl BufferLink {
     pub fn contains(&self, point: BufferPoint) -> bool {
         point >= self.start && point <= self.end
     }
+}
+
+/// Words of a line that do something when clicked: the bytes of the line they cover, the action
+/// they name and what hovering them says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActionWords {
+    pub action: String,
+    pub hint: String,
+    pub start: usize,
+    pub end: usize,
+}
+
+/// The words of one line that act when clicked, as links with what hovering each says (port of
+/// `client/src/terminal/recovery-links.ts`). `prompt_line` is a row of the line that holds
+/// them, and only rows of that same line have them: the older lines further up stay text.
+/// `words` finds them in the line's text.
+pub fn action_links_at<B: TextBuffer + ?Sized>(
+    buffer: &B,
+    prompt_line: usize,
+    line: usize,
+    words: impl FnOnce(&str) -> Vec<ActionWords>,
+) -> Vec<(BufferLink, String)> {
+    let Some((text, start_line)) = logical_line_at(buffer, prompt_line) else {
+        return Vec::new();
+    };
+    if logical_line_at(buffer, line).map(|(_, start)| start) != Some(start_line) {
+        return Vec::new();
+    }
+    words(&text)
+        .into_iter()
+        .filter_map(|word| {
+            let first = buffer_position(buffer, start_line, word.start)?;
+            let last = buffer_position(buffer, start_line, word.end.checked_sub(1)?)?;
+            Some((
+                BufferLink {
+                    target: LinkTarget::Action(word.action),
+                    start: first,
+                    end: last,
+                    text: text.get(word.start..word.end)?.to_owned(),
+                },
+                word.hint,
+            ))
+        })
+        .collect()
 }
 
 fn line_string<B: TextBuffer + ?Sized>(buffer: &B, line: usize) -> Option<String> {

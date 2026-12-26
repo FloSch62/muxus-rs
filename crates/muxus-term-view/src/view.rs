@@ -28,6 +28,7 @@ use muxus_term::fit::{
 use muxus_term::font_catalog::terminal_font_stack;
 use muxus_term::keyboard::{KeyAction, KeyEncodeContext, key_down};
 use muxus_term::keywords::{KeywordDecoration, keyword_decorations};
+use muxus_term::links::{ActionWords, LinkActivation, action_links_at};
 use muxus_term::links::{
     BufferLink, LinkClick, LinkTarget, alt_click_moves_cursor, link_activation_for_platform,
     link_activation_matches, link_at, terminal_file_target, terminal_link_hint, web_link_target,
@@ -91,6 +92,9 @@ const OUTPUT_BATCH: usize = 64;
 /// An Alt+click moves the cursor only when released this soon (xterm's
 /// `ALT_CLICK_MOVE_CURSOR_TIME`).
 const ALT_CLICK_MOVE_CURSOR_TIME: Duration = Duration::from_millis(500);
+
+/// Finds the words of a line that act when clicked.
+pub type LineActions = Rc<dyn Fn(&str) -> Vec<ActionWords>>;
 
 /// A slider drag in progress: where it was grabbed and the scrollbar as it was then.
 #[derive(Clone, Copy, Debug)]
@@ -176,6 +180,9 @@ pub struct TerminalView {
     link_hint: Option<SharedString>,
     /// A press on a link was kept from the program that reads the mouse; its release opens it.
     link_press: bool,
+    /// Finds the words of the line above the cursor that act when clicked
+    /// ([`Self::set_line_actions`]).
+    line_actions: Option<LineActions>,
     /// The middle button went down here and was not the program's.
     middle_press: bool,
     mouse: MouseReporter,
@@ -349,6 +356,7 @@ impl TerminalView {
             hovered_link: None,
             link_hint: None,
             link_press: false,
+            line_actions: None,
             middle_press: false,
             mouse: MouseReporter::default(),
             reporting_button: None,
@@ -1415,6 +1423,16 @@ impl TerminalView {
     /// The link under a cell, and what hovering it says: an OSC 8 hyperlink first, as xterm
     /// asks its own link provider first, then web and file links.
     fn link_under(&self, point: BufferPoint) -> Option<(BufferLink, Option<SharedString>)> {
+        // The last line of an ended session is always the one above the cursor.
+        if let Some(words) = &self.line_actions
+            && let Some(prompt) = self.emulator.cursor().line.checked_sub(1)
+            && let Some((link, hint)) =
+                action_links_at(&self.emulator, prompt, point.line, |text| words(text))
+                    .into_iter()
+                    .find(|(link, _)| link.contains(point))
+        {
+            return Some((link, Some(hint.into())));
+        }
         if let Some(link) = self.hyperlink_under(point) {
             // An OSC 8 label can be unrelated to its destination: the hint is the real target.
             let hint = SharedString::from(link.text.clone());
@@ -1455,21 +1473,39 @@ impl TerminalView {
         })
     }
 
-    /// Whether the click is the gesture that opens links (`terminalLinkActivationMatches`).
-    fn link_gesture(&self, button: MouseButton, modifiers: &gpui_kit::Modifiers) -> bool {
-        link_activation_matches(
-            Self::link_click(button, modifiers),
-            link_activation_for_platform(self.settings.link_activation, self.settings.is_mac),
-        )
+    /// Whether the click is the gesture that opens the link (`terminalLinkActivationMatches`):
+    /// the one of the preference, and a plain click for words that act.
+    fn link_gesture(
+        &self,
+        link: &BufferLink,
+        button: MouseButton,
+        modifiers: &gpui_kit::Modifiers,
+    ) -> bool {
+        let activation = match link.target {
+            LinkTarget::Action(_) => LinkActivation::Direct,
+            _ => link_activation_for_platform(self.settings.link_activation, self.settings.is_mac),
+        };
+        link_activation_matches(Self::link_click(button, modifiers), activation)
     }
 
-    /// Whether the link can be opened here: a web address, or a file where this session's
-    /// files can be opened.
+    /// Whether the link can be opened here: a web address, a file where this session's files
+    /// can be opened, or words that act.
     fn link_opens(&self, link: &BufferLink) -> bool {
         match &link.target {
             LinkTarget::Web(url) => web_link_target(url).is_some(),
             LinkTarget::File(_) => self.settings.file_links,
+            LinkTarget::Action(_) => true,
         }
+    }
+
+    /// Make words of the line above the cursor do something with a plain click
+    /// ([`TerminalViewEvent::LineAction`]), as the last line of an ended session offers what its
+    /// keys do. `words` finds them in that line's text; the older lines further up stay text.
+    pub fn set_line_actions(&mut self, words: Option<LineActions>, cx: &mut Context<Self>) {
+        self.line_actions = words;
+        self.hovered_link = None;
+        self.link_hint = None;
+        cx.notify();
     }
 
     /// Open the link under the pointer when the click is the gesture for it.
@@ -1480,19 +1516,19 @@ impl TerminalView {
         modifiers: &gpui_kit::Modifiers,
         cx: &mut Context<Self>,
     ) {
-        if !self.link_gesture(button, modifiers) {
-            return;
-        }
         let Some((link, _)) = self
             .buffer_point(position, false)
             .and_then(|point| self.link_under(point))
         else {
             return;
         };
-        if !self.link_opens(&link) {
+        if !self.link_gesture(&link, button, modifiers) || !self.link_opens(&link) {
             return;
         }
         match link.target {
+            // A drag that ends on the words has selected text.
+            LinkTarget::Action(_) if self.has_selection() => {}
+            LinkTarget::Action(action) => cx.emit(TerminalViewEvent::LineAction(action)),
             LinkTarget::Web(url) => {
                 if let Some(url) = web_link_target(&url) {
                     self.selection = None;
@@ -1567,11 +1603,13 @@ impl TerminalView {
         // would otherwise get a button down without the release that opening the link takes.
         if event.button == MouseButton::Left
             && protocol_active(self.emulator.mouse_protocol())
-            && self.link_gesture(event.button, &event.modifiers)
             && self
                 .buffer_point(event.position, false)
                 .and_then(|point| self.link_under(point))
-                .is_some_and(|(link, _)| self.link_opens(&link))
+                .is_some_and(|(link, _)| {
+                    self.link_gesture(&link, event.button, &event.modifiers)
+                        && self.link_opens(&link)
+                })
         {
             self.link_press = true;
             return;
@@ -2876,7 +2914,6 @@ mod tests {
 
     use gpui::{Modifiers, TestAppContext, VisualTestContext};
     use muxus_core::stream::TransportEnds;
-    use muxus_term::links::LinkActivation;
     use muxus_term::middle_click::MiddleClickAction;
     use muxus_term::right_click::RightClickAction;
 
@@ -3501,6 +3538,56 @@ mod tests {
             "{events:?}"
         );
         assert!(events[0].contains("line_number: 12"), "{events:?}");
+    }
+
+    #[gpui::test]
+    fn the_words_of_the_line_above_the_cursor_act_on_a_plain_click(cx: &mut TestAppContext) {
+        let settings = TerminalSettings {
+            link_activation: LinkActivation::Alt,
+            is_mac: false,
+            ..TerminalSettings::default()
+        };
+        let (view, _ends, cx) = terminal(cx, settings, 40, 6);
+        write(
+            &view,
+            cx,
+            "press any key to go\r\nthe report\r\npress any key to go\r\n",
+        );
+        place(&view, cx, 40, 6);
+        let words: LineActions = Rc::new(|line: &str| {
+            line.find("any key")
+                .map(|start| ActionWords {
+                    action: "go".into(),
+                    hint: "Click to go".into(),
+                    start,
+                    end: line.len(),
+                })
+                .into_iter()
+                .collect()
+        });
+        view.update(cx, |view, cx| view.set_line_actions(Some(words), cx));
+        let (events, _subscription) = record(&view, cx);
+        // The older line further up stays text.
+        let older = cell(&view, cx, 8, 0);
+        click(&view, cx, older, Modifiers::default());
+        assert!(events.borrow().is_empty());
+        let at = cell(&view, cx, 8, 2);
+        view.update(cx, |view, cx| view.on_mouse_move(&moved(at, None), cx));
+        assert_eq!(
+            view.read_with(cx, |view, _| view.link_hint.clone())
+                .as_deref(),
+            Some("Click to go")
+        );
+        // Another key held is not the plain click the words take.
+        click(&view, cx, at, shift());
+        click(&view, cx, at, alt());
+        assert!(events.borrow().is_empty());
+        click(&view, cx, at, Modifiers::default());
+        assert_eq!(*events.borrow(), ["LineAction(\"go\")"]);
+        // Before the words the line is text as well.
+        let before = cell(&view, cx, 2, 2);
+        click(&view, cx, before, Modifiers::default());
+        assert_eq!(events.borrow().len(), 1);
     }
 
     #[gpui::test]
