@@ -795,6 +795,18 @@ fn target_line(target: &str, color: Hsla, theme: &Theme) -> Div {
         .child(rule_text(rest.to_owned(), color, theme))
 }
 
+/// Words of a rule that go on where the line ends (`overflowWrap: 'anywhere'`). The kit
+/// wraps text in the interface's face only, so each word is a piece of a wrapping row; one
+/// wider than the row is cut.
+fn rule_words(row: Div, words: &str, color: Hsla, theme: &Theme) -> Div {
+    words
+        .split(' ')
+        .filter(|word| !word.is_empty())
+        .fold(row, |row, word| {
+            row.child(rule_text(word.to_owned(), color, theme))
+        })
+}
+
 /// `RULE_TEXT`: a caption at 11px in the monospace face.
 fn rule_text(content: impl Into<SharedString>, color: Hsla, theme: &Theme) -> Label {
     label(content)
@@ -859,10 +871,18 @@ impl ForwardingPanel {
         cx: &mut Context<Self>,
     ) -> Div {
         let (source, _) = rule_halves(rule);
-        let flag = rule_text(forward_flag(rule.kind), color, theme).no_truncate();
-        let row = div().flex().items_center().gap(px(RULE_SPACE)).child(flag);
+        let flag = div()
+            .flex_none()
+            .child(rule_text(forward_flag(rule.kind), color, theme).no_truncate());
+        let row = div()
+            .flex()
+            .items_center()
+            .min_w_0()
+            .gap_x(px(RULE_SPACE))
+            .child(flag);
         let Some(url) = open_url(rule, active) else {
-            return row.child(rule_text(source, color, theme));
+            // The flag and an address that opens stay in one piece; other words go on.
+            return rule_words(row.flex_wrap(), &source, color, theme);
         };
         let group: SharedString = format!("forward-link-{id}").into();
         let open = url.clone();
@@ -1128,7 +1148,6 @@ impl ForwardingPanel {
     /// The buttons at the end of a session forward's row.
     fn forward_buttons(
         &mut self,
-        theme: &Theme,
         conn: &ConnectionInfo,
         forward: &ForwardInfo,
         has_host_entry: bool,
@@ -1136,7 +1155,6 @@ impl ForwardingPanel {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Div {
-        let _ = theme;
         let fid = forward.id.clone();
         let mut buttons = div().flex().items_center().ml_auto();
         if forward.origin == ForwardOrigin::Config {
@@ -1269,21 +1287,22 @@ impl ForwardingPanel {
             // Where it leads; a SOCKS proxy leads anywhere, and says only what went wrong.
             let target =
                 (forward.kind != ForwardType::Dynamic || forward.error.is_some()).then(|| {
-                    let mut line = div().flex().flex_wrap().items_center().min_w_0();
+                    let mut line = div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .min_w_0()
+                        .gap_x(px(RULE_SPACE));
                     if let (_, Some(target)) = rule_halves(&rule) {
                         line = line.child(target_line(&target, p.text.primary, theme));
                     }
                     if let Some(error) = &forward.error {
-                        line = line.child(div().min_w_0().max_w_full().child(rule_text(
-                            format!("\u{a0}— {error}"),
-                            p.error.main,
-                            theme,
-                        )));
+                        line = rule_words(line, &format!("— {error}"), p.error.main, theme);
                     }
                     line
                 });
             let buttons =
-                self.forward_buttons(theme, conn, forward, has_host_entry, &row_group, window, cx);
+                self.forward_buttons(conn, forward, has_host_entry, &row_group, window, cx);
             let mut row = div()
                 .id(ElementId::Name(row_group.clone()))
                 .group(row_group)
