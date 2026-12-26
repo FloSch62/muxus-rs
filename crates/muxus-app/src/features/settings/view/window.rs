@@ -799,8 +799,10 @@ impl SettingsWindow {
                     8.
                 }));
             if let Some(heading) = section_group.heading {
+                // A 15.75px line between 2px paddings: the box keeps Chrome's height, the
+                // text its place on the device grid.
                 block = block.child(
-                    div().px(px(18.)).py(px(2.)).child(
+                    div().flex().items_center().h(px(19.75)).px(px(18.)).child(
                         label(heading.to_uppercase())
                             .size(NAV_HEADING)
                             .weight(600.)

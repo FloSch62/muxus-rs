@@ -8,7 +8,7 @@ use muxus_store::prefs::state::ThemeMode;
 use muxus_term::palette::{TerminalTheme, terminal_scheme, theme_with_color_overrides};
 use muxus_ui::color::{alpha, hex};
 use muxus_ui::gpui_kit::{
-    AnyElement, BorderStyle, Bounds, BoxShadow, Context, Corners, Edges, Hsla, InteractiveElement,
+    AnyElement, BorderStyle, Bounds, Context, Corners, Edges, Hsla, InteractiveElement,
     IntoElement, ParentElement, Pixels, SharedString, StatefulInteractiveElement, Styled, Window,
     canvas, div, point, quad, size, transparent_black,
 };
@@ -24,6 +24,9 @@ use super::window::SettingsWindow;
 /// The preview's drawing, in the units of its `viewBox`.
 const VIEW_WIDTH: f32 = 164.;
 const VIEW_HEIGHT: f32 = 86.;
+
+/// The corners of a preview's card.
+const CARD_RADIUS: f32 = 10.;
 
 /// How many previews go side by side in a picker this wide, and the gap between them
 /// (the picker's container queries).
@@ -173,7 +176,20 @@ fn paint_preview(bounds: Bounds<Pixels>, c: PreviewColors, window: &mut Window) 
         bounds,
         scale: bounds.size.width / VIEW_WIDTH,
     };
-    preview.fill(0., 0., VIEW_WIDTH, VIEW_HEIGHT, 0., c.sidebar);
+    // The card clips the drawing to its rounded top.
+    preview.window.paint_quad(quad(
+        bounds,
+        Corners {
+            top_left: px(CARD_RADIUS - 1.),
+            top_right: px(CARD_RADIUS - 1.),
+            bottom_right: Pixels::ZERO,
+            bottom_left: Pixels::ZERO,
+        },
+        c.sidebar,
+        Edges::all(Pixels::ZERO),
+        transparent_black(),
+        BorderStyle::default(),
+    ));
     preview.fill(7., 6., 6., 6., 1.5, c.primary);
     for (x, length) in [(18., 19.), (142., 1.), (149., 1.), (156., 1.)] {
         preview.stroke(x, 9., length, c.muted);
@@ -281,14 +297,13 @@ impl SettingsWindow {
                 if checked {
                     footer = footer.child(div().ml_auto().child(icon("CheckCircle", 16., primary)));
                 }
-                let mut card = div()
+                let card = div()
                     .id(SharedString::from(format!(
                         "theme-{}",
                         app_theme.id.as_str()
                     )))
-                    .flex_1()
-                    .min_w_0()
-                    .rounded(px(10.))
+                    .w_full()
+                    .rounded(px(CARD_RADIUS))
                     .border_1()
                     .border_color(if checked { primary } else { p.divider })
                     .overflow_hidden()
@@ -311,17 +326,23 @@ impl SettingsWindow {
                         .h(px(preview_height)),
                     )
                     .child(footer);
+                let mut slot = div().relative().flex_1().min_w_0().child(card);
                 if checked {
-                    // The second line of the checked card's edge (`outline: 1px solid`).
-                    card = card.shadow(vec![BoxShadow {
-                        color: primary,
-                        offset: point(px(0.), px(0.)),
-                        blur_radius: px(0.),
-                        spread_radius: px(1.),
-                        inset: false,
-                    }]);
+                    // The second line of the checked card's edge (`outline: 1px solid`),
+                    // around the card and not in it.
+                    slot = slot.child(
+                        div()
+                            .absolute()
+                            .top(px(-1.))
+                            .left(px(-1.))
+                            .right(px(-1.))
+                            .bottom(px(-1.))
+                            .rounded(px(CARD_RADIUS + 1.))
+                            .border_1()
+                            .border_color(primary),
+                    );
                 }
-                line = line.child(card);
+                line = line.child(slot);
             }
             // A last line with fewer previews keeps the width of the others.
             for _ in themes.len()..columns {
