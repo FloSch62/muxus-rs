@@ -170,6 +170,7 @@ impl BackendOptions {
                 vars,
                 integration_root: None,
                 platform: muxus_core::platform::Platform::current(),
+                system_locale: None,
             }),
             vault_key_store: Some(Arc::new(MemoryVaultKeyStore::new())),
             vault_kdf: Some(PasswordVaultKdf {
