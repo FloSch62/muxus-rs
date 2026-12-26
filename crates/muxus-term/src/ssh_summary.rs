@@ -163,7 +163,7 @@ pub fn format_ssh_session_summary(summary: &SshSessionSummary) -> String {
         },
     ));
     rows.push((
-        "SFTP browser",
+        "File browser",
         if summary.sftp {
             on()
         } else {
@@ -254,7 +254,7 @@ mod tests {
                 "  • Authentication   : public key (SSH agent)",
                 "  • Encryption       : chacha20-poly1305@openssh.com  (curve25519-sha256)",
                 "  • Compression      : ✘  (disabled)",
-                "  • SFTP browser     : ✔",
+                "  • File browser     : ✔",
                 "  • X11 forwarding   : ✘  (disabled)",
                 "  • Agent forwarding : ✘  (disabled)",
             ]
@@ -292,7 +292,7 @@ mod tests {
         });
         for expected in [
             "  • Compression      : ✘  (not supported by the server)",
-            "  • SFTP browser     : ✘  (disabled for this host)",
+            "  • File browser     : ✘  (disabled for this host)",
             "  • X11 forwarding   : ✘  (refused by the server)",
             "  • Agent forwarding : ✘  (no SSH agent available)",
         ] {

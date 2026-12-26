@@ -4,16 +4,22 @@
 //! (`keymap/commands.ts`), clipboard paste with its preview, and exports.
 
 use muxus_app::export::export_filename;
-use muxus_app::hosts::system_openssh::SystemOpenSshMenuItem;
 use muxus_app::keymap::bindings::KeybindingOverrides;
 use muxus_app::keymap::hints::chord_label;
-use muxus_app::model::{ProfileKind, SessionProfile};
+use muxus_app::model::SessionProfile;
 use muxus_app::session::LinkInput;
-use muxus_app::state::tabs::TabStatus;
+use muxus_app::state::tabs::{TabStatus, TerminalTab};
+use muxus_core::environments::EnvironmentTarget;
 use muxus_core::protocol::TerminalClientMessage;
+use muxus_term_view::muxus_term::send_break::{is_line_session, session_attached, supports_break};
 use muxus_term_view::muxus_term::serialize::serialize_as_html;
+use muxus_term_view::muxus_term::special_keys::{
+    SPECIAL_KEYS, SpecialKeyTab, can_send_special_key, is_libvirt_console, special_key,
+    special_key_description, supports_special_keys,
+};
 use muxus_ui::gpui_kit::{
-    AppContext, ClipboardEntry, Context, Div, Entity, ParentElement, Styled, Window, div,
+    AnyElement, AppContext, ClipboardEntry, Context, Div, Entity, IntoElement, ParentElement,
+    Styled, Window, div,
 };
 use muxus_ui::text::TextStyleExt;
 use muxus_ui::theme::{ActiveTheme, Status};
@@ -21,26 +27,8 @@ use muxus_ui::widgets::MenuItem;
 use muxus_ui::widgets::menu::{self, menu_divider};
 
 use crate::ui::paste_dialog::{PasteDialog, PasteDialogEvent};
+use crate::ui::terminal::{line_session_facts, tab_environment};
 
-/// The context menu's shortcut text: a caption 24px after the label.
-fn caption_hint(
-    text: &'static str,
-    theme: &muxus_ui::theme::Theme,
-) -> muxus_ui::gpui_kit::AnyElement {
-    use muxus_ui::gpui_kit::IntoElement;
-    let caption = theme.typography.caption;
-    div()
-        .ml(muxus_ui::gpui_kit::px(24.))
-        .child(
-            muxus_ui::label::label(text)
-                .size(caption.size)
-                .line_height(caption.line_height)
-                .tracking(caption.letter_spacing)
-                .color(theme.palette.text.secondary)
-                .no_truncate(),
-        )
-        .into_any_element()
-}
 use crate::ui::shell::AppShell;
 
 impl AppShell {
@@ -147,10 +135,18 @@ impl AppShell {
         cx.notify();
     }
 
-    /// Save the terminal's text (or HTML with colors) through a save dialog.
-    pub fn export_terminal(&mut self, tab_id: &str, html: bool, cx: &mut Context<Self>) {
+    /// `saveTerminalOutput`: save what a terminal holds right now, scrollback and screen, as
+    /// plain text or as HTML that keeps the colors. It reads the terminal itself, so the session
+    /// needs no logging and may have ended, and the tab may be in the background. False for a
+    /// tab without a terminal.
+    pub fn save_terminal_output(
+        &mut self,
+        tab_id: &str,
+        html: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let Some(view) = self.terminal_of(tab_id) else {
-            return;
+            return false;
         };
         let title = self
             .tabs
@@ -186,6 +182,138 @@ impl AppShell {
             }
         })
         .detach();
+        true
+    }
+
+    fn special_key_tab(tab: &TerminalTab) -> SpecialKeyTab {
+        SpecialKeyTab {
+            profile_kind: tab.profile.as_ref().map(SessionProfile::kind),
+            // Tabs of this window are sessions; none is a tool beside one.
+            tool: false,
+            editor_active: tab.active_editor_path.is_some(),
+            terminal_shown: tab.terminal_shown == Some(true),
+        }
+    }
+
+    /// `canSendSpecialKey`: a terminal that is connected, or an SSH console that is attached and
+    /// may still be waiting for its first byte of output.
+    pub fn can_send_special_key(&self, tab_id: &str) -> bool {
+        self.tabs.tab(tab_id).is_some_and(|tab| {
+            let (kind, status, connection) = line_session_facts(tab);
+            can_send_special_key(
+                Some(Self::special_key_tab(tab)),
+                tab.status == TabStatus::Connected,
+                session_attached(kind, status, connection),
+            )
+        })
+    }
+
+    /// `isLibvirtConsole`: a libvirt guest's serial console, which Ctrl+] detaches.
+    pub fn is_libvirt_console(&self, tab_id: &str) -> bool {
+        self.tabs.tab(tab_id).is_some_and(|tab| {
+            is_libvirt_console(
+                tab.profile.as_ref().map(SessionProfile::kind),
+                matches!(
+                    tab_environment(tab),
+                    Some(EnvironmentTarget::LibvirtConsole { .. })
+                ),
+            )
+        })
+    }
+
+    /// `sendSpecialKey`: send the key a command of [`SPECIAL_KEYS`] names into one tab. A
+    /// deliberate send targets just this session, like BREAK, even during multi-execution.
+    /// `terminal.send-ctrl-bracket-right` is what detaches a libvirt console.
+    pub fn send_special_key(&mut self, tab_id: &str, key_id: &str, cx: &mut Context<Self>) -> bool {
+        let Some(key) = special_key(key_id) else {
+            return false;
+        };
+        if !self.can_send_special_key(tab_id) {
+            return false;
+        }
+        self.terminal_of(tab_id).is_some_and(|view| {
+            view.update(cx, |view, cx| {
+                view.send_keyboard_input(key.data.as_bytes(), cx)
+            })
+        })
+    }
+
+    /// The rows of the menus' **Send special key** list for a tab (`SpecialKeyMenuItem`): one
+    /// per key, named by what it sends and what that does, then Send BREAK where the line
+    /// carries one. `None` for a tab that takes no keys; the flag says whether the list is
+    /// greyed out.
+    pub fn special_key_rows(
+        &mut self,
+        tab_id: &str,
+        cx: &mut Context<Self>,
+    ) -> Option<(bool, Vec<AnyElement>)> {
+        let tab = self.tabs.tab(tab_id)?;
+        if !supports_special_keys(Some(Self::special_key_tab(tab))) {
+            return None;
+        }
+        let theme = *cx.theme();
+        let (kind, _, _) = line_session_facts(tab);
+        let carries_break = supports_break(kind);
+        let focused = self.tabs.active_id.as_deref() == Some(tab_id);
+        let libvirt = self.is_libvirt_console(tab_id);
+        let enabled = self.can_send_special_key(tab_id);
+        let overrides = KeybindingOverrides::default();
+        let keycap = |label: &'static str| {
+            div()
+                .w(muxus_ui::gpui_kit::px(58.))
+                .flex()
+                .justify_center()
+                .child(menu::chord_hint(label, &theme))
+        };
+        let mut rows: Vec<AnyElement> = SPECIAL_KEYS
+            .iter()
+            .map(|key| {
+                let (id, key_id) = (tab_id.to_string(), key.id);
+                MenuItem::new(key.id, special_key_description(key, libvirt))
+                    .leading(keycap(if key.label == "Escape" {
+                        "Esc"
+                    } else {
+                        key.label
+                    }))
+                    .chord(focused.then(|| chord_label(key.id, &overrides)).flatten())
+                    .disabled(!enabled)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.send_special_key(&id, key_id, cx);
+                        this.close_terminal_menu(&id, window, cx);
+                    }))
+                    .into_any_element()
+            })
+            .collect();
+        if carries_break {
+            let id = tab_id.to_string();
+            rows.push(menu_divider(&theme).into_any_element());
+            rows.push(
+                MenuItem::new("terminal-send-break", "Send BREAK")
+                    .leading(
+                        div()
+                            .w(muxus_ui::gpui_kit::px(58.))
+                            .flex()
+                            .justify_center()
+                            .child(muxus_ui::icon::icon(
+                                "PowerInputOutlined",
+                                20.,
+                                theme.palette.action.active,
+                            )),
+                    )
+                    .chord(
+                        focused
+                            .then(|| chord_label("terminal.send-break", &overrides))
+                            .flatten(),
+                    )
+                    .disabled(!enabled)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.send_break(&id, cx);
+                        this.close_terminal_menu(&id, window, cx);
+                    }))
+                    .into_any_element(),
+            );
+        }
+        Some((!enabled, rows))
     }
 
     /// The terminal's right-click menu (`rightClickAction: menu`).
@@ -195,11 +323,15 @@ impl AppShell {
         let selection = selection.to_string();
         let compare_selection = selection.clone();
         let has_selection = !selection.is_empty();
-        menu::paper(&theme)
+        // The menu names the keys as they are bound now, like every other menu.
+        let overrides = KeybindingOverrides::default();
+        let chord = |id: &str| chord_label(id, &overrides);
+        let special_keys = self.special_key_rows(tab_id, cx);
+        let mut paper = menu::paper(&theme)
             .child(
                 MenuItem::new("terminal-copy", "Copy")
                     .icon("ContentCopy")
-                    .trailing(caption_hint("Ctrl+Shift+C", &theme))
+                    .chord(chord("terminal.copy"))
                     .disabled(!has_selection)
                     .on_click(cx.listener({
                         let id = id.clone();
@@ -215,7 +347,7 @@ impl AppShell {
             .child(
                 MenuItem::new("terminal-paste", "Paste")
                     .icon("ContentPaste")
-                    .trailing(caption_hint("Ctrl+Shift+V", &theme))
+                    .chord(chord("terminal.paste"))
                     .on_click(cx.listener({
                         let id = id.clone();
                         move |this, _, window, cx| {
@@ -223,11 +355,18 @@ impl AppShell {
                             this.paste_clipboard(&id, cx);
                         }
                     })),
-            )
+            );
+        // **Send special key**: the keys are listed in the menu itself until it has lists
+        // that open beside a row, which this one is in the client.
+        if let Some((_, rows)) = special_keys {
+            paper = paper.child(menu_divider(&theme)).children(rows);
+        }
+        paper
             .child(menu_divider(&theme))
             .child(
                 MenuItem::new("terminal-select-all", "Select all")
                     .icon("SelectAll")
+                    .chord(chord("terminal.select-all"))
                     .on_click(cx.listener({
                         let id = id.clone();
                         move |this, _, window, cx| {
@@ -241,6 +380,7 @@ impl AppShell {
             .child(
                 MenuItem::new("terminal-find", "Find")
                     .icon("Search")
+                    .chord(chord("terminal.find"))
                     .on_click(cx.listener({
                         let id = id.clone();
                         move |this, _, window, cx| {
@@ -254,23 +394,23 @@ impl AppShell {
             )
             .child(menu_divider(&theme))
             .child(
-                MenuItem::new("terminal-export-text", "Export as text")
+                MenuItem::new("terminal-save-output", "Save output as text…")
                     .icon("DescriptionOutlined")
                     .on_click(cx.listener({
                         let id = id.clone();
                         move |this, _, window, cx| {
-                            this.export_terminal(&id, false, cx);
+                            this.save_terminal_output(&id, false, cx);
                             this.close_terminal_menu(&id, window, cx);
                         }
                     })),
             )
             .child(
-                MenuItem::new("terminal-export-html", "Export as HTML")
+                MenuItem::new("terminal-save-output-html", "Save output as HTML…")
                     .icon("CodeOutlined")
                     .on_click(cx.listener({
                         let id = id.clone();
                         move |this, _, window, cx| {
-                            this.export_terminal(&id, true, cx);
+                            this.save_terminal_output(&id, true, cx);
                             this.close_terminal_menu(&id, window, cx);
                         }
                     })),
@@ -291,7 +431,7 @@ impl AppShell {
             .child(
                 MenuItem::new("terminal-clear", "Clear scrollback")
                     .icon("DeleteSweepOutlined")
-                    .trailing(caption_hint("Ctrl+Shift+K", &theme))
+                    .chord(chord("terminal.clear"))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         if let Some(view) = this.terminal_of(&id) {
                             view.update(cx, |view, cx| view.clear(cx));
@@ -319,22 +459,12 @@ impl AppShell {
             .terminal_of(&active)
             .map(|view| view.read(cx).zoom_percent())
             .unwrap_or(100);
-        let supports_break = matches!(
-            tab.as_ref()
-                .and_then(|tab| tab.profile.as_ref())
-                .map(SessionProfile::kind),
-            Some(ProfileKind::Serial | ProfileKind::Telnet | ProfileKind::Ssh)
-        );
-        // `ssh` only sends BREAK through an escape sequence, which system OpenSSH sessions turn off.
-        let system_open_ssh = tab
+        // Send text file exists for serial, Telnet and SSH tabs.
+        let line_session = tab
             .as_ref()
-            .is_some_and(|tab| tab.system_open_ssh == Some(true));
-        let can_break = supports_break
-            && !system_open_ssh
-            && tab.as_ref().is_some_and(|tab| {
-                tab.status == TabStatus::Connected
-                    || (tab.status == TabStatus::Connecting && tab.conn_id.is_some())
-            });
+            .is_some_and(|tab| is_line_session(line_session_facts(tab).0));
+        let can_send_text_file = self.can_send_text_file(&active);
+        let special_keys = self.special_key_rows(&active, cx);
         let mut paper = menu::paper(&theme)
             .child(
                 MenuItem::new("find", "Find")
@@ -378,23 +508,25 @@ impl AppShell {
             )
             .child(menu_divider(&theme))
             .child(
-                MenuItem::new("export-text", "Export as text")
+                MenuItem::new("save-output", "Save output as text…")
                     .icon("DescriptionOutlined")
+                    .chord(chord("terminal.save-output"))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.menu = None;
                         if let Some(id) = this.tabs.active_id.clone() {
-                            this.export_terminal(&id, false, cx);
+                            this.save_terminal_output(&id, false, cx);
                         }
                         cx.notify();
                     })),
             )
             .child(
-                MenuItem::new("export-html", "Export as HTML (colors)")
+                MenuItem::new("save-output-html", "Save output as HTML…")
                     .icon("CodeOutlined")
+                    .chord(chord("terminal.save-output-html"))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.menu = None;
                         if let Some(id) = this.tabs.active_id.clone() {
-                            this.export_terminal(&id, true, cx);
+                            this.save_terminal_output(&id, true, cx);
                         }
                         cx.notify();
                     })),
@@ -405,26 +537,19 @@ impl AppShell {
                 paper = paper.child(item);
             }
         }
-        if supports_break {
-            paper = paper.child(menu_divider(&theme)).child(
-                MenuItem::new("send-break", "Send BREAK")
-                    .icon("PowerInputOutlined")
-                    .chord(chord("terminal.send-break"))
-                    .unavailable_with_system_open_ssh(system_open_ssh)
-                    .disabled(!can_break)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.menu = None;
-                        if let Some(id) = this.tabs.active_id.clone() {
-                            this.send_break(&id, cx);
-                        }
-                        cx.notify();
-                    })),
-            );
+        if special_keys.is_some() || line_session {
+            paper = paper.child(menu_divider(&theme));
+        }
+        // **Send special key**, listed in the menu itself (see the terminal's own menu).
+        if let Some((_, rows)) = special_keys {
+            paper = paper.children(rows);
+        }
+        if line_session {
             paper = paper.child(
                 MenuItem::new("send-text-file", "Send text file…")
                     .icon("UploadFileOutlined")
                     .chord(chord("terminal.send-text-file"))
-                    .disabled(!can_break)
+                    .disabled(!can_send_text_file)
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.menu = None;
                         if let Some(id) = this.tabs.active_id.clone() {
@@ -505,6 +630,8 @@ impl AppShell {
                 Some(view) if view.read(cx).has_selection() => {
                     let text = view.read(cx).selection_text();
                     self.copy_text(text, cx);
+                    // The next right click pastes again, instead of copying the same text.
+                    view.update(cx, |view, cx| view.clear_selection_unless_found(cx));
                     true
                 }
                 _ => false,
@@ -539,6 +666,21 @@ impl AppShell {
                         _ => view.zoom_reset(cx),
                     });
                     true
+                }
+                None => false,
+            },
+            "terminal.save-output" | "terminal.save-output-html" => match &active {
+                Some(tab) => {
+                    let tab = tab.clone();
+                    self.save_terminal_output(&tab, id == "terminal.save-output-html", cx)
+                }
+                None => false,
+            },
+            // The special keys go to the focused terminal only, never to the ones mirroring it.
+            key if special_key(key).is_some() => match &active {
+                Some(tab) => {
+                    let tab = tab.clone();
+                    self.send_special_key(&tab, key, cx)
                 }
                 None => false,
             },

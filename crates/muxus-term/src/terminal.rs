@@ -1270,6 +1270,12 @@ impl TextBuffer for Emulator {
             .map(|cells| cells.iter().map(cell_text).collect())
     }
 
+    fn is_underlined(&self, line: usize, col: usize) -> bool {
+        self.core_line(line)
+            .and_then(|cells| cells.get(col))
+            .is_some_and(|cell| cell.flags().underline())
+    }
+
     // The same text as the cells give, read without building them.
     fn line_string(&self, line: usize) -> Option<String> {
         let cells = self.core_line(line)?;

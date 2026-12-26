@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui_kit::{
-    App, AppContext, Bounds, ClipboardItem, Context, CursorStyle, DispatchPhase,
+    App, AppContext, Bounds, ClipboardEntry, ClipboardItem, Context, CursorStyle, DispatchPhase,
     ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable,
     InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, ParentElement, Pixels, Point, Render, RenderImage, ScrollDelta, ScrollEvent,
@@ -30,15 +30,18 @@ use muxus_term::keyboard::{KeyAction, KeyEncodeContext, key_down};
 use muxus_term::keywords::{KeywordDecoration, keyword_decorations};
 use muxus_term::links::{
     BufferLink, LinkClick, LinkTarget, alt_click_moves_cursor, link_activation_for_platform,
-    link_activation_matches, link_at,
+    link_activation_matches, link_at, terminal_file_target, terminal_link_hint, web_link_target,
 };
+use muxus_term::mac_option_key::{HeldOptionKeys, option_is_meta};
+use muxus_term::middle_click::{TerminalMiddleClick, terminal_middle_click};
 use muxus_term::mouse::{
     MouseAction, MouseButton as ReportButton, MouseReport, MouseReporter, protocol_active,
 };
 use muxus_term::move_to_cell::{MoveToCell, move_to_cell_sequence};
 use muxus_term::paste::{flag_paste_characters, requires_paste_confirmation, terminal_paste_data};
 use muxus_term::right_click::{
-    RightClickIntent, right_click_selects_word, terminal_right_click_intent,
+    RightClickContext, RightClickIntent, right_click_owned_by_program, right_click_selects_word,
+    right_click_taken_from_program, terminal_right_click_intent,
 };
 use muxus_term::selection::{BufferPoint, Selection, SelectionMode};
 use muxus_term::shell_integration::ERROR_MARK_COLOR;
@@ -169,6 +172,12 @@ pub struct TerminalView {
     search_input: Option<Entity<InputState>>,
     _search_subscription: Option<gpui_kit::Subscription>,
     hovered_link: Option<BufferLink>,
+    /// What hovering the link says: the gesture that opens it, or where an OSC 8 link leads.
+    link_hint: Option<SharedString>,
+    /// A press on a link was kept from the program that reads the mouse; its release opens it.
+    link_press: bool,
+    /// The middle button went down here and was not the program's.
+    middle_press: bool,
     mouse: MouseReporter,
     reporting_button: Option<ReportButton>,
     blink_started: Instant,
@@ -338,6 +347,9 @@ impl TerminalView {
             search_input: None,
             _search_subscription: None,
             hovered_link: None,
+            link_hint: None,
+            link_press: false,
+            middle_press: false,
             mouse: MouseReporter::default(),
             reporting_button: None,
             blink_started: Instant::now(),
@@ -988,7 +1000,7 @@ impl TerminalView {
     /// nothing animates.
     fn next_tick_delay(&self) -> Option<Duration> {
         let mut next: Option<Duration> = None;
-        if self.focused && self.cursor_blink() {
+        if self.blink_animates() {
             let elapsed = self.blink_started.elapsed().as_millis();
             let period = BLINK_INTERVAL.as_millis();
             let left = period - elapsed % period;
@@ -1040,6 +1052,26 @@ impl TerminalView {
         if changed {
             cx.notify();
         }
+    }
+
+    /// Whether a blink phase would change what is painted: a focused terminal whose cursor
+    /// blinks and is shown, or one with blinking text. A hidden cursor, one scrolled out of
+    /// view and an ended session leave the timer off, so an idle terminal draws no frames.
+    fn blink_animates(&self) -> bool {
+        if !(self.focused && self.cursor_blink()) {
+            return false;
+        }
+        let cursor = self.emulator.cursor();
+        let top = self.emulator.viewport_top();
+        let shown = cursor.visible
+            && !self.closed
+            && cursor.line >= top
+            && cursor.line < top + self.emulator.rows();
+        shown
+            || self
+                .rows_cache
+                .as_ref()
+                .is_some_and(|cache| cache.has_blink)
     }
 
     fn cursor_blink(&self) -> bool {
@@ -1304,9 +1336,30 @@ impl TerminalView {
         ))
     }
 
-    fn mouse_reporting(&self, shift: bool) -> bool {
-        // Shift forces a selection while a program reads the mouse.
-        protocol_active(self.emulator.mouse_protocol()) && !shift
+    /// Whether a program that reads the mouse gets this click or movement (`programOwnsClick`):
+    /// it does unless the modifier that keeps the pointer for the terminal's own selection is
+    /// held, which is Shift on Windows and Linux.
+    fn mouse_reporting(&self, modifiers: &gpui_kit::Modifiers) -> bool {
+        right_click_owned_by_program(RightClickContext {
+            mouse_tracking: protocol_active(self.emulator.mouse_protocol()),
+            shift: modifiers.shift,
+            alt: modifiers.alt,
+            is_mac: self.settings.is_mac,
+            // xterm's `macOptionClickForcesSelection`, which Muxus leaves off.
+            mac_option_click_forces_selection: false,
+        })
+    }
+
+    /// The clipboard holds a picture and no text, so a program that pastes on a right click
+    /// would find nothing in it.
+    fn clipboard_holds_only_image(cx: &App) -> bool {
+        cx.read_from_clipboard().is_some_and(|item| {
+            item.text().is_none_or(|text| text.is_empty())
+                && item
+                    .entries()
+                    .iter()
+                    .any(|entry| matches!(entry, ClipboardEntry::Image(_)))
+        })
     }
 
     fn report_mouse(
@@ -1359,11 +1412,28 @@ impl TerminalView {
         }
     }
 
-    /// The link under a cell: web and file links, then OSC 8 hyperlinks.
-    fn link_under(&self, point: BufferPoint) -> Option<BufferLink> {
-        if let Some(link) = link_at(&self.emulator, point, self.settings.file_links) {
-            return Some(link);
+    /// The link under a cell, and what hovering it says: an OSC 8 hyperlink first, as xterm
+    /// asks its own link provider first, then web and file links.
+    fn link_under(&self, point: BufferPoint) -> Option<(BufferLink, Option<SharedString>)> {
+        if let Some(link) = self.hyperlink_under(point) {
+            // An OSC 8 label can be unrelated to its destination: the hint is the real target.
+            let hint = SharedString::from(link.text.clone());
+            return Some((link, Some(hint)));
         }
+        let mouse_tracking = protocol_active(self.emulator.mouse_protocol());
+        let link = link_at(
+            &self.emulator,
+            point,
+            self.settings.file_links,
+            mouse_tracking,
+        )?;
+        let hint = terminal_link_hint(self.settings.link_activation, self.settings.is_mac);
+        Some((link, hint.map(SharedString::from)))
+    }
+
+    /// An OSC 8 hyperlink under a cell. It leads to a file when its target names one this
+    /// session's editor could open, and to the web otherwise.
+    fn hyperlink_under(&self, point: BufferPoint) -> Option<BufferLink> {
         let cells = self.emulator.styled_line(point.line)?;
         let id = cells.get(point.col)?.hyperlink?;
         let url = self.emulator.hyperlink_url(id)?;
@@ -1375,11 +1445,65 @@ impl TerminalView {
             .take_while(|c| cells[*c].hyperlink == Some(id))
             .last()?;
         Some(BufferLink {
-            target: LinkTarget::Web(url.clone()),
+            target: match terminal_file_target(&url) {
+                Some(file) => LinkTarget::File(file),
+                None => LinkTarget::Web(url.clone()),
+            },
             start: BufferPoint::new(point.line, start),
             end: BufferPoint::new(point.line, end),
             text: url,
         })
+    }
+
+    /// Whether the click is the gesture that opens links (`terminalLinkActivationMatches`).
+    fn link_gesture(&self, button: MouseButton, modifiers: &gpui_kit::Modifiers) -> bool {
+        link_activation_matches(
+            Self::link_click(button, modifiers),
+            link_activation_for_platform(self.settings.link_activation, self.settings.is_mac),
+        )
+    }
+
+    /// Whether the link can be opened here: a web address, or a file where this session's
+    /// files can be opened.
+    fn link_opens(&self, link: &BufferLink) -> bool {
+        match &link.target {
+            LinkTarget::Web(url) => web_link_target(url).is_some(),
+            LinkTarget::File(_) => self.settings.file_links,
+        }
+    }
+
+    /// Open the link under the pointer when the click is the gesture for it.
+    fn activate_link(
+        &mut self,
+        position: Point<Pixels>,
+        button: MouseButton,
+        modifiers: &gpui_kit::Modifiers,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.link_gesture(button, modifiers) {
+            return;
+        }
+        let Some((link, _)) = self
+            .buffer_point(position, false)
+            .and_then(|point| self.link_under(point))
+        else {
+            return;
+        };
+        if !self.link_opens(&link) {
+            return;
+        }
+        match link.target {
+            LinkTarget::Web(url) => {
+                if let Some(url) = web_link_target(&url) {
+                    self.selection = None;
+                    cx.emit(TerminalViewEvent::OpenUrl(url));
+                }
+            }
+            LinkTarget::File(file) => cx.emit(TerminalViewEvent::OpenFile {
+                path: file.path,
+                position: file.position,
+            }),
+        }
     }
 
     fn on_mouse_down(
@@ -1393,20 +1517,37 @@ impl TerminalView {
         if event.button == MouseButton::Left && self.press_scrollbar(event, cx) {
             return;
         }
+        let owned = self.mouse_reporting(&event.modifiers);
         if event.button == MouseButton::Right {
+            let had_selection = self.has_selection();
+            // A program that reads the mouse and pastes on a right click reads the clipboard as
+            // text. A copied picture is kept from it and pasted here, as its path.
+            let intent =
+                terminal_right_click_intent(self.settings.right_click, &self.selection_text());
+            let taken = right_click_taken_from_program(
+                owned,
+                &intent,
+                owned
+                    && matches!(intent, RightClickIntent::Paste)
+                    && Self::clipboard_holds_only_image(cx),
+            );
             // macOS selects the word under the pointer for the context menu (xterm's
             // `rightClickSelectsWord`), only when the menu would otherwise have no selection.
             if right_click_selects_word(
                 self.settings.is_mac,
                 self.settings.right_click,
-                self.has_selection(),
+                had_selection,
+                owned,
             ) && let Some(point) = self.buffer_point(event.position, false)
             {
                 self.selection = Selection::begin(&self.emulator, SelectionMode::Word, point);
                 cx.notify();
             }
-            self.on_right_click(event, cx);
-            if self.mouse_reporting(event.modifiers.shift) {
+            if !owned || taken {
+                self.on_right_click(event, cx);
+            } else if !had_selection {
+                // The click is the program's alone: acting on it here as well would paste
+                // twice. A right click on a selection is not sent to it either, as in xterm.
                 self.reporting_button = Some(ReportButton::Right);
                 self.report_mouse(
                     event.position,
@@ -1422,12 +1563,27 @@ impl TerminalView {
             MouseButton::Middle => ReportButton::Middle,
             _ => return,
         };
-        if self.mouse_reporting(event.modifiers.shift) {
+        // A press on a link with the gesture that opens it is kept from the program, which
+        // would otherwise get a button down without the release that opening the link takes.
+        if event.button == MouseButton::Left
+            && protocol_active(self.emulator.mouse_protocol())
+            && self.link_gesture(event.button, &event.modifiers)
+            && self
+                .buffer_point(event.position, false)
+                .and_then(|point| self.link_under(point))
+                .is_some_and(|(link, _)| self.link_opens(&link))
+        {
+            self.link_press = true;
+            return;
+        }
+        if owned {
             self.reporting_button = Some(button);
             self.report_mouse(event.position, button, MouseAction::Down, &event.modifiers);
             return;
         }
-        if event.button != MouseButton::Left {
+        if event.button == MouseButton::Middle {
+            // Its release pastes ([`Self::on_middle_click`]).
+            self.middle_press = true;
             return;
         }
         let Some(point) = self.buffer_point(event.position, true) else {
@@ -1477,6 +1633,31 @@ impl TerminalView {
         }
     }
 
+    /// A middle click that was not a program's: it pastes the clipboard, or on Linux the text
+    /// that was last selected, unless the preference turns it off. Both go the way of any
+    /// other paste, so several lines are shown first.
+    fn on_middle_click(&mut self, modifiers: &gpui_kit::Modifiers, cx: &mut Context<Self>) {
+        match terminal_middle_click(
+            self.settings.middle_click,
+            self.mouse_reporting(modifiers),
+            self.settings.primary_selection,
+        ) {
+            TerminalMiddleClick::Paste => self.paste_clipboard(cx),
+            TerminalMiddleClick::Selection => {
+                // With nothing selected anywhere, nothing is pasted.
+                let Some(text) = primary_selection_text(cx).filter(|text| !text.is_empty()) else {
+                    return;
+                };
+                if self.app_pastes {
+                    cx.emit(TerminalViewEvent::PasteTextRequested(text));
+                } else {
+                    self.paste(&text, cx);
+                }
+            }
+            TerminalMiddleClick::Nothing => {}
+        }
+    }
+
     fn on_mouse_move(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
         if let Some(drag) = self.scrollbar_drag {
             if event.pressed_button == Some(MouseButton::Left) {
@@ -1521,7 +1702,7 @@ impl TerminalView {
             cx.notify();
             return;
         }
-        if event.pressed_button.is_none() && self.mouse_reporting(event.modifiers.shift) {
+        if event.pressed_button.is_none() && self.mouse_reporting(&event.modifiers) {
             self.report_mouse(
                 event.position,
                 ReportButton::None,
@@ -1534,14 +1715,17 @@ impl TerminalView {
             .get()
             .bounds
             .is_some_and(|b| b.contains(&event.position));
-        let link = if inside {
+        let (link, hint) = if inside {
             self.buffer_point(event.position, false)
                 .and_then(|p| self.link_under(p))
+                .unzip()
         } else {
-            None
+            (None, None)
         };
-        if link != self.hovered_link {
+        let hint = hint.flatten();
+        if link != self.hovered_link || hint != self.link_hint {
             self.hovered_link = link;
+            self.link_hint = hint;
             cx.notify();
         }
     }
@@ -1563,6 +1747,25 @@ impl TerminalView {
         }
         if let Some(button) = self.reporting_button.take() {
             self.report_mouse(event.position, button, MouseAction::Up, &event.modifiers);
+            return;
+        }
+        let inside = self
+            .layout
+            .get()
+            .bounds
+            .is_some_and(|b| b.contains(&event.position));
+        if event.button == MouseButton::Middle && std::mem::take(&mut self.middle_press) {
+            // Only a middle click of the terminal's own pastes into it.
+            if inside {
+                self.on_middle_click(&event.modifiers, cx);
+            }
+            return;
+        }
+        if event.button == MouseButton::Left && std::mem::take(&mut self.link_press) {
+            if inside {
+                self.activate_link(event.position, event.button, &event.modifiers, cx);
+                cx.notify();
+            }
             return;
         }
         if event.button != MouseButton::Left || !self.selecting {
@@ -1592,29 +1795,15 @@ impl TerminalView {
         if !self.has_selection() {
             self.selection = None;
             // A click without a drag: open a link under the configured gesture.
-            if let Some(point) = self.buffer_point(event.position, false)
-                && let Some(link) = self.link_under(point)
-            {
-                let activation = link_activation_for_platform(
-                    self.settings.link_activation,
-                    self.settings.is_mac,
-                );
-                if link_activation_matches(
-                    Self::link_click(event.button, &event.modifiers),
-                    activation,
-                ) {
-                    match link.target {
-                        LinkTarget::Web(url) => {
-                            if let Some(url) = muxus_term::links::web_link_target(&url) {
-                                cx.emit(TerminalViewEvent::OpenUrl(url));
-                            }
-                        }
-                        LinkTarget::File(path) => cx.emit(TerminalViewEvent::OpenFile(path)),
-                    }
-                }
+            self.activate_link(event.position, event.button, &event.modifiers, cx);
+        } else {
+            // Linux pastes the text that was last selected on a middle click.
+            if self.settings.primary_selection {
+                write_primary_selection(self.selection_text(), cx);
             }
-        } else if self.settings.copy_on_select {
-            self.copy_selection(cx);
+            if self.settings.copy_on_select {
+                self.copy_selection(cx);
+            }
         }
         cx.notify();
     }
@@ -1652,7 +1841,7 @@ impl TerminalView {
             return;
         }
         let up = amount > 0;
-        if self.mouse_reporting(event.modifiers.shift)
+        if self.mouse_reporting(&event.modifiers)
             && self.emulator.mouse_protocol() != muxus_term::mouse::MouseProtocol::X10
         {
             for _ in 0..amount.unsigned_abs() {
@@ -1699,7 +1888,13 @@ impl TerminalView {
             application_cursor: self.emulator.application_cursor(),
             kitty_flags: self.emulator.kitty_keyboard_flags(),
             is_mac: self.settings.is_mac,
-            mac_option_is_meta: false,
+            mac_option_is_meta: self.settings.is_mac && {
+                let (left, right) = muxus_os::keys::held_option_keys();
+                option_is_meta(
+                    self.settings.mac_option_as_meta,
+                    HeldOptionKeys { left, right },
+                )
+            },
             is_windows: cfg!(windows),
         }
     }
@@ -1738,7 +1933,8 @@ impl TerminalView {
 
     fn action_copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
         if self.copy_selection(cx) {
-            self.selection = None;
+            // The next right click pastes again; the match Find is on stays for it to go on from.
+            self.clear_selection_unless_found(cx);
             cx.notify();
         } else {
             cx.propagate();
@@ -2399,6 +2595,33 @@ impl TerminalView {
     }
 }
 
+/// The text that was last selected anywhere, which Linux pastes on a middle click. Other systems
+/// have no such selection.
+fn primary_selection_text(cx: &App) -> Option<String> {
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    {
+        cx.read_from_primary().and_then(|item| item.text())
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+    {
+        let _ = cx;
+        None
+    }
+}
+
+/// Make the terminal's selection the text Linux pastes on a middle click, as Chromium does for
+/// the text xterm selects.
+fn write_primary_selection(text: String, cx: &mut App) {
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    if !text.is_empty() {
+        cx.write_to_primary(ClipboardItem::new_string(text));
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+    {
+        let _ = (text, cx);
+    }
+}
+
 fn line_ending() -> &'static str {
     if cfg!(windows) { "\r\n" } else { "\n" }
 }
@@ -2420,6 +2643,9 @@ impl Render for TerminalView {
             cx.drop_image(image, Some(window));
         }
         let frame = self.build_frame();
+        // The frame may have brought a blinking cursor or blinking text into view.
+        self.schedule_tick(cx);
+        let link_hint = self.link_hint.clone();
         let colors = self.emulator.colors();
         let background = hsla(colors.background);
         let layout = self.layout.clone();
@@ -2505,6 +2731,9 @@ impl Render for TerminalView {
                     .bg(background)
                     .overflow_hidden()
                     .cursor(mouse_cursor)
+                    // How the link under the pointer opens, or where an OSC 8 link leads
+                    // (the `title` the client sets on the terminal).
+                    .when_some(link_hint, |el, hint| el.tooltip(Tooltip::text(hint)))
                     .on_action(cx.listener(Self::action_copy))
                     .on_action(cx.listener(Self::action_paste))
                     .on_action(cx.listener(Self::action_select_all))
@@ -2648,6 +2877,7 @@ mod tests {
     use gpui::{Modifiers, TestAppContext, VisualTestContext};
     use muxus_core::stream::TransportEnds;
     use muxus_term::links::LinkActivation;
+    use muxus_term::middle_click::MiddleClickAction;
     use muxus_term::right_click::RightClickAction;
 
     use super::*;
@@ -2694,6 +2924,17 @@ mod tests {
                 layout_px(col as f32 * 10.0 + 5.0),
                 layout_px(row as f32 * 20.0 + 10.0),
             )
+    }
+
+    /// The window position just inside a cell's left edge, where a selection begins or ends
+    /// with that cell.
+    fn cell_edge(
+        view: &Entity<TerminalView>,
+        cx: &mut VisualTestContext,
+        col: usize,
+        row: usize,
+    ) -> Point<Pixels> {
+        cell(view, cx, col, row) - point(layout_px(4.0), layout_px(0.0))
     }
 
     /// The window position `y` px down the scrollbar's track.
@@ -2970,6 +3211,321 @@ mod tests {
             view.on_mouse_up(&up(at, MouseButton::Right, Modifiers::default()), cx)
         });
         assert_eq!(sent(&ends, cx), "\x1b[<2;3;2M\x1b[<2;3;2m");
+    }
+
+    fn shift() -> Modifiers {
+        Modifiers {
+            shift: true,
+            ..Modifiers::default()
+        }
+    }
+
+    /// Every event the view emits from here on, as its debug text.
+    fn record(
+        view: &Entity<TerminalView>,
+        cx: &mut VisualTestContext,
+    ) -> (Rc<RefCell<Vec<String>>>, gpui::Subscription) {
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let seen = events.clone();
+        let subscription = cx.update(|_, cx| {
+            cx.subscribe(view, move |_, event: &TerminalViewEvent, _| {
+                seen.borrow_mut().push(format!("{event:?}"));
+            })
+        });
+        (events, subscription)
+    }
+
+    fn release(
+        view: &Entity<TerminalView>,
+        cx: &mut VisualTestContext,
+        position: Point<Pixels>,
+        button: MouseButton,
+    ) {
+        view.update(cx, |view, cx| {
+            view.on_mouse_up(&up(position, button, Modifiers::default()), cx)
+        });
+    }
+
+    #[gpui::test]
+    fn a_right_click_is_the_programs_alone_when_it_reads_the_mouse(cx: &mut TestAppContext) {
+        let settings = TerminalSettings {
+            right_click: RightClickAction::Paste,
+            is_mac: false,
+            ..TerminalSettings::default()
+        };
+        let (view, ends, cx) = terminal(cx, settings, 40, 5);
+        write(&view, cx, "\x1b[?1000h\x1b[?1006h");
+        place(&view, cx, 40, 5);
+        sent(&ends, cx);
+        cx.update(|_, cx| cx.write_to_clipboard(ClipboardItem::new_string("ls".into())));
+        let at = cell(&view, cx, 2, 1);
+        // It used to paste twice: once here and once by the program.
+        press(
+            &view,
+            cx,
+            down(at, MouseButton::Right, Modifiers::default()),
+        );
+        release(&view, cx, at, MouseButton::Right);
+        assert_eq!(sent(&ends, cx), "\x1b[<2;3;2M\x1b[<2;3;2m");
+        // Shift gives the click to Muxus, which pastes and reports nothing.
+        press(&view, cx, down(at, MouseButton::Right, shift()));
+        release(&view, cx, at, MouseButton::Right);
+        assert_eq!(sent(&ends, cx), "ls");
+    }
+
+    #[gpui::test]
+    fn a_right_click_with_a_copied_picture_is_kept_from_the_program(cx: &mut TestAppContext) {
+        let settings = TerminalSettings {
+            is_mac: false,
+            ..TerminalSettings::default()
+        };
+        let (view, ends, cx) = terminal(cx, settings, 40, 5);
+        write(&view, cx, "\x1b[?1000h\x1b[?1006h");
+        place(&view, cx, 40, 5);
+        sent(&ends, cx);
+        view.update(cx, |view, _| view.set_app_pastes(true));
+        let (events, _subscription) = record(&view, cx);
+        let picture = gpui::Image::from_bytes(gpui::ImageFormat::Png, vec![1, 2, 3]);
+        cx.update(|_, cx| cx.write_to_clipboard(ClipboardItem::new_image(&picture)));
+        let at = cell(&view, cx, 2, 1);
+        press(
+            &view,
+            cx,
+            down(at, MouseButton::Right, Modifiers::default()),
+        );
+        release(&view, cx, at, MouseButton::Right);
+        // The app pastes the picture's path; the program, which reads text, gets no click.
+        assert_eq!(sent(&ends, cx), "");
+        assert_eq!(*events.borrow(), ["PasteRequested"]);
+    }
+
+    #[gpui::test]
+    fn a_right_click_on_a_selection_is_not_sent_to_the_program(cx: &mut TestAppContext) {
+        let settings = TerminalSettings {
+            is_mac: false,
+            ..TerminalSettings::default()
+        };
+        let (view, ends, cx) = terminal(cx, settings, 40, 5);
+        write(&view, cx, "hello world\x1b[?1003h\x1b[?1006h");
+        place(&view, cx, 40, 5);
+        sent(&ends, cx);
+        // Shift selects in a program that reads the mouse.
+        let (from, to) = (cell_edge(&view, cx, 0, 0), cell_edge(&view, cx, 5, 0));
+        press(&view, cx, down(from, MouseButton::Left, shift()));
+        view.update(cx, |view, cx| {
+            view.on_mouse_move(&moved(to, Some(MouseButton::Left)), cx);
+            view.on_mouse_up(&up(to, MouseButton::Left, shift()), cx);
+        });
+        assert_eq!(view.read_with(cx, |view, _| view.selection_text()), "hello");
+        sent(&ends, cx);
+        // The pointer moving on is reported, and the text stays selected.
+        view.update(cx, |view, cx| view.on_mouse_move(&moved(from, None), cx));
+        assert_eq!(sent(&ends, cx), "\x1b[<35;1;1M");
+        assert_eq!(view.read_with(cx, |view, _| view.selection_text()), "hello");
+        press(
+            &view,
+            cx,
+            down(to, MouseButton::Right, Modifiers::default()),
+        );
+        release(&view, cx, to, MouseButton::Right);
+        assert_eq!(sent(&ends, cx), "");
+        // With Shift the click is Muxus's, which copies the selection.
+        press(&view, cx, down(to, MouseButton::Right, shift()));
+        let copied = cx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()));
+        assert_eq!(copied.as_deref(), Some("hello"));
+    }
+
+    #[gpui::test]
+    fn a_middle_click_pastes_unless_the_setting_turns_it_off(cx: &mut TestAppContext) {
+        let settings = TerminalSettings {
+            primary_selection: false,
+            is_mac: false,
+            ..TerminalSettings::default()
+        };
+        let (view, ends, cx) = terminal(cx, settings.clone(), 40, 5);
+        cx.update(|_, cx| cx.write_to_clipboard(ClipboardItem::new_string("ls".into())));
+        let at = cell(&view, cx, 2, 1);
+        let middle_click =
+            |view: &Entity<TerminalView>, cx: &mut VisualTestContext, to: Point<Pixels>| {
+                press(
+                    view,
+                    cx,
+                    down(at, MouseButton::Middle, Modifiers::default()),
+                );
+                release(view, cx, to, MouseButton::Middle);
+            };
+        middle_click(&view, cx, at);
+        assert_eq!(sent(&ends, cx), "ls");
+        // Only a click of the terminal's own pastes: one that ends elsewhere does not, and
+        // neither does a release whose press was somewhere else.
+        middle_click(&view, cx, point(layout_px(-50.0), layout_px(-50.0)));
+        release(&view, cx, at, MouseButton::Middle);
+        assert_eq!(sent(&ends, cx), "");
+        // Several lines go the way of any other paste and are shown first.
+        let (events, _subscription) = record(&view, cx);
+        cx.update(|_, cx| cx.write_to_clipboard(ClipboardItem::new_string("a\nb".into())));
+        middle_click(&view, cx, at);
+        assert_eq!(sent(&ends, cx), "");
+        assert_eq!(*events.borrow(), ["ConfirmPaste(\"a\\nb\")"]);
+        cx.update(|_, cx| cx.write_to_clipboard(ClipboardItem::new_string("ls".into())));
+        // A program that reads the mouse gets the click, and nothing is pasted.
+        write(&view, cx, "\x1b[?1000h\x1b[?1006h");
+        place(&view, cx, 40, 5);
+        sent(&ends, cx);
+        middle_click(&view, cx, at);
+        assert_eq!(sent(&ends, cx), "\x1b[<1;3;2M\x1b[<1;3;2m");
+        write(&view, cx, "\x1b[?1000l");
+        place(&view, cx, 40, 5);
+        view.update(cx, |view, cx| {
+            let settings = TerminalSettings {
+                middle_click: MiddleClickAction::None,
+                ..settings
+            };
+            view.set_settings(settings, cx);
+        });
+        place(&view, cx, 40, 5);
+        sent(&ends, cx);
+        middle_click(&view, cx, at);
+        assert_eq!(sent(&ends, cx), "");
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    #[gpui::test]
+    fn a_middle_click_on_linux_pastes_the_text_that_was_last_selected(cx: &mut TestAppContext) {
+        let settings = TerminalSettings {
+            primary_selection: true,
+            is_mac: false,
+            ..TerminalSettings::default()
+        };
+        let (view, ends, cx) = terminal(cx, settings, 40, 5);
+        write(&view, cx, "hello world");
+        place(&view, cx, 40, 5);
+        sent(&ends, cx);
+        cx.update(|_, cx| cx.write_to_clipboard(ClipboardItem::new_string("ls".into())));
+        let at = cell(&view, cx, 2, 1);
+        // With nothing selected anywhere, nothing is pasted.
+        press(
+            &view,
+            cx,
+            down(at, MouseButton::Middle, Modifiers::default()),
+        );
+        release(&view, cx, at, MouseButton::Middle);
+        assert_eq!(sent(&ends, cx), "");
+        // What is selected in the terminal is what the next middle click pastes.
+        let (from, to) = (cell_edge(&view, cx, 0, 0), cell_edge(&view, cx, 5, 0));
+        press(
+            &view,
+            cx,
+            down(from, MouseButton::Left, Modifiers::default()),
+        );
+        view.update(cx, |view, cx| {
+            view.on_mouse_move(&moved(to, Some(MouseButton::Left)), cx);
+            view.on_mouse_up(&up(to, MouseButton::Left, Modifiers::default()), cx);
+        });
+        press(
+            &view,
+            cx,
+            down(at, MouseButton::Middle, Modifiers::default()),
+        );
+        release(&view, cx, at, MouseButton::Middle);
+        assert_eq!(sent(&ends, cx), "hello");
+    }
+
+    #[gpui::test]
+    fn a_link_press_is_kept_from_a_program_that_reads_the_mouse(cx: &mut TestAppContext) {
+        let settings = TerminalSettings {
+            link_activation: LinkActivation::Direct,
+            is_mac: false,
+            ..TerminalSettings::default()
+        };
+        let (view, ends, cx) = terminal(cx, settings, 40, 5);
+        write(
+            &view,
+            cx,
+            "see https://example.com/x here\x1b[?1000h\x1b[?1006h",
+        );
+        place(&view, cx, 40, 5);
+        sent(&ends, cx);
+        let (events, _subscription) = record(&view, cx);
+        // The program would get a button down without the release that opening the link takes.
+        let at = cell(&view, cx, 8, 0);
+        click(&view, cx, at, Modifiers::default());
+        assert_eq!(sent(&ends, cx), "");
+        assert_eq!(*events.borrow(), ["OpenUrl(\"https://example.com/x\")"]);
+        // Beside the link the click is the program's.
+        let at = cell(&view, cx, 1, 0);
+        click(&view, cx, at, Modifiers::default());
+        assert_eq!(sent(&ends, cx), "\x1b[<0;2;1M\x1b[<0;2;1m");
+        assert_eq!(events.borrow().len(), 1);
+    }
+
+    #[gpui::test]
+    fn hovering_a_link_says_how_it_opens_or_where_it_leads(cx: &mut TestAppContext) {
+        let settings = TerminalSettings {
+            link_activation: LinkActivation::Alt,
+            file_links: true,
+            is_mac: false,
+            ..TerminalSettings::default()
+        };
+        let (view, _ends, cx) = terminal(cx, settings, 60, 5);
+        write(
+            &view,
+            cx,
+            "https://example.com \x1b]8;;file:///srv/app/main.rs#L12\x1b\\the source\x1b]8;;\x1b\\ end",
+        );
+        place(&view, cx, 60, 5);
+        let hint = |view: &Entity<TerminalView>, cx: &mut VisualTestContext, col: usize| {
+            let at = cell(view, cx, col, 0);
+            view.update(cx, |view, cx| view.on_mouse_move(&moved(at, None), cx));
+            view.read_with(cx, |view, _| view.link_hint.clone())
+        };
+        assert_eq!(
+            hint(&view, cx, 3).as_deref(),
+            Some("Alt + left click to open")
+        );
+        // An OSC 8 label can be unrelated to its destination: the hint is the real target.
+        assert_eq!(
+            hint(&view, cx, 22).as_deref(),
+            Some("file:///srv/app/main.rs#L12")
+        );
+        assert_eq!(hint(&view, cx, 32), None);
+        // Its file opens at the line it names.
+        let (events, _subscription) = record(&view, cx);
+        let at = cell(&view, cx, 22, 0);
+        click(&view, cx, at, alt());
+        let events = events.borrow();
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert!(events[0].starts_with("OpenFile"), "{events:?}");
+        assert!(
+            events[0].contains("path: \"/srv/app/main.rs\""),
+            "{events:?}"
+        );
+        assert!(events[0].contains("line_number: 12"), "{events:?}");
+    }
+
+    #[gpui::test]
+    fn a_hidden_cursor_leaves_the_blink_timer_off(cx: &mut TestAppContext) {
+        let settings = TerminalSettings {
+            cursor_blink: true,
+            ..TerminalSettings::default()
+        };
+        let (view, _ends, cx) = terminal(cx, settings, 40, 5);
+        // The window of a test is not the active one, so the view is told it has the keyboard.
+        let ticks = |view: &Entity<TerminalView>, cx: &mut VisualTestContext| {
+            view.update(cx, |view, _| {
+                view.focused = true;
+                view.next_tick_delay().is_some()
+            })
+        };
+        assert!(ticks(&view, cx));
+        // A full-screen program hides the cursor: nothing blinks, so no frame is drawn.
+        write(&view, cx, "\x1b[?25l");
+        assert!(!ticks(&view, cx));
+        write(&view, cx, "\x1b[?25h");
+        assert!(ticks(&view, cx));
+        // An ended session shows no cursor either.
+        view.update(cx, |view, _| view.closed = true);
+        assert!(!ticks(&view, cx));
     }
 
     #[gpui::test]

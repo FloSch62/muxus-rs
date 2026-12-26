@@ -46,6 +46,10 @@ pub trait TextBuffer {
         self.line_cells(line)
             .map(|cells| translate_to_string(&cells, true, 0, None))
     }
+    /// Whether a cell is drawn underlined. A buffer of plain text has no styles.
+    fn is_underlined(&self, _line: usize, _col: usize) -> bool {
+        false
+    }
 }
 
 /// Index just past the last cell with content, counting a wide character's full width.

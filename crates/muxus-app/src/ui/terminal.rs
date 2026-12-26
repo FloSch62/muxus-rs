@@ -38,8 +38,14 @@ use muxus_core::stream::{
     TerminalSize, TransportChannels, TransportEnds, TransportEvent, TransportInput,
 };
 use muxus_store::prefs::state::{CursorStyle, RightClickAction, TerminalFileLinkActivation};
+use muxus_term_view::muxus_term::host_links::{
+    LinkEnvironment, WebLinkOpening, forward_failed_notice, link_connection_of,
+    link_through_forward, web_link_opening,
+};
 use muxus_term_view::muxus_term::keywords::resolve_keyword_highlights;
-use muxus_term_view::muxus_term::links::{LinkActivation, PathSource, resolve_terminal_file_path};
+use muxus_term_view::muxus_term::links::{
+    EditorPosition, LinkActivation, PathSource, resolve_terminal_file_path,
+};
 use muxus_term_view::muxus_term::palette::{
     terminal_color_for_host, terminal_scheme, terminal_scheme_id_for_host,
     theme_with_color_overrides,
@@ -47,6 +53,7 @@ use muxus_term_view::muxus_term::palette::{
 use muxus_term_view::muxus_term::paste::{flag_paste_characters, requires_paste_confirmation};
 use muxus_term_view::muxus_term::right_click::RightClickAction as TermRightClick;
 use muxus_term_view::muxus_term::scrollback::terminal_history_divider;
+use muxus_term_view::muxus_term::send_break::can_send_break;
 use muxus_term_view::muxus_term::terminal::CursorShape;
 use muxus_term_view::{TerminalSettings, TerminalView, TerminalViewEvent, new_terminal_view};
 use muxus_ui::gpui_kit::{AppContext, ClipboardItem, Context, Entity, Subscription, Task, Window};
@@ -202,6 +209,47 @@ fn right_click(action: RightClickAction) -> TermRightClick {
     }
 }
 
+/// A preference the store does not name yet, as the client stored it: `middleClickAction` and
+/// `macOptionAsMeta` of 0.18. Anything else than one of its values is the default, as in the
+/// client's own check of the stored state.
+fn stored_pref<T: serde::de::DeserializeOwned + Default>(
+    prefs: &crate::ui::prefs::Prefs,
+    key: &str,
+) -> T {
+    prefs
+        .extra
+        .get(key)
+        .and_then(|value| serde_json::from_value(value.clone()).ok())
+        .unwrap_or_default()
+}
+
+/// What the checks of a line session read of a tab (`send-break.ts`): the kind of its profile,
+/// its status and whether it has an SSH connection.
+pub fn line_session_facts(tab: &TerminalTab) -> (Option<&'static str>, &'static str, bool) {
+    let status = match tab.status {
+        TabStatus::Connecting => "connecting",
+        TabStatus::Connected => "connected",
+        TabStatus::Interrupted => "interrupted",
+        TabStatus::Closed => "closed",
+        TabStatus::Idle => "idle",
+    };
+    (
+        tab.profile.as_ref().map(|profile| profile.kind().as_str()),
+        status,
+        tab.conn_id.is_some(),
+    )
+}
+
+/// Where on its host a tab's session runs: a container, a pod or a guest, or `None` for a shell
+/// on the host itself.
+pub fn tab_environment(tab: &TerminalTab) -> Option<&muxus_core::environments::EnvironmentTarget> {
+    match tab.profile.as_ref()? {
+        SessionProfile::Local(profile) => profile.environment.as_ref(),
+        SessionProfile::Ssh(profile) => profile.environment.as_ref(),
+        _ => None,
+    }
+}
+
 fn link_activation(activation: TerminalFileLinkActivation) -> LinkActivation {
     match activation {
         TerminalFileLinkActivation::Direct => LinkActivation::Direct,
@@ -310,6 +358,8 @@ impl AppShell {
             app_dark: dark,
             copy_on_select: prefs.copy_on_select,
             right_click: right_click(prefs.right_click_action),
+            middle_click: stored_pref(prefs, "middleClickAction"),
+            mac_option_as_meta: stored_pref(prefs, "macOptionAsMeta"),
             link_activation: link_activation(prefs.terminal_file_link_activation),
             file_links: match profile {
                 SessionProfile::Local(_) => true,
@@ -1839,9 +1889,18 @@ impl AppShell {
             TerminalViewEvent::PasteRequested => {
                 self.paste_clipboard(tab_id, cx);
             }
-            TerminalViewEvent::OpenUrl(url) => cx.open_url(url),
-            TerminalViewEvent::OpenFile(candidate) => {
-                self.open_linked_file(tab_id, candidate, cx);
+            // The text Linux pastes on a middle click goes the same way.
+            TerminalViewEvent::PasteTextRequested(text) => {
+                let text = text.clone();
+                self.paste_text(tab_id, &text, cx);
+            }
+            TerminalViewEvent::OpenUrl(url) => {
+                let url = url.clone();
+                self.open_terminal_web_link(tab_id, &url, cx);
+            }
+            TerminalViewEvent::OpenFile { path, position } => {
+                let (path, position) = (path.clone(), *position);
+                self.open_linked_file(tab_id, &path, position, cx);
             }
             TerminalViewEvent::CwdChanged(cwd) => {
                 let changed = self
@@ -1881,51 +1940,190 @@ impl AppShell {
         }
     }
 
-    /// `openLinkedTerminalFile`: resolve a clicked path and open it in the tab's editor.
-    fn open_linked_file(&mut self, tab_id: &str, candidate: &str, cx: &mut Context<Self>) {
+    /// `openTerminalWebLink`, once the click was the gesture for it. A link that leads to a port
+    /// of a far host, as `localhost` or `0.0.0.0` in a shell on it, has the port forwarded over
+    /// the terminal's SSH connection first and opens where the forward answers. A forward to
+    /// the same place is reused, and all of them are listed with the other forwards and stop
+    /// with the connection.
+    fn open_terminal_web_link(&mut self, tab_id: &str, url: &str, cx: &mut Context<Self>) {
+        let host_connection = || {
+            let tab = self.tabs.tab(tab_id)?;
+            // In a container, a pod or a guest, `localhost` is not the host.
+            let environment = match tab_environment(tab) {
+                None => LinkEnvironment::Host,
+                Some(_) => LinkEnvironment::Inside,
+            };
+            link_connection_of(
+                tab.profile.as_ref().map(SessionProfile::kind),
+                environment,
+                tab.conn_id.as_deref(),
+            )
+            .map(str::to_owned)
+        };
+        let (link, conn_id, target, port) = match web_link_opening(url, host_connection) {
+            None => return,
+            Some(WebLinkOpening::Direct(link)) => {
+                cx.open_url(link.as_str());
+                return;
+            }
+            Some(WebLinkOpening::Forward {
+                link,
+                conn_id,
+                target,
+                port,
+            }) => (link, conn_id, target, port),
+        };
+        let Some(backend) = self.data.backend() else {
+            cx.open_url(link.as_str());
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let request = muxus_core::environments::EnvironmentPortRequest {
+                host: target.to_owned(),
+                port,
+            };
+            let forwarded = backend.environment_port(&conn_id, request).await;
+            let _ = this.update(cx, |this, cx| match forwarded {
+                Ok(forward) => {
+                    cx.open_url(link_through_forward(&link, forward.local_port).as_str());
+                }
+                Err(error) => {
+                    // As it was before: the link as it stands, which leads somewhere when the
+                    // person forwards the port by other means.
+                    let (message, details) = forward_failed_notice(port, &error.message);
+                    this.show_toast_with_details(
+                        Status::Warning,
+                        message,
+                        Some(details.into()),
+                        cx,
+                    );
+                    cx.open_url(link.as_str());
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// `openLinkedTerminalFile`: resolve a clicked path and open it in the tab's editor, at the
+    /// line and column its link names.
+    fn open_linked_file(
+        &mut self,
+        tab_id: &str,
+        candidate: &str,
+        position: Option<EditorPosition>,
+        cx: &mut Context<Self>,
+    ) {
         let Some(tab) = self.tabs.tab(tab_id).cloned() else {
             return;
         };
-        let path = match &tab.profile {
-            Some(SessionProfile::Local(_)) => {
-                let home = std::env::var("HOME").ok();
-                resolve_terminal_file_path(
-                    candidate,
-                    tab.terminal_cwd.as_deref(),
-                    home.as_deref(),
-                    PathSource::Local,
-                )
-            }
-            Some(SessionProfile::Ssh(_)) => {
-                if tab.sftp_available == Some(false) {
-                    self.show_toast(
-                        Status::Warning,
-                        "SFTP is disabled for this host, so remote files cannot be edited.",
-                        cx,
-                    );
-                    return;
-                }
-                resolve_terminal_file_path(
-                    candidate,
-                    tab.terminal_cwd.as_deref(),
-                    None,
-                    PathSource::Posix,
-                )
-            }
+        let local = match &tab.profile {
+            Some(SessionProfile::Local(_)) => true,
+            Some(SessionProfile::Ssh(_)) => false,
             _ => return,
         };
-        match path {
-            Some(path) => self.open_editor(tab_id, &path, cx),
-            None => self.show_toast(
+        if !local && tab.sftp_available == Some(false) {
+            self.show_toast(
                 Status::Warning,
-                if matches!(tab.profile, Some(SessionProfile::Local(_))) {
-                    "The local working directory is unavailable. Click an absolute path instead."
-                } else {
-                    "The remote working directory is unavailable. Click an absolute path instead."
-                },
+                "SFTP is disabled for this host, so remote files cannot be edited.",
                 cx,
-            ),
+            );
+            return;
         }
+        let conn_id = tab.conn_id.clone();
+        if !local && conn_id.is_none() {
+            self.show_toast(
+                Status::Warning,
+                "Reconnect the SSH session before opening a remote file.",
+                cx,
+            );
+            return;
+        }
+        let source = if local {
+            PathSource::Local
+        } else {
+            PathSource::Posix
+        };
+        let place = if local { "local" } else { "remote" };
+        let unavailable = format!(
+            "The {place} working directory is unavailable. Click an absolute path instead."
+        );
+        let cwd = tab.terminal_cwd.clone();
+        if let Some(path) = resolve_terminal_file_path(candidate, cwd.as_deref(), None, source) {
+            self.open_editor_at(tab_id, &path, position, cx);
+            return;
+        }
+        // A path below the home directory needs that directory, which the far host is asked for.
+        if !candidate.starts_with("~/") {
+            self.show_toast(Status::Warning, unavailable, cx);
+            return;
+        }
+        if local {
+            let home = std::env::var("HOME")
+                .or_else(|_| std::env::var("USERPROFILE"))
+                .ok();
+            match resolve_terminal_file_path(candidate, cwd.as_deref(), home.as_deref(), source) {
+                Some(path) => self.open_editor_at(tab_id, &path, position, cx),
+                None => self.show_toast(Status::Warning, unavailable, cx),
+            }
+            return;
+        }
+        let (Some(backend), Some(conn_id)) = (self.data.backend(), conn_id) else {
+            self.show_toast(Status::Warning, unavailable, cx);
+            return;
+        };
+        let (tab_id, candidate) = (tab_id.to_owned(), candidate.to_owned());
+        cx.spawn(async move |this, cx| {
+            let home = backend.sftp_home(&conn_id).await;
+            let _ = this.update(cx, |this, cx| {
+                let directory = match home {
+                    Ok(home) => home.path,
+                    Err(error) => {
+                        this.show_toast(
+                            Status::Warning,
+                            format!(
+                                "Could not resolve the {place} home directory. {}",
+                                error.message
+                            ),
+                            cx,
+                        );
+                        return;
+                    }
+                };
+                // The tab may have gone on to another session while the host answered.
+                let same_session = this.tabs.tab(&tab_id).is_some_and(|current| {
+                    current.profile.as_ref().map(SessionProfile::kind)
+                        == tab.profile.as_ref().map(SessionProfile::kind)
+                        && current.conn_id == tab.conn_id
+                        && current.terminal_id == tab.terminal_id
+                });
+                if !same_session {
+                    return;
+                }
+                match resolve_terminal_file_path(
+                    &candidate,
+                    cwd.as_deref(),
+                    Some(&directory),
+                    source,
+                ) {
+                    Some(path) => this.open_editor_at(&tab_id, &path, position, cx),
+                    None => this.show_toast(Status::Warning, unavailable, cx),
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// `openEditor(tabId, path, false, position)`. The tab's editor opens a file at its start
+    /// until it takes a place in it; the line and column a link names arrive here.
+    fn open_editor_at(
+        &mut self,
+        tab_id: &str,
+        path: &str,
+        position: Option<EditorPosition>,
+        cx: &mut Context<Self>,
+    ) {
+        let _ = position;
+        self.open_editor(tab_id, path, cx);
     }
 
     /// An image on the clipboard pasted into a local terminal: saved as a
@@ -2112,19 +2310,14 @@ impl AppShell {
         cx.write_to_clipboard(ClipboardItem::new_string(text));
     }
 
-    /// `sendBreak`: serial, Telnet and SSH sessions that are attached.
+    /// `sendBreak`: serial and Telnet sessions that are attached. BREAK goes to this one session
+    /// only; multi-execution never mirrors it.
     pub fn send_break(&mut self, tab_id: &str, cx: &mut Context<Self>) -> bool {
         let Some(tab) = self.tabs.tab(tab_id) else {
             return false;
         };
-        let supports = matches!(
-            tab.profile.as_ref().map(SessionProfile::kind),
-            Some(ProfileKind::Serial | ProfileKind::Telnet | ProfileKind::Ssh)
-        );
-        let attached = tab.status == TabStatus::Connected
-            || (tab.status == TabStatus::Connecting && tab.conn_id.is_some());
-        // `ssh` only sends BREAK through an escape sequence, which its sessions here turn off.
-        if !supports || !attached || tab.system_open_ssh == Some(true) {
+        let (kind, status, connection) = line_session_facts(tab);
+        if !can_send_break(kind, status, connection) {
             return false;
         }
         self.send_to_session(

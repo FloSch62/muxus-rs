@@ -42,8 +42,15 @@ static SYSTEM32_BASH: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)[\\/]system32[\\/]bash(?:\.exe)?$").unwrap());
 static WSL_DRIVE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)^([a-z]):(?:[\\/](.*))?$").unwrap());
-static WSL_SHARE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)^\\\\(?:wsl\$|wsl\.localhost)\\([^\\]+)(\\.*)?$").unwrap());
+// `SHARE_PATH` and `MOUNTED_DRIVE` of `shared/src/wsl.ts`.
+static WSL_SHARE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)^[\\/]{2}(?:wsl\$|wsl\.localhost)[\\/]+([^\\/]+)([\\/].*)?$").unwrap()
+});
+static WSL_MOUNTED_DRIVE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^/mnt/([a-z])(?:/(.*))?$").unwrap());
+
+/// The server name Windows shares the distributions' files under.
+pub const WSL_SHARE_NAME: &str = "wsl.localhost";
 
 fn is_control(c: char) -> bool {
     (c as u32) <= 0x1f || c as u32 == 0x7f
@@ -126,12 +133,47 @@ pub fn wsl_path(path: &str, distribution: Option<&str>) -> String {
         let rest = drive.get(2).map_or("", |m| m.as_str()).replace('\\', "/");
         return format!("/mnt/{}/{rest}", drive[1].to_lowercase());
     }
-    if let Some(share) = WSL_SHARE.captures(path)
-        && distribution.is_none_or(|d| share[1].to_lowercase() == d.to_lowercase())
+    if let Some((name, path)) = wsl_share_parts(path)
+        && distribution.is_none_or(|d| name.to_lowercase() == d.to_lowercase())
     {
-        return share.get(2).map_or("\\", |m| m.as_str()).replace('\\', "/");
+        return path;
     }
     path.to_string()
+}
+
+/// The distribution and its own path behind `\\wsl.localhost\<name>\…`; `None` for any other
+/// path (`wslShareParts` of `shared/src/wsl.ts`).
+pub fn wsl_share_parts(native_path: &str) -> Option<(String, String)> {
+    let share = WSL_SHARE.captures(native_path)?;
+    let parts: Vec<&str> = share
+        .get(2)
+        .map_or("", |rest| rest.as_str())
+        .split(['\\', '/'])
+        .filter(|part| !part.is_empty())
+        .collect();
+    Some((share[1].to_string(), format!("/{}", parts.join("/"))))
+}
+
+/// The path Windows knows a distribution's path by: the drive itself for one below `/mnt`, else
+/// the share Windows serves the distribution's files on (`wslWindowsPath`).
+pub fn wsl_windows_path(linux_path: &str, distribution: &str) -> String {
+    let parts = |path: &str| -> Vec<String> {
+        path.split('/')
+            .filter(|part| !part.is_empty())
+            .map(str::to_string)
+            .collect()
+    };
+    if let Some(drive) = WSL_MOUNTED_DRIVE.captures(linux_path) {
+        let rest = parts(drive.get(2).map_or("", |rest| rest.as_str()));
+        return format!("{}:\\{}", drive[1].to_uppercase(), rest.join("\\"));
+    }
+    let mut all = vec![
+        "\\".to_string(),
+        WSL_SHARE_NAME.to_string(),
+        distribution.to_string(),
+    ];
+    all.extend(parts(linux_path));
+    all.join("\\")
 }
 
 fn hex(c: char) -> String {
