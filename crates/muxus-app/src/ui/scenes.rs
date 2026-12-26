@@ -19,6 +19,7 @@
 //! Others:
 //!
 //! - `empty`: the demo sidebar, no tabs.
+//! - `rail-right`: web-01 after `status`, with the sidebar on the right.
 //! - `emptytab`: web-01 connected and a blank tab beside it.
 //! - `search`: web-01 after `tailaccess`, with Find open on "healthz" (`terminal-search`).
 //! - `graphics`: build-01 showing what the file `MUXUS_SCENE_FEED` names as its program's
@@ -89,6 +90,9 @@ pub fn scene_prefs(scene: &str, prefs: &mut Prefs) {
     if scene == "panes" {
         window_prefs::set_group_tabs(prefs, false);
     }
+    if scene == "rail-right" {
+        prefs.sidebar_position = crate::ui::prefs::Side::Right;
+    }
 }
 
 /// What every reference picture has around its tabs: the workspace's name, the one port
@@ -115,6 +119,13 @@ pub fn open_scene(shell: &mut AppShell, scene: &str, cx: &mut Context<AppShell>)
             reference_window(shell);
             open_demo_host(shell, "web-01", cx);
             vec![Step::Run("status", 700)]
+        }
+        // The sidebar on the other side of the window: its rail, its labels and the edge
+        // of its panel mirrored.
+        "rail-right" => {
+            reference_window(shell);
+            open_demo_host(shell, "web-01", cx);
+            vec![Step::Run("status", 900)]
         }
         "grouped-panes" => {
             reference_window(shell);
