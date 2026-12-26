@@ -1219,12 +1219,13 @@ impl Render for SessionHistoryDialog {
         if self.kind_open
             && let Some(bounds) = self.kind_anchor.get()
         {
-            let mut items = menu::paper(&theme).min_w(bounds.size.width);
+            let mut items = menu::select_paper(&theme).min_w(bounds.size.width);
             for (index, (value, label)) in KINDS.iter().enumerate() {
                 let value: &'static str = value;
                 let w = weak.clone();
                 items = items.child(
                     MenuItem::new(("history-kind-option", index), *label)
+                        .option()
                         .selected(value == self.kind)
                         .on_click(move |_, _, cx| {
                             let _ = w.update(cx, |this, cx| {

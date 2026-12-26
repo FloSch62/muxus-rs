@@ -1586,12 +1586,13 @@ impl Render for WorkspaceDialog {
         if self.sort_open
             && let Some(bounds) = self.sort_anchor.get()
         {
-            let mut items = menu::paper(&theme).min_w(bounds.size.width);
+            let mut items = menu::select_paper(&theme).min_w(bounds.size.width);
             for (index, sort) in WorkspaceSort::ALL.iter().enumerate() {
                 let sort = *sort;
                 let w = weak.clone();
                 items = items.child(
                     MenuItem::new(("ws-sort-option", index), sort.label())
+                        .option()
                         .selected(sort == self.sort)
                         .on_click(move |_, _, cx| {
                             let _ = w.update(cx, |this, cx| {
