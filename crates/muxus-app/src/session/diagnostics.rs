@@ -81,7 +81,7 @@ pub fn diagnosis_failed(message: &str) -> String {
 pub fn settled_diagnosis(text: &str) -> String {
     format!(
         "\r\x1b[2K{text}\x1b[1;36m{}\x1b[0m\r\n",
-        reconnect_prompt(true)
+        reconnect_prompt(true, None)
     )
 }
 
