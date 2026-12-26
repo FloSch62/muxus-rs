@@ -182,6 +182,8 @@ pub struct TabTerminal {
     attach: Option<String>,
     /// Output arrived since the last stored snapshot (`snapshotDirty`).
     snapshot_dirty: bool,
+    /// Which output counts as such.
+    snapshot_changes: muxus_term::scrollback::SnapshotChanges,
     /// Counts output, so a save that raced newer output leaves the snapshot dirty.
     snapshot_revision: u64,
     snapshot_saving: bool,
@@ -653,6 +655,7 @@ impl AppShell {
             interruption: None,
             attach: None,
             snapshot_dirty: false,
+            snapshot_changes: Default::default(),
             snapshot_revision: 0,
             snapshot_saving: false,
             snapshot_quiet: None,
@@ -1162,18 +1165,6 @@ impl AppShell {
         let Some(terminal) = self.terminals.get_mut(tab_id) else {
             return false;
         };
-        terminal.snapshot_dirty = true;
-        terminal.snapshot_revision += 1;
-        // The interval alone would lose a command run seconds before the window closes.
-        let quiet_tab = tab_id.to_string();
-        terminal.snapshot_quiet = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(std::time::Duration::from_millis(
-                    muxus_term::scrollback::TERMINAL_SNAPSHOT_QUIET_MS,
-                ))
-                .await;
-            let _ = this.update(cx, |this, cx| this.persist_snapshot(&quiet_tab, cx));
-        }));
         let view = terminal.view.clone();
         let mut changed = false;
         let mut clear_transient = false;
@@ -1197,13 +1188,38 @@ impl AppShell {
             }
         }
         changed |= self.tabs.notify_output(tab_id);
-        view.update(cx, |view, cx| {
+        let alternate = view.update(cx, |view, cx| {
             if clear_transient {
                 view.write_output(b"\r\x1b[2K", cx);
             }
             view.write_output(&data, cx);
+            view.emulator().is_alt_screen()
         });
+        self.note_snapshot_change(tab_id, alternate, cx);
         changed
+    }
+
+    /// Output was written to a tab's terminal: its next snapshot may differ, unless a
+    /// full-screen program drew it (`snapshotChanges.output`).
+    fn note_snapshot_change(&mut self, tab_id: &str, alternate: bool, cx: &mut Context<Self>) {
+        let Some(terminal) = self.terminals.get_mut(tab_id) else {
+            return;
+        };
+        if !terminal.snapshot_changes.output(alternate) {
+            return;
+        }
+        terminal.snapshot_dirty = true;
+        terminal.snapshot_revision += 1;
+        // The interval alone would lose a command run seconds before the window closes.
+        let quiet_tab = tab_id.to_string();
+        terminal.snapshot_quiet = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(
+                    muxus_term::scrollback::TERMINAL_SNAPSHOT_QUIET_MS,
+                ))
+                .await;
+            let _ = this.update(cx, |this, cx| this.persist_snapshot(&quiet_tab, cx));
+        }));
     }
 
     fn clear_transient_status(&mut self, tab_id: &str, cx: &mut Context<Self>) {

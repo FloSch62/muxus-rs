@@ -33,7 +33,7 @@ static MARKED_TERMINAL_HISTORY_DIVIDER_TEXT: LazyLock<String> =
 /// Written after replayed history, before the new session's output.
 pub fn terminal_history_divider() -> String {
     format!(
-        "\r\n\x1b[90m{}\x1b[0m\r\n",
+        "\r\n\x1b[0;90m{}\x1b[0m\r\n",
         *MARKED_TERMINAL_HISTORY_DIVIDER_TEXT
     )
 }
@@ -45,6 +45,7 @@ const ESC: char = '\x1b';
 const CURSOR_MOVE_FINALS: &str = "ABCDEFGHdf`";
 static CSI_SEQUENCE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new("\x1b\\[[0-?]*[ -/]*[@-~]").unwrap());
+static COLOR_SEQUENCE: LazyLock<Regex> = LazyLock::new(|| Regex::new("\x1b\\[[0-9:;]*m").unwrap());
 static LEGACY_DIVIDER_COLOR: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new("\x1b\\[(?:[0-9:;]*;)?(?:90|38[;:]5[;:]8)(?:;[0-9:;]*)?m").unwrap()
 });
@@ -93,21 +94,55 @@ pub fn trim_replay_tail(data: &str) -> &str {
 /// New dividers carry an invisible marker, so a remote process can safely emit the same visible
 /// text. Previously saved dividers have no provenance; migrate only rows that also use the
 /// dark-gray color written by older clients.
+///
+/// A serialized buffer only names the colors that change, so what a removed row changed moves on
+/// to the next row with text or colors. Blank rows stay blank: the end of the buffer is trimmed.
 pub fn strip_terminal_history_dividers(data: &str, include_legacy: bool) -> String {
-    data.split("\r\n")
-        .filter(|row| {
-            let visible = CSI_SEQUENCE.replace_all(row, "");
-            if visible == MARKED_TERMINAL_HISTORY_DIVIDER_TEXT.as_str() {
-                return false;
+    let is_divider = |row: &str| {
+        let visible = CSI_SEQUENCE.replace_all(row, "");
+        if visible == MARKED_TERMINAL_HISTORY_DIVIDER_TEXT.as_str() {
+            return true;
+        }
+        if !include_legacy || visible != TERMINAL_HISTORY_DIVIDER_TEXT {
+            return false;
+        }
+        let text_start = row.find(TERMINAL_HISTORY_DIVIDER_TEXT).unwrap_or(0);
+        LEGACY_DIVIDER_COLOR.is_match(&row[..text_start])
+    };
+    let mut rows: Vec<String> = Vec::new();
+    let mut colors = String::new();
+    for row in data.split("\r\n") {
+        if is_divider(row) {
+            for sequence in COLOR_SEQUENCE.find_iter(row) {
+                colors.push_str(sequence.as_str());
             }
-            if !include_legacy || visible != TERMINAL_HISTORY_DIVIDER_TEXT {
-                return true;
-            }
-            let text_start = row.find(TERMINAL_HISTORY_DIVIDER_TEXT).unwrap_or(0);
-            !LEGACY_DIVIDER_COLOR.is_match(&row[..text_start])
-        })
-        .collect::<Vec<_>>()
-        .join("\r\n")
+        } else if !colors.is_empty()
+            && (COLOR_SEQUENCE.is_match(row) || !CSI_SEQUENCE.replace_all(row, "").is_empty())
+        {
+            rows.push(format!("{colors}{row}"));
+            colors.clear();
+        } else {
+            rows.push(row.to_owned());
+        }
+    }
+    rows.join("\r\n")
+}
+
+/// Says when output may alter the next snapshot (`watchSnapshotChanges`). Snapshots leave out the
+/// alternate screen, so what a full-screen program such as top or tmux redraws there changes
+/// nothing until it switches back to the normal buffer.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct SnapshotChanges {
+    alternate: bool,
+}
+
+impl SnapshotChanges {
+    /// Output was written, and `alternate` says which buffer is shown after it. Whether the next
+    /// snapshot may differ: output on the normal buffer does it, and so does a switch of buffers.
+    pub fn output(&mut self, alternate: bool) -> bool {
+        let switched = std::mem::replace(&mut self.alternate, alternate) != alternate;
+        switched || !alternate
+    }
 }
 
 #[derive(Serialize)]
@@ -169,6 +204,14 @@ pub fn restorable_snapshot(data: &str, format_version: Option<u32>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What is left to read of a buffer, without its colors.
+    fn uncolored(data: &str) -> String {
+        Regex::new("\x1b\\[[0-9;]*m")
+            .unwrap()
+            .replace_all(data, "")
+            .into_owned()
+    }
 
     fn fake(chars_per_line: usize, escapes: bool) -> impl Fn(usize) -> String {
         let unit = if escapes { "\x1b[31mx\x1b[0m" } else { "x" };
@@ -238,24 +281,75 @@ mod tests {
         let divider = terminal_history_divider();
         let nested = format!("first restore{divider}second restore{divider}live output");
         assert_eq!(
-            strip_terminal_history_dividers(&nested, false),
+            uncolored(&strip_terminal_history_dividers(&nested, false)),
             "first restore\r\nsecond restore\r\nlive output"
         );
         assert_eq!(
-            serialize_scrollback(|_| nested.clone(), None).as_deref(),
-            Some("first restore\r\nsecond restore\r\nlive output")
+            serialize_scrollback(|_| nested.clone(), None)
+                .as_deref()
+                .map(uncolored),
+            Some("first restore\r\nsecond restore\r\nlive output".to_owned())
         );
+    }
+
+    #[test]
+    fn leaves_the_colors_it_set_to_the_text_that_follows() {
+        let divider = uncolored(&terminal_history_divider()).trim().to_owned();
+        let buffer = format!(
+            "\x1b[1;36many other key to reconnect\r\n\x1b[22;90m{divider}\r\nConnecting to web-01 …\r\n\x1b[39mdeploy@web-01:~$ "
+        );
+        assert_eq!(
+            strip_terminal_history_dividers(&buffer, false),
+            "\x1b[1;36many other key to reconnect\r\n\x1b[22;90mConnecting to web-01 …\r\n\x1b[39mdeploy@web-01:~$ "
+        );
+    }
+
+    #[test]
+    fn does_not_pile_up_blank_rows_where_nothing_followed() {
+        let divider = terminal_history_divider();
+        let divider = divider.split("\r\n").nth(1).unwrap();
+        for tail in [
+            "",
+            "\r\n",
+            "\x1b[1B\x1b[24D\x1b[0m",
+            "\r\n\r\n\r\n\x1b[2A\x1b[5C",
+        ] {
+            let buffer = format!("$ uptime\r\n{divider}{tail}");
+            assert_eq!(
+                serialize_scrollback(|_| buffer.clone(), None).as_deref(),
+                Some("$ uptime"),
+                "{tail:?}"
+            );
+        }
     }
 
     #[test]
     fn recognizes_serialized_divider_rows_independent_of_their_sgr_encoding() {
         let serialized_divider = terminal_history_divider()
-            .replacen("\x1b[90m", "\x1b[38;5;8m", 1)
+            .replacen("\x1b[0;90m", "\x1b[38;5;8m", 1)
             .replacen("\x1b[0m", "\x1b[39m", 1);
         assert_eq!(
-            strip_terminal_history_dividers(&format!("before{serialized_divider}after"), false),
+            uncolored(&strip_terminal_history_dividers(
+                &format!("before{serialized_divider}after"),
+                false
+            )),
             "before\r\nafter"
         );
+    }
+
+    #[test]
+    fn output_on_the_normal_buffer_counts_as_a_change() {
+        assert!(SnapshotChanges::default().output(false));
+    }
+
+    #[test]
+    fn what_a_full_screen_program_redraws_is_skipped_until_it_switches_back() {
+        let mut changes = SnapshotChanges::default();
+        // The switch itself counts.
+        assert!(changes.output(true));
+        assert!(!changes.output(true));
+        assert!(!changes.output(true));
+        assert!(changes.output(false));
     }
 
     #[test]
@@ -268,10 +362,13 @@ mod tests {
     fn only_migrates_unmarked_dividers_with_the_legacy_client_styling() {
         let stored = "before\r\n\x1b[90m[end of restored output]\r\n\x1b[38;5;8m[end of restored output]\x1b[39m\r\nafter";
         assert_eq!(
-            strip_terminal_history_dividers(stored, true),
+            uncolored(&strip_terminal_history_dividers(stored, true)),
             "before\r\nafter"
         );
-        assert_eq!(restorable_snapshot(stored, None), "before\r\nafter");
+        assert_eq!(
+            uncolored(&restorable_snapshot(stored, None)),
+            "before\r\nafter"
+        );
         assert_eq!(restorable_snapshot(stored, Some(2)), stored);
     }
 
