@@ -869,34 +869,64 @@ impl SftpPanel {
                     this.on_row_menu(&asked, event.position, cx)
                 }),
             );
-        let Some(ticket) = row
+        // A folder takes what is dropped on it from the other side.
+        let element = if is_folder_entry(&row.entry) {
+            let into = row.path.clone();
+            let over = alpha(cx.theme().palette.primary.main, 0.16);
+            element
+                .can_drop(self.takes_drop(cx))
+                .drag_over::<DraggedRows>(move |style, _, _, _| style.bg(over))
+                .on_drop(cx.listener(move |this, dragged: &DraggedRows, window, cx| {
+                    this.on_drop_rows(dragged, Some(into.clone()), window, cx)
+                }))
+        } else {
+            element
+        };
+        // Out of the window, a single file downloads where it is dropped: it is fetched (by
+        // its drag ticket) as soon as the drag starts and handed to the desktop as a file
+        // once the pointer leaves the window, still downloading or not: it takes its name
+        // when it is complete, so a drop that comes first finds nothing rather than half a
+        // file.
+        let out = row
             .entry
             .download_ticket
             .clone()
             .filter(|_| row.entry.kind == SftpEntryType::File)
-        else {
+            .map(|ticket| DraggedFile {
+                conn_id: self.options.conn_id.clone(),
+                ticket,
+                name: row.entry.name.clone(),
+                local: Rc::default(),
+            });
+        // With another side to drop on, files and folders are dragged there to copy.
+        let copies =
+            self.peer.is_some() && (is_file_entry(&row.entry) || is_folder_entry(&row.entry));
+        if out.is_none() && !copies {
             return element;
-        };
-        // Drag out to download: the file is fetched (by its drag ticket) as soon as the drag
-        // starts and handed to the desktop as a file once the pointer leaves the window,
-        // still downloading or not: it takes its name when it is complete, so a drop that
-        // comes first finds nothing rather than half a file.
+        }
         element
             .on_drag(
-                DraggedFile {
-                    conn_id: self.options.conn_id.clone(),
-                    ticket,
-                    name: row.entry.name.clone(),
-                    local: Rc::default(),
+                DraggedRows {
+                    source: cx.entity().downgrade(),
+                    row: row.clone(),
+                    out,
                 },
                 |dragged, _, _, cx| {
-                    dragged.fetch(cx);
-                    let name = dragged.name.clone();
+                    let carried = dragged
+                        .source
+                        .update(cx, |this, cx| this.begin_row_drag(&dragged.row, cx))
+                        .unwrap_or(1);
+                    if carried <= 1
+                        && let Some(out) = &dragged.out
+                    {
+                        out.fetch(cx);
+                    }
+                    let name = dragged.row.entry.name.clone();
                     cx.new(|_| DragPreview { name })
                 },
             )
-            .external_drag_payload(|dragged: &DraggedFile, _, _| {
-                let file = dragged.local.borrow().clone()?;
+            .external_drag_payload(|dragged: &DraggedRows, _, _| {
+                let file = dragged.out.as_ref()?.local.borrow().clone()?;
                 Some(ExternalDragPayload::Files(FileDragPaths::new([(
                     file, false,
                 )])))

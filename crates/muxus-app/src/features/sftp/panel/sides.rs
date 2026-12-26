@@ -291,6 +291,7 @@ impl SftpPanel {
             panel.set_peer(
                 Some(CopyPeer {
                     label: other(&session_name),
+                    from: session_name.clone(),
                     arrow: forward,
                     send: to_session,
                 }),
@@ -299,6 +300,7 @@ impl SftpPanel {
         });
         self.peer = Some(CopyPeer {
             label: other(&side_name),
+            from: side_name.clone(),
             arrow: back,
             send: to_side,
         });

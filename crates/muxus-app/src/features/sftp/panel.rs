@@ -262,6 +262,8 @@ pub struct SftpPanel {
 pub struct CopyPeer {
     /// What the other side is called, as its title says it.
     pub label: String,
+    /// How messages name the files of the other side: a host's name, or "this computer".
+    pub from: String,
     /// The arrow that points at it.
     pub arrow: &'static str,
     /// Hands the files over; the other side takes them into the folder it shows.
@@ -295,11 +297,23 @@ impl SftpPanel {
         let listings = services(cx).listings;
         let mut subscriptions = vec![
             cx.subscribe_in(&path_input, window, |this, input, event, window, cx| {
-                if let InputEvent::PressEnter { .. } = event {
-                    let typed = input.read(cx).value().trim().to_string();
-                    if !typed.is_empty() {
-                        this.navigate(typed, window, cx);
+                match event {
+                    InputEvent::PressEnter { .. } => {
+                        let typed = input.read(cx).value().trim().to_string();
+                        if !typed.is_empty() {
+                            this.navigate(typed, window, cx);
+                        }
                     }
+                    // The folder is selected when one enters the field, ready to be typed
+                    // over. After the click that brought the focus, which would place the
+                    // caret instead.
+                    InputEvent::Focus => cx.defer_in(window, |this, window, cx| {
+                        let input = this.path_input.clone();
+                        if input.read(cx).focus_handle(cx).is_focused(window) {
+                            input.update(cx, |input, cx| input.select_all(window, cx));
+                        }
+                    }),
+                    _ => {}
                 }
             }),
             cx.subscribe(&filter_input, |this, input, event, cx| {
@@ -1941,6 +1955,67 @@ impl SftpPanel {
         self.upload_paths(paths.paths().to_vec(), window, cx);
     }
 
+    /// A drag starts on `row`: a row outside the selection is dragged alone, and selected.
+    /// Returns how many entries the drag carries.
+    fn begin_row_drag(&mut self, row: &FileRow, cx: &mut Context<Self>) -> usize {
+        if !self.selection.contains(&row.key) {
+            self.selection = sftp_context_selection(&self.selection, &row.key);
+            cx.notify();
+        }
+        self.dragged_targets(row).len()
+    }
+
+    /// What a drag that started on `row` carries to the other side.
+    fn dragged_targets(&self, row: &FileRow) -> Vec<DownloadTarget> {
+        let rows = if self.selection.contains(&row.key) {
+            self.selected_rows()
+        } else {
+            vec![row.clone()]
+        };
+        rows.into_iter()
+            .filter(|row| is_file_entry(&row.entry) || is_folder_entry(&row.entry))
+            .map(|row| DownloadTarget {
+                path: row.path,
+                entry: row.entry,
+            })
+            .collect()
+    }
+
+    /// Entries of another pane are dropped here: they are copied into `directory`, or into
+    /// the folder on show.
+    fn on_drop_rows(
+        &mut self,
+        dragged: &DraggedRows,
+        directory: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(source) = dragged.source.upgrade() else {
+            return;
+        };
+        if source == cx.entity() {
+            return;
+        }
+        let (from, targets) = {
+            let source = source.read(cx);
+            (source.side(), source.dragged_targets(&dragged.row))
+        };
+        self.receive(from, targets, directory, window, cx);
+    }
+
+    /// Whether what is dragged may be dropped here: a pane does not take its own entries back.
+    fn takes_drop(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> impl Fn(&dyn std::any::Any, &mut Window, &mut App) -> bool + 'static {
+        let me = cx.entity_id();
+        move |dragged, _, _| {
+            dragged
+                .downcast_ref::<DraggedRows>()
+                .is_none_or(|rows| rows.source.entity_id() != me)
+        }
+    }
+
     // --- rendering ------------------------------------------------------------------------
 
     /// The title row the browser opens with: whose files these are, and the browser's few
@@ -2041,12 +2116,30 @@ impl SftpPanel {
                     })),
             )
             .child(
-                // The toolbar's path: MUI's small outlined field with the input in
-                // JetBrains Mono at 11.5px.
-                FormField::input("sftp-path", &self.path_input)
-                    .compact(self.field_height(11.5), 11.5)
-                    .mono(11.5)
-                    .flexible(),
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_w_0()
+                    // Esc puts back the folder on show in place of what was typed.
+                    .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                        if event.keystroke.key != "escape" {
+                            return;
+                        }
+                        let shown = this.current_path();
+                        if this.path_input.read(cx).value().as_ref() != shown.as_str() {
+                            this.path_input
+                                .update(cx, |input, cx| input.set_value(shown, window, cx));
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .child(
+                        // The toolbar's path: MUI's small outlined field with the input in
+                        // JetBrains Mono at 11.5px.
+                        FormField::input("sftp-path", &self.path_input)
+                            .compact(self.field_height(11.5), 11.5)
+                            .mono(11.5)
+                            .flexible(),
+                    ),
             )
             .child(
                 IconButton::new("sftp-refresh", "Refresh")
@@ -2424,50 +2517,66 @@ impl SftpPanel {
         )
     }
 
-    fn render_drop_overlay(&self, theme: &Theme) -> impl IntoElement {
+    /// What a drop here would do, while something is dragged over the pane: a frame and a
+    /// line of text, so the folders a drop can go into stay in view.
+    fn render_drop_overlay(&self, theme: &Theme, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let p = theme.palette;
         let caption = theme.typography.caption;
-        let subtitle2 = theme.typography.subtitle2;
-        div()
-            .absolute()
-            .top(px(8.))
-            .left(px(8.))
-            .right(px(8.))
-            .bottom(px(8.))
-            .flex()
-            .items_center()
-            .justify_center()
-            .border_2()
-            .border_dashed()
-            .border_color(p.primary.main)
-            .rounded(px(16.))
-            .bg(alpha(p.background_paper, 0.92))
-            .invisible()
+        let into = self.current_path();
+        let from = self
+            .peer
+            .as_ref()
+            .map_or_else(|| "the other side".to_string(), |peer| peer.from.clone());
+        let frame = |text: String| {
+            div()
+                .absolute()
+                .top(px(4.))
+                .left(px(4.))
+                .right(px(4.))
+                .bottom(px(4.))
+                .flex()
+                .items_end()
+                .justify_center()
+                .pb(px(12.))
+                .border_2()
+                .border_dashed()
+                .border_color(p.primary.main)
+                .rounded(px(16.))
+                .invisible()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .max_w(relative(0.9))
+                        .px(px(10.))
+                        .py(px(4.8))
+                        .rounded_full()
+                        .bg(p.primary.main)
+                        .shadow(muxus_ui::widgets::button::elevation(4, theme))
+                        .child(icon("UploadFileOutlined", 16., p.primary.contrast_text))
+                        .child(
+                            label(text)
+                                .size(caption.size)
+                                .weight(600.)
+                                .line_height(caption.line_height)
+                                .color(p.primary.contrast_text),
+                        ),
+                )
+        };
+        vec![
+            frame(if self.is_local() {
+                format!("Copy into {into}")
+            } else {
+                format!("Upload into {into}")
+            })
             .group_drag_over::<ExternalPaths>("sftp-drop", |s| s.visible())
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .gap(px(6.))
-                    .px(px(24.))
-                    .child(icon("UploadFileOutlined", 38., p.primary.main))
-                    .child(
-                        label("Upload files and folders")
-                            .size(subtitle2.size)
-                            .weight(subtitle2.weight)
-                            .line_height(subtitle2.line_height)
-                            .color(p.text.primary)
-                            .no_truncate(),
-                    )
-                    .child(
-                        muxus_ui::label::paragraph(format!("Drop into {}", self.current_path()))
-                            .size(caption.size)
-                            .line_height(caption.line_height)
-                            .color(p.text.secondary)
-                            .center(),
-                    ),
-            )
+            .into_any_element(),
+            frame(format!("Copy from {from} into {into}"))
+                .can_drop(self.takes_drop(cx))
+                .group_drag_over::<DraggedRows>("sftp-drop", |s| s.visible())
+                .into_any_element(),
+        ]
     }
 
     fn render_resize_grip(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2751,6 +2860,17 @@ fn off_the_ui_thread(cx: &AsyncApp) -> impl Fn(SinkWork) -> Task<SinkOutcome> + 
     move |work| executor.spawn(async move { work() })
 }
 
+/// Rows being dragged out of a pane: onto the other side, which copies them, or out of the
+/// window, where a single file downloads (`files-drag.ts`).
+pub(super) struct DraggedRows {
+    /// The pane the drag started in, which does not take its own entries back.
+    source: WeakEntity<SftpPanel>,
+    /// The row it started on: with the selection it is in, or alone.
+    row: FileRow,
+    /// Out of the window, a single file downloads where it is dropped.
+    out: Option<DraggedFile>,
+}
+
 /// A file row being dragged out of the window.
 struct DraggedFile {
     conn_id: String,
@@ -2986,8 +3106,12 @@ impl Render for SftpPanel {
             .flex_1()
             .min_w_0()
             .min_h_0()
+            .can_drop(self.takes_drop(cx))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
                 this.on_drop_paths(paths, window, cx)
+            }))
+            .on_drop(cx.listener(|this, dragged: &DraggedRows, window, cx| {
+                this.on_drop_rows(dragged, None, window, cx)
             }));
         if pane || beside {
             column = column.child(self.render_pane_title(&theme, cx));
@@ -3090,7 +3214,7 @@ impl Render for SftpPanel {
                     ),
             );
         }
-        column = column.child(self.render_drop_overlay(&theme));
+        column = column.children(self.render_drop_overlay(&theme, cx));
         root = if beside {
             root.child(self.render_sides(column.into_any_element(), &theme, cx))
         } else {

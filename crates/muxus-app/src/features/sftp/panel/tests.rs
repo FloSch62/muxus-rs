@@ -617,3 +617,59 @@ fn a_browser_opens_where_it_was_left_with_its_tree_as_it_was(cx: &mut TestAppCon
     });
     again.wait_for_rows(&opened, cx);
 }
+
+#[gpui::test]
+fn what_is_dragged_from_one_side_is_copied_into_the_folder_of_the_other(cx: &mut TestAppContext) {
+    let panel = local_panel(cx);
+    panel.update(cx, |panel, window, cx| {
+        panel.set_second_side(true, cx);
+        panel.sync_sides(window, cx);
+    });
+    let beside = panel
+        .update(cx, |panel, _, _| panel.second_side().cloned())
+        .expect("a second side");
+    // The second side goes into `logs`.
+    panel.update(cx, |panel, window, cx| {
+        let logs = format!("{}/logs", panel.current_path());
+        beside.update(cx, |beside, cx| beside.navigate_to(logs, window, cx));
+    });
+    for _ in 0..500 {
+        cx.run_until_parked();
+        if panel.update(cx, |_, _, cx| beside.read(cx).entry_names()) == ["nginx", "app.log"] {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panel.update(cx, |panel, window, cx| {
+        let row = beside
+            .read(cx)
+            .rows()
+            .iter()
+            .find(|row| row.key == "app.log")
+            .cloned()
+            .expect("the row of app.log");
+        // A row outside the selection is dragged alone, and selected.
+        beside.update(cx, |beside, cx| {
+            assert_eq!(beside.begin_row_drag(&row, cx), 1);
+            assert_eq!(beside.selected_names(), ["app.log"]);
+        });
+        let dragged = DraggedRows {
+            source: beside.downgrade(),
+            row,
+            out: None,
+        };
+        // A pane does not take its own entries back.
+        let own = DraggedRows {
+            source: cx.entity().downgrade(),
+            row: dragged.row.clone(),
+            out: None,
+        };
+        let takes = panel.takes_drop(cx);
+        assert!(takes(&dragged, window, cx));
+        assert!(!takes(&own, window, cx));
+        panel.on_drop_rows(&own, None, window, cx);
+        assert!(!panel.is_busy(cx));
+        panel.on_drop_rows(&dragged, None, window, cx);
+    });
+    panel.wait_for_rows(&["logs", "app.log", "notes.txt", "readme.txt"], cx);
+}
