@@ -7,6 +7,7 @@ pub mod environments;
 pub mod forwarding;
 pub mod history;
 pub mod host_editor;
+pub mod host_monitor;
 pub mod import;
 pub mod launcher;
 pub mod logs;
