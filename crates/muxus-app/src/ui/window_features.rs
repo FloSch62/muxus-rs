@@ -21,6 +21,9 @@ use muxus_app::features::notices::update_view::{
     UpdateNoticeEvent, UpdateNotification, update_notification,
 };
 use muxus_app::features::settings::{SettingsSection, SettingsTarget};
+use muxus_app::features::sftp::background_transfers::{
+    BackgroundTransferProgress, background_transfer_progress,
+};
 use muxus_app::features::sftp::dialogs::DialogHost;
 use muxus_app::features::vault::send::{
     SecretSender, SecretSenderEvent, install_secret_sender, secret_sender,
@@ -145,6 +148,9 @@ pub struct WindowFeatures {
     pub update_notice: Option<Entity<UpdateNotification>>,
     pub secret_sender: Option<Entity<SecretSender>>,
     pub vault_unlock: Option<Entity<VaultStartupUnlock>>,
+    /// The progress of the transfers no file browser on screen shows, at the window's bottom
+    /// left (`<BackgroundTransferProgress />` of `App.tsx`).
+    pub background_transfers: Option<Entity<BackgroundTransferProgress>>,
     /// The vault's startup question is on screen: it has the keyboard.
     pub vault_blocking: bool,
     /// The window's script job (`ui::scripts`), made on first use.
@@ -169,6 +175,7 @@ impl Default for WindowFeatures {
             update_notice: None,
             secret_sender: None,
             vault_unlock: None,
+            background_transfers: None,
             vault_blocking: false,
             scripts: None,
             _subscriptions: Vec::new(),
@@ -217,6 +224,7 @@ impl AppShell {
             muxus_app::features::sftp::local_open::install_dialog_host(host.clone(), cx);
         }
         self.features.dialog_host = Some(host);
+        self.features.background_transfers = Some(background_transfer_progress(cx));
 
         // Secrets typed into terminals, asking for the master password here.
         let shell = cx.entity().downgrade();
@@ -734,7 +742,7 @@ impl AppShell {
     }
 
     /// The window-wide layers: the question host, the secret sender's prompt, the vault's
-    /// startup unlock and the update notice.
+    /// startup unlock, the update notice and the progress of background transfers.
     pub fn feature_layers(&self) -> Vec<AnyElement> {
         let mut layers = Vec::new();
         if let Some(host) = &self.features.dialog_host {
@@ -749,7 +757,9 @@ impl AppShell {
         if let Some(notice) = &self.features.update_notice {
             layers.push(notice.clone().into_any_element());
         }
-        layers.extend(self.background_transfer_progress());
+        if let Some(transfers) = &self.features.background_transfers {
+            layers.push(transfers.clone().into_any_element());
+        }
         layers
     }
 }

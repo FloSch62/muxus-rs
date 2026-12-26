@@ -760,20 +760,6 @@ impl AppShell {
             .collect()
     }
 
-    /// The seam of the files package: the progress of the transfers no file
-    /// browser on screen shows (`components/BackgroundTransferProgress.tsx`,
-    /// which `App.tsx` mounts beside the shell while a transfer runs). It
-    /// stands at the window's bottom left, over the status bar: a column of
-    /// cards 360px wide (never wider than the window less 32px), 8px apart,
-    /// 16px from the left and the bottom edge, 104px from the bottom while a
-    /// local copy is being uploaded back; each card is paper of elevation 6
-    /// with 12px corners around one `TransferProgress`, with the host's name
-    /// and its cancel button. [`AppShell::feature_layers`] draws what this
-    /// returns over the window, whether the status bar is shown or not.
-    pub fn background_transfer_progress(&self) -> Option<AnyElement> {
-        None
-    }
-
     /// Poll `source` while the bar shows it; `None` stops polling.
     fn poll_host_stats(&mut self, source: Option<StatsSource>, cx: &mut Context<Self>) {
         let key = source.as_ref().map(StatsSource::key);

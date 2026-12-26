@@ -78,13 +78,19 @@ mod tests {
         assert_eq!((light_theme(&prefs), dark_theme(&prefs)), ("light", "dark"));
         set_light_theme(&mut prefs, "cloud");
         set_dark_theme(&mut prefs, "fjord");
-        assert_eq!((light_theme(&prefs), dark_theme(&prefs)), ("cloud", "fjord"));
+        assert_eq!(
+            (light_theme(&prefs), dark_theme(&prefs)),
+            ("cloud", "fjord")
+        );
         assert_eq!(stored(&prefs, "lightTheme"), json!("cloud"));
         assert_eq!(stored(&prefs, "darkTheme"), json!("fjord"));
         // A theme of the other mode, or none at all, is no choice.
         set_light_theme(&mut prefs, "nord");
         set_dark_theme(&mut prefs, "paper");
-        assert_eq!((light_theme(&prefs), dark_theme(&prefs)), ("cloud", "fjord"));
+        assert_eq!(
+            (light_theme(&prefs), dark_theme(&prefs)),
+            ("cloud", "fjord")
+        );
     }
 
     #[test]
