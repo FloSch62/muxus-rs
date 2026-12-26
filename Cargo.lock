@@ -5846,9 +5846,9 @@ dependencies = [
 
 [[package]]
 name = "lru"
-version = "0.18.5"
+version = "0.19.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ef9ac18847474e638e3702b76c65d4eb93428471a74778ef0f1be711717f89b5"
+checksum = "d4e2a1b977b42ee8b53a2a4adbd1183431c493f1d1960b7ccd893e2f0b9407ba"
 dependencies = [
  "hashbrown 0.17.2",
 ]
@@ -7631,11 +7631,11 @@ dependencies = [
 
 [[package]]
 name = "par-term-emu-core"
-version = "0.84.1"
+version = "0.98.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7b19caabf3bf931911d95db08e5b2af36ae98cafb74fe8dbaf91689ebb3710b1"
+checksum = "f0000aeb59bd69bd906ba64ca3101071ae9f854a4f5dc1f593b6e2c5ce4a91b4"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "bitflags 2.13.2",
  "flate2",
  "image",
@@ -7659,11 +7659,11 @@ dependencies = [
 
 [[package]]
 name = "par-term-emu-core-rust"
-version = "0.84.1"
+version = "0.98.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9ac5aa0482388ef75c47f744a5c229e8d78b2f5f3082fc330ce6a1423f027db1"
+checksum = "0c06d6a9613e4e27cb5b1ca56ab45b1716b62e6ae68339a5fcd6a26c07185830"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "flate2",
  "libc",
  "log",

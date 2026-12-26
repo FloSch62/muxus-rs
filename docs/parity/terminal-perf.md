@@ -374,3 +374,118 @@ both (`set_xterm_resize`, `set_codepoint_widths`). Two changes stayed local and 
 
 The emulator's tests and `cargo xtask ci` pass. Throughput was not compared run for run: the
 machine was loaded (load average 4–10) when `throughput --runs 3` ran.
+
+## Engine 0.98.0
+
+`muxus-term` moved from 0.84.1 to 0.98.0, the newest release that builds with Rust 1.100.0
+(0.99.0 and later ask for 1.100.1) and the newest that keeps the terminal's speed and its
+resize (see "Why not 0.99.0 to 0.103.0" below). Nothing in `muxus-term` had to change: the API
+the emulator uses is as it was. Most of the fourteen releases in between work on the engine's
+multiplexer, streaming server and Python bindings, which Muxus does not build. What a tab can
+show:
+
+- **DECSEL and DECSED** (`CSI ? Ps K`, `CSI ? Ps J`) leave cells protected with DECSCA alone,
+  as xterm.js does; 0.84.1 ran them as plain EL and ED (engine 0.93.0). Test
+  `selective_erase_keeps_protected_cells` (`tests/engine_write.rs`).
+- **kitty graphics:** a chunked transmission survives a command sent between its chunks, and
+  chunks of two images sent in turns no longer merge into one (0.92.0, 0.93.0).
+- XTVERSION (`CSI > q`) answers with the engine's version, so `par-term(0.98.0)`.
+- The engine's cell-border protocol (0.93.0, a draft) is off unless the embedder turns it on;
+  Muxus does not.
+
+Checked beyond the tests (372 + 6 in `muxus-term`, 29 in the view): the emulator's state after
+the 91 short streams of `tests/engine_states.rs`, fed whole and byte by byte (pending wraps,
+DECSC/DECRC, the alternate screens, scroll regions, margins, tabs, REP, erases, wide and
+combining characters, SGR forms, reports, kitty keyboard, OSC 8, kitty/Sixel/iTerm2 images,
+resizes in every direction), and after a tenth of each benchmark stream with two resizes: every
+cell with its style and wrap flag, the cursor, modes, replies, events and image placements are
+the same on 0.84.1 and 0.98.0 but for the two differences above (selective erase, the XTVERSION
+text).
+
+Instructions of one feed alone (`perf stat -e instructions:u`, a run with three feeds minus a
+run with one, halved; release builds of `throughput`):
+
+| Stream | Engine 0.84.1 → 0.98.0 | Emulator 0.84.1 → 0.98.0 |
+|---|---|---|
+| `seq` | 5.02 → 5.07 G (+0.9%) | 5.04 → 5.08 G (+0.9%) |
+| `log` | 5.52 → 5.48 G (−0.7%) | 5.54 → 5.50 G (−0.7%) |
+| `ansi-log` | 6.85 → 6.84 G (−0.2%) | 8.66 → 8.64 G (−0.1%) |
+| `ls` | 2.57 → 2.56 G (−0.4%) | 2.79 → 2.78 G (−0.3%) |
+| `htop` | 1.78 → 1.75 G (−1.5%) | 2.64 → 2.61 G (−0.9%) |
+| `vim` | 2.19 → 2.18 G (−0.5%) | 2.80 → 2.80 G (−0.3%) |
+
+Every stream is within 1.5% of 0.84.1. Wall times were taken too, on a machine busy with other
+builds (load 11–15), and scatter more than the engines differ. `throughput <stream> --resize`
+(three runs a stream): a filled emulator holds 0.4–0.5 MB more whatever the stream (plain log
+45.9 → 46.3–46.4 MB, colored log 57.5 → 58.0–58.1 MB, `ls -la` 28.4–28.5 → 28.9–29.2 MB, `seq`
+5.0–5.2 → 5.5–5.7 MB); the settled resize to 150 columns and back costs the same (plain log
+1.1–1.2 / 0.5–0.6 ms → 0.8–1.4 / 0.3–0.7 ms, colored log 7.0–9.8 / 8.0–10.1 ms → 6.5–8.3 /
+9.4–12.9 ms).
+
+### Why not 0.99.0 to 0.103.0
+
+0.103.0 was the newest release when this was done (2026-12-26). It compiles against the same
+`muxus-term` code, yet it is not taken, for two changes that `muxus-term` cannot undo from
+outside the engine:
+
+- **Throughput (from 0.99.0).** A line that scrolls off the screen is now copied with a
+  fallible allocation and the scrollback reserves its slot first (`copy_line_or_empty`,
+  `reserve_scrollback_slot` in `src/grid/scroll.rs` and `src/grid/mod.rs`), on every scrolled
+  line. Instructions of one feed, engine alone (G):
+
+  | Stream | 0.98.0 | 0.99.0 | 0.100.5 | 0.101.0 | 0.103.0 |
+  |---|---|---|---|---|---|
+  | `seq` | 5.07 | 5.49 (+8.5%) | 5.50 | 5.73 | 5.75 (+13.6%) |
+  | `log` | 5.48 | 6.50 (+18.7%) | 6.50 | 6.56 | 6.57 (+19.9%) |
+  | `ls` | 2.56 | 2.94 (+14.6%) | 2.94 | 2.98 | 2.98 (+16.1%) |
+
+  All six streams on 0.103.0:
+
+  | Stream | Engine 0.98.0 → 0.103.0 | Emulator 0.98.0 → 0.103.0 |
+  |---|---|---|
+  | `seq` | 5.07 → 5.75 G (+13.6%) | 5.08 → 5.77 G (+13.5%) |
+  | `log` | 5.48 → 6.57 G (+19.9%) | 5.50 → 6.59 G (+19.8%) |
+  | `ansi-log` | 6.84 → 7.27 G (+6.2%) | 8.64 → 9.07 G (+4.9%) |
+  | `ls` | 2.56 → 2.98 G (+16.1%) | 2.78 → 3.20 G (+14.9%) |
+  | `htop` | 1.75 → 1.76 G (+0.3%) | 2.61 → 2.62 G (+0.2%) |
+  | `vim` | 2.18 → 2.23 G (+2.4%) | 2.80 → 2.85 G (+1.8%) |
+
+  The compiler is not the cause: 0.99.0 and later need Rust 1.100.1, and 0.98.0 built with
+  1.100.1 counts the same as with 1.100.0 to six digits.
+- **Resize (from 0.100.0).** With `set_xterm_resize` the engine now reflows the logical line
+  the cursor is on as well (xterm.js's `reflowCursorLine`, which is off in xterm.js and in
+  Muxus), with no switch to turn that off, and the cursor can leave its line: a prompt whose
+  text is wider than a narrower window wraps while the cursor stays on the first row, and
+  widening again puts the cursor on the line above the prompt; a cursor on the first row of a
+  wrapped command line moves one row up when the window widens. The test
+  `a_resize_leaves_the_line_the_cursor_is_on_to_the_program` holds xterm.js's behaviour and
+  fails from 0.100.0 on. It needs a switch upstream (the resize as it was up to 0.99.0).
+
+What the newer releases would bring once both are solved, by `hack/term-oracle.mjs`: DECSC and
+DECRC with character sets, with nothing saved and with one slot per screen, IND/NEL/RI and
+CUU/CUD at the scroll region's edges, VT and FF as line feeds, unknown private CSI forms
+ignored, pending wraps ended by DECSTBM and DECOM, and conjoining jamo all read as in xterm.js
+there (twelve cases of the corpus that differ on 0.98.0), a synchronized update
+(`CSI ? 2026 h`) ends wherever its end marker is in a read and is given up after 1 s or 2 MiB
+(0.98.0 looks for the marker in the last 32 bytes of what it holds after each read, and holds
+output without a limit until it finds one), and REP, OSC and combining marks are bounded. To
+expect then: text is stored as written instead of NFC-composed (as in xterm.js;
+`a_combining_mark_after_the_last_column_joins_the_character_there` expects the composed form),
+DECRC restores a pending wrap (xterm does, xterm.js does not), and REP repeats at most one
+screenful.
+
+### Comparing engine versions
+
+`crates/muxus-term/tests/engine_states.rs` (ignored unless asked for) writes the emulator's
+state after each step of its corpus, and `hack/term-oracle.mjs` runs the same streams through
+the xterm.js build of the Muxus checkout and names the cases that read differently:
+
+```bash
+MUXUS_TERM_STATES=/tmp/states/engine.txt cargo test -p muxus-term --test engine_states -- --ignored
+node hack/term-oracle.mjs /tmp/states
+```
+
+On 0.98.0, 49 of the 91 cases read as in xterm.js (text, wrap flags and cursor; the eleven
+image cases run without the image addon, which needs a browser, so most of them differ). Diff
+`engine.txt` of two engine versions to see what a bump changes, and the oracle's lists to see
+in which direction. From a worktree, give the oracle the Muxus checkout as its second argument.

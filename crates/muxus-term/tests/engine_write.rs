@@ -106,3 +106,19 @@ fn rep_repeats_the_character_printed_last() {
     assert_eq!(row(&term, 0), "[||||||||||]");
     assert_eq!(cursor(&term), (12, 0));
 }
+
+#[test]
+fn selective_erase_keeps_protected_cells() {
+    // DECSCA 1 protects what is written after it. DECSEL and DECSED (CSI ? K, CSI ? J) erase
+    // around it, as xterm.js does (`eraseInLine` and `eraseInDisplay` with `respectProtect`).
+    let mut term = emulator(10, 3);
+    term.write(b"ab\x1b[1\"qCD\x1b[0\"qef\x1b[?2K");
+    assert_eq!(row(&term, 0), "  CD");
+    term.write(b"\r\nab\x1b[1\"qCD\x1b[0\"qef\x1b[?2J");
+    assert_eq!(row(&term, 0), "  CD");
+    assert_eq!(row(&term, 1), "  CD");
+
+    // Plain EL erases protected cells too.
+    term.write(b"\x1b[2K");
+    assert_eq!(row(&term, 1), "");
+}
