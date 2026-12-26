@@ -28,6 +28,7 @@
 //! - `localsplit`: two local shells side by side.
 //! - `many`: the demo plus 800 generated hosts.
 //! - `tabs:N`: N local shells in one pane.
+//! - `strip-…`: the rows of tabs in other states, listed in `ui/strip_scenes.rs`.
 //!
 //! Commands are typed once the terminal shows a prompt, the way the capture
 //! script waits for `$ ` before typing. A scene changes the window through the
@@ -93,6 +94,7 @@ pub fn scene_prefs(scene: &str, prefs: &mut Prefs) {
     if scene == "rail-right" {
         prefs.sidebar_position = crate::ui::prefs::Side::Right;
     }
+    crate::ui::strip_scenes::prefs(scene, prefs);
 }
 
 /// What every reference picture has around its tabs: the workspace's name, the one port
@@ -113,12 +115,16 @@ pub fn open_scene(shell: &mut AppShell, scene: &str, cx: &mut Context<AppShell>)
         "overview" => {
             reference_window(shell);
             open_demo_host(shell, "web-01", cx);
-            vec![Step::Run("status", 900), Step::Run("ll conf/", 900)]
+            vec![
+                Step::Run("status", 900),
+                Step::Run("ll conf/", 900),
+                Step::Do(caret_between_blinks),
+            ]
         }
         "sidebar" => {
             reference_window(shell);
             open_demo_host(shell, "web-01", cx);
-            vec![Step::Run("status", 700)]
+            vec![Step::Run("status", 700), Step::Do(caret_between_blinks)]
         }
         // The sidebar on the other side of the window: its rail, its labels and the edge
         // of its panel mirrored.
@@ -160,7 +166,19 @@ pub fn open_scene(shell: &mut AppShell, scene: &str, cx: &mut Context<AppShell>)
                 // The focus goes back to the tab view on the right.
                 Step::Do(focus_the_last_tab),
                 Step::Run("status", 900),
+                Step::Do(caret_between_blinks),
             ]
+        }
+        // The rows of tabs in the states the reference pictures do not show
+        // (`ui/strip_scenes.rs`).
+        scene if scene.starts_with("strip-") => {
+            reference_window(shell);
+            let hosts = crate::ui::strip_scenes::hosts(scene);
+            open_demo_host(shell, hosts[0], cx);
+            let mut steps = vec![Step::Prompt, Step::Wait(700)];
+            steps.extend(hosts[1..].iter().copied().map(Step::Connect));
+            steps.push(Step::Do(crate::ui::strip_scenes::arrange));
+            steps
         }
         "tab-menu" => {
             reference_window(shell);
@@ -198,6 +216,7 @@ pub fn open_scene(shell: &mut AppShell, scene: &str, cx: &mut Context<AppShell>)
                 Step::Split(PaneDirection::Down),
                 Step::Wait(1500),
                 Step::Run("ll", 800),
+                Step::Do(caret_between_blinks),
             ]
         }
         "search" => {
@@ -275,6 +294,15 @@ pub fn open_scene(shell: &mut AppShell, scene: &str, cx: &mut Context<AppShell>)
     }
 }
 
+/// The pictures were taken in the half of its blink in which the caret of the terminal in
+/// focus is not drawn. A scene that ends in such a terminal holds that moment: the terminal
+/// is given, as output, the sequence a program hides the caret with (DECTCEM).
+fn caret_between_blinks(shell: &mut AppShell, cx: &mut Context<AppShell>) {
+    if let Some(view) = shell.active_terminal() {
+        view.update(cx, |view, cx| view.write_output(b"\x1b[?25l", cx));
+    }
+}
+
 /// "Show tab groups", the switch at the end of the row of tabs.
 fn show_tab_groups(shell: &mut AppShell, cx: &mut Context<AppShell>) {
     if !shell.tabs.group_headers {
@@ -318,6 +346,14 @@ fn pick_file_browser(shell: &mut AppShell, cx: &mut Context<AppShell>) {
         Some(&asking.id),
     );
     shell.tabs_changed(cx);
+    // The browser takes the keyboard from the terminal beside it, whose caret is an outline
+    // from then on. Without a backend there is no browser that could take it, so the window
+    // lets go of it.
+    cx.defer(|cx| {
+        for window in cx.windows() {
+            let _ = window.update(cx, |_, window, cx| window.blur(cx));
+        }
+    });
 }
 
 /// "Move to a new tab view on the left" of the first tab's menu.
