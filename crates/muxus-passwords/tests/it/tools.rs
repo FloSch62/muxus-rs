@@ -5,7 +5,7 @@
 //! ```bash
 //! docker build -t muxusrs-e2e-passwords hack/e2e/containers/passwords
 //! docker run --rm --user "$(id -u):$(id -g)" -v "$PWD/target/e2e-passwords:/out" muxusrs-e2e-passwords
-//! MUXUS_E2E_PASSWORDS=$PWD/target/e2e-passwords cargo test -p muxus-passwords --test tools -- --ignored
+//! MUXUS_E2E_PASSWORDS=$PWD/target/e2e-passwords cargo test -p muxus-passwords --test it tools:: -- --ignored
 //! ```
 #![cfg(unix)]
 
