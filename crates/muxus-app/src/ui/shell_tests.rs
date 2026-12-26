@@ -1235,8 +1235,9 @@ mod bars {
     }
 
     /// `keepFocusOnPress` of the two bars: a press on a bar is no reason to take the
-    /// keyboard out of the terminal. The top bar's main button moves the window and goes
-    /// no further; its secondary button and a press on the status bar are held back.
+    /// keyboard out of the terminal. Nothing around the bars takes the keyboard on a press
+    /// today, so this holds with and without the bars' own guard; the test keeps it so
+    /// when something around them becomes focusable.
     #[gpui::test]
     fn a_press_on_a_bar_leaves_the_keyboard_in_the_terminal(cx: &mut TestAppContext) {
         let fx = Fixture::start(|_| {});
