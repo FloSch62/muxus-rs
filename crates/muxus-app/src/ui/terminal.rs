@@ -33,7 +33,8 @@ use muxus_app::state::tabs::{DisconnectReason, TabPatch, TabStatus, TerminalTab}
 use muxus_core::input_modes::host_terminal_input_modes;
 use muxus_core::paste_pacing::{MAX_PACED_PASTE_LENGTH, PastePacing, paste_pacing_for};
 use muxus_core::protocol::{
-    ConnectionHealth, ExitReason, LoginSequenceState, TerminalClientMessage, TerminalServerMessage,
+    CarriedLogging, ConnectionHealth, ExitReason, LoginSequenceState, TerminalClientMessage,
+    TerminalServerMessage,
 };
 use muxus_core::stream::{
     TerminalSize, TransportChannels, TransportEnds, TransportEvent, TransportInput,
@@ -172,6 +173,13 @@ pub struct TabTerminal {
     diagnosable: bool,
     /// Ctrl+C ended the attempt to connect, or the wait before the next one.
     cancelled: bool,
+    /// How the session records, as it last said, and from its start as the one before it
+    /// left it.
+    logging: Option<CarriedLogging>,
+    /// Left by the wait after a drop: reconnected by itself or by hand during the wait, the
+    /// session goes on recording as it was left, a pause above all. Any other connection
+    /// starts by the stored settings.
+    carried_logging: Option<CarriedLogging>,
     /// Connection checks running for the ended session.
     diagnosis: Option<Task<()>>,
     /// Automatic redials since the last stable connection.
@@ -649,6 +657,8 @@ impl AppShell {
             session: None,
             diagnosable: false,
             cancelled: false,
+            logging: None,
+            carried_logging: None,
             diagnosis: None,
             auto_reconnect_attempts: 0,
             auto_reconnect: None,
@@ -891,6 +901,8 @@ impl AppShell {
             && tab.reconnect_mode.is_none())
         .then(|| tab.terminal_cwd.clone())
         .flatten();
+        let carried_logging = terminal.carried_logging.take();
+        terminal.logging = carried_logging.clone();
         // A tab moved from another window takes over the live session there.
         let attaching = terminal.attach.is_some();
         let connect = match terminal.attach.take() {
@@ -907,7 +919,7 @@ impl AppShell {
                     cwd,
                     cols: u32::from(size.cols),
                     rows: u32::from(size.rows),
-                    logging: None,
+                    logging: carried_logging,
                     unattended: None,
                 };
                 debug_assert_eq!(connect_size(&connect).cols, size.cols.max(1));
@@ -1443,6 +1455,14 @@ impl AppShell {
                 warning,
                 file_path,
             } => {
+                if let Some(terminal) = self.terminals.get_mut(tab_id) {
+                    terminal.logging = Some(CarriedLogging {
+                        enabled,
+                        paused,
+                        capture_input,
+                        log_file_path: file_path.clone(),
+                    });
+                }
                 self.tabs.update(
                     tab_id,
                     TabPatch {
@@ -1657,6 +1677,8 @@ impl AppShell {
             signal: None,
         });
         let generation = terminal.generation;
+        // For the wait that follows; what is said at its end decides again.
+        terminal.carried_logging = terminal.logging.clone();
         if !should_delay_connection_lost(exit.as_ref(), ready) {
             self.show_final_state(
                 tab_id,
@@ -1759,6 +1781,7 @@ impl AppShell {
         );
         let diagnosable = can_diagnose_connection(kind, reason_kind);
         terminal.diagnosable = diagnosable;
+        terminal.carried_logging = redial.and(terminal.logging.clone());
         match redial {
             None => text.push_str(&reconnect_line(
                 reconnect_prompt(diagnosable, Some(kind)),
