@@ -48,6 +48,18 @@ type PasteWriter =
     Arc<dyn Fn(Vec<u8>) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send>> + Send + Sync>;
 type LoggingControl = Arc<dyn Fn(&TerminalClientMessage) -> bool + Send + Sync>;
 
+/// What a `connect` message asks for.
+struct ConnectRequest {
+    profile: TerminalProfile,
+    fresh_transport: Option<String>,
+    title: Option<String>,
+    cwd: Option<String>,
+    /// The logging of the session this one goes on from.
+    logging: Option<CarriedLogging>,
+    cols: u32,
+    rows: u32,
+}
+
 /// The answer to a BREAK asked of an SSH session.
 const NO_SSH_BREAK: &str = "BREAK is not available over SSH.";
 
@@ -424,8 +436,16 @@ impl Session {
                 rows,
                 ..
             } => {
-                self.connect(profile, fresh_transport, title, cwd, logging, cols, rows)
-                    .await
+                self.connect(ConnectRequest {
+                    profile,
+                    fresh_transport,
+                    title,
+                    cwd,
+                    logging,
+                    cols,
+                    rows,
+                })
+                .await
             }
             other => Err(format!(
                 "expected connect or dial, got {}",
@@ -587,16 +607,16 @@ impl Session {
         }))
     }
 
-    async fn connect(
-        self: &Arc<Self>,
-        profile: TerminalProfile,
-        fresh_transport: Option<String>,
-        title: Option<String>,
-        cwd: Option<String>,
-        logging: Option<CarriedLogging>,
-        cols: u32,
-        rows: u32,
-    ) -> Result<(), String> {
+    async fn connect(self: &Arc<Self>, request: ConnectRequest) -> Result<(), String> {
+        let ConnectRequest {
+            profile,
+            fresh_transport,
+            title,
+            cwd,
+            logging,
+            cols,
+            rows,
+        } = request;
         let shared = &self.shared;
         // Input the backend types for the user, such as a vault secret, goes to the transport
         // directly and never through the recorder.

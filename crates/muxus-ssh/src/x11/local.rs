@@ -903,7 +903,8 @@ mod tests {
             x11.bundled_server(X11Domain::new()),
             x11.bundled_server(X11Domain::new())
         );
-        (a.unwrap(), b.unwrap());
+        a.unwrap();
+        b.unwrap();
         // The copy is complete, and both displays run from it.
         assert!(run_directory.join(VCXSRV_EXECUTABLE).exists());
         let copy = std::fs::canonicalize(&run_directory).unwrap();
