@@ -82,6 +82,17 @@ pub fn sized_svg(svg: &str, size: f32) -> String {
     )
 }
 
+/// How large a mark is at the end of a sidebar row. The marks of Rex and tmux are tiles
+/// drawn for Muxus, told apart by their colour and by what is on them, where a logo is known
+/// by its outline: they get a little more room (`rowMarkSize`).
+pub fn row_mark_size(kind: EnvironmentKind) -> f32 {
+    if matches!(kind, EnvironmentKind::Rex | EnvironmentKind::Tmux) {
+        14.
+    } else {
+        12.
+    }
+}
+
 /// A tool's logo loaded through the asset source, for lists drawn without a window at hand
 /// (the quick launcher).
 pub fn environment_logo_image(kind: EnvironmentKind, dark: bool, size: f32) -> Img {

@@ -5,16 +5,44 @@
 
 use muxus_ui::gpui_kit::prelude::FluentBuilder;
 use muxus_ui::gpui_kit::{
-    AnyElement, ClickEvent, ElementId, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, div, px,
+    AnyElement, App, ClickEvent, ElementId, InteractiveElement, IntoElement, MouseButton,
+    MouseDownEvent, ParentElement, SharedString, StatefulInteractiveElement, Styled, Window, div,
+    px, relative,
 };
 use muxus_ui::icon::icon;
-use muxus_ui::label::label;
+use muxus_ui::label::{label, paragraph};
 use muxus_ui::theme::{Theme, fonts, weight};
 use muxus_ui::widgets::{Placement, Tooltip};
 
 /// Indent of one tree level, in px.
-pub const LEVEL: f32 = 16.;
+pub const LEVEL: f32 = 12.;
+
+/// How much room the panel has, which decides how a line lays its parts out
+/// (the `workloads` container queries).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PanelWidth {
+    /// At most 560px, as in the sidebar: a leaf's status goes under its name.
+    Compact,
+    Regular,
+    /// From 700px: the host picker and the search share a row.
+    Roomy,
+}
+
+impl PanelWidth {
+    pub fn of(width: f32) -> Self {
+        if width <= 560. {
+            PanelWidth::Compact
+        } else if width < 700. {
+            PanelWidth::Regular
+        } else {
+            PanelWidth::Roomy
+        }
+    }
+
+    pub fn compact(self) -> bool {
+        self == PanelWidth::Compact
+    }
+}
 
 /// How a line's dot reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38,6 +66,18 @@ pub fn status_dot(health: Health, theme: &Theme) -> AnyElement {
     .into_any_element()
 }
 
+/// What a line says at its end.
+pub enum LineStatus {
+    /// Plain words. A leaf with these puts them under its name in a narrow panel.
+    Text(SharedString),
+    /// An address, in the monospace face.
+    Mono(SharedString),
+    Element(AnyElement),
+}
+
+/// A press that opens a line's menu at the pointer.
+pub type ContextClick = Box<dyn Fn(&MouseDownEvent, &mut Window, &mut App)>;
+
 /// What one line shows (`TreeLine` props).
 pub struct LineSpec {
     pub id: String,
@@ -46,16 +86,24 @@ pub struct LineSpec {
     pub open: Option<bool>,
     pub icon: Option<AnyElement>,
     pub title: SharedString,
-    /// The title in the monospace face (pod names).
+    /// The title in the monospace face (pod names, port numbers).
     pub title_mono: bool,
+    pub count: Option<usize>,
     pub detail: Option<SharedString>,
+    /// The detail is not plain words (an image, in the monospace face).
     pub detail_mono: bool,
-    pub status: Option<AnyElement>,
+    pub status: Option<LineStatus>,
+    /// Port chips, after the status.
+    pub ports: Vec<AnyElement>,
     pub actions: Vec<AnyElement>,
     pub emphasis: bool,
+    /// A host's own line: a tinted bar instead of a ruled heading.
+    pub host_heading: bool,
     pub dim: bool,
     /// Label and value pairs shown when the pointer rests on the line; empty values are left out.
     pub hint: Vec<(&'static str, String)>,
+    /// A right-click anywhere on the line opens the "…" menu it has.
+    pub context: Option<ContextClick>,
 }
 
 impl LineSpec {
@@ -67,13 +115,17 @@ impl LineSpec {
             icon: None,
             title: title.into(),
             title_mono: false,
+            count: None,
             detail: None,
             detail_mono: false,
             status: None,
+            ports: Vec::new(),
             actions: Vec::new(),
             emphasis: false,
+            host_heading: false,
             dim: false,
             hint: Vec::new(),
+            context: None,
         }
     }
 
@@ -87,6 +139,11 @@ impl LineSpec {
         self
     }
 
+    pub fn count(mut self, count: usize) -> Self {
+        self.count = Some(count);
+        self
+    }
+
     pub fn detail(mut self, detail: impl Into<SharedString>) -> Self {
         self.detail = Some(detail.into());
         self
@@ -97,13 +154,28 @@ impl LineSpec {
         self
     }
 
-    pub fn status_text(mut self, status: impl Into<SharedString>, theme: &Theme) -> Self {
-        self.status = Some(small_text(status, theme).into_any_element());
+    pub fn status_text(mut self, status: impl Into<SharedString>) -> Self {
+        self.status = Some(LineStatus::Text(status.into()));
+        self
+    }
+
+    pub fn status_mono(mut self, status: impl Into<SharedString>) -> Self {
+        self.status = Some(LineStatus::Mono(status.into()));
         self
     }
 
     pub fn status(mut self, status: impl IntoElement) -> Self {
-        self.status = Some(status.into_any_element());
+        self.status = Some(LineStatus::Element(status.into_any_element()));
+        self
+    }
+
+    pub fn maybe_status(mut self, status: Option<LineStatus>) -> Self {
+        self.status = status;
+        self
+    }
+
+    pub fn port(mut self, chip: impl IntoElement) -> Self {
+        self.ports.push(chip.into_any_element());
         self
     }
 
@@ -120,23 +192,37 @@ impl LineSpec {
     }
 }
 
-/// 11px secondary text, cut off with an ellipsis.
+/// 11.5px secondary text, cut off with an ellipsis: a line's status.
 pub fn small_text(text: impl Into<SharedString>, theme: &Theme) -> impl IntoElement {
     label(text)
-        .size(11.)
-        .line_height(16.)
+        .size(11.5)
+        .line_height(17.25)
         .color(theme.palette.text.secondary)
 }
 
 /// A line's click handler.
-pub type Click =
-    Box<dyn Fn(&ClickEvent, &mut muxus_ui::gpui_kit::Window, &mut muxus_ui::gpui_kit::App)>;
+pub type Click = Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
 
 /// One line of the tree. `on_click` runs on every click, with the click count, so a single
 /// click can toggle and a double click open the line's main action.
-pub fn tree_line(spec: LineSpec, theme: &Theme, on_click: Option<Click>) -> AnyElement {
+pub fn tree_line(
+    spec: LineSpec,
+    width: PanelWidth,
+    theme: &Theme,
+    on_click: Option<Click>,
+) -> AnyElement {
     let p = theme.palette;
     let group: SharedString = format!("env-line-{}", spec.id).into();
+    let expandable = spec.open.is_some();
+    let top = spec.depth == 0;
+    // A leaf that ends in plain words puts them under its name where the panel is narrow.
+    let stacked = !expandable && matches!(spec.status, Some(LineStatus::Text(_)));
+    let stacks = stacked && width.compact();
+    let ink = if spec.dim {
+        p.text.secondary
+    } else {
+        p.text.primary
+    };
     let chevron = div()
         .w(px(16.))
         .flex()
@@ -148,18 +234,31 @@ pub fn tree_line(spec: LineSpec, theme: &Theme, on_click: Option<Click>) -> AnyE
                 p.text.secondary,
             ))
         });
-    let mut title = label(spec.title.clone())
-        .size(13.)
-        .line_height(18.)
-        .weight(if spec.emphasis {
-            weight::SEMIBOLD
-        } else {
-            weight::MEDIUM
-        })
-        .color(p.text.primary);
-    if spec.title_mono {
-        title = title.family(fonts::MONO).size(12.);
-    }
+    let size = if top { 13.5 } else { 13. };
+    let title_weight = if spec.emphasis {
+        weight::SEMIBOLD
+    } else {
+        weight::MEDIUM
+    };
+    let title: AnyElement = if stacks && !spec.title_mono {
+        // A leaf's name wraps there instead of being cut off.
+        paragraph(spec.title.clone())
+            .size(size)
+            .line_height(size * 1.5)
+            .weight(title_weight)
+            .color(ink)
+            .into_any_element()
+    } else {
+        let mut title = label(spec.title.clone())
+            .size(size)
+            .line_height(size * 1.5)
+            .weight(title_weight)
+            .color(ink);
+        if spec.title_mono {
+            title = title.family(fonts::MONO);
+        }
+        title.into_any_element()
+    };
     let mut text = div()
         .id(ElementId::Name(format!("env-text-{}", spec.id).into()))
         .flex()
@@ -168,10 +267,22 @@ pub fn tree_line(spec: LineSpec, theme: &Theme, on_click: Option<Click>) -> AnyE
         .items_baseline()
         .gap(px(6.))
         .child(div().flex_shrink(1.).min_w_0().child(title));
-    if let Some(detail) = spec.detail.clone() {
+    if let Some(count) = spec.count {
+        text = text.child(
+            div().flex_none().child(
+                label(format!("({count})"))
+                    .size(11.)
+                    .line_height(16.5)
+                    .tabular_nums()
+                    .color(p.text.secondary),
+            ),
+        );
+    }
+    let hide_detail = width.compact() && (top || (stacked && spec.detail_mono));
+    if let Some(detail) = spec.detail.clone().filter(|_| !hide_detail) {
         let mut detail = label(detail)
             .size(11.)
-            .line_height(16.)
+            .line_height(16.5)
             .color(p.text.secondary);
         if spec.detail_mono {
             detail = detail.family(fonts::MONO);
@@ -199,30 +310,70 @@ pub fn tree_line(spec: LineSpec, theme: &Theme, on_click: Option<Click>) -> AnyE
             ))
             .tooltip_show_delay(std::time::Duration::from_millis(500));
     }
+    let mut body = div().flex().flex_1().min_w_0().gap_x(px(8.));
+    body = if stacks {
+        body.flex_col().items_stretch().py(px(5.))
+    } else {
+        body.items_center()
+    };
+    body = body.child(text);
+    if spec.status.is_some() || !spec.ports.is_empty() {
+        let status = spec.status.map(|status| match status {
+            LineStatus::Text(text) => small_text(text, theme).into_any_element(),
+            LineStatus::Mono(text) => label(text)
+                .size(11.5)
+                .line_height(17.25)
+                .family(fonts::MONO)
+                .color(p.text.secondary)
+                .into_any_element(),
+            LineStatus::Element(element) => element,
+        });
+        let mut end = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(6.))
+            .flex_none()
+            .max_w(relative(if stacks { 1. } else { 0.46 }));
+        if let Some(status) = status {
+            end = end.child(div().max_w_full().overflow_hidden().child(status));
+        }
+        body = body.child(end.children(spec.ports));
+    }
     let mut row = div()
         .id(ElementId::Name(format!("env-line-{}", spec.id).into()))
         .group(group.clone())
         .flex()
         .items_center()
         .gap(px(6.))
-        .min_h(px(30.))
-        .pl(px(8. + spec.depth as f32 * LEVEL))
-        .pr(px(6.))
-        .when(spec.open.is_some(), |el| el.cursor_pointer())
-        .when(spec.dim, |el| el.opacity(0.62))
-        .hover(|style| style.bg(p.action.hover))
+        .min_h(px(if spec.host_heading {
+            36.
+        } else if top {
+            39.
+        } else {
+            32.
+        }))
+        .pl(px(3. + spec.depth as f32 * LEVEL))
+        .pr(px(if spec.host_heading { 10. } else { 4. }))
+        .when(expandable, |el| el.cursor_pointer());
+    row = if spec.host_heading {
+        row.mt(px(6.))
+            .rounded(px(6.))
+            .bg(p.action.hover)
+            .hover(|style| style.bg(p.action.selected))
+    } else if top {
+        // A tool's heading opens its part of the list under a rule.
+        row.mt(px(4.))
+            .border_t_1()
+            .border_color(p.divider)
+            .hover(|style| style.bg(p.action.hover))
+    } else {
+        row.rounded(px(6.)).hover(|style| style.bg(p.action.hover))
+    };
+    row = row
         .child(chevron)
         .children(spec.icon.map(|icon| div().flex().flex_none().child(icon)))
-        .child(text);
-    if let Some(status) = spec.status {
-        row = row.child(
-            div()
-                .flex_none()
-                .max_w(px(180.))
-                .overflow_hidden()
-                .child(status),
-        );
-    }
+        .child(body);
     if !spec.actions.is_empty() {
         row = row.child(
             div()
@@ -236,10 +387,73 @@ pub fn tree_line(spec: LineSpec, theme: &Theme, on_click: Option<Click>) -> AnyE
                 .children(spec.actions),
         );
     }
+    if let Some(context) = spec.context {
+        row = row.on_mouse_down(MouseButton::Right, move |event, window, cx| {
+            context(event, window, cx)
+        });
+    }
     if let Some(on_click) = on_click {
         row = row.on_click(move |event, window, cx| on_click(event, window, cx));
     }
     row.into_any_element()
+}
+
+/// A service a host serves, opened in the browser through a forward when needed (`PortChip`).
+pub fn port_chip(
+    id: String,
+    text: impl Into<SharedString>,
+    title: impl Into<SharedString>,
+    disabled: bool,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    theme: &Theme,
+) -> AnyElement {
+    let p = theme.palette;
+    let group: SharedString = format!("env-chip-{id}").into();
+    let mut chip = div()
+        .id(ElementId::Name(id.into()))
+        .group(group.clone())
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(4.))
+        .h(px(20.))
+        .px(px(6.))
+        .rounded(px(10.))
+        .border_1()
+        .border_color(p.divider)
+        .child(
+            label(text)
+                .size(11.)
+                .line_height(16.5)
+                .family(fonts::MONO)
+                .color(p.text.secondary),
+        )
+        .child(icon("OpenInNewOutlined", 11., p.text.secondary))
+        .tooltip(Tooltip::text(title.into()))
+        // A press on a chip is the chip's, not the line's.
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+    if disabled {
+        chip = chip.opacity(0.5);
+    } else {
+        chip = chip
+            .cursor_pointer()
+            .hover(|style| style.border_color(p.primary.main))
+            .on_click(on_click);
+    }
+    chip.into_any_element()
+}
+
+/// Port chips under an item, indented to its title (`ChipRow`).
+pub fn chip_row(depth: usize, chips: Vec<AnyElement>) -> AnyElement {
+    div()
+        .flex()
+        .flex_wrap()
+        .gap(px(4.))
+        .pl(px(3. + depth as f32 * LEVEL + 16. + 6. + 14.))
+        .pr(px(8.))
+        .pb(px(6.))
+        .children(chips)
+        .into_any_element()
 }
 
 /// A short note under an item, such as why a pod is not running (`NoteLine`).
@@ -252,6 +466,6 @@ pub fn note_line(
         .pl(px(8. + depth as f32 * LEVEL + 22.))
         .pr(px(8.))
         .pb(px(4.))
-        .child(muxus_ui::label::paragraph(text).size(11.).color(color))
+        .child(paragraph(text).size(11.).line_height(16.5).color(color))
         .into_any_element()
 }

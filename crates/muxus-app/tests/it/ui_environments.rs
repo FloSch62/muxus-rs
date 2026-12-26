@@ -1,4 +1,4 @@
-//! Containers and VMs: the window's hub and the panel against a live SSH connection, in a
+//! Workloads: the window's hub and the panel against a live SSH connection, in a
 //! headless window. The test server answers commands without a shell, so it is a host that
 //! "runs no commands": automatic discovery leaves it alone, an explicit reading does not.
 
@@ -9,7 +9,7 @@ use std::time::Duration;
 use gpui::TestAppContext;
 use muxus_app::features::environments::hub::{EnvironmentsHub, HubInput, PanelScope};
 use muxus_app::features::environments::model::{EnvironmentStatus, LOCAL_ENVIRONMENT_KEY, LiveTab};
-use muxus_app::features::environments::panel::EnvironmentsPanel;
+use muxus_app::features::environments::panel::{EnvironmentsPanel, PanelPlacement};
 use muxus_app::model::ssh_profile;
 use muxus_ui::gpui_kit::AppContext;
 use support::{Fixture, allow_backend_threads, init_ui, wait_until};
@@ -41,6 +41,7 @@ fn reads_connected_hosts_that_run_commands_and_the_panel_reads_the_rest(cx: &mut
                 refresh_seconds: 0.,
                 keepalive_seconds: 0.,
                 visible: true,
+                focused: true,
             },
             cx,
         );
@@ -60,7 +61,7 @@ fn reads_connected_hosts_that_run_commands_and_the_panel_reads_the_rest(cx: &mut
     // The panel on that host reads it on request, over the same connection.
     let window = cx.add_window({
         let hub = hub.clone();
-        move |window, cx| EnvironmentsPanel::new(hub, window, cx)
+        move |window, cx| EnvironmentsPanel::new(hub, PanelPlacement::Column, window, cx)
     });
     hub.update(cx, |hub, cx| {
         hub.set_panel(PanelScope::Host("ssh:box".into()), cx)
@@ -85,6 +86,7 @@ fn reads_connected_hosts_that_run_commands_and_the_panel_reads_the_rest(cx: &mut
                 refresh_seconds: 0.,
                 keepalive_seconds: 0.,
                 visible: true,
+                focused: true,
             },
             cx,
         );
