@@ -117,9 +117,10 @@ impl AppShell {
                 pane = pane.bg(theme.palette.background_default);
             }
             if !self.focus_mode {
-                pane = pane.child(
-                    self.render_tab_strip(&pane_id, focused, is_zoomed, pane_width, window, cx),
-                );
+                pane =
+                    pane.child(self.render_tab_strip(
+                        &pane_id, None, focused, is_zoomed, pane_width, window, cx,
+                    ));
             }
             pane = pane.child(div().flex_1().min_h_0().child(content));
             if self.prefs.active_pane_border && multi && zoomed.is_none() && focused {

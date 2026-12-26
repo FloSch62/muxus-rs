@@ -113,15 +113,23 @@ pub(crate) fn status_dot(status: TabStatus) -> Option<Status> {
 }
 
 impl AppShell {
+    /// One row of tabs (`TabStrip`). With the one shared strip it is the row of the tab view
+    /// `view_id`, and `pane_id` is the pane that view has in front; with independent strips
+    /// `view_id` is `None` and the row is that of the pane. `width` is the room the row has.
+    #[allow(clippy::too_many_arguments)]
     pub fn render_tab_strip(
         &mut self,
         pane_id: &str,
+        view_id: Option<&str>,
         focused: bool,
         zoomed: bool,
         pane_width: f32,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        // The row of a tab view is drawn as that of the pane in front until the strip knows
+        // tab views.
+        let _ = view_id;
         let theme = *cx.theme();
         let p = theme.palette;
         let tabs: Vec<TerminalTab> = self.tabs.pane_tabs(pane_id).into_iter().cloned().collect();
