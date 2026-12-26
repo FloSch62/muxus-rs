@@ -292,7 +292,7 @@ impl SettingsWindow {
                 .mt(px(-12.))
                 .child(super::kit::caption(
                     &theme,
-                    "\u{201c}Never\u{201d} stores the vault key in the operating-system credential store; the other policies keep no usable vault key on disk. Two-factor codes and private-key passphrases are never remembered.",
+                    texts::vault_caption(status.configured),
                     1.66,
                 ))
                 .into_any_element(),

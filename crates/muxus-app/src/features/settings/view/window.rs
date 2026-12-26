@@ -28,13 +28,16 @@ use muxus_ui::gpui_kit::{
 use muxus_ui::icon::icon;
 use muxus_ui::label::{label, paragraph};
 use muxus_ui::theme::{ActiveTheme, Status, Theme, fonts, layout};
-use muxus_ui::widgets::menu::{below, paper as menu_paper, popup};
+use muxus_ui::widgets::menu::{below, paper as menu_paper, popup, select_paper};
 use muxus_ui::widgets::{
     Alert, AnchorBounds, Button, ButtonColor, Dialog, DialogWidth, IconButton, MenuItem, Tooltip,
 };
 
 use super::super::prefs_model::{PrefsChanged, SettingsPrefs};
-use super::super::section::{Navigation, SettingsNavigation, SettingsSection, SettingsTarget};
+use super::super::search::EntryKind;
+use super::super::section::{
+    Navigation, SECTION_GROUPS, SettingsNavigation, SettingsSection, SettingsTarget,
+};
 use super::kit::{BODY1, snap};
 use super::shortcuts::ShortcutsDialog;
 use muxus_ui::widgets::window_frame;
@@ -84,6 +87,9 @@ pub struct OpenMenu {
     pub entries: Vec<MenuEntry>,
     pub selected: Option<String>,
     pub on_pick: PickHandler,
+    /// The list of a select field (options the size of the field, edge to edge) rather
+    /// than the menu of a button.
+    pub select: bool,
 }
 
 /// A slider being dragged.
@@ -146,6 +152,8 @@ pub struct SettingsData {
     pub log_files: Option<SessionLogFileStatus>,
     /// A fixed X11 status (previews and tests); not refetched.
     pub x11_pinned: bool,
+    /// The sidebar's SSH hosts whose own source control choice is off.
+    pub source_control_off: Vec<super::sidebar::OffHost>,
 }
 
 /// The settings window's view.
@@ -165,6 +173,8 @@ pub struct SettingsWindow {
     pub confirm: Option<Confirm>,
     pub toast: Option<Toast>,
     pub shortcuts: Option<Entity<ShortcutsDialog>>,
+    /// The shortcut editor of the Keyboard page.
+    pub shortcut_editor: Option<Entity<ShortcutsDialog>>,
     pub state: super::state::SectionState,
     anchors: HashMap<String, AnchorBounds>,
     inputs: HashMap<String, Entity<InputState>>,
@@ -192,6 +202,7 @@ impl SettingsWindow {
         let backend = prefs.read(cx).backend().clone();
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
+        let initial_group = target.as_ref().and_then(|target| target.item.clone());
         let subscriptions = vec![
             cx.subscribe_in(&prefs, window, Self::on_prefs_changed),
             // The Passwords page lists the connected password managers as they stand.
@@ -221,6 +232,7 @@ impl SettingsWindow {
             confirm: None,
             toast: None,
             shortcuts: None,
+            shortcut_editor: None,
             state: Default::default(),
             anchors: HashMap::new(),
             inputs: HashMap::new(),
@@ -233,6 +245,9 @@ impl SettingsWindow {
         };
         this.load_common(cx);
         this.load_section(cx);
+        if let Some(title) = initial_group {
+            this.focus_setting(Some((title, EntryKind::Group, None)), cx);
+        }
         this
     }
 
@@ -296,7 +311,8 @@ impl SettingsWindow {
     pub fn load_section(&mut self, cx: &mut Context<Self>) {
         let backend = self.backend.clone();
         match self.nav.section {
-            SettingsSection::X11 if !self.data.x11_pinned => {
+            // X11 forwarding is a group of the SSH page.
+            SettingsSection::Ssh if !self.data.x11_pinned => {
                 self.fetch(
                     cx,
                     async move { backend.x11_status().await },
@@ -315,6 +331,7 @@ impl SettingsWindow {
                 crate::features::password_managers::store::refresh(&self.backend, cx);
             }
             SettingsSection::Logging => self.load_logging(cx),
+            SettingsSection::Sidebar => self.load_source_control_hosts(cx),
             _ => {}
         }
     }
@@ -535,8 +552,25 @@ impl SettingsWindow {
             entries,
             selected,
             on_pick,
+            select: true,
         });
         cx.notify();
+    }
+
+    /// Open the menu of a button below it: actions to pick from, not the options of a field.
+    pub fn open_button_menu(
+        &mut self,
+        key: &str,
+        min_width: f32,
+        max_height: Option<f32>,
+        entries: Vec<MenuEntry>,
+        on_pick: PickHandler,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_menu(key, min_width, max_height, entries, None, on_pick, cx);
+        if let Some(menu) = self.menu.as_mut() {
+            menu.select = false;
+        }
     }
 
     pub fn menu_open(&self, key: &str) -> bool {
@@ -592,8 +626,20 @@ impl SettingsWindow {
         cx.notify();
     }
 
-    /// Bring a section (and entry) into view (`show`).
+    /// Bring a section (and entry) into view (`show`). An entry that is the title of a
+    /// group outlines the group (`groupTarget`).
     pub fn show(&mut self, target: SettingsTarget, window: &mut Window, cx: &mut Context<Self>) {
+        let group = target
+            .item
+            .clone()
+            .map(|title| (title, EntryKind::Group, None));
+        self.focus_setting(group, cx);
+        self.open(target, window, cx);
+    }
+
+    /// `open` of `useSettingsNavigation`: go to a section, asking first while session
+    /// logging holds unsaved edits.
+    pub fn open(&mut self, target: SettingsTarget, window: &mut Window, cx: &mut Context<Self>) {
         match self.nav.show(target) {
             Navigation::Go(_) => self.section_changed(window, cx),
             Navigation::Focus(_) => {
@@ -743,76 +789,102 @@ impl SettingsWindow {
         };
         let selected_bg = alpha(p.primary.main, if dark { 0.16 } else { 0.09 });
         let mut list = div().flex().flex_col().pb(px(8.));
-        for section in SettingsSection::ALL {
-            let selected = section == self.nav.section;
-            let ink = if selected {
-                p.primary.main
-            } else {
-                p.text.secondary
-            };
-            let hover_ink = p.text.primary;
-            let mut tab = div()
-                .id(SharedString::from(format!("settings-nav-{}", section.id())))
-                .group(SharedString::from(format!("nav-{}", section.id())))
+        for section_group in SECTION_GROUPS {
+            let mut block = div()
                 .flex()
-                .flex_none()
-                .items_center()
-                .gap(px(10.))
-                .h(px(34.))
-                .mx(px(8.))
-                .my(px(1.))
-                .px(px(10.))
-                .rounded(px(12.))
-                .cursor_pointer()
-                .on_click(cx.listener(move |this, _, window, cx| this.pick(section, window, cx)));
-            if selected {
-                tab = tab.bg(selected_bg);
-            } else {
-                tab = tab.hover(move |s| s.bg(p.action.hover));
-            }
-            let group_name = SharedString::from(format!("nav-{}", section.id()));
-            tab = tab
-                .child(
-                    div()
-                        .flex_none()
-                        .text_color(ink)
-                        .when(!selected, |d| {
-                            d.group_hover(group_name.clone(), move |s| s.text_color(hover_ink))
-                        })
-                        .child(icon(section.icon(), 18., ink)),
-                )
-                .child(
-                    label(section.label())
-                        .size(13.)
-                        .weight(500.)
-                        .line_height(snap(16.25))
-                        .color(ink)
-                        .grow(),
-                );
-            if section == SettingsSection::Logging && self.nav.logging_dirty {
-                let anchor = self.anchor("nav-unsaved");
-                tab = tab.child(
-                    div()
-                        .id("settings-nav-unsaved")
-                        .size(px(7.))
-                        .rounded(px(3.5))
-                        .bg(p.warning.main)
-                        .child(muxus_ui::widgets::bounds_probe(&anchor))
-                        .tooltip(Tooltip::anchored(
-                            "Unsaved changes",
-                            anchor,
-                            muxus_ui::widgets::Placement::Bottom,
-                        )),
+                .flex_col()
+                .mt(px(if section_group.heading.is_some() {
+                    6.
+                } else {
+                    8.
+                }));
+            if let Some(heading) = section_group.heading {
+                block = block.child(
+                    div().px(px(18.)).py(px(2.)).child(
+                        label(heading.to_uppercase())
+                            .size(NAV_HEADING)
+                            .weight(600.)
+                            .line_height(snap(NAV_HEADING * 1.5))
+                            .tracking(NAV_HEADING * 0.06)
+                            .color(p.text.disabled)
+                            .no_truncate(),
+                    ),
                 );
             }
-            list = list.child(tab);
+            for &section in section_group.sections {
+                let selected = section == self.nav.section;
+                let ink = if selected {
+                    p.primary.main
+                } else {
+                    p.text.secondary
+                };
+                let hover_ink = p.text.primary;
+                let mut tab = div()
+                    .id(SharedString::from(format!("settings-nav-{}", section.id())))
+                    .group(SharedString::from(format!("nav-{}", section.id())))
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(10.))
+                    .h(px(32.))
+                    .mx(px(8.))
+                    .my(px(1.))
+                    .px(px(10.))
+                    .rounded(px(12.))
+                    .cursor_pointer()
+                    .on_click(
+                        cx.listener(move |this, _, window, cx| this.pick(section, window, cx)),
+                    );
+                if selected {
+                    tab = tab.bg(selected_bg);
+                } else {
+                    tab = tab.hover(move |s| s.bg(p.action.hover));
+                }
+                let group_name = SharedString::from(format!("nav-{}", section.id()));
+                tab = tab
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_color(ink)
+                            .when(!selected, |d| {
+                                d.group_hover(group_name.clone(), move |s| s.text_color(hover_ink))
+                            })
+                            .child(icon(section.icon(), 18., ink)),
+                    )
+                    .child(
+                        label(section.label())
+                            .size(13.)
+                            .weight(500.)
+                            .line_height(snap(16.25))
+                            .color(ink)
+                            .grow(),
+                    );
+                if section == SettingsSection::Logging && self.nav.logging_dirty {
+                    let anchor = self.anchor("nav-unsaved");
+                    tab = tab.child(
+                        div()
+                            .id("settings-nav-unsaved")
+                            .size(px(7.))
+                            .rounded(px(3.5))
+                            .bg(p.warning.main)
+                            .child(muxus_ui::widgets::bounds_probe(&anchor))
+                            .tooltip(Tooltip::anchored(
+                                "Unsaved changes",
+                                anchor,
+                                muxus_ui::widgets::Placement::Bottom,
+                            )),
+                    );
+                }
+                block = block.child(tab);
+            }
+            list = list.child(block);
         }
         let search = self.search_field(window, cx);
         div()
             .flex()
             .flex_col()
             .flex_none()
-            .w(px(196.))
+            .w(px(NAV_WIDTH))
             .h_full()
             .min_h_0()
             .border_r_1()
@@ -837,9 +909,20 @@ impl SettingsWindow {
         let theme = *cx.theme();
         let anchor = self.anchor(KEY);
         let section = self.nav.section;
-        let entries: Vec<MenuEntry> = SettingsSection::ALL
+        let entries: Vec<MenuEntry> = SECTION_GROUPS
             .iter()
-            .map(|section| MenuEntry::item(section.id(), section.label()))
+            .flat_map(|group| {
+                group
+                    .heading
+                    .map(|heading| MenuEntry::Header(heading.into()))
+                    .into_iter()
+                    .chain(
+                        group
+                            .sections
+                            .iter()
+                            .map(|section| MenuEntry::item(section.id(), section.label())),
+                    )
+            })
             .collect();
         let this = cx.entity().downgrade();
         let open = self.menu_open(KEY);
@@ -881,16 +964,18 @@ impl SettingsWindow {
     fn render_section(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         match self.nav.section {
             SettingsSection::Appearance => self.appearance(window, cx),
-            SettingsSection::Terminal => self.terminal(window, cx),
-            SettingsSection::LocalShells => self.local_shells(window, cx),
-            SettingsSection::Logging => self.logging(window, cx),
-            SettingsSection::Highlighting => self.highlighting(window, cx),
-            SettingsSection::Behavior => self.behavior(window, cx),
-            SettingsSection::X11 => self.x11(window, cx),
+            SettingsSection::Tabs => self.tabs(window, cx),
+            SettingsSection::Sidebar => self.sidebar(window, cx),
             SettingsSection::Keyboard => self.keyboard(window, cx),
+            SettingsSection::Terminal => self.terminal(window, cx),
+            SettingsSection::Input => self.terminal_input(window, cx),
+            SettingsSection::Highlighting => self.highlighting(window, cx),
+            SettingsSection::LocalShells => self.local_shells(window, cx),
+            SettingsSection::Ssh => self.ssh(window, cx),
+            SettingsSection::Rex => self.rex(window, cx),
             SettingsSection::Passwords => self.passwords(window, cx),
+            SettingsSection::Logging => self.logging(window, cx),
             SettingsSection::Data => self.data_section(window, cx),
-            SettingsSection::Debug => self.debug(window, cx),
             SettingsSection::About => self.about(window, cx),
         }
     }
@@ -902,7 +987,13 @@ impl SettingsWindow {
         let width = menu.anchor.get().map_or(menu.min_width, |bounds| {
             muxus_ui::zoom::unzoom(bounds.size.width).max(menu.min_width)
         });
-        let mut list = menu_paper(&theme).min_w(px(width));
+        let select = menu.select;
+        let mut list = if select {
+            select_paper(&theme)
+        } else {
+            menu_paper(&theme)
+        }
+        .min_w(px(width));
         if let Some(max) = menu.max_height {
             list = list.max_h(px(max));
         }
@@ -954,6 +1045,9 @@ impl SettingsWindow {
                         on_pick(this, picked.clone(), window, cx);
                         cx.notify();
                     }));
+                    if select {
+                        item = item.option();
+                    }
                     if let Some(rich) = rich {
                         item = item.leading(div().flex_1().child(rich(&theme)));
                     } else if let Some(secondary) = secondary {
@@ -1108,8 +1202,32 @@ impl SettingsWindow {
 /// MUI's `sm` breakpoint: narrower windows trade the section list for a picker.
 const NARROW_WIDTH: f32 = 600.;
 
+/// The section list beside the page.
+const NAV_WIDTH: f32 = 196.;
+
+/// The widest a page's column gets.
+const PAGE_MAX_WIDTH: f32 = 760.;
+
+impl SettingsWindow {
+    /// How wide the page's column is in this window, for the parts of a page that lay
+    /// themselves out by it.
+    pub fn content_width(&self, window: &Window) -> f32 {
+        let inset = window.client_inset().map_or(0., f32::from);
+        let width = muxus_ui::zoom::unzoom(window.viewport_size().width) - 2. * inset;
+        let page = if width < NARROW_WIDTH {
+            width - 2. * 16.
+        } else {
+            width - NAV_WIDTH - 2. * 28.
+        };
+        page.clamp(0., PAGE_MAX_WIDTH)
+    }
+}
+
 /// `subheader` text of a select menu (MUI ListSubheader: 14px, 48px line).
 const BODY2_HEADER: f32 = 14. * 13. / 14.;
+
+/// The heading over a group of sections in the list (`fontSize: 10.5`).
+const NAV_HEADING: f32 = 10.5;
 
 impl Render for SettingsWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1135,7 +1253,8 @@ impl Render for SettingsWindow {
         }
         let focus = super::search::focus_scope(&self.state.search, p.primary.main);
         let section = self.render_section(window, cx);
-        drop(focus);
+        let seen = focus.finish();
+        self.state.search.rendered(seen);
         self.follow_search_focus(window, cx);
         let content = div()
             .relative()
@@ -1151,7 +1270,7 @@ impl Render for SettingsWindow {
                     .bg(p.background_default)
                     .px(px(if narrow { 16. } else { 28. }))
                     .py(px(24.))
-                    .child(page.child(div().max_w(px(760.)).child(section))),
+                    .child(page.child(div().max_w(px(PAGE_MAX_WIDTH)).child(section))),
             )
             .child(muxus_ui::widgets::scrollbar::vertical(&self.scroll, &theme));
         let menu = self.render_menu(cx);
