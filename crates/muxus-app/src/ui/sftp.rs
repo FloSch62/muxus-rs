@@ -106,6 +106,7 @@ fn facts(tab: &TerminalTab) -> BrowserTabFacts {
             .profile
             .as_ref()
             .map(|profile| muxus_app::model::wire_name(&profile.kind())),
+        conn_id: tab.conn_id.clone(),
         status: status_name(tab.status).into(),
         sftp_available: tab.sftp_available,
         system_open_ssh: tab.system_open_ssh == Some(true),

@@ -93,11 +93,24 @@ pub fn move_file_browser(
     }
 }
 
+/// Whether the browser is on screen where it is one of the sidebar's panels, as from 0.18
+/// (`isFileBrowserShown`): while its panel is in front of the open sidebar.
+pub fn is_files_panel_shown(
+    sidebar_collapsed: bool,
+    focus_mode: bool,
+    sidebar_view: SidebarView,
+    sidebar_panel_open: bool,
+) -> bool {
+    !sidebar_collapsed && !focus_mode && sidebar_panel_open && sidebar_view == SidebarView::Files
+}
+
 /// What the docked browser knows about the active tab.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BrowserTabFacts {
     /// The profile's kind (`ssh`, `local`, …); `None` for an empty tab.
     pub profile_kind: Option<String>,
+    /// The session's own connection.
+    pub conn_id: Option<String>,
     /// `connecting`, `connected`, `interrupted`, `closed`, `idle`.
     pub status: String,
     pub sftp_available: Option<bool>,
@@ -105,14 +118,28 @@ pub struct BrowserTabFacts {
     pub system_open_ssh: bool,
 }
 
+/// The connection whose files the browser shows for a tab: the session's own SSH connection,
+/// or this computer for a local session. `None` for a tab without files, which
+/// [`file_browser_unavailable_reason`] explains.
+pub fn file_browser_connection(tab: Option<&BrowserTabFacts>) -> Option<String> {
+    let tab = tab?;
+    match tab.profile_kind.as_deref()? {
+        "local" => Some(muxus_ssh::sftp::LOCAL_FILES_CONNECTION.to_string()),
+        _ => tab
+            .conn_id
+            .clone()
+            .filter(|conn_id| !conn_id.is_empty() && tab.sftp_available != Some(false)),
+    }
+}
+
 /// Why the sidebar's browser has no files to show for the active tab.
 pub fn file_browser_unavailable_reason(tab: Option<&BrowserTabFacts>) -> &'static str {
     let Some(kind) = tab.and_then(|tab| tab.profile_kind.as_deref()) else {
-        return "Open an SSH session to browse its files.";
+        return "Open an SSH or local session to browse its files.";
     };
     let tab = tab.expect("a tab with a profile");
     if kind != "ssh" {
-        return "Only SSH sessions have a file browser.";
+        return "Only SSH and local sessions have a file browser.";
     }
     if tab.sftp_available == Some(false) {
         return if tab.system_open_ssh {
@@ -450,20 +477,21 @@ mod tests {
         let facts = |kind: Option<&str>, status: &str, sftp: Option<bool>| BrowserTabFacts {
             system_open_ssh: false,
             profile_kind: kind.map(Into::into),
+            conn_id: None,
             status: status.into(),
             sftp_available: sftp,
         };
         assert_eq!(
             file_browser_unavailable_reason(None),
-            "Open an SSH session to browse its files."
+            "Open an SSH or local session to browse its files."
         );
         assert_eq!(
             file_browser_unavailable_reason(Some(&facts(None, "idle", None))),
-            "Open an SSH session to browse its files."
+            "Open an SSH or local session to browse its files."
         );
         assert_eq!(
-            file_browser_unavailable_reason(Some(&facts(Some("local"), "connected", None))),
-            "Only SSH sessions have a file browser."
+            file_browser_unavailable_reason(Some(&facts(Some("telnet"), "connected", None))),
+            "Only SSH and local sessions have a file browser."
         );
         assert_eq!(
             file_browser_unavailable_reason(Some(&facts(Some("ssh"), "connected", Some(false)))),
@@ -482,6 +510,68 @@ mod tests {
             file_browser_unavailable_reason(Some(&facts(Some("ssh"), "closed", None))),
             "The session is not connected."
         );
+    }
+
+    fn tab(kind: Option<&str>, conn_id: Option<&str>, sftp: Option<bool>) -> BrowserTabFacts {
+        BrowserTabFacts {
+            profile_kind: kind.map(Into::into),
+            conn_id: conn_id.map(Into::into),
+            status: "connected".into(),
+            sftp_available: sftp,
+            system_open_ssh: false,
+        }
+    }
+
+    #[test]
+    fn shows_this_computers_files_for_a_local_session_whether_or_not_its_shell_still_runs() {
+        let local = tab(Some("local"), None, None);
+        assert_eq!(
+            file_browser_connection(Some(&local)).as_deref(),
+            Some("local")
+        );
+    }
+
+    #[test]
+    fn shows_the_hosts_files_for_an_ssh_session_with_a_connection() {
+        let connection =
+            |conn_id, sftp| file_browser_connection(Some(&tab(Some("ssh"), conn_id, sftp)));
+        assert_eq!(
+            connection(Some("k3J9xLm2Qa"), None).as_deref(),
+            Some("k3J9xLm2Qa")
+        );
+        assert_eq!(connection(None, None), None);
+        assert_eq!(connection(Some("k3J9xLm2Qa"), Some(false)), None);
+    }
+
+    #[test]
+    fn shows_nobodys_files_for_a_tab_without_a_session_or_of_another_kind() {
+        assert_eq!(file_browser_connection(None), None);
+        assert_eq!(file_browser_connection(Some(&tab(None, None, None))), None);
+        assert_eq!(
+            file_browser_connection(Some(&tab(Some("telnet"), None, None))),
+            None
+        );
+    }
+
+    #[test]
+    fn the_files_panel_is_on_screen_while_it_is_in_front_of_the_open_sidebar() {
+        assert!(is_files_panel_shown(false, false, SidebarView::Files, true));
+        assert!(!is_files_panel_shown(
+            false,
+            false,
+            SidebarView::Hosts,
+            true
+        ));
+        // Hidden with the sidebar.
+        assert!(!is_files_panel_shown(true, false, SidebarView::Files, true));
+        assert!(!is_files_panel_shown(false, true, SidebarView::Files, true));
+        // Hidden while the panel is closed and only the rail shows.
+        assert!(!is_files_panel_shown(
+            false,
+            false,
+            SidebarView::Files,
+            false
+        ));
     }
 
     #[test]
