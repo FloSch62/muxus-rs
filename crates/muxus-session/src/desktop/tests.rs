@@ -1253,11 +1253,18 @@ async fn reaches_the_desktop_through_an_ssh_gateway() {
         "sshGateway": { "target": "lab" },
     }));
     let mut events = Vec::new();
+    let mut destinations = Vec::new();
     loop {
         let event = next_question(&handle).await;
         match &event {
-            DesktopEvent::HostKey(_) => handle.answer_host_key(true),
-            DesktopEvent::AuthPrompt(_) => handle.answer_auth(answer("pw")),
+            DesktopEvent::HostKey(challenge) => {
+                destinations.push(challenge.destination.clone());
+                handle.answer_host_key(true);
+            }
+            DesktopEvent::AuthPrompt(info) => {
+                destinations.push(info.destination.clone());
+                handle.answer_auth(answer("pw"));
+            }
             DesktopEvent::Connected(_) => break,
             DesktopEvent::Exit { message, .. } => panic!("ended: {message}; {events:?}"),
             _ => {}
@@ -1270,6 +1277,12 @@ async fn reaches_the_desktop_through_an_ssh_gateway() {
         "{:?}",
         sshd.events()
     );
+    // The gateway's host key and its password both say where the connection leads: a host
+    // that is not saved goes by its address.
+    assert_eq!(
+        destinations,
+        [Some("127.0.0.1".to_owned()), Some("127.0.0.1".to_owned())]
+    );
     sshd.disconnect_all().await;
     let (message, reason) = exit_of(&handle).await;
     assert_eq!(reason, ExitReason::Disconnected);
@@ -1277,6 +1290,76 @@ async fn reaches_the_desktop_through_an_ssh_gateway() {
         message.starts_with("The SSH gateway lab disconnected"),
         "{message}"
     );
+    sandbox.stop().await;
+}
+
+#[tokio::test]
+async fn a_gateways_questions_name_the_saved_desktop_they_lead_to() {
+    use muxus_ssh::testing::server::{ServerSpec, start};
+    let sshd = start(
+        ServerSpec::new()
+            .password("pw")
+            .methods(&[russh::MethodKind::Password]),
+    )
+    .await;
+    let desktop = RfbServer::start(RfbSecurity::VncAuth, 0).await;
+    let sandbox = Sandbox::start().await;
+    let port = format!("  Port {}", sshd.port());
+    sandbox.write_ssh_config(&[
+        "Host lab",
+        "  HostName 127.0.0.1",
+        "  User tester",
+        port.as_str(),
+    ]);
+    let saved = sandbox
+        .backend
+        .save_saved_host(
+            serde_json::from_value(serde_json::json!({
+                "name": "design-vm",
+                "profile": {
+                    "kind": "vnc", "host": "127.0.0.1", "port": desktop.port,
+                    "sshGateway": { "target": "lab" },
+                },
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let handle = sandbox.open(serde_json::json!({
+        "kind": "vnc", "profileId": saved.id, "host": "127.0.0.1", "port": desktop.port,
+    }));
+    let mut asked = Vec::new();
+    loop {
+        match next_question(&handle).await {
+            DesktopEvent::HostKey(challenge) => {
+                asked.push(("host key".to_owned(), challenge.destination.clone()));
+                handle.answer_host_key(true);
+            }
+            DesktopEvent::AuthPrompt(info) => {
+                let name = info.name.clone().unwrap_or_default();
+                // The desktop's own question comes last and is nobody's jump host.
+                let password = if name == "VNC authentication" {
+                    "secret"
+                } else {
+                    "pw"
+                };
+                asked.push((name, info.destination.clone()));
+                handle.answer_auth(answer(password));
+            }
+            DesktopEvent::Connected(_) => break,
+            DesktopEvent::Exit { message, .. } => panic!("ended: {message}; {asked:?}"),
+            _ => {}
+        }
+    }
+    let (last, gateway) = asked.split_last().unwrap();
+    assert_eq!(last, &("VNC authentication".to_owned(), None));
+    assert_eq!(gateway.len(), 2, "{asked:?}");
+    assert_eq!(gateway[0].0, "host key");
+    for (question, destination) in gateway {
+        assert_eq!(destination.as_deref(), Some("design-vm"), "{question}");
+    }
+    handle.close();
+    exit_of(&handle).await;
     sandbox.stop().await;
 }
 
