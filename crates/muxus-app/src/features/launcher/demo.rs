@@ -396,7 +396,7 @@ pub fn run_demo(env: &DemoEnv, build: impl Fn(&mut Window, &mut App) -> AnyView 
                 });
             cx.spawn(async move |cx| {
                 if opening.await.is_err() {
-                    eprintln!("the window did not open");
+                    muxus_os::console_error!("the window did not open");
                     cx.update(|cx| cx.quit());
                 }
             })
