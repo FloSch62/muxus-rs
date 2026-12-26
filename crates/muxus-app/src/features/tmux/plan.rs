@@ -3,7 +3,9 @@
 //!
 //! The rules are written over a [`TmuxCanvas`]: what they need of a window's tabs. The
 //! window implements it on its tab store, where a tab attached to a pane has a profile with
-//! a kept target of kind `tmux` ([`TmuxTarget`] says which).
+//! a kept target of kind `tmux` ([`TmuxTarget`] says which): [`tmux_profile`] makes that
+//! profile, [`tmux_target_on`] reads it back for a host, and [`tab_source`] says where the
+//! tab's tmux is asked for something.
 //!
 //! # How a tmux window becomes splits here
 //!
@@ -18,15 +20,100 @@
 
 use std::collections::HashSet;
 
+use muxus_core::protocol::{LocalProfile, SessionProfile};
 use muxus_core::tmux::{
     LayoutDirection, SessionLayout, SplitSide, TmuxAction, TmuxMade, TmuxPane, TmuxSession,
     TmuxWindow,
 };
+use muxus_session::environments::EnvironmentSource;
 use muxus_session::tmux::terminal::TmuxTarget;
 
 use super::names::{tab_title, terminal_by_id};
 use super::records::ListedHost;
 use crate::state::workspace_layout::{PaneDirection, PaneNode, SplitDirection};
+
+/// The profile of a tab attached to a pane that `host`'s tmux keeps
+/// (`rexProfile(host, target, 'tmux')`): the host's own with the pane as its environment,
+/// or a local one for this computer. A WSL distribution's profile is made where its shells
+/// are (`wslProfile`), so there is none for one here.
+pub fn tmux_profile(host: &ListedHost, target: &TmuxTarget) -> Option<SessionProfile> {
+    if host.wsl().is_some() {
+        return None;
+    }
+    let Some(profile) = host.rest.get("profile") else {
+        return Some(SessionProfile::Local(LocalProfile {
+            environment: Some(target.environment()),
+            ..LocalProfile::default()
+        }));
+    };
+    let mut profile = profile.as_object()?.clone();
+    profile.insert(
+        "environment".into(),
+        serde_json::to_value(target.environment()).ok()?,
+    );
+    serde_json::from_value(profile.into()).ok()
+}
+
+/// Where the local shell of a tab runs, as the WSL code tells it (`wslLaunch` and
+/// `tabWslDistribution`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TabShell<'a> {
+    #[default]
+    ThisComputer,
+    /// In a WSL distribution, named once it is known.
+    Wsl(Option<&'a str>),
+}
+
+/// The pane a tab is attached to on `host`, or none for any other tab (`rexTargetOn`, for
+/// tmux).
+pub fn tmux_target_on(
+    profile: Option<&SessionProfile>,
+    shell: TabShell<'_>,
+    host: &ListedHost,
+) -> Option<TmuxTarget> {
+    let (target, ssh) = match profile? {
+        SessionProfile::Local(local) => (TmuxTarget::of(local.environment.as_ref())?, None),
+        SessionProfile::Ssh(ssh) => (TmuxTarget::of(ssh.environment.as_ref())?, Some(ssh)),
+        _ => return None,
+    };
+    if let Some(distribution) = host.wsl() {
+        let same = matches!(
+            shell,
+            TabShell::Wsl(Some(tab)) if ssh.is_none() && tab.to_lowercase() == distribution.to_lowercase()
+        );
+        return same.then_some(target);
+    }
+    let Some(of_host) = host.rest.get("profile") else {
+        return (ssh.is_none() && shell == TabShell::ThisComputer).then_some(target);
+    };
+    let ssh = ssh?;
+    let saved = of_host.get("profileId").and_then(|id| id.as_str());
+    let same = match saved.filter(|id| !id.is_empty()) {
+        Some(id) => ssh.profile_id.as_deref() == Some(id),
+        None => {
+            ssh.profile_id.is_none()
+                && of_host.get("target").and_then(|target| target.as_str())
+                    == Some(ssh.target.as_str())
+        }
+    };
+    same.then_some(target)
+}
+
+/// Where the tmux that keeps a tab's pane is asked for something: on this computer or
+/// over the tab's own connection (`tabKeptSource`). None while the tab has no connection,
+/// and for a tab in a WSL distribution, whose source the WSL code names.
+pub fn tab_source(
+    profile: Option<&SessionProfile>,
+    shell: TabShell<'_>,
+    conn_id: Option<&str>,
+) -> Option<EnvironmentSource> {
+    match profile? {
+        SessionProfile::Local(_) => {
+            (shell == TabShell::ThisComputer).then_some(EnvironmentSource::Local)
+        }
+        _ => conn_id.map(EnvironmentSource::ssh),
+    }
+}
 
 /// A tab of this window attached to a host's tmux.
 #[derive(Clone, Debug, PartialEq, Eq)]

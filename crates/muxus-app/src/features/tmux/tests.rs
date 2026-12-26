@@ -1108,3 +1108,92 @@ fn asks_for_a_name_tmux_takes_and_says_what_ending_a_session_ends() {
         json!({ "kind": "tmux", "action": "end-session", "session": id("$0") })
     );
 }
+
+#[test]
+fn a_tab_of_a_pane_has_its_host_s_profile_and_is_found_on_that_host_only() {
+    let target = attached();
+    let local = ListedHost::local();
+    let host = build();
+
+    // This computer: a local profile with the pane as its environment, as upstream writes it.
+    let here = tmux_profile(&local, &target).expect("a profile");
+    let written = serde_json::to_value(&here).unwrap();
+    assert_eq!(written["kind"], "local");
+    assert_eq!(written["environment"]["kind"], "tmux");
+    assert_eq!(written["environment"]["session"], json!(target.session));
+    assert_eq!(written["environment"]["block"], json!(target.block));
+
+    // A host: its own profile, which a new connection would be made with.
+    let there = tmux_profile(&host, &target).expect("a profile");
+    let written = serde_json::to_value(&there).unwrap();
+    assert_eq!(written["kind"], "ssh");
+    assert_eq!(written["target"], "build-01");
+    assert_eq!(written["useConfig"], true);
+    assert_eq!(written["environment"]["kind"], "tmux");
+
+    let shell = TabShell::ThisComputer;
+    assert_eq!(
+        tmux_target_on(Some(&here), shell, &local),
+        Some(target.clone())
+    );
+    assert_eq!(tmux_target_on(Some(&here), shell, &host), None);
+    assert_eq!(
+        tmux_target_on(Some(&there), shell, &host),
+        Some(target.clone())
+    );
+    assert_eq!(tmux_target_on(Some(&there), shell, &local), None);
+    assert_eq!(tmux_target_on(None, shell, &local), None);
+
+    // Another host, a saved one, and tabs that are no pane of tmux.
+    let other = ListedHost::remote(
+        "config:db-01",
+        "db-01",
+        json!({ "kind": "ssh", "target": "db-01" }),
+    );
+    assert_eq!(tmux_target_on(Some(&there), shell, &other), None);
+    let saved = ListedHost::remote(
+        "profile:p1",
+        "build",
+        json!({ "kind": "ssh", "profileId": "p1", "target": "build-01" }),
+    );
+    assert_eq!(tmux_target_on(Some(&there), shell, &saved), None);
+    let of_saved = tmux_profile(&saved, &target).expect("a profile");
+    assert_eq!(
+        tmux_target_on(Some(&of_saved), shell, &saved),
+        Some(target.clone())
+    );
+    assert_eq!(tmux_target_on(Some(&of_saved), shell, &host), None);
+    let plain = crate::model::local_profile();
+    assert_eq!(tmux_target_on(Some(&plain), shell, &local), None);
+    let rex: muxus_core::protocol::SessionProfile =
+        serde_json::from_value(json!({ "kind": "local", "environment": { "kind": "rex" } }))
+            .unwrap();
+    assert_eq!(tmux_target_on(Some(&rex), shell, &local), None);
+
+    // A shell in a WSL distribution is not this computer's tmux, and its profile is not made here.
+    assert_eq!(
+        tmux_target_on(Some(&here), TabShell::Wsl(Some("Ubuntu")), &local),
+        None
+    );
+    let mut distribution = ListedHost::local();
+    distribution.rest.insert("wsl".into(), json!("Ubuntu"));
+    assert_eq!(tmux_profile(&distribution, &target), None);
+    assert_eq!(
+        tmux_target_on(Some(&here), TabShell::Wsl(Some("ubuntu")), &distribution),
+        Some(target.clone())
+    );
+    assert_eq!(tmux_target_on(Some(&here), shell, &distribution), None);
+
+    // Where the tab's tmux is asked: here, or over the connection the tab has.
+    assert_eq!(
+        tab_source(Some(&here), shell, None),
+        Some(EnvironmentSource::Local)
+    );
+    assert_eq!(tab_source(Some(&here), TabShell::Wsl(None), None), None);
+    assert_eq!(tab_source(Some(&there), shell, None), None);
+    assert_eq!(
+        tab_source(Some(&there), shell, Some("conn-1")),
+        Some(EnvironmentSource::ssh("conn-1"))
+    );
+    assert_eq!(tab_source(None, shell, Some("conn-1")), None);
+}
