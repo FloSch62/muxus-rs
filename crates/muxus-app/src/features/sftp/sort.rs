@@ -105,7 +105,6 @@ mod tests {
             group: None,
             target: None,
             download_ticket: None,
-            target: None,
         }
     }
 
