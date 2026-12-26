@@ -48,6 +48,9 @@ type PasteWriter =
     Arc<dyn Fn(Vec<u8>) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send>> + Send + Sync>;
 type LoggingControl = Arc<dyn Fn(&TerminalClientMessage) -> bool + Send + Sync>;
 
+/// The answer to a BREAK asked of an SSH session.
+const NO_SSH_BREAK: &str = "BREAK is not available over SSH.";
+
 /// A short random id in the alphabet the TypeScript build's nanoid uses.
 pub(crate) fn short_id(length: usize) -> String {
     let mut id = muxus_store::ids::nanoid();
@@ -1264,18 +1267,24 @@ impl Session {
         self.set_link_writers(&link, true);
         {
             let link = link.clone();
+            let facade = self.facade.clone();
             self.control.set_on_message(move |message| {
                 if handle_logging(&message) {
                     return;
                 }
                 match message {
                     TerminalClientMessage::Resize { cols, rows } => link.resize(cols, rows),
-                    TerminalClientMessage::SendBreak => link.send_break(DEFAULT_BREAK_DURATION_MS),
+                    // The window offers BREAK on serial and Telnet lines only.
+                    TerminalClientMessage::SendBreak => {
+                        facade.send_message(TerminalServerMessage::BreakResult {
+                            ok: false,
+                            message: Some(NO_SSH_BREAK.into()),
+                        })
+                    }
                     _ => {}
                 }
             });
         }
-        self.answer_breaks(&link);
         // A host's login sequence answers the host's own prompts; a container or
         // console session never shows them.
         let login_host = match &profile.profile_id {

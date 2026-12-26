@@ -238,6 +238,50 @@ async fn a_local_shell_runs_commands_and_reports_its_exit() {
     sandbox.stop().await;
 }
 
+/// `terminal-socket-local-exit`: a real local PTY. The shell is paused while the window takes
+/// nothing, prints its last line and exits; nothing of it is lost, and the exit comes last.
+#[cfg(unix)]
+#[tokio::test]
+async fn sends_the_last_output_of_a_shell_that_exits_while_the_window_is_behind() {
+    const FILL_BYTES: usize = 6 * 1024 * 1024;
+    let sandbox = start().await;
+    let program = format!(
+        "printf 'first\\n'; head -c {FILL_BYTES} /dev/zero | tr '\\0' x; sleep 0.3; printf '\\nlast\\n'"
+    );
+    let handle = sandbox.backend.open_session(connect(
+        json!({ "kind": "local", "shell": "/bin/sh", "args": ["-c", program] }),
+    ));
+    // Far more than the window lets wait for it: the shell stands still until it reads.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let mut output = Vec::new();
+    let exit = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            match handle.next_event().await.expect("an exit comes first") {
+                SessionEvent::Data(data) => output.extend_from_slice(&data),
+                event if is_exit(&event) => break event,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("the shell exits");
+    let (code, _, reason) = exit_of(&[exit]);
+    assert_eq!((code, reason), (Some(0), ExitReason::Completed));
+    let text = String::from_utf8_lossy(&output);
+    assert!(
+        text.starts_with("first"),
+        "{:?}",
+        &text[..text.len().min(80)]
+    );
+    assert!(
+        text.trim_end().ends_with("last"),
+        "{:?}",
+        &text[text.len().saturating_sub(80)..]
+    );
+    assert!(output.iter().filter(|byte| **byte == b'x').count() == FILL_BYTES);
+    sandbox.stop().await;
+}
+
 /// The backend starts while the login shell is still being read: what a window asks first is
 /// answered at once, and a local terminal waits for the environment it starts from.
 #[cfg(unix)]
@@ -917,9 +961,7 @@ async fn an_ssh_session_signs_in_exchanges_bytes_and_reports_its_exit() {
         message(answer.last().unwrap()),
         Some(&TerminalServerMessage::BreakResult {
             ok: false,
-            message: Some(
-                "Could not send BREAK: the SSH engine cannot send BREAK requests yet".into()
-            )
+            message: Some("BREAK is not available over SSH.".into())
         })
     );
 
