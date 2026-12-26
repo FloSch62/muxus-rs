@@ -2528,7 +2528,7 @@ impl TerminalView {
             live.insert(placement.id);
             let row = placement.line - top as isize;
             let (width, height) = match placement.cells {
-                Some((c, r)) => (c as f32 * self.cell.width, r as f32 * self.cell.height),
+                Some((c, r)) => (c * self.cell.width, r * self.cell.height),
                 None => (placement.width as f32, placement.height as f32),
             };
             if row + ((height / self.cell.height).ceil() as isize) < 0 || row > rows as isize {
@@ -2557,6 +2557,10 @@ impl TerminalView {
                 images.push(FrameImage {
                     row,
                     col: placement.col,
+                    offset: (
+                        placement.offset.0 * self.cell.width,
+                        placement.offset.1 * self.cell.height,
+                    ),
                     image,
                     width,
                     height,

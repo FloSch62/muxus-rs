@@ -1,0 +1,628 @@
+//! The terminal engine: rio-vt's `Crosswords` (the core of the Rio terminal) and its parser, read
+//! and driven the way the emulator needs it. Nothing outside this module names a rio-vt type, so
+//! a new release of the engine is ported here and nowhere else.
+//!
+//! What rio-vt does not do the way xterm.js does is done here on top of it: resizes
+//! ([`resize`]), and images kept and handed out as the view paints them ([`images`]).
+
+mod images;
+mod resize;
+
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use rio_vt::ansi::CursorShape;
+use rio_vt::ansi::graphics::UpdateQueues;
+use rio_vt::config::colors::{AnsiColor, ColorRgb};
+use rio_vt::crosswords::grid::marks::Marks;
+use rio_vt::crosswords::pos::{Column, Line, Pos};
+use rio_vt::crosswords::square::{ContentTag, Square, Wide};
+use rio_vt::crosswords::style::{Style, StyleFlags, UnderlineKind};
+use rio_vt::crosswords::{Crosswords, CrosswordsSize, Mode, TermDamage};
+use rio_vt::event::{EventListener, RioEvent, WindowId};
+use rio_vt::performer::handler::Processor;
+
+use crate::buffer::CellText;
+use crate::filter::{ANSI_BLACK_BG_SENTINEL, ANSI_WHITE_FG_SENTINEL};
+use crate::style::{CellColor, CellStyle, StyledCell, UnderlineStyle};
+
+pub(crate) use images::ImageData;
+pub(crate) use resize::LineMap;
+
+/// The kitty graphics placeholder character: its cell shows a piece of an image, not a glyph.
+const IMAGE_PLACEHOLDER: char = '\u{10EEEE}';
+
+/// What the engine told its owner since it was last asked.
+#[derive(Default)]
+struct Outbox {
+    /// What goes back to the program, in the order it asked.
+    replies: Vec<u8>,
+    bell: bool,
+    graphics: Vec<UpdateQueues>,
+}
+
+/// The engine's event sink. Events arrive while the parser runs; the emulator reads them after.
+#[derive(Clone)]
+struct Listener(Arc<Mutex<Outbox>>);
+
+impl Listener {
+    fn outbox(&self) -> MutexGuard<'_, Outbox> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl EventListener for Listener {
+    fn send_event(&self, event: RioEvent, _id: WindowId) {
+        match event {
+            RioEvent::PtyWrite(_, text) => self.outbox().replies.extend_from_slice(text.as_bytes()),
+            RioEvent::Bell(_) => self.outbox().bell = true,
+            RioEvent::UpdateGraphics { queues, .. } => self.outbox().graphics.push(queues),
+            // The title is read from the terminal. What the engine would ask its owner (a
+            // color, the size of the text area, the clipboard) never gets here: the stream
+            // filter answers those sequences itself. The rest is Rio's own (its window, its
+            // renderer).
+            _ => {}
+        }
+    }
+}
+
+/// Where the cursor is and whether it shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CoreCursor {
+    /// Row on the screen.
+    pub row: usize,
+    pub col: usize,
+    pub visible: bool,
+}
+
+/// What a resize did to the buffer.
+pub(crate) struct Resized {
+    /// The buffer line the viewport's top row shows now, by xterm.js's rules.
+    pub viewport_top: usize,
+    /// Where the lines of the buffer went, when asked for.
+    pub lines: Option<LineMap>,
+}
+
+/// One terminal of the engine.
+pub(crate) struct Core {
+    term: Crosswords<Listener>,
+    parser: Processor,
+    listener: Listener,
+    /// Cell size in pixels, for image placement and the engine's own size reports.
+    cell: (u32, u32),
+    /// Grows whenever cells changed, see [`Core::generation`].
+    generation: u64,
+    /// The scrollback's length and what left it when the generation was last looked at.
+    history: (usize, u64),
+    /// The scrollback size asked for while the alternate screen hid the primary one.
+    pending_scrollback: Option<usize>,
+    images: images::Store,
+}
+
+fn size(cols: usize, rows: usize, cell: (u32, u32)) -> CrosswordsSize {
+    CrosswordsSize::new_with_dimensions(
+        cols,
+        rows,
+        cell.0.saturating_mul(cols as u32),
+        cell.1.saturating_mul(rows as u32),
+        cell.0,
+        cell.1,
+    )
+}
+
+impl Core {
+    pub fn new(cols: usize, rows: usize, scrollback: usize, cell: (u32, u32)) -> Self {
+        let listener = Listener(Arc::new(Mutex::new(Outbox::default())));
+        let mut term = Crosswords::new(
+            size(cols, rows, cell),
+            CursorShape::Block,
+            listener.clone(),
+            WindowId::from(0),
+            0,
+            scrollback,
+        );
+        // Every character keeps its own width (`❤️` is 1 column, `👨‍💻` 4), as `wcwidth` counts
+        // and xterm.js with Unicode 11 widths draws, so the cursor stays where the program puts it.
+        term.set_grapheme_clustering(false);
+        // The emulator bounds image storage itself, oldest first as xterm.js's image addon
+        // does; the engine's own limit spares images that are on screen.
+        term.graphics.total_limit = usize::MAX / 2;
+        let mut core = Self {
+            term,
+            parser: Processor::default(),
+            listener,
+            cell,
+            generation: 0,
+            history: (0, 0),
+            pending_scrollback: None,
+            images: images::Store::default(),
+        };
+        core.settle();
+        core
+    }
+
+    // ---- writing -------------------------------------------------------------------------
+
+    /// Program output, already through the stream filter. [`Core::settle`] follows the last
+    /// piece of a write.
+    pub fn process(&mut self, bytes: &[u8]) {
+        // A synchronized update that never ends is given up after a second, as in xterm.js.
+        if self.term.synchronized_output()
+            && self.term.sync_update_expired(rio_vt::time::Instant::now())
+        {
+            self.term.end_sync_update();
+        }
+        self.parser.advance(&mut self.term, bytes);
+    }
+
+    /// Take in what the engine noted while it worked: which rows changed, and image data.
+    pub fn settle(&mut self) {
+        let mut changed = match self.term.damage() {
+            TermDamage::Full => true,
+            TermDamage::Partial(mut lines) => lines.next().is_some(),
+        };
+        self.term.reset_damage();
+        // Image data: what the engine sent its frontend while it worked, and what it holds.
+        let mut graphics = std::mem::take(&mut self.listener.outbox().graphics);
+        graphics.extend(self.term.graphics.take_queues());
+        let placed = std::mem::take(&mut self.term.graphics.kitty_graphics_dirty);
+        if !graphics.is_empty() || placed {
+            for queues in graphics {
+                self.images.update(queues);
+            }
+            self.images.sync(&mut self.term);
+            changed = true;
+        }
+        if !self.is_alt_screen()
+            && let Some(lines) = self.pending_scrollback.take()
+        {
+            self.term.grid.update_history(lines);
+        }
+        // The scrollback has no damage of its own: it changed when lines came or went.
+        let history = (self.term.history_size(), self.term.lines_evicted());
+        if changed || history != self.history {
+            self.history = history;
+            self.generation += 1;
+        }
+    }
+
+    /// A number that grows whenever the cells of the screen or the scrollback changed, or
+    /// the cursor moved.
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// What the terminal answers the program with since the last call.
+    pub fn take_replies(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.listener.outbox().replies)
+    }
+
+    /// Whether the bell rang since the last call.
+    pub fn take_bell(&mut self) -> bool {
+        std::mem::take(&mut self.listener.outbox().bell)
+    }
+
+    // ---- geometry ------------------------------------------------------------------------
+
+    /// Columns and rows of the screen.
+    pub fn size(&self) -> (usize, usize) {
+        (self.term.columns(), self.term.screen_lines())
+    }
+
+    /// The cell size in pixels: where images go and how many cells they cover.
+    pub fn set_cell_size(&mut self, width: u32, height: u32) {
+        let cell = (width.max(1), height.max(1));
+        if cell == self.cell {
+            return;
+        }
+        self.cell = cell;
+        let (cols, rows) = self.size();
+        self.term.resize(size(cols, rows, cell));
+        self.settle();
+    }
+
+    /// Change the size of the screen as xterm.js does (`Buffer.resize`): first the height, lines
+    /// leaving for the scrollback or coming back from it, then the width, where the scrollback
+    /// and the screen rewrap as one buffer and the line the cursor is on is left to the program.
+    /// `viewport_top` is the buffer line the viewport's top row shows.
+    pub fn resize(
+        &mut self,
+        cols: usize,
+        rows: usize,
+        viewport_top: usize,
+        track_lines: bool,
+    ) -> Resized {
+        let (old_cols, old_rows) = self.size();
+        let alternate = self.is_alt_screen();
+        let at_bottom = viewport_top >= self.scrollback_len();
+        let mut top = viewport_top;
+        // Only a rewrap moves lines: a taller or shorter screen keeps their numbers.
+        let before =
+            (track_lines && cols != old_cols).then(|| resize::Positions::capture(&self.term));
+        if rows != old_rows {
+            let (history, evicted) = (self.scrollback_len(), self.lines_trimmed());
+            // Lines come back from the scrollback only while the cursor is on the last line;
+            // otherwise the new rows are blank ones below.
+            let keep = !alternate
+                && rows > old_rows
+                && self.term.grid.cursor.pos.row.0 + 1 < old_rows as i32;
+            self.term.resize(size(old_cols, rows, self.cell));
+            if keep {
+                let came_back = history - self.scrollback_len();
+                resize::return_to_scrollback(&mut self.term, came_back);
+            }
+            // xterm.js's ydisp: one line down for every line that left for the scrollback, one
+            // up for every line that came back, and back with what was trimmed off the top.
+            let trimmed = (self.lines_trimmed() - evicted) as usize;
+            let now = self.scrollback_len() + trimmed;
+            top = if now >= history {
+                top + (now - history)
+            } else {
+                top.saturating_sub(history - now)
+            };
+            top = top.saturating_sub(trimmed);
+        }
+        if cols != old_cols {
+            // Only the primary screen has a line to keep: the alternate one never rewraps.
+            let kept = (!alternate).then(|| resize::detach_cursor_line(&mut self.term, cols));
+            let evicted = self.lines_trimmed();
+            self.term.resize(size(cols, rows, self.cell));
+            if let Some(kept) = kept {
+                resize::attach_cursor_line(&mut self.term, kept);
+            }
+            // The index stays through a rewrap; only what was trimmed moves it.
+            top = top.saturating_sub((self.lines_trimmed() - evicted) as usize);
+        }
+        if at_bottom {
+            top = self.scrollback_len();
+        }
+        let lines = before.map(|before| before.follow(&self.term));
+        self.term.mark_fully_damaged();
+        self.settle();
+        Resized {
+            viewport_top: top.min(self.scrollback_len()),
+            lines,
+        }
+    }
+
+    /// Lines above the screen.
+    pub fn scrollback_len(&self) -> usize {
+        self.term.history_size()
+    }
+
+    /// Lines that left the top of the scrollback since the terminal started.
+    pub fn lines_trimmed(&self) -> u64 {
+        self.term.lines_evicted()
+    }
+
+    /// Change how many lines of scrollback are kept; the oldest go first.
+    pub fn set_scrollback_limit(&mut self, lines: usize) {
+        if self.is_alt_screen() {
+            // The primary screen is out of reach until the program leaves the alternate one.
+            self.pending_scrollback = Some(lines);
+            return;
+        }
+        self.term.grid.update_history(lines);
+        self.settle();
+    }
+
+    /// xterm.js's `clear()`: the line the cursor is on becomes the first line, and everything
+    /// else, the scrollback included, goes. The pen stays as the program left it.
+    pub fn clear(&mut self) {
+        let rows = self.term.screen_lines();
+        let cursor = self.term.grid.cursor.clone();
+        let row = cursor.pos.row.0.max(0) as usize;
+        if row + 1 < rows {
+            // Erase below the line, with the default pen.
+            self.term.grid.cursor.pos = pos(row as i32 + 1, 0);
+            self.term.grid.cursor.should_wrap = false;
+            self.parser.advance(&mut self.term, b"\x1b[0m\x1b[J");
+        }
+        if row > 0 {
+            let screen = Line(0)..Line(rows as i32);
+            self.term.grid.scroll_up(&screen, row);
+        }
+        self.parser.advance(&mut self.term, b"\x1b[3J");
+        self.term.grid.cursor = cursor;
+        self.term.grid.cursor.pos.row = Line(0);
+        // The pen's style is looked up again: the table it pointed into may have been swept.
+        self.term.grid.cursor.style_dirty = true;
+        self.term.mark_fully_damaged();
+        self.settle();
+    }
+
+    // ---- state ---------------------------------------------------------------------------
+
+    pub fn title(&self) -> &str {
+        &self.term.title
+    }
+
+    fn mode(&self, mode: Mode) -> bool {
+        self.term.mode().contains(mode)
+    }
+
+    pub fn is_alt_screen(&self) -> bool {
+        self.mode(Mode::ALT_SCREEN)
+    }
+
+    #[cfg(test)]
+    pub fn application_keypad(&self) -> bool {
+        self.mode(Mode::APP_KEYPAD)
+    }
+
+    pub fn application_cursor(&self) -> bool {
+        self.mode(Mode::APP_CURSOR)
+    }
+
+    pub fn bracketed_paste(&self) -> bool {
+        self.mode(Mode::BRACKETED_PASTE)
+    }
+
+    pub fn focus_reporting(&self) -> bool {
+        self.mode(Mode::FOCUS_IN_OUT)
+    }
+
+    /// LNM: a line feed also returns the carriage.
+    pub fn line_feed_new_line(&self) -> bool {
+        self.mode(Mode::LINE_FEED_NEW_LINE)
+    }
+
+    /// The kitty keyboard flags the program negotiated.
+    pub fn kitty_keyboard_flags(&self) -> u16 {
+        u16::from(self.term.keyboard_mode().bits())
+    }
+
+    /// A synchronized update (`CSI ? 2026 h`) is open: what is on screen is still being put
+    /// together.
+    pub fn synchronized_update(&self) -> bool {
+        self.term.synchronized_output()
+            && !self.term.sync_update_expired(rio_vt::time::Instant::now())
+    }
+
+    pub fn cursor(&self) -> CoreCursor {
+        let pos = self.term.grid.cursor.pos;
+        CoreCursor {
+            row: pos.row.0.max(0) as usize,
+            col: pos.col.0,
+            visible: self.mode(Mode::SHOW_CURSOR),
+        }
+    }
+
+    /// Forget a pending wrap: the next character goes into the last column instead of onto
+    /// the next line. xterm.js restores a saved cursor that way (`_restrictCursor`).
+    pub fn clear_pending_wrap(&mut self) {
+        self.term.grid.cursor.should_wrap = false;
+    }
+
+    // ---- cells ---------------------------------------------------------------------------
+
+    /// The engine's line for a buffer line (the scrollback first, then the screen).
+    fn line(&self, line: usize) -> Option<Line> {
+        let history = self.term.history_size();
+        (line < history + self.term.screen_lines()).then(|| Line(line as i32 - history as i32))
+    }
+
+    /// The cells of a buffer line with their styles, for painting.
+    pub fn styled_line(&self, line: usize) -> Option<Vec<StyledCell>> {
+        let line = self.line(line)?;
+        let grid = &self.term.grid;
+        let row = grid.row(line);
+        let marks = row.marks();
+        // A row is runs of one style: a style is looked up once a run, not once a cell.
+        let mut last: Option<((bool, u64), CellStyle)> = None;
+        let mut cells = Vec::with_capacity(row.len());
+        for (col, square) in row.iter().enumerate() {
+            let text = cell_text(marks, col, *square);
+            let key = style_key(*square);
+            let style = match last {
+                Some((previous, style)) if previous == key => style,
+                _ => {
+                    let style = cell_style(&grid.style_of(square));
+                    last = Some((key, style));
+                    style
+                }
+            };
+            cells.push(StyledCell {
+                text: text.text,
+                width: text.width,
+                style,
+                hyperlink: square
+                    .has_hyperlink()
+                    .then(|| square.extras_id())
+                    .flatten()
+                    .map(u32::from),
+            });
+        }
+        Some(cells)
+    }
+
+    /// The cells of a buffer line as text.
+    pub fn line_cells(&self, line: usize) -> Option<Vec<CellText>> {
+        let line = self.line(line)?;
+        let row = self.term.grid.row(line);
+        let marks = row.marks();
+        Some(
+            row.iter()
+                .enumerate()
+                .map(|(col, square)| cell_text(marks, col, *square))
+                .collect(),
+        )
+    }
+
+    /// The text of a buffer line, blank cells as spaces and none after the last cell with
+    /// content: what [`Core::line_cells`] gives, read without building the cells.
+    pub fn line_string(&self, line: usize) -> Option<String> {
+        let line = self.line(line)?;
+        let row = self.term.grid.row(line);
+        let marks = row.marks();
+        let cells = row.cells();
+        let end = cells
+            .iter()
+            .rposition(|square| has_content(*square))
+            .map_or(0, |last| last + 1);
+        let mut text = String::with_capacity(end);
+        for (col, square) in cells[..end].iter().enumerate() {
+            if square.wide() == Wide::Spacer {
+                continue;
+            }
+            if !has_content(*square) {
+                text.push(' ');
+                continue;
+            }
+            text.push(square.c());
+            if square.has_grapheme() {
+                text.extend(marks.get(col));
+            }
+        }
+        Some(text)
+    }
+
+    /// Whether a cell of a buffer line is underlined.
+    pub fn is_underlined(&self, line: usize, col: usize) -> bool {
+        let Some(line) = self.line(line) else {
+            return false;
+        };
+        let grid = &self.term.grid;
+        grid.row(line)
+            .cells()
+            .get(col)
+            .is_some_and(|square| grid.style_of(square).flags.underline_kind().is_some())
+    }
+
+    /// Whether a buffer line ends in a soft wrap: the next line continues it.
+    pub fn wraps(&self, line: usize) -> bool {
+        self.line(line).is_some_and(|line| {
+            self.term
+                .grid
+                .row(line)
+                .last()
+                .is_some_and(|square| square.wrapline())
+        })
+    }
+
+    /// The URL of an OSC 8 hyperlink, by the id its cells carry.
+    pub fn hyperlink_url(&self, id: u32) -> Option<String> {
+        let id = u16::try_from(id).ok()?;
+        let link = self.term.grid.extras_table.get(id)?.hyperlink.as_ref()?;
+        Some(link.uri().to_string())
+    }
+
+    // ---- images --------------------------------------------------------------------------
+
+    /// The images on the active screen and its scrollback.
+    pub fn images(&self) -> Vec<ImageData> {
+        self.images.placements(&self.term)
+    }
+
+    /// Pixels the stored images hold.
+    pub fn stored_image_pixels(&self) -> usize {
+        self.images.stored_pixels()
+    }
+
+    /// Drop the oldest images until the rest hold at most `limit` pixels; the newest stays.
+    pub fn enforce_image_limit(&mut self, limit: usize) {
+        if self.images.evict(&mut self.term, limit) {
+            self.term.mark_fully_damaged();
+            self.settle();
+        }
+    }
+}
+
+/// What tells the style of a cell apart from its neighbour's: its entry in the style table, or
+/// for a cell that is only a background color, that color.
+fn style_key(square: Square) -> (bool, u64) {
+    match square.content_tag() {
+        ContentTag::Codepoint => (true, square.raw() >> 32 & 0xFFFF),
+        _ => (false, square.raw() >> 30),
+    }
+}
+
+/// Whether a program wrote the cell: erased cells and those never written hold no character,
+/// a tab leaves its character where it started, and an image placeholder is drawn as its image.
+fn has_content(square: Square) -> bool {
+    square.content_tag() == ContentTag::Codepoint
+        && !matches!(square.c(), '\0' | '\t' | IMAGE_PLACEHOLDER)
+        // The cell a wide character covers, and the last cell of a line it did not fit in.
+        && !matches!(square.wide(), Wide::Spacer | Wide::LeadingSpacer)
+}
+
+fn cell_text(marks: &Marks, col: usize, square: Square) -> CellText {
+    let width = match square.wide() {
+        Wide::Spacer => 0,
+        Wide::Wide => 2,
+        Wide::Narrow | Wide::LeadingSpacer => 1,
+    };
+    if !has_content(square) {
+        return CellText::new("", width);
+    }
+    if square.has_grapheme() {
+        let mut text = String::with_capacity(8);
+        text.push(square.c());
+        text.extend(marks.get(col));
+        CellText::new(text, width)
+    } else {
+        CellText::new(square.c(), width)
+    }
+}
+
+fn cell_style(style: &Style) -> CellStyle {
+    let flags = style.flags;
+    CellStyle {
+        fg: fg_color(style.fg),
+        bg: bg_color(style.bg),
+        // Only SGR 58 sets it, so ANSI white is palette 7, never the stand-in for it.
+        underline_color: style.underline_color.map(plain_color),
+        underline: match flags.underline_kind() {
+            None => UnderlineStyle::None,
+            Some(UnderlineKind::Single) => UnderlineStyle::Single,
+            Some(UnderlineKind::Double) => UnderlineStyle::Double,
+            Some(UnderlineKind::Curly) => UnderlineStyle::Curly,
+            Some(UnderlineKind::Dotted) => UnderlineStyle::Dotted,
+            Some(UnderlineKind::Dashed) => UnderlineStyle::Dashed,
+        },
+        bold: flags.contains(StyleFlags::BOLD),
+        dim: flags.contains(StyleFlags::DIM),
+        italic: flags.contains(StyleFlags::ITALIC),
+        blink: flags.intersects(StyleFlags::SLOW_BLINK | StyleFlags::RAPID_BLINK),
+        inverse: flags.contains(StyleFlags::INVERSE),
+        invisible: flags.contains(StyleFlags::HIDDEN),
+        strikethrough: flags.contains(StyleFlags::STRIKEOUT),
+        // The engine keeps no overline.
+        overline: false,
+    }
+}
+
+/// The cell color a stored color stands for.
+fn fg_color(color: AnsiColor) -> CellColor {
+    match color {
+        AnsiColor::Spec(ColorRgb { r, g, b }) if (r, g, b) == ANSI_WHITE_FG_SENTINEL => {
+            CellColor::Palette(7)
+        }
+        other => plain_color(other),
+    }
+}
+
+fn bg_color(color: AnsiColor) -> CellColor {
+    match color {
+        AnsiColor::Spec(ColorRgb { r, g, b }) if (r, g, b) == ANSI_BLACK_BG_SENTINEL => {
+            CellColor::Palette(0)
+        }
+        other => plain_color(other),
+    }
+}
+
+fn plain_color(color: AnsiColor) -> CellColor {
+    match color {
+        AnsiColor::Named(named) => match named as usize {
+            index @ 0..=15 => CellColor::Palette(index as u8),
+            // The foreground, the background and their dim and bright forms.
+            _ => CellColor::Default,
+        },
+        AnsiColor::Indexed(index) => CellColor::Palette(index),
+        AnsiColor::Spec(ColorRgb { r, g, b }) => CellColor::Rgb(r, g, b),
+    }
+}
+
+/// A position in the engine's grid.
+fn pos(line: i32, col: usize) -> Pos {
+    Pos::new(Line(line), Column(col))
+}

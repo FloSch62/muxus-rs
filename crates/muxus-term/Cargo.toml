@@ -16,6 +16,9 @@ futures-lite = "2"
 memchr = "2"
 muxus-core.workspace = true
 par-term-emu-core-rust = { version = "=0.98.0", default-features = false }
+# The terminal engine that replaces par-term-emu-core-rust: Rio's terminal core. Pinned exactly,
+# as its API is Rio's own internals and moves with every release.
+rio-vt = { version = "=0.6.0", default-features = false, features = ["graphics"], optional = true }
 percent-encoding = "2"
 regex = "1"
 serde = { version = "1", features = ["derive"] }
@@ -23,6 +26,11 @@ serde_json = "1"
 unicode-width = "0.2"
 url = "2"
 uuid = { version = "1", features = ["v4"] }
+
+[features]
+# The emulator on rio-vt (`src/terminal_rio.rs` over `src/engine.rs`) instead of
+# par-term-emu-core-rust (`src/terminal.rs`): both engines from one tree while they are compared.
+engine-rio = ["dep:rio-vt"]
 
 [lints]
 workspace = true

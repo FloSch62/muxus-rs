@@ -87,8 +87,10 @@ pub struct ImagePlacement {
     pub pixels: std::sync::Arc<Vec<u8>>,
     pub width: usize,
     pub height: usize,
-    /// Cells the image is stretched over when the program sized it in cells.
-    pub cells: Option<(usize, usize)>,
+    /// How far into its cell the image starts, in cells.
+    pub offset: (f32, f32),
+    /// Cells the image is stretched over; `None` paints it at the size of its pixels.
+    pub cells: Option<(f32, f32)>,
     pub z_index: i32,
 }
 
@@ -1116,10 +1118,10 @@ impl Emulator {
 
     // ---- images --------------------------------------------------------------------------
 
-    fn graphic_cells(&self, graphic: &TerminalGraphic) -> Option<(usize, usize)> {
+    fn graphic_cells(&self, graphic: &TerminalGraphic) -> Option<(f32, f32)> {
         let placement = &graphic.placement;
         match (placement.columns, placement.rows) {
-            (Some(cols), Some(rows)) => Some((cols as usize, rows as usize)),
+            (Some(cols), Some(rows)) => Some((cols as f32, rows as f32)),
             _ => None,
         }
     }
@@ -1157,6 +1159,7 @@ impl Emulator {
                     id: graphic.id,
                     line: (top as i64 - trimmed) as isize,
                     col,
+                    offset: (0.0, 0.0),
                     pixels: graphic.pixels.clone(),
                     width: graphic.width,
                     height: graphic.height,
@@ -1850,7 +1853,7 @@ mod tests {
                 })
                 .collect();
             let expected: Vec<_> = (rows > 0)
-                .then_some((top as isize, 2, Some((60, rows)), 1, 1))
+                .then_some((top as isize, 2, Some((60.0, rows as f32)), 1, 1))
                 .into_iter()
                 .collect();
             assert_eq!(shown, expected, "{name}");

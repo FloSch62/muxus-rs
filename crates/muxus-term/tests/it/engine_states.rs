@@ -137,7 +137,7 @@ fn dump(term: &Emulator, out: &mut String, full: bool) {
             )
         })
         .collect();
-    images.sort();
+    images.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     if !images.is_empty() {
         let _ = writeln!(out, "  images {images:?}");
     }

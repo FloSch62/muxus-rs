@@ -6,6 +6,8 @@ pub mod color;
 pub mod color_stack;
 pub mod custom_schemes;
 pub mod drop_paths;
+#[cfg(feature = "engine-rio")]
+mod engine;
 pub mod file_drop;
 pub mod filter;
 pub mod find;
@@ -37,6 +39,10 @@ pub mod shell_integration;
 pub mod special_keys;
 pub mod ssh_summary;
 pub mod style;
+#[cfg(not(feature = "engine-rio"))]
+pub mod terminal;
+#[cfg(feature = "engine-rio")]
+#[path = "terminal_rio.rs"]
 pub mod terminal;
 pub mod terminal_colors;
 pub mod typed_input;

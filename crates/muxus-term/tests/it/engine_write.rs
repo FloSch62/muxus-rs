@@ -50,6 +50,10 @@ fn a_combining_mark_after_the_last_column_joins_the_character_there() {
     // NFD text (macOS file names): the accent belongs to the c in the last column.
     let mut term = emulator(3, 3);
     term.write("abc\u{301}d".as_bytes());
+    // The engine keeps the mark as the program sent it, as xterm.js does.
+    #[cfg(feature = "engine-rio")]
+    assert_eq!(row(&term, 0), "abc\u{301}");
+    #[cfg(not(feature = "engine-rio"))]
     assert_eq!(row(&term, 0), "ab\u{107}");
     assert_eq!(row(&term, 1), "d");
 }

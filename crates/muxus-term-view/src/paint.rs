@@ -166,6 +166,8 @@ pub(crate) struct FrameImage {
     /// Row of the top edge relative to the viewport (negative when it starts above).
     pub row: isize,
     pub col: usize,
+    /// How far into that cell the image starts, in logical pixels.
+    pub offset: (f32, f32),
     pub image: Arc<RenderImage>,
     /// Size in logical pixels.
     pub width: f32,
@@ -745,8 +747,8 @@ fn paint_image(
     bounds: Bounds<Pixels>,
     window: &mut Window,
 ) {
-    let x = cell_x(origin_x, image.col, cell);
-    let y = origin_y + image.row as f32 * cell.height;
+    let x = cell_x(origin_x, image.col, cell) + image.offset.0;
+    let y = origin_y + image.row as f32 * cell.height + image.offset.1;
     let image_bounds = Bounds::new(point(px(x), px(y)), size(px(image.width), px(image.height)));
     let (border_x, border_y) = image.border;
     let sprite_bounds = Bounds::new(

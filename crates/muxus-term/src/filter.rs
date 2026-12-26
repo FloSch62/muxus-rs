@@ -42,6 +42,9 @@ pub enum Segment {
     PopColors(Vec<u16>),
     /// XTREPORTCOLORS (`CSI # R`), never passed on.
     ReportColors,
+    /// DECRC (`ESC 8`) or SCORC (`CSI u`) was passed on: the cursor is back where it was saved.
+    #[cfg(feature = "engine-rio")]
+    CursorRestored,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,6 +75,14 @@ const BARE_OSC: [u32; 5] = [104, 105, 110, 111, 112];
 /// and the alternate screens (which bring the viewport back to the bottom). Full-screen programs
 /// toggle others (the cursor, 25) on every redraw; those stay in the byte stream.
 pub const TRACKED_PRIVATE_MODES: [u16; 9] = [9, 1000, 1002, 1003, 1006, 1016, 47, 1047, 1049];
+/// The private modes the emulator follows because the engine does them differently from xterm.js
+/// or not at all: reverse video (5), and the saved cursor (1048), restored without a pending wrap.
+#[cfg(feature = "engine-rio")]
+const ENGINE_PRIVATE_MODES: [u16; 2] = [5, 1048];
+/// DECLRMM, left and right margins. xterm.js has none, and with the mode on `CSI s` would set
+/// margins instead of saving the cursor, so the engine is never told to switch it on.
+#[cfg(feature = "engine-rio")]
+const MARGIN_MODE: u16 = 69;
 /// A CSI sequence longer than this passes through as is instead of being buffered further.
 const MAX_CSI: usize = 4096;
 /// OSC payloads longer than this are dropped rather than buffered without bound.
@@ -205,6 +216,13 @@ impl StreamFilter {
                     self.pending.clear();
                     self.state = State::Ground;
                     self.push(Segment::Reset { hard: true });
+                }
+                #[cfg(feature = "engine-rio")]
+                b'8' => {
+                    self.bytes.extend_from_slice(b"\x1b8");
+                    self.pending.clear();
+                    self.state = State::Ground;
+                    self.push(Segment::CursorRestored);
                 }
                 0x1b => {
                     // ESC ESC: the first one stands alone.
@@ -365,15 +383,33 @@ impl StreamFilter {
                 self.push(Segment::EraseDisplay)
             }
             (Some(b'?'), false, b'h' | b'l') => {
-                self.bytes.extend_from_slice(sequence);
                 let modes: Vec<u16> = body[1..]
                     .split(|b| *b == b';')
                     .filter_map(|p| std::str::from_utf8(p).ok()?.parse::<u16>().ok())
                     .collect();
-                if modes
-                    .iter()
-                    .any(|mode| TRACKED_PRIVATE_MODES.contains(mode))
-                {
+                #[cfg(feature = "engine-rio")]
+                let tracked = |mode: &u16| {
+                    TRACKED_PRIVATE_MODES.contains(mode) || ENGINE_PRIVATE_MODES.contains(mode)
+                };
+                #[cfg(not(feature = "engine-rio"))]
+                let tracked = |mode: &u16| TRACKED_PRIVATE_MODES.contains(mode);
+                #[cfg(feature = "engine-rio")]
+                if final_byte == b'h' && modes.contains(&MARGIN_MODE) {
+                    let rest: Vec<String> = modes
+                        .iter()
+                        .filter(|mode| **mode != MARGIN_MODE)
+                        .map(u16::to_string)
+                        .collect();
+                    if !rest.is_empty() {
+                        self.bytes
+                            .extend_from_slice(format!("\x1b[?{}h", rest.join(";")).as_bytes());
+                    }
+                } else {
+                    self.bytes.extend_from_slice(sequence);
+                }
+                #[cfg(not(feature = "engine-rio"))]
+                self.bytes.extend_from_slice(sequence);
+                if modes.iter().any(tracked) {
                     self.push(Segment::PrivateModes {
                         modes,
                         set: final_byte == b'h',
@@ -423,6 +459,11 @@ impl StreamFilter {
                     _ => Segment::ReportColors,
                 });
             }
+            #[cfg(feature = "engine-rio")]
+            (None, false, b'u') => {
+                self.bytes.extend_from_slice(sequence);
+                self.push(Segment::CursorRestored);
+            }
             (None, true, b'p') if body == b"!" => {
                 self.bytes.extend_from_slice(sequence);
                 self.push(Segment::Reset { hard: false });
@@ -462,6 +503,8 @@ fn sgr_needs_rewrite(body: &[u8]) -> bool {
         }
         match group {
             b"37" | b"40" => return true,
+            #[cfg(feature = "engine-rio")]
+            b"21" => return true,
             b"38" | b"48" | b"58" => {
                 let mut ahead = groups.clone();
                 let (mode, value) = (ahead.next(), ahead.next());
@@ -530,6 +573,13 @@ fn rewrite_sgr(body: &[u8]) -> Vec<u8> {
             }
             "40" => {
                 out.push(black.clone());
+                changed = true;
+                index += 1;
+            }
+            // SGR 21 is a double underline in xterm.js; the engine reads it as "not bold".
+            #[cfg(feature = "engine-rio")]
+            "21" => {
+                out.push("4:2".to_string());
                 changed = true;
                 index += 1;
             }
