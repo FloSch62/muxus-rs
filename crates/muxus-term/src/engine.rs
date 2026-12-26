@@ -14,7 +14,7 @@ use rio_vt::ansi::CursorShape;
 use rio_vt::ansi::graphics::UpdateQueues;
 use rio_vt::config::colors::{AnsiColor, ColorRgb};
 use rio_vt::crosswords::grid::marks::Marks;
-use rio_vt::crosswords::pos::{Column, Line, Pos};
+use rio_vt::crosswords::pos::{Column, Cursor, Line, Pos};
 use rio_vt::crosswords::square::{ContentTag, Square, Wide};
 use rio_vt::crosswords::style::{Style, StyleFlags, UnderlineKind};
 use rio_vt::crosswords::{Crosswords, CrosswordsSize, Mode, TermDamage};
@@ -30,6 +30,9 @@ pub(crate) use resize::LineMap;
 
 /// The kitty graphics placeholder character: its cell shows a piece of an image, not a glyph.
 const IMAGE_PLACEHOLDER: char = '\u{10EEEE}';
+/// COMBINING ENCLOSING KEYCAP, and the selector that makes the keycap an emoji.
+const KEYCAP: char = '\u{20E3}';
+const EMOJI_SELECTOR: char = '\u{FE0F}';
 
 /// What the engine told its owner since it was last asked.
 #[derive(Default)]
@@ -95,6 +98,12 @@ pub(crate) struct Core {
     history: (usize, u64),
     /// The scrollback size asked for while the alternate screen hid the primary one.
     pending_scrollback: Option<usize>,
+    /// What DECSC had saved on the primary screen when `?47h` or `?1047h` left it, see
+    /// [`Core::enter_alt_screen`].
+    saved_before_alt: Option<Cursor<Square>>,
+    /// How long the scrollback was when the cursor was saved, on the primary screen and on the
+    /// alternate one, see [`Core::cursor_restored`].
+    saved_at: [Option<usize>; 2],
     images: images::Store,
 }
 
@@ -134,6 +143,8 @@ impl Core {
             generation: 0,
             history: (0, 0),
             pending_scrollback: None,
+            saved_before_alt: None,
+            saved_at: [None; 2],
             images: images::Store::default(),
         };
         core.settle();
@@ -234,6 +245,9 @@ impl Core {
         let (old_cols, old_rows) = self.size();
         let alternate = self.is_alt_screen();
         let at_bottom = viewport_top >= self.scrollback_len();
+        // The saved cursor goes through the resize as the row it would be restored to now.
+        let saved = self.saved_row(self.term.grid.saved_cursor.pos.row.0);
+        self.term.grid.saved_cursor.pos.row = Line(saved);
         let mut top = viewport_top;
         // Only a rewrap moves lines: a taller or shorter screen keeps their numbers.
         let before =
@@ -263,17 +277,37 @@ impl Core {
         }
         if cols != old_cols {
             // Only the primary screen has a line to keep: the alternate one never rewraps.
-            let kept = (!alternate).then(|| resize::detach_cursor_line(&mut self.term, cols));
+            let kept = (!alternate).then(|| {
+                let saved = resize::SavedCursor::capture(&self.term);
+                let row = self.term.grid.cursor.pos.row;
+                let scrollback = self.scrollback_len() > 0;
+                let kept = resize::detach_cursor_line(&mut self.term, cols);
+                (kept, saved, row, scrollback)
+            });
             let evicted = self.lines_trimmed();
             self.term.resize(size(cols, rows, self.cell));
-            if let Some(kept) = kept {
+            if let Some((kept, saved, row, scrollback)) = kept {
                 resize::attach_cursor_line(&mut self.term, kept);
+                saved.restore(&mut self.term);
+                // The engine keeps the cursor on its text. xterm.js keeps it on its row of
+                // the screen while there is a scrollback for the lines to move into or out
+                // of, which is another place when lines below the cursor were rewrapped.
+                if scrollback && self.scrollback_len() > 0 {
+                    self.term.grid.cursor.pos.row = row;
+                }
             }
             // The index stays through a rewrap; only what was trimmed moves it.
             top = top.saturating_sub((self.lines_trimmed() - evicted) as usize);
         }
         if at_bottom {
             top = self.scrollback_len();
+        }
+        let screen = usize::from(alternate);
+        self.saved_at[screen] = self.saved_at[screen].map(|_| self.term.history_size());
+        if alternate {
+            // The primary screen's lines moved out of sight; its saved cursor is where the
+            // engine put it.
+            self.saved_at[0] = None;
         }
         let lines = before.map(|before| before.follow(&self.term));
         self.term.mark_fully_damaged();
@@ -328,6 +362,163 @@ impl Core {
         self.term.grid.cursor.style_dirty = true;
         self.term.mark_fully_damaged();
         self.settle();
+    }
+
+    // ---- what the engine does differently from xterm.js -----------------------------------
+
+    /// ED 0, erase from the cursor to the end of the screen. A cursor waiting to wrap is past
+    /// the last column in xterm.js, so its line keeps the character there; the engine would
+    /// erase it.
+    pub fn erase_below(&mut self) {
+        let cursor = &self.term.grid.cursor;
+        if !cursor.should_wrap {
+            return self.process(b"\x1b[J");
+        }
+        let at = cursor.pos;
+        if at.row.0 + 1 < self.term.screen_lines() as i32 {
+            self.term.grid.cursor.pos = pos(at.row.0 + 1, 0);
+            self.term.grid.cursor.should_wrap = false;
+            self.process(b"\x1b[J");
+            self.term.grid.cursor.pos = at;
+            self.term.grid.cursor.should_wrap = true;
+        }
+        // The lines below are new ones: the cursor's line does not continue into them.
+        let last = self.term.columns() - 1;
+        self.term.grid[pos(at.row.0, last)].set_wrapline(false);
+    }
+
+    /// ED 1, erase from the start of the screen to the cursor. With the cursor on the second
+    /// row the engine leaves the first one as it is.
+    pub fn erase_above(&mut self) {
+        self.process(b"\x1b[1J");
+        let row = self.term.grid.cursor.pos.row.0;
+        if row == 1 {
+            self.term.grid.reset_region(..Line(1));
+            self.term.mark_line_damaged(Line(0));
+        } else if row == 0 && self.term.history_size() > 0 {
+            // The first row is erased from its start: it no longer continues the line above.
+            let last = self.term.columns() - 1;
+            self.term.grid[pos(-1, last)].set_wrapline(false);
+        }
+    }
+
+    /// CBT, back by tab stops. xterm.js leaves a cursor that waits to wrap where it is.
+    pub fn back_tab(&mut self, count: u16) {
+        if !self.term.grid.cursor.should_wrap {
+            self.process(format!("\x1b[{count}Z").as_bytes());
+        }
+    }
+
+    /// `?47h` and `?1047h`: the alternate screen as xterm.js enters it for these, the cursor
+    /// coming along and nothing saved. The engine has the one switch, `?1049h`'s, which saves
+    /// the cursor over what DECSC saved; that is kept here until the program is back.
+    pub fn enter_alt_screen(&mut self) {
+        if self.is_alt_screen() {
+            return;
+        }
+        let saved = self.term.grid.saved_cursor.clone();
+        self.term.swap_alt();
+        self.saved_before_alt = Some(saved);
+    }
+
+    /// `?47l` and `?1047l`: back to the primary screen with the cursor where it was on the
+    /// alternate one, pen and character sets included (in xterm.js those are the terminal's,
+    /// not a screen's).
+    pub fn leave_alt_screen(&mut self) {
+        if !self.is_alt_screen() {
+            return;
+        }
+        let cursor = self.term.grid.cursor.clone();
+        self.term.swap_alt();
+        let grid = &mut self.term.grid;
+        grid.cursor.pos = cursor.pos;
+        grid.cursor.should_wrap = cursor.should_wrap;
+        grid.cursor.charsets = cursor.charsets;
+        // The style is looked up in this screen's own table.
+        grid.cursor.pending_style = cursor.pending_style;
+        grid.cursor.style_dirty = true;
+        if let Some(saved) = self.saved_before_alt.take() {
+            grid.saved_cursor = saved;
+        }
+    }
+
+    /// After the engine did `?1049l`: when the program had come in with `?47h` or `?1047h`,
+    /// the cursor xterm.js restores is the one DECSC saved before, not the one the engine
+    /// saved on the way in.
+    pub fn left_alt_screen(&mut self) {
+        let Some(mut saved) = self.saved_before_alt.take() else {
+            return;
+        };
+        if self.is_alt_screen() {
+            return;
+        }
+        let (cols, rows) = self.size();
+        saved.pos.row = Line(saved.pos.row.0.clamp(0, rows as i32 - 1));
+        saved.pos.col = Column(saved.pos.col.0.min(cols - 1));
+        saved.style_dirty = true;
+        self.term.grid.saved_cursor = saved.clone();
+        self.term.grid.cursor = saved;
+        self.cursor_restored();
+    }
+
+    /// After a full reset: nothing of an alternate screen is left to come back from, and no
+    /// cursor is saved.
+    pub fn after_reset(&mut self) {
+        self.saved_before_alt = None;
+        self.saved_at = [None; 2];
+    }
+
+    /// After the engine saved the cursor (DECSC, SCOSC).
+    pub fn cursor_saved(&mut self) {
+        self.saved_at[usize::from(self.is_alt_screen())] = Some(self.term.history_size());
+    }
+
+    /// After `?1049h`, which saved the primary screen's cursor: nothing scrolls there until
+    /// the program is back.
+    pub fn cursor_saved_for_alt(&mut self) {
+        self.saved_at[0] = None;
+    }
+
+    /// After the engine restored the cursor (DECRC, SCORC, `?1049l`). xterm.js saves the
+    /// cursor's line of the buffer, not its row of the screen: lines that went into the
+    /// scrollback since bring it back that many rows higher (`savedY - ybase`). It also puts the
+    /// cursor inside the line (`_restrictCursor`): a wrap that was pending when it was saved is
+    /// not pending now.
+    pub fn cursor_restored(&mut self) {
+        self.term.grid.cursor.should_wrap = false;
+        let row = self.saved_row(self.term.grid.cursor.pos.row.0);
+        self.term.grid.cursor.pos.row = Line(row);
+    }
+
+    /// The row a cursor saved on `row` of the active screen is restored to now.
+    fn saved_row(&self, row: i32) -> i32 {
+        let Some(then) = self.saved_at[usize::from(self.is_alt_screen())] else {
+            return row;
+        };
+        let scrolled = self.term.history_size() as i32 - then as i32;
+        (row - scrolled).clamp(0, self.term.screen_lines() as i32 - 1)
+    }
+
+    /// The rows the scroll region spans, first and last. The engine keeps them to itself, so
+    /// the cursor is sent to find them: in origin mode it homes to the region's first row, and
+    /// moving down stops at its last.
+    pub fn scroll_region(&mut self) -> (usize, usize) {
+        let cursor = self.term.grid.cursor.clone();
+        let origin = self.mode(Mode::ORIGIN);
+        self.parser.advance(&mut self.term, b"\x1b[?6h");
+        let top = self.term.grid.cursor.pos.row.0.max(0) as usize;
+        self.parser.advance(&mut self.term, b"\x1b[9999B");
+        let bottom = self.term.grid.cursor.pos.row.0.max(0) as usize;
+        if !origin {
+            self.parser.advance(&mut self.term, b"\x1b[?6l");
+        }
+        self.term.grid.cursor = cursor;
+        (top, bottom)
+    }
+
+    /// Whether what is written now is protected from a selective erase (DECSCA).
+    pub fn pen_protected(&self) -> bool {
+        self.term.grid.cursor.template.is_protected()
     }
 
     // ---- state ---------------------------------------------------------------------------
@@ -385,12 +576,6 @@ impl Core {
             col: pos.col.0,
             visible: self.mode(Mode::SHOW_CURSOR),
         }
-    }
-
-    /// Forget a pending wrap: the next character goes into the last column instead of onto
-    /// the next line. xterm.js restores a saved cursor that way (`_restrictCursor`).
-    pub fn clear_pending_wrap(&mut self) {
-        self.term.grid.cursor.should_wrap = false;
     }
 
     // ---- cells ---------------------------------------------------------------------------
@@ -557,7 +742,13 @@ fn cell_text(marks: &Marks, col: usize, square: Square) -> CellText {
     if square.has_grapheme() {
         let mut text = String::with_capacity(8);
         text.push(square.c());
-        text.extend(marks.get(col));
+        let marks = marks.get(col);
+        // A keycap (`1️⃣`): the engine drops the emoji selector after a digit, and without it
+        // the sequence is no emoji. xterm.js keeps what the program sent.
+        if matches!(marks.first(), Some(&KEYCAP)) && matches!(square.c(), '0'..='9' | '#' | '*') {
+            text.push(EMOJI_SELECTOR);
+        }
+        text.extend(marks);
         CellText::new(text, width)
     } else {
         CellText::new(square.c(), width)

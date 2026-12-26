@@ -42,9 +42,41 @@ pub enum Segment {
     PopColors(Vec<u16>),
     /// XTREPORTCOLORS (`CSI # R`), never passed on.
     ReportColors,
+    /// DECSC (`ESC 7`) or SCOSC (`CSI s`) was passed on: the cursor is saved.
+    #[cfg(feature = "engine-rio")]
+    CursorSaved,
     /// DECRC (`ESC 8`) or SCORC (`CSI u`) was passed on: the cursor is back where it was saved.
     #[cfg(feature = "engine-rio")]
     CursorRestored,
+    /// ED 0 (`CSI J`, erase below) or ED 1 (erase above). Never passed on: the engine does both
+    /// differently from xterm.js in a corner each, so the emulator does them.
+    #[cfg(feature = "engine-rio")]
+    Erase { above: bool },
+    /// CBT (`CSI Ps Z`), never passed on: xterm.js leaves the cursor where it is while it waits
+    /// to wrap, which only the emulator knows.
+    #[cfg(feature = "engine-rio")]
+    BackTab(u16),
+    /// A question the emulator answers as xterm.js does in the Electron app, never passed on.
+    #[cfg(feature = "engine-rio")]
+    Query(Query),
+}
+
+/// The questions of [`Segment::Query`].
+#[cfg(feature = "engine-rio")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Query {
+    /// DA1 (`CSI c`).
+    PrimaryAttributes,
+    /// DA2 (`CSI > c`).
+    SecondaryAttributes,
+    /// XTVERSION (`CSI > q`).
+    Version,
+    /// DECXCPR (`CSI ? 6 n`): where the cursor is.
+    CursorPosition,
+    /// DECRQM (`CSI ? Ps $ p`) for a private mode xterm.js does not know.
+    UnknownMode(u16),
+    /// DECRQSS (`DCS $ q Pt ST`): the setting `Pt` names.
+    Status(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,6 +95,14 @@ enum State {
     /// DCS, APC, PM or SOS strings pass through untouched until ST.
     StringPass,
     StringEscape,
+    /// Saw `ESC P`: the next byte tells a question (`$`, `+`) from data for the engine.
+    #[cfg(feature = "engine-rio")]
+    DcsStart,
+    /// Buffering DECRQSS (`DCS $ q`) or XTGETTCAP (`DCS + q`).
+    #[cfg(feature = "engine-rio")]
+    DcsQuery,
+    #[cfg(feature = "engine-rio")]
+    DcsQueryEscape,
 }
 
 const HANDLED_OSC: [u32; 15] = [
@@ -76,13 +116,19 @@ const BARE_OSC: [u32; 5] = [104, 105, 110, 111, 112];
 /// toggle others (the cursor, 25) on every redraw; those stay in the byte stream.
 pub const TRACKED_PRIVATE_MODES: [u16; 9] = [9, 1000, 1002, 1003, 1006, 1016, 47, 1047, 1049];
 /// The private modes the emulator follows because the engine does them differently from xterm.js
-/// or not at all: reverse video (5), and the saved cursor (1048), restored without a pending wrap.
+/// or not at all: reverse video (5) and the saved cursor (1048). The alternate screens without a
+/// saved cursor (47, 1047), which the engine lacks too, are among the tracked ones.
 #[cfg(feature = "engine-rio")]
 const ENGINE_PRIVATE_MODES: [u16; 2] = [5, 1048];
-/// DECLRMM, left and right margins. xterm.js has none, and with the mode on `CSI s` would set
-/// margins instead of saving the cursor, so the engine is never told to switch it on.
+/// Private modes the engine has and xterm.js does not, which the engine is never told to switch
+/// on and which are reported as unknown: DECLRMM (69, left and right margins: with it on,
+/// `CSI s` would set margins instead of saving the cursor) and grapheme clustering (2027: a
+/// character keeps the width `wcwidth` gives it, as in xterm.js with Unicode 11 widths).
 #[cfg(feature = "engine-rio")]
-const MARGIN_MODE: u16 = 69;
+const WITHHELD_PRIVATE_MODES: [u16; 2] = [69, 2027];
+/// A DECRQSS or XTGETTCAP request longer than this is dropped.
+#[cfg(feature = "engine-rio")]
+const MAX_DCS_QUERY: usize = 256;
 /// A CSI sequence longer than this passes through as is instead of being buffered further.
 const MAX_CSI: usize = 4096;
 /// OSC payloads longer than this are dropped rather than buffered without bound.
@@ -205,7 +251,19 @@ impl StreamFilter {
                     self.osc_code = 0;
                     self.state = State::OscCode;
                 }
-                b'P' | b'_' | b'^' | b'X' => {
+                #[cfg(feature = "engine-rio")]
+                b'P' => {
+                    self.pending.push(byte);
+                    self.state = State::DcsStart;
+                }
+                #[cfg(not(feature = "engine-rio"))]
+                b'P' => {
+                    self.bytes.extend_from_slice(&self.pending);
+                    self.bytes.push(byte);
+                    self.pending.clear();
+                    self.state = State::StringPass;
+                }
+                b'_' | b'^' | b'X' => {
                     self.bytes.extend_from_slice(&self.pending);
                     self.bytes.push(byte);
                     self.pending.clear();
@@ -218,11 +276,16 @@ impl StreamFilter {
                     self.push(Segment::Reset { hard: true });
                 }
                 #[cfg(feature = "engine-rio")]
-                b'8' => {
-                    self.bytes.extend_from_slice(b"\x1b8");
+                b'7' | b'8' => {
+                    self.bytes.push(0x1b);
+                    self.bytes.push(byte);
                     self.pending.clear();
                     self.state = State::Ground;
-                    self.push(Segment::CursorRestored);
+                    self.push(if byte == b'7' {
+                        Segment::CursorSaved
+                    } else {
+                        Segment::CursorRestored
+                    });
                 }
                 0x1b => {
                     // ESC ESC: the first one stands alone.
@@ -333,6 +396,66 @@ impl StreamFilter {
                     State::StringPass
                 };
             }
+            #[cfg(feature = "engine-rio")]
+            State::DcsStart => {
+                if matches!(byte, b'$' | b'+') {
+                    self.pending.clear();
+                    self.pending.push(byte);
+                    self.state = State::DcsQuery;
+                } else {
+                    // Sixel and the rest: for the engine, from the introducer on.
+                    self.bytes.extend_from_slice(&self.pending);
+                    self.pending.clear();
+                    self.state = State::StringPass;
+                    self.step(byte);
+                }
+            }
+            #[cfg(feature = "engine-rio")]
+            State::DcsQuery => match byte {
+                0x1b => self.state = State::DcsQueryEscape,
+                0x18 | 0x1a => {
+                    self.pending.clear();
+                    self.state = State::Ground;
+                }
+                _ if self.pending.len() == 1 && byte != b'q' => {
+                    // Not a request after all: the string is the engine's.
+                    self.bytes.extend_from_slice(b"\x1bP");
+                    self.bytes.extend_from_slice(&self.pending);
+                    self.pending.clear();
+                    self.state = State::StringPass;
+                    self.step(byte);
+                }
+                _ => {
+                    if self.pending.len() <= MAX_DCS_QUERY {
+                        self.pending.push(byte);
+                    }
+                }
+            },
+            #[cfg(feature = "engine-rio")]
+            State::DcsQueryEscape => {
+                self.finish_dcs_query();
+                if byte != b'\\' {
+                    // ESC ends the string and starts a new sequence.
+                    self.state = State::Escape;
+                    self.pending.push(0x1b);
+                    self.step(byte);
+                }
+            }
+        }
+    }
+
+    /// The end of a DECRQSS or XTGETTCAP request. xterm.js answers the first and has no
+    /// answer to the second, so neither reaches the engine, which would answer as Rio.
+    #[cfg(feature = "engine-rio")]
+    fn finish_dcs_query(&mut self) {
+        let request = std::mem::take(&mut self.pending);
+        self.state = State::Ground;
+        if request.len() <= MAX_DCS_QUERY
+            && let Some(setting) = request.strip_prefix(b"$q")
+        {
+            self.push(Segment::Query(Query::Status(
+                String::from_utf8_lossy(setting).into_owned(),
+            )));
         }
     }
 
@@ -382,6 +505,50 @@ impl StreamFilter {
             (None, false, b'J') if parse_first_param(body) == Some(2) => {
                 self.push(Segment::EraseDisplay)
             }
+            #[cfg(feature = "engine-rio")]
+            (None, false, b'J') if matches!(parse_first_param(body), Some(0 | 1)) => {
+                self.push(Segment::Erase {
+                    above: parse_first_param(body) == Some(1),
+                })
+            }
+            // DECSED 2: with `scrollOnEraseInDisplay` xterm.js scrolls the screen away for it
+            // as for ED 2, protected cells and all.
+            #[cfg(feature = "engine-rio")]
+            (Some(b'?'), false, b'J') if parse_first_param(&body[1..]) == Some(2) => {
+                self.push(Segment::EraseDisplay)
+            }
+            #[cfg(feature = "engine-rio")]
+            (None, false, b'Z') => {
+                let count = parse_first_param(body).unwrap_or(1).clamp(1, 0xffff) as u16;
+                self.push(Segment::BackTab(count))
+            }
+            // What the terminal is: xterm.js answers a request without a parameter or with 0,
+            // and no other.
+            #[cfg(feature = "engine-rio")]
+            (None, false, b'c') | (Some(b'>'), false, b'c' | b'q') => {
+                let params = if private.is_some() { &body[1..] } else { body };
+                if parse_first_param(params) == Some(0) {
+                    self.push(Segment::Query(match (private, final_byte) {
+                        (None, _) => Query::PrimaryAttributes,
+                        (_, b'c') => Query::SecondaryAttributes,
+                        _ => Query::Version,
+                    }));
+                }
+            }
+            #[cfg(feature = "engine-rio")]
+            (Some(b'?'), false, b'n') if parse_first_param(&body[1..]) == Some(6) => {
+                self.push(Segment::Query(Query::CursorPosition))
+            }
+            #[cfg(feature = "engine-rio")]
+            (Some(b'?'), true, b'p')
+                if body.last() == Some(&b'$')
+                    && parse_first_param(&body[1..body.len() - 1]).is_some_and(|mode| {
+                        WITHHELD_PRIVATE_MODES.iter().any(|m| u32::from(*m) == mode)
+                    }) =>
+            {
+                let mode = parse_first_param(&body[1..body.len() - 1]).unwrap_or(0) as u16;
+                self.push(Segment::Query(Query::UnknownMode(mode)))
+            }
             (Some(b'?'), false, b'h' | b'l') => {
                 let modes: Vec<u16> = body[1..]
                     .split(|b| *b == b';')
@@ -394,10 +561,10 @@ impl StreamFilter {
                 #[cfg(not(feature = "engine-rio"))]
                 let tracked = |mode: &u16| TRACKED_PRIVATE_MODES.contains(mode);
                 #[cfg(feature = "engine-rio")]
-                if final_byte == b'h' && modes.contains(&MARGIN_MODE) {
+                if final_byte == b'h' && modes.iter().any(|m| WITHHELD_PRIVATE_MODES.contains(m)) {
                     let rest: Vec<String> = modes
                         .iter()
-                        .filter(|mode| **mode != MARGIN_MODE)
+                        .filter(|mode| !WITHHELD_PRIVATE_MODES.contains(mode))
                         .map(u16::to_string)
                         .collect();
                     if !rest.is_empty() {
@@ -460,9 +627,13 @@ impl StreamFilter {
                 });
             }
             #[cfg(feature = "engine-rio")]
-            (None, false, b'u') => {
+            (None, false, b's' | b'u') => {
                 self.bytes.extend_from_slice(sequence);
-                self.push(Segment::CursorRestored);
+                self.push(if final_byte == b's' {
+                    Segment::CursorSaved
+                } else {
+                    Segment::CursorRestored
+                });
             }
             (None, true, b'p') if body == b"!" => {
                 self.bytes.extend_from_slice(sequence);
@@ -759,7 +930,13 @@ mod tests {
             run(&[b"x\x1b[2Jy"]),
             [bytes("x"), Segment::EraseDisplay, bytes("y")]
         );
+        #[cfg(not(feature = "engine-rio"))]
         assert_eq!(run(&[b"\x1b[J\x1b[3J"]), [bytes("\x1b[J\x1b[3J")]);
+        #[cfg(feature = "engine-rio")]
+        assert_eq!(
+            run(&[b"\x1b[J\x1b[3J"]),
+            [Segment::Erase { above: false }, bytes("\x1b[3J")]
+        );
         assert_eq!(
             run(&[b"\x1bc"]),
             [bytes("\x1bc"), Segment::Reset { hard: true }]
@@ -964,5 +1141,87 @@ mod tests {
     #[test]
     fn keeps_a_split_csi_until_it_completes() {
         assert_eq!(run(&[b"\x1b[3", b"7mA"]), [bytes("\x1b[38;2;1;2;7mA")]);
+    }
+
+    #[cfg(feature = "engine-rio")]
+    #[test]
+    fn keeps_from_the_engine_what_the_emulator_does_in_its_place() {
+        assert_eq!(
+            run(&[b"a\x1b[0Jb\x1b[1J\x1b[?2J\x1b[?J"]),
+            [
+                bytes("a"),
+                Segment::Erase { above: false },
+                bytes("b"),
+                Segment::Erase { above: true },
+                Segment::EraseDisplay,
+                bytes("\x1b[?J"),
+            ]
+        );
+        assert_eq!(
+            run(&[b"\x1b[Z\x1b[3Z\x1b[2I"]),
+            [Segment::BackTab(1), Segment::BackTab(3), bytes("\x1b[2I")]
+        );
+        // The engine is told of a saved and a restored cursor, and so is the emulator.
+        assert_eq!(
+            run(&[b"\x1b7\x1b8\x1b[s\x1b[u"]),
+            [
+                bytes("\x1b7"),
+                Segment::CursorSaved,
+                bytes("\x1b8"),
+                Segment::CursorRestored,
+                bytes("\x1b[s"),
+                Segment::CursorSaved,
+                bytes("\x1b[u"),
+                Segment::CursorRestored,
+            ]
+        );
+        // Modes xterm.js does not have are never switched on.
+        assert_eq!(
+            run(&[b"\x1b[?2027h\x1b[?25;69h\x1b[?69l"]),
+            [bytes("\x1b[?25h\x1b[?69l")]
+        );
+    }
+
+    #[cfg(feature = "engine-rio")]
+    #[test]
+    fn takes_the_questions_the_emulator_answers_as_xterm_js() {
+        let query = Segment::Query;
+        assert_eq!(
+            run(&[b"\x1b[c\x1b[0c\x1b[>c\x1b[>0q\x1b[=c"]),
+            [
+                query(Query::PrimaryAttributes),
+                query(Query::PrimaryAttributes),
+                query(Query::SecondaryAttributes),
+                query(Query::Version),
+                bytes("\x1b[=c"),
+            ]
+        );
+        // A request with another parameter has no answer in xterm.js, and none from the engine.
+        assert_eq!(run(&[b"\x1b[1c\x1b[>1c\x1b[>2q"]), []);
+        assert_eq!(
+            run(&[b"\x1b[?6n\x1b[6n\x1b[?2027$p\x1b[?69$p\x1b[?25$p\x1b[4$p"]),
+            [
+                query(Query::CursorPosition),
+                bytes("\x1b[6n"),
+                query(Query::UnknownMode(2027)),
+                query(Query::UnknownMode(69)),
+                bytes("\x1b[?25$p\x1b[4$p"),
+            ]
+        );
+        // DECRQSS is answered, XTGETTCAP is not; both end at ST, in one read or several.
+        assert_eq!(
+            run(&[b"\x1bP$q q\x1b\\x\x1bP+q544e\x1b\\y"]),
+            [query(Query::Status(" q".to_string())), bytes("xy")]
+        );
+        assert_eq!(
+            run(&[b"\x1bP", b"$", b"qr\x1b", b"\\"]),
+            [query(Query::Status("r".to_string()))]
+        );
+        // Sixel and every other device control string is the engine's.
+        for string in ["\x1bPq#0~\x1b\\", "\x1bP0;1;0q~-\x1b\\", "\x1bP$x\x1b\\"] {
+            assert_eq!(run(&[string.as_bytes()]), [bytes(string)]);
+            let (first, rest) = string.as_bytes().split_at(3);
+            assert_eq!(run(&[first, rest]), [bytes(string)]);
+        }
     }
 }

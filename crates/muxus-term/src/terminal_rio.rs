@@ -13,7 +13,7 @@ use crate::buffer::{CellText, TextBuffer};
 use crate::color::{Rgba, parse_css_color};
 use crate::color_stack::ColorStack;
 use crate::engine::{Core, LineMap};
-use crate::filter::{Segment, StreamFilter};
+use crate::filter::{Query, Segment, StreamFilter};
 use crate::mouse::{MouseEncoding, MouseProtocol};
 use crate::osc52::{Osc52Action, handle_osc52};
 use crate::palette::{ResolvedPalette, TerminalTheme};
@@ -85,6 +85,8 @@ pub struct ImagePlacement {
 
 /// The image storage of the visible tab, in MB (`ACTIVE_IMAGE_STORAGE_MB` in
 /// `TerminalViewImpl.tsx`).
+/// The xterm.js the Electron app ships (`@xterm/xterm`'s `Version.ts`), which XTVERSION names.
+const XTERM_VERSION: &str = "6.1.0-beta.340";
 pub const ACTIVE_IMAGE_STORAGE_MB: f64 = 64.0;
 /// The image storage of a tab in the background, in MB.
 pub const BACKGROUND_IMAGE_STORAGE_MB: f64 = 16.0;
@@ -431,6 +433,7 @@ impl Emulator {
                         self.overrides = ColorOverrides::default();
                         self.color_stack = ColorStack::default();
                         self.reverse_video = false;
+                        self.core.after_reset();
                     }
                 }
                 Segment::PrivateModes { modes, set } => self.private_modes(&modes, set),
@@ -439,9 +442,12 @@ impl Emulator {
                 Segment::PushColors(params) => self.push_colors(&params),
                 Segment::PopColors(params) => self.pop_colors(&params),
                 Segment::ReportColors => self.reply(self.color_stack.report()),
-                // xterm.js puts a restored cursor back inside the line: a wrap that was pending
-                // when it was saved is not.
-                Segment::CursorRestored => self.core.clear_pending_wrap(),
+                Segment::CursorSaved => self.core.cursor_saved(),
+                Segment::CursorRestored => self.core.cursor_restored(),
+                Segment::Erase { above: false } => self.core.erase_below(),
+                Segment::Erase { above: true } => self.core.erase_above(),
+                Segment::BackTab(count) => self.core.back_tab(count),
+                Segment::Query(query) => self.answer(query),
             }
         }
         self.collect_core_events();
@@ -670,16 +676,74 @@ impl Emulator {
                 (1006 | 1016, false) => self.mouse_encoding = MouseEncoding::Default,
                 (47 | 1047 | 1049, _) => {
                     self.display_offset = 0;
-                    if *mode == 1049 && !set {
-                        // Leaving restores the cursor saved on entering.
-                        self.core.clear_pending_wrap();
+                    match (mode, set) {
+                        // The engine has `?1049` alone, which the program's bytes did.
+                        (1049, true) => self.core.cursor_saved_for_alt(),
+                        (1049, false) => {
+                            // Leaving restores the cursor saved on entering.
+                            self.core.cursor_restored();
+                            self.core.left_alt_screen();
+                        }
+                        (_, true) => self.core.enter_alt_screen(),
+                        (_, false) => self.core.leave_alt_screen(),
                     }
                 }
-                (1048, false) => self.core.clear_pending_wrap(),
+                // The engine has no `?1048`: it is DECSC and DECRC.
+                (1048, true) => {
+                    self.core.process(b"\x1b7");
+                    self.core.cursor_saved();
+                }
+                (1048, false) => {
+                    self.core.process(b"\x1b8");
+                    self.core.cursor_restored();
+                }
                 (5, _) => self.reverse_video = set,
                 _ => {}
             }
         }
+    }
+
+    /// Answer what xterm.js answers in the Electron app, so a program finds the same terminal
+    /// in both: the engine would say it is Rio, with Rio's features.
+    fn answer(&mut self, query: Query) {
+        let reply = match query {
+            // The image addon's: a VT220 with Sixel, national character sets and ANSI colors.
+            Query::PrimaryAttributes => "\x1b[?62;4;9;22c".to_string(),
+            Query::SecondaryAttributes => "\x1b[>0;276;0c".to_string(),
+            Query::Version => format!("\x1bP>|xterm.js({XTERM_VERSION})\x1b\\"),
+            Query::CursorPosition => {
+                let cursor = self.core.cursor();
+                format!("\x1b[?{};{}R", cursor.row + 1, cursor.col + 1)
+            }
+            Query::UnknownMode(mode) => format!("\x1b[?{mode};0$y"),
+            // `InputHandler.requestStatusString`.
+            Query::Status(setting) => {
+                let value = match setting.as_str() {
+                    "\"q" => Some(format!("{}\"q", u8::from(self.core.pen_protected()))),
+                    "\"p" => Some("61;1\"p".to_string()),
+                    "r" => {
+                        let (top, bottom) = self.core.scroll_region();
+                        Some(format!("{};{}r", top + 1, bottom + 1))
+                    }
+                    "m" => Some("0m".to_string()),
+                    " q" => {
+                        let style = match self.cursor_shape {
+                            Some(CursorShape::Underline) => 4,
+                            Some(CursorShape::Bar) => 6,
+                            _ => 2,
+                        };
+                        let blink = self.cursor_blink.unwrap_or(true);
+                        Some(format!("{} q", style - u8::from(blink)))
+                    }
+                    _ => None,
+                };
+                match value {
+                    Some(value) => format!("\x1bP1$r{value}\x1b\\"),
+                    None => "\x1bP0$r\x1b\\".to_string(),
+                }
+            }
+        };
+        self.reply(reply);
     }
 
     fn cursor_style(&mut self, style: u16) {
@@ -1963,5 +2027,186 @@ mod tests {
         assert_eq!(screen(&term)[0], "$ ");
         term.write(b"\x1bc");
         assert_eq!(program_status(&mut term), [ProgramStatusSignal::Reset]);
+    }
+
+    // ---- what the emulator does on top of the engine, each as xterm.js does it ----------
+
+    #[test]
+    fn says_it_is_the_xterm_js_of_the_electron_app() {
+        let mut term = emulator(20, 4);
+        term.write(b"\x1b[c\x1b[>c\x1b[>q");
+        assert_eq!(
+            replies(&mut term),
+            "\x1b[?62;4;9;22c\x1b[>0;276;0c\x1bP>|xterm.js(6.1.0-beta.340)\x1b\\"
+        );
+        // Only the request without a parameter, or with 0, is answered.
+        term.write(b"\x1b[1c\x1b[>1c\x1b[>1q\x1b[0c");
+        assert_eq!(replies(&mut term), "\x1b[?62;4;9;22c");
+        // xterm.js has no answer to XTGETTCAP.
+        term.write(b"\x1bP+q544e\x1b\\");
+        assert_eq!(replies(&mut term), "");
+    }
+
+    #[test]
+    fn answers_status_requests_as_xterm_js_does() {
+        let mut term = emulator(20, 6);
+        term.write(b"\x1bP$qm\x1b\\\x1bP$qr\x1b\\\x1bP$q q\x1b\\");
+        assert_eq!(
+            replies(&mut term),
+            "\x1bP1$r0m\x1b\\\x1bP1$r1;6r\x1b\\\x1bP1$r1 q\x1b\\"
+        );
+        term.write(b"\x1bP$q\"p\x1b\\\x1bP$q\"q\x1b\\\x1bP$qs\x1b\\");
+        assert_eq!(
+            replies(&mut term),
+            "\x1bP1$r61;1\"p\x1b\\\x1bP1$r0\"q\x1b\\\x1bP0$r\x1b\\"
+        );
+        // What the program set, and asking for the scroll region moves nothing.
+        term.write(b"\x1b[2;4r\x1b[3;5Hx\x1b[5 q\x1b[1\"q");
+        term.write(b"\x1bP$qr\x1b\\\x1bP$q q\x1b\\\x1bP$q\"q\x1b\\y");
+        assert_eq!(
+            replies(&mut term),
+            "\x1bP1$r2;4r\x1b\\\x1bP1$r5 q\x1b\\\x1bP1$r1\"q\x1b\\"
+        );
+        assert_eq!(screen(&term)[2], "    xy");
+        // The region still holds: a line feed on its last row scrolls inside it.
+        term.write(b"\x1b[4;1Hlast\nz");
+        assert_eq!(screen(&term)[2..5], ["last", "    z", ""]);
+    }
+
+    #[test]
+    fn reports_the_cursor_and_knows_no_mode_xterm_js_lacks() {
+        let mut term = emulator(20, 4);
+        term.write(b"ab\x1b[?6n\x1b[?2027$p\x1b[?69$p\x1b[?2027h\x1b[?69h\x1b[?2027$p");
+        assert_eq!(
+            replies(&mut term),
+            "\x1b[?1;3R\x1b[?2027;0$y\x1b[?69;0$y\x1b[?2027;0$y"
+        );
+        // Every character keeps its own width, and `CSI s` saves the cursor.
+        term.write("\r\u{1F468}\u{200D}\u{1F4BB}x".as_bytes());
+        assert_eq!(term.cursor().col, 5);
+        term.write(b"\r\x1b[2Kab\x1b[s\r\ncd\x1b[uX");
+        assert_eq!(screen(&term)[..2], ["abX", "cd"]);
+    }
+
+    #[test]
+    fn the_plain_alternate_screens_take_the_cursor_along_and_save_nothing() {
+        let mut term = emulator(20, 4);
+        term.write(b"abc\x1b7\x1b[?47hone");
+        assert!(term.is_alt_screen());
+        assert_eq!(screen(&term)[0], "   one");
+        term.write(b"\x1b[?47l1");
+        assert!(!term.is_alt_screen());
+        assert_eq!(screen(&term)[0], "abc   1");
+        // What DECSC saved before is still what DECRC restores.
+        term.write(b"\x1b8X");
+        assert_eq!(screen(&term)[0], "abcX  1");
+        // `?1047` the same; the alternate screen starts empty each time.
+        term.write(b"\x1b[?1047h");
+        assert_eq!(screen(&term)[0], "");
+        term.write(b"two\x1b[?1047l2");
+        assert_eq!(screen(&term)[0], "abcX  12");
+        // `?1048` is DECSC and DECRC.
+        term.write(b"\x1b[?1048h\r\nq\x1b[?1048l3");
+        assert_eq!(screen(&term)[..2], ["abcX  123", "q"]);
+
+        // In with `?47h`, out with `?1049l`: the cursor DECSC saved comes back.
+        let mut term = emulator(20, 4);
+        term.write(b"ab\x1b7cd\x1b[?47hxyz\x1b[?1049lX");
+        assert!(!term.is_alt_screen());
+        assert_eq!(screen(&term)[0], "abXd");
+    }
+
+    #[test]
+    fn a_cursor_waiting_to_wrap_is_past_the_line_for_an_erase_and_a_tab_back() {
+        // ED 0 keeps the character in the last column.
+        let mut term = emulator(10, 4);
+        term.write(b"0123456789\x1b[JX");
+        assert_eq!(screen(&term)[..2], ["0123456789", "X"]);
+        // It still erases the rows below.
+        let mut term = emulator(10, 4);
+        term.write(b"\r\nbelow\x1b[H0123456789\x1b[J");
+        assert_eq!(screen(&term)[..2], ["0123456789", ""]);
+        assert_eq!(term.cursor().col, 9);
+        // CBT does nothing there, and goes back a tab stop anywhere else.
+        let mut term = emulator(10, 4);
+        term.write(b"0123456789\x1b[ZW");
+        assert_eq!(screen(&term)[..2], ["0123456789", "W"]);
+        term.write(b"\x1b[5G\x1b[ZV");
+        assert_eq!(screen(&term)[1], "V");
+    }
+
+    #[test]
+    fn erase_above_takes_the_first_row_when_the_cursor_is_on_the_second() {
+        let mut term = emulator(10, 4);
+        term.write(b"0123456789abcdef\x1b[2;3H\x1b[1J");
+        assert_eq!(screen(&term)[..2], ["", "   def"]);
+        assert!(!term.is_wrapped(2));
+    }
+
+    #[test]
+    fn a_keycap_keeps_its_emoji_selector() {
+        let mut term = emulator(10, 2);
+        term.write("1\u{FE0F}\u{20E3}x".as_bytes());
+        let cells = term.styled_line(0).unwrap();
+        assert_eq!(cells[0].text, "1\u{FE0F}\u{20E3}");
+        assert_eq!((cells[0].width, cells[1].text.as_str()), (1, "x"));
+    }
+
+    #[test]
+    fn a_restored_cursor_is_on_the_line_it_was_saved_on() {
+        // xterm.js saves the cursor's line of the buffer: lines that scrolled away since
+        // bring it back that many rows higher.
+        let mut term = emulator(10, 3);
+        term.write(b"a\r\nb\r\nc\x1b7\r\nd\r\ne\x1b8X");
+        assert_eq!(screen(&term), ["cX", "d", "e"]);
+        // Once its line has left the screen the cursor comes back to the first row.
+        term.write(b"\r\n\r\n\r\nf\x1b8Y");
+        assert_eq!(screen(&term), ["dY", "e", "f"]);
+        // With the scrollback full no line is added to it, and the cursor returns to its row.
+        let mut term = Emulator::new(
+            EmulatorConfig {
+                cols: 10,
+                rows: 3,
+                scrollback: 2,
+            },
+            &terminal_scheme(None, &[]).theme,
+        );
+        term.write(b"1\r\n2\r\n3\r\n4\r\n5\x1b7\r\n6\x1b8X");
+        assert_eq!(screen(&term), ["4", "5", "6X"]);
+    }
+
+    #[test]
+    fn a_narrower_screen_takes_a_wide_character_it_cuts_from_the_cursor_line() {
+        let mut term = emulator(10, 3);
+        term.write("ab中中中中".as_bytes());
+        term.resize(7, 3);
+        // Column 6 held the left half of the third one.
+        assert_eq!(screen(&term)[0], "ab中中");
+        let cells = term.styled_line(0).unwrap();
+        assert_eq!((cells[6].text.as_str(), cells[6].width), ("", 1));
+    }
+
+    #[test]
+    fn a_rewrap_below_the_cursor_leaves_it_on_its_row_of_the_screen() {
+        // `Buffer._reflowSmaller`: with a scrollback for them, the lines move and the cursor's
+        // row does not.
+        let mut term = emulator(20, 6);
+        term.write(b"line 0\r\nline 1\r\nline 2\r\nline 3\r\n");
+        term.write(b"The quick brown fox jumps over the lazy dog and keeps running");
+        term.write(b"\x1b[2;3H");
+        term.resize(10, 6);
+        term.write(b"#");
+        assert_eq!(screen(&term)[1], "ju#ps over");
+    }
+
+    #[test]
+    fn a_saved_cursor_follows_its_line_through_a_rewrap() {
+        let mut term = emulator(20, 6);
+        term.write(b"line 0\r\nline 1\r\nline 2\r\n");
+        term.write(b"The quick brown fox jumps over the lazy dog and keeps running");
+        term.write(b"\x1b7\r\nmore");
+        term.resize(10, 6);
+        term.write(b"\x1b8S");
+        assert_eq!(screen(&term)[4..], ["gS", "more"]);
     }
 }

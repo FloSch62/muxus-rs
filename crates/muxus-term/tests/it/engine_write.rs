@@ -118,11 +118,23 @@ fn selective_erase_keeps_protected_cells() {
     let mut term = emulator(10, 3);
     term.write(b"ab\x1b[1\"qCD\x1b[0\"qef\x1b[?2K");
     assert_eq!(row(&term, 0), "  CD");
+    #[cfg(not(feature = "engine-rio"))]
     term.write(b"\r\nab\x1b[1\"qCD\x1b[0\"qef\x1b[?2J");
+    #[cfg(feature = "engine-rio")]
+    term.write(b"\r\nab\x1b[1\"qCD\x1b[0\"qef\x1b[H\x1b[?J\x1b[2;1H");
     assert_eq!(row(&term, 0), "  CD");
     assert_eq!(row(&term, 1), "  CD");
 
     // Plain EL erases protected cells too.
     term.write(b"\x1b[2K");
     assert_eq!(row(&term, 1), "");
+
+    // DECSED 2 is ED 2 in xterm.js as Muxus sets it up (`scrollOnEraseInDisplay`): the screen
+    // scrolls into the scrollback, protected cells and all.
+    #[cfg(feature = "engine-rio")]
+    {
+        term.write(b"\x1b[?2J");
+        assert_eq!(row(&term, 0), "");
+        assert_eq!(line_text(&term, 0).unwrap(), "  CD");
+    }
 }

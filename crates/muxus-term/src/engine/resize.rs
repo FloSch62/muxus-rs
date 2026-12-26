@@ -15,6 +15,7 @@
 
 use rio_vt::crosswords::Crosswords;
 use rio_vt::crosswords::pos::{Column, Line};
+use rio_vt::crosswords::square::Wide;
 use rio_vt::event::EventListener;
 
 use super::pos;
@@ -54,17 +55,8 @@ pub(super) fn detach_cursor_line<L: EventListener>(
     new_cols: usize,
 ) -> Kept {
     let old_cols = term.columns();
-    let top = -(term.history_size() as i32);
-    let bottom = term.screen_lines() as i32 - 1;
     let cursor = term.grid.cursor.pos.row.0;
-    let mut first = cursor;
-    while first > top && wraps(term, first - 1) {
-        first -= 1;
-    }
-    let mut last = cursor;
-    while last < bottom && wraps(term, last) {
-        last += 1;
-    }
+    let (first, last) = line_around(term, cursor);
     let grid = &mut term.grid;
     if grid.cursor.pos.col.0 >= new_cols {
         grid.cursor.pos.col = Column(new_cols - 1);
@@ -74,6 +66,10 @@ pub(super) fn detach_cursor_line<L: EventListener>(
         grid[pos(line, old_cols - 1)].set_wrapline(false);
         for col in new_cols..old_cols {
             grid[pos(line, col)] = Default::default();
+        }
+        // A wide character the cut goes through leaves with its other half.
+        if new_cols < old_cols && grid[pos(line, new_cols - 1)].wide() == Wide::Wide {
+            grid[pos(line, new_cols - 1)] = Default::default();
         }
     }
     Kept {
@@ -90,6 +86,73 @@ pub(super) fn attach_cursor_line<L: EventListener>(term: &mut Crosswords<L>, kep
     let last_col = term.columns() - 1;
     for line in (cursor - kept.above).max(top)..(cursor + kept.below).min(bottom) {
         term.grid[pos(line, last_col)].set_wrapline(true);
+    }
+}
+
+/// The first and the last row of the logical line a row is part of.
+fn line_around<L: EventListener>(term: &Crosswords<L>, row: i32) -> (i32, i32) {
+    let top = -(term.history_size() as i32);
+    let bottom = term.screen_lines() as i32 - 1;
+    let (mut first, mut last) = (row, row);
+    while first > top && wraps(term, first - 1) {
+        first -= 1;
+    }
+    while last < bottom && wraps(term, last) {
+        last += 1;
+    }
+    (first, last)
+}
+
+/// Where the cursor DECSC saved is among the logical lines, taken before a width change. The
+/// engine keeps it on its screen row; in xterm.js it is a line of the buffer, which a rewrap
+/// moves with the lines above it and by the rows its own line gains or loses.
+pub(super) struct SavedCursor {
+    /// Logical lines from the cursor's line down to the saved one's (negative: up).
+    lines: i32,
+    /// Its row in its logical line, and the rows of that line.
+    row: i32,
+    rows: i32,
+}
+
+impl SavedCursor {
+    pub fn capture<L: EventListener>(term: &Crosswords<L>) -> Self {
+        let bottom = term.screen_lines() as i32 - 1;
+        let saved = term.grid.saved_cursor.pos.row.0.clamp(0, bottom);
+        let (first, last) = line_around(term, saved);
+        let (cursor_first, cursor_last) = line_around(term, term.grid.cursor.pos.row.0);
+        let mut lines = 0;
+        let mut at = cursor_first;
+        while at < first {
+            at = line_around(term, at).1 + 1;
+            lines += 1;
+        }
+        let mut at = cursor_last;
+        while at > last {
+            at = line_around(term, at).0 - 1;
+            lines -= 1;
+        }
+        Self {
+            lines,
+            row: saved - first,
+            rows: last - first + 1,
+        }
+    }
+
+    /// Put the saved cursor on its line again.
+    pub fn restore<L: EventListener>(self, term: &mut Crosswords<L>) {
+        let top = -(term.history_size() as i32);
+        let bottom = term.screen_lines() as i32 - 1;
+        let (mut first, mut last) = line_around(term, term.grid.cursor.pos.row.0);
+        for _ in 0..self.lines.abs() {
+            let next = if self.lines > 0 { last + 1 } else { first - 1 };
+            if next < top || next > bottom {
+                break;
+            }
+            (first, last) = line_around(term, next);
+        }
+        let rows = last - first + 1;
+        let row = (self.row + rows - self.rows).clamp(0, rows - 1);
+        term.grid.saved_cursor.pos.row = Line((first + row).clamp(0, bottom));
     }
 }
 
