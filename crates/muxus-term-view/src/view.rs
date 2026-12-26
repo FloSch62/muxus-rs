@@ -3782,13 +3782,11 @@ mod tests {
         });
     }
 
-    /// A frame of an animated image (kitty's `a=f`) makes a new sprite for the placement and
-    /// retires the one it replaced, to leave the atlas; unchanged pixels keep their sprite. A
-    /// sprite the GPU stretches carries a border one image pixel wide.
+    /// New pixels for an image (sent again under its number, for the placement it has) make a
+    /// new sprite and retire the one they replaced, to leave the atlas; unchanged pixels keep
+    /// their sprite. A sprite the GPU stretches carries a border one image pixel wide.
     #[gpui::test]
-    fn a_new_frame_of_an_image_replaces_its_sprite_and_retires_the_old_one(
-        cx: &mut TestAppContext,
-    ) {
+    fn new_pixels_for_an_image_replace_its_sprite_and_retire_the_old_one(cx: &mut TestAppContext) {
         const ST: &str = "\x1b\\";
         // 2×2 RGB pixels of 1s and of 2s.
         const ONES: &str = "AQEBAQEBAQEBAQEB";
@@ -3798,7 +3796,7 @@ mod tests {
         write(
             &view,
             cx,
-            &format!("\x1b_Ga=T,i=3,f=24,s=2,v=2,q=2,c=4,r=2,C=1;{ONES}{ST}"),
+            &format!("\x1b_Ga=T,i=3,p=1,f=24,s=2,v=2,q=2,c=4,r=2,C=1;{ONES}{ST}"),
         );
         let sprite = |view: &Entity<TerminalView>, cx: &mut VisualTestContext| {
             view.update(cx, |view, _| {
@@ -3821,7 +3819,7 @@ mod tests {
         write(
             &view,
             cx,
-            &format!("\x1b_Ga=f,r=1,i=3,f=24,s=2,v=2,q=2;{TWOS}{ST}\x1b_Ga=a,c=1,i=3,q=2;{ST}"),
+            &format!("\x1b_Ga=T,i=3,p=1,f=24,s=2,v=2,q=2,c=4,r=2,C=1;{TWOS}{ST}"),
         );
         let (second, _) = sprite(&view, cx);
         assert!(!Arc::ptr_eq(&first, &second));
