@@ -15,11 +15,11 @@ use muxus_ui::widgets::Alert;
 
 use super::HostEditor;
 use super::form::{self, AutocompleteHandlers, Form, Suggestion};
+use super::profile_fields::ProfileDraft;
 use super::ssh::{row, stack};
 use crate::features::host_editor::logic::js::digits_only;
 use crate::features::host_editor::services::EditorData;
 use crate::features::host_editor::widgets::section::intro;
-use crate::features::host_editor::widgets::visuals::host_color_picker;
 use crate::hosts::organization::host_display_name;
 use crate::hosts::saved::{saved_host_address, saved_host_display_name};
 use crate::util::locale_compare;
@@ -144,12 +144,37 @@ pub(super) fn gateway_field<V: Form>(
 }
 
 impl HostEditor {
+    /// `UserNameField`: asked in General, where a new host is filled in, and again with the
+    /// rest of the logon.
+    fn desktop_user_field(&mut self, window: &mut Window, cx: &mut Context<Self>) -> FormField {
+        let rdp = self.kind == SavedHostKind::Rdp;
+        let user = form::text_input(
+            self,
+            "desktop-user",
+            window,
+            cx,
+            self.desktop.username.clone(),
+            |this, v, cx| {
+                this.desktop.username = v;
+                this.changed(cx);
+                None
+            },
+        );
+        FormField::input("desktop-user-field", &user)
+            .label("User name")
+            .placeholder(if rdp { "Administrator" } else { "Only when the server asks for one" })
+            .helper(if rdp {
+                "Leave empty to be asked when connecting. DOMAIN\\user and user@domain work too."
+            } else {
+                "VNC servers usually ask for a password only; some (macOS, VeNCrypt) also want a user name."
+            })
+    }
+
     pub(super) fn desktop_general(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let theme = *cx.theme();
         let rdp = self.kind == SavedHostKind::Rdp;
         let name = form::text_input(
             self,
@@ -189,6 +214,8 @@ impl HostEditor {
                 fix
             },
         );
+        self.focus_new_name(&name, window, cx);
+        let user = self.desktop_user_field(window, cx);
         let default_port = self.desktop_kind().default_port();
         let mut col = stack(2.)
             .child(
@@ -222,45 +249,21 @@ impl HostEditor {
                             .width(130.),
                     ),
             );
-        let known = self.data.known_folders();
-        let group = self.desktop.group.clone();
-        col = col.child(form::folder_field(
-            self,
-            "desktop-group",
-            "Folder",
-            &group,
-            known,
-            Some("Optional — use / to nest, e.g. Lab/Windows.".into()),
-            None,
-            false,
-            window,
-            cx,
-            |this, group, cx| {
-                this.desktop.group = group;
-                this.changed(cx);
-            },
-        ));
-        let entity = cx.entity().downgrade();
-        col = col.child(host_color_picker(
-            &theme,
-            "desktop-color",
-            "Color",
-            self.desktop.color.as_deref(),
-            false,
-            30.,
-            Rc::new(move |color, _, cx| {
-                let _ = entity.update(cx, |this, cx| {
-                    this.desktop.color = color;
-                    this.changed(cx);
-                });
-            }),
-        ));
+        col = col.child(user);
         if !rdp && self.desktop.ssh_gateway.is_none() {
             col = col.child(Alert::new(
                 Status::Warning,
                 "Most VNC servers do not encrypt their traffic. Outside a trusted network, reach the host through an SSH gateway (Connection route).",
             ));
         }
+        let kind = self.kind;
+        col = col.children(self.profile_metadata_fields(
+            ProfileDraft::Desktop,
+            kind,
+            "Lab/Windows",
+            window,
+            cx,
+        ));
         col.into_any_element()
     }
 
@@ -271,28 +274,7 @@ impl HostEditor {
     ) -> AnyElement {
         let theme = *cx.theme();
         let rdp = self.kind == SavedHostKind::Rdp;
-        let user = form::text_input(
-            self,
-            "desktop-user",
-            window,
-            cx,
-            self.desktop.username.clone(),
-            |this, v, cx| {
-                this.desktop.username = v;
-                this.changed(cx);
-                None
-            },
-        );
-        let mut col = stack(2.).child(
-            FormField::input("desktop-user-field", &user)
-                .label("User name")
-                .placeholder(if rdp { "Administrator" } else { "Only when the server asks for one" })
-                .helper(if rdp {
-                    "Leave empty to be asked when connecting. DOMAIN\\user and user@domain work too."
-                } else {
-                    "VNC servers usually ask for a password only; some (macOS, VeNCrypt) also want a user name."
-                }),
-        );
+        let mut col = stack(2.).child(self.desktop_user_field(window, cx));
         if rdp {
             let domain = form::text_input(
                 self,

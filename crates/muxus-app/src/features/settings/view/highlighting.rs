@@ -426,12 +426,11 @@ impl SettingsWindow {
                 rich: None,
             })
             .collect();
-        self.open_menu(
+        self.open_button_menu(
             "builtin-profiles",
             0.,
             None,
             entries,
-            None,
             Rc::new(|this, id, _, cx| this.install_builtin_profile(&id, cx)),
             cx,
         );

@@ -7,21 +7,21 @@
 //! - [`open_settings_window`] from the gear button, menus and deep links
 //!   (`SettingsTarget` names a section and an entry in it).
 //! - [`ShortcutsDialog`] for the top bar's keyboard button: any window can
-//!   mount it (see [`open_shortcuts`] for the settings window's own).
+//!   mount the sheet. Settings → Keyboard holds the same editor in place
+//!   ([`open_shortcuts`] opens the window there).
 //!
 //! [`SettingsPrefs::init`]: super::prefs_model::SettingsPrefs::init
 //! [`PrefsChanged`]: super::prefs_model::PrefsChanged
 
 pub mod about;
 pub mod appearance;
-pub mod behavior;
 pub mod color;
 pub mod common;
 pub mod custom_schemes;
 pub mod data;
-pub mod debug;
 pub mod fields;
 pub mod highlighting;
+pub mod input;
 pub mod io;
 pub mod keyboard;
 pub mod kit;
@@ -29,12 +29,18 @@ pub mod layout_preview;
 pub mod local_shells;
 pub mod logging;
 pub mod passwords;
+pub mod rex;
 pub mod scheme;
 pub mod search;
 pub mod shared_sessions;
 pub mod shortcuts;
+pub mod sidebar;
+pub mod ssh;
 pub mod state;
+pub mod tabs;
 pub mod terminal;
+pub mod theme_picker;
+pub mod troubleshooting;
 pub mod window;
 pub mod x11;
 
@@ -247,19 +253,10 @@ pub fn save_placement(window: &mut muxus_ui::gpui_kit::Window, cx: &mut App) {
     );
 }
 
-/// Open the keyboard shortcuts editor over the settings window (opening the
-/// window at the Keyboard section first when needed).
+/// Open the settings window at its Keyboard section, which holds the shortcut editor.
 pub fn open_shortcuts(cx: &mut App) {
     let target = SettingsTarget::section(super::section::SettingsSection::Keyboard);
-    let Some(opened) = open_settings_window(Some(target), cx) else {
-        return;
-    };
-    cx.spawn(async move |cx| {
-        if let Some((handle, view)) = opened.await {
-            let _ = handle.update(cx, |_, window, cx| {
-                view.update(cx, |view, cx| view.open_shortcuts(window, cx));
-            });
-        }
-    })
-    .detach();
+    if let Some(opened) = open_settings_window(Some(target), cx) {
+        opened.detach();
+    }
 }

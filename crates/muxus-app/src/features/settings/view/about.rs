@@ -268,6 +268,7 @@ impl SettingsWindow {
                     .child("Apache License 2.0"),
             )
             .child(".");
+        let troubleshooting = self.troubleshooting_group(&theme, cx);
         div()
             .flex()
             .flex_col()
@@ -275,6 +276,7 @@ impl SettingsWindow {
             .child(hero)
             .child(group("Updates").rows(updates).render(&theme))
             .child(installation)
+            .child(troubleshooting)
             .child(made_by)
             .child(footer)
             .into_any_element()

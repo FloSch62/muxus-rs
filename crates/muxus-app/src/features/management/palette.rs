@@ -16,7 +16,8 @@ pub struct DiffColors {
     pub inserted_text: Hsla,
     /// The changed characters on a removed line.
     pub removed_text: Hsla,
-    /// Line numbers in the gutter.
+    /// Line numbers in the gutter, in Monaco's own themes. A window theme of its own has
+    /// its own (`muxus_ui::syntax::MonacoColors::for_theme`).
     pub line_number: Hsla,
     /// The empty side of a line that exists on one side only.
     pub filler: Hsla,

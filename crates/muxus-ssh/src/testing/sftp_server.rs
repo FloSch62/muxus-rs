@@ -18,6 +18,7 @@ use russh_sftp::protocol::{
 use russh_sftp::server::StatusReply;
 
 const POSIX_RENAME: &str = "posix-rename@openssh.com";
+const EXPAND_PATH: &str = "expand-path@openssh.com";
 
 /// How a served root behaves. Register it with [`register`] before the client opens SFTP.
 #[derive(Clone, Debug)]
@@ -40,6 +41,16 @@ pub struct SftpServerOptions {
     pub link_before_open: Option<(String, String)>,
     /// Reads at this offset or past it never answer, as on a link that went quiet.
     pub stall_reads_from: Option<u64>,
+    /// How long a request and its answer take together on the way, as over a distant link.
+    /// Requests sent ahead of their answers travel side by side: only what waits for an
+    /// answer pays for it.
+    pub round_trip: Option<Duration>,
+    /// How many names one answer to a listing holds at most; OpenSSH's server sends 100.
+    pub readdir_batch: Option<usize>,
+    /// Announce `expand-path@openssh.com`, which only OpenSSH's own server has (since 8.7).
+    pub expand_path: bool,
+    /// Refuse a request for a file or folder while another one is open, as some devices do.
+    pub one_handle: bool,
 }
 
 impl Default for SftpServerOptions {
@@ -54,6 +65,10 @@ impl Default for SftpServerOptions {
             fail_writes: false,
             link_before_open: None,
             stall_reads_from: None,
+            round_trip: None,
+            readdir_batch: None,
+            expand_path: false,
+            one_handle: false,
         }
     }
 }
@@ -69,6 +84,7 @@ pub struct SftpServerState {
     writes: Mutex<Vec<WriteRecord>>,
     reads: Mutex<Vec<WriteRecord>>,
     closes: Mutex<Vec<String>>,
+    open: std::sync::atomic::AtomicIsize,
 }
 
 impl SftpServerState {
@@ -85,6 +101,11 @@ impl SftpServerState {
     /// Every read request that was answered with data: the path, the offset and the bytes.
     pub fn reads(&self) -> Vec<WriteRecord> {
         self.reads.lock().unwrap().clone()
+    }
+
+    /// How many files and folders are open now, over every session.
+    pub fn open_handles(&self) -> isize {
+        self.open.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// The remote path of every file handle closed so far, in order.
@@ -131,18 +152,77 @@ where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
     let state = state(&root);
+    let round_trip = state.options.lock().unwrap().round_trip;
     let handler = LocalFs {
         root,
         state,
         handles: HashMap::new(),
         next_handle: 0,
     };
-    russh_sftp::server::run(stream, handler).await;
+    match round_trip {
+        Some(round_trip) => {
+            russh_sftp::server::run(distant(stream, round_trip / 2), handler).await;
+        }
+        None => russh_sftp::server::run(stream, handler).await,
+    }
+}
+
+/// `stream` as it is at the end of a link that takes `one_way` in each direction. Bytes are
+/// delayed, never held back behind others: what was sent together arrives together.
+fn distant<S>(stream: S, one_way: Duration) -> tokio::io::DuplexStream
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let (near, far) = tokio::io::duplex(1024 * 1024);
+    let (stream_read, stream_write) = tokio::io::split(stream);
+    let (far_read, far_write) = tokio::io::split(far);
+    carry(stream_read, far_write, one_way);
+    carry(far_read, stream_write, one_way);
+    near
+}
+
+/// Moves what `from` sends to `to`, each piece `delay` after it was read.
+fn carry<R, W>(mut from: R, mut to: W, delay: Duration)
+where
+    R: tokio::io::AsyncRead + Unpin + Send + 'static,
+    W: tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (under_way, mut arriving) =
+        tokio::sync::mpsc::unbounded_channel::<(tokio::time::Instant, Vec<u8>)>();
+    tokio::spawn(async move {
+        let mut buffer = vec![0u8; 64 * 1024];
+        loop {
+            match from.read(&mut buffer).await {
+                Ok(0) | Err(_) => break,
+                Ok(read) => {
+                    let due = tokio::time::Instant::now() + delay;
+                    if under_way.send((due, buffer[..read].to_vec())).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+    tokio::spawn(async move {
+        while let Some((due, bytes)) = arriving.recv().await {
+            tokio::time::sleep_until(due).await;
+            if to.write_all(&bytes).await.is_err() || to.flush().await.is_err() {
+                return;
+            }
+        }
+        let _ = to.shutdown().await;
+    });
 }
 
 enum OpenHandle {
-    File { file: std::fs::File, path: String },
-    Dir { entries: Vec<File>, sent: bool },
+    File {
+        file: std::fs::File,
+        path: String,
+    },
+    Dir {
+        entries: std::collections::VecDeque<File>,
+    },
 }
 
 struct LocalFs {
@@ -273,6 +353,9 @@ impl LocalFs {
         bytes.extend_from_slice(&self.next_handle.to_be_bytes());
         let id = SftpHandle::from(bytes);
         self.handles.insert(id.clone(), handle);
+        self.state
+            .open
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         id
     }
 
@@ -281,6 +364,14 @@ impl LocalFs {
             Some(OpenHandle::File { file, .. }) => Ok(file),
             _ => Err(reply(StatusCode::Failure)),
         }
+    }
+
+    /// A server that manages one open file or folder refuses the next one meanwhile.
+    fn one_at_a_time(&self) -> Result<(), StatusReply> {
+        if self.state.options.lock().unwrap().one_handle && !self.handles.is_empty() {
+            return Err(reply(StatusCode::Failure));
+        }
+        Ok(())
     }
 
     fn is_stuck(&self, remote: &str) -> bool {
@@ -332,8 +423,12 @@ impl russh_sftp::server::Handler for LocalFs {
         _extensions: HashMap<String, String>,
     ) -> Result<Version, Self::Error> {
         let mut version = Version::new();
-        if self.state.options.lock().unwrap().posix_rename {
+        let options = self.state.options.lock().unwrap();
+        if options.posix_rename {
             version.extensions.insert(POSIX_RENAME.into(), "1".into());
+        }
+        if options.expand_path {
+            version.extensions.insert(EXPAND_PATH.into(), "1".into());
         }
         Ok(version)
     }
@@ -353,6 +448,7 @@ impl russh_sftp::server::Handler for LocalFs {
         if self.is_stuck(&remote) {
             return Err(reply(StatusCode::PermissionDenied));
         }
+        self.one_at_a_time()?;
         let (truncate, link) = {
             let options = self.state.options.lock().unwrap();
             (options.truncate_on_open, options.link_before_open.clone())
@@ -385,7 +481,13 @@ impl russh_sftp::server::Handler for LocalFs {
     }
 
     async fn close(&mut self, id: u32, handle: SftpHandle) -> Result<Status, Self::Error> {
-        match self.handles.remove(&handle) {
+        let closed = self.handles.remove(&handle);
+        if closed.is_some() {
+            self.state
+                .open
+                .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        match closed {
             Some(OpenHandle::File { path, .. }) => {
                 self.state.closes.lock().unwrap().push(path);
                 Ok(ok(id))
@@ -510,6 +612,7 @@ impl russh_sftp::server::Handler for LocalFs {
 
     async fn opendir(&mut self, id: u32, path: String) -> Result<Handle, Self::Error> {
         self.record(format!("opendir {}", self.remote(&path)));
+        self.one_at_a_time()?;
         let dir = self.local(&path);
         let meta = std::fs::metadata(&dir).map_err(io_reply)?;
         if !meta.is_dir() {
@@ -528,19 +631,19 @@ impl russh_sftp::server::Handler for LocalFs {
             entries.push(self.long_entry(&child.file_name().to_string_lossy(), &meta));
         }
         let handle = self.add_handle(OpenHandle::Dir {
-            entries,
-            sent: false,
+            entries: entries.into(),
         });
         Ok(Handle { id, handle })
     }
 
     async fn readdir(&mut self, id: u32, handle: SftpHandle) -> Result<Name, Self::Error> {
+        let batch = self.state.options.lock().unwrap().readdir_batch;
         match self.handles.get_mut(&handle) {
-            Some(OpenHandle::Dir { entries, sent }) if !*sent => {
-                *sent = true;
+            Some(OpenHandle::Dir { entries }) if !entries.is_empty() => {
+                let count = batch.unwrap_or(usize::MAX).clamp(1, entries.len());
                 Ok(Name {
                     id,
-                    files: std::mem::take(entries),
+                    files: entries.drain(..count).collect(),
                 })
             }
             Some(OpenHandle::Dir { .. }) => Err(reply(StatusCode::Eof)),

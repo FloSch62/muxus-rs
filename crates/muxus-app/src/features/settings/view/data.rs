@@ -38,7 +38,7 @@ pub struct DataState {
     pub busy: Option<Busy>,
     pub drag_active: bool,
     loaded: bool,
-    /// The count of shared sessions checks the summary was read at.
+    /// The count of shared hosts checks the summary was read at.
     shared_applied: u64,
 }
 
@@ -76,7 +76,7 @@ impl SettingsWindow {
         );
     }
 
-    /// Count the connections again: a shared sessions link added or removed hosts.
+    /// Count the connections again: a shared hosts link added or removed hosts.
     fn reload_data_summary(&mut self, cx: &mut Context<Self>) {
         let backend = self.backend.clone();
         self.fetch(
@@ -206,7 +206,7 @@ impl SettingsWindow {
             .render();
         let shared_sessions = self.shared_sessions_group(&theme, cx);
         let import = |source: SessionImportSource, id: &'static str, icon_name: &'static str| {
-            Button::new(id, "Import sessions")
+            Button::new(id, "Import hosts")
                 .outlined()
                 .start_icon(icon_name)
                 .on_click(cx.listener(move |this, _, window, cx| {
@@ -239,10 +239,10 @@ impl SettingsWindow {
             );
         page(
             &theme,
-            "Backup & data",
+            "Backup & import",
             Some(secondary_text(
                 &theme,
-                "Keep one portable copy of your Muxus setup and restore everything or only the parts you need, or bring sessions over from another client.",
+                "Keep one portable copy of your Muxus setup and restore everything or only the parts you need, or bring hosts over from another client.",
             )),
             vec![
                 group("Backup & restore")
@@ -255,7 +255,7 @@ impl SettingsWindow {
                         row(&theme, "MobaXterm")
                             .description_text(
                                 &theme,
-                                "Review and import sessions from a local Windows installation or a MobaXterm session file.",
+                                "Bring sessions over as hosts, from a local Windows installation or a MobaXterm session file.",
                             )
                             .control(import(
                                 SessionImportSource::MobaXterm,
@@ -268,7 +268,7 @@ impl SettingsWindow {
                         row(&theme, "SecureCRT")
                             .description_text(
                                 &theme,
-                                "Review and import SSH and serial sessions from a SecureCRT XML settings export.",
+                                "Bring SSH, Telnet and serial sessions over as hosts, and button bars as commands, from a SecureCRT XML settings export.",
                             )
                             .control(import(
                                 SessionImportSource::SecureCrt,
@@ -626,7 +626,7 @@ impl SettingsWindow {
             conflict_form = conflict_form.child(
                 div().mt(px(4.)).child(
                     paragraph(
-                        "App and logging settings are replaced when selected; the choice above applies to saved connections and tunnels.",
+                        "App and logging settings are replaced when selected; the choice above applies to everything else.",
                     )
                     .size(CAPTION)
                     .line_height(snap(CAPTION * 1.66))

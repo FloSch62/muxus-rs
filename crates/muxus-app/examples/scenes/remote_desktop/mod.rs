@@ -1,7 +1,7 @@
 //! An RDP or VNC tab against an in-process server showing the documentation's invented
 //! desktop (`hack/demo-vnc.mjs`), placed where `docs/assets/screenshots/remote-desktop.png`
-//! shows the pane. The window chrome around it (sidebar, tab strip) is the app's; here it is
-//! a plain surface.
+//! shows the pane. The window chrome around it (sidebar, tab strip, the pane's rounded
+//! frame) is the app's; here it is a plain surface with the frame's outline.
 //!
 //! ```text
 //! hack/shot.sh --env MUXUS_WINDOW=fullscreen out.png -- target/debug/examples/scenes remote_desktop
@@ -43,10 +43,14 @@ use muxus_ui::gpui_kit::{
 };
 use muxus_ui::theme::{ActiveTheme, Mode};
 
-/// The pane of the documentation screenshot: right of the 250px sidebar and its divider,
-/// below the tab strip and its border.
-const PANE_LEFT: f32 = 250.;
-const PANE_TOP: f32 = 93.;
+/// The pane of the documentation screenshot, inside its frame's 1px outline: right of the
+/// sidebar's card, below the tab strip, above the status bar.
+const PANE_LEFT: f32 = 334.;
+const PANE_TOP: f32 = 97.;
+const PANE_RIGHT: f32 = 7.;
+const PANE_BOTTOM: f32 = 33.;
+/// The frame's corners. The app's frame cuts the desktop's corners off; here they show.
+const PANE_RADIUS: f32 = 8.;
 
 fn scratch_dir() -> PathBuf {
     if let Some(dir) = std::env::var_os("MUXUS_DATA_DIR") {
@@ -77,27 +81,20 @@ impl Render for Shell {
                 div()
                     .absolute()
                     .left(px(PANE_LEFT - 1.))
-                    .top_0()
-                    .bottom_0()
-                    .w(px(1.))
-                    .bg(p.divider),
-            )
-            .child(
-                div()
-                    .absolute()
-                    .left(px(PANE_LEFT))
-                    .right_0()
                     .top(px(PANE_TOP - 1.))
-                    .h(px(1.))
-                    .bg(p.divider),
+                    .right(px(PANE_RIGHT - 1.))
+                    .bottom(px(PANE_BOTTOM - 1.))
+                    .rounded(px(PANE_RADIUS))
+                    .border_1()
+                    .border_color(p.divider),
             )
             .child(
                 div()
                     .absolute()
                     .left(px(PANE_LEFT))
                     .top(px(PANE_TOP))
-                    .right_0()
-                    .bottom_0()
+                    .right(px(PANE_RIGHT))
+                    .bottom(px(PANE_BOTTOM))
                     .child(self.view.clone()),
             )
     }

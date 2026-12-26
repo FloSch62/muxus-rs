@@ -36,6 +36,8 @@ pub struct ConfirmOptions {
     pub destructive: bool,
     /// A box to tick (e.g. "don't ask again"); its state comes back with the answer.
     pub checkbox: Option<String>,
+    /// Enter cancels: for a question that looks like one where Enter saves.
+    pub enter_cancels: bool,
 }
 
 impl Default for ConfirmOptions {
@@ -47,8 +49,17 @@ impl Default for ConfirmOptions {
             cancel_label: None,
             destructive: false,
             checkbox: None,
+            enter_cancels: false,
         }
     }
+}
+
+/// What to do with an edited file that is about to close (`UnsavedFileChoice`); dismissing
+/// the question keeps the file open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnsavedFileChoice {
+    Save,
+    Discard,
 }
 
 /// How a confirmation ended.
@@ -121,6 +132,10 @@ enum Request {
         checked: bool,
         reply: async_channel::Sender<ConfirmAnswer>,
     },
+    UnsavedFile {
+        title: String,
+        reply: async_channel::Sender<Option<UnsavedFileChoice>>,
+    },
     Prompt {
         options: PromptOptions,
         input: Entity<InputState>,
@@ -136,6 +151,8 @@ pub struct DialogQueue {
     focus: Option<FocusHandle>,
     /// Focus to give back once the last question is answered.
     restore: Option<FocusHandle>,
+    /// Who waits for the last question to be answered (`questionsAnswered`).
+    waiting: Vec<async_channel::Sender<()>>,
 }
 
 impl Default for DialogQueue {
@@ -153,6 +170,21 @@ impl DialogQueue {
             queue: VecDeque::new(),
             focus: None,
             restore: None,
+            waiting: Vec::new(),
+        }
+    }
+
+    /// Resolves once no question is open (`questionsAnswered`).
+    pub fn answered(&mut self) -> impl Future<Output = ()> + 'static + use<> {
+        let waiting = (!self.queue.is_empty()).then(|| {
+            let (done, wait) = async_channel::bounded(1);
+            self.waiting.push(done);
+            wait
+        });
+        async move {
+            if let Some(wait) = waiting {
+                let _ = wait.recv().await;
+            }
         }
     }
 
@@ -164,6 +196,7 @@ impl DialogQueue {
     pub fn title(&self) -> Option<&str> {
         match self.queue.front()? {
             Request::Confirm { options, .. } => Some(&options.title),
+            Request::UnsavedFile { title, .. } => Some(title),
             Request::Prompt { options, .. } => Some(&options.title),
         }
     }
@@ -183,7 +216,7 @@ impl DialogQueue {
                 window.focus(&handle, cx);
                 input.update(cx, |state, cx| state.select_all(window, cx));
             }
-            Some(Request::Confirm { .. }) => {
+            Some(Request::Confirm { .. } | Request::UnsavedFile { .. }) => {
                 let handle = self.focus.get_or_insert_with(|| cx.focus_handle()).clone();
                 window.focus(&handle, cx);
             }
@@ -210,6 +243,36 @@ impl DialogQueue {
         });
         self.opened(window, cx);
         async move { answer.recv().await.unwrap_or_default() }
+    }
+
+    /// Ask what to do with an edited file that is about to close (`chooseUnsavedFile`).
+    /// Resolves `None` on Cancel, Escape or a backdrop click: the file then stays open.
+    pub fn choose_unsaved_file<V: 'static>(
+        &mut self,
+        name: &str,
+        window: &mut Window,
+        cx: &mut Context<V>,
+    ) -> impl Future<Output = Option<UnsavedFileChoice>> + 'static + use<V> {
+        let (reply, answer) = async_channel::bounded(1);
+        self.queue.push_back(Request::UnsavedFile {
+            title: format!("Save changes to {name}?"),
+            reply,
+        });
+        self.opened(window, cx);
+        async move { answer.recv().await.unwrap_or(None) }
+    }
+
+    /// Answer the unsaved-file question in front, as its buttons do.
+    pub fn answer_unsaved_file<V: 'static>(
+        &mut self,
+        choice: Option<UnsavedFileChoice>,
+        window: &mut Window,
+        cx: &mut Context<V>,
+    ) {
+        if let Some(Request::UnsavedFile { reply, .. }) = self.queue.front() {
+            let _ = reply.try_send(choice);
+            self.finish(window, cx);
+        }
     }
 
     /// Ask for a line of text. Resolves `None` when dismissed.
@@ -251,6 +314,11 @@ impl DialogQueue {
 
     fn finish<V: 'static>(&mut self, window: &mut Window, cx: &mut Context<V>) {
         self.queue.pop_front();
+        if self.queue.is_empty() {
+            for waiting in self.waiting.drain(..) {
+                let _ = waiting.try_send(());
+            }
+        }
         self.focus_head(window, cx);
         cx.notify();
     }
@@ -291,6 +359,7 @@ impl DialogQueue {
     fn dismiss<V: 'static>(&mut self, window: &mut Window, cx: &mut Context<V>) {
         match self.queue.front() {
             Some(Request::Confirm { .. }) => self.answer_confirm(false, window, cx),
+            Some(Request::UnsavedFile { .. }) => self.answer_unsaved_file(None, window, cx),
             Some(Request::Prompt { reply, .. }) => {
                 let _ = reply.try_send(None);
                 self.finish(window, cx);
@@ -311,6 +380,7 @@ impl DialogQueue {
             Request::Confirm {
                 options, checked, ..
             } => confirm_body(options, *checked, &theme, queue_of, cx),
+            Request::UnsavedFile { title, .. } => unsaved_file_body(title, &theme, queue_of, cx),
             Request::Prompt { options, input, .. } => {
                 prompt_body(options, input, &theme, queue_of, window, cx)
             }
@@ -328,10 +398,20 @@ impl DialogQueue {
                         cx.stop_propagation();
                         queue.dismiss(window, cx);
                     }
-                    "enter" if matches!(queue.queue.front(), Some(Request::Confirm { .. })) => {
-                        cx.stop_propagation();
-                        queue.answer_confirm(true, window, cx);
-                    }
+                    "enter" => match queue.queue.front() {
+                        Some(Request::Confirm { options, .. }) => {
+                            // Enter presses the button that has the focus: Cancel where the
+                            // question says so.
+                            let confirmed = !options.enter_cancels;
+                            cx.stop_propagation();
+                            queue.answer_confirm(confirmed, window, cx);
+                        }
+                        Some(Request::UnsavedFile { .. }) => {
+                            cx.stop_propagation();
+                            queue.answer_unsaved_file(Some(UnsavedFileChoice::Save), window, cx);
+                        }
+                        _ => {}
+                    },
                     _ => {}
                 }
             }))
@@ -340,7 +420,10 @@ impl DialogQueue {
             .w(width)
             .child(body);
         if let Some(focus) = &focus
-            && matches!(self.queue.front(), Some(Request::Confirm { .. }))
+            && matches!(
+                self.queue.front(),
+                Some(Request::Confirm { .. } | Request::UnsavedFile { .. })
+            )
         {
             paper = paper.track_focus(focus);
         }
@@ -458,6 +541,51 @@ fn confirm_body<V: 'static>(
         .into_any_element()
 }
 
+/// `UnsavedFileBody`: Save is where Enter lands, discarding is said in so many words and
+/// kept apart from the other two.
+fn unsaved_file_body<V: 'static>(
+    title: &str,
+    theme: &Theme,
+    queue_of: QueueOf<V>,
+    cx: &mut Context<V>,
+) -> AnyElement {
+    let p = theme.palette;
+    let body2 = theme.typography.body2;
+    let answer = |choice: Option<UnsavedFileChoice>| {
+        cx.listener(move |this, _, window, cx| {
+            queue_of(this).answer_unsaved_file(choice, window, cx)
+        })
+    };
+    let discard = Button::new("sftp-dialog-discard", "Discard changes")
+        .color(ButtonColor::Error)
+        .on_click(answer(Some(UnsavedFileChoice::Discard)));
+    let cancel = Button::new("sftp-dialog-cancel", "Cancel").on_click(answer(None));
+    let save = Button::new("sftp-dialog-save", "Save")
+        .contained()
+        .on_click(answer(Some(UnsavedFileChoice::Save)));
+    dialog_paper(theme)
+        .w(relative(1.))
+        .child(dialog_title(title, theme))
+        .child(
+            div().flex().flex_col().px(px(24.)).pb(px(20.)).child(
+                paragraph(
+                    "This file has unsaved changes. Closing it without saving loses those edits.",
+                )
+                .size(body2.size)
+                .line_height(body2.line_height)
+                .color(p.text.secondary),
+            ),
+        )
+        .child(dialog_actions(vec![
+            discard.into_any_element(),
+            // `mr: 'auto'`: the other two keep to the right.
+            div().flex_1().into_any_element(),
+            cancel.into_any_element(),
+            save.into_any_element(),
+        ]))
+        .into_any_element()
+}
+
 /// MUI's small outlined `TextField` with a floating label and helper text.
 fn prompt_field(
     options: &PromptOptions,
@@ -558,6 +686,50 @@ impl DialogHost {
             Some(answer) => Box::pin(answer),
             None => Box::pin(async { ConfirmAnswer::default() }),
         }
+    }
+}
+
+impl DialogHost {
+    fn in_window<R>(
+        host: &Entity<Self>,
+        cx: &mut App,
+        ask: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) -> R,
+    ) -> Option<R> {
+        let window = host.read(cx).window.or_else(|| cx.active_window())?;
+        let host = host.clone();
+        window
+            .update(cx, |_, window, cx| {
+                host.update(cx, |host, cx| ask(host, window, cx))
+            })
+            .ok()
+    }
+
+    /// Ask what to do with an edited file that is about to close; unanswered (the file
+    /// stays) where there is no window to ask in.
+    pub fn choose_unsaved_file(
+        host: &Entity<Self>,
+        name: &str,
+        cx: &mut App,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Option<UnsavedFileChoice>>>> {
+        match Self::in_window(host, cx, |host, window, cx| {
+            host.queue.choose_unsaved_file(name, window, cx)
+        }) {
+            Some(answer) => Box::pin(answer),
+            None => Box::pin(async { None }),
+        }
+    }
+
+    /// Resolves once the host asks nothing.
+    pub fn answered(
+        host: &Entity<Self>,
+        cx: &mut App,
+    ) -> impl Future<Output = ()> + 'static + use<> {
+        host.update(cx, |host, _| host.queue.answered())
+    }
+
+    /// The title of the question the host shows.
+    pub fn title(&self) -> Option<&str> {
+        self.queue.title()
     }
 }
 

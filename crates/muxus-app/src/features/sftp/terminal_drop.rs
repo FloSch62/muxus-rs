@@ -29,10 +29,12 @@ use muxus_ui::icon::icon;
 use muxus_ui::label::{label, paragraph};
 use muxus_ui::theme::{ActiveTheme, Status};
 
+use super::file_transfers::{FileTransfer, terminal_slot};
 use super::services::{SftpServices, TerminalUpload, services};
 use super::terminal_upload::{
     LocalFuture, SETTLE, TerminalUploadEnv, TerminalUploadRequest, start_terminal_upload,
 };
+use super::transfer::TransferStop;
 
 /// What the drop needs to know about the terminal's tab.
 #[derive(Clone, Debug)]
@@ -222,36 +224,61 @@ struct AppUploads {
 
 impl TerminalUploadEnv for AppUploads {
     fn current(&self, conn_id: &str) -> Option<TerminalUpload> {
-        self.cx
-            .update(|cx| services(cx).uploads.read(cx).get(conn_id).cloned())
+        let slot = terminal_slot(conn_id);
+        self.cx.update(|cx| {
+            let transfers = services(cx).transfers.read(cx);
+            transfers.get(&slot).map(|shown| TerminalUpload {
+                id: shown.id,
+                conn_id: conn_id.to_string(),
+                host: shown.host.clone(),
+                transfer: shown.state.clone(),
+                cancel: shown.stop().signal().clone(),
+            })
+        })
     }
 
     fn show(&self, upload: TerminalUpload) {
+        let slot = terminal_slot(&upload.conn_id);
         self.cx.update(|cx| {
-            services(cx).uploads.update(cx, |uploads, cx| {
-                uploads.show(upload);
+            services(cx).transfers.update(cx, |transfers, cx| {
+                // The same upload moved on: its Cancel stays the one on screen.
+                if transfers
+                    .get(&slot)
+                    .is_some_and(|shown| shown.id == upload.id)
+                {
+                    transfers.progress(&slot, upload.id, upload.transfer);
+                } else {
+                    transfers.show(FileTransfer::new(
+                        upload.id,
+                        slot,
+                        upload.host,
+                        upload.transfer,
+                        TransferStop::over(upload.cancel),
+                    ));
+                }
                 cx.notify();
             })
         });
     }
 
     fn clear(&self, conn_id: &str, id: u64) {
+        let slot = terminal_slot(conn_id);
         self.cx.update(|cx| {
-            services(cx).uploads.update(cx, |uploads, cx| {
-                uploads.clear(conn_id, id);
+            services(cx).transfers.update(cx, |transfers, cx| {
+                transfers.clear(&slot, id);
                 cx.notify();
             })
         });
     }
 
     fn clear_after(&self, conn_id: &str, id: u64, delay: Duration) {
-        let conn = conn_id.to_string();
+        let slot = terminal_slot(conn_id);
         self.cx.update(|cx| {
             cx.spawn(async move |cx| {
                 cx.background_executor().timer(delay).await;
                 cx.update(|cx| {
-                    services(cx).uploads.update(cx, |uploads, cx| {
-                        uploads.clear(&conn, id);
+                    services(cx).transfers.update(cx, |transfers, cx| {
+                        transfers.clear(&slot, id);
                         cx.notify();
                     })
                 });
@@ -343,42 +370,6 @@ impl TerminalUploadEnv for AppUploads {
             result
         })
     }
-}
-
-/// The bar for a connection's terminal upload, for the corner of the window
-/// when no file browser shows the connection.
-pub fn terminal_upload_corner(conn_id: &str, cx: &App) -> Option<AnyElement> {
-    // Windows without the backend (the documentation scenes) have no uploads.
-    let uploads = cx.try_global::<SftpServices>()?.uploads.clone();
-    let uploads = uploads.read(cx);
-    if uploads.browsers(conn_id) > 0 {
-        return None;
-    }
-    let upload = uploads.get(conn_id)?.clone();
-    let conn = conn_id.to_string();
-    let mut bar = super::transfer::TransferProgress::new(
-        SharedString::from(format!("terminal-upload-{conn_id}")),
-        upload.transfer.clone(),
-    )
-    .on_cancel(move |_, _, cx| {
-        let conn = conn.clone();
-        services(cx).uploads.update(cx, |uploads, cx| {
-            uploads.cancel(&conn);
-            cx.notify();
-        });
-    });
-    if let Some(host) = &upload.host {
-        bar = bar.host(host.clone());
-    }
-    let paper = cx.theme().palette.background_paper;
-    Some(
-        div()
-            .w(px(320.))
-            .bg(paper)
-            .rounded(px(8.))
-            .child(bar)
-            .into_any_element(),
-    )
 }
 
 #[cfg(test)]

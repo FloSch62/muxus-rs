@@ -11,8 +11,9 @@ use muxus_core::management::{
     GnmiDataType, ManagementResult, ManagementSessionInfo, ManagementStreamMessage, NetconfBase,
 };
 use muxus_core::protocol::{
-    AuthPromptResponse, ExitReason, ManagementClientMessage, ManagementProfile,
-    ManagementServerMessage, NetconfProfile, SshGateway,
+    AuthPromptField, AuthPromptInfo, AuthPromptResponse, ExitReason, HostKeyChallenge,
+    ManagementClientMessage, ManagementProfile, ManagementServerMessage, NetconfProfile,
+    SshGateway, TrustState,
 };
 use muxus_mgmt::dial::DialError;
 use muxus_mgmt::error::code;
@@ -20,7 +21,8 @@ use muxus_mgmt::netconf::BoxedChannel;
 use muxus_mgmt::netconf::framing::{NetconfDecoder, encode_chunked, encode_end_of_message};
 use muxus_mgmt::proto::gnmi;
 use muxus_mgmt::session::{
-    BoxFuture, BoxedStream, ManagementEnv, ManagementSession, SessionIo, SshLease, TrustedIdentity,
+    BoxFuture, BoxedStream, ManagementEnv, ManagementSession, SessionIo, SshLease, SubsystemError,
+    TrustedIdentity,
 };
 use prost::Message;
 use serde_json::json;
@@ -38,6 +40,9 @@ struct TestEnv {
     linked: Mutex<Option<String>>,
     /// The saved hosts whose linked entry a login asked for.
     linked_asked: Mutex<Vec<String>>,
+    /// The SSH gateway shows its host key and asks for its password, and for the vault's,
+    /// before it turns the login down.
+    gateway_asks: bool,
 }
 
 impl ManagementEnv for TestEnv {
@@ -71,10 +76,23 @@ impl ManagementEnv for TestEnv {
                 .unwrap(),
             );
         }
+        if profile_id == "saved-behind-a-gateway" {
+            return Some(
+                serde_json::from_value(json!({
+                    "kind": "gnmi", "host": "10.0.0.1", "tls": "plaintext",
+                    "profileId": "saved-behind-a-gateway", "sshGateway": {"target": "bastion"},
+                }))
+                .unwrap(),
+            );
+        }
         (profile_id == "saved").then(|| {
             serde_json::from_value(json!({"kind": "netconf", "host": "r1", "profileId": "saved"}))
                 .unwrap()
         })
+    }
+
+    fn saved_host_name(&self, profile_id: &str) -> Option<String> {
+        (profile_id == "saved-behind-a-gateway").then(|| "leaf-1".to_owned())
     }
 
     fn linked_password<'a>(
@@ -109,10 +127,36 @@ impl ManagementEnv for TestEnv {
 
     fn connect_ssh_gateway<'a>(
         &'a self,
-        _gateway: &'a SshGateway,
-        _io: SessionIo,
+        gateway: &'a SshGateway,
+        io: SessionIo,
     ) -> BoxFuture<'a, Result<Arc<dyn SshLease>, String>> {
-        Box::pin(async { Err("Permission denied (publickey).".to_owned()) })
+        Box::pin(async move {
+            if !self.gateway_asks {
+                return Err("Permission denied (publickey).".to_owned());
+            }
+            io.host_key(HostKeyChallenge {
+                host: gateway.target.clone(),
+                port: 22,
+                key_type: "ssh-ed25519".into(),
+                fingerprint: "SHA256:gateway".into(),
+                state: TrustState::New,
+                previous: None,
+                hop: None,
+                destination: None,
+            })
+            .await?;
+            let password = |host: Option<&str>| AuthPromptInfo {
+                host: host.map(str::to_owned),
+                prompts: vec![AuthPromptField {
+                    prompt: "Password".into(),
+                    echo: false,
+                }],
+                ..AuthPromptInfo::default()
+            };
+            io.prompt(password(Some(&gateway.target))).await?;
+            io.prompt(password(None)).await?;
+            Err("Permission denied (password).".to_owned())
+        })
     }
 }
 
@@ -614,15 +658,19 @@ impl SshLease for FakeLease {
         Box::pin(async { Err(DialError::from_channel_open("Connection refused", false)) })
     }
 
-    fn open_subsystem<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<BoxedChannel, String>> {
+    fn open_subsystem<'a>(
+        &'a self,
+        name: &'a str,
+    ) -> BoxFuture<'a, Result<BoxedChannel, SubsystemError>> {
         Box::pin(async move {
             assert_eq!(name, "netconf");
+            // A server without the subsystem answers the request with a failure.
             let channel = self
                 .channel
                 .lock()
                 .unwrap()
                 .take()
-                .ok_or("subsystem request failed")?;
+                .ok_or(SubsystemError::Refused)?;
             Ok(Box::new(channel) as BoxedChannel)
         })
     }
@@ -775,6 +823,60 @@ async fn explains_a_server_without_a_netconf_subsystem() {
             .unwrap()
             .starts_with("The SSH server has no NETCONF subsystem.")
     );
+}
+
+#[tokio::test]
+async fn a_gateways_questions_name_the_device_they_lead_to() {
+    // A host that is not saved goes by its address, a saved one by what the sidebar calls it.
+    for (profile, destination) in [
+        (
+            json!({"kind": "gnmi", "host": "10.0.0.1", "sshGateway": {"target": "bastion"}}),
+            "10.0.0.1",
+        ),
+        (
+            json!({"kind": "gnmi", "host": "stale", "profileId": "saved-behind-a-gateway"}),
+            "leaf-1",
+        ),
+    ] {
+        let session = Session::start(Arc::new(TestEnv {
+            gateway_asks: true,
+            ..TestEnv::default()
+        }));
+        session
+            .send(json!({"op": "connect", "profile": profile}))
+            .await;
+        let ManagementServerMessage::HostKey(challenge) = session.next().await else {
+            panic!("expected the gateway's host key");
+        };
+        assert_eq!(challenge.host, "bastion");
+        assert_eq!(challenge.destination.as_deref(), Some(destination));
+        session
+            .send(json!({"op": "host-key-response", "accept": true}))
+            .await;
+        let ManagementServerMessage::AuthPrompt(prompt) = session.next().await else {
+            panic!("expected the gateway's password prompt");
+        };
+        assert_eq!(prompt.host.as_deref(), Some("bastion"));
+        assert_eq!(prompt.destination.as_deref(), Some(destination));
+        session
+            .send(json!({"op": "auth-response", "answers": ["pw"]}))
+            .await;
+        // A question without a host, such as the vault's, is not the gateway's.
+        let ManagementServerMessage::AuthPrompt(prompt) = session.next().await else {
+            panic!("expected the second prompt");
+        };
+        assert_eq!(prompt.destination, None);
+        session
+            .send(json!({"op": "auth-response", "answers": ["pw"]}))
+            .await;
+        assert_eq!(
+            session.next().await,
+            ManagementServerMessage::Exit {
+                message: Some("Permission denied (password).".into()),
+                reason: ExitReason::Failed,
+            }
+        );
+    }
 }
 
 #[tokio::test]

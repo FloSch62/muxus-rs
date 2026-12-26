@@ -16,9 +16,6 @@ use muxus_ui::widgets::{Button, ButtonColor, Checkbox, Dialog, DialogWidth};
 pub enum ConfirmAction {
     CloseTabs(Vec<String>),
     ClosePane(String),
-    /// Close after unsaved files were confirmed lost.
-    DiscardAndCloseTabs(Vec<String>),
-    DiscardAndClosePane(String),
     /// Replace every remote connection.
     ForceReconnectAll,
     /// Replace one tab's connection.

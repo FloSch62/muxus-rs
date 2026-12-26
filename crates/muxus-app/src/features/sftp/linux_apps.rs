@@ -342,6 +342,16 @@ pub fn file_url(path: &str) -> String {
     url
 }
 
+/// Whether `text` has a character a shell acts on, which a file name may contain.
+fn shell_active(text: &str) -> bool {
+    text.chars().any(|c| {
+        matches!(
+            c,
+            '`' | '$' | '\\' | '"' | '\'' | ';' | '&' | '|' | '<' | '>' | '(' | ')'
+        ) || c.is_control()
+    })
+}
+
 /// The argument vector that opens `target` with `application`, following the
 /// Exec field codes. Programs that take no file argument get it appended, as
 /// an explicit "Open with" asks them to open this file.
@@ -389,10 +399,18 @@ pub fn expand_exec(application: &DesktopApplication, target: &str) -> Option<Vec
             match code {
                 '%' => value.push('%'),
                 'f' | 'F' => {
+                    // The spec forbids field codes inside an argument; such an argument
+                    // may be `sh -c "… %f"`.
+                    if shell_active(target) {
+                        return None;
+                    }
                     value.push_str(target);
                     target_used = true;
                 }
                 'u' | 'U' => {
+                    if shell_active(&uri) {
+                        return None;
+                    }
                     value.push_str(&uri);
                     target_used = true;
                 }
@@ -1419,6 +1437,26 @@ mod tests {
                 "@@",
             ]))
         );
+    }
+
+    #[test]
+    fn never_puts_a_name_a_shell_would_act_on_inside_a_longer_argument() {
+        let target = "/home/u/Downloads/.muxus-open/open-AbC123/notes$(id).txt";
+        let expand = |exec: &str| {
+            expand_exec(
+                &DesktopApplication {
+                    exec: exec.into(),
+                    name: "Vi".into(),
+                    file: "/apps/vi.desktop".into(),
+                    ..DesktopApplication::default()
+                },
+                target,
+            )
+        };
+        assert_eq!(expand(r#"sh -c "xterm -e vi %f""#), None);
+        assert_eq!(expand("viewer --url=%u"), None);
+        // As an argument of its own the name reaches the program untouched.
+        assert_eq!(expand("vi %f"), Some(strings(&["vi", target])));
     }
 
     #[test]

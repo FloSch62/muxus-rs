@@ -10,9 +10,15 @@
 //! ```
 //!
 //! - `MUXUS_THEME=light|dark|os` (default light)
-//! - `MUXUS_SETTINGS_SECTION=<id>` (`appearance`, `terminal`, `local-shells`, …)
-//! - `MUXUS_SETTINGS_SCROLL=<px>` scrolls the section down that far
-//! - `MUXUS_SETTINGS_SHORTCUTS=1` opens the keyboard shortcuts editor
+//! - `MUXUS_SETTINGS_THEMES=<light>,<dark>` picks the window themes (`linen,nord`)
+//! - `MUXUS_SETTINGS_SCHEMES=theme` lets the terminal colors follow the window themes, as
+//!   the capture script does for its Appearance and Display pictures
+//! - `MUXUS_SETTINGS_SECTION=<id>` (`appearance`, `tabs`, `sidebar`, `keyboard`, `terminal`,
+//!   `input`, `highlighting`, `local-shells`, `ssh`, `rex`, `passwords`, `logging`, `data`,
+//!   `about`)
+//! - `MUXUS_SETTINGS_SCROLL=<px>` scrolls the section down that far (X11 forwarding is a
+//!   group of the SSH section)
+//! - `MUXUS_SETTINGS_SHORTCUTS=1` opens the shortcut sheet over the window
 //! - `MUXUS_SETTINGS_PASSWORD_MANAGERS=1` connects a few password managers (a KeePass
 //!   database among them); `=connect` also opens the connect dialog, `=edit` the edit
 //!   dialog of the database and `=unlock` its unlock dialog
@@ -33,6 +39,7 @@ use muxus_core::api::{
 };
 use muxus_session::{Backend, BackendOptions};
 use muxus_store::prefs::PrefsState;
+use muxus_store::prefs::appearance::{DarkTheme, LightTheme};
 use muxus_store::prefs::state::{FolderStyle, ThemeMode};
 use muxus_ui::gpui_kit::{point, px};
 use muxus_ui::theme::Mode;
@@ -69,7 +76,17 @@ fn screenshot_prefs(prefs: &mut PrefsState, mode: ThemeMode) {
     prefs.line_height = 1.1;
     prefs.light_terminal_scheme = "github-light".into();
     prefs.dark_terminal_scheme = "vscode-dark".into();
-    prefs.sidebar_width = 250.;
+    if std::env::var("MUXUS_SETTINGS_SCHEMES").is_ok_and(|value| value == "theme") {
+        prefs.light_terminal_scheme.clear();
+        prefs.dark_terminal_scheme.clear();
+    }
+    if let Ok(themes) = std::env::var("MUXUS_SETTINGS_THEMES")
+        && let Some((light, dark)) = themes.split_once(',')
+    {
+        prefs.light_theme = LightTheme::parse(light).unwrap_or_default();
+        prefs.dark_theme = DarkTheme::parse(dark).unwrap_or_default();
+    }
+    prefs.sidebar_width = 286.;
     prefs.command_buttons = Vec::new();
     prefs.keyword_highlights = vec![
         rule("r1", "ERROR", "#ffffff", "#dc2626", true, true),
@@ -94,7 +111,7 @@ fn screenshot_prefs(prefs: &mut PrefsState, mode: ThemeMode) {
 }
 
 /// The demo hosts of `hack/demo-env.mjs`: seven OpenSSH hosts, four saved
-/// hosts and three tunnels (the Backup & data summary counts them).
+/// hosts and three tunnels (the Backup & import summary counts them).
 const DEMO_SSH_CONFIG: &str = "\
 Host bastion
   HostName bastion.example.net

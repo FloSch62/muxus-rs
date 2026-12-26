@@ -6,14 +6,48 @@
 use std::rc::Rc;
 
 use muxus_store::prefs::PrefsState;
-use muxus_ui::gpui_kit::{AnyElement, Context, IntoElement, SharedString, Window};
+use muxus_ui::gpui_kit::{AnyElement, App, Context, IntoElement, SharedString, Window};
 use muxus_ui::theme::Theme;
-use muxus_ui::widgets::Switch;
+use muxus_ui::widgets::{Slider, SliderRange, Switch};
 
 use super::kit::{Row, row, row_select, select_value};
 use super::window::{MenuEntry, SettingsWindow};
 
 impl SettingsWindow {
+    /// A chord label for a command under the current bindings.
+    pub fn chord(&self, command: &str, cx: &App) -> Option<String> {
+        let overrides = super::appearance::keybinding_overrides(self.prefs(cx));
+        crate::keymap::hints::chord_label(command, &overrides)
+    }
+
+    /// A toggle group's choice written into the preferences.
+    pub fn pref_toggle(&self, set: fn(&mut PrefsState, usize)) -> super::kit::IndexHandler {
+        let prefs = self.prefs.clone();
+        Rc::new(move |index, _, cx| {
+            prefs.update(cx, |model, cx| model.update(cx, |p| set(p, index)));
+        })
+    }
+
+    /// `RowSlider`: a small 180px slider bound to a preference.
+    pub fn pref_slider(
+        &mut self,
+        key: &'static str,
+        value: f64,
+        range: SliderRange,
+        disabled: bool,
+        set: fn(&mut PrefsState, f64),
+    ) -> AnyElement {
+        let prefs = self.prefs.clone();
+        Slider::new(SharedString::from(format!("slider-{key}")), value, range)
+            .small()
+            .width(180.)
+            .disabled(disabled)
+            .on_change(move |value, _, cx| {
+                prefs.update(cx, |model, cx| model.update(cx, |p| set(p, value)));
+            })
+            .into_any_element()
+    }
+
     /// A small switch bound to a boolean preference.
     pub fn pref_switch(
         &self,

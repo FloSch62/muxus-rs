@@ -434,10 +434,13 @@ fn continues_an_interrupted_download_on_the_next_connection(cx: &mut TestAppCont
     wait_until(cx, Duration::from_secs(20), "the failure", |_| {
         !notes.borrow().is_empty()
     });
+    // The transfer holds on to its connection and says so when that is lost; the failed
+    // read can be the first to tell.
+    let note = notes.borrow()[0].clone();
     assert!(
-        notes.borrow()[0].starts_with("Could not download image.bin: "),
-        "{:?}",
-        notes.borrow()
+        note == "Download stopped: connection lost"
+            || note.starts_with("Could not download image.bin: "),
+        "{note:?}"
     );
     let received = kept(cx).expect("what the download received is kept");
     assert!(
@@ -472,8 +475,7 @@ fn continues_an_interrupted_download_on_the_next_connection(cx: &mut TestAppCont
     assert_eq!(kept(cx), None);
 }
 
-/// A transfer stops with a word about the lost connection when its session loses it, and
-/// without one when Cancel or the closing browser stops it.
+/// A transfer stops with a word about the lost connection when its session loses it.
 #[gpui::test]
 fn says_why_a_download_stopped(cx: &mut TestAppContext) {
     use muxus_app::features::sftp::download::DownloadTarget;
@@ -527,7 +529,7 @@ fn says_why_a_download_stopped(cx: &mut TestAppContext) {
     assert_eq!(*notes.borrow(), ["Download stopped: connection lost"]);
     assert!(
         window
-            .update(cx, |panel, _, _| panel.transfer_state().is_none())
+            .update(cx, |panel, _, cx| panel.transfer_state(cx).is_none())
             .unwrap()
     );
     assert!(kept(cx));

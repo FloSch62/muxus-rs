@@ -804,7 +804,7 @@ pub fn logging_fields<V: Form>(
             value.enabled,
             disabled,
             "Log terminal sessions",
-            "Store timestamped raw activity and a searchable normalized transcript.",
+            "Store timestamped raw activity and a searchable text copy.",
             |d| d.enabled = !d.enabled,
         ))
         .child(switch_row(
@@ -858,7 +858,7 @@ pub fn logging_fields<V: Form>(
         row(1.5)
             .child(
                 FormField::input(SharedString::from(format!("{prefix}-part-field")), &part)
-                    .label("Rotate part at")
+                    .label("Start a new part at")
                     .disabled(disabled || !value.enabled)
                     .end(text("MiB", body1(), p.text.secondary).no_truncate())
                     .width(190.),

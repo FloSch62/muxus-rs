@@ -15,6 +15,7 @@ use muxus_ui::gpui_kit::base::input::{
 };
 use muxus_ui::gpui_kit::{App, Entity, HighlightStyle, Task, UnderlineStyle, Window, px};
 use muxus_ui::syntax::MonacoColors;
+use muxus_ui::theme::{AppTheme, ThemeId};
 
 use super::json::json_problems;
 use super::links::{DetectedLink, detect_links, link_at};
@@ -78,6 +79,8 @@ pub struct DocumentFeatures {
     selection: Option<Range<usize>>,
     /// The problems, in the order F8 visits them.
     markers: Vec<Marker>,
+    /// The problems a language server found (srpls), kept until it says otherwise.
+    external: Vec<Marker>,
     /// F8's place among the markers, and its widget while open.
     navigation: MarkerNavigation,
     widget: Option<ProblemWidget>,
@@ -87,7 +90,8 @@ pub struct DocumentFeatures {
     /// Moves with every look at a changed text.
     revision: u64,
     line_starts: Vec<usize>,
-    dark: bool,
+    /// The window theme the highlights were last colored for.
+    theme: Option<ThemeId>,
 }
 
 fn line_starts(text: &str) -> Vec<usize> {
@@ -117,13 +121,14 @@ impl DocumentFeatures {
             occurrences: Occurrences::default(),
             selection: None,
             markers: Vec::new(),
+            external: Vec::new(),
             navigation: MarkerNavigation::default(),
             widget: None,
             probe,
             analyzed_version: 0,
             revision: 0,
             line_starts: vec![0],
-            dark: false,
+            theme: None,
         }
     }
 
@@ -143,7 +148,7 @@ impl DocumentFeatures {
         &mut self,
         editor: &Entity<EditorState>,
         language: &str,
-        dark: bool,
+        app: &'static AppTheme,
         cx: &mut App,
     ) {
         let rope = editor.read(cx).text().clone();
@@ -194,6 +199,12 @@ impl DocumentFeatures {
             }
         };
         self.analyzed_version = self.probe.borrow().version();
+        markers.extend(
+            self.external
+                .iter()
+                .filter(|marker| marker.range.end <= text.len())
+                .cloned(),
+        );
         sort_markers(&mut markers);
         if markers != self.markers {
             self.navigation.reset();
@@ -244,19 +255,24 @@ impl DocumentFeatures {
             cx.notify();
         });
         self.selection = None;
-        self.cursor_moved(editor, dark, cx);
+        self.cursor_moved(editor, app, cx);
     }
 
     /// The cursor or selection moved: highlight what it is on. Whether anything changed.
-    pub fn cursor_moved(&mut self, editor: &Entity<EditorState>, dark: bool, cx: &mut App) -> bool {
+    pub fn cursor_moved(
+        &mut self,
+        editor: &Entity<EditorState>,
+        app: &'static AppTheme,
+        cx: &mut App,
+    ) -> bool {
         let state = editor.read(cx);
         let selection = state.selected_range();
         self.navigation.follow_cursor(&self.markers, state.cursor());
-        if self.selection.as_ref() == Some(&selection) && self.dark == dark {
+        if self.selection.as_ref() == Some(&selection) && self.theme == Some(app.id) {
             return false;
         }
         self.selection = Some(selection.clone());
-        self.dark = dark;
+        self.theme = Some(app.id);
         let found = if state.text().len() <= MAX_SEARCHED_BYTES {
             occurrences(&state.text().to_string(), selection)
         } else {
@@ -265,7 +281,7 @@ impl DocumentFeatures {
         if found == self.occurrences && self.occurrence_decorations.is_some() {
             return false;
         }
-        let colors = MonacoColors::new(dark);
+        let colors = MonacoColors::for_theme(app);
         let fill = |range: &Range<usize>, color| {
             RangeDecoration::new(range.clone())
                 .with_style(RangeDecorationStyle::Fill)
@@ -292,6 +308,11 @@ impl DocumentFeatures {
             }
         }
         true
+    }
+
+    /// The problems a language server found; they show with the next look at the text.
+    pub fn set_external(&mut self, markers: Vec<Marker>) {
+        self.external = markers;
     }
 
     /// The problem count for the status bar: (errors, warnings).
@@ -344,9 +365,14 @@ impl DocumentFeatures {
     }
 
     /// What the overview ruler and the line box draw for the editor's state now.
-    pub fn overlay_data(&self, editor: &Entity<EditorState>, dark: bool, cx: &App) -> OverlayData {
+    pub fn overlay_data(
+        &self,
+        editor: &Entity<EditorState>,
+        app: &'static AppTheme,
+        cx: &App,
+    ) -> OverlayData {
         let state = editor.read(cx);
-        let colors = MonacoColors::new(dark);
+        let colors = MonacoColors::for_theme(app);
         let mut marks: Vec<Mark> = self
             .occurrences
             .words

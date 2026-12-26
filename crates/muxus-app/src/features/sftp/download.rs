@@ -1,23 +1,27 @@
-//! Saving several downloaded files at once, and folders with everything in them (port of
+//! Saving downloaded files, several at once, and folders with everything in them (port of
 //! `client/src/sftp-download.ts` and the download half of `client/src/api/transfers.ts`). One
-//! file asks where to save it; several files, or any folder, ask for a folder once and
-//! everything is written into it, without replacing anything there: a name already taken gets
-//! a number, as browsers number repeated downloads.
+//! file asks where to save it before its first byte is asked for; several files, or any
+//! folder, ask for a folder once and everything is written into it, without replacing anything
+//! there: a name already taken gets a number, as browsers number repeated downloads.
 //!
-//! A download that stops early keeps what it received, so that downloading the file again
-//! asks only for the rest.
+//! The bytes go to disk as they arrive. A download that stops early keeps what it received,
+//! up to a limit, so that downloading the file again asks only for the rest.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::fs::OpenOptions;
 use std::future::Future;
-use std::io::{self, Write};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use muxus_core::api::{SftpEntry, SftpEntryType, SftpListResponse};
 use muxus_session::routes::sftp::SftpDownloadStream;
 use muxus_session::{ApiError, ApiResult};
+use muxus_ssh::sftp::transfer_queue::{
+    Job, MeterProgress, Places, ReadAhead, TransferMeter, each_in_turn, goes_beside_others,
+    no_answer,
+};
 use muxus_ssh::sftp::upload::{TransferPhase, join_remote_path};
 use muxus_ssh::sftp::{ByteProgress, DownloadRange, ProgressMeter};
 
@@ -60,28 +64,30 @@ pub fn numbered_file_name(name: &str, copy: usize) -> String {
     }
 }
 
-/// Write `bytes` into `folder` without replacing anything there: a taken name (a file or a
-/// folder) gets a number. Returns the name written.
-pub fn save_into_folder(folder: &Path, name: &str, bytes: &[u8]) -> io::Result<String> {
+/// Create an empty file in `folder` without replacing anything there: a taken name (a file or
+/// a folder) gets a number, as browsers number repeated downloads (`newFileIn`). Returns the
+/// file created.
+pub fn new_file_in(folder: &Path, name: &str) -> io::Result<PathBuf> {
     let base = local_file_name(name);
     refuse_reserved_name(&base)?;
     for copy in 0.. {
-        let candidate = numbered_file_name(&base, copy);
-        let path = folder.join(&candidate);
-        let mut file = match OpenOptions::new().write(true).create_new(true).open(&path) {
-            Ok(file) => file,
+        let path = folder.join(numbered_file_name(&base, copy));
+        match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(_) => return Ok(path),
             // Windows answers "access denied", not "already exists", for a name a folder holds.
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists || path.exists() => continue,
             Err(error) => return Err(error),
-        };
-        if let Err(error) = file.write_all(bytes).and_then(|()| file.sync_all()) {
-            drop(file);
-            let _ = std::fs::remove_file(&path);
-            return Err(error);
         }
-        return Ok(candidate);
     }
     unreachable!("a free name is always found")
+}
+
+/// Removes the empty file that was created for a download that then failed. One that holds
+/// data is another's by now, and stays.
+pub fn remove_if_empty(file: &Path) {
+    if std::fs::metadata(file).is_ok_and(|placeholder| placeholder.len() == 0) {
+        let _ = std::fs::remove_file(file);
+    }
 }
 
 /// What a skipped item's reason says of a name the local folder does not take.
@@ -144,7 +150,8 @@ pub fn create_folder_in(parent: &Path, name: &str) -> io::Result<PathBuf> {
 
 // --- continuing interrupted downloads ----------------------------------------------------
 
-/// What downloads that stopped early may keep in memory, in all.
+/// What downloads that stopped early may keep in memory, in all; a download written to disk
+/// keeps nothing of itself once it is past this.
 pub const MAX_INTERRUPTED_DOWNLOAD_BYTES: usize = 256 * 1024 * 1024;
 
 /// What a download that stopped early received, and the version of the file it came from.
@@ -253,6 +260,11 @@ impl DownloadResume {
         })
     }
 
+    /// How much of a download is worth keeping in memory for its next attempt.
+    fn limit(&self) -> u64 {
+        self.store.borrow().limit as u64
+    }
+
     /// Everything an attempt has when it stops early (`onInterrupted`).
     pub fn interrupted(&mut self, partial: PartialDownload) {
         self.etag = Some(partial.etag);
@@ -327,26 +339,58 @@ impl DownloadStream for SftpDownloadStream {
     }
 }
 
+/// Where the bytes of a download go as they arrive (the `WritableStream` of the TypeScript
+/// client). The download waits for each write, so a slow disk slows the reading down.
+pub trait DownloadSink {
+    fn write(&mut self, bytes: Vec<u8>) -> impl Future<Output = ApiResult<()>>;
+
+    /// Every byte has arrived: closes the destination, which can still take time.
+    fn finish(&mut self) -> impl Future<Output = ApiResult<()>>;
+}
+
+/// The destination of a download that stays in memory.
+enum Memory {}
+
+impl DownloadSink for Memory {
+    async fn write(&mut self, _bytes: Vec<u8>) -> ApiResult<()> {
+        match *self {}
+    }
+
+    async fn finish(&mut self) -> ApiResult<()> {
+        match *self {}
+    }
+}
+
 enum Step {
     Chunk(Option<ApiResult<Vec<u8>>>),
     Stopped,
 }
 
-/// Stream a download while retaining byte-level progress (`downloadBlobWithProgress`). What
-/// `resume` holds of an interrupted download is asked to be continued; the server sends the
-/// rest, or the whole file once it changed. `on_head` sees the answer before its first byte.
-/// Stopped early, the bytes received stay with `resume`.
-pub async fn download_with_progress<S: DownloadStream>(
+/// What a download tells while it runs.
+pub struct DownloadEvents<'e, S> {
+    /// Sees the answer before its first byte.
+    pub on_head: &'e mut dyn FnMut(&S),
+    pub on_progress: &'e mut dyn FnMut(ByteProgress),
+    /// All bytes have arrived. Closing the destination can still take time.
+    pub on_finalizing: &'e mut dyn FnMut(),
+}
+
+/// `downloadWithProgress`: what `resume` holds of an interrupted download is asked to be
+/// continued; the server sends the rest, or the whole file once it changed. Without a `sink`
+/// the bytes stay with `resume` and are the download; with one, they go there as they arrive,
+/// what was kept first, and `resume` holds them only as long as they are worth keeping.
+/// Resolves to the size of the whole file.
+async fn receive<S: DownloadStream, K: DownloadSink>(
     open: impl AsyncFnOnce(Option<DownloadRange>) -> ApiResult<S>,
     resume: &mut DownloadResume,
     stop: &TransferStop,
-    on_head: impl FnOnce(&S),
-    on_progress: &mut dyn FnMut(ByteProgress),
-) -> ApiResult<Vec<u8>> {
+    events: DownloadEvents<'_, S>,
+    mut sink: Option<&mut K>,
+) -> ApiResult<u64> {
     stop.check()?;
     let range = resume.range();
     let mut stream = open(range.clone()).await?;
-    on_head(&stream);
+    (events.on_head)(&stream);
     let continued = range.is_some_and(|range| stream.start() > 0 && stream.start() == range.start);
     if continued {
         resume.etag = stream.etag();
@@ -361,8 +405,17 @@ pub async fn download_with_progress<S: DownloadStream>(
     let total = stream.size();
     let mut meter = ProgressMeter::starting_at(offset);
     if let Some(progress) = meter.report(offset, total, true) {
-        on_progress(progress);
+        (events.on_progress)(progress);
     }
+    stop.check()?;
+    // Only a prefix that can be continued needs to survive a failed read.
+    let mut kept = sink.is_none() || resume.etag.is_some();
+    if let Some(sink) = sink.as_deref_mut()
+        && offset > 0
+    {
+        sink.write(resume.received.clone()).await?;
+    }
+    let mut loaded = offset;
     loop {
         let step =
             futures_lite::future::or(async { Step::Chunk(stream.next_chunk().await) }, async {
@@ -370,25 +423,88 @@ pub async fn download_with_progress<S: DownloadStream>(
                 Step::Stopped
             })
             .await;
-        match step {
-            Step::Chunk(Some(Ok(chunk))) => {
-                resume.received.extend_from_slice(&chunk);
-                let loaded = resume.received.len() as u64;
-                if let Some(progress) = meter.report(loaded, total, false) {
-                    on_progress(progress);
-                }
-            }
+        let chunk = match step {
+            Step::Chunk(Some(Ok(chunk))) => chunk,
             Step::Chunk(Some(Err(error))) => return Err(error),
             Step::Chunk(None) => break,
-            Step::Stopped => return stop.check().map(|()| Vec::new()),
+            Step::Stopped => return stop.check().map(|()| loaded),
+        };
+        loaded += chunk.len() as u64;
+        match sink.as_deref_mut() {
+            None => {
+                resume.received.extend_from_slice(&chunk);
+                if let Some(progress) = meter.report(loaded, total, false) {
+                    (events.on_progress)(progress);
+                }
+            }
+            Some(sink) => {
+                // Dropped as soon as it would be too big to keep.
+                if kept && loaded > resume.limit() {
+                    kept = false;
+                    resume.forget();
+                }
+                if kept {
+                    resume.received.extend_from_slice(&chunk);
+                }
+                if let Some(progress) = meter.report(loaded, total, false) {
+                    (events.on_progress)(progress);
+                }
+                sink.write(chunk).await?;
+            }
         }
     }
-    let bytes = resume.complete();
-    let loaded = bytes.len() as u64;
-    if let Some(progress) = meter.report(loaded, total.or(Some(loaded)), true) {
-        on_progress(progress);
+    if total.is_some_and(|total| loaded != total) {
+        return Err(ApiError::internal(
+            "The download stopped before it finished",
+        ));
     }
-    Ok(bytes)
+    let Some(sink) = sink else {
+        if let Some(progress) = meter.report(loaded, total.or(Some(loaded)), true) {
+            (events.on_progress)(progress);
+        }
+        return Ok(loaded);
+    };
+    // Nothing of a file that arrived in full is left to continue, whatever closing it does.
+    resume.forget();
+    if let Some(progress) = meter.report(loaded, total.or(Some(loaded)), true) {
+        (events.on_progress)(progress);
+    }
+    (events.on_finalizing)();
+    stop.check()?;
+    sink.finish().await?;
+    Ok(loaded)
+}
+
+/// Stream a download into memory while retaining byte-level progress
+/// (`downloadBlobWithProgress`): what previews and the editor need. `on_head` sees the answer
+/// before its first byte. Stopped early, the bytes received stay with `resume`.
+pub async fn download_with_progress<S: DownloadStream>(
+    open: impl AsyncFnOnce(Option<DownloadRange>) -> ApiResult<S>,
+    resume: &mut DownloadResume,
+    stop: &TransferStop,
+    mut on_head: impl FnMut(&S),
+    on_progress: &mut dyn FnMut(ByteProgress),
+) -> ApiResult<Vec<u8>> {
+    let events = DownloadEvents {
+        on_head: &mut on_head,
+        on_progress,
+        on_finalizing: &mut || {},
+    };
+    receive(open, resume, stop, events, None::<&mut Memory>).await?;
+    Ok(resume.complete())
+}
+
+/// Stream a download to `sink` (`downloadToStreamWithProgress`), which is asked to finish only
+/// once every byte has arrived. Resolves to the size of the file. Stopped early, what was
+/// received stays with `resume` while it is within [`MAX_INTERRUPTED_DOWNLOAD_BYTES`].
+pub async fn download_to_sink_with_progress<S: DownloadStream, K: DownloadSink>(
+    open: impl AsyncFnOnce(Option<DownloadRange>) -> ApiResult<S>,
+    sink: &mut K,
+    resume: &mut DownloadResume,
+    stop: &TransferStop,
+    events: DownloadEvents<'_, S>,
+) -> ApiResult<u64> {
+    receive(open, resume, stop, events, Some(sink)).await
 }
 
 // --- folders -----------------------------------------------------------------------------
@@ -429,15 +545,18 @@ pub struct DownloadTarget {
 pub trait DownloadDeps {
     fn list(&self, conn_id: &str, path: &str) -> impl Future<Output = ApiResult<SftpListResponse>>;
 
-    /// One whole file. What `resume` holds of an interrupted download of it is continued, and
-    /// what this one receives stays with `resume` if it stops early.
+    /// One whole file, streamed into `output`, which exists and is empty: the bytes reach it
+    /// only once all of them have arrived (`saveRemoteFile`). What `resume` holds of an
+    /// interrupted download of the file is continued, and what this one receives stays with
+    /// `resume` if it stops early. Resolves to the size of the file.
     fn download(
         &self,
         conn_id: &str,
         path: &str,
+        output: &Path,
         resume: &mut DownloadResume,
-        on_progress: &mut dyn FnMut(ByteProgress),
-    ) -> impl Future<Output = ApiResult<Vec<u8>>>;
+        progress: FileProgress<'_>,
+    ) -> impl Future<Output = ApiResult<u64>>;
 
     /// Asks the user; `true` starts the download.
     fn confirm(&self, question: DownloadQuestion) -> impl Future<Output = bool>;
@@ -451,22 +570,32 @@ pub trait DownloadDeps {
         std::future::ready(create_folder_in(parent, name))
     }
 
-    /// [`save_into_folder`].
-    fn save(
-        &self,
-        folder: &Path,
-        name: &str,
-        bytes: Vec<u8>,
-    ) -> impl Future<Output = io::Result<String>> {
-        std::future::ready(save_into_folder(folder, name, &bytes))
+    /// [`new_file_in`].
+    fn new_file(&self, folder: &Path, name: &str) -> impl Future<Output = io::Result<PathBuf>> {
+        std::future::ready(new_file_in(folder, name))
+    }
+
+    /// [`remove_if_empty`].
+    fn remove_if_empty(&self, file: &Path) -> impl Future<Output = ()> {
+        remove_if_empty(file);
+        std::future::ready(())
     }
 }
 
+/// What the download of one file of several tells.
+pub struct FileProgress<'p> {
+    pub on_progress: &'p mut dyn FnMut(ByteProgress),
+    /// All bytes have arrived. Closing the file can still take time.
+    pub on_finalizing: &'p mut dyn FnMut(),
+}
+
+#[derive(Clone)]
 struct RemoteItem {
     path: String,
     /// Path below the destination, with `/` separators.
     relative_path: String,
-    size: u64,
+    /// Absent where the server did not tell.
+    size: Option<u64>,
 }
 
 fn plural(count: usize, one: &str) -> String {
@@ -529,8 +658,23 @@ fn local_failure(
 pub struct DownloadOptions<'a, D: DownloadDeps> {
     pub stop: &'a TransferStop,
     pub interrupted: &'a SharedInterruptedDownloads,
+    /// The places its requests share with the other transfers: [`Places::shared`] in the app.
+    pub places: Places,
     pub on_progress: &'a mut dyn FnMut(&TransferProgressState),
     pub deps: &'a D,
+}
+
+/// The one progress state of a download, which the files under way at once all report into.
+struct Shown<'p> {
+    last: TransferProgressState,
+    on_progress: &'p mut dyn FnMut(&TransferProgressState),
+}
+
+impl Shown<'_> {
+    fn report(&mut self, patch: impl FnOnce(&mut TransferProgressState)) {
+        patch(&mut self.last);
+        (self.on_progress)(&self.last);
+    }
 }
 
 /// Download files, and folders with everything below them, into `destination`. Folders are
@@ -546,29 +690,37 @@ pub async fn download_from_remote<D: DownloadDeps>(
     options: DownloadOptions<'_, D>,
 ) -> ApiResult<Option<DownloadResult>> {
     let stop = options.stop;
-    let mut result = DownloadResult::default();
     let run = Download {
         conn_id,
         destination,
         stop,
         interrupted: options.interrupted,
-        on_progress: options.on_progress,
-        deps: options.deps,
-        last: TransferProgressState {
-            direction: TransferDirection::Download,
-            name: targets.first().map_or_else(
-                || "Download".to_string(),
-                |target| target.entry.name.clone(),
-            ),
-            loaded: 0,
-            total: None,
-            bytes_per_second: 0.,
-            phase: TransferPhase::Preparing,
-            file_index: Some(0),
-            file_count: Some(0),
+        job: Job {
+            cancel: Some(stop.signal().clone()),
+            places: options.places,
         },
+        deps: options.deps,
+        shown: RefCell::new(Shown {
+            last: TransferProgressState {
+                direction: TransferDirection::Download,
+                name: targets.first().map_or_else(
+                    || "Download".to_string(),
+                    |target| target.entry.name.clone(),
+                ),
+                loaded: 0,
+                total: None,
+                bytes_per_second: 0.,
+                phase: TransferPhase::Preparing,
+                file_index: Some(0),
+                file_count: Some(0),
+            },
+            on_progress: options.on_progress,
+        }),
+        result: RefCell::new(DownloadResult::default()),
     };
-    match run.run(targets, &mut result).await {
+    let outcome = run.run(targets).await;
+    let result = run.result.into_inner();
+    match outcome {
         Ok(true) => Ok(Some(result)),
         Ok(false) => Ok(None),
         // Any other stop fails, so the caller can tell a closed browser from a lost connection.
@@ -576,7 +728,8 @@ pub async fn download_from_remote<D: DownloadDeps>(
             cancelled: true,
             ..result
         })),
-        Err(error) => Err(error),
+        // What a stopped request failed with says less than the stop itself.
+        Err(error) => Err(stop.check().err().unwrap_or(error)),
     }
 }
 
@@ -585,22 +738,23 @@ struct Download<'a, D: DownloadDeps> {
     destination: &'a Path,
     stop: &'a TransferStop,
     interrupted: &'a SharedInterruptedDownloads,
-    on_progress: &'a mut dyn FnMut(&TransferProgressState),
+    job: Job,
     deps: &'a D,
-    last: TransferProgressState,
+    shown: RefCell<Shown<'a>>,
+    result: RefCell<DownloadResult>,
 }
 
 impl<D: DownloadDeps> Download<'_, D> {
-    fn report(&mut self) {
-        (self.on_progress)(&self.last);
+    fn report(&self, patch: impl FnOnce(&mut TransferProgressState)) {
+        self.shown.borrow_mut().report(patch);
+    }
+
+    fn skip(&self, what: String) {
+        self.result.borrow_mut().skipped.push(what);
     }
 
     /// `false` when the user declined.
-    async fn run(
-        mut self,
-        targets: &[DownloadTarget],
-        result: &mut DownloadResult,
-    ) -> ApiResult<bool> {
+    async fn run(&self, targets: &[DownloadTarget]) -> ApiResult<bool> {
         let mut files: Vec<RemoteItem> = Vec::new();
         // Folders found while listing are appended, so parents come before their children.
         let mut folders: Vec<RemoteItem> = Vec::new();
@@ -613,38 +767,41 @@ impl<D: DownloadDeps> Download<'_, D> {
                 size,
             };
             if !is_entry_name(&target.entry.name) {
-                result
-                    .skipped
-                    .push(format!("{} (invalid name)", target.entry.name));
+                self.skip(format!("{} (invalid name)", target.entry.name));
             } else if target.entry.kind == SftpEntryType::File {
-                let size = target.entry.size.unwrap_or(0);
-                total_bytes += size;
-                files.push(item(size));
+                total_bytes += target.entry.size.unwrap_or(0);
+                files.push(item(target.entry.size));
             } else if target.entry.kind == SftpEntryType::Dir {
-                folders.push(item(0));
+                folders.push(item(None));
             }
         }
-        self.report();
+        self.report(|_| {});
         let mut entries = targets.len();
         let mut listed: HashSet<String> = HashSet::new();
+        // Folders are listed a few ahead of the one being looked at.
+        let mut listings = ReadAhead::new(
+            folders.clone(),
+            async |folder: RemoteItem| {
+                self.deps
+                    .list(self.conn_id, &folder.path)
+                    .await
+                    .map_err(|error| could_not("list", &folder.relative_path, error, self.stop))
+            },
+            &self.job,
+        );
         let mut index = 0;
         while index < folders.len() {
-            let (folder_path, folder_relative) = (
-                folders[index].path.clone(),
-                folders[index].relative_path.clone(),
-            );
+            let folder_relative = folders[index].relative_path.clone();
             index += 1;
-            self.last.name = folder_relative.clone();
-            self.report();
-            let listing = self
-                .deps
-                .list(self.conn_id, &folder_path)
-                .await
-                .map_err(|error| could_not("list", &folder_relative, error, self.stop))?;
+            self.report(|last| last.name = folder_relative.clone());
+            let Some(listing) = listings.next().await else {
+                break;
+            };
+            let listing = listing?;
             // A server that lists a link as the folder it points to must not lead back into
             // the download.
             if !listed.insert(listing.path.clone()) {
-                result.skipped.push(format!("{folder_relative} (link)"));
+                self.skip(format!("{folder_relative} (link)"));
                 continue;
             }
             directories.push(folder_relative.clone());
@@ -656,22 +813,20 @@ impl<D: DownloadDeps> Download<'_, D> {
                     size,
                 };
                 if !is_entry_name(&entry.name) {
-                    result
-                        .skipped
-                        .push(format!("{relative_path} (invalid name)"));
+                    self.skip(format!("{relative_path} (invalid name)"));
                     continue;
                 }
                 match entry.kind {
-                    SftpEntryType::Dir => folders.push(child(0)),
-                    SftpEntryType::File => {
-                        let size = entry.size.unwrap_or(0);
-                        total_bytes += size;
-                        files.push(child(size));
+                    SftpEntryType::Dir => {
+                        listings.push(child(None));
+                        folders.push(child(None));
                     }
-                    SftpEntryType::Link => result.skipped.push(format!("{relative_path} (link)")),
-                    SftpEntryType::Other => result
-                        .skipped
-                        .push(format!("{relative_path} (special file)")),
+                    SftpEntryType::File => {
+                        total_bytes += entry.size.unwrap_or(0);
+                        files.push(child(entry.size));
+                    }
+                    SftpEntryType::Link => self.skip(format!("{relative_path} (link)")),
+                    SftpEntryType::Other => self.skip(format!("{relative_path} (special file)")),
                 }
             }
             entries += listing.entries.len();
@@ -687,9 +842,10 @@ impl<D: DownloadDeps> Download<'_, D> {
                 )));
             }
         }
+        drop(listings);
 
         if !folders.is_empty() {
-            let (created, skipped) = (directories.len(), result.skipped.len());
+            let (created, skipped) = (directories.len(), self.result.borrow().skipped.len());
             let mut description = format!(
                 "{} {} created in {}.",
                 plural(created, "folder"),
@@ -738,11 +894,11 @@ impl<D: DownloadDeps> Download<'_, D> {
             {
                 Ok(created) => {
                     local.insert(relative_path.clone(), created);
-                    result.folders += 1;
+                    self.result.borrow_mut().folders += 1;
                 }
-                Err(error) if is_refused_name(&error) => result
-                    .skipped
-                    .push(format!("{relative_path} ({REFUSED_NAME})")),
+                Err(error) if is_refused_name(&error) => {
+                    self.skip(format!("{relative_path} ({REFUSED_NAME})"));
+                }
                 Err(error) => {
                     return Err(local_failure("create", relative_path, &error, self.stop));
                 }
@@ -752,79 +908,109 @@ impl<D: DownloadDeps> Download<'_, D> {
             .iter()
             .filter(|file| local.contains_key(parent_of(&file.relative_path)))
             .collect();
-        let transfer_bytes: u64 = transfers.iter().map(|file| file.size).sum();
-        result.file_count = transfers.len();
+        let transfer_bytes: u64 = transfers.iter().filter_map(|file| file.size).sum();
+        self.result.borrow_mut().file_count = transfers.len();
 
-        let mut completed_bytes = 0u64;
-        for (index, file) in transfers.iter().enumerate() {
-            self.stop.check()?;
-            self.last = TransferProgressState {
-                direction: TransferDirection::Download,
-                name: file.relative_path.clone(),
-                loaded: completed_bytes,
-                total: Some(transfer_bytes),
-                bytes_per_second: 0.,
-                phase: TransferPhase::Preparing,
-                file_index: Some(index + 1),
-                file_count: Some(transfers.len()),
-            };
-            self.report();
-            let mut resume = DownloadResume::new(&file.path, self.interrupted, self.stop);
-            let downloaded = {
-                let (last, on_progress) = (&mut self.last, &mut self.on_progress);
-                let mut progress = |progress: ByteProgress| {
-                    last.loaded = completed_bytes + progress.loaded;
-                    last.bytes_per_second = progress.bytes_per_second;
-                    last.phase = TransferPhase::Transferring;
-                    on_progress(last);
+        self.report(|last| last.file_count = Some(transfers.len()));
+        let meter = TransferMeter::new(transfer_bytes, |progress: MeterProgress| {
+            self.report(|last| {
+                last.name = progress.name;
+                last.file_index = Some(progress.file_index);
+                last.loaded = progress.loaded;
+                last.total = progress.total;
+                last.bytes_per_second = progress.bytes_per_second;
+                last.phase = progress.phase;
+            });
+        });
+        // One name is chosen after the other: two files under way may ask for the same one.
+        let naming = tokio::sync::Mutex::new(());
+        let (local, meter, naming) = (&local, &meter, &naming);
+        each_in_turn(
+            &transfers,
+            |file: &&RemoteItem, index| async move {
+                let progress = meter.start(&file.relative_path, index + 1, file.size);
+                progress.preparing();
+                let parent = &local[parent_of(&file.relative_path)];
+                let created = {
+                    let _turn = naming.lock().await;
+                    self.deps
+                        .new_file(parent, name_of(&file.relative_path))
+                        .await
                 };
-                self.deps
-                    .download(self.conn_id, &file.path, &mut resume, &mut progress)
-                    .await
-            };
-            // Stopped early, `resume` leaves what the file received for its next download; a
-            // Cancel later in the job must leave what another download keeps of this file.
-            let bytes = downloaded
-                .map_err(|error| could_not("download", &file.relative_path, error, self.stop))?;
-            resume.forget();
-            drop(resume);
-            completed_bytes += bytes.len() as u64;
-            let folder = &local[parent_of(&file.relative_path)];
-            match self
-                .deps
-                .save(folder, name_of(&file.relative_path), bytes)
-                .await
-            {
-                Ok(_) => result.downloaded += 1,
-                Err(error) if is_refused_name(&error) => result
-                    .skipped
-                    .push(format!("{} ({REFUSED_NAME})", file.relative_path)),
-                Err(error) => {
-                    return Err(local_failure(
-                        "save",
-                        &file.relative_path,
-                        &error,
-                        self.stop,
-                    ));
+                let output = match created {
+                    Ok(output) => output,
+                    Err(error) => {
+                        progress.end(0);
+                        if !is_refused_name(&error) {
+                            return Err(local_failure(
+                                "save",
+                                &file.relative_path,
+                                &error,
+                                self.stop,
+                            ));
+                        }
+                        self.skip(format!("{} ({REFUSED_NAME})", file.relative_path));
+                        return Ok(());
+                    }
+                };
+                // Stopped early, `resume` leaves what the file received for its next download; a
+                // Cancel later in the job must leave what another download keeps of this file.
+                let mut resume = DownloadResume::new(&file.path, self.interrupted, self.stop);
+                let loaded = Cell::new(0u64);
+                let downloaded = self
+                    .deps
+                    .download(
+                        self.conn_id,
+                        &file.path,
+                        &output,
+                        &mut resume,
+                        FileProgress {
+                            on_progress: &mut |bytes: ByteProgress| {
+                                loaded.set(bytes.loaded);
+                                progress.progress(bytes);
+                            },
+                            on_finalizing: &mut || progress.finalizing(loaded.get()),
+                        },
+                    )
+                    .await;
+                match downloaded {
+                    Ok(size) => progress.end(size),
+                    Err(error) => {
+                        progress.end(0);
+                        // The file was created, empty, before anything was asked of the host.
+                        self.deps.remove_if_empty(&output).await;
+                        return Err(could_not("download", &file.relative_path, error, self.stop));
+                    }
                 }
-            }
-        }
-
-        self.last = TransferProgressState {
-            direction: TransferDirection::Download,
-            name: if result.downloaded > 0 || result.folders == 0 {
-                plural(result.downloaded, "file")
-            } else {
-                plural(result.folders, "folder")
+                resume.forget();
+                drop(resume);
+                self.result.borrow_mut().downloaded += 1;
+                Ok(())
             },
-            loaded: completed_bytes,
-            total: Some(completed_bytes),
-            bytes_per_second: 0.,
-            phase: TransferPhase::Complete,
-            file_index: Some(transfers.len()),
-            file_count: Some(transfers.len()),
+            &self.job,
+            |file| goes_beside_others(file.size),
+            no_answer,
+        )
+        .await?;
+
+        let (downloaded, created) = {
+            let result = self.result.borrow();
+            (result.downloaded, result.folders)
         };
-        self.report();
+        let completed = meter.completed();
+        self.report(|last| {
+            last.name = if downloaded > 0 || created == 0 {
+                plural(downloaded, "file")
+            } else {
+                plural(created, "folder")
+            };
+            last.loaded = completed;
+            last.total = Some(completed);
+            last.bytes_per_second = 0.;
+            last.phase = TransferPhase::Complete;
+            last.file_index = Some(transfers.len());
+            last.file_count = Some(transfers.len());
+        });
         Ok(true)
     }
 }

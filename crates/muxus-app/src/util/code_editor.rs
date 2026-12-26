@@ -354,7 +354,11 @@ fn collect_folds(node: tree_sitter::Node, ranges: &mut Vec<FoldRange>, root: boo
 /// range always, an open one only while the pointer is over it (the engine would also keep
 /// the cursor line's).
 pub fn mouseover_fold_icons(dark: bool) -> FoldIconRenderer {
-    let ink = muxus_ui::syntax::MonacoColors::new(dark).line_number;
+    mouseover_fold_icons_in(muxus_ui::syntax::MonacoColors::new(dark).line_number)
+}
+
+/// [`mouseover_fold_icons`] in the color a window theme gives the line numbers.
+pub fn mouseover_fold_icons_in(ink: muxus_ui::gpui_kit::Hsla) -> FoldIconRenderer {
     Rc::new(move |index, folded| {
         let glyph = if folded {
             "ChevronRight"
