@@ -8,6 +8,7 @@
 //!   `hack/capture.mjs` and [`scenes`]), on the demo catalog with the demo
 //!   hosts' shells run locally.
 
+mod canvas;
 mod closing;
 mod compare;
 mod confirm;
@@ -16,14 +17,15 @@ mod environments;
 mod features;
 mod host_actions;
 mod launcher;
+mod new_tab;
 mod overlays;
-mod panes;
 mod paste_dialog;
 mod paste_progress;
 mod perf;
 mod prefs;
 mod program_status;
 mod prompts;
+mod rail;
 mod scenes;
 mod scripts;
 mod session_views;
@@ -43,6 +45,7 @@ mod sidebar_shells;
 #[cfg(test)]
 mod sidebar_tests;
 mod status_bar;
+mod strip;
 mod tab_actions;
 mod tab_drag;
 mod terminal;

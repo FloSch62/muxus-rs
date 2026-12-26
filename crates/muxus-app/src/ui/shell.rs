@@ -99,8 +99,8 @@ pub struct AppShell {
     pub toast_seq: u64,
     /// The tab-switch modifier (Alt) is held: tab numbers show in place of icons.
     pub alt_held: bool,
-    pub split_drag: Option<crate::ui::panes::SplitDrag>,
-    pub geometry: std::rc::Rc<crate::ui::panes::PaneGeometry>,
+    pub split_drag: Option<crate::ui::canvas::SplitDrag>,
+    pub geometry: std::rc::Rc<crate::ui::canvas::PaneGeometry>,
     /// The pane whose strip the pointer last focused, for strip focus styling.
     pub window_active: bool,
     /// Where hosts come from and sessions go.

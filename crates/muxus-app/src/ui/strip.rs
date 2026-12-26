@@ -1,35 +1,29 @@
-//! The pane canvas (`PaneCanvas` in AppShell.tsx), the per-pane tab strip
-//! (`components/TabStrip.tsx`, its drags and slides in `ui::tab_drag`), the
-//! blank-tab chooser (`components/EmptyPane.tsx`) and the framed surface a
-//! session view stands on for the frame before it is created.
+//! The rows of tabs (`components/TabStrip.tsx`, its drags and slides in `ui::tab_drag`): one
+//! for each tab view with the one shared strip, one for each pane without it.
 
-use std::cell::Cell;
 use std::collections::HashMap;
-use std::rc::Rc;
 
 use muxus_app::model::SessionProfile;
 use muxus_app::sidebar::kind_icon::host_kind_icon_name;
 use muxus_app::state::tabs::{Edge, TabStatus, TerminalTab};
-use muxus_app::state::workspace_layout::{
-    FlatDivider, LayoutRect, PaneDirection, SplitDirection, flatten_pane_layout,
-};
+use muxus_app::state::workspace_layout::{PaneDirection, flatten_pane_layout};
 use muxus_ui::color::{alpha, over, try_hex};
 use muxus_ui::gpui_kit::prelude::FluentBuilder;
 use muxus_ui::gpui_kit::{
-    Animation, AnimationExt, AnyElement, App, AppContext, Bounds, BoxShadow, ClickEvent, Context,
-    CursorStyle, Div, DragMoveEvent, ElementId, FontWeight, Hsla, InteractiveElement, IntoElement,
-    MouseButton, MouseDownEvent, ParentElement, Pixels, Point, Render, SharedString,
-    StatefulInteractiveElement, Styled, Transformation, Window, canvas, div, linear_color_stop,
-    linear_gradient, point, px, relative, size,
+    Animation, AnimationExt, AnyElement, AppContext, BoxShadow, ClickEvent, Context, Div,
+    DragMoveEvent, ElementId, Hsla, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
+    ParentElement, Pixels, Point, Render, SharedString, StatefulInteractiveElement, Styled,
+    Transformation, Window, canvas, div, linear_color_stop, linear_gradient, point, px, size,
 };
 use muxus_ui::icon::icon;
-use muxus_ui::label::{label, paragraph};
+use muxus_ui::label::label;
 use muxus_ui::text::TextStyleExt;
 use muxus_ui::theme::{ActiveTheme, Status, Theme, layout};
 use muxus_ui::widgets::display::vertical_divider;
 use muxus_ui::widgets::menu::{self, MenuItem, menu_divider};
 use muxus_ui::widgets::{IconButton, Tooltip};
 
+use crate::ui::canvas::PaneGeometry;
 use crate::ui::paste_progress::tab_paste_progress;
 use crate::ui::prefs::TabNumberVisibility;
 use crate::ui::shell::{AppShell, ShellMenu};
@@ -38,9 +32,6 @@ use crate::ui::top_bar::with_chord;
 use muxus_app::features::notices::tab_strip::{
     TabScrollState, earlier_tabs_button, later_tabs_button, scroll_row_by, scroll_step, wheel_delta,
 };
-
-const MIN_SPLIT_RATIO: f64 = 0.1;
-const MAX_SPLIT_RATIO: f64 = 0.9;
 
 /// A tab being dragged within or between strips.
 #[derive(Clone, Debug)]
@@ -78,24 +69,7 @@ impl Render for DraggedTabView {
     }
 }
 
-/// Bounds of the canvas and of each tab from the last paint, for drags.
-#[derive(Default)]
-pub struct PaneGeometry {
-    pub canvas: Cell<Bounds<Pixels>>,
-    pub tabs: std::cell::RefCell<HashMap<String, Bounds<Pixels>>>,
-    /// Each empty pane's "Saved host" card, which the host picker hangs from.
-    pub picker_cards: std::cell::RefCell<HashMap<String, Bounds<Pixels>>>,
-}
-
-/// A split being resized.
-#[derive(Clone, Debug)]
-pub struct SplitDrag {
-    pub split_id: String,
-    pub direction: SplitDirection,
-    pub bounds: LayoutRect,
-}
-
-fn tab_icon(tab: &TerminalTab) -> &'static str {
+pub(crate) fn tab_icon(tab: &TerminalTab) -> &'static str {
     if let Some(icon) = tab
         .profile
         .as_ref()
@@ -110,7 +84,7 @@ fn tab_icon(tab: &TerminalTab) -> &'static str {
     }
 }
 
-fn tab_status_label(tab: &TerminalTab) -> String {
+pub(crate) fn tab_status_label(tab: &TerminalTab) -> String {
     if tab.profile.is_none() {
         return "Choose a session".into();
     }
@@ -129,7 +103,7 @@ fn tab_status_label(tab: &TerminalTab) -> String {
     }
 }
 
-fn status_dot(status: TabStatus) -> Option<Status> {
+pub(crate) fn status_dot(status: TabStatus) -> Option<Status> {
     match status {
         TabStatus::Connecting | TabStatus::Interrupted => Some(Status::Warning),
         TabStatus::Connected => Some(Status::Success),
@@ -139,371 +113,6 @@ fn status_dot(status: TabStatus) -> Option<Status> {
 }
 
 impl AppShell {
-    pub fn render_pane_canvas(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let theme = *cx.theme();
-        let flat = flatten_pane_layout(&self.tabs.root);
-        let zoomed = self.tabs.zoomed_pane_id.clone();
-        let active_pane = self.tabs.active_pane_id.clone();
-        let geometry = self.geometry.clone();
-        let multi = flat.panes.len() > 1;
-
-        let mut container = div()
-            .id("pane-canvas")
-            .relative()
-            .size_full()
-            .overflow_hidden()
-            .child(
-                canvas(
-                    move |bounds, _, _| geometry.canvas.set(bounds),
-                    |_, _, _, _| {},
-                )
-                .absolute()
-                .size_full(),
-            );
-        for flat_pane in &flat.panes {
-            let pane_id = flat_pane.pane.id.clone();
-            let is_zoomed = zoomed.as_deref() == Some(pane_id.as_str());
-            if zoomed.is_some() && !is_zoomed {
-                continue;
-            }
-            let rect = if is_zoomed {
-                LayoutRect {
-                    x: 0.,
-                    y: 0.,
-                    width: 1.,
-                    height: 1.,
-                }
-            } else {
-                flat_pane.rect
-            };
-            let focused = pane_id == active_pane;
-            let opacity = crate::ui::prefs::pane_opacity(&self.prefs, focused);
-            // The pane's width last frame (CSS px), for its container queries.
-            let pane_width =
-                muxus_ui::zoom::unzoom(self.geometry.canvas.get().size.width) * rect.width as f32;
-            let content = self.render_pane_content(
-                &pane_id,
-                flat_pane.pane.active_tab_id.as_deref(),
-                pane_width,
-                window,
-                cx,
-            );
-            let focus_id = pane_id.clone();
-            let mut pane = div()
-                .id(ElementId::Name(format!("pane-{pane_id}").into()))
-                .absolute()
-                .left(relative(rect.x as f32))
-                .top(relative(rect.y as f32))
-                .w(relative(rect.width as f32))
-                .h(relative(rect.height as f32))
-                .flex()
-                .flex_col()
-                .overflow_hidden()
-                .opacity(opacity)
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _, _, cx| {
-                        if this.tabs.active_pane_id != focus_id {
-                            this.tabs.focus_pane(&focus_id);
-                            cx.notify();
-                        }
-                    }),
-                );
-            if is_zoomed {
-                pane = pane.bg(theme.palette.background_default);
-            }
-            if !self.focus_mode {
-                pane = pane.child(
-                    self.render_tab_strip(&pane_id, focused, is_zoomed, pane_width, window, cx),
-                );
-            }
-            pane = pane.child(div().flex_1().min_h_0().child(content));
-            if self.prefs.active_pane_border && multi && zoomed.is_none() && focused {
-                pane = pane.child(
-                    div()
-                        .absolute()
-                        .inset_0()
-                        .border_1()
-                        .border_color(alpha(theme.palette.primary.main, 0.8)),
-                );
-            }
-            container = container.child(pane);
-        }
-        if zoomed.is_none() {
-            for divider in &flat.dividers {
-                container = container.child(self.render_divider(divider, &theme, cx));
-            }
-        }
-        container
-            .on_mouse_move(cx.listener(
-                |this, event: &muxus_ui::gpui_kit::MouseMoveEvent, _, cx| {
-                    let Some(drag) = this.split_drag.clone() else {
-                        return;
-                    };
-                    if !event.dragging() {
-                        this.split_drag = None;
-                        return;
-                    }
-                    let canvas = this.geometry.canvas.get();
-                    let (fraction, start, size) = match drag.direction {
-                        SplitDirection::Horizontal => (
-                            f64::from(
-                                muxus_ui::zoom::unzoom(event.position.x - canvas.origin.x)
-                                    / muxus_ui::zoom::unzoom(canvas.size.width),
-                            ),
-                            drag.bounds.x,
-                            drag.bounds.width,
-                        ),
-                        SplitDirection::Vertical => (
-                            f64::from(
-                                muxus_ui::zoom::unzoom(event.position.y - canvas.origin.y)
-                                    / muxus_ui::zoom::unzoom(canvas.size.height),
-                            ),
-                            drag.bounds.y,
-                            drag.bounds.height,
-                        ),
-                    };
-                    if size <= 0. {
-                        return;
-                    }
-                    let ratio = ((fraction - start) / size).clamp(MIN_SPLIT_RATIO, MAX_SPLIT_RATIO);
-                    this.tabs.resize_split(&drag.split_id, ratio);
-                    cx.notify();
-                },
-            ))
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    if this.split_drag.take().is_some() {
-                        cx.notify();
-                    }
-                }),
-            )
-            .into_any_element()
-    }
-
-    fn render_divider(
-        &self,
-        divider: &FlatDivider,
-        theme: &Theme,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let b = divider.bounds;
-        let hover = theme.palette.primary.main;
-        let line = theme.palette.divider;
-        let group: SharedString = format!("divider-{}", divider.split_id).into();
-        let drag = SplitDrag {
-            split_id: divider.split_id.clone(),
-            direction: divider.direction,
-            bounds: b,
-        };
-        let reset_id = divider.split_id.clone();
-        let el = div()
-            .id(ElementId::Name(
-                format!("divider-{}", divider.split_id).into(),
-            ))
-            .group(group.clone())
-            .absolute()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                    cx.stop_propagation();
-                    if event.click_count == 2 {
-                        this.tabs.resize_split(&reset_id, 0.5);
-                    } else {
-                        this.split_drag = Some(drag.clone());
-                    }
-                    cx.notify();
-                }),
-            );
-        let el = match divider.direction {
-            SplitDirection::Horizontal => el
-                .left(relative((b.x + b.width * divider.ratio) as f32))
-                .ml(px(-3.))
-                .top(relative(b.y as f32))
-                .w(px(6.))
-                .h(relative(b.height as f32))
-                .cursor(CursorStyle::ResizeLeftRight)
-                .child(
-                    div()
-                        .absolute()
-                        .top_0()
-                        .bottom_0()
-                        .left(px(3.))
-                        .w(px(1.))
-                        .bg(line)
-                        .group_hover(group, move |s| s.bg(hover)),
-                ),
-            SplitDirection::Vertical => el
-                .top(relative((b.y + b.height * divider.ratio) as f32))
-                .mt(px(-3.))
-                .left(relative(b.x as f32))
-                .h(px(6.))
-                .w(relative(b.width as f32))
-                .cursor(CursorStyle::ResizeUpDown)
-                .child(
-                    div()
-                        .absolute()
-                        .left_0()
-                        .right_0()
-                        .top(px(3.))
-                        .h(px(1.))
-                        .bg(line)
-                        .group_hover(group, move |s| s.bg(hover)),
-                ),
-        };
-        el.into_any_element()
-    }
-
-    fn render_pane_content(
-        &mut self,
-        pane_id: &str,
-        active_tab_id: Option<&str>,
-        pane_width: f32,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let theme = *cx.theme();
-        let tab = active_tab_id
-            .and_then(|id| self.tabs.tab(id))
-            .filter(|tab| tab.pane_id == pane_id)
-            .cloned();
-        match tab {
-            None => self.render_empty_pane(pane_id, None, pane_width, &theme, cx),
-            Some(tab) if tab.profile.is_none() => {
-                self.render_empty_pane(pane_id, Some(tab.id.clone()), pane_width, &theme, cx)
-            }
-            Some(tab) => match self.terminals.get(&tab.id) {
-                // Cached: a terminal that did not change is not rendered again
-                // when another one (or the chrome) redraws, as when a cursor blinks.
-                Some(terminal) => {
-                    let view = muxus_ui::gpui_kit::AnyView::from(terminal.view.clone())
-                        .cached(muxus_ui::gpui_kit::StyleRefinement::default().size_full())
-                        .into_any_element();
-                    self.render_session_body(&tab, view, cx)
-                }
-                None => match self.session_views.get(&tab.id) {
-                    Some(view) => div().size_full().child(view.any_view()).into_any_element(),
-                    None => session_placeholder(&tab, &theme),
-                },
-            },
-        }
-    }
-
-    /// `EmptyPane`: "Start a session" with the three launch cards.
-    fn render_empty_pane(
-        &mut self,
-        pane_id: &str,
-        replace: Option<String>,
-        pane_width: f32,
-        theme: &Theme,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let p = theme.palette;
-        let h6 = theme.typography.h6;
-        let body2 = theme.typography.body2;
-        let replace_local = replace.clone();
-        let replace_saved = replace.clone();
-        // `repeat(auto-fit, minmax(132px, 1fr))` over `min(100%, 570px)`: as many
-        // columns as fit, the cards sharing a row's width, 8px apart.
-        let available = if pane_width > 0. {
-            (pane_width - 40.).clamp(0., 570.)
-        } else {
-            570.
-        };
-        // Grid tracks share the row, where wrapped cards of a computed width could add up
-        // to a rounding error more than it and push the last card onto a row of its own.
-        let columns = empty_pane_columns(available, 3);
-        let picker_card = (self.geometry.clone(), pane_id.to_string());
-        let picker_pane = pane_id.to_string();
-        let cards = div()
-            .grid()
-            .grid_cols(columns as u16)
-            .gap(px(EMPTY_CARD_GAP))
-            .w(px(available))
-            .child(empty_action(
-                "empty-local",
-                "Terminal",
-                "Local terminal",
-                "This device",
-                true,
-                None,
-                theme,
-                cx.listener(move |this, _, _, cx| {
-                    this.open_local(replace_local.as_deref(), cx);
-                }),
-            ))
-            .child(empty_action(
-                "empty-saved",
-                "DnsOutlined",
-                "Saved host",
-                "Choose any host",
-                false,
-                Some(picker_card),
-                theme,
-                cx.listener(move |this, event: &ClickEvent, window, cx| {
-                    // The picker hangs below the card (`anchorEl`).
-                    let position = this
-                        .geometry
-                        .picker_cards
-                        .borrow()
-                        .get(&picker_pane)
-                        .map(|bounds| bounds.bottom_left())
-                        .unwrap_or_else(|| click_position(event));
-                    this.open_host_picker(position, replace_saved.clone(), window, cx);
-                }),
-            ))
-            .child(empty_action(
-                "empty-add",
-                "Add",
-                "Add host",
-                "SSH, Telnet, serial, RDP, VNC, gNMI, NETCONF",
-                false,
-                None,
-                theme,
-                cx.listener(|this, _, window, cx| this.add_host(None, window, cx)),
-            ));
-        div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .px(px(20.))
-            .py(px(32.))
-            .gap(px(20.))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .child(
-                        div().mb(px(4.)).child(
-                            label("Start a session")
-                                .size(h6.size)
-                                .weight(650.)
-                                .line_height(h6.line_height)
-                                .tracking(h6.letter_spacing)
-                                .color(p.text.primary)
-                                .no_truncate(),
-                        ),
-                    )
-                    .child(
-                        paragraph("Open a shell, connect over SSH, Telnet or serial, open a remote desktop, or manage a device over gNMI or NETCONF.")
-                            .size(body2.size)
-                            .line_height(body2.line_height)
-                            .color(p.text.secondary)
-                            .center(),
-                    ),
-            )
-            .child(cards)
-            .into_any_element()
-    }
-
     pub fn render_tab_strip(
         &mut self,
         pane_id: &str,
@@ -842,7 +451,7 @@ impl AppShell {
         strip.child(actions).into_any_element()
     }
 
-    fn active_tab_of(&self, pane_id: &str) -> Option<String> {
+    pub(crate) fn active_tab_of(&self, pane_id: &str) -> Option<String> {
         let flat = flatten_pane_layout(&self.tabs.root);
         flat.panes
             .into_iter()
@@ -850,7 +459,12 @@ impl AppShell {
             .and_then(|entry| entry.pane.active_tab_id)
     }
 
-    fn split_pane(&mut self, pane_id: &str, direction: PaneDirection, cx: &mut Context<Self>) {
+    pub(crate) fn split_pane(
+        &mut self,
+        pane_id: &str,
+        direction: PaneDirection,
+        cx: &mut Context<Self>,
+    ) {
         self.tabs.focus_pane(pane_id);
         self.tabs
             .split_active_pane(direction, self.prefs.split_inherits_session);
@@ -1402,139 +1016,9 @@ impl AppShell {
     }
 }
 
-/// The gap between the empty pane's cards.
-const EMPTY_CARD_GAP: f32 = 8.;
-/// The narrowest a card gets before the cards wrap (`minmax(132px, 1fr)`).
-const EMPTY_CARD_MIN: f32 = 132.;
-
-/// How many columns `repeat(auto-fit, minmax(132px, 1fr))` makes of
-/// `available` px for `cards` cards (empty tracks collapse, so never more).
-fn empty_pane_columns(available: f32, cards: usize) -> usize {
-    let fit = ((available + EMPTY_CARD_GAP) / (EMPTY_CARD_MIN + EMPTY_CARD_GAP)).floor() as usize;
-    fit.clamp(1, cards.max(1))
-}
-
-/// One `EmptyAction` card: a tab stop (Enter or Space presses it) that lifts
-/// a pixel under the pointer.
-#[allow(clippy::too_many_arguments)]
-fn empty_action(
-    id: &'static str,
-    glyph: &'static str,
-    title: &'static str,
-    description: &'static str,
-    primary: bool,
-    record: Option<(std::rc::Rc<PaneGeometry>, String)>,
-    theme: &Theme,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> AnyElement {
-    let p = theme.palette;
-    let (bg, fg, border, tile, secondary) = if primary {
-        (
-            p.primary.main,
-            p.primary.contrast_text,
-            p.primary.main,
-            theme.components.on_primary_tile,
-            theme.components.on_primary_secondary,
-        )
-    } else {
-        (
-            p.background_paper,
-            p.text.primary,
-            p.divider,
-            p.action.hover,
-            p.text.secondary,
-        )
-    };
-    let caption = theme.typography.caption;
-    let hover_border = p.primary.main;
-    let lift = muxus_ui::widgets::button::elevation(2, theme);
-    let ring = p.primary.main;
-    let mut card = div()
-        .id(id)
-        .relative()
-        .min_h(px(92.))
-        .p(px(12.))
-        .flex()
-        .items_center()
-        .gap(px(10.))
-        .border_1()
-        .border_color(border)
-        .rounded(px(12.))
-        .bg(bg)
-        .text_color(fg)
-        .cursor_pointer()
-        .tab_stop(true)
-        .focusable()
-        // `outline: 2px solid primary; outline-offset: 2px` for keyboard focus.
-        .focus_visible(move |s| {
-            s.shadow(vec![BoxShadow {
-                color: ring,
-                offset: point(px(0.), px(0.)),
-                blur_radius: px(0.),
-                spread_radius: px(4.),
-                inset: false,
-            }])
-        })
-        .hover(move |s| {
-            s.border_color(hover_border)
-                .top(px(-1.))
-                .shadow(lift.clone())
-        })
-        .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default());
-    if let Some((geometry, pane)) = record {
-        card = card.child(
-            canvas(
-                move |bounds, _, _| {
-                    geometry
-                        .picker_cards
-                        .borrow_mut()
-                        .insert(pane.clone(), bounds);
-                },
-                |_, _, _, _| {},
-            )
-            .absolute()
-            .size_full(),
-        );
-    }
-    card.child(
-        div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .justify_center()
-            .size(px(34.))
-            .rounded(px(8.))
-            .bg(tile)
-            .child(icon(glyph, 20., fg)),
-    )
-    .child(
-        div()
-            .flex()
-            .flex_col()
-            .min_w_0()
-            .child(
-                label(title)
-                    .size(13.)
-                    .weight(650.)
-                    .line_height(18.59)
-                    .color(fg),
-            )
-            .child(
-                div().mt(px(1.2)).child(
-                    paragraph(description)
-                        .size(caption.size)
-                        .line_height(caption.line_height)
-                        .color(secondary),
-                ),
-            ),
-    )
-    .on_click(on_click)
-    .into_any_element()
-}
-
 /// How a tab in the strip looks this frame.
 #[derive(Clone, Copy)]
-struct TabLook {
+pub(crate) struct TabLook {
     active: bool,
     /// `clamp(168px, 20vw, 210px)` active, `clamp(128px, 15vw, 190px)` otherwise.
     width: f32,
@@ -1549,7 +1033,7 @@ struct TabLook {
 }
 
 /// The insertion line a dragged tab lands at: 2px of the primary color with a glow.
-fn drop_line(theme: &Theme) -> Div {
+pub(crate) fn drop_line(theme: &Theme) -> Div {
     let primary = theme.palette.primary.main;
     div()
         .w(px(2.))
@@ -1565,7 +1049,7 @@ fn drop_line(theme: &Theme) -> Div {
 }
 
 /// Which side of tab `target` the pointer is on (`dropEdge`).
-fn geometry_edge(geometry: &PaneGeometry, target: &str, window: &Window) -> Edge {
+pub(crate) fn geometry_edge(geometry: &PaneGeometry, target: &str, window: &Window) -> Edge {
     geometry
         .tabs
         .borrow()
@@ -1582,40 +1066,14 @@ fn geometry_edge(geometry: &PaneGeometry, target: &str, window: &Window) -> Edge
 
 /// Where a menu opened by a click goes: the pointer, or below the control
 /// pressed with the keyboard.
-fn click_position(event: &ClickEvent) -> Point<Pixels> {
+pub(crate) fn click_position(event: &ClickEvent) -> Point<Pixels> {
     match event {
         ClickEvent::Keyboard(keyboard) => keyboard.bounds.bottom_left(),
         _ => event.mouse_position().unwrap_or_default(),
     }
 }
 
-/// The framed surface a session view stands on, empty, for the frame
-/// before the tab's terminal or session view is created.
-fn session_placeholder(tab: &TerminalTab, theme: &Theme) -> AnyElement {
-    let p = theme.palette;
-    let surface = theme.components.session_surface;
-    let _ = tab;
-    div()
-        .size_full()
-        .pt(px(6.))
-        .px(px(8.))
-        .pb(px(8.))
-        .child(
-            div()
-                .size_full()
-                .rounded(px(8.))
-                .border_1()
-                .border_color(p.divider)
-                .bg(surface)
-                .overflow_hidden(),
-        )
-        .into_any_element()
-}
-
 /// `PinIcon`: the pin glyph TabStrip.tsx draws (assets/icons/TabPin.svg).
-fn svg_pin(size: f32, color: Hsla) -> impl IntoElement {
+pub(crate) fn svg_pin(size: f32, color: Hsla) -> impl IntoElement {
     icon("TabPin", size, color)
 }
-
-#[allow(dead_code)]
-fn _types(_: Point<Pixels>, _: FontWeight, _: Rc<()>) {}
