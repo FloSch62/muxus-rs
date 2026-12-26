@@ -11,55 +11,13 @@
 use serde::{Deserialize, Serialize};
 use serde_with::skip_serializing_none;
 
-use crate::js;
 use crate::validate::{self, Validate, ValidationError, join};
 
-/// The ids Muxus gives a tmux server's sessions, windows and panes: the second the server
-/// started, then tmux's own id (`$3`, `@5`, `%7`). tmux counts from zero again whenever its
-/// server starts, so its own id alone would name something else after a restart of the host.
-pub const TMUX_ID_PATTERN: &str = r"^\d{1,12}[$@%]\d{1,9}$";
-
-/// Names Muxus gives tmux sessions and windows: one printable line. tmux reads `#` as the
-/// start of a format, so a name it is asked to set has none.
-pub const TMUX_NAME_PATTERN: &str = r"^[^\u0000-\u001f\u007f#]{1,120}$";
-
-/// [`TMUX_ID_PATTERN`], written out as a check.
-pub fn is_tmux_id(value: &str) -> bool {
-    let Some(sigil) = value.find(['$', '@', '%']) else {
-        return false;
-    };
-    let (stamp, own) = (&value[..sigil], &value[sigil + 1..]);
-    let digits = |text: &str, most: usize| {
-        (1..=most).contains(&text.len()) && text.bytes().all(|byte| byte.is_ascii_digit())
-    };
-    digits(stamp, 12) && digits(own, 9)
-}
-
-/// [`TMUX_NAME_PATTERN`], written out as a check. The length counts UTF-16 code units, as
-/// the TypeScript pattern does.
-pub fn is_tmux_name(value: &str) -> bool {
-    (1..=120).contains(&js::utf16_len(value))
-        && !value
-            .chars()
-            .any(|c| c <= '\u{1f}' || c == '\u{7f}' || c == '#')
-}
-
-/// The servers that keep terminals running on a host, whether or not anything shows them.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum SessionServer {
-    Rex,
-    Tmux,
-}
-
-impl SessionServer {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            SessionServer::Rex => "rex",
-            SessionServer::Tmux => "tmux",
-        }
-    }
-}
+// The ids and names of what tmux keeps, and the servers that keep terminals, are told
+// together with a tab's target (`KeptTerminal`).
+pub use crate::environments::{
+    SessionServer, TMUX_ID_PATTERN, TMUX_NAME_PATTERN, is_tmux_id, is_tmux_name,
+};
 
 /// What a program in a pane reports about itself, such as a build that is still running
 /// (`RexProgramStatus`). tmux tells of it where it retains program status.
