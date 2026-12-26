@@ -685,6 +685,25 @@ struct PendingDial {
     fresh_token: Option<String>,
 }
 
+/// Takes a dial off the list of dials in flight when it ends or is given up.
+struct ListedDial<'a> {
+    dials: &'a Mutex<HashMap<String, Vec<PendingDial>>>,
+    key: &'a str,
+    id: u64,
+}
+
+impl Drop for ListedDial<'_> {
+    fn drop(&mut self) {
+        let mut dials = lock(self.dials);
+        if let Some(list) = dials.get_mut(self.key) {
+            list.retain(|dial| dial.id != self.id);
+            if list.is_empty() {
+                dials.remove(self.key);
+            }
+        }
+    }
+}
+
 struct ManagerInner {
     options: ManagerOptions,
     connections: ConnectionLeaseRegistry<ManagedConnection>,
@@ -1255,6 +1274,13 @@ impl SshConnectionManager {
                     fresh_token: fresh_token.clone(),
                 });
         }
+        // Off the list again however the dial ends: whoever asked for it may give it up, and
+        // a dial nobody drives any more must not be waited for.
+        let listed = ListedDial {
+            dials: &self.inner.pending_dials,
+            key: &key,
+            id: dial_id,
+        };
         let result = self
             .dial_chain(
                 &chain,
@@ -1278,15 +1304,7 @@ impl SshConnectionManager {
             Ok(lease) => Ok(lease.connection().clone()),
             Err(err) => Err(err.clone()),
         }));
-        {
-            let mut dials = lock(&self.inner.pending_dials);
-            if let Some(list) = dials.get_mut(&key) {
-                list.retain(|d| d.id != dial_id);
-                if list.is_empty() {
-                    dials.remove(&key);
-                }
-            }
-        }
+        drop(listed);
         let lease = result?;
         Ok(MuxedConnectionLease {
             lease,

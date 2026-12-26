@@ -88,12 +88,6 @@ pub struct HostGpuSample {
     pub temperature_celsius: Option<f64>,
 }
 
-/// Whether an address accepted a TCP connection from this computer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ReachableResponse {
-    pub reachable: bool,
-}
-
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "lowercase")]
 pub enum HostStatsResponse {
@@ -126,6 +120,12 @@ pub struct ConnectionCheck {
     pub label: String,
     pub status: ConnectionCheckStatus,
     pub detail: String,
+}
+
+/// Whether an address accepted a TCP connection from this computer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReachableResponse {
+    pub reachable: bool,
 }
 
 /// Network checks run from this computer against the first host a session

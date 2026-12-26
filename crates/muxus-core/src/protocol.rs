@@ -1124,25 +1124,6 @@ pub struct HostKeyChallenge {
     pub destination: Option<String>,
 }
 
-/// The logging a dropped session had, which its redial goes on with
-/// (`carriedLoggingSchema`).
-#[skip_serializing_none]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CarriedLogging {
-    pub enabled: bool,
-    pub paused: bool,
-    pub capture_input: bool,
-    /// The log file to go on writing; absent writes none.
-    pub log_file_path: Option<String>,
-}
-
-impl Validate for CarriedLogging {
-    fn validate_at(&mut self, path: &str) -> Result<(), ValidationError> {
-        validate::opt_trimmed(&join(path, "logFilePath"), &mut self.log_file_path, 1, 4096)
-    }
-}
-
 /// One palette entry of [`TerminalColors`]; the ANSI colors are 0 to 15.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TerminalPaletteColor {
@@ -1198,6 +1179,24 @@ impl Validate for TerminalColors {
 // Terminal sessions
 // ---------------------------------------------------------------------------
 
+/// The logging a dropped session had, which its redial goes on with (`CarriedLogging`).
+#[skip_serializing_none]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CarriedLogging {
+    pub enabled: bool,
+    pub paused: bool,
+    pub capture_input: bool,
+    /// The log file to go on writing; absent writes none.
+    pub log_file_path: Option<String>,
+}
+
+impl Validate for CarriedLogging {
+    fn validate_at(&mut self, path: &str) -> Result<(), ValidationError> {
+        validate::opt_trimmed(&join(path, "logFilePath"), &mut self.log_file_path, 1, 4096)
+    }
+}
+
 /// What the UI sends to a terminal session.
 #[skip_serializing_none]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1217,14 +1216,13 @@ pub enum TerminalClientMessage {
         /// started through the remote shell integration changes into it
         /// during startup; every other shell ignores it.
         cwd: Option<String>,
-        /// The tab comes back by itself, restored with its workspace or
-        /// redialed after a drop, and nobody is asking for it just now. A
-        /// terminal kept by a Rex or tmux server is then attached to as it
-        /// is: a session or terminal that has ended meanwhile is said to be
-        /// gone and not started again.
+        /// The tab comes back by itself, restored with its workspace or redialed
+        /// after a drop, and nobody is asking for it just now. A terminal kept by
+        /// a Rex or tmux server is then attached to as it is: a session or terminal
+        /// that has ended meanwhile is said to be gone and not started again.
         unattended: Option<bool>,
-        /// The logging a dropped session had, which its redial goes on with;
-        /// absent starts by the stored policy.
+        /// The logging a dropped session had, which its redial goes on with; absent
+        /// starts by the stored policy.
         logging: Option<CarriedLogging>,
         cols: u32,
         rows: u32,
@@ -1236,10 +1234,9 @@ pub enum TerminalClientMessage {
     ///
     /// `quiet` is a connection nobody asked for, made to keep something on
     /// screen current: it joins a live transport or logs in where the login
-    /// asks nothing, and ends with `exit` and `unanswered` where a person
-    /// would be asked for a password, a code, a passphrase, a host key or a
-    /// security key to touch. Nothing is put to the person and no key is made
-    /// to blink.
+    /// asks nothing, and ends with `exit` and `unanswered` where a person would
+    /// be asked for a password, a code, a passphrase, a host key or a security
+    /// key to touch. Nothing is put to the person and no key is made to blink.
     Dial {
         #[serde(with = "tagged_ssh")]
         profile: SshProfile,
@@ -1365,7 +1362,9 @@ impl Validate for TerminalClientMessage {
                 validate::opt_string(&join(path, "freshTransport"), fresh_transport, 1, 100)?;
                 validate::opt_trimmed(&join(path, "title"), title, 1, 500)?;
                 validate::opt_string(&join(path, "cwd"), cwd, 1, 4096)?;
-                logging.validate_at(&join(path, "logging"))?;
+                if let Some(logging) = logging {
+                    logging.validate_at(&join(path, "logging"))?;
+                }
                 validate::positive(&join(path, "cols"), *cols)?;
                 validate::positive(&join(path, "rows"), *rows)
             }
@@ -1671,6 +1670,7 @@ pub enum TerminalServerMessage {
     Exit {
         code: Option<i32>,
         message: Option<String>,
+        /// Whether the shell ended normally, setup failed, or a live transport was lost.
         reason: ExitReason,
         /// A quiet dial stopped where the login would have asked the person something.
         unanswered: Option<bool>,

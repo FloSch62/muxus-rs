@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // xterm.js as the oracle for the terminal engine.
 //
-//   MUXUS_TERM_STATES=DIR/engine.txt cargo test -p muxus-term --test engine_states -- --ignored
+//   MUXUS_TERM_STATES=DIR/engine.txt cargo test -p muxus-term --test it engine_states:: -- --ignored
 //   node hack/term-oracle.mjs DIR [path to the Muxus checkout, default ../muxus]
 //
 // Feeds the streams of DIR/engine.txt.corpus to xterm.js as Muxus sets it up (the build in the

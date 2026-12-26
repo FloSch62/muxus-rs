@@ -1,17 +1,22 @@
-//! Every shared widget in both themes, for screenshot review:
-//! `hack/shot.sh --env MUXUS_THEME=dark out.png -- target/debug/examples/ui_scenes gallery`.
+//! Every shared widget, for screenshot review, in the window theme `MUXUS_THEME` names
+//! (`light`, `dark`, `cloud`, `linen`, `latte`, `fjord`, `dracula`, `nord`):
+//! `hack/shot.sh --env MUXUS_THEME=fjord out.png -- target/debug/examples/ui_scenes gallery`.
 
 use gpui_kit::base::input::InputState;
 use gpui_kit::*;
+use muxus_ui::host_icon::{HOST_ICONS, host_icon};
+use muxus_ui::host_name::host_name;
 use muxus_ui::label::{label, paragraph};
-use muxus_ui::theme::{ActiveTheme, Mode, Status};
+use muxus_ui::theme::tab_style::{TabStripMode, tab_surface};
+use muxus_ui::theme::{ActiveTheme, Status, TAB_FLAGS, sheet};
 use muxus_ui::widgets::autocomplete::{Autocomplete, AutocompleteOption};
 use muxus_ui::widgets::display::{badge, divider, linear_progress};
 use muxus_ui::widgets::form_field::FormField;
 use muxus_ui::widgets::menu::{self, MenuItem, chord_hint, menu_divider};
 use muxus_ui::widgets::tabs::tabs_row;
 use muxus_ui::widgets::{
-    Alert, Button, ButtonColor, Checkbox, Chip, IconButton, Select, Switch, Tab, TextField,
+    Alert, Button, ButtonColor, Checkbox, Chip, IconButton, Select, Submenu, Switch, Tab,
+    TextField, UsageLevel, WorkingRing, pane_notice, usage_meter,
 };
 
 struct Gallery {
@@ -159,6 +164,12 @@ impl Render for Gallery {
                             .child(MenuItem::new("m1", "Light").icon("LightModeOutlined").selected(true))
                             .child(MenuItem::new("m2", "Find").icon("SearchOutlined").trailing(chord_hint("Ctrl+Shift+F", &theme)))
                             .child(MenuItem::new("m3", "Zoom pane").icon("OpenInFullOutlined").disabled(true))
+                            .child(
+                                Submenu::new("m5", "Move to workspace")
+                                    .icon("WorkspacesOutlined")
+                                    .child(MenuItem::new("m5a", "Workspace 1"))
+                                    .child(MenuItem::new("m5b", "Workspace 2")),
+                            )
                             .child(menu_divider(&theme))
                             .child(MenuItem::new("m4", "Delete host").icon("DeleteOutlined").destructive()),
                     )
@@ -174,19 +185,99 @@ impl Render for Gallery {
                             .color(p.text.secondary),
                     ),
             )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .child(section("HOST NAMES"))
+                    .children([230., 170., 100.].map(|width| {
+                        div().w(px(width)).mb(px(4.)).child(
+                            host_name("customer-east-prod-web-01")
+                                .variant(theme.typography.body2)
+                                .color(p.text.primary),
+                        )
+                    }))
+                    .child(section("AT WORK AND IN USE"))
+                    .child(
+                        row()
+                            .child(WorkingRing::new(16., p.primary.main))
+                            .child(WorkingRing::new(16., p.primary.main).progress(Some(62.)))
+                            .child(usage_meter(&theme, 0.35, UsageLevel::Normal))
+                            .child(usage_meter(&theme, 0.85, UsageLevel::Warning))
+                            .child(usage_meter(&theme, 0.97, UsageLevel::Critical)),
+                    )
+                    .child(section("HOST ICONS"))
+                    .child(
+                        div().flex().flex_wrap().gap(px(10.)).children(
+                            HOST_ICONS
+                                .iter()
+                                .step_by(4)
+                                .map(|entry| host_icon(Some(entry.id), "DnsOutlined", 20., p.text.secondary)),
+                        ),
+                    )
+                    .child(section("TAB TINTS"))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap(px(4.))
+                            .p(px(4.))
+                            .bg(p.sidebar)
+                            .children(TAB_FLAGS.iter().take(6).enumerate().map(|(index, (name, color))| {
+                                let active = index == 1;
+                                let tab = tab_surface(
+                                    &theme,
+                                    active,
+                                    Some(muxus_ui::color::hex(color)),
+                                    TabStripMode::Flat,
+                                    None,
+                                );
+                                div()
+                                    .px(px(10.))
+                                    .h(px(28.))
+                                    .flex()
+                                    .items_center()
+                                    .rounded(px(tab.radius.unwrap_or(0.)))
+                                    .bg(tab.bg)
+                                    .child(
+                                        label(*name)
+                                            .size(12.5)
+                                            .weight(if active { 600. } else { 500. })
+                                            .color(tab.ink.unwrap_or(p.text.primary)),
+                                    )
+                            })),
+                    )
+                    .child(section("A SHEET ON THE CANVAS"))
+                    .child(
+                        div().p(px(sheet::GAP)).bg(p.sidebar).child(
+                            div()
+                                .h(px(150.))
+                                .bg(p.sidebar_sheet)
+                                .border_1()
+                                .border_color(p.sidebar_edge)
+                                .rounded(px(sheet::RADIUS))
+                                .child(pane_notice(
+                                    &theme,
+                                    "Nothing is open here.",
+                                    Some(
+                                        Button::new("notice-action", "Open a terminal")
+                                            .outlined()
+                                            .into_any_element(),
+                                    ),
+                                )),
+                        ),
+                    ),
+            )
     }
 }
 
 pub fn main() {
-    let mode = if std::env::var("MUXUS_THEME").as_deref() == Ok("dark") {
-        Mode::Dark
-    } else {
-        Mode::Light
-    };
     gpui_kit::application()
         .with_assets(muxus_ui::assets::Assets)
         .run(move |cx| {
-            muxus_ui::init(mode, cx);
+            muxus_ui::init_with_theme(muxus_ui::theme_from_env(), cx);
             let opening = gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
                 window.toggle_fullscreen();
                 let search =

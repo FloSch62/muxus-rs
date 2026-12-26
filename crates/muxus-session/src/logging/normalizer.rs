@@ -1,18 +1,19 @@
 //! `server/src/session-logging/terminal-text-normalizer.ts`.
 
+use std::sync::Arc;
+
 use muxus_core::api::SessionLineTimestamp;
 
 use super::utf8::Utf8Stream;
 
-/// Cursor arithmetic guard: a CSI parameter beyond any real screen is
-/// clamped, so a hostile `ESC[999999999B` cannot allocate rows without end.
-const MAX_CSI_PARAM: i64 = 65_535;
+/// Cursor positions and counts are clamped well beyond any real screen, so a
+/// corrupt or hostile sequence cannot make the reconciler allocate gigabytes.
+const MAX_CURSOR: usize = 4096;
 
-/// How far past the text already there an escape sequence may move the
-/// cursor (or insert blanks). No real screen is this tall or wide, and it
-/// keeps a repeated `ESC[65535B`, or `ESC[65535C` before each character,
-/// from growing the rows without end within one write.
-const MAX_SCREEN_EXTENT: usize = 1024;
+/// How much of a CSI sequence's parameters is kept. Only the first two
+/// parameters are ever read, so this changes nothing for a real sequence; it
+/// keeps a host that never ends one from growing the buffer without limit.
+const MAX_CSI_LENGTH: usize = 4096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum State {
@@ -35,6 +36,7 @@ pub struct TerminalTextNormalizer {
     decoder: Utf8Stream,
     state: State,
     csi: String,
+    /// A row of cells, one character each.
     rows: Vec<Vec<char>>,
     cursor_row: usize,
     cursor_col: usize,
@@ -42,8 +44,9 @@ pub struct TerminalTextNormalizer {
     committed: String,
     /// Length of `committed` in UTF-16 code units: line offsets use them.
     committed_units: usize,
-    row_times: Vec<Option<String>>,
-    current_time: String,
+    /// Shared with `current_time`: most rows of a batch carry the same time.
+    row_times: Vec<Option<Arc<str>>>,
+    current_time: Arc<str>,
     committed_times: Vec<SessionLineTimestamp>,
     emitted_times: Vec<SessionLineTimestamp>,
 }
@@ -70,7 +73,7 @@ impl TerminalTextNormalizer {
             committed: String::new(),
             committed_units: 0,
             row_times: Vec::new(),
-            current_time: String::new(),
+            current_time: Arc::from(""),
             committed_times: Vec::new(),
             emitted_times: Vec::new(),
         }
@@ -84,7 +87,10 @@ impl TerminalTextNormalizer {
     /// Feed bytes received at `recorded_at` (an ISO timestamp); returns the
     /// rows that are final now.
     pub fn write(&mut self, data: &[u8], recorded_at: &str) -> String {
-        self.current_time = recorded_at.to_string();
+        // Many chunks of output arrive within one millisecond.
+        if &*self.current_time != recorded_at {
+            self.current_time = Arc::from(recorded_at);
+        }
         let decoded = self.decoder.decode(data);
         self.process(&decoded);
         self.commit_ready_rows();
@@ -106,30 +112,65 @@ impl TerminalTextNormalizer {
     }
 
     fn process(&mut self, decoded: &str) {
-        for ch in decoded.chars() {
+        let bytes = decoded.as_bytes();
+        let mut index = 0;
+        while index < bytes.len() {
+            let byte = bytes[index];
+            match self.state {
+                State::Text => {
+                    if is_cell(byte) {
+                        // Printable text is written a run at a time. A run ends at a control
+                        // character, which is one byte, so both ends are character boundaries.
+                        let end = bytes[index..]
+                            .iter()
+                            .position(|&byte| !is_cell(byte))
+                            .map_or(bytes.len(), |length| index + length);
+                        self.put_run(&decoded[index..end]);
+                        index = end;
+                        continue;
+                    }
+                    index += 1;
+                    match byte {
+                        0x1b => self.state = State::Escape,
+                        b'\r' => self.cursor_col = 0,
+                        b'\n' => {
+                            let row = self.cursor_row;
+                            if self.row_time(row).is_none() {
+                                self.set_row_time(row);
+                            }
+                            self.cursor_row += 1;
+                            self.ensure_row(self.cursor_row);
+                        }
+                        0x08 => self.cursor_col = self.cursor_col.saturating_sub(1),
+                        b'\t' => self.put_blanks(8 - (self.cursor_col % 8)),
+                        _ => {}
+                    }
+                    continue;
+                }
+                State::String => {
+                    // Titles, pictures and other payloads: nothing in them is text.
+                    let Some(length) = bytes[index..]
+                        .iter()
+                        .position(|&byte| byte == 0x07 || byte == 0x1b)
+                    else {
+                        return;
+                    };
+                    self.state = if bytes[index + length] == 0x07 {
+                        State::Text
+                    } else {
+                        State::StringEscape
+                    };
+                    index += length + 1;
+                    continue;
+                }
+                _ => {}
+            }
+            let Some(ch) = decoded[index..].chars().next() else {
+                return;
+            };
+            index += ch.len_utf8();
             let code = ch as u32;
             match self.state {
-                State::Text => match ch {
-                    '\x1b' => self.state = State::Escape,
-                    '\r' => self.cursor_col = 0,
-                    '\n' => {
-                        let row = self.cursor_row;
-                        if self.row_time(row).is_none() {
-                            self.set_row_time(row);
-                        }
-                        self.cursor_row += 1;
-                        self.ensure_row(self.cursor_row);
-                    }
-                    '\x08' => self.cursor_col = self.cursor_col.saturating_sub(1),
-                    '\t' => {
-                        let spaces = 8 - (self.cursor_col % 8);
-                        for _ in 0..spaces {
-                            self.put(' ');
-                        }
-                    }
-                    _ if code >= 0x20 && code != 0x7f => self.put(ch),
-                    _ => {}
-                },
                 State::Escape => {
                     if ch == '[' {
                         self.csi.clear();
@@ -153,15 +194,8 @@ impl TerminalTextNormalizer {
                         self.handle_csi(ch);
                         self.csi.clear();
                         self.state = State::Text;
-                    } else {
+                    } else if self.csi.len() < MAX_CSI_LENGTH {
                         self.csi.push(ch);
-                    }
-                }
-                State::String => {
-                    if code == 0x07 {
-                        self.state = State::Text;
-                    } else if code == 0x1b {
-                        self.state = State::StringEscape;
                     }
                 }
                 State::StringEscape => {
@@ -171,11 +205,12 @@ impl TerminalTextNormalizer {
                         _ => State::String,
                     };
                 }
+                State::Text | State::String => {}
             }
         }
     }
 
-    fn row_time(&self, row: usize) -> Option<&String> {
+    fn row_time(&self, row: usize) -> Option<&Arc<str>> {
         self.row_times.get(row).and_then(Option::as_ref)
     }
 
@@ -186,20 +221,32 @@ impl TerminalTextNormalizer {
         self.row_times[row] = Some(self.current_time.clone());
     }
 
-    fn put(&mut self, ch: char) {
-        let col = self.cursor_col;
+    /// Printable characters, a cell each, from the cursor on.
+    fn put_run(&mut self, run: &str) {
+        let start = self.cursor_col;
         let row_index = self.cursor_row;
-        let row = self.ensure_row(row_index);
-        while row.len() < col {
-            row.push(' ');
-        }
-        if col < row.len() {
-            row[col] = ch;
-        } else {
-            row.push(ch);
-        }
         self.set_row_time(row_index);
-        self.cursor_col += 1;
+        let row = self.ensure_row(row_index);
+        if row.len() < start {
+            row.resize(start, ' ');
+        }
+        let mut written = 0;
+        let mut chars = run.chars();
+        // Over the cells that are there, then past the end of the row.
+        for cell in &mut row[start..] {
+            let Some(ch) = chars.next() else { break };
+            *cell = ch;
+            written += 1;
+        }
+        let before = row.len();
+        row.extend(chars);
+        written += row.len() - before;
+        self.cursor_col = start + written;
+    }
+
+    fn put_blanks(&mut self, count: usize) {
+        const BLANKS: &str = "        ";
+        self.put_run(&BLANKS[..count.min(BLANKS.len())]);
     }
 
     fn handle_escape(&mut self, final_char: char) {
@@ -207,7 +254,6 @@ impl TerminalTextNormalizer {
             '7' => self.saved_cursor = (self.cursor_row, self.cursor_col),
             '8' => {
                 (self.cursor_row, self.cursor_col) = self.saved_cursor;
-                self.clamp_cursor();
                 self.ensure_row(self.cursor_row);
             }
             'D' => {
@@ -229,25 +275,42 @@ impl TerminalTextNormalizer {
     }
 
     fn handle_csi(&mut self, final_char: char) {
-        let private_mode = self.csi.starts_with(['?', '>']);
-        let raw = if private_mode {
-            &self.csi[1..]
-        } else {
-            self.csi.as_str()
-        };
-        let params: Vec<i64> = raw.split(';').map(js_parse_int).collect();
-        let first = params.first().copied().unwrap_or(0);
-        let amount = first.max(1) as usize;
-        if private_mode && matches!(final_char, 'h' | 'l') {
+        // SGR and the other sequences that move nothing skip parameter parsing.
+        if !matches!(
+            final_char,
+            'A' | 'B'
+                | 'C'
+                | 'D'
+                | 'E'
+                | 'F'
+                | 'G'
+                | '`'
+                | 'H'
+                | 'f'
+                | 'd'
+                | 'J'
+                | 'K'
+                | 'P'
+                | '@'
+                | 'X'
+                | 's'
+                | 'u'
+        ) {
             return;
         }
+        let raw = self.csi.strip_prefix(['?', '>']).unwrap_or(&self.csi);
+        let mut params = raw.split(';').map(js_parse_int);
+        let first_param = params.next().unwrap_or(0);
+        let second_param = params.next().unwrap_or(0);
+        let first = first_param.min(MAX_CURSOR as i64);
+        let amount = first.max(1) as usize;
         match final_char {
             'A' => self.cursor_row = self.cursor_row.saturating_sub(amount),
-            'B' => self.cursor_row += amount,
-            'C' => self.cursor_col += amount,
+            'B' => self.cursor_row = move_forward(self.cursor_row, amount),
+            'C' => self.cursor_col = move_forward(self.cursor_col, amount),
             'D' => self.cursor_col = self.cursor_col.saturating_sub(amount),
             'E' => {
-                self.cursor_row += amount;
+                self.cursor_row = move_forward(self.cursor_row, amount);
                 self.cursor_col = 0;
             }
             'F' => {
@@ -256,18 +319,8 @@ impl TerminalTextNormalizer {
             }
             'G' | '`' => self.cursor_col = amount - 1,
             'H' | 'f' => {
-                let row = params
-                    .first()
-                    .copied()
-                    .filter(|&value| value != 0)
-                    .unwrap_or(1);
-                let col = params
-                    .get(1)
-                    .copied()
-                    .filter(|&value| value != 0)
-                    .unwrap_or(1);
-                self.cursor_row = (row - 1).max(0) as usize;
-                self.cursor_col = (col - 1).max(0) as usize;
+                self.cursor_row = position(first_param);
+                self.cursor_col = position(second_param);
             }
             'd' => self.cursor_row = amount - 1,
             'J' => self.erase_display(first),
@@ -285,35 +338,28 @@ impl TerminalTextNormalizer {
                 self.set_row_time(self.cursor_row);
                 let col = self.cursor_col;
                 let row = self.ensure_row(self.cursor_row);
-                let at = col.min(row.len());
-                // Blanks push the text right but never past the screen edge.
-                let limit = row.len().max(MAX_SCREEN_EXTENT);
-                row.splice(at..at, std::iter::repeat_n(' ', amount.min(limit - at)));
-                row.truncate(limit);
+                let length = row.len();
+                let at = col.min(length);
+                row.splice(at..at, std::iter::repeat_n(' ', amount));
+                // Cells pushed past the right margin fall off, as on a screen.
+                if row.len() > MAX_CURSOR {
+                    row.truncate(MAX_CURSOR.max(length));
+                }
             }
             'X' => {
                 self.set_row_time(self.cursor_row);
                 let col = self.cursor_col;
                 let row = self.ensure_row(self.cursor_row);
-                for index in col..col.saturating_add(amount).min(row.len()) {
-                    row[index] = ' ';
+                let end = col.saturating_add(amount).min(row.len());
+                if col < end {
+                    row[col..end].fill(' ');
                 }
             }
             's' => self.saved_cursor = (self.cursor_row, self.cursor_col),
             'u' => (self.cursor_row, self.cursor_col) = self.saved_cursor,
             _ => {}
         }
-        self.clamp_cursor();
         self.ensure_row(self.cursor_row);
-    }
-
-    /// Keep an escape-driven cursor within the rows and columns already
-    /// written, or within a screen's extent from the top-left corner.
-    fn clamp_cursor(&mut self) {
-        let last_row = self.rows.len().max(MAX_SCREEN_EXTENT) - 1;
-        self.cursor_row = self.cursor_row.min(last_row);
-        let row_len = self.rows.get(self.cursor_row).map_or(0, Vec::len);
-        self.cursor_col = self.cursor_col.min(row_len.max(MAX_SCREEN_EXTENT - 1));
     }
 
     fn erase_display(&mut self, mode: i64) {
@@ -351,9 +397,7 @@ impl TerminalTextNormalizer {
             1 => {
                 if !row.is_empty() {
                     let end = col.min(row.len() - 1);
-                    for cell in &mut row[..=end] {
-                        *cell = ' ';
-                    }
+                    row[..=end].fill(' ');
                 }
             }
             _ => row.truncate(col),
@@ -361,22 +405,21 @@ impl TerminalTextNormalizer {
     }
 
     fn ensure_row(&mut self, index: usize) -> &mut Vec<char> {
-        while self.rows.len() <= index {
-            self.rows.push(Vec::new());
+        if self.rows.len() <= index {
+            self.rows.resize_with(index + 1, Vec::new);
         }
         &mut self.rows[index]
     }
 
     fn commit_ready_rows(&mut self) {
         let count = self.cursor_row.saturating_sub(self.editable_rows);
-        for index in 0..count {
-            self.record_line_time(index);
-            let text = line_text(&self.rows[index]);
-            self.push_committed(&text);
-            self.push_committed("\n");
-        }
         if count == 0 {
             return;
+        }
+        for index in 0..count {
+            self.record_line_time(index);
+            self.push_line(index);
+            self.push_newline();
         }
         self.rows.drain(..count.min(self.rows.len()));
         self.row_times.drain(..count.min(self.row_times.len()));
@@ -388,30 +431,40 @@ impl TerminalTextNormalizer {
     }
 
     fn commit_all_rows(&mut self) {
-        let Some(last) = self.rows.iter().rposition(|row| !line_text(row).is_empty()) else {
+        let Some(last) = self.rows.iter().rposition(|row| line_end(row) > 0) else {
             return;
         };
         let total = self.rows.len();
         for index in 0..=last {
             self.record_line_time(index);
-            let text = line_text(&self.rows[index]);
-            self.push_committed(&text);
+            self.push_line(index);
             if index < last || last < total - 1 {
-                self.push_committed("\n");
+                self.push_newline();
             }
         }
     }
 
-    fn push_committed(&mut self, text: &str) {
-        self.committed.push_str(text);
-        self.committed_units += text.encode_utf16().count();
+    /// Append a row's text, without the blanks at its end.
+    fn push_line(&mut self, index: usize) {
+        let row = &self.rows[index];
+        let cells = &row[..line_end(row)];
+        self.committed.reserve(cells.len());
+        for &ch in cells {
+            self.committed.push(ch);
+            self.committed_units += ch.len_utf16();
+        }
+    }
+
+    fn push_newline(&mut self) {
+        self.committed.push('\n');
+        self.committed_units += 1;
     }
 
     fn record_line_time(&mut self, index: usize) {
         let recorded_at = self
             .row_time(index)
-            .cloned()
-            .unwrap_or_else(|| self.current_time.clone());
+            .unwrap_or(&self.current_time)
+            .to_string();
         self.committed_times.push(SessionLineTimestamp {
             offset: self.committed_units as u64,
             recorded_at,
@@ -433,16 +486,34 @@ impl TerminalTextNormalizer {
     }
 }
 
-fn line_text(row: &[char]) -> String {
-    let end = row
-        .iter()
-        .rposition(|&ch| ch != ' ')
-        .map_or(0, |index| index + 1);
-    row[..end].iter().collect()
+/// A byte of printable text: everything but the C0 controls and DEL. The bytes
+/// of a character outside ASCII all count, so a run never ends inside one.
+fn is_cell(byte: u8) -> bool {
+    byte >= 0x20 && byte != 0x7f
 }
 
-/// `Number.parseInt(value, 10)`, with an empty or unparsable value as 0 and
-/// the result clamped to a sane cursor range.
+/// A cursor moved down or right by a count: never back, and by an escape
+/// sequence never past `MAX_CURSOR` (text may already have taken it there).
+fn move_forward(from: usize, amount: usize) -> usize {
+    from.max(from.saturating_add(amount).min(MAX_CURSOR))
+}
+
+/// A 1-based row or column parameter as a 0-based position (`param || 1`).
+fn position(param: i64) -> usize {
+    let param = if param == 0 { 1 } else { param };
+    (param.min(MAX_CURSOR as i64) - 1).max(0) as usize
+}
+
+/// Where a row's text ends: its length without the blanks at its end.
+fn line_end(row: &[char]) -> usize {
+    row.iter()
+        .rposition(|&ch| ch != ' ')
+        .map_or(0, |index| index + 1)
+}
+
+/// `Number.parseInt(value, 10)`, with an empty or unparsable value as 0. A value too
+/// large for a number at all is 0 as well (JavaScript reads it as Infinity, which is not
+/// finite); any other is kept up to what the cursor clamps can tell apart.
 fn js_parse_int(value: &str) -> i64 {
     let trimmed = value.trim_start();
     let (negative, digits) = match trimmed.as_bytes().first() {
@@ -454,6 +525,10 @@ fn js_parse_int(value: &str) -> i64 {
     if digits.is_empty() {
         return 0;
     }
-    let magnitude = digits.parse::<i64>().unwrap_or(i64::MAX).min(MAX_CSI_PARAM);
+    let magnitude = match digits.parse::<i64>() {
+        Ok(magnitude) => magnitude,
+        Err(_) if digits.parse::<f64>().is_ok_and(f64::is_finite) => i64::MAX,
+        Err(_) => return 0,
+    };
     if negative { -magnitude } else { magnitude }
 }

@@ -358,6 +358,7 @@ mod tests {
             vars,
             integration_root: None,
             platform: muxus_local::Platform::current(),
+            system_locale: None,
         };
         let profile = LocalProfile {
             shell: Some("/bin/sh".into()),

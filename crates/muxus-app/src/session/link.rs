@@ -313,7 +313,7 @@ mod tests {
                     code: Some(3),
                     message: None,
                     reason: ExitReason::Completed,
-                    unanswered: None,
+                    unanswered: None
                 }))
             );
             assert_eq!(
@@ -337,7 +337,7 @@ mod tests {
                     code: Some(1),
                     message: Some("no pty".into()),
                     reason: ExitReason::Failed,
-                    unanswered: None,
+                    unanswered: None
                 }))
             );
         });

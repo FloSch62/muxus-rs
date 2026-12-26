@@ -398,6 +398,19 @@ impl HistorySink for StoreHistory {
         let subscription = self.0.on_session_failure(session_id, listener);
         FailureSubscription::new(move || drop(subscription))
     }
+
+    fn behind(&self) -> bool {
+        self.0.behind()
+    }
+
+    fn stalled_for(&self, limit: std::time::Duration) -> bool {
+        self.0.stalled_for(limit)
+    }
+
+    fn on_caught_up(&self, listener: Box<dyn Fn() + Send + Sync>) -> FailureSubscription {
+        let subscription = self.0.on_caught_up(listener);
+        FailureSubscription::new(move || drop(subscription))
+    }
 }
 
 // --- login sequences -------------------------------------------------------------------------

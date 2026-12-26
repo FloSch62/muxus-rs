@@ -9,8 +9,8 @@ use muxus_core::api::{
     SessionEndStatus, SessionLineTimestamp, SessionLogCreateInput, SessionLogDirection,
     SessionLogFileSettings, SessionLoggingPolicy,
 };
-use muxus_core::js::parse_timestamp;
-use muxus_core::protocol::{ProfileKind, TerminalProfile};
+use muxus_core::js::iso_timestamp;
+use muxus_core::protocol::{CarriedLogging, ProfileKind, TerminalProfile};
 use serde::{Deserialize, Serialize};
 
 use super::clock::Clock;
@@ -19,6 +19,10 @@ use super::normalizer::TerminalTextNormalizer;
 
 const FLUSH_INTERVAL: Duration = Duration::from_millis(250);
 const MAX_BUFFERED_EVENT_BYTES: usize = 256 * 1024;
+/// Far beyond a busy writer's longest write; a terminal held this long is given back.
+const HISTORY_STALL: Duration = Duration::from_millis(5_000);
+/// How often a terminal that waits for the history writer looks again by itself.
+const HISTORY_POLL: Duration = Duration::from_millis(50);
 
 /// One recorded event as session history stores it: the exact bytes and
 /// their normalized, searchable text.
@@ -90,6 +94,18 @@ pub trait HistorySink: Send + Sync {
         session_id: &str,
         listener: Box<dyn Fn(String) + Send + Sync>,
     ) -> FailureSubscription;
+    /// More than half the write queue, which every session shares, is taken.
+    fn behind(&self) -> bool {
+        false
+    }
+    /// Whether writes are queued and none has finished for `limit`.
+    fn stalled_for(&self, _limit: Duration) -> bool {
+        false
+    }
+    /// Called as writes finish while the queue is short, until the subscription is dropped.
+    fn on_caught_up(&self, _listener: Box<dyn Fn() + Send + Sync>) -> FailureSubscription {
+        FailureSubscription::none()
+    }
 }
 
 /// The recorder's state as the terminal tab shows it (the `logging-state` message).
@@ -177,6 +193,9 @@ pub struct RecorderConfig {
     /// The tab title; blank falls back to the host.
     pub title: Option<String>,
     pub clock: Arc<dyn Clock>,
+    /// The logging a dropped session had, which its redial goes on with whatever the policy
+    /// says; absent starts by the policy.
+    pub carried: Option<CarriedLogging>,
 }
 
 type StateListener = Arc<dyn Fn(SessionLoggingState) + Send + Sync>;
@@ -215,6 +234,9 @@ struct Inner {
     sequence: u64,
     terminal_ended: bool,
     pending: Vec<PendingEvent>,
+    pending_bytes: usize,
+    /// The time of the last event as text; many chunks of output arrive within one millisecond.
+    iso: (i64, String),
     first_pending_at: Option<Instant>,
     timer_scheduled: bool,
     failure_subscription: Option<FailureSubscription>,
@@ -268,7 +290,10 @@ impl SessionRecorder {
                 enabled: false,
                 session_id: None,
                 paused: false,
-                capture_input: config.policy.capture_input,
+                capture_input: config
+                    .carried
+                    .as_ref()
+                    .map_or(config.policy.capture_input, |carried| carried.capture_input),
                 warning: None,
                 file_path: None,
             },
@@ -280,12 +305,15 @@ impl SessionRecorder {
             sequence: 0,
             terminal_ended: false,
             pending: Vec::new(),
+            pending_bytes: 0,
+            iso: (i64::MIN, String::new()),
             first_pending_at: None,
             timer_scheduled: false,
             failure_subscription: None,
             title,
             notify: Vec::new(),
         };
+        let carried = config.carried;
         let shared = Arc::new_cyclic(|this| Shared {
             inner: Mutex::new(inner),
             deferred: Mutex::new(Vec::new()),
@@ -300,14 +328,80 @@ impl SessionRecorder {
         });
         let recorder = Self { shared };
         recorder.with(|shared, inner| {
-            if shared.policy.enabled {
+            let enabled = carried
+                .as_ref()
+                .map_or(shared.policy.enabled, |carried| carried.enabled);
+            if enabled {
                 shared.start_logging(inner);
             }
-            if shared.policy.log_to_file {
-                shared.start_file_log(inner, None);
+            match &carried {
+                Some(carried) => {
+                    if let Some(path) = carried.log_file_path.as_deref() {
+                        shared.start_file_log(inner, Some(path));
+                    }
+                }
+                None if shared.policy.log_to_file => shared.start_file_log(inner, None),
+                None => {}
             }
+            if carried.is_some_and(|carried| carried.paused) {
+                shared.set_state(
+                    inner,
+                    &SessionLoggingPatch {
+                        paused: Some(true),
+                        ..SessionLoggingPatch::default()
+                    },
+                );
+            }
+            // Nobody listens yet: the state is read once the recorder is handed over.
+            inner.notify.clear();
         });
         recorder
+    }
+
+    /// Whether the terminal should stop reading until history has written what it was given,
+    /// so a flood is recorded rather than suspended. When the writer has stopped finishing
+    /// writes, history is suspended instead and the terminal goes on.
+    pub fn history_behind(&self) -> bool {
+        self.with(|shared, inner| {
+            if !inner.state.enabled || inner.state.paused || !shared.history.behind() {
+                return false;
+            }
+            if shared.history.stalled_for(HISTORY_STALL) {
+                shared.suspend(
+                    inner,
+                    "Session logging suspended: the history writer stopped responding.",
+                );
+                return false;
+            }
+            true
+        })
+    }
+
+    /// Called while history has little left to write, until the subscription is dropped.
+    pub fn on_history_caught_up(
+        &self,
+        listener: impl Fn() + Send + Sync + 'static,
+    ) -> Option<FailureSubscription> {
+        let enabled = self.with(|_, inner| inner.state.enabled);
+        enabled.then(|| self.shared.history.on_caught_up(Box::new(listener)))
+    }
+
+    /// Wait until history has written enough of what it was given for the terminal to read on
+    /// (`terminalOutput`). Returns at once while history keeps up; a terminal that waits looks
+    /// again when the writer says it has caught up, and every 50 ms by itself.
+    pub async fn history_caught_up(&self) {
+        if !self.history_behind() {
+            return;
+        }
+        let woken = Arc::new(tokio::sync::Notify::new());
+        let wake = woken.clone();
+        let _subscription = self.on_history_caught_up(move || wake.notify_one());
+        loop {
+            let _ = tokio::time::timeout(HISTORY_POLL, woken.notified()).await;
+            if !self.history_behind() {
+                return;
+            }
+        }
     }
 
     /// The current state, as the tab shows it.
@@ -407,6 +501,16 @@ impl Shared {
         self.clock.now_iso()
     }
 
+    /// The time of an event: milliseconds since the epoch, and as text.
+    fn event_time(&self, inner: &mut Inner) -> (i64, String) {
+        let now = self.clock.now();
+        let ms = now.timestamp_millis();
+        if inner.iso.0 != ms {
+            inner.iso = (ms, iso_timestamp(now));
+        }
+        (ms, inner.iso.1.clone())
+    }
+
     fn notify(&self, states: Vec<SessionLoggingState>) {
         if states.is_empty() {
             return;
@@ -477,12 +581,14 @@ impl Shared {
         }
         // Only a log file can be paused here; the new record joins the pause.
         let paused = inner.state.paused;
-        let started_at = self.now_iso();
-        inner.started_at_ms = parse_timestamp(&started_at).map_or(0, |at| at.timestamp_millis());
+        let now = self.clock.now();
+        let started_at = iso_timestamp(now);
+        inner.started_at_ms = now.timestamp_millis();
         inner.input_normalizer = TerminalTextNormalizer::new(0);
         inner.output_normalizer = TerminalTextNormalizer::new(4);
         inner.sequence = 0;
         inner.pending.clear();
+        inner.pending_bytes = 0;
         inner.first_pending_at = None;
         inner.state.enabled = true;
         let id = self.history.begin_session(
@@ -553,9 +659,10 @@ impl Shared {
             return;
         }
         self.flush_output_snapshot(inner);
-        let text = inner.input_normalizer.write(data, &self.now_iso());
+        let now = self.event_time(inner);
+        let text = inner.input_normalizer.write(data, &now.1);
         let stamps = inner.input_normalizer.take_line_timestamps();
-        self.append(inner, SessionLogDirection::Input, data, text, stamps);
+        self.append(inner, SessionLogDirection::Input, now, data, text, stamps);
     }
 
     fn output(&self, inner: &mut Inner, data: &[u8]) {
@@ -574,9 +681,10 @@ impl Shared {
         if inner.state.capture_input {
             self.flush_input_snapshot(inner);
         }
-        let text = inner.output_normalizer.write(data, &self.now_iso());
+        let now = self.event_time(inner);
+        let text = inner.output_normalizer.write(data, &now.1);
         let stamps = inner.output_normalizer.take_line_timestamps();
-        self.append(inner, SessionLogDirection::Output, data, text, stamps);
+        self.append(inner, SessionLogDirection::Output, now, data, text, stamps);
     }
 
     fn system(&self, inner: &mut Inner, message: &str) {
@@ -743,6 +851,7 @@ impl Shared {
         &self,
         inner: &mut Inner,
         direction: SessionLogDirection,
+        (now_ms, recorded_at): (i64, String),
         raw: &[u8],
         text: String,
         line_timestamps: Vec<SessionLineTimestamp>,
@@ -754,8 +863,7 @@ impl Shared {
         {
             return;
         }
-        let recorded_at = self.now_iso();
-        let elapsed_ms = self.elapsed_ms(inner, &recorded_at);
+        let elapsed_ms = (now_ms - inner.started_at_ms).max(0) as u64;
         let text_units = text.encode_utf16().count() as u64;
         match inner.pending.last_mut() {
             Some(previous)
@@ -792,7 +900,10 @@ impl Shared {
             }
         }
         inner.first_pending_at.get_or_insert_with(Instant::now);
-        if raw.len() >= MAX_BUFFERED_EVENT_BYTES {
+        inner.pending_bytes += raw.len();
+        // Bounded batches: the terminal waits on the writer's queue, which must see a flood as
+        // it comes.
+        if inner.pending_bytes >= MAX_BUFFERED_EVENT_BYTES {
             self.flush(inner);
             return;
         }
@@ -819,12 +930,6 @@ impl Shared {
         });
     }
 
-    fn elapsed_ms(&self, inner: &Inner, recorded_at: &str) -> u64 {
-        let at =
-            parse_timestamp(recorded_at).map_or(inner.started_at_ms, |at| at.timestamp_millis());
-        (at - inner.started_at_ms).max(0) as u64
-    }
-
     fn append_now(
         &self,
         inner: &mut Inner,
@@ -840,8 +945,8 @@ impl Shared {
         {
             return;
         }
-        let recorded_at = self.now_iso();
-        let elapsed_ms = self.elapsed_ms(inner, &recorded_at);
+        let (now_ms, recorded_at) = self.event_time(inner);
+        let elapsed_ms = (now_ms - inner.started_at_ms).max(0) as u64;
         inner.sequence += 1;
         let event = HistoryEvent {
             sequence: inner.sequence,
@@ -857,6 +962,7 @@ impl Shared {
 
     fn flush(&self, inner: &mut Inner) {
         inner.first_pending_at = None;
+        inner.pending_bytes = 0;
         let events: Vec<HistoryEvent> = inner
             .pending
             .drain(..)
@@ -965,6 +1071,7 @@ impl Shared {
         }
         inner.state.warning = Some(message.to_string());
         inner.pending.clear();
+        inner.pending_bytes = 0;
         inner.first_pending_at = None;
         if let Some(id) = &inner.state.session_id {
             self.history

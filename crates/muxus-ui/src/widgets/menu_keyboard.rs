@@ -59,10 +59,28 @@ struct Entry {
 pub(crate) struct Registry {
     items: RefCell<Vec<Entry>>,
     handles: RefCell<HashMap<ElementId, FocusHandle>>,
+    /// The items of the submenus open off this menu, at any depth.
+    nested: RefCell<Vec<FocusHandle>>,
 }
 
 impl Registry {
-    fn handles(&self) -> Vec<FocusHandle> {
+    /// Whether `focus` is an item of this menu or of a submenu open off it.
+    pub(crate) fn holds(&self, focus: &FocusHandle) -> bool {
+        self.items
+            .borrow()
+            .iter()
+            .any(|entry| entry.focus == *focus)
+            || self.nested.borrow().contains(focus)
+    }
+
+    /// Every item the keyboard can be on: this menu's and its open submenus'.
+    fn every_handle(&self) -> Vec<FocusHandle> {
+        let mut handles = self.handles();
+        handles.extend(self.nested.borrow().iter().cloned());
+        handles
+    }
+
+    pub(crate) fn handles(&self) -> Vec<FocusHandle> {
         self.items
             .borrow()
             .iter()
@@ -79,7 +97,7 @@ impl Registry {
     }
 
     /// `autoFocusItem` on a `selectedMenu`: the selected item, else the first.
-    fn initial(&self) -> Option<FocusHandle> {
+    pub(crate) fn initial(&self) -> Option<FocusHandle> {
         let items = self.items.borrow();
         items
             .iter()
@@ -99,18 +117,26 @@ pub(crate) fn register_item(
     cx: &mut App,
 ) -> Option<FocusHandle> {
     let registry = SCOPES.with(|scopes| scopes.borrow().last().cloned())?;
-    let focus = registry
-        .handles
-        .borrow_mut()
-        .entry(id.clone())
-        .or_insert_with(|| cx.focus_handle())
-        .clone();
+    let focus = item_focus(id, cx)?;
     registry.items.borrow_mut().push(Entry {
         id: id.clone(),
         focus: focus.clone(),
         selected,
         label: label.clone(),
     });
+    Some(focus)
+}
+
+/// The focus the item `id` of the menu being laid out has or will have,
+/// without making it one of the menu's items yet.
+pub(crate) fn item_focus(id: &ElementId, cx: &mut App) -> Option<FocusHandle> {
+    let registry = SCOPES.with(|scopes| scopes.borrow().last().cloned())?;
+    let focus = registry
+        .handles
+        .borrow_mut()
+        .entry(id.clone())
+        .or_insert_with(|| cx.focus_handle())
+        .clone();
     Some(focus)
 }
 
@@ -171,9 +197,23 @@ impl Element for MenuScope {
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
         self.registry.items.borrow_mut().clear();
-        SCOPES.with(|scopes| scopes.borrow_mut().push(self.registry.clone()));
+        self.registry.nested.borrow_mut().clear();
+        let parent = SCOPES.with(|scopes| {
+            let mut scopes = scopes.borrow_mut();
+            let parent = scopes.last().cloned();
+            scopes.push(self.registry.clone());
+            parent
+        });
         let layout = self.child.request_layout(window, cx);
         SCOPES.with(|scopes| scopes.borrow_mut().pop());
+        // A submenu's items are the menu's too, where Tab and the focus going
+        // back are concerned.
+        if let Some(parent) = parent {
+            parent
+                .nested
+                .borrow_mut()
+                .extend(self.registry.every_handle());
+        }
         // Items that are gone take their focus with them.
         let live: HashSet<ElementId> = self
             .registry
@@ -345,7 +385,7 @@ impl MenuFocus {
             let Some(previous) = previous else {
                 return;
             };
-            let items = this.registry.handles();
+            let items = this.registry.every_handle();
             let container = this.container.clone();
             cx.defer(move |cx| {
                 let _ = handle.update(cx, |_, window, cx| {
@@ -381,43 +421,67 @@ impl MenuFocus {
         };
         let items = self.registry.handles();
         let current = items.iter().position(|item| *item == focused);
+        let key = event.keystroke.key.as_str();
         // Only the items' own keys: a search field inside the menu keeps its own.
         if current.is_none() && focused != self.container {
+            // A submenu walks its own list and closes on Escape; Tab from
+            // there closes the whole menu, as it does from a row here.
+            if key == "tab" && self.registry.nested.borrow().contains(&focused) {
+                dismiss(window, cx);
+                return true;
+            }
             return false;
         }
-        let keystroke = &event.keystroke;
-        let key = keystroke.key.as_str();
-        let modifiers = keystroke.modifiers;
         if matches!(key, "escape" | "tab") {
             dismiss(window, cx);
             return true;
         }
-        if modifiers.control || modifiers.alt || modifiers.platform || modifiers.function {
-            return false;
-        }
-        if let Some(index) = step(key, current, items.len()) {
-            window.focus(&items[index], cx);
-            return true;
-        }
-        // The character typed (a named key like "left" is none).
-        let text = keystroke
-            .key_char
-            .clone()
-            .or_else(|| (key.chars().count() == 1).then(|| key.to_string()));
-        let typed = text
-            .as_deref()
-            .filter(|text| text.chars().count() == 1 && key != "space")
-            .and_then(|text| text.chars().next())
-            .filter(|ch| !ch.is_control());
-        if let Some(ch) = typed {
-            let labels = self.registry.labels();
-            if let Some(index) = self.type_ahead.key(ch, Instant::now(), &labels, current) {
-                window.focus(&items[index], cx);
-            }
-            return true;
-        }
-        false
+        list_key_down(&self.registry, &mut self.type_ahead, event, window, cx)
     }
+}
+
+/// The keys of one list of items (`MenuList`): the arrows, Home and End move
+/// the focus among `registry`'s items, and typing jumps to the next one that
+/// starts with what was typed. True when the list used the key.
+pub(crate) fn list_key_down(
+    registry: &Registry,
+    type_ahead: &mut TypeAhead,
+    event: &KeyDownEvent,
+    window: &mut Window,
+    cx: &mut App,
+) -> bool {
+    let items = registry.handles();
+    let current = window
+        .focused(cx)
+        .and_then(|focused| items.iter().position(|item| *item == focused));
+    let keystroke = &event.keystroke;
+    let key = keystroke.key.as_str();
+    let modifiers = keystroke.modifiers;
+    if modifiers.control || modifiers.alt || modifiers.platform || modifiers.function {
+        return false;
+    }
+    if let Some(index) = step(key, current, items.len()) {
+        window.focus(&items[index], cx);
+        return true;
+    }
+    // The character typed (a named key like "left" is none).
+    let text = keystroke
+        .key_char
+        .clone()
+        .or_else(|| (key.chars().count() == 1).then(|| key.to_string()));
+    let typed = text
+        .as_deref()
+        .filter(|text| text.chars().count() == 1 && key != "space")
+        .and_then(|text| text.chars().next())
+        .filter(|ch| !ch.is_control());
+    if let Some(ch) = typed {
+        let labels = registry.labels();
+        if let Some(index) = type_ahead.key(ch, Instant::now(), &labels, current) {
+            window.focus(&items[index], cx);
+        }
+        return true;
+    }
+    false
 }
 
 #[cfg(test)]
