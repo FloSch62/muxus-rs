@@ -87,6 +87,10 @@ fn whole_pixels(position: Point<Pixels>) -> Point<Pixels> {
 /// (`@media (max-width: 440px)` of the `Muxus` heading).
 const NAME_MIN_WINDOW_WIDTH: f32 = 440.;
 
+/// The logo beside the name, and the room between them.
+const LOGO_SIZE: f32 = 28.;
+const LOGO_GAP: f32 = 8.;
+
 /// The keys of the two questions the workspace's menu asks.
 const NAME_DIALOG: &str = "workspace-name";
 const OPEN_DIALOG: &str = "workspace-open";
@@ -264,20 +268,22 @@ impl AppShell {
             .flex()
             .flex_none()
             .items_center()
-            .gap(px(8.))
+            .gap(px(LOGO_GAP))
             .mr(px(12.))
-            .child(muxus_ui::icon::logo(28., window, cx));
+            .child(muxus_ui::icon::logo(LOGO_SIZE, window, cx));
         if muxus_ui::zoom::unzoom(window.viewport_size().width) <= NAME_MIN_WINDOW_WIDTH {
             return brand;
         }
-        brand.child(
-            label("Muxus")
-                .size(h6.size)
-                .weight(700.)
-                .line_height(h6.line_height)
-                .color(theme.palette.text.primary)
-                .no_truncate(),
-        )
+        let name = label("Muxus")
+            .size(h6.size)
+            .weight(700.)
+            .line_height(h6.line_height)
+            .color(theme.palette.text.primary)
+            .no_truncate();
+        // As wide as the name is to the fraction of a pixel, so the workspace's name
+        // beside it starts where the client has it.
+        let width = LOGO_SIZE + LOGO_GAP + name.exact_width(window);
+        brand.w(px(width)).child(name)
     }
 
     /// The workspace's name: a press opens the menu of the workspaces used last.
@@ -293,7 +299,10 @@ impl AppShell {
         div()
             .relative()
             .flex()
-            .flex_none()
+            // The one thing in the bar that gives way when the window is narrow, down
+            // to a button's least width (`min-width: 64px`).
+            .flex_shrink(1.)
+            .min_w(px(64.))
             .child(
                 Button::new("workspaces", self.workspace_name.clone())
                     .color(ButtonColor::Inherit)
@@ -301,20 +310,29 @@ impl AppShell {
                     .disabled(!ready)
                     // `maxWidth: 240`: a longer name ends in the dots.
                     .max_width(240.)
+                    .shrink()
                     .on_click(cx.listener(|this, event: &ClickEvent, _, cx| {
                         // `mt: 0.5` under the button's bottom-left corner.
                         let position = menu::below(&this.bars.workspace)
-                            .map(|corner| whole_pixels(corner + point(px(0.), px(4.))))
+                            .map(|corner| whole_pixels(corner) + point(px(0.), px(4.)))
                             .unwrap_or_else(|| event.mouse_position().unwrap_or_default());
                         this.open_workspace_menu(position, cx);
                     }))
                     .label_element(
-                        div().flex().min_w_0().child(
-                            label(self.workspace_name.clone())
-                                .size(body2.size)
-                                .line_height(body2.line_height)
-                                .color(theme.palette.text.primary),
-                        ),
+                        // The name is set in the body's type, on a line as high as the
+                        // button's own text (1.75 of its 0.8125rem), which is what
+                        // gives the button its height.
+                        div()
+                            .flex()
+                            .items_center()
+                            .min_w_0()
+                            .h(px(theme.typography.px_to_rem(13.) * 1.75))
+                            .child(
+                                label(self.workspace_name.clone())
+                                    .size(body2.size)
+                                    .line_height(body2.line_height)
+                                    .color(theme.palette.text.primary),
+                            ),
                     ),
             )
             .child(bounds_probe(&self.bars.workspace))
