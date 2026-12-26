@@ -10,8 +10,6 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
-  # .cargo/config.toml keeps local builds to 3 jobs; a runner has the machine to itself.
-  CARGO_BUILD_JOBS: 4
 
 jobs:
   deb:

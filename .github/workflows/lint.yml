@@ -1,7 +1,7 @@
 name: Lint
 
 # `cargo xtask ci` in two sizes. On main: rustfmt, clippy with warnings as errors, and the
-# layering and style checks, with clippy on every desktop, since much of the code is behind
+# layering, style and targets checks, with clippy on every desktop, since much of the code is behind
 # `#[cfg(unix)]` / `#[cfg(windows)]` / `#[cfg(target_os = …)]`. On a pull request: Linux
 # only, plus the tests of the crates the pull request changes.
 on:
@@ -16,8 +16,6 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  # .cargo/config.toml keeps local builds to 3 jobs; a runner has the machine to itself.
-  CARGO_BUILD_JOBS: 4
 
 jobs:
   clippy:
@@ -54,11 +52,12 @@ jobs:
         run: cargo fmt --all --check
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
-      - name: Layering and style
+      - name: Layering, style and targets
         if: runner.os == 'Linux'
         run: |
           cargo xtask layering
           cargo xtask style
+          cargo xtask targets
       - name: Tests of the changed crates
         if: github.event_name == 'pull_request'
         env:
@@ -73,5 +72,8 @@ jobs:
             echo "No crate changed."
             exit 0
           fi
-          echo "cargo test --locked ${packages[*]}"
-          cargo test --locked "${packages[@]}"
+          # By kind: a plain `cargo test` would also link the examples, which clippy has
+          # compiled already. Doc tests are a kind of their own.
+          echo "cargo test --locked ${packages[*]} --lib --tests"
+          cargo test --locked "${packages[@]}" --lib --tests
+          cargo test --locked "${packages[@]}" --doc
