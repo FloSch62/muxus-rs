@@ -8,6 +8,7 @@
 //! - `sidebar`: web-01 after `status`, the sidebar 300 wide (the Hosts panel's picture);
 //!   `sidebar-list`, `sidebar-names`, `sidebar-kinds`, `sidebar-scope` and
 //!   `sidebar-active` are its other layouts.
+//! - `hosts-tab`: the hosts tab in front.
 //! - `panes`: web-01 split right (`tailaccess`) and down (`ll`).
 //! - `search`: web-01 after `tailaccess`, with Find open on "healthz" (`terminal-search`).
 //! - `graphics`: build-01 showing what the file `MUXUS_SCENE_FEED` names as its program's
@@ -75,6 +76,13 @@ pub fn open_scene(shell: &mut AppShell, scene: &str, cx: &mut Context<AppShell>)
             shell.forwards.active = 1;
             shell.prefs.sidebar_width = 300.;
             vec![Step::Run("status", 700)]
+        }
+        // The documentation's picture of the hosts tab: every saved host, nothing open.
+        "hosts-tab" => {
+            shell.tabs.open_hosts();
+            shell.workspace_name = "Workspace 1".into();
+            shell.prefs.sidebar_width = 300.;
+            Vec::new()
         }
         "emptytab" => {
             open_demo_host(shell, "web-01", cx);

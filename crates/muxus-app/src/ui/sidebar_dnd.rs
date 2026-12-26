@@ -11,6 +11,7 @@
 use std::collections::BTreeSet;
 use std::time::Duration;
 
+use muxus_app::features::hosts_tab::DraggedHosts;
 use muxus_app::hosts::RowNode;
 use muxus_app::hosts::organization::{DropEdge, host_order_after_drop};
 use muxus_app::hosts::tree::{
@@ -307,6 +308,18 @@ impl SessionSidebar {
             }),
         )
         .on_drop(cx.listener(|this, _: &DraggedTreeRow, _, cx| this.finish_drop(cx)))
+        // Hosts picked up in the hosts tab are filed here like the panel's own.
+        .on_drag_move(
+            cx.listener(|this, event: &DragMoveEvent<DraggedHosts>, _, cx| {
+                let position = event.event.position;
+                let inside = event.bounds.contains(&position)
+                    && (this.scroll.bounds().size.height <= px(0.)
+                        || this.scroll.bounds().contains(&position));
+                let y = inside.then(|| muxus_ui::zoom::unzoom(position.y - event.bounds.origin.y));
+                this.drag_over(y, cx);
+            }),
+        )
+        .on_drop(cx.listener(|this, _: &DraggedHosts, _, cx| this.finish_drop(cx)))
     }
 
     /// "Drop here for no folder", under the rows while something is dragged.

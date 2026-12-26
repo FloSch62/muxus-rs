@@ -36,9 +36,11 @@ use crate::ui::shell::{AppShell, ShellMenu};
 use crate::ui::sidebar_dnd::DraggedTreeRow;
 use crate::ui::tab_drag::{tab_width, viewport_width};
 use crate::ui::top_bar::with_chord;
+use muxus_app::features::hosts_tab::DraggedHosts;
 use muxus_app::features::notices::tab_strip::{
     TabScrollState, earlier_tabs_button, later_tabs_button, scroll_row_by, scroll_step, wheel_delta,
 };
+use muxus_app::state::workspace_layout::ViewKind;
 
 const MIN_SPLIT_RATIO: f64 = 0.1;
 const MAX_SPLIT_RATIO: f64 = 0.9;
@@ -375,6 +377,10 @@ impl AppShell {
             .cloned();
         match tab {
             None => self.render_empty_pane(pane_id, None, pane_width, &theme, cx),
+            // The hosts tab; until its view is there, the window's background.
+            Some(tab) if tab.view == Some(ViewKind::Hosts) => self
+                .render_hosts_tab(&tab.id, cx)
+                .unwrap_or_else(|| div().size_full().into_any_element()),
             Some(tab) if tab.profile.is_none() => {
                 self.render_empty_pane(pane_id, Some(tab.id.clone()), pane_width, &theme, cx)
             }
@@ -630,9 +636,14 @@ impl AppShell {
                 }));
             // Hosts dragged out of the Hosts panel open in this pane.
             let hosts_pane = pane_id.to_string();
-            strip = strip.on_drop(cx.listener(move |this, _: &DraggedTreeRow, _, cx| {
-                this.drop_sidebar_hosts(&hosts_pane, None, cx);
-            }));
+            let tab_hosts_pane = hosts_pane.clone();
+            strip = strip
+                .on_drop(cx.listener(move |this, _: &DraggedTreeRow, _, cx| {
+                    this.drop_sidebar_hosts(&hosts_pane, None, cx);
+                }))
+                .on_drop(cx.listener(move |this, dragged: &DraggedHosts, _, cx| {
+                    this.drop_tab_hosts(dragged, &tab_hosts_pane, None, cx);
+                }));
         }
         let drop = self
             .tab_motion
@@ -975,6 +986,8 @@ impl AppShell {
         let drop_pane = tab.pane_id.clone();
         let hosts_target = tab.id.clone();
         let hosts_pane = tab.pane_id.clone();
+        let tab_hosts_target = tab.id.clone();
+        let tab_hosts_pane = tab.pane_id.clone();
         let bounds_id = tab.id.clone();
         let geometry = self.geometry.clone();
         let dragged = DraggedTab {
@@ -1219,6 +1232,9 @@ impl AppShell {
             // Hosts dragged out of the Hosts panel are shown beside the tab they land on.
             .on_drop(cx.listener(move |this, _: &DraggedTreeRow, _, cx| {
                 this.drop_sidebar_hosts(&hosts_pane, Some(&hosts_target), cx);
+            }))
+            .on_drop(cx.listener(move |this, dragged: &DraggedHosts, _, cx| {
+                this.drop_tab_hosts(dragged, &tab_hosts_pane, Some(&tab_hosts_target), cx);
             }))
             .into_any_element()
     }

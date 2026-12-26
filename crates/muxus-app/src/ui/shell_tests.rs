@@ -858,3 +858,43 @@ fn hosts_dragged_out_of_the_panel_open_where_they_are_dropped(cx: &mut TestAppCo
         })
         .unwrap();
 }
+
+/// A tab of the hosts gets its view when the window is next drawn, and what the view asks
+/// for is the window's to do: the layout it switches to is the preference `hostsTabView`.
+#[gpui::test]
+fn the_hosts_tab_is_mounted_and_its_layout_is_the_preference(cx: &mut TestAppContext) {
+    use muxus_app::features::hosts_tab::HostsTabEvent;
+    use muxus_store::prefs::state::HostsTabView;
+
+    let fx = Fixture::start(|_| {});
+    let window = main_window(&fx, cx);
+    let id = window
+        .update(cx, |shell, window, cx| {
+            let id = shell.tabs.open_hosts();
+            shell.tabs_changed(cx);
+            window.refresh();
+            id
+        })
+        .unwrap();
+    cx.run_until_parked();
+    let view = window
+        .update(cx, |shell, _, _| shell.hosts_tab_of(&id))
+        .unwrap()
+        .expect("the view of the hosts tab");
+    assert_eq!(
+        window
+            .update(cx, |shell, _, _| shell.prefs.hosts_tab_view)
+            .unwrap(),
+        HostsTabView::Cards
+    );
+    view.update(cx, |_, cx| {
+        cx.emit(HostsTabEvent::SetView(HostsTabView::Table))
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        window
+            .update(cx, |shell, _, _| shell.prefs.hosts_tab_view)
+            .unwrap(),
+        HostsTabView::Table
+    );
+}

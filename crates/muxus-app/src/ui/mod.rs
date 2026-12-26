@@ -15,6 +15,7 @@ mod desktop;
 mod environments;
 mod features;
 mod host_actions;
+mod hosts_tab;
 mod launcher;
 mod overlays;
 mod panes;

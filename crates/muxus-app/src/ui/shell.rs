@@ -86,6 +86,8 @@ pub struct AppShell {
     pub catalog: Catalog,
     pub sidebar: Entity<SessionSidebar>,
     pub launch_guard: LaunchGuard,
+    /// The views of the hosts tabs (`ui::hosts_tab`).
+    pub hosts_tabs: crate::ui::hosts_tab::HostsTabs,
     pub menu: Option<ShellMenu>,
     pub focus_mode: bool,
     pub workspace_name: String,
@@ -227,6 +229,7 @@ impl AppShell {
             catalog,
             sidebar,
             launch_guard: LaunchGuard::default(),
+            hosts_tabs: Default::default(),
             menu: None,
             focus_mode: false,
             workspace_name: "Unsaved workspace".into(),
@@ -594,7 +597,7 @@ impl Render for AppShell {
         self.sync_prompt_dialog(window, cx);
         self.sync_environments(cx);
         self.sync_program_status();
-        self.feed_sidebar(cx);
+        self.feed_sidebar(window, cx);
         let theme = *cx.theme();
         let p = theme.palette;
         let show_sidebar = self.show_sidebar();

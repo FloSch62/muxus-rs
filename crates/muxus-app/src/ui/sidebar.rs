@@ -310,6 +310,14 @@ pub struct SessionSidebar {
     /// Order and folder writes on their way to the store (`reorder.isPending`,
     /// `applyFolderMoves.isPending`).
     writes: usize,
+    /// Counts the catalogs this panel was given, for whoever shows the same hosts elsewhere
+    /// in the window and must not compare every host on every frame.
+    pub(crate) catalog_rev: u64,
+    /// The open menu was asked for outside the panel (a host of the hosts tab): the window
+    /// draws it there, so it shows with the panel folded away too.
+    pub(crate) menu_outside: bool,
+    /// The hosts such a menu acts on where several are selected there.
+    pub(crate) outside_selection: Option<Vec<ManagedHost>>,
     /// The host whose open-sessions menu the window shows (`sessionsMenuKey`).
     sessions_menu_key: Option<String>,
     /// How the hosts are laid out, and what the flat list is grouped by.
@@ -387,6 +395,9 @@ impl SessionSidebar {
             type_ahead: TypeAhead::default(),
             local_shells: LocalShells::default(),
             writes: 0,
+            catalog_rev: 0,
+            menu_outside: false,
+            outside_selection: None,
             sessions_menu_key: None,
             host_view: SidebarHostView::Tree,
             host_grouping: SidebarHostGrouping::Recent,
@@ -574,6 +585,7 @@ impl SessionSidebar {
     /// Replace the host catalog (the backend reloaded it).
     pub fn set_catalog(&mut self, catalog: Catalog, cx: &mut Context<Self>) {
         self.catalog = catalog;
+        self.catalog_rev += 1;
         self.rebuild();
         cx.notify();
     }
@@ -1094,9 +1106,51 @@ impl SessionSidebar {
     }
 
     pub(crate) fn close_menu(&mut self, cx: &mut Context<Self>) {
+        self.menu_outside = false;
+        self.outside_selection = None;
         if self.menu.take().is_some() {
             cx.notify();
         }
+    }
+
+    /// A menu of this panel for something listed elsewhere in the window: a host, a folder
+    /// or a row of the hosts tab. `selection` is what is selected there, which a host's
+    /// menu acts on when the host is one of several.
+    pub(crate) fn open_menu_outside(
+        &mut self,
+        menu: SidebarMenu,
+        selection: Vec<ManagedHost>,
+        cx: &mut Context<Self>,
+    ) {
+        self.menu = Some(menu);
+        self.menu_outside = true;
+        self.outside_selection = Some(selection);
+        cx.notify();
+    }
+
+    /// The menu asked for outside the panel, for the window to draw where it was asked for.
+    pub(crate) fn render_outside_menu(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let menu = self.menu.clone().filter(|_| self.menu_outside)?;
+        let theme = *cx.theme();
+        Some(self.render_menu(menu, &theme, cx))
+    }
+
+    /// What the hosts tab is told that this panel was told: the folders, how many sessions
+    /// each host has, the marks of what the hosts run, and whether an order is being written.
+    pub(crate) fn shared_state(
+        &self,
+    ) -> (
+        FolderPrefs,
+        BTreeMap<String, LiveCounts>,
+        crate::ui::environments::SidebarMarks,
+        bool,
+    ) {
+        (
+            self.folders.clone(),
+            self.live.clone(),
+            self.environment_marks.clone(),
+            self.writes > 0,
+        )
     }
 }
 
@@ -1459,7 +1513,9 @@ impl Render for SessionSidebar {
             )
             .children(self.selection_bar(&theme, cx));
         let _ = search_focus;
-        if let Some(menu) = self.menu.clone() {
+        if let Some(menu) = self.menu.clone()
+            && !self.menu_outside
+        {
             root = root.child(self.render_menu(menu, &theme, cx));
         }
         root

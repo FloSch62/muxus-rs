@@ -93,7 +93,7 @@ impl AppShell {
 
     /// Before each frame: what runs where, for the rows beneath the hosts. The panel
     /// compares it with what it had and draws again only for a change it shows.
-    pub(crate) fn feed_sidebar(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn feed_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let tabs = sidebar_tabs(tabs_in_order(&self.tabs.root, &self.tabs.tabs));
         // What programs report is only said where the setting shows it.
         let reports: HashMap<_, _> = if self.prefs.show_program_status {
@@ -121,6 +121,8 @@ impl AppShell {
             listings,
             folded,
         };
+        // The hosts tabs list the same hosts and what runs on them.
+        self.sync_hosts_tabs(&feed, window, cx);
         if self.sidebar.read(cx).feed != feed {
             self.sidebar
                 .update(cx, |sidebar, cx| sidebar.set_feed(feed, cx));
@@ -145,19 +147,37 @@ impl AppShell {
             repeat,
             ..OpenGesture::default()
         };
+        self.open_host_as(host, gesture, anchor, window, cx);
+    }
+
+    /// `openHost` for a gesture, wherever the host is listed. Says whether that opened
+    /// something: listing a host's sessions only asks which.
+    pub(crate) fn open_host_as(
+        &mut self,
+        host: &ManagedHost,
+        gesture: OpenGesture,
+        anchor: Option<Point<Pixels>>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         match open_host(self.tabs.tabs.iter(), &host.key(), gesture) {
-            HostOpening::GoToTab(tab) => go_to_tab(&mut self.tabs, &tab),
+            HostOpening::GoToTab(tab) => {
+                go_to_tab(&mut self.tabs, &tab);
+                true
+            }
             HostOpening::ListSessions => {
                 self.menu = Some(ShellMenu::HostSessions {
                     host: Box::new(host.clone()),
                     position: anchor.unwrap_or_else(|| window.mouse_position()),
                 });
                 cx.notify();
+                false
             }
             HostOpening::Connect { .. } => {
                 self.connect_host(host, None, cx);
+                true
             }
-            HostOpening::Nothing => {}
+            HostOpening::Nothing => false,
         }
     }
 

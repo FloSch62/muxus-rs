@@ -1397,6 +1397,12 @@ impl SessionSidebar {
 
     /// The selection a host's menu acts on: only from a host inside a selection of several.
     fn menu_selection(&self, host: &ManagedHost) -> Option<Vec<ManagedHost>> {
+        // A menu asked for in the hosts tab acts on what is selected there.
+        if let Some(selected) = &self.outside_selection {
+            let key = host.key();
+            return (selected.len() > 1 && selected.iter().any(|host| host.key() == key))
+                .then(|| selected.clone());
+        }
         let selected = self.selected_hosts();
         (selected.len() > 1 && self.selection.contains(&host.key())).then_some(selected)
     }
