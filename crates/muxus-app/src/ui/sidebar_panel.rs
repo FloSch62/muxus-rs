@@ -6,7 +6,8 @@
 use muxus_app::sidebar_width::{DEFAULT_SIDEBAR_WIDTH, clamp_sidebar_width};
 use muxus_app::state::flow_geometry::{CARD_INSET, CARD_RADIUS, rail_width};
 use muxus_app::state::sidebar_rail::{
-    ENVIRONMENTS_PANEL_LABEL, SOURCE_CONTROL_PANEL_LABEL, frame_width, view_meta,
+    ENVIRONMENTS_PANEL_LABEL, SOURCE_CONTROL_PANEL_LABEL, VIEW_SETTLE_MS, VIEW_SETTLE_OFFSET,
+    frame_width, transition, view_ease, view_meta,
 };
 use muxus_app::state::ui::SidebarView;
 use muxus_store::prefs::layout::{
@@ -228,6 +229,20 @@ impl AppShell {
                 None => views.child(placeholder_panel(view)),
             },
         };
+
+        // Coming to the front, a view settles in: it fades in over the last pixels of its
+        // way from the left (`muxus-sidebar-view`).
+        if let Some(since) = self.rail.front_since() {
+            let elapsed = since.elapsed().as_secs_f32() * 1000.;
+            let (at, settling) = transition(0., 1., elapsed, VIEW_SETTLE_MS, view_ease);
+            if settling {
+                window.request_animation_frame();
+                views = views
+                    .relative()
+                    .opacity(at)
+                    .left(px(VIEW_SETTLE_OFFSET * (1. - at)));
+            }
+        }
 
         let mut radii = [CARD_RADIUS; 4];
         if joined_at_top {

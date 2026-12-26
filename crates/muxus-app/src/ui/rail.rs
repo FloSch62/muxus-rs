@@ -10,19 +10,21 @@
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::time::Instant;
 
 use muxus_app::features::environments::hub::PanelScope;
 use muxus_app::features::settings::{SettingsSection, SettingsTarget};
 use muxus_app::state::canvas_drop::RailDrag;
 use muxus_app::state::flow_geometry::{
-    RAIL_ITEM_GAP, RAIL_ITEM_SIZE, RAIL_PADDING_BOTTOM, RAIL_PADDING_TOP, rail_item_inset,
-    rail_width,
+    RAIL_ITEM_GAP, RAIL_ITEM_SIZE, RAIL_MOTION_MS, RAIL_PADDING_BOTTOM, RAIL_PADDING_TOP,
+    rail_item_inset, rail_item_top, rail_width,
 };
 use muxus_app::state::rail_outline::{Outline, Seg, carve_half, connector};
 use muxus_app::state::sidebar_rail::{
-    RailButton, RailCarveEnd, RailEntry, RailItemId, appearance_label, badge_text,
-    forwarding_label, pin_label, rail_entries, rail_items_left_out, rail_key_target, roving_view,
-    shown_view, view_meta, view_order,
+    CONNECTOR_SLIDE_MS, RAIL_LABEL_OFFSET, RailButton, RailCarveEnd, RailEntry, RailItemId,
+    appearance_label, badge_text, forwarding_label, pin_label, rail_ease, rail_entries,
+    rail_items_left_out, rail_key_target, revealed_width, roving_view, shown_view, transition,
+    view_meta, view_order,
 };
 use muxus_app::state::ui::{EnvironmentsScope, ShowsSidebar, SidebarState, SidebarView};
 use muxus_app::state::window_prefs;
@@ -75,6 +77,49 @@ pub struct RailState {
     scopes: [Option<FocusHandle>; 2],
     /// The sidebar was on screen in the last frame.
     shown: bool,
+    /// Where the connector is on its way to the item it joins.
+    connector: Option<Glide>,
+    /// How far out of the rail each label is: 0 in, 1 out.
+    reveals: HashMap<RailItemId, Glide>,
+    /// The view in front, and since when: it settles in as it comes to the front.
+    front: Option<(SidebarView, Instant)>,
+}
+
+/// A value on its way to where it belongs, as a CSS transition moves a property: from
+/// where it was when it was sent somewhere else.
+#[derive(Clone, Copy)]
+struct Glide {
+    from: f32,
+    to: f32,
+    since: Instant,
+}
+
+impl Glide {
+    fn at_rest(value: f32) -> Self {
+        Self {
+            from: value,
+            to: value,
+            since: Instant::now(),
+        }
+    }
+
+    /// Where the value is now, and whether it is still on its way.
+    fn now(&self, duration_ms: f32) -> (f32, bool) {
+        let elapsed = self.since.elapsed().as_secs_f32() * 1000.;
+        transition(self.from, self.to, elapsed, duration_ms, rail_ease)
+    }
+
+    /// Head for `to` from wherever the value is now.
+    fn head_for(&mut self, to: f32, duration_ms: f32) {
+        if self.to != to {
+            let (from, _) = self.now(duration_ms);
+            *self = Self {
+                from,
+                to,
+                since: Instant::now(),
+            };
+        }
+    }
 }
 
 impl RailState {
@@ -95,6 +140,11 @@ impl RailState {
     /// Where an item of the rail was drawn last.
     pub fn item_bounds(&self, id: RailItemId) -> Option<Bounds<Pixels>> {
         self.anchors.get(&id).and_then(|anchor| anchor.get())
+    }
+
+    /// Since when the view in front is in front, for the way it settles in.
+    pub fn front_since(&self) -> Option<Instant> {
+        self.front.map(|(_, since)| since)
     }
 }
 
@@ -333,6 +383,15 @@ impl AppShell {
             }
         }
         self.sync_forwarding_panel(cx);
+        // A view settles in when it comes to the front (`muxus-sidebar-view`).
+        let front = self
+            .rail
+            .sidebar
+            .sidebar_panel_open
+            .then(|| self.sidebar_view());
+        if self.rail.front.map(|(view, _)| view) != front {
+            self.rail.front = front.map(|view| (view, Instant::now()));
+        }
         // The keyboard returns to the active tab when the sidebar that had it goes away
         // (`AppShell.tsx`: nothing has the focus once the sidebar is unmounted).
         let shown = self.show_sidebar();
@@ -559,16 +618,34 @@ impl AppShell {
             .left_0()
             .size_full(),
         );
-        if self.rail.sidebar.sidebar_panel_open
-            && let Some(index) = views.iter().position(|entry| *entry == view)
-        {
+        let joined = self
+            .rail
+            .sidebar
+            .sidebar_panel_open
+            .then(|| views.iter().position(|entry| *entry == view))
+            .flatten();
+        if let Some(index) = joined {
+            // The connector slides from the item it joined to the one it joins now
+            // (`transform 260ms` of `Connector`); it starts where the panel opens.
+            let top = rail_item_top(index);
+            let glide = self
+                .rail
+                .connector
+                .get_or_insert_with(|| Glide::at_rest(top));
+            glide.head_for(top, CONNECTOR_SLIDE_MS);
+            let (at, sliding) = glide.now(CONNECTOR_SLIDE_MS);
+            if sliding {
+                window.request_animation_frame();
+            }
+            let shift = at - top;
             let outline = connector(index, pinned);
             let mirror = on_right.then(|| rail_width(pinned));
             let (sheet, edge) = (p.sidebar_sheet, p.sidebar_edge);
             rail = rail.child(
                 canvas(
                     |_, _, _| {},
-                    move |bounds, _, window, _| {
+                    move |mut bounds, _, window, _| {
+                        bounds.origin.y += px(shift);
                         paint_outline(&outline, bounds, mirror, sheet, edge, window)
                     },
                 )
@@ -577,6 +654,8 @@ impl AppShell {
                 .left_0()
                 .size_full(),
             );
+        } else {
+            self.rail.connector = None;
         }
         for item in upper {
             rail = rail.child(self.render_rail_item(item, &views, &theme, window, cx));
@@ -611,6 +690,25 @@ impl AppShell {
         let joined = !pinned && item.connected;
         let lit = item.active || item.connected;
         let revealed = carved && !suppressed && (hovered || keyboard);
+        // The label comes out of the rail and goes back in over the rail's 160ms; joined
+        // or pinned there is nothing to come out, at once (`RailItem.tsx`).
+        let reveal = if carved {
+            let glide = self
+                .rail
+                .reveals
+                .entry(id)
+                .or_insert_with(|| Glide::at_rest(0.));
+            glide.head_for(if revealed { 1. } else { 0. }, RAIL_MOTION_MS as f32);
+            let (reveal, moving) = glide.now(RAIL_MOTION_MS as f32);
+            if moving {
+                window.request_animation_frame();
+            }
+            reveal
+        } else {
+            self.rail.reveals.remove(&id);
+            0.
+        };
+        let out = reveal > 0.;
         let ink = if lit {
             p.primary.main
         } else if hovered || keyboard {
@@ -649,12 +747,20 @@ impl AppShell {
         if on_right {
             button = button.flex_row_reverse();
         }
-        if !pinned {
-            button = if revealed {
-                button.max_w(px(260.))
-            } else {
-                button.w(px(RAIL_ITEM_SIZE))
+        let name = (pinned || out).then(|| {
+            let text = match item.short {
+                Some(short) if pinned => short.to_string(),
+                _ => item.label.clone(),
             };
+            rail_label(text, ink)
+        });
+        if !pinned {
+            // As wide as the icon and the label with its margins, up to what the item's
+            // `max-width` has reached on its way.
+            let content = name.as_ref().map_or(RAIL_ITEM_SIZE, |name| {
+                RAIL_ITEM_SIZE + 8. + name.natural_width(window) + 12.
+            });
+            button = button.w(px(revealed_width(content, reveal)));
         }
         // A press leaves the keyboard where it is; an item that can be dragged needs the
         // press of the main button (`keepFocusOnPress`).
@@ -663,9 +769,10 @@ impl AppShell {
         } else {
             button.keep_focus_on_press()
         };
-        if revealed {
+        if out {
             let (above, below) = (item.entry.above, item.entry.below);
-            let (fill, edge) = (p.sidebar, p.sidebar_edge);
+            // `--rail-surface-opacity`.
+            let (fill, edge) = (p.sidebar.opacity(reveal), p.sidebar_edge.opacity(reveal));
             button = button.child(
                 canvas(
                     |_, _, _| {},
@@ -722,21 +829,41 @@ impl AppShell {
             );
         }
         button = button.child(glyph);
-        if pinned || revealed {
-            let text = match item.short {
-                Some(short) if pinned => short.to_string(),
-                _ => item.label.clone(),
-            };
+        if let Some(text) = name {
             let mut name = div().relative().flex().items_center().min_w_0();
             name = if on_right {
                 name.mr(px(8.)).ml(px(12.)).justify_end()
             } else {
                 name.ml(px(8.)).mr(px(12.))
             };
-            if pinned {
-                name = name.flex_1();
-            }
-            button = button.child(name.child(rail_label(text, ink)));
+            name = if pinned {
+                name.flex_1().child(text)
+            } else {
+                // On its way the label fades in and slides the last pixels into place
+                // (`--rail-label-opacity`, `--rail-label-offset`); what the item is not yet
+                // wide enough for is cut off.
+                let offset = RAIL_LABEL_OFFSET * (1. - reveal);
+                let name = name
+                    .flex_none()
+                    .opacity(reveal)
+                    .left(px(if on_right { -offset } else { offset }))
+                    .child(text.no_truncate());
+                // The label keeps its width and its place beside the icon; the item shows
+                // as much of it as it is wide.
+                let clip = div()
+                    .flex()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .items_center()
+                    .overflow_hidden();
+                if on_right {
+                    clip.justify_end().child(name)
+                } else {
+                    clip.child(name)
+                }
+            };
+            button = button.child(name);
         }
 
         let views_for_keys = views.to_vec();

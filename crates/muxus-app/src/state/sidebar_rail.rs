@@ -5,7 +5,7 @@
 use muxus_store::prefs::layout::MIN_ENVIRONMENTS_PANEL_WIDTH;
 
 use super::canvas_drop::RailDrag;
-use super::flow_geometry::rail_items_over;
+use super::flow_geometry::{RAIL_ITEM_SIZE, rail_items_over};
 use super::ui::SidebarView;
 use crate::features::forwarding::model::ForwardsSummary;
 
@@ -353,6 +353,70 @@ pub fn frame_width(
     }
 }
 
+/// The widest an item gets with its label (`--rail-item-max-width` of `RailItem.tsx`).
+pub const RAIL_ITEM_MAX_WIDTH: f32 = 260.;
+/// How far from its place a carved label starts on its way in (`--rail-label-offset`).
+pub const RAIL_LABEL_OFFSET: f32 = -4.;
+/// How long the connector takes from one item to the next (`transform 260ms` of `Connector`).
+pub const CONNECTOR_SLIDE_MS: f32 = 260.;
+/// How long a view takes to settle in when it comes to the front (`muxus-sidebar-view`).
+pub const VIEW_SETTLE_MS: f32 = 180.;
+/// How far to the left of its place a view starts (`translateX(-6px)`).
+pub const VIEW_SETTLE_OFFSET: f32 = -6.;
+
+/// The height of `cubic-bezier(x1, y1, x2, y2)` where it is `x` of the way along.
+fn cubic_bezier(x1: f32, y1: f32, x2: f32, y2: f32, x: f32) -> f32 {
+    let at = |a: f32, b: f32, t: f32| {
+        3. * (1. - t) * (1. - t) * t * a + 3. * (1. - t) * t * t * b + t * t * t
+    };
+    let x = x.clamp(0., 1.);
+    let (mut low, mut high) = (0_f32, 1_f32);
+    for _ in 0..24 {
+        let middle = (low + high) / 2.;
+        if at(x1, x2, middle) < x {
+            low = middle;
+        } else {
+            high = middle;
+        }
+    }
+    at(y1, y2, (low + high) / 2.)
+}
+
+/// The curve of the rail's motion (`RAIL_MOTION`) and of the connector's slide:
+/// `cubic-bezier(0.4, 0, 0.2, 1)`.
+pub fn rail_ease(progress: f32) -> f32 {
+    cubic_bezier(0.4, 0., 0.2, 1., progress)
+}
+
+/// The curve a view settles in on: `cubic-bezier(0.2, 0, 0, 1)`.
+pub fn view_ease(progress: f32) -> f32 {
+    cubic_bezier(0.2, 0., 0., 1., progress)
+}
+
+/// Where a value is on its way from `from` to `to`, `elapsed_ms` into a transition of
+/// `duration_ms`, and whether it is still on its way.
+pub fn transition(
+    from: f32,
+    to: f32,
+    elapsed_ms: f32,
+    duration_ms: f32,
+    ease: fn(f32) -> f32,
+) -> (f32, bool) {
+    if from == to || elapsed_ms >= duration_ms {
+        return (to, false);
+    }
+    let progress = (elapsed_ms / duration_ms).max(0.);
+    (from + (to - from) * ease(progress), true)
+}
+
+/// How wide an unpinned item is while its label is on its way out of the rail or back:
+/// the item's `max-width` runs between the icon's square and its widest, and the item is
+/// as wide as its content up to that.
+pub fn revealed_width(content: f32, reveal: f32) -> f32 {
+    let limit = RAIL_ITEM_SIZE + (RAIL_ITEM_MAX_WIDTH - RAIL_ITEM_SIZE) * reveal.clamp(0., 1.);
+    content.clamp(RAIL_ITEM_SIZE, limit.max(RAIL_ITEM_SIZE))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -608,5 +672,47 @@ mod tests {
         // Workloads leaves 560px to the panes, and never goes below its least width.
         assert_eq!(width(SidebarView::Environments, 1000.), 440.);
         assert_eq!(width(SidebarView::Environments, 800.), 340.);
+    }
+
+    #[test]
+    fn the_curves_start_and_end_where_css_puts_them() {
+        for ease in [rail_ease, view_ease] {
+            assert!(ease(0.).abs() < 1e-4);
+            assert!((ease(1.) - 1.).abs() < 1e-4);
+            // Never backwards.
+            let mut last = 0.;
+            for step in 1..=20 {
+                let now = ease(step as f32 / 20.);
+                assert!(now >= last);
+                last = now;
+            }
+        }
+        // cubic-bezier(0.4, 0, 0.2, 1) is past halfway at half time, and the curve a view
+        // settles in on is well ahead of it.
+        assert!((rail_ease(0.5) - 0.7756).abs() < 0.002);
+        assert!((view_ease(0.5) - 0.878).abs() < 0.003);
+    }
+
+    #[test]
+    fn a_transition_runs_from_where_the_value_was_to_where_it_belongs() {
+        let linear: fn(f32) -> f32 = |progress| progress;
+        assert_eq!(transition(0., 42., 0., 260., linear), (0., true));
+        assert_eq!(transition(0., 42., 130., 260., linear), (21., true));
+        assert_eq!(transition(0., 42., 260., 260., linear), (42., false));
+        assert_eq!(transition(0., 42., 900., 260., linear), (42., false));
+        // Nowhere to go: at rest.
+        assert_eq!(transition(84., 84., 10., 260., linear), (84., false));
+    }
+
+    #[test]
+    fn a_label_comes_out_as_far_as_the_items_widest_lets_it() {
+        // At rest the item is the icon's square; fully out it is as wide as its content.
+        assert_eq!(revealed_width(125., 0.), RAIL_ITEM_SIZE);
+        assert_eq!(revealed_width(125., 1.), 125.);
+        // The limit runs from 36 to 260, so a short label is out before the motion ends.
+        assert_eq!(revealed_width(125., 0.25), 92.);
+        assert_eq!(revealed_width(125., 0.5), 125.);
+        // Nothing is wider than the widest.
+        assert_eq!(revealed_width(400., 1.), RAIL_ITEM_MAX_WIDTH);
     }
 }
