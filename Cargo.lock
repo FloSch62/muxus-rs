@@ -6877,6 +6877,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "muxus-tmux"
+version = "0.16.0"
+dependencies = [
+ "muxus-core",
+ "serde_json",
+ "thiserror 2.0.24",
+ "tokio",
+]
+
+[[package]]
 name = "muxus-ui"
 version = "0.16.0"
 dependencies = [
