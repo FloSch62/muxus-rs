@@ -1,39 +1,60 @@
-//! The rows of tabs (`components/TabStrip.tsx`, its drags and slides in `ui::tab_drag`): one
-//! for each tab view with the one shared strip, one for each pane without it.
+//! The rows of tabs (`components/TabStrip.tsx`): one for each tab view with the one shared
+//! strip, one for each pane without it, from the same code. The groups of the shared strip and
+//! the buttons at its end are in `ui::group_controls`, the buttons of a pane's own row and the
+//! lists a row opens in `ui::strip_actions`, drags, slides and the scroll that keeps the active
+//! tab in view in `ui::tab_drag`. What a row shows and how wide its parts are is decided in
+//! `muxus_app::state::tab_strip`.
 
 use std::collections::HashMap;
 
-use muxus_app::model::SessionProfile;
-use muxus_app::sidebar::kind_icon::host_kind_icon_name;
-use muxus_app::state::tabs::{Edge, TabStatus, TerminalTab};
-use muxus_app::state::workspace_layout::{PaneDirection, flatten_pane_layout};
-use muxus_ui::color::{alpha, over, try_hex};
-use muxus_ui::gpui_kit::prelude::FluentBuilder;
-use muxus_ui::gpui_kit::{
-    Animation, AnimationExt, AnyElement, AppContext, BoxShadow, ClickEvent, Context, Div,
-    DragMoveEvent, ElementId, Hsla, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
-    ParentElement, Pixels, Point, Render, SharedString, StatefulInteractiveElement, Styled,
-    Transformation, Window, canvas, div, linear_color_stop, linear_gradient, point, px, size,
-};
-use muxus_ui::icon::icon;
-use muxus_ui::label::label;
-use muxus_ui::text::TextStyleExt;
-use muxus_ui::theme::{ActiveTheme, Status, Theme, layout};
-use muxus_ui::widgets::display::vertical_divider;
-use muxus_ui::widgets::menu::{self, MenuItem, menu_divider};
-use muxus_ui::widgets::{IconButton, Tooltip};
-
-use crate::ui::canvas::PaneGeometry;
-use crate::ui::paste_progress::tab_paste_progress;
-use crate::ui::prefs::TabNumberVisibility;
-use crate::ui::shell::{AppShell, ShellMenu};
-use crate::ui::tab_drag::{tab_width, viewport_width};
-use crate::ui::top_bar::with_chord;
+use indexmap::IndexMap;
 use muxus_app::features::notices::tab_strip::{
     TabScrollState, earlier_tabs_button, later_tabs_button, scroll_row_by, scroll_step, wheel_delta,
 };
+use muxus_app::model::SessionProfile;
+use muxus_app::sidebar::kind_icon::{environment_tab_icon, host_kind_icon_name};
+use muxus_app::state::pane_actions::{close_button_label, named_by_host};
+use muxus_app::state::tab_groups::{
+    TabGroup, TabLabel, groups_in_strip, tab_labels, tabs_in_strip,
+};
+use muxus_app::state::tab_strip::{
+    RowItem, RowLayout, StripMode, TAB_MARGIN, TabGlyph, Trouble, color_in_group, compact_actions,
+    flat_tab_width, group_inset, grouped_tab_width, independent_tab_width, strip_mode, strip_title,
+    tab_hint, tab_room, tab_status_label, trouble,
+};
+use muxus_app::state::tab_views::view_labels;
+use muxus_app::state::tabs::{Edge, TabStatus, TerminalTab, tabs_in_order};
+use muxus_app::state::window_prefs::kept_tab_close_action;
+use muxus_app::state::workspace_layout::{PaneDirection, PaneNode, flatten_pane_layout};
+use muxus_ui::color::{alpha, try_hex};
+use muxus_ui::gpui_kit::prelude::FluentBuilder;
+use muxus_ui::gpui_kit::{
+    Animation, AnimationExt, AnyElement, App, AppContext, BoxShadow, ClickEvent, Context,
+    CursorStyle, Div, DragMoveEvent, ElementId, Hsla, InteractiveElement, IntoElement,
+    KeyDownEvent, MouseButton, MouseDownEvent, ParentElement, Pixels, Point, Render, SharedString,
+    StatefulInteractiveElement, Styled, Window, canvas, div, img, point, px,
+};
+use muxus_ui::host_icon::{host_icon, host_icon_asset};
+use muxus_ui::host_name::host_name;
+use muxus_ui::icon::icon;
+use muxus_ui::label::label;
+use muxus_ui::text::TextStyleExt;
+use muxus_ui::theme::tab_style::{
+    TabStripMode, flat_rest_surface, insertion_line, tab_surface, tile_outline,
+};
+use muxus_ui::theme::{ActiveTheme, Status, Theme, layout};
+use muxus_ui::widgets::display::vertical_divider;
+use muxus_ui::widgets::tooltip::{Placement as TipPlacement, bounds_probe};
+use muxus_ui::widgets::{AnchorBounds, CircularProgress, IconButton, Tooltip};
 
-/// A tab being dragged within or between strips.
+use crate::ui::canvas::PaneGeometry;
+use crate::ui::group_controls::GroupLook;
+use crate::ui::paste_progress::tab_paste_progress;
+use crate::ui::prefs::TabNumberVisibility;
+use crate::ui::shell::{AppShell, ShellMenu};
+use crate::ui::tab_drag::viewport_width;
+
+/// A tab being dragged within or between rows of tabs.
 #[derive(Clone, Debug)]
 pub struct DraggedTab {
     pub tab_id: String,
@@ -42,7 +63,7 @@ pub struct DraggedTab {
 }
 
 /// The drag image: the tab as it looks in the strip.
-pub struct DraggedTabView(DraggedTab);
+pub struct DraggedTabView(pub(crate) DraggedTab);
 
 impl Render for DraggedTabView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -52,14 +73,15 @@ impl Render for DraggedTabView {
             .flex()
             .items_center()
             .gap(px(6.))
-            .h(px(37.))
-            .w(px(190.))
+            .h(px(SHARED_TAB_HEIGHT))
+            .w(px(muxus_app::state::tab_strip::FLAT_TAB_WIDTH))
             .px(px(10.))
-            .bg(p.background_default)
+            .rounded(px(muxus_ui::theme::tab_style::COMPACT_TAB_RADIUS))
+            .bg(p.background_paper)
             .border_1()
             .border_color(p.divider)
             .opacity(0.9)
-            .child(icon(self.0.icon, 15., p.text.secondary))
+            .child(icon(self.0.icon, 16., p.text.secondary))
             .child(
                 div()
                     .ui_font(13., 450.)
@@ -69,46 +91,321 @@ impl Render for DraggedTabView {
     }
 }
 
+/// The icon of a tab by its kind of connection, for what is drawn without the host lists at
+/// hand (a drag image). A row and a heading show [`AppShell::tab_glyph`], which knows the icon
+/// chosen for the host.
 pub(crate) fn tab_icon(tab: &TerminalTab) -> &'static str {
-    if let Some(icon) = tab
-        .profile
-        .as_ref()
-        .and_then(muxus_app::sidebar::kind_icon::environment_tab_icon)
-    {
+    if let Some(tool) = tab.tool {
+        return muxus_app::state::tab_strip::tool_icon(tool);
+    }
+    if let Some(icon) = tab.profile.as_ref().and_then(environment_tab_icon) {
         return icon;
     }
     match &tab.profile {
-        None => "Add",
-        Some(SessionProfile::Local { .. }) => "Terminal",
+        None => muxus_app::state::tab_strip::view_tab_icon(tab.view),
+        Some(SessionProfile::Local(_)) => "Terminal",
         Some(profile) => host_kind_icon_name(profile.kind()),
     }
 }
 
-pub(crate) fn tab_status_label(tab: &TerminalTab) -> String {
-    if tab.profile.is_none() {
-        return "Choose a session".into();
-    }
-    match tab.status {
-        TabStatus::Connected => "Connected".into(),
-        TabStatus::Connecting => "Connecting".into(),
-        TabStatus::Interrupted => tab
-            .failure_reason
-            .clone()
-            .unwrap_or_else(|| "Connection interrupted".into()),
-        TabStatus::Closed => tab
-            .failure_reason
-            .clone()
-            .unwrap_or_else(|| "Disconnected".into()),
-        TabStatus::Idle => "Ready".into(),
+/// The drawing of a tab's icon, by its name under `assets/icons`.
+pub(crate) fn glyph_asset(glyph: &TabGlyph) -> &'static str {
+    match glyph {
+        TabGlyph::Icon(name) => name,
+        TabGlyph::Host { chosen, kind } => host_icon_asset(chosen.as_deref()).unwrap_or(kind),
+        TabGlyph::Kept(_) => "Terminal",
     }
 }
 
-pub(crate) fn status_dot(status: TabStatus) -> Option<Status> {
-    match status {
-        TabStatus::Connecting | TabStatus::Interrupted => Some(Status::Warning),
-        TabStatus::Connected => Some(Status::Success),
-        TabStatus::Closed => Some(Status::Error),
-        TabStatus::Idle => None,
+/// A tab's icon `size` px wide. The mark of a Rex or tmux session keeps its own colors.
+pub(crate) fn glyph_icon(glyph: &TabGlyph, size: f32, color: Hsla, theme: &Theme) -> AnyElement {
+    match glyph {
+        TabGlyph::Icon(name) => icon(*name, size, color).into_any_element(),
+        TabGlyph::Host { chosen, kind } => {
+            host_icon(chosen.as_deref(), kind, size, color).into_any_element()
+        }
+        TabGlyph::Kept(server) => img(TabGlyph::logo_asset(*server, theme.palette.mode.is_dark()))
+            .size(px(size))
+            .flex_none()
+            .into_any_element(),
+    }
+}
+
+/// The menus the rows of tabs open, beside the ones of a tab, of a pane and the list of all
+/// tabs (`ShellMenu::Tab`, `Pane`, `AllTabs`).
+#[derive(Clone, Debug)]
+pub enum StripMenu {
+    /// "New": a new tab or a new tab view, from the row of `view_id`.
+    New {
+        view_id: Option<String>,
+        position: Point<Pixels>,
+    },
+    /// "Pane layout": how the panes of a tab view share it.
+    Layout {
+        view_id: Option<String>,
+        position: Point<Pixels>,
+    },
+    /// What the tabs of a host can do together. `row` is the row the group stands in, `front`
+    /// the tab the group has in front.
+    Group {
+        row: String,
+        view_id: Option<String>,
+        front: String,
+        position: Point<Pixels>,
+    },
+    /// "Arrange tabs" of a pane's own row: how the window's tabs share it.
+    Arrange { position: Point<Pixels> },
+}
+
+impl StripMenu {
+    pub fn position(&self) -> Point<Pixels> {
+        match self {
+            StripMenu::New { position, .. }
+            | StripMenu::Layout { position, .. }
+            | StripMenu::Group { position, .. }
+            | StripMenu::Arrange { position, .. } => *position,
+        }
+    }
+}
+
+/// A group of a row as a dragged tab finds it.
+pub(crate) struct GroupSpot {
+    /// The group's key in the model.
+    pub key: String,
+    /// The tab the group has in front, which stands for it.
+    pub front: String,
+    /// The first and the last of its tabs, folded away or not.
+    pub first: String,
+    pub last: String,
+    /// Where its box and its name were painted last.
+    pub field: AnchorBounds,
+    pub header: AnchorBounds,
+}
+
+/// What the rows of tabs keep between frames.
+#[derive(Default)]
+pub struct StripState {
+    /// Which groups have their tabs folded away or out, in each row (`expansion` of each
+    /// `TabStrip`): by the row, then by the group's key.
+    pub expansion: HashMap<String, HashMap<String, bool>>,
+    /// The tab the pointer is over, in a row or on the heading of its pane, and whether that
+    /// is the tab itself or only the name of its group (`tabLinksSx`).
+    hovered: Option<(String, bool)>,
+    /// Each row as it was laid out last, by its tab view or pane.
+    pub rows: HashMap<String, RowLayout>,
+    /// The groups of each row of the shared strip, as a dragged tab finds them.
+    pub(crate) spots: HashMap<String, Vec<GroupSpot>>,
+}
+
+impl StripState {
+    /// `setExpansion`: fold the tabs of a group away, or out again.
+    pub fn toggle_group(&mut self, row: &str, group: &str, expanded: bool) {
+        self.expansion
+            .entry(row.to_owned())
+            .or_default()
+            .insert(group.to_owned(), !expanded);
+    }
+
+    /// The pointer came over the tab `id`, in a row or on the heading of its pane, or left
+    /// it. `linked` is false over the name of a group whose tabs are folded away, which
+    /// stands for its front tab's split but for no pane. True when that changes what is drawn.
+    pub fn hover(&mut self, id: &str, linked: bool, over: bool) -> bool {
+        let here = self
+            .hovered
+            .as_ref()
+            .is_some_and(|(hovered, _)| hovered == id);
+        if over == here {
+            return false;
+        }
+        self.hovered = over.then(|| (id.to_owned(), linked));
+        true
+    }
+
+    /// `data-muxus-layout` under the pointer: the split whose tabs wear its color.
+    pub fn hovered_layout(&self, labels: &IndexMap<String, TabLabel>) -> Option<usize> {
+        let (id, _) = self.hovered.as_ref()?;
+        Some(labels.get(id)?.tile.as_ref()?.index)
+    }
+
+    /// `data-muxus-linked` under the pointer: the number of the tab whose pane is on screen.
+    /// That tab is outlined, and its pane's sheet takes the primary color.
+    pub fn hovered_link(&self, labels: &IndexMap<String, TabLabel>) -> Option<usize> {
+        let (id, linked) = self.hovered.as_ref()?;
+        let label = labels.get(id).filter(|_| *linked)?;
+        label
+            .tile
+            .as_ref()
+            .filter(|tile| tile.visible)
+            .map(|_| label.number)
+    }
+}
+
+/// What a row is the row of, and how it is drawn this frame.
+pub(crate) struct RowContext {
+    /// The tab view with the one shared strip, else the pane: what the row's scroll, slides
+    /// and folded groups are kept by.
+    pub key: String,
+    pub pane_id: String,
+    pub view_id: Option<String>,
+    pub mode: StripMode,
+    /// The row's pane or tab view has the focus.
+    pub focused: bool,
+    /// Among several rows of tabs, the one whose tab view has the focus has the brighter ink.
+    pub lit: bool,
+    pub zoomed: bool,
+    pub width: f32,
+    /// The tab the row's pane shows.
+    pub active_id: Option<String>,
+    /// The tab the row's tab view has in focus.
+    pub front_id: Option<String>,
+    pub labels: IndexMap<String, TabLabel>,
+    /// Groups are shown or hidden in every row at once: the switch stands at the end of the last.
+    pub last_row: bool,
+    pub compact: bool,
+    pub overflow: bool,
+    pub tab_count: usize,
+    /// The tabs selected for multi-execution.
+    pub multi_exec: Vec<String>,
+    pub hovered_layout: Option<usize>,
+    pub hovered_link: Option<usize>,
+}
+
+/// The buttons at the end of a row, and how wide they are in all: the tabs share what is left.
+pub(crate) struct ActionsRow {
+    row: Div,
+    width: f32,
+}
+
+impl ActionsRow {
+    pub fn new(theme: &Theme) -> Self {
+        let p = theme.palette;
+        let row = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .h(px(ROW_HEIGHT))
+            .pl(px(2.))
+            .border_l_1()
+            .border_color(p.divider)
+            .bg(p.sidebar)
+            .shadow(vec![BoxShadow {
+                color: alpha(p.sidebar, 0.72),
+                offset: point(px(-8.), px(0.)),
+                blur_radius: px(16.),
+                spread_radius: px(0.),
+                inset: false,
+            }]);
+        // The padding and the line on its left.
+        Self { row, width: 3. }
+    }
+
+    /// A button `size` px wide.
+    pub fn button(mut self, button: impl IntoElement, size: f32) -> Self {
+        self.row = self.row.child(button);
+        self.width += size;
+        self
+    }
+
+    /// `<Divider orientation="vertical" flexItem sx={{ my: 0.75, mx: 0.25 }} />`.
+    pub fn divider(mut self, theme: &Theme) -> Self {
+        self.row = self.row.child(vertical_divider(theme, 6., 2.));
+        self.width += 5.;
+        self
+    }
+
+    /// Space after the last button (`mr`).
+    pub fn gap(mut self, width: f32) -> Self {
+        self.row = self.row.child(div().flex_none().w(px(width)));
+        self.width += width;
+        self
+    }
+
+    fn finish(self) -> (Div, f32) {
+        (self.row, self.width)
+    }
+}
+
+/// The height of a row without the line under it (`tabStripHeight` less `pb: 1px`).
+pub(crate) const ROW_HEIGHT: f32 = layout::TAB_STRIP_HEIGHT - 1.;
+/// A tab of the shared strip stands 4px from the row's top and bottom.
+pub(crate) const SHARED_TAB_HEIGHT: f32 = ROW_HEIGHT - 8.;
+/// A small icon button with a 17px icon (`IconButton size="small"` around `fontSize: 17`).
+pub(crate) const ACTION_SIZE: f32 = 27.;
+/// A small icon button with the icon of its own size (`fontSize="small"`).
+pub(crate) const SMALL_BUTTON: f32 = muxus_ui::icon::SMALL + 10.;
+
+/// A split a tab is part of, as its outline needs it.
+#[derive(Clone, Copy)]
+struct TileLook {
+    index: usize,
+    visible: bool,
+    joined_left: bool,
+    joined_right: bool,
+}
+
+/// Something small a tab shows after its title, each of a width of its own.
+enum Extra {
+    Pin,
+    Paste,
+    Badge,
+    Login,
+    MultiExec(bool),
+}
+
+impl Extra {
+    fn width(&self) -> f32 {
+        match self {
+            Extra::Pin => 13.,
+            Extra::Paste => 17.,
+            Extra::Badge | Extra::Login | Extra::MultiExec(_) => 14.,
+        }
+    }
+}
+
+/// How a tab looks in its row this frame.
+pub(crate) struct TabLook {
+    pub tab: TerminalTab,
+    active: bool,
+    pub width: f32,
+    /// What it leaves free after it.
+    margin: f32,
+    /// How wide it is when it is as wide as what it shows (`flex: 0 0 auto`).
+    natural: f32,
+    number: Option<usize>,
+    tile: Option<TileLook>,
+    color: Option<Hsla>,
+    /// The surface of the group it stands in.
+    group_bg: Option<Hsla>,
+    title: String,
+    hint: String,
+    glyph: TabGlyph,
+    extras: Vec<Extra>,
+    /// Under a group's name, rather than on its own in the row.
+    in_group: bool,
+}
+
+/// A part of a row: a tab on its own, or the tabs of a host under its name.
+enum RowPart {
+    Tab(Box<TabLook>),
+    Group(Box<GroupLook>, Vec<TabLook>),
+}
+
+pub(crate) fn ui_mode(mode: StripMode) -> TabStripMode {
+    match mode {
+        StripMode::Grouped => TabStripMode::Grouped,
+        StripMode::Flat => TabStripMode::Flat,
+        StripMode::Independent => TabStripMode::Independent,
+    }
+}
+
+/// A 1px line inside the edge of a tab (`outline: 1px solid; outline-offset: -1px`).
+pub(crate) fn ring(color: Hsla) -> BoxShadow {
+    BoxShadow {
+        color,
+        offset: point(px(0.), px(0.)),
+        blur_radius: px(0.),
+        spread_radius: px(1.),
+        inset: true,
     }
 }
 
@@ -123,73 +420,253 @@ impl AppShell {
         view_id: Option<&str>,
         focused: bool,
         zoomed: bool,
-        pane_width: f32,
+        width: f32,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        // The row of a tab view is drawn as that of the pane in front until the strip knows
-        // tab views.
-        let _ = view_id;
         let theme = *cx.theme();
         let p = theme.palette;
-        let tabs: Vec<TerminalTab> = self.tabs.pane_tabs(pane_id).into_iter().cloned().collect();
-        let active_id = self.active_tab_of(pane_id);
-        // FLIP: tabs whose place changed slide there from their old slots.
-        let viewport = viewport_width(window);
-        let order: Vec<(String, f32)> = tabs
+        // Each tab view is a row of tabs of its own, with what it shows and the tab it has in
+        // front.
+        let view = view_id
+            .and_then(|id| self.tabs.tab_views.iter().find(|view| view.id == id))
+            .cloned();
+        let groups: Option<Vec<TabGroup>> = match &view {
+            Some(view) => Some(view.groups.clone()),
+            None => self.tabs.groups.clone(),
+        };
+        let stage: Option<PaneNode> = match &view {
+            Some(view) => Some(view.stage.clone()),
+            None => self.tabs.stage.clone(),
+        };
+        let shared = groups.is_some();
+        let headers = self.tabs.group_headers;
+        let mode = strip_mode(shared, headers);
+        let key = view_id.unwrap_or(pane_id).to_owned();
+        let labels = if shared {
+            view_labels(&self.tabs.tab_views, &self.tabs.tabs, headers)
+        } else {
+            tab_labels(
+                &tabs_in_order(&self.tabs.root, &self.tabs.tabs),
+                &self.tabs.layouts,
+                self.tabs.stage.as_ref(),
+            )
+        };
+        let scroll = self.tab_scroll.entry(key.clone()).or_default().clone();
+        let scroll_state = TabScrollState::of(&scroll);
+        // What the row lists when every tab stands on its own: every tab of its tab view, or
+        // the tabs of its pane.
+        let listed: Vec<TerminalTab> = match (&groups, mode) {
+            (Some(groups), StripMode::Flat) => tabs_in_strip(groups, &self.tabs.tabs, false)
+                .into_iter()
+                .cloned()
+                .collect(),
+            (None, _) => self.tabs.pane_tabs(pane_id).into_iter().cloned().collect(),
+            _ => Vec::new(),
+        };
+        let ctx = RowContext {
+            key,
+            pane_id: pane_id.to_owned(),
+            view_id: view_id.map(str::to_owned),
+            mode,
+            focused,
+            lit: !shared || focused,
+            zoomed,
+            width,
+            active_id: self.active_tab_of(pane_id),
+            front_id: match &view {
+                Some(view) => Some(view.front.clone()),
+                None => self.tabs.active_id.clone(),
+            },
+            last_row: view_id.is_none()
+                || self.tabs.tab_views.last().map(|view| view.id.as_str()) == view_id,
+            compact: compact_actions(width),
+            overflow: scroll_state.overflow,
+            tab_count: listed.len(),
+            multi_exec: self.multi_exec.read(cx).state().selected_ids.clone(),
+            hovered_layout: self.strip.hovered_layout(&labels),
+            hovered_link: self.strip.hovered_link(&labels),
+            labels,
+        };
+
+        // The buttons first: the tabs share what they leave.
+        let (actions, actions_width) = match &groups {
+            Some(groups) => self
+                .render_group_actions(&ctx, groups, stage.as_ref(), &theme, cx)
+                .finish(),
+            None => self.render_row_actions(&ctx, &theme, cx).finish(),
+        };
+        let available = (width - actions_width).max(0.);
+        let room = tab_room(width, actions_width);
+
+        // The front tab of the group the row's pane is in: what is kept in view while that
+        // group's tabs are folded away.
+        let mut current_group: Option<String> = None;
+        let mut parts: Vec<RowPart> = Vec::new();
+        match (&groups, mode) {
+            (Some(groups), StripMode::Grouped) => {
+                let expansion = self
+                    .strip
+                    .expansion
+                    .get(&ctx.key)
+                    .cloned()
+                    .unwrap_or_default();
+                let entries = groups_in_strip(
+                    groups,
+                    stage.as_ref(),
+                    &self.tabs.tabs,
+                    &expansion,
+                    ctx.front_id.as_deref(),
+                    Some(&ctx.labels),
+                );
+                for entry in &entries {
+                    // Sessions, Host monitor and New tab stand on their own.
+                    if entry.front.profile.is_none() {
+                        let mut look = self.tab_look(entry.front, &ctx, None, &theme, window);
+                        look.width = grouped_tab_width(look.natural, room, width);
+                        look.margin = TAB_MARGIN;
+                        parts.push(RowPart::Tab(Box::new(look)));
+                        continue;
+                    }
+                    let Some(group) = self.group_look(entry, &ctx, room, &theme, window) else {
+                        continue;
+                    };
+                    if group.current {
+                        current_group = Some(group.front.id.clone());
+                    }
+                    let members = if entry.expanded {
+                        entry
+                            .members
+                            .iter()
+                            .map(|member| {
+                                let mut look = self.tab_look(
+                                    member,
+                                    &ctx,
+                                    Some((entry.color.as_deref(), group.surface.bg)),
+                                    &theme,
+                                    window,
+                                );
+                                look.width = grouped_tab_width(look.natural, room, width);
+                                look
+                            })
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+                    parts.push(RowPart::Group(Box::new(group), members));
+                }
+            }
+            (Some(_), _) => {
+                let mut looks: Vec<TabLook> = listed
+                    .iter()
+                    .map(|tab| self.tab_look(tab, &ctx, None, &theme, window))
+                    .collect();
+                for look in &mut looks {
+                    // The members of a split stand in one tray: nothing between them, and a
+                    // little more after the last.
+                    look.margin = match &look.tile {
+                        Some(tile) => {
+                            tile_outline(
+                                &theme,
+                                tile.index,
+                                tile.visible,
+                                tile.joined_left,
+                                tile.joined_right,
+                                true,
+                            )
+                            .margin_right
+                        }
+                        None => TAB_MARGIN,
+                    };
+                }
+                let margins: f32 = looks.iter().map(|look| look.margin).sum();
+                let each = flat_tab_width(looks.len(), margins, available, width);
+                for mut look in looks {
+                    look.width = each;
+                    parts.push(RowPart::Tab(Box::new(look)));
+                }
+            }
+            (None, _) => {
+                let each = independent_tab_width(viewport_width(window));
+                for tab in &listed {
+                    let mut look = self.tab_look(tab, &ctx, None, &theme, window);
+                    look.width = each;
+                    parts.push(RowPart::Tab(Box::new(look)));
+                }
+            }
+        }
+
+        let items: Vec<RowItem> = parts
             .iter()
-            .map(|tab| {
-                let active = active_id.as_deref() == Some(tab.id.as_str());
-                (tab.id.clone(), tab_width(active, viewport))
+            .map(|part| match part {
+                RowPart::Tab(look) => RowItem::Tab {
+                    id: look.tab.id.clone(),
+                    width: look.width,
+                    margin: look.margin,
+                },
+                RowPart::Group(group, members) => RowItem::Group {
+                    front: group.front.id.clone(),
+                    header: group.header_width,
+                    sticky: group.sticky,
+                    tabs: members
+                        .iter()
+                        .map(|look| (look.tab.id.clone(), look.width))
+                        .collect(),
+                },
             })
             .collect();
-        if self.update_tab_slides(pane_id, order) {
+        let row_layout = RowLayout::of(&items);
+        let spots = parts
+            .iter()
+            .filter_map(|part| match part {
+                RowPart::Group(group, _) => Some(group.spot()),
+                RowPart::Tab(_) => None,
+            })
+            .collect();
+        self.strip.spots.insert(ctx.key.clone(), spots);
+        // FLIP: tabs whose place changed slide there from their old slots.
+        if self.update_tab_slides(&ctx.key, row_layout.slide_order()) {
             window.request_animation_frame();
         }
-        // `@container (max-width: 560px)`: the split and zoom buttons fold into
-        // "More pane actions".
-        let compact = pane_width > 0. && pane_width <= 560.;
-        let multi_exec = self.multi_exec.read(cx).state().selected_ids.clone();
-        let numbers: HashMap<String, usize> =
-            muxus_app::state::tabs::tabs_in_order(&self.tabs.root, &self.tabs.tabs)
-                .into_iter()
-                .enumerate()
-                .map(|(index, tab)| (tab.id.clone(), index + 1))
-                .collect();
-        let can_close_pane = matches!(
-            self.tabs.root,
-            muxus_app::state::workspace_layout::PaneNode::Split(_)
+        let inset = group_inset(scroll_state.can_scroll_left);
+        self.reveal_active_tab(
+            &ctx,
+            &row_layout,
+            current_group.as_deref(),
+            available,
+            &scroll,
         );
+        let scroll_left = -muxus_ui::zoom::unzoom(scroll.offset().x);
 
-        let border = if focused {
-            alpha(p.text.primary, 0.18)
-        } else {
-            p.divider
-        };
-        let scroll = self
-            .tab_scroll
-            .entry(pane_id.to_string())
-            .or_default()
-            .clone();
-        let scroll_state = TabScrollState::of(&scroll);
-        self.reveal_active_tab(pane_id, active_id.as_deref(), &scroll);
         let mut strip = div()
-            .id(ElementId::Name(format!("tab-strip-{pane_id}").into()))
+            .id(ElementId::Name(format!("tab-strip-{}", ctx.key).into()))
+            .relative()
             .flex()
             .flex_none()
-            .items_stretch()
+            .items_start()
             .h(px(layout::TAB_STRIP_HEIGHT))
             .bg(p.sidebar)
-            .border_b_1()
-            .border_color(border)
             .overflow_hidden();
+        if !shared {
+            // The line under a row inside a pane lies in the row's last pixel, and the active
+            // tab's line on it. A row on the canvas has none: the sheets under it have an edge
+            // of their own.
+            strip = strip.child(div().absolute().left_0().right_0().bottom_0().h(px(1.)).bg(
+                if focused {
+                    alpha(p.text.primary, 0.18)
+                } else {
+                    p.divider
+                },
+            ));
+        }
         // The tabs scroll sideways when they do not fit; the wheel scrolls them too.
         let mut row = div()
-            .id(ElementId::Name(format!("tab-row-{pane_id}").into()))
+            .id(ElementId::Name(format!("tab-row-{}", ctx.key).into()))
             .flex()
             .flex_1()
             .min_w_0()
-            .items_stretch()
+            .h_full()
+            .items_start()
             .overflow_x_scroll()
             .track_scroll(&scroll)
             .on_scroll({
@@ -210,24 +687,37 @@ impl AppShell {
                 )
             });
         {
-            let pane = pane_id.to_string();
+            // A press anywhere in the row brings the focus to it, and so to its tab view; the
+            // keyboard stays where it was.
+            let (pane, view) = (ctx.pane_id.clone(), ctx.view_id.clone());
+            strip = strip.on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _: &MouseDownEvent, window, cx| {
+                    window.prevent_default();
+                    this.focus_strip(&pane, view.as_deref(), cx);
+                }),
+            );
+            let (pane, view) = (ctx.pane_id.clone(), ctx.view_id.clone());
             strip = strip.on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                    this.tabs.focus_pane(&pane);
-                    this.menu = Some(ShellMenu::Pane {
-                        pane_id: pane.clone(),
-                        position: event.position,
-                    });
+                    // Tabs handle their own menu first; this one belongs to the pane.
+                    this.focus_strip(&pane, view.as_deref(), cx);
+                    if view.is_none() && !this.tabs.is_grouped() {
+                        this.menu = Some(ShellMenu::Pane {
+                            pane_id: pane.clone(),
+                            position: event.position,
+                        });
+                    }
                     cx.notify();
                 }),
             );
         }
-        // A dragged tab over the strip: live resorting in its own strip, the
-        // insertion line in another; a drop past the last tab goes last.
+        // A dragged tab over the row: live resorting in its own row, the insertion line in
+        // another; a drop past the last tab goes last.
         {
-            let pane = pane_id.to_string();
-            let drop_pane = pane_id.to_string();
+            let pane = ctx.pane_id.clone();
+            let drop_pane = ctx.pane_id.clone();
             strip = strip
                 .on_drag_move(
                     cx.listener(move |this, event: &DragMoveEvent<DraggedTab>, _, cx| {
@@ -249,42 +739,66 @@ impl AppShell {
             .tab_motion
             .drop
             .clone()
-            .filter(|drop| drop.pane_id == pane_id);
-        for tab in &tabs {
-            let active = active_id.as_deref() == Some(tab.id.as_str());
-            let indicator = drop
-                .as_ref()
-                .filter(|drop| drop.target.as_deref() == Some(tab.id.as_str()))
-                .map(|drop| drop.edge);
-            row = row.child(
-                self.render_tab(
-                    tab,
-                    TabLook {
-                        active,
-                        width: tab_width(active, viewport),
-                        focused,
-                        number: numbers.get(&tab.id).copied(),
-                        indicator,
-                        mirrored: multi_exec
-                            .iter()
-                            .any(|id| id == &tab.id)
-                            .then_some(multi_exec.len() >= 2),
-                    },
-                    &theme,
-                    cx,
-                ),
-            );
+            .filter(|drop| drop.pane_id == ctx.pane_id);
+        let landing = |id: &str, group: bool| {
+            drop.as_ref()
+                .filter(|drop| drop.group == group && drop.target.as_deref() == Some(id))
+                .map(|drop| drop.edge)
+        };
+        let indicator = |id: &str| landing(id, false);
+        for part in &parts {
+            match part {
+                RowPart::Tab(look) => {
+                    row =
+                        row.child(self.render_tab(look, indicator(&look.tab.id), &ctx, &theme, cx));
+                }
+                RowPart::Group(group, members) => {
+                    let tabs: Vec<AnyElement> = members
+                        .iter()
+                        .map(|look| {
+                            self.render_tab(look, indicator(&look.tab.id), &ctx, &theme, cx)
+                        })
+                        .collect();
+                    let shift = row_layout
+                        .groups
+                        .iter()
+                        .find(|slot| slot.front == group.front.id)
+                        .map_or(0., |slot| slot.header_shift(scroll_left, inset));
+                    row = row.child(self.render_group(
+                        group,
+                        tabs,
+                        shift,
+                        landing(&group.front.id, true),
+                        &ctx,
+                        &theme,
+                        cx,
+                    ));
+                }
+            }
         }
         if drop.as_ref().is_some_and(|drop| drop.target.is_none()) {
-            row = row.child(drop_line(&theme).flex_none().my(px(7.)).ml(px(-1.)));
+            row = row.child(
+                drop_line(&theme)
+                    .flex_none()
+                    .h(px(ROW_HEIGHT - 14.))
+                    .mt(px(7.))
+                    .ml(px(-1.)),
+            );
         }
-        row = row.child(div().flex_1().min_w(px(4.)));
+        // Nothing to press here.
+        row = row.child(div().flex_1().min_w(px(4.)).h_full());
 
-        let mut tabs_area = div().relative().flex().flex_1().min_w_0().child(row);
+        let mut tabs_area = div()
+            .relative()
+            .flex()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .child(row);
         // For the two arrows: a right click lists every tab of the row.
         let list_all = {
-            let (pane, shell) = (pane_id.to_string(), cx.entity().downgrade());
-            move |position, _: &mut Window, cx: &mut muxus_ui::gpui_kit::App| {
+            let (pane, shell) = (ctx.pane_id.clone(), cx.entity().downgrade());
+            move |position: Point<Pixels>, _: &mut Window, cx: &mut App| {
                 let _ = shell.update(cx, |this, cx| {
                     this.menu = Some(ShellMenu::AllTabs {
                         pane_id: pane.clone(),
@@ -294,13 +808,12 @@ impl AppShell {
                 });
             }
         };
-        let row_height = layout::TAB_STRIP_HEIGHT - 1.;
         if scroll_state.can_scroll_left {
             let scroll = scroll.clone();
             tabs_area = tabs_area.child(earlier_tabs_button(
                 &theme,
-                pane_id,
-                row_height,
+                &ctx.key,
+                ROW_HEIGHT,
                 move |window, _| {
                     let width = muxus_ui::zoom::unzoom(scroll.bounds().size.width);
                     scroll_row_by(&scroll, -scroll_step(width));
@@ -313,8 +826,8 @@ impl AppShell {
             let scroll = scroll.clone();
             tabs_area = tabs_area.child(later_tabs_button(
                 &theme,
-                pane_id,
-                row_height,
+                &ctx.key,
+                ROW_HEIGHT,
                 move |window, _| {
                     let width = muxus_ui::zoom::unzoom(scroll.bounds().size.width);
                     scroll_row_by(&scroll, scroll_step(width));
@@ -323,162 +836,28 @@ impl AppShell {
                 list_all,
             ));
         }
-        strip = strip.child(tabs_area);
+        self.strip.rows.insert(ctx.key.clone(), row_layout);
+        strip.child(tabs_area).child(actions).into_any_element()
+    }
 
-        let pane = pane_id.to_string();
-        let mut actions = div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .pl(px(2.))
-            .border_l_1()
-            .border_color(p.divider)
-            .bg(p.sidebar)
-            .shadow(vec![BoxShadow {
-                color: alpha(p.sidebar, 0.72),
-                offset: point(px(-8.), px(0.)),
-                blur_radius: px(16.),
-                spread_radius: px(0.),
-                inset: false,
-            }])
-            .child(
-                IconButton::new(ElementId::Name(format!("new-tab-{pane_id}").into()), "Add")
-                    .tooltip(with_chord("New tab", "tab.new"))
-                    .on_click(cx.listener({
-                        let pane = pane.clone();
-                        move |this, _, _, cx| {
-                            this.tabs.focus_pane(&pane);
-                            this.tabs.open_empty();
-                            this.tabs_changed(cx);
-                        }
-                    })),
-            );
-        if tabs.len() > 1 {
-            let count = tabs.len();
-            actions = actions.child(
-                IconButton::new(
-                    ElementId::Name(format!("all-tabs-{pane_id}").into()),
-                    "KeyboardArrowDown",
-                )
-                .ink(if scroll_state.overflow {
-                    p.text.primary
-                } else {
-                    p.text.secondary
-                })
-                .tooltip(format!("Show all {count} tabs"))
-                .on_click(cx.listener({
-                    let pane = pane.clone();
-                    move |this, event: &ClickEvent, _, cx| {
-                        let position = event.mouse_position().unwrap_or_default();
-                        this.menu = Some(ShellMenu::AllTabs {
-                            pane_id: pane.clone(),
-                            position,
-                        });
-                        cx.notify();
-                    }
-                })),
-            );
+    /// The focus comes to a row of tabs, and so to its tab view (`focusStrip`).
+    pub(crate) fn focus_strip(
+        &mut self,
+        pane_id: &str,
+        view_id: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        match view_id {
+            Some(view) if self.tabs.view_id != view => {
+                self.tabs.focus_tab_view(view);
+                cx.notify();
+            }
+            None if self.tabs.active_pane_id != pane_id => {
+                self.tabs.focus_pane(pane_id);
+                cx.notify();
+            }
+            _ => {}
         }
-        actions = actions.child(vertical_divider(&theme, 6., 2.));
-        if compact {
-            actions = actions.child(
-                IconButton::new(
-                    ElementId::Name(format!("pane-more-{pane_id}").into()),
-                    "MoreHoriz",
-                )
-                .tooltip("More pane actions")
-                .on_click(cx.listener({
-                    let pane = pane.clone();
-                    move |this, event: &ClickEvent, _, cx| {
-                        this.menu = Some(ShellMenu::Pane {
-                            pane_id: pane.clone(),
-                            position: click_position(event),
-                        });
-                        cx.notify();
-                    }
-                })),
-            );
-        }
-        if !compact {
-            actions = actions
-                .child(
-                    IconButton::new(
-                        ElementId::Name(format!("split-right-{pane_id}").into()),
-                        "VerticalSplitOutlined",
-                    )
-                    .icon_size(17.)
-                    .tooltip(with_chord("Split right", "pane.split.right"))
-                    .on_click(cx.listener({
-                        let pane = pane.clone();
-                        move |this, _, _, cx| this.split_pane(&pane, PaneDirection::Right, cx)
-                    })),
-                )
-                .child(
-                    IconButton::new(
-                        ElementId::Name(format!("split-down-{pane_id}").into()),
-                        "HorizontalSplitOutlined",
-                    )
-                    .icon_size(17.)
-                    .tooltip(with_chord("Split down", "pane.split.down"))
-                    .on_click(cx.listener({
-                        let pane = pane.clone();
-                        move |this, _, _, cx| this.split_pane(&pane, PaneDirection::Down, cx)
-                    })),
-                );
-        }
-        if can_close_pane && !compact {
-            actions = actions.child(
-                IconButton::new(
-                    ElementId::Name(format!("zoom-{pane_id}").into()),
-                    if zoomed {
-                        "CloseFullscreenOutlined"
-                    } else {
-                        "OpenInFullOutlined"
-                    },
-                )
-                .icon_size(15.)
-                .padding(6.)
-                .ink(if zoomed {
-                    p.primary.main
-                } else {
-                    p.action.active
-                })
-                .tooltip(with_chord(
-                    if zoomed {
-                        "Restore layout"
-                    } else {
-                        "Zoom pane"
-                    },
-                    "pane.zoom",
-                ))
-                .on_click(cx.listener({
-                    let pane = pane.clone();
-                    move |this, _, _, cx| {
-                        this.tabs.toggle_zoom(Some(&pane));
-                        cx.notify();
-                    }
-                })),
-            );
-        }
-        if can_close_pane {
-            actions = actions.child(
-                div().mr(px(4.)).child(
-                    IconButton::new(
-                        ElementId::Name(format!("close-pane-{pane_id}").into()),
-                        "Close",
-                    )
-                    .icon_size(16.)
-                    .tooltip(with_chord("Close pane", "pane.close"))
-                    .on_click(cx.listener({
-                        let pane = pane.clone();
-                        move |this, _, window, cx| {
-                            this.request_close_pane(&pane, window, cx);
-                        }
-                    })),
-                ),
-            );
-        }
-        strip.child(actions).into_any_element()
     }
 
     pub(crate) fn active_tab_of(&self, pane_id: &str) -> Option<String> {
@@ -501,576 +880,616 @@ impl AppShell {
         self.tabs_changed(cx);
     }
 
-    fn render_tab(
-        &mut self,
+    /// `showTab`: a tab comes to the front. One already there changes nothing, and the press
+    /// may have put the keyboard on the tab: it goes back to what the tab shows.
+    pub(crate) fn show_tab(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let pane = self.tabs.tab(id).map(|tab| tab.pane_id.clone());
+        let in_front = pane.is_some_and(|pane| self.active_tab_of(&pane).as_deref() == Some(id));
+        self.tabs.activate(id);
+        if in_front {
+            self.focus_terminal(id, window, cx);
+        }
+        cx.notify();
+    }
+
+    /// `TabMark`: the icon of a tab, in its row and on the heading of its pane. Under a group's
+    /// name (`grouped`) the name says the host, and the tab what its pane holds.
+    pub(crate) fn tab_glyph(&self, tab: &TerminalTab, grouped: bool) -> TabGlyph {
+        muxus_app::state::tab_strip::tab_icon(
+            tab,
+            grouped,
+            &self.catalog.ssh.hosts,
+            &self.catalog.profiles,
+        )
+    }
+
+    /// What a tab shows in its row this frame, but for its width, which its row decides.
+    /// `group` is the color and the surface of the group it stands under, when it stands
+    /// under one.
+    fn tab_look(
+        &self,
         tab: &TerminalTab,
-        look: TabLook,
+        ctx: &RowContext,
+        group: Option<(Option<&str>, Hsla)>,
+        theme: &Theme,
+        window: &Window,
+    ) -> TabLook {
+        let mark = ctx.labels.get(&tab.id);
+        // A group's label wears its host's color, so a tab in it shows only a color of its own.
+        let color = match group {
+            Some((group_color, _)) => color_in_group(tab, group_color),
+            None => tab.color.as_deref(),
+        };
+        let mut extras = Vec::new();
+        if tab.pinned {
+            extras.push(Extra::Pin);
+        }
+        if self.paste_progress(&tab.id).is_some() {
+            extras.push(Extra::Paste);
+        }
+        if self.program_status_badge(&tab.id, theme).is_some() {
+            extras.push(Extra::Badge);
+        }
+        if tab.login_sequence.is_some() {
+            extras.push(Extra::Login);
+        }
+        if ctx.multi_exec.iter().any(|id| id == &tab.id) {
+            extras.push(Extra::MultiExec(ctx.multi_exec.len() >= 2));
+        }
+        let tile = mark.and_then(|mark| {
+            let tile = mark.tile.as_ref()?;
+            Some(TileLook {
+                index: tile.index,
+                visible: tile.visible,
+                joined_left: mark.joined_left,
+                joined_right: mark.joined_right,
+            })
+        });
+        let title = strip_title(tab, ctx.mode);
+        // Only a tab under a group's name is as wide as what it shows.
+        let natural = if ctx.mode == StripMode::Grouped {
+            let text = label(title.clone())
+                .size(13.)
+                .weight(450.)
+                .tracking(-0.1)
+                .natural_width(window);
+            let outline = if tile.is_some() { 2. } else { 0. };
+            let after: f32 = extras.iter().map(|extra| 6. + extra.width()).sum();
+            outline + 10. + 18. + 6. + text + after + 6. + 22. + 6.
+        } else {
+            0.
+        };
+        TabLook {
+            active: ctx.active_id.as_deref() == Some(tab.id.as_str()),
+            width: 0.,
+            margin: 0.,
+            natural,
+            number: mark.map(|mark| mark.number),
+            tile,
+            color: color.and_then(try_hex),
+            group_bg: group.map(|(_, bg)| bg),
+            title,
+            hint: tab_hint(tab, mark, &self.tabs.tabs),
+            glyph: self.tab_glyph(tab, ctx.mode == StripMode::Grouped),
+            extras,
+            in_group: group.is_some(),
+            tab: tab.clone(),
+        }
+    }
+
+    fn render_tab(
+        &self,
+        look: &TabLook,
+        indicator: Option<Edge>,
+        ctx: &RowContext,
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let TabLook {
-            active,
-            width,
-            focused,
-            number,
-            indicator,
-            mirrored,
-        } = look;
+        let tab = &look.tab;
         let p = theme.palette;
+        let flat = ctx.mode == StripMode::Flat;
+        let shared = ctx.mode != StripMode::Independent;
+        let active = look.active;
+        let gone = tab.status == TabStatus::Closed;
         let unread = self.tabs.unread_output_ids.contains(&tab.id);
-        let tab_icon_name = tab_icon(tab);
-        let icon_ink = if unread {
-            p.info.main
-        } else if active && focused {
-            p.primary.main
-        } else {
-            p.text.secondary
+        let surface = tab_surface(theme, active, look.color, ui_mode(ctx.mode), look.group_bg);
+        // A tab at rest in the flat strip stays distinct from the strip.
+        let rest = |bg: Hsla| {
+            if flat && !active {
+                flat_rest_surface(theme, bg)
+            } else {
+                bg
+            }
         };
-        let label_ink = if active {
+        let on_screen = look.tile.is_some_and(|tile| tile.visible);
+        // The title and an icon without a color of its own take this.
+        let ink = if gone {
+            p.text.disabled
+        } else if ctx.lit && (active || on_screen) {
             p.text.primary
-        } else if unread {
-            p.info.main
         } else {
             p.text.secondary
         };
-        let top_border = tab
-            .color
-            .as_deref()
-            .and_then(try_hex)
-            .unwrap_or(Hsla::transparent_black());
-        let dot_ring = if active {
-            p.background_default
-        } else {
-            p.sidebar
-        };
+        let icon_ink = surface.ink.filter(|_| !gone).unwrap_or(ink);
         let group: SharedString = format!("tab-{}", tab.id).into();
+        let dragging = self.tab_motion.dragging.is_some();
 
-        // Tab numbers stand in for the icons while Alt is held (or always).
-        let show_number = match self.prefs.tab_number_visibility {
-            TabNumberVisibility::Always => true,
-            TabNumberVisibility::Shortcut => self.alt_held,
-        } && number.is_some();
-        let mut icon_box = div().relative().flex().flex_none().w(px(18.)).h(px(15.));
-        if show_number {
-            icon_box = icon_box.justify_center().child(
-                label(number.unwrap_or_default().to_string())
-                    .size(11.)
-                    .weight(600.)
-                    .line_height(15.)
-                    .tabular_nums()
-                    .color(p.text.primary)
-                    .no_truncate(),
-            );
+        // Tab numbers stand in for the icons while the modifier is held (or always).
+        let show_number = look.number.is_some()
+            && match self.prefs.tab_number_visibility {
+                TabNumberVisibility::Always => true,
+                TabNumberVisibility::Shortcut => self.alt_held,
+            };
+        // A tab shows its connection only when something is off: a ring in place of the icon
+        // while it connects, and a dot once the session is interrupted or gone.
+        let glyph = if tab.status == TabStatus::Connecting {
+            div()
+                .flex()
+                .flex_none()
+                .m(px(2.))
+                .child(
+                    CircularProgress::new(
+                        ElementId::Name(format!("tab-connecting-{}", tab.id).into()),
+                        12.,
+                        icon_ink,
+                    )
+                    .thickness(6.),
+                )
+                .into_any_element()
         } else {
-            icon_box = icon_box.child(icon(tab_icon_name, 15., icon_ink));
-        }
-        if let Some(status) = (tab.profile.is_some())
-            .then(|| status_dot(tab.status))
-            .flatten()
-        {
-            // 5px dot at right 1 / bottom 1 of the icon box, ringed 1px in
-            // the color behind it.
-            icon_box = icon_box.child(
+            glyph_icon(&look.glyph, 16., icon_ink, theme)
+        };
+        let mut mark = div()
+            .id(ElementId::Name(format!("tab-icon-{}", tab.id).into()))
+            .relative()
+            .flex()
+            .flex_none()
+            .items_center()
+            .w(px(18.))
+            .h(px(16.))
+            .child(
+                div()
+                    .flex()
+                    .when(show_number, |glyph| glyph.invisible())
+                    .child(glyph),
+            );
+        if show_number {
+            mark = mark.child(
                 div()
                     .absolute()
-                    .left(px(11.))
-                    .top(px(8.))
+                    .inset_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        label(look.number.unwrap_or_default().to_string())
+                            .size(11.)
+                            .weight(600.)
+                            .line_height(15.)
+                            .tabular_nums()
+                            .color(icon_ink)
+                            .no_truncate(),
+                    ),
+            );
+        }
+        if let Some(trouble) = trouble(tab.status) {
+            // 5px at right 1 / bottom 1 of the icon, ringed 1px in the color behind it.
+            mark = mark.child(
+                div()
+                    .absolute()
+                    .right_0()
+                    .bottom_0()
                     .size(px(7.))
-                    .rounded(px(3.5))
-                    .bg(dot_ring)
+                    .rounded_full()
+                    .bg(rest(surface.bg))
                     .flex()
                     .items_center()
                     .justify_center()
                     .child(
                         div()
                             .size(px(5.))
-                            .rounded(px(2.5))
-                            .bg(theme.status_text_color(status)),
+                            .rounded_full()
+                            .bg(theme.status_text_color(match trouble {
+                                Trouble::Warning => Status::Warning,
+                                Trouble::Error => Status::Error,
+                            })),
                     ),
             );
         }
-        if unread {
-            icon_box = icon_box.child(
-                div()
-                    .absolute()
-                    .left(px(11.))
-                    .top(px(-1.))
-                    .size(px(7.))
-                    .rounded(px(3.5))
-                    .bg(dot_ring)
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(div().size(px(5.)).rounded(px(2.5)).bg(p.info.main)),
-            );
+        if tab.status != TabStatus::Idle {
+            mark = mark.tooltip(Tooltip::text(tab_status_label(tab)));
+        }
+
+        // A long host name is cut in its middle, except in a tab with room for hardly more
+        // than its end. That goes by the tab and not by the room for the name, which the
+        // close button takes some of: the name would change under the pointer.
+        let title = if ctx.mode != StripMode::Grouped && named_by_host(tab) {
+            host_name(look.title.clone()).narrow(if look.width <= 100. { f32::MAX } else { 0. })
+        } else {
+            label(look.title.clone())
+        };
+        let title_anchor = AnchorBounds::default();
+        let mut title_box = div()
+            .id(ElementId::Name(format!("tab-title-{}", tab.id).into()))
+            .relative()
+            .flex()
+            .flex_1()
+            .min_w_0()
+            .child(
+                // Flat weight on purpose: the surface already marks the active tab, and a
+                // weight jump would measure the title anew on every switch.
+                title
+                    .size(13.)
+                    .weight(450.)
+                    .line_height(18.59)
+                    .tracking(-0.1)
+                    .color(ink)
+                    .grow(),
+            )
+            .child(bounds_probe(&title_anchor));
+        if !dragging {
+            // What it is called with its folder, and under that the split it is part of.
+            let mut lines = look.hint.lines().map(str::to_owned);
+            let first = lines.next().unwrap_or_default();
+            let more: Vec<SharedString> = lines.map(SharedString::from).collect();
+            title_box = title_box.tooltip(Tooltip::card(
+                first,
+                more,
+                Some(title_anchor),
+                TipPlacement::Top,
+            ));
         }
 
         let id = tab.id.clone();
-        let close_id = tab.id.clone();
-        let menu_id = tab.id.clone();
-        let middle_id = tab.id.clone();
-        let drop_target = tab.id.clone();
-        let drop_pane = tab.pane_id.clone();
-        let bounds_id = tab.id.clone();
         let geometry = self.geometry.clone();
-        let dragged = DraggedTab {
-            tab_id: tab.id.clone(),
-            title: tab.title.clone().into(),
-            icon: tab_icon_name,
-        };
-        // The status shows on the icon, except for a tab that has not connected yet.
-        let mut status_icon = div()
-            .id(ElementId::Name(format!("tab-icon-{}", tab.id).into()))
-            .flex()
-            .child(icon_box);
-        if tab.status != TabStatus::Idle {
-            status_icon = status_icon.tooltip(Tooltip::text(tab_status_label(tab)));
-        }
-
         let mut el = div()
             .id(ElementId::Name(format!("tab-{}", tab.id).into()))
             .group(group.clone())
             .relative()
             // Sliding to a new place (FLIP): offset from its slot, easing to 0.
-            .left(px(self.tab_slide_offset(&tab.pane_id, &tab.id)))
+            .left(px(self.tab_slide_offset(&ctx.key, &tab.id)))
             .flex()
             .flex_none()
             .items_center()
             .gap(px(6.))
-            .px(px(10.))
-            .w(px(width))
-            // The 2px top border carries the tab's color flag (transparent
-            // without one); the right border is the divider between tabs.
-            .pt(px(2.))
-            .border_r_1()
-            .border_color(p.divider)
-            // A tab stop (`tabIndex={0}`): Enter or Space activates it; the
-            // pointer leaves the keyboard where it was (the terminal).
+            .pl(px(10.))
+            .pr(px(if flat { 4. } else { 6. }))
+            .w(px(look.width))
+            .cursor(CursorStyle::OpenHand)
+            // A tab stop: Enter or Space brings the tab to the front; the pointer leaves the
+            // keyboard where it was.
             .tab_stop(true)
             .focusable()
-            .focus_visible({
-                let ring = alpha(p.text.primary, 0.35);
-                move |s| {
-                    s.shadow(vec![BoxShadow {
-                        color: ring,
-                        offset: point(px(0.), px(0.)),
-                        blur_radius: px(0.),
-                        spread_radius: px(1.),
-                        inset: true,
-                    }])
-                }
-            })
-            .child(
-                div()
-                    .absolute()
-                    .top(px(0.))
-                    .left(px(0.))
-                    .right(px(0.))
-                    .h(px(2.))
-                    .bg(top_border),
-            )
             .child(
                 canvas(
-                    move |bounds, _, _| {
-                        geometry.tabs.borrow_mut().insert(bounds_id.clone(), bounds);
+                    {
+                        let id = id.clone();
+                        move |bounds, _, _| {
+                            geometry.tabs.borrow_mut().insert(id.clone(), bounds);
+                        }
                     },
                     |_, _, _, _| {},
                 )
                 .absolute()
                 .size_full(),
             )
-            .child(status_icon)
-            // Flat weight on purpose: the underline, icon tint and lifted
-            // background already mark the active tab, and a weight jump would
-            // re-measure the title on every switch.
-            .child(
-                div()
-                    .id(ElementId::Name(format!("tab-title-{}", tab.id).into()))
-                    .flex()
-                    .flex_1()
-                    .min_w_0()
-                    .tooltip(Tooltip::text(tab.title.clone()))
-                    .child(
-                        label(tab.title.clone())
-                            .size(13.)
-                            .weight(450.)
-                            .line_height(18.59)
-                            .tracking(-0.1)
-                            .color(label_ink)
-                            .nudge(-0.5)
-                            .grow(),
+            .child(mark)
+            .child(title_box);
+        el = if !shared {
+            el.h(px(ROW_HEIGHT)).border_r_1().border_color(p.divider)
+        } else if look.in_group {
+            el.h(px(SHARED_TAB_HEIGHT))
+        } else {
+            el.h(px(SHARED_TAB_HEIGHT)).mt(px(4.)).mr(px(look.margin))
+        };
+        if surface.paints_bg {
+            el = el.bg(rest(surface.bg));
+        }
+        if let Some(hover) = surface.hover_bg.map(rest) {
+            el = el.hover(move |s| s.bg(hover));
+        }
+
+        let mut shadows = Vec::new();
+        match &look.tile {
+            // The outline is all a split adds: the surface inside stays the tab's own.
+            Some(tile) => {
+                let outline = tile_outline(
+                    theme,
+                    tile.index,
+                    tile.visible,
+                    tile.joined_left,
+                    tile.joined_right,
+                    flat,
+                );
+                // Its split is under the pointer: the outline takes the split's color.
+                let edge = if ctx.hovered_layout == Some(tile.index) {
+                    outline.accent
+                } else {
+                    outline.edge
+                };
+                let [top_left, top_right, bottom_right, bottom_left] = outline.radii;
+                el = el
+                    .border_t_1()
+                    .border_b_1()
+                    .when(outline.left_edge, |el| el.border_l_1())
+                    .when(outline.right_edge, |el| el.border_r_1())
+                    .border_color(edge)
+                    .rounded_tl(px(top_left))
+                    .rounded_tr(px(top_right))
+                    .rounded_br(px(bottom_right))
+                    .rounded_bl(px(bottom_left));
+                if let Some(seam) = outline.seam {
+                    el = el.child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .bottom_0()
+                            .right_0()
+                            .w(px(1.))
+                            .bg(seam),
+                    );
+                }
+                let hovered = id.clone();
+                el = el.on_hover(cx.listener(move |this, over: &bool, _, cx| {
+                    if this.strip.hover(&hovered, true, *over) {
+                        cx.notify();
+                    }
+                }));
+            }
+            None => {
+                if let Some(radius) = surface.radius {
+                    el = el.rounded(px(radius));
+                }
+                if let Some(color) = surface.shadow {
+                    shadows.push(BoxShadow {
+                        color,
+                        offset: point(px(0.), px(1.)),
+                        blur_radius: px(3.),
+                        spread_radius: px(0.),
+                        inset: false,
+                    });
+                }
+            }
+        }
+        // Its menu is open, or the pointer is on the heading of its pane or on the tab itself.
+        let menu_open =
+            matches!(&self.menu, Some(ShellMenu::Tab { tab_id, .. }) if *tab_id == tab.id);
+        let linked = on_screen && look.number.is_some() && ctx.hovered_link == look.number;
+        if menu_open || linked {
+            shadows.push(ring(p.primary.main));
+        }
+        if !shadows.is_empty() {
+            el = el.shadow(shadows.clone());
+        }
+        el = el.focus_visible({
+            let focus = alpha(p.text.primary, 0.5);
+            move |s| {
+                let mut all = shadows.clone();
+                all.push(ring(focus));
+                s.shadow(all)
+            }
+        });
+
+        for extra in &look.extras {
+            el = match extra {
+                Extra::Pin => el.child(svg_pin(13., p.text.secondary)),
+                Extra::Paste => match self.paste_progress(&tab.id) {
+                    Some(progress) => el.child(tab_paste_progress(&tab.id, progress, theme, cx)),
+                    None => el,
+                },
+                Extra::Badge => el.children(self.program_status_badge(&tab.id, theme)),
+                Extra::Login => match &tab.login_sequence {
+                    Some(login) => el.child(
+                        div()
+                            .id(ElementId::Name(format!("tab-login-{}", tab.id).into()))
+                            .flex()
+                            .flex_none()
+                            .tooltip(Tooltip::text(format!(
+                                "Login sequence, step {} of {}: {}",
+                                login.step, login.steps, login.detail
+                            )))
+                            .child(icon("LoginOutlined", 14., p.info.main).with_animation(
+                                ElementId::Name(format!("tab-login-pulse-{}", tab.id).into()),
+                                Animation::new(std::time::Duration::from_millis(1200)).repeat(),
+                                // `muxus-pulse`: down to 0.35 halfway, ease-in-out.
+                                |icon, delta| {
+                                    let wave = (1. - (delta * std::f32::consts::TAU).cos()) / 2.;
+                                    icon.opacity(1. - 0.65 * wave)
+                                },
+                            )),
                     ),
-            );
-        if tab.pinned {
-            el = el.child(svg_pin(13., p.text.secondary));
-        }
-        if let Some(progress) = self.paste_progress(&tab.id) {
-            el = el.child(tab_paste_progress(&tab.id, progress, theme, cx));
-        }
-        if let Some(badge) = self.program_status_badge(&tab.id, theme) {
-            el = el.child(badge);
-        }
-        if let Some(login) = &tab.login_sequence {
-            el = el.child(
-                div()
-                    .id(ElementId::Name(format!("tab-login-{}", tab.id).into()))
-                    .flex()
-                    .flex_none()
-                    .tooltip(Tooltip::text(format!(
-                        "Login sequence, step {} of {}: {}",
-                        login.step, login.steps, login.detail
-                    )))
-                    .child(icon("LoginOutlined", 14., p.info.main).with_animation(
-                        ElementId::Name(format!("tab-login-pulse-{}", tab.id).into()),
-                        Animation::new(std::time::Duration::from_millis(1200)).repeat(),
-                        // `muxus-pulse`: down to 0.35 halfway, ease-in-out.
-                        |icon, delta| {
-                            let wave = (1. - (delta * std::f32::consts::TAU).cos()) / 2.;
-                            icon.opacity(1. - 0.65 * wave)
-                        },
-                    )),
-            );
-        }
-        if let Some(mirroring) = mirrored {
-            el = el.child(
-                div()
-                    .id(ElementId::Name(format!("tab-multi-exec-{}", tab.id).into()))
-                    .flex()
-                    .flex_none()
-                    .tooltip(Tooltip::text(if mirroring {
-                        "Input is mirrored with this terminal"
-                    } else {
-                        "Selected for multi-execution"
-                    }))
-                    .child(icon(
-                        "PodcastsOutlined",
-                        14.,
-                        if mirroring {
-                            p.warning.main
+                    None => el,
+                },
+                Extra::MultiExec(mirroring) => el.child(
+                    div()
+                        .id(ElementId::Name(format!("tab-multi-exec-{}", tab.id).into()))
+                        .flex()
+                        .flex_none()
+                        .tooltip(Tooltip::text(if *mirroring {
+                            "Input is mirrored with this terminal"
                         } else {
-                            p.action.disabled
-                        },
-                    )),
-            );
+                            "Selected for multi-execution"
+                        }))
+                        .child(icon(
+                            "PodcastsOutlined",
+                            14.,
+                            if *mirroring {
+                                p.warning.main
+                            } else {
+                                p.action.disabled
+                            },
+                        )),
+                ),
+            };
         }
+
+        // Unread output shows where the close button appears, and makes way for it.
+        let close_id = tab.id.clone();
+        let close_label =
+            close_button_label(tab, kept_tab_close_action(&self.prefs), &self.tabs.tabs);
         let close = IconButton::new(
             ElementId::Name(format!("close-tab-{}", tab.id).into()),
             "Close",
         )
         .icon_size(14.)
-        .padding(2.)
+        .padding(4.)
+        .tooltip(close_label)
         .on_click(cx.listener(move |this, _, window, cx| {
             cx.stop_propagation();
             this.request_close_tabs(vec![close_id.clone()], window, cx);
         }));
-        el = if active {
-            el.child(close)
+        let mut end = div()
+            .relative()
+            .flex()
+            .flex_none()
+            .items_center()
+            .h(px(22.));
+        // At a fixed tab width, the hidden close button's space is lent to the title.
+        end = if flat && !active {
+            end.w(px(if unread { 12. } else { 0. }))
+                .group_hover(group.clone(), |s| s.w(px(22.)))
         } else {
-            el.child(
+            end.w(px(22.))
+        };
+        if unread && !active {
+            end = end.child(
                 div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .group_hover(group.clone(), |s| s.invisible())
+                    .child(div().size(px(7.)).rounded_full().bg(p.primary.main)),
+            );
+        }
+        end = if active {
+            end.child(close)
+        } else {
+            end.child(
+                div()
+                    .flex()
+                    .flex_none()
                     .invisible()
                     .group_hover(group, |s| s.visible())
-                    .child(close),
+                    .child(close.skip_tab()),
             )
         };
-        if active {
-            el = el.bg(p.background_default);
-            if focused {
-                el = el.bg(linear_gradient(
-                    180.,
-                    linear_color_stop(over(alpha(p.primary.main, 0.1), p.background_default), 0.),
-                    linear_color_stop(p.background_default, 0.72),
-                ));
-                // The underline: 2px in the primary color, 10px in from each side,
-                // with a soft glow.
-                el = el.child(
-                    div()
-                        .absolute()
-                        .left(px(10.))
-                        .right(px(10.))
-                        .bottom(px(0.))
-                        .h(px(2.))
-                        .rounded_t(px(2.))
-                        .bg(if unread { p.info.main } else { p.primary.main })
-                        .shadow(vec![BoxShadow {
-                            color: alpha(p.primary.main, 0.32),
-                            offset: point(px(0.), px(-1.)),
-                            blur_radius: px(8.),
-                            spread_radius: px(0.),
-                            inset: false,
-                        }]),
-                );
-            }
-        } else if unread {
-            el = el.bg(alpha(p.info.main, 0.12));
+        el = el.child(end);
+
+        if !shared {
+            // The line of the tab in front, on the line under the row.
+            el = el.child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .bottom(px(-1.))
+                    .h(px(2.))
+                    .bg(surface.ink.unwrap_or(p.text.primary))
+                    .when(!(active && ctx.focused), |line| line.invisible()),
+            );
         }
-        // A tab from another pane or window lands on this side of it.
+        // A tab from another row or window lands on this side of it.
         if let Some(edge) = indicator {
-            let line = drop_line(theme).absolute().top(px(7.)).bottom(px(7.));
+            let inset = insertion_line(theme).inset;
+            let line = drop_line(theme).absolute().top(px(inset)).bottom(px(inset));
             el = el.child(match edge {
-                Edge::Before => line.left(px(-1.)),
-                Edge::After => line.right(px(-1.)),
+                Edge::Before => line.left_0(),
+                Edge::After => line.right_0(),
             });
         }
-        // The strip copy stays in place, dimmed, while its drag image follows
-        // the pointer, the way browser tabs behave.
+        // The strip copy stays in place, dimmed, while its drag image follows the pointer, the
+        // way browser tabs behave.
         if self.tab_motion.dragging.as_deref() == Some(tab.id.as_str()) {
             el = el.opacity(0.4);
         }
+
+        let dragged = DraggedTab {
+            tab_id: tab.id.clone(),
+            title: look.title.clone().into(),
+            icon: glyph_asset(&look.glyph),
+        };
         let shell = cx.entity().downgrade();
+        let (click_id, middle_id, menu_id, key_id, drop_id) =
+            (id.clone(), id.clone(), id.clone(), id.clone(), id.clone());
+        let drop_pane = ctx.pane_id.clone();
         el.on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
-                this.tabs.activate(&id);
-                cx.notify();
-                // A double-click renames the tab.
+                this.show_tab(&click_id, window, cx);
+                // A double click renames the tab.
                 if event.click_count() == 2 {
-                    this.open_rename_tab(&id, window, cx);
+                    this.open_rename_tab(&click_id, window, cx);
                 }
             }))
+            // Middle click closes, the browser-tab convention.
             .on_mouse_down(
                 MouseButton::Middle,
                 cx.listener(move |this, _, window, cx| {
+                    window.prevent_default();
                     this.request_close_tabs(vec![middle_id.clone()], window, cx);
                 }),
             )
             .on_mouse_down(
                 MouseButton::Right,
-                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    // The menu gives the keyboard back to where it was.
+                    window.prevent_default();
                     cx.stop_propagation();
-                    this.menu = Some(ShellMenu::Tab {
-                        tab_id: menu_id.clone(),
-                        position: event.position,
-                    });
-                    cx.notify();
+                    this.open_tab_menu(&menu_id, Some(event.position), cx);
                 }),
             )
+            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
+                let keys = &event.keystroke;
+                if keys.key == "menu" || (keys.key == "f10" && keys.modifiers.shift) {
+                    cx.stop_propagation();
+                    this.open_tab_menu(&key_id, None, cx);
+                }
+            }))
             .on_drag(dragged, move |dragged, _, _, cx| {
                 let _ = shell.update(cx, |shell, cx| shell.tab_drag_started(&dragged.tab_id, cx));
                 cx.new(|_| DraggedTabView(dragged.clone()))
             })
             .on_drop(cx.listener(move |this, dragged: &DraggedTab, window, cx| {
-                let edge = geometry_edge(&this.geometry, &drop_target, window);
-                this.drop_tab(&dragged.tab_id, &drop_pane, Some(&drop_target), edge, cx);
+                cx.stop_propagation();
+                let edge = geometry_edge(&this.geometry, &drop_id, window);
+                this.drop_tab(&dragged.tab_id, &drop_pane, Some(&drop_id), edge, cx);
             }))
             .into_any_element()
     }
 
-    pub fn pane_menu(&mut self, pane_id: &str, cx: &mut Context<Self>) -> Div {
-        let theme = *cx.theme();
-        let can_close = matches!(
-            self.tabs.root,
-            muxus_app::state::workspace_layout::PaneNode::Split(_)
-        );
-        let zoomed = self.tabs.zoomed_pane_id.as_deref() == Some(pane_id);
-        let overrides = self.keybinding_overrides();
-        let chord = |command: &str| muxus_app::keymap::hints::chord_label(command, &overrides);
-        let item = |id: &'static str,
-                    label: &'static str,
-                    glyph: &'static str,
-                    direction: PaneDirection,
-                    command: &str,
-                    cx: &mut Context<Self>| {
-            let pane = pane_id.to_string();
-            // Split left and up mirror the right and down glyphs.
-            let mirror = match direction {
-                PaneDirection::Left => Some(size(-1., 1.)),
-                PaneDirection::Up => Some(size(1., -1.)),
-                _ => None,
-            };
-            let ink = theme.palette.action.active;
-            let item = MenuItem::new(id, label);
-            let item = match mirror {
-                Some(scale) => item.leading(
-                    icon(glyph, muxus_ui::icon::SMALL, ink)
-                        .with_transformation(Transformation::scale(scale)),
-                ),
-                None => item.icon(glyph),
-            };
-            item.chord(chord(command))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.menu = None;
-                    this.split_pane(&pane, direction, cx);
-                }))
+    /// `openMenu`: a tab's menu, under the tab: at the pointer's place along the row for a
+    /// right click, at the tab's start for the menu key.
+    pub(crate) fn open_tab_menu(
+        &mut self,
+        tab_id: &str,
+        pointer: Option<Point<Pixels>>,
+        cx: &mut Context<Self>,
+    ) {
+        let bounds = self.geometry.tabs.borrow().get(tab_id).copied();
+        let position = match (bounds, pointer) {
+            (Some(bounds), Some(pointer)) => point(pointer.x, bounds.bottom() + px(3.)),
+            (Some(bounds), None) => point(bounds.left(), bounds.bottom() + px(3.)),
+            (None, pointer) => pointer.unwrap_or_default(),
         };
-        let pane = pane_id.to_string();
-        menu::paper(&theme)
-            .child(item(
-                "split-right",
-                "Split right",
-                "VerticalSplitOutlined",
-                PaneDirection::Right,
-                "pane.split.right",
-                cx,
-            ))
-            .child(item(
-                "split-down",
-                "Split down",
-                "HorizontalSplitOutlined",
-                PaneDirection::Down,
-                "pane.split.down",
-                cx,
-            ))
-            .child(item(
-                "split-left",
-                "Split left",
-                "VerticalSplitOutlined",
-                PaneDirection::Left,
-                "pane.split.left",
-                cx,
-            ))
-            .child(item(
-                "split-up",
-                "Split up",
-                "HorizontalSplitOutlined",
-                PaneDirection::Up,
-                "pane.split.up",
-                cx,
-            ))
-            .child(menu_divider(&theme))
-            .child(
-                MenuItem::new(
-                    "zoom",
-                    if zoomed {
-                        "Restore layout"
-                    } else {
-                        "Zoom pane"
-                    },
-                )
-                .icon(if zoomed {
-                    "CloseFullscreenOutlined"
-                } else {
-                    "OpenInFullOutlined"
-                })
-                .chord(chord("pane.zoom"))
-                .disabled(!can_close)
-                .on_click(cx.listener({
-                    let pane = pane.clone();
-                    move |this, _, _, cx| {
-                        this.tabs.toggle_zoom(Some(&pane));
-                        this.menu = None;
-                        cx.notify();
-                    }
-                })),
-            )
-            .child(
-                MenuItem::new("even-out", "Even out panes")
-                    .icon("GridViewOutlined")
-                    .disabled(!can_close)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.tabs.equalize_panes();
-                        this.menu = None;
-                        cx.notify();
-                    })),
-            )
-            .child(menu_divider(&theme))
-            .child(
-                MenuItem::new("close-pane", "Close pane")
-                    .icon("Close")
-                    .chord(chord("pane.close"))
-                    .disabled(!can_close)
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.menu = None;
-                        this.request_close_pane(&pane, window, cx);
-                    })),
-            )
-    }
-
-    pub fn all_tabs_menu(&mut self, pane_id: &str, window: &Window, cx: &mut Context<Self>) -> Div {
-        let theme = *cx.theme();
-        let active = self.active_tab_of(pane_id);
-        // `maxHeight: min(460px, calc(100vh - 48px))`; the list scrolls inside.
-        let viewport = muxus_ui::zoom::unzoom(window.viewport_size().height);
-        let max_height = (viewport - 48.).min(460.) - 16.;
-        let mut items = div()
-            .id("all-tabs-items")
-            .flex()
-            .flex_col()
-            .max_h(px(max_height.max(48.)))
-            .overflow_y_scroll();
-        for tab in self
-            .tabs
-            .pane_tabs(pane_id)
-            .into_iter()
-            .cloned()
-            .collect::<Vec<_>>()
-        {
-            let id = tab.id.clone();
-            let is_active = active.as_deref() == Some(tab.id.as_str());
-            let badge = self
-                .program_status_badge(&tab.id, &theme)
-                .map(|badge| div().ml(px(8.)).child(badge));
-            let check = is_active.then(|| {
-                div()
-                    .when(badge.is_some(), |check| check.ml(px(4.)))
-                    .child(icon("Check", 18., theme.palette.action.active))
-            });
-            let pin = tab.pinned.then(|| {
-                div()
-                    .ml(px(8.))
-                    .child(svg_pin(14., theme.palette.text.secondary))
-            });
-            let unread = self.tabs.unread_output_ids.contains(&tab.id);
-            let glyph_ink = if unread {
-                theme.palette.info.main
-            } else if is_active {
-                theme.palette.primary.main
-            } else {
-                theme.palette.action.active
-            };
-            items = items.child(
-                MenuItem::new(
-                    ElementId::Name(format!("all-tabs-{}", tab.id).into()),
-                    tab.title.clone(),
-                )
-                .detail(tab_status_label(&tab))
-                .icon(tab_icon(&tab))
-                .icon_color(glyph_ink)
-                .selected(is_active)
-                .trailing(
-                    div()
-                        .flex()
-                        .items_center()
-                        .children(badge)
-                        .children(pin)
-                        .children(check)
-                        .into_any_element(),
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.tabs.activate(&id);
-                    this.menu = None;
-                    cx.notify();
-                })),
-            );
-        }
-        menu::paper(&theme).w(px(320.)).child(items)
+        self.menu = Some(ShellMenu::Tab {
+            tab_id: tab_id.to_owned(),
+            position,
+        });
+        cx.notify();
     }
 }
 
-/// How a tab in the strip looks this frame.
-#[derive(Clone, Copy)]
-pub(crate) struct TabLook {
-    active: bool,
-    /// `clamp(168px, 20vw, 210px)` active, `clamp(128px, 15vw, 190px)` otherwise.
-    width: f32,
-    /// Its pane has the focus.
-    focused: bool,
-    /// Its number among the window's tabs (Alt+number).
-    number: Option<usize>,
-    /// A tab from elsewhere would land on this side of it.
-    indicator: Option<Edge>,
-    /// Selected for multi-execution: `Some(true)` while input is mirrored.
-    mirrored: Option<bool>,
-}
-
-/// The insertion line a dragged tab lands at: 2px of the primary color with a glow.
+/// The insertion line a dragged tab lands at (`insertionLineSx`): 2px of the primary color
+/// with a glow.
 pub(crate) fn drop_line(theme: &Theme) -> Div {
-    let primary = theme.palette.primary.main;
+    let line = insertion_line(theme);
     div()
-        .w(px(2.))
-        .rounded(px(1.))
-        .bg(primary)
+        .w(px(line.width))
+        .rounded(px(line.radius))
+        .bg(line.color)
         .shadow(vec![BoxShadow {
-            color: alpha(primary, 0.55),
+            color: line.glow,
             offset: point(px(0.), px(0.)),
             blur_radius: px(8.),
             spread_radius: px(0.),

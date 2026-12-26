@@ -1,9 +1,9 @@
-//! Tabs on the move (`TabStrip.tsx`, `tab-drag.ts`, `tab-transfer.ts`,
-//! `electron/src/tab-detach.ts`): a dragged tab resorts its own strip live
-//! and shows where it would land in another pane; let go outside the window,
-//! it moves to the Muxus window under the pointer, or to a window of its own;
-//! tabs slide to their new places when the order changes; and a strip scrolls
-//! its active tab into view.
+//! Tabs on the move (`TabStrip.tsx`, `useTabDrop.ts`, `useTabViewport.ts`, `tab-drag.ts`,
+//! `tab-transfer.ts`, `electron/src/tab-detach.ts`): a dragged tab resorts a pane's own row
+//! live and shows where it would land in another pane or in a row of the shared strip; let go
+//! outside the window, it moves to the Muxus window under the pointer, or to a window of its
+//! own; tabs slide to their new places when the order changes; and a row scrolls its active
+//! tab into view.
 //!
 //! A drag never leaves the window it started in (the pointer stays grabbed
 //! by it), so the window under the pointer is found from the window bounds.
@@ -14,9 +14,12 @@ use std::collections::HashMap;
 use std::time::Instant;
 
 use muxus_app::features::notices::tab_strip::{
-    SLIDE_SETTLE, ScreenRect, TabSlides, point_inside_any_window, reveal_offset,
+    SLIDE_SETTLE, ScreenRect, TabScrollState, TabSlides, point_inside_any_window, scroll_row_by,
     should_detach_tab_drag,
 };
+use muxus_app::state::tab_groups::group_key;
+use muxus_app::state::tab_strip::{GROUP_PADDING, RowLayout, TAB_SCROLL_EDGE, reveal_scroll};
+use muxus_app::state::tab_views::{view_of_pane, view_of_tab};
 use muxus_app::state::tabs::{Edge, TabPatch, TerminalTab};
 use muxus_app::state::workspace_layout::flatten_pane_layout;
 use muxus_ui::gpui_kit::{
@@ -25,39 +28,41 @@ use muxus_ui::gpui_kit::{
 };
 
 use crate::ui::shell::AppShell;
+use crate::ui::strip::RowContext;
 
-/// Where a tab dragged from another pane (or window) would land.
+/// Where a dragged tab would land.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TabDropIndicator {
     pub pane_id: String,
-    /// Beside this tab, or past the strip's last tab (`None`).
+    /// Beside this tab, or past the row's last tab (`None`).
     pub target: Option<String>,
     pub edge: Edge,
+    /// Beside the whole group `target` is in front of, rather than beside that tab.
+    pub group: bool,
 }
+
+/// A tab between two others is close enough to either to mean the place between them.
+const BETWEEN_TABS: f32 = 6.;
+/// How far a row scrolls with each move of a tab dragged at one of its ends.
+const DRAG_SCROLL: f32 = 18.;
 
 /// The window's tabs in motion.
 #[derive(Default)]
 pub struct TabMotion {
     /// The tab being dragged, from the moment the drag starts until the button is let go.
     pub dragging: Option<String>,
-    /// The insertion line for a drop arriving from another pane.
+    /// The drag started on the name of a group: it moves the group, not the tab in front of it.
+    pub group: bool,
+    /// The insertion line: where the dragged tab would land.
     pub drop: Option<TabDropIndicator>,
+    /// The insertion line as it was when the button was let go, for the row that takes the drop.
+    landing: Option<TabDropIndicator>,
     /// Each pane's slides (FLIP).
     pub slides: HashMap<String, TabSlides>,
     /// Live resorting waits for the slides to settle until then.
     pub settle_until: Option<Instant>,
     /// What each strip last scrolled into view: its active tab and order.
     revealed: HashMap<String, String>,
-}
-
-/// A tab's width in a window `viewport` CSS px wide: `clamp(168px, 20vw, 210px)`
-/// active, `clamp(128px, 15vw, 190px)` otherwise.
-pub fn tab_width(active: bool, viewport: f32) -> f32 {
-    if active {
-        (viewport * 0.2).clamp(168., 210.)
-    } else {
-        (viewport * 0.15).clamp(128., 190.)
-    }
 }
 
 /// The window's width in CSS px, without the frame's shadow margin.
@@ -90,46 +95,54 @@ impl AppShell {
             .map_or(0., |slides| slides.offset(tab_id, Instant::now()))
     }
 
-    /// `revealTab`: when a strip's active tab or order changed, scroll the row
-    /// so the active tab shows with room to spare.
-    pub fn reveal_active_tab(
+    /// `revealTab`: when a row's active tab, its order or its room changed, scroll the row so
+    /// the active tab shows with room to spare. While that tab's group has its tabs folded away
+    /// the name of the group is what is kept in view (`groupHeaderRef`). `available` is the
+    /// row without its buttons.
+    pub(crate) fn reveal_active_tab(
         &mut self,
-        pane_id: &str,
-        active: Option<&str>,
+        ctx: &RowContext,
+        row: &RowLayout,
+        current_group: Option<&str>,
+        available: f32,
         scroll: &ScrollHandle,
     ) {
-        let Some(active) = active else {
+        let Some(active) = ctx.active_id.as_deref() else {
             return;
         };
-        let Some(slides) = self.tab_motion.slides.get(pane_id) else {
-            return;
+        let (left, width, inset) = match row.tab(active) {
+            Some(slot) => {
+                // A name that stays in sight covers the start of its group's tabs.
+                let inset = row
+                    .group_of(active)
+                    .filter(|group| group.sticky)
+                    .map_or(0., |group| group.header + 4.);
+                (slot.left, slot.width, inset)
+            }
+            None => {
+                let group = current_group
+                    .and_then(|front| row.groups.iter().find(|group| group.front == front));
+                let Some(group) = group else {
+                    return;
+                };
+                (group.left + GROUP_PADDING, group.header, 0.)
+            }
         };
-        let key = format!("{active}\n{:?}", slides.slot(active));
-        let order_key = format!(
-            "{key}\n{}",
-            self.tabs
-                .pane_tabs(pane_id)
-                .iter()
-                .map(|tab| tab.id.as_str())
-                .collect::<Vec<_>>()
-                .join("\n")
+        let order: Vec<&str> = row.tabs.iter().map(|slot| slot.id.as_str()).collect();
+        let key = format!(
+            "{active}\n{left}\n{width}\n{available}\n{}",
+            order.join("\n")
         );
-        if self.tab_motion.revealed.get(pane_id) == Some(&order_key) {
+        if self.tab_motion.revealed.get(&ctx.key) == Some(&key) {
             return;
         }
-        let client_width = muxus_ui::zoom::unzoom(scroll.bounds().size.width);
         // Not laid out yet: try again next frame.
-        if client_width <= 0. {
+        if muxus_ui::zoom::unzoom(scroll.bounds().size.width) <= 0. {
             return;
         }
-        self.tab_motion
-            .revealed
-            .insert(pane_id.to_string(), order_key);
-        let Some((left, width)) = slides.slot(active) else {
-            return;
-        };
+        self.tab_motion.revealed.insert(ctx.key.clone(), key);
         let scroll_left = -muxus_ui::zoom::unzoom(scroll.offset().x);
-        if let Some(next) = reveal_offset(scroll_left, client_width, 0., left, width) {
+        if let Some(next) = reveal_scroll(scroll_left, available, left, width, inset) {
             // GPUI clamps the offset to the row once it is laid out.
             let offset = scroll.offset();
             scroll.set_offset(point(px(-next.max(0.)), offset.y));
@@ -139,7 +152,157 @@ impl AppShell {
     /// The drag of a tab started.
     pub fn tab_drag_started(&mut self, tab_id: &str, cx: &mut Context<Self>) {
         self.tab_motion.dragging = Some(tab_id.to_string());
+        self.tab_motion.group = false;
+        self.tab_motion.landing = None;
         cx.notify();
+    }
+
+    /// The drag of a group started, by its name: the tab it has in front stands for it
+    /// (`tabDragHandlers(front, { group })`).
+    pub(crate) fn group_drag_started(&mut self, front: &str, cx: &mut Context<Self>) {
+        self.tab_drag_started(front, cx);
+        self.tab_motion.group = true;
+    }
+
+    /// The row a pane's tabs stand in, as its scroll, its slides and its layout are kept: its
+    /// tab view with the one shared strip, else the pane.
+    pub(crate) fn row_of_pane(&self, pane_id: &str) -> String {
+        if self.tabs.is_grouped()
+            && let Some(view) = view_of_pane(&self.tabs.tab_views, pane_id)
+        {
+            return view.id.clone();
+        }
+        pane_id.to_owned()
+    }
+
+    /// The tabs a row shows, in order, as it was laid out last.
+    fn row_tabs(&self, row: &str, pane_id: &str) -> Vec<String> {
+        match self.strip.rows.get(row) {
+            Some(layout) => layout.tabs.iter().map(|slot| slot.id.clone()).collect(),
+            None => self
+                .tabs
+                .pane_tabs(pane_id)
+                .into_iter()
+                .map(|tab| tab.id.clone())
+                .collect(),
+        }
+    }
+
+    /// `stripDrop` for a tab of this window over a row of the shared strip: the tab or the
+    /// group it would stand beside, and on which side. Among the tabs of its own host it stands
+    /// beside a tab; over another host's group, the whole group moves beside that one. The
+    /// middle of a tab, which places a tab in that tab's split, is not offered yet.
+    fn strip_drop(
+        &self,
+        row: &str,
+        pane_id: &str,
+        dragged: &TerminalTab,
+        position: Point<Pixels>,
+    ) -> Option<(Option<String>, Edge, bool)> {
+        let headers = self.tabs.group_headers;
+        let listed = self.row_tabs(row, pane_id);
+        let bounds = self.geometry.tabs.borrow();
+        let slack = px(BETWEEN_TABS);
+        let near = |area: &Bounds<Pixels>, slack: Pixels| {
+            position.x >= area.left() - slack && position.x <= area.right() + slack
+        };
+        let side = |area: &Bounds<Pixels>| {
+            if position.x < area.center().x {
+                Edge::Before
+            } else {
+                Edge::After
+            }
+        };
+        let empty = Vec::new();
+        let spots = self.strip.spots.get(row).unwrap_or(&empty);
+        let header = spots
+            .iter()
+            .find(|spot| spot.header.get().is_some_and(|area| near(&area, px(0.))));
+        let mut field = spots
+            .iter()
+            .find(|spot| spot.field.get().is_some_and(|area| near(&area, px(0.))));
+        // A name that stays in sight lies over the tabs that scroll under it.
+        let mut item = match header {
+            Some(_) => None,
+            None => listed
+                .iter()
+                .find(|id| bounds.get(*id).is_some_and(|area| near(area, px(0.)))),
+        };
+        // The few pixels between tabs are a natural place to drop: the nearest boundary
+        // counts there, rather than the end of the row.
+        if item.is_none() && header.is_none() {
+            let in_group =
+                |id: &String, key: &str| self.tabs.tab(id).is_some_and(|tab| group_key(tab) == key);
+            match field {
+                Some(spot) => {
+                    item = listed.iter().find(|id| {
+                        in_group(id, &spot.key)
+                            && bounds.get(*id).is_some_and(|area| near(area, slack))
+                    });
+                }
+                None => {
+                    field = spots
+                        .iter()
+                        .find(|spot| spot.field.get().is_some_and(|area| near(&area, slack)));
+                    if field.is_none() {
+                        item = listed.iter().find(|id| {
+                            !spots.iter().any(|spot| in_group(id, &spot.key))
+                                && bounds.get(*id).is_some_and(|area| near(area, slack))
+                        });
+                    }
+                }
+            }
+        }
+        // A tab of another tab view: dropped here, it changes rows.
+        let own = view_of_tab(&self.tabs.tab_views, &dragged.id).map(|view| view.id.as_str());
+        let foreign = own != Some(row);
+        if let Some(spot) = field
+            && spot.key != group_key(dragged)
+        {
+            let area = header
+                .and_then(|spot| spot.header.get())
+                .or_else(|| spot.field.get())?;
+            return Some((Some(spot.front.clone()), side(&area), true));
+        }
+        // A group dragged by its name has no place among its own tabs, nor after itself.
+        if self.tab_motion.group
+            && (field.is_some()
+                || (item.is_none() && spots.last().is_some_and(|spot| spot.front == dragged.id)))
+        {
+            return None;
+        }
+        let mut edge = item.and_then(|id| bounds.get(id)).map_or(Edge::After, side);
+        let mut target = item.cloned();
+        if target.is_none()
+            && let Some(spot) = field
+        {
+            target = Some(spot.first.clone());
+            edge = Edge::Before;
+        }
+        if !foreign {
+            if target.as_deref() == Some(dragged.id.as_str()) {
+                return None;
+            }
+            let onto = target.as_deref().and_then(|id| self.tabs.tab(id));
+            // A pinned tab stays among the pinned ones, and the others among theirs.
+            if let Some(onto) = onto
+                && !(headers && group_key(dragged) != group_key(onto))
+                && dragged.pinned != onto.pinned
+            {
+                return None;
+            }
+            if onto.is_none() && dragged.pinned && !headers {
+                let last_pinned = listed
+                    .iter()
+                    .rev()
+                    .find(|id| self.tabs.tab(id).is_some_and(|tab| tab.pinned))?;
+                if *last_pinned == dragged.id {
+                    return None;
+                }
+                target = Some(last_pinned.clone());
+            }
+        }
+        Some((target, edge, false))
     }
 
     fn set_tab_drop(&mut self, drop: Option<TabDropIndicator>, cx: &mut Context<Self>) {
@@ -149,9 +312,9 @@ impl AppShell {
         }
     }
 
-    /// A dragged tab moved over a pane's strip (`onDragOver` on the strip and
-    /// its tabs). Same-strip drags resort live, browser style, the moving tab
-    /// being its own indicator; a tab from another pane shows where it lands.
+    /// A dragged tab moved over a row of tabs (`onDragOver` of `useTabDrop`). In a pane's own
+    /// row a tab of that pane resorts the row live, browser style, the moving tab being its own
+    /// indicator; everywhere else the insertion line shows where it would land.
     pub fn tab_dragged_over(
         &mut self,
         pane_id: &str,
@@ -174,6 +337,33 @@ impl AppShell {
         let Some(dragged) = self.tabs.tab(dragged_id).cloned() else {
             return;
         };
+        let row = self.row_of_pane(pane_id);
+        // A row too full for its tabs scrolls under a tab held at one of its ends.
+        if let Some(scroll) = self.tab_scroll.get(&row)
+            && TabScrollState::of(scroll).overflow
+        {
+            let shown = scroll.bounds();
+            let edge = px(TAB_SCROLL_EDGE);
+            if position.x < shown.left() + edge {
+                scroll_row_by(scroll, -DRAG_SCROLL);
+                cx.notify();
+            } else if position.x > shown.right() - edge {
+                scroll_row_by(scroll, DRAG_SCROLL);
+                cx.notify();
+            }
+        }
+        if self.tabs.is_grouped() {
+            let drop =
+                self.strip_drop(&row, pane_id, &dragged, position)
+                    .map(|(target, edge, group)| TabDropIndicator {
+                        pane_id: pane_id.to_string(),
+                        target,
+                        edge,
+                        group,
+                    });
+            self.set_tab_drop(drop, cx);
+            return;
+        }
         let same_pane = dragged.pane_id == pane_id;
         let settled = self
             .tab_motion
@@ -213,6 +403,7 @@ impl AppShell {
                             pane_id: pane_id.to_string(),
                             target: Some(target),
                             edge,
+                            group: false,
                         }),
                         cx,
                     );
@@ -241,13 +432,15 @@ impl AppShell {
                     pane_id: pane_id.to_string(),
                     target: None,
                     edge: Edge::After,
+                    group: false,
                 }),
                 cx,
             ),
         }
     }
 
-    /// A tab was dropped on a strip: beside `target`, or at the strip's end.
+    /// A tab was dropped on a row: beside `target`, or at the row's end. A row of the shared
+    /// strip takes it where its insertion line was (`dropTab`).
     pub fn drop_tab(
         &mut self,
         tab_id: &str,
@@ -256,7 +449,31 @@ impl AppShell {
         edge: Edge,
         cx: &mut Context<Self>,
     ) {
-        self.tab_motion.drop = None;
+        let shown = self.tab_motion.drop.take();
+        let landing = shown.or_else(|| self.tab_motion.landing.take());
+        if self.tabs.is_grouped() {
+            let place = landing.filter(|place| place.pane_id == pane_id);
+            // Past the last tab: after the last of the row.
+            let target = place.as_ref().and_then(|place| {
+                place.target.clone().or_else(|| {
+                    let row = self.row_of_pane(pane_id);
+                    match self.strip.spots.get(&row).and_then(|spots| spots.last()) {
+                        Some(spot) if self.tabs.group_headers => Some(spot.last.clone()),
+                        _ => self.row_tabs(&row, pane_id).pop(),
+                    }
+                })
+            });
+            let moved = match (&place, &target) {
+                (Some(place), Some(target)) => self.tabs.reorder_tab(tab_id, target, place.edge),
+                _ => false,
+            };
+            if moved {
+                self.tabs_changed(cx);
+            } else {
+                cx.notify();
+            }
+            return;
+        }
         if target == Some(tab_id) {
             cx.notify();
             return;
@@ -315,7 +532,8 @@ impl AppShell {
         let Some(tab_id) = self.tab_motion.dragging.take() else {
             return;
         };
-        self.tab_motion.drop = None;
+        // The row under the pointer hears of the drop after this, and lands the tab there.
+        self.tab_motion.landing = self.tab_motion.drop.take();
         cx.notify();
         let viewport = window.viewport_size();
         let here = ScreenRect {
@@ -477,19 +695,4 @@ fn window_under_pointer(
         }
     }
     None
-}
-
-#[cfg(test)]
-mod tests {
-    use super::tab_width;
-
-    #[test]
-    fn tabs_narrow_with_the_window_between_their_bounds() {
-        assert_eq!(tab_width(true, 1440.), 210.);
-        assert_eq!(tab_width(false, 1440.), 190.);
-        assert_eq!(tab_width(true, 900.), 180.);
-        assert_eq!(tab_width(false, 1000.), 150.);
-        assert_eq!(tab_width(true, 600.), 168.);
-        assert_eq!(tab_width(false, 600.), 128.);
-    }
 }

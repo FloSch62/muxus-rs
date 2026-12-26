@@ -26,6 +26,7 @@ use muxus_app::features::workspaces::actions::{
     switch_workspace,
 };
 use muxus_app::features::workspaces::list::{WorkspaceSort, select_workspaces};
+#[cfg(test)]
 use muxus_app::keymap::bindings::KeybindingOverrides;
 use muxus_app::keymap::hints::chord_label;
 use muxus_core::api::{WorkspaceRecord, WorkspaceSummary};
@@ -49,6 +50,7 @@ use muxus_ui::widgets::window_frame::{
 /// `withChord`: "New tab · Ctrl+Shift+T", with the chord the command has
 /// before the user rebinds it. A hint that follows the user's keymap is
 /// [`AppShell::chord_tooltip`].
+#[cfg(test)]
 pub fn with_chord(label: &str, command: &str) -> String {
     chord_text(label, chord_label(command, &KeybindingOverrides::default()))
 }
@@ -70,6 +72,15 @@ fn ask_name(
         this.ask_workspace_name(action.clone(), window, cx);
         cx.notify();
     })
+}
+
+/// MUI's `Popover` puts its paper on whole pixels (`Math.round` of the corner of
+/// what it opens from), where a button of this bar ends on a fraction of one.
+fn whole_pixels(position: Point<Pixels>) -> Point<Pixels> {
+    point(
+        px(muxus_ui::zoom::unzoom(position.x).round()),
+        px(muxus_ui::zoom::unzoom(position.y).round()),
+    )
 }
 
 /// Below this width the name beside the logo gives its room to the buttons
@@ -173,6 +184,7 @@ impl AppShell {
                         .track_bounds(&self.anchors.terminal)
                         .on_click(cx.listener(|this, event: &ClickEvent, _, cx| {
                             let position = menu::below(&this.anchors.terminal)
+                                .map(whole_pixels)
                                 .unwrap_or_else(|| event.mouse_position().unwrap_or_default());
                             this.menu = Some(ShellMenu::TerminalActions { position });
                             cx.notify();
@@ -287,15 +299,17 @@ impl AppShell {
                     .color(ButtonColor::Inherit)
                     .start_icon("WorkspacesOutlined")
                     .disabled(!ready)
+                    // `maxWidth: 240`: a longer name ends in the dots.
+                    .max_width(240.)
                     .on_click(cx.listener(|this, event: &ClickEvent, _, cx| {
                         // `mt: 0.5` under the button's bottom-left corner.
                         let position = menu::below(&this.bars.workspace)
-                            .map(|corner| corner + point(px(0.), px(4.)))
+                            .map(|corner| whole_pixels(corner + point(px(0.), px(4.))))
                             .unwrap_or_else(|| event.mouse_position().unwrap_or_default());
                         this.open_workspace_menu(position, cx);
                     }))
                     .label_element(
-                        div().flex().min_w_0().max_w(px(240. - 10. - 26.)).child(
+                        div().flex().min_w_0().child(
                             label(self.workspace_name.clone())
                                 .size(body2.size)
                                 .line_height(body2.line_height)

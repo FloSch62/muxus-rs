@@ -49,6 +49,8 @@ pub enum ShellMenu {
         pane_id: String,
         position: Point<Pixels>,
     },
+    /// A menu of a row of tabs (`ui::strip`): "New", "Pane layout", a group's, "Arrange tabs".
+    Strip(crate::ui::strip::StripMenu),
     StatusBar {
         position: Point<Pixels>,
     },
@@ -144,6 +146,8 @@ pub struct AppShell {
     pub program_status: muxus_app::state::program_status::ProgramStatusStore,
     /// Tab drags, slides and the strips' scroll reveal (`ui::tab_drag`).
     pub tab_motion: crate::ui::tab_drag::TabMotion,
+    /// What the rows of tabs keep between frames (`ui::strip`).
+    pub strip: crate::ui::strip::StripState,
     /// What has the keyboard when no control does (a page's `body`): the
     /// window's shortcuts and its Tab order answer from there.
     pub body_focus: muxus_ui::gpui_kit::FocusHandle,
@@ -259,6 +263,7 @@ impl AppShell {
             window_handle: Some(window.window_handle()),
             program_status: Default::default(),
             tab_motion: Default::default(),
+            strip: Default::default(),
             body_focus: cx.focus_handle(),
             bars: Default::default(),
             rail: Default::default(),
