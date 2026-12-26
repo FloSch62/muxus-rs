@@ -32,13 +32,14 @@ use crate::features::host_editor::logic::session_logging::{
 };
 use crate::features::host_editor::services::{self, EditorData};
 use crate::features::host_editor::view::form::{self, Choice, Form};
+use crate::features::host_editor::view::icon_picker::{host_icon_picker, kind_icon};
 use crate::features::host_editor::view::shared::{
     color_override, logging_section, login_sequence_editor, paste_delay_field,
 };
 use crate::features::host_editor::widgets::inputs::{InputCache, Menus};
 use crate::features::host_editor::widgets::section::intro;
 use crate::features::host_editor::widgets::shell::{
-    DIALOG_MD, SectionTab, ShellProps, editor_shell,
+    DIALOG_MD, SectionTab, ShellProps, confirm_paper, editor_shell,
 };
 use crate::features::host_editor::widgets::visuals::host_color_picker;
 use crate::hosts::managed::{ManagedHost, managed_host_display_name, managed_host_key};
@@ -77,9 +78,13 @@ const SECTIONS: [(Section, &str, &str, &str, &[BulkHostField]); 6] = [
     (
         Section::Organize,
         "organize",
-        "Folder & color",
+        "Folder, color & icon",
         "FolderOutlined",
-        &[BulkHostField::Group, BulkHostField::Color],
+        &[
+            BulkHostField::Group,
+            BulkHostField::Color,
+            BulkHostField::Icon,
+        ],
     ),
     (
         Section::Connection,
@@ -155,6 +160,8 @@ pub struct BulkEditDialog {
     changes: BulkHostChanges,
     section: Section,
     busy: bool,
+    /// "Discard changes?" is asked over the editor.
+    confirm_discard: bool,
     inputs: InputCache,
     menus: Menus,
     scroll: ScrollHandle,
@@ -178,6 +185,10 @@ impl Form for BulkEditDialog {
     fn menus(&mut self) -> &mut Menus {
         &mut self.menus
     }
+
+    fn refocus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus, cx);
+    }
 }
 
 /// Open the bulk editor on hosts by their managed host key (`ssh:alias`, `profile:id`).
@@ -200,6 +211,7 @@ pub fn open_bulk_edit(
             changes: BulkHostChanges::default(),
             section: Section::Organize,
             busy: false,
+            confirm_discard: false,
             inputs: InputCache::default(),
             menus: Menus::default(),
             scroll: ScrollHandle::new(),
@@ -358,15 +370,60 @@ impl BulkEditDialog {
         cx.notify();
     }
 
+    /// Whether closing now would lose something: changes that reach at least one host.
+    pub fn unsaved(&self) -> bool {
+        !self.plan().hosts.is_empty()
+    }
+
+    /// Cancel, Escape and the backdrop: close, after asking when changes would be lost.
+    fn cancel(&mut self, cx: &mut Context<Self>) {
+        // Nothing closes the editor while it applies (`editorSaving`).
+        if self.busy {
+            return;
+        }
+        if self.unsaved() {
+            self.confirm_discard = true;
+            cx.notify();
+            return;
+        }
+        cx.emit(BulkEditEvent::Close);
+    }
+
+    /// "Discard" of the question.
+    fn discard(&mut self, cx: &mut Context<Self>) {
+        self.confirm_discard = false;
+        // Applying may have closed this editor behind the question.
+        if !self.busy {
+            cx.emit(BulkEditEvent::Close);
+        }
+        cx.notify();
+    }
+
+    /// Ask "Discard changes?" as Cancel does over changes; for a screenshot.
+    pub fn ask_discard(&mut self, cx: &mut Context<Self>) {
+        self.confirm_discard = true;
+        cx.notify();
+    }
+
     fn on_key_down(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
-        if event.keystroke.key == "escape" {
-            cx.stop_propagation();
-            if self.menus.open.is_some() {
-                self.menus.close();
-                cx.notify();
-            } else {
-                cx.emit(BulkEditEvent::Close);
+        match event.keystroke.key.as_str() {
+            "escape" => {
+                cx.stop_propagation();
+                if self.menus.open.is_some() {
+                    self.menus.close();
+                    cx.notify();
+                } else if self.confirm_discard {
+                    self.confirm_discard = false;
+                    cx.notify();
+                } else {
+                    self.cancel(cx);
+                }
             }
+            "enter" if self.confirm_discard => {
+                cx.stop_propagation();
+                self.discard(cx);
+            }
+            _ => {}
         }
     }
 
@@ -581,10 +638,36 @@ impl BulkEditDialog {
                         });
                     }),
                 );
+                let icon = self.field(
+                    BulkHostField::Icon,
+                    &summary.icon,
+                    &self.changes.icon,
+                    &plan,
+                );
+                let tint = if color.mixed {
+                    None
+                } else {
+                    color.value.clone().flatten()
+                };
+                let icon_picker = host_icon_picker(
+                    self,
+                    "bulk-icon",
+                    "Icon",
+                    icon.value.clone().flatten().as_deref(),
+                    kind_icon(muxus_core::api::SavedHostKind::Ssh),
+                    tint.as_deref(),
+                    icon.mixed,
+                    window,
+                    cx,
+                    |this, value, cx| {
+                        this.set(BulkHostField::Icon, value, |s| &s.icon, |c| &mut c.icon, cx)
+                    },
+                );
                 col()
-                    .child(intro(&theme, "Folder & color", "Display name, folder and color are local to Muxus — they never touch your ssh config."))
+                    .child(intro(&theme, "Folder, color & icon", "Folder, color and icon are local to Muxus — they never touch your ssh config."))
                     .child(div().child(folder).children(self.status(&theme, BulkHostField::Group, &group, true, None, false, cx)))
                     .child(div().child(picker).children(self.status(&theme, BulkHostField::Color, &color, false, None, false, cx)))
+                    .child(div().child(icon_picker).children(self.status(&theme, BulkHostField::Icon, &icon, false, None, false, cx)))
                     .into_any_element()
             }
             Section::Connection => {
@@ -1507,8 +1590,12 @@ impl Render for BulkEditDialog {
         } else {
             names.join(", ")
         };
-        let (on_section, close, save, backdrop) =
-            (entity.clone(), entity.clone(), entity.clone(), entity);
+        let (on_section, close, save, backdrop) = (
+            entity.clone(),
+            entity.clone(),
+            entity.clone(),
+            entity.clone(),
+        );
         let props = ShellProps {
             title: format!("Edit {total} host{}", if total == 1 { "" } else { "s" }).into(),
             storage: storage.into(),
@@ -1538,7 +1625,7 @@ impl Render for BulkEditDialog {
             on_delete: None,
             delete_pending: false,
             on_close: Rc::new(move |_, cx: &mut App| {
-                let _ = close.update(cx, |_, cx| cx.emit(BulkEditEvent::Close));
+                let _ = close.update(cx, |this, cx| this.cancel(cx));
             }),
             on_save: Rc::new(move |_, _, cx: &mut App| {
                 let _ = save.update(cx, |this, cx| this.apply(cx));
@@ -1556,7 +1643,7 @@ impl Render for BulkEditDialog {
             connect_action: false,
             scroll: self.scroll.clone(),
         };
-        div()
+        let mut root = div()
             .id("bulk-edit")
             .absolute()
             .inset_0()
@@ -1565,10 +1652,34 @@ impl Render for BulkEditDialog {
             .child(modal(
                 editor_shell(&theme, window, props, content),
                 Some(Rc::new(move |_: &mut Window, cx: &mut App| {
-                    let _ = backdrop.update(cx, |_, cx| cx.emit(BulkEditEvent::Close));
+                    let _ = backdrop.update(cx, |this, cx| this.cancel(cx));
                 })),
-            ))
-            .into_any_element()
+            ));
+        if self.confirm_discard {
+            let keep = |entity: muxus_ui::gpui_kit::WeakEntity<Self>| {
+                Rc::new(move |_: &mut Window, cx: &mut App| {
+                    let _ = entity.update(cx, |this, cx| {
+                        this.confirm_discard = false;
+                        cx.notify();
+                    });
+                })
+            };
+            let confirm = entity.clone();
+            root = root.child(modal(
+                confirm_paper(
+                    &theme,
+                    "Discard changes?",
+                    "The changes are not applied to the hosts yet.",
+                    "Discard",
+                    keep(entity.clone()),
+                    Rc::new(move |_, cx: &mut App| {
+                        let _ = confirm.update(cx, |this, cx| this.discard(cx));
+                    }),
+                ),
+                Some(keep(entity)),
+            ));
+        }
+        root.into_any_element()
     }
 }
 
