@@ -24,6 +24,11 @@ pub mod snapshot;
 pub mod stream_filter;
 pub mod terminal;
 pub mod terminal_attach;
+#[cfg(any(test, feature = "testing"))]
+pub mod testing;
+
+#[cfg(test)]
+mod tests;
 
 pub use control::RexControl;
 pub use data_stream::{RexDataEvent, RexDataStream};
