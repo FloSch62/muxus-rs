@@ -116,6 +116,8 @@ pub struct KeptHosts {
     /// By host key.
     states: HashMap<String, KeptHostState>,
     next_serial: u64,
+    /// Off where the states are given instead ([`Self::set_states`]).
+    dials: bool,
 }
 
 impl EventEmitter<KeptHostsEvent> for KeptHosts {}
@@ -128,6 +130,7 @@ impl KeptHosts {
             kept: HashMap::new(),
             states: HashMap::new(),
             next_serial: 0,
+            dials: true,
         }
     }
 
@@ -141,8 +144,11 @@ impl KeptHosts {
         self.keepalive_seconds = seconds;
     }
 
-    /// Show states without dialing anything (tests, the documentation scene).
+    /// Show these states and dial nothing from here on: a scene or a test that draws the
+    /// monitor on fixed data.
     pub fn set_states(&mut self, states: HashMap<String, KeptHostState>, cx: &mut Context<Self>) {
+        self.dials = false;
+        self.kept.clear();
         self.states = states;
         cx.notify();
     }
@@ -151,6 +157,9 @@ impl KeptHosts {
     /// that left the list. A host already connected through a session shares that
     /// connection, so nothing is dialed twice (`syncKeptHosts`).
     pub fn sync(&mut self, hosts: &[EnvironmentHost], cx: &mut Context<Self>) {
+        if !self.dials {
+            return;
+        }
         let wanted: Vec<&EnvironmentHost> = hosts.iter().filter(|host| keepable(host)).collect();
         let gone: Vec<String> = self
             .kept

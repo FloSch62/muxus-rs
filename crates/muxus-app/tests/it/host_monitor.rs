@@ -1,5 +1,6 @@
 //! Ports of `tests/unit/client/host-monitor.test.ts` and `host-monitor-rows.test.ts`,
-//! with the stream's store (`client/src/api/host-monitor.ts`).
+//! with the stream's store (`client/src/api/host-monitor.ts`), and what the view works
+//! out without a window: the note of a row that has no numbers, and the table's columns.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -13,6 +14,7 @@ use muxus_app::features::host_monitor::columns::{
 use muxus_app::features::host_monitor::keep::{
     KeptHostState, KeptHostStatus, kept_host_retry_delay,
 };
+use muxus_app::features::host_monitor::layout::{Track, scrolled_into_view, table_tracks};
 use muxus_app::features::host_monitor::model::{
     MonitorCell, MonitorReading, MonitorRowStatus, MonitorSortValue, MonitorView,
     SortableMonitorRow, format_latency, is_monitor_interval, monitor_cell, monitor_interval_label,
@@ -20,7 +22,8 @@ use muxus_app::features::host_monitor::model::{
     sort_monitor_rows,
 };
 use muxus_app::features::host_monitor::rows::{
-    MonitorRow, build_monitor_rows, forced_connections, monitor_row_matches,
+    MonitorRow, NoteAction, NoteTone, build_monitor_rows, forced_connections, monitor_row_matches,
+    row_is_stale, row_note,
 };
 use muxus_app::features::host_monitor::stream::MonitorStore;
 use muxus_app::model::SshProfile;
@@ -852,6 +855,218 @@ fn keeps_the_last_values_of_a_host_whose_reading_failed_and_drops_them_otherwise
     assert_eq!((unable.view.as_ref(), unable.latency_ms), (None, None));
     store.retry(&id);
     assert_eq!(store.readings[&id], MonitorReading::default());
+}
+
+// --- the note of a row without numbers ---------------------------------------------------------
+
+/// The row of the connected host `web()` with `reading`.
+fn connected(reading: MonitorReading) -> MonitorRow {
+    rows_of(&[web()], &[(&web().id, reading)], &[], &[]).remove(0)
+}
+
+fn in_state(status: MonitorRowStatus, message: Option<&str>) -> MonitorReading {
+    MonitorReading {
+        status,
+        message: message.map(str::to_string),
+        ..MonitorReading::default()
+    }
+}
+
+/// The row of the kept host `build_host()` that has no connection, in `state`.
+fn waiting_for_a_connection(state: Option<KeptHostState>) -> MonitorRow {
+    let states: Vec<(&str, KeptHostState)> = state
+        .into_iter()
+        .map(|state| ("ssh:build-01", state))
+        .collect();
+    rows_of(&[], &[], &[build_host()], &states).remove(0)
+}
+
+#[test]
+fn says_why_a_connected_host_has_no_numbers_and_what_can_be_done_about_it() {
+    let waiting = row_note(&connected(MonitorReading::default())).expect("a note");
+    assert_eq!((waiting.text.as_str(), waiting.busy), ("Reading…", true));
+    assert_eq!((waiting.tone, waiting.action), (None, None));
+
+    let idle = row_note(&connected(in_state(MonitorRowStatus::Idle, None))).expect("a note");
+    assert_eq!(
+        idle.text,
+        "Not read: no command has run on this connection yet"
+    );
+    assert_eq!(
+        (idle.busy, idle.tone, idle.action),
+        (false, None, Some(NoteAction::Read))
+    );
+    assert!(
+        idle.detail
+            .is_some_and(|detail| detail.ends_with("Read anyway asks this host once."))
+    );
+
+    let unable =
+        row_note(&connected(in_state(MonitorRowStatus::Unsupported, None))).expect("a note");
+    assert_eq!(
+        unable.text,
+        "No statistics: the host does not run the commands they are read with"
+    );
+    assert_eq!(
+        (unable.tone, unable.action),
+        (None, Some(NoteAction::Retry))
+    );
+
+    let failed = row_note(&connected(in_state(
+        MonitorRowStatus::Error,
+        Some("Channel open failure"),
+    )))
+    .expect("a note");
+    assert_eq!(failed.text, "Channel open failure");
+    assert_eq!(
+        (failed.tone, failed.action, failed.detail),
+        (
+            Some(NoteTone::Error),
+            None,
+            Some("Muxus tries again by itself.")
+        )
+    );
+    let unexplained = row_note(&connected(in_state(MonitorRowStatus::Error, None)));
+    assert_eq!(
+        unexplained.map(|note| note.text).as_deref(),
+        Some("The last reading failed")
+    );
+}
+
+#[test]
+fn keeps_the_numbers_of_a_host_whose_last_reading_failed_and_marks_them_as_older() {
+    let read = connected(read());
+    assert_eq!(row_note(&read), None);
+    assert!(!row_is_stale(&read));
+
+    let failed = connected(MonitorReading {
+        status: MonitorRowStatus::Error,
+        message: Some("Channel open failure".into()),
+        ..self::read()
+    });
+    assert_eq!(row_note(&failed), None);
+    assert!(row_is_stale(&failed));
+    // A host that never had a reading has a note, and nothing to mark.
+    assert!(!row_is_stale(&connected(in_state(
+        MonitorRowStatus::Error,
+        None
+    ))));
+}
+
+#[test]
+fn says_what_a_kept_host_without_a_connection_waits_for() {
+    for state in [None, Some(KeptHostState::new(KeptHostStatus::Connecting))] {
+        let note = row_note(&waiting_for_a_connection(state)).expect("a note");
+        assert_eq!((note.text.as_str(), note.busy), ("Connecting…", true));
+        assert_eq!(note.action, None);
+    }
+
+    let sign_in = row_note(&waiting_for_a_connection(Some(
+        KeptHostState::with_message(KeptHostStatus::SignIn, "Sign-in needed"),
+    )))
+    .expect("a note");
+    assert_eq!(sign_in.text, "Sign-in needed");
+    assert_eq!(
+        (sign_in.tone, sign_in.action, sign_in.busy),
+        (Some(NoteTone::Warning), Some(NoteAction::Connect), false)
+    );
+
+    let lost = row_note(&waiting_for_a_connection(Some(
+        KeptHostState::with_message(KeptHostStatus::Failed, "The connection was lost."),
+    )))
+    .expect("a note");
+    assert_eq!(lost.text, "Not connected: The connection was lost.");
+    assert_eq!(
+        (lost.tone, lost.action),
+        (Some(NoteTone::Error), Some(NoteAction::Connect))
+    );
+    let unexplained = row_note(&waiting_for_a_connection(Some(KeptHostState::new(
+        KeptHostStatus::Failed,
+    ))));
+    assert_eq!(
+        unexplained.map(|note| note.text).as_deref(),
+        Some("Not connected: the connection failed")
+    );
+}
+
+// --- the table's columns -----------------------------------------------------------------------
+
+fn near(value: f32, expected: f32) -> bool {
+    (value - expected).abs() < 0.01
+}
+
+/// The columns a new profile shows, as wide as the reference picture has them.
+const DEFAULT_TRACKS: [Track; 7] = [
+    Track::Content(77.5),
+    Track::Content(98.8),
+    Track::Content(61.5),
+    Track::Content(98.8),
+    Track::Content(98.8),
+    Track::Content(192.8),
+    Track::Content(192.8),
+];
+
+#[test]
+fn gives_the_host_what_the_default_window_has_left_beside_the_numbers() {
+    let tracks = table_tracks(1365., &DEFAULT_TRACKS, 80.);
+    assert!(near(tracks.host, 464.0), "{}", tracks.host);
+    assert_eq!(tracks.width, 1365.);
+    assert_eq!(tracks.actions, 80.);
+    assert!(near(tracks.middle(), 821.0));
+    // Nothing to scroll: the numbers take exactly what the host and the buttons leave.
+    assert!(near(
+        tracks.width - tracks.host - tracks.actions,
+        tracks.middle()
+    ));
+    let (start, end) = tracks.span(1);
+    assert!(near(start, 77.5) && near(end, 176.3));
+}
+
+#[test]
+fn never_squeezes_the_host_below_its_minimum_and_scrolls_the_numbers_instead() {
+    let tracks = table_tracks(800., &DEFAULT_TRACKS, 80.);
+    assert_eq!(tracks.host, 180.);
+    assert!(near(tracks.width, 1081.0), "{}", tracks.width);
+    assert!(tracks.middle() > 800. - tracks.host - tracks.actions);
+}
+
+#[test]
+fn shares_the_width_that_is_left_between_the_host_and_the_columns_of_text() {
+    let columns = [
+        Track::Content(100.),
+        Track::Share { content: 90. },
+        Track::Share { content: 150. },
+    ];
+    // 820 px are left for 1.6 + 1 + 1 shares.
+    let tracks = table_tracks(1000., &columns, 80.);
+    let share = 820. / 3.6;
+    assert!(near(tracks.host, share * 1.6), "{}", tracks.host);
+    assert!(near(tracks.columns[1], share) && near(tracks.columns[2], share));
+    assert_eq!((tracks.columns[0], tracks.width), (100., 1000.));
+
+    // Too narrow for that: a share is what the widest text needs, the host has 1.6 of
+    // them, and the table is wider than its pane.
+    let narrow = table_tracks(600., &columns, 80.);
+    assert_eq!(narrow.columns, [100., 150., 150.]);
+    assert_eq!((narrow.host, narrow.width), (240., 720.));
+
+    // A column of text is never narrower than 120 px, however short its text.
+    let short = table_tracks(300., &[Track::Share { content: 40. }], 80.);
+    assert_eq!(short.columns, [120.]);
+    assert_eq!((short.host, short.width), (192., 392.));
+}
+
+#[test]
+fn scrolls_a_column_into_view_no_further_than_it_has_to() {
+    // Already in view.
+    assert_eq!(scrolled_into_view(0., 300., 100., 200.), 0.);
+    assert_eq!(scrolled_into_view(50., 300., 100., 350.), 50.);
+    // Off to the right: its end comes to the right edge.
+    assert_eq!(scrolled_into_view(0., 300., 250., 400.), 100.);
+    // Off to the left: its start comes to the left edge.
+    assert_eq!(scrolled_into_view(200., 300., 50., 150.), 50.);
+    // Wider than what shows: its start.
+    assert_eq!(scrolled_into_view(0., 100., 50., 400.), 50.);
 }
 
 // --- kept hosts ------------------------------------------------------------------------------------

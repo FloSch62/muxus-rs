@@ -8,9 +8,13 @@
 //! - [`rows`]: the rows, named the way the sidebar names them (`host-monitor-rows.ts`).
 //! - [`stream`]: what the backend's stream last said (`api/host-monitor.ts`).
 //! - [`keep`]: the monitor's own connections (`host-monitor-keep.ts`).
+//! - [`layout`]: the widths of the table's columns.
+//! - [`view`]: the tab a window mounts (`HostMonitorViewImpl.tsx`).
 
 pub mod columns;
 pub mod keep;
+pub mod layout;
 pub mod model;
 pub mod rows;
 pub mod stream;
+pub mod view;

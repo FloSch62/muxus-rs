@@ -6,9 +6,10 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use muxus_core::host_monitor::MonitoredHost;
 
-use super::keep::KeptHostState;
+use super::keep::{KeptHostState, KeptHostStatus};
 use super::model::{
-    MonitorReading, SortableMonitorRow, monitored_host_address, monitored_host_fallback_label,
+    MonitorReading, MonitorRowStatus, SortableMonitorRow, monitored_host_address,
+    monitored_host_fallback_label,
 };
 use crate::features::environments::model::EnvironmentHost;
 
@@ -152,4 +153,118 @@ pub fn forced_connections(rows: &[MonitorRow], asked: &HashSet<String>) -> Vec<S
         }
     }
     forced.into_iter().collect()
+}
+
+/// How a note reads: plain, or in the colour of a warning or an error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoteTone {
+    Warning,
+    Error,
+}
+
+/// What the button beside a note does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoteAction {
+    /// "Read anyway": read a host on which no command has run yet.
+    Read,
+    /// "Try again": ask a host again that could not be read.
+    Retry,
+    /// "Connect": dial a kept host now, and ask whatever its login needs.
+    Connect,
+}
+
+/// Why a row has no numbers, and what the user can do about it (`RowNote`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RowNote {
+    pub text: String,
+    /// The longer story, shown when the pointer rests on the note.
+    pub detail: Option<&'static str>,
+    pub tone: Option<NoteTone>,
+    pub busy: bool,
+    pub action: Option<NoteAction>,
+}
+
+impl RowNote {
+    fn busy(text: &str) -> Self {
+        Self {
+            text: text.into(),
+            detail: None,
+            tone: None,
+            busy: true,
+            action: None,
+        }
+    }
+}
+
+/// The note a row shows in place of its numbers, if it has none to show (`rowNote`).
+pub fn row_note(row: &MonitorRow) -> Option<RowNote> {
+    if row.host.is_none() {
+        let state = row.kept_state.as_ref();
+        return Some(match state.map(|state| state.status) {
+            None | Some(KeptHostStatus::Connecting | KeptHostStatus::Connected) => {
+                RowNote::busy("Connecting…")
+            }
+            Some(KeptHostStatus::SignIn) => RowNote {
+                text: "Sign-in needed".into(),
+                detail: Some(
+                    "Muxus does not ask for passwords, codes or host key answers by itself. Connect asks for them now.",
+                ),
+                tone: Some(NoteTone::Warning),
+                busy: false,
+                action: Some(NoteAction::Connect),
+            },
+            Some(KeptHostStatus::Failed) => RowNote {
+                text: format!(
+                    "Not connected: {}",
+                    state
+                        .and_then(|state| state.message.as_deref())
+                        .unwrap_or("the connection failed")
+                ),
+                detail: Some(
+                    "Muxus tries again by itself. Connect tries now, and asks for whatever the login needs.",
+                ),
+                tone: Some(NoteTone::Error),
+                busy: false,
+                action: Some(NoteAction::Connect),
+            },
+        });
+    }
+    let reading = &row.reading;
+    if reading.status == MonitorRowStatus::Ok || reading.view.is_some() {
+        return None;
+    }
+    Some(match reading.status {
+        MonitorRowStatus::Waiting | MonitorRowStatus::Ok => RowNote::busy("Reading…"),
+        MonitorRowStatus::Idle => RowNote {
+            text: "Not read: no command has run on this connection yet".into(),
+            detail: Some(
+                "A reading runs a command on the host, and some network devices drop the whole connection when asked. Muxus therefore only reads hosts whose shell session already ran one. Read anyway asks this host once.",
+            ),
+            tone: None,
+            busy: false,
+            action: Some(NoteAction::Read),
+        },
+        MonitorRowStatus::Unsupported => RowNote {
+            text: "No statistics: the host does not run the commands they are read with".into(),
+            detail: None,
+            tone: None,
+            busy: false,
+            action: Some(NoteAction::Retry),
+        },
+        MonitorRowStatus::Error => RowNote {
+            text: reading
+                .message
+                .clone()
+                .unwrap_or_else(|| "The last reading failed".into()),
+            detail: Some("Muxus tries again by itself."),
+            tone: Some(NoteTone::Error),
+            busy: false,
+            action: None,
+        },
+    })
+}
+
+/// The values of a row are older than its state: the last reading failed (`stale`).
+pub fn row_is_stale(row: &MonitorRow) -> bool {
+    row.reading.status != MonitorRowStatus::Ok && row.reading.view.is_some()
 }
