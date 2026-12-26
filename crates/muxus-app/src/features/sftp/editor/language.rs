@@ -324,6 +324,8 @@ const MONACO_LANGUAGES: &[(&str, &str)] = &[
     ("sol", "sol"),
     ("sparql", "sparql"),
     ("sql", "SQL"),
+    ("srlinux", "Nokia SR Linux"),
+    ("sros", "Nokia SR OS"),
     ("st", "StructuredText"),
     ("swift", "Swift"),
     ("systemverilog", "SV"),
@@ -379,6 +381,77 @@ fn path_rules() -> &'static [(Regex, &'static str)] {
     })
 }
 
+/// Nokia's own suffixes for config files, as the VS Code extension names them.
+const SR_EXTENSION_LANGUAGES: &[(&str, &str)] = &[(".sros.cfg", "sros"), (".srl.cfg", "srlinux")];
+
+/// The names a config file goes by when nothing says what it is: containerlab's startup
+/// configs, a router's `config.cfg`.
+const SR_SNIFFED_EXTENSIONS: &[&str] = &[".cfg", ".cli", ".txt", ".partial"];
+
+/// How much of a file is read to tell what it is (UTF-16 code units, as `content.slice`).
+const SR_SNIFFED_UNITS: usize = 16_384;
+
+/// The patterns of `srLanguageFromContent`. JavaScript's `\d`, `\w` and `\b` are ASCII.
+struct SrPatterns {
+    /// The release header srpls reads, on the first line only: `# version=25.10.R1`.
+    os_header: Regex,
+    /// `# version=26.3.1`, `# platform=7220-IXR-D3L`.
+    linux_header: Regex,
+    /// A saved SR OS config's banner, a flat `/configure` line, MD-CLI braces or classic CLI.
+    os_content: Regex,
+    /// `set /` lines or SR Linux's own top-level lists in braces.
+    linux_content: Regex,
+}
+
+fn sr_patterns() -> &'static SrPatterns {
+    static PATTERNS: OnceLock<SrPatterns> = OnceLock::new();
+    PATTERNS.get_or_init(|| {
+        let rule = |pattern: &str| Regex::new(pattern).expect("a valid rule");
+        SrPatterns {
+            os_header: rule(
+                r"(?i)^(?:#|//|!)[^\n]*(?-u:\b)version=[0-9]{2}\.[0-9]{1,2}\.R[0-9]+(?-u:\b)",
+            ),
+            linux_header: rule(
+                r"^(?:#|//|!)[^\n]*(?-u:\b)(?:version=[0-9]{2}\.[0-9]{1,2}(?:\.[0-9]+)?(?-u:\b)|platform=[0-9A-Za-z_-]+)",
+            ),
+            os_content: rule(
+                r"(?m)^(?:# TiMOS-|/configure [a-z]|configure(?:\s*\{)?\s*$|exit all\s*$)",
+            ),
+            linux_content: rule(
+                r"(?m)^(?:\s*(?:set|delete) / ?[a-z]|interface (?:ethernet|mgmt|lag|irb|system|lo)[0-9A-Za-z_/.-]* \{\s*$|network-instance \S+ \{\s*$)",
+            ),
+        }
+    })
+}
+
+/// SR OS or SR Linux, for a config file named only .cfg, .cli or .txt (or nothing):
+/// containerlab's startup configs, a router's config.cfg (`srLanguageFromContent`).
+pub fn sr_language_from_content(content: &str) -> Option<&'static str> {
+    let mut units = 0;
+    let mut end = content.len();
+    for (index, c) in content.char_indices() {
+        if units + c.len_utf16() > SR_SNIFFED_UNITS {
+            end = index;
+            break;
+        }
+        units += c.len_utf16();
+    }
+    let head = &content[..end];
+    let patterns = sr_patterns();
+    if patterns.os_header.is_match(head) || patterns.os_content.is_match(head) {
+        return Some("sros");
+    }
+    if patterns.linux_header.is_match(head) || patterns.linux_content.is_match(head) {
+        return Some("srlinux");
+    }
+    None
+}
+
+/// Whether `language` is one of the Nokia SR config languages (`isSrLanguage`).
+pub fn is_sr_language(language: &str) -> bool {
+    matches!(language, "sros" | "srlinux")
+}
+
 /// Extensions longest first, so compound extensions win (`.html.liquid` over `.html`).
 fn extensions_by_length() -> &'static [(&'static str, &'static str)] {
     static SORTED: OnceLock<Vec<(&'static str, &'static str)>> = OnceLock::new();
@@ -400,8 +473,8 @@ pub fn language_for_path(path: &str, content: &str) -> &'static str {
         return language;
     }
 
-    let name = &path[path.rfind('/').map_or(0, |index| index + 1)..];
-    let lower_name = name.to_lowercase();
+    // `lower_path` has `/` for `\`: a local file on Windows is named like any other.
+    let lower_name = &lower_path[lower_path.rfind('/').map_or(0, |index| index + 1)..];
     if lower_name.starts_with(".env.") {
         return "shell";
     }
@@ -411,12 +484,33 @@ pub fn language_for_path(path: &str, content: &str) -> &'static str {
     {
         return language;
     }
+    for (extension, language) in SR_EXTENSION_LANGUAGES {
+        if lower_name.ends_with(extension) {
+            return language;
+        }
+    }
     for (extension, language) in extensions_by_length() {
         if lower_name.ends_with(extension) {
             return language;
         }
     }
-    language_from_first_line(content).unwrap_or(GENERAL_TEXT_LANGUAGE_ID)
+
+    if let Some(language) = language_from_first_line(content) {
+        return language;
+    }
+    let extensionless = !lower_name
+        .char_indices()
+        .nth(1)
+        .is_some_and(|(index, _)| lower_name[index..].contains('.'));
+    if (extensionless
+        || SR_SNIFFED_EXTENSIONS
+            .iter()
+            .any(|extension| lower_name.ends_with(extension)))
+        && let Some(language) = sr_language_from_content(content)
+    {
+        return language;
+    }
+    GENERAL_TEXT_LANGUAGE_ID
 }
 
 /// How the header names a language: Monaco's id, or "General text".
@@ -479,6 +573,9 @@ pub fn highlighter_language(language: &str, path: &str) -> &'static str {
         "swift" => "swift",
         "graphql" => "graphql",
         "elixir" => "elixir",
+        // The SR config languages have tokenizers of their own (`features::sr_language`).
+        "sros" => "sros",
+        "srlinux" => "srlinux",
         GENERAL_TEXT_LANGUAGE_ID => GENERAL_TEXT_LANGUAGE_ID,
         _ => "text",
     }
@@ -514,6 +611,36 @@ mod tests {
     }
 
     #[test]
+    fn reads_the_name_of_a_local_windows_file_after_its_last_backslash() {
+        assert_eq!(
+            language_for_path(r"C:\Users\alice.smith\app\Dockerfile", ""),
+            "dockerfile"
+        );
+        assert_eq!(
+            language_for_path(r"C:\Users\alice.smith\.kube\config", ""),
+            "yaml"
+        );
+        assert_eq!(
+            language_for_path(r"C:\Users\alice.smith\notes.d\readme", ""),
+            GENERAL_TEXT_LANGUAGE_ID
+        );
+        assert_eq!(
+            language_for_path(
+                r"C:\Users\alice.smith\labs\pe1",
+                "configure {\n    port 1/1/1 {\n    }\n}\n"
+            ),
+            "sros"
+        );
+        assert_eq!(
+            language_for_path(
+                r"D:\labs.v2\leaf1",
+                "set / interface ethernet-1/1 admin-state enable\n"
+            ),
+            "srlinux"
+        );
+    }
+
+    #[test]
     fn uses_a_shebang_or_xml_prologue_when_the_filename_is_ambiguous() {
         assert_eq!(
             language_for_path(
@@ -545,6 +672,100 @@ mod tests {
         assert_eq!(
             language_for_path("/etc/hosts", "127.0.0.1 localhost"),
             GENERAL_TEXT_LANGUAGE_ID
+        );
+    }
+
+    #[test]
+    fn recognizes_nokia_sr_os_and_sr_linux_configs_by_name_or_by_their_content() {
+        assert_eq!(language_for_path("/labs/pe1.sros.cfg", ""), "sros");
+        assert_eq!(language_for_path("/labs/leaf1.srl.cfg", ""), "srlinux");
+
+        let saved_sros = "# TiMOS-B-25.10.R1 both/x86_64 Nokia 7750 SR\n# Configuration format version 25.10 revision 0\n\nconfigure {\n    system {\n    }\n}\n";
+        assert_eq!(language_for_path("/cf3/config.cfg", saved_sros), "sros");
+        assert_eq!(
+            language_for_path(
+                "/labs/pe1/config",
+                "configure {\n    port 1/1/1 {\n    }\n}\n"
+            ),
+            "sros"
+        );
+        assert_eq!(
+            language_for_path(
+                "/labs/pe1.partial",
+                "/configure router \"Base\" interface \"system\" admin-state enable\n"
+            ),
+            "sros"
+        );
+        assert_eq!(
+            language_for_path("/labs/pe1.txt", "# version=25.10.R1\nport 1/1/1 {\n}\n"),
+            "sros"
+        );
+        assert_eq!(
+            language_for_path(
+                "/labs/classic.cfg",
+                "exit all\nconfigure\n    system\n        name \"pe1\"\n    exit\nexit all\n"
+            ),
+            "sros"
+        );
+
+        assert_eq!(
+            language_for_path(
+                "/labs/leaf1.cfg",
+                "set / interface ethernet-1/1 admin-state enable\n"
+            ),
+            "srlinux"
+        );
+        assert_eq!(
+            language_for_path(
+                "/labs/leaf1.cli",
+                "# version=26.3.1 platform=7220-IXR-D3L\nsystem {\n}\n"
+            ),
+            "srlinux"
+        );
+        assert_eq!(
+            language_for_path(
+                "/labs/leaf1.cfg",
+                "interface ethernet-1/1 {\n    admin-state enable\n}\n"
+            ),
+            "srlinux"
+        );
+        assert_eq!(
+            language_for_path(
+                "/labs/leaf1.cfg",
+                "network-instance default {\n    type default\n}\n"
+            ),
+            "srlinux"
+        );
+    }
+
+    #[test]
+    fn leaves_other_config_and_text_files_alone() {
+        assert_eq!(
+            sr_language_from_content("# version=2.1\n[server]\nport = 80\n"),
+            None
+        );
+        assert_eq!(
+            sr_language_from_content("[main]\n# version=26.3.1 of the tool\n"),
+            None
+        );
+        assert_eq!(
+            sr_language_from_content(
+                "To install, configure the build first:\n\n    ./configure --prefix=/usr\n"
+            ),
+            None
+        );
+        assert_eq!(
+            language_for_path("/etc/haproxy/haproxy.cfg", "global\n    maxconn 4096\n"),
+            GENERAL_TEXT_LANGUAGE_ID
+        );
+        assert_eq!(
+            language_for_path("/notes/howto.txt", "configure the router like this\n"),
+            GENERAL_TEXT_LANGUAGE_ID
+        );
+        // A named format wins over the content.
+        assert_eq!(
+            language_for_path("/srv/app/settings.yaml", "set / interface ethernet-1/1\n"),
+            "yaml"
         );
     }
 
