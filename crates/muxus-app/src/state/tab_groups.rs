@@ -780,13 +780,13 @@ pub fn group_canvas(
             .find(|item| keys.get(item.tab_id.as_str()) == Some(key))
     };
     if let Some(focus) = focus {
-        let at: HashMap<&str, usize> = focus
+        let at: HashMap<&str, u64> = focus
             .iter()
             .enumerate()
-            .map(|(index, item)| (item.tab_id.as_str(), item.order.unwrap_or(index)))
+            .map(|(index, item)| (item.tab_id.as_str(), item.order.unwrap_or(index as u64)))
             .collect();
-        let unranked = order.len();
-        let rank = |tab: &TerminalTab| -> usize {
+        let unranked = order.len() as u64;
+        let rank = |tab: &TerminalTab| -> u64 {
             if let Some(own) = at.get(tab.id.as_str()) {
                 return *own;
             }
@@ -966,7 +966,7 @@ pub fn workspace_group_focus(
         .map(|tab_id| GroupFocus {
             tab_id: tab_id.to_owned(),
             tabs_only: false,
-            order: positions.get(tab_id).copied(),
+            order: positions.get(tab_id).map(|index| *index as u64),
             visible: Some(stage.is_some_and(|stage| find_pane(stage, tab_id).is_some())),
         })
         .collect()

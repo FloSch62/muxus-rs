@@ -1,7 +1,12 @@
-//! A window's layout as a saved workspace stores it: conversion between the
-//! app's pane tree ([`crate::state::workspace_layout::WorkspaceLayout`]) and
-//! the wire type the backend saves ([`WorkspaceLayoutV1`]), and the snapshot
-//! the autosave compares (`currentSnapshot` in `workspace-persistence.ts`).
+//! A window's layout as a saved workspace stores it, and the snapshot the autosave compares
+//! (`currentSnapshot` in `workspace-persistence.ts`).
+//!
+//! The window model writes and reads the stored type itself:
+//! [`crate::state::workspace_layout::WorkspaceLayout`] is [`WorkspaceLayoutV1`], as the client
+//! and the server of Muxus share the one type of `shared/src/api.ts`. So nothing is converted
+//! between the two, and nothing of a window is lost on the way to the backend: the tiling, the
+//! tab views, the hosts tab, the host monitor, the tools of a pane and web pages are stored as
+//! v0.18.0 stores them.
 
 use muxus_core::api::{WorkspaceLayoutV1, WorkspaceMultiExecGroup};
 
@@ -10,46 +15,15 @@ use crate::state::tabs::TabsState;
 use crate::state::workspace_layout::WorkspaceLayout;
 use crate::state::workspace_snapshot::window_layout;
 
-/// The tab kinds [`WorkspaceLayoutV1`] reads. A layout holding another kind is stored without
-/// those tabs rather than not at all.
-const STORED_TAB_KINDS: [&str; 3] = ["terminal", "sftp", "editor"];
-
-fn without_unstored_tabs(node: &mut serde_json::Value) {
-    if let Some(children) = node
-        .get_mut("children")
-        .and_then(|children| children.as_array_mut())
-    {
-        children.iter_mut().for_each(without_unstored_tabs);
-    }
-    if let Some(tabs) = node.get_mut("tabs").and_then(|tabs| tabs.as_array_mut()) {
-        tabs.retain(|tab| {
-            tab.get("kind")
-                .and_then(|kind| kind.as_str())
-                .is_some_and(|kind| STORED_TAB_KINDS.contains(&kind))
-        });
-    }
-}
-
-/// The app's layout as the backend stores it. Both are the JSON the Electron app writes, so
-/// one is read from the other's.
+/// The window's layout as the backend stores it. They are one type, so this is a copy; it
+/// is here for the callers that had two types to convert between.
 pub fn layout_to_core(layout: &WorkspaceLayout) -> WorkspaceLayoutV1 {
-    let Ok(mut value) = serde_json::to_value(layout) else {
-        return WorkspaceLayoutV1::empty();
-    };
-    if let Ok(stored) = serde_json::from_value(value.clone()) {
-        return stored;
-    }
-    if let Some(root) = value.get_mut("root") {
-        without_unstored_tabs(root);
-    }
-    serde_json::from_value(value).unwrap_or_else(|_| WorkspaceLayoutV1::empty())
+    layout.clone()
 }
 
-/// A stored layout as the app's pane tree.
+/// A stored layout as the window's model restores it. They are one type, so this is a copy.
 pub fn layout_from_core(layout: &WorkspaceLayoutV1) -> WorkspaceLayout {
-    serde_json::to_value(layout)
-        .and_then(serde_json::from_value)
-        .unwrap_or_default()
+    layout.clone()
 }
 
 /// What the autosave writes, and the text it compares to tell a change.
@@ -93,19 +67,191 @@ pub fn window_snapshot(tabs: &TabsState, multi_exec: &MultiExecState) -> Workspa
     // Without a split to save alone, the window always has a layout.
     let (layout, ids) = match window_layout(tabs, None) {
         Ok(window) => (window.layout, window.session_tab_ids),
-        Err(_) => Default::default(),
+        Err(_) => (WorkspaceLayoutV1::empty(), Default::default()),
     };
     let ids = ids.iter().map(String::as_str).collect();
-    WorkspaceSnapshot::new(layout_to_core(&layout), multi_exec.persistable_groups(&ids))
+    WorkspaceSnapshot::new(layout, multi_exec.persistable_groups(&ids))
 }
 
 #[cfg(test)]
 mod tests {
+    use muxus_core::api::{WorkspaceNode, WorkspaceSaveRequest, WorkspaceTabLayout};
     use muxus_core::protocol::{SessionProfile, SshProfile};
 
     use super::*;
     use crate::state::tabs::IdGen;
-    use crate::state::workspace_layout::PaneDirection;
+    use crate::state::workspace_layout::{
+        PaneDirection, PaneTool, RestoreWorkspaceOptions, Tiling, ViewKind,
+    };
+
+    /// The layout of a golden case of the schemas of v0.18.0, and the request it is the
+    /// layout of as the server's schema wrote it. The cases are written by the TypeScript
+    /// (`crates/muxus-core/tests/fixtures/generate/gen.ts`).
+    fn golden_layout(name: &str) -> (WorkspaceLayoutV1, String) {
+        const GOLDEN: &str = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../muxus-core/tests/fixtures/zod-golden.json"
+        ));
+        let cases: Vec<serde_json::Value> = serde_json::from_str(GOLDEN).unwrap();
+        let case = cases
+            .iter()
+            .find(|case| case["schema"] == "workspaceSave" && case["name"] == name)
+            .expect("the golden case");
+        let written = case["output"]
+            .as_str()
+            .expect("an accepted case")
+            .to_owned();
+        let request: WorkspaceSaveRequest = serde_json::from_str(&written).unwrap();
+        (request.layout, written)
+    }
+
+    /// A window of v0.18.0: a tiled window of two tab views with a file browser in a pane, the
+    /// host monitor, the hosts tab and a web page.
+    const WINDOW_OF_0_18: &str = "tab-views-tiling-and-tools";
+
+    /// A window restored from a stored layout: with the one shared strip, or with a strip on
+    /// every pane.
+    fn restored(layout: &WorkspaceLayoutV1, pane: &str, grouped: bool) -> TabsState {
+        let mut tabs = TabsState::with_pane(pane, IdGen::sequential());
+        tabs.set_grouped(grouped);
+        tabs.restore(
+            &layout_from_core(layout),
+            RestoreWorkspaceOptions::default(),
+        );
+        tabs
+    }
+
+    fn stored(tabs: &TabsState) -> WorkspaceLayoutV1 {
+        window_snapshot(tabs, &MultiExecState::default()).layout
+    }
+
+    /// What each tab of a stored layout is, in the layout's order.
+    fn kinds(layout: &WorkspaceLayoutV1) -> Vec<(String, &'static str)> {
+        fn walk(node: &WorkspaceNode, kinds: &mut Vec<(String, &'static str)>) {
+            match node {
+                WorkspaceNode::Split(split) => {
+                    split.children.iter().for_each(|child| walk(child, kinds))
+                }
+                WorkspaceNode::Pane(pane) => kinds.extend(pane.tabs.iter().map(|tab| {
+                    let kind = match tab {
+                        WorkspaceTabLayout::Terminal(tab) => match tab.tool {
+                            Some(tool) => tool.as_str(),
+                            None => tab.profile.kind().as_str(),
+                        },
+                        other => other.kind(),
+                    };
+                    (tab.id().to_owned(), kind)
+                })),
+            }
+        }
+        let mut kinds = Vec::new();
+        if let Some(root) = &layout.root {
+            walk(root, &mut kinds);
+        }
+        kinds.sort();
+        kinds
+    }
+
+    fn of_0_18() -> Vec<(String, &'static str)> {
+        [
+            ("h1", "hosts"),
+            ("m1", "monitor"),
+            ("t1", "files"),
+            ("w1", "web"),
+        ]
+        .map(|(id, kind)| (id.to_owned(), kind))
+        .to_vec()
+    }
+
+    #[test]
+    fn stores_a_window_of_0_18_whole_and_as_the_client_writes_it() {
+        let (stored, request) = golden_layout(WINDOW_OF_0_18);
+        // Nothing is lost between the window's layout and the stored one, either way.
+        let app = layout_from_core(&stored);
+        assert_eq!(layout_to_core(&app), stored);
+        // Its JSON is what the Electron app stores, byte for byte.
+        let written = serde_json::to_string(&layout_to_core(&app)).unwrap();
+        assert!(
+            request.contains(&format!(r#""layout":{written},"#)),
+            "{written} is not the layout of {request}"
+        );
+        // And it holds every kind of tab of 0.18, the tiling and the tab views.
+        let Some(WorkspaceNode::Pane(pane)) = &stored.root else {
+            panic!("expected a pane");
+        };
+        let kinds: Vec<&str> = pane.tabs.iter().map(WorkspaceTabLayout::kind).collect();
+        assert_eq!(kinds, ["terminal", "monitor", "hosts", "terminal"]);
+        let WorkspaceTabLayout::Terminal(files) = &pane.tabs[0] else {
+            panic!("expected a session");
+        };
+        assert_eq!(files.tool, Some(PaneTool::Files));
+        let WorkspaceTabLayout::Terminal(page) = &pane.tabs[3] else {
+            panic!("expected a session");
+        };
+        assert!(page.profile.is_web());
+        assert_eq!(stored.tiling, Some(Tiling::Rows));
+        assert_eq!(stored.tab_views.as_ref().map(Vec::len), Some(2));
+        assert_eq!(stored.group_focus.as_ref().map(Vec::len), Some(2));
+    }
+
+    #[test]
+    fn a_window_restored_from_a_layout_of_0_18_is_stored_and_read_again_as_it_was() {
+        let (golden, _) = golden_layout(WINDOW_OF_0_18);
+        assert_eq!(kinds(&golden), of_0_18());
+        let tabs = restored(&golden, "pane-a", true);
+        // Every tab came back as what it was, in the tab view it was in.
+        let tab = |id: &str| tabs.tab(id).expect("the tab");
+        assert_eq!(tab("t1").tool, Some(PaneTool::Files));
+        assert_eq!(tab("t1").auto_title.as_deref(), Some("web-01: ~"));
+        assert_eq!(tab("t1").color.as_deref(), Some("#4285f4"));
+        assert!(tab("t1").pinned);
+        assert_eq!(tab("m1").view, Some(ViewKind::Monitor));
+        assert_eq!(tab("m1").color.as_deref(), Some("#34a853"));
+        assert_eq!(tab("h1").view, Some(ViewKind::Hosts));
+        assert!(matches!(tab("w1").profile, Some(SessionProfile::Web(_))));
+        let rows = |tabs: &TabsState| -> Vec<Vec<String>> {
+            tabs.tab_views
+                .iter()
+                .map(|view| {
+                    view.groups
+                        .iter()
+                        .map(|group| group.focused.clone())
+                        .collect()
+                })
+                .collect()
+        };
+        // The strip's order is the one of `groupFocus`, which has the page before the hosts tab.
+        assert_eq!(rows(&tabs), [["t1", "m1"], ["w1", "h1"]]);
+        // `stripWindow`: a window of one shared strip is restored without the tiling.
+        assert_eq!(tabs.tiling, None);
+
+        // Stored, it holds all of it, and is the JSON it is read from again.
+        let first = stored(&tabs);
+        assert_eq!(kinds(&first), of_0_18());
+        let views: Vec<Vec<String>> = first
+            .tab_views
+            .iter()
+            .flatten()
+            .map(|view| view.tab_ids.clone())
+            .collect();
+        assert_eq!(views, rows(&tabs));
+        let text = serde_json::to_string(&first).unwrap();
+        let reread: WorkspaceLayoutV1 = serde_json::from_str(&text).unwrap();
+        assert_eq!(reread, first);
+        assert_eq!(serde_json::to_string(&reread).unwrap(), text);
+        // A window restored from that stores the same again: nothing wears off.
+        let again = restored(&reread, "pane-b", true);
+        assert_eq!(rows(&again), rows(&tabs));
+        assert_eq!(stored(&again), first);
+
+        // With a strip on every pane the window stays tiled, and its tab views are its panes.
+        let panes = restored(&golden, "pane-c", false);
+        assert_eq!(panes.tiling, Some(Tiling::Rows));
+        let kept = stored(&panes);
+        assert_eq!(kept.tiling, Some(Tiling::Rows));
+        assert_eq!(kinds(&kept), of_0_18());
+        assert_eq!(stored(&restored(&kept, "pane-d", false)), kept);
+    }
 
     #[test]
     fn round_trips_a_split_window_through_the_stored_form() {
