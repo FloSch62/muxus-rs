@@ -11,8 +11,8 @@ use muxus_app::state::workspace_layout::{PaneDirection, PaneTool};
 use muxus_ui::color::{mix_srgb, try_hex};
 use muxus_ui::gpui_kit::{
     AnyElement, AppContext, ClickEvent, Context, CursorStyle, ElementId, InteractiveElement,
-    IntoElement, MouseButton, ParentElement, Render, StatefulInteractiveElement, Styled, Window,
-    div, px,
+    IntoElement, MouseButton, MouseMoveEvent, ParentElement, Render, StatefulInteractiveElement,
+    Styled, Window, div, px,
 };
 use muxus_ui::icon::icon;
 use muxus_ui::label::label;
@@ -271,7 +271,27 @@ impl AppShell {
             icon: glyph_asset(&glyph),
         };
         let shell = cx.entity().downgrade();
+        let (pointed, still_pointed) = (tab.id.clone(), tab.id.clone());
         heading
+            // `tabLinksSx`: the pane's tab in its row of tabs and the pane's sheet are
+            // outlined while the pointer is here. A hover group reaches no further than what
+            // the element that names it holds, so the row and the canvas read it from the
+            // strip's state.
+            .on_hover(cx.listener(move |this, over: &bool, _, cx| {
+                if this.strip.hover(&pointed, *over) {
+                    cx.notify();
+                }
+            }))
+            // Coming from the tab itself in one move, the tab says the pointer left after
+            // the heading said it came: the next move over the heading puts that right.
+            .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
+                if event.pressed_button.is_none()
+                    && !cx.has_active_drag()
+                    && this.strip.hover(&still_pointed, true)
+                {
+                    cx.notify();
+                }
+            }))
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                 if event.click_count() >= 2 {
                     // A double click fills the tab view with the pane, or gives the others
