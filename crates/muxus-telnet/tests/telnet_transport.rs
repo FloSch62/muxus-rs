@@ -150,6 +150,19 @@ fn decodes_nvt_cr_nul_while_preserving_cr_lf() {
     assert_eq!(codec.flush(), None);
 }
 
+#[test]
+fn carries_a_cr_held_back_from_one_chunk_into_the_next() {
+    let mut codec = TelnetCodec::new(80, 24);
+    let mut test = Harness::default();
+    test.feed(&mut codec, b"a\r");
+    test.feed(&mut codec, &[10, 255, 255]);
+    test.feed(&mut codec, b"b\r");
+    test.feed(&mut codec, &[255, 251, 0, 0, 13]);
+    test.feed(&mut codec, b"c\r");
+    test.received.extend(codec.flush().unwrap_or_default());
+    assert_eq!(test.received, b"a\r\n\xffb\r\0\rc\r");
+}
+
 fn size() -> TerminalSize {
     TerminalSize {
         cols: 80,
