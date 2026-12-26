@@ -947,7 +947,12 @@ async fn the_ssh_summary_lists_the_config_forwards_that_started() {
     assert_eq!(summary.forwards[0].bind_port, free);
     assert_eq!(summary.forwards[0].target_port, Some(9));
     assert_eq!(sandbox.backend.forwards(None).await.unwrap().len(), 1);
-    // The session's forwards stop with the last terminal on the connection.
+    // The session's forwards stop with the last terminal on the connection, even while a
+    // background login shares the transport.
+    let background = sandbox.backend.open_session(body(json!({
+        "op": "dial", "profile": { "kind": "ssh", "target": "lab" }, "quiet": true,
+    })));
+    events_until(&background, is_ready).await;
     handle.close();
     tokio::time::timeout(Duration::from_secs(10), async {
         while !sandbox.backend.forwards(None).await.unwrap().is_empty() {
@@ -956,6 +961,8 @@ async fn the_ssh_summary_lists_the_config_forwards_that_started() {
     })
     .await
     .unwrap();
+    assert!(background.try_next_event().is_none());
+    background.close();
     drop(blocker);
     sandbox.stop().await;
 }
@@ -1134,6 +1141,86 @@ async fn saved_tunnels_start_with_the_backend_from_a_vault_password() {
     let mut reply = [0u8; 7];
     socket.read_exact(&mut reply).await.unwrap();
     assert_eq!(&reply, b"through");
+    sandbox.stop().await;
+}
+
+/// What a quiet dial ended with: the window's questions it was sent, and its exit.
+async fn quiet_dial(
+    sandbox: &Sandbox,
+    target: serde_json::Value,
+) -> (usize, Option<TerminalServerMessage>) {
+    let dial = sandbox.backend.open_session(body(json!({
+        "op": "dial", "profile": target, "quiet": true,
+    })));
+    let events = events_until(&dial, |event| matches!(event, SessionEvent::Closed { .. })).await;
+    let questions = events
+        .iter()
+        .filter(|event| {
+            matches!(
+                message(event),
+                Some(TerminalServerMessage::HostKey(_) | TerminalServerMessage::AuthPrompt(_))
+            )
+        })
+        .count();
+    let exit = events.iter().rev().find_map(|event| match message(event) {
+        Some(exit @ TerminalServerMessage::Exit { .. }) => Some(exit.clone()),
+        _ => None,
+    });
+    (questions, exit)
+}
+
+/// `a quiet dial`: a connection nobody asked for puts no question to anybody. It ends where
+/// the login would ask one and says that an answer was wanted.
+#[tokio::test]
+async fn a_quiet_dial_asks_nobody_and_says_that_an_answer_was_wanted() {
+    let unanswered = TerminalServerMessage::Exit {
+        code: Some(1),
+        message: Some("The login asks for something only you can give.".into()),
+        reason: ExitReason::Failed,
+        unanswered: Some(true),
+    };
+    let lab = json!({ "kind": "ssh", "target": "lab" });
+    // A host key nobody has accepted: it is not trusted by itself.
+    let (sandbox, _server) = ssh_lab(&[]).await;
+    assert_eq!(
+        quiet_dial(&sandbox, lab.clone()).await,
+        (0, Some(unanswered.clone()))
+    );
+    sandbox.stop().await;
+    // A password nobody has saved.
+    let (sandbox, _server) = ssh_lab(&["  StrictHostKeyChecking accept-new"]).await;
+    assert_eq!(
+        quiet_dial(&sandbox, lab.clone()).await,
+        (0, Some(unanswered))
+    );
+
+    // A host that cannot be reached is no question of answers: the window is told why.
+    let closed = {
+        let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        probe.local_addr().unwrap().port()
+    };
+    let (questions, exit) = quiet_dial(
+        &sandbox,
+        json!({ "kind": "ssh", "target": format!("root@127.0.0.1:{closed}"), "useConfig": false }),
+    )
+    .await;
+    assert_eq!(questions, 0);
+    match exit {
+        Some(TerminalServerMessage::Exit {
+            code: Some(1),
+            message: Some(message),
+            reason: ExitReason::Failed,
+            unanswered: None,
+        }) => assert!(!message.is_empty() && !message.contains("only you can give")),
+        other => panic!("{other:?}"),
+    }
+
+    // A person's dial is asked.
+    let dial = sandbox
+        .backend
+        .open_session(body(json!({ "op": "dial", "profile": lab })));
+    sign_in(&dial).await;
+    dial.close();
     sandbox.stop().await;
 }
 

@@ -17,12 +17,14 @@ use muxus_core::protocol::{
 };
 use muxus_core::stream::{TerminalSize, TransportChannels, TransportEvent};
 use muxus_ssh::connection::health::TransportHealth;
-use muxus_ssh::connection::{ConnectOptions, ConnectionLeaseOwner, MuxedConnectionLease};
+use muxus_ssh::connection::{
+    ConnectIo, ConnectOptions, ConnectionLeaseOwner, MuxedConnectionLease,
+};
 use muxus_ssh::forwards::{ForwardRequest, ForwardRequestExt};
 use muxus_store::db::HostRef;
 
 use super::anti_idle::{AntiIdleIo, AntiIdleTimer};
-use super::connect_io::SessionConnectIo;
+use super::connect_io::{QuietConnectIo, SessionConnectIo};
 use super::control::ControlChannel;
 use super::facade::{Facade, Frame};
 use super::link::{TransportLink, TransportOutput, break_result};
@@ -399,7 +401,9 @@ impl Session {
 
     async fn handle(self: &Arc<Self>, first: TerminalClientMessage) -> Result<(), String> {
         match first {
-            TerminalClientMessage::Dial { profile, .. } => self.dial(profile).await,
+            TerminalClientMessage::Dial { profile, quiet } => {
+                self.dial(profile, quiet == Some(true)).await
+            }
             TerminalClientMessage::Connect {
                 profile,
                 fresh_transport,
@@ -426,18 +430,31 @@ impl Session {
     /// Shell-less transport (`ssh -N`): the session holds a dial lease so the window can start
     /// forwards on the connId; once those hold their own leases the window closes the session
     /// and the transport lives on with them.
-    async fn dial(self: &Arc<Self>, profile: SshProfile) -> Result<(), String> {
+    ///
+    /// A quiet dial is made for something on screen, not for a person waiting at a prompt:
+    /// whatever the login would ask ends it, and the window is told that an answer was wanted,
+    /// not that the host cannot be reached.
+    async fn dial(self: &Arc<Self>, profile: SshProfile, quiet: bool) -> Result<(), String> {
         let shared = &self.shared;
-        let io = Arc::new(SessionConnectIo {
+        let asked = Arc::new(SessionConnectIo {
             facade: self.facade.clone(),
             control: self.control.clone(),
             recorder: None,
         });
+        let unanswered = Arc::new(AtomicBool::new(false));
+        let io: Arc<dyn ConnectIo> = if quiet {
+            Arc::new(QuietConnectIo {
+                asked,
+                unanswered: unanswered.clone(),
+            })
+        } else {
+            asked
+        };
         let profile = shared
             .connections
             .resolve_profile(&profile)
             .map_err(|error| error.to_string())?;
-        let lease = shared
+        let dialed = shared
             .connections
             .connect(
                 &profile,
@@ -445,8 +462,30 @@ impl Session {
                 ConnectionLeaseOwner::Dial,
                 ConnectOptions::default(),
             )
-            .await
-            .map_err(|error| error.to_string())?;
+            .await;
+        let lease = match dialed {
+            Ok(lease) => lease,
+            // What a person asked for fails the way every session does. A quiet dial is tried
+            // again and again while a host is out of reach: it tells its window and stays out
+            // of the warnings.
+            Err(error) if quiet => {
+                let unanswered = unanswered.load(Ordering::SeqCst);
+                tracing::debug!(%error, target = %profile.target, unanswered, "quiet dial did not get through");
+                self.facade.send_message(TerminalServerMessage::Exit {
+                    code: Some(1),
+                    message: Some(if unanswered {
+                        "The login asks for something only you can give.".to_string()
+                    } else {
+                        error.to_string()
+                    }),
+                    reason: ExitReason::Failed,
+                    unanswered: unanswered.then_some(true),
+                });
+                self.facade.close();
+                return Ok(());
+            }
+            Err(error) => return Err(error.to_string()),
+        };
         if self.facade.is_closed() {
             return Ok(());
         }
@@ -1126,10 +1165,10 @@ impl Session {
                 // this tab, so the channel must be closed explicitly.
                 link.close();
                 drop(lock(&lease).take());
-                if shared.connections.lease_count(
-                    &conn_id,
-                    Some(&[ConnectionLeaseOwner::Terminal, ConnectionLeaseOwner::Dial]),
-                ) == 0
+                if shared
+                    .connections
+                    .lease_count(&conn_id, Some(&[ConnectionLeaseOwner::Terminal]))
+                    == 0
                 {
                     shared.forwards.stop_session_for_connection(&conn_id);
                 }
@@ -1203,10 +1242,10 @@ impl Session {
             // The tab disappeared before setup reached `ready`; do not leave half-created
             // config forwards running with no visible owning session. release_session already
             // ran via the close handler.
-            if shared.connections.lease_count(
-                &conn.id,
-                Some(&[ConnectionLeaseOwner::Terminal, ConnectionLeaseOwner::Dial]),
-            ) == 0
+            if shared
+                .connections
+                .lease_count(&conn.id, Some(&[ConnectionLeaseOwner::Terminal]))
+                == 0
             {
                 for id in &config_forward_ids {
                     shared.forwards.stop(id);
