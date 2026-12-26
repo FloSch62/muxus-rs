@@ -123,7 +123,7 @@ fn self_signed(name: &str) -> (CertificateDer<'static>, PrivateKeyDer<'static>, 
 
 async fn tls_target(alpn: &[&[u8]]) -> (TcpStream, u16, String) {
     let (certificate, key, pem) = self_signed("leaf1");
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let mut config = rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .unwrap()
