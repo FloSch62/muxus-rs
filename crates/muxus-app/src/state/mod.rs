@@ -3,6 +3,7 @@
 pub mod canvas_drop;
 pub mod flow_geometry;
 pub mod kept_tabs;
+pub mod new_pane;
 pub mod pane_actions;
 pub mod pane_canvas;
 pub mod pane_surface;
@@ -15,6 +16,7 @@ pub mod tab_canvas;
 pub mod tab_drag;
 pub mod tab_focus;
 pub mod tab_groups;
+pub mod tab_menu;
 pub mod tab_state;
 pub mod tab_strip;
 pub mod tab_titles;
