@@ -238,6 +238,48 @@ async fn a_local_shell_runs_commands_and_reports_its_exit() {
     sandbox.stop().await;
 }
 
+/// The backend starts while the login shell is still being read: what a window asks first is
+/// answered at once, and a local terminal waits for the environment it starts from.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_local_shell_waits_for_an_environment_that_is_still_being_read() {
+    let (ready, wait) = std::sync::mpsc::channel::<()>();
+    let wait = Mutex::new(wait);
+    let sandbox = support::start_with(move |options| {
+        let environment = options.local_environment.take().unwrap();
+        options.local_environment_source = Some(Arc::new(move || {
+            let _ = wait.lock().unwrap().recv();
+            let mut environment = environment.clone();
+            environment
+                .vars
+                .insert("MUXUS_TEST_READ_LATE".into(), "late-42".into());
+            environment
+        }));
+    })
+    .await;
+    // Not held up by the environment.
+    let info = tokio::time::timeout(Duration::from_secs(5), sandbox.backend.app_info())
+        .await
+        .expect("answered at once")
+        .unwrap();
+    assert_eq!(info.name, "Muxus");
+    let handle = sandbox
+        .backend
+        .open_session(connect(json!({ "kind": "local", "shell": "/bin/sh" })));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let mut early = Vec::new();
+    while let Some(event) = handle.try_next_event() {
+        early.push(event);
+    }
+    assert!(!early.iter().any(is_ready), "{early:?}");
+    ready.send(()).unwrap();
+    events_until(&handle, is_ready).await;
+    handle.send_data(b"echo $MUXUS_TEST_READ_LATE-seen\r".to_vec());
+    output_until(&handle, "late-42-seen").await;
+    handle.close();
+    sandbox.stop().await;
+}
+
 /// `terminal-socket-flood`: session history under a flood. The shell is read no faster than
 /// history writes, so the whole flood is recorded and logging is not suspended.
 #[cfg(unix)]

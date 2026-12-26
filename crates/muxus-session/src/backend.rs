@@ -57,6 +57,9 @@ impl Default for RuntimeChoice {
     }
 }
 
+/// Reads the environment local terminals start from, when the first of them needs it.
+pub type LocalEnvironmentSource = Arc<dyn Fn() -> LocalEnvironment + Send + Sync>;
+
 /// Everything [`Backend::start`] needs. [`BackendOptions::from_process`] reads the running
 /// process; [`BackendOptions::sandbox`] keeps every file and secret inside scratch folders.
 #[derive(Clone)]
@@ -70,6 +73,11 @@ pub struct BackendOptions {
     /// The environment local terminals start from; `None` uses this process's (and writes the
     /// shell integration shims to the user's cache folder on first use).
     pub local_environment: Option<LocalEnvironment>,
+    /// Asked once, where `local_environment` is `None`, by the first thing that needs the
+    /// environment: a local terminal, the system's `ssh`, a program a link opens. It may wait,
+    /// as it does for a login shell that is still being read: the backend starts meanwhile, and
+    /// what a window asks for before anything in it runs is answered without it.
+    pub local_environment_source: Option<LocalEnvironmentSource>,
     /// Where the vault key of an automatic vault lives; `None` is the OS credential store.
     pub vault_key_store: Option<Arc<dyn VaultKeyStore>>,
     /// scrypt parameters for new vaults; `None` is the production default.
@@ -86,6 +94,9 @@ pub struct BackendOptions {
     /// The app's helper that the bundled X server runs cmd.exe through, so its keymap compiles
     /// open no console windows (`muxus-hidden-cmd`, next to the executable).
     pub x11_server_shell: Option<PathBuf>,
+    /// Where to keep a copy of the bundled X server to run it from, for a build that cannot run
+    /// it in place: inside the Microsoft Store package VcXsrv cannot run its keymap compiler.
+    pub x11_server_run_directory: Option<PathBuf>,
     /// Start the saved tunnels marked "start with Muxus".
     pub autostart_tunnels: bool,
     /// What connection diagnostics probe with; `None` is the real network, `ping` and agent.
@@ -130,6 +141,7 @@ impl BackendOptions {
             home: LocalEnv::current().home,
             env_lookup: Arc::new(|name: &str| std::env::var(name).ok()),
             local_environment: None,
+            local_environment_source: None,
             vault_key_store: None,
             vault_kdf: None,
             runtime: RuntimeChoice::default(),
@@ -138,6 +150,12 @@ impl BackendOptions {
             update_manifest_url: process_update_manifest_url(),
             x11_server_directory: std::env::var_os("MUXUS_X11_SERVER_DIR").map(PathBuf::from),
             x11_server_shell: None,
+            x11_server_run_directory: crate::updater::store::x11_server_run_directory(
+                &crate::updater::store::DistributionMetadata::built_in(),
+                crate::updater::store::running_from_windows_store(),
+                std::env::var_os("LOCALAPPDATA").map(PathBuf::from),
+                &LocalEnv::current().home,
+            ),
             autostart_tunnels: true,
             diagnostic_probes: None,
             system_openssh_args: Vec::new(),
@@ -172,6 +190,7 @@ impl BackendOptions {
                 platform: muxus_core::platform::Platform::current(),
                 system_locale: None,
             }),
+            local_environment_source: None,
             vault_key_store: Some(Arc::new(MemoryVaultKeyStore::new())),
             vault_kdf: Some(PasswordVaultKdf {
                 cost: 1024,
@@ -184,6 +203,7 @@ impl BackendOptions {
             update_manifest_url: UPDATE_MANIFEST_URL.to_string(),
             x11_server_directory: None,
             x11_server_shell: None,
+            x11_server_run_directory: None,
             autostart_tunnels: true,
             diagnostic_probes: None,
             system_openssh_args: Vec::new(),
@@ -212,6 +232,7 @@ pub(crate) struct Shared {
     pub local_env: LocalEnv,
     pub env_lookup: EnvLookup,
     local_environment: Mutex<Option<LocalEnvironment>>,
+    local_environment_source: Option<LocalEnvironmentSource>,
     pub database: Arc<Database>,
     pub vault: Arc<PasswordVault>,
     /// Connected external password managers (KeePass, 1Password, Bitwarden, …).
@@ -235,13 +256,36 @@ pub(crate) struct Shared {
 }
 
 impl Shared {
-    /// The local terminals' environment (built once; it writes the integration shims).
+    /// The local terminals' environment (built once; it writes the integration shims). The
+    /// first call waits where the environment is still being read, as a login shell's is right
+    /// after the app started.
     pub fn local_environment(&self) -> LocalEnvironment {
         let mut slot = self
             .local_environment
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        slot.get_or_insert_with(LocalEnvironment::current).clone()
+        slot.get_or_insert_with(|| match &self.local_environment_source {
+            Some(source) => source(),
+            None => LocalEnvironment::current(),
+        })
+        .clone()
+    }
+
+    /// [`Self::local_environment`] for a task that must not stand still while it waits.
+    pub async fn local_environment_when_read(self: &Arc<Self>) -> LocalEnvironment {
+        let shared = self.clone();
+        tokio::task::spawn_blocking(move || shared.local_environment())
+            .await
+            .unwrap_or_else(|_| LocalEnvironment::current())
+    }
+
+    /// The local environment as far as it is known without waiting: the terminals' once it has
+    /// been read, this process's until then. For what a window asks before anything in it runs.
+    pub fn local_environment_at_once(&self) -> LocalEnvironment {
+        match self.local_environment.try_lock() {
+            Ok(slot) if slot.is_some() => slot.clone().unwrap_or_else(LocalEnvironment::current),
+            _ => LocalEnvironment::current(),
+        }
     }
 
     /// The ssh_config root file (`~/.ssh/config`).
@@ -464,6 +508,7 @@ struct Parts {
     local_env: LocalEnv,
     env_lookup: EnvLookup,
     local_environment: Option<LocalEnvironment>,
+    local_environment_source: Option<LocalEnvironmentSource>,
     database: Arc<Database>,
     vault: Arc<PasswordVault>,
     password_managers: Arc<PasswordManagers>,
@@ -486,6 +531,7 @@ impl Parts {
             local_env: self.local_env,
             env_lookup: self.env_lookup,
             local_environment: Mutex::new(self.local_environment),
+            local_environment_source: self.local_environment_source,
             database: self.database,
             vault: self.vault,
             password_managers: self.password_managers,
@@ -520,6 +566,7 @@ async fn initialize(options: BackendOptions, runtime: Handle) -> ApiResult<Parts
         home,
         env_lookup,
         local_environment,
+        local_environment_source,
         vault_key_store,
         vault_kdf,
         reattach_grace,
@@ -527,6 +574,7 @@ async fn initialize(options: BackendOptions, runtime: Handle) -> ApiResult<Parts
         update_manifest_url,
         x11_server_directory,
         x11_server_shell,
+        x11_server_run_directory,
         autostart_tunnels,
         diagnostic_probes,
         system_openssh_args,
@@ -578,6 +626,7 @@ async fn initialize(options: BackendOptions, runtime: Handle) -> ApiResult<Parts
     let x11 = Arc::new(LocalX11::new(LocalX11Options {
         bundled_server_directory: x11_server_directory,
         bundled_server_shell: x11_server_shell,
+        bundled_server_run_directory: x11_server_run_directory,
         ..LocalX11Options::default()
     }));
     // `~` in a database or store path is the home this backend was given.
@@ -660,6 +709,7 @@ async fn initialize(options: BackendOptions, runtime: Handle) -> ApiResult<Parts
         local_env,
         env_lookup,
         local_environment,
+        local_environment_source,
         database,
         vault,
         password_managers,

@@ -776,7 +776,13 @@ impl Session {
 
         match profile {
             TerminalProfile::Local(local) => {
-                self.local(local, cols, rows, recorder, handle_logging)
+                // A login shell that is still being read: the terminal waits for it, nothing
+                // else does.
+                let environment = self.shared.local_environment_when_read().await;
+                if self.facade.is_closed() {
+                    return Ok(());
+                }
+                self.local(local, cols, rows, recorder, handle_logging, environment)
             }
             TerminalProfile::Serial(serial) => self.serial(serial, recorder, handle_logging).await,
             TerminalProfile::Telnet(telnet) => {
@@ -834,8 +840,8 @@ impl Session {
         rows: u32,
         recorder: SessionRecorder,
         handle_logging: LoggingControl,
+        environment: muxus_local::LocalEnvironment,
     ) -> Result<(), String> {
-        let environment = self.shared.local_environment();
         let pty = muxus_local::spawn_local_pty(
             &profile,
             TerminalSize {

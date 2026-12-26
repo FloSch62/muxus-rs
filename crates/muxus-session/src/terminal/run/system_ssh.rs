@@ -27,7 +27,7 @@ impl Session {
         handle_logging: LoggingControl,
     ) -> Result<(), String> {
         let shared = self.shared.clone();
-        let environment = shared.local_environment();
+        let environment = shared.local_environment_when_read().await;
         let tools = SessionTools {
             env: pty_environment(&environment),
             ..shared.connections.system_sessions().defaults()
