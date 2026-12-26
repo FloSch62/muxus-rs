@@ -6,7 +6,9 @@ use std::net::IpAddr;
 use std::path::PathBuf;
 
 use async_trait::async_trait;
-use muxus_core::api::{ConnectionCheckStatus, ConnectionDiagnosticsResponse, HostStatsResponse};
+use muxus_core::api::{
+    ConnectionCheckStatus, ConnectionDiagnosticsResponse, HostStatsResponse, ReachableResponse,
+};
 use muxus_core::protocol::TerminalProfile;
 use muxus_core::validate::Validate;
 use muxus_ssh::connection::ConnectionLeaseOwner;
@@ -61,7 +63,39 @@ impl DiagnosticProbes for BackendProbes {
     }
 }
 
+/// How long a host gets to accept a connection before another route is tried.
+const REACHABLE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(2500);
+
+/// Whether a TCP port accepts a connection from this computer. Nothing is sent: the connection
+/// is closed as soon as it opens.
+pub async fn tcp_reachable(host: &str, port: u16, timeout: std::time::Duration) -> bool {
+    // A bracketed IPv6 literal, as a URL writes it, is the bare address here.
+    let address = host
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(host);
+    matches!(
+        tokio::time::timeout(timeout, tokio::net::TcpStream::connect((address, port))).await,
+        Ok(Ok(_))
+    )
+}
+
 impl Backend {
+    /// `POST /api/diagnostics/reachable`: a web page that tries a direct connection before its
+    /// gateways asks here first.
+    pub async fn reachable(&self, host: &str, port: u16) -> ApiResult<ReachableResponse> {
+        let host = host.trim().to_string();
+        if host.is_empty() || host.chars().count() > 253 || port == 0 {
+            return Err(ApiError::bad_request("invalid reachability request"));
+        }
+        self.run(move |_| async move {
+            Ok(ReachableResponse {
+                reachable: tcp_reachable(&host, port, REACHABLE_TIMEOUT).await,
+            })
+        })
+        .await
+    }
+
     /// `POST /api/diagnostics/connection` for an SSH or Telnet profile.
     pub async fn diagnose_connection(
         &self,
