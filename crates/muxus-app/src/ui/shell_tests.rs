@@ -2440,13 +2440,13 @@ mod panel_prompts {
 /// The sidebar: its rail and the one panel beside it (`layout/Sidebar.tsx`,
 /// `components/sidebar/RailItem.tsx`).
 mod rail {
-    use gpui::{KeyUpEvent, Keystroke, Modifiers, VisualTestContext};
+    use gpui::{KeyUpEvent, Keystroke, Modifiers, MouseButton, VisualTestContext};
     use muxus_app::features::environments::hub::PanelScope;
-    use muxus_app::state::flow_geometry::{RAIL_PINNED_WIDTH, rail_height};
+    use muxus_app::state::flow_geometry::{RAIL_PINNED_WIDTH, RAIL_WIDTH, rail_height};
     use muxus_app::state::sidebar_rail::{RailButton, RailItemId};
     use muxus_app::state::ui::SidebarView;
     use muxus_app::state::window_prefs;
-    use muxus_ui::gpui_kit::{px, size};
+    use muxus_ui::gpui_kit::{point, px, size};
     use muxus_ui::theme::{ActiveTheme, ThemeId};
 
     use super::*;
@@ -2749,6 +2749,96 @@ mod rail {
             .update(cx, |shell, window, _| shell.body_focus.is_focused(window))
             .unwrap();
         assert!(on_body);
+    }
+
+    #[gpui::test]
+    fn the_grip_between_panel_and_panes_resizes_the_panel_and_the_width_is_remembered(
+        cx: &mut TestAppContext,
+    ) {
+        let fx = Fixture::start(|_| {});
+        let window = rail_window(&fx, cx);
+        let width = |cx: &mut TestAppContext| {
+            window
+                .update(cx, |shell, _, _| shell.prefs.sidebar_width)
+                .unwrap()
+        };
+        let before = width(cx);
+        // The grip is the last 8px of the panel's frame, which starts a pixel inside the rail.
+        let grip = point(px(RAIL_WIDTH - 1. + before as f32 - 4.), px(400.));
+        let mut visual = VisualTestContext::from_window((*window).into(), cx);
+        visual.simulate_mouse_down(grip, MouseButton::Left, Modifiers::none());
+        let dragged = point(grip.x + px(60.), grip.y);
+        visual.simulate_mouse_move(dragged, MouseButton::Left, Modifiers::none());
+        frames(&window, cx);
+        // While it is dragged the panel follows, and nothing is written yet.
+        assert_eq!(width(cx), before);
+        let mut visual = VisualTestContext::from_window((*window).into(), cx);
+        visual.simulate_mouse_up(dragged, MouseButton::Left, Modifiers::none());
+        frames(&window, cx);
+        assert_eq!(width(cx), before + 60.);
+        // The Workloads view has a width of its own, which the hosts' width leaves alone.
+        click(&window, cx, RailItemId::View(SidebarView::Environments));
+        let workloads = window
+            .update(cx, |shell, _, _| shell.prefs.environments_panel_width)
+            .unwrap();
+        let grip = point(px(RAIL_WIDTH - 1. + workloads as f32 - 4.), px(400.));
+        let mut visual = VisualTestContext::from_window((*window).into(), cx);
+        visual.simulate_mouse_down(grip, MouseButton::Left, Modifiers::none());
+        let dragged = point(grip.x - px(40.), grip.y);
+        visual.simulate_mouse_move(dragged, MouseButton::Left, Modifiers::none());
+        visual.simulate_mouse_up(dragged, MouseButton::Left, Modifiers::none());
+        frames(&window, cx);
+        let (hosts, now) = window
+            .update(cx, |shell, _, _| {
+                (
+                    shell.prefs.sidebar_width,
+                    shell.prefs.environments_panel_width,
+                )
+            })
+            .unwrap();
+        assert_eq!((hosts, now), (before + 60., workloads - 40.));
+    }
+
+    #[gpui::test]
+    fn a_view_that_fills_the_window_gives_it_back_on_escape_and_when_it_leaves_the_front(
+        cx: &mut TestAppContext,
+    ) {
+        let fx = Fixture::start(|_| {});
+        let window = rail_window(&fx, cx);
+        let workloads = RailItemId::View(SidebarView::Environments);
+        click(&window, cx, workloads);
+        let fill = |cx: &mut TestAppContext| {
+            window
+                .update(cx, |shell, window, cx| {
+                    shell.set_sidebar_full(true, cx);
+                    // The keyboard is in the panel, as after a click on its button.
+                    let panel = shell.rail.panel_scope(cx);
+                    window.focus(&panel, cx);
+                })
+                .unwrap();
+            frames(&window, cx);
+        };
+        let full = |cx: &mut TestAppContext| {
+            window
+                .update(cx, |shell, _, _| shell.sidebar_full())
+                .unwrap()
+        };
+        fill(cx);
+        assert!(full(cx));
+        cx.simulate_keystrokes(window.into(), "escape");
+        frames(&window, cx);
+        assert!(!full(cx));
+        // Another view in front, or the panel closed: the next view starts beside the panes.
+        fill(cx);
+        click(&window, cx, RailItemId::View(SidebarView::Hosts));
+        assert!(!full(cx));
+        click(&window, cx, workloads);
+        assert!(!full(cx));
+        fill(cx);
+        click(&window, cx, workloads);
+        click(&window, cx, workloads);
+        assert_eq!(sidebar(&window, cx), (SidebarView::Environments, true));
+        assert!(!full(cx));
     }
 
     #[gpui::test]
