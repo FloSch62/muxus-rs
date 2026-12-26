@@ -93,10 +93,19 @@ async fn connects_a_keepass_database_unlocks_it_and_lists_entries_without_passwo
         .unwrap();
     assert_eq!(unlocked.state, PasswordManagerState::Ready);
 
-    let entries = backend
+    let listed = backend
         .password_manager_entries(&source.id, false)
         .await
         .unwrap();
+    // A manager read whole names nothing it left out.
+    assert_eq!(listed.warnings, None);
+    assert!(
+        serde_json::to_value(&listed)
+            .unwrap()
+            .get("warnings")
+            .is_none()
+    );
+    let entries = listed.entries;
     assert_eq!(
         entries
             .iter()
@@ -112,7 +121,8 @@ async fn connects_a_keepass_database_unlocks_it_and_lists_entries_without_passwo
         backend
             .password_manager_entries(&source.id, true)
             .await
-            .unwrap(),
+            .unwrap()
+            .entries,
         entries
     );
 
@@ -350,7 +360,8 @@ async fn lab() -> Lab {
     let entries = backend
         .password_manager_entries(&source.id, false)
         .await
-        .unwrap();
+        .unwrap()
+        .entries;
     let reference = |title: &str| {
         let entry = entries.iter().find(|entry| entry.title == title).unwrap();
         ExternalPasswordRef {
