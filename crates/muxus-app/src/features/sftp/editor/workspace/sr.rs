@@ -7,6 +7,9 @@ use muxus_core::sr_language::{
     SrLanguageId, SrServerState, SrServerStatus, SrVersions,
 };
 use muxus_ui::syntax::{MONARCH_GENERAL_TEXT, MonacoTokens};
+use muxus_ui::widgets::layer::{DIALOG_LAYER, window_layer};
+use muxus_ui::widgets::tooltip::{AnchorBounds, bounds_probe};
+use muxus_ui::widgets::typography::mono;
 use muxus_ui::widgets::{Dialog, DialogWidth, TextField};
 use serde_json::Value;
 
@@ -50,6 +53,8 @@ struct GotoPath {
 #[derive(Default)]
 pub(super) struct SrUi {
     menu: Option<(SrMenu, Point<Pixels>)>,
+    /// Where the item of the status bar was painted: its menus open from its corner.
+    anchor: AnchorBounds,
     /// None while they are read.
     versions: Option<SrVersions>,
     platforms: Option<Vec<String>>,
@@ -458,6 +463,19 @@ impl RemoteEditorWorkspace {
         )
     }
 
+    /// Open the menu of the status bar's SR item: upward from the item's corner.
+    pub fn show_sr_menu(&mut self, cx: &mut Context<Self>) {
+        let position = self
+            .sr_ui
+            .anchor
+            .get()
+            .map(|bounds| bounds.origin)
+            .unwrap_or_default();
+        self.sr_ui.menu = Some((SrMenu::Main, position));
+        self.sr_ui.error = None;
+        cx.notify();
+    }
+
     /// Open Go to path for the SR config in front.
     pub fn open_sr_goto_path(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.sr_open_goto(window, cx);
@@ -484,6 +502,7 @@ impl RemoteEditorWorkspace {
         };
         let mut item = div()
             .id("editor-status-sr")
+            .relative()
             .flex()
             .flex_shrink(1.)
             .min_w_0()
@@ -504,14 +523,11 @@ impl RemoteEditorWorkspace {
         }
         Some(
             item.child(label(summary.text).size(11.).line_height(22.).color(fg))
+                .child(bounds_probe(&self.sr_ui.anchor))
                 .tooltip(Tooltip::text(summary.detail))
                 .on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(|this, event: &muxus_ui::gpui_kit::MouseDownEvent, _, cx| {
-                        this.sr_ui.menu = Some((SrMenu::Main, event.position));
-                        this.sr_ui.error = None;
-                        cx.notify();
-                    }),
+                    cx.listener(|this, _, _, cx| this.show_sr_menu(cx)),
                 )
                 .into_any_element(),
         )
@@ -532,8 +548,8 @@ impl RemoteEditorWorkspace {
         let running = enabled && status == Some(SrServerStatus::Running) && document.is_some();
         let editable = running && !readonly;
         let format = document.as_ref().and_then(|document| document.format);
-        let note = |text: String, color| {
-            div().px(px(16.)).py(px(8.)).child(
+        let note = |text: String, color, top: f32| {
+            div().px(px(16.)).pt(px(top)).pb(px(8.)).child(
                 paragraph(text)
                     .size(14.)
                     .weight(500.)
@@ -550,9 +566,9 @@ impl RemoteEditorWorkspace {
         match kind {
             SrMenu::Main => {
                 paper = paper.min_w(px(280.)).max_w(px(380.));
-                items.push(note(summary.detail, p.text.secondary).into_any_element());
+                items.push(note(summary.detail, p.text.secondary, 8.).into_any_element());
                 if let Some(error) = error {
-                    items.push(note(error, p.error.main).into_any_element());
+                    items.push(note(error, p.error.main, 0.).into_any_element());
                 }
                 if enabled
                     && status == Some(SrServerStatus::Missing)
@@ -690,21 +706,18 @@ impl RemoteEditorWorkspace {
                 );
             }
             SrMenu::Versions => {
-                paper = paper
-                    .min_w(px(220.))
-                    .max_w(px(380.))
-                    .max_h(px(420.))
-                    .overflow_y_scroll();
+                paper = paper.min_w(px(220.)).max_h(px(420.)).overflow_y_scroll();
                 items.push(
                     note(
                         "Writes the release into the first line; releases without models on this computer download when picked."
                             .to_string(),
                         p.text.secondary,
+                        8.,
                     )
                     .into_any_element(),
                 );
                 if let Some(error) = error {
-                    items.push(note(error, p.error.main).into_any_element());
+                    items.push(note(error, p.error.main, 0.).into_any_element());
                 }
                 match &self.sr_ui.versions {
                     None => items.push(waiting("sr-releases-reading", "Reading releases…")),
@@ -765,7 +778,6 @@ impl RemoteEditorWorkspace {
                                     ElementId::NamedInteger("sr-platform".into(), index as u64),
                                     platform.clone(),
                                 )
-                                .dense()
                                 .selected(
                                     current.as_deref() == Some(platform.to_lowercase().as_str()),
                                 )
@@ -923,6 +935,7 @@ impl RemoteEditorWorkspace {
     pub(super) fn render_sr_goto(
         &self,
         theme: &Theme,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let goto = self.sr_ui.goto.as_ref()?;
@@ -962,12 +975,12 @@ impl RemoteEditorWorkspace {
                         row = row.bg(hover);
                     }
                     options = options.child(
-                        row.child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .child(label(entry.path.clone()).size(12.).color(p.text.primary)),
-                        )
+                        row.child(div().flex_1().min_w_0().child(mono(
+                            entry.path.clone(),
+                            12.,
+                            18.,
+                            p.text.primary,
+                        )))
                         .child(
                             div().ml(px(12.)).opacity(0.6).child(
                                 label((entry.line + 1).to_string())
@@ -1037,7 +1050,8 @@ impl RemoteEditorWorkspace {
                     .disabled(typed.trim().is_empty())
                     .on_click(cx.listener(|this, _, window, cx| this.sr_goto(None, window, cx))),
             );
-        Some(dialog.into_any_element())
+        // Over the whole window, as a dialog of MUI is, wherever the editor sits in it.
+        Some(window_layer(window, DIALOG_LAYER, dialog))
     }
 
     // --- the SR Tree --------------------------------------------------------------------------

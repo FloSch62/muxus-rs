@@ -1154,12 +1154,27 @@ impl RemoteEditorWorkspace {
                     Ok(file) => {
                         document.saved_content = file.content.clone();
                         document.mtime_ms = file.mtime_ms;
-                        document.loaded = true;
                         document.dirty = false;
+                        // What the file is indented with is guessed once, when it is first
+                        // read (Monaco's `detectIndentation` of a new model).
+                        let guessed = (!document.loaded)
+                            .then(|| super::indentation::guess_indentation(&file.content, 2, true));
+                        document.loaded = true;
                         document.crlf = file.content.contains("\r\n");
                         let editor = document.editor.clone();
                         let content = file.content;
-                        editor.update(cx, |state, cx| state.set_value(content.clone(), window, cx));
+                        if let Some((insert_spaces, tab_size)) = guessed {
+                            document.tab_size = tab_size;
+                            document.hard_tabs = !insert_spaces;
+                        }
+                        let tab = TabSize {
+                            tab_size: document.tab_size,
+                            hard_tabs: document.hard_tabs,
+                        };
+                        editor.update(cx, |state, cx| {
+                            state.set_value(content.clone(), window, cx);
+                            state.set_tab_size(tab, cx);
+                        });
                         // The language follows the contents (a shebang) once they are here.
                         let language = this.language(&task_path, &content);
                         let grammar = if content.len() > MAX_HIGHLIGHT_BYTES {
@@ -3046,7 +3061,7 @@ impl Render for RemoteEditorWorkspace {
         if let Some(menu) = self.render_sr_menu(&theme, cx) {
             root = root.child(menu);
         }
-        if let Some(dialog) = self.render_sr_goto(&theme, cx) {
+        if let Some(dialog) = self.render_sr_goto(&theme, window, cx) {
             root = root.child(dialog);
         }
         if let Some(dialog) = self.dialogs.render(QUEUE, window, cx) {

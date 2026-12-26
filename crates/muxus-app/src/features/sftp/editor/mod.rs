@@ -9,6 +9,7 @@ pub mod foreign;
 pub mod formatting;
 pub mod general_text;
 pub mod goto_line;
+pub mod indentation;
 pub mod json;
 pub mod language;
 pub mod links;
