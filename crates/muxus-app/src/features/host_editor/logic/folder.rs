@@ -305,7 +305,7 @@ pub fn title(state: &FolderDialogState) -> String {
             ..
         } => format!("Move “{name}”"),
         FolderDialogState::MoveHosts { host_keys, .. } => format!("Move {} hosts", host_keys.len()),
-        FolderDialogState::New { .. } => "New folder".into(),
+        FolderDialogState::New { .. } => "Add folder".into(),
         FolderDialogState::Edit { path } => format!("Edit “{}”", folder_label(path)),
     }
 }
@@ -313,7 +313,7 @@ pub fn title(state: &FolderDialogState) -> String {
 pub fn submit_label(state: &FolderDialogState) -> &'static str {
     match state {
         FolderDialogState::MoveHosts { .. } => "Move",
-        FolderDialogState::New { .. } => "Create",
+        FolderDialogState::New { .. } => "Add",
         FolderDialogState::Edit { .. } => "Save",
     }
 }

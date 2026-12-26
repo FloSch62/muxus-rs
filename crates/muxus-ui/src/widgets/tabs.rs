@@ -40,6 +40,7 @@ pub struct Tab {
     gap: f32,
     vertical: bool,
     fill: bool,
+    fill_auto: bool,
     min_width: f32,
     min_height: Option<f32>,
     padding: (f32, f32, f32),
@@ -59,6 +60,7 @@ impl Tab {
             gap: 8.,
             vertical: false,
             fill: false,
+            fill_auto: false,
             min_width: 90.,
             min_height: None,
             padding: (16., 16., 12.),
@@ -99,6 +101,14 @@ impl Tab {
     /// `variant="fullWidth"`: an equal share of the row.
     pub fn fill(mut self) -> Self {
         self.fill = true;
+        self.min_width = 0.;
+        self
+    }
+
+    /// `variant="fullWidth"` with `flexBasis: 'auto'`: the room its own label needs and a
+    /// share of what is left, so the longest label of the row is not cut short.
+    pub fn fill_auto(mut self) -> Self {
+        self.fill_auto = true;
         self.min_width = 0.;
         self
     }
@@ -168,6 +178,9 @@ impl RenderOnce for Tab {
         }
         if self.fill {
             tab = tab.flex_1().flex_basis(px(0.));
+        }
+        if self.fill_auto {
+            tab = tab.flex_auto();
         }
         if let Some(height) = self.min_height {
             tab = tab.min_h(px(height));

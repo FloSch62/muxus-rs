@@ -1,7 +1,5 @@
 //! gNMI and NETCONF sections (`ManagementHostEditorContent.tsx`).
 
-use std::rc::Rc;
-
 use muxus_core::api::SavedHostKind;
 use muxus_core::management::{GnmiEncoding, GnmiTlsMode};
 use muxus_ui::color::alpha;
@@ -15,10 +13,10 @@ use muxus_ui::widgets::Alert;
 
 use super::HostEditor;
 use super::form::{self, Choice};
+use super::profile_fields::ProfileDraft;
 use super::ssh::{row, stack};
 use crate::features::host_editor::logic::js::digits_only;
 use crate::features::host_editor::widgets::section::intro;
-use crate::features::host_editor::widgets::visuals::host_color_picker;
 use muxus_ui::theme::Theme;
 use muxus_ui::widgets::Button;
 use muxus_ui::widgets::form_field::FormField;
@@ -35,6 +33,31 @@ enum TlsFile {
 }
 
 impl HostEditor {
+    /// `UserNameField`: asked in General, where a new host is filled in, and again in Login.
+    fn management_user_field(&mut self, window: &mut Window, cx: &mut Context<Self>) -> FormField {
+        let gnmi = self.kind == SavedHostKind::Gnmi;
+        let user = form::text_input(
+            self,
+            "mgmt-user",
+            window,
+            cx,
+            self.management.username.clone(),
+            |this, v, cx| {
+                this.management.username = v;
+                this.changed(cx);
+                None
+            },
+        );
+        FormField::input("mgmt-user-field", &user)
+            .label("User name")
+            .placeholder(if gnmi { "admin" } else { "From ssh_config, or your local user" })
+            .helper(if gnmi {
+                "Leave empty to be asked when connecting, or for devices that accept unauthenticated gNMI."
+            } else {
+                "Leave empty to use the User from ssh_config."
+            })
+    }
+
     pub(super) fn management_general(
         &mut self,
         window: &mut Window,
@@ -87,6 +110,8 @@ impl HostEditor {
             }
             None => None,
         };
+        self.focus_new_name(&name, window, cx);
+        let user = self.management_user_field(window, cx);
         let default_port = self.management_kind().default_port();
         let mut col = stack(2.)
             .child(
@@ -115,49 +140,23 @@ impl HostEditor {
                             .width(130.),
                     ),
             );
-        let known = self.data.known_folders();
-        let group = self.management.group.clone();
-        col = col.child(form::folder_field(
-            self,
-            "mgmt-group",
-            "Folder",
-            &group,
-            known,
-            Some("Optional — use / to nest, e.g. Lab/Fabric.".into()),
-            None,
-            false,
+        col = col.child(user).child(para(
+            if gnmi {
+                "gNMI runs over gRPC, usually on port 57400 (SR Linux, Arista EOS) or 9339 (the IANA port). The session opens a workbench to browse, get, set and stream telemetry."
+            } else {
+                "NETCONF runs over SSH on port 830. The session opens a workbench to browse configuration and state, edit the candidate and commit."
+            },
+            body2(),
+            theme.palette.text.secondary,
+        ));
+        let kind = self.kind;
+        col = col.children(self.profile_metadata_fields(
+            ProfileDraft::Management,
+            kind,
+            "Lab/Fabric",
             window,
             cx,
-            |this, group, cx| {
-                this.management.group = group;
-                this.changed(cx);
-            },
         ));
-        let entity = cx.entity().downgrade();
-        col = col
-            .child(host_color_picker(
-                &theme,
-                "mgmt-color",
-                "Color",
-                self.management.color.as_deref(),
-                false,
-                30.,
-                Rc::new(move |color, _, cx| {
-                    let _ = entity.update(cx, |this, cx| {
-                        this.management.color = color;
-                        this.changed(cx);
-                    });
-                }),
-            ))
-            .child(para(
-                if gnmi {
-                    "gNMI runs over gRPC, usually on port 57400 (SR Linux, Arista EOS) or 9339 (the IANA port). The session opens a workbench to browse, get, set and stream telemetry."
-                } else {
-                    "NETCONF runs over SSH on port 830. The session opens a workbench to browse configuration and state, edit the candidate and commit."
-                },
-                body2(),
-                theme.palette.text.secondary,
-            ));
         col.into_any_element()
     }
 
@@ -168,29 +167,8 @@ impl HostEditor {
     ) -> AnyElement {
         let theme = *cx.theme();
         let gnmi = self.kind == SavedHostKind::Gnmi;
-        let user = form::text_input(
-            self,
-            "mgmt-user",
-            window,
-            cx,
-            self.management.username.clone(),
-            |this, v, cx| {
-                this.management.username = v;
-                this.changed(cx);
-                None
-            },
-        );
         stack(2.)
-            .child(
-                FormField::input("mgmt-user-field", &user)
-                    .label("User name")
-                    .placeholder(if gnmi { "admin" } else { "From ssh_config, or your local user" })
-                    .helper(if gnmi {
-                        "Leave empty to be asked when connecting, or for devices that accept unauthenticated gNMI."
-                    } else {
-                        "Leave empty to use the User from ssh_config."
-                    }),
-            )
+            .child(self.management_user_field(window, cx))
             .child(para(
                 if gnmi {
                     "Muxus asks for the password when it connects and sends it with every gNMI call, as gNMI requires. Tick “Remember this password” there to keep it in the encrypted password vault."

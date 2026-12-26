@@ -100,6 +100,27 @@ const DEMO_HOSTS: [DemoHost; 8] = [
     },
 ];
 
+/// `DEMO_ICONS`: host icons, so the sidebar shows a few besides the connection kind's own.
+const DEMO_ICONS: [(&str, &str); 9] = [
+    ("web-01", "debian"),
+    ("web-02", "debian"),
+    ("cache-01", "ubuntu"),
+    ("bastion", "bastion"),
+    ("db-01", "database"),
+    ("db-primary", "database"),
+    ("build-01", "ubuntu"),
+    ("core-switch (console)", "switch"),
+    ("win-build", "windows"),
+];
+
+/// The icon the demo gives a host, by its alias or name.
+fn demo_icon(name: &str) -> Patch<String> {
+    DEMO_ICONS
+        .iter()
+        .find(|(host, _)| *host == name)
+        .map_or(Patch::Keep, |(_, icon)| Patch::Set((*icon).to_owned()))
+}
+
 const SHOWCASE_LINES: [&str; 8] = [
     "    HostName db-primary.prod.internal",
     "    User postgres",
@@ -221,7 +242,13 @@ pub async fn seed(backend: &Backend) -> Result<(), String> {
     let err = |e: muxus_session::ApiError| e.message;
     for host in &DEMO_HOSTS {
         backend
-            .patch_ssh_host_metadata(host.alias, group_patch(host.folder, host.color, None))
+            .patch_ssh_host_metadata(
+                host.alias,
+                OpenSshMetadataPatch {
+                    icon: demo_icon(host.alias),
+                    ..group_patch(host.folder, host.color, None)
+                },
+            )
             .await
             .map_err(err)?;
     }
@@ -231,6 +258,7 @@ pub async fn seed(backend: &Backend) -> Result<(), String> {
             OpenSshMetadataPatch {
                 group: Patch::Set("Production/Data".into()),
                 display_name: Patch::Set("db-primary (eu-central)".into()),
+                icon: demo_icon("db-primary"),
                 ..OpenSshMetadataPatch::default()
             },
         )
@@ -315,6 +343,7 @@ pub async fn seed(backend: &Backend) -> Result<(), String> {
             color: color
                 .map(|c| Patch::Set(c.to_owned()))
                 .unwrap_or(Patch::Keep),
+            icon: demo_icon(name),
             ..OpenSshMetadataPatch::default()
         };
         backend

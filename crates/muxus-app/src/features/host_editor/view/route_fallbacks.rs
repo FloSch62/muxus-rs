@@ -19,7 +19,7 @@ use muxus_ui::widgets::{Button, IconButton};
 use super::form::{self, AutocompleteHandlers, Suggestion};
 use super::ssh::{caption_block, row, stack};
 use super::ssh_access::SshForm;
-use crate::features::host_editor::logic::draft::{HostDraft, Storage, draft_aliases};
+use crate::features::host_editor::logic::draft::{HostDraft, Storage, draft_aliases, typed_hops};
 use crate::hosts::saved::jump_hop_label;
 use crate::hosts::system_openssh::alias_uses_system_open_ssh;
 use crate::model::SavedHostProfile;
@@ -55,11 +55,7 @@ fn route_key(route: &[String]) -> String {
 /// Parse a typed route; `None` when it is empty, has a space in a hop, repeats a route already
 /// listed, or there is no room for another.
 fn parse_route(draft: &HostDraft, value: &str) -> Option<Vec<String>> {
-    let route: Vec<String> = value
-        .split(',')
-        .map(|hop| js_trim(hop).to_owned())
-        .filter(|hop| !hop.is_empty())
-        .collect();
+    let route = typed_hops(value);
     let taken = std::iter::once(&draft.proxy_jump)
         .chain(draft.proxy_jump_fallbacks.iter())
         .any(|existing| route_key(existing) == route_key(&route));
@@ -75,8 +71,9 @@ fn add_route<V: SshForm>(view: &mut V, value: String, window: &mut Window, cx: &
     let Some(route) = parse_route(view.ssh_draft(), &value) else {
         return;
     };
-    view.ssh_draft_mut().proxy_jump_fallbacks.push(route);
-    view.pending().fallback.clear();
+    let draft = view.ssh_draft_mut();
+    draft.proxy_jump_fallbacks.push(route);
+    draft.pending_fallback.clear();
     view.pending().adding_fallback = false;
     view.inputs().set("add-fallback-route", "", window, cx);
     view.ssh_changed(cx);
@@ -203,7 +200,8 @@ pub fn fallback_routes<V: SshForm>(
     if count >= MAX_JUMP_FALLBACKS || draft.system_open_ssh {
         return col.into_any_element();
     }
-    if !view.pending().adding_fallback {
+    // The field is open once asked for, and for text a draft came with.
+    if !view.pending().adding_fallback && draft.pending_fallback.is_empty() {
         let start = entity.clone();
         return col
             .child(
@@ -258,7 +256,7 @@ pub fn fallback_routes<V: SshForm>(
             Suggestion::new(hop.clone(), hop_name(&hop)).disabled(unavailable)
         })
         .collect();
-    let pending = view.pending().fallback.clone();
+    let pending = draft.pending_fallback.clone();
     let add = entity.clone();
     col.child(
         row(1.)
@@ -276,15 +274,15 @@ pub fn fallback_routes<V: SshForm>(
                 },
                 AutocompleteHandlers {
                     on_input: Rc::new(|this: &mut V, v, cx| {
-                        this.pending().fallback = v;
-                        cx.notify();
+                        this.ssh_draft_mut().pending_fallback = v;
+                        this.ssh_changed(cx);
                         None
                     }),
                     on_pick: Rc::new(|this: &mut V, hop, window, cx| {
                         add_route(this, hop, window, cx)
                     }),
                     on_enter: Some(Rc::new(|this: &mut V, window, cx| {
-                        let pending = this.pending().fallback.clone();
+                        let pending = this.ssh_draft().pending_fallback.clone();
                         add_route(this, pending, window, cx);
                     })),
                 },
@@ -298,7 +296,7 @@ pub fn fallback_routes<V: SshForm>(
                         .disabled(js_trim(&pending).is_empty())
                         .on_click(move |_, window, cx| {
                             let _ = add.update(cx, |this, cx| {
-                                let pending = this.pending().fallback.clone();
+                                let pending = this.ssh_draft().pending_fallback.clone();
                                 add_route(this, pending, window, cx);
                             });
                         }),

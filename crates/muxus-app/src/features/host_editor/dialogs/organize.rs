@@ -1,5 +1,5 @@
-//! "Organize host" (`HostOrganizationDialog.tsx`): display name, folder and
-//! color, without touching the connection.
+//! "Organize host" (`HostOrganizationDialog.tsx`): display name, folder, color
+//! and icon, without touching the connection.
 
 use std::rc::Rc;
 
@@ -10,13 +10,14 @@ use muxus_ui::gpui_kit::{
     App, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, InteractiveElement,
     IntoElement, KeyDownEvent, ParentElement, Render, SharedString, Styled, Task, Window, div, px,
 };
-use muxus_ui::icon::icon;
+use muxus_ui::host_icon::host_icon;
 use muxus_ui::theme::{ActiveTheme, Status};
 use muxus_ui::widgets::dialog::modal;
 
 use crate::features::host_editor::logic::native_draft::{group_patch, optional_patch, text_patch};
 use crate::features::host_editor::services::{self, EditorData};
 use crate::features::host_editor::view::form::{self, Form};
+use crate::features::host_editor::view::icon_picker::host_icon_picker;
 use crate::features::host_editor::widgets::inputs::{InputCache, Menus};
 use crate::features::host_editor::widgets::shell::{DIALOG_XS, form_dialog_frame};
 use crate::features::host_editor::widgets::visuals::host_color_picker;
@@ -43,6 +44,7 @@ pub struct OrganizeDialog {
     display_name: String,
     group: String,
     color: Option<String>,
+    icon: Option<String>,
     data: EditorData,
     busy: bool,
     inputs: InputCache,
@@ -67,6 +69,10 @@ impl Form for OrganizeDialog {
     fn menus(&mut self) -> &mut Menus {
         &mut self.menus
     }
+
+    fn refocus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus, cx);
+    }
 }
 
 /// Open "Organize & color…" for a host.
@@ -87,6 +93,7 @@ pub fn open_organize(
                 .unwrap_or_default(),
             group: metadata.and_then(|m| m.group.clone()).unwrap_or_default(),
             color: metadata.and_then(|m| m.color.clone()),
+            icon: metadata.and_then(|m| m.icon.clone()),
             host,
             data: EditorData::default(),
             busy: false,
@@ -124,6 +131,7 @@ impl OrganizeDialog {
             display_name: text_patch(&self.display_name),
             group: group_patch(&self.group),
             color: optional_patch(&self.color),
+            icon: optional_patch(&self.icon),
             ..OpenSshMetadataPatch::default()
         };
         let backend = self.backend.clone();
@@ -217,6 +225,23 @@ impl Render for OrganizeDialog {
                 });
             }),
         );
+        let default_icon = host_kind_icon_name(self.host.kind());
+        let (chosen, color) = (self.icon.clone(), self.color.clone());
+        let icon_picker = host_icon_picker(
+            self,
+            "organize-icon",
+            "Icon",
+            chosen.as_deref(),
+            default_icon,
+            color.as_deref(),
+            false,
+            window,
+            cx,
+            |this, icon, cx| {
+                this.icon = icon;
+                cx.notify();
+            },
+        );
         let name = if self.display_name.trim().is_empty() {
             fallback.clone()
         } else {
@@ -244,8 +269,9 @@ impl Render for OrganizeDialog {
             .rounded(px(theme.radius * 1.5))
             .bg(p.sidebar)
             .when_accent(accent, theme.radius * 1.5)
-            .child(icon(
-                host_kind_icon_name(self.host.kind()),
+            .child(host_icon(
+                self.icon.as_deref(),
+                default_icon,
                 muxus_ui::icon::MEDIUM,
                 accent.unwrap_or(p.text.secondary),
             ))
@@ -261,7 +287,7 @@ impl Render for OrganizeDialog {
             .flex()
             .flex_col()
             .child(div().mb(Theme::spacing(2.5)).child(para(
-                "Display name, folder, and color are local to Muxus. Connection settings stay unchanged.",
+                "Display name, folder, color and icon are local to Muxus. Connection settings stay unchanged.",
                 body2(),
                 p.text.secondary,
             )))
@@ -278,6 +304,7 @@ impl Render for OrganizeDialog {
                     )
                     .child(folder)
                     .child(picker)
+                    .child(icon_picker)
                     .child(preview),
             );
         let entity = cx.entity().downgrade();
