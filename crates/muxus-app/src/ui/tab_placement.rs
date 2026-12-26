@@ -248,9 +248,6 @@ impl AppShell {
         let Some(workspaces) = self.workspaces.clone() else {
             return;
         };
-        let Some(split) = split_to_save(&self.tabs, tab_id) else {
-            return;
-        };
         let (taken, suggested) = {
             let state = workspaces.read(cx).state();
             (
@@ -261,6 +258,22 @@ impl AppShell {
                     .collect(),
                 next_workspace_name(&state.workspaces),
             )
+        };
+        self.show_save_split(tab_id, taken, suggested, window, cx);
+    }
+
+    /// The question itself, given the names the workspaces have and the one to suggest.
+    /// Nothing is asked for a tab that is in no split.
+    fn show_save_split(
+        &mut self,
+        tab_id: &str,
+        taken: Vec<String>,
+        suggested: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(split) = split_to_save(&self.tabs, tab_id) else {
+            return;
         };
         let tab_id = tab_id.to_owned();
         let dialog = cx.new(|cx| SaveSplitDialog::new(tab_id, split, taken, suggested, window, cx));
@@ -301,4 +314,21 @@ impl AppShell {
         })
         .detach();
     }
+}
+
+/// `MUXUS_SCENE=save-split`: the question about the split of the tab in focus, as it opens in
+/// a window whose one workspace is saved. A scene has no workspaces of its own to read.
+pub(crate) fn scene_save_split(shell: &mut AppShell, cx: &mut Context<AppShell>) {
+    let (Some(tab_id), Some(window)) = (shell.tabs.active_id.clone(), cx.active_window()) else {
+        return;
+    };
+    let this = cx.weak_entity();
+    cx.defer(move |cx| {
+        let _ = window.update(cx, |_, window, cx| {
+            let _ = this.update(cx, |shell, cx| {
+                let taken = vec![shell.workspace_name.clone()];
+                shell.show_save_split(&tab_id, taken, "Workspace 2".to_owned(), window, cx);
+            });
+        });
+    });
 }

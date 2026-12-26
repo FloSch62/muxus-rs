@@ -16,6 +16,8 @@
 //! - `panes`: a strip on every pane (`groupTabs` off): web-01 split right (`tailaccess`) and
 //!   down (`ll`).
 //! - `tab-menu`: web-01 with its tab's menu open (the picture hovers **Send special key**).
+//! - `save-split`: web-01 split to the right, and the question that asks what the split is
+//!   called as a workspace of its own.
 //! - `host-key`: build-01 asking whether to trust its key.
 //! - `auth-prompt`: the bastion asking for its one-time code.
 //!
@@ -206,6 +208,20 @@ pub fn open_scene(shell: &mut AppShell, scene: &str, cx: &mut Context<AppShell>)
             reference_window(shell);
             open_demo_host(shell, "web-01", cx);
             vec![Step::Prompt, Step::Wait(700), Step::Do(open_tab_menu)]
+        }
+        // The question before a split is saved as a workspace (`saveSplit` of
+        // `TabPlacement.tsx`), over web-01 split to the right.
+        "save-split" => {
+            reference_window(shell);
+            open_demo_host(shell, "web-01", cx);
+            vec![
+                Step::Prompt,
+                Step::Wait(500),
+                Step::Split(PaneDirection::Right),
+                Step::Prompt,
+                Step::Wait(700),
+                Step::Do(crate::ui::tab_placement::scene_save_split),
+            ]
         }
         // The host asks before its shell starts (`DemoSource::for_scene`): the question comes
         // over the session and opens the dialog as a real one does.
