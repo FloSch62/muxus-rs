@@ -9,6 +9,7 @@
 //!
 //! One module's tests: `cargo test -p muxus-app --test it ui_editor::`.
 
+mod desktop_windows;
 mod host_monitor;
 mod host_stats_pane;
 mod support;
