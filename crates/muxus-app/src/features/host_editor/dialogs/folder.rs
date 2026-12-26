@@ -263,6 +263,9 @@ impl Render for FolderDialog {
         let mut fields = div().flex().flex_col().gap(Theme::spacing(2.25));
 
         if !moving {
+            // A new folder is named first.
+            let focus_name = matches!(self.state, FolderDialogState::New { .. })
+                && self.inputs.existing("folder-name").is_none();
             let name = form::text_input(
                 self,
                 "folder-name",
@@ -275,6 +278,9 @@ impl Render for FolderDialog {
                     None
                 },
             );
+            if focus_name {
+                name.update(cx, |state, cx| state.focus(window, cx));
+            }
             fields = fields.child(
                 FormField::input("folder-name-field", &name)
                     .label("Folder name")
