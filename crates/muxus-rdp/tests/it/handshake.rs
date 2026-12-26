@@ -2,7 +2,7 @@
 //! certificate prompt and the failures the user sees. Port of the RDCleanPath cases in
 //! `tests/unit/server/desktop-socket.test.ts`, which tested the same steps in the proxy.
 
-mod common;
+use crate::common;
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;

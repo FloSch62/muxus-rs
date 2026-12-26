@@ -1,7 +1,7 @@
 //! A whole session against IronRDP's own server, in process: logon (TLS and NLA), the picture,
 //! keyboard and mouse input as the server receives it, display-control resizes and shutdown.
 
-mod common;
+use crate::common;
 
 use std::num::{NonZeroU16, NonZeroUsize};
 use std::sync::{Arc, Mutex};
