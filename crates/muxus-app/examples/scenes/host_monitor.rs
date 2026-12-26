@@ -9,7 +9,8 @@
 //! `MUXUS_THEME=dark` for the dark variant. `MUXUS_SCENE` picks what is shown:
 //! `default` (the reference: four connected hosts), `notes` (rows that have no numbers,
 //! and why), `wide` (every column, so the numbers scroll sideways), `empty` (no host
-//! connected).
+//! connected), `stats` (the statistics pane of one host, as it stands beside a
+//! terminal).
 
 use std::collections::HashMap;
 
@@ -17,19 +18,22 @@ use crate::support::scene;
 
 use muxus_app::features::host_monitor::columns::MONITOR_COLUMNS;
 use muxus_app::features::host_monitor::keep::{KeptHostState, KeptHostStatus};
+use muxus_app::features::host_monitor::stats_pane::{
+    HostStatsPane, HostStatsReadings, HostStatsSource,
+};
 use muxus_app::features::host_monitor::view::{
     HostMonitorView, MonitorCatalog, MonitorInput, MonitorPrefs,
 };
 use muxus_core::api::{
-    CpuTime, DiskIoStats, DiskStats, HostGpuSample, HostStatsSample, MemoryStats, NetworkStats,
-    OpenSshMetadataPatch,
+    CpuTime, DiskIoStats, DiskStats, HostGpuSample, HostStatsResponse, HostStatsSample,
+    MemoryStats, NetworkStats, OpenSshMetadataPatch,
 };
 use muxus_core::host_monitor::{
     HostMonitorServerMessage, MonitoredHost, MonitoredHostKind, MonitoredHostState,
 };
 use muxus_core::js::Patch;
 use muxus_ui::gpui_kit::{
-    AppContext, Context, Entity, IntoElement, ParentElement, Render, Styled, Window, div, px,
+    AnyView, AppContext, Context, IntoElement, ParentElement, Render, Styled, Window, div, px,
 };
 use muxus_ui::theme::{ActiveTheme, sheet};
 
@@ -252,25 +256,33 @@ fn messages(scene: &str) -> Vec<HostMonitorServerMessage> {
 /// The monitor where the reference has it: in the pane under the tab strip, on the
 /// window's canvas.
 struct Pane {
-    view: Entity<HostMonitorView>,
+    view: AnyView,
+    /// The pane's width with its hairlines.
+    width: f32,
+    /// Drawn on the sheet of a tool beside a terminal.
+    sheet: bool,
 }
 
 impl Render for Pane {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = cx.theme().palette;
-        div().size_full().bg(p.sidebar).child(
-            div()
-                .absolute()
-                .left(px(47.))
-                .top(px(96.))
-                .w(px(1367.))
-                .h(px(752.))
-                .border_1()
-                .border_color(p.sidebar_edge)
-                .rounded(px(sheet::RADIUS))
-                .overflow_hidden()
-                .child(self.view.clone()),
-        )
+        let mut pane = div()
+            .absolute()
+            .left(px(47.))
+            .top(px(96.))
+            .w(px(self.width))
+            .h(px(752.))
+            .border_1()
+            .border_color(p.sidebar_edge)
+            .rounded(px(sheet::RADIUS))
+            .overflow_hidden();
+        if self.sheet {
+            pane = pane.bg(p.sidebar_sheet);
+        }
+        div()
+            .size_full()
+            .bg(p.sidebar)
+            .child(pane.child(self.view.clone()))
     }
 }
 
@@ -304,6 +316,27 @@ pub fn main() {
             muxus_ui::init(scene::mode(), cx);
             let backend = backend.clone();
             scene::open(cx, move |window, cx| {
+                if scene == "stats" {
+                    let pane = cx.new(|cx| {
+                        let mut readings = HostStatsReadings::default();
+                        for seconds in [0., BETWEEN] {
+                            let answer = HostStatsResponse::Ok {
+                                sampled_at: 0,
+                                sample: sample(&REMOTE[0], seconds),
+                            };
+                            readings.store(Ok(answer), true);
+                        }
+                        let mut pane = HostStatsPane::new(backend);
+                        pane.show(HostStatsSource::Ssh("conn-0".into()), readings, cx);
+                        pane
+                    });
+                    let pane = Pane {
+                        view: pane.into(),
+                        width: 422.,
+                        sheet: true,
+                    };
+                    return cx.new(|_| pane).into();
+                }
                 let mut prefs = MonitorPrefs::default();
                 let mut kept = HashMap::new();
                 match scene.as_str() {
@@ -358,7 +391,12 @@ pub fn main() {
                     view.set_live(true, cx);
                     view
                 });
-                cx.new(|_| Pane { view }).into()
+                let pane = Pane {
+                    view: view.into(),
+                    width: 1367.,
+                    sheet: false,
+                };
+                cx.new(|_| pane).into()
             });
         });
     drop(runtime);
