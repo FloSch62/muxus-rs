@@ -70,7 +70,8 @@ async fn uploading_40_small_files() {
         &fx.conn_id,
         "/srv/in",
         &payload,
-        &CancelSignal::new(),
+        &job(&CancelSignal::new()),
+        None,
         &mut |_| {},
         &deps,
     )

@@ -14,6 +14,7 @@ pub mod local;
 pub mod paths;
 pub mod progress;
 pub mod service;
+pub mod transfer_queue;
 pub mod types;
 pub mod upload;
 

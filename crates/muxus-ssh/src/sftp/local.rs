@@ -249,7 +249,7 @@ impl std::fmt::Debug for LocalFiles {
 impl LocalFiles {
     /// The files of this computer, from the home folder of who runs the app.
     pub fn new(home: PathBuf) -> Self {
-        Self::with(cfg!(windows), home, || Vec::new())
+        Self::with(cfg!(windows), home, Vec::new)
     }
 
     /// `windows` says how paths are written; `distributions` lists the WSL distributions.

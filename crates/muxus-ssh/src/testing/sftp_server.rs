@@ -84,6 +84,7 @@ pub struct SftpServerState {
     writes: Mutex<Vec<WriteRecord>>,
     reads: Mutex<Vec<WriteRecord>>,
     closes: Mutex<Vec<String>>,
+    open: std::sync::atomic::AtomicIsize,
 }
 
 impl SftpServerState {
@@ -100,6 +101,11 @@ impl SftpServerState {
     /// Every read request that was answered with data: the path, the offset and the bytes.
     pub fn reads(&self) -> Vec<WriteRecord> {
         self.reads.lock().unwrap().clone()
+    }
+
+    /// How many files and folders are open now, over every session.
+    pub fn open_handles(&self) -> isize {
+        self.open.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// The remote path of every file handle closed so far, in order.
@@ -347,6 +353,9 @@ impl LocalFs {
         bytes.extend_from_slice(&self.next_handle.to_be_bytes());
         let id = SftpHandle::from(bytes);
         self.handles.insert(id.clone(), handle);
+        self.state
+            .open
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         id
     }
 
@@ -472,7 +481,13 @@ impl russh_sftp::server::Handler for LocalFs {
     }
 
     async fn close(&mut self, id: u32, handle: SftpHandle) -> Result<Status, Self::Error> {
-        match self.handles.remove(&handle) {
+        let closed = self.handles.remove(&handle);
+        if closed.is_some() {
+            self.state
+                .open
+                .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        match closed {
             Some(OpenHandle::File { path, .. }) => {
                 self.state.closes.lock().unwrap().push(path);
                 Ok(ok(id))

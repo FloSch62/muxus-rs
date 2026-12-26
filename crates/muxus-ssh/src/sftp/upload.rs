@@ -5,14 +5,20 @@
 use std::collections::HashSet;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::UNIX_EPOCH;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use super::progress::{ByteProgress, CancelSignal, UploadStep};
+use super::progress::{CancelSignal, UploadStep};
 use super::service::{
     SFTP_DESTINATION_EXISTS, SFTP_UPLOAD_MISMATCH, SftpService, UploadOptions, UploadSource,
+};
+use super::transfer_queue::{
+    Job, JobError, MeterProgress, TRANSFER_CANCELLED, TransferMeter, all_beside, each_in_turn,
+    goes_beside_others, no_answer, paths_like_earlier_ones,
 };
 use crate::Problem;
 use crate::connection::io::BoxFuture;
@@ -285,14 +291,18 @@ fn check(cancel: &CancelSignal) -> Result<(), UploadError> {
     }
 }
 
-/// Uploads a drop into `directory` on the connection: folders first, shallowest first, then each
-/// file. A file that already exists is replaced only once the user confirms; a declined one is
-/// skipped. Progress ends in a `complete` state.
+/// Uploads a drop into `directory` on the connection: folders first, shallowest first, then the
+/// files, small ones a few at a time. A file that already exists is replaced only once the user
+/// confirms; a declined one is skipped. Progress ends in a `complete` state.
+///
+/// `place` says where the files arrive, for the question before one is replaced; without it
+/// that is "the remote host".
 pub async fn upload_to_remote(
     conn_id: &str,
     directory: &str,
     payload: &DropPayload,
-    cancel: &CancelSignal,
+    job: &Job,
+    place: Option<&str>,
     on_progress: &mut (dyn FnMut(&UploadProgress) + Send),
     deps: &dyn UploadDeps,
 ) -> Result<UploadResult, UploadError> {
@@ -314,178 +324,247 @@ pub async fn upload_to_remote(
     directories.sort_by_key(|dir| dir.split('/').count());
     let total_bytes: u64 = payload.files.iter().map(|file| file.size).sum();
     let total_or_none = (total_bytes > 0).then_some(total_bytes);
-    let mut completed_bytes = 0u64;
-    let mut uploaded = 0usize;
-    let mut file_index = 0usize;
-    let mut last = UploadProgress {
-        name: directories
-            .first()
-            .cloned()
-            .or_else(|| payload.files.first().map(|file| file.relative_path.clone()))
-            .unwrap_or_else(|| "Preparing upload".into()),
-        loaded: 0,
-        total: total_or_none,
-        bytes_per_second: 0.0,
-        phase: TransferPhase::Preparing,
-        file_index: 0,
-        file_count,
+    let reporter = Reporter {
+        shown: Mutex::new((
+            UploadProgress {
+                name: directories
+                    .first()
+                    .cloned()
+                    .or_else(|| payload.files.first().map(|file| file.relative_path.clone()))
+                    .unwrap_or_else(|| "Preparing upload".into()),
+                loaded: 0,
+                total: total_or_none,
+                bytes_per_second: 0.0,
+                phase: TransferPhase::Preparing,
+                file_index: 0,
+                file_count,
+            },
+            on_progress,
+        )),
     };
-    on_progress(&last);
+    reporter.report(|_| {});
+    let cancel = job.cancel.clone().unwrap_or_default();
+    let (cancel, reporter) = (&cancel, &reporter);
 
-    for relative in &directories {
-        check(cancel)?;
-        last.name = relative.clone();
-        last.loaded = completed_bytes;
-        last.bytes_per_second = 0.0;
-        last.phase = TransferPhase::Preparing;
-        on_progress(&last);
-        deps.mkdir(conn_id, &join_remote_path(directory, relative))
-            .await?;
-    }
-    for item in &payload.files {
-        // A cancel while the replace question was open must stop the next request too.
-        check(cancel)?;
-        file_index += 1;
-        let fallback = item.file_name();
-        let relative = clean_relative_path(if item.relative_path.is_empty() {
-            &fallback
-        } else {
-            &item.relative_path
+    each_in_turn(
+        &directories,
+        |relative, _| async move {
+            reporter.report(|last| {
+                last.name = relative.clone();
+                last.loaded = 0;
+                last.bytes_per_second = 0.0;
+                last.phase = TransferPhase::Preparing;
+            });
+            let path = join_remote_path(directory, relative);
+            tokio::select! {
+                made = deps.mkdir(conn_id, &path) => made,
+                () = cancel.cancelled() => Err(UploadError::Cancelled),
+            }
+        },
+        job,
+        all_beside,
+        no_answer,
+    )
+    .await?;
+
+    let meter = TransferMeter::new(total_bytes, |progress: MeterProgress| {
+        reporter.report(|last| {
+            last.name = progress.name;
+            last.loaded = progress.loaded;
+            last.total = progress.total;
+            last.bytes_per_second = progress.bytes_per_second;
+            last.phase = progress.phase;
+            last.file_index = progress.file_index;
         });
-        // What identifies the file lets the server continue an upload of it that a lost
-        // connection cut short.
-        let source = tokio::select! {
-            source = deps.source(item) => source?,
-            () = cancel.cancelled() => return Err(UploadError::Cancelled),
-        };
-        // A cancel while the file was read for its fingerprint must stop the request too.
-        check(cancel)?;
-        let send = FileSend {
-            deps,
-            conn_id,
-            destination: join_remote_path(directory, &relative),
-            relative: &relative,
-            item,
-            source,
-            cancel,
-            completed_bytes,
-            total_bytes,
-            file_index,
-        };
-        match send.run(false, &mut last, on_progress).await {
-            Ok(()) => uploaded += 1,
-            Err(error) if !is_conflict(&error, SFTP_DESTINATION_EXISTS) => return Err(error),
-            Err(_) => {
+    });
+    let alike = paths_like_earlier_ones(
+        payload
+            .files
+            .iter()
+            .map(relative_path)
+            .collect::<Vec<_>>()
+            .iter()
+            .map(String::as_str),
+    );
+    let uploaded = AtomicUsize::new(0);
+    let sender = FileSender {
+        deps,
+        conn_id,
+        directory,
+        cancel,
+        meter: &meter,
+        uploaded: &uploaded,
+    };
+    let sender = &sender;
+    each_in_turn(
+        &payload.files,
+        |item, index| sender.send(item, index, false),
+        job,
+        |item| goes_beside_others(Some(item.size)) && !alike.contains(&relative_path(item)),
+        |item, index, error| {
+            let taken = is_conflict(error, SFTP_DESTINATION_EXISTS);
+            async move {
+                if !taken {
+                    return Ok(false);
+                }
                 let replace = deps
                     .confirm(ConfirmRequest {
                         title: "Replace the existing file?".into(),
-                        description: format!("{relative} already exists on the remote host."),
+                        description: format!(
+                            "{} already exists on {}.",
+                            relative_path(item),
+                            place.unwrap_or("the remote host")
+                        ),
                         confirm_label: "Replace".into(),
                         destructive: true,
                     })
                     .await;
                 if replace {
+                    // A cancel while the question was open must stop the next request too.
                     check(cancel)?;
-                    send.run(true, &mut last, on_progress).await?;
-                    uploaded += 1;
+                    sender.send(item, index, true).await?;
+                } else {
+                    sender.meter.add_completed(item.size);
                 }
+                Ok(true)
             }
-        }
-        completed_bytes += item.size;
-    }
+        },
+    )
+    .await?;
+    drop(meter);
 
-    last.name = payload
-        .files
-        .last()
-        .map(|file| file.relative_path.clone())
-        .or_else(|| directories.last().cloned())
-        .unwrap_or_else(|| "Upload".into());
-    last.loaded = total_bytes;
-    last.total = total_or_none;
-    last.bytes_per_second = 0.0;
-    last.phase = TransferPhase::Complete;
-    last.file_index = file_count;
-    on_progress(&last);
+    reporter.report(|last| {
+        last.name = payload
+            .files
+            .last()
+            .map(|file| file.relative_path.clone())
+            .or_else(|| directories.last().cloned())
+            .unwrap_or_else(|| "Upload".into());
+        last.loaded = total_bytes;
+        last.total = total_or_none;
+        last.bytes_per_second = 0.0;
+        last.phase = TransferPhase::Complete;
+        last.file_index = file_count;
+    });
     Ok(UploadResult {
-        uploaded,
+        uploaded: uploaded.load(Ordering::SeqCst),
         directories: directories.len(),
     })
 }
 
-/// One file's upload request, reporting into the drop's progress.
-struct FileSend<'a> {
-    deps: &'a dyn UploadDeps,
-    conn_id: &'a str,
-    destination: String,
-    relative: &'a str,
-    item: &'a DroppedFile,
-    source: Option<UploadSource>,
-    cancel: &'a CancelSignal,
-    completed_bytes: u64,
-    total_bytes: u64,
-    file_index: usize,
+/// The path of a dropped file below the upload directory.
+fn relative_path(item: &DroppedFile) -> String {
+    if item.relative_path.is_empty() {
+        clean_relative_path(&item.file_name())
+    } else {
+        clean_relative_path(&item.relative_path)
+    }
 }
 
-impl FileSend<'_> {
-    /// Sends the file. What the server kept of an interrupted upload may not be this file's;
-    /// then it goes whole, as a new upload.
-    async fn run(
+type OnProgress<'p> = &'p mut (dyn FnMut(&UploadProgress) + Send);
+
+/// The drop's one progress state, which the files going at once all report into.
+struct Reporter<'p> {
+    shown: Mutex<(UploadProgress, OnProgress<'p>)>,
+}
+
+impl Reporter<'_> {
+    fn report(&self, patch: impl FnOnce(&mut UploadProgress)) {
+        let mut shown = self.shown.lock().unwrap_or_else(|e| e.into_inner());
+        let (last, on_progress) = &mut *shown;
+        patch(last);
+        on_progress(last);
+    }
+}
+
+/// Sends the files of a drop, each reporting into the drop's progress.
+struct FileSender<'a, 'r> {
+    deps: &'a dyn UploadDeps,
+    conn_id: &'a str,
+    directory: &'a str,
+    cancel: &'a CancelSignal,
+    meter: &'a TransferMeter<'r>,
+    uploaded: &'a AtomicUsize,
+}
+
+impl FileSender<'_, '_> {
+    async fn send(
         &self,
+        item: &DroppedFile,
+        index: usize,
         overwrite: bool,
-        last: &mut UploadProgress,
-        on_progress: &mut (dyn FnMut(&UploadProgress) + Send),
     ) -> Result<(), UploadError> {
-        match self
-            .request(overwrite, self.source.as_ref(), last, on_progress)
-            .await
-        {
-            Err(error) if is_conflict(&error, SFTP_UPLOAD_MISMATCH) => {
-                check(self.cancel)?;
-                self.request(overwrite, None, last, on_progress).await
+        let relative = relative_path(item);
+        let destination = join_remote_path(self.directory, &relative);
+        // What identifies the file lets the server continue an upload of it that a lost
+        // connection cut short.
+        let source = tokio::select! {
+            source = self.deps.source(item) => source?,
+            () = self.cancel.cancelled() => return Err(UploadError::Cancelled),
+        };
+        // A cancel while the file was read for its fingerprint must stop the request too.
+        check(self.cancel)?;
+        let progress = self.meter.start(&relative, index + 1, Some(item.size));
+        let request = async |source: Option<&UploadSource>| {
+            let mut on_step = |step: UploadStep| match step {
+                UploadStep::Progress(bytes) => progress.progress(bytes),
+                UploadStep::Finalizing => progress.finalizing(item.size),
+            };
+            self.deps
+                .upload(
+                    self.conn_id,
+                    &destination,
+                    overwrite,
+                    source,
+                    item,
+                    self.cancel,
+                    &mut on_step,
+                )
+                .await
+        };
+        // What the server kept of an interrupted upload may not be this file's; then it goes
+        // whole, as a new upload.
+        let sent = match request(source.as_ref()).await {
+            Err(error) if is_conflict(&error, SFTP_UPLOAD_MISMATCH) => match check(self.cancel) {
+                Ok(()) => request(None).await,
+                Err(cancelled) => Err(cancelled),
+            },
+            sent => sent,
+        };
+        match sent {
+            Ok(()) => {
+                progress.end(item.size);
+                self.uploaded.fetch_add(1, Ordering::SeqCst);
+                Ok(())
             }
-            result => result,
+            Err(error) => {
+                progress.end(0);
+                Err(error)
+            }
         }
     }
+}
 
-    async fn request(
-        &self,
-        overwrite: bool,
-        source: Option<&UploadSource>,
-        last: &mut UploadProgress,
-        on_progress: &mut (dyn FnMut(&UploadProgress) + Send),
-    ) -> Result<(), UploadError> {
-        let mut on_step = |step: UploadStep| {
-            match step {
-                UploadStep::Progress(ByteProgress {
-                    loaded,
-                    bytes_per_second,
-                    ..
-                }) => {
-                    last.name = self.relative.to_string();
-                    last.loaded = self.completed_bytes + loaded;
-                    last.total = Some(self.total_bytes);
-                    last.bytes_per_second = bytes_per_second;
-                    last.phase = TransferPhase::Transferring;
-                    last.file_index = self.file_index;
-                }
-                UploadStep::Finalizing => {
-                    last.loaded = self.completed_bytes + self.item.size;
-                    last.phase = TransferPhase::Finalizing;
-                }
-            }
-            on_progress(last);
-        };
-        self.deps
-            .upload(
-                self.conn_id,
-                &self.destination,
-                overwrite,
-                source,
-                self.item,
-                self.cancel,
-                &mut on_step,
-            )
-            .await
+impl JobError for UploadError {
+    fn cancelled() -> Self {
+        Self::Cancelled
+    }
+
+    fn worth_another_try(&self) -> bool {
+        match self {
+            Self::Cancelled => false,
+            Self::Failed(problem) => problem.worth_another_try(),
+        }
+    }
+}
+
+impl JobError for Problem {
+    fn cancelled() -> Self {
+        Problem::with_code(499, "Transfer cancelled", TRANSFER_CANCELLED)
+    }
+
+    fn worth_another_try(&self) -> bool {
+        self.status != 0 && self.status != 400
     }
 }
 

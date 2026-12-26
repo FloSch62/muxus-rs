@@ -1,8 +1,12 @@
 //! SFTP operations end to end: the service on a real connection to the in-process SSH server,
 //! whose SFTP subsystem serves a scratch directory.
 
+mod delete;
+mod folders;
 mod latency;
 mod lease_socket;
+#[cfg(unix)]
+mod local_routes;
 #[cfg(unix)]
 mod modes;
 mod openssh;
@@ -14,7 +18,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 
+use super::local::LocalFiles;
+use super::progress::CancelSignal;
 use super::service::SftpService;
+use super::transfer_queue::{Job, Places};
 use crate::connection::leases::ConnectionLeaseOwner;
 use crate::connection::manager::{
     ConnectOptions, ManagerOptions, MuxedConnectionLease, SshConnectionManager,
@@ -26,6 +33,14 @@ use crate::testing::sftp_server::{self, SftpServerOptions, SftpServerState};
 
 const PASSWORD: &str = "secret";
 
+/// A job with places of its own: tests run at once, and must not count each other's requests.
+pub(crate) fn job(cancel: &CancelSignal) -> Job {
+    Job {
+        cancel: Some(cancel.clone()),
+        places: Places::own(),
+    }
+}
+
 /// A terminal's connection to the test server, with SFTP served from `root`.
 pub(crate) struct Fixture {
     pub root: tempfile::TempDir,
@@ -34,6 +49,9 @@ pub(crate) struct Fixture {
     pub service: SftpService,
     pub terminal: Option<MuxedConnectionLease>,
     pub conn_id: String,
+    /// The home folder of the connection `local`: this computer's files, kept to a scratch
+    /// folder.
+    pub here: tempfile::TempDir,
     _sandbox: Sandbox,
     pub server: TestServer,
 }
@@ -80,10 +98,13 @@ impl Fixture {
             .await
             .unwrap();
         let conn_id = terminal.connection().id.clone();
+        let here = tempfile::tempdir().unwrap();
+        let local = LocalFiles::new(here.path().canonicalize().unwrap());
         Self {
             root,
             sftp,
-            service: SftpService::new(manager.clone()),
+            service: SftpService::with_local_files(manager.clone(), local),
+            here,
             manager,
             terminal: Some(terminal),
             conn_id,
