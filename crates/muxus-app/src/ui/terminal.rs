@@ -226,6 +226,10 @@ struct TerminalTabInfo {
 
 impl TerminalTabInfo {
     fn of(tab: &TerminalTab) -> Option<Self> {
+        // A pane that shows a tool of its session, or waits to be filled, has no shell.
+        if tab.tool.is_some() {
+            return None;
+        }
         let profile = tab.profile.clone().filter(SessionProfile::is_terminal)?;
         Some(Self {
             id: tab.id.clone(),
@@ -1271,11 +1275,28 @@ impl AppShell {
                 true
             }
             TerminalServerMessage::TransferReady => false,
-            // What a kept terminal (Rex, tmux) reports; nothing here opens one yet.
-            TerminalServerMessage::KeptSession { .. }
-            | TerminalServerMessage::TerminalSize { .. }
-            | TerminalServerMessage::TerminalCwd { .. }
-            | TerminalServerMessage::RexOpen { .. } => false,
+            // The server of a kept terminal (Rex, tmux) said that its session changed
+            // (`rexTabNews`): renamed, the tab asks for it by the new name from now on. No
+            // host's sessions are listed in this window yet; whoever lists them reads the
+            // host again here (`readForNews`).
+            TerminalServerMessage::KeptSession { name } => {
+                muxus_app::state::kept_tabs::kept_session_news(
+                    &mut self.tabs,
+                    tab_id,
+                    name.as_deref(),
+                    false,
+                )
+            }
+            // A shell in a tmux pane seldom reports its folder; tmux knows it all the same.
+            TerminalServerMessage::TerminalCwd { cwd } => {
+                muxus_app::state::kept_tabs::follow_kept_cwd(&mut self.tabs, tab_id, &cwd)
+            }
+            // The size a pane has on its server: `kept_tabs::pinned_size` says whether the
+            // terminal is drawn at it, which the terminal view cannot do yet (it fits its
+            // grid to its pane). `rex-open` is Rex's.
+            TerminalServerMessage::TerminalSize { .. } | TerminalServerMessage::RexOpen { .. } => {
+                false
+            }
             TerminalServerMessage::Status { message, transient } => {
                 let (ready, suspect) = self
                     .terminals
@@ -1379,6 +1400,7 @@ impl AppShell {
                 sftp_available,
                 system_open_ssh,
                 summary,
+                kept,
                 ..
             } => {
                 self.tabs.update(
@@ -1388,6 +1410,10 @@ impl AppShell {
                         ..Default::default()
                     },
                 );
+                // Reconnecting or restoring the tab returns to this very terminal.
+                if let Some(kept) = &kept {
+                    muxus_app::state::kept_tabs::kept_tab_attached(&mut self.tabs, tab_id, kept);
+                }
                 self.on_session_ready(tab_id, kind, conn_id, sftp_available, summary, cx)
             }
             TerminalServerMessage::LoginSequence {
