@@ -410,11 +410,14 @@ impl SftpPanel {
             .min_h_0()
             .child(
                 canvas(
-                    move |bounds, _, cx| {
+                    move |bounds, window, _| {
                         probe.set(Some(bounds));
-                        // The first measure, or another width: the sides may stack.
+                        // The first measure, or another width: the sides may stack, once
+                        // this frame is drawn (nothing is told while one is).
                         if was != Some(bounds.size.width) {
-                            let _ = entity.update(cx, |_, cx| cx.notify());
+                            window.on_next_frame(move |_, cx| {
+                                let _ = entity.update(cx, |_, cx| cx.notify());
+                            });
                         }
                     },
                     |_, _, _, _| {},
