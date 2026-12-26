@@ -656,6 +656,10 @@ impl MenuItem {
                 p.primary.main,
                 p.action.selected_opacity + p.action.hover_opacity,
             )
+        } else if self.expanded || (focus_ring && !self.option) {
+            // `&.Mui-focusVisible, &[aria-expanded="true"]` of the theme comes after
+            // Material's `:hover`: the row keeps its tint under the pointer.
+            p.action.selected
         } else {
             p.action.hover
         };
