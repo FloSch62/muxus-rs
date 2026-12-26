@@ -24,7 +24,7 @@ use muxus_ui::widgets::{IconButton, Tooltip};
 
 use crate::ui::canvas::heading_group;
 use crate::ui::shell::AppShell;
-use crate::ui::strip::{DraggedTab, tab_icon};
+use crate::ui::strip::{DraggedTab, glyph_asset, glyph_icon};
 
 /// A heading this narrow keeps its pane's name and the close button only (the container
 /// query of `PaneHeading`).
@@ -116,6 +116,8 @@ impl AppShell {
         // A sliver of a pane keeps its name and its close button.
         let sliver = width > 0. && width <= SLIVER_WIDTH;
         let group = heading_group(&tab.id);
+        // `TabMark`: under a group's name the icon says what the pane holds.
+        let glyph = self.tab_glyph(tab, headers);
         // The buttons show while the pointer is over the heading. A press on one is the
         // button's alone: it neither drags the pane nor counts as a click on the heading.
         let reveal = |name: &str, button: IconButton| {
@@ -153,10 +155,11 @@ impl AppShell {
             .cursor(CursorStyle::OpenHand)
             // There is no menu here: a right click leaves the keyboard where it is.
             .keep_focus_on_secondary_press()
-            .child(icon(
-                tab_icon(tab),
+            .child(glyph_icon(
+                &glyph,
                 15.,
                 color.map_or(ink, |color| tab_ink(&theme, color)),
+                &theme,
             ))
             .child(
                 div()
@@ -181,6 +184,9 @@ impl AppShell {
                         .weight(450.)
                         .line_height(16.)
                         .tracking(-0.1)
+                        // Chrome draws this line half a pixel lower than its layout says:
+                        // the smaller text beside the title keeps its odd half pixel of leading.
+                        .nudge(0.5)
                         .color(p.text.secondary),
                 ),
             );
@@ -191,10 +197,16 @@ impl AppShell {
             if !actions.is_empty() {
                 heading = heading.child(
                     div()
+                        .id(ElementId::Name(format!("pane-actions-{}", tab.id).into()))
+                        .debug_selector(|| format!("pane-actions-{}", tab.id))
                         .flex()
                         .flex_none()
                         .items_center()
                         .gap(px(6.))
+                        // A press on one of them is neither a press on the heading nor the
+                        // start of a drag.
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(|_, _, cx| cx.stop_propagation())
                         .children(actions)
                         .child(div().w(px(1.)).h(px(14.)).ml(px(2.)).bg(p.divider)),
                 );
@@ -256,7 +268,7 @@ impl AppShell {
         let dragged = DraggedTab {
             tab_id: tab.id.clone(),
             title: title.into(),
-            icon: tab_icon(tab),
+            icon: glyph_asset(&glyph),
         };
         let shell = cx.entity().downgrade();
         heading
@@ -282,14 +294,18 @@ impl AppShell {
 
     /// The actions of what a pane shows, which stand in the pane's heading apart from the
     /// pane's own (`offerPaneActionSlot` of `components/pane-action-slots.ts`: a tool pane
-    /// portals the buttons of its panel's header there). No view on this branch has such
-    /// actions yet: a tool that gets a header of its own returns its buttons here for its
-    /// tab (icon buttons with 5px of padding around 15px icons).
+    /// portals the buttons of its panel's header there). The file browser has some
+    /// (`ui::tool_pane`); another view that gets a header of its own returns its buttons
+    /// here for its tab (icon buttons with 5px of padding around 15px icons).
     fn render_pane_actions(
         &mut self,
-        _tab: &TerminalTab,
-        _cx: &mut Context<Self>,
+        tab: &TerminalTab,
+        cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
-        Vec::new()
+        if tab.tool.is_some() {
+            self.tool_pane_actions(tab, cx)
+        } else {
+            Vec::new()
+        }
     }
 }

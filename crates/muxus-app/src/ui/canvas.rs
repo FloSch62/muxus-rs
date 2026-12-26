@@ -17,14 +17,15 @@ use muxus_app::state::pane_canvas::{
     terminal_in_front,
 };
 use muxus_app::state::pane_surface::PaneSurfaces;
+use muxus_app::state::tab_focus::Arrival;
 use muxus_app::state::tab_groups::TabLabel;
 use muxus_app::state::tab_views::view_labels;
 use muxus_app::state::tabs::TerminalTab;
 use muxus_app::state::workspace_layout::{FlatDivider, LayoutRect, PaneTool, SplitDirection};
 use muxus_ui::color::{alpha, over, try_hex};
 use muxus_ui::gpui_kit::{
-    AnyElement, AnyView, Bounds, Context, CursorStyle, DispatchPhase, Div, ElementId, FocusHandle,
-    Hsla, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
+    AnyElement, AnyView, App, Bounds, Context, CursorStyle, DispatchPhase, Div, ElementId,
+    FocusHandle, Hsla, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, SharedString, StyleRefinement, Styled,
     Window, canvas, div, px, relative,
 };
@@ -76,6 +77,12 @@ pub struct CanvasState {
     pub surfaces: PaneSurfaces,
     /// The tool panes' connections and views (`ui::tool_pane`).
     pub tools: crate::ui::tool_pane::ToolPanes,
+    /// The host monitors of the monitor tabs (`ui::monitor_tab`).
+    pub monitor: crate::ui::monitor_tab::MonitorTabs,
+    /// How the tab in front came there, where that is no request for the keyboard
+    /// (`arrival` of `tab-focus.ts`): asked by what shows the tab the next time the window is
+    /// brought in line with its tabs, and spent with that.
+    arrival: Option<Arrival>,
 }
 
 /// What every sheet of one frame is drawn with.
@@ -113,6 +120,40 @@ impl AppShell {
         }
     }
 
+    /// `comeToFront('unattended', …)`: `tab_id` is about to close by itself, and the tab
+    /// that comes to the front for it leaves the keyboard with whoever types elsewhere. Call
+    /// it right before the tab is closed.
+    pub(crate) fn tab_closes_by_itself(
+        &mut self,
+        tab_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.canvas.arrival = Some(Arrival::Unattended);
+        // The keyboard was in the tab that goes, so nobody types elsewhere: it is given up
+        // now, as a page's body has it once what had it is gone.
+        let typed_in = self
+            .terminal_of(tab_id)
+            .is_some_and(|view| view.read(cx).focus_handle().contains_focused(window, cx));
+        if typed_in {
+            window.blur(cx);
+        }
+        // The frame that follows spends the arrival, whether or not the tab closed.
+        cx.notify();
+    }
+
+    /// `leavesKeyboard`: the tab in front came there by itself while someone types
+    /// elsewhere, so what it shows does not take the keyboard.
+    pub(crate) fn leaves_keyboard(&self, window: &Window, cx: &App) -> bool {
+        self.canvas.arrival == Some(Arrival::Unattended) && window.focused(cx).is_some()
+    }
+
+    /// `tabArrival`, for the views that are told once that their tab came to the front
+    /// (`ui::session_views`, the last to ask in a frame): the arrival is spent with it.
+    pub(crate) fn take_tab_arrival(&mut self) -> Option<Arrival> {
+        self.canvas.arrival.take()
+    }
+
     /// `PaneCanvas`.
     pub fn render_pane_canvas(
         &mut self,
@@ -120,7 +161,6 @@ impl AppShell {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let hide_chrome = self.focus_mode;
-        self.sync_tool_panes(window, cx);
         let preview = self
             .canvas
             .drag
@@ -128,6 +168,10 @@ impl AppShell {
             .filter(|drag| drag.previewing)
             .map(|drag| previewed_canvas(&self.tabs, &drag.split_id, drag.ratio));
         let plan = plan_canvas(&self.tabs, preview.as_ref(), hide_chrome);
+        // What is not a terminal reads only while its tab is on screen.
+        let in_view = plan.tabs_in_view();
+        self.sync_tool_panes(&in_view, window, cx);
+        self.sync_monitor_tabs(&in_view, window, cx);
         self.sync_pane_surfaces(&plan, cx);
         self.canvas.dividers.retain(|split_id, _| {
             plan.dividers
@@ -807,15 +851,20 @@ impl AppShell {
         div().size_full().into_any_element()
     }
 
-    /// The host monitor's tab (`HostMonitorView`, `ViewKind::Monitor`). The monitor is not
-    /// built yet: what upstream shows while it loads stands in, and the view plugs in here.
+    /// The host monitor's tab (`HostMonitorView`, `ViewKind::Monitor`): the view of
+    /// `features::host_monitor`, which `ui::monitor_tab` keeps for the tab and feeds with
+    /// what it reads of its window. Without a backend (the scenes of the documentation) what
+    /// upstream shows while the monitor loads stands in.
     fn render_host_monitor_tab(
         &mut self,
-        _tab: &TerminalTab,
+        tab: &TerminalTab,
         _shown: TabShown,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        view_fallback(cx.theme())
+        match self.monitor_tab_view(&tab.id) {
+            Some(view) => div().size_full().child(view).into_any_element(),
+            None => view_fallback(cx.theme()),
+        }
     }
 
     /// The hosts tab (`HostsView`, `ViewKind::Hosts`). It is not built yet: what upstream

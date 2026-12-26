@@ -576,9 +576,13 @@ impl AppShell {
             match active.filter(|id| self.terminals.contains_key(id)) {
                 Some(id) => {
                     self.focused_tab = Some(id.clone());
-                    cx.defer_in(window, move |this, window, cx| {
-                        this.focus_terminal(&id, window, cx);
-                    });
+                    // A tab that came to the front by itself leaves the keyboard with
+                    // whoever types elsewhere (`leavesKeyboard`).
+                    if !self.leaves_keyboard(window, cx) {
+                        cx.defer_in(window, move |this, window, cx| {
+                            this.focus_terminal(&id, window, cx);
+                        });
+                    }
                 }
                 None => self.focused_tab = self.tabs.active_id.clone(),
             }
@@ -1890,6 +1894,8 @@ impl AppShell {
             cx.defer(move |cx| {
                 let _ = handle.update(cx, |_, window, cx| {
                     shell.update(cx, |shell, cx| {
+                        // Whoever types elsewhere goes on typing there (`unattended`).
+                        shell.tab_closes_by_itself(&tab, window, cx);
                         shell.request_close_tabs(vec![tab], window, cx)
                     });
                 });
