@@ -7,6 +7,7 @@
 pub mod dialogs;
 pub mod docked;
 pub mod download;
+pub mod download_file;
 pub mod editor;
 pub mod format;
 pub mod icons;

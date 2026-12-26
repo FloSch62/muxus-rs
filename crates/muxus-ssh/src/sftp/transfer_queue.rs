@@ -481,7 +481,7 @@ struct MeteredFile {
     phase: Option<TransferPhase>,
 }
 
-struct Meter<'r> {
+struct Meter<R> {
     completed: u64,
     files: HashMap<u64, MeteredFile>,
     next_file: u64,
@@ -491,17 +491,17 @@ struct Meter<'r> {
     sampled_at: Instant,
     sampled_bytes: u64,
     total: u64,
-    report: Box<dyn FnMut(MeterProgress) + Send + 'r>,
+    report: R,
 }
 
 /// Adds up the files of a job for its one progress bar. The bar never goes back, not when a
 /// file starts over either, and shows the file started last.
-pub struct TransferMeter<'r> {
-    meter: Mutex<Meter<'r>>,
+pub struct TransferMeter<R> {
+    meter: Mutex<Meter<R>>,
 }
 
-impl<'r> TransferMeter<'r> {
-    pub fn new(total: u64, report: impl FnMut(MeterProgress) + Send + 'r) -> Self {
+impl<R: FnMut(MeterProgress)> TransferMeter<R> {
+    pub fn new(total: u64, report: R) -> Self {
         Self {
             meter: Mutex::new(Meter {
                 completed: 0,
@@ -513,12 +513,12 @@ impl<'r> TransferMeter<'r> {
                 sampled_at: Instant::now(),
                 sampled_bytes: 0,
                 total,
-                report: Box::new(report),
+                report,
             }),
         }
     }
 
-    fn meter(&self) -> std::sync::MutexGuard<'_, Meter<'r>> {
+    fn meter(&self) -> std::sync::MutexGuard<'_, Meter<R>> {
         self.meter.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -533,7 +533,7 @@ impl<'r> TransferMeter<'r> {
     }
 
     /// The transfer of one file begins: the bar shows its name from now on.
-    pub fn start(&self, name: &str, file_index: usize, size: Option<u64>) -> FileMeter<'_, 'r> {
+    pub fn start(&self, name: &str, file_index: usize, size: Option<u64>) -> FileMeter<'_, R> {
         let mut meter = self.meter();
         let file = meter.next_file;
         meter.next_file += 1;
@@ -549,7 +549,7 @@ impl<'r> TransferMeter<'r> {
     }
 }
 
-impl Meter<'_> {
+impl<R: FnMut(MeterProgress)> Meter<R> {
     fn show(
         &mut self,
         file: u64,
@@ -609,13 +609,13 @@ impl Meter<'_> {
 }
 
 /// How the transfer of one file is going, as its [`TransferMeter`] hears it.
-pub struct FileMeter<'m, 'r> {
-    meter: &'m TransferMeter<'r>,
+pub struct FileMeter<'m, R> {
+    meter: &'m TransferMeter<R>,
     file: u64,
     own_speed: bool,
 }
 
-impl FileMeter<'_, '_> {
+impl<R: FnMut(MeterProgress)> FileMeter<'_, R> {
     fn show(&self, loaded: Option<u64>, phase: TransferPhase, bytes_per_second: f64) {
         let own_speed = self.own_speed.then_some(bytes_per_second);
         self.meter.meter().show(self.file, loaded, phase, own_speed);

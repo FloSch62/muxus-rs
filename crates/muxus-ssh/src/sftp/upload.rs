@@ -478,16 +478,16 @@ impl Reporter<'_> {
 }
 
 /// Sends the files of a drop, each reporting into the drop's progress.
-struct FileSender<'a, 'r> {
+struct FileSender<'a, R> {
     deps: &'a dyn UploadDeps,
     conn_id: &'a str,
     directory: &'a str,
     cancel: &'a CancelSignal,
-    meter: &'a TransferMeter<'r>,
+    meter: &'a TransferMeter<R>,
     uploaded: &'a AtomicUsize,
 }
 
-impl FileSender<'_, '_> {
+impl<R: FnMut(MeterProgress) + Send> FileSender<'_, R> {
     async fn send(
         &self,
         item: &DroppedFile,

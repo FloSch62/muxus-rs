@@ -39,10 +39,12 @@ use muxus_ui::widgets::{Checkbox, IconButton};
 
 use super::dialogs::{ConfirmOptions, DialogQueue, PromptOptions, QueueOf};
 use super::download::{
-    DownloadDeps, DownloadOptions, DownloadQuestion, DownloadResume, DownloadTarget,
-    create_folder_in, download_from_remote, download_summary, download_with_progress, folder_name,
-    local_file_name, save_into_folder,
+    DownloadDeps, DownloadEvents, DownloadOptions, DownloadQuestion, DownloadResume,
+    DownloadTarget, FileProgress, create_folder_in, download_from_remote, download_summary,
+    download_to_sink_with_progress, download_with_progress, folder_name, local_file_name,
+    new_file_in, remove_if_empty,
 };
+use super::download_file::{PickedDownload, PickedSink, SinkOutcome, SinkWork};
 use super::format::{format_mtime, format_size, parent_path};
 use super::icons::file_type_icon;
 use super::placement::{
@@ -915,17 +917,138 @@ impl SftpPanel {
         }));
     }
 
-    /// `download`: the file, saved where the user picks.
+    /// `download`: the file, saved where the user picks. The question comes before the first
+    /// byte is asked for.
     fn download(&mut self, entry: SftpEntry, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            Self::warn_busy(cx);
+            return;
+        }
+        // Taken now: a followed terminal can change folders while the file is picked.
         let file = self.remote_path(&entry);
-        let name = entry.name.clone();
-        self.fetch_file(
-            entry,
-            file,
-            move |bytes, _, _, cx| save_bytes(name, bytes, cx),
-            window,
+        let target = crate::util::file_dialog::ask_save_path(
+            &downloads_dir(),
+            &local_file_name(&entry.name),
             cx,
         );
+        cx.spawn_in(window, async move |this, cx| {
+            let Some(target) = target.await.path().map(Path::to_path_buf) else {
+                return;
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.download_to(entry, file, target, window, cx)
+            });
+        })
+        .detach();
+    }
+
+    /// Stream the remote `file` to `target` (`downloadSingleFile`). A file of that name stays
+    /// as it is until the download is complete, so one that fails or is cancelled costs
+    /// nothing.
+    pub fn download_to(
+        &mut self,
+        entry: SftpEntry,
+        file: String,
+        target: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy {
+            Self::warn_busy(cx);
+            return;
+        }
+        let id = self.next_transfer_id;
+        self.next_transfer_id += 1;
+        let stop = TransferStop::new();
+        let messages = StopMessages {
+            cancelled: format!("Cancelled download of {}", entry.name),
+            connection_lost: format!("Download of {} stopped: connection lost", entry.name),
+        };
+        self.busy = true;
+        self.transfer = Some(Transfer {
+            id,
+            state: TransferProgressState::starting(
+                TransferDirection::Download,
+                entry.name.clone(),
+                entry.size,
+            ),
+            stop: stop.clone(),
+            messages: messages.clone(),
+        });
+        cx.notify();
+        let SftpServices {
+            backend, downloads, ..
+        } = services(cx);
+        let conn = self.options.conn_id.clone();
+        let name = entry.name.clone();
+        self.work = Some(cx.spawn_in(window, async move |this, cx| {
+            let shown = |loaded: u64, total: Option<u64>, speed: f64, phase: TransferPhase| {
+                TransferProgressState {
+                    direction: TransferDirection::Download,
+                    name: name.clone(),
+                    loaded,
+                    total,
+                    bytes_per_second: speed,
+                    phase,
+                    file_index: Some(1),
+                    file_count: Some(1),
+                }
+            };
+            let loaded = Cell::new(0u64);
+            let (progress_cx, finalizing_cx) = (cx.clone(), cx.clone());
+            let mut resume = DownloadResume::new(&file, &downloads, &stop);
+            let mut sink =
+                PickedSink::new(PickedDownload::new(target), off_the_ui_thread(cx)).named(&name);
+            let result = download_to_sink_with_progress(
+                async |range| backend.sftp_download_from(&conn, &file, range).await,
+                &mut sink,
+                &mut resume,
+                &stop,
+                DownloadEvents {
+                    on_head: &mut |_| {},
+                    on_progress: &mut |progress: ByteProgress| {
+                        loaded.set(progress.loaded);
+                        let state = shown(
+                            progress.loaded,
+                            progress.total,
+                            progress.bytes_per_second,
+                            TransferPhase::Transferring,
+                        );
+                        let _ = this.update(&mut progress_cx.clone(), |this, cx| {
+                            this.show_transfer(id, state, cx)
+                        });
+                    },
+                    on_finalizing: &mut || {
+                        let size = loaded.get();
+                        let state = shown(size, Some(size), 0., TransferPhase::Finalizing);
+                        let _ = this.update(&mut finalizing_cx.clone(), |this, cx| {
+                            this.show_transfer(id, state, cx)
+                        });
+                    },
+                },
+            )
+            .await;
+            // Stopped early, it leaves what the file received for its next download, and
+            // nothing where it was to be saved.
+            drop(resume);
+            drop(sink);
+            let _ = this.update(cx, |this, cx| {
+                this.busy = false;
+                match result {
+                    Ok(size) => {
+                        let state = shown(size, Some(size), 0., TransferPhase::Complete);
+                        this.show_transfer(id, state, cx);
+                        notify(Status::Success, format!("Downloaded {name}"), cx);
+                        this.settle_transfer(id, cx);
+                    }
+                    Err(error) => {
+                        this.transfer = None;
+                        Self::report_stopped(&error, &stop, messages, cx);
+                    }
+                }
+                cx.notify();
+            });
+        }));
     }
 
     /// `downloadFiles`: several files, or folders with everything in them, into one folder
@@ -1035,6 +1158,7 @@ impl SftpPanel {
                 DownloadOptions {
                     stop: &stop,
                     interrupted: &downloads,
+                    places: muxus_ssh::sftp::transfer_queue::Places::shared(),
                     on_progress: &mut |state: &TransferProgressState| {
                         let state = state.clone();
                         let _ = progress_panel.update(&mut progress_cx.clone(), |this, cx| {
@@ -2497,15 +2621,22 @@ impl DownloadDeps for PanelDownloads {
         &self,
         conn_id: &str,
         path: &str,
+        output: &Path,
         resume: &mut DownloadResume,
-        on_progress: &mut dyn FnMut(ByteProgress),
-    ) -> Result<Vec<u8>, ApiError> {
-        download_with_progress(
+        progress: FileProgress<'_>,
+    ) -> Result<u64, ApiError> {
+        // Beside the empty file first, which the bytes replace once all of them are here.
+        let mut sink = PickedSink::new(PickedDownload::new(output), off_the_ui_thread(&self.cx));
+        download_to_sink_with_progress(
             async |range| self.backend.sftp_download_from(conn_id, path, range).await,
+            &mut sink,
             resume,
             &self.stop,
-            |_| {},
-            on_progress,
+            DownloadEvents {
+                on_head: &mut |_| {},
+                on_progress: progress.on_progress,
+                on_finalizing: progress.on_finalizing,
+            },
         )
         .await
     }
@@ -2539,13 +2670,29 @@ impl DownloadDeps for PanelDownloads {
             .await
     }
 
-    async fn save(&self, folder: &Path, name: &str, bytes: Vec<u8>) -> std::io::Result<String> {
+    async fn new_file(&self, folder: &Path, name: &str) -> std::io::Result<PathBuf> {
         let (folder, name) = (folder.to_path_buf(), name.to_string());
         self.cx
             .background_executor()
-            .spawn(async move { save_into_folder(&folder, &name, &bytes) })
+            .spawn(async move { new_file_in(&folder, &name) })
             .await
     }
+
+    async fn remove_if_empty(&self, file: &Path) {
+        let file = file.to_path_buf();
+        self.cx
+            .background_executor()
+            .spawn(async move { remove_if_empty(&file) })
+            .await
+    }
+}
+
+/// Where a download writes its file: off the UI thread.
+fn off_the_ui_thread(
+    cx: &muxus_ui::gpui_kit::AsyncWindowContext,
+) -> impl Fn(SinkWork) -> Task<SinkOutcome> + use<> {
+    let executor = cx.background_executor().clone();
+    move |work| executor.spawn(async move { work() })
 }
 
 /// A file row being dragged out of the window.
