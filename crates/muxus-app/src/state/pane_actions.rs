@@ -10,7 +10,11 @@ use super::tab_titles::{automatic_title, tab_title};
 use super::tab_views::{NewViewPlace, TabView, can_add_tab_view};
 use super::tabs::{can_reopen, is_empty_tab};
 use super::workspace_layout::{PaneDirection, PaneTool, ViewSide, panes_in_order};
+use crate::features::environments::model::EnvironmentStatus;
+use crate::features::tmux::records::{TmuxHostRecord, session_servers_of};
 use crate::model::SessionProfile;
+use muxus_core::environments::{SESSION_SERVERS, SessionServer};
+use muxus_store::prefs::state::NewTerminalKind;
 
 /// Whether a profile is a page (`kind: 'web'`, `isWebProfile`).
 pub fn is_web_profile(profile: &SessionProfile) -> bool {
@@ -39,6 +43,54 @@ fn connection_view_name(profile: &SessionProfile) -> Option<&'static str> {
         SessionProfile::Serial(_) | SessionProfile::Telnet(_) => "Console",
         SessionProfile::Web(_) => "Page",
     })
+}
+
+/// The servers a new terminal can be a session of, and the one it is unless another is
+/// asked for (what `paneSessionOptions` answers).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PaneSessionOptions {
+    pub servers: Vec<SessionServer>,
+    pub default_server: Option<SessionServer>,
+}
+
+/// What a "New tab" offers for a host's new terminal (`paneSessionOptions`): the servers
+/// found on the host that tabs can attach to (`record`, as the host's sessions were last
+/// read), and of those the one new terminals are set to be in. Before the first SSH
+/// connection either server can be requested explicitly. Only a detected server can be the
+/// default. `status` is what is known of the host's environments.
+pub fn pane_session_options(
+    profile: Option<&SessionProfile>,
+    record: Option<&TmuxHostRecord>,
+    status: Option<EnvironmentStatus>,
+    preferred: NewTerminalKind,
+) -> PaneSessionOptions {
+    let (ssh, plain) = match profile {
+        Some(SessionProfile::Ssh(ssh)) => (true, ssh.environment.is_none()),
+        Some(SessionProfile::Local(local)) => (false, local.environment.is_none()),
+        _ => (false, false),
+    };
+    let eligible = plain && status != Some(EnvironmentStatus::Unsupported);
+    let detected = if eligible {
+        session_servers_of(record)
+    } else {
+        Vec::new()
+    };
+    let unprobed = eligible && ssh && record.is_none() && status != Some(EnvironmentStatus::Ready);
+    let default_server = detected.iter().copied().find(|server| {
+        preferred
+            == match server {
+                SessionServer::Rex => NewTerminalKind::Rex,
+                SessionServer::Tmux => NewTerminalKind::Tmux,
+            }
+    });
+    PaneSessionOptions {
+        servers: if unprobed {
+            SESSION_SERVERS.to_vec()
+        } else {
+            detected
+        },
+        default_server,
+    }
 }
 
 /// Desktops, management sessions and device consoles disconnect when their tab closes. A web

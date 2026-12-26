@@ -1,10 +1,5 @@
 //! tests/unit/client/tab-groups.test.ts
 //!
-//! Not ported:
-//! - "New tab session choices" ("allows an explicit Rex or tmux session on a new SSH address
-//!   without changing its default", "offers only usable servers after discovery and honors
-//!   the preferred one"): needs the Rex host records (rex package).
-//!
 //! What upstream answers in a dialog is asserted on the question the model returns, and the
 //! answer is the store action the upstream code runs after it. The preferences the upstream
 //! tests set are the arguments the model takes them as.
@@ -13,16 +8,21 @@ use std::collections::HashSet;
 use std::time::Instant;
 
 use indexmap::IndexMap;
+use muxus_core::environments::SessionServer;
 use muxus_store::prefs::PrefsState;
+use muxus_store::prefs::state::NewTerminalKind;
 use serde_json::json;
 
 use super::fixtures::*;
 use super::{BLUE, RED};
+use crate::features::environments::model::EnvironmentStatus;
 use crate::features::launcher::sessions::{host_session_tabs, open_default_local_terminal};
+use crate::features::tmux::records::TmuxHostRecord;
 use crate::model::SessionProfile;
 use crate::state::pane_actions::{
-    KeptTabCloseAction, ToolSource, can_end_tab_terminal, choose_pane, close_button_label,
-    connection_protocol, member_name, open_pane_targets, open_tool, split_session,
+    KeptTabCloseAction, PaneSessionOptions, ToolSource, can_end_tab_terminal, choose_pane,
+    close_button_label, connection_protocol, member_name, open_pane_targets, open_tool,
+    pane_session_options, split_session,
 };
 use crate::state::session_actions::{
     DontAskAgain, LaunchGuard, Question, close_tabs_title, ending_live_sessions,
@@ -121,6 +121,97 @@ fn close_question(state: &TabsState, tab_ids: &[String], prefs: &ClosePrefs) -> 
         prefs.confirm_close_connected,
         prefs.confirm_disconnect_on_close,
     )
+}
+
+// describe: New tab session choices
+
+#[test]
+fn allows_an_explicit_rex_or_tmux_session_on_a_new_ssh_address_without_changing_its_default() {
+    use SessionServer::{Rex, Tmux};
+    let profile = ssh("build");
+    assert_eq!(
+        pane_session_options(Some(&profile), None, None, NewTerminalKind::Tmux),
+        PaneSessionOptions {
+            servers: vec![Rex, Tmux],
+            default_server: None,
+        }
+    );
+    let servers = |profile: &SessionProfile, status, preferred| {
+        pane_session_options(Some(profile), None, status, preferred).servers
+    };
+    assert_eq!(
+        servers(
+            &profile,
+            Some(EnvironmentStatus::Ready),
+            NewTerminalKind::Tmux
+        ),
+        []
+    );
+    assert_eq!(
+        servers(
+            &profile,
+            Some(EnvironmentStatus::Unsupported),
+            NewTerminalKind::Rex
+        ),
+        []
+    );
+    assert_eq!(servers(&local(), None, NewTerminalKind::Rex), []);
+}
+
+#[test]
+fn offers_only_usable_servers_after_discovery_and_honors_the_preferred_one() {
+    use SessionServer::{Rex, Tmux};
+    let profile = ssh("build");
+    let record = |extra: serde_json::Value| -> TmuxHostRecord {
+        let mut both = json!({
+            "key": "ssh:build", "label": "build", "profile": { "kind": "ssh", "target": "build" },
+            "running": false, "sessions": [], "seenAt": 1, "servers": ["rex", "tmux"],
+        });
+        if let (Some(both), Some(extra)) = (both.as_object_mut(), extra.as_object()) {
+            both.extend(extra.clone());
+        }
+        serde_json::from_value(both).expect("a record")
+    };
+    let ready = Some(EnvironmentStatus::Ready);
+    assert_eq!(
+        pane_session_options(
+            Some(&profile),
+            Some(&record(json!({}))),
+            ready,
+            NewTerminalKind::Tmux
+        ),
+        PaneSessionOptions {
+            servers: vec![Rex, Tmux],
+            default_server: Some(Tmux),
+        }
+    );
+    let old = record(json!({ "tmux": { "unsupported": "too old" } }));
+    assert_eq!(
+        pane_session_options(Some(&profile), Some(&old), ready, NewTerminalKind::Tmux),
+        PaneSessionOptions {
+            servers: vec![Rex],
+            default_server: None,
+        }
+    );
+    let hidden = record(json!({ "hidden": true }));
+    assert_eq!(
+        pane_session_options(Some(&profile), Some(&hidden), ready, NewTerminalKind::Rex).servers,
+        []
+    );
+    // `newKeptSession('rex')`: a tab that is a session of a server already has no choice.
+    let kept = super::fixtures::profile(json!({
+        "kind": "ssh", "target": "build", "environment": { "kind": "rex", "startNew": true },
+    }));
+    assert_eq!(
+        pane_session_options(
+            Some(&kept),
+            Some(&record(json!({}))),
+            ready,
+            NewTerminalKind::Tmux
+        )
+        .servers,
+        []
+    );
 }
 
 // describe: desktop, management and console panes
