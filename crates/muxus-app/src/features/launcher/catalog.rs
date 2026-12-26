@@ -272,7 +272,7 @@ pub struct CatalogInput<'a> {
 
 /// The folder a running terminal is in, where its shell reports it (`runningTabFolder` of
 /// `tab-titles.ts`). A shell in WSL is in /home/me, whatever Windows calls it.
-fn running_tab_folder(tab: &TerminalTab) -> Option<String> {
+pub(crate) fn running_tab_folder(tab: &TerminalTab) -> Option<String> {
     if tab.status != TabStatus::Connected || tab.tool.is_some() {
         return None;
     }

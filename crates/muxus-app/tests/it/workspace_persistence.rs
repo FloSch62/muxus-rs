@@ -27,13 +27,13 @@ use support::{allow_backend_threads, settle, wait_until};
 const TIMEOUT: Duration = Duration::from_secs(20);
 
 /// A backend on its own runtime, over an empty data folder and an empty home.
-struct Sandbox {
-    backend: Backend,
-    runtime: tokio::runtime::Runtime,
+pub struct Sandbox {
+    pub backend: Backend,
+    pub runtime: tokio::runtime::Runtime,
     _scratch: tempfile::TempDir,
 }
 
-fn sandbox() -> Sandbox {
+pub fn sandbox() -> Sandbox {
     let scratch = tempfile::tempdir().unwrap();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
