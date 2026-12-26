@@ -16,6 +16,7 @@ pub mod tab_transfer;
 pub mod tab_views;
 pub mod tabs;
 pub mod ui;
+pub mod window_prefs;
 pub mod workspace_layout;
 pub mod workspace_snapshot;
 
