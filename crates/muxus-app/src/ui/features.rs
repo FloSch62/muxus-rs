@@ -178,6 +178,14 @@ pub fn install(backend: &Backend, cx: &mut App) {
             shell.open_session_import(vendor, window, cx)
         });
     }));
+    // A restore started from the settings window has no workspace of its own: it asks the
+    // windows which ones are open, and tells them when it wrote some.
+    hooks.open_workspace_ids = Some(std::rc::Rc::new(|cx| {
+        crate::ui::window_features::workspace_bus(cx).open_workspace_ids()
+    }));
+    hooks.workspaces_changed = Some(std::rc::Rc::new(|cx| {
+        crate::ui::window_features::workspace_bus(cx).announce_catalog_change();
+    }));
     set_settings_hooks(hooks, cx);
     // "New secret…" in host editor fields opens the vault dialog over the active window.
     muxus_app::features::vault::secret_dialog::set_new_secret_hook(
