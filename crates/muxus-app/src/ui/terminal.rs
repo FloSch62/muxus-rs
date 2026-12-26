@@ -1634,7 +1634,7 @@ impl AppShell {
         match redial {
             None => text.push_str(&format!(
                 "\x1b[1;36m{}\x1b[0m\r\n",
-                reconnect_prompt(diagnosable)
+                reconnect_prompt(diagnosable, Some(kind))
             )),
             Some(delay) => {
                 terminal.auto_reconnect_attempts += 1;
