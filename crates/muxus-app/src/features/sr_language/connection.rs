@@ -92,11 +92,7 @@ fn backend_transport(cx: &mut App) -> Option<SrTransport> {
 
 /// Whether SR configs are checked (the `srLanguageServer` preference; on unless turned off).
 pub fn enabled(cx: &App) -> bool {
-    let prefs = crate::features::command_buttons::model::prefs(cx);
-    serde_json::to_value(&prefs)
-        .ok()
-        .and_then(|prefs| prefs.get("srLanguageServer")?.as_bool())
-        .unwrap_or(true)
+    crate::features::command_buttons::model::prefs(cx).sr_language_server
 }
 
 impl SrLanguageStore {

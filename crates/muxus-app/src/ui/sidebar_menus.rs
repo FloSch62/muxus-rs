@@ -1,26 +1,61 @@
-//! The sidebar's context menus: `components/sidebar/{HostContextMenu,
-//! FolderContextMenu,PanelContextMenu,LocalShellContextMenu}.tsx`, item for
-//! item. Actions that open dialogs or write to the store go to the window as
+//! The sidebar's context menus as of v0.18.0: `components/sidebar/{HostContextMenu,
+//! FolderContextMenu, PanelContextMenu, AddMenu, LocalShellContextMenu}.tsx`, row for
+//! row. A menu is built as rows of data first ([`MenuRow`]): what each says, how it looks
+//! and what a click does, so that a menu can be read without drawing it. One renderer
+//! draws them all. What opens a dialog or writes to the store goes to the window as
 //! [`SidebarEvent::Action`].
 
-use muxus_app::features::host_editor::logic::management_prefill::management_host_prefill;
-use muxus_app::hosts::ManagedHost;
-use muxus_app::hosts::managed::{managed_host_copy_command, managed_host_supports_sftp};
-use muxus_app::hosts::tree::{
-    ContainerRef, TreeChild, all_containers, folder_siblings, sibling_host_keys,
+use std::sync::Arc;
+
+use muxus_app::features::environments::model::{
+    LOCAL_ENVIRONMENT_KEY, environment_host_for_managed,
 };
-use muxus_store::prefs::state::LocalShellProfileConfig;
+use muxus_app::features::host_editor::logic::management_prefill::management_host_prefill;
+use muxus_app::features::host_editor::view::NewHost;
+use muxus_app::features::settings::SettingsPrefs;
+use muxus_app::features::shared_sessions::store::{is_reading, link_for_folder};
+use muxus_app::features::tmux::names::server_name;
+use muxus_app::features::tmux::records::{
+    TmuxHostRecord, kept_servers_label, record_has_server, record_listed, session_servers_of,
+    startable_servers_of,
+};
+use muxus_app::hosts::ManagedHost;
+use muxus_app::hosts::managed::{
+    in_list_order, managed_host_copy_command, managed_host_display_name, managed_host_supports_sftp,
+};
+use muxus_app::hosts::session_row_actions::can_move_session_row;
+use muxus_app::hosts::sidebar_sessions::{
+    HostSessionRow, KeptLink, KeptLinkReason, KeptLinkState, SessionNode, SessionStep,
+};
+use muxus_app::hosts::system_openssh::{
+    SYSTEM_OPENSSH_UNAVAILABLE, SYSTEM_OPENSSH_WINDOWS_UNAVAILABLE,
+    managed_host_uses_system_open_ssh,
+};
+use muxus_app::hosts::tree::{
+    ContainerRef, TreeChild, all_containers, folder_hosts, folder_siblings, sibling_host_keys,
+};
+use muxus_app::state::tabs::TabStatus;
+use muxus_core::api::{SavedHostProfile, WslDistribution};
+use muxus_core::protocol::{SavedHostSessionProfile, WebProfile};
+use muxus_core::tmux::SessionServer;
+use muxus_store::prefs::state::{LocalShellProfileConfig, NewTerminalKind};
 use muxus_ui::gpui_kit::{
     AnyElement, App, ClickEvent, ClipboardItem, Context, IntoElement, ParentElement, Pixels, Point,
-    Window,
+    SharedString, Styled, Transformation, Window, px, size,
 };
+use muxus_ui::icon::icon;
 use muxus_ui::theme::Theme;
+use muxus_ui::widgets::Submenu;
 use muxus_ui::widgets::menu::{self, MenuItem, menu_divider};
 
+use crate::ui::environments::EnvironmentsRequest;
 use crate::ui::sidebar::{SessionSidebar, SidebarAction, SidebarEvent};
-use muxus_app::features::host_editor::view::NewHost;
-use muxus_app::features::shared_sessions::store::{is_reading, link_for_folder};
-use muxus_app::hosts::tree::collect_hosts;
+
+/// What the panel of what hosts run is called (`ENVIRONMENTS_PANEL_LABEL` of `panel-names.ts`).
+const ENVIRONMENTS_PANEL_LABEL: &str = "Workloads";
+
+/// The widest the menu of several hosts grows: one of its rows names a host (`maxWidth: 360`).
+const SELECTION_MENU_MAX_WIDTH: f32 = 360.;
 
 /// Which context menu is showing, and where.
 #[derive(Clone, Debug)]
@@ -48,21 +83,1308 @@ pub enum SidebarMenu {
         /// An installed WSL distribution listed automatically, not a saved profile.
         wsl: bool,
     },
+    /// Right-click on a row beneath a host, or its options button: a session a server
+    /// keeps, one of its terminals, or a tab (`SessionRowMenu.tsx`).
+    Session {
+        node: Arc<SessionNode>,
+        position: Point<Pixels>,
+    },
+}
+
+impl SidebarMenu {
+    fn position(&self) -> Point<Pixels> {
+        match self {
+            SidebarMenu::Host { position, .. }
+            | SidebarMenu::Folder { position, .. }
+            | SidebarMenu::Panel { position }
+            | SidebarMenu::Add { position }
+            | SidebarMenu::LocalShell { position, .. }
+            | SidebarMenu::Session { position, .. } => *position,
+        }
+    }
+}
+
+/// What a host's menu asks of what keeps sessions on the host (`rex-sessions.ts`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeptAsk {
+    /// "Connect in tmux session": a new terminal in a session of that server
+    /// (`connectInRex`).
+    Connect(SessionServer),
+    /// "Look for Rex and tmux sessions": connect and read what the host keeps running
+    /// (`addRexHost`).
+    Look,
+    /// "New tmux session…" (`askNewRexSession`).
+    NewSession(SessionServer),
+    /// "Stop connecting" (`cancelRexConnect`).
+    StopConnecting,
+    /// "Sign in for its tmux sessions…", "Try its tmux sessions again" and "Read its tmux
+    /// sessions" (`connectRexHost`).
+    Read,
+    /// "Refresh its tmux sessions" (`refreshRex`).
+    Refresh,
+    /// "Monitor tmux in the background", on or off (`setRexMonitoring`).
+    Monitor(bool),
+    /// "Hide its tmux sessions", or "Show its tmux sessions" to put them back
+    /// (`setHidden`).
+    Hide(bool),
+}
+
+/// What a click on a row does.
+#[derive(Clone, Debug)]
+pub(crate) enum MenuCommand {
+    /// Tell the window.
+    Emit(SidebarEvent),
+    /// Copy a host's connection command, and say that it was copied.
+    Copy(String),
+    /// Swap a folder with the sibling folder next to it.
+    MoveFolder { key: String, delta: isize },
+    /// Fold a folder and everything inside it.
+    CollapseSubtree(String),
+}
+
+/// A row that does something.
+#[derive(Clone, Debug)]
+pub(crate) struct MenuEntry {
+    pub id: String,
+    pub label: String,
+    pub icon: Option<&'static str>,
+    /// Drawn mirrored (`transform: scaleX(-1)`).
+    pub mirrored: bool,
+    /// The quiet line beneath the label (the `secondary` of `ListItemText`).
+    pub detail: Option<&'static str>,
+    pub disabled: bool,
+    pub destructive: bool,
+    pub command: MenuCommand,
+}
+
+impl MenuEntry {
+    fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
+        self
+    }
+
+    /// Disabled for a reason, which the row says beneath its label.
+    fn unavailable(mut self, why: Option<&'static str>) -> Self {
+        self.disabled = why.is_some();
+        self.detail = why;
+        self
+    }
+
+    fn detail(mut self, detail: &'static str) -> Self {
+        self.detail = Some(detail);
+        self
+    }
+
+    fn destructive(mut self) -> Self {
+        self.destructive = true;
+        self
+    }
+
+    fn mirrored(mut self, mirrored: bool) -> Self {
+        self.mirrored = mirrored;
+        self
+    }
+}
+
+/// One row of a menu.
+#[derive(Clone, Debug)]
+pub(crate) enum MenuRow {
+    Item(Box<MenuEntry>),
+    Divider,
+    /// A row that opens more rows beside it (`Submenu` of `NestedMenu.tsx`).
+    Submenu {
+        id: &'static str,
+        label: &'static str,
+        icon: &'static str,
+        rows: Vec<MenuRow>,
+    },
+}
+
+impl From<MenuEntry> for MenuRow {
+    fn from(entry: MenuEntry) -> Self {
+        MenuRow::Item(Box::new(entry))
+    }
+}
+
+/// A row with an icon.
+fn entry(
+    id: impl Into<String>,
+    label: impl Into<String>,
+    icon: &'static str,
+    command: MenuCommand,
+) -> MenuEntry {
+    MenuEntry {
+        icon: Some(icon),
+        ..plain_entry(id, label, command)
+    }
+}
+
+/// A row of a menu whose rows have no icons.
+fn plain_entry(id: impl Into<String>, label: impl Into<String>, command: MenuCommand) -> MenuEntry {
+    MenuEntry {
+        id: id.into(),
+        label: label.into(),
+        icon: None,
+        mirrored: false,
+        detail: None,
+        disabled: false,
+        destructive: false,
+        command,
+    }
+}
+
+/// The command that hands the window an action.
+fn act(action: SidebarAction) -> MenuCommand {
+    MenuCommand::Emit(SidebarEvent::Action(action))
+}
+
+/// "Close its tab", or how many there are to close.
+fn close_tabs_label(count: usize) -> String {
+    if count > 1 {
+        format!("Close its {count} tabs")
+    } else {
+        "Close its tab".into()
+    }
+}
+
+/// The saved page a host stands for: it is opened, not connected, and a browser can show
+/// it too.
+fn web_page(host: &ManagedHost) -> Option<&WebProfile> {
+    match host {
+        ManagedHost::Profile(entry) => match &entry.profile {
+            SavedHostSessionProfile::Web(page) => Some(page),
+            _ => None,
+        },
+        ManagedHost::Ssh(_) => None,
+    }
+}
+
+/// Whether a page can be handed to a browser of this computer, and what to call that
+/// (`webBrowserOffer`). A page reached directly opens in the default browser, whose name
+/// this build does not ask for. A page behind a gateway needs a browser that takes a proxy
+/// for one profile, and none is looked for yet: it is offered nothing.
+fn web_browser_offer(page: &WebProfile) -> Option<&'static str> {
+    page.ssh_gateway.is_none().then_some("Open in browser")
+}
+
+/// What is known of what keeps sessions on a row's host: its record as last read, and how
+/// current that is (`RexListing`; in `HostContextMenu.tsx` also the record of a host that
+/// lists nothing).
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct KeptFacts<'a> {
+    pub record: Option<&'a TmuxHostRecord>,
+    pub link: Option<&'a KeptLink>,
+}
+
+impl KeptFacts<'_> {
+    /// The record says a tmux that tabs cannot attach to: it is older than control mode.
+    fn tmux_unsupported(&self) -> bool {
+        self.record
+            .and_then(|record| record.tmux.as_ref())
+            .and_then(|tmux| tmux.unsupported.as_deref())
+            .is_some_and(|why| !why.is_empty())
+    }
+
+    /// Its sessions were taken out of the sidebar by hand.
+    fn hidden(&self) -> bool {
+        self.record
+            .is_some_and(|record| record.hidden == Some(true))
+    }
+}
+
+/// What a host's menu reads (the stores and props of `HostMenu`).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct HostMenuInput<'a> {
+    pub host: &'a ManagedHost,
+    /// The saved hosts: the command to copy spells out the ones it jumps through.
+    pub profiles: &'a [SavedHostProfile],
+    pub can_move_up: bool,
+    pub can_move_down: bool,
+    /// The tabs of this window open to the host, which the menu closes together.
+    pub open_tabs: &'a [String],
+    pub kept: KeptFacts<'a>,
+    /// A terminal of the window holds a connection to the host (`liveConnectionFor`).
+    pub live_connection: bool,
+    /// What new terminals are (`newTerminals` of the preferences).
+    pub new_terminals: NewTerminalKind,
+    /// Kept sessions are read over connections that stay up anyway (`rexStayConnected`).
+    pub stay_connected: bool,
+    /// This computer runs Windows.
+    pub windows: bool,
+}
+
+/// The menu of one host (`HostMenu`).
+///
+/// A WSL distribution as a host (`host.kind === 'wsl'`) is not listed by this build, so
+/// its branches are left out.
+pub(crate) fn host_menu_rows(input: &HostMenuInput<'_>) -> Vec<MenuRow> {
+    let host = input.host;
+    let key = host.key();
+    let record = input.kept.record;
+    let copy = managed_host_copy_command(host, input.profiles);
+    // Offered where tmux has been found before: what a host runs is not known until it is
+    // connected.
+    let kept_host = environment_host_for_managed(host);
+    // The servers found on it that a tab can be a session of. A tmux too old to attach to
+    // is not one. Rex has not landed in this build, so only tmux is offered.
+    let kept_servers: Vec<SessionServer> = [SessionServer::Tmux]
+        .into_iter()
+        .filter(|server| record_has_server(record, *server) && !input.kept.tmux_unsupported())
+        .collect();
+    // Connecting starts a session tmux keeps here, as new terminals are set to: the menu
+    // then names the way to an ordinary session, which nothing else does.
+    let plain_ssh = match host {
+        ManagedHost::Ssh(_) => true,
+        ManagedHost::Profile(entry) => matches!(
+            &entry.profile,
+            SavedHostSessionProfile::Ssh(profile) if profile.environment.is_none()
+        ),
+    };
+    let connects_in = match input.new_terminals {
+        NewTerminalKind::Tmux => Some(SessionServer::Tmux),
+        _ => None,
+    }
+    .filter(|server| session_servers_of(record).contains(server) && plain_ssh);
+
+    let page = web_page(host);
+    let browser_offer = page.and_then(web_browser_offer);
+    // A page set to open in the browser: that is what opening it does, and the tab is the
+    // other way.
+    let browser_first =
+        page.is_some_and(|page| page.open_in_browser == Some(true)) && browser_offer.is_some();
+
+    let system_host = managed_host_uses_system_open_ssh(host);
+    let system_on_windows = system_host && input.windows;
+    // These hosts are only read over a terminal's login; nothing can dial one just for this.
+    let environments_unavailable = if system_on_windows {
+        Some(SYSTEM_OPENSSH_WINDOWS_UNAVAILABLE)
+    } else if system_host && kept_host.is_some() && !input.live_connection {
+        Some("Connect a terminal to this host first")
+    } else {
+        None
+    };
+    let kept_ask = |ask: KeptAsk| {
+        act(SidebarAction::KeptSessions {
+            key: key.clone(),
+            ask,
+        })
+    };
+
+    // What few people need, out of the way of the rest. Only an SSH host has any of it.
+    let mut tools: Vec<MenuRow> = Vec::new();
+    if kept_host.is_some() {
+        tools.push(
+            entry(
+                "host-environments",
+                ENVIRONMENTS_PANEL_LABEL,
+                "ViewInArOutlined",
+                act(SidebarAction::Environments(EnvironmentsRequest::Show(
+                    host.clone(),
+                ))),
+            )
+            .unavailable(environments_unavailable)
+            .into(),
+        );
+        tools.push(
+            entry(
+                "host-run-script",
+                "Run script…",
+                "TerminalOutlined",
+                act(SidebarAction::RunScript {
+                    hosts: vec![host.clone()],
+                    what: "This host".into(),
+                }),
+            )
+            .unavailable(system_host.then_some(SYSTEM_OPENSSH_UNAVAILABLE))
+            .into(),
+        );
+        for server in &kept_servers {
+            tools.push(
+                entry(
+                    format!("host-connect-in-{}", server.as_str()),
+                    format!("Connect in {} session", server_name(*server)),
+                    "RestoreOutlined",
+                    kept_ask(KeptAsk::Connect(*server)),
+                )
+                .disabled(system_host)
+                .detail(if system_host {
+                    SYSTEM_OPENSSH_UNAVAILABLE
+                } else {
+                    "A shell that keeps running"
+                })
+                .into(),
+            );
+        }
+        if record.is_none() && !system_host {
+            // Connects, which asks what the login needs, and reads what the host keeps
+            // running.
+            tools.push(
+                entry(
+                    "host-look",
+                    "Look for Rex and tmux sessions",
+                    "RestoreOutlined",
+                    kept_ask(KeptAsk::Look),
+                )
+                .into(),
+            );
+        }
+        // A host that merely has tmux installed lists nothing: it gets the way in above, and
+        // no more.
+        if let Some(record) = record.filter(|record| record_listed(Some(*record)) && !system_host) {
+            tools.extend(kept_host_rows(&KeptHostInput {
+                key: &key,
+                record,
+                link: input.kept.link,
+                remote: true,
+                system_open_ssh: system_host,
+                compact: true,
+                stay_connected: input.stay_connected,
+            }));
+        }
+        // Its sessions were taken out of the sidebar: the menu puts them back.
+        if input.kept.hidden() {
+            tools.push(
+                entry(
+                    "host-show-kept",
+                    format!("Show its {} sessions", kept_servers_label(record)),
+                    "PushPinOutlined",
+                    kept_ask(KeptAsk::Hide(false)),
+                )
+                .into(),
+            );
+        }
+        tools.push(MenuRow::Divider);
+        for (gnmi, id, label, glyph) in [
+            (true, "host-gnmi", "gNMI", "SensorsOutlined"),
+            (false, "host-netconf", "NETCONF", "AccountTreeOutlined"),
+        ] {
+            tools.push(
+                entry(
+                    id,
+                    format!("Add {label} host for it…"),
+                    glyph,
+                    act(SidebarAction::NewHost(management_host_prefill(
+                        host,
+                        gnmi,
+                        input.profiles,
+                    ))),
+                )
+                .into(),
+            );
+        }
+    }
+
+    let mut rows: Vec<MenuRow> = Vec::new();
+    rows.push(
+        match (browser_first, browser_offer) {
+            (true, Some(label)) => entry(
+                "host-connect",
+                label,
+                "PublicOutlined",
+                act(SidebarAction::OpenPage {
+                    host: host.clone(),
+                    in_browser: true,
+                }),
+            ),
+            _ => entry(
+                "host-connect",
+                if page.is_some() { "Open" } else { "Connect" },
+                "PlayArrowOutlined",
+                MenuCommand::Emit(SidebarEvent::OpenHost {
+                    host: host.clone(),
+                    new_session: true,
+                    repeat: false,
+                    anchor: None,
+                }),
+            ),
+        }
+        .into(),
+    );
+    if browser_first {
+        rows.push(
+            entry(
+                "host-open-in-tab",
+                "Open in tab",
+                "PlayArrowOutlined",
+                act(SidebarAction::OpenPage {
+                    host: host.clone(),
+                    in_browser: false,
+                }),
+            )
+            .into(),
+        );
+    }
+    if let Some(server) = connects_in {
+        rows.push(
+            entry(
+                "host-connect-plain",
+                format!("Connect without {}", server_name(server)),
+                "TerminalOutlined",
+                act(SidebarAction::ConnectPlain(host.clone())),
+            )
+            .into(),
+        );
+    }
+    rows.push(
+        entry(
+            "host-new-window",
+            "Open in new window",
+            "OpenInNewOutlined",
+            act(SidebarAction::OpenInNewWindow(host.clone())),
+        )
+        .into(),
+    );
+    if let Some(label) = browser_offer.filter(|_| !browser_first) {
+        rows.push(
+            entry(
+                "host-open-in-browser",
+                label,
+                "PublicOutlined",
+                act(SidebarAction::OpenPage {
+                    host: host.clone(),
+                    in_browser: true,
+                }),
+            )
+            .into(),
+        );
+    }
+    if managed_host_supports_sftp(host) {
+        rows.push(
+            entry(
+                "host-sftp",
+                "Open file browser",
+                "FolderOpenOutlined",
+                act(SidebarAction::OpenSftp(host.clone())),
+            )
+            // Windows OpenSSH cannot share a login, so nothing runs beside its terminal.
+            .unavailable(system_on_windows.then_some(SYSTEM_OPENSSH_WINDOWS_UNAVAILABLE))
+            .into(),
+        );
+    }
+    rows.push(MenuRow::Divider);
+    rows.push(
+        entry(
+            "host-edit",
+            "Edit host…",
+            "EditOutlined",
+            act(SidebarAction::EditHosts(vec![host.clone()])),
+        )
+        .into(),
+    );
+    rows.push(
+        entry(
+            "host-duplicate",
+            "Duplicate…",
+            "LibraryAddOutlined",
+            act(SidebarAction::Duplicate(host.clone())),
+        )
+        .into(),
+    );
+    rows.push(
+        entry(
+            "host-organize",
+            "Color & icon…",
+            "PaletteOutlined",
+            act(SidebarAction::Organize(host.clone())),
+        )
+        .into(),
+    );
+    // The keyboard and assistive-tech equivalent of dragging a host: the tree must not need
+    // a mouse to be organized.
+    rows.push(MenuRow::Submenu {
+        id: "host-move",
+        label: "Move",
+        icon: "DriveFileMoveOutlined",
+        rows: vec![
+            entry(
+                "host-move-to-folder",
+                "To folder…",
+                "DriveFileMoveOutlined",
+                act(SidebarAction::MoveHosts(vec![host.clone()])),
+            )
+            .into(),
+            entry(
+                "host-up",
+                "Up",
+                "KeyboardArrowUp",
+                act(SidebarAction::MoveHost {
+                    key: key.clone(),
+                    delta: -1,
+                }),
+            )
+            .disabled(!input.can_move_up)
+            .into(),
+            entry(
+                "host-down",
+                "Down",
+                "KeyboardArrowDown",
+                act(SidebarAction::MoveHost {
+                    key: key.clone(),
+                    delta: 1,
+                }),
+            )
+            .disabled(!input.can_move_down)
+            .into(),
+        ],
+    });
+    rows.push(
+        entry(
+            "host-copy",
+            copy.label,
+            "ContentCopy",
+            MenuCommand::Copy(copy.text),
+        )
+        .into(),
+    );
+    rows.push(MenuRow::Divider);
+    if !tools.is_empty() {
+        rows.push(MenuRow::Submenu {
+            id: "host-tools",
+            label: "Tools",
+            icon: "HandymanOutlined",
+            rows: tools,
+        });
+        rows.push(MenuRow::Divider);
+    }
+    if !input.open_tabs.is_empty() {
+        rows.push(
+            entry(
+                "host-close-tabs",
+                close_tabs_label(input.open_tabs.len()),
+                "TabUnselectedOutlined",
+                act(SidebarAction::CloseTabs(input.open_tabs.to_vec())),
+            )
+            .into(),
+        );
+    }
+    rows.push(
+        entry(
+            "host-delete",
+            "Delete host…",
+            "DeleteOutlined",
+            act(SidebarAction::DeleteHosts(vec![host.clone()])),
+        )
+        .destructive()
+        .into(),
+    );
+    rows
+}
+
+/// The menu of a host inside a selection of several (`SelectedHostsMenu`). Every row names
+/// what it acts on: all of the hosts, or the one under the pointer. `listed` is every host
+/// in the order the list shows them, which is the order they open in.
+pub(crate) fn selected_hosts_menu_rows(
+    host: &ManagedHost,
+    selected: &[ManagedHost],
+    listed: &[ManagedHost],
+) -> Vec<MenuRow> {
+    let hosts = format!("{} hosts", selected.len());
+    vec![
+        entry(
+            "selection-open",
+            format!("Open {hosts}"),
+            "PlayArrowOutlined",
+            act(SidebarAction::OpenHosts(in_list_order(selected, listed))),
+        )
+        .into(),
+        MenuRow::Divider,
+        entry(
+            "selection-edit",
+            format!("Edit {hosts}…"),
+            "EditNoteOutlined",
+            act(SidebarAction::EditHosts(selected.to_vec())),
+        )
+        .into(),
+        // One host has a fuller editor than several at once.
+        entry(
+            "selection-edit-host",
+            format!("Edit {}…", managed_host_display_name(host)),
+            "EditOutlined",
+            act(SidebarAction::EditHosts(vec![host.clone()])),
+        )
+        .into(),
+        entry(
+            "selection-move",
+            format!("Move {hosts}…"),
+            "DriveFileMoveOutlined",
+            act(SidebarAction::MoveHosts(selected.to_vec())),
+        )
+        .into(),
+        entry(
+            "selection-run-script",
+            format!("Run script on {hosts}…"),
+            "TerminalOutlined",
+            act(SidebarAction::RunScript {
+                hosts: selected.to_vec(),
+                what: "The selection".into(),
+            }),
+        )
+        .into(),
+        MenuRow::Divider,
+        entry(
+            "selection-delete",
+            format!("Delete {hosts}…"),
+            "DeleteOutlined",
+            act(SidebarAction::DeleteHosts(selected.to_vec())),
+        )
+        .destructive()
+        .into(),
+    ]
+}
+
+/// What `kept_host_rows` is given.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct KeptHostInput<'a> {
+    /// The key of the host's row.
+    pub key: &'a str,
+    pub record: &'a TmuxHostRecord,
+    /// `None` until something was tried: a host that takes a connection is not connected.
+    pub link: Option<&'a KeptLink>,
+    /// The host takes a connection; this computer does not (`host.profile`).
+    pub remote: bool,
+    pub system_open_ssh: bool,
+    /// The menu is a long one already: leave out reading the sessions again while they are
+    /// read every few seconds anyway.
+    pub compact: bool,
+    pub stay_connected: bool,
+}
+
+/// What a host's menu offers for what keeps sessions on it (`rexHostMenuItems` of
+/// `SessionRowMenu.tsx`): start a session, bring the list up to date in whatever way its
+/// state calls for, and take its sessions out of the sidebar. Rows, not a menu: a sidebar
+/// host shows them among its own, and so does this computer's row.
+///
+/// Rex has not landed in this build, so "Start the Rex server" and "New Rex session…" are
+/// left out. So is "Disconnect from tmux": no connection is kept open for reading sessions
+/// yet (`rexConnectionKept`).
+pub(crate) fn kept_host_rows(input: &KeptHostInput<'_>) -> Vec<MenuRow> {
+    let KeptHostInput {
+        key,
+        record,
+        link,
+        remote,
+        system_open_ssh,
+        compact,
+        stay_connected,
+    } = *input;
+    // `Rex`, `tmux`, or both: what the host's sessions are.
+    let kept = kept_servers_label(Some(record));
+    // A host that takes a connection has none until something was tried.
+    let state = link.map_or(
+        if remote {
+            KeptLinkState::Offline
+        } else {
+            KeptLinkState::Live
+        },
+        |link| link.state,
+    );
+    let reason = link.and_then(|link| link.reason);
+    let ask = |ask: KeptAsk| {
+        act(SidebarAction::KeptSessions {
+            key: key.to_owned(),
+            ask,
+        })
+    };
+    let mut rows: Vec<MenuRow> = Vec::new();
+    let startable = startable_servers_of(Some(record), state == KeptLinkState::Live);
+    for server in startable
+        .into_iter()
+        .filter(|server| *server == SessionServer::Tmux)
+    {
+        rows.push(
+            entry(
+                format!("kept-new-{}", server.as_str()),
+                format!("New {} session…", server_name(server)),
+                "Add",
+                ask(KeptAsk::NewSession(server)),
+            )
+            .into(),
+        );
+    }
+    if remote && state == KeptLinkState::Connecting {
+        rows.push(
+            entry(
+                "kept-stop-connecting",
+                "Stop connecting",
+                "StopCircleOutlined",
+                ask(KeptAsk::StopConnecting),
+            )
+            .into(),
+        );
+    } else if remote && state != KeptLinkState::Live {
+        let (label, glyph) = match reason {
+            Some(KeptLinkReason::Login) => {
+                (format!("Sign in for its {kept} sessions…"), "KeyOutlined")
+            }
+            Some(KeptLinkReason::Unreachable) => {
+                (format!("Try its {kept} sessions again"), "RefreshOutlined")
+            }
+            None => (format!("Read its {kept} sessions"), "RefreshOutlined"),
+        };
+        rows.push(entry("kept-read", label, glyph, ask(KeptAsk::Read)).into());
+    } else if !compact {
+        rows.push(
+            entry(
+                "kept-refresh",
+                format!("Refresh its {kept} sessions"),
+                "RefreshOutlined",
+                ask(KeptAsk::Refresh),
+            )
+            .into(),
+        );
+    }
+    if remote && !system_open_ssh && !stay_connected {
+        let enabled = record.monitor_sessions == Some(true);
+        rows.push(
+            entry(
+                "kept-monitor",
+                format!("Monitor {kept} in the background"),
+                if enabled {
+                    "CheckBoxOutlined"
+                } else {
+                    "CheckBoxOutlineBlank"
+                },
+                ask(KeptAsk::Monitor(!enabled)),
+            )
+            .into(),
+        );
+    }
+    rows.push(
+        entry(
+            "kept-hide",
+            format!("Hide its {kept} sessions"),
+            "VisibilityOffOutlined",
+            ask(KeptAsk::Hide(true)),
+        )
+        .into(),
+    );
+    rows
+}
+
+/// What a folder's menu reads (the props `useFolderMenu` gives `FolderContextMenu`).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FolderMenuInput<'a> {
+    pub key: &'a str,
+    pub path: &'a str,
+    pub label: &'a str,
+    /// Every host inside, those of nested folders included (`folderHosts`).
+    pub hosts: &'a [ManagedHost],
+    /// The hosts directly in the folder, which sorting puts in order.
+    pub direct_hosts: &'a [ManagedHost],
+    pub can_move_up: bool,
+    pub can_move_down: bool,
+    pub reorder_enabled: bool,
+    /// The shared hosts link this folder follows, when it follows one.
+    pub link: Option<FolderLink<'a>>,
+}
+
+/// The shared hosts link a folder follows.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FolderLink<'a> {
+    pub id: &'a str,
+    /// The link is being read right now.
+    pub busy: bool,
+}
+
+/// The menu of a folder (`FolderContextMenu.tsx`).
+pub(crate) fn folder_menu_rows(input: &FolderMenuInput<'_>) -> Vec<MenuRow> {
+    let FolderMenuInput {
+        key,
+        path,
+        label,
+        hosts,
+        direct_hosts,
+        can_move_up,
+        can_move_down,
+        reorder_enabled,
+        link,
+    } = *input;
+    let count = hosts.len();
+    let mut rows: Vec<MenuRow> = vec![
+        entry(
+            "folder-launch",
+            if count > 0 {
+                format!("Launch {count} host{}…", if count == 1 { "" } else { "s" })
+            } else {
+                "Launch hosts…".into()
+            },
+            "PlayArrowOutlined",
+            act(SidebarAction::LaunchHosts {
+                label: label.to_owned(),
+                hosts: hosts.to_vec(),
+            }),
+        )
+        .disabled(count == 0)
+        .into(),
+        // Edit every host inside, nested folders included, in one go.
+        entry(
+            "folder-edit-hosts",
+            match count {
+                0 => "Edit hosts…".to_owned(),
+                1 => "Edit host…".to_owned(),
+                count => format!("Edit {count} hosts…"),
+            },
+            "EditNoteOutlined",
+            act(SidebarAction::EditHosts(hosts.to_vec())),
+        )
+        .disabled(count == 0)
+        .into(),
+        // Open Scripts with the folder's SSH hosts, subfolders included.
+        entry(
+            "folder-run-script",
+            "Run script on hosts in this folder…",
+            "TerminalOutlined",
+            act(SidebarAction::RunScript {
+                hosts: hosts.to_vec(),
+                what: format!("“{label}”"),
+            }),
+        )
+        .disabled(count == 0)
+        .into(),
+        MenuRow::Divider,
+    ];
+    if let Some(link) = link {
+        rows.push(
+            entry(
+                "folder-refresh-link",
+                if link.busy {
+                    "Reading shared hosts…"
+                } else {
+                    "Refresh shared hosts"
+                },
+                "Refresh",
+                act(SidebarAction::RefreshLink(link.id.to_owned())),
+            )
+            .disabled(link.busy)
+            .into(),
+        );
+        rows.push(
+            entry(
+                "folder-edit-link",
+                "Edit shared hosts link…",
+                "LinkOutlined",
+                act(SidebarAction::FollowLink {
+                    source: Some(link.id.to_owned()),
+                }),
+            )
+            .into(),
+        );
+        rows.push(MenuRow::Divider);
+    }
+    rows.extend([
+        entry(
+            "folder-up",
+            "Move up",
+            "KeyboardArrowUp",
+            MenuCommand::MoveFolder {
+                key: key.to_owned(),
+                delta: -1,
+            },
+        )
+        .disabled(!can_move_up)
+        .into(),
+        entry(
+            "folder-down",
+            "Move down",
+            "KeyboardArrowDown",
+            MenuCommand::MoveFolder {
+                key: key.to_owned(),
+                delta: 1,
+            },
+        )
+        .disabled(!can_move_down)
+        .into(),
+        entry(
+            "folder-sort",
+            "Sort hosts alphabetically",
+            "SortByAlpha",
+            act(SidebarAction::SortHosts(direct_hosts.to_vec())),
+        )
+        .disabled(!(reorder_enabled && direct_hosts.len() > 1))
+        .into(),
+        MenuRow::Divider,
+        entry(
+            "folder-new-host",
+            "Add host…",
+            "DnsOutlined",
+            act(SidebarAction::NewHost(NewHost {
+                group: Some(path.to_owned()),
+                ..NewHost::default()
+            })),
+        )
+        .into(),
+        entry(
+            "folder-new-folder",
+            "Add folder inside…",
+            "CreateNewFolderOutlined",
+            act(SidebarAction::NewFolder {
+                parent: Some(path.to_owned()),
+            }),
+        )
+        .into(),
+        entry(
+            "folder-edit",
+            "Rename, move & style…",
+            "EditOutlined",
+            act(SidebarAction::EditFolder {
+                path: path.to_owned(),
+            }),
+        )
+        .into(),
+        entry(
+            "folder-collapse",
+            "Collapse all inside",
+            "UnfoldLess",
+            MenuCommand::CollapseSubtree(key.to_owned()),
+        )
+        .into(),
+        // Write the folder as a list of hosts for others to follow.
+        entry(
+            "folder-share",
+            "Share folder…",
+            "IosShareOutlined",
+            act(SidebarAction::ShareFolder {
+                path: path.to_owned(),
+            }),
+        )
+        .disabled(count == 0)
+        .into(),
+        MenuRow::Divider,
+        match link {
+            // Deleting the folder would only last until the next check brings it back.
+            Some(link) => entry(
+                "folder-stop-following",
+                "Stop following…",
+                "LinkOffOutlined",
+                act(SidebarAction::StopFollowing(link.id.to_owned())),
+            ),
+            None => entry(
+                "folder-delete",
+                "Delete folder…",
+                "DeleteOutlined",
+                act(SidebarAction::DeleteFolder {
+                    key: key.to_owned(),
+                    path: path.to_owned(),
+                    label: label.to_owned(),
+                }),
+            ),
+        }
+        .destructive()
+        .into(),
+    ]);
+    rows
+}
+
+/// What both the header's + and the panel's own menu add: a host, a folder, a shared hosts
+/// link. The host stays first, so + and Enter is all it takes.
+fn add_rows(menu: &str, folder_edits: bool) -> Vec<MenuRow> {
+    vec![
+        entry(
+            format!("{menu}-new-host"),
+            "Add host…",
+            "DnsOutlined",
+            MenuCommand::Emit(SidebarEvent::AddHost { prefill: None }),
+        )
+        .into(),
+        entry(
+            format!("{menu}-new-folder"),
+            "Add folder…",
+            "CreateNewFolderOutlined",
+            act(SidebarAction::NewFolder { parent: None }),
+        )
+        .disabled(!folder_edits)
+        .into(),
+        entry(
+            format!("{menu}-follow-link"),
+            "Shared hosts link…",
+            "FolderSharedOutlined",
+            act(SidebarAction::FollowLink { source: None }),
+        )
+        .into(),
+    ]
+}
+
+/// What the header's + adds (`AddMenu.tsx`). Folder paths are rewritten across the full
+/// list, never a narrowed one (`folder_edits`).
+pub(crate) fn add_menu_rows(folder_edits: bool) -> Vec<MenuRow> {
+    add_rows("add", folder_edits)
+}
+
+/// What the panel's menu reads (`PanelContextMenu.tsx`).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PanelMenuInput<'a> {
+    /// Folder edits rewrite paths across hosts the search may be hiding, so they are only
+    /// offered against the full list.
+    pub folder_edits: bool,
+    /// Every host, which "Sort all hosts alphabetically" puts in order.
+    pub all_hosts: &'a [ManagedHost],
+    pub reorder_enabled: bool,
+    /// The sidebar is on the right of the window.
+    pub on_right: bool,
+}
+
+/// The menu of the panel itself: a right-click where no row is.
+pub(crate) fn panel_menu_rows(input: &PanelMenuInput<'_>) -> Vec<MenuRow> {
+    let mut rows = add_rows("panel", input.folder_edits);
+    rows.extend([
+        MenuRow::Divider,
+        entry(
+            "panel-sort",
+            "Sort all hosts alphabetically",
+            "SortByAlpha",
+            act(SidebarAction::SortHosts(input.all_hosts.to_vec())),
+        )
+        .disabled(!(input.reorder_enabled && input.all_hosts.len() > 1))
+        .into(),
+        MenuRow::Divider,
+        entry(
+            "panel-move-sidebar",
+            if input.on_right {
+                "Move sidebar to the left"
+            } else {
+                "Move sidebar to the right"
+            },
+            "ViewSidebarOutlined",
+            MenuCommand::Emit(SidebarEvent::MoveSidebar),
+        )
+        // The glyph draws its panel on the right; mirrored, it shows the left.
+        .mirrored(input.on_right)
+        .into(),
+    ]);
+    rows
+}
+
+/// What the menu of a local shell's row reads (`LocalShellContextMenu.tsx`).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct LocalShellMenuInput<'a> {
+    /// `None` for the Local terminal row, which opens the default shell.
+    pub profile: Option<&'a LocalShellProfileConfig>,
+    /// An installed WSL distribution listed automatically, not a saved profile.
+    pub wsl: bool,
+    /// The tabs of what the row stands for: this computer's, for the Local terminal row.
+    pub open_tabs: &'a [String],
+    /// What keeps sessions where the row stands for.
+    pub kept: KeptFacts<'a>,
+    /// The installed WSL distribution the row's launch starts (`useWslDistribution`).
+    pub distribution: Option<&'a WslDistribution>,
+    pub stay_connected: bool,
+}
+
+/// Right-click on Local terminal, a saved shell profile or a WSL distribution.
+///
+/// A WSL distribution is no host of this build's sidebar, so what the client offers its
+/// row as one is left out: a first session ("New tmux session…") and "Move to folder…".
+pub(crate) fn local_shell_menu_rows(input: &LocalShellMenuInput<'_>) -> Vec<MenuRow> {
+    let mut rows: Vec<MenuRow> = vec![
+        // Beside "New tmux session" the row's own entry says which kind it opens.
+        entry(
+            "shell-open",
+            if input.profile.is_none() {
+                "New terminal"
+            } else {
+                "Open"
+            },
+            "Terminal",
+            MenuCommand::Emit(match input.profile {
+                Some(profile) => SidebarEvent::OpenLocalShell(profile.clone()),
+                None => SidebarEvent::OpenLocalTerminal,
+            }),
+        )
+        .into(),
+    ];
+    if let Some(record) = input
+        .kept
+        .record
+        .filter(|record| record_listed(Some(*record)))
+    {
+        rows.extend(kept_host_rows(&KeptHostInput {
+            key: LOCAL_ENVIRONMENT_KEY,
+            record,
+            link: input.kept.link,
+            remote: false,
+            system_open_ssh: false,
+            compact: false,
+            stay_connected: input.stay_connected,
+        }));
+    }
+    // The row's sessions were taken out of the sidebar: the menu puts them back.
+    if input.kept.hidden() {
+        rows.push(
+            entry(
+                "shell-show-kept",
+                "Show its Rex sessions",
+                "PushPinOutlined",
+                act(SidebarAction::KeptSessions {
+                    key: LOCAL_ENVIRONMENT_KEY.to_owned(),
+                    ask: KeptAsk::Hide(false),
+                }),
+            )
+            .into(),
+        );
+    }
+    if !input.open_tabs.is_empty() {
+        rows.push(
+            entry(
+                "shell-close-tabs",
+                close_tabs_label(input.open_tabs.len()),
+                "TabUnselectedOutlined",
+                act(SidebarAction::CloseTabs(input.open_tabs.to_vec())),
+            )
+            .into(),
+        );
+    }
+    if let Some(distribution) = input.distribution {
+        if distribution.kept != Some(true) {
+            rows.push(
+                entry(
+                    "shell-wsl-start",
+                    if distribution.running == Some(true) {
+                        "Keep running in background"
+                    } else {
+                        "Start in background"
+                    },
+                    "PlayArrowOutlined",
+                    act(SidebarAction::Wsl {
+                        name: distribution.name.clone(),
+                        start: true,
+                    }),
+                )
+                .into(),
+            );
+        }
+        if distribution.running != Some(false) {
+            rows.push(
+                entry(
+                    "shell-wsl-stop",
+                    "Stop…",
+                    "StopCircleOutlined",
+                    act(SidebarAction::Wsl {
+                        name: distribution.name.clone(),
+                        start: false,
+                    }),
+                )
+                .into(),
+            );
+        }
+    }
+    if let Some(profile) = input.profile.filter(|_| input.wsl) {
+        rows.push(
+            entry(
+                "shell-save",
+                "Save as profile",
+                "BookmarkAddOutlined",
+                act(SidebarAction::SaveWslProfile(profile.clone())),
+            )
+            .into(),
+        );
+    }
+    rows.push(MenuRow::Divider);
+    rows.push(
+        entry(
+            "shell-settings",
+            if input.wsl {
+                "WSL settings…"
+            } else {
+                "Local shell settings…"
+            },
+            "SettingsOutlined",
+            act(SidebarAction::LocalShellSettings {
+                item: input.profile.map(|profile| profile.id.clone()),
+            }),
+        )
+        .into(),
+    );
+    rows
+}
+
+/// Right-click on a row beneath a host (`SessionRowMenu.tsx`), as far as the window has an
+/// answer: showing what the row stands for, closing its tabs, and moving a session among
+/// the sessions of its host. What is asked of the server that keeps a session ("New
+/// terminal", "Rename…", "End session…", "Close terminal…") comes with that server's
+/// package. `can_move`: whether a session has another one to trade places with above it and
+/// below it.
+pub(crate) fn session_menu_rows(node: &Arc<SessionNode>, can_move: (bool, bool)) -> Vec<MenuRow> {
+    let open = || act(SidebarAction::OpenSession(node.clone()));
+    let close = || act(SidebarAction::CloseSession(node.clone()));
+    match &node.row {
+        HostSessionRow::KeptTerminal { tab_id, .. } => vec![
+            plain_entry(
+                "session-attach",
+                if tab_id.is_some() {
+                    "Show its tab"
+                } else {
+                    "Attach in a tab"
+                },
+                open(),
+            )
+            .into(),
+            plain_entry("session-close-tab", "Close its tab", close())
+                .disabled(tab_id.is_none())
+                .into(),
+        ],
+        HostSessionRow::KeptSession { tab_ids, .. } => {
+            let (up, down) = can_move;
+            let mut rows: Vec<MenuRow> = vec![
+                plain_entry(
+                    "session-open",
+                    if tab_ids.is_empty() {
+                        "Open"
+                    } else {
+                        "Show its tabs"
+                    },
+                    open(),
+                )
+                .into(),
+            ];
+            if up || down {
+                rows.push(MenuRow::Divider);
+                for (label, id, step_up, possible) in [
+                    ("Move up", "session-up", true, up),
+                    ("Move down", "session-down", false, down),
+                ] {
+                    rows.push(
+                        plain_entry(
+                            id,
+                            label,
+                            act(SidebarAction::MoveSession {
+                                node: node.clone(),
+                                up: step_up,
+                            }),
+                        )
+                        .disabled(!possible)
+                        .into(),
+                    );
+                }
+            }
+            rows.push(MenuRow::Divider);
+            rows.push(
+                plain_entry(
+                    "session-close-tabs",
+                    close_tabs_label(tab_ids.len()),
+                    close(),
+                )
+                .disabled(tab_ids.is_empty())
+                .into(),
+            );
+            rows
+        }
+        HostSessionRow::Tab { status, .. } => vec![
+            plain_entry(
+                "session-show",
+                if *status == TabStatus::Closed {
+                    "Show and reconnect"
+                } else {
+                    "Show its tab"
+                },
+                open(),
+            )
+            .into(),
+            plain_entry("session-close", "Close tab", close()).into(),
+        ],
+    }
 }
 
 impl SessionSidebar {
-    /// A menu item handler that hands `action` to the window.
-    fn action(
-        action: SidebarAction,
-        cx: &mut Context<Self>,
-    ) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
-        cx.listener(move |this, _: &ClickEvent, _, cx| {
-            this.menu = None;
-            cx.emit(SidebarEvent::Action(action.clone()));
-            cx.notify();
-        })
-    }
-
     /// The hosts of the selection, resolved against every host (a host the search hides
     /// is still selected; a deleted one drops out).
     pub(crate) fn selected_hosts(&self) -> Vec<ManagedHost> {
@@ -71,6 +1393,18 @@ impl SessionSidebar {
             .iter()
             .filter_map(|key| all.iter().find(|host| &host.key() == key).cloned())
             .collect()
+    }
+
+    /// The selection a host's menu acts on: only from a host inside a selection of several.
+    fn menu_selection(&self, host: &ManagedHost) -> Option<Vec<ManagedHost>> {
+        // A menu asked for in the hosts tab acts on what is selected there.
+        if let Some(selected) = &self.outside_selection {
+            let key = host.key();
+            return (selected.len() > 1 && selected.iter().any(|host| host.key() == key))
+                .then(|| selected.clone());
+        }
+        let selected = self.selected_hosts();
+        (selected.len() > 1 && self.selection.contains(&host.key())).then_some(selected)
     }
 
     /// Where a host sits among its siblings: (index, total).
@@ -132,599 +1466,222 @@ impl SessionSidebar {
         cx.notify();
     }
 
+    /// What is known of what keeps sessions on the host of a row. The panel is told of the
+    /// hosts whose sessions it lists; a host that lists nothing, or whose sessions were
+    /// hidden, is not among them.
+    fn kept_facts(&self, key: &str) -> KeptFacts<'_> {
+        let kept = self
+            .sessions
+            .by_key
+            .get(key)
+            .and_then(|sessions| sessions.kept.as_ref());
+        KeptFacts {
+            record: kept.map(|kept| &kept.record),
+            link: kept.map(|kept| &kept.link),
+        }
+    }
+
+    /// The tabs of this window that belong to a row, which its menu closes together.
+    fn open_tabs(&self, key: &str) -> &[String] {
+        self.sessions
+            .by_key
+            .get(key)
+            .map_or(&[], |sessions| sessions.tab_ids.as_slice())
+    }
+
+    /// The rows of a menu as it would open now.
+    pub(crate) fn menu_rows(&self, menu: &SidebarMenu, cx: &App) -> Vec<MenuRow> {
+        let (new_terminals, stay_connected) = SettingsPrefs::global(cx)
+            .map(|prefs| {
+                let prefs = prefs.read(cx).prefs();
+                (prefs.new_terminals, prefs.rex_stay_connected)
+            })
+            .unwrap_or_default();
+        match menu {
+            SidebarMenu::Host { host, .. } => {
+                if let Some(selected) = self.menu_selection(host) {
+                    let listed: Vec<ManagedHost> = self
+                        .shown_tree
+                        .roots
+                        .iter()
+                        .flat_map(|root| folder_hosts(&self.shown_tree, *root))
+                        .collect();
+                    return selected_hosts_menu_rows(host, &selected, &listed);
+                }
+                let key = host.key();
+                // Where the menu's host sits among its siblings, for Move up and Move down.
+                let (index, total) = self.host_position(&key);
+                let reorder = self.reorder_enabled();
+                host_menu_rows(&HostMenuInput {
+                    host,
+                    profiles: &self.catalog.profiles,
+                    can_move_up: reorder && index.is_some_and(|index| index > 0),
+                    can_move_down: reorder && index.is_some_and(|index| index + 1 < total),
+                    open_tabs: self.open_tabs(&key),
+                    kept: self.kept_facts(&key),
+                    live_connection: self.environment_marks.live.contains(&key),
+                    new_terminals,
+                    stay_connected,
+                    windows: muxus_core::platform::Platform::current()
+                        == muxus_core::platform::Platform::Windows,
+                })
+            }
+            SidebarMenu::Folder { key, .. } => {
+                let container = self.tree.find_container(key);
+                let hosts = container
+                    .map(|container| folder_hosts(&self.tree, container))
+                    .unwrap_or_default();
+                let direct_hosts: Vec<ManagedHost> = container
+                    .map(|container| sibling_host_keys(&self.tree, container))
+                    .unwrap_or_default()
+                    .iter()
+                    .filter_map(|key| {
+                        self.tree
+                            .hosts
+                            .iter()
+                            .find(|host| &host.key() == key)
+                            .cloned()
+                    })
+                    .collect();
+                // Where the menu's folder sits among its siblings, for Move up and Move down.
+                let siblings = folder_siblings(&self.tree, key);
+                let index = siblings
+                    .as_ref()
+                    .and_then(|siblings| siblings.keys.iter().position(|sibling| sibling == key));
+                let total = siblings.as_ref().map_or(0, |siblings| siblings.keys.len());
+                let reorder = self.reorder_enabled();
+                let (path, label) = self
+                    .tree
+                    .folder_by_key(key)
+                    .map(|folder| (folder.path.as_str(), folder.label.as_str()))
+                    .unwrap_or_default();
+                let link = link_for_folder(key, cx).map(|link| FolderLink {
+                    id: &link.id,
+                    busy: is_reading(&link.id, cx),
+                });
+                folder_menu_rows(&FolderMenuInput {
+                    key,
+                    path,
+                    label,
+                    hosts: &hosts,
+                    direct_hosts: &direct_hosts,
+                    can_move_up: reorder && index.is_some_and(|index| index > 0),
+                    can_move_down: reorder && index.is_some_and(|index| index + 1 < total),
+                    reorder_enabled: reorder,
+                    link,
+                })
+            }
+            SidebarMenu::Panel { .. } => panel_menu_rows(&PanelMenuInput {
+                folder_edits: self.reorder_enabled(),
+                all_hosts: &self.all_hosts(),
+                reorder_enabled: self.reorder_enabled(),
+                on_right: self.on_right,
+            }),
+            SidebarMenu::Add { .. } => add_menu_rows(self.reorder_enabled()),
+            SidebarMenu::LocalShell { profile, wsl, .. } => {
+                // Of the row the menu is for. Only this computer's row lists what runs: a
+                // WSL distribution is no host here, so a shell's row has nothing beneath it.
+                let (open_tabs, kept) = match profile {
+                    None => (
+                        self.open_tabs(LOCAL_ENVIRONMENT_KEY),
+                        self.kept_facts(LOCAL_ENVIRONMENT_KEY),
+                    ),
+                    Some(_) => (&[][..], KeptFacts::default()),
+                };
+                local_shell_menu_rows(&LocalShellMenuInput {
+                    profile: profile.as_ref(),
+                    wsl: *wsl,
+                    open_tabs,
+                    kept,
+                    distribution: profile
+                        .as_ref()
+                        .and_then(|profile| self.local_shells.distribution_of(profile)),
+                    stay_connected,
+                })
+            }
+            SidebarMenu::Session { node, .. } => session_menu_rows(
+                node,
+                (
+                    can_move_session_row(&self.sessions, node, SessionStep::Up),
+                    can_move_session_row(&self.sessions, node, SessionStep::Down),
+                ),
+            ),
+        }
+    }
+
+    /// Every row closes the menu, then does what it says.
+    pub(crate) fn run_menu_command(&mut self, command: MenuCommand, cx: &mut Context<Self>) {
+        self.menu = None;
+        match command {
+            MenuCommand::Emit(event) => cx.emit(event),
+            MenuCommand::Copy(text) => {
+                cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+                cx.emit(SidebarEvent::Copied(text));
+            }
+            MenuCommand::MoveFolder { key, delta } => self.move_folder(&key, delta, cx),
+            MenuCommand::CollapseSubtree(key) => self.collapse_subtree(&key, cx),
+        }
+        cx.notify();
+    }
+
+    /// The rows as the elements of a menu.
+    fn row_elements(rows: Vec<MenuRow>, theme: &Theme, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        rows.into_iter()
+            .map(|row| match row {
+                MenuRow::Divider => menu_divider(theme).into_any_element(),
+                MenuRow::Item(entry) => Self::item_element(*entry, theme, cx).into_any_element(),
+                MenuRow::Submenu {
+                    id,
+                    label,
+                    icon,
+                    rows,
+                } => Submenu::new(id, label)
+                    .icon(icon)
+                    .children(Self::row_elements(rows, theme, cx))
+                    .into_any_element(),
+            })
+            .collect()
+    }
+
+    fn item_element(entry: MenuEntry, theme: &Theme, cx: &mut Context<Self>) -> MenuItem {
+        let mut item =
+            MenuItem::new(SharedString::from(entry.id), entry.label).disabled(entry.disabled);
+        item = match entry.icon {
+            Some(glyph) if entry.mirrored => item.leading(
+                icon(glyph, menu::ICON_SIZE, theme.palette.action.active)
+                    .with_transformation(Transformation::scale(size(-1., 1.))),
+            ),
+            Some(glyph) => item.icon(glyph),
+            None => item,
+        };
+        if let Some(detail) = entry.detail {
+            item = item.detail(detail);
+        }
+        if entry.destructive {
+            item = item.destructive();
+        }
+        let command = entry.command;
+        item.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+            this.run_menu_command(command.clone(), cx)
+        }))
+    }
+
     pub(crate) fn render_menu(
         &self,
         menu: SidebarMenu,
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let (position, paper) = match menu {
-            SidebarMenu::Host { host, position } => {
-                let key = host.key();
-                let (index, total) = self.host_position(&key);
-                let reorder = self.reorder_enabled();
-                let can_up = reorder && index.is_some_and(|index| index > 0);
-                let can_down = reorder && index.is_some_and(|index| index + 1 < total);
-                let selected = if self.selection.contains(&key) {
-                    self.selection.len()
-                } else {
-                    0
-                };
-                let for_selection = selected > 1;
-                let targets = if for_selection {
-                    self.selected_hosts()
-                } else {
-                    vec![host.clone()]
-                };
-                let copy = managed_host_copy_command(&host, &self.catalog.profiles);
-                let ssh = match &host {
-                    ManagedHost::Ssh(_) => true,
-                    ManagedHost::Profile(entry) => {
-                        entry.kind == muxus_app::model::SavedHostKind::Ssh
-                    }
-                };
-                let connect = host.clone();
-                let mut paper = menu::paper(theme)
-                    .child(
-                        MenuItem::new("host-connect", "Connect")
-                            .icon("PlayArrowOutlined")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.menu = None;
-                                cx.emit(SidebarEvent::OpenHost {
-                                    host: connect.clone(),
-                                    new_session: true,
-                                    repeat: false,
-                                    anchor: None,
-                                });
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        MenuItem::new("host-new-window", "Open in new window")
-                            .icon("OpenInNewOutlined")
-                            .on_click(Self::action(
-                                SidebarAction::OpenInNewWindow(host.clone()),
-                                cx,
-                            )),
-                    );
-                if muxus_app::features::scripts::is_script_host(&host) {
-                    let system =
-                        muxus_app::hosts::system_openssh::managed_host_uses_system_open_ssh(&host);
-                    let mut item = MenuItem::new(
-                        "host-run-script",
-                        if for_selection {
-                            format!("Run script on {selected} selected hosts…")
-                        } else {
-                            "Run script…".into()
-                        },
-                    )
-                    .icon("TerminalOutlined")
-                    .disabled(system && !for_selection)
-                    .on_click(Self::action(
-                        SidebarAction::RunScript {
-                            hosts: targets.clone(),
-                            what: if for_selection {
-                                "The selection"
-                            } else {
-                                "This host"
-                            }
-                            .into(),
-                        },
-                        cx,
-                    ));
-                    if system && !for_selection {
-                        item = item
-                            .detail(muxus_app::hosts::system_openssh::SYSTEM_OPENSSH_UNAVAILABLE);
-                    }
-                    paper = paper.child(item);
-                }
-                if managed_host_supports_sftp(&host) {
-                    // Windows OpenSSH cannot share a login, so nothing runs beside its terminal.
-                    let system_on_windows =
-                        muxus_app::hosts::system_openssh::managed_host_uses_system_open_ssh(&host)
-                            && muxus_core::platform::Platform::current()
-                                == muxus_core::platform::Platform::Windows;
-                    let mut item = MenuItem::new("host-sftp", "Open SFTP file browser")
-                        .icon("FolderOpenOutlined")
-                        .disabled(system_on_windows)
-                        .on_click(Self::action(SidebarAction::OpenSftp(host.clone()), cx));
-                    if system_on_windows {
-                        item = item.detail(
-                            muxus_app::hosts::system_openssh::SYSTEM_OPENSSH_WINDOWS_UNAVAILABLE,
-                        );
-                    }
-                    paper = paper.child(item);
-                }
-                if let Some(environment_host) =
-                    muxus_app::features::environments::model::environment_host_for_managed(&host)
-                {
-                    // These hosts are only read over a terminal's login; nothing can dial one
-                    // just for this.
-                    let system = environment_host.uses_system_open_ssh();
-                    let unavailable = if system
-                        && muxus_core::platform::Platform::current()
-                            == muxus_core::platform::Platform::Windows
-                    {
-                        Some(muxus_app::hosts::system_openssh::SYSTEM_OPENSSH_WINDOWS_UNAVAILABLE)
-                    } else if system && !self.environment_marks.live.contains(&environment_host.key)
-                    {
-                        Some("Connect a terminal to this host first")
-                    } else {
-                        None
-                    };
-                    let mut item = MenuItem::new(
-                        "host-environments",
-                        muxus_app::features::environments::panel::ENVIRONMENTS_PANEL_LABEL,
-                    )
-                    .icon("ViewInArOutlined")
-                    .disabled(unavailable.is_some())
-                    .on_click(Self::action(
-                        SidebarAction::Environments(
-                            crate::ui::environments::EnvironmentsRequest::Show(host.clone()),
-                        ),
-                        cx,
-                    ));
-                    if let Some(reason) = unavailable {
-                        item = item.detail(reason);
-                    }
-                    paper = paper.child(item);
-                }
-                paper = paper
-                    .child(
-                        MenuItem::new("host-up", "Move up")
-                            .icon("KeyboardArrowUp")
-                            .disabled(!can_up)
-                            .on_click(Self::action(
-                                SidebarAction::MoveHost {
-                                    key: key.clone(),
-                                    delta: -1,
-                                },
-                                cx,
-                            )),
-                    )
-                    .child(
-                        MenuItem::new("host-down", "Move down")
-                            .icon("KeyboardArrowDown")
-                            .disabled(!can_down)
-                            .on_click(Self::action(
-                                SidebarAction::MoveHost {
-                                    key: key.clone(),
-                                    delta: 1,
-                                },
-                                cx,
-                            )),
-                    )
-                    .child(menu_divider(theme))
-                    .child(
-                        MenuItem::new(
-                            "host-move",
-                            if for_selection {
-                                format!("Move {selected} selected hosts…")
-                            } else {
-                                "Move to folder…".into()
-                            },
-                        )
-                        .icon("DriveFileMoveOutlined")
-                        .on_click(Self::action(SidebarAction::MoveHosts(targets.clone()), cx)),
-                    )
-                    .child(
-                        MenuItem::new("host-organize", "Organize & color…")
-                            .icon("PaletteOutlined")
-                            .on_click(Self::action(SidebarAction::Organize(host.clone()), cx)),
-                    )
-                    .child(
-                        MenuItem::new("host-edit", "Edit host")
-                            .icon("EditOutlined")
-                            .on_click(Self::action(
-                                SidebarAction::EditHosts(vec![host.clone()]),
-                                cx,
-                            )),
-                    );
-                if for_selection {
-                    paper = paper.child(
-                        MenuItem::new(
-                            "host-edit-selected",
-                            format!("Edit {selected} selected hosts…"),
-                        )
-                        .icon("EditNoteOutlined")
-                        .on_click(Self::action(SidebarAction::EditHosts(targets.clone()), cx)),
-                    );
-                }
-                paper = paper.child(
-                    MenuItem::new("host-duplicate", "Duplicate")
-                        .icon("LibraryAddOutlined")
-                        .on_click(Self::action(SidebarAction::Duplicate(host.clone()), cx)),
-                );
-                if ssh && !for_selection {
-                    paper = paper
-                        .child(
-                            MenuItem::new("host-gnmi", "Add gNMI host for it…")
-                                .icon("SensorsOutlined")
-                                .on_click(Self::action(
-                                    SidebarAction::NewHost(management_host_prefill(
-                                        &host,
-                                        true,
-                                        &self.catalog.profiles,
-                                    )),
-                                    cx,
-                                )),
-                        )
-                        .child(
-                            MenuItem::new("host-netconf", "Add NETCONF host for it…")
-                                .icon("AccountTreeOutlined")
-                                .on_click(Self::action(
-                                    SidebarAction::NewHost(management_host_prefill(
-                                        &host,
-                                        false,
-                                        &self.catalog.profiles,
-                                    )),
-                                    cx,
-                                )),
-                        );
-                }
-                let text = copy.text.clone();
-                paper = paper
-                    .child(
-                        MenuItem::new("host-copy", copy.label)
-                            .icon("ContentCopy")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.menu = None;
-                                cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
-                                cx.emit(SidebarEvent::Copied(text.clone()));
-                                cx.notify();
-                            })),
-                    )
-                    .child(menu_divider(theme))
-                    .child(
-                        MenuItem::new(
-                            "host-delete",
-                            if for_selection {
-                                format!("Delete {selected} selected hosts")
-                            } else {
-                                "Delete host".into()
-                            },
-                        )
-                        .icon("DeleteOutlined")
-                        .destructive()
-                        .on_click(Self::action(SidebarAction::DeleteHosts(targets), cx)),
-                    );
-                (position, paper)
-            }
-            SidebarMenu::Folder { key, position } => {
-                let count = self
-                    .tree
-                    .find_container(&key)
-                    .map(|container| self.tree.descendant_host_count(container))
-                    .unwrap_or(0);
-                let siblings = folder_siblings(&self.tree, &key);
-                let index = siblings
-                    .as_ref()
-                    .and_then(|s| s.keys.iter().position(|k| k == &key));
-                let total = siblings.as_ref().map_or(0, |s| s.keys.len());
-                let reorder = self.reorder_enabled();
-                let can_up = reorder && index.is_some_and(|index| index > 0);
-                let can_down = reorder && index.is_some_and(|index| index + 1 < total);
-                let direct_hosts = self
-                    .tree
-                    .find_container(&key)
-                    .map(|container| sibling_host_keys(&self.tree, container).len())
-                    .unwrap_or(0);
-                let launch = if count > 0 {
-                    format!("Launch {count} host{}…", if count == 1 { "" } else { "s" })
-                } else {
-                    "Launch hosts…".into()
-                };
-                let edit = match count {
-                    0 => "Edit hosts…".to_string(),
-                    1 => "Edit host…".to_string(),
-                    n => format!("Edit {n} hosts…"),
-                };
-                let (up_key, down_key, collapse_key) = (key.clone(), key.clone(), key.clone());
-                let folder = self.tree.folder_by_key(&key).cloned();
-                let (path, label) = folder
-                    .as_ref()
-                    .map(|folder| (folder.path.clone(), folder.label.clone()))
-                    .unwrap_or_default();
-                let hosts = self
-                    .tree
-                    .find_container(&key)
-                    .map(|container| collect_hosts(&self.tree, container))
-                    .unwrap_or_default();
-                let direct: Vec<ManagedHost> = self
-                    .tree
-                    .find_container(&key)
-                    .map(|container| {
-                        let keys = sibling_host_keys(&self.tree, container);
-                        keys.iter()
-                            .filter_map(|key| {
-                                self.tree
-                                    .hosts
-                                    .iter()
-                                    .find(|host| &host.key() == key)
-                                    .cloned()
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                // The shared sessions link this folder follows, when it follows one.
-                let link = link_for_folder(&key, cx).map(|link| link.id.clone());
-                let link_busy = link.as_ref().is_some_and(|id| is_reading(id, cx));
-                let paper = menu::paper(theme)
-                    .child(
-                        MenuItem::new("folder-launch", launch)
-                            .icon("PlayArrowOutlined")
-                            .disabled(count == 0)
-                            .on_click(Self::action(
-                                SidebarAction::LaunchHosts {
-                                    label: label.clone(),
-                                    hosts: hosts.clone(),
-                                },
-                                cx,
-                            )),
-                    )
-                    .child(
-                        MenuItem::new("folder-edit-hosts", edit)
-                            .icon("EditNoteOutlined")
-                            .disabled(count == 0)
-                            .on_click(Self::action(SidebarAction::EditHosts(hosts.clone()), cx)),
-                    )
-                    .child(
-                        MenuItem::new("folder-run-script", "Run script on hosts in this folder…")
-                            .icon("TerminalOutlined")
-                            .disabled(count == 0)
-                            .on_click(Self::action(
-                                SidebarAction::RunScript {
-                                    hosts: hosts.clone(),
-                                    what: format!("“{label}”"),
-                                },
-                                cx,
-                            )),
-                    )
-                    .child(menu_divider(theme))
-                    .children(link.clone().map(|id| {
-                        MenuItem::new(
-                            "folder-refresh-link",
-                            if link_busy {
-                                "Reading shared sessions…"
-                            } else {
-                                "Refresh shared sessions"
-                            },
-                        )
-                        .icon("Refresh")
-                        .disabled(link_busy)
-                        .on_click(Self::action(SidebarAction::RefreshLink(id), cx))
-                    }))
-                    .children(link.clone().map(|id| {
-                        MenuItem::new("folder-edit-link", "Edit shared sessions link…")
-                            .icon("LinkOutlined")
-                            .on_click(Self::action(
-                                SidebarAction::FollowLink { source: Some(id) },
-                                cx,
-                            ))
-                    }))
-                    .children(link.is_some().then(|| menu_divider(theme)))
-                    .child(
-                        MenuItem::new("folder-up", "Move up")
-                            .icon("KeyboardArrowUp")
-                            .disabled(!can_up)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.menu = None;
-                                this.move_folder(&up_key, -1, cx);
-                            })),
-                    )
-                    .child(
-                        MenuItem::new("folder-down", "Move down")
-                            .icon("KeyboardArrowDown")
-                            .disabled(!can_down)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.menu = None;
-                                this.move_folder(&down_key, 1, cx);
-                            })),
-                    )
-                    .child(
-                        MenuItem::new("folder-sort", "Sort hosts alphabetically")
-                            .icon("SortByAlpha")
-                            .disabled(!(reorder && direct_hosts > 1))
-                            .on_click(Self::action(SidebarAction::SortHosts(direct.clone()), cx)),
-                    )
-                    .child(menu_divider(theme))
-                    .child(
-                        MenuItem::new("folder-new-host", "New host…")
-                            .icon("DnsOutlined")
-                            .on_click(Self::action(
-                                SidebarAction::NewHost(NewHost {
-                                    group: Some(path.clone()),
-                                    ..NewHost::default()
-                                }),
-                                cx,
-                            )),
-                    )
-                    .child(
-                        MenuItem::new("folder-new-folder", "New folder inside")
-                            .icon("CreateNewFolderOutlined")
-                            .on_click(Self::action(
-                                SidebarAction::NewFolder {
-                                    parent: Some(path.clone()),
-                                },
-                                cx,
-                            )),
-                    )
-                    .child(
-                        MenuItem::new("folder-edit", "Rename, move & style…")
-                            .icon("EditOutlined")
-                            .on_click(Self::action(
-                                SidebarAction::EditFolder { path: path.clone() },
-                                cx,
-                            )),
-                    )
-                    .child(
-                        MenuItem::new("folder-collapse", "Collapse all inside")
-                            .icon("UnfoldLess")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.menu = None;
-                                this.collapse_subtree(&collapse_key, cx);
-                            })),
-                    )
-                    .child(
-                        MenuItem::new("folder-share", "Share folder…")
-                            .icon("IosShareOutlined")
-                            .disabled(count == 0)
-                            .on_click(Self::action(
-                                SidebarAction::ShareFolder { path: path.clone() },
-                                cx,
-                            )),
-                    )
-                    .child(menu_divider(theme))
-                    .child(match link {
-                        // Deleting the folder would only last until the next check brings
-                        // it back.
-                        Some(id) => MenuItem::new("folder-stop-following", "Stop following…")
-                            .icon("LinkOffOutlined")
-                            .destructive()
-                            .on_click(Self::action(SidebarAction::StopFollowing(id), cx)),
-                        None => MenuItem::new("folder-delete", "Delete folder")
-                            .icon("DeleteOutlined")
-                            .destructive()
-                            .on_click(Self::action(
-                                SidebarAction::DeleteFolder {
-                                    key: key.clone(),
-                                    path: path.clone(),
-                                    label: label.clone(),
-                                },
-                                cx,
-                            )),
-                    });
-                (position, paper)
-            }
-            SidebarMenu::Panel { position } => {
-                // Folder edits rewrite paths across hosts the filter may be hiding, so
-                // they are only offered against the full list.
-                let folder_edits = self.reorder_enabled();
-                let sortable = self.reorder_enabled() && self.tree.hosts.len() > 1;
-                let move_label = if self.on_right {
-                    "Move sidebar to the left"
-                } else {
-                    "Move sidebar to the right"
-                };
-                let paper = menu::paper(theme)
-                    .child(
-                        MenuItem::new("panel-new-host", "New host…")
-                            .icon("DnsOutlined")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.menu = None;
-                                cx.emit(SidebarEvent::AddHost { prefill: None });
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        MenuItem::new("panel-new-folder", "New folder…")
-                            .icon("CreateNewFolderOutlined")
-                            .disabled(!folder_edits)
-                            .on_click(Self::action(SidebarAction::NewFolder { parent: None }, cx)),
-                    )
-                    .child(
-                        MenuItem::new("panel-follow-link", "Shared sessions link…")
-                            .icon("FolderSharedOutlined")
-                            .on_click(Self::action(SidebarAction::FollowLink { source: None }, cx)),
-                    )
-                    .child(menu_divider(theme))
-                    .child(
-                        MenuItem::new("panel-sort", "Sort all hosts alphabetically")
-                            .icon("SortByAlpha")
-                            .disabled(!sortable)
-                            .on_click(Self::action(SidebarAction::SortHosts(self.all_hosts()), cx)),
-                    )
-                    .child(menu_divider(theme))
-                    .child(
-                        MenuItem::new("panel-move-sidebar", move_label)
-                            .icon("ViewSidebarOutlined")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.menu = None;
-                                cx.emit(SidebarEvent::MoveSidebar);
-                                cx.notify();
-                            })),
-                    );
-                (position, paper)
-            }
-            SidebarMenu::Add { position } => {
-                // The host stays first, so + and Enter is all it takes. Folder paths are
-                // rewritten across the full list, never a filtered one.
-                let folder_edits = self.reorder_enabled();
-                let paper = menu::paper(theme)
-                    .child(
-                        MenuItem::new("add-new-host", "New host…")
-                            .icon("DnsOutlined")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.menu = None;
-                                cx.emit(SidebarEvent::AddHost { prefill: None });
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        MenuItem::new("add-new-folder", "New folder…")
-                            .icon("CreateNewFolderOutlined")
-                            .disabled(!folder_edits)
-                            .on_click(Self::action(SidebarAction::NewFolder { parent: None }, cx)),
-                    )
-                    .child(
-                        MenuItem::new("add-follow-link", "Shared sessions link…")
-                            .icon("FolderSharedOutlined")
-                            .on_click(Self::action(SidebarAction::FollowLink { source: None }, cx)),
-                    );
-                (position, paper)
-            }
-            SidebarMenu::LocalShell {
-                position,
-                profile,
-                wsl,
-            } => {
-                let open = profile.clone();
-                let mut paper = menu::paper(theme).child(
-                    MenuItem::new("shell-open", "Open")
-                        .icon("Terminal")
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.menu = None;
-                            cx.emit(match &open {
-                                Some(profile) => SidebarEvent::OpenLocalShell(profile.clone()),
-                                None => SidebarEvent::OpenLocalTerminal,
-                            });
-                            cx.notify();
-                        })),
-                );
-                if wsl && let Some(profile) = &profile {
-                    paper = paper.child(
-                        MenuItem::new("shell-save", "Save as profile")
-                            .icon("BookmarkAddOutlined")
-                            .on_click(Self::action(
-                                SidebarAction::SaveWslProfile(profile.clone()),
-                                cx,
-                            )),
-                    );
-                }
-                let paper = paper.child(menu_divider(theme)).child(
-                    MenuItem::new(
-                        "shell-settings",
-                        if wsl {
-                            "WSL settings…"
-                        } else {
-                            "Local shell settings…"
-                        },
-                    )
-                    .icon("SettingsOutlined")
-                    .on_click(Self::action(
-                        SidebarAction::LocalShellSettings {
-                            item: profile.map(|profile| profile.id),
-                        },
-                        cx,
-                    )),
-                );
-                (position, paper)
-            }
-        };
+        let rows = self.menu_rows(&menu, cx);
+        let mut paper = menu::paper(theme);
+        if matches!(&menu, SidebarMenu::Host { host, .. } if self.menu_selection(host).is_some()) {
+            paper = paper.max_w(px(SELECTION_MENU_MAX_WIDTH));
+        }
+        let paper = paper.children(Self::row_elements(rows, theme, cx));
         let sidebar = cx.entity().downgrade();
         let dismiss = move |_: &mut Window, cx: &mut App| {
             let _ = sidebar.update(cx, |this, cx| this.close_menu(cx));
         };
-        menu::popup(position, dismiss, paper).into_any_element()
+        menu::popup(menu.position(), dismiss, paper).into_any_element()
     }
 }

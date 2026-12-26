@@ -412,9 +412,9 @@ impl Render for SharedSessionsDialog {
             .into_any_element(),
         ];
         let title: SharedString = if editing {
-            "Edit shared sessions".into()
+            "Edit shared hosts".into()
         } else {
-            "Add shared sessions".into()
+            "Add shared hosts".into()
         };
         div()
             .id("shared-sessions-dialog")

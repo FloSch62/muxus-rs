@@ -93,6 +93,21 @@ impl LocalShells {
             .collect()
     }
 
+    /// The installed WSL distribution a launch starts; saved profiles match by name
+    /// (`useWslDistribution`). The row's menu offers to keep it running, or to stop it.
+    pub(crate) fn distribution_of(
+        &self,
+        profile: &LocalShellProfileConfig,
+    ) -> Option<&WslDistribution> {
+        self.distributions.iter().find(|distribution| {
+            opens_wsl_distribution(
+                Some(&profile.shell),
+                Some(&profile.args),
+                &distribution.name,
+            )
+        })
+    }
+
     /// The icon of the distribution a launch starts, when it ships one; saved
     /// profiles match by name (`useWslDistributionIcon`).
     fn icon_for(&self, profile: &LocalShellProfileConfig) -> Option<Arc<Image>> {
@@ -233,16 +248,22 @@ impl SessionSidebar {
         };
         let open = profile.clone();
         let menu = entry.clone();
+        // Beneath this computer's row, one step in, where a host's icon would be.
         row_shell(
             ElementId::Name(format!("local-shell-{}", profile.id).into()),
-            0,
+            1,
             None,
             theme,
         )
-        .pl(px(24.))
         .gap(px(6.))
         .cursor_pointer()
-        .child(leading)
+        .child(
+            div()
+                .flex()
+                .flex_none()
+                .ml(px(muxus_app::sidebar::row_style::TREE_CHEVRON_SLOT))
+                .child(leading),
+        )
         .child(
             div()
                 .min_w_0()

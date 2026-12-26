@@ -3,8 +3,8 @@
 
 use crate::hosts::organization::DropEdge;
 use crate::hosts::tree::{
-    ContainerRef, FolderNode, HostTree, MAX_FOLDER_DEPTH, TreeChild, folder_depth, folder_path,
-    folder_segments, is_descendant_path, is_same_path,
+    ContainerRef, FolderNode, HostTree, MAX_FOLDER_DEPTH, TreeChild, UNFILED_KEY, UNPLACED_KEY,
+    folder_depth, folder_path, folder_segments, is_descendant_path, is_same_path,
 };
 use crate::hosts::{RowNode, VisibleNode};
 use crate::sidebar::tree_selection::Selection;
@@ -50,9 +50,17 @@ pub enum DropTarget {
 /// What a pointer at `ratio` down a row means, per node kind. A folder's middle
 /// band drops inside it; its top and bottom quarters place the dragged item
 /// beside it, which is what makes folders manually orderable.
-pub fn drop_target_for_row(row: &VisibleNode, ratio: f64) -> DropTarget {
+pub fn drop_target_for_row(row: &VisibleNode, ratio: f64) -> Option<DropTarget> {
+    // What a host lists beneath itself belongs to the host: below it is after the host.
+    if row.node.is_session() {
+        return row.host.as_ref().map(|host| DropTarget::HostEdge {
+            host_key: host.key.clone(),
+            parent_key: host.parent_key.clone(),
+            edge: DropEdge::After,
+        });
+    }
     if let RowNode::Host { parent_key, .. } = &row.node {
-        return DropTarget::HostEdge {
+        return Some(DropTarget::HostEdge {
             host_key: row.key.clone(),
             parent_key: parent_key.clone(),
             edge: if ratio < 0.5 {
@@ -60,18 +68,18 @@ pub fn drop_target_for_row(row: &VisibleNode, ratio: f64) -> DropTarget {
             } else {
                 DropEdge::After
             },
-        };
+        });
     }
     if ratio > 0.25 && ratio < 0.75 {
-        return DropTarget::IntoFolder {
+        return Some(DropTarget::IntoFolder {
             folder_key: row.key.clone(),
-        };
+        });
     }
     // ssh_config file groups have no order of their own to join.
     let RowNode::Folder { parent_key, .. } = &row.node else {
-        return DropTarget::Root;
+        return Some(DropTarget::Root);
     };
-    DropTarget::FolderEdge {
+    Some(DropTarget::FolderEdge {
         folder_key: row.key.clone(),
         parent_key: parent_key.clone(),
         edge: if ratio <= 0.25 {
@@ -79,7 +87,7 @@ pub fn drop_target_for_row(row: &VisibleNode, ratio: f64) -> DropTarget {
         } else {
             DropEdge::After
         },
-    }
+    })
 }
 
 /// What dragging `row` picks up. A host inside a selection of several brings the
@@ -117,8 +125,9 @@ pub fn drag_source_for_row(
             folder_key: row.key.clone(),
             path: path.clone(),
         }),
-        // ssh_config file groups belong to the config file, not to the sidebar.
-        RowNode::File { .. } => None,
+        // ssh_config file groups belong to the config file, not to the sidebar; what a host
+        // lists beneath itself is moved by its own drag, among the sessions of its host.
+        RowNode::File { .. } | RowNode::Session(_) => None,
     }
 }
 
@@ -131,6 +140,8 @@ pub fn target_path(target: &DropTarget, tree: &HostTree) -> Option<String> {
     match target {
         DropTarget::Root => Some(String::new()),
         DropTarget::IntoFolder { folder_key } => folder_path_of(folder_key),
+        // Beside a host that is in no folder means leaving every folder.
+        DropTarget::HostEdge { parent_key, .. } if parent_key == UNFILED_KEY => Some(String::new()),
         DropTarget::HostEdge { parent_key, .. } => folder_path_of(parent_key),
         // Beside a top-level folder means joining the top level.
         DropTarget::FolderEdge { parent_key, .. } => match parent_key {
@@ -155,6 +166,13 @@ pub fn container_for(target: &DropTarget, tree: &HostTree) -> Option<ContainerRe
 /// release reads as a bug.
 pub fn can_drop(source: &DragSource, target: &DropTarget, tree: &HostTree) -> bool {
     let destination = target_path(target, tree);
+    // The distributions not placed yet have no order to take a place in: one is
+    // placed by being dropped somewhere else.
+    if let DropTarget::HostEdge { parent_key, .. } = target
+        && parent_key == UNPLACED_KEY
+    {
+        return false;
+    }
 
     let (folder_key, path) = match source {
         DragSource::Host { hosts } => {
@@ -405,6 +423,10 @@ mod tests {
         }
     }
 
+    fn target_of(row: &VisibleNode, ratio: f64) -> DropTarget {
+        drop_target_for_row(row, ratio).expect("somewhere to drop")
+    }
+
     fn selection(keys: &[&str]) -> Selection {
         keys.iter().map(|k| k.to_string()).collect()
     }
@@ -417,14 +439,14 @@ mod tests {
     fn splits_a_host_row_into_a_before_and_an_after_half() {
         let t = tree();
         assert!(matches!(
-            drop_target_for_row(&row(&t, "ssh:edge"), 0.2),
+            target_of(&row(&t, "ssh:edge"), 0.2),
             DropTarget::HostEdge {
                 edge: DropEdge::Before,
                 ..
             }
         ));
         assert!(matches!(
-            drop_target_for_row(&row(&t, "ssh:edge"), 0.8),
+            target_of(&row(&t, "ssh:edge"), 0.8),
             DropTarget::HostEdge {
                 edge: DropEdge::After,
                 ..
@@ -433,19 +455,76 @@ mod tests {
     }
 
     #[test]
+    fn takes_a_row_beneath_a_host_for_the_place_after_that_host() {
+        use crate::hosts::sidebar_sessions::{HostSessionRow, SessionNode};
+        use crate::hosts::tree::{SessionRows, flatten_visible_tree_with};
+        use crate::state::tab_state::TabStatus;
+        use std::sync::Arc;
+
+        let t = tree();
+        let listed = vec![Arc::new(SessionNode {
+            key: "tab:t1".into(),
+            host_key: "ssh:core".into(),
+            label: "core".into(),
+            row: HostSessionRow::Tab {
+                tab_id: "t1".into(),
+                title: "core".into(),
+                status: TabStatus::Connected,
+                cwd: None,
+                failure: None,
+                detaches: false,
+                current: false,
+            },
+            children: Vec::new(),
+        })];
+        let of = |key: &str| (key == "ssh:core").then_some(listed.as_slice());
+        let with_sessions = flatten_visible_tree_with(
+            &t,
+            &|_| true,
+            &|_| None,
+            Some(&SessionRows {
+                of: &of,
+                is_expanded: &|_| true,
+            }),
+        );
+        let session = with_sessions
+            .iter()
+            .find(|row| row.key == "tab:t1")
+            .unwrap()
+            .clone();
+        let after = DropTarget::HostEdge {
+            host_key: "ssh:core".into(),
+            parent_key: folder_key("Prod"),
+            edge: DropEdge::After,
+        };
+        // Wherever on the row: it has no before of its own.
+        assert_eq!(drop_target_for_row(&session, 0.1), Some(after.clone()));
+        assert_eq!(drop_target_for_row(&session, 0.9), Some(after.clone()));
+        // The host cannot be dropped beneath itself, another can be dropped after it.
+        let drag_core = DragSource::Host {
+            hosts: vec![dragged("ssh:core", &folder_key("Prod"))],
+        };
+        assert!(!can_drop(&drag_core, &after, &t));
+        assert!(can_drop(&drag_edge(), &after, &t));
+        // A row of a host outside the tree is nowhere to drop.
+        let outside = VisibleNode {
+            host: None,
+            ..session
+        };
+        assert_eq!(drop_target_for_row(&outside, 0.5), None);
+    }
+
+    #[test]
     fn treats_the_middle_of_a_folder_as_drop_inside() {
         let t = tree();
-        assert_eq!(
-            drop_target_for_row(&row(&t, &folder_key("Lab")), 0.5),
-            into("Lab")
-        );
+        assert_eq!(target_of(&row(&t, &folder_key("Lab")), 0.5), into("Lab"));
     }
 
     #[test]
     fn treats_a_folder_edge_as_place_beside_this_folder() {
         let t = tree();
         assert_eq!(
-            drop_target_for_row(&row(&t, &folder_key("Prod/EU")), 0.1),
+            target_of(&row(&t, &folder_key("Prod/EU")), 0.1),
             DropTarget::FolderEdge {
                 folder_key: folder_key("Prod/EU"),
                 parent_key: Some(folder_key("Prod")),
@@ -454,7 +533,7 @@ mod tests {
         );
         // A top-level folder has no parent key: its edges join the top level.
         assert_eq!(
-            drop_target_for_row(&row(&t, &folder_key("Prod")), 0.9),
+            target_of(&row(&t, &folder_key("Prod")), 0.9),
             DropTarget::FolderEdge {
                 folder_key: folder_key("Prod"),
                 parent_key: None,
@@ -467,7 +546,7 @@ mod tests {
     fn sends_an_ssh_config_file_group_edge_to_the_root() {
         let t = tree();
         assert_eq!(
-            drop_target_for_row(&row(&t, &file_group_key()), 0.9),
+            target_of(&row(&t, &file_group_key()), 0.9),
             DropTarget::Root
         );
     }
