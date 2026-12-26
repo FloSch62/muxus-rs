@@ -1,7 +1,7 @@
 //! The host monitor's view against a live backend, in a headless window: this computer is
 //! read, a connected host that runs no commands (the test server answers them without a
 //! shell) says so and is asked again when the user wants it, and a monitor nobody looks at
-//! stops reading.
+//! stops reading. The statistics pane of one host reads the same hosts while it is shown.
 
 use crate::support;
 
@@ -10,6 +10,7 @@ use std::time::Duration;
 use gpui::TestAppContext;
 use muxus_app::features::host_monitor::model::MonitorRowStatus;
 use muxus_app::features::host_monitor::rows::{MonitorRow, NoteAction, row_note};
+use muxus_app::features::host_monitor::stats_pane::{HostStatsPane, HostStatsState};
 use muxus_app::features::host_monitor::view::{
     HostMonitorEvent, HostMonitorView, MonitorCatalog, MonitorInput, MonitorPrefs, MonitorTab,
 };
@@ -129,4 +130,45 @@ fn reads_this_computer_and_asks_a_host_again_that_gave_no_statistics(cx: &mut Te
     cx.run_until_parked();
     assert!(!view.read_with(cx, |view, _| view.store().live));
     draw(cx);
+}
+
+#[gpui::test]
+fn reads_one_host_while_its_pane_is_shown_and_keeps_what_it_read(cx: &mut TestAppContext) {
+    let fx = Fixture::start(|_| {});
+    allow_backend_threads(cx);
+    cx.update(|cx| {
+        init_ui(&fx.backend, cx);
+    });
+    let backend = fx.backend.clone();
+    let window = cx.add_window(move |_, _| HostStatsPane::new(backend));
+    let pane = window.update(cx, |_, _, cx| cx.entity()).unwrap();
+    let state = |cx: &mut TestAppContext| pane.read_with(cx, |pane, _| pane.state().cloned());
+    let draw = |cx: &mut TestAppContext| {
+        cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))
+            .expect("the pane draws");
+    };
+
+    // A pane that is not shown reads nothing.
+    assert_eq!(state(cx), None);
+    draw(cx);
+
+    pane.update(cx, |pane, cx| pane.sync("local", true, true, cx));
+    assert_eq!(state(cx), Some(HostStatsState::Loading));
+    wait_until(cx, Duration::from_secs(30), "this computer", |cx| {
+        matches!(state(cx), Some(HostStatsState::Ok { .. }))
+    });
+    draw(cx);
+
+    // The connected host runs no commands, and says so once.
+    pane.update(cx, |pane, cx| pane.sync(&fx.conn_id, true, true, cx));
+    wait_until(cx, Duration::from_secs(30), "the host's answer", |cx| {
+        state(cx) == Some(HostStatsState::Unsupported)
+    });
+    draw(cx);
+
+    // Hidden, the pane shows nothing; shown again it has its last values at once.
+    pane.update(cx, |pane, cx| pane.sync("local", false, true, cx));
+    assert_eq!(state(cx), None);
+    pane.update(cx, |pane, cx| pane.sync("local", true, true, cx));
+    assert!(matches!(state(cx), Some(HostStatsState::Ok { .. })));
 }

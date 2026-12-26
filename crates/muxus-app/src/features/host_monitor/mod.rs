@@ -10,11 +10,14 @@
 //! - [`keep`]: the monitor's own connections (`host-monitor-keep.ts`).
 //! - [`layout`]: the widths of the table's columns.
 //! - [`view`]: the tab a window mounts (`HostMonitorViewImpl.tsx`).
+//! - [`stats_pane`]: the statistics of one host beside its terminals
+//!   (`HostStatsPane.tsx`, `api/host-stats.ts`).
 
 pub mod columns;
 pub mod keep;
 pub mod layout;
 pub mod model;
 pub mod rows;
+pub mod stats_pane;
 pub mod stream;
 pub mod view;

@@ -304,7 +304,7 @@ struct Spot {
 /// What a drag of the sideways scrollbar's thumb carries.
 struct SidewaysDrag;
 
-fn usage_level(fraction: f64) -> UsageLevel {
+pub(super) fn usage_level(fraction: f64) -> UsageLevel {
     match meter_level(fraction) {
         MeterLevel::Normal => UsageLevel::Normal,
         MeterLevel::Warning => UsageLevel::Warning,
