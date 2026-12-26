@@ -129,8 +129,8 @@ async fn connect_socket(path: &std::path::Path) -> std::io::Result<BoxStream> {
 
 #[cfg(windows)]
 async fn connect_socket(path: &std::path::Path) -> std::io::Result<BoxStream> {
-    let pipe = tokio::net::windows::named_pipe::ClientOptions::new().open(path)?;
-    Ok(Box::new(pipe))
+    // Pageant writes its pipe with forward slashes (`//./pipe/pageant.USER.HASH`).
+    Ok(Box::new(crate::agent_pipe::open(&path.to_string_lossy())?))
 }
 
 /// An ssh-agent client that never hangs a login.

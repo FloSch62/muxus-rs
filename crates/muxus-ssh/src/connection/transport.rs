@@ -336,9 +336,7 @@ async fn connect_local_agent(socket: &str) -> std::io::Result<BoxedStream> {
 
 #[cfg(windows)]
 async fn connect_local_agent(socket: &str) -> std::io::Result<BoxedStream> {
-    Ok(Box::new(
-        tokio::net::windows::named_pipe::ClientOptions::new().open(socket)?,
-    ))
+    Ok(Box::new(crate::agent_pipe::open(socket)?))
 }
 
 /// The default store, or a per-host one when the config redirects the files.

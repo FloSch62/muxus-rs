@@ -4,6 +4,7 @@
 //! come in as arguments and user interaction goes through async callback traits; this crate never
 //! reads the Muxus store itself.
 
+pub mod agent_pipe;
 pub mod algorithms;
 pub mod certificates;
 pub mod config;
