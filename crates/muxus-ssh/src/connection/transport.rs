@@ -302,11 +302,10 @@ impl russh::client::Handler for ClientHandler {
         reply.accept().await;
         // Agent forwarding is a transparent stream to the local agent.
         tokio::spawn(async move {
-            let Ok(mut local) = connect_local_agent(&socket).await else {
+            let Ok(local) = connect_local_agent(&socket).await else {
                 return;
             };
-            let mut remote = channel.into_stream();
-            let _ = tokio::io::copy_bidirectional(&mut remote, &mut local).await;
+            crate::forwards::tunnel::tunnel(channel, local).await;
         });
         Ok(())
     }
