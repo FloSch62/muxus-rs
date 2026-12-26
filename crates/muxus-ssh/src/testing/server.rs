@@ -55,6 +55,9 @@ pub struct ServerSpec {
     pub accept_none: bool,
     /// Answer `direct-tcpip` requests with a refusal (a jump host that cannot reach the target).
     pub refuse_direct_tcpip: bool,
+    /// Answer `direct-streamlocal@openssh.com` requests with a refusal, as an sshd with
+    /// `AllowStreamLocalForwarding no` does.
+    pub refuse_direct_streamlocal: bool,
     /// Run exec requests through this: it gets the command and everything the client sent
     /// before EOF, and answers with output and exit status, or `None` for 127.
     pub exec_handler: Option<ExecHandler>,
@@ -106,6 +109,7 @@ impl ServerSpec {
             sftp_root: None,
             accept_none: false,
             refuse_direct_tcpip: false,
+            refuse_direct_streamlocal: false,
             exec_handler: None,
             exec_shell: false,
             exec_env: Vec::new(),
@@ -729,6 +733,39 @@ impl Handler for ServerHandler {
                 });
             }
             Err(_) => reply.reject(russh::ChannelOpenFailure::ConnectFailed).await,
+        }
+        Ok(())
+    }
+
+    async fn channel_open_direct_streamlocal(
+        &mut self,
+        channel: Channel<Msg>,
+        socket_path: &str,
+        reply: russh::server::ChannelOpenHandle,
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        self.event(format!("direct-streamlocal {socket_path}"));
+        if self.spec.refuse_direct_streamlocal {
+            reply
+                .reject(russh::ChannelOpenFailure::AdministrativelyProhibited)
+                .await;
+            return Ok(());
+        }
+        #[cfg(unix)]
+        match tokio::net::UnixStream::connect(socket_path).await {
+            Ok(mut socket) => {
+                reply.accept().await;
+                tokio::spawn(async move {
+                    let mut stream = channel.into_stream();
+                    let _ = tokio::io::copy_bidirectional(&mut stream, &mut socket).await;
+                });
+            }
+            Err(_) => reply.reject(russh::ChannelOpenFailure::ConnectFailed).await,
+        }
+        #[cfg(not(unix))]
+        {
+            drop(channel);
+            reply.reject(russh::ChannelOpenFailure::ConnectFailed).await;
         }
         Ok(())
     }

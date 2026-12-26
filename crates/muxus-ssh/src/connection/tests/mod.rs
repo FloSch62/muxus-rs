@@ -7,6 +7,8 @@ mod linked_passwords;
 mod mux;
 mod security_keys;
 mod session;
+#[cfg(unix)]
+mod unix_sockets;
 
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;

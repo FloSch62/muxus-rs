@@ -314,6 +314,13 @@ impl ManagedConnection {
             .await
     }
 
+    /// A channel to the Unix socket `socket_path` on the server (`openUnix`): bytes written to
+    /// the channel reach whatever listens on the socket. A server that does not allow
+    /// connections to Unix sockets answers with [`russh::Error::ChannelOpenFailure`].
+    pub async fn open_unix(&self, socket_path: &str) -> Result<Channel<Msg>, russh::Error> {
+        self.transport.open_direct_streamlocal(socket_path).await
+    }
+
     /// The SSH handle, for global requests such as `tcpip-forward`.
     pub fn handle(&self) -> &russh::client::Handle<super::transport::ClientHandler> {
         &self.transport.handle
@@ -861,6 +868,10 @@ impl SshConnectionManager {
         let profile_entry_fn = profile_entry
             .as_ref()
             .map(|f| f.as_ref() as &(dyn Fn(&str) -> Option<ExternalPasswordRef> + Send + Sync));
+        let shared_source = o.shared_source_for_profile.clone();
+        let shared_source_fn = shared_source
+            .as_ref()
+            .map(|f| f.as_ref() as &(dyn Fn(&str) -> Option<String> + Send + Sync));
         build_chain(
             doc,
             profile,
@@ -868,12 +879,9 @@ impl SshConnectionManager {
                 folder_auth: folder_fn,
                 profile_folder_auth: profile_folder_fn,
                 saved_profile: saved_fn,
-        let shared_source = o.shared_source_for_profile.clone();
-        let shared_source_fn = shared_source
-            .as_ref()
-            .map(|f| f.as_ref() as &(dyn Fn(&str) -> Option<String> + Send + Sync));
                 password_ref_for_host: host_entry_fn,
                 password_ref_for_profile: profile_entry_fn,
+                shared_source: shared_source_fn,
             },
         )
     }
@@ -881,7 +889,6 @@ impl SshConnectionManager {
     /// The hops `connect` dials for a profile, in dialing order, the target last.
     pub fn dial_plan(&self, profile: &SshProfile) -> Result<Vec<ChainHop>, DialPlanError> {
         let profile = self.resolve_profile(profile)?;
-                shared_source: shared_source_fn,
         self.chain_for(&(self.inner.options.load_config)(), &profile)
     }
 
@@ -1133,6 +1140,10 @@ impl SshConnectionManager {
         } else {
             None
         };
+        // A name no shell may see ends the attempt before anything is dialled or shared.
+        if let Some(first) = chain.first() {
+            checked_proxy_command(first)?;
+        }
         let regular_key = mux_key(&chain, false, false);
         let console_compatibility =
             Self::lookup_bool(&o.console_compatibility_for_host, metadata_alias.as_deref())
@@ -1140,10 +1151,6 @@ impl SshConnectionManager {
                     &o.console_compatibility_for_profile,
                     profile.profile_id.as_deref(),
                 )
-        // A name no shell may see ends the attempt before anything is dialled or shared.
-        if let Some(first) = chain.first() {
-            checked_proxy_command(first)?;
-        }
                 || lock(&self.inner.automatic_plain_shell_keys).contains(&regular_key)
                 || opts.force_plain_shell;
         let disable_sftp = console_compatibility

@@ -584,6 +584,19 @@ impl HopTransport {
             .await
     }
 
+    /// A channel to a Unix socket on the server (`direct-streamlocal@openssh.com`), the
+    /// `ssh -L local:/remote/socket` equivalent. A server that does not allow it
+    /// (`AllowStreamLocalForwarding` in sshd_config) answers with
+    /// [`russh::Error::ChannelOpenFailure`].
+    pub async fn open_direct_streamlocal(
+        &self,
+        socket_path: &str,
+    ) -> Result<Channel<Msg>, russh::Error> {
+        self.handle
+            .channel_open_direct_streamlocal(socket_path)
+            .await
+    }
+
     /// Waits for post-authentication password-vault prompts and saving.
     pub async fn wait_for_post_auth(&self) {
         let task = lock(&self.post_auth).take();
@@ -829,6 +842,7 @@ pub(crate) async fn dial_hop(
         Ok::<_, ConnectError>((handle, report))
     };
 
+    let mut timed_out = false;
     let outcome = tokio::select! {
         result = work => result,
         _ = deadline.expired() => {
@@ -851,7 +865,6 @@ pub(crate) async fn dial_hop(
                         None => err,
                     },
                     None => err,
-    let mut timed_out = false;
                 }
             };
             tracing::warn!(err = %err, host = %hop.resolved.hostname, port = hop.port, user = %hop.user, "ssh dial failed");
@@ -949,21 +962,6 @@ fn network_error(kind: std::io::ErrorKind, where_: &str) -> Option<ConnectError>
             ConnectErrorKind::Timeout,
             format!("connection to {where_} timed out"),
         ),
-        _ if err.to_string().contains("failed to lookup address")
-            || err.to_string().contains("Name or service not known")
-            || err.to_string().contains("nodename nor servname") =>
-        {
-            ConnectError::new(
-                ConnectErrorKind::Resolve,
-                format!("could not resolve host {}", hop.resolved.hostname),
-            )
-        }
-        kind => {
-            network_error(kind, &where_).unwrap_or_else(|| ConnectError::other(err.to_string()))
-        }
-    }
-}
-
         K::HostUnreachable => ConnectError::other(format!("no route to {where_}")),
         K::NetworkUnreachable => {
             ConnectError::other(format!("the network is unreachable for {where_}"))
@@ -982,6 +980,21 @@ fn io_connect_error(err: &std::io::Error, hop: &ChainHop) -> ConnectError {
             network_error(err.kind(), &where_)
                 .unwrap_or_else(|| ConnectError::other(err.to_string()))
         }
+        _ if err.to_string().contains("failed to lookup address")
+            || err.to_string().contains("Name or service not known")
+            || err.to_string().contains("nodename nor servname") =>
+        {
+            ConnectError::new(
+                ConnectErrorKind::Resolve,
+                format!("could not resolve host {}", hop.resolved.hostname),
+            )
+        }
+        kind => {
+            network_error(kind, &where_).unwrap_or_else(|| ConnectError::other(err.to_string()))
+        }
+    }
+}
+
 /// The handshake failed: the SSH engine's error in the TypeScript engine's wording, so
 /// `friendly_connect_error` adds the same hints.
 fn handshake_error(err: russh::Error, shared: &HandlerShared, hop: &ChainHop) -> ConnectError {
@@ -1003,19 +1016,6 @@ fn handshake_error(err: russh::Error, shared: &HandlerShared, hop: &ChainHop) ->
             ConnectErrorKind::HostKey,
             "Host denied (verification failed)",
         ),
-        other => ConnectError::other(other.to_string()),
-    }
-}
-
-/// Translate the common failure modes into user-actionable messages. `security_key_problem`
-/// explains why a security key could not take part.
-pub fn friendly_connect_error(
-    err: ConnectError,
-    hop: &ChainHop,
-    security_key_problem: Option<&str>,
-) -> ConnectError {
-    let msg = &err.message;
-    let where_ = format!("{}:{}", hop.resolved.hostname, hop.port);
         russh::Error::IO(io) => network_error(
             io.kind(),
             &format!("{}:{}", hop.resolved.hostname, hop.port),
@@ -1029,6 +1029,19 @@ pub fn friendly_connect_error(
                     .unwrap_or_else(|| "SSH connection closed before it became ready.".into()),
             )
         }
+        other => ConnectError::other(other.to_string()),
+    }
+}
+
+/// Translate the common failure modes into user-actionable messages. `security_key_problem`
+/// explains why a security key could not take part.
+pub fn friendly_connect_error(
+    err: ConnectError,
+    hop: &ChainHop,
+    security_key_problem: Option<&str>,
+) -> ConnectError {
+    let msg = &err.message;
+    let where_ = format!("{}:{}", hop.resolved.hostname, hop.port);
     if msg.contains("ECONNREFUSED") {
         return ConnectError::new(
             ConnectErrorKind::Refused,
@@ -1047,6 +1060,18 @@ pub fn friendly_connect_error(
             format!("connection to {where_} timed out"),
         );
     }
+    if msg.contains("EHOSTUNREACH") {
+        return ConnectError::other(format!("no route to {where_}"));
+    }
+    if msg.contains("ENETUNREACH") {
+        return ConnectError::other(format!("the network is unreachable for {where_}"));
+    }
+    if msg.contains("ECONNRESET") || msg.contains("EPIPE") {
+        return ConnectError::other(format!("connection reset by {where_}"));
+    }
+    if msg == "Keepalive timeout" {
+        return ConnectError::other(format!("{where_} stopped answering keepalives"));
+    }
     if msg.contains("All configured authentication methods failed") {
         return ConnectError::new(
             ConnectErrorKind::Authentication,
@@ -1060,18 +1085,11 @@ pub fn friendly_connect_error(
         .to_lowercase()
         .starts_with("handshake failed: no matching")
     {
-    if msg.contains("EHOSTUNREACH") {
-        return ConnectError::other(format!("no route to {where_}"));
-    }
-    if msg.contains("ENETUNREACH") {
-        return ConnectError::other(format!("the network is unreachable for {where_}"));
-    }
-    if msg.contains("ECONNRESET") || msg.contains("EPIPE") {
-        return ConnectError::other(format!("connection reset by {where_}"));
-    }
-    if msg == "Keepalive timeout" {
-        return ConnectError::other(format!("{where_} stopped answering keepalives"));
-    }
+        let fix = if hop.saved_host {
+            "set KexAlgorithms/Ciphers/HostKeyAlgorithms for this host (Advanced → Algorithms in the host editor)"
+        } else {
+            "add KexAlgorithms/Ciphers/HostKeyAlgorithms lines to this host's ssh config (Advanced options in the host editor)"
+        };
         return ConnectError::new(
             ConnectErrorKind::Negotiation,
             format!("{msg} — if {where_} only speaks legacy algorithms, {fix}"),
@@ -1083,11 +1101,6 @@ pub fn friendly_connect_error(
 const PROXY_STDERR_LIMIT: usize = 8 * 1024;
 
 /// Runs ProxyCommand with the user's platform shell and exposes its stdin/stdout as the byte
-        let fix = if hop.saved_host {
-            "set KexAlgorithms/Ciphers/HostKeyAlgorithms for this host (Advanced → Algorithms in the host editor)"
-        } else {
-            "add KexAlgorithms/Ciphers/HostKeyAlgorithms lines to this host's ssh config (Advanced options in the host editor)"
-        };
 /// stream the SSH session expects. This matches OpenSSH's shell-command semantics, including
 /// pipes and quoted arguments.
 pub struct ProxyCommandStream {
