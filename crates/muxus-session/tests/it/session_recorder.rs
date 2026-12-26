@@ -446,29 +446,188 @@ fn applies_cursor_and_erase_operations() {
     // Absurd cursor moves are clamped instead of allocating without end.
     let mut huge = TerminalTextNormalizer::default();
     let committed = huge.write(b"x\x1b[999999999999B", now);
-    assert_eq!(committed.matches('\n').count(), 1_023 - 4);
+    assert_eq!(committed.matches('\n').count(), 4_096 - 4);
     assert_eq!(huge.finish(), "");
 }
 
 #[test]
-fn repeated_huge_cursor_moves_stay_within_one_screen() {
+fn repeated_huge_cursor_moves_stay_within_reach_of_a_screen() {
     let now = "2026-01-01T00:00:00.000Z";
-    // Moving down again and again within one write stops at the screen edge.
+    // Moving down again and again within one write stops at the clamp.
     let mut down = TerminalTextNormalizer::default();
     let committed = down.write("\x1b[65535B".repeat(100).as_bytes(), now);
-    assert_eq!(committed.matches('\n').count(), 1_023 - 4);
-    // So does moving right before every character.
+    assert_eq!(committed.matches('\n').count(), 4_096 - 4);
+    // So does moving right before every character: only the text itself goes further.
     let mut right = TerminalTextNormalizer::default();
     right.write("\x1b[65535Cx".repeat(100).as_bytes(), now);
     let line = right.finish();
-    assert_eq!(line.chars().count(), 1_024 + 99);
+    assert_eq!(line.chars().count(), 4_096 + 100);
     assert_eq!(line.trim_start(), "x".repeat(100));
-    // Inserted blanks push text off the screen edge instead of widening the
-    // line.
+    // Inserted blanks push text off the right margin instead of widening the line.
     let mut insert = TerminalTextNormalizer::default();
     insert.write("ab\x1b[1G\x1b[65535@".repeat(100).as_bytes(), now);
     insert.write(b"cd", now);
     assert_eq!(insert.finish(), "cd");
+}
+
+/// The transcript of output read in these chunks, and where its timed lines start.
+fn normalized(chunks: &[&[u8]]) -> (String, Vec<u64>) {
+    let mut normalizer = TerminalTextNormalizer::default();
+    let mut transcript = String::new();
+    let mut units = 0u64;
+    let mut line_offsets = Vec::new();
+    let mut take = |normalizer: &mut TerminalTextNormalizer, text: String| {
+        for stamp in normalizer.take_line_timestamps() {
+            line_offsets.push(units + stamp.offset);
+        }
+        units += text.encode_utf16().count() as u64;
+        transcript.push_str(&text);
+    };
+    for chunk in chunks {
+        let text = normalizer.write(chunk, "2026-09-24T10:00:00.000Z");
+        take(&mut normalizer, text);
+    }
+    let text = normalizer.finish();
+    take(&mut normalizer, text);
+    (transcript, line_offsets)
+}
+
+fn expect_same_however_split(output: &str) {
+    let bytes = output.as_bytes();
+    let whole = normalized(&[bytes]);
+    for cut in 1..bytes.len() {
+        assert_eq!(
+            normalized(&[&bytes[..cut], &bytes[cut..]]),
+            whole,
+            "{output:?} cut at {cut}"
+        );
+    }
+    let single: Vec<&[u8]> = bytes.chunks(1).collect();
+    assert_eq!(normalized(&single), whole, "{output:?} byte by byte");
+}
+
+#[test]
+fn copies_runs_of_text_over_past_and_between_other_characters_as_a_screen_would() {
+    for (output, transcript) in [
+        (
+            "\x1b]0;title\x07\x1b[1;31;40;4mred\x1b[0m plain\r\n",
+            "red plain\n",
+        ),
+        ("abcdef\rXY\r\n", "XYcdef\n"),
+        ("ab\x7fcd\ta\x1b[5Cb\r\n", "abcd    a     b\n"),
+        (
+            "naïve café — 日本語 🎉!\x1b[2D?\r\n",
+            "naïve café — 日本語 ?!\n",
+        ),
+        ("\x1bP1$r0m\x1b\\after dcs\x1b[2 q\r\n", "after dcs\n"),
+        ("12345\x1b[3D\x1b[P\x1b[@-\x1b[X\r\n", "12- 5\n"),
+        ("abc\x1b[2Gx\x1b[5`y\x1b[sz\x1b[u!\r\n", "axc y!\n"),
+        ("top\r\nbottom\x1b[A\rT\x1b[B\rB\r\n", "Top\nBottom\n"),
+        ("one\r\ntwo\x1b[F1\x1b[E2\r\n", "1ne\n2wo\n"),
+        ("ab\r\ncd\x1b[1;2HX\x1b[2dY\x1b[fZ", "ZX\ncdY"),
+        ("ab\r\ncd\x1b[A\x1b[Jx\r\n", "abx\n"),
+        ("prompt$   \r\n", "prompt$\n"),
+    ] {
+        assert_eq!(normalized(&[output.as_bytes()]).0, transcript, "{output:?}");
+        expect_same_however_split(output);
+    }
+}
+
+#[test]
+fn edits_inside_behind_and_at_the_end_of_a_row_as_a_screen_would() {
+    for (output, transcript) in [
+        ("\r\nabc\x08 \x08\x08 \x08d\r\n", "\nad\n"),
+        ("abc\x1b[1K\r\nabc\x1b[2D\x1b[1Kz\r\n", "\n zc\n"),
+        ("abc\x1b[3C\x1b[2@x\r\n", "abc   x\n"),
+        ("abcdef\r\x1b[2C\x1b[K12\r\n", "ab12\n"),
+        ("abcdef\rghijkl\rmnopqrst\r\n", "mnopqrst\n"),
+        ("a🎉b\r\tc\r\n", "        c\n"),
+        ("a🎉b\rxy\x1b[Kz🎉\r\n", "xyz🎉\n"),
+        ("ab\x1b[5C日本\x1b[4DX\r\n", "ab   X 日本\n"),
+        ("abc\x1b[9X\x1b[9P\x1b[2D\x1b[9X!\r\n", "a!\n"),
+        ("tail   \x1b[Kx \t \r\n", "tail   x\n"),
+        (
+            "one\r\ntwo\r\nthree\x1b[2;2H\x1b[1Jz\x1b[4;1Hend",
+            "\n zo\nthree\nend",
+        ),
+        ("\x1b7one\r\ntwo\x1b8ONE!\x1b[2B\r\n", "ONE!\ntwo\n"),
+        ("old screen\x1b[2Jnew\x1bcnewer\r\n", "old screennewer\n"),
+    ] {
+        assert_eq!(normalized(&[output.as_bytes()]).0, transcript, "{output:?}");
+        expect_same_however_split(output);
+    }
+    let line = "x".repeat(5000);
+    assert_eq!(
+        normalized(&[format!("{line}\rab\x1b[4998C\x1b[Kc\x1b[2D\x1b[K!\r\n").as_bytes()]).0,
+        format!("ab{}!\n", "x".repeat(4093))
+    );
+    assert_eq!(
+        normalized(&[format!("{line}\r{line}yz\x08 \x08\r\n").as_bytes()]).0,
+        format!("{line}y\n")
+    );
+}
+
+#[test]
+fn dates_a_line_by_the_last_text_written_to_it() {
+    let mut normalizer = TerminalTextNormalizer::default();
+    normalizer.write(b"ab", "2026-09-24T10:00:01.000Z");
+    normalizer.write(b"c", "2026-09-24T10:00:02.000Z");
+    normalizer.write(b"\r\n", "2026-09-24T10:00:03.000Z");
+    assert_eq!(normalizer.finish(), "abc\n");
+    assert_eq!(
+        normalizer.take_line_timestamps(),
+        vec![stamp(0, "2026-09-24T10:00:02.000Z")]
+    );
+}
+
+#[test]
+fn reads_output_the_same_however_it_is_split_into_chunks() {
+    for output in [
+        "one\r\n\x1b[31mred\x1b[0m \x1b]0;secret title\x07two\r\nthree",
+        "~          14:10:57\r\n❯ lll\r\x1b[K❯ ll\r\ntotal 271M\r\n%                 \r~          14:10:59\r\n❯ ppwd\r\x1b[K❯ pwd\r\n/home/flschwar\r\n",
+        "prompt> status\r\nloading 1%\r\x1b[2Kready\r\n✓",
+        "Downloading 10%\rDownloading 100%\r\n",
+    ] {
+        expect_same_however_split(output);
+    }
+}
+
+/// One escape sequence must not make the reconciler allocate without end, which would take the
+/// session (or the app) down as soon as history or a log file is on.
+#[test]
+fn keeps_the_cursor_within_reach_of_a_screen_whatever_count_the_host_sends() {
+    for sequence in [
+        "\x1b[1000000@",
+        "\x1b[1000000C",
+        "\x1b[1000000B",
+        "\x1b[1000000;1000000H",
+        // Beyond what a number holds at all.
+        "\x1b[99999999999999999999999999B",
+        "\x1b[99999999999999999999999999;99999999999999999999999999H",
+    ] {
+        let mut normalizer = TerminalTextNormalizer::default();
+        let mut transcript = normalizer.write(
+            format!("a{sequence}b\r\n").as_bytes(),
+            "2026-09-24T10:00:00.000Z",
+        );
+        transcript.push_str(&normalizer.finish());
+        assert!(
+            transcript.encode_utf16().count() < 10_000,
+            "{sequence:?} made {} characters",
+            transcript.len()
+        );
+    }
+    // A sequence that never ends keeps no more than the start of its parameters. A count of
+    // that many digits is no number (JavaScript reads Infinity, which the reconciler takes
+    // for none), so the cursor moves down by one.
+    let mut endless = TerminalTextNormalizer::default();
+    endless.write(b"\x1b[", "2026-09-24T10:00:00.000Z");
+    for _ in 0..64 {
+        endless.write(&[b'1'; 64 * 1024], "2026-09-24T10:00:00.000Z");
+    }
+    let mut transcript = endless.write(b"Bx\r\n", "2026-09-24T10:00:00.000Z");
+    transcript.push_str(&endless.finish());
+    assert_eq!(transcript, "\nx\n");
 }
 
 #[test]
