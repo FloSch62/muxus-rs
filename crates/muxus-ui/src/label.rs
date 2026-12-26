@@ -38,6 +38,7 @@ pub fn label(text: impl Into<SharedString>) -> Label {
         middle: None,
         narrow: crate::host_name::NARROW,
         truncation: None,
+        hide_below: None,
     }
 }
 
@@ -63,6 +64,8 @@ pub struct Label {
     /// Up to this width only the start is kept.
     narrow: f32,
     truncation: Option<Truncation>,
+    /// Up to this width nothing is drawn.
+    hide_below: Option<f32>,
 }
 
 impl Label {
@@ -160,6 +163,27 @@ impl Label {
     pub fn tabular_nums(mut self) -> Self {
         self.tabular = true;
         self
+    }
+
+    /// Draw nothing while the line is given `width` px or less, rather than a
+    /// lone letter and the dots (`max-width: calc((100% - width) * 999)` on
+    /// the text of a box that shrinks to nothing).
+    pub fn hide_below(mut self, width: f32) -> Self {
+        self.hide_below = Some(width);
+        self
+    }
+
+    /// The width of the whole line in CSS px (its `max-content`), for a
+    /// layout that has to know it before the line is laid out: a flex item
+    /// that grows up to its own text (`max-width: max-content`). It is the
+    /// width the layout gives the line, which rounds a measured size up to
+    /// whole device pixels: a box of exactly this width never cuts it.
+    pub fn natural_width(&self, window: &Window) -> f32 {
+        let layout = shape(&self.text, &self.font(), self.size, self.color, window);
+        let chars = self.text.chars().count() as f32;
+        let width = f32::from(layout.width) + css(self.tracking) * chars;
+        let scale = window.scale_factor();
+        crate::zoom::unzoom(layout_px((width * scale).ceil() / scale))
     }
 
     fn font(&self) -> Font {
@@ -409,6 +433,15 @@ impl Element for Label {
         window: &mut Window,
         _: &mut App,
     ) -> Self::PrepaintState {
+        if self
+            .hide_below
+            .is_some_and(|width| f32::from(bounds.size.width) <= css(width))
+        {
+            if let Some(flag) = &self.truncation {
+                flag.set(true);
+            }
+            return None;
+        }
         let font = self.font();
         let layout = shape(&self.text, &font, self.size, self.color, window);
         let mut boundaries: Vec<usize> = self.text.char_indices().map(|(i, _)| i).collect();
