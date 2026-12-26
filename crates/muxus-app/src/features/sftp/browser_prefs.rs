@@ -1,60 +1,54 @@
 //! The file browser's three preferences: the view of every browser (`fileBrowserView`), the
 //! click that opens (`fileBrowserOpenGesture`) and whether a second side is shown
-//! (`fileBrowserLocalSide`).
-//!
-//! The preferences store of this branch has no fields for them yet, so they are read from and
-//! written to the keys it keeps without knowing them, under their upstream names and values.
-//! Once the store has the fields, [`tests::the_store_has_no_fields_for_these_yet`] fails, and
-//! these six functions go over to the fields.
+//! (`fileBrowserLocalSide`), read from and written to the fields the preferences store has
+//! for them.
 
 use muxus_store::prefs::PrefsState;
-use serde_json::Value;
+use muxus_store::prefs::state as stored;
 
 use super::view::{FileBrowserView, FileOpenGesture};
 
-pub const VIEW_KEY: &str = "fileBrowserView";
-pub const OPEN_GESTURE_KEY: &str = "fileBrowserOpenGesture";
-pub const SECOND_SIDE_KEY: &str = "fileBrowserLocalSide";
-
-fn text<'a>(prefs: &'a PrefsState, key: &str) -> Option<&'a str> {
-    prefs.extra.get(key).and_then(Value::as_str)
-}
-
 /// How every file browser lays a folder out.
 pub fn file_browser_view(prefs: &PrefsState) -> FileBrowserView {
-    text(prefs, VIEW_KEY)
-        .and_then(FileBrowserView::parse)
-        .unwrap_or_default()
+    match prefs.file_browser_view {
+        stored::FileBrowserView::Details => FileBrowserView::Details,
+        stored::FileBrowserView::Tree => FileBrowserView::Tree,
+        stored::FileBrowserView::Icons => FileBrowserView::Icons,
+        stored::FileBrowserView::LargeIcons => FileBrowserView::LargeIcons,
+    }
 }
 
 pub fn set_file_browser_view(prefs: &mut PrefsState, view: FileBrowserView) {
-    prefs.extra.insert(VIEW_KEY.into(), view.id().into());
+    prefs.file_browser_view = match view {
+        FileBrowserView::Details => stored::FileBrowserView::Details,
+        FileBrowserView::Tree => stored::FileBrowserView::Tree,
+        FileBrowserView::Icons => stored::FileBrowserView::Icons,
+        FileBrowserView::LargeIcons => stored::FileBrowserView::LargeIcons,
+    };
 }
 
 /// Whether a file or folder opens on a single click or on a double-click.
 pub fn file_open_gesture(prefs: &PrefsState) -> FileOpenGesture {
-    text(prefs, OPEN_GESTURE_KEY)
-        .and_then(FileOpenGesture::parse)
-        .unwrap_or_default()
+    match prefs.file_browser_open_gesture {
+        stored::FileOpenGesture::Click => FileOpenGesture::Click,
+        stored::FileOpenGesture::DoubleClick => FileOpenGesture::DoubleClick,
+    }
 }
 
 pub fn set_file_open_gesture(prefs: &mut PrefsState, gesture: FileOpenGesture) {
-    prefs
-        .extra
-        .insert(OPEN_GESTURE_KEY.into(), gesture.id().into());
+    prefs.file_browser_open_gesture = match gesture {
+        FileOpenGesture::Click => stored::FileOpenGesture::Click,
+        FileOpenGesture::DoubleClick => stored::FileOpenGesture::DoubleClick,
+    };
 }
 
 /// Whether a second side is shown beside a session's files.
 pub fn shows_second_side(prefs: &PrefsState) -> bool {
-    prefs
-        .extra
-        .get(SECOND_SIDE_KEY)
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
+    prefs.file_browser_local_side
 }
 
 pub fn set_second_side(prefs: &mut PrefsState, shown: bool) {
-    prefs.extra.insert(SECOND_SIDE_KEY.into(), shown.into());
+    prefs.file_browser_local_side = shown;
 }
 
 #[cfg(test)]
@@ -75,40 +69,36 @@ mod tests {
         set_file_browser_view(&mut prefs, FileBrowserView::LargeIcons);
         set_file_open_gesture(&mut prefs, FileOpenGesture::DoubleClick);
         set_second_side(&mut prefs, true);
-        assert_eq!(prefs.extra["fileBrowserView"], "large-icons");
-        assert_eq!(prefs.extra["fileBrowserOpenGesture"], "double-click");
-        assert_eq!(prefs.extra["fileBrowserLocalSide"], true);
-        assert_eq!(file_browser_view(&prefs), FileBrowserView::LargeIcons);
-        assert_eq!(file_open_gesture(&prefs), FileOpenGesture::DoubleClick);
-        assert!(shows_second_side(&prefs));
+        let stored = prefs.to_json_map();
+        assert_eq!(stored["fileBrowserView"], "large-icons");
+        assert_eq!(stored["fileBrowserOpenGesture"], "double-click");
+        assert_eq!(stored["fileBrowserLocalSide"], true);
+        let read = PrefsState::from_json_map(&stored);
+        assert_eq!(file_browser_view(&read), FileBrowserView::LargeIcons);
+        assert_eq!(file_open_gesture(&read), FileOpenGesture::DoubleClick);
+        assert!(shows_second_side(&read));
     }
 
     #[test]
     fn take_a_value_they_do_not_know_for_none() {
-        let mut prefs = PrefsState::default();
-        prefs.extra.insert(VIEW_KEY.into(), "columns".into());
-        prefs.extra.insert(OPEN_GESTURE_KEY.into(), "hover".into());
-        prefs.extra.insert(SECOND_SIDE_KEY.into(), "yes".into());
+        let stored = serde_json::json!({
+            "fileBrowserView": "columns",
+            "fileBrowserOpenGesture": "hover",
+            "fileBrowserLocalSide": "yes",
+        });
+        let prefs = PrefsState::from_json_map(stored.as_object().unwrap());
         assert_eq!(file_browser_view(&prefs), FileBrowserView::Details);
         assert_eq!(file_open_gesture(&prefs), FileOpenGesture::Click);
         assert!(!shows_second_side(&prefs));
     }
 
-    /// The day this fails the store knows the keys, and this module reads its fields instead:
-    /// a known key never reaches `extra`, so reading it there would always find the default.
     #[test]
-    fn the_store_has_no_fields_for_these_yet() {
-        let stored = serde_json::json!({
-            VIEW_KEY: "tree",
-            OPEN_GESTURE_KEY: "double-click",
-            SECOND_SIDE_KEY: true,
-        });
-        for key in [VIEW_KEY, OPEN_GESTURE_KEY, SECOND_SIDE_KEY] {
-            assert!(!PrefsState::KEYS.contains(&key), "{key}");
+    fn every_view_survives_the_store() {
+        for view in FileBrowserView::ALL {
+            let mut prefs = PrefsState::default();
+            set_file_browser_view(&mut prefs, view);
+            assert_eq!(prefs.to_json_map()["fileBrowserView"], view.id());
+            assert_eq!(file_browser_view(&prefs), view);
         }
-        let prefs = PrefsState::from_json_map(stored.as_object().unwrap());
-        assert_eq!(file_browser_view(&prefs), FileBrowserView::Tree);
-        assert_eq!(file_open_gesture(&prefs), FileOpenGesture::DoubleClick);
-        assert!(shows_second_side(&prefs));
     }
 }
