@@ -4,6 +4,14 @@
 //!
 //! A menu is plain content: the view that owns it keeps the open state and
 //! mounts [`popup`] where the menu should appear.
+//!
+//! Every menu and its submenus ([`super::submenu::Submenu`]) have one size
+//! (`MuiList` with the role of a menu, `MuiMenuItem`): 5px around the list,
+//! rows at least 32px tall with 6px corners, 13px text at weight 450 and a
+//! 28px icon column with 17px icons. In a window no taller than 640px the
+//! rows are 28px and the dividers closer. The list of a select field has the
+//! role of a list box and keeps the size of its field: [`select_paper`],
+//! [`select_divider`] and [`MenuItem::option`].
 
 use std::rc::Rc;
 
@@ -14,19 +22,69 @@ use gpui_kit::{
     SharedString, StatefulInteractiveElement, Styled, Window, anchored, deferred, div, point,
 };
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use crate::color::alpha;
 use crate::icon::{SMALL, icon};
 use crate::label::label;
-use crate::theme::{ActiveTheme, Theme, fonts};
+use crate::theme::{ActiveTheme, Theme, fonts, menu_text};
 use crate::widgets::menu_keyboard::{MENU_KEY_CONTEXT, MenuFocus, MenuScope, register_item};
+use crate::widgets::typography::{VariantExt, body2, text};
+
+/// The padding around the rows of a menu (`MuiList`, role `menu`).
+pub const LIST_PADDING: f32 = 5.;
+/// A row of a menu: its least height, in a window of full height and in a
+/// short one, its horizontal and vertical padding and its corners.
+pub const ITEM_MIN_HEIGHT: f32 = 32.;
+pub const ITEM_MIN_HEIGHT_SHORT: f32 = 28.;
+pub const ITEM_PADDING_X: f32 = 10.;
+pub const ITEM_PADDING_Y: f32 = 4.;
+pub const ITEM_PADDING_Y_SHORT: f32 = 2.;
+pub const ITEM_RADIUS: f32 = 6.;
+/// The icon column of a row (`ListItemIcon`) and the icon in it.
+pub const ICON_COLUMN: f32 = 28.;
+pub const ICON_SIZE: f32 = 17.;
+/// The space above and below a divider, in a window of full height and in a
+/// short one, and beside it.
+pub const DIVIDER_MARGIN_Y: f32 = 5.;
+pub const DIVIDER_MARGIN_Y_SHORT: f32 = 3.;
+pub const DIVIDER_MARGIN_X: f32 = 8.;
+
+/// Whether the window drawn last is a short one, for the parts of a menu that
+/// are built without their window ([`menu_divider`]).
+static SHORT_WINDOW: AtomicBool = AtomicBool::new(false);
+
+/// `@media (max-height: 640px)`: a window too low for the full height of a
+/// menu's rows. The interface scale counts, as the page's zoom does.
+pub fn short_window(window: &Window) -> bool {
+    let short =
+        crate::zoom::unzoom(window.viewport_size().height) <= menu_text::SHORT_WINDOW_HEIGHT;
+    SHORT_WINDOW.store(short, Ordering::Relaxed);
+    short
+}
+
+/// The line height of a row's text: the body's 1.5 at the menu's 13px.
+pub fn item_line_height(theme: &Theme) -> f32 {
+    let body = theme.typography.body1;
+    menu_text::FONT_SIZE * body.line_height / body.size
+}
 
 /// The menu surface: paper background, border, corners and shadow, with the
-/// 8px vertical padding of `MenuList`.
+/// 5px padding of a menu's list.
 pub fn paper(theme: &Theme) -> Div {
+    surface(theme).p(px(LIST_PADDING))
+}
+
+/// The surface of a select field's list (role `listbox`): `MenuList`'s own
+/// 8px above and below, its options edge to edge.
+pub fn select_paper(theme: &Theme) -> Div {
+    surface(theme).py(px(8.))
+}
+
+fn surface(theme: &Theme) -> Div {
     div()
         .flex()
         .flex_col()
-        .py(px(8.))
         .min_w(px(112.))
         .bg(theme.palette.background_paper)
         .border_1()
@@ -116,21 +174,26 @@ impl Popup {
     }
 }
 
+/// A window that draws its own frame keeps the frame's shadow margin as its
+/// client inset even maximized or fullscreen, where no shadow is drawn, and
+/// GPUI adds that inset to the snap margin: without taking it back a menu
+/// would stop 20px short of the window edge. The inset to take back, or zero.
+pub(crate) fn unused_frame_inset(window: &Window) -> Pixels {
+    let inset = window.client_inset().unwrap_or_default();
+    let shadowless = match window.window_decorations() {
+        Decorations::Client { tiling } => {
+            window.is_fullscreen() || (tiling.top && tiling.bottom && tiling.left && tiling.right)
+        }
+        Decorations::Server => true,
+    };
+    if shadowless { inset } else { px(0.) }
+}
+
 impl RenderOnce for Popup {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let size = window.viewport_size();
-        // A window that draws its own frame keeps the frame's shadow margin as
-        // its client inset even maximized or fullscreen, where no shadow is
-        // drawn, and GPUI adds that inset to the snap margin: without taking
-        // it back the menu would stop 20px short of the window edge.
-        let inset = window.client_inset().unwrap_or_default();
-        let shadowless = match window.window_decorations() {
-            Decorations::Client { tiling } => {
-                window.is_fullscreen()
-                    || (tiling.top && tiling.bottom && tiling.left && tiling.right)
-            }
-            Decorations::Server => true,
-        };
+        short_window(window);
+        let inset = unused_frame_inset(window);
         // MUI's `marginThreshold` also holds the menu 16px off the window
         // edges it opens from (a control at the very left of the window).
         let mut position = self.position;
@@ -144,7 +207,7 @@ impl RenderOnce for Popup {
             position.y = position.y.max(px(16.));
         }
         let placed = anchored().anchor(self.corner).position(position);
-        let placed = if shadowless && inset > px(0.) {
+        let placed = if inset > px(0.) {
             placed.snap_to_window_with_margin(Edges::all(-inset))
         } else {
             placed.snap_to_window()
@@ -167,7 +230,9 @@ impl RenderOnce for Popup {
                             .id("menu-content")
                             .occlude()
                             .on_mouse_down_out(move |_, window, cx| outside(window, cx))
-                            .child(self.content),
+                            .child(OptionScope {
+                                child: self.content,
+                            }),
                     ),
                 ),
             )
@@ -225,19 +290,110 @@ impl RenderOnce for Popup {
     }
 }
 
+thread_local! {
+    /// How many list boxes are being laid out around the current element.
+    static OPTION_LISTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The content of a `Popper`'s list (an autocomplete's): the [`MenuItem`]s
+/// laid out in it are options, which keep the size of their field.
+struct OptionScope {
+    child: AnyElement,
+}
+
+impl gpui_kit::Element for OptionScope {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&gpui_kit::GlobalElementId>,
+        _: Option<&gpui_kit::InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (gpui_kit::LayoutId, Self::RequestLayoutState) {
+        OPTION_LISTS.with(|lists| lists.set(lists.get() + 1));
+        let layout = self.child.request_layout(window, cx);
+        OPTION_LISTS.with(|lists| lists.set(lists.get() - 1));
+        (layout, ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&gpui_kit::GlobalElementId>,
+        _: Option<&gpui_kit::InspectorElementId>,
+        _: gpui_kit::Bounds<Pixels>,
+        _: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        self.child.prepaint(window, cx);
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&gpui_kit::GlobalElementId>,
+        _: Option<&gpui_kit::InspectorElementId>,
+        _: gpui_kit::Bounds<Pixels>,
+        _: &mut Self::RequestLayoutState,
+        _: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.child.paint(window, cx);
+    }
+}
+
 /// Where a menu opened from a control goes: MUI's default anchor origin, the
 /// control's bottom-left corner.
 pub fn below(anchor: &crate::widgets::tooltip::AnchorBounds) -> Option<Point<Pixels>> {
     anchor.get().map(|bounds| bounds.bottom_left())
 }
 
-/// `<Divider />` inside a menu: 8px above and below.
+/// `<Divider />` inside a menu: 5px above and below (3px in a short window)
+/// and 8px beside it.
 pub fn menu_divider(theme: &Theme) -> Div {
+    let short = SHORT_WINDOW.load(Ordering::Relaxed);
+    div()
+        .my(px(if short {
+            DIVIDER_MARGIN_Y_SHORT
+        } else {
+            DIVIDER_MARGIN_Y
+        }))
+        .mx(px(DIVIDER_MARGIN_X))
+        .h(px(1.))
+        .bg(theme.palette.divider)
+        .flex_none()
+}
+
+/// `<Divider />` in the list of a select field: 8px above and below, edge to edge.
+pub fn select_divider(theme: &Theme) -> Div {
     div()
         .my(px(8.))
         .h(px(1.))
         .bg(theme.palette.divider)
         .flex_none()
+}
+
+/// `ListSubheader` in a menu: a group label on a 48px line, 10px from the
+/// list's edges as the rows' text is.
+pub fn menu_subheader(theme: &Theme, label: impl Into<SharedString>) -> Div {
+    let variant = body2().weight(500.).line_height(48.).tracking(0.);
+    div()
+        .px(px(ITEM_PADDING_X))
+        .h(px(48.))
+        .flex()
+        .flex_none()
+        .items_center()
+        .child(text(label, variant, theme.palette.text.secondary))
 }
 
 type Handler = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
@@ -263,6 +419,16 @@ pub struct MenuItem {
     prefix_gap: f32,
     focus_ring: bool,
     body: Option<AnyElement>,
+    option: bool,
+    expanded: bool,
+    submenu: bool,
+}
+
+/// A [`MenuItem`] as the element it draws, with the focus it takes as an item
+/// of the open menu.
+pub(crate) struct BuiltItem {
+    pub(crate) item: gpui_kit::Stateful<Div>,
+    pub(crate) focus: Option<gpui_kit::FocusHandle>,
 }
 
 impl MenuItem {
@@ -286,10 +452,34 @@ impl MenuItem {
             body: None,
             prefix_gap: 0.,
             focus_ring: false,
+            option: false,
+            expanded: false,
+            submenu: false,
         }
     }
 
-    /// Content before the label without the 36px icon column, `gap` px
+    /// An option of a select field's or an autocomplete's list (role
+    /// `option`): it keeps the size of its field (16px beside it, the body's
+    /// type, 6px above and below or 4px when `dense`, a 36px icon column)
+    /// instead of the one size of a menu's rows.
+    pub fn option(mut self) -> Self {
+        self.option = true;
+        self
+    }
+
+    /// The row of a submenu that is open (`aria-expanded`): the selected tint.
+    pub fn expanded(mut self, expanded: bool) -> Self {
+        self.expanded = expanded;
+        self
+    }
+
+    /// The trailing chevron of a row that opens a submenu.
+    pub(crate) fn submenu(mut self) -> Self {
+        self.submenu = true;
+        self
+    }
+
+    /// Content before the label without the icon column, `gap` px
     /// apart (`sx={{ gap }}` items: a color dot or its empty slot).
     pub fn prefix(mut self, element: impl IntoElement, gap: f32) -> Self {
         self.prefix = Some(element.into_any_element());
@@ -356,7 +546,8 @@ impl MenuItem {
         self
     }
 
-    /// `dense`: 4px vertical padding and body2 type.
+    /// `dense`: 4px vertical padding and body2 type for an [`option`](Self::option).
+    /// A menu's rows have one size, dense or not.
     pub fn dense(mut self) -> Self {
         self.dense = true;
         self
@@ -387,6 +578,20 @@ impl MenuItem {
 
 impl RenderOnce for MenuItem {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        self.build(window, cx).item
+    }
+}
+
+impl MenuItem {
+    /// The focus this item takes in the menu being laid out, if it takes one.
+    pub(crate) fn keyboard_focus(&self, cx: &mut App) -> Option<gpui_kit::FocusHandle> {
+        (!self.disabled && self.on_click.is_some())
+            .then(|| crate::widgets::menu_keyboard::item_focus(&self.id, cx))
+            .flatten()
+    }
+
+    pub(crate) fn build(mut self, window: &mut Window, cx: &mut App) -> BuiltItem {
+        self.option = self.option || OPTION_LISTS.with(|lists| lists.get() > 0);
         // An item of an open menu takes the keyboard focus the arrows move.
         let keyboard = (!self.disabled && self.on_click.is_some())
             .then(|| register_item(&self.id, &self.label, self.selected, cx))
@@ -395,12 +600,24 @@ impl RenderOnce for MenuItem {
             || keyboard
                 .as_ref()
                 .is_some_and(|focus| crate::widgets::focus::focus_visible(focus, window));
+        let short = short_window(window);
         let theme = cx.theme();
         let p = &theme.palette;
-        let typo = if self.dense {
-            theme.typography.body2
+        // A menu's row has one type; an option has its field's.
+        let (size, weight, line_height, tracking) = if !self.option {
+            (
+                menu_text::FONT_SIZE,
+                menu_text::FONT_WEIGHT,
+                item_line_height(theme),
+                menu_text::LETTER_SPACING,
+            )
         } else {
-            theme.typography.body1
+            let typo = if self.dense {
+                theme.typography.body2
+            } else {
+                theme.typography.body1
+            };
+            (typo.size, typo.weight, typo.line_height, 0.)
         };
         let ink = if self.destructive {
             p.error.main
@@ -421,35 +638,56 @@ impl RenderOnce for MenuItem {
         } else {
             p.action.hover
         };
-        let pad_y = if self.dense { 4. } else { 6. };
+        let (pad_x, pad_y, min_height, icon_column, icon_size) = if !self.option {
+            if short {
+                (
+                    ITEM_PADDING_X,
+                    ITEM_PADDING_Y_SHORT,
+                    ITEM_MIN_HEIGHT_SHORT,
+                    ICON_COLUMN,
+                    ICON_SIZE,
+                )
+            } else {
+                (
+                    ITEM_PADDING_X,
+                    ITEM_PADDING_Y,
+                    ITEM_MIN_HEIGHT,
+                    ICON_COLUMN,
+                    ICON_SIZE,
+                )
+            }
+        } else if self.dense {
+            // A dense option is at least 32px tall (MUI's dense `minHeight`).
+            (16., 4., 32., 36., SMALL)
+        } else {
+            (16., 6., 0., 36., SMALL)
+        };
         let mut item = div()
             .id(self.id)
             .flex()
             .items_center()
-            .px(px(16.))
+            .px(px(pad_x))
             .flex_none()
-            .text_size(px(typo.size))
-            .line_height(px(typo.line_height))
-            .font_weight(FontWeight(typo.weight))
+            .text_size(px(size))
+            .line_height(px(line_height))
+            .font_weight(FontWeight(weight))
             .text_color(ink)
             .whitespace_nowrap();
+        if !self.option {
+            item = item.rounded(px(ITEM_RADIUS));
+        }
         item = if self.body.is_some() {
             item.items_start().py(px(6.))
         } else if self.detail.is_some() {
             // Two lines: padding around their natural height.
-            item.py(px(pad_y)).min_h(px(2. * pad_y + typo.line_height))
+            item.py(px(pad_y))
+                .min_h(px((2. * pad_y + line_height).max(min_height)))
         } else {
-            // MUI's 6px (dense 4px) vertical padding around one line, as an
-            // exact fractional height with the content centred: GPUI rounds a
-            // text line's box up to whole device pixels, and padding around it
-            // would let every item grow by that rounding.
-            // A dense item is at least 32px tall (MUI's dense `minHeight`).
-            let natural = 2. * pad_y + typo.line_height;
-            item.h(px(if self.dense {
-                natural.max(32.)
-            } else {
-                natural
-            }))
+            // The vertical padding around one line, as an exact fractional
+            // height with the content centred: GPUI rounds a text line's box
+            // up to whole device pixels, and padding around it would let
+            // every item grow by that rounding.
+            item.h(px((2. * pad_y + line_height).max(min_height)))
         };
         if self.selected && self.highlighted {
             // An autocomplete's picked option under the highlight: selected + hover.
@@ -459,6 +697,9 @@ impl RenderOnce for MenuItem {
             item = item.bg(alpha(p.primary.main, p.action.selected_opacity + 0.12));
         } else if self.selected {
             item = item.bg(selected_bg);
+        } else if self.expanded || (focus_ring && !self.option) {
+            // A menu's row under the keyboard, or with its submenu open.
+            item = item.bg(p.action.selected);
         } else if focus_ring {
             item = item.bg(p.action.focus);
         } else if self.highlighted {
@@ -468,7 +709,7 @@ impl RenderOnce for MenuItem {
             item = item.track_focus(focus);
         }
         if self.disabled {
-            item = item.opacity(0.38);
+            item = item.opacity(p.action.disabled_opacity);
         } else {
             item = item.cursor_pointer().hover(move |s| s.bg(hover));
             if let Some(handler) = self.on_click {
@@ -483,14 +724,20 @@ impl RenderOnce for MenuItem {
                 .child(div().flex().flex_none().child(prefix));
         }
         if let Some(leading) = self.leading {
-            item = item.child(div().flex().flex_none().min_w(px(36.)).child(leading));
+            item = item.child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .min_w(px(icon_column))
+                    .child(leading),
+            );
         } else if let Some(name) = &self.icon {
             item = item.child(
                 div()
                     .flex()
                     .flex_none()
-                    .min_w(px(36.))
-                    .child(icon(name, SMALL, icon_ink)),
+                    .min_w(px(icon_column))
+                    .child(icon(name, icon_size, icon_ink)),
             );
         }
         item = match (self.body, self.detail) {
@@ -509,9 +756,10 @@ impl RenderOnce for MenuItem {
             }
             (None, None) => item.child(
                 label(self.label)
-                    .size(typo.size)
-                    .weight(typo.weight)
-                    .line_height(typo.line_height)
+                    .size(size)
+                    .weight(weight)
+                    .line_height(line_height)
+                    .tracking(tracking)
                     .color(ink)
                     .grow(),
             ),
@@ -522,8 +770,41 @@ impl RenderOnce for MenuItem {
         if let Some(chord) = self.chord {
             item = item.child(chord_hint(chord, theme));
         }
-        item
+        if self.submenu {
+            // `ChevronRight` at 18px: 16px after the label, 4px into the padding.
+            item = item.child(div().flex().flex_none().ml(px(16.)).mr(px(-4.)).child(icon(
+                "ChevronRight",
+                18.,
+                p.text.secondary,
+            )));
+        }
+        BuiltItem {
+            item,
+            focus: keyboard,
+        }
     }
+}
+
+/// `keycapSx` of `chord-style.ts`: a literal terminal key, visually distinct
+/// from a shortcut assigned to send it: the chord's font at `size` px and
+/// weight 500, centred in a bordered 4px-cornered box on the hover tint. The
+/// caller gives it its width or padding.
+pub fn keycap(key: impl Into<SharedString>, size: f32, theme: &Theme) -> Div {
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .font_family(fonts::MONO)
+        .text_size(px(size))
+        .font_weight(FontWeight(500.))
+        .text_color(theme.palette.text.primary)
+        .border_1()
+        .border_color(theme.palette.divider)
+        .rounded(px(4.))
+        .bg(theme.palette.action.hover)
+        .whitespace_nowrap()
+        .child(key.into())
 }
 
 /// `ChordHint`: the trailing shortcut in a menu item, caption tier in the mono font.

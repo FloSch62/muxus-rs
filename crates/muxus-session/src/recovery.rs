@@ -148,23 +148,21 @@ pub fn reconnect_prompt(diagnose: bool, profile_kind: Option<ProfileKind>) -> &'
 
 /// The countdown line shown while an automatic reconnect is pending.
 pub fn auto_reconnect_notice(delay_ms: u64, attempt: usize, diagnose: bool) -> String {
-    let keys = format!(
-        "{}Ctrl+C stops, any other key reconnects now",
-        if diagnose { "D diagnoses, " } else { "" }
-    );
+    let diagnoses = if diagnose { "D diagnoses, " } else { "" };
     format!(
-        "Reconnecting in {}s (attempt {attempt} of {}) — {keys}",
+        "Reconnecting in {}s (attempt {attempt} of {}) — {diagnoses}Ctrl+C stops, any other key reconnects now",
         (delay_ms as f64 / 1000.0).round(),
         AUTO_RECONNECT_DELAYS_MS.len()
     )
 }
 
 /// Makes room below the cursor for what is said about an ended session. A program that was cut
-/// off leaves its screen there, and maybe a region it scrolled: that screen moves down, behind a
-/// blank row.
+/// off leaves its screen there, and maybe a region it scrolled: that screen moves down, behind
+/// a blank row.
 pub const ENDED_SESSION_ROOM: &str = "\x1b7\x1b[r\x1b8\r\n\x1b[0m\x1b[L";
 
-/// A line in that room, which moves the rest down by the rows it takes.
+/// A line in that room, which moves the rest down by the rows it takes. `color` is the SGR
+/// parameter the line is written in.
 pub fn ended_session_line(text: &str, color: &str, cols: usize) -> String {
     let rows = text.encode_utf16().count().div_ceil(cols.max(1));
     format!("\x1b[0m\x1b[{rows}L\x1b[{color}m{text}\x1b[0m\r\n")
@@ -177,7 +175,7 @@ pub enum RecoveryAction {
     Diagnose,
 }
 
-/// A phrase of a reconnect line: the bytes of the line it covers, and what a click on it does.
+/// A phrase of a reconnect line that names a key: `line[start..end]`, in bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RecoveryWords {
     pub action: RecoveryAction,
@@ -187,37 +185,36 @@ pub struct RecoveryWords {
     pub end: usize,
 }
 
-/// Where `(?:Press )?any (?:other )?key (?:to reconnect|reconnects now|to start it again)$`
-/// begins in a line.
-fn reconnect_words_start(line: &str) -> Option<usize> {
-    let head = ["to reconnect", "reconnects now", "to start it again"]
-        .iter()
-        .find_map(|ending| line.strip_suffix(ending))?;
-    let head = head
-        .strip_suffix("any other key ")
-        .or_else(|| head.strip_suffix("any key "))?;
-    Some(head.strip_suffix("Press ").unwrap_or(head).len())
-}
-
-/// The first `(?:Press )?D (?:to diagnose the connection|diagnoses)` of a line.
-fn diagnose_words(line: &str) -> Option<(usize, usize)> {
-    line.char_indices().find_map(|(start, _)| {
-        let rest = &line[start..];
-        let body = rest.strip_prefix("Press ").unwrap_or(rest);
-        ["D to diagnose the connection", "D diagnoses"]
-            .iter()
-            .find(|words| body.starts_with(**words))
-            .map(|words| (start, start + (rest.len() - body.len()) + words.len()))
-    })
-}
+const RECONNECT_ENDINGS: [&str; 3] = ["to reconnect", "reconnects now", "to start it again"];
+const DIAGNOSE_ENDINGS: [&str; 2] = ["to diagnose the connection", "diagnoses"];
 
 /// The phrases of a reconnect line, each with the key it names and what that key does.
 pub fn recovery_words(line: &str) -> Vec<RecoveryWords> {
     let mut words = Vec::new();
-    let Some(start) = reconnect_words_start(line) else {
+    // `(?:Press )?any (?:other )?key (?:to reconnect|reconnects now|to start it again)$`
+    let reconnect = RECONNECT_ENDINGS.iter().find_map(|ending| {
+        let rest = line.strip_suffix(ending)?.strip_suffix("key ")?;
+        let rest = rest.strip_suffix("other ").unwrap_or(rest);
+        let rest = rest.strip_suffix("any ")?;
+        let start = rest.strip_suffix("Press ").unwrap_or(rest).len();
+        Some((start, *ending))
+    });
+    let Some((start, ending)) = reconnect else {
         return words;
     };
-    if let Some((start, end)) = diagnose_words(line) {
+    // `(?:Press )?D (?:to diagnose the connection|diagnoses)`, the first in the line.
+    let diagnose = line.char_indices().find_map(|(at, _)| {
+        let rest = &line[at..];
+        let named = rest
+            .strip_prefix("Press ")
+            .unwrap_or(rest)
+            .strip_prefix("D ")?;
+        let ending = DIAGNOSE_ENDINGS
+            .iter()
+            .find(|ending| named.starts_with(**ending))?;
+        Some((at, line.len() - named.len() + ending.len()))
+    });
+    if let Some((start, end)) = diagnose {
         words.push(RecoveryWords {
             action: RecoveryAction::Diagnose,
             hint: "Click to diagnose the connection",
@@ -227,7 +224,7 @@ pub fn recovery_words(line: &str) -> Vec<RecoveryWords> {
     }
     words.push(RecoveryWords {
         action: RecoveryAction::Reconnect,
-        hint: if line.ends_with("start it again") {
+        hint: if ending == "to start it again" {
             "Click to start it again"
         } else {
             "Click to reconnect"
@@ -581,7 +578,7 @@ mod tests {
 
     #[test]
     fn speaks_of_starting_a_local_shell_not_of_connecting_to_it() {
-        use ExitReason::*;
+        use ExitReason::{Completed, Disconnected, Failed};
         assert_eq!(
             session_end_heading(ProfileKind::Local, Failed, false),
             "could not start"
@@ -606,7 +603,7 @@ mod tests {
 
     #[test]
     fn calls_a_connection_lost_only_once_there_was_one() {
-        use ExitReason::*;
+        use ExitReason::{Disconnected, Failed};
         assert_eq!(
             session_end_heading(ProfileKind::Ssh, Failed, false),
             "could not connect"
@@ -623,7 +620,7 @@ mod tests {
 
     // ---- the clickable words of a reconnect line ----
 
-    fn words(line: &str) -> Vec<(RecoveryAction, &str, &'static str)> {
+    fn words(line: &str) -> Vec<(RecoveryAction, &str, &str)> {
         recovery_words(line)
             .into_iter()
             .map(|words| (words.action, &line[words.start..words.end], words.hint))
@@ -632,7 +629,7 @@ mod tests {
 
     #[test]
     fn the_words_are_found_in_every_wording_of_the_line() {
-        use RecoveryAction::*;
+        use RecoveryAction::{Diagnose, Reconnect};
         let diagnose = "Click to diagnose the connection";
         assert_eq!(
             words(reconnect_prompt(true, Some(ProfileKind::Ssh))),
@@ -680,11 +677,12 @@ mod tests {
                 "Click to reconnect"
             )]
         );
+        let disabled = format!(
+            "Automatic reconnect disabled. {}",
+            reconnect_prompt(false, None)
+        );
         assert_eq!(
-            words(&format!(
-                "Automatic reconnect disabled. {}",
-                reconnect_prompt(false, None)
-            )),
+            words(&disabled),
             [(
                 Reconnect,
                 "Press any key to reconnect",
@@ -695,22 +693,20 @@ mod tests {
 
     #[test]
     fn the_words_are_not_found_in_other_output() {
-        assert_eq!(
-            words("[connection lost: The remote connection closed unexpectedly.]"),
-            []
-        );
-        assert_eq!(words("Checking the connection …"), []);
-        assert_eq!(words("the device will reconnect"), []);
+        assert!(words("[connection lost: The remote connection closed unexpectedly.]").is_empty());
+        assert!(words("Checking the connection …").is_empty());
+        assert!(words("the device will reconnect").is_empty());
     }
 
     #[test]
-    fn a_line_about_an_ended_session_takes_the_rows_it_needs() {
+    fn a_line_about_an_ended_session_moves_what_is_below_it_down_by_its_rows() {
         assert_eq!(
-            ended_session_line("[connection lost]", "31", 70),
-            "\x1b[0m\x1b[1L\x1b[31m[connection lost]\x1b[0m\r\n"
+            ended_session_line("Cancelled.", "90", 80),
+            "\x1b[0m\x1b[1L\x1b[90mCancelled.\x1b[0m\r\n"
         );
-        let prompt = reconnect_prompt(true, Some(ProfileKind::Ssh));
-        assert!(ended_session_line(prompt, "1;36", 40).starts_with("\x1b[0m\x1b[2L\x1b[1;36m"));
+        let long = "x".repeat(81);
+        assert!(ended_session_line(&long, "1;36", 80).starts_with("\x1b[0m\x1b[2L\x1b[1;36mx"));
+        assert_eq!(ENDED_SESSION_ROOM, "\x1b7\x1b[r\x1b8\r\n\x1b[0m\x1b[L");
     }
 
     // ---- closing the tab when the shell exits ----

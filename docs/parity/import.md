@@ -7,8 +7,8 @@ the conflict-safe restore (as a plan of store writes), local MobaXterm discovery
 and the desktop executable's argument parsing and target resolution.
 
 ```bash
-CARGO_TARGET_DIR=target-import cargo test -p muxus-import
-CARGO_TARGET_DIR=target-import cargo clippy -p muxus-import --all-targets -- -D warnings
+cargo test -p muxus-import
+cargo clippy -p muxus-import --all-targets -- -D warnings
 ```
 
 The golden fixture `crates/muxus-import/tests/fixtures/golden.json` is written by

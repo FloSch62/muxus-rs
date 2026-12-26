@@ -801,7 +801,7 @@ impl RenderOnce for Autocomplete {
                 }
                 None => field_width,
             };
-            let paper = menu::paper(&theme)
+            let paper = menu::select_paper(&theme)
                 .py(px(0.))
                 .min_w(px(0.))
                 .w(px(list_width))
@@ -857,6 +857,7 @@ fn option_row(
         SharedString::from(format!("autocomplete-option-{index}")),
         option.label.clone(),
     )
+    .option()
     .highlighted(highlighted)
     .selected(selected)
     .on_click(move |_, window, cx| pick(index, window, cx));

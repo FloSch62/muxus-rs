@@ -301,6 +301,7 @@ pub fn demo_shell(root: &Path, prompt: &str) -> (LocalProfile, LocalEnvironment)
         vars,
         integration_root: None,
         platform: muxus_local::Platform::current(),
+        system_locale: None,
     };
     (profile, environment)
 }

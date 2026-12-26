@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use muxus_core::api::{SessionEndStatus, SessionLogFileSettings, SessionLoggingPolicy};
-use muxus_core::protocol::TerminalProfile;
+use muxus_core::protocol::{CarriedLogging, TerminalProfile};
 use muxus_session::logging::{
     ManualClock, MemoryHistory, RecorderConfig, SessionLogFile, SessionLoggingPatch,
     SessionRecorder, SystemClock, session_profile_identity, unused_session_log_file_path,
@@ -129,21 +129,22 @@ impl Fixture {
     }
 
     fn recorder(&self, enabled: bool, log_to_file: bool, title: Option<&str>) -> SessionRecorder {
+        self.start(policy(enabled, false, log_to_file), title, None)
+    }
+
+    fn start(
+        &self,
+        policy: SessionLoggingPolicy,
+        title: Option<&str>,
+        carried: Option<CarriedLogging>,
+    ) -> SessionRecorder {
         let directory = self.directory.path().to_string_lossy().into_owned();
         let profile = TerminalProfile::Ssh(
             serde_json::from_value(serde_json::json!({ "target": "router1" })).unwrap(),
         );
         SessionRecorder::start(RecorderConfig {
             history: Arc::new(self.history.clone()),
-            policy: SessionLoggingPolicy {
-                profile_key: "*".into(),
-                enabled,
-                capture_input: false,
-                max_part_bytes: 1024 * 1024,
-                max_parts: 2,
-                log_to_file,
-                overridden: false,
-            },
+            policy,
             file_settings: Arc::new(move || SessionLogFileSettings {
                 directory: Some(directory.clone()),
                 filename_pattern: "{host}.log".into(),
@@ -153,7 +154,20 @@ impl Fixture {
             identity: session_profile_identity(&profile),
             title: title.map(str::to_string),
             clock: Arc::new(SystemClock),
+            carried,
         })
+    }
+}
+
+fn policy(enabled: bool, capture_input: bool, log_to_file: bool) -> SessionLoggingPolicy {
+    SessionLoggingPolicy {
+        profile_key: "*".into(),
+        enabled,
+        capture_input,
+        max_part_bytes: 1024 * 1024,
+        max_parts: 2,
+        log_to_file,
+        overridden: false,
     }
 }
 
@@ -323,4 +337,72 @@ fn numbers_generated_names_instead_of_reusing_a_file() {
         .collect();
     names.sort();
     assert_eq!(names, vec!["router1-1.log", "router1.log"]);
+}
+
+#[test]
+fn goes_on_with_the_pause_the_recorded_input_and_the_file_of_a_dropped_session() {
+    let fixture = Fixture::new();
+    let dropped = fixture.recorder(true, true, Some("Core router"));
+    let file = fixture.path("router1.log");
+    dropped.set_state(&SessionLoggingPatch {
+        paused: Some(true),
+        capture_input: Some(true),
+        ..patch()
+    });
+    let state = dropped.state();
+    dropped.end(SessionEndStatus::Disconnected);
+    file_text(&file, "ended");
+
+    let redialed = fixture.start(
+        policy(true, false, true),
+        Some("Core router"),
+        Some(CarriedLogging {
+            enabled: state.enabled,
+            paused: state.paused,
+            capture_input: state.capture_input,
+            log_file_path: state.file_path,
+        }),
+    );
+    let state = redialed.state();
+    assert!(state.enabled && state.paused && state.capture_input);
+    assert_eq!(state.file_path.as_deref(), Some(file.to_str().unwrap()));
+    redialed.output(b"secret\r\n");
+    redialed.set_state(&SessionLoggingPatch {
+        paused: Some(false),
+        ..patch()
+    });
+    redialed.output(b"visible\r\n");
+    redialed.end(SessionEndStatus::Completed);
+
+    let text = file_text(&file, "ended (completed)");
+    assert_eq!(text.matches("Logging to file started").count(), 2);
+    assert!(text.contains("visible\n"));
+    assert!(!text.contains("secret"));
+    let files: Vec<_> = std::fs::read_dir(fixture.directory.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(files, ["router1.log"]);
+}
+
+#[test]
+fn leaves_off_what_was_stopped_in_a_dropped_session_whatever_the_policy_says() {
+    let fixture = Fixture::new();
+    let redialed = fixture.start(
+        policy(true, true, true),
+        Some("Core router"),
+        Some(CarriedLogging::default()),
+    );
+    let state = redialed.state();
+    assert!(!state.enabled && !state.paused && !state.capture_input);
+    assert_eq!(
+        (state.session_id, state.file_path, state.warning),
+        (None, None, None)
+    );
+    redialed.end(SessionEndStatus::Completed);
+    assert!(fixture.history.sessions().is_empty());
+    assert_eq!(
+        std::fs::read_dir(fixture.directory.path()).unwrap().count(),
+        0
+    );
 }

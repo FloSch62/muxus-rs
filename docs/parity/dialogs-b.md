@@ -6,10 +6,10 @@ Every read and write goes through `muxus_session::Backend`; the views use the
 `muxus-ui` widget kit and theme tokens only.
 
 ```bash
-CARGO_TARGET_DIR=target-ui-b cargo test -p muxus-app --lib -- \
+cargo test -p muxus-app --lib -- \
   features::import features::forwarding features::logs features::vault features::notices   # 38 tests
-CARGO_TARGET_DIR=target-ui-b cargo build -p muxus-app --example scenes
-hack/shot.sh --env MUXUS_WINDOW=fullscreen --env MUXUS_SCENE=review out.png -- target-ui-b/debug/examples/scenes import
+cargo build -p muxus-app --example scenes
+hack/shot.sh --env MUXUS_WINDOW=fullscreen --env MUXUS_SCENE=review out.png -- target/debug/examples/scenes import
 ```
 
 Examples (`MUXUS_THEME=dark` for the dark variants): `import` (`mobaxterm`,
