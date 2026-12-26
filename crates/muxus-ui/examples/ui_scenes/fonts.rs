@@ -56,7 +56,7 @@ impl Render for Specimen {
     }
 }
 
-fn main() {
+pub fn main() {
     let mode = if std::env::var("MUXUS_THEME").as_deref() == Ok("dark") {
         Mode::Dark
     } else {

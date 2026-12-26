@@ -1,5 +1,5 @@
 //! Every shared widget in both themes, for screenshot review:
-//! `hack/shot.sh --env MUXUS_THEME=dark out.png -- target/debug/examples/gallery`.
+//! `hack/shot.sh --env MUXUS_THEME=dark out.png -- target/debug/examples/ui_scenes gallery`.
 
 use gpui_kit::base::input::InputState;
 use gpui_kit::*;
@@ -177,7 +177,7 @@ impl Render for Gallery {
     }
 }
 
-fn main() {
+pub fn main() {
     let mode = if std::env::var("MUXUS_THEME").as_deref() == Ok("dark") {
         Mode::Dark
     } else {

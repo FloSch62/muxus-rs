@@ -17,7 +17,7 @@ impl Render for Hello {
     }
 }
 
-fn main() {
+pub fn main() {
     gpui_kit::application().run(|cx| {
         gpui_kit::init(cx);
         gpui_kit::open_window(WindowOptions::default(), cx, |_, cx| cx.new(|_| Hello))

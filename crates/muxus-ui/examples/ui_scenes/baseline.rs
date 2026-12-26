@@ -48,7 +48,7 @@ impl log::Log for StderrLog {
     fn flush(&self) {}
 }
 
-fn main() {
+pub fn main() {
     if std::env::var_os("MUXUS_LOG").is_some() {
         let _ = log::set_boxed_logger(Box::new(StderrLog))
             .map(|()| log::set_max_level(log::LevelFilter::Info));
