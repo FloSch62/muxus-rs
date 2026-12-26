@@ -3,11 +3,14 @@
 
 mod fixtures;
 mod open_several_hosts;
+mod sidebar_rail_height;
+mod sidebar_views;
 mod tab_arrangement;
 mod tab_group_splits;
 mod tab_groups;
 mod tab_panes;
 mod tab_restoration;
+mod tab_titles;
 mod tab_transfer;
 mod tab_views;
 mod tabs;
