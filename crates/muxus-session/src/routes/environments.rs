@@ -138,6 +138,16 @@ fn check_domain(domain: &str) -> ApiResult<()> {
     }
 }
 
+/// The first port a program may listen on without special rights.
+const FIRST_UNPRIVILEGED_PORT: u16 = 1024;
+
+/// Whether nothing listens on a loopback port yet.
+async fn local_port_free(port: u16) -> bool {
+    tokio::net::TcpListener::bind(("127.0.0.1", port))
+        .await
+        .is_ok()
+}
+
 /// A free loopback port for a new listener.
 async fn free_local_port() -> ApiResult<u16> {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -364,18 +374,34 @@ impl Backend {
                     local_port: existing.bind_port,
                 });
             }
-            let bind_port = free_local_port().await?;
+            let forward = |bind_port: u16| ForwardRequest {
+                conn_id: conn_id.clone(),
+                kind: ForwardType::Local,
+                bind_port,
+                target_host: Some(request.host.clone()),
+                target_port: Some(request.port),
+                tunnel_id: None,
+                independent: None,
+            };
+            if request.same_port == Some(true)
+                && request.port >= FIRST_UNPRIVILEGED_PORT
+                && local_port_free(request.port).await
+            {
+                match shared.forwards.start(forward(request.port)).await {
+                    Ok(info) => {
+                        return Ok(EnvironmentPortResponse {
+                            forward_id: info.id,
+                            local_port: info.bind_port,
+                        });
+                    }
+                    // Someone took the number meanwhile: any free one will do.
+                    Err(error) if error.status == 400 => {}
+                    Err(error) => return Err(error.into()),
+                }
+            }
             let info = shared
                 .forwards
-                .start(ForwardRequest {
-                    conn_id,
-                    kind: ForwardType::Local,
-                    bind_port,
-                    target_host: Some(request.host),
-                    target_port: Some(request.port),
-                    tunnel_id: None,
-                    independent: None,
-                })
+                .start(forward(free_local_port().await?))
                 .await?;
             Ok(EnvironmentPortResponse {
                 forward_id: info.id,

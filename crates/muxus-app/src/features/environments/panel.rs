@@ -719,6 +719,7 @@ impl EnvironmentsPanel {
                         muxus_core::environments::EnvironmentPortRequest {
                             host: super::sessions::loopback_for(address.as_deref()),
                             port,
+                            same_port: None,
                         },
                     )
                     .await

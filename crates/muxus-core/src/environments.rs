@@ -1005,11 +1005,16 @@ pub struct EnvironmentActionResponse {
 
 /// Body of POST /api/environments/ssh/:connId/port: a port on the far side
 /// of an SSH host to open as a local listener (`portSchema`).
+#[skip_serializing_none]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct EnvironmentPortRequest {
     /// As seen from the SSH host: 127.0.0.1 for a published port, or a guest's address.
     pub host: String,
     pub port: u16,
+    /// Asks for the same number on this computer when nothing listens on it yet: a sign-in
+    /// that calls back to `localhost:<port>` finds its program there.
+    pub same_port: Option<bool>,
 }
 
 /// `/^[A-Za-z0-9.:_-]+$/`: a name or an IPv4 or IPv6 address, nothing an
@@ -1146,6 +1151,18 @@ mod tests {
             parse_value::<EnvironmentPortRequest>(serde_json::json!({ "host": host, "port": port }))
         };
         assert!(port("127.0.0.1", 8080).is_ok());
+        // The same number here is asked for by name, and not said when it is not asked.
+        let same: EnvironmentPortRequest = parse_value(serde_json::json!({
+            "host": "127.0.0.1", "port": 8080, "samePort": true
+        }))
+        .unwrap();
+        assert_eq!(same.same_port, Some(true));
+        let plain = port("127.0.0.1", 8080).unwrap();
+        assert_eq!(plain.same_port, None);
+        assert_eq!(
+            serde_json::to_value(&plain).unwrap(),
+            serde_json::json!({ "host": "127.0.0.1", "port": 8080 })
+        );
         assert!(port("fd00::1", 22).is_ok());
         assert!(port("web_1.lab", 443).is_ok());
         assert!(port("", 80).is_err());

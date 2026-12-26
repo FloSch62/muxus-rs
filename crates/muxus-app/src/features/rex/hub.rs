@@ -314,6 +314,7 @@ impl RexApi for Backend {
                     EnvironmentPortRequest {
                         host: target.target.to_owned(),
                         port: target.port,
+                        same_port: Some(true),
                     },
                 )
                 .await
