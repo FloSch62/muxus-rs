@@ -3,4 +3,6 @@
 
 mod fixtures;
 mod host_records;
+mod new_terminals;
+mod session_tabs;
 mod sessions;
