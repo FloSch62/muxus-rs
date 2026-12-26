@@ -21,7 +21,7 @@ use muxus_core::stream::{
 use serde_json::{Value, json};
 use tokio::sync::watch;
 
-use super::{client, eventually, eventually_within, wait};
+use super::{answered, client, eventually, eventually_within, wait};
 use crate::protocol::{RexError, RexView};
 use crate::terminal::{
     RexColors, RexTerminal, RexTerminalNotice, TerminalEndReason, TerminalEnding,
@@ -239,13 +239,6 @@ fn completed(code: Option<i32>, message: Option<&str>) -> TerminalEnding {
         code,
         message: message.map(str::to_string),
     }
-}
-
-/// What the client answers a request the server passed on, which it does before long.
-async fn answered(asked: impl Future<Output = Value>) -> Value {
-    tokio::time::timeout(Duration::from_secs(3), asked)
-        .await
-        .expect("the client answers")
 }
 
 mod attaching {

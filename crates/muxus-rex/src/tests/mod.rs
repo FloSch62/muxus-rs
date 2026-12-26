@@ -4,6 +4,7 @@
 
 #![cfg(unix)]
 
+mod rex_hosts;
 mod rex_protocol;
 mod rex_terminal;
 
@@ -36,4 +37,11 @@ async fn eventually_within(limit: Duration, what: &str, mut check: impl FnMut() 
 
 async fn wait(milliseconds: u64) {
     tokio::time::sleep(Duration::from_millis(milliseconds)).await;
+}
+
+/// What the client answers a request the server passed on, which it does before long.
+async fn answered(asked: impl Future<Output = serde_json::Value>) -> serde_json::Value {
+    tokio::time::timeout(Duration::from_secs(3), asked)
+        .await
+        .expect("the client answers")
 }
