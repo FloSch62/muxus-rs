@@ -1153,6 +1153,13 @@ impl TerminalView {
         self.app_pastes = on;
     }
 
+    /// Leave what programs ask of the terminal unanswered: the server that keeps this
+    /// terminal has answered already (see `Emulator::set_replies_muted`). Keys, pastes and
+    /// clicks are sent as ever.
+    pub fn set_replies_muted(&mut self, muted: bool) {
+        self.emulator.set_replies_muted(muted);
+    }
+
     fn paste_clipboard(&mut self, cx: &mut Context<Self>) {
         if self.app_pastes {
             cx.emit(TerminalViewEvent::PasteRequested);
