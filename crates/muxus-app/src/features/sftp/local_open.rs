@@ -577,7 +577,7 @@ pub fn check_copy(file: &Path, signature: &mut FileSignature) -> bool {
     changed
 }
 
-/// A remote file fetched for opening locally.
+/// A remote file fetched for opening locally: its bytes are in memory, as a preview's are.
 pub struct DownloadedFile {
     pub conn_id: String,
     pub remote_path: String,
@@ -587,54 +587,138 @@ pub struct DownloadedFile {
     pub bytes: Vec<u8>,
 }
 
+/// A remote file whose copy is on this computer, complete.
+pub struct CopiedFile {
+    pub conn_id: String,
+    pub remote_path: String,
+    pub name: String,
+    pub host: Option<String>,
+    pub remote_mtime_ms: Option<i64>,
+    /// The copy.
+    pub file: PathBuf,
+}
+
 thread_local! {
     static NEXT_COPY: std::cell::Cell<u64> = const { std::cell::Cell::new(1) };
 }
 
-/// `openDownloadedFile` and the desktop's `openLocalCopy`: write the copy,
-/// open it, and offer later saves for upload.
-pub fn open_downloaded_file(download: DownloadedFile, target: LocalOpenTarget, cx: &mut App) {
+/// The desktop's `beginLocalCopy`: an empty copy for the remote file `name`, in a folder of
+/// its own. Old copies nobody opened again are cleared away first. For a thread that may wait
+/// for the disk.
+pub fn begin_local_copy(name: &str) -> Result<LocalCopy, String> {
     let root = local_copy_root();
-    let name = download.name.clone();
-    let task = cx.background_executor().spawn(async move {
-        purge_stale_local_copies(&root, SystemTime::now(), LOCAL_COPY_MAX_AGE);
-        let mut copy = create_local_copy(&root, &download.name).map_err(|error| {
-            format!(
-                "Could not create a local copy of {}: {error}",
-                download.name
-            )
-        })?;
-        if let Err(error) = copy.handle.write_all(&download.bytes) {
-            let _ = fs::remove_dir_all(&copy.directory);
-            return Err(format!(
-                "Could not write the local copy of {}: {error}",
-                download.name
-            ));
+    purge_stale_local_copies(&root, SystemTime::now(), LOCAL_COPY_MAX_AGE);
+    create_local_copy(&root, name)
+        .map_err(|error| format!("Could not create a local copy of {name}: {error}"))
+}
+
+/// What work on a copy, done elsewhere, hands back: the copy, and how the work went.
+pub type CopyOutcome = (LocalCopy, std::io::Result<()>);
+
+/// Work on a copy for [`LocalCopySink`]'s `run`.
+pub type CopyWork = Box<dyn FnOnce() -> CopyOutcome + Send>;
+
+/// A local copy as the place a download's bytes go (the desktop's `writeLocalCopy`), so a
+/// large file is never held in memory to be opened. Written where `run` runs its work: off the
+/// UI thread in the app. Dropped before it is handed on, nothing of the copy stays
+/// (`cancelLocalCopy`).
+pub struct LocalCopySink<Run> {
+    copy: Option<LocalCopy>,
+    name: String,
+    run: Run,
+}
+
+impl<Run, Done> LocalCopySink<Run>
+where
+    Run: Fn(CopyWork) -> Done,
+    Done: Future<Output = CopyOutcome>,
+{
+    pub fn new(copy: LocalCopy, name: impl Into<String>, run: Run) -> Self {
+        Self {
+            copy: Some(copy),
+            name: name.into(),
+            run,
         }
+    }
+
+    /// The complete copy, closed, for a program to open.
+    pub fn into_file(mut self) -> Option<PathBuf> {
+        let copy = self.copy.take()?;
         drop(copy.handle);
-        mark_as_downloaded(&copy.file);
-        // Taken before the program starts, so whatever it saves counts as a change.
-        let signature = file_signature(&copy.file).map_err(|error| error.to_string())?;
-        open_local_copy(&copy.file, &target)
-            .map_err(|message| format!("Could not open {}: {message}", download.name))?;
-        Ok((copy.file, signature, download))
-    });
+        Some(copy.file)
+    }
+}
+
+impl<Run> Drop for LocalCopySink<Run> {
+    fn drop(&mut self) {
+        if let Some(copy) = self.copy.take() {
+            drop(copy.handle);
+            let _ = fs::remove_dir_all(&copy.directory);
+        }
+    }
+}
+
+impl<Run, Done> super::download::DownloadSink for LocalCopySink<Run>
+where
+    Run: Fn(CopyWork) -> Done,
+    Done: Future<Output = CopyOutcome>,
+{
+    async fn write(&mut self, bytes: Vec<u8>) -> Result<(), ApiError> {
+        let failure = |name: &str, error: &dyn std::fmt::Display| {
+            ApiError::internal(format!("Could not write the local copy of {name}: {error}"))
+        };
+        let Some(mut copy) = self.copy.take() else {
+            return Err(failure(&self.name, &"it is no longer open"));
+        };
+        let (copy, written) = (self.run)(Box::new(move || {
+            let written = copy.handle.write_all(&bytes);
+            (copy, written)
+        }))
+        .await;
+        self.copy = Some(copy);
+        written.map_err(|error| failure(&self.name, &error))
+    }
+
+    async fn finish(&mut self) -> Result<(), ApiError> {
+        Ok(())
+    }
+}
+
+/// Mark the copy as downloaded, note what it holds and start the program on it.
+fn start_program(
+    copied: CopiedFile,
+    target: &LocalOpenTarget,
+) -> Result<(CopiedFile, FileSignature), String> {
+    mark_as_downloaded(&copied.file);
+    // Taken before the program starts, so whatever it saves counts as a change.
+    let signature = file_signature(&copied.file).map_err(|error| error.to_string())?;
+    open_local_copy(&copied.file, target)
+        .map_err(|message| format!("Could not open {}: {message}", copied.name))?;
+    Ok((copied, signature))
+}
+
+/// Once the program has the copy: offer later saves for upload back to the remote file.
+fn track_opened(
+    opened: muxus_ui::gpui_kit::Task<Result<(CopiedFile, FileSignature), String>>,
+    cx: &mut App,
+) {
     cx.spawn(async move |cx| {
-        let result = task.await;
+        let result = opened.await;
         cx.update(|cx| match result {
-            Ok((file, signature, download)) => {
+            Ok((copied, signature)) => {
                 let id = NEXT_COPY.with(|next| {
                     let id = next.get();
                     next.set(id + 1);
                     format!("copy-{id}")
                 });
+                let file = copied.file;
                 let copy = TrackedLocalCopy {
                     id: id.clone(),
-                    conn_id: download.conn_id,
-                    remote_path: download.remote_path,
-                    name: download.name,
-                    host: download.host,
-                    remote_mtime_ms: download.remote_mtime_ms,
+                    conn_id: copied.conn_id,
+                    remote_path: copied.remote_path,
+                    name: copied.name,
+                    host: copied.host,
+                    remote_mtime_ms: copied.remote_mtime_ms,
                     auto_upload: false,
                 };
                 services(cx).local_copies.update(cx, |copies, cx| {
@@ -647,7 +731,103 @@ pub fn open_downloaded_file(download: DownloadedFile, target: LocalOpenTarget, c
         });
     })
     .detach();
-    let _ = name;
+}
+
+/// `openDownloadedFile` for bytes that are here already, and the desktop's `openLocalCopy`:
+/// write the copy, open it, and offer later saves for upload.
+pub fn open_downloaded_file(download: DownloadedFile, target: LocalOpenTarget, cx: &mut App) {
+    let opened = cx.background_executor().spawn(async move {
+        let mut copy = begin_local_copy(&download.name)?;
+        if let Err(error) = copy.handle.write_all(&download.bytes) {
+            let _ = fs::remove_dir_all(&copy.directory);
+            return Err(format!(
+                "Could not write the local copy of {}: {error}",
+                download.name
+            ));
+        }
+        drop(copy.handle);
+        start_program(
+            CopiedFile {
+                conn_id: download.conn_id,
+                remote_path: download.remote_path,
+                name: download.name,
+                host: download.host,
+                remote_mtime_ms: download.remote_mtime_ms,
+                file: copy.file,
+            },
+            &target,
+        )
+    });
+    track_opened(opened, cx);
+}
+
+/// `openDownloadedFile` for a file that was streamed into its copy ([`LocalCopySink`]): open
+/// it, and offer later saves for upload.
+pub fn open_copied_file(copied: CopiedFile, target: LocalOpenTarget, cx: &mut App) {
+    let opened = cx
+        .background_executor()
+        .spawn(async move { start_program(copied, &target) });
+    track_opened(opened, cx);
+}
+
+/// A remote file to copy here.
+pub struct RemoteFile {
+    pub conn_id: String,
+    pub remote_path: String,
+    pub name: String,
+    pub host: Option<String>,
+}
+
+/// `openDownloadedFile` for a file that is not here yet, from a view with no transfer of its
+/// own to show: the file goes into its copy as it arrives, and the copy is opened. Resolves
+/// once the program was asked, or to what went wrong before.
+pub fn open_remote_file(
+    remote: RemoteFile,
+    target: LocalOpenTarget,
+    cx: &mut App,
+) -> muxus_ui::gpui_kit::Task<Result<(), String>> {
+    use super::download::DownloadSink;
+    let backend = services(cx).backend;
+    let executor = cx.background_executor().clone();
+    cx.spawn(async move |cx| {
+        let name = remote.name.clone();
+        let copy = executor
+            .spawn({
+                let name = name.clone();
+                async move { begin_local_copy(&name) }
+            })
+            .await?;
+        let mut sink = LocalCopySink::new(copy, name, move |work| {
+            executor.spawn(async move { work() })
+        });
+        let stream = backend
+            .sftp_download(&remote.conn_id, &remote.remote_path)
+            .await
+            .map_err(|error| error.message)?;
+        let remote_mtime_ms = stream.mtime_ms;
+        while let Some(chunk) = stream.next_chunk().await {
+            let chunk = chunk.map_err(|error| error.message)?;
+            sink.write(chunk).await.map_err(|error| error.message)?;
+        }
+        let Some(file) = sink.into_file() else {
+            return Ok(());
+        };
+        cx.update(|cx| {
+            open_copied_file(
+                CopiedFile {
+                    conn_id: remote.conn_id,
+                    remote_path: remote.remote_path,
+                    name: remote.name,
+                    host: remote.host,
+                    remote_mtime_ms,
+                    file,
+                },
+                target,
+                cx,
+            )
+        });
+        Ok(())
+    })
 }
 
 /// Report saves into the copy (polling its size and time, then its contents) for as long as
@@ -966,6 +1146,34 @@ mod tests {
             check_picked_program(&script),
             Err("notes.txt is not an executable program.".into())
         );
+    }
+
+    /// The 0.18 way of `openDownloadedFile`: the file goes into its copy as it arrives.
+    #[test]
+    fn a_copy_takes_a_download_as_it_arrives_and_nothing_stays_of_one_that_stopped() {
+        use super::super::download::DownloadSink;
+        use futures_lite::future::block_on;
+        let scratch = tempfile::tempdir().unwrap();
+        let root = scratch.path().join("muxus-open");
+        let here = |work: CopyWork| std::future::ready(work());
+
+        let copy = create_local_copy(&root, "film.mkv").unwrap();
+        let mut sink = LocalCopySink::new(copy, "film.mkv", here);
+        block_on(sink.write(b"first ".to_vec())).unwrap();
+        block_on(sink.write(b"second".to_vec())).unwrap();
+        block_on(sink.finish()).unwrap();
+        let file = sink.into_file().expect("the complete copy");
+        assert_eq!(file.file_name().unwrap(), "film.mkv");
+        assert_eq!(fs::read_to_string(&file).unwrap(), "first second");
+
+        // Stopped early: the copy and its folder are gone, the finished one stays.
+        let copy = create_local_copy(&root, "half.iso").unwrap();
+        let directory = copy.directory.clone();
+        let mut sink = LocalCopySink::new(copy, "half.iso", here);
+        block_on(sink.write(b"some of it".to_vec())).unwrap();
+        drop(sink);
+        assert!(!directory.exists());
+        assert!(file.exists());
     }
 
     #[test]

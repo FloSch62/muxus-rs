@@ -200,7 +200,12 @@ fn a_transfer_in_flight_outlives_a_rename_and_the_next_transfer(cx: &mut TestApp
 
     // So the next transfer cannot take the slot from the one in flight.
     panel.update(cx, |panel, _, cx| {
-        panel.fetch_file(file("b.txt"), "/b.txt".into(), |_, _, _| {}, cx);
+        panel.open_copy_of(
+            file("b.txt"),
+            "/b.txt".into(),
+            muxus_core::api::LocalOpenTarget::Default,
+            cx,
+        );
     });
     assert_eq!(in_flight(&panel, cx), Some(run.id()));
     assert_eq!(panel.warnings(), 5);

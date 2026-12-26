@@ -45,8 +45,7 @@ use super::dialogs::{ConfirmAnswer, ConfirmOptions, DialogQueue, PromptOptions, 
 use super::download::{
     DownloadDeps, DownloadEvents, DownloadOptions, DownloadQuestion, DownloadResume,
     DownloadTarget, FileProgress, create_folder_in, download_from_remote, download_summary,
-    download_to_sink_with_progress, download_with_progress, folder_name, local_file_name,
-    new_file_in, remove_if_empty,
+    download_to_sink_with_progress, folder_name, local_file_name, new_file_in, remove_if_empty,
 };
 use super::download_file::{PickedDownload, PickedSink, SinkOutcome, SinkWork};
 use super::file_preview::file_preview_format;
@@ -991,14 +990,14 @@ impl SftpPanel {
         }
     }
 
-    /// `fetchFile`: download `file` with progress, then hand the bytes and the remote
-    /// modification time to `deliver`. What an interrupted download of the file received is
-    /// continued.
-    fn fetch_file(
+    /// `fetchFile` for a program of this computer: the remote `file` goes into a copy here as
+    /// it arrives, with progress, and the copy is opened once it is complete. What an
+    /// interrupted download of the file received is continued.
+    fn open_copy_of(
         &mut self,
         entry: SftpEntry,
         file: String,
-        deliver: impl FnOnce(Vec<u8>, Option<i64>, &mut App) + 'static,
+        target: muxus_core::api::LocalOpenTarget,
         cx: &mut Context<Self>,
     ) {
         if self.is_busy(cx) {
@@ -1022,37 +1021,77 @@ impl SftpPanel {
             backend, downloads, ..
         } = services(cx);
         let conn = self.options.conn_id.clone();
+        let host = self.options.host_label.clone();
         let name = entry.name.clone();
         cx.spawn(async move |_, cx| {
-            let shown = single_file(TransferDirection::Download, name);
+            let shown = single_file(TransferDirection::Download, name.clone());
+            let copy_name = name.clone();
+            let copy = cx
+                .background_executor()
+                .spawn(async move { super::local_open::begin_local_copy(&copy_name) })
+                .await;
+            let copy = match copy {
+                Ok(copy) => copy,
+                Err(message) => {
+                    cx.update(|cx| {
+                        run.end(false, cx);
+                        notify(Status::Error, message, cx);
+                    });
+                    return;
+                }
+            };
+            let executor = cx.background_executor().clone();
+            let mut sink = super::local_open::LocalCopySink::new(copy, name.clone(), move |work| {
+                executor.spawn(async move { work() })
+            });
             let mut resume = DownloadResume::new(&file, &downloads, &stop);
             let mut mtime = None;
-            let result = download_with_progress(
+            let result = download_to_sink_with_progress(
                 async |range| backend.sftp_download_from(&conn, &file, range).await,
+                &mut sink,
                 &mut resume,
                 &stop,
-                |stream| mtime = stream.mtime_ms,
-                &mut |progress: ByteProgress| {
-                    let state = shown(
-                        progress.loaded,
-                        progress.total,
-                        progress.bytes_per_second,
-                        TransferPhase::Transferring,
-                    );
-                    cx.update(|cx| run.show(state, cx));
+                DownloadEvents {
+                    on_head: &mut |stream: &muxus_session::routes::sftp::SftpDownloadStream| {
+                        mtime = stream.mtime_ms
+                    },
+                    on_progress: &mut |progress: ByteProgress| {
+                        let state = shown(
+                            progress.loaded,
+                            progress.total,
+                            progress.bytes_per_second,
+                            TransferPhase::Transferring,
+                        );
+                        cx.update(|cx| run.show(state, cx));
+                    },
+                    on_finalizing: &mut || {},
                 },
             )
             .await;
-            // Stopped early, it leaves what the file received for its next download.
+            // Stopped early, it leaves what the file received for its next download, and no
+            // copy.
             drop(resume);
             cx.update(|cx| match result {
-                Ok(bytes) => {
-                    let size = bytes.len() as u64;
+                Ok(size) => {
                     run.show(shown(size, Some(size), 0., TransferPhase::Complete), cx);
-                    deliver(bytes, mtime, cx);
+                    if let Some(copied) = sink.into_file() {
+                        super::local_open::open_copied_file(
+                            super::local_open::CopiedFile {
+                                conn_id: conn,
+                                remote_path: file,
+                                name,
+                                host,
+                                remote_mtime_ms: mtime,
+                                file: copied,
+                            },
+                            target,
+                            cx,
+                        );
+                    }
                     run.end(true, cx);
                 }
                 Err(error) => {
+                    drop(sink);
                     run.end(false, cx);
                     Self::report_stopped(&error, &stop, messages, cx);
                 }
@@ -1857,29 +1896,7 @@ impl SftpPanel {
             .detach();
             return;
         }
-        let conn = self.options.conn_id.clone();
-        let host = self.options.host_label.clone();
-        let remote = file.clone();
-        let name = entry.name.clone();
-        self.fetch_file(
-            entry,
-            file,
-            move |bytes, mtime, cx| {
-                super::local_open::open_downloaded_file(
-                    super::local_open::DownloadedFile {
-                        conn_id: conn,
-                        remote_path: remote,
-                        name,
-                        host,
-                        remote_mtime_ms: mtime,
-                        bytes,
-                    },
-                    target,
-                    cx,
-                )
-            },
-            cx,
-        );
+        self.open_copy_of(entry, file, target, cx);
     }
 
     /// "Open with…": the chooser this platform has.

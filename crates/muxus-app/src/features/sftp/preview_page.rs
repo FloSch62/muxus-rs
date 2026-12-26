@@ -34,13 +34,15 @@ use muxus_ui::widgets::progress::{linear_progress_determinate, linear_progress_i
 use muxus_ui::widgets::{Button, IconButton, Tooltip};
 
 use super::copy::is_local_side;
+use super::download::{DownloadSink, local_file_name};
+use super::download_file::{PickedDownload, PickedSink};
 use super::file_preview::{
     FileFallbackReason, FilePreviewFormat, FilePreviewKind, MAX_PREVIEW_BYTES, editor_refusal,
     file_fallback_text, file_preview_format,
 };
 use super::format::format_size;
 use super::icons::file_type_icon_scaled;
-use super::local_open::{self, DownloadedFile, OpenWithChooser};
+use super::local_open::{self, DownloadedFile, OpenWithChooser, RemoteFile};
 use super::open_with::{OpenWithDialog, OpenWithEvent, PICKED_PREFIX};
 use super::palette::{PICTURE_SQUARE, PICTURE_SQUARES_DARK, PICTURE_SQUARES_LIGHT};
 use super::services::{notify, services};
@@ -446,31 +448,6 @@ impl FilePreviewPage {
         cx.notify();
     }
 
-    /// The file's bytes: what is on screen is what opens, a file already fetched is not
-    /// fetched twice.
-    fn fetch(&self, cx: &mut Context<Self>) -> Task<Result<Fetched, String>> {
-        if let Some(fetched) = self.fetched.clone() {
-            return Task::ready(Ok(fetched));
-        }
-        let Some(conn_id) = self.conn_id.clone() else {
-            return Task::ready(Err("The session is not connected.".into()));
-        };
-        let backend = services(cx).backend;
-        let path = self.path.clone();
-        cx.spawn(async move |_, _| {
-            let stream = backend
-                .sftp_download(&conn_id, &path)
-                .await
-                .map_err(|error| error.message)?;
-            let mtime_ms = stream.mtime_ms;
-            let bytes = stream.read_all().await.map_err(|error| error.message)?;
-            Ok(Fetched {
-                bytes: Arc::new(bytes),
-                mtime_ms,
-            })
-        })
-    }
-
     /// This computer's files open where they are. A remote file is copied here first, and
     /// saves in the program are offered for upload back to the file.
     fn open_externally(&mut self, target: LocalOpenTarget, cx: &mut Context<Self>) {
@@ -496,29 +473,41 @@ impl FilePreviewPage {
         if self.opening {
             return;
         }
+        // What is on screen is what opens: a file already fetched is not fetched twice.
+        if let Some(fetched) = self.fetched.clone() {
+            local_open::open_downloaded_file(
+                DownloadedFile {
+                    conn_id,
+                    remote_path: self.path.clone(),
+                    name: self.name.clone(),
+                    host: self.host.clone(),
+                    remote_mtime_ms: fetched.mtime_ms,
+                    bytes: fetched.bytes.to_vec(),
+                },
+                target,
+                cx,
+            );
+            return;
+        }
         self.opening = true;
         cx.notify();
-        let fetch = self.fetch(cx);
-        let (remote_path, name, host) = (self.path.clone(), self.name.clone(), self.host.clone());
+        let opened = local_open::open_remote_file(
+            RemoteFile {
+                conn_id,
+                remote_path: self.path.clone(),
+                name: self.name.clone(),
+                host: self.host.clone(),
+            },
+            target,
+            cx,
+        );
         cx.spawn(async move |this, cx| {
-            let fetched = fetch.await;
+            let opened = opened.await;
             let _ = this.update(cx, |this, cx| {
                 this.opening = false;
                 cx.notify();
-                match fetched {
-                    Ok(fetched) => local_open::open_downloaded_file(
-                        DownloadedFile {
-                            conn_id,
-                            remote_path,
-                            name,
-                            host,
-                            remote_mtime_ms: fetched.mtime_ms,
-                            bytes: fetched.bytes.to_vec(),
-                        },
-                        target,
-                        cx,
-                    ),
-                    Err(message) => notify(Status::Error, message, cx),
+                if let Err(message) = opened {
+                    notify(Status::Error, message, cx);
                 }
             });
         })
@@ -575,15 +564,46 @@ impl FilePreviewPage {
         }
     }
 
-    /// "Download": the file goes where the save dialog says.
+    /// "Download": what is on screen is saved as it is; any other file goes to disk as it
+    /// arrives, where the save dialog said before its first byte was asked for.
     fn download(&mut self, cx: &mut Context<Self>) {
-        let fetch = self.fetch(cx);
         let name = self.name.clone();
+        if let Some(fetched) = self.fetched.clone() {
+            super::panel::save_bytes(name, fetched.bytes.to_vec(), cx);
+            return;
+        }
+        let Some(conn_id) = self.conn_id.clone() else {
+            return;
+        };
+        let backend = services(cx).backend;
+        let path = self.path.clone();
+        let target = crate::util::file_dialog::ask_save_path(
+            &super::panel::downloads_dir(),
+            &local_file_name(&name),
+            cx,
+        );
         cx.spawn(async move |_, cx| {
-            let fetched = fetch.await;
-            cx.update(|cx| match fetched {
-                Ok(fetched) => super::panel::save_bytes(name, fetched.bytes.to_vec(), cx),
-                Err(message) => notify(Status::Error, message, cx),
+            let Some(target) = target.await.path().map(Path::to_path_buf) else {
+                return;
+            };
+            let executor = cx.background_executor().clone();
+            let mut sink = PickedSink::new(PickedDownload::new(target), move |work| {
+                executor.spawn(async move { work() })
+            })
+            .named(&name);
+            let saved = async {
+                let stream = backend.sftp_download(&conn_id, &path).await?;
+                while let Some(chunk) = stream.next_chunk().await {
+                    sink.write(chunk?).await?;
+                }
+                sink.finish().await
+            }
+            .await;
+            // Stopped early, nothing stays where it was to be saved.
+            drop(sink);
+            cx.update(|cx| match saved {
+                Ok(()) => notify(Status::Success, format!("Downloaded {name}"), cx),
+                Err(error) => notify(Status::Error, error.message, cx),
             });
         })
         .detach();
