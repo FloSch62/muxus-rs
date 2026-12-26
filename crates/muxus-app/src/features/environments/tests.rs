@@ -946,3 +946,44 @@ fn offers_the_refresh_intervals_of_settings() {
         ]
     );
 }
+
+#[test]
+fn reads_a_press_on_a_line_as_its_main_action_or_as_opening_it() {
+    use muxus_ui::gpui_kit::{
+        ClickEvent, KeyboardButton, KeyboardClickEvent, MouseClickEvent, MouseUpEvent,
+    };
+
+    use super::panel::{LinePress, line_press};
+
+    let key = |button| {
+        ClickEvent::Keyboard(KeyboardClickEvent {
+            button,
+            bounds: Default::default(),
+        })
+    };
+    let clicks = |click_count| {
+        ClickEvent::Mouse(MouseClickEvent {
+            down: Default::default(),
+            up: MouseUpEvent {
+                click_count,
+                ..Default::default()
+            },
+        })
+    };
+    // Enter is the main action of a line that has one, and opens or closes any other.
+    assert_eq!(
+        line_press(&key(KeyboardButton::Enter), true),
+        LinePress::Open
+    );
+    assert_eq!(
+        line_press(&key(KeyboardButton::Enter), false),
+        LinePress::Toggle
+    );
+    // Space and the arrows, which arrive as Space, never run the main action.
+    assert_eq!(
+        line_press(&key(KeyboardButton::Space), true),
+        LinePress::Toggle
+    );
+    assert_eq!(line_press(&clicks(1), true), LinePress::Toggle);
+    assert_eq!(line_press(&clicks(2), true), LinePress::Open);
+}

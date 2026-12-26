@@ -3,15 +3,19 @@
 //! actions. Hosts, providers, groups and items all use one line, so every
 //! level reads the same way.
 
+// The `IntoElement` derive names its paths `gpui::`.
+use muxus_ui::gpui_kit::gpui;
 use muxus_ui::gpui_kit::prelude::FluentBuilder;
 use muxus_ui::gpui_kit::{
-    self, AnyElement, App, ClickEvent, ElementId, InteractiveElement, IntoElement, MouseButton,
-    MouseDownEvent, ParentElement, SharedString, StatefulInteractiveElement, Styled, Window, div,
-    px, relative,
+    self, AnyElement, App, BoxShadow, ClickEvent, ElementId, Hsla, InteractiveElement, IntoElement,
+    KeyboardButton, KeyboardClickEvent, MouseButton, MouseDownEvent, ParentElement, RenderOnce,
+    SharedString, Stateful, StatefulInteractiveElement, Styled, Window, canvas, div, point, px,
+    relative,
 };
 use muxus_ui::icon::icon;
-use muxus_ui::label::{label, paragraph};
+use muxus_ui::label::{Truncation, label, paragraph};
 use muxus_ui::theme::{Theme, fonts, weight};
+use muxus_ui::widgets::focus::{keyed_focus, ripple};
 use muxus_ui::widgets::{Placement, Tooltip};
 
 /// Indent of one tree level, in px.
@@ -271,6 +275,9 @@ pub fn tree_line(
     } else {
         weight::MEDIUM
     };
+    // Without details of its own, a line explains itself only when its text is cut off.
+    let title_cut = Truncation::default();
+    let detail_cut = Truncation::default();
     let title: AnyElement = if !expandable && width.compact() && !spec.title_mono {
         // A leaf's name wraps there instead of being cut off.
         paragraph(spec.title.clone())
@@ -284,7 +291,8 @@ pub fn tree_line(
             .size(size)
             .line_height(size * 1.5)
             .weight(title_weight)
-            .color(ink);
+            .color(ink)
+            .truncation(&title_cut);
         if spec.title_mono {
             title = title.family(fonts::MONO);
         }
@@ -327,7 +335,8 @@ pub fn tree_line(
         let mut detail = label(detail)
             .size(11.)
             .line_height(16.5)
-            .color(p.text.secondary);
+            .color(p.text.secondary)
+            .truncation(&detail_cut);
         if spec.detail_mono {
             detail = detail.family(fonts::MONO);
         }
@@ -350,6 +359,34 @@ pub fn tree_line(
                 spec.title.clone(),
                 lines,
                 None,
+                Placement::Bottom,
+            ))
+            .tooltip_show_delay(std::time::Duration::from_millis(500));
+    } else if !spec.title.is_empty() {
+        // Its name, with its detail and its status when they are words.
+        let lines: Vec<SharedString> = spec
+            .detail
+            .clone()
+            .into_iter()
+            .chain(match &spec.status {
+                Some(LineStatus::Text(text) | LineStatus::Mono(text)) => Some(text.clone()),
+                _ => None,
+            })
+            .collect();
+        let cut = Truncation::default();
+        text = text
+            .child(
+                canvas(|_, _, _| (), {
+                    let cut = cut.clone();
+                    move |_, _, _, _| cut.set(title_cut.get() || detail_cut.get())
+                })
+                .absolute()
+                .size_0(),
+            )
+            .tooltip(Tooltip::card_when_cut(
+                spec.title.clone(),
+                lines,
+                &cut,
                 Placement::Bottom,
             ))
             .tooltip_show_delay(std::time::Duration::from_millis(500));
@@ -393,8 +430,9 @@ pub fn tree_line(
         }
         body = body.child(end.children(spec.ports));
     }
+    let line_id = ElementId::Name(format!("env-line-{}", spec.id).into());
     let mut row = div()
-        .id(ElementId::Name(format!("env-line-{}", spec.id).into()))
+        .id(line_id.clone())
         .group(group.clone())
         .flex()
         .items_center()
@@ -452,10 +490,64 @@ pub fn tree_line(
             context(event, window, cx)
         });
     }
-    if let Some(on_click) = on_click {
-        row = row.on_click(move |event, window, cx| on_click(event, window, cx));
+    KeyboardLine {
+        row,
+        id: line_id,
+        open: spec.open,
+        click: on_click.map(std::rc::Rc::from),
+        ring: p.primary.main,
     }
-    row.into_any_element()
+    .into_any_element()
+}
+
+/// A line as a stop of the Tab key (`tabIndex={0}`), ringed while the keyboard is on it.
+/// Enter is the line's main action when it has one; Enter and Space otherwise, the right
+/// arrow on a closed line and the left arrow on an open one toggle it. Keys pressed on one
+/// of the line's own buttons are the button's.
+#[derive(IntoElement)]
+struct KeyboardLine {
+    row: Stateful<gpui_kit::Div>,
+    id: ElementId,
+    open: Option<bool>,
+    click: Option<std::rc::Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>>,
+    ring: Hsla,
+}
+
+impl RenderOnce for KeyboardLine {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let focus = keyed_focus(&self.id, window, cx);
+        let ring = self.ring;
+        let mut row = self.row.track_focus(&focus).focus_visible(move |style| {
+            style.shadow(vec![BoxShadow {
+                color: ring,
+                offset: point(px(0.), px(0.)),
+                blur_radius: px(0.),
+                spread_radius: px(2.),
+                inset: true,
+            }])
+        });
+        if let (Some(open), Some(click)) = (self.open, self.click.clone()) {
+            row = row.on_key_down(move |event, window, cx| {
+                if !focus.is_focused(window) {
+                    return;
+                }
+                let key = event.keystroke.key.as_str();
+                if (key == "right" && !open) || (key == "left" && open) {
+                    cx.stop_propagation();
+                    // Space toggles and never opens, which is what the arrows do.
+                    let toggle = ClickEvent::Keyboard(KeyboardClickEvent {
+                        button: KeyboardButton::Space,
+                        bounds: Default::default(),
+                    });
+                    click(&toggle, window, cx);
+                }
+            });
+        }
+        if let Some(click) = self.click {
+            row = row.on_click(move |event, window, cx| click(event, window, cx));
+        }
+        row
+    }
 }
 
 /// A service a host serves, opened in the browser through a forward when needed (`PortChip`).
@@ -469,35 +561,66 @@ pub fn port_chip(
 ) -> AnyElement {
     let p = theme.palette;
     let group: SharedString = format!("env-chip-{id}").into();
+    let text: SharedString = text.into();
+    let face = |ink: Hsla| {
+        div()
+            .flex()
+            .items_center()
+            .gap(px(4.))
+            .child(
+                label(text.clone())
+                    .size(11.)
+                    .line_height(16.5)
+                    .family(fonts::MONO)
+                    .color(ink),
+            )
+            .child(icon("OpenInNewOutlined", 11., ink))
+    };
     let mut chip = div()
         .id(ElementId::Name(id.into()))
         .group(group.clone())
+        .relative()
         .flex()
         .flex_none()
         .items_center()
-        .gap(px(4.))
         .h(px(20.))
         .px(px(6.))
         .rounded(px(10.))
         .border_1()
         .border_color(p.divider)
-        .child(
-            label(text)
-                .size(11.)
-                .line_height(16.5)
-                .family(fonts::MONO)
-                .color(p.text.secondary),
-        )
-        .child(icon("OpenInNewOutlined", 11., p.text.secondary))
-        .tooltip(Tooltip::text(title.into()))
-        // A press on a chip is the chip's, not the line's.
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+        .tooltip(Tooltip::text(title.into()));
     if disabled {
-        chip = chip.opacity(0.5);
+        chip = chip
+            .opacity(0.5)
+            .child(face(p.text.secondary))
+            // A press on a chip is the chip's, not the line's.
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
     } else {
+        // Under the pointer its edge, its words and its icon take the primary color: the
+        // same face twice, the colored one over the other.
+        let ring = ripple(p.text.secondary, None);
         chip = chip
             .cursor_pointer()
             .hover(|style| style.border_color(p.primary.main))
+            .child(face(p.text.secondary).group_hover(group.clone(), |style| style.opacity(0.)))
+            .child(
+                face(p.primary.main)
+                    .absolute()
+                    .inset_0()
+                    .justify_center()
+                    .opacity(0.)
+                    .group_hover(group, |style| style.opacity(1.)),
+            )
+            // A stop of the Tab key, as a button is (`ButtonBase`).
+            .tab_stop(true)
+            .focusable()
+            .focus_visible(move |style| style.bg(ring))
+            // A press on a chip is the chip's, not the line's, and leaves the keyboard
+            // where it is.
+            .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                window.prevent_default();
+                cx.stop_propagation();
+            })
             .on_click(on_click);
     }
     chip.into_any_element()

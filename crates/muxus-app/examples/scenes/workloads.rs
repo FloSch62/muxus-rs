@@ -294,7 +294,8 @@ impl Render for Sheet {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = cx.theme().palette;
         let (left, top, width, height) = self.frame;
-        div()
+        // Tab walks the panel's stops, as in the window.
+        muxus_ui::widgets::focus::tab_order(div())
             .absolute()
             .left(px(left))
             .top(px(top))

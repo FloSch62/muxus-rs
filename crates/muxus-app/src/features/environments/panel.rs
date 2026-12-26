@@ -28,10 +28,10 @@ use muxus_store::prefs::state::{SidebarPosition, WorkloadGrouping};
 use muxus_ui::gpui_kit::base::input::{InputEvent, InputState};
 use muxus_ui::gpui_kit::{
     AnyElement, App, AppContext, ClickEvent, ClipboardItem, Context, CursorStyle, ElementId,
-    Entity, EventEmitter, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render,
-    SharedString, StatefulInteractiveElement, Styled, Subscription, Task, Window, canvas, div, px,
-    relative,
+    Entity, EventEmitter, InteractiveElement, IntoElement, KeyDownEvent, KeyboardButton,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point,
+    Render, SharedString, StatefulInteractiveElement, Styled, Subscription, Task, Window, canvas,
+    div, px, relative,
 };
 use muxus_ui::icon::icon;
 use muxus_ui::label::{label, paragraph};
@@ -400,6 +400,28 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// What a press on a line asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum LinePress {
+    /// The line's main action: a double click, or Enter on a line that has one.
+    Open,
+    /// Open or close what is under it: a click, Space, an arrow, Enter otherwise.
+    Toggle,
+}
+
+/// `TreeLine`'s `onClick`, `onDoubleClick` and `onKeyDown` as one reading of a press.
+pub(super) fn line_press(event: &ClickEvent, has_main_action: bool) -> LinePress {
+    let enter = matches!(
+        event,
+        ClickEvent::Keyboard(key) if matches!(key.button, KeyboardButton::Enter)
+    );
+    if event.click_count() >= 2 || (enter && has_main_action) {
+        LinePress::Open
+    } else {
+        LinePress::Toggle
+    }
+}
+
 impl EnvironmentsPanel {
     pub fn new(
         hub: Entity<EnvironmentsHub>,
@@ -524,6 +546,11 @@ impl EnvironmentsPanel {
         !self.filter.is_empty()
     }
 
+    /// The lines opened or closed by hand, by their key.
+    pub fn expansion(&self) -> &HashMap<String, bool> {
+        &self.expansion
+    }
+
     /// What a line's own choice says, whatever a search shows (`stored`).
     pub(super) fn stored(&self, key: &str, fallback: bool) -> bool {
         self.expansion.get(key).copied().unwrap_or(fallback)
@@ -593,7 +620,7 @@ impl EnvironmentsPanel {
         }
         let entity = cx.entity().downgrade();
         Some(Box::new(move |event, window, cx| {
-            let action = if event.click_count() >= 2 {
+            let action = if line_press(event, open.is_some()) == LinePress::Open {
                 open.clone()
             } else {
                 toggle

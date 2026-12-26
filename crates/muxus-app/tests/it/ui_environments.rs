@@ -273,3 +273,80 @@ fn draws_every_view_of_what_hosts_run(cx: &mut TestAppContext) {
         );
     });
 }
+
+/// A line is a stop of the Tab key: the left arrow closes an open one, the right arrow opens
+/// it again, and Space and Enter do either.
+#[gpui::test]
+fn opens_and_closes_a_line_from_the_keyboard(cx: &mut TestAppContext) {
+    let fx = Fixture::start(|_| {});
+    allow_backend_threads(cx);
+    let prefs = fx
+        .runtime
+        .block_on(fx.backend.prefs())
+        .expect("the preferences read");
+    cx.update(|cx| {
+        init_ui(&fx.backend, cx);
+        SettingsPrefs::init(fx.backend.clone(), prefs, cx);
+    });
+    let backend = fx.backend.clone();
+    let hub = cx.update(|cx| cx.new(|_| EnvironmentsHub::new(backend)));
+    let hypervisor = EnvironmentHost {
+        key: "ssh:hv-01".into(),
+        label: "hv-01".into(),
+        profile: Some(SshProfile::new("hv-01")),
+        ..EnvironmentHost::default()
+    };
+    hub.update(cx, |hub, cx| {
+        hub.show_reading(hypervisor.clone(), every_tool(), 1, cx);
+        hub.set_panel(PanelScope::Host(hypervisor.key.clone()), cx);
+    });
+    let window = cx.add_window({
+        let hub = hub.clone();
+        move |window, cx| EnvironmentsPanel::new(hub, PanelPlacement::Sidebar, window, cx)
+    });
+    let panel = window.root(cx).expect("the panel is the window's root");
+    let mut cx = VisualTestContext::from_window(window.into(), cx);
+    let cx = &mut cx;
+    cx.simulate_resize(gpui::size(gpui::px(520.), gpui::px(700.)));
+    cx.run_until_parked();
+
+    let choices =
+        |cx: &mut VisualTestContext| panel.read_with(cx, |panel, _| panel.expansion().clone());
+    let release = |cx: &mut VisualTestContext, key: &'static str| {
+        cx.simulate_keystrokes(key);
+        cx.simulate_event(gpui::KeyUpEvent {
+            keystroke: gpui::Keystroke::parse(key).expect("a key"),
+        });
+        cx.run_until_parked();
+    };
+    // Walk the stops until the left arrow closes the line the keyboard is on: buttons and
+    // closed lines leave it alone.
+    assert!(choices(cx).is_empty());
+    let mut line = None;
+    for _ in 0..80 {
+        cx.update(|window, cx| window.focus_next(cx));
+        cx.simulate_keystrokes("left");
+        cx.run_until_parked();
+        if let Some((key, open)) = choices(cx).into_iter().next() {
+            assert!(!open, "the left arrow closes");
+            line = Some(key);
+            break;
+        }
+    }
+    let line = line.expect("an open line among the stops");
+    let open = |cx: &mut VisualTestContext| choices(cx).get(&line).copied();
+
+    cx.simulate_keystrokes("left");
+    cx.run_until_parked();
+    assert_eq!(open(cx), Some(false), "a closed line has nothing to close");
+    cx.simulate_keystrokes("right");
+    cx.run_until_parked();
+    assert_eq!(open(cx), Some(true));
+    cx.simulate_keystrokes("right");
+    cx.run_until_parked();
+    assert_eq!(open(cx), Some(true), "an open line has nothing to open");
+    release(cx, "space");
+    assert_eq!(open(cx), Some(false));
+    release(cx, "enter");
+    assert_eq!(open(cx), Some(true));
+}
