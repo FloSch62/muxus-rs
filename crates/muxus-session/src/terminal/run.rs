@@ -214,15 +214,23 @@ impl Session {
     fn on_frame(&self, frame: Frame) {
         match frame {
             Frame::Data(data) => {
-                let (writer, recorder) = {
+                let (writer, recorder, pacer) = {
                     let io = lock(&self.io);
-                    (io.writer.clone(), io.recorder.clone())
+                    (io.writer.clone(), io.recorder.clone(), io.pacer.clone())
                 };
-                if let Some(writer) = writer {
-                    if let Some(recorder) = recorder {
-                        recorder.input(&data);
+                let write = move |data: Vec<u8>| {
+                    if let Some(writer) = writer {
+                        if let Some(recorder) = recorder {
+                            recorder.input(&data);
+                        }
+                        writer(data);
                     }
-                    writer(data);
+                };
+                match pacer {
+                    // Inside an open bracketed paste the program would read keys and focus
+                    // reports as pasted text: they are kept for right behind it.
+                    Some(pacer) => pacer.write_or_hold(data, write),
+                    None => write(data),
                 }
                 self.anti_idle_input();
             }

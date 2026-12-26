@@ -363,6 +363,42 @@ async fn paced_pastes_wait_for_the_telnet_socket_and_report_progress() {
     sandbox.stop().await;
 }
 
+/// `terminal-socket-paste`: "sends focus reports and keys that come inside a bracketed paste
+/// once it has closed" and "sends keys at once while a paste without a bracket is typed".
+#[tokio::test]
+async fn keys_and_focus_reports_inside_a_bracketed_paste_follow_its_end_marker() {
+    let sandbox = start().await;
+    let console = Console::start().await;
+    let handle = sandbox.backend.open_session(connect(console.profile()));
+    events_until(&handle, is_ready).await;
+    handle.send(body(json!({
+        "op": "paste", "text": "one\ntwo\nthree",
+        "bracketed": true, "lineDelayMs": 150, "charDelayMs": 0,
+    })));
+    console.wait_for(b"\x1b[200~one\r").await;
+    // The terminal has its focus back from the paste preview while line one is out.
+    handle.send_data(b"\x1b[I".to_vec());
+    handle.send_data(b"\x1b[O".to_vec());
+    handle.send_data(b"x".to_vec());
+    console.wait_for(b"three\x1b[201~\x1b[I\x1b[Ox").await;
+    let received = String::from_utf8_lossy(&console.received()).replace("\r\n", "\r");
+    assert_eq!(received, "\x1b[200~one\rtwo\rthree\x1b[201~\x1b[I\x1b[Ox");
+    handle.send_data(b"y".to_vec());
+    console.wait_for(b"\x1b[Oxy").await;
+
+    // Without a bracket the program reads keys as keys: they go out at once.
+    handle.send(body(json!({
+        "op": "paste", "text": "four\nfive\n",
+        "bracketed": false, "lineDelayMs": 300, "charDelayMs": 0,
+    })));
+    console.wait_for(b"four\r\n").await;
+    handle.send_data(b"\x03".to_vec());
+    console.wait_for(b"four\r\n\x03").await;
+    console.wait_for(b"\x03five\r\n").await;
+    handle.close();
+    sandbox.stop().await;
+}
+
 #[tokio::test]
 async fn vault_secrets_are_typed_into_live_sessions_without_reaching_the_logs() {
     let sandbox = start().await;
