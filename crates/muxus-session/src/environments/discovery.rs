@@ -197,12 +197,11 @@ pub async fn discover_environments(runner: &ProbeRunner) -> Result<DiscoveryResu
     }
 
     // Containerlab labels its nodes; their management addresses need one inspect.
-    let lab_runtimes: Vec<(ContainerRuntime, &Vec<ContainerInfo>, Vec<(String, String)>)> =
-        runtimes
-            .iter()
-            .map(|(runtime, containers)| (*runtime, containers, lab_inspect_targets(containers)))
-            .filter(|(_, _, targets)| !targets.is_empty())
-            .collect();
+    let lab_runtimes: Vec<_> = runtimes
+        .iter()
+        .map(|(runtime, containers)| (*runtime, containers, lab_inspect_targets(containers)))
+        .filter(|(_, _, targets)| !targets.is_empty())
+        .collect();
     if !lab_runtimes.is_empty() {
         let probes = lab_runtimes
             .iter()
