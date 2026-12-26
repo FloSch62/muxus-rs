@@ -20,6 +20,7 @@ muxus-ssh = { path = "crates/muxus-ssh" }
 muxus-local = { path = "crates/muxus-local" }
 muxus-telnet = { path = "crates/muxus-telnet" }
 muxus-serial = { path = "crates/muxus-serial" }
+muxus-rex = { path = "crates/muxus-rex" }
 muxus-rdp = { path = "crates/muxus-rdp" }
 muxus-vnc = { path = "crates/muxus-vnc" }
 muxus-mgmt = { path = "crates/muxus-mgmt" }

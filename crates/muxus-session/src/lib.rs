@@ -44,6 +44,7 @@ pub mod login_sequence;
 pub mod management;
 mod prefs;
 pub mod recovery;
+mod rex;
 pub mod routes;
 pub mod scripts;
 pub mod shared_sessions;

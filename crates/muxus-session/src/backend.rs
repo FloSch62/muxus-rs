@@ -228,6 +228,8 @@ pub(crate) struct Shared {
     pub host_stats: SharedReadings,
     /// Container and VM discoveries in progress (`routes/environments.ts`'s `inFlight`).
     pub environments: crate::environments::InFlight,
+    /// The Rex servers of this computer and of the connected hosts.
+    pub rex: Arc<crate::rex::RexService>,
     pub diagnostic_probes: Arc<dyn DiagnosticProbes>,
     pub update_check: Mutex<Arc<tokio::sync::OnceCell<muxus_core::api::UpdateCheckResult>>>,
     closed: AtomicBool,
@@ -344,6 +346,7 @@ impl Backend {
         self.shared.runtime.spawn(async move {
             shared.sessions.close_all();
             shared.script_runs.stop_all();
+            shared.rex.close();
             shared.forwards.stop_all();
             shared.connections.close_all();
             shared.x11.close();
@@ -480,6 +483,7 @@ impl Parts {
             runtime,
             owned_runtime: Mutex::new(owned),
             sftp: SftpService::new(self.connections.clone()),
+            rex: Arc::new(crate::rex::RexService::new(&self.config.app_version)),
             script_runs: crate::scripts::runs::ScriptRuns::new(self.connections.clone()),
             config: self.config,
             local_env: self.local_env,

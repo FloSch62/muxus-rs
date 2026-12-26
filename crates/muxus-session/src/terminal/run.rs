@@ -39,6 +39,7 @@ use crate::login_sequence::{
     LoginSequenceHost, LoginSequenceSession, LoginSequenceSessionOptions, resolve_login_sequence,
 };
 
+mod rex;
 mod system_ssh;
 
 type Writer = Arc<dyn Fn(Vec<u8>) + Send + Sync>;
@@ -72,6 +73,9 @@ struct Io {
     /// The host's anti-idle text, typed here rather than by the tab so multi-exec never
     /// mirrors it.
     anti_idle: Option<AntiIdleTimer>,
+    /// The connect came by itself, with a restored workspace or after a drop: a terminal a
+    /// server keeps is attached to as it is, and nothing is started for it.
+    unattended: bool,
 }
 
 struct Session {
@@ -377,6 +381,9 @@ impl Session {
     }
 
     async fn handle(self: &Arc<Self>, first: TerminalClientMessage) -> Result<(), String> {
+        if let TerminalClientMessage::Connect { unattended, .. } = &first {
+            lock(&self.io).unattended = *unattended == Some(true);
+        }
         match first {
             TerminalClientMessage::Dial { profile, .. } => self.dial(profile).await,
             TerminalClientMessage::Connect {
@@ -711,6 +718,22 @@ impl Session {
                 .on_close(move || recorder.end(SessionEndStatus::Disconnected));
         }
 
+        // A terminal a Rex server keeps is attached to, on this computer or over SSH.
+        if let Some((kept, target)) = rex::rex_target(&profile) {
+            let unattended = lock(&self.io).unattended;
+            return self
+                .rex(
+                    kept,
+                    target,
+                    fresh_transport,
+                    unattended,
+                    cols,
+                    rows,
+                    recorder,
+                    handle_logging,
+                )
+                .await;
+        }
         match profile {
             TerminalProfile::Local(local) => {
                 self.local(local, cols, rows, recorder, handle_logging)
