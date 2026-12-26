@@ -242,6 +242,7 @@ impl Backend {
                     code: Some(1),
                     message: Some("The terminal session is no longer available.".into()),
                     reason: ExitReason::Disconnected,
+                    unanswered: None,
                 }),
                 SessionEvent::Closed { reason: None },
             ]),

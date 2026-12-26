@@ -64,7 +64,10 @@ pub fn refused_message(host: &SavedHostProfile) -> String {
 pub fn gateway_dial(gateway: &SshGateway) -> TerminalClientMessage {
     let mut profile = SshProfile::new(gateway.target.clone());
     profile.profile_id = gateway.profile_id.clone();
-    TerminalClientMessage::Dial { profile }
+    TerminalClientMessage::Dial {
+        profile,
+        quiet: None,
+    }
 }
 
 /// The SOCKS5 forward a page goes through: on a free local port, independent of terminal tabs
