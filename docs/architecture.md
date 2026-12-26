@@ -16,7 +16,7 @@ TypeScript disagree, the TypeScript wins.
 - **Async backend:** tokio, owned by `muxus-session`. The UI never blocks on I/O. It talks to the
   backend through executor-agnostic channels (`async-channel`), so GPUI's executor and tokio never need
   to share a runtime.
-- **SSH:** `russh` (with its `dsa` and `des` features for legacy network gear).
+- **SSH:** `russh` (with its `key-dsa` and `cipher-3des` features for legacy network gear).
 - **Terminal emulation:** `par-term-emu-core-rust` (kitty graphics, Sixel, iTerm2 images, kitty
   keyboard). Rendering is ours, in `muxus-term-view`.
 - **Storage:** SQLite through `rusqlite` with the `bundled` feature.

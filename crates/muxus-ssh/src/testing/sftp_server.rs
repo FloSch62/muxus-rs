@@ -12,7 +12,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, UNIX_EPOCH};
 
 use russh_sftp::protocol::{
-    Attrs, Data, File, FileAttributes, Handle, Name, OpenFlags, Packet, Status, StatusCode, Version,
+    Attrs, Data, File, FileAttributes, Handle, Name, OpenFlags, Packet, SftpHandle, Status,
+    StatusCode, Version,
 };
 use russh_sftp::server::StatusReply;
 
@@ -147,7 +148,7 @@ enum OpenHandle {
 struct LocalFs {
     root: PathBuf,
     state: Arc<SftpServerState>,
-    handles: HashMap<String, OpenHandle>,
+    handles: HashMap<SftpHandle, OpenHandle>,
     next_handle: u64,
 }
 
@@ -264,14 +265,18 @@ impl LocalFs {
         self.state.record(entry);
     }
 
-    fn add_handle(&mut self, handle: OpenHandle) -> String {
+    /// Handles are opaque bytes to a client. These start with a byte that is not UTF-8, as the
+    /// handles of some servers do, so a client that took them for text would lose them.
+    fn add_handle(&mut self, handle: OpenHandle) -> SftpHandle {
         self.next_handle += 1;
-        let id = format!("h{}", self.next_handle);
+        let mut bytes = vec![0xff];
+        bytes.extend_from_slice(&self.next_handle.to_be_bytes());
+        let id = SftpHandle::from(bytes);
         self.handles.insert(id.clone(), handle);
         id
     }
 
-    fn file(&self, handle: &str) -> Result<&std::fs::File, StatusReply> {
+    fn file(&self, handle: &SftpHandle) -> Result<&std::fs::File, StatusReply> {
         match self.handles.get(handle) {
             Some(OpenHandle::File { file, .. }) => Ok(file),
             _ => Err(reply(StatusCode::Failure)),
@@ -379,7 +384,7 @@ impl russh_sftp::server::Handler for LocalFs {
         Ok(Handle { id, handle })
     }
 
-    async fn close(&mut self, id: u32, handle: String) -> Result<Status, Self::Error> {
+    async fn close(&mut self, id: u32, handle: SftpHandle) -> Result<Status, Self::Error> {
         match self.handles.remove(&handle) {
             Some(OpenHandle::File { path, .. }) => {
                 self.state.closes.lock().unwrap().push(path);
@@ -393,7 +398,7 @@ impl russh_sftp::server::Handler for LocalFs {
     async fn read(
         &mut self,
         id: u32,
-        handle: String,
+        handle: SftpHandle,
         offset: u64,
         len: u32,
     ) -> Result<Data, Self::Error> {
@@ -428,7 +433,7 @@ impl russh_sftp::server::Handler for LocalFs {
     async fn write(
         &mut self,
         id: u32,
-        handle: String,
+        handle: SftpHandle,
         offset: u64,
         data: Vec<u8>,
     ) -> Result<Status, Self::Error> {
@@ -465,7 +470,7 @@ impl russh_sftp::server::Handler for LocalFs {
         })
     }
 
-    async fn fstat(&mut self, id: u32, handle: String) -> Result<Attrs, Self::Error> {
+    async fn fstat(&mut self, id: u32, handle: SftpHandle) -> Result<Attrs, Self::Error> {
         let meta = self.file(&handle)?.metadata().map_err(io_reply)?;
         Ok(Attrs {
             id,
@@ -487,7 +492,7 @@ impl russh_sftp::server::Handler for LocalFs {
     async fn fsetstat(
         &mut self,
         id: u32,
-        handle: String,
+        handle: SftpHandle,
         attrs: FileAttributes,
     ) -> Result<Status, Self::Error> {
         let file = self.file(&handle)?;
@@ -529,7 +534,7 @@ impl russh_sftp::server::Handler for LocalFs {
         Ok(Handle { id, handle })
     }
 
-    async fn readdir(&mut self, id: u32, handle: String) -> Result<Name, Self::Error> {
+    async fn readdir(&mut self, id: u32, handle: SftpHandle) -> Result<Name, Self::Error> {
         match self.handles.get_mut(&handle) {
             Some(OpenHandle::Dir { entries, sent }) if !*sent => {
                 *sent = true;

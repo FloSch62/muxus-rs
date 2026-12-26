@@ -10,16 +10,16 @@ rust-version.workspace = true
 [dependencies]
 muxus-core.workspace = true
 async-channel = "2"
-# IronRDP from git: the crates.io release (0.17.0) predates the bitmap-stride,
-# RDP6-orientation and bulk-decompression fixes that xrdp and Windows servers
-# depend on. The TypeScript build compiles 9b151c4c to WebAssembly
-# (client/scripts/build-ironrdp.mjs); that commit pins picky =7.0.0-rc.25,
-# whose curve25519-dalek =5.0.0-rc.1 cannot resolve next to russh. 13ccce6e is
-# IronRDP master of 2026-11-20 (sspi 0.23.1, picky rc.27 on the final RustCrypto
-# releases, the same rsa and pkcs1 prereleases russh 0.65.1 pins): 334 commits ahead of
-# 9b151c4c and none behind, so it keeps those fixes. Do not move back to a
-# revision that pins picky =7.0.0-rc.25.
-ironrdp = { git = "https://github.com/Devolutions/IronRDP", rev = "13ccce6e1f9daeec5eda129780bfa294afe9a362", features = [
+# IronRDP from git: 8108966b is master of 2026-12-16 (sspi 0.24, picky rc.31 on
+# the rsa 0.10 release russh 0.67 needs), and the newest revision Muxus can
+# use. The next commit makes connect_finalize return a future that is not Send
+# (IronRDP #2899, fixed by #2900 on 2026-12-22), and from 0b6e29b6 (#2105) on
+# every xrdp logon ends in licensing, because IronRDP refuses the 511-bit key
+# built into xrdp. The crates.io release (ironrdp 0.19.0) has both problems.
+# docs/parity/remote-desktop.md has the details and what to check before
+# moving on. Do not move back to a revision that pins picky rc.27 or older:
+# its pkcs1 prerelease cannot resolve next to russh.
+ironrdp = { git = "https://github.com/Devolutions/IronRDP", rev = "8108966bd4a02ff068b5cc57da930ff02bd083bb", features = [
     "cliprdr",
     "connector",
     "displaycontrol",
@@ -29,21 +29,21 @@ ironrdp = { git = "https://github.com/Devolutions/IronRDP", rev = "13ccce6e1f9da
     "session",
     "svc",
 ] }
-ironrdp-tokio = { git = "https://github.com/Devolutions/IronRDP", rev = "13ccce6e1f9daeec5eda129780bfa294afe9a362" }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+ironrdp-tokio = { git = "https://github.com/Devolutions/IronRDP", rev = "8108966bd4a02ff068b5cc57da930ff02bd083bb" }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12", "logging"] }
 rustls-native-certs = "0.8"
 sha2 = "0.11"
 thiserror = "2"
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12", "logging"] }
 tracing = "0.1"
 webpki-roots = "1"
 x509-parser = "0.18"
 
 [dev-dependencies]
 async-trait = "0.1"
-rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring", "pem"] }
-ironrdp-server = { git = "https://github.com/Devolutions/IronRDP", rev = "13ccce6e1f9daeec5eda129780bfa294afe9a362", default-features = false }
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "aws_lc_rs", "pem"] }
+ironrdp-server = { git = "https://github.com/Devolutions/IronRDP", rev = "8108966bd4a02ff068b5cc57da930ff02bd083bb", default-features = false }
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
 
 [lints]

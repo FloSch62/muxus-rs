@@ -46,8 +46,8 @@ struct Input(mpsc::UnboundedSender<Received>);
 impl RdpServerInputHandler for Input {
     fn keyboard(&mut self, event: KeyboardEvent) {
         let received = match event {
-            KeyboardEvent::Pressed { code, extended } => Received::KeyDown(code, extended),
-            KeyboardEvent::Released { code, extended } => Received::KeyUp(code, extended),
+            KeyboardEvent::Pressed { code, extended, .. } => Received::KeyDown(code, extended),
+            KeyboardEvent::Released { code, extended, .. } => Received::KeyUp(code, extended),
             KeyboardEvent::Synchronize(flags) => Received::Sync(flags.bits()),
             KeyboardEvent::UnicodePressed(unit) => Received::Unicode(unit, true),
             KeyboardEvent::UnicodeReleased(unit) => Received::Unicode(unit, false),

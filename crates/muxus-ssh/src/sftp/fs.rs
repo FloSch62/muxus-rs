@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use russh_sftp::client::error::Error as ClientError;
-use russh_sftp::protocol::{FileAttributes, OpenFlags, Packet, StatusCode};
+use russh_sftp::protocol::{FileAttributes, OpenFlags, Packet, SftpHandle, StatusCode};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -238,7 +238,7 @@ impl RemoteFs {
         let session = self.channel();
         let mut entries = Vec::new();
         let result = loop {
-            match session.session.readdir(handle.as_str()).await {
+            match session.session.readdir(handle.clone()).await {
                 Ok(name) => entries.extend(name.files),
                 Err(err) => {
                     let err = SftpError::from(err);
@@ -342,7 +342,7 @@ impl RemoteFs {
         path: &str,
         flags: OpenFlags,
         mode: Option<u32>,
-    ) -> SftpResult<String> {
+    ) -> SftpResult<SftpHandle> {
         let attrs = FileAttributes {
             permissions: mode,
             ..FileAttributes::empty()
@@ -357,30 +357,30 @@ impl RemoteFs {
 
     /// Sets an open file's permission bits. Unlike the mode given to `open`, the server's umask
     /// does not apply.
-    pub(crate) async fn set_mode(&self, handle: &str, mode: u32) -> SftpResult<()> {
+    pub(crate) async fn set_mode(&self, handle: &SftpHandle, mode: u32) -> SftpResult<()> {
         let attrs = FileAttributes {
             permissions: Some(mode),
             ..FileAttributes::empty()
         };
         self.call(|c| {
-            let (handle, attrs) = (handle.to_string(), attrs.clone());
+            let (handle, attrs) = (handle.clone(), attrs.clone());
             async move { status_only(c.session.fsetstat(handle, attrs).await) }
         })
         .await
     }
 
-    pub(crate) async fn close(&self, handle: &str) -> SftpResult<()> {
+    pub(crate) async fn close(&self, handle: &SftpHandle) -> SftpResult<()> {
         self.call(|c| {
-            let handle = handle.to_string();
+            let handle = handle.clone();
             async move { status_only(c.session.close(handle).await) }
         })
         .await
     }
 
     /// The attributes of an open file, whatever its name points to by now.
-    pub(crate) async fn fstat(&self, handle: &str) -> SftpResult<FileAttributes> {
+    pub(crate) async fn fstat(&self, handle: &SftpHandle) -> SftpResult<FileAttributes> {
         self.call(|c| {
-            let handle = handle.to_string();
+            let handle = handle.clone();
             async move { c.session.fstat(handle).await }
         })
         .await
@@ -390,7 +390,7 @@ impl RemoteFs {
     /// Bytes `start` to `end` of an open file, or `None` when the file ends sooner.
     pub(crate) async fn read_range(
         &self,
-        handle: &str,
+        handle: &SftpHandle,
         start: u64,
         end: u64,
     ) -> SftpResult<Option<Vec<u8>>> {
@@ -400,7 +400,7 @@ impl RemoteFs {
             let want = (end - at).min(CHUNK as u64) as u32;
             let read = self
                 .call(|c| {
-                    let handle = handle.to_string();
+                    let handle = handle.clone();
                     async move { c.session.read(handle, at, want).await }
                 })
                 .await;
@@ -419,7 +419,7 @@ impl RemoteFs {
     /// the file is read through or the receiver is dropped.
     pub(crate) fn stream_reader(
         &self,
-        handle: String,
+        handle: SftpHandle,
         on_end: Box<dyn FnOnce() + Send>,
     ) -> mpsc::Receiver<SftpResult<Vec<u8>>> {
         self.stream_reader_from(handle, 0, on_end)
@@ -428,7 +428,7 @@ impl RemoteFs {
     /// [`stream_reader`](Self::stream_reader) from the byte `start` on.
     pub(crate) fn stream_reader_from(
         &self,
-        handle: String,
+        handle: SftpHandle,
         start: u64,
         on_end: Box<dyn FnOnce() + Send>,
     ) -> mpsc::Receiver<SftpResult<Vec<u8>>> {
@@ -442,7 +442,12 @@ impl RemoteFs {
         rx
     }
 
-    async fn pump_reads(&self, handle: &str, start: u64, tx: &mpsc::Sender<SftpResult<Vec<u8>>>) {
+    async fn pump_reads(
+        &self,
+        handle: &SftpHandle,
+        start: u64,
+        tx: &mpsc::Sender<SftpResult<Vec<u8>>>,
+    ) {
         let session = self.channel();
         let mut in_flight: VecDeque<(u64, ReadTask)> = VecDeque::new();
         let mut next = start;
@@ -455,7 +460,7 @@ impl RemoteFs {
         };
         loop {
             while in_flight.len() < window {
-                let (session, handle) = (session.clone(), handle.to_string());
+                let (session, handle) = (session.clone(), handle.clone());
                 let offset = next;
                 in_flight.push_back((
                     offset,
@@ -512,7 +517,7 @@ impl RemoteFs {
     /// `on_written` gets the bytes the server acknowledged so far.
     pub(crate) async fn write_from<R>(
         &self,
-        handle: &str,
+        handle: &SftpHandle,
         body: &mut R,
         on_written: &mut (dyn FnMut(u64) + Send),
     ) -> Result<u64, WriteError>
@@ -526,7 +531,7 @@ impl RemoteFs {
     /// the server acknowledged up to, and the result is the offset after the last byte.
     pub(crate) async fn write_from_at<R>(
         &self,
-        handle: &str,
+        handle: &SftpHandle,
         start: u64,
         body: &mut R,
         on_written: &mut (dyn FnMut(u64) + Send),
@@ -561,7 +566,7 @@ impl RemoteFs {
                     acknowledged += await_write(task).await? as u64;
                     on_written(acknowledged);
                 }
-                let (session, handle) = (session.clone(), handle.to_string());
+                let (session, handle) = (session.clone(), handle.clone());
                 let at = offset;
                 in_flight.push_back(tokio::spawn(async move {
                     session

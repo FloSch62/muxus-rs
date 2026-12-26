@@ -322,7 +322,7 @@ fn certificate_der() -> CertificateDer<'static> {
 fn tls_acceptor() -> TlsAcceptor {
     let key = PrivateKeyDer::from_pem_slice(TEST_KEY.as_bytes()).unwrap();
     let config = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
+        rustls::crypto::aws_lc_rs::default_provider(),
     ))
     .with_safe_default_protocol_versions()
     .unwrap()

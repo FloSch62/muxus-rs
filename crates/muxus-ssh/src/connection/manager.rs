@@ -550,7 +550,7 @@ impl RemoteShellSftp for ConnectionSftp {
         let mut written = Ok(());
         for (index, chunk) in content.as_bytes().chunks(CHUNK).enumerate() {
             let offset = (index * CHUNK) as u64;
-            if let Err(e) = session.write(handle.as_str(), offset, chunk.to_vec()).await {
+            if let Err(e) = session.write(handle.clone(), offset, chunk.to_vec()).await {
                 written = Err(e.to_string());
                 break;
             }

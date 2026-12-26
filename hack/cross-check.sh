@@ -8,7 +8,7 @@
 #
 # 1. `cargo clippy --all-targets -D warnings` for both targets on every crate without a C
 #    build step (the list below). The others build C: muxus-store (bundled SQLite, zstd),
-#    muxus-ssh (aws-lc), muxus-rdp (libz), muxus-mgmt (ring), muxus-ui (gpui's shaders on
+#    muxus-ssh (aws-lc), muxus-rdp (aws-lc, libz), muxus-mgmt (aws-lc), muxus-ui (gpui's shaders on
 #    Windows, tree-sitter on macOS), and through them muxus-session, muxus-term-view and
 #    muxus-app.
 # 2. hack/cross-check: the platform modules of those crates (OS credential store, history
