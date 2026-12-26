@@ -16,6 +16,7 @@ use crate::state::tabs::{
     is_remote_session_tab,
 };
 use crate::state::workspace_layout::{PaneDirection, PaneTool, find_pane};
+use muxus_core::api::AppWindowLaunch;
 
 /// How long a launch swallows an identical repeat. A tab appears instantly but
 /// spends its first second connecting, so a double-click on a host reads as "the
@@ -344,6 +345,46 @@ fn open_like(tabs: &mut TabsState, tab: &TerminalTab, profile: SessionProfile) -
         );
     }
     id
+}
+
+/// What a window opened for a tab's session starts with (`openTabInNewWindow`): the `session`
+/// launch of [`AppWindowLaunch`], with what the tab is called, the name Muxus gave it where a
+/// person gave it another, and its colour. None for a tab without a session.
+pub fn session_launch(tab: &TerminalTab) -> Option<AppWindowLaunch> {
+    Some(AppWindowLaunch::Session {
+        profile: tab.profile.clone()?,
+        title: tab.title.clone(),
+        auto_title: tab.auto_title.clone(),
+        color: tab.color.clone().filter(|color| !color.is_empty()),
+    })
+}
+
+/// The tab a window opens for the `session` launch it was started with (`main.tsx`): called
+/// and coloured as the tab it comes from, so that the name Muxus gave that tab is still the
+/// one it goes back to when the person's name is taken away. None for another kind of launch.
+pub fn open_session_launch(tabs: &mut TabsState, launch: AppWindowLaunch) -> Option<String> {
+    let AppWindowLaunch::Session {
+        profile,
+        title,
+        auto_title,
+        color,
+    } = launch
+    else {
+        return None;
+    };
+    let id = tabs.open(profile, title);
+    let color = color.filter(|color| !color.is_empty());
+    if color.is_some() || auto_title.is_some() {
+        tabs.update(
+            &id,
+            TabPatch {
+                color: Some(color),
+                auto_title: Some(auto_title),
+                ..Default::default()
+            },
+        );
+    }
+    Some(id)
 }
 
 /// `duplicateTab`: the same profile in a fresh session. A terminal a server keeps would only
@@ -762,7 +803,76 @@ pub fn is_quick_connect_target(input: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state::tab_titles::{automatic_title, rename_patch};
     use crate::state::tabs::IdGen;
+
+    /// `openTabInNewWindow` and the `session` launch `main.tsx` reads: the tab of the new
+    /// window is called and coloured as the one it comes from, and goes back to the name
+    /// Muxus gave that one.
+    #[test]
+    fn a_tab_opened_in_a_new_window_carries_the_name_muxus_gave_it() {
+        let mut tabs = TabsState::with_pane("pane-1", IdGen::sequential());
+        let id = tabs.open(crate::model::ssh_profile("web-01"), "web-01");
+        let patch = rename_patch(tabs.tab(&id).unwrap(), "Billing").expect("a new name");
+        tabs.update(&id, patch);
+        tabs.update(
+            &id,
+            TabPatch {
+                color: Some(Some("#42a5f5".into())),
+                ..Default::default()
+            },
+        );
+        let launch = session_launch(tabs.tab(&id).unwrap()).expect("a session");
+        assert_eq!(
+            serde_json::to_string(&launch).unwrap(),
+            r##"{"kind":"session","profile":{"kind":"ssh","target":"web-01"},"title":"Billing","autoTitle":"web-01","color":"#42a5f5"}"##
+        );
+
+        let mut window = TabsState::with_pane("pane-2", IdGen::sequential());
+        let opened = open_session_launch(&mut window, launch).expect("a tab");
+        let tab = window.tab(&opened).unwrap();
+        assert_eq!(tab_title(tab), "Billing");
+        assert_eq!(automatic_title(tab), "web-01");
+        assert_eq!(tab.color.as_deref(), Some("#42a5f5"));
+        // Taking the person's name away gives it the one of the host again.
+        let patch = rename_patch(tab, "").expect("the name Muxus gave it");
+        window.update(&opened, patch);
+        let tab = window.tab(&opened).unwrap();
+        assert_eq!(
+            (tab.title.as_str(), tab.auto_title.as_deref()),
+            ("web-01", None)
+        );
+    }
+
+    #[test]
+    fn a_tab_nobody_renamed_opens_in_a_new_window_under_its_title_alone() {
+        let mut tabs = TabsState::with_pane("pane-1", IdGen::sequential());
+        let id = tabs.open(crate::model::ssh_profile("web-01"), "web-01");
+        let launch = session_launch(tabs.tab(&id).unwrap()).expect("a session");
+        assert_eq!(
+            serde_json::to_string(&launch).unwrap(),
+            r#"{"kind":"session","profile":{"kind":"ssh","target":"web-01"},"title":"web-01"}"#
+        );
+        let mut window = TabsState::with_pane("pane-2", IdGen::sequential());
+        let opened = open_session_launch(&mut window, launch).expect("a tab");
+        let tab = window.tab(&opened).unwrap();
+        assert_eq!(
+            (tab.title.as_str(), tab.auto_title.as_deref()),
+            ("web-01", None)
+        );
+        assert_eq!(tab.color, None);
+
+        // A tab that still asks what to open has no session to open elsewhere, and a window
+        // started for something else opens no tab.
+        let empty = tabs.open_empty();
+        assert_eq!(session_launch(tabs.tab(&empty).unwrap()), None);
+        let settings = AppWindowLaunch::Settings {
+            section: None,
+            item: None,
+        };
+        assert_eq!(open_session_launch(&mut window, settings), None);
+        assert_eq!(window.tabs.len(), 1);
+    }
 
     #[test]
     fn quick_connect_targets() {
