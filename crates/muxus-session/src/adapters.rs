@@ -447,6 +447,7 @@ impl RemoteCommand for ConnectionCommand {
     ) -> Result<Box<dyn AsyncRead + Send + Unpin>, String> {
         let request = SessionRequest {
             command: Some(command.to_string()),
+            agent_forward: self.0.forwards_agent(),
             ..SessionRequest::default()
         };
         let mut session = open_session(self.0.handle(), &request)
