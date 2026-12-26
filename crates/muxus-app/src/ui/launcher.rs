@@ -27,6 +27,12 @@ impl AppShell {
             environments: self.environment_launch_items(cx),
             tabs: self.tabs.tabs.clone(),
             active_id: self.tabs.active_id.clone(),
+            recent_tab_ids: self.tabs.recent_tab_ids().to_vec(),
+            editing_host: self
+                .overlays
+                .iter()
+                .any(|overlay| overlay.key == "host-editor"),
+            always_on_top: false,
             shown_command_group: self.shown_command_group(cx),
             wsl_shell_profiles: self.sidebar.read(cx).wsl_shell_profiles(),
             workspaces: self.workspaces.clone(),
@@ -122,7 +128,6 @@ impl AppShell {
             LauncherAction::Workspaces => self.open_workspaces(window, cx),
             LauncherAction::History => self.open_history("", None, window, cx),
             LauncherAction::Commands => self.open_command_buttons(window, cx),
-            LauncherAction::Scripts => self.open_scripts(None, window, cx),
             LauncherAction::Tunnels => self.set_forwarding_open(true, cx),
             LauncherAction::Environments => {
                 if let Some(hub) = self.environments_hub(cx) {
@@ -131,16 +136,30 @@ impl AppShell {
                     });
                 }
             }
+            LauncherAction::SourceControl => self.show_source_control(cx),
             LauncherAction::Sftp => {
+                // `fileBrowserConnection(tab)`: a local session's files are this computer's,
+                // an SSH session's are its connection's while the server offers SFTP.
                 if let Some(tab) = self.tabs.active_tab().cloned()
-                    && matches!(tab.profile, Some(SessionProfile::Ssh(_)))
-                    && tab.conn_id.is_some()
+                    && match &tab.profile {
+                        Some(SessionProfile::Local(_)) => true,
+                        Some(_) => {
+                            tab.conn_id.as_deref().is_some_and(|id| !id.is_empty())
+                                && tab.sftp_available != Some(false)
+                        }
+                        None => false,
+                    }
                 {
                     self.toggle_file_browser(&tab.id, cx);
                 }
             }
-            LauncherAction::FindTerminal => self.tabs.request_search(),
         }
+    }
+
+    /// `ui.setSidebarView('source-control')`. The sidebar's rail and its views are drawn by
+    /// the window views of 0.18; where this tree has no such view yet, nothing is shown.
+    fn show_source_control(&mut self, cx: &mut Context<Self>) {
+        cx.notify();
     }
 
     /// `startTunnel`: its sign-in questions go through this window's prompt dialogs.

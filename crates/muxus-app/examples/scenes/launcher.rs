@@ -74,6 +74,9 @@ pub fn main() {
         let context = LauncherContext {
             tabs: tabs.tabs.clone(),
             active_id: Some(id),
+            recent_tab_ids: Vec::new(),
+            editing_host: false,
+            always_on_top: false,
             shown_command_group: DEFAULT_COMMAND_GROUP_ID.into(),
             wsl_shell_profiles: Vec::new(),
             environments: Vec::new(),

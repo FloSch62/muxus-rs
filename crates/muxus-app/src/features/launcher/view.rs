@@ -13,7 +13,7 @@
 //! ([`crate::features::command_buttons::run`]), and stopping a tunnel goes
 //! straight to the backend.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -32,6 +32,7 @@ use muxus_ui::gpui_kit::{
     Hsla, InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render, ScrollHandle,
     SharedString, StatefulInteractiveElement, Styled, Subscription, Task, Window, div, px,
 };
+use muxus_ui::host_icon::host_icon_asset;
 use muxus_ui::icon::{MEDIUM, SMALL, icon};
 use muxus_ui::theme::{ActiveTheme, Status, Theme, fonts};
 use muxus_ui::widgets::dialog::{dialog_paper, modal_at_top};
@@ -42,8 +43,8 @@ use muxus_ui::widgets::text_field::style_input;
 use muxus_ui::widgets::{Alert, Button, ButtonColor};
 
 use super::catalog::{
-    BreakState, CatalogInput, LauncherAction, LauncherPayload, LauncherResult,
-    build_action_results, build_catalog_results, build_query_results,
+    ActionInput, ActiveSession, CatalogInput, LauncherAction, LauncherPayload, LauncherResult,
+    QueryInput, build_action_results, build_catalog_results, build_query_results,
 };
 use super::kit::{chord_chip, kbd, show_error_toast, show_toast, text, text_weight};
 use super::search::{RESULT_LIMIT, select_quick_launcher_items};
@@ -55,7 +56,9 @@ use crate::features::workspaces::model::Workspaces;
 use crate::hosts::managed::ManagedHost;
 use crate::keymap::bindings::KeybindingOverrides;
 use crate::keymap::chords::IS_MAC;
+use crate::sidebar::kind_icon::host_kind_icon_name;
 use crate::state::tabs::{TabStatus, TerminalTab};
+use crate::state::workspace_layout::ViewKind;
 
 /// History search waits for typing to pause this long.
 const HISTORY_DEBOUNCE: Duration = Duration::from_millis(250);
@@ -65,6 +68,12 @@ const HISTORY_DEBOUNCE: Duration = Duration::from_millis(250);
 pub struct LauncherContext {
     pub tabs: Vec<TerminalTab>,
     pub active_id: Option<String>,
+    /// The tabs that were in front, the last one first (`recentTabIds()`).
+    pub recent_tab_ids: Vec<String>,
+    /// A host is open for editing (`!!state.hostEditor`).
+    pub editing_host: bool,
+    /// The window stays above other programs (`isAlwaysOnTop()`).
+    pub always_on_top: bool,
     /// The command group the bar shows (its commands lead the empty launcher).
     pub shown_command_group: String,
     /// Installed WSL distributions offered next to the saved local shells.
@@ -173,8 +182,7 @@ impl QuickLauncher {
         cx: &mut Context<Self>,
     ) -> Self {
         let input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("Search hosts, tabs, workspaces, commands, tunnels, history…")
+            InputState::new(window, cx).placeholder("Search tabs, hosts, workspaces, commands…")
         });
         let mut subscriptions = vec![cx.subscribe(&input, |this, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
@@ -286,11 +294,6 @@ impl QuickLauncher {
         self.context.tabs.iter().find(|tab| tab.id == id)
     }
 
-    fn active_connected(&self) -> bool {
-        self.active_tab()
-            .is_some_and(|tab| tab.profile.is_some() && tab.status == TabStatus::Connected)
-    }
-
     fn live_count(&self) -> usize {
         self.context
             .tabs
@@ -318,13 +321,14 @@ impl QuickLauncher {
             .workspaces
             .as_ref()
             .map(|workspaces| workspaces.read(cx).state().clone());
-        let active_connected = self.active_connected();
+        let active = ActiveSession::of(self.active_tab());
         let ssh_hosts = self.ssh_hosts.clone().unwrap_or_default();
         let saved_hosts = self.saved_hosts.clone().unwrap_or_default();
         let tunnels = self.tunnels.clone().unwrap_or_default();
         self.catalog = build_catalog_results(CatalogInput {
             tabs: &self.context.tabs,
             active_id: self.context.active_id.as_deref(),
+            recent_tab_ids: &self.context.recent_tab_ids,
             ssh_hosts: &ssh_hosts,
             saved_hosts: &saved_hosts,
             workspaces: workspace_state
@@ -346,46 +350,40 @@ impl QuickLauncher {
             wsl_shell_profiles: &self.context.wsl_shell_profiles,
             tunnels: &tunnels,
             forwards: &self.forwards,
-            active_connected,
+            active_connected: active.connected,
+            now_ms: chrono::Utc::now().timestamp_millis(),
         });
-        let active = self.active_tab();
-        let active_ssh = active.is_some_and(|tab| {
-            tab.status == TabStatus::Connected
-                && matches!(
-                    tab.profile,
-                    Some(muxus_core::protocol::SessionProfile::Ssh(_))
-                )
-                && tab.conn_id.is_some()
-                && tab.sftp_available != Some(false)
+        self.actions = build_action_results(ActionInput {
+            editing_host: self.context.editing_host,
+            active_files: active.files,
+            active_line: active.line,
+            active_break: active.supports_break,
+            active_special_keys: active.special_keys,
+            active_system_open_ssh: active.system_open_ssh,
+            active_editor: active.editor,
+            source_control: prefs.source_control_enabled,
+            always_on_top: self.context.always_on_top,
+            keybindings: &overrides(&prefs),
         });
-        self.actions = build_action_results(
-            active_connected,
-            active_ssh,
-            BreakState::of(active),
-            &overrides(&prefs),
-        );
         self.rebuild_query(cx);
     }
 
     fn rebuild_query(&mut self, cx: &mut Context<Self>) {
-        self.query_results = build_query_results(
-            self.ssh_hosts.as_deref().unwrap_or(&[]),
-            self.saved_hosts.as_deref().unwrap_or(&[]),
-            &self.history,
-            &self.history_query,
-            &self.query,
-        );
         // A name that matches a container, node or VM is opened, not treated as an SSH target.
-        let normalized = self.query.trim().to_lowercase();
-        if self
+        let environment_names: HashSet<String> = self
             .context
             .environments
             .iter()
-            .any(|item| item.label.to_lowercase() == normalized)
-        {
-            self.query_results
-                .retain(|result| !matches!(result.payload, LauncherPayload::QuickConnect { .. }));
-        }
+            .map(|item| item.label.to_lowercase())
+            .collect();
+        self.query_results = build_query_results(QueryInput {
+            ssh_hosts: self.ssh_hosts.as_deref().unwrap_or(&[]),
+            saved_hosts: self.saved_hosts.as_deref().unwrap_or(&[]),
+            environment_names: &environment_names,
+            history: &self.history,
+            history_query: &self.history_query,
+            direct_target: &self.query,
+        });
         self.query_results.extend(
             crate::features::launcher::catalog::build_environment_results(
                 &self.context.environments,
@@ -461,7 +459,7 @@ impl QuickLauncher {
     }
 
     fn result_disabled(&self, result: &LauncherResult, cx: &App) -> bool {
-        result.disabled_reason.is_some() || self.busy_result.is_some() || self.workspace_busy(cx)
+        result.disabled_reason().is_some() || self.busy_result.is_some() || self.workspace_busy(cx)
     }
 
     fn close(&mut self, cx: &mut Context<Self>) {
@@ -540,9 +538,12 @@ impl QuickLauncher {
             return;
         }
         match result.payload {
-            LauncherPayload::Tab { tab_id, reconnect } => {
+            LauncherPayload::Tab { tab_id, status, .. } => {
                 self.close(cx);
-                cx.emit(LauncherEvent::ActivateTab { tab_id, reconnect });
+                cx.emit(LauncherEvent::ActivateTab {
+                    tab_id,
+                    reconnect: status == TabStatus::Closed,
+                });
             }
             LauncherPayload::Editor { tab_id, path } => {
                 self.close(cx);
@@ -762,21 +763,39 @@ enum Ink {
 fn result_icon(result: &LauncherResult, theme: &Theme) -> (&'static str, Ink) {
     let p = &theme.palette;
     match &result.payload {
+        // `viewTabIcon`: the icon the view has on its tab.
         LauncherPayload::Tab {
-            reconnect: true, ..
+            view: Some(view), ..
+        } => (
+            match view {
+                ViewKind::Monitor => "MonitorHeartOutlined",
+                ViewKind::Hosts => "GridViewOutlined",
+            },
+            Ink::Color(p.primary.main),
+        ),
+        LauncherPayload::Tab {
+            status: TabStatus::Closed,
+            ..
         } => ("PlayArrowOutlined", Ink::Color(p.warning.main)),
-        LauncherPayload::Tab { .. } => (
+        LauncherPayload::Tab { status, .. } => (
             "TerminalOutlined",
-            Ink::Color(if result.item.detail.starts_with("Connected") {
+            Ink::Color(if *status == TabStatus::Connected {
                 p.success.main
             } else {
                 p.primary.main
             }),
         ),
         LauncherPayload::Editor { .. } => ("CodeOutlined", Ink::Color(p.primary.main)),
-        LauncherPayload::Host { .. } | LauncherPayload::QuickConnect { .. } => {
-            ("DnsOutlined", Ink::Color(p.primary.main))
-        }
+        // `managedHostIcon`: the icon chosen for the host, else the one of its kind.
+        LauncherPayload::Host { host, protocol } => (
+            host_icon_asset(
+                host.metadata()
+                    .and_then(|metadata| metadata.icon.as_deref()),
+            )
+            .unwrap_or(host_kind_icon_name(*protocol)),
+            Ink::Color(p.primary.main),
+        ),
+        LauncherPayload::QuickConnect { .. } => ("DnsOutlined", Ink::Color(p.primary.main)),
         LauncherPayload::Workspace(_) => ("WorkspacesOutlined", Ink::Default),
         LauncherPayload::Command(command) => {
             let name = if command.secret_id.is_some() {
@@ -805,13 +824,13 @@ fn result_icon(result: &LauncherResult, theme: &Theme) -> (&'static str, Ink) {
                 LauncherAction::Workspaces => "WorkspacesOutlined",
                 LauncherAction::History => "HistoryOutlined",
                 LauncherAction::Commands => "BoltOutlined",
-                LauncherAction::Scripts => "TerminalOutlined",
                 LauncherAction::Tunnels => "SwapHorizOutlined",
                 LauncherAction::Environments => "ViewInArOutlined",
+                LauncherAction::SourceControl => "SourceControl",
                 LauncherAction::Sftp => "FolderOutlined",
                 LauncherAction::NewHost => "DnsOutlined",
                 LauncherAction::SharedSessions => "FolderSharedOutlined",
-                LauncherAction::NewLocal | LauncherAction::FindTerminal => "TerminalOutlined",
+                LauncherAction::NewLocal => "TerminalOutlined",
             },
             Ink::Default,
         ),
@@ -836,6 +855,7 @@ fn result_row(
     let t = &theme.typography;
     let disabled = launcher.result_disabled(result, cx);
     let selected = index == launcher.selected;
+    let searching = !muxus_core::js::js_trim(&launcher.query).is_empty();
     let (name, ink) = result_icon(result, theme);
     let ink = match ink {
         Ink::Color(color) => color,
@@ -902,7 +922,14 @@ fn result_row(
         })
         .child(list_item_text(
             text_weight(result.item.label.clone(), t.body2, 600., p.text.primary),
-            Some(text(result.secondary().to_owned(), t.body2, p.text.secondary).into_any_element()),
+            Some(
+                text(
+                    result.secondary(searching).to_owned(),
+                    t.body2,
+                    p.text.secondary,
+                )
+                .into_any_element(),
+            ),
         ))
         .child(trailing)
 }
@@ -1004,10 +1031,10 @@ impl Render for QuickLauncher {
                     )))
                     .child(
                         text(
-                            format!(
-                                "No launcher results match “{}”.",
-                                muxus_core::js::js_trim(&self.query)
-                            ),
+                            match muxus_core::js::js_trim(&self.query) {
+                                "" => "Type to find hosts, commands and settings.".to_owned(),
+                                query => format!("No launcher results match “{query}”."),
+                            },
                             t.body2,
                             p.text.secondary,
                         )
