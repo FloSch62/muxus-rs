@@ -297,52 +297,67 @@ mod tests {
         use x11rb::rust_connection::{DefaultStream, RustConnection};
 
         // A display nobody else uses; without Xvfb there is nothing to ask.
-        let Ok(mut server) = Command::new("Xvfb")
-            .args([
-                "-displayfd",
-                "1",
-                "-screen",
-                "0",
-                "320x240x24",
-                "-nolisten",
-                "tcp",
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-        else {
-            eprintln!("not run: Xvfb is not installed");
-            return;
+        let start = |display: &[&str]| {
+            Command::new("Xvfb")
+                .args(display)
+                .args(["-screen", "0", "320x240x24", "-nolisten", "tcp"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
         };
-        struct Stop<'a>(&'a mut std::process::Child);
-        impl Drop for Stop<'_> {
+        struct Stop(std::process::Child);
+        impl Drop for Stop {
             fn drop(&mut self) {
                 let _ = self.0.kill();
                 let _ = self.0.wait();
             }
         }
-        let stdout = server.stdout.take().expect("the display number");
-        let server = Stop(&mut server);
+        // Connected without the person's X authority file: the display asks for none.
+        let connect_to = |display: &str| -> Option<RustConnection> {
+            let parsed = x11rb_protocol::parse_display::parse_display(Some(display)).ok()?;
+            let address = parsed.connect_instruction().next()?;
+            let (stream, _) = DefaultStream::connect(&address).ok()?;
+            RustConnection::connect_to_stream(stream, 0).ok()
+        };
+        let Ok(server) = start(&["-displayfd", "1"]) else {
+            eprintln!("not run: Xvfb is not installed");
+            return;
+        };
+        let mut server = Stop(server);
         let mut number = String::new();
-        BufReader::new(stdout)
+        BufReader::new(server.0.stdout.take().expect("the display number"))
             .read_line(&mut number)
             .expect("the display number");
-        // Where the display cannot listen (a system folder for its socket that is not this
-        // user's to write), there is nothing to ask either.
+        let mut display = format!(":{}", number.trim());
         if number.trim().is_empty() {
-            eprintln!("not run: Xvfb could not open a display");
-            return;
+            // Xvfb names no display where one of its sockets cannot be made (a system folder
+            // that is not this user's to write). Told which display to be, it goes on with
+            // the socket it has.
+            let first = 300 + std::process::id() % 600;
+            let found = (first..first + 4).find_map(|number| {
+                let display = format!(":{number}");
+                let mut candidate = Stop(start(&[&display]).ok()?);
+                let until = Instant::now() + Duration::from_secs(10);
+                loop {
+                    if connect_to(&display).is_some() {
+                        return Some((candidate, display));
+                    }
+                    // Taken by another server, or it could not start at all.
+                    if candidate.0.try_wait().ok()?.is_some() || Instant::now() > until {
+                        return None;
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            });
+            let Some((candidate, found)) = found else {
+                eprintln!("not run: Xvfb could not open a display");
+                return;
+            };
+            server = candidate;
+            display = found;
         }
-        let display = format!(":{}", number.trim());
-
-        // Connected without the person's X authority file: the display asks for none.
-        let connect = || {
-            let parsed = x11rb_protocol::parse_display::parse_display(Some(&display)).unwrap();
-            let address = parsed.connect_instruction().next().unwrap();
-            let (stream, _) = DefaultStream::connect(&address).unwrap();
-            RustConnection::connect_to_stream(stream, 0).unwrap()
-        };
+        let connect = || connect_to(&display).expect("the display of the test");
         let manager = connect();
         let root = manager.setup().roots[0].root;
         let window = manager.generate_id().unwrap();
