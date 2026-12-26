@@ -18,6 +18,10 @@ use muxus_core::input_modes::{keyboard_input_data, local_echo_text};
 use muxus_core::stream::{TerminalSize, TransportChannels, TransportEvent, TransportInput};
 use muxus_term::buffer::TextBuffer;
 use muxus_term::color::{Rgba, parse_css_color};
+use muxus_term::find::{
+    self, CURRENT_MATCH_BACKGROUND, CURRENT_MATCH_OVERVIEW_RULER, Find, FindOptions, FindTerminal,
+    MATCH_BACKGROUND, MATCH_OVERVIEW_RULER, MAX_FIND_MATCHES, can_search_for,
+};
 use muxus_term::fit::{
     FontMetrics, cell_metrics, chromium_font_height, fit_grid, should_fit_terminal,
 };
@@ -35,10 +39,6 @@ use muxus_term::move_to_cell::{MoveToCell, move_to_cell_sequence};
 use muxus_term::paste::{flag_paste_characters, requires_paste_confirmation, terminal_paste_data};
 use muxus_term::right_click::{
     RightClickIntent, right_click_selects_word, terminal_right_click_intent,
-};
-use muxus_term::search::{
-    ACTIVE_MATCH_BACKGROUND, ACTIVE_MATCH_OVERVIEW_RULER, MATCH_BACKGROUND, MATCH_OVERVIEW_RULER,
-    SearchOptions, SearchResult, TerminalSearch,
 };
 use muxus_term::selection::{BufferPoint, Selection, SelectionMode};
 use muxus_term::shell_integration::ERROR_MARK_COLOR;
@@ -63,21 +63,19 @@ const TOGGLE_WEIGHT: f32 = 550.0;
 use crate::keys::keyboard_event;
 use crate::paint::{
     CellSize, FontSet, Frame, FrameCursor, FrameImage, FramePreedit, ImageLayer, PaintCell,
-    RulerLane, RulerMark, Scrollbar, hsla, inner_padding, paint_frame, scrollbar_width,
+    RulerLane, RulerMark, Scrollbar, hsla, padding, paint_frame, scrollbar_width,
 };
 use crate::scrollbar::{
     MINIMUM_SLIDER_SIZE, POINTER_DRAG_RESET_DISTANCE, ScrollbarState, line_for_position,
 };
 use crate::{
-    ClearScrollback, CloseFind, Copy, Find, FindNext, FindPrevious, Paste, ScrollPageDown,
-    ScrollPageUp, ScrollToBottom, ScrollToTop, SelectAll, TerminalSettings, TerminalViewEvent,
-    ZoomIn, ZoomOut, ZoomReset,
+    ClearScrollback, CloseFind, Copy, Find as FindAction, FindNewer, FindOlder, Paste,
+    ScrollPageDown, ScrollPageUp, ScrollToBottom, ScrollToTop, SelectAll, TerminalSettings,
+    TerminalViewEvent, ZoomIn, ZoomOut, ZoomReset,
 };
 
 const MIN_FONT_SIZE: f32 = 6.0;
 const MAX_FONT_SIZE: f32 = 40.0;
-/// The terminal container's border width (`border: 1` on the client's Box).
-const CONTAINER_BORDER: f32 = 1.0;
 /// Quiet period a size has to hold before the terminal refits.
 const RESIZE_SETTLE: Duration = Duration::from_millis(90);
 /// xterm's cursor blink: half a second on, half off.
@@ -110,7 +108,8 @@ struct RowsKey {
     alt: bool,
     colors: EffectiveColors,
     selection: Option<Selection>,
-    search: Option<(String, SearchOptions, isize, usize)>,
+    /// Counts what Find did, while it is open.
+    find: Option<u64>,
     hovered: Option<BufferLink>,
     focused: bool,
     /// The blink phase, only when a cell blinks.
@@ -158,9 +157,14 @@ pub struct TerminalView {
     /// The tab is the one shown in the focused pane (`active` in the client).
     active: bool,
     lines_trimmed: u64,
-    search: TerminalSearch,
+    find: Find,
+    /// Bumped whenever Find marked or moved, for the rows cache.
+    find_version: u64,
+    /// Bumped with every output while Find is open; the matches are marked again once it rests.
+    find_output: u64,
+    find_task: Option<Task<()>>,
     search_term: String,
-    search_options: SearchOptions,
+    search_options: FindOptions,
     search_open: bool,
     search_input: Option<Entity<InputState>>,
     _search_subscription: Option<gpui_kit::Subscription>,
@@ -324,9 +328,12 @@ impl TerminalView {
             slider_hovered: false,
             active: true,
             lines_trimmed: 0,
-            search: TerminalSearch::new(),
+            find: Find::new(),
+            find_version: 0,
+            find_output: 0,
+            find_task: None,
             search_term: String::new(),
-            search_options: SearchOptions::default(),
+            search_options: FindOptions::default(),
             search_open: false,
             search_input: None,
             _search_subscription: None,
@@ -376,9 +383,7 @@ impl TerminalView {
         // The scrollback size is live too (xterm trims the oldest lines when it shrinks).
         self.emulator.set_scrollback_limit(settings.scrollback);
         self.sync_trimmed_lines();
-        if self.search_open && !self.search_term.is_empty() {
-            self.search.refresh(&self.emulator);
-        }
+        self.find_after_output(cx);
         self.settings = settings;
         self.settings_version += 1;
         self.metrics_key = None;
@@ -601,11 +606,12 @@ impl TerminalView {
                             let options = view.search_options;
                             view.set_search(&term, options, cx);
                         }
+                        // Enter goes up from the newest match, Shift+Enter back down.
                         InputEvent::PressEnter { shift, .. } => {
                             if *shift {
-                                view.find_previous(cx);
+                                view.find_newer(cx);
                             } else {
-                                view.find_next(cx);
+                                view.find_older(cx);
                             }
                         }
                         _ => {}
@@ -615,7 +621,13 @@ impl TerminalView {
                 input
             }
         };
-        input.update(cx, |input, cx| input.focus(window, cx));
+        // Asked for again while it is open, Find takes the keyboard back. A new word replaces
+        // the last one.
+        input.update(cx, |input, cx| {
+            input.focus(window, cx);
+            input.select_all(window, cx);
+        });
+        self.apply_search(cx);
         cx.emit(TerminalViewEvent::SearchOpened);
         cx.notify();
     }
@@ -624,7 +636,7 @@ impl TerminalView {
     pub fn set_search_query(
         &mut self,
         query: &str,
-        options: SearchOptions,
+        options: FindOptions,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -636,17 +648,18 @@ impl TerminalView {
         self.set_search(query, options, cx);
     }
 
-    /// Close the search box; the highlights go and the terminal takes the focus back.
+    /// Close the search box; the marks go and the terminal takes the focus back. Find remembers
+    /// the match it was on, for the next search to go on from.
     pub fn close_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.search_open = false;
-        self.search.clear();
+        self.apply_search(cx);
         window.focus(&self.focus, cx);
         cx.notify();
     }
 
     fn toggle_search_option(
         &mut self,
-        toggle: impl FnOnce(&mut SearchOptions),
+        toggle: impl FnOnce(&mut FindOptions),
         cx: &mut Context<Self>,
     ) {
         let mut options = self.search_options;
@@ -659,51 +672,115 @@ impl TerminalView {
         self.search_open
     }
 
-    /// Update the query as the user types: the match grows in place (xterm's incremental find).
-    pub fn set_search(&mut self, term: &str, options: SearchOptions, cx: &mut Context<Self>) {
+    /// Update the query as the user types. A word that goes on from the last one is looked for
+    /// from the current match on; any other starts at the newest match.
+    pub fn set_search(&mut self, term: &str, options: FindOptions, cx: &mut Context<Self>) {
         self.search_term = term.to_string();
         self.search_options = options;
-        if term.is_empty() {
-            self.search.clear();
-            cx.notify();
-            return;
-        }
-        let selection = self.selection_range();
-        let result = self
-            .search
-            .find_next(&self.emulator, term, &options, selection);
-        self.select_result(result, cx);
+        self.apply_search(cx);
     }
 
-    /// Next match (Enter in the search box).
-    pub fn find_next(&mut self, cx: &mut Context<Self>) {
+    /// Whether the field holds something to search for. A pattern may not be finished yet.
+    fn can_search(&self) -> bool {
+        can_search_for(&self.search_term, self.search_options.regex)
+    }
+
+    /// Search for what the field says now, or take the marks away (the client's effect on
+    /// `searchOpen`, the query and the options).
+    fn apply_search(&mut self, cx: &mut Context<Self>) {
+        let searching = self.search_open && self.can_search();
         let (term, options) = (self.search_term.clone(), self.search_options);
-        if term.is_empty() {
-            return;
-        }
-        let selection = self.selection_range();
-        let result = self
-            .search
-            .find_next(&self.emulator, &term, &options, selection);
-        self.select_result(result, cx);
+        self.with_find(cx, |find, terminal| {
+            if searching {
+                find.start(terminal, &term, options);
+            } else {
+                find.clear(terminal);
+            }
+        });
     }
 
-    /// Previous match (Shift+Enter).
-    pub fn find_previous(&mut self, cx: &mut Context<Self>) {
-        let (term, options) = (self.search_term.clone(), self.search_options);
-        if term.is_empty() {
-            return;
-        }
-        let selection = self.selection_range();
-        let result = self
-            .search
-            .find_previous(&self.emulator, &term, &options, selection);
-        self.select_result(result, cx);
+    /// Run Find on this terminal and its selection, and paint what it did.
+    fn with_find(
+        &mut self,
+        cx: &mut Context<Self>,
+        run: impl FnOnce(&mut Find, &mut FindTerminal),
+    ) {
+        let mut terminal = FindTerminal {
+            emulator: &mut self.emulator,
+            selection: &mut self.selection,
+        };
+        run(&mut self.find, &mut terminal);
+        self.find_version += 1;
+        cx.notify();
     }
 
-    /// `(active index, match count)` for the "3/12" label; index -1 when nothing is selected.
-    pub fn search_result_index(&self) -> (isize, usize) {
-        self.search.result_index()
+    /// The match above the current one (Enter in the search box). After the oldest comes the
+    /// newest.
+    pub fn find_older(&mut self, cx: &mut Context<Self>) {
+        if self.search_open && self.can_search() {
+            self.with_find(cx, |find, terminal| find.older(terminal));
+        }
+    }
+
+    /// The match below the current one (Shift+Enter). After the newest comes the oldest.
+    pub fn find_newer(&mut self, cx: &mut Context<Self>) {
+        if self.search_open && self.can_search() {
+            self.with_find(cx, |find, terminal| find.newer(terminal));
+        }
+    }
+
+    /// Which of the counted matches is the current one, and how many are counted.
+    pub fn search_result(&self) -> find::FindResult {
+        self.find.result()
+    }
+
+    /// Whether the selection is the match Find is on, which it selected itself.
+    pub fn find_selected(&mut self) -> bool {
+        let terminal = FindTerminal {
+            emulator: &mut self.emulator,
+            selection: &mut self.selection,
+        };
+        self.find.selected(&terminal)
+    }
+
+    /// Drop the selection; one that Find made stays for the next search to go on from
+    /// (`clearSelection` of the client's terminal handle).
+    pub fn clear_selection_unless_found(&mut self, cx: &mut Context<Self>) {
+        if !self.find_selected() {
+            self.clear_selection(cx);
+        }
+    }
+
+    /// Output arrived or lines were trimmed: while Find is open, its matches are marked again
+    /// once the output has rested. One timer follows a flood instead of one per chunk, so the
+    /// marks come between one and two rests after the last output.
+    fn find_after_output(&mut self, cx: &mut Context<Self>) {
+        if !self.find.on_output() {
+            return;
+        }
+        self.find_output += 1;
+        if self.find_task.is_some() {
+            return;
+        }
+        self.find_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                let Ok(seen) = this.update(cx, |view, _| view.find_output) else {
+                    return;
+                };
+                cx.background_executor().timer(find::SETTLE).await;
+                let settled = this.update(cx, |view, cx| {
+                    if view.find_output != seen {
+                        return false;
+                    }
+                    view.find_task = None;
+                    view.with_find(cx, |find, terminal| find.after_output(terminal));
+                    true
+                });
+                if !matches!(settled, Ok(false)) {
+                    return;
+                }
+            }
+        }));
     }
 
     pub fn focus_handle(&self) -> &FocusHandle {
@@ -752,9 +829,7 @@ impl TerminalView {
             }
         }
         self.sync_trimmed_lines();
-        if self.search_open && !self.search_term.is_empty() {
-            self.search.refresh(&self.emulator);
-        }
+        self.find_after_output(cx);
         self.restart_blink();
     }
 
@@ -886,8 +961,10 @@ impl TerminalView {
             // The lines moved under the selection (the scrollback reflows with the width);
             // xterm clears it when the rows change.
             self.selection = None;
-            if self.search_open && !self.search_term.is_empty() {
-                self.search.refresh(&self.emulator);
+            // The matches are on other rows now: mark them where they are, and stay on the
+            // current one.
+            if self.find.on_resize() {
+                self.with_find(cx, |find, terminal| find.after_output(terminal));
             }
         }
         if size != self.size {
@@ -1019,33 +1096,6 @@ impl TerminalView {
 
     // ---- selection and search ----------------------------------------------------------
 
-    fn selection_range(&self) -> Option<(BufferPoint, BufferPoint)> {
-        self.selection
-            .as_ref()
-            .and_then(|s| s.range(&self.emulator))
-    }
-
-    fn select_result(&mut self, result: Option<SearchResult>, cx: &mut Context<Self>) {
-        if let Some(result) = result {
-            let cols = self.emulator.cols();
-            let (start, end) = result.range(cols);
-            let mut selection = Selection::begin(&self.emulator, SelectionMode::Normal, start)
-                .expect("normal selection");
-            selection.extend(&self.emulator, end);
-            self.selection = Some(selection);
-            // Bring the match into view, centred, when it is outside the viewport.
-            let top = self.emulator.viewport_top();
-            let rows = self.emulator.rows();
-            if result.row < top || result.row >= top + rows {
-                self.emulator
-                    .scroll_to_line(result.row.saturating_sub(rows / 2));
-            }
-        } else {
-            self.selection = None;
-        }
-        cx.notify();
-    }
-
     fn copy_selection(&mut self, cx: &mut Context<Self>) -> bool {
         let text = self.selection_text();
         if text.is_empty() {
@@ -1101,8 +1151,8 @@ impl TerminalView {
     fn grid_origin(&self) -> Option<Point<Pixels>> {
         let bounds = self.layout.get().bounds?;
         Some(point(
-            bounds.origin.x + layout_px(inner_padding()),
-            bounds.origin.y + layout_px(inner_padding()),
+            bounds.origin.x + layout_px(padding().left),
+            bounds.origin.y + layout_px(padding().top),
         ))
     }
 
@@ -1132,9 +1182,9 @@ impl TerminalView {
     /// the rows.
     fn scrollbar_offset(&self, position: Point<Pixels>) -> Option<f32> {
         let bounds = self.layout.get().bounds?;
-        let right = f32::from(bounds.origin.x + bounds.size.width) - inner_padding();
+        let right = f32::from(bounds.origin.x + bounds.size.width) - padding().right;
         let left = right - scrollbar_width();
-        let top = f32::from(bounds.origin.y) + inner_padding();
+        let top = f32::from(bounds.origin.y) + padding().top;
         let (visible, _, _) = self.scroll_dimensions();
         let (x, y) = (f32::from(position.x), f32::from(position.y));
         (x >= left && x < right && y >= top && y < top + visible).then_some(y - top)
@@ -1703,16 +1753,16 @@ impl TerminalView {
         self.select_all(cx);
     }
 
-    fn action_find(&mut self, _: &Find, window: &mut Window, cx: &mut Context<Self>) {
+    fn action_find(&mut self, _: &FindAction, window: &mut Window, cx: &mut Context<Self>) {
         self.open_search(window, cx);
     }
 
-    fn action_find_next(&mut self, _: &FindNext, _: &mut Window, cx: &mut Context<Self>) {
-        self.find_next(cx);
+    fn action_find_older(&mut self, _: &FindOlder, _: &mut Window, cx: &mut Context<Self>) {
+        self.find_older(cx);
     }
 
-    fn action_find_previous(&mut self, _: &FindPrevious, _: &mut Window, cx: &mut Context<Self>) {
-        self.find_previous(cx);
+    fn action_find_newer(&mut self, _: &FindNewer, _: &mut Window, cx: &mut Context<Self>) {
+        self.find_newer(cx);
     }
 
     fn action_close_find(&mut self, _: &CloseFind, window: &mut Window, cx: &mut Context<Self>) {
@@ -1828,20 +1878,30 @@ impl TerminalView {
     }
 
     /// The "Find in terminal" box: an elevated Paper at the top right with the query field (search
-    /// icon, "3/12" or "No matches"), the case/word/regex toggles and previous/next/close buttons.
+    /// icon, "3/12", "1000+", "No matches" or "Invalid pattern"), the case/word/regex toggles and
+    /// the older/newer/close buttons.
     fn render_search_bar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let theme = *cx.theme();
         let p = theme.palette;
-        let (index, count) = self.search.result_index();
+        let result = self.find.result();
+        let can_search = self.can_search();
         let count_label = (!self.search_term.is_empty()).then(|| {
-            if count > 0 {
-                format!("{}/{}", index + 1, count)
-            } else {
+            if !can_search {
+                "Invalid pattern".to_string()
+            } else if result.count == 0 {
                 "No matches".to_string()
+            } else if result.count < MAX_FIND_MATCHES {
+                // A current match that is not among the counted ones reads "0/n", as in the client.
+                format!(
+                    "{}/{}",
+                    result.index.map_or(0, |index| index + 1),
+                    result.count
+                )
+            } else {
+                format!("{MAX_FIND_MATCHES}+")
             }
         });
         let options = self.search_options;
-        let has_query = !self.search_term.is_empty();
         // `<ToggleButton size="small" sx={{ px: 0.75, py: 0.25, fontSize: 12, border: 0 }}>`
         // with the theme's 550 weight, in a tooltip.
         let toggle = |id: &'static str,
@@ -1849,7 +1909,7 @@ impl TerminalView {
                       tooltip: &'static str,
                       selected: bool,
                       cx: &mut Context<Self>,
-                      apply: fn(&mut SearchOptions)| {
+                      apply: fn(&mut FindOptions)| {
             let selected_bg = alpha(p.text.primary, p.action.selected_opacity);
             let hover = alpha(
                 p.text.primary,
@@ -1908,7 +1968,7 @@ impl TerminalView {
         let mut field = TextField::new("terminal-search-field", &self.search_input_state())
             .placeholder("Find in terminal")
             .start(muxus_ui::icon::icon("Search", 17.0, p.action.active))
-            .width(240.0);
+            .full_width();
         if let Some(count_label) = count_label {
             field = field.end(
                 label(count_label)
@@ -1918,12 +1978,12 @@ impl TerminalView {
                     .no_truncate(),
             );
         }
-        div()
+        let paper = div()
             .id("terminal-search")
-            .absolute()
-            .top(px(11.0))
-            .right(px(13.0))
+            // `maxWidth: 'calc(100% - 24px)'`: the room between the two margins.
+            .max_w(gpui_kit::relative(1.0))
             .flex()
+            .flex_wrap()
             .items_center()
             .gap(px(2.0))
             .p(px(4.0))
@@ -1940,52 +2000,72 @@ impl TerminalView {
                     view.close_search(window, cx);
                 }
             }))
-            .child(field)
-            .child(toggle(
-                "search-case",
-                "Aa",
-                "Match case",
-                options.case_sensitive,
-                cx,
-                |o| o.case_sensitive = !o.case_sensitive,
-            ))
-            .child(toggle(
-                "search-word",
-                "W",
-                "Whole word",
-                options.whole_word,
-                cx,
-                |o| o.whole_word = !o.whole_word,
-            ))
-            .child(toggle(
-                "search-regex",
-                ".*",
-                "Regular expression",
-                options.regex,
-                cx,
-                |o| o.regex = !o.regex,
-            ))
-            .child(button(
-                "search-previous",
-                "KeyboardArrowUp",
-                Some("Previous match (Shift+Enter)"),
-                has_query,
-                |view, _, cx| view.find_previous(cx),
-            ))
-            .child(button(
-                "search-next",
-                "KeyboardArrowDown",
-                Some("Next match (Enter)"),
-                has_query,
-                |view, _, cx| view.find_next(cx),
-            ))
-            .child(button(
-                "search-close",
-                "Close",
-                None,
-                true,
-                |view, window, cx| view.close_search(window, cx),
-            ))
+            // `sx={{ width: 240, flexGrow: 1 }}`
+            .child(div().w(px(240.0)).flex_grow(1.0).child(field))
+            // A pane too narrow for one row has these below the field.
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .justify_end()
+                    .items_center()
+                    .gap(px(2.0))
+                    .ml_auto()
+                    .child(toggle(
+                        "search-case",
+                        "Aa",
+                        "Match case",
+                        options.case_sensitive,
+                        cx,
+                        |o| o.case_sensitive = !o.case_sensitive,
+                    ))
+                    .child(toggle(
+                        "search-word",
+                        "W",
+                        "Whole word",
+                        options.whole_word,
+                        cx,
+                        |o| o.whole_word = !o.whole_word,
+                    ))
+                    .child(toggle(
+                        "search-regex",
+                        ".*",
+                        "Regular expression",
+                        options.regex,
+                        cx,
+                        |o| o.regex = !o.regex,
+                    ))
+                    .child(button(
+                        "search-older",
+                        "KeyboardArrowUp",
+                        Some("Older match (Enter)"),
+                        can_search,
+                        |view, _, cx| view.find_older(cx),
+                    ))
+                    .child(button(
+                        "search-newer",
+                        "KeyboardArrowDown",
+                        Some("Newer match (Shift+Enter)"),
+                        can_search,
+                        |view, _, cx| view.find_newer(cx),
+                    ))
+                    .child(button(
+                        "search-close",
+                        "Close",
+                        None,
+                        true,
+                        |view, window, cx| view.close_search(window, cx),
+                    )),
+            );
+        // `top: 8, right: 12`; the Paper is as wide as what is in it.
+        div()
+            .absolute()
+            .top(px(8.0))
+            .left(px(12.0))
+            .right(px(12.0))
+            .flex()
+            .justify_end()
+            .child(paper)
     }
 
     /// The composition at the cursor, while the cursor's line is in view (xterm's
@@ -2019,10 +2099,6 @@ impl TerminalView {
     /// so a blink of the cursor (the only change while a terminal idles) reuses
     /// the rows instead of resolving every cell again.
     fn rows_key(&self) -> RowsKey {
-        let search = self.search_open.then(|| {
-            let (index, count) = self.search.result_index();
-            (self.search_term.clone(), self.search_options, index, count)
-        });
         RowsKey {
             content: self.emulator.content_generation(),
             top: self.emulator.viewport_top(),
@@ -2031,7 +2107,7 @@ impl TerminalView {
             alt: self.emulator.is_alt_screen(),
             colors: self.emulator.colors(),
             selection: self.selection.clone(),
-            search,
+            find: self.find.is_open().then_some(self.find_version),
             hovered: self.hovered_link.clone(),
             focused: self.focused,
             blink: None,
@@ -2079,24 +2155,15 @@ impl TerminalView {
             } else {
                 keyword_decorations(&self.emulator, top, rows, &self.settings.keyword_rules)
             };
-        // Only the matches that reach the viewport are looked at per cell.
-        let matches: Vec<&SearchResult> = if self.search_open {
-            let cols = self.emulator.cols().max(1);
-            self.search
-                .results()
-                .iter()
-                .filter(|m| m.row + (m.col + m.size) / cols >= top && m.row < top + rows)
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let active_match = if self.search_open {
-            self.search.active().cloned()
-        } else {
-            None
-        };
+        // Only the marks in the viewport are looked at per cell.
+        let marks: Vec<find::FindMark> = self
+            .find
+            .marks(&self.emulator)
+            .into_iter()
+            .filter(|mark| mark.row >= top && mark.row < top + rows)
+            .collect();
         let match_bg = parse_color(MATCH_BACKGROUND);
-        let active_bg = parse_color(ACTIVE_MATCH_BACKGROUND);
+        let current_bg = parse_color(CURRENT_MATCH_BACKGROUND);
         let mut frame_rows = Vec::with_capacity(rows);
         let mut has_blink = false;
         for row in 0..rows {
@@ -2121,14 +2188,17 @@ impl TerminalView {
                     decoration_top: false,
                     minimum_contrast_ratio: self.settings.minimum_contrast_ratio,
                 };
-                if active_match
-                    .as_ref()
-                    .is_some_and(|m| m.contains(point, cols))
-                {
-                    context.decoration_bg = Some(active_bg);
-                    context.decoration_top = true;
-                } else if matches.iter().any(|m| m.contains(point, cols)) {
-                    context.decoration_bg = Some(match_bg);
+                let mut marked = marks.iter().filter(|mark| {
+                    mark.row == line && col >= mark.column && col < mark.column + mark.width
+                });
+                // The current match is drawn over the others.
+                match marked.clone().find(|mark| mark.current).or(marked.next()) {
+                    Some(mark) if mark.current => {
+                        context.decoration_bg = Some(current_bg);
+                        context.decoration_top = true;
+                    }
+                    Some(_) => context.decoration_bg = Some(match_bg),
+                    None => {}
                 }
                 let resolved = resolve_cell(cell, &colors, &context);
                 let link = self
@@ -2181,11 +2251,6 @@ impl TerminalView {
         let rows = self.emulator.rows();
         let top = self.emulator.viewport_top();
         let focused = self.focused;
-        let active_match = if self.search_open {
-            self.search.active().cloned()
-        } else {
-            None
-        };
         let frame_rows = self.frame_rows();
         let state = self.emulator.cursor();
         let cursor =
@@ -2302,25 +2367,20 @@ impl TerminalView {
                     color: hsla(parse_color(ERROR_MARK_COLOR)),
                 });
             }
-            for line in self
-                .search
-                .highlighted_lines()
-                .into_iter()
-                .filter(|_| self.search_open)
-            {
+            // The current match comes last, so it is drawn over the others.
+            for mark in self.find.marks(&self.emulator) {
+                if !mark.in_ruler {
+                    continue;
+                }
                 ruler.push(RulerMark {
-                    start: fraction(line),
-                    end: fraction(line),
+                    start: fraction(mark.row),
+                    end: fraction(mark.row),
                     lane: RulerLane::Center,
-                    color: hsla(parse_color(MATCH_OVERVIEW_RULER)),
-                });
-            }
-            if let Some(active) = &active_match {
-                ruler.push(RulerMark {
-                    start: fraction(active.row),
-                    end: fraction(active.row),
-                    lane: RulerLane::Center,
-                    color: hsla(parse_color(ACTIVE_MATCH_OVERVIEW_RULER)),
+                    color: hsla(parse_color(if mark.current {
+                        CURRENT_MATCH_OVERVIEW_RULER
+                    } else {
+                        MATCH_OVERVIEW_RULER
+                    })),
                 });
             }
         }
@@ -2362,24 +2422,6 @@ impl Render for TerminalView {
         let frame = self.build_frame();
         let colors = self.emulator.colors();
         let background = hsla(colors.background);
-        let scheme_light = self.settings.theme_is_light;
-        let border = if self.settings.app_dark && !scheme_light {
-            gpui_kit::transparent_black()
-        } else if self.settings.app_dark {
-            hsla(Rgba {
-                r: 255,
-                g: 255,
-                b: 255,
-                a: 20,
-            })
-        } else {
-            hsla(Rgba {
-                r: 0,
-                g: 0,
-                b: 0,
-                a: 20,
-            })
-        };
         let layout = self.layout.clone();
         let entity = cx.entity();
         let weak = entity.downgrade();
@@ -2400,13 +2442,10 @@ impl Render for TerminalView {
                 layout.set(Layout {
                     bounds: Some(bounds),
                 });
-                // FitAddon measures the container's computed size, which under
-                // MUI's `box-sizing: border-box` includes its 1px border on each
-                // side; the grid is fitted to that, as in the client.
-                let width = f32::from(bounds.size.width) + 2.0 * css(CONTAINER_BORDER)
-                    - 2.0 * inner_padding();
-                let height = f32::from(bounds.size.height) + 2.0 * css(CONTAINER_BORDER)
-                    - 2.0 * inner_padding();
+                // FitAddon fits the grid into the container without the `.xterm` padding.
+                let padding = padding();
+                let width = f32::from(bounds.size.width) - padding.left - padding.right;
+                let height = f32::from(bounds.size.height) - padding.top - padding.bottom;
                 if should_fit_terminal(Some((width, height))) {
                     let scrollbar = if scrollback == 0 {
                         0.0
@@ -2453,12 +2492,10 @@ impl Render for TerminalView {
 
         let search_bar =
             (self.search_open && self.search_input.is_some()).then(|| self.render_search_bar(cx));
+        // No frame of its own: the pane's sheet is the terminal's edge.
         div()
             .relative()
             .size_full()
-            .pt(px(6.0))
-            .px(px(8.0))
-            .pb(px(8.0))
             .child(
                 div()
                     .id("terminal")
@@ -2466,17 +2503,14 @@ impl Render for TerminalView {
                     .track_focus(&self.focus)
                     .size_full()
                     .bg(background)
-                    .border_1()
-                    .border_color(border)
-                    .rounded(px(8.0))
                     .overflow_hidden()
                     .cursor(mouse_cursor)
                     .on_action(cx.listener(Self::action_copy))
                     .on_action(cx.listener(Self::action_paste))
                     .on_action(cx.listener(Self::action_select_all))
                     .on_action(cx.listener(Self::action_find))
-                    .on_action(cx.listener(Self::action_find_next))
-                    .on_action(cx.listener(Self::action_find_previous))
+                    .on_action(cx.listener(Self::action_find_older))
+                    .on_action(cx.listener(Self::action_find_newer))
                     .on_action(cx.listener(Self::action_close_find))
                     .on_action(cx.listener(Self::action_clear))
                     .on_action(cx.listener(Self::action_zoom_in))
@@ -2578,8 +2612,8 @@ impl EntityInputHandler for TerminalView {
         let row = cursor.line.checked_sub(self.emulator.viewport_top())?;
         let origin = element_bounds.origin
             + point(
-                layout_px(inner_padding() + cursor.col as f32 * self.cell.width),
-                layout_px(inner_padding() + row as f32 * self.cell.height),
+                layout_px(padding().left + cursor.col as f32 * self.cell.width),
+                layout_px(padding().top + row as f32 * self.cell.height),
             );
         Some(Bounds::new(
             origin,
@@ -2668,8 +2702,8 @@ mod tests {
             let bounds = view.layout.get().bounds.expect("laid out");
             point(
                 bounds.origin.x + bounds.size.width
-                    - layout_px(inner_padding() + scrollbar_width() / 2.0),
-                bounds.origin.y + layout_px(inner_padding() + y),
+                    - layout_px(padding().right + scrollbar_width() / 2.0),
+                bounds.origin.y + layout_px(padding().top + y),
             )
         })
     }
@@ -2770,6 +2804,72 @@ mod tests {
         let at = cell(&view, cx, 2, 0);
         click(&view, cx, at, alt());
         assert_eq!(sent(&ends, cx), "");
+    }
+
+    #[gpui::test]
+    fn find_starts_at_the_newest_match_and_enter_goes_up(cx: &mut TestAppContext) {
+        let (view, _ends, cx) = terminal(cx, TerminalSettings::default(), 40, 6);
+        write(&view, cx, "error 1\r\nerror 2\r\nerror 3\r\n$ ");
+        // The window fits the grid to itself a moment after it drew: let that pass first.
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        place(&view, cx, 40, 6);
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.set_search_query("error", FindOptions::default(), window, cx)
+            })
+        });
+        cx.run_until_parked();
+        let result = |view: &Entity<TerminalView>, cx: &mut VisualTestContext| {
+            let result = view.read_with(cx, |view, _| view.search_result());
+            (result.index, result.count)
+        };
+        let selected = |view: &Entity<TerminalView>, cx: &mut VisualTestContext| {
+            view.read_with(cx, |view, _| {
+                let range = view.selection.as_ref()?.range(&view.emulator)?;
+                Some((range.0.line, view.selection_text()))
+            })
+        };
+        assert_eq!(result(&view, cx), (Some(2), 3));
+        assert_eq!(selected(&view, cx), Some((2, "error".to_string())));
+        // Enter goes up, Shift+Enter back down; after the oldest comes the newest.
+        view.update(cx, |view, cx| view.find_older(cx));
+        assert_eq!(result(&view, cx), (Some(1), 3));
+        view.update(cx, |view, cx| view.find_newer(cx));
+        assert_eq!(result(&view, cx), (Some(2), 3));
+        view.update(cx, |view, cx| {
+            view.find_older(cx);
+            view.find_older(cx);
+            view.find_older(cx);
+        });
+        assert_eq!(result(&view, cx), (Some(2), 3));
+        // What is printed later is marked once the output rests.
+        write(&view, cx, "error 4\r\n");
+        assert_eq!(result(&view, cx), (Some(2), 3));
+        cx.executor().advance_clock(find::SETTLE * 2);
+        cx.run_until_parked();
+        assert_eq!(result(&view, cx), (Some(2), 4));
+        // A pattern that is not finished is not searched for.
+        view.update(cx, |view, cx| {
+            view.set_search(
+                "err(",
+                FindOptions {
+                    regex: true,
+                    ..FindOptions::default()
+                },
+                cx,
+            )
+        });
+        assert_eq!(result(&view, cx), (None, 0));
+        view.update(cx, |view, cx| {
+            view.set_search("error", FindOptions::default(), cx)
+        });
+        assert_eq!(result(&view, cx).1, 4);
+        // Closing takes the marks and the match's selection away.
+        cx.update(|window, cx| view.update(cx, |view, cx| view.close_search(window, cx)));
+        assert_eq!(result(&view, cx), (None, 0));
+        assert_eq!(selected(&view, cx), None);
+        assert!(view.read_with(cx, |view, _| view.find.marks(&view.emulator).is_empty()));
     }
 
     #[gpui::test]

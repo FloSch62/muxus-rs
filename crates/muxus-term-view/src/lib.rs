@@ -41,8 +41,10 @@ gpui_kit::actions!(
         SelectAll,
         /// Open find in terminal.
         Find,
-        FindNext,
-        FindPrevious,
+        /// The match above the current one (Enter in the search box).
+        FindOlder,
+        /// The match below the current one (Shift+Enter).
+        FindNewer,
         CloseFind,
         /// Clear the screen and scrollback, keeping the prompt line.
         ClearScrollback,

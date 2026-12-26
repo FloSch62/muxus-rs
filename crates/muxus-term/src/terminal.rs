@@ -278,6 +278,10 @@ pub struct Emulator {
     implicit_cr: bool,
     /// Pixels the stored images may hold (the image addon's `storageLimit`).
     image_pixel_limit: usize,
+    /// Lines somebody wants to find again (xterm's markers), by absolute line and by the
+    /// screen they are on: a full-screen program has lines of its own.
+    markers: HashMap<u64, (u64, bool)>,
+    next_marker: u64,
 }
 
 impl std::fmt::Debug for Emulator {
@@ -335,6 +339,8 @@ impl Emulator {
             scrollback_limit: config.scrollback,
             implicit_cr: false,
             image_pixel_limit: image_pixel_limit(ACTIVE_IMAGE_STORAGE_MB),
+            markers: HashMap::new(),
+            next_marker: 0,
         };
         emulator.init_pen();
         emulator.apply_palette();
@@ -558,6 +564,16 @@ impl Emulator {
             .collect();
         self.failed_commands.dedup();
         self.commands.map_marker(|line| marker(*line));
+        // The alternate screen is not reflowed, and its lines count on their own.
+        self.markers
+            .retain(|_, (line, alternate)| match (*alternate, marker(*line)) {
+                (true, _) => true,
+                (false, Some(moved)) => {
+                    *line = moved;
+                    true
+                }
+                (false, None) => false,
+            });
         let image = |line: u64| -> u64 {
             match line.checked_sub(floor) {
                 Some(index) if index < old_len => reflow
@@ -995,6 +1011,31 @@ impl Emulator {
         self.absolute_line(self.scrollback_len() + self.core.cursor().row)
     }
 
+    /// Remember a buffer line (xterm's `registerMarker`): the marker stays with the line while
+    /// the scrollback trims and while a resize wraps the lines anew.
+    pub fn register_marker(&mut self, line: usize) -> u64 {
+        self.next_marker += 1;
+        self.markers.insert(
+            self.next_marker,
+            (self.absolute_line(line), self.is_alt_screen()),
+        );
+        self.next_marker
+    }
+
+    /// The buffer line a marker is on now. `None` once the line is gone (trimmed, cleared, or
+    /// emptied when a resize joined it to the line above), and while the other screen is shown.
+    pub fn marker_line(&self, marker: u64) -> Option<usize> {
+        let (line, alternate) = *self.markers.get(&marker)?;
+        if alternate != self.is_alt_screen() {
+            return None;
+        }
+        self.buffer_line(line)
+    }
+
+    pub fn dispose_marker(&mut self, marker: u64) {
+        self.markers.remove(&marker);
+    }
+
     /// Lines the viewport is scrolled up from the bottom.
     pub fn display_offset(&self) -> usize {
         self.display_offset
@@ -1124,6 +1165,7 @@ impl Emulator {
         sequence.extend(format!("\x1b[0m\x1b[1;{}H", cursor.col + 1).into_bytes());
         self.core.process(&sequence);
         self.failed_commands.clear();
+        self.markers.retain(|_, (_, alternate)| *alternate);
         self.display_offset = 0;
         self.collect_core_events();
     }
@@ -1226,6 +1268,35 @@ impl TextBuffer for Emulator {
     fn line_cells(&self, line: usize) -> Option<Vec<CellText>> {
         self.core_line(line)
             .map(|cells| cells.iter().map(cell_text).collect())
+    }
+
+    // The same text as the cells give, read without building them.
+    fn line_string(&self, line: usize) -> Option<String> {
+        let cells = self.core_line(line)?;
+        let end = cells
+            .iter()
+            .rposition(|cell| !cell.flags().wide_char_spacer() && has_content(cell))
+            .map_or(0, |last| {
+                last + if cells[last].flags().wide_char() {
+                    2
+                } else {
+                    1
+                }
+            });
+        let mut text = String::with_capacity(end);
+        let mut column = 0;
+        while column < end.min(cells.len()) {
+            let cell = &cells[column];
+            if cell.flags().wide_char_spacer() || !has_content(cell) {
+                text.push(' ');
+            } else if cell.combining().is_empty() {
+                text.push(cell.c());
+            } else {
+                text.push_str(&cell.get_grapheme());
+            }
+            column += if cell.flags().wide_char() { 2 } else { 1 };
+        }
+        Some(text)
     }
 }
 
