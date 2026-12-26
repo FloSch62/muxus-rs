@@ -77,6 +77,11 @@ WebKitGTK; such a build opens pages the way the browser build of Muxus does.
   `muxus --web-window` from the app binary itself. The right-click menu was checked on page text,
   on a field with selected text (Cut, Copy and Paste on) and after following a link (Back on;
   choosing it goes back).
+  With wry 0.58, tao 0.38, gtk 0.19 and webkit2gtk 3.1 (2026-12-26) it was built, linted and
+  unit-tested in a Debian 13 container (WebKitGTK 2.54) and run there under Xvfb: the page loads
+  and its script runs, a target=_blank link opens its popup, F5 reloads, reopening only focuses
+  and closing reports. The certificate question, the right-click menu and the proxy were not
+  checked again with these versions.
 - **Windows** (WebView2, every Windows build): both examples run on Windows 11 (2026-11-08): the
   topology window draws a lab, selecting a node shows the bar and its button reaches the app and
   closes the window; a page window opens, takes the page's title, focuses when opened again and
