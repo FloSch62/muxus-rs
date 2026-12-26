@@ -104,7 +104,15 @@ pub struct BackendOptions {
     /// Put before every other argument of the `ssh` a host set to "Use system OpenSSH" runs;
     /// tests point it at a config of their own (`-F`).
     pub system_openssh_args: Vec<String>,
+    /// Changes how the SR language service runs before it is built: tests give it a stand-in
+    /// srpls and a network of their own. `None` leaves it as the backend sets it up: its data
+    /// in the folder `srpls` beside the database, the models under `home`.
+    pub sr_language: Option<SrLanguageConfigure>,
 }
+
+/// Adjusts the options of the SR language service (see [`BackendOptions::sr_language`]).
+pub type SrLanguageConfigure =
+    Arc<dyn Fn(&mut crate::sr_language::SrLanguageServiceOptions) + Send + Sync>;
 
 impl std::fmt::Debug for BackendOptions {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -159,6 +167,7 @@ impl BackendOptions {
             autostart_tunnels: true,
             diagnostic_probes: None,
             system_openssh_args: Vec::new(),
+            sr_language: None,
         }
     }
 
@@ -207,6 +216,7 @@ impl BackendOptions {
             autostart_tunnels: true,
             diagnostic_probes: None,
             system_openssh_args: Vec::new(),
+            sr_language: None,
         }
     }
 }
@@ -253,6 +263,8 @@ pub(crate) struct Shared {
     pub environments: crate::environments::InFlight,
     /// The tmux of this computer and of the connected hosts (`ctx.tmux`).
     pub tmux: crate::tmux::TmuxSessions,
+    /// The srpls language servers for Nokia SR config files.
+    pub sr_language: crate::sr_language::SrLanguageService,
     pub diagnostic_probes: Arc<dyn DiagnosticProbes>,
     pub update_check: Mutex<Arc<tokio::sync::OnceCell<muxus_core::api::UpdateCheckResult>>>,
     closed: AtomicBool,
@@ -394,6 +406,7 @@ impl Backend {
             // Before the connections go: every client detaches, and the sessions run on.
             shared.tmux.close();
             shared.script_runs.stop_all();
+            shared.sr_language.close().await;
             shared.forwards.stop_all();
             shared.connections.close_all();
             shared.x11.close();
@@ -417,6 +430,11 @@ impl Backend {
     /// The runtime backend work runs on.
     pub fn runtime(&self) -> &Handle {
         &self.shared.runtime
+    }
+
+    /// [`Backend::shutdown`] has been called.
+    pub(crate) fn is_closed(&self) -> bool {
+        self.shared.closed.load(Ordering::SeqCst)
     }
 
     /// The application database, for the layers that keep their own records in it (saved
@@ -523,12 +541,17 @@ struct Parts {
     forwards: ForwardManager,
     x11: Arc<LocalX11>,
     diagnostic_probes: Arc<dyn DiagnosticProbes>,
+    sr_language: crate::sr_language::SrLanguageServiceOptions,
 }
 
 impl Parts {
     fn into_shared(self, runtime: Handle, owned: Option<Runtime>) -> Shared {
         let host_stats = host_stats_reader_for(self.connections.clone());
         Shared {
+            sr_language: crate::sr_language::SrLanguageService::new(
+                self.sr_language,
+                runtime.clone(),
+            ),
             runtime,
             owned_runtime: Mutex::new(owned),
             sftp: SftpService::with_local_files(
@@ -599,6 +622,7 @@ async fn initialize(options: BackendOptions, runtime: Handle) -> ApiResult<Parts
         autostart_tunnels,
         diagnostic_probes,
         system_openssh_args,
+        sr_language,
         runtime: _,
     } = options;
     let key_store: Arc<dyn VaultKeyStore> =
@@ -717,7 +741,21 @@ async fn initialize(options: BackendOptions, runtime: Handle) -> ApiResult<Parts
             home: home.clone(),
         })
     });
+    // srpls and the list of Nokia's releases sit beside the database; the models are kept
+    // under the home this backend was given, where srpls looks for them.
+    let mut sr_language_options = crate::sr_language::SrLanguageServiceOptions::new(
+        database_path
+            .parent()
+            .unwrap_or(std::path::Path::new("."))
+            .join("srpls"),
+    );
+    sr_language_options.home = Some(home.clone());
+    sr_language_options.env = Some(env_lookup.clone());
+    if let Some(configure) = sr_language {
+        configure(&mut sr_language_options);
+    }
     Ok(Parts {
+        sr_language: sr_language_options,
         config: Config {
             paths: data.paths.clone(),
             home,

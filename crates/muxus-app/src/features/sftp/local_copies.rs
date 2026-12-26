@@ -171,6 +171,7 @@ async fn sync_local_copy<E: LocalCopySyncEnv + 'static>(change: LocalCopyChange,
                 cancel_label: Some("Don't upload".into()),
                 destructive: false,
                 checkbox: Some("Upload later changes to this file without asking".into()),
+                enter_cancels: false,
             })
             .await;
         if !answer.confirmed {
@@ -317,6 +318,7 @@ async fn upload_local_copy<E: LocalCopySyncEnv + 'static>(
                         cancel_label: Some("Keep the server version".into()),
                         destructive: true,
                         checkbox: None,
+                        enter_cancels: false,
                     })
                     .await;
                 if !replace.confirmed {

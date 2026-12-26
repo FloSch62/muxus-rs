@@ -30,7 +30,7 @@ use crate::features::host_editor::logic::folder::{
 use crate::features::host_editor::services::{self, EditorData};
 use crate::features::host_editor::view::form::{self, AutocompleteHandlers, Form, Suggestion};
 use crate::features::host_editor::widgets::inputs::{InputCache, Menus};
-use crate::features::host_editor::widgets::shell::{DIALOG_SM, DIALOG_XS, form_dialog_frame};
+use crate::features::host_editor::widgets::shell::{DIALOG_SM, DIALOG_XS, dialog_frame};
 use crate::features::host_editor::widgets::visuals::host_color_picker;
 use crate::hosts::managed::ManagedHost;
 use crate::hosts::tree::{
@@ -263,6 +263,9 @@ impl Render for FolderDialog {
         let mut fields = div().flex().flex_col().gap(Theme::spacing(2.25));
 
         if !moving {
+            // A new folder is named first.
+            let focus_name = matches!(self.state, FolderDialogState::New { .. })
+                && self.inputs.existing("folder-name").is_none();
             let name = form::text_input(
                 self,
                 "folder-name",
@@ -275,6 +278,9 @@ impl Render for FolderDialog {
                     None
                 },
             );
+            if focus_name {
+                name.update(cx, |state, cx| state.focus(window, cx));
+            }
             fields = fields.child(
                 FormField::input("folder-name-field", &name)
                     .label("Folder name")
@@ -714,7 +720,8 @@ impl Render for FolderDialog {
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::on_key_down))
             .child(modal(
-                form_dialog_frame(
+                // Only the content scrolls: the title and the buttons stay in view.
+                dialog_frame(
                     &theme,
                     window,
                     "folder-content",
@@ -723,6 +730,7 @@ impl Render for FolderDialog {
                     6.,
                     content.into_any_element(),
                     actions,
+                    true,
                 ),
                 Some(Rc::new(move |_: &mut Window, cx: &mut App| {
                     let _ = close.update(cx, |_, cx| cx.emit(FolderDialogEvent::Close));
