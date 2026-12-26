@@ -30,5 +30,6 @@ pub mod session_transcript;
 pub mod shell_integration;
 pub mod stream;
 pub mod text_decoding;
+pub mod tmux;
 pub mod update_version;
 pub mod validate;
