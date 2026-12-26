@@ -29,8 +29,9 @@ use muxus_store::prefs::state::LocalShellProfileConfig;
 use muxus_ui::gpui_kit::base::input::{Input, InputEvent, InputState};
 use muxus_ui::gpui_kit::{
     AnyElement, App, AppContext, ClickEvent, Context, Entity, EventEmitter, FocusHandle, Focusable,
-    Hsla, InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render, ScrollHandle,
-    SharedString, StatefulInteractiveElement, Styled, Subscription, Task, Window, div, px,
+    Hsla, InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Pixels, Point, Render,
+    ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Subscription, Task, Window,
+    div, px,
 };
 use muxus_ui::host_icon::host_icon_asset;
 use muxus_ui::icon::{MEDIUM, SMALL, icon};
@@ -135,6 +136,9 @@ pub struct QuickLauncher {
     /// The ranked results on screen (indices into `all()`).
     results: Vec<LauncherResult>,
     selected: usize,
+    /// Where the pointer was last seen over the results. A dialog that opens under a resting
+    /// pointer hears where it is; only a pointer that moves chooses a result.
+    pointer_at: Option<Point<Pixels>>,
     pending_workspace: Option<WorkspaceSummary>,
     busy_result: Option<String>,
     debounce: Option<Task<()>>,
@@ -217,6 +221,7 @@ impl QuickLauncher {
             actions: Vec::new(),
             results: Vec::new(),
             selected: 0,
+            pointer_at: None,
             pending_workspace: None,
             busy_result: None,
             debounce: None,
@@ -896,8 +901,16 @@ fn result_row(
         .padding(Theme::spacing_css(2.), Theme::spacing_css(0.7))
         .extra_bottom(pitch_correction(index, chrome_pitch, chrome_pitch.floor()))
         .no_hover()
-        .on_hover(move |_, cx| {
+        .on_hover(move |window, cx| {
+            let at = window.mouse_position();
             let _ = hover.update(cx, |this, cx| {
+                if this
+                    .pointer_at
+                    .replace(at)
+                    .is_none_or(|before| before == at)
+                {
+                    return;
+                }
                 if this.selected != index {
                     this.selected = index;
                     cx.notify();
