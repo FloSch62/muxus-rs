@@ -26,6 +26,7 @@ mod paste_progress;
 mod perf;
 mod prefs;
 mod program_status;
+mod program_titles;
 mod prompts;
 mod rail;
 mod scenes;
@@ -328,6 +329,13 @@ pub fn run() {
                 })
                 .detach();
             }
+            // A download cut short by quitting leaves no temporary file behind
+            // (`removePartialsSync`); there is no time left to wait for the files to close.
+            cx.on_app_quit(|_| {
+                muxus_app::features::sftp::download_file::Partials::shared().remove_all();
+                async {}
+            })
+            .detach();
             cx.on_window_closed(|cx, _| {
                 if cx.windows().is_empty() {
                     cx.quit();

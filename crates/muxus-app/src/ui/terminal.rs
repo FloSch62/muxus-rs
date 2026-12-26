@@ -1187,9 +1187,10 @@ impl AppShell {
         let view = terminal.view.clone();
         let mut changed = false;
         let mut clear_transient = false;
+        let mut first_output = false;
         if let Some(session) = terminal.session.as_mut() {
             clear_transient = std::mem::take(&mut session.transient_status);
-            session.received_output = true;
+            first_output = !std::mem::replace(&mut session.received_output, true);
             if session.waiting_for_output {
                 session.waiting_for_output = false;
                 if !session.transport_suspect {
@@ -1205,6 +1206,9 @@ impl AppShell {
                     changed = true;
                 }
             }
+        }
+        if first_output {
+            changed |= self.session_output_began(tab_id);
         }
         changed |= self.tabs.notify_output(tab_id);
         let alternate = view.update(cx, |view, cx| {
@@ -2176,9 +2180,13 @@ impl AppShell {
                 let text = text.clone();
                 self.mirror_paste(tab_id, &text, cx);
             }
-            // The client keeps the tab title the host gave it and has no bell.
-            TerminalViewEvent::TitleChanged(_)
-            | TerminalViewEvent::Bell
+            // A session opened by its address is called what its far end says it is.
+            TerminalViewEvent::TitleChanged(title) => {
+                let title = title.clone();
+                self.on_program_title(tab_id, &title, cx);
+            }
+            // The client has no bell.
+            TerminalViewEvent::Bell
             | TerminalViewEvent::SearchOpened
             | TerminalViewEvent::Exited { .. }
             | TerminalViewEvent::Failed(_) => {}

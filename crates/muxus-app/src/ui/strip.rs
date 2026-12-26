@@ -101,7 +101,7 @@ pub(crate) fn glyph_asset(glyph: &TabGlyph) -> &'static str {
 /// A tab's icon `size` px wide. The mark of a Rex or tmux session keeps its own colors.
 pub(crate) fn glyph_icon(glyph: &TabGlyph, size: f32, color: Hsla, theme: &Theme) -> AnyElement {
     match glyph {
-        TabGlyph::Icon(name) => icon(*name, size, color).into_any_element(),
+        TabGlyph::Icon(name) => icon(name, size, color).into_any_element(),
         TabGlyph::Host { chosen, kind } => {
             host_icon(chosen.as_deref(), kind, size, color).into_any_element()
         }
@@ -177,6 +177,8 @@ pub struct StripState {
     pub rows: HashMap<String, RowLayout>,
     /// The groups of each row of the shared strip, as a dragged tab finds them.
     pub(crate) spots: HashMap<String, Vec<GroupSpot>>,
+    /// The titles programs set, which name a tab opened by its address (`ui::program_titles`).
+    pub(crate) titles: crate::ui::program_titles::ProgramTitleState,
 }
 
 impl StripState {
