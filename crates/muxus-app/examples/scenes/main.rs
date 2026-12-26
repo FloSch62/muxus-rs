@@ -27,6 +27,7 @@ mod notices;
 mod remote_desktop;
 mod settings;
 mod sftp;
+mod source_control;
 mod support;
 mod tmux;
 mod vault;
@@ -49,6 +50,7 @@ const FEATURES: &[(&str, fn())] = &[
     ("remote_desktop", remote_desktop::main),
     ("settings", settings::main),
     ("sftp", sftp::main),
+    ("source_control", source_control::main),
     ("tmux", tmux::main),
     ("vault", vault::main),
     ("workspaces", workspaces::main),
