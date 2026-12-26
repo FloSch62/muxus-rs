@@ -22,7 +22,7 @@ use muxus_rdp::{PresentedCertificate, RdpError, RdpFailureKind, SocketFailure};
 use muxus_ssh::connection::gateways::connect_gateway;
 use muxus_ssh::connection::{
     BoxFuture, Cancelled, ConnectIo, ConnectionLeaseOwner, MuxedConnectionLease,
-    SshConnectionManager,
+    SshConnectionManager, jump_host_io,
 };
 use muxus_store::Database;
 use muxus_store::vault::{
@@ -392,7 +392,7 @@ impl Session {
         let gateway = if candidates.is_empty() {
             None
         } else {
-            match self.dial_gateway(&candidates).await {
+            match self.dial_gateway(&profile, &candidates).await {
                 Ok(lease) => Some(lease),
                 Err(message) => return (message, ExitReason::Failed),
             }
@@ -462,12 +462,19 @@ impl Session {
         }
     }
 
-    /// Connect to the first gateway that answers; the next is tried when one fails.
+    /// Connect to the first gateway that answers; the next is tried when one fails. What a
+    /// gateway asks on the way, its password or its host key, names the desktop the
+    /// connection is for: "bastion, jump host for win-build".
     async fn dial_gateway(
         self: &Arc<Self>,
+        profile: &DesktopProfile,
         candidates: &[SshGateway],
     ) -> Result<GatewayLease, String> {
-        let io: Arc<dyn ConnectIo> = Arc::new(GatewayIo(Arc::downgrade(self)));
+        let name = profile_id(profile).and_then(|id| super::saved_host_name(&self.database, id));
+        let io = jump_host_io(
+            Arc::new(GatewayIo(Arc::downgrade(self))),
+            name.as_deref().unwrap_or(profile_host(profile).0),
+        );
         let closed = {
             let session = Arc::downgrade(self);
             move || session.upgrade().is_none_or(|session| session.is_closed())

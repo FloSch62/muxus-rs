@@ -14,7 +14,7 @@ use muxus_ui::gpui_kit::{
 use muxus_ui::icon::icon;
 use muxus_ui::label::label;
 use muxus_ui::syntax::MonacoColors;
-use muxus_ui::theme::fonts;
+use muxus_ui::theme::{AppTheme, fonts};
 use muxus_ui::widgets::Tooltip;
 
 use super::features::ProblemWidget;
@@ -122,10 +122,10 @@ pub fn render_problem_widget(
     widget: &ProblemWidget,
     file_name: SharedString,
     place: WidgetPlace,
-    dark: bool,
+    app: &'static AppTheme,
     actions: WidgetActions,
 ) -> AnyElement {
-    let colors = MonacoColors::new(dark);
+    let colors = MonacoColors::for_theme(app);
     let frame = severity_color(widget.marker.severity, &colors);
     let mut head_background = frame;
     head_background.a *= 0.1;

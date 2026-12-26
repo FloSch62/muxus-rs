@@ -7,16 +7,20 @@
 //! (`ManagedConnection::sftp`) while holding an SFTP lease, so a closed terminal tab never tears
 //! the transport out from under a running file operation.
 
+mod delete;
 mod fs;
 pub mod lease;
+pub mod local;
 pub mod paths;
 pub mod progress;
 pub mod service;
+pub mod transfer_queue;
 pub mod types;
 pub mod upload;
 
 pub use fs::{SftpError, SftpSource};
 pub use lease::SftpWindowLease;
+pub use local::{LOCAL_FILES_CONNECTION, LocalFiles};
 pub use progress::{ByteProgress, CancelSignal, ProgressMeter, UploadStep};
 pub use service::{DownloadRange, SftpDownload, SftpService, UploadOptions, UploadSource};
 pub use types::*;

@@ -1,6 +1,8 @@
 //! Chord labels for tooltips and menus (port of `client/src/keymap/hints.ts`).
 
-use super::bindings::{KeybindingOverrides, command_chords};
+use muxus_term::special_keys::CONSOLE_ESCAPE;
+
+use super::bindings::{KeybindingOverrides, command_chords, commands_for_chord};
 use super::chords::format_chord_string;
 use super::commands::key_command;
 
@@ -20,6 +22,20 @@ pub fn chord_label(command_id: &str, overrides: &KeybindingOverrides) -> Option<
     chord_labels(command_id, overrides).into_iter().next()
 }
 
+/// Show a recorded shortcut first, then the ways to type ^] still available to the terminal
+/// (`consoleEscapeLabels`).
+pub fn console_escape_labels(overrides: &KeybindingOverrides) -> Vec<String> {
+    let native = ["Ctrl+BracketRight", "Ctrl+Digit5"]
+        .into_iter()
+        .filter(|chord| commands_for_chord(chord, overrides).is_empty())
+        .map(format_chord_string);
+    chord_labels(CONSOLE_ESCAPE.id, overrides)
+        .into_iter()
+        .chain(native)
+        .take(2)
+        .collect()
+}
+
 #[cfg(all(test, not(target_os = "macos")))]
 mod tests {
     use super::*;
@@ -27,7 +43,10 @@ mod tests {
     #[test]
     fn labels_follow_overrides_and_platform() {
         let none = KeybindingOverrides::new();
-        assert_eq!(chord_label("app.sidebar", &none).as_deref(), Some("Ctrl+B"));
+        assert_eq!(
+            chord_label("app.sidebar", &none).as_deref(),
+            Some("Ctrl+Alt+B")
+        );
         assert_eq!(
             chord_labels("terminal.zoom-in", &none),
             vec!["Ctrl+Shift+=", "Ctrl+="]
@@ -40,5 +59,21 @@ mod tests {
             chord_label("app.sidebar", &rebound).as_deref(),
             Some("Alt+S")
         );
+    }
+
+    #[test]
+    fn the_console_escape_shows_a_recorded_shortcut_before_the_native_ones() {
+        let none = KeybindingOverrides::new();
+        assert_eq!(console_escape_labels(&none), ["Ctrl+]", "Ctrl+5"]);
+        let recorded: KeybindingOverrides = [(
+            CONSOLE_ESCAPE.id.to_owned(),
+            vec!["Ctrl+Alt+KeyE".to_owned()],
+        )]
+        .into();
+        assert_eq!(console_escape_labels(&recorded), ["Ctrl+Alt+E", "Ctrl+]"]);
+        // A native chord given to another command is no longer a way to type it.
+        let taken: KeybindingOverrides =
+            [("pane.zoom".to_owned(), vec!["Ctrl+BracketRight".to_owned()])].into();
+        assert_eq!(console_escape_labels(&taken), ["Ctrl+5"]);
     }
 }

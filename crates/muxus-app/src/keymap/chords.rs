@@ -14,6 +14,9 @@ use std::sync::{LazyLock, Mutex};
 /// Whether chords follow macOS conventions (`Mod` is Command, glyph labels).
 pub const IS_MAC: bool = cfg!(target_os = "macos");
 
+/// Linux reports AltGr as a modifier of its own; Windows reports it as Ctrl+Alt.
+pub const IS_LINUX: bool = cfg!(target_os = "linux");
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Chord {
     pub code: String,

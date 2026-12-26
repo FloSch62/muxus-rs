@@ -18,8 +18,9 @@ use muxus_ui::widgets::{IconButton, Tooltip};
 use super::form::{self, AutocompleteHandlers, Choice, Form, Suggestion};
 use super::ssh::{caption_block, row, stack};
 use crate::features::host_editor::logic::draft::{
-    AuthMode, HostDraft, IdentityAgentMode, RouteMode, Storage, auth_choice, draft_aliases,
-    key_files_caption, key_mode_help,
+    AuthMode, HostDraft, IdentityAgentMode, RouteMode, SignInWay, Storage, auth_choice,
+    auth_mode_choice, draft_aliases, key_files_caption, key_mode_help, sign_in_choice,
+    sign_in_help, sign_in_way, typed_hops,
 };
 use crate::features::host_editor::logic::help::{
     agent_detection_status, agent_source_help, host_verification_help,
@@ -43,15 +44,32 @@ use muxus_ui::widgets::typography::{body2, caption, mono, para, text};
 /// The hop numbers in the route list (`fontSize: 12`).
 const HOP_INDEX_SIZE: f32 = 12.;
 
-/// What the access sections type into, besides the draft itself.
+/// What the access sections keep besides the draft, which holds what is typed but not added
+/// (`pendingKey`, `pendingCertificate`, `pendingJump`, `pendingFallback`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SshPending {
+    /// The key file typed but not added. The draft holds it (`pending_key`); this copy is
+    /// for a form that keeps what was typed beside its draft.
     pub key: String,
-    pub certificate: String,
+    /// The jump host typed but not added, a copy of the draft's `pending_jump`.
     pub hop: String,
-    /// A fallback route being typed, and whether its field is open.
-    pub fallback: String,
+    /// The fallback route field is open.
     pub adding_fallback: bool,
+    /// The jump host text that was not added and why, until the text changes.
+    pub hop_refused: Option<(String, String)>,
+}
+
+/// Keep [`SshPending`]'s copies of what the draft holds typed but not added.
+fn copy_pending<V: SshForm>(view: &mut V) {
+    let draft = view.ssh_draft();
+    let (key, hop) = (draft.pending_key.clone(), draft.pending_jump.clone());
+    let pending = view.pending();
+    if pending.key != key {
+        pending.key = key;
+    }
+    if pending.hop != hop {
+        pending.hop = hop;
+    }
 }
 
 /// A view that edits an SSH [`HostDraft`] (the host editor, the tunnel editor).
@@ -68,6 +86,11 @@ pub trait SshForm: Form {
     fn offers_password_entry(&self) -> bool {
         false
     }
+    /// A persistent tunnel, which stores jump hosts only: no proxy command and no fallback
+    /// routes (`RouteSection`'s `tunnel`).
+    fn tunnel_route(&self) -> bool {
+        false
+    }
 }
 
 pub fn auth_section<V: SshForm>(
@@ -75,6 +98,7 @@ pub fn auth_section<V: SshForm>(
     window: &mut Window,
     cx: &mut Context<V>,
 ) -> AnyElement {
+    copy_pending(view);
     let theme = *cx.theme();
     let p = theme.palette;
     let config_backed = view.ssh_draft().storage == Storage::Openssh;
@@ -90,8 +114,7 @@ pub fn auth_section<V: SshForm>(
             .small()
             .on_click(move |_, _, cx| {
                 let _ = entity.update(cx, |this, cx| {
-                    this.ssh_draft_mut().auth_mode = mode;
-                    auth_choice(this.ssh_draft_mut());
+                    auth_mode_choice(this.ssh_draft_mut(), mode);
                     this.ssh_changed(cx);
                 });
             })
@@ -129,17 +152,6 @@ pub fn auth_section<V: SshForm>(
     }
 
     if view.offers_password_entry() {
-        let draft = view.ssh_draft();
-        let linked = draft.password_ref.clone();
-        let suggestion = if draft.hostname.is_empty() {
-            draft.alias_text.clone()
-        } else {
-            draft.hostname.clone()
-        };
-        let helper = draft.system_open_ssh.then(|| {
-            "Not used while this host connects with the system OpenSSH program, which asks for the password itself."
-                .to_owned()
-        });
         col = col.child(divider(&theme)).child(
             stack(1.5)
                 .child(caption_intro(
@@ -147,17 +159,7 @@ pub fn auth_section<V: SshForm>(
                     "Password from a password manager",
                     "When this host asks for a password, Muxus reads it from the entry you choose instead of prompting. Keys and the agent are still tried first unless you picked password login above.",
                 ))
-                .child(password_entry_field(
-                    "host-password-entry",
-                    linked.as_ref(),
-                    &suggestion,
-                    helper,
-                    cx,
-                    |this: &mut V, picked, cx| {
-                        this.ssh_draft_mut().password_ref = picked;
-                        this.ssh_changed(cx);
-                    },
-                )),
+                .child(host_password_entry(view, cx)),
         );
     }
 
@@ -315,11 +317,102 @@ pub fn auth_section<V: SshForm>(
     col.into_any_element()
 }
 
+/// `HostPasswordEntry`: the password-manager entry a host logs in with.
+pub fn host_password_entry<V: SshForm>(view: &mut V, cx: &mut Context<V>) -> AnyElement {
+    let draft = view.ssh_draft();
+    let linked = draft.password_ref.clone();
+    let suggestion = if draft.hostname.is_empty() {
+        draft.alias_text.clone()
+    } else {
+        draft.hostname.clone()
+    };
+    let helper = draft.system_open_ssh.then(|| {
+        "Not used while this host connects with the system OpenSSH program, which asks for the password itself."
+            .to_owned()
+    });
+    password_entry_field(
+        "host-password-entry",
+        linked.as_ref(),
+        &suggestion,
+        helper,
+        cx,
+        |this: &mut V, picked, cx| {
+            let draft = this.ssh_draft_mut();
+            draft.password_ref = picked;
+            draft.pending_entry = false;
+            this.ssh_changed(cx);
+        },
+    )
+    .into_any_element()
+}
+
+/// `SignInFields`: how to sign in, as one choice. The Authentication page holds the same
+/// fields in detail.
+pub fn sign_in_fields<V: SshForm>(
+    view: &mut V,
+    window: &mut Window,
+    cx: &mut Context<V>,
+) -> AnyElement {
+    let way = sign_in_way(view.ssh_draft());
+    let help = sign_in_help(way, view.ssh_draft());
+    let mut col = stack(1.5).child(form::select(
+        view,
+        "sign-in",
+        |body| {
+            FormField::new("sign-in-field", body)
+                .label("Sign in with")
+                .helper(help)
+        },
+        &way,
+        vec![
+            Choice::new(SignInWay::Default, "Agent and default keys"),
+            Choice::new(SignInWay::Key, "A key file…"),
+            Choice::new(SignInWay::Password, "Password"),
+            Choice::new(SignInWay::Entry, "An entry of a password manager…"),
+        ],
+        None,
+        window,
+        cx,
+        |this, way, cx| {
+            sign_in_choice(this.ssh_draft_mut(), way);
+            this.ssh_changed(cx);
+        },
+    ));
+    // Certificates belong to the keys, and only Authentication shows both.
+    let draft = view.ssh_draft();
+    if way == SignInWay::Key
+        && (draft.identity_files.is_empty() || draft.certificate_files.is_empty())
+    {
+        col = col.child(stack(1.).children(key_files_field(view, window, cx)));
+    }
+    if way == SignInWay::Entry {
+        col = col.child(host_password_entry(view, cx));
+    }
+    col.into_any_element()
+}
+
 /// The specific-key panel: chosen keys, the key picker, certificates.
 fn key_files<V: SshForm>(view: &mut V, window: &mut Window, cx: &mut Context<V>) -> AnyElement {
     let theme = *cx.theme();
     let p = theme.palette;
     let config_backed = view.ssh_draft().storage == Storage::Openssh;
+    let panel = stack(1.)
+        .pl(Theme::spacing(1.))
+        .border_l_2()
+        .border_color(p.divider)
+        .children(key_files_field(view, window, cx));
+    key_files_certificates(view, panel, config_backed, window, cx).into_any_element()
+}
+
+/// `KeyFilesField`: the key files a host offers, and the field that adds one: from ~/.ssh,
+/// a typed path or a file dialog.
+pub fn key_files_field<V: SshForm>(
+    view: &mut V,
+    window: &mut Window,
+    cx: &mut Context<V>,
+) -> Vec<AnyElement> {
+    let theme = *cx.theme();
+    let p = theme.palette;
     let keys = view.ssh_keys().cloned();
     let key_meta = |file: &str| {
         keys.as_ref().and_then(|keys| {
@@ -330,10 +423,7 @@ fn key_files<V: SshForm>(view: &mut V, window: &mut Window, cx: &mut Context<V>)
                 .cloned()
         })
     };
-    let mut panel = stack(1.)
-        .pl(Theme::spacing(1.))
-        .border_l_2()
-        .border_color(p.divider);
+    let mut rows: Vec<AnyElement> = Vec::new();
     for (index, file) in view
         .ssh_draft()
         .identity_files
@@ -391,7 +481,7 @@ fn key_files<V: SshForm>(view: &mut V, window: &mut Window, cx: &mut Context<V>)
                 });
             }),
         );
-        panel = panel.child(line);
+        rows.push(line.into_any_element());
     }
 
     let available: Vec<Suggestion> = view
@@ -423,8 +513,8 @@ fn key_files<V: SshForm>(view: &mut V, window: &mut Window, cx: &mut Context<V>)
                 .collect()
         })
         .unwrap_or_default();
-    let pending_key = view.pending().key.clone();
-    panel = panel.child(form::autocomplete(
+    let pending_key = view.ssh_draft().pending_key.clone();
+    rows.push(form::autocomplete(
         view,
         "add-key",
         pending_key,
@@ -436,13 +526,14 @@ fn key_files<V: SshForm>(view: &mut V, window: &mut Window, cx: &mut Context<V>)
         },
         AutocompleteHandlers {
             on_input: Rc::new(|this: &mut V, v, cx| {
-                this.pending().key = v;
-                cx.notify();
+                this.ssh_draft_mut().pending_key = v;
+                copy_pending(this);
+                this.ssh_changed(cx);
                 None
             }),
             on_pick: Rc::new(|this: &mut V, path, window, cx| add_key(this, path, window, cx)),
             on_enter: Some(Rc::new(|this: &mut V, window, cx| {
-                let pending = this.pending().key.clone();
+                let pending = this.ssh_draft().pending_key.clone();
                 add_key(this, pending, window, cx);
             })),
         },
@@ -450,7 +541,7 @@ fn key_files<V: SshForm>(view: &mut V, window: &mut Window, cx: &mut Context<V>)
         cx,
     ));
     let browse = cx.entity().downgrade();
-    panel = panel.child(
+    rows.push(
         row(1.)
             .items_center()
             .justify_between()
@@ -482,10 +573,16 @@ fn key_files<V: SshForm>(view: &mut V, window: &mut Window, cx: &mut Context<V>)
                         })
                         .detach();
                     }),
-            ),
+            )
+            .into_any_element(),
     );
+    rows
+}
 
-    let mut certs = stack(1.).pt(Theme::spacing(1.)).child(
+/// The heading of the certificates under the key files.
+fn certificates_head(theme: &Theme, config_backed: bool) -> muxus_ui::gpui_kit::Div {
+    let p = theme.palette;
+    stack(1.).pt(Theme::spacing(1.)).child(
         div()
             .flex()
             .flex_col()
@@ -501,7 +598,20 @@ fn key_files<V: SshForm>(view: &mut V, window: &mut Window, cx: &mut Context<V>)
                 ),
                 p.text.secondary,
             )),
-    );
+    )
+}
+
+/// The certificates of the key panel, their field, and the caption under the panel.
+fn key_files_certificates<V: SshForm>(
+    view: &mut V,
+    mut panel: muxus_ui::gpui_kit::Div,
+    config_backed: bool,
+    window: &mut Window,
+    cx: &mut Context<V>,
+) -> muxus_ui::gpui_kit::Div {
+    let theme = *cx.theme();
+    let p = theme.palette;
+    let mut certs = certificates_head(&theme, config_backed);
     for (index, file) in view
         .ssh_draft()
         .certificate_files
@@ -537,7 +647,7 @@ fn key_files<V: SshForm>(view: &mut V, window: &mut Window, cx: &mut Context<V>)
                 ),
         );
     }
-    let pending_certificate = view.pending().certificate.clone();
+    let pending_certificate = view.ssh_draft().pending_certificate.clone();
     let cert = form::text_input_enter(
         view,
         "add-certificate",
@@ -545,8 +655,8 @@ fn key_files<V: SshForm>(view: &mut V, window: &mut Window, cx: &mut Context<V>)
         cx,
         pending_certificate,
         |this, v, cx| {
-            this.pending().certificate = v;
-            cx.notify();
+            this.ssh_draft_mut().pending_certificate = v;
+            this.ssh_changed(cx);
             None
         },
         |this, window, cx| add_certificate(this, window, cx),
@@ -564,7 +674,7 @@ fn key_files<V: SshForm>(view: &mut V, window: &mut Window, cx: &mut Context<V>)
                 div().mt(Theme::spacing(0.5)).child(
                     IconButton::new("add-certificate-button", "Add")
                         .medium()
-                        .disabled(js_trim(&view.pending().certificate).is_empty())
+                        .disabled(js_trim(&view.ssh_draft().pending_certificate).is_empty())
                         .on_click(move |_, window, cx| {
                             let _ = add.update(cx, |this, cx| add_certificate(this, window, cx));
                         }),
@@ -574,7 +684,7 @@ fn key_files<V: SshForm>(view: &mut V, window: &mut Window, cx: &mut Context<V>)
     panel = panel
         .child(certs)
         .child(caption_block(&theme, key_files_caption(view.ssh_draft())));
-    panel.into_any_element()
+    panel
 }
 
 fn add_key<V: SshForm>(view: &mut V, value: String, window: &mut Window, cx: &mut Context<V>) {
@@ -582,21 +692,27 @@ fn add_key<V: SshForm>(view: &mut V, value: String, window: &mut Window, cx: &mu
     if value.is_empty() {
         return;
     }
-    view.ssh_draft_mut().identity_files.push(value);
-    auth_choice(view.ssh_draft_mut());
-    view.pending().key.clear();
+    // A key that is listed already only clears the field.
+    if !view.ssh_draft().identity_files.contains(&value) {
+        view.ssh_draft_mut().identity_files.push(value);
+        auth_choice(view.ssh_draft_mut());
+    }
+    view.ssh_draft_mut().pending_key.clear();
+    copy_pending(view);
     view.inputs().set("add-key", "", window, cx);
     view.ssh_changed(cx);
 }
 
 fn add_certificate<V: SshForm>(view: &mut V, window: &mut Window, cx: &mut Context<V>) {
-    let file = js_trim(&view.pending().certificate).to_owned();
-    if file.is_empty() || view.ssh_draft().certificate_files.contains(&file) {
+    let file = js_trim(&view.ssh_draft().pending_certificate).to_owned();
+    if file.is_empty() {
         return;
     }
-    view.ssh_draft_mut().certificate_files.push(file);
-    auth_choice(view.ssh_draft_mut());
-    view.pending().certificate.clear();
+    if !view.ssh_draft().certificate_files.contains(&file) {
+        view.ssh_draft_mut().certificate_files.push(file);
+        auth_choice(view.ssh_draft_mut());
+    }
+    view.ssh_draft_mut().pending_certificate.clear();
     view.inputs().set("add-certificate", "", window, cx);
     view.ssh_changed(cx);
 }
@@ -606,9 +722,11 @@ pub fn route_section<V: SshForm>(
     window: &mut Window,
     cx: &mut Context<V>,
 ) -> AnyElement {
+    copy_pending(view);
     let theme = *cx.theme();
     let p = theme.palette;
     let config_backed = view.ssh_draft().storage == Storage::Openssh;
+    let tunnel = view.tunnel_route();
     let entity = cx.entity().downgrade();
     let mode = view.ssh_draft().route_mode;
     let radio = |id: &'static str, value: RouteMode, title: &'static str, sub: &'static str| {
@@ -623,37 +741,38 @@ pub fn route_section<V: SshForm>(
                 });
             })
     };
-    let mut col = stack(2.5).child(
-        div()
-            .flex()
-            .flex_col()
-            .child(radio(
-                "route-direct",
-                RouteMode::Direct,
-                "Direct connection",
-                "Connect to the target without a proxy",
-            ))
-            .child(radio(
-                "route-jump",
-                RouteMode::Jump,
-                "Jump hosts",
-                if config_backed {
-                    "Writes ProxyJump — connect through one or more SSH bastions"
-                } else {
-                    "Connect through one or more SSH bastions"
-                },
-            ))
-            .child(radio(
-                "route-command",
-                RouteMode::Command,
-                "Proxy command",
-                if config_backed {
-                    "Writes ProxyCommand — use a command's stdin/stdout as the transport"
-                } else {
-                    "Use a command's stdin/stdout as the transport"
-                },
-            )),
-    );
+    let mut modes = div()
+        .flex()
+        .flex_col()
+        .child(radio(
+            "route-direct",
+            RouteMode::Direct,
+            "Direct connection",
+            "Connect to the target without a proxy",
+        ))
+        .child(radio(
+            "route-jump",
+            RouteMode::Jump,
+            "Jump hosts",
+            if config_backed && !tunnel {
+                "Writes ProxyJump — connect through one or more SSH bastions"
+            } else {
+                "Connect through one or more SSH bastions"
+            },
+        ));
+    if !tunnel {
+        modes = modes.child(radio(
+            "route-command",
+            RouteMode::Command,
+            "Proxy command",
+            if config_backed {
+                "Writes ProxyCommand — use a command's stdin/stdout as the transport"
+            } else {
+                "Use a command's stdin/stdout as the transport"
+            },
+        ));
+    }
+    let mut col = stack(2.5).child(modes);
 
     let saved = view.ssh_data().saved_hosts.clone();
     let hop_name = |hop: &str| jump_hop_label(hop, Some(&saved));
@@ -846,8 +965,15 @@ pub fn route_section<V: SshForm>(
         }
         suggestions.extend(saved_hops);
         let add = entity.clone();
-        let pending_hop = view.pending().hop.clone();
+        let pending_hop = view.ssh_draft().pending_jump.clone();
         let hop_disabled = js_trim(&pending_hop).is_empty();
+        // Why the text in the field was not added, until it changes.
+        let refusal = view
+            .pending()
+            .hop_refused
+            .clone()
+            .filter(|(text, _)| *text == pending_hop)
+            .map(|(_, reason)| reason);
         list = list.child(
             row(1.)
                 .items_start()
@@ -860,6 +986,8 @@ pub fn route_section<V: SshForm>(
                     move |input| {
                         FormField::input("add-hop-field", &input)
                             .label("Add jump host")
+                            .error(refusal.is_some())
+                            .helper_opt(refusal.clone())
                             .placeholder(if config_backed {
                                 "alias from config, or user@host:port"
                             } else {
@@ -868,15 +996,16 @@ pub fn route_section<V: SshForm>(
                     },
                     AutocompleteHandlers {
                         on_input: Rc::new(|this: &mut V, v, cx| {
-                            this.pending().hop = v;
-                            cx.notify();
+                            this.ssh_draft_mut().pending_jump = v;
+                            copy_pending(this);
+                            this.ssh_changed(cx);
                             None
                         }),
                         on_pick: Rc::new(|this: &mut V, hop, window, cx| {
                             add_hop(this, hop, window, cx)
                         }),
                         on_enter: Some(Rc::new(|this: &mut V, window, cx| {
-                            let pending = this.pending().hop.clone();
+                            let pending = this.ssh_draft().pending_jump.clone();
                             add_hop(this, pending, window, cx);
                         })),
                     },
@@ -890,7 +1019,7 @@ pub fn route_section<V: SshForm>(
                             .disabled(hop_disabled)
                             .on_click(move |_, window, cx| {
                                 let _ = add.update(cx, |this, cx| {
-                                    let pending = this.pending().hop.clone();
+                                    let pending = this.ssh_draft().pending_jump.clone();
                                     add_hop(this, pending, window, cx);
                                 });
                             }),
@@ -907,7 +1036,7 @@ pub fn route_section<V: SshForm>(
         ));
         col = col.child(list);
         let draft = view.ssh_draft();
-        if !draft.proxy_jump.is_empty() || !draft.proxy_jump_fallbacks.is_empty() {
+        if !tunnel && (!draft.proxy_jump.is_empty() || !draft.proxy_jump_fallbacks.is_empty()) {
             col = col.child(super::route_fallbacks::fallback_routes(view, window, cx));
         }
     }
@@ -936,17 +1065,63 @@ pub fn route_section<V: SshForm>(
 }
 
 fn add_hop<V: SshForm>(view: &mut V, value: String, window: &mut Window, cx: &mut Context<V>) {
-    let value = js_trim(&value).to_owned();
-    if value.is_empty()
-        || value
-            .chars()
-            .any(|c| c == ',' || muxus_core::js::is_js_whitespace(c))
-        || view.ssh_draft().proxy_jump.contains(&value)
-    {
+    let hops = typed_hops(&value);
+    if hops.is_empty() {
         return;
     }
-    view.ssh_draft_mut().proxy_jump.push(value);
-    view.pending().hop.clear();
+    if let Some(reason) = hop_refusal(&view.ssh_draft().proxy_jump, &hops) {
+        view.pending().hop_refused = Some((value, reason.to_owned()));
+        cx.notify();
+        return;
+    }
+    view.pending().hop_refused = None;
+    let draft = view.ssh_draft_mut();
+    draft.proxy_jump.extend(hops);
+    draft.pending_jump.clear();
+    copy_pending(view);
     view.inputs().set("add-hop", "", window, cx);
     view.ssh_changed(cx);
+}
+
+/// Why typed jump hosts are not added to the ones listed: a space in one, or one that is
+/// listed already or typed twice.
+fn hop_refusal(listed: &[String], hops: &[String]) -> Option<&'static str> {
+    if hops
+        .iter()
+        .any(|hop| hop.chars().any(muxus_core::js::is_js_whitespace))
+    {
+        return Some("A jump host has no spaces in it.");
+    }
+    let distinct: std::collections::HashSet<&String> = listed.iter().chain(hops).collect();
+    (distinct.len() < listed.len() + hops.len()).then_some("Already one of the jump hosts.")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::hop_refusal;
+
+    fn hops(names: &[&str]) -> Vec<String> {
+        names.iter().map(|name| (*name).to_owned()).collect()
+    }
+
+    #[test]
+    fn says_why_a_typed_jump_host_is_not_added() {
+        let listed = hops(&["edge"]);
+        assert_eq!(
+            hop_refusal(&listed, &hops(&["web-01", "ops@edge:2222"])),
+            None
+        );
+        assert_eq!(
+            hop_refusal(&listed, &hops(&["web 01"])),
+            Some("A jump host has no spaces in it.")
+        );
+        assert_eq!(
+            hop_refusal(&listed, &hops(&["edge"])),
+            Some("Already one of the jump hosts.")
+        );
+        assert_eq!(
+            hop_refusal(&listed, &hops(&["dr", "dr"])),
+            Some("Already one of the jump hosts.")
+        );
+    }
 }

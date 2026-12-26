@@ -277,3 +277,75 @@ fn starts_in_the_manager_of_the_linked_entry_and_follows_it_when_it_locks(cx: &m
     assert!(titles(&window, cx).is_empty());
     sandbox.runtime.block_on(sandbox.backend.shutdown());
 }
+
+/// A stand-in for the Proton Pass CLI with two vaults, one of which it cannot list.
+#[cfg(unix)]
+const HALF_READ_CLI: &str = r#"#!/bin/sh
+case "$1" in
+  info) printf '{}'; exit 0 ;;
+  vault) printf '%s' '{"vaults":[{"name":"Personal","share_id":"ok"},{"name":"Shared","share_id":"broken"}]}'; exit 0 ;;
+esac
+for arg in "$@"; do
+  if [ "$arg" = "--share-id=ok" ]; then
+    printf '%s' '{"items":[{"id":"item1","content":{"title":"jump host","content":{"Login":{"username":"ops"}}}}]}'
+    exit 0
+  fi
+done
+printf 'error: the vault key could not be opened\n' >&2
+exit 1
+"#;
+
+#[cfg(unix)]
+#[gpui::test]
+fn lists_what_a_manager_could_read_and_says_what_it_left_out(cx: &mut TestAppContext) {
+    use std::io::Write;
+
+    allow_backend_threads(cx);
+    let sandbox = Sandbox::start();
+    // A shell writes the script: a file this process held open for writing could still be
+    // open in a child another test forked at that moment ("Text file busy").
+    let program = sandbox._scratch.path().join("pass-cli");
+    let mut writer = std::process::Command::new("sh")
+        .args(["-c", "cat > \"$0\" && chmod 755 \"$0\""])
+        .arg(&program)
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    writer
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(HALF_READ_CLI.as_bytes())
+        .unwrap();
+    assert!(writer.wait().unwrap().success());
+    let source = sandbox
+        .runtime
+        .block_on(
+            sandbox.backend.create_password_manager(
+                serde_json::from_value(serde_json::json!({
+                    "kind": "protonpass", "config": { "program": program.to_string_lossy() },
+                }))
+                .unwrap(),
+            ),
+        )
+        .expect("the stand-in connects");
+    assert_eq!(source.state, PasswordManagerState::Ready);
+
+    let (window, _) = open_picker(&sandbox, None, None, cx);
+    wait_until(cx, WAIT, "the entries", |cx| {
+        !titles(&window, cx).is_empty()
+    });
+    assert_eq!(titles(&window, cx), ["jump host"]);
+    assert_eq!(
+        window
+            .update(cx, |picker, _, _| picker.entry_warnings().to_vec())
+            .unwrap(),
+        ["The vault “Shared” could not be read: error: the vault key could not be opened"]
+    );
+    assert_eq!(
+        window
+            .update(cx, |picker, _, _| picker.entries_error().map(str::to_owned))
+            .unwrap(),
+        None
+    );
+}

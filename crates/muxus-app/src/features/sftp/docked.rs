@@ -11,12 +11,20 @@ use muxus_ui::gpui_kit::{
     StatefulInteractiveElement, Styled, Subscription, Window, div, px,
 };
 use muxus_ui::icon::icon;
-use muxus_ui::label::{label, paragraph};
+use muxus_ui::label::paragraph;
 use muxus_ui::theme::{ActiveTheme, Theme};
-use muxus_ui::widgets::{IconButton, Placement, Tooltip};
+use muxus_ui::widgets::{Placement, Tooltip};
 
-use super::panel::{SftpPanel, SftpPanelEvent, SftpPanelOptions};
-use super::placement::{BrowserTabFacts, SidebarView, file_browser_unavailable_reason};
+use std::collections::HashMap;
+
+use muxus_ssh::sftp::LOCAL_FILES_CONNECTION;
+use muxus_ssh::sftp::local::local_browser_path;
+
+use super::panel::{SftpPanel, SftpPanelEvent, SftpPanelOptions, panel_header};
+use super::placement::{
+    BrowserTabFacts, SftpPlace, SidebarView, file_browser_connection,
+    file_browser_unavailable_reason,
+};
 
 /// The rail's width, outside the sidebar's resizable width.
 pub const RAIL_WIDTH: f32 = 40.;
@@ -149,8 +157,6 @@ pub enum DockedEvent {
         tab_id: String,
         event: SftpPanelEvent,
     },
-    /// "Move beside the terminal" without a session to show it for.
-    MoveToPane { tab_id: Option<String> },
 }
 
 /// `SidebarFileBrowser`.
@@ -163,7 +169,11 @@ pub struct DockedFileBrowser {
     panel: Option<(String, Entity<SftpPanel>, Subscription)>,
     /// The tab the panel was made for.
     panel_tab: Option<String>,
-    sidebar_on_left: bool,
+    /// Spread over the panes instead of keeping to the sidebar's width.
+    full: bool,
+    /// Where the browser was left in each tab's files (`sftpPlace`).
+    places: HashMap<String, SftpPlace>,
+    _place: Option<Subscription>,
 }
 
 impl EventEmitter<DockedEvent> for DockedFileBrowser {}
@@ -176,8 +186,38 @@ impl DockedFileBrowser {
             active: None,
             panel: None,
             panel_tab: None,
-            sidebar_on_left: true,
+            full: false,
+            places: HashMap::new(),
+            _place: None,
         }
+    }
+
+    /// The browser spreads over the panes, or is back at the sidebar's width.
+    pub fn set_full(&mut self, full: bool, cx: &mut Context<Self>) {
+        if self.full == full {
+            return;
+        }
+        self.full = full;
+        if let Some((_, panel, _)) = &self.panel {
+            panel.update(cx, |panel, cx| panel.set_full(full, cx));
+        }
+        cx.notify();
+    }
+
+    /// Whether the tab on show has files to fill the window with. A tab without them has
+    /// nothing to fill it with, and its placeholder would only hide the tab in front.
+    pub fn has_files(&self) -> bool {
+        self.panel.is_some()
+    }
+
+    /// The panel on show.
+    pub fn panel(&self) -> Option<&Entity<SftpPanel>> {
+        self.panel.as_ref().map(|(_, panel, _)| panel)
+    }
+
+    /// Where the tabs' browsers were left, without the tabs that are closed.
+    pub fn forget_places(&mut self, open: &dyn Fn(&str) -> bool) {
+        self.places.retain(|tab_id, _| open(tab_id));
     }
 
     /// The window's active tab changed.
@@ -197,13 +237,6 @@ impl DockedFileBrowser {
         self.sync(window, cx);
     }
 
-    pub fn set_sidebar_on_left(&mut self, left: bool, cx: &mut Context<Self>) {
-        self.sidebar_on_left = left;
-        if let Some((_, panel, _)) = &self.panel {
-            panel.update(cx, |panel, cx| panel.set_sidebar_on_left(left, cx));
-        }
-    }
-
     fn sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.shown {
             self.held = Some(self.active.clone());
@@ -217,12 +250,20 @@ impl DockedFileBrowser {
         {
             panel.update(cx, |panel, cx| panel.connection_lost(cx));
         }
-        let wanted = tab
-            .as_ref()
-            .filter(|tab| tab.facts.sftp_available != Some(false))
-            .and_then(|tab| tab.conn_id.clone().map(|conn| (conn, tab.clone())));
+        // The session's own connection, or this computer for a local session.
+        let wanted = tab.as_ref().and_then(|tab| {
+            file_browser_connection(Some(&tab.facts)).map(|conn| (conn, tab.clone()))
+        });
         match wanted {
-            Some((conn, tab)) => {
+            Some((conn, mut tab)) => {
+                // A local session's files are this computer's, which names its paths its
+                // own way.
+                if conn == LOCAL_FILES_CONNECTION {
+                    tab.terminal_cwd = tab
+                        .terminal_cwd
+                        .as_deref()
+                        .and_then(|cwd| local_browser_path(cwd, cfg!(windows)));
+                }
                 let same = self
                     .panel
                     .as_ref()
@@ -230,7 +271,23 @@ impl DockedFileBrowser {
                 if same {
                     if let Some((_, panel, _)) = &self.panel {
                         let shown = self.shown;
+                        // Tabs that share a connection share the pane, each with the folder
+                        // it was left in.
+                        let moved = self.panel_tab.as_deref() != Some(tab.tab_id.as_str());
+                        let left = self.places.get(&tab.tab_id).cloned();
                         panel.update(cx, |panel, cx| {
+                            if moved {
+                                panel.set_follow_terminal_folder_quietly(
+                                    tab.follow_terminal_folder,
+                                    tab.terminal_cwd.clone(),
+                                );
+                                panel.go_to_place(
+                                    Some(tab.tab_id.clone()),
+                                    left.as_ref(),
+                                    window,
+                                    cx,
+                                );
+                            }
                             panel.set_shown(shown, cx);
                             panel.set_host_label(Some(tab.title.clone()), cx);
                             panel.set_follow_terminal_folder(
@@ -240,6 +297,7 @@ impl DockedFileBrowser {
                             );
                             panel.set_terminal_path(tab.terminal_cwd.clone(), window, cx);
                         });
+                        self.panel_tab = Some(tab.tab_id.clone());
                     }
                 } else {
                     // A new connection gets a browser of its own (`key={connId}`).
@@ -251,10 +309,18 @@ impl DockedFileBrowser {
                     options.follow_terminal_folder = tab.follow_terminal_folder;
                     options.follow_toggle = true;
                     options.follow_terminal_folder_unavailable = tab.facts.system_open_ssh;
-                    options.movable = true;
                     options.opens_in_new_window = true;
-                    options.sidebar_on_left = self.sidebar_on_left;
+                    options.full_toggle = true;
+                    options.full = self.full;
+                    options.tab_id = Some(tab.tab_id.clone());
+                    options.place = self.places.get(&tab.tab_id).cloned();
                     let panel = cx.new(|cx| SftpPanel::new(options, window, cx));
+                    // Where the browser is, is kept for the tab it shows.
+                    self._place = Some(cx.observe(&panel, |this, panel, cx| {
+                        if let Some(tab_id) = this.panel_tab.clone() {
+                            this.places.insert(tab_id, panel.read(cx).place_now());
+                        }
+                    }));
                     let tab_id = tab.tab_id.clone();
                     let subscription = cx.subscribe(&panel, move |_, _, event, cx| {
                         cx.emit(DockedEvent::Panel {
@@ -269,56 +335,24 @@ impl DockedFileBrowser {
             None => {
                 self.panel = None;
                 self.panel_tab = None;
+                self._place = None;
             }
         }
         cx.notify();
     }
 
-    fn render_unavailable(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+    /// A tab without files: the panel's title, and why there is nothing to show.
+    fn render_unavailable(&self, theme: &Theme) -> AnyElement {
         let p = theme.palette;
-        let subtitle2 = theme.typography.subtitle2;
         let body2 = theme.typography.body2;
         let tab = self.held.clone().flatten();
         let reason = file_browser_unavailable_reason(tab.as_ref().map(|tab| &tab.facts));
-        let move_tab = tab
-            .as_ref()
-            .filter(|tab| tab.facts.profile_kind.as_deref() == Some("ssh"))
-            .map(|tab| tab.tab_id.clone());
         div()
             .flex()
             .flex_col()
             .flex_1()
             .min_h_0()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .px(px(10.))
-                    .pt(px(8.))
-                    .child(
-                        div()
-                            .mr(px(6.))
-                            .child(icon("FolderOpenOutlined", 18., p.primary.main)),
-                    )
-                    .child(
-                        label("File browser")
-                            .size(subtitle2.size)
-                            .weight(subtitle2.weight)
-                            .line_height(subtitle2.line_height)
-                            .color(p.text.primary)
-                            .grow(),
-                    )
-                    .child(
-                        IconButton::new("docked-move", "VerticalSplitOutlined")
-                            .icon_size(17.)
-                            .tooltip("Move beside the terminal")
-                            .on_click(cx.listener(move |_, _, _, cx| {
-                                cx.emit(DockedEvent::MoveToPane {
-                                    tab_id: move_tab.clone(),
-                                })
-                            })),
-                    ),
-            )
+            .child(panel_header(theme, "File browser", None, Vec::new()))
             .child(
                 div()
                     .flex()
@@ -342,14 +376,15 @@ impl DockedFileBrowser {
 
 impl Render for DockedFileBrowser {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = *cx.theme();
+        // The panel is drawn on the sidebar's sheet.
+        let theme = cx.theme().sheet();
         let root = div().flex().flex_col().flex_1().min_h_0().h_full();
         if self.held.is_none() {
             return root;
         }
         match &self.panel {
             Some((_, panel, _)) => root.child(panel.clone()),
-            None => root.child(self.render_unavailable(&theme, cx)),
+            None => root.child(self.render_unavailable(&theme)),
         }
     }
 }

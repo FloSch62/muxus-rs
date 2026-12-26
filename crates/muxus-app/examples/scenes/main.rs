@@ -13,10 +13,12 @@
 //! feature, the binary lists them.
 
 mod command_buttons;
+mod editor;
 mod forwarding;
 mod history;
 mod host_dialogs;
 mod host_editor;
+mod host_monitor;
 mod import;
 mod installed_fixture;
 mod launcher;
@@ -35,10 +37,12 @@ mod workspaces;
 /// The features, by the name the first argument gives.
 const FEATURES: &[(&str, fn())] = &[
     ("command_buttons", command_buttons::main),
+    ("editor", editor::main),
     ("forwarding", forwarding::main),
     ("history", history::main),
     ("host_dialogs", host_dialogs::main),
     ("host_editor", host_editor::main),
+    ("host_monitor", host_monitor::main),
     ("import", import::main),
     ("installed_fixture", installed_fixture::main),
     ("launcher", launcher::main),

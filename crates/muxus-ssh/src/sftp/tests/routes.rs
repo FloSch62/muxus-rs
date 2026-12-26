@@ -110,10 +110,8 @@ async fn stages_a_new_destination_before_renaming_it_into_place() {
     .unwrap();
 
     assert!(response.ok);
-    assert_eq!(
-        response.mtime_ms,
-        Some(local_mtime_ms(&fx.local("/remote/report.txt")))
-    );
+    // Only who replaces a file goes on comparing its time.
+    assert_eq!(response.mtime_ms, None);
     let opens = opens(&fx);
     assert_eq!(opens.len(), 1);
     let (temp, flags, mode) = &opens[0];
@@ -460,7 +458,8 @@ async fn holds_its_connection_lease_until_the_stream_or_the_reader_closes() {
         .await
         .unwrap();
     assert_eq!(read.len(), content.len());
-    assert_eq!(fx.sftp_leases(), 0);
+    // The file is closed without the reader waiting for it; the lease goes with that.
+    assert!(eventually(|| fx.sftp_leases() == 0).await);
     drop(download);
     assert_eq!(fx.sftp_leases(), 0);
 }
@@ -636,21 +635,27 @@ async fn refuses_files_the_editor_cannot_show() {
     );
     assert_eq!(
         read("/srv/huge.log").await.unwrap_err(),
-        Problem::new(
+        Problem::with_code(
             413,
-            "files larger than 8 MiB cannot be opened in the editor"
+            "files larger than 8 MiB cannot be opened in the editor",
+            "EDITOR_FILE_TOO_LARGE"
         )
     );
     assert_eq!(
         read("/srv/blob.bin").await.unwrap_err(),
-        Problem::new(
+        Problem::with_code(
             415,
-            "this appears to be a binary file and cannot be opened as text"
+            "this appears to be a binary file and cannot be opened as text",
+            "EDITOR_BINARY_FILE"
         )
     );
     assert_eq!(
         read("/srv/latin1.txt").await.unwrap_err(),
-        Problem::new(415, "the remote editor currently supports UTF-8 text files")
+        Problem::with_code(
+            415,
+            "the remote editor currently supports UTF-8 text files",
+            "EDITOR_NOT_UTF8"
+        )
     );
 }
 

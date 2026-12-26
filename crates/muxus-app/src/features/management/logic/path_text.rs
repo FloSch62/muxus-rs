@@ -13,7 +13,7 @@ pub enum PathTone {
     Disabled,
     /// The element names, in the surrounding text color.
     Name,
-    /// Key values: `secondary.main` at weight 550.
+    /// Key values: the secondary accent as text (`statusTextColor`) at weight 550.
     KeyValue,
 }
 
