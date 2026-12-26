@@ -793,6 +793,8 @@ impl AppShell {
                     cwd,
                     cols: u32::from(size.cols),
                     rows: u32::from(size.rows),
+                    logging: None,
+                    unattended: None,
                 };
                 debug_assert_eq!(connect_size(&connect).cols, size.cols.max(1));
                 connect
@@ -1129,6 +1131,11 @@ impl AppShell {
                 true
             }
             TerminalServerMessage::TransferReady => false,
+            // What a kept terminal (Rex, tmux) reports; nothing here opens one yet.
+            TerminalServerMessage::KeptSession { .. }
+            | TerminalServerMessage::TerminalSize { .. }
+            | TerminalServerMessage::TerminalCwd { .. }
+            | TerminalServerMessage::RexOpen { .. } => false,
             TerminalServerMessage::Status { message, transient } => {
                 let (ready, suspect) = self
                     .terminals
@@ -1345,6 +1352,7 @@ impl AppShell {
                 code,
                 message,
                 reason,
+                ..
             } => {
                 if let Some(session) = self
                     .terminals
