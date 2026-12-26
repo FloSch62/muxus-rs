@@ -25,6 +25,10 @@ wry = { version = "0.58", optional = true, default-features = false, features = 
 # Without tao's D-Bus and X11 extras: GTK draws the window on X11 and Wayland alike.
 tao = { version = "0.38", optional = true, default-features = false, features = ["rwh_06"] }
 
+[target.'cfg(unix)'.dependencies]
+# Asks a browser Muxus started to end, as Node's `child.kill()` does.
+rustix = { version = "1", features = ["process"] }
+
 [target.'cfg(target_os = "linux")'.dependencies]
 # The same versions wry builds on: the window's certificate prompt and its
 # keyboard shortcuts talk to WebKitGTK directly.

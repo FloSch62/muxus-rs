@@ -15,6 +15,7 @@
 //! The window itself needs the `webview` feature. Without it [`AVAILABLE`] is false and the
 //! app opens pages the way the browser build of Muxus does (and draws topologies itself).
 
+pub mod browser;
 mod manager;
 pub mod protocol;
 pub mod request;
