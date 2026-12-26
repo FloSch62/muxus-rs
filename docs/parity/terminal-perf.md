@@ -374,3 +374,47 @@ both (`set_xterm_resize`, `set_codepoint_widths`). Two changes stayed local and 
 
 The emulator's tests and `cargo xtask ci` pass. Throughput was not compared run for run: the
 machine was loaded (load average 4–10) when `throughput --runs 3` ran.
+
+## Engine 0.98.0
+
+`muxus-term` moved from 0.84.1 to 0.98.0, the newest release that builds with Rust 1.100.0
+(0.99.0 and later ask for 1.100.1). Nothing in `muxus-term` had to change: the API the emulator
+uses is as it was. Most of the fourteen releases in between work on the engine's multiplexer,
+streaming server and Python bindings, which Muxus does not build. What a tab can show:
+
+- **DECSEL and DECSED** (`CSI ? Ps K`, `CSI ? Ps J`) leave cells protected with DECSCA alone,
+  as xterm.js does; 0.84.1 ran them as plain EL and ED (engine 0.93.0). Test
+  `selective_erase_keeps_protected_cells` (`tests/engine_write.rs`).
+- **kitty graphics:** a chunked transmission survives a command sent between its chunks, and
+  chunks of two images sent in turns no longer merge into one (0.92.0, 0.93.0).
+- XTVERSION (`CSI > q`) answers with the engine's version, so `par-term(0.98.0)`.
+- The engine's cell-border protocol (0.93.0, a draft) is off unless the embedder turns it on;
+  Muxus does not.
+
+Checked beyond the tests (371 + 6 in `muxus-term`, 29 in the view): the
+emulator's state after 86 short streams fed whole and byte by byte (pending wraps, DECSC/DECRC,
+the alternate screens, scroll regions, margins, tabs, REP, erases, wide and combining
+characters, SGR forms, reports, kitty keyboard, OSC 8, kitty/Sixel/iTerm2 images, resizes in
+every direction) and after a tenth of each benchmark stream with two resizes: every cell with
+its style and wrap flag, the cursor, modes, replies, events and image placements are the same
+on 0.84.1 and 0.98.0 but for the two differences above (selective erase, the XTVERSION text).
+
+Instructions of one feed alone (`perf stat -e instructions:u`, a run with three feeds minus a
+run with one, halved; release builds of `throughput`):
+
+| Stream | Engine 0.84.1 → 0.98.0 | Emulator 0.84.1 → 0.98.0 |
+|---|---|---|
+| `seq` | 5.02 → 5.07 G (+0.9%) | 5.04 → 5.08 G (+0.9%) |
+| `log` | 5.52 → 5.48 G (−0.7%) | 5.54 → 5.50 G (−0.7%) |
+| `ansi-log` | 6.85 → 6.84 G (−0.2%) | 8.66 → 8.64 G (−0.1%) |
+| `ls` | 2.57 → 2.56 G (−0.4%) | 2.79 → 2.78 G (−0.3%) |
+| `htop` | 1.78 → 1.75 G (−1.5%) | 2.64 → 2.61 G (−0.9%) |
+| `vim` | 2.19 → 2.18 G (−0.5%) | 2.80 → 2.80 G (−0.3%) |
+
+Every stream is within 1.5% of 0.84.1. Wall times were taken too, on a machine busy with other
+builds (load 11–15), and scatter more than the engines differ. `throughput <stream> --resize`
+(three runs a stream): a filled emulator holds 0.4–0.5 MB more whatever the stream (plain log
+45.9 → 46.3–46.4 MB, colored log 57.5 → 58.0–58.1 MB, `ls -la` 28.4–28.5 → 28.9–29.2 MB, `seq`
+5.0–5.2 → 5.5–5.7 MB); the settled resize to 150 columns and back costs the same (plain log
+1.1–1.2 / 0.5–0.6 ms → 0.8–1.4 / 0.3–0.7 ms, colored log 7.0–9.8 / 8.0–10.1 ms → 6.5–8.3 /
+9.4–12.9 ms).
