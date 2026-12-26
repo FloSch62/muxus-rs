@@ -8,7 +8,7 @@ use std::rc::Rc;
 
 use muxus_app::features::sftp::editor::registry::{
     ClosingContext, HostQuestions, confirm_discard_all_remote_editors,
-    confirm_discard_remote_editors, has_unsaved_files,
+    confirm_discard_remote_editors, has_unsaved_files, unsaved_files,
 };
 use muxus_app::state::session_actions::{
     CLOSE_PANE_TITLE, DontAskAgain, Question, close_tabs_title, ending_live_sessions,
@@ -134,7 +134,13 @@ impl AppShell {
         cx: &mut Context<Self>,
         then: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
     ) {
-        let Some(context) = self.closing_context(cx) else {
+        // Nothing unsaved is nothing to ask: what follows happens in the same turn.
+        let key = window.window_handle().window_id().as_u64();
+        let unsaved = unsaved_files(Some(key))
+            .iter()
+            .any(|file| tab_ids.contains(&file.tab_id));
+        let context = self.closing_context(cx).filter(|_| unsaved);
+        let Some(context) = context else {
             then(self, window, cx);
             return;
         };
