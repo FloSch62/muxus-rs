@@ -11,6 +11,7 @@
 //! The routes are `Backend` methods in [`routes`].
 
 pub mod git_script;
+pub mod routes;
 #[cfg(test)]
 mod tests;
 
