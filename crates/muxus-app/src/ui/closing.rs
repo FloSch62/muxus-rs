@@ -4,11 +4,16 @@
 //! `client/src/session-actions.ts`. What is asked is the model's
 //! ([`muxus_app::state::session_actions`]); here it is put on screen and its answer carried out.
 
-use muxus_app::features::sftp::editor::registry::confirm_discard_remote_editors;
+use std::rc::Rc;
+
+use muxus_app::features::sftp::editor::registry::{
+    ClosingContext, HostQuestions, confirm_discard_remote_editors,
+};
 use muxus_app::state::session_actions::{
     CLOSE_PANE_TITLE, DontAskAgain, Question, close_tabs_title, ending_live_sessions,
     force_reconnect_all_question, force_reconnect_question, pane_close_targets,
 };
+use muxus_app::state::tab_titles::tab_title;
 use muxus_app::state::tabs::is_remote_session_tab;
 use muxus_ui::gpui_kit::{AppContext, Context, Entity, Window};
 
@@ -28,32 +33,52 @@ impl AppShell {
         )
     }
 
-    /// `confirmDiscardRemoteEditors`: one question covers every unsaved file in `tab_ids`.
-    /// True when it was put on screen; `then` is what its yes goes on with.
-    fn ask_about_unsaved_files(
+    /// What the questions about unsaved files need of this window (`state/dialogs.ts`, the
+    /// tab store): where they are asked, what a tab is called, how one comes to the front.
+    /// `None` before the window has its question host.
+    pub fn closing_context(&self, cx: &mut Context<Self>) -> Option<ClosingContext> {
+        let host = self.features.dialog_host.clone()?;
+        let (titles, activate) = (cx.weak_entity(), cx.weak_entity());
+        let (titles_cx, activate_cx) = (cx.to_async(), cx.to_async());
+        Some(ClosingContext {
+            questions: HostQuestions::new(host, cx.to_async()),
+            tab_title: Rc::new(move |tab_id| {
+                titles
+                    .read_with(&titles_cx, |shell, _| {
+                        shell.tabs.tab(tab_id).map(|tab| tab_title(tab).to_owned())
+                    })
+                    .ok()
+                    .flatten()
+            }),
+            activate_tab: Rc::new(move |tab_id| {
+                let _ = activate.update(&mut activate_cx.clone(), |shell, cx| {
+                    shell.tabs.activate(tab_id);
+                    shell.tabs_changed(cx);
+                });
+            }),
+        })
+    }
+
+    /// `confirmDiscardRemoteEditors`: the unsaved files in `tab_ids` are asked about (one
+    /// question covers them all; a single file is offered to be saved), and `then` goes on
+    /// once none stands in the way. A window without its question host has no editors.
+    pub(crate) fn after_unsaved_files(
         &mut self,
-        tab_ids: &[String],
-        then: ConfirmAction,
+        tab_ids: Vec<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> bool {
-        let ids: Vec<&str> = tab_ids.iter().map(String::as_str).collect();
-        let Some(options) = confirm_discard_remote_editors(&ids) else {
-            return false;
+        then: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        let Some(context) = self.closing_context(cx) else {
+            then(self, window, cx);
+            return;
         };
-        self.open_confirm(
-            ConfirmRequest {
-                title: options.title,
-                description: options.description,
-                confirm_label: options.confirm_label,
-                destructive: options.destructive,
-                checkbox: None,
-                action: then,
-            },
-            window,
-            cx,
-        );
-        true
+        cx.spawn_in(window, async move |this, cx| {
+            if confirm_discard_remote_editors(tab_ids, context).await {
+                let _ = this.update_in(cx, |this, window, cx| then(this, window, cx));
+            }
+        })
+        .detach();
     }
 
     /// `requestCloseTabs`: close tabs, asking first when any of them still has unsaved files
@@ -71,10 +96,9 @@ impl AppShell {
         if targets.is_empty() {
             return;
         }
-        let then = ConfirmAction::DiscardAndCloseTabs(targets.clone());
-        if !self.ask_about_unsaved_files(&targets, then, window, cx) {
-            self.close_tabs_after_editors(targets, window, cx);
-        }
+        self.after_unsaved_files(targets.clone(), window, cx, move |this, window, cx| {
+            this.close_tabs_after_editors(targets, window, cx)
+        });
     }
 
     /// The second half of `requestCloseTabs`, once no unsaved file stands in the way.
@@ -102,10 +126,10 @@ impl AppShell {
         let Some(targets) = pane_close_targets(&self.tabs, pane_id) else {
             return;
         };
-        let then = ConfirmAction::DiscardAndClosePane(pane_id.to_owned());
-        if !self.ask_about_unsaved_files(&targets, then, window, cx) {
-            self.close_pane_after_editors(pane_id, window, cx);
-        }
+        let pane_id = pane_id.to_owned();
+        self.after_unsaved_files(targets, window, cx, move |this, window, cx| {
+            this.close_pane_after_editors(&pane_id, window, cx)
+        });
     }
 
     /// The second half of `requestClosePane`.
@@ -168,10 +192,9 @@ impl AppShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let then = ConfirmAction::DiscardAndForceReconnect(tab_id.clone());
-        if !self.ask_about_unsaved_files(std::slice::from_ref(&tab_id), then, window, cx) {
-            self.force_reconnect_now(&tab_id, cx);
-        }
+        self.after_unsaved_files(vec![tab_id.clone()], window, cx, move |this, _, cx| {
+            this.force_reconnect_now(&tab_id, cx)
+        });
     }
 
     fn force_reconnect_now(&mut self, tab_id: &str, cx: &mut Context<Self>) {
@@ -202,10 +225,9 @@ impl AppShell {
             .filter(|tab| is_remote_session_tab(tab))
             .map(|tab| tab.id.clone())
             .collect();
-        let then = ConfirmAction::DiscardAndForceReconnectAll;
-        if !self.ask_about_unsaved_files(&remote, then, window, cx) {
-            self.force_reconnect_all_now(cx);
-        }
+        self.after_unsaved_files(remote, window, cx, |this, _, cx| {
+            this.force_reconnect_all_now(cx)
+        });
     }
 
     fn force_reconnect_all_now(&mut self, cx: &mut Context<Self>) {
@@ -281,23 +303,15 @@ impl AppShell {
                 self.dont_ask_again(preference, cx);
             }
             match request.action {
-                ConfirmAction::DiscardAndCloseTabs(ids) => {
-                    self.close_tabs_after_editors(ids, window, cx)
-                }
-                ConfirmAction::DiscardAndClosePane(pane) => {
-                    self.close_pane_after_editors(&pane, window, cx)
-                }
                 ConfirmAction::CloseTabs(ids) => self.close_tabs_now(&ids, cx),
                 ConfirmAction::ClosePane(pane) => self.close_pane_now(&pane, cx),
                 ConfirmAction::DeleteHosts(keys) => self.delete_hosts_now(&keys, cx),
                 ConfirmAction::ForceReconnect(id) => {
                     self.force_reconnect_after_question(id, window, cx)
                 }
-                ConfirmAction::DiscardAndForceReconnect(id) => self.force_reconnect_now(&id, cx),
                 ConfirmAction::ForceReconnectAll => {
                     self.force_reconnect_all_after_question(window, cx)
                 }
-                ConfirmAction::DiscardAndForceReconnectAll => self.force_reconnect_all_now(cx),
                 ConfirmAction::DeleteFolder { key, path, label } => {
                     self.delete_folder_now(&key, &path, &label, cx)
                 }

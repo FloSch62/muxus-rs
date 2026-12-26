@@ -33,6 +33,7 @@ pub fn label(text: impl Into<SharedString>) -> Label {
         truncate: true,
         grow: false,
         tabular: false,
+        italic: false,
         nudge: 0.,
         strut: None,
         middle: None,
@@ -57,6 +58,7 @@ pub struct Label {
     truncate: bool,
     grow: bool,
     tabular: bool,
+    italic: bool,
     nudge: f32,
     strut: Option<f32>,
     /// The byte where the end of the name starts, kept when the line is cut.
@@ -159,6 +161,12 @@ impl Label {
         self
     }
 
+    /// `font-style: italic`: the slanted face of the family, where it has one.
+    pub fn italic(mut self) -> Self {
+        self.italic = true;
+        self
+    }
+
     /// `font-variant-numeric: tabular-nums`.
     pub fn tabular_nums(mut self) -> Self {
         self.tabular = true;
@@ -217,7 +225,11 @@ impl Label {
             features: FontFeatures(Arc::new(features)),
             fallbacks: None,
             weight: FontWeight(self.weight),
-            style: FontStyle::Normal,
+            style: if self.italic {
+                FontStyle::Italic
+            } else {
+                FontStyle::Normal
+            },
         }
     }
 

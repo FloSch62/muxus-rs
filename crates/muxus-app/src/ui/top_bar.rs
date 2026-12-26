@@ -613,7 +613,7 @@ impl AppShell {
                 confirm_label,
             } => {
                 let request = AskRequest::confirm(title, description, confirm_label);
-                self.ask_then_open(request, workspace.id.clone(), false, window, cx);
+                self.ask_then_open(request, workspace.id.clone(), window, cx);
             }
         }
     }
@@ -621,31 +621,17 @@ impl AppShell {
     /// `openWorkspaceHere`: put the workspace in the place of what this window shows,
     /// once files with unsaved changes are given up (`confirmDiscardRemoteEditors`).
     pub fn open_workspace_here(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
-        let tabs: Vec<&str> = self.tabs.tabs.iter().map(|tab| tab.id.as_str()).collect();
-        let unsaved =
-            muxus_app::features::sftp::editor::registry::confirm_discard_remote_editors(&tabs);
-        match unsaved {
-            Some(options) => {
-                let request = AskRequest {
-                    title: options.title,
-                    description: options.description,
-                    confirm_label: options.confirm_label,
-                    destructive: options.destructive,
-                    prompt: None,
-                };
-                self.ask_then_open(request, id, true, window, cx);
-            }
-            None => self.open_workspace_now(&id, cx),
-        }
+        let tabs: Vec<String> = self.tabs.tabs.iter().map(|tab| tab.id.clone()).collect();
+        self.after_unsaved_files(tabs, window, cx, move |this, _, cx| {
+            this.open_workspace_now(&id, cx)
+        });
     }
 
-    /// Ask `request`; a yes opens workspace `id` here. `discarding`: the question was
-    /// the one about unsaved files, so nothing more is asked.
+    /// Ask `request`; a yes goes on to open workspace `id` here.
     fn ask_then_open(
         &mut self,
         request: AskRequest,
         id: String,
-        discarding: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -660,15 +646,11 @@ impl AppShell {
                 if *answer != AskAnswer::Confirmed {
                     return;
                 }
-                if discarding {
-                    this.open_workspace_now(&id, cx);
-                } else {
-                    // The next question, if there is one, opens once this one has gone.
-                    let id = id.clone();
-                    cx.defer_in(window, move |this, window, cx| {
-                        this.open_workspace_here(id, window, cx);
-                    });
-                }
+                // The next question, if there is one, opens once this one has gone.
+                let id = id.clone();
+                cx.defer_in(window, move |this, window, cx| {
+                    this.open_workspace_here(id, window, cx);
+                });
             },
         );
     }

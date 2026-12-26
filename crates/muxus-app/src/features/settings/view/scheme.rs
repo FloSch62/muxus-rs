@@ -86,6 +86,17 @@ fn css(color: &str) -> muxus_ui::gpui_kit::Hsla {
 /// `SchemeLabel`: a 60×28 swatch of six ANSI colors on the scheme's
 /// background, the name, and optionally Light/Dark at the end.
 pub fn scheme_label(theme: &Theme, scheme: &TerminalScheme, show_mode: bool) -> Div {
+    scheme_label_named(theme, scheme, scheme.name.clone(), show_mode)
+}
+
+/// [`scheme_label`] under another name (`label`): "Match Linen" beside the scheme
+/// that the Linen theme brings.
+pub fn scheme_label_named(
+    theme: &Theme,
+    scheme: &TerminalScheme,
+    name: impl Into<muxus_ui::gpui_kit::SharedString>,
+    show_mode: bool,
+) -> Div {
     let p = &theme.palette;
     let colors = &scheme.theme;
     // 60×28 inside its 1px border.
@@ -122,7 +133,7 @@ pub fn scheme_label(theme: &Theme, scheme: &TerminalScheme, show_mode: bool) -> 
         .min_w_0()
         .child(swatch)
         .child(
-            label(scheme.name.clone())
+            label(name)
                 .size(BODY2)
                 .weight(500.)
                 .line_height(snap(BODY2 * 1.43))

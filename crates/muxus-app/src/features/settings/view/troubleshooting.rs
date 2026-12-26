@@ -1,17 +1,16 @@
-//! `DebugSection` of `SettingsDialog.tsx`: verbose logging and the
-//! application log (view and export).
+//! `components/TroubleshootingSettings.tsx`: the Troubleshooting group of About, with
+//! verbose logging and the application log (view and export).
 
-use muxus_ui::gpui_kit::{AnyElement, Context, IntoElement, Window};
-use muxus_ui::theme::{ActiveTheme, Status};
+use muxus_ui::gpui_kit::{AnyElement, Context, Window};
+use muxus_ui::theme::{Status, Theme};
 use muxus_ui::widgets::Button;
 
-use super::kit::{group, page, row, secondary_text};
+use super::kit::{group, row, secondary_text};
 use super::window::SettingsWindow;
 
 impl SettingsWindow {
-    pub fn debug(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let theme = *cx.theme();
-        let prefs = self.prefs(cx).clone();
+    pub fn troubleshooting_group(&mut self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let debug_mode = self.prefs(cx).debug_mode;
         let view_logs = Button::new("settings-view-logs", "View logs")
             .outlined()
             .start_icon("ArticleOutlined")
@@ -27,39 +26,34 @@ impl SettingsWindow {
             .outlined()
             .start_icon("DownloadOutlined")
             .on_click(cx.listener(|this, _, window, cx| this.export_logs(window, cx)));
-        page(
-            &theme,
-            "Debug",
-            Some(secondary_text(
-                &theme,
+        group("Troubleshooting")
+            .description(secondary_text(
+                theme,
                 "Muxus keeps its own log in memory on this machine. It never leaves it unless you export it, for example to attach to a bug report.",
-            )),
-            vec![group("")
-                .row(self.switch_row(
-                    &theme,
-                    "settings-debug-mode",
-                    "Capture verbose diagnostic logs",
-                    Some("Records connection-level detail: every dial, authentication step, SSH agent wait and the raw error behind a failure. Warnings and errors are always captured, even while this is off."),
-                    prefs.debug_mode,
-                    |p, value| p.debug_mode = value,
-                ))
-                .row(
-                    row(&theme, "Application log")
-                        .description_text(
-                            &theme,
-                            "App startup and every connection attempt since launch. If Muxus fails to start at all, logs/main.log in the app data directory still has its startup.",
-                        )
-                        .control(view_logs)
-                        .control(export_logs)
-                        .render(),
-                )
-                .render(&theme)],
-        )
-        .into_any_element()
+            ))
+            .row(self.switch_row(
+                theme,
+                "settings-debug-mode",
+                "Capture verbose diagnostic logs",
+                Some("Records connection-level detail: every dial, authentication step, SSH agent wait and the raw error behind a failure. Warnings and errors are always captured, even while this is off."),
+                debug_mode,
+                |p, value| p.debug_mode = value,
+            ))
+            .row(
+                row(theme, "Application log")
+                    .description_text(
+                        theme,
+                        "App startup and every connection attempt since launch. If Muxus fails to start at all, logs/main.log in the app data directory still has its startup.",
+                    )
+                    .control(view_logs)
+                    .control(export_logs)
+                    .render(),
+            )
+            .render(theme)
     }
 
     /// `exportLogs`: the in-memory log as a text file the user saves.
-    fn export_logs(&mut self, _window: &mut Window, cx: &mut muxus_ui::gpui_kit::Context<Self>) {
+    fn export_logs(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         let backend = self.backend.clone();
         self.fetch(
             cx,

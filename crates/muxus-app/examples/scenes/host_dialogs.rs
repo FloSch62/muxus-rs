@@ -9,7 +9,7 @@
 //! - `MUXUS_THEME=light|dark` (default light)
 //! - `MUXUS_DIALOG_SCENE`: `launch` (Production), `organize` (db-primary),
 //!   `folder` (edit Lab), `folder-new`, `move` (two hosts), `bulk`
-//!   (the Production hosts), `tunnel` (new), `tunnel-edit` (Postgres via bastion),
+//!   (the Production hosts), `bulk-discard` (the question its Cancel asks), `tunnel` (new), `tunnel-edit` (Postgres via bastion),
 //!   `shared-link` (follow a list), `shared-link-edit`, `shared-link-error`,
 //!   `share-folder` (Production), `stop-following`
 //! - `MUXUS_WINDOW=fullscreen` fills the monitor
@@ -195,13 +195,18 @@ pub fn main() {
                             folder_prefs(),
                         )
                         .into(),
-                        "bulk" => open_bulk_edit(
-                            window,
-                            cx,
-                            backend.clone(),
-                            production.iter().map(|a| format!("ssh:{a}")).collect(),
-                        )
-                        .into(),
+                        "bulk" | "bulk-discard" => {
+                            let dialog = open_bulk_edit(
+                                window,
+                                cx,
+                                backend.clone(),
+                                production.iter().map(|a| format!("ssh:{a}")).collect(),
+                            );
+                            if scene == "bulk-discard" {
+                                dialog.update(cx, |dialog, cx| dialog.ask_discard(cx));
+                            }
+                            dialog.into()
+                        }
                         "tunnel" => open_tunnel_editor(
                             window,
                             cx,

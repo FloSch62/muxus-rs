@@ -26,16 +26,10 @@ pub enum ConfirmAction {
     CloseTabs(Vec<String>),
     /// Close this pane: ending its live sessions was confirmed.
     ClosePane(String),
-    /// Losing unsaved files was confirmed; the live sessions are asked about next.
-    DiscardAndCloseTabs(Vec<String>),
-    DiscardAndClosePane(String),
     /// Replace every remote connection.
     ForceReconnectAll,
     /// Replace one tab's connection.
     ForceReconnect(String),
-    /// Replace connections after unsaved files were confirmed lost.
-    DiscardAndForceReconnectAll,
-    DiscardAndForceReconnect(String),
     /// Delete these hosts (by key).
     DeleteHosts(Vec<String>),
     DeleteFolder {
