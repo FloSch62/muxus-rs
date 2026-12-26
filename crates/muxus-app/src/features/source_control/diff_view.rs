@@ -6,7 +6,7 @@
 //! versions from the repository on the host it is on, says why one cannot be shown as text,
 //! and puts a [`DiffView`] under the comparison's own heading.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::rc::Rc;
 
@@ -1032,14 +1032,24 @@ pub enum GitDiffEvent {
     Close,
 }
 
-/// The layout last picked in a comparison's heading: every comparison open follows it
-/// (`inlineDiff` of the editor workspace).
-#[derive(Clone, Copy, Default)]
+/// The layout last picked in a comparison's heading, for each session's editor: its other
+/// comparisons follow it (`inlineDiff` of the editor workspace).
+#[derive(Clone, Default)]
 struct DiffLayout {
-    inline: bool,
+    /// By the tab the editor belongs to; side by side where nothing was picked.
+    inline: HashMap<String, bool>,
 }
 
 impl Global for DiffLayout {}
+
+impl DiffLayout {
+    fn of(editor: &str, cx: &App) -> bool {
+        cx.try_global::<Self>()
+            .and_then(|layout| layout.inline.get(editor))
+            .copied()
+            .unwrap_or(false)
+    }
+}
 
 /// One side as read.
 type SideReading = Result<SourceControlFileResponse, String>;
@@ -1109,6 +1119,8 @@ pub struct GitDiffTab {
     /// The repository's files as they were when the sides were read.
     generation: u64,
     inline: bool,
+    /// The tab whose editor the comparison is a tab of; empty outside an editor.
+    editor: String,
     view: Option<Entity<DiffView>>,
     /// The keyboard is the comparison's while its tab is in front.
     focus: FocusHandle,
@@ -1131,7 +1143,7 @@ impl GitDiffTab {
             }
         });
         let layout = cx.observe_global::<DiffLayout>(|this, cx| {
-            let inline = cx.global::<DiffLayout>().inline;
+            let inline = DiffLayout::of(&this.editor, cx);
             this.set_inline(inline, cx);
         });
         let mut this = Self {
@@ -1140,9 +1152,8 @@ impl GitDiffTab {
             sides: [None, None],
             reading: 0,
             generation,
-            inline: cx
-                .try_global::<DiffLayout>()
-                .is_some_and(|layout| layout.inline),
+            inline: DiffLayout::of("", cx),
+            editor: String::new(),
             view: None,
             focus: cx.focus_handle(),
             _subscriptions: [subscription, layout],
@@ -1150,6 +1161,14 @@ impl GitDiffTab {
         };
         this.read(true, cx);
         this
+    }
+
+    /// The comparison is a tab of the editor of the session `tab_id`: it is laid out as that
+    /// editor's comparisons are.
+    pub fn in_editor(mut self, tab_id: &str, cx: &App) -> Self {
+        self.editor = tab_id.to_owned();
+        self.inline = DiffLayout::of(&self.editor, cx);
+        self
     }
 
     pub fn tab(&self) -> &DiffTab {
@@ -1409,11 +1428,13 @@ impl GitDiffTab {
         cx.emit(GitDiffEvent::Close);
     }
 
-    /// The layout picked in the heading: every open comparison takes it, and the ones
-    /// opened after it.
+    /// The layout picked in the heading: the editor's other comparisons take it, and the
+    /// ones it opens after it.
     pub fn pick_layout(&mut self, inline: bool, cx: &mut Context<Self>) {
         self.set_inline(inline, cx);
-        cx.set_global(DiffLayout { inline });
+        let mut layout = cx.try_global::<DiffLayout>().cloned().unwrap_or_default();
+        layout.inline.insert(self.editor.clone(), inline);
+        cx.set_global(layout);
     }
 }
 
@@ -1529,7 +1550,7 @@ impl ForeignTabKind for Comparisons {
         });
         let backend = self.backend.clone();
         let view = cx.new(|cx| {
-            let mut view = GitDiffTab::new(tab, backend, cx);
+            let mut view = GitDiffTab::new(tab, backend, cx).in_editor(&request.tab_id, cx);
             view.refresh_when_in_front(window, cx);
             view
         });
@@ -1594,11 +1615,11 @@ mod guide_tests {
     #[test]
     fn web_addresses_are_found_in_a_line() {
         let line = "      UPSTREAM: http://cache-01:6379";
-        assert_eq!(links(line), [16..line.len()]);
+        assert_eq!(links(line), vec![16..line.len()]);
         let line = "see (https://example.org/a_(b)), then \"file:///etc/hosts\".";
         let found: Vec<&str> = links(line).into_iter().map(|range| &line[range]).collect();
         assert_eq!(found, ["https://example.org/a_(b)", "file:///etc/hosts"]);
-        assert_eq!(links("Read https://example.org/docs."), [5..29]);
+        assert_eq!(links("Read https://example.org/docs."), vec![5..29]);
         assert!(links("http:// and https://").is_empty());
         assert!(links("no address here").is_empty());
     }

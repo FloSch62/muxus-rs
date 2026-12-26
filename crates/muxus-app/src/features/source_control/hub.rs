@@ -28,7 +28,7 @@ use super::model::{
     scope_enabled, session_scope, source_control_count,
 };
 use crate::features::launcher::kit::{show_error_toast, show_toast};
-use crate::model::{SavedHostProfile, SshHostEntry};
+use crate::model::{HostMetadata, SavedHostProfile, SshHostEntry};
 
 /// A reading this old is read again when a view comes to show it (`staleTime`).
 const STALE_AFTER: Duration = Duration::from_secs(2);
@@ -178,6 +178,12 @@ pub struct CommitReading {
     pub data: Option<SourceControlCommitResponse>,
     pub error: Option<String>,
     pub pending: bool,
+}
+
+/// A sidebar host as the backend wrote it.
+enum HostWritten {
+    Ssh(String, Box<HostMetadata>),
+    Profile(Box<SavedHostProfile>),
 }
 
 struct Viewer {
@@ -849,15 +855,12 @@ impl SourceControlHub {
                 reading.fetch = None;
             }
         }
-        match status {
-            Some(status) => {
-                let reading = self.readings.entry(StatusKey::of(scope)).or_default();
-                reading.data = Some(status);
-                reading.error = None;
-                reading.updated = Some(Instant::now());
-                reading.stale = false;
-            }
-            None => {}
+        if let Some(status) = status {
+            let reading = self.readings.entry(StatusKey::of(scope)).or_default();
+            reading.data = Some(status);
+            reading.error = None;
+            reading.updated = Some(Instant::now());
+            reading.stale = false;
         }
         // Other folders of the host that a view shows now are read again at once.
         let watched: Vec<SourceControlScope> = self
@@ -961,15 +964,15 @@ impl SourceControlHub {
                 SourceControlHostRecord::Ssh { alias } => backend
                     .patch_ssh_host_metadata(alias, patch)
                     .await
-                    .map(|_| ()),
+                    .map(|metadata| HostWritten::Ssh(alias.clone(), Box::new(metadata))),
                 SourceControlHostRecord::Profile { id } => backend
                     .patch_saved_host_metadata(id, patch)
                     .await
-                    .map(|_| ()),
+                    .map(|profile| HostWritten::Profile(Box::new(profile))),
             };
             let _ = this.update(cx, |this, cx| match result {
-                Ok(()) => {
-                    this.host_choice_written(&record, value);
+                Ok(written) => {
+                    this.host_written(written);
                     this.reconcile(false, cx);
                     cx.emit(SourceControlEvent::HostsChanged);
                     cx.notify();
@@ -980,25 +983,22 @@ impl SourceControlHub {
         .detach();
     }
 
-    /// The hub's own copy of the hosts says the same at once, before the window reads them
-    /// again.
-    fn host_choice_written(&mut self, record: &SourceControlHostRecord, value: Option<bool>) {
-        match record {
-            SourceControlHostRecord::Ssh { alias } => {
-                for host in &mut self.ssh_hosts {
-                    if host.alias == *alias {
-                        match &mut host.metadata {
-                            Some(metadata) => metadata.source_control = value,
-                            None => {}
-                        }
-                    }
+    /// The hub's own copy of the hosts says what was written at once, before the window
+    /// reads them again.
+    fn host_written(&mut self, written: HostWritten) {
+        match written {
+            HostWritten::Ssh(alias, metadata) => {
+                if let Some(host) = self.ssh_hosts.iter_mut().find(|host| host.alias == alias) {
+                    host.metadata = Some(*metadata);
                 }
             }
-            SourceControlHostRecord::Profile { id } => {
-                for host in &mut self.saved_profiles {
-                    if host.id == *id {
-                        host.metadata.source_control = value;
-                    }
+            HostWritten::Profile(profile) => {
+                if let Some(host) = self
+                    .saved_profiles
+                    .iter_mut()
+                    .find(|host| host.id == profile.id)
+                {
+                    *host = *profile;
                 }
             }
         }

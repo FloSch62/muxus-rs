@@ -19,12 +19,12 @@ use muxus_app::features::sftp::editor::workspace::{
 use muxus_app::features::source_control;
 use muxus_app::features::source_control::activity::repository_key;
 use muxus_app::features::source_control::diff_view::{
-    DiffMode, GitDiffEvent, GitDiffState, git_diff_tab,
+    DiffMode, GitDiffEvent, GitDiffState, GitDiffTab, git_diff_tab,
 };
 use muxus_app::features::source_control::hub::{HubInput, SourceControlEvent, SourceControlHub};
 use muxus_app::features::source_control::menus::{Command, CommitOptions};
 use muxus_app::features::source_control::model::{
-    DiffTab, ScopeTab, SourceControlScope, diff_tab_path, working_diff,
+    DiffTab, ScopeTab, SourceControlScope, diff_tab_path, parse_diff_tab_path, working_diff,
 };
 use muxus_app::features::source_control::panel::{SourceControlPanel, source_control_panel};
 use muxus_app::model::local_profile;
@@ -465,6 +465,16 @@ fn a_comparison_reads_both_versions_of_a_change(cx: &mut TestAppContext) {
         .update(|cx| git_diff_tab(&world.comparison(&change), world.backend.clone(), cx))
         .unwrap();
     assert!(later.read_with(cx, |tab, _| tab.inline()));
+    // Another session's editor keeps its own.
+    let elsewhere = cx.update(|cx| {
+        let tab = parse_diff_tab_path(&world.comparison(&change)).unwrap();
+        let backend = world.backend.clone();
+        cx.new(|cx| GitDiffTab::new(tab, backend, cx).in_editor("tab-2", cx))
+    });
+    assert!(!elsewhere.read_with(cx, |tab, _| tab.inline()));
+    tab.update(cx, |tab, cx| tab.pick_layout(false, cx));
+    cx.run_until_parked();
+    assert!(!other.read_with(cx, |tab, _| tab.inline()));
 
     // What the heading's buttons ask of the editor.
     let events = Rc::new(RefCell::new(Vec::new()));
@@ -565,7 +575,7 @@ fn the_editor_shows_a_comparison_as_one_of_its_tabs(cx: &mut TestAppContext) {
             (editor.paths().to_vec(), editor.front_text(cx))
         })
         .unwrap();
-    assert_eq!(paths, [path.clone()]);
+    assert_eq!(paths, std::slice::from_ref(&path));
     assert_eq!(text, None);
     assert!(events.borrow().is_empty());
 
