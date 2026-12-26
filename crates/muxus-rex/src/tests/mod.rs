@@ -5,6 +5,7 @@
 #![cfg(unix)]
 
 mod rex_protocol;
+mod rex_terminal;
 
 use std::time::{Duration, Instant};
 
