@@ -1670,6 +1670,10 @@ mod tests {
         node.as_split().expect("a split")
     }
 
+    // tests/unit/client/workspace-layout.test.ts
+
+    // describe: pane tree operations
+
     #[test]
     fn flattens_nested_splits_into_stable_absolute_pane_rectangles() {
         let flat = flatten_pane_layout(&root());
@@ -1696,7 +1700,14 @@ mod tests {
 
     #[test]
     fn updates_one_leaf_and_clamps_divider_ratios() {
-        let activated = set_active_tab(&root(), "pane-top", Some("tab-c".into()));
+        let root = root();
+        assert_eq!(update_split_ratio(&root, "split-right", 0.5), root);
+        let activated = update_pane(&root, "pane-top", |pane| {
+            PaneNode::Pane(PaneLeaf {
+                active_tab_id: Some("tab-c".into()),
+                ..pane.clone()
+            })
+        });
         let resized = update_split_ratio(&activated, "split-right", 0.99);
         let right = split_of(&split_of(&resized).children[1]);
         assert_eq!(right.ratio, 0.9);
@@ -1730,6 +1741,8 @@ mod tests {
             vec!["tab-a", "tab-b"]
         );
     }
+
+    // describe: directional pane navigation
 
     #[test]
     fn follows_what_the_eye_sees_rather_than_the_tree_shape() {
@@ -1835,6 +1848,8 @@ mod tests {
         assert_eq!(split.children[1].id(), "split-right");
         assert_eq!(split_of(&split.children[1]).ratio, 0.5);
     }
+
+    // describe: workspace serialization
 
     fn tab(id: &str, pane_id: &str, title: &str, profile: SessionProfile) -> PersistableTab {
         PersistableTab {
@@ -2021,11 +2036,11 @@ mod tests {
         assert_eq!(tabs, vec![("tab-a", true), ("tab-b", true)]);
     }
 
-    /// The TypeScript test strips a retired `term` override at the restore
-    /// boundary. The profile model has no such field, so restoring hands back
-    /// exactly the profiles that were saved.
+    /// The profile model has no `term` field: the override a workspace written before TERM
+    /// became fixed still carries is gone once its layout is read, which is the restore
+    /// boundary here.
     #[test]
-    fn restores_profiles_unchanged() {
+    fn strips_retired_term_overrides_from_restored_profiles() {
         let layout = serialize_workspace(
             &pane("pane", Some("ssh-tab")),
             &[
@@ -2045,15 +2060,26 @@ mod tests {
             "pane",
             None,
         );
+        // The overrides, as the Electron app stored them.
+        let mut stored = serde_json::to_value(&layout).unwrap();
+        stored["root"]["tabs"][0]["profile"]["term"] = "xterm-kitty".into();
+        stored["root"]["tabs"][1]["profile"]["term"] = "screen-256color".into();
+        let layout: WorkspaceLayout = serde_json::from_value(stored.clone()).unwrap();
+
         let restored = restore_workspace(&layout, RestoreWorkspaceOptions::default()).unwrap();
-        let profiles: Vec<_> = restored.tabs.iter().map(profile_of).collect();
+        let profiles: Vec<_> = restored
+            .tabs
+            .iter()
+            .map(|tab| serde_json::to_value(profile_of(tab)).unwrap())
+            .collect();
         assert_eq!(
             profiles,
             vec![
-                Some(crate::model::ssh_profile("router")),
-                Some(crate::model::ssh_profile("screen-host"))
+                serde_json::json!({ "kind": "ssh", "target": "router" }),
+                serde_json::json!({ "kind": "ssh", "target": "screen-host" }),
             ]
         );
+        assert!(stored["root"]["tabs"][0]["profile"].get("term").is_some());
     }
 
     #[test]
@@ -2267,6 +2293,8 @@ mod tests {
             r#"{"tabIds":["tab-a"],"share":1}"#
         );
     }
+
+    // describe: where a dropped tab lands
 
     #[test]
     fn takes_the_side_the_pointer_is_nearest_to_in_the_proportions_of_the_box() {

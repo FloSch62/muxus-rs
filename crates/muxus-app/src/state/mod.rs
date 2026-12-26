@@ -18,3 +18,6 @@ pub mod tabs;
 pub mod ui;
 pub mod workspace_layout;
 pub mod workspace_snapshot;
+
+#[cfg(test)]
+mod tests;

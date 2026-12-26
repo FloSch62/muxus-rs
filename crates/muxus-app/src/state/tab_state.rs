@@ -608,3 +608,20 @@ impl Patch {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timestamped_ids_are_unique_and_prefixed() {
+        let ids = IdGen::timestamped();
+        let first = ids.next("tab");
+        let second = ids.next("tab");
+        assert!(first.starts_with("tab-") && first.ends_with("-1"));
+        assert_ne!(first, second);
+        assert_eq!(to_base36(0), "0");
+        assert_eq!(to_base36(35), "z");
+        assert_eq!(to_base36(36), "10");
+    }
+}
