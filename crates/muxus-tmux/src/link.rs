@@ -362,6 +362,17 @@ impl TmuxLink {
         rows: u32,
     ) -> Result<TmuxTerminal, TmuxError> {
         let link = &self.inner;
+        // A pane made a moment ago: tmux tells its clients of a new window after it has
+        // answered the command that made it, and a host that answers quickly is back before
+        // the client has read of it. The session is read rather than the pane refused.
+        // (The TypeScript refuses it; there the answer takes longer than the news.)
+        let unheard = {
+            let state = link.lock();
+            !state.ended && !state.known.contains(pane)
+        };
+        if unheard {
+            link.sync(false).await?;
+        }
         let terminal = link.with(|state| {
             if state.ended {
                 return Err(TmuxError::new(
