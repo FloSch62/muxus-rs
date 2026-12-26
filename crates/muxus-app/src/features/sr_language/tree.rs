@@ -42,7 +42,7 @@ fn attribute(node: &SrInventoryNode, key: &str) -> Option<String> {
 }
 
 /// What hovering a node tells: its title, its attributes by name, its admin state.
-pub fn tooltip(node: &SrInventoryNode) -> String {
+pub fn describe(node: &SrInventoryNode) -> String {
     let mut lines = vec![attribute(node, "title").unwrap_or_else(|| node.label.clone())];
     for (key, label) in ATTRIBUTE_LABELS {
         if let Some(value) = attribute(node, key) {
@@ -103,7 +103,7 @@ pub fn rows(nodes: &[SrInventoryNode], collapsed: &HashSet<String>) -> Vec<Row> 
                 line: node.line,
                 has_children: !children.is_empty(),
                 expanded,
-                tooltip: tooltip(node),
+                tooltip: describe(node),
             });
             if expanded {
                 walk(children, Some(&path), depth + 1, collapsed, out);
@@ -147,14 +147,14 @@ mod tests {
     fn a_tooltip_names_what_is_known_of_a_node() {
         let nodes = inventory();
         let card = &nodes[0].children.as_ref().unwrap()[0];
-        assert_eq!(tooltip(card), "Card 1\nType: iom-1");
+        assert_eq!(describe(card), "Card 1\nType: iom-1");
         let port = &card.children.as_ref().unwrap()[0];
         assert_eq!(
-            tooltip(port),
+            describe(port),
             "Port 1/1/c1\nDescription: uplink\nMTU: 9000\nAdmin state: enabled"
         );
         let service = &nodes[1].children.as_ref().unwrap()[0];
-        assert_eq!(tooltip(service), "vprn 10\nAdmin state: disabled");
+        assert_eq!(describe(service), "vprn 10\nAdmin state: disabled");
     }
 
     #[test]
