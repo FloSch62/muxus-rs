@@ -80,7 +80,7 @@ cargo run -p muxus-app --example scenes -- workloads
 | Panel dials a host without a terminal, prompts through the window, lets go on close | environments.ts `environmentSource`, EnvironmentsPanel.tsx | done | prompts reuse the window's auth/host key dialogs |
 | Session profiles (container, pod, logs, consoles, SSH through the host, VNC through the host, lab nodes) | client/src/environment-sessions.ts | done | `sessions.rs`; tests ported |
 | Add to hosts (enter draft, jump draft, local terminal profile) | client/src/environment-hosts.ts | done | `hosts.rs`; tests ported; the host editor opens with `NewHost::draft` |
-| Quick launcher entries, names are not SSH targets | environment-launcher.ts, QuickLauncherDialog.tsx | done | tests ported; logo as the row icon. The action is "Open workloads" in 0.18 (`quick-launcher-results.ts`); the launcher's catalog still says "Show containers & VMs" |
+| Quick launcher entries, "Open workloads", names are not SSH targets | environment-launcher.ts, quick-launcher-results.ts, QuickLauncherDialog.tsx | done | tests ported; logo as the row icon |
 | Panel: title row "Workloads" (tab-strip height), the grouping menu, read again, fill the window and shrink back (Esc too) | EnvironmentsPanel.tsx, layout/PanelHeader | done | the title row is the panel's own until the shell has one for every sidebar panel; as a tool pane it draws none and hands `header_actions()` to the pane's heading |
 | One view for the sidebar and for a tool pane of one host | EnvironmentsPanel.tsx (`fixedHostKey`), tool-pane | done | `PanelPlacement::{Column, Sidebar, Pane}`; mounting is the shell's |
 | Group **By host** or **By tool**, remembered (`workloadGrouping`) | WorkloadNavigation.tsx `GroupingMenu`, EnvironmentsPanel.tsx | done | a host opened from the sidebar stays the picked one when the view goes to the tools |
@@ -106,7 +106,7 @@ cargo run -p muxus-app --example scenes -- workloads
 | Logos in the tools' own colors (dark containerlab variant) | environment-icons.tsx, logos/*.svg | done | `assets/icons/env-*.svg`, copied by `hack/extract_icons.mjs`, rasterized per size and scale |
 | Sidebar mark (overlapped logos, counts in tooltip, toggles the panel) on hosts and the local terminal row | EnvironmentBadges.tsx, HostRow.tsx, SessionSidebar.tsx | done | |
 | Options button takes no width until the row is hovered | HostRow.tsx (`693ee67`) | done | |
-| Host menu "Workloads" (greyed for a system OpenSSH host on Windows, or without a connected terminal that can run commands) | sidebar/HostContextMenu.tsx | partial | the item works and still reads "Containers & VMs" in `ui/sidebar_menus.rs`, as does the heading in the host editor's Advanced section; both take `ENVIRONMENTS_PANEL_LABEL` with the hosts and host editor of 0.18. | the window's hosts with such a terminal reach the sidebar with its marks (`SidebarMarks::live`) |
+| Host menu "Workloads" (greyed for a system OpenSSH host on Windows, or without a connected terminal that can run commands) | sidebar/HostContextMenu.tsx | done | `ENVIRONMENTS_PANEL_LABEL`; | the window's hosts with such a terminal reach the sidebar with its marks (`SidebarMarks::live`) |
 | Top bar control | layout/TopBar.tsx | done | tooltip "Workloads"; 0.17 moved it to the sidebar's rail, which is the shell's |
 | Panel beside the sidebar, hidden in focus mode | layout/AppShell.tsx | done | since 0.17 one of the sidebar's panels and a tool pane; the shell mounts `workloads_view` |
 | Tab icons of environment sessions | components/host-kind-icon.ts `environmentTabIcon` | done | |
