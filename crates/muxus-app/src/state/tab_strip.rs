@@ -526,7 +526,7 @@ pub fn session_host_icon(
         (None, SessionProfile::Ssh(ssh)) if ssh.use_config != Some(false) => hosts
             .iter()
             // The last host that names the alias has the say, as a map filled in order has.
-            .filter(|host| host.aliases.iter().any(|alias| *alias == ssh.target))
+            .filter(|host| host.aliases.contains(&ssh.target))
             .filter_map(|host| host.metadata.as_ref()?.icon.clone())
             .next_back(),
         _ => None,
