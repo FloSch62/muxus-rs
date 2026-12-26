@@ -25,6 +25,7 @@ pub mod paste_pacing;
 pub mod paste_prompt;
 pub mod platform;
 pub mod protocol;
+pub mod rex;
 pub mod session_log_file;
 pub mod session_transcript;
 pub mod shell_integration;
