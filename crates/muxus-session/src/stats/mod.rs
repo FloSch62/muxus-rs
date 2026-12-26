@@ -2,6 +2,7 @@
 //!
 //! - this module is `host-stats.ts`: the script, its parser and one reading;
 //! - [`reader`] is `host-stats-reader.ts`: who may be asked, and readers sharing a run;
+//! - [`monitor`] is `host-monitor.ts` with `ws/host-monitor-socket.ts`: the monitor's loop;
 //! - [`view`] is the client's `host-stats.ts`: rates and how values are written.
 //!
 //! A host is read by running one fixed POSIX sh script: over an exec channel on the
@@ -12,6 +13,7 @@
 //! from /proc; macOS and the BSDs fall back to sysctl, vm_stat, route and
 //! netstat for what they have.
 
+pub mod monitor;
 pub mod reader;
 pub mod view;
 

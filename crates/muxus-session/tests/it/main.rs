@@ -13,6 +13,7 @@ mod connection_diagnostics;
 mod development_seed;
 mod environments;
 mod flood_throughput;
+mod host_monitor;
 mod host_stats;
 mod host_stats_reader;
 mod log_buffer;
