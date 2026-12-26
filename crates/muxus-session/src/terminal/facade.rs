@@ -376,7 +376,7 @@ impl Facade {
     }
 
     fn finish(&self, reason: Option<String>) {
-        let listeners = {
+        let (current, listeners) = {
             let mut state = self.state();
             if state.closed {
                 return;
@@ -388,15 +388,20 @@ impl Facade {
             }
             state.transfer_buffer.clear();
             state.buffered_bytes = 0;
-            if let Some(current) = state.current.take() {
-                let _ = current.events.try_send(SessionEvent::Closed { reason });
-            }
             state.listener = None;
-            std::mem::take(&mut state.close_listeners)
+            (
+                state.current.take(),
+                std::mem::take(&mut state.close_listeners),
+            )
         };
         self.input.close();
         if let Some(registry) = self.registry.upgrade() {
             registry.remove(&self.terminal_id);
+        }
+        // The window hears of the end once the session is off the list of live terminals: one
+        // that asks for them on `Closed` must not find this one still there.
+        if let Some(current) = current {
+            let _ = current.events.try_send(SessionEvent::Closed { reason });
         }
         for listener in listeners {
             listener();
