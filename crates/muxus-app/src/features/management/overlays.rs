@@ -1413,6 +1413,8 @@ fn diff_cell(
     let dark = theme.mode.is_dark();
     let line = super::editor::CODE_LINE;
     let colors = diff_colors(dark);
+    // The diff editor is in the window's theme too: its line numbers are that theme's.
+    let line_number = muxus_ui::syntax::MonacoColors::for_theme(theme.app).line_number;
     let row_tint = if added {
         colors.inserted_line
     } else {
@@ -1430,7 +1432,7 @@ fn diff_cell(
             .pr(px(10.))
             .flex()
             .justify_end()
-            .text_color(colors.line_number)
+            .text_color(line_number)
             .child(number.map(|number| number.to_string()).unwrap_or_default())
     };
     let cell = div()
