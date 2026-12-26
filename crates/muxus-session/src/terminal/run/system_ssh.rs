@@ -169,6 +169,7 @@ impl Session {
             sftp_available: Some(session.sftp_available),
             system_open_ssh: Some(true),
             summary: None,
+            kept: None,
         });
         tokio::spawn(pump);
         tracing::info!(target = %profile.target, conn_id = %session.id, "system openssh session started");

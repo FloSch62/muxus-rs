@@ -424,6 +424,11 @@ pub struct KeptActionResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::environments::{
+        EnvironmentTarget, environment_argv, environment_title, is_kept_target,
+        is_valid_environment_target,
+    };
+    use crate::protocol::{TerminalClientMessage, TerminalProfile, TerminalServerMessage};
     use crate::validate::parse_value;
     use serde_json::json;
 
@@ -528,6 +533,145 @@ mod tests {
             })
             .unwrap(),
             json!({ "action": "end-session", "session": "session:1" })
+        );
+    }
+
+    const SESSION: &str = "session:01a25722-cfb3-7ca1-9fc8-365903e81072";
+    const BLOCK: &str = "block:01a25722-cfb4-736a-afb7-d802d1ed0e19";
+
+    fn profile(kind: &str, environment: &serde_json::Value) -> bool {
+        let mut value = json!({ "kind": kind, "environment": environment });
+        if kind == "ssh" {
+            value["target"] = json!("build-01");
+        }
+        parse_value::<TerminalProfile>(value).is_ok()
+    }
+
+    #[test]
+    fn rex_targets_name_a_terminal_by_its_ids_a_session_by_its_name_the_hosts_first_session_or_one_of_its_own()
+     {
+        for target in [
+            json!({ "kind": "rex" }),
+            json!({ "kind": "rex", "name": "deploys" }),
+            json!({ "kind": "rex", "startNew": true }),
+            json!({ "kind": "rex", "session": SESSION }),
+            json!({ "kind": "rex", "session": SESSION, "block": BLOCK, "name": "deploys eu-1" }),
+        ] {
+            let parsed: EnvironmentTarget = serde_json::from_value(target.clone()).unwrap();
+            assert!(is_valid_environment_target(&parsed), "{target}");
+            assert!(is_kept_target(Some(&parsed)), "{target}");
+            assert_eq!(serde_json::to_value(&parsed).unwrap(), target);
+            assert!(profile("ssh", &target), "{target}");
+            assert!(profile("local", &target), "{target}");
+        }
+    }
+
+    #[test]
+    fn rex_targets_are_refused_when_they_could_not_be_an_id_or_a_one_line_name() {
+        for environment in [
+            json!({ "kind": "rex", "block": BLOCK }),
+            json!({ "kind": "rex", "session": "not an id" }),
+            json!({ "kind": "rex", "session": "session:../../etc" }),
+            json!({ "kind": "rex", "session": SESSION, "block": "block:a b" }),
+            json!({ "kind": "rex", "session": format!("session:{}", "a".repeat(200)) }),
+            json!({ "kind": "rex", "name": "two\nlines" }),
+            json!({ "kind": "rex", "name": "" }),
+            json!({ "kind": "rex", "name": "x".repeat(200) }),
+            json!({ "kind": "rex", "startNew": "yes" }),
+        ] {
+            assert!(!profile("ssh", &environment), "{environment}");
+        }
+    }
+
+    #[test]
+    fn rex_targets_are_no_command_they_have_a_title_but_nothing_to_run() {
+        let named = EnvironmentTarget::Rex(KeptTerminal {
+            session: Some(SESSION.into()),
+            name: Some("deploys".into()),
+            ..Default::default()
+        });
+        assert_eq!(environment_title(&named), "deploys");
+        assert_eq!(
+            environment_title(&EnvironmentTarget::Rex(KeptTerminal::default())),
+            "Rex"
+        );
+        assert!(
+            environment_argv(&EnvironmentTarget::Rex(KeptTerminal {
+                name: Some("deploys".into()),
+                ..Default::default()
+            }))
+            .is_err()
+        );
+        assert!(!is_kept_target(None));
+    }
+
+    #[test]
+    fn terminal_colors_message_carries_hex_colors_and_palette_entries() {
+        let parsed = parse_value::<TerminalClientMessage>(json!({
+            "op": "colors",
+            "foreground": "#d6deeb",
+            "background": "#011627",
+            "palette": [{ "index": 0, "color": "#000000" }, { "index": 255, "color": "#FFFFFF" }],
+        }))
+        .unwrap();
+        let TerminalClientMessage::Colors(colors) = &parsed else {
+            panic!("{parsed:?}");
+        };
+        assert_eq!(colors.background.as_deref(), Some("#011627"));
+        assert_eq!(colors.palette.as_ref().unwrap()[1].index, 255);
+        assert!(parse_value::<TerminalClientMessage>(json!({ "op": "colors" })).is_ok());
+    }
+
+    #[test]
+    fn terminal_colors_message_refuses_anything_that_is_not_a_plain_color() {
+        for message in [
+            json!({ "op": "colors", "background": "red" }),
+            json!({ "op": "colors", "background": "#fff" }),
+            json!({ "op": "colors", "foreground": "#11223344" }),
+            json!({ "op": "colors", "cursor": "#112233\u{1b}]0;x" }),
+            json!({ "op": "colors", "palette": [{ "index": 256, "color": "#000000" }] }),
+            json!({ "op": "colors", "palette": [{ "index": 1, "color": "1=#000000" }] }),
+        ] {
+            assert!(
+                parse_value::<TerminalClientMessage>(message.clone()).is_err(),
+                "{message}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_messages_of_a_kept_terminal_have_the_shared_shape() {
+        let ready = json!({
+            "op": "ready",
+            "connId": "local-1",
+            "kept": { "session": SESSION, "block": BLOCK, "name": "deploys" },
+        });
+        let parsed: TerminalServerMessage = serde_json::from_value(ready.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&parsed).unwrap(), ready);
+        for message in [
+            json!({ "op": "kept-session" }),
+            json!({ "op": "kept-session", "name": "deploys" }),
+            json!({ "op": "rex-open", "id": "7", "url": "https://example.com/" }),
+        ] {
+            let parsed: TerminalServerMessage = serde_json::from_value(message.clone()).unwrap();
+            assert_eq!(serde_json::to_value(&parsed).unwrap(), message);
+        }
+        let result = |value: serde_json::Value| parse_value::<TerminalClientMessage>(value);
+        assert_eq!(
+            result(json!({ "op": "rex-open-result", "id": "7", "ok": true })).unwrap(),
+            TerminalClientMessage::RexOpenResult {
+                id: "7".into(),
+                ok: true,
+                message: None
+            }
+        );
+        assert!(result(json!({ "op": "rex-open-result", "id": "", "ok": true })).is_err());
+        assert!(
+            result(json!({ "op": "rex-open-result", "id": "x".repeat(65), "ok": true })).is_err()
+        );
+        assert!(
+            result(json!({ "op": "rex-open-result", "id": "7", "ok": false, "message": "m".repeat(501) }))
+                .is_err()
         );
     }
 }

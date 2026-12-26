@@ -1183,6 +1183,83 @@ pub enum TerminalClientMessage {
     SendBreak,
     /// Stop the host's login sequence; the session itself stays open.
     CancelLoginSequence,
+    /// The colors this window draws the terminal in. Only a terminal kept by a server that
+    /// answers programs' questions itself (Rex) has a use for them: a program asking for
+    /// the background color is told this window's.
+    Colors(TerminalColors),
+    /// How a `rex-open` request went: the link was opened or put before the person, or it
+    /// was not, and `message` tells the program that asked why.
+    RexOpenResult {
+        id: String,
+        ok: bool,
+        message: Option<String>,
+    },
+}
+
+/// A color as `#rrggbb` (`terminalHexColorSchema`).
+pub const TERMINAL_HEX_COLOR_PATTERN: &str = "/^#[0-9a-fA-F]{6}$/";
+
+fn is_terminal_hex_color(value: &str) -> bool {
+    value.len() == 7
+        && value.starts_with('#')
+        && value.bytes().skip(1).all(|b| b.is_ascii_hexdigit())
+}
+
+/// A palette entry that differs from a terminal's built-in one; the ANSI colors are 0 to 15.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TerminalPaletteColor {
+    pub index: u8,
+    pub color: String,
+}
+
+/// The colors a window draws a terminal in, as far as a host can be told them, each as
+/// `#rrggbb`.
+#[skip_serializing_none]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct TerminalColors {
+    pub foreground: Option<String>,
+    pub background: Option<String>,
+    pub cursor: Option<String>,
+    pub palette: Option<Vec<TerminalPaletteColor>>,
+}
+
+impl Validate for TerminalColors {
+    fn validate_at(&mut self, path: &str) -> Result<(), ValidationError> {
+        let color = |at: &str, value: &str| {
+            validate::pattern(
+                at,
+                value,
+                is_terminal_hex_color(value),
+                TERMINAL_HEX_COLOR_PATTERN,
+            )
+        };
+        for (key, value) in [
+            ("foreground", &self.foreground),
+            ("background", &self.background),
+            ("cursor", &self.cursor),
+        ] {
+            if let Some(value) = value {
+                color(&join(path, key), value)?;
+            }
+        }
+        if let Some(palette) = &self.palette {
+            let at = join(path, "palette");
+            validate::items(&at, palette.len(), 0, 256)?;
+            for (index, entry) in palette.iter().enumerate() {
+                color(&join(&join(&at, &index.to_string()), "color"), &entry.color)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The terminal on a Rex server a session attached to (`ready.kept`).
+#[skip_serializing_none]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeptAttachment {
+    pub session: String,
+    pub block: String,
+    pub name: Option<String>,
 }
 
 /// An [`SshProfile`] in a field the schema types as `sshProfileSchema`: written
@@ -1316,6 +1393,11 @@ impl Validate for TerminalClientMessage {
                     0,
                     MAX_PASTE_CHAR_DELAY_MS,
                 )
+            }
+            TerminalClientMessage::Colors(colors) => colors.validate_at(path),
+            TerminalClientMessage::RexOpenResult { id, message, .. } => {
+                validate::string(&join(path, "id"), id, 1, 64)?;
+                validate::opt_string(&join(path, "message"), message, 0, 500)
             }
             TerminalClientMessage::PrepareTransfer
             | TerminalClientMessage::CancelTransfer
@@ -1460,6 +1542,8 @@ pub enum TerminalServerMessage {
         system_open_ssh: Option<bool>,
         /// SSH terminal sessions only.
         summary: Option<SshSessionSummary>,
+        /// The terminal on a Rex server the session attached to, which a reconnect returns to.
+        kept: Option<KeptAttachment>,
     },
     /// Current durable-log state, emitted at start and after every live change.
     #[serde(rename_all = "camelCase")]
@@ -1477,6 +1561,20 @@ pub enum TerminalServerMessage {
     BreakResult {
         ok: bool,
         message: Option<String>,
+    },
+    /// What a Rex server says of the session a tab is attached to, as it happens. With
+    /// `name` the session was renamed, by a person or by a program in it. Without,
+    /// something else the lists show of it changed, such as a window's name, a terminal's
+    /// title or what a program reports: worth reading again.
+    KeptSession {
+        name: Option<String>,
+    },
+    /// A program in the Rex terminal asked for a link to be opened on the computer the
+    /// person sits at: `rex open`, which a Rex terminal also sets as `$BROWSER`. The
+    /// program waits for `rex-open-result`.
+    RexOpen {
+        id: String,
+        url: String,
     },
     Exit {
         code: Option<i32>,

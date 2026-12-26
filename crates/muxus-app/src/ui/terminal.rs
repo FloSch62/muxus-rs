@@ -1343,6 +1343,10 @@ impl AppShell {
                 }
                 false
             }
+            // A kept terminal's news and the links its programs ask for are not shown yet.
+            TerminalServerMessage::KeptSession { .. } | TerminalServerMessage::RexOpen { .. } => {
+                false
+            }
             TerminalServerMessage::Exit {
                 code,
                 message,
