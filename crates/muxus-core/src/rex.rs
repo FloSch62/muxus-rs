@@ -13,126 +13,12 @@ use serde_with::skip_serializing_none;
 use crate::js;
 use crate::validate::{self, Validate, ValidationError, join};
 
-/// `REX_ID_PATTERN` as zod prints it.
-pub const REX_ID_PATTERN: &str = "/^[a-z][a-z0-9_]{0,31}:[A-Za-z0-9._-]{1,96}$/";
-/// `REX_LABEL_PATTERN` as zod prints it.
-pub const REX_LABEL_PATTERN: &str = "/^[^\\u0000-\\u001f\\u007f]{1,120}$/";
-
-/// The ids a Rex server gives its sessions, windows and terminals, such as `session:01a2…`.
-pub fn is_rex_id(value: &str) -> bool {
-    let Some((kind, id)) = value.split_once(':') else {
-        return false;
-    };
-    let kind = kind.as_bytes();
-    let id = id.as_bytes();
-    !kind.is_empty()
-        && kind.len() <= 32
-        && kind[0].is_ascii_lowercase()
-        && kind[1..]
-            .iter()
-            .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
-        && !id.is_empty()
-        && id.len() <= 96
-        && id
-            .iter()
-            .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-}
-
-/// Names of Rex sessions, windows and terminals: one printable line.
-pub fn is_rex_label(value: &str) -> bool {
-    let length = js::utf16_len(value);
-    (1..=120).contains(&length)
-        && value
-            .chars()
-            .all(|c| !matches!(c, '\u{0}'..='\u{1f}' | '\u{7f}'))
-}
-
-/// The servers that keep terminals running on a host, whether or not anything shows them.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum SessionServer {
-    Rex,
-    Tmux,
-}
-
-pub const SESSION_SERVERS: [SessionServer; 2] = [SessionServer::Rex, SessionServer::Tmux];
-
-impl SessionServer {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            SessionServer::Rex => "rex",
-            SessionServer::Tmux => "tmux",
-        }
-    }
-}
-
-/// A terminal a server on the host keeps running, which a tab attaches to in place of a
-/// shell started for it (`KeptTerminal`; the fields of a `rex` environment target).
-#[skip_serializing_none]
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct KeptTerminal {
-    /// The session's id on the server. Absent: the session named `name`, or without a name
-    /// the server's first session; either is started when there is none, and the server
-    /// with it.
-    pub session: Option<String>,
-    /// The terminal to attach to. Absent: the one the session last had in focus.
-    pub block: Option<String>,
-    /// The session's name: what a target without an id looks for, and what its tab is called.
-    pub name: Option<String>,
-    /// A target without an id starts a session of its own instead of looking for one: a new
-    /// terminal that the server keeps. It is named `name`, or as the server picks. The tab
-    /// drops this once it has attached, so that coming back returns to the session it made.
-    pub start_new: Option<bool>,
-}
-
-impl KeptTerminal {
-    /// Whether the ids and the name are ones a Rex server gives and takes
-    /// (the `rex` case of `isValidEnvironmentTarget`).
-    pub fn is_valid_rex(&self) -> bool {
-        self.session.as_deref().is_none_or(is_rex_id)
-            && self
-                .block
-                .as_deref()
-                .is_none_or(|block| self.session.is_some() && is_rex_id(block))
-            && self.name.as_deref().is_none_or(is_rex_label)
-    }
-
-    /// The `rex` member of `environmentTargetSchema`.
-    pub fn validate_rex_at(&self, path: &str) -> Result<(), ValidationError> {
-        if let Some(session) = &self.session {
-            validate::pattern(
-                &join(path, "session"),
-                session,
-                is_rex_id(session),
-                REX_ID_PATTERN,
-            )?;
-        }
-        if let Some(block) = &self.block {
-            validate::pattern(
-                &join(path, "block"),
-                block,
-                is_rex_id(block),
-                REX_ID_PATTERN,
-            )?;
-        }
-        if let Some(name) = &self.name {
-            validate::pattern(
-                &join(path, "name"),
-                name,
-                is_rex_label(name),
-                REX_LABEL_PATTERN,
-            )?;
-        }
-        if !self.is_valid_rex() {
-            return Err(ValidationError::new(
-                path,
-                "a terminal of a Rex session is named together with its session",
-            ));
-        }
-        Ok(())
-    }
-}
+// The ids, the names, the servers and a kept terminal are where the other shared types of
+// 0.18 have them; this module adds what only a Rex server's sessions need.
+pub use crate::environments::{
+    KeptTerminal, REX_ID_PATTERN, REX_LABEL_PATTERN, SESSION_SERVERS, SessionServer, is_rex_id,
+    is_rex_label,
+};
 
 /// What a program in a Rex terminal reports about itself, such as a build that is still running.
 #[skip_serializing_none]
@@ -453,18 +339,20 @@ mod tests {
 
     #[test]
     fn a_terminal_is_named_together_with_its_session() {
-        let target =
-            |value: serde_json::Value| serde_json::from_value::<KeptTerminal>(value).unwrap();
-        assert!(target(json!({})).is_valid_rex());
-        assert!(target(json!({ "name": "work", "startNew": true })).is_valid_rex());
-        assert!(target(json!({ "session": "session:1", "block": "block:2" })).is_valid_rex());
-        assert!(!target(json!({ "block": "block:2" })).is_valid_rex());
-        assert!(!target(json!({ "session": "1" })).is_valid_rex());
-        assert!(
-            target(json!({ "block": "block:2" }))
-                .validate_rex_at("environment")
-                .is_err()
-        );
+        let valid = |value: serde_json::Value| {
+            let kept = serde_json::from_value::<KeptTerminal>(value).unwrap();
+            is_valid_environment_target(&EnvironmentTarget::Rex(kept))
+        };
+        assert!(valid(json!({})));
+        assert!(valid(json!({ "name": "work", "startNew": true })));
+        assert!(valid(json!({ "session": "session:1", "block": "block:2" })));
+        assert!(!valid(json!({ "block": "block:2" })));
+        assert!(!valid(json!({ "session": "1" })));
+        let mut alone = EnvironmentTarget::Rex(KeptTerminal {
+            block: Some("block:2".into()),
+            ..Default::default()
+        });
+        assert!(alone.validate_at("environment").is_err());
     }
 
     #[test]

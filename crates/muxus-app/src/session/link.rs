@@ -207,6 +207,7 @@ impl TransportReader {
                 summary: None,
                 system_open_ssh: None,
                 kept: None,
+                wsl: None,
             })));
         }
         if self.closing {
