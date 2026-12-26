@@ -481,6 +481,8 @@ mod tests {
             user: "deploy".into(),
             metadata_alias: Some(target.into()),
             sftp_available: true,
+            profile_id: None,
+            use_config: None,
         }
     }
 

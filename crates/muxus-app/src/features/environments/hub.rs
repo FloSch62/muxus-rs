@@ -640,7 +640,10 @@ async fn dial(
     // A disabled keepalive is left out, so a stale value can never outvote it.
     profile.keepalive_interval_seconds =
         (keepalive_seconds > 0.).then(|| keepalive_seconds.round() as u32);
-    let handle = backend.open_session(TerminalClientMessage::Dial { profile });
+    let handle = backend.open_session(TerminalClientMessage::Dial {
+        profile,
+        quiet: None,
+    });
     let mut last_status = String::new();
     let failed = |last: &str, otherwise: &str| {
         if last.is_empty() {

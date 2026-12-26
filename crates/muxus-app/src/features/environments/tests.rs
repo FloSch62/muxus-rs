@@ -219,6 +219,8 @@ fn container(id: &str, name: &str, state: &str, lab: Option<&str>) -> ContainerI
             kind: "nokia_srlinux".into(),
             topology_file: None,
             owner: None,
+            internal: None,
+            root_container: None,
         }),
     }
 }
@@ -242,6 +244,7 @@ fn counts_what_runs_leaving_lab_nodes_to_their_lab() {
                 topology_file: None,
                 owner: None,
                 nodes: Vec::new(),
+                helpers: None,
             }],
         }),
         HostEnvironment::Kubernetes(KubernetesEnvironment {
@@ -367,6 +370,7 @@ fn opens_network_os_lab_nodes_with_ssh_and_linux_nodes_with_exec() {
             node("leaf1", "nokia_srlinux", "172.20.20.4"),
             node("client1", "linux", "172.20.20.7"),
         ],
+        helpers: None,
     };
     let local = EnvironmentHost::local();
     assert_eq!(
