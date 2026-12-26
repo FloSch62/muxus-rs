@@ -9,6 +9,7 @@ use muxus_store::prefs::PrefsState;
 use muxus_store::prefs::state::NewTerminalKind;
 use serde_json::{Value, json};
 
+use super::GREEN;
 use crate::features::environments::model::EnvironmentHost;
 use crate::features::rex::RexPrefs;
 use crate::features::rex::hosts::{Found, KeptFound, RexHosts};
@@ -262,11 +263,11 @@ fn keeps_the_hosts_name_and_color_on_the_tab() {
     let id = window.connect(
         in_rex(&rex).target_profile("build-01"),
         "Build box",
-        Some("#22c55e"),
+        Some(GREEN),
     );
     let tab = window.tabs.tab(&id).unwrap();
     assert_eq!(tab.title, "Build box");
-    assert_eq!(tab.color.as_deref(), Some("#22c55e"));
+    assert_eq!(tab.color.as_deref(), Some(GREEN));
     assert_eq!(window.profile_of(&id)["environment"], new_session());
 }
 

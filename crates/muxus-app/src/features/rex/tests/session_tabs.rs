@@ -7,6 +7,7 @@ use muxus_core::protocol::{SessionProfile, SshProfile};
 use muxus_core::rex::{KeptActionResponse, KeptMade, RexEnvironment, RexSession, SessionServer};
 use serde_json::{Value, json};
 
+use super::GREEN;
 use super::fixtures::{
     build, local, session, single, single_json, terminal, with, work, work_json,
 };
@@ -14,10 +15,12 @@ use crate::features::environments::model::EnvironmentHost;
 use crate::features::rex::hosts::{Found, KeptFound, RexHosts};
 use crate::features::rex::tabs::{
     KeptSource, NOT_CONNECTED, close_tabs, connect_in_rex, ended_rex_tab_ids, follow_rex_reading,
-    kept_cwd_question, kept_terminal_cwd, open_rex_session, open_rex_terminal, open_rex_window,
-    rex_layout_terminals, rex_profile, rex_session_tab_ids, rex_session_tabs, rex_sibling,
-    rex_sibling_made, rex_tab_ids, rex_tabs, shows_rex_terminal, tab_kept_source,
+    is_rex_tab, kept_cwd_question, kept_terminal_cwd, open_rex_session, open_rex_terminal,
+    open_rex_window, rex_layout_terminals, rex_profile, rex_session_tab_ids, rex_session_tabs,
+    rex_sibling, rex_sibling_made, rex_tab_ids, rex_tabs, shows_rex_terminal, tab_kept_source,
+    tab_server,
 };
+use crate::state::pane_actions::{is_kept_tab, shows_kept_terminal};
 use crate::state::session_actions::{duplicate_tab, split_active_pane};
 use crate::state::tab_titles::rename_patch;
 use crate::state::tabs::{IdGen, TabPatch, TabsState, TerminalTab};
@@ -122,7 +125,7 @@ fn attaches_a_tab_to_a_terminal_through_the_hosts_own_profile() {
     );
     let tab = tabs.tab(&id).unwrap();
     assert_eq!(tab.title, "work · notes.md · build-01");
-    assert_eq!(tab.color.as_deref(), Some("#22c55e"));
+    assert_eq!(tab.color.as_deref(), Some(GREEN));
     assert_eq!(
         serde_json::to_value(&tab.profile).unwrap(),
         json!({
@@ -825,6 +828,37 @@ fn knows_a_tab_that_shows_a_terminal_the_server_has_named() {
         Some(shell())
     )));
     assert!(!shows_rex_terminal(&TerminalTab::fresh("c", "", "c", None)));
+}
+
+/// The tab model has copies of two of these rules for its own use; they say the same.
+#[test]
+fn says_of_a_tab_what_the_tab_model_says_of_it() {
+    let mut tabs = store();
+    let mut every = vec![
+        attached(&mut tabs, &local(), None),
+        attached(&mut tabs, &build(), Some("conn-7")),
+        TerminalTab::fresh(
+            "a",
+            "",
+            "a",
+            Some(rex(&local(), kept(None, None, Some("work")))),
+        ),
+        TerminalTab::fresh("b", "", "b", Some(shell())),
+        TerminalTab::fresh("c", "", "c", None),
+    ];
+    let id = connect_in_rex(&mut tabs, &build(), SessionServer::Tmux);
+    every.push(tabs.tab(&id).unwrap().clone());
+    for tab in &every {
+        assert_eq!(is_rex_tab(tab), is_kept_tab(tab), "{}", tab.title);
+        assert_eq!(
+            shows_rex_terminal(tab),
+            shows_kept_terminal(tab),
+            "{}",
+            tab.title
+        );
+    }
+    assert_eq!(tab_server(&every[5]), Some(SessionServer::Tmux));
+    assert_eq!(tab_server(&every[3]), None);
 }
 
 #[test]

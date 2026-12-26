@@ -10,6 +10,8 @@ use muxus_store::prefs::state::{KeptTabCloseAction, NewTerminalKind, RexOpenLink
 
 pub mod hosts;
 pub mod info;
+pub mod open;
+pub mod replies;
 pub mod tabs;
 
 #[cfg(test)]

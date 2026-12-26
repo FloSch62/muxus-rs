@@ -3,6 +3,7 @@
 
 use std::sync::LazyLock;
 
+use muxus_core::js::js_trim;
 use muxus_core::rex::{
     RexEnvironment, RexProgramStatus, RexSession, RexTerminalInfo, RexWindow, SessionServer,
 };
@@ -62,7 +63,7 @@ static WHERE_TITLE: LazyLock<Regex> = LazyLock::new(|| {
 /// wrote at its prompt, or one nobody can say who set, does unless it only says where the
 /// shell is.
 pub fn rex_own_title(terminal: &RexTerminalInfo) -> Option<&str> {
-    let title = terminal.title.as_deref()?.trim();
+    let title = js_trim(terminal.title.as_deref()?);
     if title.is_empty() {
         return None;
     }
@@ -115,7 +116,7 @@ pub fn rex_terminal_name<'a>(
 }
 
 fn same_name(one: &str, other: &str) -> bool {
-    one.trim().to_lowercase() == other.trim().to_lowercase()
+    js_trim(one).to_lowercase() == js_trim(other).to_lowercase()
 }
 
 /// What a session's only terminal is called, where that says more than the session's own

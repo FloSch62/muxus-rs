@@ -6,6 +6,7 @@ use muxus_session::{Backend, BackendOptions};
 use serde_json::{Value, json};
 
 use super::fixtures::{build, local, with};
+use super::{BLUE, GREEN};
 use crate::features::environments::model::EnvironmentHost;
 use crate::features::rex::hosts::{
     Found, HOSTS_STORAGE_NAME, KeptFound, PlaceEdge, Rehydrated, RexHostRecord, RexHosts, RexLink,
@@ -105,7 +106,7 @@ fn are_kept_with_their_sessions_in_the_order_they_were_found() {
             "key": BUILD,
             "label": "build-01",
             "profile": build_profile(),
-            "color": "#22c55e",
+            "color": GREEN,
             "version": "1.0.2",
             "running": true,
             "sessions": [session_json("work")],
@@ -257,7 +258,7 @@ fn move_to_the_saved_host_when_a_typed_one_is_saved() {
         SshProfile::new("alice@devbox"),
     );
     let saved = EnvironmentHost {
-        color: Some("#3b82f6".into()),
+        color: Some(BLUE.into()),
         ..ssh("ssh:devbox", "devbox", SshProfile::new("devbox"))
     };
     let mut rex = RexHosts::default();
@@ -280,7 +281,7 @@ fn move_to_the_saved_host_when_a_typed_one_is_saved() {
             "key": "ssh:devbox",
             "label": "devbox",
             "profile": { "kind": "ssh", "target": "devbox" },
-            "color": "#3b82f6",
+            "color": BLUE,
             "version": "1.0.2",
             "running": true,
             "sessions": [session_json("debug")],
@@ -690,7 +691,7 @@ fn a_record_is_the_json_the_tmux_half_reads_and_writes() {
         "label": "build-01",
         "profile": build_profile(),
         "wsl": "Ubuntu",
-        "color": "#22c55e",
+        "color": GREEN,
         "systemOpenSsh": true,
         "version": "1.0.2",
         "running": true,

@@ -4,6 +4,7 @@ use muxus_core::protocol::SshProfile;
 use muxus_core::rex::{RexSession, RexTerminalInfo, RexWindow};
 use serde_json::{Value, json};
 
+use super::GREEN;
 use crate::features::environments::model::EnvironmentHost;
 
 pub fn local() -> EnvironmentHost {
@@ -18,7 +19,7 @@ pub fn build() -> EnvironmentHost {
             use_config: Some(true),
             ..SshProfile::new("build-01")
         }),
-        color: Some("#22c55e".into()),
+        color: Some(GREEN.into()),
         ..EnvironmentHost::default()
     }
 }

@@ -4,5 +4,11 @@
 mod fixtures;
 mod host_records;
 mod new_terminals;
+mod open;
+mod replies;
 mod session_tabs;
 mod sessions;
+
+/// The colors the hosts of the cases have.
+const GREEN: &str = "#22c55e";
+const BLUE: &str = "#3b82f6";
