@@ -21,6 +21,9 @@
 //! - `empty`: the demo sidebar, no tabs.
 //! - `rail-right`: web-01 after `status`, with the sidebar on the right.
 //! - `emptytab`: web-01 connected and a blank tab beside it.
+//! - `new-tab`: web-01 after `status` and `ll conf/`, and a "New tab" in front: the page
+//!   that asks what to open (`ui/new_tab.rs`).
+//! - `new-pane`: the same web-01 with a pane added to its right that still asks what to show.
 //! - `search`: web-01 after `tailaccess`, with Find open on "healthz" (`terminal-search`).
 //! - `graphics`: build-01 showing what the file `MUXUS_SCENE_FEED` names as its program's
 //!   output: a picture, for comparing where it lands with `kitty-graphics`.
@@ -208,6 +211,27 @@ pub fn open_scene(shell: &mut AppShell, scene: &str, cx: &mut Context<AppShell>)
             shell.tabs.open_empty();
             Vec::new()
         }
+        // The page of a tab that is still to be filled (`NewPane` of `EmptyPane.tsx`), as
+        // "New tab" opens it beside a session.
+        "new-tab" => {
+            reference_window(shell);
+            open_demo_host(shell, "web-01", cx);
+            vec![
+                Step::Run("status", 900),
+                Step::Run("ll conf/", 900),
+                Step::Do(open_new_tab),
+            ]
+        }
+        // The same page in a pane added beside the session: its host's own cards first.
+        "new-pane" => {
+            reference_window(shell);
+            open_demo_host(shell, "web-01", cx);
+            vec![
+                Step::Run("status", 900),
+                Step::Run("ll conf/", 900),
+                Step::Do(add_pane_to_the_right),
+            ]
+        }
         "panes" => {
             reference_window(shell);
             open_demo_host(shell, "web-01", cx);
@@ -314,6 +338,12 @@ fn show_tab_groups(shell: &mut AppShell, cx: &mut Context<AppShell>) {
     shell.tabs_changed(cx);
 }
 
+/// "New tab": a tab in front that asks what to open.
+fn open_new_tab(shell: &mut AppShell, cx: &mut Context<AppShell>) {
+    pane_actions::choose_pane(&mut shell.tabs, None, PaneDirection::Right);
+    shell.tabs_changed(cx);
+}
+
 /// "Add pane to the right" of the tab in focus: a pane beside it that asks what to show.
 fn add_pane_to_the_right(shell: &mut AppShell, cx: &mut Context<AppShell>) {
     let source = shell.tabs.active_id.clone();
@@ -395,15 +425,15 @@ fn focus_the_last_tab(shell: &mut AppShell, cx: &mut Context<AppShell>) {
     shell.tabs_changed(cx);
 }
 
-/// A right click on the tab in focus. In the picture its menu opens with the corner at
-/// 422, 95 of the 1140 × 700 window.
+/// A right click on the middle of the tab in focus. The menu opens at the pointer, 3px under
+/// the tab (`openMenu` of `TabStrip.tsx`): at 421, 94 of the 1140 × 700 window.
 fn open_tab_menu(shell: &mut AppShell, cx: &mut Context<AppShell>) {
     let Some(tab_id) = shell.tabs.active_id.clone() else {
         return;
     };
     shell.menu = Some(ShellMenu::Tab {
         tab_id,
-        position: point(px(422.), px(95.)),
+        position: point(px(421.), px(94.)),
     });
     cx.notify();
 }
