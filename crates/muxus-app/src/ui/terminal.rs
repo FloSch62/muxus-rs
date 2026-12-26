@@ -1270,6 +1270,11 @@ impl AppShell {
                 true
             }
             TerminalServerMessage::TransferReady => false,
+            // What a kept terminal (Rex, tmux) reports; nothing here opens one yet.
+            TerminalServerMessage::KeptSession { .. }
+            | TerminalServerMessage::TerminalSize { .. }
+            | TerminalServerMessage::TerminalCwd { .. }
+            | TerminalServerMessage::RexOpen { .. } => false,
             TerminalServerMessage::Status { message, transient } => {
                 let (ready, suspect) = self
                     .terminals

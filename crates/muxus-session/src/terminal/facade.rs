@@ -47,6 +47,10 @@ pub(crate) fn server_op(message: &TerminalServerMessage) -> &'static str {
         TerminalServerMessage::Exit { .. } => "exit",
         TerminalServerMessage::PasteProgress { .. } => "paste-progress",
         TerminalServerMessage::LoginSequence { .. } => "login-sequence",
+        TerminalServerMessage::KeptSession { .. } => "kept-session",
+        TerminalServerMessage::TerminalSize { .. } => "terminal-size",
+        TerminalServerMessage::TerminalCwd { .. } => "terminal-cwd",
+        TerminalServerMessage::RexOpen { .. } => "rex-open",
     }
 }
 
