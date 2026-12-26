@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! MUXUS_MGMT_LIVE_HOST=172.20.20.2 MUXUS_MGMT_LIVE_PASSWORD='…' \
-//!   cargo test -p muxus-mgmt --test live_device -- --ignored --nocapture
+//!   cargo test -p muxus-mgmt --test it live_device:: -- --ignored --nocapture
 //! ```
 //!
 //! `MUXUS_MGMT_LIVE_PORT` (57400) and `MUXUS_MGMT_LIVE_USER` (admin) are

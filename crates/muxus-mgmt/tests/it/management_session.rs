@@ -2,7 +2,7 @@
 //! behaviour of `server/src/management/management-socket.ts`): login,
 //! requests, subscriptions, gNOI calls, NETCONF over a fake SSH lease.
 
-mod common;
+use crate::common;
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;

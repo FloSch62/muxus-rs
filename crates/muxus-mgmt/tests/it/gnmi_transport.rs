@@ -1,7 +1,7 @@
 //! The connection underneath gNMI: response limits, HTTP failures, and
 //! Muxus's own TLS with certificate pinning.
 
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

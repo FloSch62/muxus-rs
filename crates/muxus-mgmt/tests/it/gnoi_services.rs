@@ -2,7 +2,7 @@
 //! `tests/unit/server/gnoi-services.test.ts`; the JSON mapping tests live
 //! next to `services::json`).
 
-mod common;
+use crate::common;
 
 use bytes::Bytes;
 use muxus_mgmt::error::code;
