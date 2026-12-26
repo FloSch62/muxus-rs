@@ -9,7 +9,8 @@
 //! `engine.txt` holds every step of every case in full (cells with their styles and wrap flags,
 //! cursor, modes, replies, events, images), and the hash of the lines after a tenth of each
 //! `throughput` stream and two resizes: diff the files of two engine versions. `engine.txt.grid`
-//! is the text grid alone and `engine.txt.corpus` the streams, both for the oracle.
+//! is the text grid alone, `engine.txt.replies` what the terminal answered in each step and
+//! `engine.txt.corpus` the streams, all three for the oracle.
 
 #[path = "../../examples/throughput/streams.rs"]
 mod streams;
@@ -957,6 +958,88 @@ fn corpus() -> Vec<Case> {
             4,
             vec![Step::Write(b"a\xc2\x9b31mb\xc2\x85c".to_vec())],
         ),
+        // What the emulator does on top of the engine, held against xterm.js itself.
+        case(
+            "decsc-scroll",
+            10,
+            3,
+            vec![
+                w("a\r\nb\r\nc\x1b7\r\nd\r\ne\x1b8X"),
+                w("\r\n\r\n\r\nf\x1b8Y"),
+            ],
+        ),
+        case(
+            "decsc-scroll-full",
+            10,
+            3,
+            vec![w(&"l\r\n".repeat(60)), w("m\x1b7\r\n\r\nz\x1b8X")],
+        ),
+        case(
+            "dl-su-first-row",
+            20,
+            5,
+            vec![
+                w("line 0\r\nline 1\r\nline 2\r\nline 3\r\nline 4"),
+                w("\x1b[1;4H\x1b[MX"),
+                w("\x1b[1;3r\x1b[S\x1b[r"),
+                w("\x1b[5;1H\n"),
+            ],
+        ),
+        case(
+            "alt-47-mixed-1049",
+            20,
+            4,
+            vec![
+                w("ab\x1b7cd\x1b[?47hxyz\x1b[?1049lX"),
+                w("\r\nq\x1b[?1049hinside\x1b[?47lY"),
+                w("\x1b[31m\x1b[?1047hr\x1b[32m\x1b[?1047lg"),
+            ],
+        ),
+        case(
+            "pending-wrap-cht-ed1",
+            10,
+            4,
+            vec![w("0123456789\x1b[IX"), w("\x1b[2;10Hy\x1b[1Jz")],
+        ),
+        case(
+            "resize-rewrap-below-wider",
+            10,
+            6,
+            vec![
+                w("line 0\r\nline 1\r\nline 2\r\nline 3\r\n"),
+                w("The quick brown fox jumps over the lazy dog and keeps running"),
+                w("\x1b[2;3H"),
+                r(20, 6),
+                w("#"),
+                r(25, 6),
+            ],
+        ),
+        case(
+            "resize-blank-below",
+            20,
+            8,
+            vec![
+                w("old 0\r\nold 1\r\nold 2\r\n\x1b[2J\x1b[H"),
+                w("The quick brown fox jumps over the lazy dog\r\n$ "),
+                r(10, 8),
+                w("#"),
+                r(30, 8),
+                w("#"),
+            ],
+        ),
+        case(
+            "resize-rewrap-below-no-scrollback",
+            20,
+            10,
+            vec![
+                w("ab\r\nThe quick brown fox jumps over the lazy dog and keeps running"),
+                w("\x1b[1;3H"),
+                r(10, 10),
+                w("#"),
+                r(40, 10),
+                w("#"),
+            ],
+        ),
     ]
 }
 
@@ -986,14 +1069,27 @@ fn grid(term: &Emulator, out: &mut String) {
     }
 }
 
-fn run_grid(case: &Case, out: &mut String) {
+/// The grid after every step, and what the terminal answered in it (as hex).
+fn run_grid(case: &Case, out: &mut String, replies: &mut String) {
     let mut term = emulator(case.cols, case.rows, 50);
     for (index, step) in case.steps.iter().enumerate() {
         match step {
             Step::Write(bytes) => term.write(bytes),
             Step::Resize(cols, rows) => term.resize(*cols, *rows),
         }
-        let _ = term.take_events();
+        let answered: String = term
+            .take_events()
+            .into_iter()
+            .filter_map(|event| match event {
+                EmulatorEvent::Reply(bytes) => Some(bytes),
+                _ => None,
+            })
+            .flatten()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        if !answered.is_empty() {
+            let _ = writeln!(replies, "{}\t{index}\t{answered}", case.name);
+        }
         let _ = writeln!(out, " step {index}");
         grid(&term, out);
     }
@@ -1067,10 +1163,11 @@ fn write_the_states() {
     }
     std::fs::write(&path, out).unwrap();
     let mut grids = String::new();
+    let mut replies = String::new();
     let mut list = String::new();
     for case in corpus() {
         let _ = writeln!(grids, "== {}", case.name);
-        run_grid(&case, &mut grids);
+        run_grid(&case, &mut grids, &mut replies);
         let steps: Vec<String> = case
             .steps
             .iter()
@@ -1094,5 +1191,6 @@ fn write_the_states() {
         );
     }
     std::fs::write(format!("{path}.grid"), grids).unwrap();
+    std::fs::write(format!("{path}.replies"), replies).unwrap();
     std::fs::write(format!("{path}.corpus"), list).unwrap();
 }

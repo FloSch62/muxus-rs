@@ -56,6 +56,11 @@ pub enum Segment {
     /// to wrap, which only the emulator knows.
     #[cfg(feature = "engine-rio")]
     BackTab(u16),
+    /// SU (`CSI Ps S`) or DL (`CSI Ps M`), never passed on: where the engine would keep the
+    /// lines that leave the top of the screen in the scrollback, the emulator drops them as
+    /// xterm.js does.
+    #[cfg(feature = "engine-rio")]
+    ScrollUp { count: u16, at_cursor: bool },
     /// A question the emulator answers as xterm.js does in the Electron app, never passed on.
     #[cfg(feature = "engine-rio")]
     Query(Query),
@@ -521,6 +526,14 @@ impl StreamFilter {
             (None, false, b'Z') => {
                 let count = parse_first_param(body).unwrap_or(1).clamp(1, 0xffff) as u16;
                 self.push(Segment::BackTab(count))
+            }
+            #[cfg(feature = "engine-rio")]
+            (None, false, b'S' | b'M') => {
+                let count = parse_first_param(body).unwrap_or(1).clamp(1, 0xffff) as u16;
+                self.push(Segment::ScrollUp {
+                    count,
+                    at_cursor: final_byte == b'M',
+                })
             }
             // What the terminal is: xterm.js answers a request without a parameter or with 0,
             // and no other.
@@ -1160,6 +1173,15 @@ mod tests {
         assert_eq!(
             run(&[b"\x1b[Z\x1b[3Z\x1b[2I"]),
             [Segment::BackTab(1), Segment::BackTab(3), bytes("\x1b[2I")]
+        );
+        let scroll = |count, at_cursor| Segment::ScrollUp { count, at_cursor };
+        assert_eq!(
+            run(&[b"\x1b[S\x1b[2M\x1b[T\x1b[L\x1b[?1;1;0S"]),
+            [
+                scroll(1, false),
+                scroll(2, true),
+                bytes("\x1b[T\x1b[L\x1b[?1;1;0S")
+            ]
         );
         // The engine is told of a saved and a restored cursor, and so is the emulator.
         assert_eq!(

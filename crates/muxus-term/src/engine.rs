@@ -250,8 +250,9 @@ impl Core {
         self.term.grid.saved_cursor.pos.row = Line(saved);
         let mut top = viewport_top;
         // Only a rewrap moves lines: a taller or shorter screen keeps their numbers.
-        let before =
+        let mut before =
             (track_lines && cols != old_cols).then(|| resize::Positions::capture(&self.term));
+        let mut lines = None;
         if rows != old_rows {
             let (history, evicted) = (self.scrollback_len(), self.lines_trimmed());
             // Lines come back from the scrollback only while the cursor is on the last line;
@@ -278,23 +279,16 @@ impl Core {
         if cols != old_cols {
             // Only the primary screen has a line to keep: the alternate one never rewraps.
             let kept = (!alternate).then(|| {
-                let saved = resize::SavedCursor::capture(&self.term);
-                let row = self.term.grid.cursor.pos.row;
-                let scrollback = self.scrollback_len() > 0;
-                let kept = resize::detach_cursor_line(&mut self.term, cols);
-                (kept, saved, row, scrollback)
+                let layout = resize::Layout::capture(&self.term);
+                (layout, resize::detach_cursor_line(&mut self.term, cols))
             });
             let evicted = self.lines_trimmed();
             self.term.resize(size(cols, rows, self.cell));
-            if let Some((kept, saved, row, scrollback)) = kept {
+            if let Some((layout, kept)) = kept {
                 resize::attach_cursor_line(&mut self.term, kept);
-                saved.restore(&mut self.term);
-                // The engine keeps the cursor on its text. xterm.js keeps it on its row of
-                // the screen while there is a scrollback for the lines to move into or out
-                // of, which is another place when lines below the cursor were rewrapped.
-                if scrollback && self.scrollback_len() > 0 {
-                    self.term.grid.cursor.pos.row = row;
-                }
+                // The lines are counted from the cursor's, which is still on its text here.
+                lines = before.take().map(|before| before.follow(&self.term));
+                layout.settle(&mut self.term);
             }
             // The index stays through a rewrap; only what was trimmed moves it.
             top = top.saturating_sub((self.lines_trimmed() - evicted) as usize);
@@ -309,7 +303,9 @@ impl Core {
             // engine put it.
             self.saved_at[0] = None;
         }
-        let lines = before.map(|before| before.follow(&self.term));
+        if let Some(before) = before {
+            lines = Some(before.follow(&self.term));
+        }
         self.term.mark_fully_damaged();
         self.settle();
         Resized {
@@ -400,6 +396,48 @@ impl Core {
             let last = self.term.columns() - 1;
             self.term.grid[pos(-1, last)].set_wrapline(false);
         }
+    }
+
+    /// SU, scroll the region up. The lines that leave the top are gone in xterm.js; the engine
+    /// keeps them in the scrollback when the region starts on the first row.
+    pub fn scroll_up(&mut self, count: u16) {
+        if !self.drop_from_top(usize::from(count)) {
+            self.process(format!("\x1b[{count}S").as_bytes());
+        }
+    }
+
+    /// DL, delete lines at the cursor: on the first row it is the same scroll.
+    pub fn delete_lines(&mut self, count: u16) {
+        if self.term.grid.cursor.pos.row.0 != 0 || !self.drop_from_top(usize::from(count)) {
+            return self.process(format!("\x1b[{count}M").as_bytes());
+        }
+        // As after any DL: the first column, and no wrap pending.
+        self.term.grid.cursor.pos.col = Column(0);
+        self.term.grid.cursor.should_wrap = false;
+    }
+
+    /// Scroll a region that starts on the first row of the primary screen up by `count` rows,
+    /// past the scrollback. False where the engine's own scroll feeds no scrollback either.
+    fn drop_from_top(&mut self, count: usize) -> bool {
+        if self.is_alt_screen() {
+            return false;
+        }
+        let (top, bottom) = self.scroll_region();
+        if top != 0 {
+            return false;
+        }
+        if count <= bottom {
+            // The row that becomes the first one changes places with it. The rest is a
+            // scroll of the rows below, which has no scrollback to feed.
+            self.term.grid.raw.swap(Line(0), Line(count as i32));
+        } else {
+            self.term.grid.reset_region(..Line(1));
+        }
+        if bottom > 0 {
+            self.term.scroll_up_relative(Line(1), count);
+        }
+        self.term.mark_fully_damaged();
+        true
     }
 
     /// CBT, back by tab stops. xterm.js leaves a cursor that waits to wrap where it is.

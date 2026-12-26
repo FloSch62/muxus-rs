@@ -447,6 +447,14 @@ impl Emulator {
                 Segment::Erase { above: false } => self.core.erase_below(),
                 Segment::Erase { above: true } => self.core.erase_above(),
                 Segment::BackTab(count) => self.core.back_tab(count),
+                Segment::ScrollUp {
+                    count,
+                    at_cursor: false,
+                } => self.core.scroll_up(count),
+                Segment::ScrollUp {
+                    count,
+                    at_cursor: true,
+                } => self.core.delete_lines(count),
                 Segment::Query(query) => self.answer(query),
             }
         }
@@ -2141,6 +2149,36 @@ mod tests {
         term.write(b"0123456789abcdef\x1b[2;3H\x1b[1J");
         assert_eq!(screen(&term)[..2], ["", "   def"]);
         assert!(!term.is_wrapped(2));
+    }
+
+    #[test]
+    fn lines_scrolled_or_deleted_off_the_top_do_not_reach_the_scrollback() {
+        let lines = b"line 0\r\nline 1\r\nline 2\r\nline 3\r\nline 4";
+        // SU: xterm.js takes the lines out of the buffer.
+        let mut term = emulator(10, 5);
+        term.write(lines);
+        term.write(b"\x1b[2S");
+        assert_eq!(screen(&term), ["line 2", "line 3", "line 4", "", ""]);
+        assert_eq!(term.scrollback_len(), 0);
+        term.write(b"\x1b[9S");
+        assert_eq!(screen(&term), ["", "", "", "", ""]);
+        // DL on the first row, which leaves the cursor in the first column.
+        let mut term = emulator(10, 5);
+        term.write(lines);
+        term.write(b"\x1b[1;4H\x1b[MX");
+        assert_eq!(screen(&term), ["Xine 1", "line 2", "line 3", "line 4", ""]);
+        assert_eq!(term.scrollback_len(), 0);
+        // Rows under the region stay, and so does a region that starts lower.
+        let mut term = emulator(10, 5);
+        term.write(lines);
+        term.write(b"\x1b[1;3r\x1b[S\x1b[r");
+        assert_eq!(screen(&term), ["line 1", "line 2", "", "line 3", "line 4"]);
+        term.write(b"\x1b[2;4r\x1b[S\x1b[r");
+        assert_eq!(screen(&term), ["line 1", "", "line 3", "", "line 4"]);
+        assert_eq!(term.scrollback_len(), 0);
+        // A line feed on the last row still fills the scrollback.
+        term.write(b"\x1b[5;1H\n");
+        assert_eq!(term.scrollback_len(), 1);
     }
 
     #[test]
