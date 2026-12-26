@@ -233,6 +233,10 @@ pub fn environment_launch_items(entries: &[HostEnvironmentsEntry]) -> Vec<Enviro
                         });
                     }
                 }
+                // The Rex section offers a server's terminals.
+                HostEnvironment::Rex(_) => {}
+                // tmux's panes are offered where its sessions are listed.
+                HostEnvironment::Tmux(_) => {}
             }
         }
     }

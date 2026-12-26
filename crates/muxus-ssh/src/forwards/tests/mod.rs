@@ -1,6 +1,8 @@
 //! Forward tests against the in-process sshd.
 
 mod forward_manager;
+#[cfg(unix)]
+mod openssh;
 mod traffic;
 mod tunnel_reconnect;
 

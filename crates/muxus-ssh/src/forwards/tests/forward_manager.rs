@@ -38,8 +38,17 @@ async fn stops_terminal_owned_forwards_but_preserves_explicit_tunnels() {
 
     manager.stop_session_for_connection(&conn_id);
 
-    assert_eq!(manager.list(None), vec![tunnel]);
+    assert_eq!(manager.list(None), vec![tunnel.clone()]);
     assert_eq!(lab.forward_leases(&conn_id), 1);
+    // Only the session's listener went down with it.
+    settle().await;
+    let listens = |port: u16| async move {
+        tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .is_ok()
+    };
+    assert!(!listens(session.bind_port).await);
+    assert!(listens(tunnel.bind_port).await);
     manager.stop_all();
 }
 
@@ -503,6 +512,83 @@ async fn releases_a_remote_forward_whose_connection_is_already_gone() {
 
     wait_for(&manager, "an empty list", |list| list.is_empty()).await;
     assert_eq!(lab.forward_leases(&conn_id), 0);
+}
+
+// ForwardManager clients of a local forward
+
+/// A running -L forward on the lab's connection to `target` on the sshd's side.
+async fn start_local(lab: &Lab, target: u16) -> (ForwardManager, ForwardInfo) {
+    let first = lab.dial_db().await;
+    let manager = ForwardManager::new(lab.manager.clone(), ForwardManagerOptions::default());
+    let request = ForwardRequest::to(
+        &first.connection().id,
+        ForwardType::Local,
+        free_port(),
+        "127.0.0.1",
+        target,
+    );
+    let started = manager.start(request).await.unwrap();
+    (manager, started)
+}
+
+#[tokio::test]
+async fn drops_a_local_client_whose_channel_the_server_refuses() {
+    use tokio::io::AsyncReadExt;
+
+    let warnings = Warnings::collect();
+    let lab = Lab::keyed().await;
+    // Nothing listens on the target, so the sshd refuses each channel to it.
+    let target = free_port();
+    let (manager, started) = start_local(&lab, target).await;
+
+    let mut client = tokio::net::TcpStream::connect(("127.0.0.1", started.bind_port))
+        .await
+        .unwrap();
+    let mut received = Vec::new();
+    let dropped =
+        tokio::time::timeout(Duration::from_secs(10), client.read_to_end(&mut received)).await;
+    assert!(dropped.is_ok(), "the client was not dropped");
+    assert!(received.is_empty());
+
+    let asked = format!("direct-tcpip 127.0.0.1:{target}");
+    let requests = lab.server.events().iter().filter(|e| **e == asked).count();
+    assert_eq!(requests, 1);
+    let said = [
+        (
+            "err".to_string(),
+            "Channel open failure: connect failed".to_string(),
+        ),
+        ("forward".to_string(), started.id.clone()),
+    ];
+    assert_eq!(
+        warnings.of("forwardOut failed"),
+        vec![said.into_iter().collect()]
+    );
+    manager.stop_all();
+}
+
+#[tokio::test]
+async fn survives_a_local_client_resetting_while_its_channel_opens() {
+    let lab = Lab::keyed().await;
+    let target = echo_server().await;
+    let (manager, started) = start_local(&lab, target.port).await;
+
+    let client = tokio::net::TcpStream::connect(("127.0.0.1", started.bind_port))
+        .await
+        .unwrap();
+    // The sshd has the request and reaches the target: its answer is on the way.
+    until("the channel request", || target.opened() == 1).await;
+    reset(client);
+
+    // The channel opens for nobody and must not linger: its far end sees it go.
+    until("the channel to close", || target.closed() == 1).await;
+
+    // The forward itself is unharmed.
+    assert_eq!(
+        echo_through(started.bind_port, "after").await.unwrap(),
+        "after"
+    );
+    manager.stop_all();
 }
 
 // ForwardManager tunnel autostart

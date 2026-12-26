@@ -1,7 +1,8 @@
-//! Containers, clusters and VMs on your hosts (upstream `bff978f`, `1345c99`,
-//! `693ee67`): Docker and Podman containers, Containerlab labs, Kubernetes
-//! contexts and pods, Proxmox guests and libvirt domains, read with the host's
-//! own tools over the connection that is already open.
+//! Workloads: containers, clusters and VMs on your hosts (upstream `bff978f`,
+//! `1345c99`, `693ee67`, and the panel of v0.18.0): Docker and Podman
+//! containers, Containerlab labs, Kubernetes contexts and pods, Proxmox guests
+//! and libvirt domains, read with the host's own tools over the connection
+//! that is already open, and the TCP ports the host listens on.
 //!
 //! - [`model`]: what is known about each host, and the summaries the sidebar
 //!   and the quick launcher show (`environments.ts`, `state/environments.ts`).
@@ -10,7 +11,11 @@
 //! - [`launcher`]: quick launcher entries (`environment-launcher.ts`).
 //! - [`hub`]: one per window; reads hosts as tabs connect and on the refresh
 //!   interval (`useEnvironmentDiscovery.ts`).
-//! - [`panel`], [`sections`], [`kubernetes`], [`tree`]: the panel.
+//! - [`workload_groups`]: the tools of a host, the hosts of a tool and what
+//!   folds away (`workload-groups.ts`); [`listening_ports`]: what a port is
+//!   called and which forward carries it (`listening-ports.ts`).
+//! - [`panel`], [`navigation`], [`sections`], [`kubernetes`],
+//!   [`ports_section`], [`kept`], [`tree`]: the panel, grouped by host or by tool.
 //! - [`topology`]: a lab's topology, drawn natively; [`viewer`]: in the
 //!   containerlab viewer, in a window of its own (with page windows).
 //! - [`logos`]: the tools' own logos; [`sidebar_mark`]: the mark at the end of
@@ -18,16 +23,21 @@
 
 pub mod hosts;
 pub mod hub;
+pub mod kept;
 pub mod kubernetes;
 pub mod launcher;
+pub mod listening_ports;
 pub mod logos;
 pub mod model;
+pub mod navigation;
 pub mod panel;
+pub mod ports_section;
 pub mod sections;
 pub mod sessions;
 pub mod topology;
 pub mod tree;
 pub mod viewer;
+pub mod workload_groups;
 
 use muxus_ui::gpui_kit::{
     AnyElement, App, ClickEvent, ElementId, InteractiveElement, IntoElement, ParentElement,
@@ -104,7 +114,8 @@ pub fn sidebar_mark(
         mark = mark.bg(p.action.selected);
     }
     for (index, badge) in badges.iter().enumerate() {
-        let logo = logos::environment_logo(badge.kind, 12., window, cx);
+        let logo =
+            logos::environment_logo(badge.kind, logos::row_mark_size(badge.kind), window, cx);
         mark = mark.child(if index == 0 {
             div().child(logo)
         } else {

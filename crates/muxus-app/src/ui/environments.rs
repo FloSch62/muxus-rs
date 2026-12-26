@@ -17,7 +17,7 @@ use muxus_app::features::environments::model::{
     EnvironmentCount, LiveTab, environment_host_for_managed,
 };
 use muxus_app::features::environments::panel::{
-    EnvironmentsPanel, EnvironmentsPanelEvent, environments_panel,
+    ENVIRONMENTS_PANEL_LABEL, EnvironmentsPanel, EnvironmentsPanelEvent, environments_panel,
 };
 use muxus_app::features::host_editor::view::{HostEditorTarget, NewHost};
 use muxus_app::hosts::ManagedHost;
@@ -58,7 +58,7 @@ pub struct SidebarMarks {
 pub enum EnvironmentsRequest {
     /// The mark at the end of a row: open the panel on that host, or close it.
     Toggle(String),
-    /// "Containers & VMs" in a host's menu.
+    /// "Workloads" in a host's menu.
     Show(ManagedHost),
 }
 
@@ -160,6 +160,7 @@ impl AppShell {
             refresh_seconds: self.prefs.environment_refresh_seconds,
             keepalive_seconds: self.prefs.ssh_keepalive_interval_seconds,
             visible: self.window_visible,
+            focused: self.window_active,
         };
         hub.update(cx, |hub, cx| hub.sync(input, cx));
     }
@@ -288,6 +289,8 @@ impl AppShell {
                 window,
                 cx,
             ),
+            // The panel's own width follows; the sidebar it is mounted in may make room too.
+            EnvironmentsPanelEvent::Fill(_) => cx.notify(),
         }
     }
 
@@ -341,13 +344,13 @@ impl AppShell {
         muxus_app::features::environments::launcher::environment_launch_items(&entries)
     }
 
-    /// The top bar's containers and VMs control.
+    /// The top bar's Workloads control.
     pub fn environments_control(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let hub = self.environments_hub(cx)?;
         let open = hub.read(cx).panel().is_open();
         Some(
             IconButton::new("environments", "ViewInArOutlined")
-                .tooltip("Containers & VMs")
+                .tooltip(ENVIRONMENTS_PANEL_LABEL)
                 .color(if open {
                     ButtonColor::Primary
                 } else {
