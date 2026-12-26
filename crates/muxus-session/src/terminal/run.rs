@@ -490,6 +490,7 @@ impl Session {
             system_open_ssh: None,
             summary: None,
             kept: None,
+            wsl: None,
         });
         Ok(())
     }
@@ -860,6 +861,7 @@ impl Session {
             system_open_ssh: None,
             summary: None,
             kept: None,
+            wsl: None,
         });
         // Output flows once `ready` is out, as the socket's listeners fired only afterwards.
         tokio::spawn(pump);
@@ -1056,6 +1058,7 @@ impl Session {
             system_open_ssh: None,
             summary: None,
             kept: None,
+            wsl: None,
         });
         tokio::spawn(pump);
     }
@@ -1323,6 +1326,7 @@ impl Session {
             system_open_ssh: None,
             summary: Some(summary),
             kept: None,
+            wsl: None,
         });
         tokio::spawn(pump);
         Ok(())

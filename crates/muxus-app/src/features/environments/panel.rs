@@ -1293,6 +1293,8 @@ impl EnvironmentsPanel {
                 muxus_core::environments::EnvironmentProvider::Kubernetes => "Kubernetes",
                 muxus_core::environments::EnvironmentProvider::Proxmox => "Proxmox VE",
                 muxus_core::environments::EnvironmentProvider::Libvirt => "libvirt",
+                muxus_core::environments::EnvironmentProvider::Rex => "Rex",
+                muxus_core::environments::EnvironmentProvider::Tmux => "tmux",
             };
             card = card.child(
                 div()

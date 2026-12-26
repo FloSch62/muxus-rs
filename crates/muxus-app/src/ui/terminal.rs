@@ -1131,6 +1131,11 @@ impl AppShell {
                 true
             }
             TerminalServerMessage::TransferReady => false,
+            // What a kept terminal (Rex, tmux) reports; nothing here opens one yet.
+            TerminalServerMessage::KeptSession { .. }
+            | TerminalServerMessage::TerminalSize { .. }
+            | TerminalServerMessage::TerminalCwd { .. }
+            | TerminalServerMessage::RexOpen { .. } => false,
             TerminalServerMessage::Status { message, transient } => {
                 let (ready, suspect) = self
                     .terminals
@@ -1341,10 +1346,6 @@ impl AppShell {
                     );
                     self.write_notice_on_own_line(tab_id, &notice, cx);
                 }
-                false
-            }
-            // A kept terminal's news and the links its programs ask for are not shown yet.
-            TerminalServerMessage::KeptSession { .. } | TerminalServerMessage::RexOpen { .. } => {
                 false
             }
             TerminalServerMessage::Exit {

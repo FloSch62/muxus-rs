@@ -41,11 +41,13 @@ pub(crate) fn server_op(message: &TerminalServerMessage) -> &'static str {
         TerminalServerMessage::Ready { .. } => "ready",
         TerminalServerMessage::LoggingState { .. } => "logging-state",
         TerminalServerMessage::BreakResult { .. } => "break-result",
-        TerminalServerMessage::KeptSession { .. } => "kept-session",
-        TerminalServerMessage::RexOpen { .. } => "rex-open",
         TerminalServerMessage::Exit { .. } => "exit",
         TerminalServerMessage::PasteProgress { .. } => "paste-progress",
         TerminalServerMessage::LoginSequence { .. } => "login-sequence",
+        TerminalServerMessage::KeptSession { .. } => "kept-session",
+        TerminalServerMessage::TerminalSize { .. } => "terminal-size",
+        TerminalServerMessage::TerminalCwd { .. } => "terminal-cwd",
+        TerminalServerMessage::RexOpen { .. } => "rex-open",
     }
 }
 

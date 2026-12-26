@@ -268,7 +268,10 @@ impl Session {
                             .palette
                             .unwrap_or_default()
                             .into_iter()
-                            .map(|entry| (entry.index, entry.color))
+                            // The message's check keeps an index to 0..=255.
+                            .filter_map(|entry| {
+                                Some((u8::try_from(entry.index).ok()?, entry.color))
+                            })
                             .collect(),
                     }),
                     TerminalClientMessage::SendBreak => {
@@ -346,6 +349,7 @@ impl Session {
                 block: terminal.block_id().to_string(),
                 name: terminal.session_name(),
             }),
+            wsl: None,
         });
         tokio::spawn(pump);
         tracing::info!(

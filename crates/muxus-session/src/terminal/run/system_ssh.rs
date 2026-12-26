@@ -170,6 +170,7 @@ impl Session {
             system_open_ssh: Some(true),
             summary: None,
             kept: None,
+            wsl: None,
         });
         tokio::spawn(pump);
         tracing::info!(target = %profile.target, conn_id = %session.id, "system openssh session started");
