@@ -20,7 +20,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
-const FIXTURE: &str = include_str!("fixtures/zod-golden.json");
+const FIXTURE: &str = include_str!("../fixtures/zod-golden.json");
 
 #[derive(serde::Deserialize)]
 struct Case {
