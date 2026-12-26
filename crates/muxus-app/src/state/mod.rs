@@ -1,12 +1,20 @@
 //! Window state: the tabs store and the pane tree behind it.
 
+pub mod canvas_drop;
+pub mod pane_actions;
+pub mod pane_surface;
 pub mod paste_progress;
 pub mod program_status;
 pub mod session_actions;
 pub mod tab_canvas;
+pub mod tab_drag;
+pub mod tab_focus;
 pub mod tab_groups;
 pub mod tab_state;
+pub mod tab_titles;
+pub mod tab_transfer;
 pub mod tab_views;
 pub mod tabs;
+pub mod ui;
 pub mod workspace_layout;
 pub mod workspace_snapshot;

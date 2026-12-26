@@ -1,12 +1,21 @@
-//! Opening sessions from the chrome: the tab-side half of
-//! `client/src/session-actions.ts` (`connectManagedHost`, `connectTarget`,
-//! `openLocalTerminal`, `isQuickConnectTarget` and the repeat-launch guard).
+//! Opening, splitting and closing sessions from the chrome: the tab-side half of
+//! `client/src/session-actions.ts`. What it asks a person is returned as a [`Question`] for
+//! the window to put; what it asks a Rex server or tmux for is handed in by the caller.
 
 use std::time::{Duration, Instant};
 
-use crate::hosts::ManagedHost;
+use crate::hosts::{ManagedHost, managed_host_key};
 use crate::model::SessionProfile;
-use crate::state::tabs::{TabPatch, TabsState};
+use crate::state::pane_actions::{
+    choose_in_tab_view, choose_pane, connection_protocol, disconnects_on_close, is_kept_tab,
+    is_web_profile, shows_kept_terminal, split_session, split_session_to_tab_view,
+};
+use crate::state::tab_titles::tab_title;
+use crate::state::tabs::{
+    SessionSetEntry, TabPatch, TabStatus, TabsState, TerminalTab, can_reopen, is_empty_tab,
+    is_remote_session_tab,
+};
+use crate::state::workspace_layout::{PaneDirection, PaneTool, find_pane};
 
 /// How long a launch swallows an identical repeat. A tab appears instantly but
 /// spends its first second connecting, so a double-click on a host reads as "the
@@ -60,9 +69,18 @@ fn replace_active_empty(
         Some(id) => Some(id.to_string()),
         None => tabs
             .active_tab()
-            .filter(|tab| tab.profile.is_none())
+            .filter(|tab| is_empty_tab(tab))
             .map(|tab| tab.id.clone()),
     }?;
+    // A pane that asks what to show becomes the session, where it stands.
+    if tabs.tab(&id).is_some_and(|tab| tab.new_pane.is_some()) {
+        let entry = SessionSetEntry {
+            profile: profile.clone(),
+            title: title.to_owned(),
+            color: None,
+        };
+        return Some(tabs.open_pane(entry, None, None, Some(&id)));
+    }
     tabs.replace_empty(&id, profile.clone(), title)
         .then_some(id)
 }
@@ -173,6 +191,522 @@ pub fn open_local_terminal(
     let key = format!("local:{profile:?}:{}", replace.unwrap_or(""));
     guard.launch_once(tabs, key, now, |tabs| {
         open_or_replace(tabs, profile, title, replace)
+    })
+}
+
+/// `openEmptyTab`: a blank tab that lets the user choose what kind of session to start. Given
+/// a pane, as its own + does, the tab goes there and tiling ends.
+pub fn open_empty_tab(tabs: &mut TabsState, pane_id: Option<&str>) -> String {
+    if let Some(pane_id) = pane_id {
+        tabs.focus_pane(pane_id);
+        tabs.stop_tiling();
+    }
+    tabs.open_empty()
+}
+
+/// `openSessionProfile`: a tab for a profile built elsewhere, such as from an ssh:// or
+/// telnet:// link.
+pub fn open_session_profile(
+    tabs: &mut TabsState,
+    guard: &mut LaunchGuard,
+    profile: SessionProfile,
+    title: &str,
+    color: Option<String>,
+    now: Instant,
+) -> String {
+    let key = format!(
+        "profile:{}",
+        serde_json::to_string(&profile).unwrap_or_default()
+    );
+    let id = guard.launch_once(tabs, key, now, |tabs| {
+        open_or_replace(tabs, profile, title, None)
+    });
+    if let Some(color) = color.filter(|color| !color.is_empty()) {
+        tabs.update(
+            &id,
+            TabPatch {
+                color: Some(Some(color)),
+                ..Default::default()
+            },
+        );
+    }
+    id
+}
+
+/// So many hosts are opened at once without a question.
+pub const OPEN_HOSTS_UNASKED: usize = 10;
+
+/// A question put before something is done (the options of `confirmAction`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Question {
+    pub title: String,
+    pub description: String,
+    pub confirm_label: String,
+    pub destructive: bool,
+    pub compact: bool,
+    /// "Don’t ask again", and the preference ticking it switches off.
+    pub dont_ask_again: Option<DontAskAgain>,
+}
+
+/// The label of the checkbox a [`Question`] may carry.
+pub const DONT_ASK_AGAIN: &str = "Don’t ask again";
+
+/// The preference a "Don’t ask again" switches off.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DontAskAgain {
+    /// `confirmCloseConnected`
+    CloseConnected,
+    /// `confirmDisconnectOnClose`
+    DisconnectOnClose,
+}
+
+/// The tab opening a host leads to: one of its sessions that has not ended, else its first.
+/// `host_key_of` is `tabHostKey` of `client/src/host-sessions.ts`.
+fn tab_of_host<'a>(
+    tabs: &'a [TerminalTab],
+    host: &ManagedHost,
+    host_key_of: &dyn Fn(&TerminalTab) -> Option<String>,
+) -> Option<&'a TerminalTab> {
+    let key = managed_host_key(host);
+    let mut of_host = tabs.iter().filter(|tab| {
+        tab.profile.is_some() && tab.tool.is_none() && host_key_of(tab).as_deref() == Some(&key)
+    });
+    let first = of_host.next()?;
+    if first.status != TabStatus::Closed {
+        return Some(first);
+    }
+    Some(
+        of_host
+            .find(|tab| tab.status != TabStatus::Closed)
+            .unwrap_or(first),
+    )
+}
+
+/// What `openManagedHosts` asks before it opens so many hosts that have no tab yet.
+pub fn open_hosts_question(
+    tabs: &TabsState,
+    hosts: &[ManagedHost],
+    host_key_of: &dyn Fn(&TerminalTab) -> Option<String>,
+) -> Option<Question> {
+    let added = hosts
+        .iter()
+        .filter(|host| tab_of_host(&tabs.tabs, host, host_key_of).is_none())
+        .count();
+    (added > OPEN_HOSTS_UNASKED).then(|| Question {
+        title: format!("Open {added} hosts?"),
+        description: "Each opens in a tab of its own.".to_owned(),
+        confirm_label: format!("Open {added} hosts"),
+        ..Question::default()
+    })
+}
+
+/// `openManagedHosts`, once it was confirmed: open several hosts, each in a tab of its own,
+/// with the first of them in front. A host with a tab keeps to it, and one whose session ended
+/// connects there again. The tab in front afterwards, if any opened.
+pub fn open_managed_hosts(
+    tabs: &mut TabsState,
+    guard: &mut LaunchGuard,
+    hosts: &[ManagedHost],
+    host_key_of: &dyn Fn(&TerminalTab) -> Option<String>,
+    now: Instant,
+) -> Option<String> {
+    let mut ids = Vec::with_capacity(hosts.len());
+    for host in hosts {
+        let tab = tab_of_host(&tabs.tabs, host, host_key_of)
+            .map(|tab| (tab.id.clone(), tab.status == TabStatus::Closed));
+        ids.push(match tab {
+            None => connect_managed_host(tabs, guard, host, None, now),
+            Some((id, closed)) => {
+                if closed {
+                    tabs.reconnect(&[id.as_str()], None);
+                }
+                id
+            }
+        });
+    }
+    // A page that opens in the browser has no tab.
+    let first = ids.into_iter().find(|id| !id.is_empty())?;
+    tabs.activate(&first);
+    Some(first)
+}
+
+/// Open a tab that is called and colored like another one.
+fn open_like(tabs: &mut TabsState, tab: &TerminalTab, profile: SessionProfile) -> String {
+    let id = tabs.open(profile, tab.title.clone());
+    if tab.color.as_deref().is_some_and(|color| !color.is_empty()) || tab.auto_title.is_some() {
+        tabs.update(
+            &id,
+            TabPatch {
+                color: Some(tab.color.clone()),
+                auto_title: Some(tab.auto_title.clone()),
+                ..Default::default()
+            },
+        );
+    }
+    id
+}
+
+/// `duplicateTab`: the same profile in a fresh session. A terminal a server keeps would only
+/// mirror itself, so its duplicate is the `sibling` that server was asked for: a new terminal
+/// in its session.
+pub fn duplicate_tab(tabs: &mut TabsState, tab_id: &str, sibling: Option<SessionProfile>) -> bool {
+    let Some(tab) = tabs.tab(tab_id).cloned() else {
+        return false;
+    };
+    let Some(profile) = tab.profile.clone() else {
+        return false;
+    };
+    if tab.tool == Some(PaneTool::New) || (tab.status != TabStatus::Closed && !can_reopen(&profile))
+    {
+        return false;
+    }
+    if tab.tool.is_some() {
+        let entry = SessionSetEntry {
+            profile,
+            title: tab.title.clone(),
+            color: tab.color.clone(),
+        };
+        tabs.open_pane(entry, tab.tool, None, None);
+        return true;
+    }
+    if shows_kept_terminal(&tab) {
+        if let Some(sibling) = sibling {
+            open_like(tabs, &tab, sibling);
+        }
+        return true;
+    }
+    open_like(tabs, &tab, profile);
+    true
+}
+
+/// Whether a split of this tab opens its session again, with nothing to ask.
+pub fn split_copies_session(tab: Option<&TerminalTab>, inherits: bool) -> bool {
+    inherits
+        && tab.is_some_and(|tab| tab.tool.is_none() && tab.profile.as_ref().is_some_and(can_reopen))
+}
+
+/// A pane beside a tab of the single strip, on the side asked for: its session again where
+/// that can be copied, else the pane that asks what it should show. `sibling` is the new
+/// terminal of a session a server keeps, where the source is one.
+pub fn split_beside(
+    tabs: &mut TabsState,
+    source: Option<&str>,
+    direction: PaneDirection,
+    inherits: bool,
+    sibling: Option<SessionProfile>,
+) {
+    let copies = split_copies_session(source.and_then(|id| tabs.tab(id)), inherits);
+    match source {
+        Some(source) if copies => {
+            split_session(tabs, source, sibling, direction, None);
+        }
+        _ => choose_pane(tabs, source, direction),
+    }
+}
+
+/// Split the row of tabs beside a tab: its session again in a new tab view, where that can be
+/// copied, else a tab there that asks what to open.
+pub fn split_tab_view(
+    tabs: &mut TabsState,
+    source: Option<&str>,
+    inherits: bool,
+    sibling: Option<SessionProfile>,
+) {
+    let copies = split_copies_session(source.and_then(|id| tabs.tab(id)), inherits);
+    match source {
+        Some(source) if copies => {
+            split_session_to_tab_view(tabs, source, sibling);
+        }
+        _ => {
+            choose_in_tab_view(tabs);
+        }
+    }
+}
+
+/// Split the pane a tab is shown in, from a menu of the tab or of what it shows.
+pub fn split_tab_pane(
+    tabs: &mut TabsState,
+    tab_id: &str,
+    direction: PaneDirection,
+    inherits: bool,
+    sibling: Option<SessionProfile>,
+) -> bool {
+    if tabs.tab(tab_id).is_none() {
+        return false;
+    }
+    if tabs.groups.is_some() {
+        split_beside(tabs, Some(tab_id), direction, inherits, sibling);
+        return true;
+    }
+    // A pane with a strip of its own splits around the tab it shows.
+    tabs.activate(tab_id);
+    split_active_pane(tabs, direction, inherits, sibling)
+}
+
+/// Split the focused pane and, unless the user opted out, carry the current session into it:
+/// the tmux reflex of "same box, one more pane". Panes with nothing to copy open the session
+/// chooser instead.
+pub fn split_active_pane(
+    tabs: &mut TabsState,
+    direction: PaneDirection,
+    inherits: bool,
+    sibling: Option<SessionProfile>,
+) -> bool {
+    let source = tabs.active_tab().cloned();
+    let pane_id = tabs.active_pane_id.clone();
+    if tabs.groups.is_some() {
+        let source = source.as_ref().map(|tab| tab.id.as_str());
+        split_beside(tabs, source, direction, inherits, sibling);
+        return true;
+    }
+    if tabs.split(&pane_id, direction).is_none() {
+        return false;
+    }
+    let Some(source) = source.filter(|source| split_copies_session(Some(source), inherits)) else {
+        return true;
+    };
+    let Some(profile) = source.profile.clone() else {
+        return true;
+    };
+    if shows_kept_terminal(&source) {
+        // The server splits the terminal the way the pane was split, and the new half opens
+        // here.
+        if let Some(sibling) = sibling {
+            open_like(tabs, &source, sibling);
+        }
+        return true;
+    }
+    open_like(tabs, &source, profile);
+    true
+}
+
+/// What closing the focused pane closes: the pane, or the tab when the canvas has a single
+/// pane (`requestCloseActivePane`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CloseTarget {
+    Tabs(Vec<String>),
+    Pane(String),
+}
+
+pub fn close_active_target(tabs: &TabsState) -> Option<CloseTarget> {
+    if tabs.root.is_pane() {
+        return tabs.active_id.clone().map(|id| CloseTarget::Tabs(vec![id]));
+    }
+    Some(CloseTarget::Pane(tabs.active_pane_id.clone()))
+}
+
+/// The tabs `requestClosePane` closes with a pane. None for the only pane of the canvas, which
+/// does not close, and for one that is gone.
+pub fn pane_close_targets(tabs: &TabsState, pane_id: &str) -> Option<Vec<String>> {
+    if tabs.root.is_pane() || find_pane(&tabs.root, pane_id).is_none() {
+        return None;
+    }
+    Some(
+        tabs.tabs
+            .iter()
+            .filter(|tab| tab.pane_id == pane_id)
+            .map(|tab| tab.id.clone())
+            .collect(),
+    )
+}
+
+/// The title `requestCloseTabs` asks under.
+pub fn close_tabs_title(count: usize) -> String {
+    if count == 1 {
+        "Close this tab?".to_owned()
+    } else {
+        format!("Close {count} tabs?")
+    }
+}
+
+/// The title `requestClosePane` asks under.
+pub const CLOSE_PANE_TITLE: &str = "Close this pane?";
+
+fn plural(count: usize) -> &'static str {
+    if count == 1 { "" } else { "s" }
+}
+
+/// Where a connection that is not a shell goes to, as the question to disconnect names it.
+fn connection_address(profile: &SessionProfile) -> Option<String> {
+    Some(match profile {
+        SessionProfile::Local(_) | SessionProfile::Ssh(_) => return None,
+        SessionProfile::Serial(serial) => serial.path.clone(),
+        SessionProfile::Telnet(telnet) => format!("{}:{}", telnet.host, telnet.port),
+        SessionProfile::Rdp(rdp) => format!("{}:{}", rdp.host, rdp.port),
+        SessionProfile::Vnc(vnc) => format!("{}:{}", vnc.host, vnc.port),
+        SessionProfile::Gnmi(gnmi) => format!("{}:{}", gnmi.host, gnmi.port),
+        SessionProfile::Netconf(netconf) => format!("{}:{}", netconf.host, netconf.port),
+        #[allow(unreachable_patterns)]
+        _ => return None,
+    })
+}
+
+/// The pref-gated "this ends a live session" question, shared by tab and pane closes
+/// (`confirmEndingLiveSessions`). None where there is nothing to ask.
+pub fn ending_live_sessions(
+    tabs: &[TerminalTab],
+    targets: &[String],
+    title: &str,
+    confirm_close_connected: bool,
+    confirm_disconnect_on_close: bool,
+) -> Option<Question> {
+    // A Rex or tmux tab only detaches: its terminal keeps running on the server. A page closes
+    // like a browser tab: nothing ends that it does not keep itself.
+    let live: Vec<&TerminalTab> = tabs
+        .iter()
+        .filter(|tab| {
+            targets.contains(&tab.id)
+                && tab.tool.is_none()
+                && tab.status == TabStatus::Connected
+                && !is_kept_tab(tab)
+                && !tab.profile.as_ref().is_some_and(is_web_profile)
+        })
+        .collect();
+    let connections: Vec<&TerminalTab> = live
+        .iter()
+        .copied()
+        .filter(|tab| disconnects_on_close(tab))
+        .collect();
+    let shells = live.len() - connections.len();
+    let ask_before_end = shells > 0 && confirm_close_connected;
+    let ask_before_disconnect = !connections.is_empty() && confirm_disconnect_on_close;
+    if !ask_before_end && !ask_before_disconnect {
+        return None;
+    }
+    let single = if targets.len() == 1 {
+        connections.first().copied()
+    } else {
+        None
+    };
+    let disconnect = single.and_then(|single| {
+        let profile = single.profile.as_ref()?;
+        let address = connection_address(profile)?;
+        Some((
+            format!("Disconnect from “{}”?", tab_title(single)),
+            format!(
+                "{} · {address}",
+                connection_protocol(Some(profile)).unwrap_or_default()
+            ),
+        ))
+    });
+    let (title, description) = match disconnect {
+        Some(disconnect) => disconnect,
+        None if targets.len() == 1 => (
+            title.to_owned(),
+            format!("This ends the terminal in “{}”.", tab_title(live[0])),
+        ),
+        None => {
+            let mut effects = Vec::new();
+            if shells > 0 {
+                effects.push(format!("end {shells} terminal{}", plural(shells)));
+            }
+            if !connections.is_empty() {
+                effects.push(format!(
+                    "disconnect {} session{}",
+                    connections.len(),
+                    plural(connections.len())
+                ));
+            }
+            (
+                title.to_owned(),
+                format!("This will {}.", effects.join(" and ")),
+            )
+        }
+    };
+    Some(Question {
+        title,
+        description,
+        confirm_label: if single.is_some() {
+            "Disconnect"
+        } else {
+            "Close"
+        }
+        .to_owned(),
+        destructive: shells > 0,
+        compact: true,
+        // A mixed close should never change both defaults with a single checkbox.
+        dont_ask_again: if shells > 0 && !connections.is_empty() {
+            None
+        } else if shells > 0 {
+            Some(DontAskAgain::CloseConnected)
+        } else {
+            Some(DontAskAgain::DisconnectOnClose)
+        },
+    })
+}
+
+/// What `requestForceReconnectAll` asks, and says once it went ahead. None without a remote
+/// session to reconnect.
+pub fn force_reconnect_all_question(tabs: &[TerminalTab]) -> Option<(Question, String)> {
+    let remote: Vec<&TerminalTab> = tabs
+        .iter()
+        .filter(|tab| is_remote_session_tab(tab))
+        .collect();
+    if remote.is_empty() {
+        return None;
+    }
+    let live: Vec<&TerminalTab> = remote
+        .iter()
+        .copied()
+        .filter(|tab| tab.status != TabStatus::Closed)
+        .collect();
+    let has_shell = live.iter().any(|tab| {
+        matches!(tab.profile, Some(SessionProfile::Ssh(_)))
+            && tab.tool.is_none()
+            && !is_kept_tab(tab)
+    });
+    let description = if live.is_empty() {
+        "This starts fresh connections for every remote tab.".to_owned()
+    } else {
+        format!(
+            "This replaces {} live or connecting session{} in the same tabs.{}",
+            live.len(),
+            plural(live.len()),
+            if has_shell {
+                " Programs in ordinary SSH shells may stop."
+            } else {
+                ""
+            }
+        )
+    };
+    Some((
+        Question {
+            title: format!(
+                "Force reconnect {} remote session{}?",
+                remote.len(),
+                plural(remote.len())
+            ),
+            description,
+            confirm_label: "Force reconnect all".to_owned(),
+            destructive: !live.is_empty(),
+            ..Question::default()
+        },
+        format!(
+            "Reconnecting {} remote session{}…",
+            remote.len(),
+            plural(remote.len())
+        ),
+    ))
+}
+
+/// What `requestForceReconnect` asks of a remote session that is live. One that has ended
+/// reconnects unasked.
+pub fn force_reconnect_question(tab: &TerminalTab) -> Option<Question> {
+    if !is_remote_session_tab(tab) || tab.status == TabStatus::Closed {
+        return None;
+    }
+    Some(Question {
+        title: format!("Force reconnect {}?", tab_title(tab)),
+        description: match connection_protocol(tab.profile.as_ref()) {
+            Some(protocol) => {
+                format!("This replaces the current {protocol} connection in the same tab.")
+            }
+            None => "This starts a fresh connection in the same tab. Programs in an ordinary SSH shell may stop."
+                .to_owned(),
+        },
+        confirm_label: "Force reconnect".to_owned(),
+        destructive: true,
+        ..Question::default()
     })
 }
 

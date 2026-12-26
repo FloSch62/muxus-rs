@@ -1286,54 +1286,16 @@ impl TabsState {
         Some(pane.id)
     }
 
-    /// Split the focused pane (`splitActivePane` in `client/src/session-actions.ts`, for a
-    /// window with independent strips). The new pane starts a second session of the focused
-    /// tab when `inherit_session` is set and its profile can be opened twice; otherwise it
-    /// stays empty.
+    /// `splitActivePane` of `client/src/session-actions.ts`, for callers that have no
+    /// session server to ask ([`super::session_actions::split_active_pane`]).
     pub fn split_active_pane(&mut self, direction: PaneDirection, inherit_session: bool) -> bool {
-        let source = self.active_tab().cloned();
-        let pane_id = self.active_pane_id.clone();
-        if self.split(&pane_id, direction).is_none() {
-            return false;
-        }
-        if inherit_session
-            && let Some(source) = source
-            && let Some(profile) = source.profile.filter(can_reopen)
-        {
-            let id = self.open(profile, source.title);
-            if let Some(color) = source.color {
-                self.update(
-                    &id,
-                    TabPatch {
-                        color: Some(Some(color)),
-                        ..TabPatch::default()
-                    },
-                );
-            }
-        }
-        true
+        super::session_actions::split_active_pane(self, direction, inherit_session, None)
     }
 
-    /// Open a second session of a tab beside it (`duplicateTab` in
-    /// `client/src/session-actions.ts`).
+    /// `duplicateTab` of `client/src/session-actions.ts`, for callers that have no session
+    /// server to ask ([`super::session_actions::duplicate_tab`]).
     pub fn duplicate_tab(&mut self, tab_id: &str) -> bool {
-        let Some(tab) = self.tab(tab_id).cloned() else {
-            return false;
-        };
-        let Some(profile) = tab.profile else {
-            return false;
-        };
-        let id = self.open(profile, tab.title);
-        if let Some(color) = tab.color {
-            self.update(
-                &id,
-                TabPatch {
-                    color: Some(Some(color)),
-                    ..TabPatch::default()
-                },
-            );
-        }
-        true
+        super::session_actions::duplicate_tab(self, tab_id, None)
     }
 
     /// Close a pane and every tab in it; the last pane of the canvas stays.
