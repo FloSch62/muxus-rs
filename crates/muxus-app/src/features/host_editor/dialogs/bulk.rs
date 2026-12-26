@@ -1514,6 +1514,7 @@ impl Render for BulkEditDialog {
             storage: storage.into(),
             kind: None,
             on_kind: None,
+            rex_offered: false,
             sections: tabs,
             section: SharedString::from(
                 SECTIONS

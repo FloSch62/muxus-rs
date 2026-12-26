@@ -4,7 +4,7 @@
 
 use std::rc::Rc;
 
-use muxus_core::api::{ForwardType, HostOptionExtra};
+use muxus_core::api::{ForwardType, HostOptionExtra, SAVED_HOST_ALGORITHMS, SavedHostKind};
 use muxus_core::js::js_trim;
 use muxus_core::protocol::RequestTty;
 use muxus_ui::gpui_kit::{
@@ -17,8 +17,10 @@ use muxus_ui::widgets::{IconButton, Tooltip};
 
 use super::HostEditor;
 use super::form::{self, Choice};
+use super::icon_picker::{host_icon_picker, kind_icon};
 use crate::features::host_editor::logic::advanced_options::{
-    LegacyPresetState, apply_legacy_preset, legacy_preset_state, unsupported_entries,
+    LegacyPresetState, apply_legacy_preset, legacy_preset_state, option_value, unsupported_entries,
+    with_option_value,
 };
 use crate::features::host_editor::logic::draft::{
     ForwardX11Mode, RemoteCommandMode, Storage, draft_aliases,
@@ -30,6 +32,7 @@ use crate::features::host_editor::services::shorten_ssh_path;
 use crate::features::host_editor::widgets::section::caption_intro;
 use crate::features::host_editor::widgets::section::heading;
 use crate::features::host_editor::widgets::visuals::{diagram, host_color_picker};
+use crate::hosts::system_openssh::SYSTEM_OPENSSH_WINDOWS_UNAVAILABLE;
 use muxus_ui::widgets::Button;
 use muxus_ui::widgets::Chip;
 use muxus_ui::widgets::display::divider;
@@ -42,6 +45,20 @@ use muxus_ui::widgets::typography::code_size;
 use muxus_ui::widgets::typography::{body2, caption, mono, para};
 
 const NEW_FILE: &str = "__new__";
+
+/// The heading of the host's own choice to be read for what it runs
+/// (`ENVIRONMENTS_PANEL_LABEL` of `panel-names.ts`).
+const ENVIRONMENTS_PANEL_LABEL: &str = "Workloads";
+
+/// `skippedHelp`: the algorithm names of a value the SSH engine cannot offer.
+fn skipped_help(unsupported: &[String]) -> Option<String> {
+    (!unsupported.is_empty()).then(|| {
+        format!(
+            "Skipped when connecting — not supported by the SSH engine: {}",
+            unsupported.join(", ")
+        )
+    })
+}
 
 /// `shortenPath` of `GeneralSection`.
 fn shorten_path(path: &str) -> String {
@@ -87,35 +104,9 @@ impl HostEditor {
         let primary = draft_aliases(&self.ssh).into_iter().next();
         let mut col = stack(2.);
 
-        if self.is_new() {
-            let helper = if config_backed {
-                "Writes a standard Host block that also works with ssh in any terminal."
-            } else {
-                "Keeps this connection in the Muxus database and does not change ssh_config."
-            };
-            col = col.child(form::select(
-                self,
-                "storage",
-                |body| {
-                    FormField::new("storage-field", body)
-                        .label("Save host in")
-                        .helper(helper)
-                },
-                &self.ssh.storage.clone(),
-                vec![
-                    Choice::new(Storage::Muxus, "Muxus app data only"),
-                    Choice::new(Storage::Openssh, "OpenSSH config"),
-                ],
-                None,
-                window,
-                cx,
-                |this, storage, cx| {
-                    this.ssh.storage = storage;
-                    this.changed(cx);
-                },
-            ));
-        }
-
+        // A new host is filled in from the top: its name, its address, how to sign in and
+        // its folder come first, and the rest of the page follows the divider.
+        let focus_name = self.is_new() && self.inputs.existing("alias").is_none();
         let alias = form::text_input(
             self,
             "alias",
@@ -128,6 +119,9 @@ impl HostEditor {
                 None
             },
         );
+        if focus_name {
+            alias.update(cx, |state, cx| state.focus(window, cx));
+        }
         let alias_help = if let Some(helper) = self.range_helper() {
             helper
         } else if config_backed {
@@ -207,27 +201,59 @@ impl HostEditor {
                 .label("User")
                 .placeholder("current user"),
         );
+        col = col.child(super::ssh_access::sign_in_fields(self, window, cx));
+        let known = self.data.known_folders();
+        let group = self.ssh.group.clone();
+        col = col.child(form::folder_field(
+            self,
+            "group",
+            "Folder",
+            &group,
+            known,
+            Some("Optional — use / to nest, e.g. Production/EU.".into()),
+            None,
+            false,
+            window,
+            cx,
+            |this, group, cx| {
+                this.ssh.group = group;
+                this.changed(cx);
+            },
+        ));
 
-        if config_backed {
-            let description = form::text_input(
+        col = col.child(divider(&theme));
+        if self.is_new() {
+            let helper = if config_backed {
+                "Writes a standard Host block that also works with ssh in any terminal."
+            } else {
+                "Keeps this connection in the Muxus database and does not change ssh_config."
+            };
+            col = col.child(form::select(
                 self,
-                "description",
+                "storage",
+                |body| {
+                    FormField::new("storage-field", body)
+                        .label("Save host in")
+                        .helper(helper)
+                },
+                &self.ssh.storage.clone(),
+                vec![
+                    Choice::new(Storage::Muxus, "Muxus app data only"),
+                    Choice::new(Storage::Openssh, "OpenSSH config"),
+                ],
+                None,
                 window,
                 cx,
-                self.ssh.description.clone(),
-                |this, v, cx| {
-                    this.ssh.description = v;
+                |this, storage, cx| {
+                    this.ssh.storage = storage;
+                    // The other storage shows the same option rows as fields of their own.
+                    this.reset_option_inputs();
                     this.changed(cx);
-                    None
                 },
-            );
-            col = col.child(
-                FormField::input("description-field", &description)
-                    .label("Description")
-                    .placeholder("shown in the host list")
-                    .helper("Stored as a # comment above the Host block"),
-            );
+            ));
+        }
 
+        if config_backed {
             let known = self.ssh.file.is_empty() || files.contains(&self.ssh.file);
             let select_value = if self.ssh.file.is_empty() {
                 root_path.clone()
@@ -299,7 +325,76 @@ impl HostEditor {
                     ));
             }
             col = col.child(file_col);
+
+            let description = form::text_input(
+                self,
+                "description",
+                window,
+                cx,
+                self.ssh.description.clone(),
+                |this, v, cx| {
+                    this.ssh.description = v;
+                    this.changed(cx);
+                    None
+                },
+            );
+            col = col.child(
+                FormField::input("description-field", &description)
+                    .label("Description")
+                    .placeholder("shown in the host list")
+                    .helper("Stored as a # comment above the Host block"),
+            );
+
+            let display = form::text_input(
+                self,
+                "display-name",
+                window,
+                cx,
+                self.ssh.display_name.clone(),
+                |this, v, cx| {
+                    this.ssh.display_name = v;
+                    this.changed(cx);
+                    None
+                },
+            );
+            col = col.child(
+                FormField::input("display-name-field", &display)
+                    .label("Display name")
+                    .placeholder(primary.clone().unwrap_or_else(|| "the alias".into()))
+                    .helper("Optional — how this host appears in Muxus. Like the folder, color and icon, it never touches your ssh config."),
+            );
         }
+        let entity = cx.entity().downgrade();
+        col = col.child(host_color_picker(
+            &theme,
+            "host-color",
+            "Color",
+            self.ssh.color.as_deref(),
+            false,
+            30.,
+            Rc::new(move |color, _, cx| {
+                let _ = entity.update(cx, |this, cx| {
+                    this.ssh.color = color;
+                    this.changed(cx);
+                });
+            }),
+        ));
+        let (icon, color) = (self.ssh.icon.clone(), self.ssh.color.clone());
+        col = col.child(host_icon_picker(
+            self,
+            "host-icon",
+            "Icon",
+            icon.as_deref(),
+            kind_icon(SavedHostKind::Ssh),
+            color.as_deref(),
+            false,
+            window,
+            cx,
+            |this, icon, cx| {
+                this.ssh.icon = icon;
+                this.changed(cx);
+            },
+        ));
 
         col = col.child(divider(&theme));
         let mut startup = stack(1.5).child(caption_intro(
@@ -396,68 +491,15 @@ impl HostEditor {
                 this.changed(cx);
             },
         ));
-        col = col.child(startup).child(divider(&theme)).child(caption_block(
-            &theme,
-            if config_backed {
-                "Display name, group and color are local to Muxus — they never touch your ssh config."
-            } else {
-                "Group and color are stored with this connection in Muxus app data."
-            },
-        ));
-        if config_backed {
-            let display = form::text_input(
-                self,
-                "display-name",
-                window,
-                cx,
-                self.ssh.display_name.clone(),
-                |this, v, cx| {
-                    this.ssh.display_name = v;
-                    this.changed(cx);
-                    None
-                },
-            );
-            col = col.child(
-                FormField::input("display-name-field", &display)
-                    .label("Display name")
-                    .placeholder(primary.clone().unwrap_or_else(|| "the alias".into()))
-                    .helper("Optional — only changes how this host appears in Muxus."),
-            );
-        }
-        let known = self.data.known_folders();
-        let group = self.ssh.group.clone();
-        col = col.child(form::folder_field(
-            self,
-            "group",
-            "Folder",
-            &group,
-            known,
-            Some("Optional — use / to nest, e.g. Production/EU.".into()),
-            None,
-            false,
-            window,
-            cx,
-            |this, group, cx| {
-                this.ssh.group = group;
-                this.changed(cx);
-            },
-        ));
-        let entity = cx.entity().downgrade();
-        col = col.child(host_color_picker(
-            &theme,
-            "host-color",
-            "Color",
-            self.ssh.color.as_deref(),
-            false,
-            30.,
-            Rc::new(move |color, _, cx| {
-                let _ = entity.update(cx, |this, cx| {
-                    this.ssh.color = color;
-                    this.changed(cx);
-                });
-            }),
-        ));
-        col.into_any_element()
+        col.child(startup).into_any_element()
+    }
+
+    /// The option rows show other values now (the legacy preset, another storage): their
+    /// inputs are built again from the draft.
+    fn reset_option_inputs(&mut self) {
+        self.inputs.remove_prefix("extra-");
+        self.inputs.remove_prefix("algorithm-");
+        self.extra_ids.clear();
     }
 
     fn apply_new_file(&mut self, ssh_dir: &str, name: String) {
@@ -533,23 +575,41 @@ impl HostEditor {
                     this.changed(cx);
                 },
             ));
-        let mut col = stack(2.)
+        let add_rule = cx.entity().downgrade();
+        let mut col = stack(1.5)
             .child(x11_block)
             .child(divider(&theme))
-            .child(heading(&theme, "Port forwards", 600.))
-            .child(self.forward_rule_form(&server, window, cx))
-            .child(divider(&theme));
-        if self.ssh.forwards.is_empty() {
-            col = col.child(para(
-                if config_backed {
-                    "No forwards configured. Rules added here are written to the Host block and start with every connection."
-                } else {
-                    "No forwards configured. Rules added here are stored in Muxus and start with every connection."
-                },
-                body2(),
-                p.text.secondary,
-            ));
-        } else {
+            .child(
+                stack(1.5)
+                    .child(
+                        row(1.5)
+                            .items_center()
+                            .justify_between()
+                            .child(caption_intro(
+                                &theme,
+                                "Port forwards",
+                                if config_backed {
+                                    "Rules are saved in the SSH Host block and start with each connection."
+                                } else {
+                                    "Rules are saved in Muxus and start with each connection."
+                                },
+                            ))
+                            .child(
+                                div().flex_none().child(
+                                    Button::new("forward-add", "Add rule")
+                                        .outlined()
+                                        .start_icon("Add")
+                                        .on_click(move |_, window, cx| {
+                                            let _ = add_rule.update(cx, |this, cx| {
+                                                this.submit_forward(window, cx)
+                                            });
+                                        }),
+                                ),
+                            ),
+                    )
+                    .child(self.forward_rule_form(&server, window, cx)),
+            );
+        if !self.ssh.forwards.is_empty() {
             let mut list = stack(0.75);
             for (index, forward) in self.ssh.forwards.clone().iter().enumerate() {
                 let entity = cx.entity().downgrade();
@@ -589,7 +649,9 @@ impl HostEditor {
         col.into_any_element()
     }
 
-    /// `ForwardRuleForm`: type toggle, live diagram, the three fields and Add.
+    /// The rule being written (`draft.pendingForward`): type toggle, live diagram and the
+    /// three fields. The Forwarding feature's shared form (`ForwardRuleForm.tsx`) takes this
+    /// place once it is there; it edits the same draft.
     fn forward_rule_form(
         &mut self,
         server: &str,
@@ -597,14 +659,14 @@ impl HostEditor {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = *cx.theme();
-        let kind = self.forward_rule.kind;
+        let kind = self.ssh.pending_forward.kind;
         let entity = cx.entity().downgrade();
         let toggle = |id: &'static str, value: ForwardType, label: &'static str| {
             let entity = entity.clone();
             ToggleButton::new(id, label, kind == value).on_click(move |_, _, cx| {
                 let _ = entity.update(cx, |this, cx| {
-                    this.forward_rule.kind = value;
-                    cx.notify();
+                    this.ssh.pending_forward.kind = value;
+                    this.changed(cx);
                 });
             })
         };
@@ -613,7 +675,7 @@ impl HostEditor {
             toggle("forward-remote", ForwardType::Remote, "Remote (-R)"),
             toggle("forward-dynamic", ForwardType::Dynamic, "SOCKS proxy (-D)"),
         ]);
-        let rule = self.forward_rule.clone();
+        let rule = self.ssh.pending_forward.clone();
         let bind = form::text_input_enter(
             self,
             "forward-bind",
@@ -623,15 +685,19 @@ impl HostEditor {
             |this, v, cx| {
                 let digits = digits_only(&v);
                 let fix = (digits != v).then(|| digits.clone());
-                this.forward_rule.bind_port = digits;
-                cx.notify();
+                this.ssh.pending_forward.bind_port = digits;
+                this.changed(cx);
                 fix
             },
             |this, window, cx| this.submit_forward(window, cx),
         );
+        // "Add rule" on a rule that is not one yet marks what is missing.
+        let errors = self.forward_errors;
+        let port_missing = |port: &str| errors && port.is_empty();
         let mut fields = row(1.5).child(
             FormField::input("forward-bind-field", &bind)
                 .label(rule.bind_label())
+                .error(port_missing(&rule.bind_port))
                 .width(140.),
         );
         if kind != ForwardType::Dynamic {
@@ -642,8 +708,8 @@ impl HostEditor {
                 cx,
                 rule.target_host.clone(),
                 |this, v, cx| {
-                    this.forward_rule.target_host = v;
-                    cx.notify();
+                    this.ssh.pending_forward.target_host = v;
+                    this.changed(cx);
                     None
                 },
             );
@@ -656,32 +722,25 @@ impl HostEditor {
                 |this, v, cx| {
                     let digits = digits_only(&v);
                     let fix = (digits != v).then(|| digits.clone());
-                    this.forward_rule.target_port = digits;
-                    cx.notify();
+                    this.ssh.pending_forward.target_port = digits;
+                    this.changed(cx);
                     fix
                 },
                 |this, window, cx| this.submit_forward(window, cx),
             );
             fields = fields
-                .child(FormField::input("forward-host-field", &host).label("Target host"))
+                .child(
+                    FormField::input("forward-host-field", &host)
+                        .label("Target host")
+                        .error(errors && js_trim(&rule.target_host).is_empty()),
+                )
                 .child(
                     FormField::input("forward-port-field", &port)
                         .label("Target port")
+                        .error(port_missing(&rule.target_port))
                         .width(140.),
                 );
         }
-        let add = entity.clone();
-        fields = fields.child(
-            div().flex().items_center().child(
-                Button::new("forward-add", "Add")
-                    .outlined()
-                    .disabled(!rule.valid())
-                    .start_icon("Add")
-                    .on_click(move |_, window, cx| {
-                        let _ = add.update(cx, |this, cx| this.submit_forward(window, cx));
-                    }),
-            ),
-        );
         stack(2.)
             .child(group)
             .child(diagram(
@@ -697,11 +756,14 @@ impl HostEditor {
     }
 
     fn submit_forward(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(rule) = self.forward_rule.rule() else {
+        let Some(rule) = self.ssh.pending_forward.rule() else {
+            self.forward_errors = true;
+            cx.notify();
             return;
         };
+        self.forward_errors = false;
         self.ssh.forwards.push(rule);
-        self.forward_rule.after_submit();
+        self.ssh.pending_forward.after_submit();
         self.inputs.set("forward-bind", "", window, cx);
         self.inputs.set("forward-port", "", window, cx);
         self.changed(cx);
@@ -760,14 +822,41 @@ impl HostEditor {
                     p.text.secondary,
                 )),
         );
-        col = col.child(self.ssh_environment_discovery(window, cx));
+        col = col
+            .child(self.ssh_environment_discovery(window, cx))
+            .child(self.ssh_source_control(window, cx));
 
+        let tables = self
+            .data
+            .app_info
+            .as_ref()
+            .map(|i| i.ssh_algorithms.clone());
+        let legacy = legacy_preset_state(&self.ssh.extras);
+        let preset = entity.clone();
+        let legacy_preset = div()
+            .id("legacy-preset-tip")
+            .tooltip(Tooltip::text(if legacy == LegacyPresetState::Conflict {
+                "An algorithm list uses a removal (-) policy the preset will not rewrite. Adjust the lists manually."
+            } else {
+                "Adds the key exchange, host key and cipher options old console servers and network gear need. Merged into the modern defaults, so current hosts keep working."
+            }))
+            .child(
+                Button::new("legacy-preset", "Legacy device algorithms")
+                    .disabled(matches!(
+                        legacy,
+                        LegacyPresetState::Enabled | LegacyPresetState::Conflict
+                    ))
+                    .start_icon("SettingsEthernet")
+                    .on_click(move |_, _, cx| {
+                        let _ = preset.update(cx, |this, cx| {
+                            this.ssh.extras = apply_legacy_preset(&this.ssh.extras);
+                            // Rows may have changed values: rebuild their inputs.
+                            this.reset_option_inputs();
+                            this.changed(cx);
+                        });
+                    }),
+            );
         if config_backed {
-            let tables = self
-                .data
-                .app_info
-                .as_ref()
-                .map(|i| i.ssh_algorithms.clone());
             let mut extras = stack(1.).child(para(
                 "Additional ssh_config options. Applied options are used by Muxus; others are preserved for OpenSSH.",
                 body2(),
@@ -854,12 +943,7 @@ impl HostEditor {
                             )
                             .label("Value")
                             .error(!unsupported.is_empty())
-                            .helper_opt((!unsupported.is_empty()).then(|| {
-                                format!(
-                                    "Skipped when connecting — not supported by the SSH engine: {}",
-                                    unsupported.join(", ")
-                                )
-                            })),
+                            .helper_opt(skipped_help(&unsupported)),
                         )
                         .child(
                             div()
@@ -893,39 +977,67 @@ impl HostEditor {
                         ),
                 );
             }
-            let legacy = legacy_preset_state(&self.ssh.extras);
-            let (add, preset) = (entity.clone(), entity.clone());
+            let add = entity.clone();
             extras = extras.child(
                 row(1.)
-                    .child(Button::new("extra-add", "Add option").start_icon("Add").on_click(move |_, _, cx| {
-                        let _ = add.update(cx, |this, cx| {
-                            this.ssh.extras.push(HostOptionExtra { keyword: String::new(), value: String::new() });
-                            this.extra_ids.push(this.next_row_id);
-                            this.next_row_id += 1;
-                            this.changed(cx);
-                        });
-                    }))
                     .child(
-                        div()
-                            .id("legacy-preset-tip")
-                            .tooltip(Tooltip::text(if legacy == LegacyPresetState::Conflict {
-                                "An algorithm list uses a removal (-) policy the preset will not rewrite. Adjust the lists manually."
-                            } else {
-                                "Adds the key exchange, host key and cipher options old console servers and network gear need. Merged into the modern defaults, so current hosts keep working."
-                            }))
-                            .child(Button::new("legacy-preset", "Legacy device algorithms").disabled(matches!(legacy, LegacyPresetState::Enabled | LegacyPresetState::Conflict)).start_icon("SettingsEthernet").on_click(move |_, _, cx| {
-                                    let _ = preset.update(cx, |this, cx| {
-                                        this.ssh.extras = apply_legacy_preset(&this.ssh.extras);
-                                        // Rows may have changed values: rebuild their inputs.
-                                        this.inputs.remove_prefix("extra-");
-                                        this.extra_ids.clear();
-                                        this.changed(cx);
+                        Button::new("extra-add", "Add option")
+                            .start_icon("Add")
+                            .on_click(move |_, _, cx| {
+                                let _ = add.update(cx, |this, cx| {
+                                    this.ssh.extras.push(HostOptionExtra {
+                                        keyword: String::new(),
+                                        value: String::new(),
                                     });
-                                })),
-                    ),
+                                    this.extra_ids.push(this.next_row_id);
+                                    this.next_row_id += 1;
+                                    this.changed(cx);
+                                });
+                            }),
+                    )
+                    .child(legacy_preset),
             );
             col = col.child(extras);
+        } else {
+            // A host in Muxus app data has no block; it gets the algorithm lists as fields
+            // of their own.
+            let mut algorithms = stack(1.)
+                .child(heading(&theme, "Algorithms", 600.))
+                .child(para(
+                    "Comma-separated, as in ssh_config: a leading + adds the names to the defaults, ^ puts them first, - removes them, and a list without one replaces the defaults.",
+                    body2(),
+                    p.text.secondary,
+                ));
+            for algorithm in SAVED_HOST_ALGORITHMS {
+                let keyword = algorithm.keyword;
+                let value = option_value(&self.ssh.extras, keyword);
+                let unsupported = unsupported_entries(keyword, &value, tables.as_ref());
+                let input = form::text_input(
+                    self,
+                    format!("algorithm-{keyword}"),
+                    window,
+                    cx,
+                    value,
+                    move |this, v, cx| {
+                        this.ssh.extras = with_option_value(&this.ssh.extras, keyword, &v);
+                        this.changed(cx);
+                        None
+                    },
+                );
+                algorithms = algorithms.child(
+                    FormField::input(
+                        SharedString::from(format!("algorithm-field-{keyword}")),
+                        &input,
+                    )
+                    .label(keyword)
+                    .error(!unsupported.is_empty())
+                    .helper_opt(skipped_help(&unsupported)),
+                );
+            }
+            col = col.child(algorithms.child(div().flex().child(legacy_preset)));
+        }
 
+        if config_backed {
             let text_body = self
                 .preview_error
                 .clone()
@@ -965,16 +1077,84 @@ impl HostEditor {
             );
         } else {
             col = col.child(para(
-                "Raw ssh_config options are only available when a host is stored in OpenSSH config. The connection settings in the other sections are stored directly by Muxus.",
+                "Other ssh_config options are only available when a host is stored in OpenSSH config. The connection settings in the other sections are stored directly by Muxus.",
                 body2(),
                 p.text.secondary,
             ));
         }
-        let _ = (SMALL, FieldBody::Value(SharedString::default()));
+        let _ = SMALL;
         col.into_any_element()
     }
 
-    /// "Containers & VMs" of `AdvancedSection.tsx`: the host's own choice to be read for
+    /// "Source control" of `AdvancedSection.tsx`: the host's own choice to have git run on
+    /// it for the source control view and its changed file count.
+    fn ssh_source_control(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        use crate::features::host_editor::logic::draft::EnvironmentDiscoveryDraft;
+        let theme = *cx.theme();
+        let p = theme.palette;
+        let (everywhere, by_default) =
+            crate::features::settings::SettingsPrefs::global(cx).map_or((true, true), |prefs| {
+                let prefs = prefs.read(cx).prefs();
+                (prefs.source_control_enabled, prefs.source_control_remote)
+            });
+        let system_on_windows = self.system_open_ssh_on_windows();
+        let helper = if system_on_windows {
+            Some(SYSTEM_OPENSSH_WINDOWS_UNAVAILABLE)
+        } else if !everywhere {
+            Some("Source control is turned off in Settings.")
+        } else {
+            None
+        };
+        let value = self.ssh.source_control;
+        let like_settings = format!("Like Settings ({})", if by_default { "on" } else { "off" });
+        let label = "Show this host's repositories";
+        let select = if system_on_windows || !everywhere {
+            let shown = match value {
+                EnvironmentDiscoveryDraft::Default => like_settings,
+                EnvironmentDiscoveryDraft::On => "On".into(),
+                EnvironmentDiscoveryDraft::Off => "Off".into(),
+            };
+            FormField::new(
+                "source-control-field",
+                FieldBody::Value(SharedString::from(shown)),
+            )
+            .label(label)
+            .select(false)
+            .disabled(true)
+            .helper_opt(helper)
+            .into_any_element()
+        } else {
+            form::select(
+                self,
+                "source-control",
+                |body| FormField::new("source-control-field", body).label(label),
+                &value,
+                vec![
+                    Choice::new(EnvironmentDiscoveryDraft::Default, like_settings),
+                    Choice::new(EnvironmentDiscoveryDraft::On, "On"),
+                    Choice::new(EnvironmentDiscoveryDraft::Off, "Off"),
+                ],
+                None,
+                window,
+                cx,
+                |this, value, cx| {
+                    this.ssh.source_control = value;
+                    this.changed(cx);
+                },
+            )
+        };
+        stack(1.)
+            .child(heading(&theme, "Source control", 600.))
+            .child(div().max_w(px(360.)).child(select))
+            .child(para(
+                "Runs git on this host for the source control view and its changed file count in the sidebar. Choose Off to skip both on this host.",
+                body2(),
+                p.text.secondary,
+            ))
+            .into_any_element()
+    }
+
+    /// The Workloads heading of `AdvancedSection.tsx`: the host's own choice to be read for
     /// containers, clusters and VMs while a session to it is connected.
     fn ssh_environment_discovery(
         &mut self,
@@ -1012,7 +1192,7 @@ impl HostEditor {
             },
         );
         stack(1.)
-            .child(heading(&theme, "Containers & VMs", 600.))
+            .child(heading(&theme, ENVIRONMENTS_PANEL_LABEL, 600.))
             .child(div().max_w(px(360.)).child(select))
             .child(para(
                 "Runs docker, podman, kubectl, pvesh and virsh on this host while a session to it is connected, to list what it runs. Off never runs them here.",

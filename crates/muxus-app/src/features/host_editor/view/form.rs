@@ -27,6 +27,9 @@ pub trait Form: Sized + 'static {
     fn menus(&mut self) -> &mut Menus;
     /// The vault changed (a secret was created from a field): show its new secrets.
     fn vault_changed(&mut self, _status: muxus_core::api::PasswordVaultStatus) {}
+    /// A popover that held the keyboard closed: take it back, so that the form's keys
+    /// (Escape, Enter) reach it again.
+    fn refocus(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {}
 }
 
 /// The input of `key`, created with `initial` the first time.
