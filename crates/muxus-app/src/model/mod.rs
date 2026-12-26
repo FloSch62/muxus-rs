@@ -8,6 +8,7 @@
 
 pub mod demo;
 pub mod demo_shell;
+pub mod demo_stats;
 pub mod palette;
 pub mod session_logging;
 
