@@ -132,7 +132,7 @@ pub fn ends_sessions(count: usize) -> String {
 
 /// What a click on a workspace outside the dialog comes to (`switchWorkspace`).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum WorkspaceSwitch {
+pub enum SwitchOutcome {
     /// It is the one this window shows.
     Stay,
     /// Another window shows it and came forward (`showWorkspaceWindow`).
@@ -156,18 +156,18 @@ pub fn switch_workspace(
     active_id: Option<&str>,
     tabs: &[TerminalTab],
     focus_window: impl FnOnce(&str) -> bool,
-) -> WorkspaceSwitch {
+) -> SwitchOutcome {
     if active_id == Some(workspace.id.as_str()) {
-        return WorkspaceSwitch::Stay;
+        return SwitchOutcome::Stay;
     }
     if focus_window(&workspace.id) {
-        return WorkspaceSwitch::Shown {
+        return SwitchOutcome::Shown {
             message: format!("Switched to the window showing “{}”.", workspace.name),
         };
     }
     match live_session_count(tabs) {
-        0 => WorkspaceSwitch::Open,
-        ending => WorkspaceSwitch::Ask {
+        0 => SwitchOutcome::Open,
+        ending => SwitchOutcome::Ask {
             title: format!("Open “{}”?", workspace.name),
             description: ends_sessions(ending),
             confirm_label: "Open",
@@ -230,7 +230,7 @@ mod tests {
         let tabs = open_session();
         assert_eq!(
             switch_workspace(&night(), Some("lab"), &tabs.tabs, |_| false),
-            WorkspaceSwitch::Ask {
+            SwitchOutcome::Ask {
                 title: "Open “Night”?".into(),
                 description: "This ends 1 live or connecting session.".into(),
                 confirm_label: "Open",
@@ -256,12 +256,12 @@ mod tests {
     fn opens_at_once_when_nothing_would_end() {
         assert_eq!(
             switch_workspace(&night(), Some("lab"), &[], |_| false),
-            WorkspaceSwitch::Open
+            SwitchOutcome::Open
         );
         // A window that shows no saved workspace opens one the same way.
         assert_eq!(
             switch_workspace(&night(), None, &[], |_| false),
-            WorkspaceSwitch::Open
+            SwitchOutcome::Open
         );
     }
 
@@ -278,12 +278,12 @@ mod tests {
         };
         assert_eq!(
             switch_workspace(&lab(), Some("lab"), &tabs.tabs, focus(true)),
-            WorkspaceSwitch::Stay
+            SwitchOutcome::Stay
         );
         assert_eq!(asked.get(), 0);
         assert_eq!(
             switch_workspace(&night(), Some("lab"), &tabs.tabs, focus(true)),
-            WorkspaceSwitch::Shown {
+            SwitchOutcome::Shown {
                 message: "Switched to the window showing “Night”.".into()
             }
         );

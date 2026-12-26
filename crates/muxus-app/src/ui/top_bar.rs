@@ -22,7 +22,7 @@
 use muxus_app::features::command_buttons::{MultiExecControl, multi_exec_control};
 use muxus_app::features::launcher::kit::{AskAnswer, AskDialog, AskRequest, PromptField};
 use muxus_app::features::workspaces::actions::{
-    LISTED_WORKSPACES, NamedWorkspace, WorkspaceNameAction, WorkspaceSwitch, opened_message,
+    LISTED_WORKSPACES, NamedWorkspace, SwitchOutcome, WorkspaceNameAction, opened_message,
     switch_workspace,
 };
 use muxus_app::features::workspaces::list::{WorkspaceSort, select_workspaces};
@@ -604,10 +604,10 @@ impl AppShell {
             )
         };
         match decision {
-            WorkspaceSwitch::Stay => {}
-            WorkspaceSwitch::Shown { message } => self.show_toast(Status::Info, message, cx),
-            WorkspaceSwitch::Open => self.open_workspace_here(workspace.id.clone(), window, cx),
-            WorkspaceSwitch::Ask {
+            SwitchOutcome::Stay => {}
+            SwitchOutcome::Shown { message } => self.show_toast(Status::Info, message, cx),
+            SwitchOutcome::Open => self.open_workspace_here(workspace.id.clone(), window, cx),
+            SwitchOutcome::Ask {
                 title,
                 description,
                 confirm_label,
