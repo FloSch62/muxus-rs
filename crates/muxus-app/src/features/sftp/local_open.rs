@@ -385,6 +385,39 @@ pub fn launch_environment(environment: &HashMap<String, String>) -> HashMap<Stri
     launched
 }
 
+/// The mark macOS puts on a download (`com.apple.quarantine`): its flags, when it arrived in
+/// hexadecimal seconds, and the program that fetched it.
+pub fn quarantine_flag(now: SystemTime) -> String {
+    let seconds = now
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|since| since.as_secs())
+        .unwrap_or(0);
+    format!("0081;{seconds:x};Muxus;")
+}
+
+/// Tag a copy as downloaded from the internet, as a browser would, so Gatekeeper, SmartScreen
+/// and Office Protected View treat it like any other download.
+pub fn mark_as_downloaded(file: &Path) {
+    #[cfg(target_os = "macos")]
+    {
+        let flag = quarantine_flag(SystemTime::now());
+        let _ = run_opener(
+            "/usr/bin/xattr",
+            &["-w", "com.apple.quarantine", &flag, &file.to_string_lossy()],
+            Duration::from_secs(10),
+        );
+    }
+    #[cfg(windows)]
+    {
+        // Volumes without alternate data streams (FAT, network shares) cannot carry the mark.
+        let mut stream = file.as_os_str().to_os_string();
+        stream.push(":Zone.Identifier");
+        let _ = fs::write(stream, "[ZoneTransfer]\r\nZoneId=3\r\n");
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    let _ = file;
+}
+
 /// Run an opener (xdg-open, open) that hands the file to another program and
 /// exits. A non-zero exit is a failure; an opener still running after
 /// `timeout` is assumed to be waiting on the program it started.
@@ -579,6 +612,8 @@ pub fn open_downloaded_file(download: DownloadedFile, target: LocalOpenTarget, c
             ));
         }
         drop(copy.handle);
+        mark_as_downloaded(&copy.file);
+        // Taken before the program starts, so whatever it saves counts as a change.
         let signature = file_signature(&copy.file).map_err(|error| error.to_string())?;
         open_local_copy(&copy.file, &target)
             .map_err(|message| format!("Could not open {}: {message}", download.name))?;
@@ -1026,6 +1061,31 @@ mod tests {
         assert!(!launched.contains_key("GDK_BACKEND"));
         assert!(!launched.contains_key("NO_AT_BRIDGE"));
         assert_eq!(launched.get("PATH").map(String::as_str), Some("/usr/bin"));
+    }
+
+    #[test]
+    fn dates_the_mark_of_a_download_in_hexadecimal_seconds() {
+        let at = SystemTime::UNIX_EPOCH + Duration::from_secs(0x6789_abcd);
+        assert_eq!(quarantine_flag(at), "0081;6789abcd;Muxus;");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn marks_a_copy_as_downloaded_so_gatekeeper_checks_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("settings.terminal");
+        fs::write(&file, "").unwrap();
+        mark_as_downloaded(&file);
+        let read = Command::new("/usr/bin/xattr")
+            .args(["-p", "com.apple.quarantine"])
+            .arg(&file)
+            .output()
+            .unwrap();
+        let mark = String::from_utf8_lossy(&read.stdout).trim().to_string();
+        let parts: Vec<&str> = mark.split(';').collect();
+        assert_eq!(parts.len(), 4, "{mark}");
+        assert_eq!((parts[0], parts[2], parts[3]), ("0081", "Muxus", ""));
+        assert!(parts[1].chars().all(|c| c.is_ascii_hexdigit()), "{mark}");
     }
 
     #[cfg(unix)]

@@ -331,7 +331,15 @@ where
 
     async fn finish(&mut self) -> ApiResult<()> {
         let download = self.open()?;
-        let (_, saved) = (self.run)(Box::new(move || (None, download.finish().map(Some)))).await;
+        let (_, saved) = (self.run)(Box::new(move || {
+            let saved = download.finish();
+            // As a browser marks what it downloads.
+            if let Ok(file) = &saved {
+                super::local_open::mark_as_downloaded(file);
+            }
+            (None, saved.map(Some))
+        }))
+        .await;
         self.saved = saved.map_err(|error| self.failure(&error))?;
         Ok(())
     }
