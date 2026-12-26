@@ -136,7 +136,16 @@ impl Render for Scene {
                     .flex_1()
                     .min_h_0()
                     .child(div().flex_1().h_full().bg(p.background_default))
-                    .child(self.panel.clone()),
+                    .child(
+                        div()
+                            .flex()
+                            .flex_none()
+                            .h_full()
+                            .w(px(380.))
+                            .border_l_1()
+                            .border_color(p.divider)
+                            .child(self.panel.clone()),
+                    ),
             )
     }
 }
@@ -173,12 +182,11 @@ pub fn main() {
                 if fullscreen {
                     window.toggle_fullscreen();
                 }
-                let panel = cx.new(|cx| ForwardingPanel::new(backend.clone(), cx));
+                let panel = cx.new(|cx| ForwardingPanel::new(backend.clone(), None, cx));
                 window
                     .subscribe(&panel, cx, |_, event: &ForwardingPanelEvent, _, _| {
-                        if let ForwardingPanelEvent::Prompt { .. } = event {
-                            eprintln!("the demo tunnels need no sign-in");
-                        }
+                        let ForwardingPanelEvent::Prompt { .. } = event;
+                        eprintln!("the demo tunnels need no sign-in");
                     })
                     .detach();
                 if scene != "panel" {
@@ -205,7 +213,7 @@ pub fn main() {
                                         }
                                     } else if let Some(conn) = panel.connections().first().cloned()
                                     {
-                                        panel.show_adhoc(&conn.id, window, cx);
+                                        panel.show_session_forward(&conn.id, window, cx);
                                     }
                                 });
                             });
