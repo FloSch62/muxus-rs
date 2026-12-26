@@ -3821,6 +3821,64 @@ mod tests {
         });
     }
 
+    /// The frames of `hack/terminal-graphics.test.mjs` at a display scale of 125%: a picture a
+    /// full-screen program crops and moves covers the cells it asked for, those alone, and
+    /// leaves nothing behind where it was.
+    #[gpui::test]
+    fn a_picture_that_is_cropped_and_moved_covers_the_cells_it_asked_for(cx: &mut TestAppContext) {
+        let graphics = |command: &str, data: &str| format!("\x1b_G{command},q=2;{data}\x1b\\");
+        let place = |rows: usize, send: bool| {
+            if send {
+                graphics(&format!("a=T,i=1,C=1,c=60,r={rows},f=24,s=1,v=1"), "/wAA")
+            } else {
+                graphics(&format!("a=p,i=1,C=1,c=60,r={rows}"), "")
+            }
+        };
+        let remove = |selector: &str| graphics(&format!("a=d,d={selector},i=1"), "");
+        let (view, _ends, cx) = terminal(cx, TerminalSettings::default(), 100, 25);
+        let frame =
+            |cx: &mut VisualTestContext, name: &str, top: usize, rows: usize, data: String| {
+                write(
+                    &view,
+                    cx,
+                    &format!("\x1b[?2026h\x1b[{};3H{data}\x1b[?2026l", top + 1),
+                );
+                view.update(cx, |view, _| {
+                    view.scale_factor = 1.25;
+                    let cell = view.cell;
+                    let frame = view.build_frame();
+                    let shown: Vec<_> = frame
+                        .images
+                        .iter()
+                        .map(|image| (image.row, image.col, image.width, image.height))
+                        .collect();
+                    let expected: Vec<_> = (rows > 0)
+                        .then_some((
+                            top as isize,
+                            2,
+                            60.0 * cell.width,
+                            rows as f32 * cell.height,
+                        ))
+                        .into_iter()
+                        .collect();
+                    assert_eq!(shown, expected, "{name}");
+                    // Only the picture that is shown keeps a sprite.
+                    assert_eq!(view.images.len(), expected.len(), "{name}");
+                });
+            };
+        frame(
+            cx,
+            "initial",
+            0,
+            17,
+            format!("\x1b[?1049h\x1b[1;3H{}", place(17, true)),
+        );
+        frame(cx, "crop", 0, 14, remove("I") + &place(14, true));
+        frame(cx, "move down", 4, 14, remove("i") + &place(14, false));
+        frame(cx, "move up", 1, 14, remove("a") + &place(14, false));
+        frame(cx, "release", 0, 0, remove("I") + &place(14, false));
+    }
+
     #[test]
     fn the_edge_border_repeats_the_edge_pixels() {
         // 2×1: pixels a and b become a 4×3 sprite of rows "a a b b".

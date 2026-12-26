@@ -1800,6 +1800,56 @@ mod tests {
         assert_eq!(images[0].line, 1);
     }
 
+    /// The frames of `hack/terminal-graphics.test.mjs`: a full-screen program crops a picture
+    /// by sending it again, moves it by placing the picture it sent before, and drops it.
+    #[test]
+    fn a_picture_a_full_screen_program_crops_and_moves_stays_whole() {
+        let graphics = |command: &str, data: &str| format!("\x1b_G{command},q=2;{data}\x1b\\");
+        let place = |rows: usize, send: bool| {
+            if send {
+                graphics(&format!("a=T,i=1,C=1,c=60,r={rows},f=24,s=1,v=1"), "/wAA")
+            } else {
+                graphics(&format!("a=p,i=1,C=1,c=60,r={rows}"), "")
+            }
+        };
+        let remove = |selector: &str| graphics(&format!("a=d,d={selector},i=1"), "");
+        let mut term = emulator(100, 25);
+        term.set_cell_size(8.0, 16.0);
+        let mut frame = |name: &str, top: usize, rows: usize, data: String| {
+            term.write(format!("\x1b[?2026h\x1b[{};3H{data}\x1b[?2026l", top + 1).as_bytes());
+            let shown: Vec<_> = term
+                .images()
+                .iter()
+                .map(|image| {
+                    (
+                        image.line,
+                        image.col,
+                        image.cells,
+                        image.width,
+                        image.height,
+                    )
+                })
+                .collect();
+            let expected: Vec<_> = (rows > 0)
+                .then_some((top as isize, 2, Some((60, rows)), 1, 1))
+                .into_iter()
+                .collect();
+            assert_eq!(shown, expected, "{name}");
+        };
+        // The program sends a new bitmap at a viewport edge, but only moves its placement
+        // while the entire image stays in the viewport.
+        frame(
+            "initial",
+            0,
+            17,
+            format!("\x1b[?1049h\x1b[1;3H{}", place(17, true)),
+        );
+        frame("crop", 0, 14, remove("I") + &place(14, true));
+        frame("move down", 4, 14, remove("i") + &place(14, false));
+        frame("move up", 1, 14, remove("a") + &place(14, false));
+        frame("release", 0, 0, remove("I") + &place(14, false));
+    }
+
     fn kitty_image(id: u32, side: usize) -> String {
         use base64::Engine;
         let pixels = base64::engine::general_purpose::STANDARD.encode(vec![255u8; side * side * 4]);
