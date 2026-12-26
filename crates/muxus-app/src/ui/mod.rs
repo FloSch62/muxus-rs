@@ -19,6 +19,7 @@ mod host_actions;
 mod launcher;
 mod new_tab;
 mod overlays;
+mod pane_heading;
 mod paste_dialog;
 mod paste_progress;
 mod perf;
@@ -51,6 +52,7 @@ mod tab_drag;
 mod terminal;
 mod terminal_actions;
 mod toast;
+mod tool_pane;
 mod top_bar;
 mod web_hosts;
 mod window_features;
@@ -348,33 +350,35 @@ pub fn run() {
                 }
                 cx.new(|cx| {
                     let mut prefs = base_prefs.clone();
-                    let (data, catalog): (Arc<dyn DataSource>, _) = if let Some(backend) =
-                        backend.clone()
-                    {
-                        (
-                            Arc::new(BackendSource::new(backend)),
-                            muxus_app::model::Catalog::default(),
-                        )
-                    } else if scene.is_empty() {
-                        (
-                            Arc::new(LocalSource::new(login.clone())),
-                            muxus_app::model::Catalog::default(),
-                        )
-                    } else {
-                        screenshot_prefs(&mut prefs);
-                        let mut catalog = demo_catalog();
-                        if scene == "many" {
-                            scenes::add_many_hosts(&mut catalog, 800);
-                        }
-                        let base =
-                            std::env::temp_dir().join(format!("muxus-demo-{}", std::process::id()));
-                        (
-                            Arc::new(
-                                DemoSource::new(base, login.clone()).with_catalog(catalog.clone()),
-                            ),
-                            catalog,
-                        )
-                    };
+                    let (data, catalog): (Arc<dyn DataSource>, _) =
+                        if let Some(backend) = backend.clone() {
+                            (
+                                Arc::new(BackendSource::new(backend)),
+                                muxus_app::model::Catalog::default(),
+                            )
+                        } else if scene.is_empty() {
+                            (
+                                Arc::new(LocalSource::new(login.clone())),
+                                muxus_app::model::Catalog::default(),
+                            )
+                        } else {
+                            screenshot_prefs(&mut prefs);
+                            scenes::scene_prefs(&scene, &mut prefs);
+                            let mut catalog = demo_catalog();
+                            if scene == "many" {
+                                scenes::add_many_hosts(&mut catalog, 800);
+                            }
+                            let base = std::env::temp_dir()
+                                .join(format!("muxus-demo-{}", std::process::id()));
+                            (
+                                Arc::new(
+                                    DemoSource::new(base, login.clone())
+                                        .with_catalog(catalog.clone())
+                                        .for_scene(&scene),
+                                ),
+                                catalog,
+                            )
+                        };
                     let folders = FolderPrefs {
                         collapsed: prefs.sidebar_collapsed_folders.clone(),
                         styles: prefs.sidebar_folder_styles.clone(),
@@ -436,11 +440,14 @@ pub fn run() {
 /// What a further main window opens with (`openHostInNewWindow`, a workspace in a new
 /// window).
 pub enum MainWindowLaunch {
-    /// A session of a tab opened (or moved) into a window of its own. A move carries the
-    /// live session (`transfer`: its terminal id and buffer).
+    /// A session of a tab opened (or moved) into a window of its own: the `session` launch of
+    /// `AppWindowLaunch` (`muxus_app::state::session_actions::session_launch`). A move
+    /// carries the live session (`transfer`: its terminal id and buffer).
     Session {
         profile: Box<muxus_app::model::SessionProfile>,
         title: String,
+        /// The name Muxus gave the tab, where `title` is one the person gave it.
+        auto_title: Option<String>,
         color: Option<String>,
         transfer: Option<(String, String)>,
     },

@@ -57,21 +57,21 @@ impl AppShell {
             crate::ui::MainWindowLaunch::Session {
                 profile,
                 title,
+                auto_title,
                 color,
                 transfer,
             } => {
-                let id = self.tabs.open(*profile, title);
-                if let Some(transfer) = transfer {
-                    self.transfers.insert(id.clone(), transfer);
-                }
-                if color.is_some() {
-                    self.tabs.update(
-                        &id,
-                        TabPatch {
-                            color: Some(color),
-                            ..Default::default()
-                        },
-                    );
+                let launch = muxus_core::api::AppWindowLaunch::Session {
+                    profile: *profile,
+                    title,
+                    auto_title,
+                    color,
+                };
+                if let Some(id) =
+                    muxus_app::state::session_actions::open_session_launch(&mut self.tabs, launch)
+                    && let Some(transfer) = transfer
+                {
+                    self.transfers.insert(id, transfer);
                 }
                 self.tabs_changed(cx);
             }
