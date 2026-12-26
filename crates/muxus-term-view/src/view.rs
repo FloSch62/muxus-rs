@@ -105,6 +105,19 @@ struct ScrollbarDrag {
     start: f32,
 }
 
+/// What a frame was built for, besides the terminal's content.
+#[derive(Clone, Copy, PartialEq)]
+struct HeldKey {
+    rows: usize,
+    cols: usize,
+    cell: CellSize,
+    settings: u64,
+}
+
+/// How long a synchronized update may hold the frame back: xterm.js's and the engine's second,
+/// and a moment for the engine's clock to pass it.
+const UPDATE_TIMEOUT: Duration = Duration::from_millis(1020);
+
 /// The inputs the painted rows were built from (see `TerminalView::rows_key`).
 #[derive(PartialEq)]
 struct RowsKey {
@@ -203,6 +216,11 @@ pub struct TerminalView {
     /// Bumped with every settings change, for the rows cache.
     settings_version: u64,
     rows_cache: Option<RowsCache>,
+    /// The frame last built, and what it was built for: it is shown again while the program
+    /// holds a synchronized update open, see [`TerminalView::frame`].
+    held_frame: Option<(HeldKey, Frame)>,
+    /// Draws again once a synchronized update has been open for too long.
+    update_wake: Option<Task<()>>,
     /// Runs while the cursor blinks or the scrollbar fades, and only then: an
     /// idle, unfocused terminal wakes nothing.
     tick_task: Option<Task<()>>,
@@ -373,6 +391,8 @@ impl TerminalView {
             preedit: Composition::default(),
             settings_version: 0,
             rows_cache: None,
+            held_frame: None,
+            update_wake: None,
             tick_task: None,
             _tasks: tasks,
             _subscriptions: subscriptions,
@@ -2356,6 +2376,45 @@ impl TerminalView {
         }
     }
 
+    /// The frame to paint. While the program holds a synchronized update open
+    /// (`CSI ? 2026 h`) it is still putting the screen together: the frame from before the
+    /// update stays, as xterm.js keeps its renderer back until the update ends or has been open
+    /// for a second. A frame built for another size or other settings is not kept.
+    fn frame(&mut self, cx: &mut Context<Self>) -> Frame {
+        let key = HeldKey {
+            rows: self.emulator.rows(),
+            cols: self.emulator.cols(),
+            cell: self.cell,
+            settings: self.settings_version,
+        };
+        if self.emulator.synchronized_update()
+            && let Some((held, frame)) = &self.held_frame
+            && *held == key
+        {
+            let frame = frame.clone();
+            self.wake_after_update(cx);
+            return frame;
+        }
+        let frame = self.build_frame();
+        self.held_frame = Some((key, frame.clone()));
+        frame
+    }
+
+    /// Draw again when the synchronized update that holds the frame has run out of time, in
+    /// case the program says nothing more.
+    fn wake_after_update(&mut self, cx: &mut Context<Self>) {
+        if self.update_wake.is_some() {
+            return;
+        }
+        self.update_wake = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(UPDATE_TIMEOUT).await;
+            let _ = this.update(cx, |view, cx| {
+                view.update_wake = None;
+                cx.notify();
+            });
+        }));
+    }
+
     /// The visible rows, resolved for painting; from the cache when nothing
     /// they depend on changed.
     fn frame_rows(&mut self) -> Rc<Vec<Vec<PaintCell>>> {
@@ -2691,7 +2750,7 @@ impl Render for TerminalView {
         for image in self.retired_images.drain(..) {
             cx.drop_image(image, Some(window));
         }
-        let frame = self.build_frame();
+        let frame = self.frame(cx);
         // The frame may have brought a blinking cursor or blinking text into view.
         self.schedule_tick(cx);
         let link_hint = self.link_hint.clone();
@@ -3780,6 +3839,39 @@ mod tests {
         view.read_with(cx, |view, _| {
             assert_eq!(view.emulator.image_storage_limit(), ACTIVE_IMAGE_STORAGE_MB);
         });
+    }
+
+    /// A program that opens a synchronized update is still putting the screen together: the
+    /// frame from before it stays until the update ends, as xterm.js holds its renderer back.
+    #[gpui::test]
+    fn a_synchronized_update_shows_the_frame_from_before_it_until_it_ends(cx: &mut TestAppContext) {
+        let (view, _ends, cx) = terminal(cx, TerminalSettings::default(), 20, 4);
+        let shown = |view: &Entity<TerminalView>, cx: &mut VisualTestContext| {
+            view.update(cx, |view, cx| {
+                let frame = view.frame(cx);
+                let text: String = frame.rows[0]
+                    .iter()
+                    .map(|cell| cell.text.as_str())
+                    .collect();
+                (text.trim_end().to_string(), frame.cursor.map(|c| c.col))
+            })
+        };
+        write(&view, cx, "one");
+        assert_eq!(shown(&view, cx), ("one".to_string(), Some(3)));
+        write(&view, cx, "\x1b[?2026h\rtwo and more");
+        assert_eq!(shown(&view, cx), ("one".to_string(), Some(3)));
+        write(&view, cx, " still");
+        assert_eq!(shown(&view, cx), ("one".to_string(), Some(3)));
+        write(&view, cx, "\x1b[?2026l");
+        assert_eq!(
+            shown(&view, cx),
+            ("two and more still".to_string(), Some(18))
+        );
+        // Another size is another frame, update or not.
+        write(&view, cx, "\x1b[?2026h");
+        place(&view, cx, 30, 4);
+        let cols = view.update(cx, |view, cx| view.frame(cx).rows[0].len());
+        assert_eq!(cols, 30);
     }
 
     /// New pixels for an image (sent again under its number, for the placement it has) make a

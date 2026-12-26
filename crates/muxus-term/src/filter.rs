@@ -571,8 +571,9 @@ impl StreamFilter {
                 let tracked = |mode: &u16| {
                     TRACKED_PRIVATE_MODES.contains(mode) || ENGINE_PRIVATE_MODES.contains(mode)
                 };
+                // This engine does not say whether a synchronized update is open.
                 #[cfg(not(feature = "engine-rio"))]
-                let tracked = |mode: &u16| TRACKED_PRIVATE_MODES.contains(mode);
+                let tracked = |mode: &u16| TRACKED_PRIVATE_MODES.contains(mode) || *mode == 2026;
                 #[cfg(feature = "engine-rio")]
                 if final_byte == b'h' && modes.iter().any(|m| WITHHELD_PRIVATE_MODES.contains(m)) {
                     let rest: Vec<String> = modes

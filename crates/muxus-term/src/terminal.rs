@@ -286,6 +286,8 @@ pub struct Emulator {
     /// screen they are on: a full-screen program has lines of its own.
     markers: HashMap<u64, (u64, bool)>,
     next_marker: u64,
+    /// When the program opened the synchronized update it has not ended yet.
+    update_opened: Option<std::time::Instant>,
 }
 
 impl std::fmt::Debug for Emulator {
@@ -346,6 +348,7 @@ impl Emulator {
             image_pixel_limit: image_pixel_limit(ACTIVE_IMAGE_STORAGE_MB),
             markers: HashMap::new(),
             next_marker: 0,
+            update_opened: None,
         };
         emulator.init_pen();
         emulator.apply_palette();
@@ -877,6 +880,7 @@ impl Emulator {
                 (1016, true) => self.mouse_encoding = MouseEncoding::SgrPixels,
                 (1006 | 1016, false) => self.mouse_encoding = MouseEncoding::Default,
                 (47 | 1047 | 1049, _) => self.display_offset = 0,
+                (2026, _) => self.update_opened = set.then(std::time::Instant::now),
                 _ => {}
             }
         }
@@ -972,6 +976,14 @@ impl Emulator {
 
     pub fn mouse_encoding(&self) -> MouseEncoding {
         self.mouse_encoding
+    }
+
+    /// A synchronized update (`CSI ? 2026 h`) is open: the program is still putting the screen
+    /// together, and what is drawn now may be half of it. One that never ends counts as over
+    /// after a second, as in xterm.js.
+    pub fn synchronized_update(&self) -> bool {
+        self.update_opened
+            .is_some_and(|opened| opened.elapsed() < std::time::Duration::from_secs(1))
     }
 
     /// DECSCNM reverse video.

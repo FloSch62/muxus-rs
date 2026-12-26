@@ -651,7 +651,7 @@ impl Core {
     }
 
     /// A synchronized update (`CSI ? 2026 h`) is open: what is on screen is still being put
-    /// together.
+    /// together. One that never ends counts as over after a second, as in xterm.js.
     pub fn synchronized_update(&self) -> bool {
         self.term.synchronized_output()
             && !self.term.sync_update_expired(rio_vt::time::Instant::now())
