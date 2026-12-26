@@ -30,7 +30,7 @@ use crate::adapters::{
 use crate::data_dir::{DataLocation, DataSource};
 use crate::diagnostics::DiagnosticProbes;
 use crate::error::{ApiError, ApiResult};
-use crate::stats::SharedReadings;
+use crate::stats::reader::{HostStatsReader, host_stats_reader_for};
 use crate::terminal::{SessionRegistry, TerminalInputs};
 
 /// The manifest the update check reads (`UPDATE_MANIFEST_URL`).
@@ -247,7 +247,8 @@ pub(crate) struct Shared {
     pub x11: Arc<LocalX11>,
     pub terminal_inputs: TerminalInputs,
     pub sessions: SessionRegistry,
-    pub host_stats: SharedReadings,
+    /// Readings of host statistics, shared by the status bar and the host monitor.
+    pub host_stats: HostStatsReader,
     /// Container and VM discoveries in progress (`routes/environments.ts`'s `inFlight`).
     pub environments: crate::environments::InFlight,
     /// The tmux of this computer and of the connected hosts (`ctx.tmux`).
@@ -526,6 +527,7 @@ struct Parts {
 
 impl Parts {
     fn into_shared(self, runtime: Handle, owned: Option<Runtime>) -> Shared {
+        let host_stats = host_stats_reader_for(self.connections.clone());
         Shared {
             runtime,
             owned_runtime: Mutex::new(owned),
@@ -560,7 +562,7 @@ impl Parts {
             x11: self.x11,
             terminal_inputs: TerminalInputs::default(),
             sessions: SessionRegistry::default(),
-            host_stats: SharedReadings::new(),
+            host_stats,
             environments: Default::default(),
             tmux: crate::tmux::TmuxSessions::new(),
             diagnostic_probes: self.diagnostic_probes,
