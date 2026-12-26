@@ -4,7 +4,7 @@
 //!
 //! ```bash
 //! hack/shot.sh --env MUXUS_WINDOW=fullscreen --env MUXUS_EDITOR_SCENE=route out.png \
-//!   -- target-ui-a/debug/examples/host_editor
+//!   -- target/debug/examples/scenes host_editor
 //! ```
 //!
 //! - `MUXUS_THEME=light|dark` (default light)
@@ -114,7 +114,7 @@ async fn seed_password_manager(backend: &muxus_session::Backend, unlocked: bool)
     }
 }
 
-fn main() {
+pub fn main() {
     let dark = std::env::var("MUXUS_THEME").as_deref() == Ok("dark");
     let scene = std::env::var("MUXUS_EDITOR_SCENE").unwrap_or_else(|_| "general".into());
     let fullscreen = std::env::var("MUXUS_WINDOW").is_ok_and(|value| value == "fullscreen");

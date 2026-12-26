@@ -9,12 +9,12 @@ Preferences are owned by `muxus_session::Backend` (`prefs`, `set_prefs`,
 
 ```bash
 CARGO_TARGET_DIR=target-ui-a cargo test -p muxus-app --lib features::settings   # 117 tests
-CARGO_TARGET_DIR=target-ui-a cargo build -p muxus-app --example settings
+CARGO_TARGET_DIR=target-ui-a cargo build -p muxus-app --example scenes
 hack/shot.sh --size 1000x720 --env MUXUS_WINDOW=fullscreen --env MUXUS_THEME=dark \
-  --env MUXUS_SETTINGS_SECTION=terminal out.png -- target-ui-a/debug/examples/settings
+  --env MUXUS_SETTINGS_SECTION=terminal out.png -- target-ui-a/debug/examples/scenes settings
 ```
 
-The example (`examples/settings.rs`) starts a sandboxed backend (scratch data folder and HOME),
+The example (`examples/scenes/settings.rs`) starts a sandboxed backend (scratch data folder and HOME),
 seeds the docs screenshots' preferences (`hack/capture.mjs` BASE_PREFS plus its highlighting
 rules), the demo hosts and tunnels of `hack/demo-env.mjs` and the demo's logging policy, then
 opens the window. `MUXUS_SETTINGS_SECTION`, `MUXUS_SETTINGS_SCROLL`, `MUXUS_SETTINGS_SHORTCUTS=1`,

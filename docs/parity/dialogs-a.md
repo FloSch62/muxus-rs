@@ -14,10 +14,9 @@ write goes through `muxus_session::Backend`; the command button list logic itsel
 ```bash
 CARGO_TARGET_DIR=target-ui-c cargo test -p muxus-app --lib -- features::launcher \
   features::workspaces features::history features::command_buttons          # 72 tests
-CARGO_TARGET_DIR=target-ui-c cargo build -p muxus-app --example launcher --example workspaces \
-  --example history --example command_buttons
+CARGO_TARGET_DIR=target-ui-c cargo build -p muxus-app --example scenes
 hack/shot.sh --env MUXUS_WINDOW=fullscreen --env TZ=UTC --env MUXUS_THEME=dark \
-  --env MUXUS_COMMAND_SCENE=dialog out.png -- target-ui-c/debug/examples/command_buttons
+  --env MUXUS_COMMAND_SCENE=dialog out.png -- target-ui-c/debug/examples/scenes command_buttons
 ```
 
 The examples run on the documentation's demo sandbox (`features::launcher::demo`, which

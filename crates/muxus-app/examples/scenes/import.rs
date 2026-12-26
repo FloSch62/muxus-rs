@@ -3,15 +3,14 @@
 //!
 //! ```text
 //! hack/shot.sh --env MUXUS_WINDOW=fullscreen --env MUXUS_SCENE=review out.png -- \
-//!     target-ui-b/debug/examples/import
+//!     target/debug/examples/scenes import
 //! ```
 //!
 //! `MUXUS_SCENE`: `mobaxterm` (default, choosing a source), `securecrt`,
 //! `review` (a MobaXterm file with SSH and RDP sessions in folders and one
 //! unsupported Telnet bookmark). `MUXUS_THEME=dark` for the dark variant.
 
-#[path = "support/scene.rs"]
-mod scene;
+use crate::support::scene;
 
 use muxus_app::features::import::dialog::SessionImportDialog;
 use muxus_import::ImportVendor;
@@ -30,7 +29,7 @@ Windows desk=#91#4%desk.lab.example%3389%admin%0
 Old telnet=#98#1%switch.lab.example%23%%%2%%22%%%0
 ";
 
-fn main() {
+pub fn main() {
     let scratch = tempfile::tempdir().unwrap();
     let (backend, runtime) = scene::demo_backend(scratch.path());
     let which = scene::scene("mobaxterm");

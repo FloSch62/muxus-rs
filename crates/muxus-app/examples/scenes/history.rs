@@ -4,7 +4,7 @@
 //!
 //! ```bash
 //! hack/shot.sh --env MUXUS_WINDOW=fullscreen --env TZ=UTC out.png \
-//!   -- target-ui-c/debug/examples/history
+//!   -- target/debug/examples/scenes history
 //! ```
 //!
 //! - `MUXUS_THEME=light|dark` (default light)
@@ -35,7 +35,7 @@ const STATUS: &[&str] = &[
     "10.20.4.37 - - [12/Mar/2026:09:34:11] \"GET /healthz HTTP/1.1\" 200 12\n",
 ];
 
-fn main() {
+pub fn main() {
     let query = std::env::var("MUXUS_HISTORY_QUERY").unwrap_or_default();
     let env = demo_env("history", |_| {});
     // The capture run's earlier shots each left a web-01 session behind.

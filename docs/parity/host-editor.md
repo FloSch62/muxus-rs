@@ -6,11 +6,11 @@ organize, the folder dialog and the launch-group dialog.
 
 ```bash
 CARGO_TARGET_DIR=target-ui-a cargo test -p muxus-app --lib host_editor
-# screens (see the doc comment at the top of each example for the scenes)
+# screens (each feature's module in examples/scenes lists its scenes at the top)
 hack/shot.sh --env MUXUS_WINDOW=fullscreen --env MUXUS_EDITOR_SCENE=route out.png \
-  -- target-ui-a/debug/examples/host_editor
+  -- target-ui-a/debug/examples/scenes host_editor
 hack/shot.sh --env MUXUS_WINDOW=fullscreen --env MUXUS_DIALOG_SCENE=launch out.png \
-  -- target-ui-a/debug/examples/host_dialogs
+  -- target-ui-a/debug/examples/scenes host_dialogs
 ```
 
 Both examples build the documentation's demo sandbox (`demo::DemoSandbox`: the

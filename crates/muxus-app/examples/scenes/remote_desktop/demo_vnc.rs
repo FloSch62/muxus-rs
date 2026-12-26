@@ -6,7 +6,7 @@ use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
-use crate::demo_desktop::Desktop;
+use super::demo_desktop::Desktop;
 
 #[derive(Clone, Copy)]
 struct Format {

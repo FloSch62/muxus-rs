@@ -3,7 +3,7 @@
 //!
 //! ```bash
 //! hack/shot.sh --env MUXUS_WINDOW=fullscreen --env MUXUS_DIALOG_SCENE=launch out.png \
-//!   -- target-ui-a/debug/examples/host_dialogs
+//!   -- target/debug/examples/scenes host_dialogs
 //! ```
 //!
 //! - `MUXUS_THEME=light|dark` (default light)
@@ -96,7 +96,7 @@ fn followed_link() -> muxus_core::api::SharedSessionSource {
     }
 }
 
-fn main() {
+pub fn main() {
     let dark = std::env::var("MUXUS_THEME").as_deref() == Ok("dark");
     let scene = std::env::var("MUXUS_DIALOG_SCENE").unwrap_or_else(|_| "launch".into());
     let fullscreen = std::env::var("MUXUS_WINDOW").is_ok_and(|value| value == "fullscreen");

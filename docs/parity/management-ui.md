@@ -9,14 +9,14 @@ Folder: `crates/muxus-app/src/features/management/`. Ports
 ```bash
 CARGO_TARGET_DIR=target cargo test -p muxus-app --lib features::management   # 74 tests
 CARGO_TARGET_DIR=target cargo test -p muxus-session --lib management          # 3 tests
-MUXUS_DATA_DIR=<scratch> cargo run -p muxus-app --example management
-cargo run -p muxus-app --example management_device -- 57400                   # the fake device alone
+MUXUS_DATA_DIR=<scratch> cargo run -p muxus-app --example scenes -- management
+cargo run -p muxus-app --example scenes -- management_device 57400                   # the fake device alone
 hack/shot.sh --env MUXUS_WINDOW=fullscreen --env MGMT_SCENE=get \
-  --env MUXUS_DATA_DIR=<scratch> out.png -- target/debug/examples/management
+  --env MUXUS_DATA_DIR=<scratch> out.png -- target/debug/examples/scenes management
 ```
 
 The `management` example starts a sandboxed `Backend`, serves the fake gNMI
-device (`examples/support/device.rs`: an SR Linux-flavoured tree with 15
+device (`examples/scenes/support/device.rs`: an SR Linux-flavoured tree with 15
 `srl_nokia` models, JSON_IETF/ASCII/PROTO, depth extension, wildcard keys,
 Set, Subscribe stream/once/poll with ticking counters, SR Linux-style
 "unknown element" errors; gNOI/gNSI answer `UNIMPLEMENTED`, as on a device

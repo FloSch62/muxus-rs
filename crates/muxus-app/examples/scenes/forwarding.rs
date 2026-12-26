@@ -6,7 +6,7 @@
 //! real home directory.
 //!
 //! ```text
-//! hack/shot.sh --env MUXUS_WINDOW=fullscreen out.png -- target-ui-b/debug/examples/forwarding
+//! hack/shot.sh --env MUXUS_WINDOW=fullscreen out.png -- target/debug/examples/scenes forwarding
 //! ```
 //!
 //! `MUXUS_SCENE`: `panel` (default, `tunnels.png`), `menu` (a tunnel's
@@ -141,7 +141,7 @@ impl Render for Scene {
     }
 }
 
-fn main() {
+pub fn main() {
     let scratch = tempfile::tempdir().unwrap();
     let demo = start_demo(scratch.path());
     let scene = std::env::var("MUXUS_SCENE").unwrap_or_else(|_| "panel".into());

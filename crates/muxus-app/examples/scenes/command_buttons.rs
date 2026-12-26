@@ -4,7 +4,7 @@
 //!
 //! ```bash
 //! hack/shot.sh --env MUXUS_WINDOW=fullscreen --env MUXUS_COMMAND_SCENE=bar out.png \
-//!   -- target-ui-c/debug/examples/command_buttons
+//!   -- target/debug/examples/scenes command_buttons
 //! ```
 //!
 //! - `MUXUS_THEME=light|dark` (default light)
@@ -93,7 +93,7 @@ impl Render for Chrome {
     }
 }
 
-fn main() {
+pub fn main() {
     let scene = std::env::var("MUXUS_COMMAND_SCENE").unwrap_or_else(|_| "bar".into());
     let env = demo_env("command-buttons", |prefs| {
         prefs.command_button_groups = vec![

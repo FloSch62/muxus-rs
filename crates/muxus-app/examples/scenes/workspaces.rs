@@ -4,7 +4,7 @@
 //!
 //! ```bash
 //! hack/shot.sh --env MUXUS_WINDOW=fullscreen --env TZ=UTC out.png \
-//!   -- target-ui-c/debug/examples/workspaces
+//!   -- target/debug/examples/scenes workspaces
 //! ```
 //!
 //! - `MUXUS_THEME=light|dark` (default light)
@@ -26,7 +26,7 @@ use muxus_app::features::workspaces::{
 use muxus_app::state::tabs::{IdGen, TabPatch, TabStatus, TabsState};
 use muxus_ui::gpui_kit::AppContext;
 
-fn main() {
+pub fn main() {
     let scene = std::env::var("MUXUS_WORKSPACES_SCENE").unwrap_or_else(|_| "catalog".into());
     let env = demo_env("workspaces", |_| {});
     // The other shots leave an autosaved "Workspace 1" behind first.

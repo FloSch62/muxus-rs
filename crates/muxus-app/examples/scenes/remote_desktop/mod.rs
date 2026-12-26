@@ -4,7 +4,7 @@
 //! a plain surface.
 //!
 //! ```text
-//! hack/shot.sh --env MUXUS_WINDOW=fullscreen out.png -- target-ui-c/debug/examples/remote_desktop
+//! hack/shot.sh --env MUXUS_WINDOW=fullscreen out.png -- target/debug/examples/scenes remote_desktop
 //! ```
 //!
 //! - `MUXUS_THEME=light|dark` (default light)
@@ -103,7 +103,7 @@ impl Render for Shell {
     }
 }
 
-fn main() {
+pub fn main() {
     let mode = match std::env::var("MUXUS_THEME").as_deref() {
         Ok("dark") => Mode::Dark,
         _ => Mode::Light,

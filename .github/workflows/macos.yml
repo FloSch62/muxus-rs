@@ -41,9 +41,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Build
         run: |
-          cargo build --locked -p muxus-app --bin muxus \
-            --example settings --example host_editor --example launcher \
-            --example workspaces --example sftp --example remote_desktop
+          cargo build --locked -p muxus-app --bin muxus --example scenes
       # The runner's screen is about 1024x768, smaller than the 1420x880 windows: switch to
       # the largest mode its display offers.
       - name: Screen size

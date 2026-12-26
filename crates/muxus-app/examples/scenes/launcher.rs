@@ -4,7 +4,7 @@
 //!
 //! ```bash
 //! hack/shot.sh --env MUXUS_WINDOW=fullscreen --env TZ=UTC out.png \
-//!   -- target-ui-c/debug/examples/launcher
+//!   -- target/debug/examples/scenes launcher
 //! ```
 //!
 //! - `MUXUS_THEME=light|dark` (default light)
@@ -26,7 +26,7 @@ use muxus_app::state::tabs::{IdGen, TabsState};
 use muxus_store::prefs::command_buttons::DEFAULT_COMMAND_GROUP_ID;
 use muxus_ui::gpui_kit::AppContext;
 
-fn main() {
+pub fn main() {
     let query = std::env::var("MUXUS_LAUNCHER_QUERY").unwrap_or_else(|_| "web".into());
     let env = demo_env("launcher", |_| {});
     // web-01 has been connected to before (the shot connects to it first).

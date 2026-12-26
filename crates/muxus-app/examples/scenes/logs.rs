@@ -2,13 +2,12 @@
 //! serves), on a sandboxed backend. Nothing touches the real home directory.
 //!
 //! ```text
-//! hack/shot.sh --env MUXUS_WINDOW=fullscreen out.png -- target-ui-b/debug/examples/logs
+//! hack/shot.sh --env MUXUS_WINDOW=fullscreen out.png -- target/debug/examples/scenes logs
 //! ```
 //!
 //! `MUXUS_THEME=dark` for the dark variant.
 
-#[path = "support/scene.rs"]
-mod scene;
+use crate::support::scene;
 
 use muxus_app::features::logs::view::LogViewerDialog;
 use muxus_core::api::{AppLogEntry, AppLogsResponse};
@@ -94,7 +93,7 @@ fn logs() -> AppLogsResponse {
     }
 }
 
-fn main() {
+pub fn main() {
     let scratch = tempfile::tempdir().unwrap();
     let (backend, runtime) = scene::demo_backend(scratch.path());
     muxus_ui::gpui_kit::application()

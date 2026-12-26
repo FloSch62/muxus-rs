@@ -4,21 +4,20 @@
 //!
 //! ```text
 //! hack/shot.sh --env MUXUS_WINDOW=fullscreen --env MUXUS_SCENE=rename out.png -- \
-//!     target-ui-b/debug/examples/notices
+//!     target/debug/examples/scenes notices
 //! ```
 //!
 //! `MUXUS_SCENE`: `update` (default, Muxus 0.12.0 is out), `rename` (the
 //! dialog for a tab titled `MUXUS_TITLE`, "Local" by default).
 //! `MUXUS_THEME=dark` for the dark variant.
 
-#[path = "support/scene.rs"]
-mod scene;
+use crate::support::scene;
 
 use muxus_app::features::notices::tab_strip::RenameTabDialog;
 use muxus_app::features::notices::update_view::UpdateNotification;
 use muxus_ui::gpui_kit::AppContext;
 
-fn main() {
+pub fn main() {
     let scratch = tempfile::tempdir().unwrap();
     let (backend, runtime) = scene::demo_backend(scratch.path());
     let which = scene::scene("update");

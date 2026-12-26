@@ -4,7 +4,7 @@
 //! Electron build's.
 //!
 //! ```text
-//! MUXUS_DATA_DIR=<scratch> cargo run -p muxus-app --example management
+//! MUXUS_DATA_DIR=<scratch> cargo run -p muxus-app --example scenes -- management
 //! ```
 //!
 //! - `MUXUS_THEME=light|dark`, `MUXUS_WINDOW=fullscreen|WxH` as for the app.
@@ -14,8 +14,7 @@
 //! - `MGMT_DEVICE_PORT` is the fake device's port (57401, as the reference captures use).
 //! - `MGMT_FRAME=0` drops the window frame stand-in and gives the pane the whole window.
 
-#[path = "support/device.rs"]
-mod device;
+use crate::support::device;
 
 use muxus_app::features::management::{
     ManagementPrompt, ManagementView, ManagementViewEvent, open_management_view,
@@ -59,7 +58,7 @@ impl Render for Frame {
     }
 }
 
-fn main() {
+pub fn main() {
     let theme = match std::env::var("MUXUS_THEME").as_deref() {
         Ok("dark") => Mode::Dark,
         _ => Mode::Light,

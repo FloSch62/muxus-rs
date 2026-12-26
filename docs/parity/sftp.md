@@ -10,8 +10,8 @@ Feature folder: `crates/muxus-app/src/features/sftp/` (`pub mod sftp` in
 ```bash
 CARGO_TARGET_DIR=target-ui-b cargo test -p muxus-app --lib sftp::    # 232 tests
 CARGO_TARGET_DIR=target-ui-b cargo test -p muxus-app --test it ui_sftp:: # the panel on a live SFTP server
-CARGO_TARGET_DIR=target-ui-b cargo build -p muxus-app --example sftp
-hack/shot.sh --env MUXUS_WINDOW=fullscreen --env MUXUS_SCENE=sftp out.png -- target-ui-b/debug/examples/sftp
+CARGO_TARGET_DIR=target-ui-b cargo build -p muxus-app --example scenes
+hack/shot.sh --env MUXUS_WINDOW=fullscreen --env MUXUS_SCENE=sftp out.png -- target-ui-b/debug/examples/scenes sftp
 ```
 
 The example starts the in-process SSH/SFTP server of `muxus_ssh::testing`

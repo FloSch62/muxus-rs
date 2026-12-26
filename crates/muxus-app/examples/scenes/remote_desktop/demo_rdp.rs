@@ -13,7 +13,7 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
 
-use crate::demo_desktop::Desktop;
+use super::demo_desktop::Desktop;
 
 pub const USER: &str = "demo";
 pub const PASSWORD: &str = "demo";

@@ -6,7 +6,7 @@
 //! ```bash
 //! hack/shot.sh --size 1000x720 --env MUXUS_WINDOW=fullscreen \
 //!   --env MUXUS_THEME=dark --env MUXUS_SETTINGS_SECTION=terminal out.png \
-//!   -- target/debug/examples/settings
+//!   -- target/debug/examples/scenes settings
 //! ```
 //!
 //! - `MUXUS_THEME=light|dark|os` (default light)
@@ -252,7 +252,7 @@ async fn seed_shared_sessions(backend: &Backend, scratch: &std::path::Path) {
     }
 }
 
-fn main() {
+pub fn main() {
     let mode = match std::env::var("MUXUS_THEME").as_deref() {
         Ok("dark") => ThemeMode::Dark,
         Ok("os") => ThemeMode::Os,

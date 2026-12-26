@@ -4,7 +4,7 @@
 //! holding one folder password, and preferences.
 //!
 //! ```bash
-//! cargo run -p muxus-app --example installed_fixture -- <scratch-root>
+//! cargo run -p muxus-app --example scenes -- installed_fixture <scratch-root>
 //! # then, with HOME=<scratch-root>/home and XDG_CONFIG_HOME=<scratch-root>/home/.config:
 //! MUXUS_DEV=1 target/debug/muxus
 //! ```
@@ -16,9 +16,9 @@ use muxus_app::features::host_editor::demo::{DemoSandbox, seed};
 use muxus_core::api::PasswordVaultUnlockPolicy;
 use muxus_session::{Backend, BackendOptions};
 
-fn main() {
-    let root = std::env::args()
-        .nth(1)
+pub fn main() {
+    let root = crate::args()
+        .next()
         .map(std::path::PathBuf::from)
         .expect("usage: installed_fixture <scratch-root>");
     let sandbox = DemoSandbox::create(&root).expect("create the scratch home");

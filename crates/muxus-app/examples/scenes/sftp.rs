@@ -4,7 +4,7 @@
 //!
 //! ```text
 //! hack/shot.sh --env MUXUS_WINDOW=fullscreen --env MUXUS_SCENE=sftp out.png -- \
-//!     target-ui-b/debug/examples/sftp
+//!     target/debug/examples/scenes sftp
 //! ```
 //!
 //! `MUXUS_SCENE`: `sftp` (beside the terminal, `sftp.png`), `remote-editor`
@@ -287,7 +287,7 @@ impl Render for Wrapper {
     }
 }
 
-fn main() {
+pub fn main() {
     let scratch = tempfile::tempdir().unwrap();
     let demo = start_demo(scratch.path());
     let scene = std::env::var("MUXUS_SCENE").unwrap_or_else(|_| "sftp".into());

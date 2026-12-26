@@ -6,15 +6,14 @@
 //!
 //! ```text
 //! hack/shot.sh --env MUXUS_WINDOW=fullscreen --env MUXUS_SCENE=send out.png -- \
-//!     target-ui-b/debug/examples/vault
+//!     target/debug/examples/scenes vault
 //! ```
 //!
 //! `MUXUS_SCENE`: `secret` (default, Add secret), `send` (the menu at
 //! `MUXUS_AT=x,y`, CSS px), `unlock` (a startup-policy vault, locked).
 //! `MUXUS_THEME=dark` for the dark variant.
 
-#[path = "support/scene.rs"]
-mod scene;
+use crate::support::scene;
 
 use muxus_app::features::vault::secret_dialog::VaultSecretDialog;
 use muxus_app::features::vault::send_menu::SendSecretMenu;
@@ -48,7 +47,7 @@ fn status(
     }
 }
 
-fn main() {
+pub fn main() {
     let scratch = tempfile::tempdir().unwrap();
     let (backend, runtime) = scene::demo_backend(scratch.path());
     let which = scene::scene("secret");
