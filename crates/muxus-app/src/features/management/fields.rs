@@ -12,7 +12,7 @@ use std::rc::Rc;
 use muxus_ui::gpui_kit::base::input::{EditorState, InputEvent, InputState};
 use muxus_ui::gpui_kit::{AppContext, Context, Entity, Focusable, Subscription, Window};
 
-use muxus_ui::theme::ActiveTheme;
+use muxus_ui::theme::{ActiveTheme, AppTheme, ThemeId};
 
 use super::view::ManagementView;
 
@@ -72,8 +72,8 @@ struct Editor {
     state: Entity<EditorState>,
     _subscription: Subscription,
     language: &'static str,
-    /// The theme mode its colors were set for.
-    dark: bool,
+    /// The window theme its colors were set for.
+    theme: ThemeId,
     /// The text the view last handed the editor or heard back from it. Rendering compares
     /// the view's value with this, not with the editor's own text, which would copy the
     /// whole document (a large Get result) on every frame.
@@ -199,17 +199,18 @@ impl ManagementView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Entity<EditorState> {
-        // Every code editor takes Monaco's colors and the shared grammars
-        // (`util::code_editor`), restyled when the theme mode changes.
-        let dark = cx.theme().mode.is_dark();
+        // Every code editor takes the colors Monaco has in the window's theme
+        // (`theme={palette.appThemeId}`) and the shared grammars (`util::code_editor`),
+        // restyled when the theme changes.
+        let theme = cx.theme().app;
         if let Some(editor) = self.fields.editors.get_mut(&key)
             && editor.language == language
         {
             let state = editor.state.clone();
-            if editor.dark != dark {
-                editor.dark = dark;
+            if editor.theme != theme.id {
+                editor.theme = theme.id;
                 state.update(cx, |state, _| {
-                    state.set_editor_style(editor_style(dark, language))
+                    state.set_editor_style(editor_style(theme, language))
                 });
             }
             if editor.synced.borrow().as_str() != value {
@@ -233,7 +234,7 @@ impl ManagementView {
                 ),
                 cx,
             );
-            state.set_editor_style(editor_style(dark, language));
+            state.set_editor_style(editor_style(theme, language));
             state.set_readonly(read_only, cx);
             state
         });
@@ -257,7 +258,7 @@ impl ManagementView {
                 state: state.clone(),
                 _subscription: subscription,
                 language,
-                dark,
+                theme: theme.id,
                 synced,
             },
         );
@@ -265,13 +266,15 @@ impl ManagementView {
     }
 }
 
-/// Monaco's colors and its folding chevrons on hover.
+/// Monaco's colors in a window theme and its folding chevrons on hover.
 fn editor_style(
-    dark: bool,
+    theme: &'static AppTheme,
     language: &'static str,
 ) -> muxus_ui::gpui_kit::base::input::InputEditorStyle {
     muxus_ui::gpui_kit::base::input::InputEditorStyle {
-        fold_icon_renderer: Some(crate::util::code_editor::mouseover_fold_icons(dark)),
-        ..muxus_ui::syntax::code_editor_style(dark, language)
+        fold_icon_renderer: Some(crate::util::code_editor::mouseover_fold_icons(
+            theme.mode.is_dark(),
+        )),
+        ..muxus_ui::syntax::code_editor_style_for(theme, language)
     }
 }
