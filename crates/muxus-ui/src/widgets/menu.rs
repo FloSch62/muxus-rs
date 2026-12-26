@@ -785,6 +785,28 @@ impl MenuItem {
     }
 }
 
+/// `keycapSx` of `chord-style.ts`: a literal terminal key, visually distinct
+/// from a shortcut assigned to send it: the chord's font at `size` px and
+/// weight 500, centred in a bordered 4px-cornered box on the hover tint. The
+/// caller gives it its width or padding.
+pub fn keycap(key: impl Into<SharedString>, size: f32, theme: &Theme) -> Div {
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .font_family(fonts::MONO)
+        .text_size(px(size))
+        .font_weight(FontWeight(500.))
+        .text_color(theme.palette.text.primary)
+        .border_1()
+        .border_color(theme.palette.divider)
+        .rounded(px(4.))
+        .bg(theme.palette.action.hover)
+        .whitespace_nowrap()
+        .child(key.into())
+}
+
 /// `ChordHint`: the trailing shortcut in a menu item, caption tier in the mono font.
 pub fn chord_hint(chord: impl Into<SharedString>, theme: &Theme) -> Div {
     div()
