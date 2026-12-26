@@ -154,7 +154,7 @@ pub enum SidebarAction {
     },
     /// "Save as profile" on a listed WSL distribution.
     SaveWslProfile(LocalShellProfileConfig),
-    /// The containers and VMs panel: a row's mark or "Containers & VMs".
+    /// The Workloads panel: a row's mark or "Workloads".
     Environments(crate::ui::environments::EnvironmentsRequest),
 }
 

@@ -252,15 +252,18 @@ impl SessionSidebar {
                     } else {
                         None
                     };
-                    let mut item = MenuItem::new("host-environments", "Containers & VMs")
-                        .icon("ViewInArOutlined")
-                        .disabled(unavailable.is_some())
-                        .on_click(Self::action(
-                            SidebarAction::Environments(
-                                crate::ui::environments::EnvironmentsRequest::Show(host.clone()),
-                            ),
-                            cx,
-                        ));
+                    let mut item = MenuItem::new(
+                        "host-environments",
+                        muxus_app::features::environments::panel::ENVIRONMENTS_PANEL_LABEL,
+                    )
+                    .icon("ViewInArOutlined")
+                    .disabled(unavailable.is_some())
+                    .on_click(Self::action(
+                        SidebarAction::Environments(
+                            crate::ui::environments::EnvironmentsRequest::Show(host.clone()),
+                        ),
+                        cx,
+                    ));
                     if let Some(reason) = unavailable {
                         item = item.detail(reason);
                     }
