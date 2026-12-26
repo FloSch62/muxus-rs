@@ -92,7 +92,7 @@ cargo run -p muxus-app --example scenes -- workloads
 | Panel: resize (drag, double-click resets), width pref | EnvironmentsPanel.tsx, PanelResizeHandle | done | in the column placement; in the sidebar the sidebar's width is the shell's |
 | Host cards: tools, status, age, problems, Connect, Remove from this list | EnvironmentsPanel.tsx `HostCard` | done | |
 | Tree lines: chevron, icon, detail, count, status, port chips, hover actions, hover details, the menu on right-click | EnvironmentTree.tsx | done | details show as a tooltip card whenever a line has them (the TS also shows them for clipped text) |
-| Lines by the panel's width: at most 560 px a leaf puts its status under its name; from 700 px the picker and the search share a row | EnvironmentTree.tsx, EnvironmentsPanel.tsx (container queries) | partial | measured from the panel's own width. Not ported: the still narrower form at 300 px (status hidden) and the grid of columns from 800 px |
+| Lines by the panel's width: at most 560 px a leaf puts its status under its name; from 700 px the picker and the search share a row and a tool's tab is its icon beside its name | EnvironmentTree.tsx, EnvironmentsPanel.tsx, WorkloadNavigation.tsx (container queries) | partial | measured from the panel's own width. Not ported: the still narrower form at 300 px (lines wrap, less indent), the grid of columns from 800 px and the tabs beside the search from 1050 px |
 | Moving through the lines with the arrow keys | EnvironmentTree.tsx | not done | lines are reached with the pointer; menus and dialogs take the keyboard |
 | Docker/Podman: compose groups, shells, logs, lifecycle with confirmation, port chips, Add to hosts, copy exec | EnvironmentSections.tsx | done | "N of M running", a project "N stopped" |
 | Containerlab: labs, nodes, SSH as admin through the host, shell, logs, Add to hosts; helpers counted in the lab's details; a node's published ports as chips | EnvironmentSections.tsx | done | |
@@ -138,6 +138,7 @@ they are a few pixels wider; lines of 46.75 px, which Chromium places on half pi
 
 Without a reference picture, checked by eye in both themes: `hosts` (every host, each under its
 own heading), `tools` (the index of tools), `tool` (the Docker tab, a heading per host),
+`tool-wide` (the same 900 px wide: tabs in a row),
 `pane` (a tool pane 900 px wide: one line per item, no title row), `lab` and `lab-pane` (an
 invented hypervisor: a failed and a created container in view over "Stopped containers (2)", a
 lab with its nodes' addresses and a published port, Kubernetes closed, Proxmox with "Stopped

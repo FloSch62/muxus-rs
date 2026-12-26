@@ -325,11 +325,14 @@ impl EnvironmentsPanel {
         &self,
         tools: &[WorkloadTool],
         view: ToolView,
+        width: PanelWidth,
         theme: &Theme,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let p = theme.palette;
+        // With room, a tab is its icon beside its name and as wide as both.
+        let roomy = width == PanelWidth::Roomy;
         let mut row = div()
             .id("environments-tools")
             .flex()
@@ -368,28 +371,33 @@ impl EnvironmentsPanel {
             if selected {
                 indicator = indicator.bg(p.primary.main);
             }
-            row = row.child(
-                div()
-                    .id(ElementId::Name(format!("environments-tool-{id}").into()))
-                    .relative()
-                    .flex()
-                    .flex_col()
+            let mut item = div()
+                .id(ElementId::Name(format!("environments-tool-{id}").into()))
+                .relative()
+                .flex()
+                .flex_shrink_0()
+                .items_center()
+                .justify_center()
+                .min_w(px(34.))
+                .rounded_t(px(6.))
+                .cursor_pointer()
+                .hover(|style| style.bg(p.action.hover));
+            item = if roomy {
+                item.gap(px(7.)).min_h(px(38.)).py(px(4.)).px(px(12.))
+            } else {
+                item.flex_col()
                     .flex_grow(1.)
-                    .flex_shrink_0()
-                    .items_center()
-                    .justify_center()
                     .gap(px(4.))
-                    .min_w(px(34.))
                     .min_h(px(50.))
                     .p(px(4.))
-                    .rounded_t(px(6.))
-                    .cursor_pointer()
-                    .hover(|style| style.bg(p.action.hover))
-                    .child(mark)
+            };
+            let size = if roomy { 13. } else { 11. };
+            row = row.child(
+                item.child(mark)
                     .child(
                         label(text)
-                            .size(11.)
-                            .line_height(13.75)
+                            .size(size)
+                            .line_height(size * 1.25)
                             .weight(if selected {
                                 weight::SEMIBOLD
                             } else {

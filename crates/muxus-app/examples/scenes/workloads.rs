@@ -9,8 +9,8 @@
 //!
 //! `MUXUS_SCENE`: `host` (default, `environments.png`: the sidebar's sheet on web-01),
 //! `hosts` (every host), `tools` (grouped by tool, on the index of every tool), `tool`
-//! (grouped by tool, on Docker), `pane` (dropped onto a tab as a tool pane of web-01,
-//! 900 px wide), `lab` and `lab-pane` (an invented hypervisor with every other tool: stopped
+//! (grouped by tool, on Docker), `tool-wide` (the same, 900 px wide), `pane` (dropped onto a
+//! tab as a tool pane of web-01, 900 px wide), `lab` and `lab-pane` (an invented hypervisor with every other tool: stopped
 //! and failed containers, a Containerlab lab, Kubernetes contexts, Proxmox guests and libvirt
 //! VMs). `MUXUS_THEME=dark` for the dark variant.
 
@@ -315,7 +315,7 @@ pub fn main() {
     let which = scene::scene("host");
     let scratch = tempfile::tempdir().unwrap();
     let (backend, runtime) = scene::demo_backend(scratch.path());
-    let by_tool = matches!(which.as_str(), "tools" | "tool");
+    let by_tool = which.starts_with("tool");
     let prefs = runtime.block_on(async {
         let mut prefs = backend.prefs().await.expect("read the preferences");
         prefs.workload_grouping = if by_tool {
@@ -359,7 +359,7 @@ pub fn main() {
                         web_containers("web-01")
                     };
                     hub.show_reading(web.clone(), environments, now, cx);
-                    if matches!(which.as_str(), "hosts" | "tools" | "tool") {
+                    if which == "hosts" || which.starts_with("tool") {
                         hub.show_reading(web_host("web-02"), web_containers("web-02"), now, cx);
                         hub.show_reading(EnvironmentHost::local(), Vec::new(), now, cx);
                     }
@@ -391,11 +391,11 @@ pub fn main() {
                     match which.as_str() {
                         "hosts" => panel.pick_host(None, cx),
                         "tools" => panel.show_tool("all", cx),
-                        "tool" => panel.show_tool("docker", cx),
+                        "tool" | "tool-wide" => panel.show_tool("docker", cx),
                         _ => {}
                     }
                 });
-                let frame = if pane {
+                let frame = if pane || which.ends_with("wide") {
                     (260., 58., 900., 790.)
                 } else {
                     (47., 58., 554., 790.)

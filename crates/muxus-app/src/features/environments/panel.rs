@@ -1875,8 +1875,14 @@ impl EnvironmentsPanel {
         controls = controls.child(self.render_search(theme, cx));
         let mut navigation = div().flex().flex_col().flex_none();
         if view.show_tools {
-            navigation =
-                navigation.child(self.tool_tabs(&view.tools, view.tool_view, theme, window, cx));
+            navigation = navigation.child(self.tool_tabs(
+                &view.tools,
+                view.tool_view,
+                width,
+                theme,
+                window,
+                cx,
+            ));
         }
         navigation.child(controls).into_any_element()
     }
