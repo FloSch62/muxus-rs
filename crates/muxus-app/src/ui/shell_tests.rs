@@ -3687,3 +3687,716 @@ mod tab_rows {
         assert_eq!(named(cx), None);
     }
 }
+
+mod tab_menu {
+    use muxus_app::state::tab_canvas::{is_on_screen, tab_layout};
+    use muxus_app::state::tab_groups::SplitRequest;
+    use muxus_app::state::tab_menu::TabMenuAction;
+    use muxus_app::state::tabs::SessionSetEntry;
+    use muxus_app::state::workspace_layout::PaneDirection;
+    use muxus_ui::gpui_kit::{Entity, point, px, size};
+
+    use super::*;
+    use crate::ui::shell::ShellMenu;
+    use crate::ui::tab_placement::SaveSplitDialog;
+
+    const SAVE_SPLIT: &str = "save-split";
+
+    /// A few frames: a menu is laid out by what the frame before it measured.
+    fn frames(window: &WindowHandle<AppShell>, cx: &mut TestAppContext) {
+        for _ in 0..4 {
+            window.update(cx, |_, window, _| window.refresh()).unwrap();
+            cx.run_until_parked();
+        }
+    }
+
+    /// A window of 1200 by 800 with one tab for each of `hosts`, none of which connects.
+    fn window_with(
+        fx: &Fixture,
+        hosts: &[&str],
+        cx: &mut TestAppContext,
+    ) -> (WindowHandle<AppShell>, Vec<String>) {
+        let window = main_window(fx, cx);
+        cx.simulate_window_resize(window.into(), size(px(1200.), px(800.)));
+        let ids = window
+            .update(cx, |shell, _, cx| {
+                let ids: Vec<String> = hosts
+                    .iter()
+                    .map(|host| shell.tabs.open(muxus_app::model::ssh_profile(*host), *host))
+                    .collect();
+                for tab in &mut shell.tabs.tabs {
+                    tab.connect_on_mount = false;
+                }
+                shell.tabs_changed(cx);
+                ids
+            })
+            .unwrap();
+        frames(&window, cx);
+        (window, ids)
+    }
+
+    /// Choose a row of the menu of `tab`.
+    fn choose(
+        window: &WindowHandle<AppShell>,
+        tab: &str,
+        action: TabMenuAction,
+        cx: &mut TestAppContext,
+    ) {
+        window
+            .update(cx, |shell, window, cx| {
+                shell.run_tab_menu_action(tab, action, window, cx);
+                for tab in &mut shell.tabs.tabs {
+                    tab.connect_on_mount = false;
+                }
+            })
+            .unwrap();
+        frames(window, cx);
+    }
+
+    fn read<T>(
+        window: &WindowHandle<AppShell>,
+        cx: &mut TestAppContext,
+        read: impl FnOnce(&AppShell) -> T,
+    ) -> T {
+        window.update(cx, |shell, _, _| read(shell)).unwrap()
+    }
+
+    /// The question about a split, while it is on screen.
+    fn question(
+        window: &WindowHandle<AppShell>,
+        cx: &mut TestAppContext,
+    ) -> Option<Entity<SaveSplitDialog>> {
+        cx.run_until_parked();
+        read(window, cx, |shell| {
+            let overlay = shell
+                .overlays
+                .iter()
+                .find(|overlay| overlay.key == SAVE_SPLIT)?;
+            overlay.view.clone().downcast::<SaveSplitDialog>().ok()
+        })
+    }
+
+    /// Type a name into the question and tell whether it can be saved under it, and why not.
+    fn typed(
+        window: &WindowHandle<AppShell>,
+        dialog: &Entity<SaveSplitDialog>,
+        name: &str,
+        cx: &mut TestAppContext,
+    ) -> (bool, Option<&'static str>) {
+        window
+            .update(cx, |_, window, cx| {
+                let input = dialog.read(cx).input.clone();
+                input.update(cx, |input, cx| input.set_value(name.to_owned(), window, cx));
+                let dialog = dialog.read(cx);
+                (dialog.can_submit(cx), dialog.problem(cx))
+            })
+            .unwrap()
+    }
+
+    fn workspace_names(window: &WindowHandle<AppShell>, cx: &mut TestAppContext) -> Vec<String> {
+        window
+            .update(cx, |shell, _, cx| {
+                let workspaces = shell.workspaces.as_ref().expect("a workspace runtime");
+                let mut names: Vec<String> = workspaces
+                    .read(cx)
+                    .state()
+                    .workspaces
+                    .iter()
+                    .map(|workspace| workspace.name.clone())
+                    .collect();
+                names.sort();
+                names
+            })
+            .unwrap()
+    }
+
+    /// `TabContextMenu`: the menu of a tab is drawn for every kind of row it has, and what
+    /// a row does is done to the tab the menu was opened on, in focus or behind another.
+    #[gpui::test]
+    fn the_rows_of_a_tab_menu_act_on_the_tab_it_was_opened_on(cx: &mut TestAppContext) {
+        let fx = Fixture::start(|_| {});
+        let (window, ids) = window_with(&fx, &["web-01", "db-01"], cx);
+        let (web, db) = (ids[0].clone(), ids[1].clone());
+        // A right click on the tab behind the one in focus: its menu is drawn, flags and
+        // submenus and all, and stays until a row is chosen.
+        window
+            .update(cx, |shell, _, cx| {
+                shell.menu = Some(ShellMenu::Tab {
+                    tab_id: web.clone(),
+                    position: point(px(300.), px(90.)),
+                });
+                cx.notify();
+            })
+            .unwrap();
+        frames(&window, cx);
+        assert!(read(&window, cx, |shell| matches!(
+            &shell.menu,
+            Some(ShellMenu::Tab { tab_id, .. }) if *tab_id == web
+        )));
+
+        choose(&window, &web, TabMenuAction::SetPinned(true), cx);
+        let (menu_open, pinned, front) = read(&window, cx, |shell| {
+            (
+                shell.menu.is_some(),
+                shell.tabs.tab(&web).is_some_and(|tab| tab.pinned),
+                shell.tabs.active_id.clone(),
+            )
+        });
+        assert!(!menu_open, "choosing a row closes the menu");
+        assert!(pinned);
+        assert_eq!(front.as_deref(), Some(db.as_str()), "the focus stays");
+
+        // A flag is set, and the one that is set is taken off again.
+        let blue = muxus_ui::theme::TAB_FLAG_COLORS[5];
+        choose(
+            &window,
+            &web,
+            TabMenuAction::SetColor(Some(blue.to_owned())),
+            cx,
+        );
+        let color = |cx: &mut TestAppContext| {
+            read(&window, cx, |shell| {
+                shell.tabs.tab(&web).and_then(|tab| tab.color.clone())
+            })
+        };
+        assert_eq!(color(cx).as_deref(), Some(blue));
+        choose(&window, &web, TabMenuAction::SetColor(None), cx);
+        assert_eq!(color(cx), None);
+
+        // "Add pane to the right": a pane beside the tab that asks what to show. The menu
+        // with the rows of a tab in a split is drawn as well.
+        choose(
+            &window,
+            &db,
+            TabMenuAction::AddPane(PaneDirection::Right),
+            cx,
+        );
+        let asking = read(&window, cx, |shell| {
+            shell
+                .tabs
+                .tabs
+                .iter()
+                .find(|tab| tab.new_pane.is_some())
+                .map(|tab| tab.id.clone())
+        })
+        .expect("a pane that asks what to show");
+        assert!(read(&window, cx, |shell| {
+            tab_layout(&shell.tabs.tab_views, &db).is_some()
+                && is_on_screen(&shell.tabs.tab_views, &asking)
+        }));
+        window
+            .update(cx, |shell, _, cx| {
+                shell.menu = Some(ShellMenu::Tab {
+                    tab_id: db.clone(),
+                    position: point(px(500.), px(90.)),
+                });
+                cx.notify();
+            })
+            .unwrap();
+        frames(&window, cx);
+
+        // "Show alone": the split is left for the tab by itself.
+        choose(&window, &db, TabMenuAction::ShowAlone, cx);
+        assert!(read(&window, cx, |shell| {
+            tab_layout(&shell.tabs.tab_views, &db).is_none()
+                && is_on_screen(&shell.tabs.tab_views, &db)
+        }));
+
+        // "Close tab" of a tab that is not in focus closes that tab.
+        choose(
+            &window,
+            &web,
+            TabMenuAction::CloseTabs(vec![web.clone()]),
+            cx,
+        );
+        let (gone, kept) = read(&window, cx, |shell| {
+            (
+                shell.tabs.tab(&web).is_none(),
+                shell.tabs.tab(&db).is_some(),
+            )
+        });
+        assert!(gone && kept);
+        // A row of a menu whose tab is gone does nothing.
+        choose(&window, &web, TabMenuAction::Duplicate, cx);
+        assert!(read(&window, cx, |shell| shell.tabs.tab(&web).is_none()));
+    }
+
+    /// `saveSplit`: the split of a tab is saved as a workspace of its own under a name
+    /// no workspace has, and the window keeps the workspace it shows.
+    #[gpui::test]
+    fn a_split_is_saved_as_a_workspace_under_a_name_that_is_free(cx: &mut TestAppContext) {
+        let fx = Fixture::start(|_| {});
+        let (window, ids) = window_with(&fx, &["web-01"], cx);
+        let web = ids[0].clone();
+        wait_until(cx, Duration::from_secs(20), "the workspaces", |cx| {
+            window
+                .update(cx, |shell, _, cx| shell.can_save_split(cx))
+                .unwrap()
+        });
+        // A tab that is in no split has none to save: nothing is asked.
+        choose(&window, &web, TabMenuAction::SaveSplit, cx);
+        assert!(question(&window, cx).is_none());
+
+        let db = window
+            .update(cx, |shell, _, cx| {
+                let entry = SessionSetEntry {
+                    profile: muxus_app::model::ssh_profile("db-01"),
+                    title: "db-01".to_owned(),
+                    color: None,
+                };
+                let beside = SplitRequest {
+                    source: web.clone(),
+                    direction: PaneDirection::Right,
+                };
+                let id = shell.tabs.open_pane(entry, None, Some(beside), None);
+                for tab in &mut shell.tabs.tabs {
+                    tab.connect_on_mount = false;
+                }
+                shell.tabs_changed(cx);
+                id
+            })
+            .unwrap();
+        frames(&window, cx);
+        let before = workspace_names(&window, cx);
+
+        // The question names a workspace nobody has yet; without a name there is nothing
+        // to save, and nothing is said about it.
+        choose(&window, &db, TabMenuAction::SaveSplit, cx);
+        let dialog = question(&window, cx).expect("the question about the split");
+        frames(&window, cx);
+        assert_eq!(typed(&window, &dialog, "  ", cx), (false, None));
+        assert_eq!(
+            typed(&window, &dialog, &"n".repeat(201), cx),
+            (false, Some("Use at most 200 characters."))
+        );
+        assert_eq!(typed(&window, &dialog, " Lab pair ", cx), (true, None));
+        window
+            .update(cx, |_, _, cx| {
+                dialog.update(cx, |dialog, cx| dialog.submit(cx))
+            })
+            .unwrap();
+        wait_until(cx, Duration::from_secs(20), "the saved split", |cx| {
+            workspace_names(&window, cx)
+                .iter()
+                .any(|name| name == "Lab pair")
+        });
+        assert!(question(&window, cx).is_none(), "the question is gone");
+        assert_eq!(workspace_names(&window, cx).len(), before.len() + 1);
+        wait_until(
+            cx,
+            Duration::from_secs(20),
+            "the word that it is saved",
+            |cx| {
+                read(&window, cx, |shell| {
+                    shell.toast.as_ref().is_some_and(|toast| {
+                        toast.message.as_ref() == "Saved workspace “Lab pair”."
+                    })
+                })
+            },
+        );
+        // The window still shows both panes: a split saved is a copy.
+        assert!(read(&window, cx, |shell| {
+            tab_layout(&shell.tabs.tab_views, &web).is_some()
+        }));
+
+        // The same name again, in any case, is taken; the question stays until it is left.
+        choose(&window, &web, TabMenuAction::SaveSplit, cx);
+        let dialog = question(&window, cx).expect("the question again");
+        assert_eq!(
+            typed(&window, &dialog, "lab PAIR", cx),
+            (false, Some("A workspace with this name already exists."))
+        );
+        window
+            .update(cx, |_, _, cx| {
+                dialog.update(cx, |dialog, cx| dialog.submit(cx))
+            })
+            .unwrap();
+        assert!(question(&window, cx).is_some());
+        window
+            .update(cx, |_, _, cx| {
+                dialog.update(cx, |_, cx| {
+                    cx.emit(crate::ui::tab_placement::SaveSplitAnswer::Cancelled)
+                })
+            })
+            .unwrap();
+        assert!(question(&window, cx).is_none());
+        assert_eq!(workspace_names(&window, cx).len(), before.len() + 1);
+    }
+}
+
+mod new_tab_page {
+    use gpui::{Modifiers, MouseButton, VisualTestContext};
+    use muxus_app::model::demo::demo_catalog;
+    use muxus_app::state::new_pane::ADD_HOST_KEY;
+    use muxus_app::state::pane_actions;
+    use muxus_app::state::workspace_layout::{PaneDirection, PaneTool};
+    use muxus_ui::gpui_kit::{px, size};
+
+    use super::*;
+    use crate::ui::new_tab::NewPaneShown;
+
+    /// A few frames: the page is laid out by the width its pane had in the frame before.
+    fn frames(window: &WindowHandle<AppShell>, cx: &mut TestAppContext) {
+        for _ in 0..4 {
+            window.update(cx, |_, window, _| window.refresh()).unwrap();
+            cx.run_until_parked();
+        }
+    }
+
+    /// A window of 1200 by 800 over the demo's hosts, with nothing open.
+    fn page_window(fx: &Fixture, cx: &mut TestAppContext) -> WindowHandle<AppShell> {
+        let window = main_window(fx, cx);
+        cx.simulate_window_resize(window.into(), size(px(1200.), px(800.)));
+        // The hosts the backend lists arrive first; the demo's take their place.
+        wait_until(cx, Duration::from_secs(20), "the hosts", |cx| {
+            window
+                .update(cx, |shell, _, _| !shell.catalog.ssh.path.is_empty())
+                .unwrap()
+        });
+        window
+            .update(cx, |shell, _, cx| shell.set_catalog(demo_catalog(), cx))
+            .unwrap();
+        frames(&window, cx);
+        window
+    }
+
+    /// A tab of the host "box" that does not connect.
+    fn idle_tab(window: &WindowHandle<AppShell>, cx: &mut TestAppContext) -> String {
+        let id = window
+            .update(cx, |shell, _, cx| {
+                let id = shell.tabs.open(muxus_app::model::ssh_profile("box"), "box");
+                if let Some(tab) = shell.tabs.tabs.iter_mut().find(|tab| tab.id == id) {
+                    tab.connect_on_mount = false;
+                }
+                shell.tabs_changed(cx);
+                id
+            })
+            .unwrap();
+        frames(window, cx);
+        id
+    }
+
+    /// "New tab" (`source` none) or "Add pane to the right" of a tab: the tab that asks.
+    fn ask(
+        window: &WindowHandle<AppShell>,
+        source: Option<&str>,
+        cx: &mut TestAppContext,
+    ) -> String {
+        let id = window
+            .update(cx, |shell, _, cx| {
+                pane_actions::choose_pane(&mut shell.tabs, source, PaneDirection::Right);
+                shell.tabs_changed(cx);
+                shell.tabs.active_id.clone().expect("the tab that asks")
+            })
+            .unwrap();
+        frames(window, cx);
+        id
+    }
+
+    fn shown(window: &WindowHandle<AppShell>, key: &str, cx: &mut TestAppContext) -> NewPaneShown {
+        window
+            .update(cx, |shell, window, cx| {
+                shell.new_pane_shown(key, window, cx)
+            })
+            .unwrap()
+            .expect("the page")
+    }
+
+    fn cards(shown: &NewPaneShown) -> Vec<&str> {
+        let sections = shown.page.sections.iter();
+        sections
+            .flat_map(|section| section.cards.iter().map(|card| card.label.as_str()))
+            .collect()
+    }
+
+    fn hosts(shown: &NewPaneShown) -> Vec<&str> {
+        let rows = shown.page.hosts.iter();
+        rows.map(|row| row.label.as_str()).collect()
+    }
+
+    fn press(window: &WindowHandle<AppShell>, keys: &str, cx: &mut TestAppContext) {
+        cx.simulate_keystrokes((*window).into(), keys);
+        frames(window, cx);
+    }
+
+    fn painted(
+        window: &WindowHandle<AppShell>,
+        selector: impl Into<String>,
+        cx: &mut TestAppContext,
+    ) -> Option<PxBounds> {
+        let selector: &'static str = Box::leak(selector.into().into_boxed_str());
+        VisualTestContext::from_window((*window).into(), cx).debug_bounds(selector)
+    }
+
+    fn tabs_of(window: &WindowHandle<AppShell>, cx: &mut TestAppContext) -> Vec<String> {
+        window
+            .update(cx, |shell, _, _| {
+                let tabs = shell.tabs.tabs.iter();
+                tabs.map(|tab| tab.id.clone()).collect()
+            })
+            .unwrap()
+    }
+
+    fn tools_of(window: &WindowHandle<AppShell>, cx: &mut TestAppContext) -> Vec<Option<PaneTool>> {
+        window
+            .update(cx, |shell, _, _| {
+                let tabs = shell.tabs.tabs.iter();
+                tabs.map(|tab| tab.tool).collect()
+            })
+            .unwrap()
+    }
+
+    /// `NewPane` of `EmptyPane.tsx`: the search field has the keyboard as soon as the page
+    /// shows, what is typed narrows the page to what matches, the first Escape clears it and
+    /// the next gives the tab back.
+    #[gpui::test]
+    fn typing_filters_the_page_and_escape_gives_the_tab_back(cx: &mut TestAppContext) {
+        let fx = Fixture::start(|_| {});
+        let window = page_window(&fx, cx);
+        let kept = idle_tab(&window, cx);
+        let tab = ask(&window, None, cx);
+        let page = shown(&window, &tab, cx);
+        assert!(page.focused);
+        assert_eq!(page.page.sections[0].title, "On this computer");
+        assert_eq!(
+            cards(&page),
+            [
+                "Terminal",
+                "File browser",
+                "Source control",
+                "Workloads",
+                "Host monitor"
+            ]
+        );
+        let all = hosts(&page).len();
+        assert!(all >= 11, "{:?}", hosts(&page));
+        assert!(painted(&window, "new-pane-entry-session", cx).is_some());
+        assert!(painted(&window, "new-pane-entry-ssh:bastion", cx).is_some());
+
+        cx.simulate_input(window.into(), "web-0");
+        frames(&window, cx);
+        let page = shown(&window, &tab, cx);
+        assert_eq!(page.typed, "web-0");
+        assert!(cards(&page).is_empty());
+        assert_eq!(hosts(&page)[..2], ["web-01", "web-02"]);
+        assert!(painted(&window, "new-pane-entry-session", cx).is_none());
+        assert!(painted(&window, "new-pane-entry-ssh:bastion", cx).is_none());
+        assert!(painted(&window, "new-pane-entry-ssh:web-02", cx).is_some());
+
+        press(&window, "escape", cx);
+        let page = shown(&window, &tab, cx);
+        assert_eq!(page.typed, "");
+        assert_eq!(hosts(&page).len(), all);
+        assert_eq!(tabs_of(&window, cx), [kept.clone(), tab.clone()]);
+
+        press(&window, "escape", cx);
+        assert_eq!(tabs_of(&window, cx), [kept]);
+    }
+
+    /// The arrow keys walk the cards and then the rows, around the ends, and Enter opens
+    /// what is chosen in the tab's place.
+    #[gpui::test]
+    fn the_arrows_choose_and_enter_opens_in_the_tabs_place(cx: &mut TestAppContext) {
+        let fx = Fixture::start(|_| {});
+        let window = page_window(&fx, cx);
+        let tab = ask(&window, None, cx);
+        let chosen = |cx: &mut TestAppContext| shown(&window, &tab, cx).chosen;
+        assert_eq!(chosen(cx), "session");
+        press(&window, "down", cx);
+        assert_eq!(chosen(cx), "tool:files");
+        press(&window, "up up", cx);
+        assert_eq!(chosen(cx), ADD_HOST_KEY);
+        press(&window, "down", cx);
+        assert_eq!(chosen(cx), "session");
+        // Typing starts over at the first entry.
+        press(&window, "down down", cx);
+        cx.simulate_input(window.into(), "o");
+        frames(&window, cx);
+        assert_eq!(shown(&window, &tab, cx).typed, "o");
+        let first = shown(&window, &tab, cx);
+        assert_eq!(first.chosen, first.page.key_at(0));
+        press(&window, "backspace", cx);
+        press(&window, "down down down down", cx);
+        assert_eq!(chosen(cx), "tool:stats");
+
+        press(&window, "enter", cx);
+        assert_eq!(tools_of(&window, cx), [Some(PaneTool::Stats)]);
+        // The page went with the tab it stood in.
+        let left = window
+            .update(cx, |shell, window, cx| {
+                shell.new_pane_shown(&tab, window, cx).is_some()
+            })
+            .unwrap();
+        assert!(!left);
+    }
+
+    /// Enter on "Add host…" opens the host editor on a new host and leaves the page.
+    #[gpui::test]
+    fn add_host_opens_the_host_editor(cx: &mut TestAppContext) {
+        let fx = Fixture::start(|_| {});
+        let window = page_window(&fx, cx);
+        let tab = ask(&window, None, cx);
+        press(&window, "up", cx);
+        assert_eq!(shown(&window, &tab, cx).chosen, ADD_HOST_KEY);
+        press(&window, "enter", cx);
+        let (editor, tabs) = window
+            .update(cx, |shell, _, _| {
+                let editor = shell.overlays.iter().any(|open| open.key == "host-editor");
+                (editor, shell.tabs.tabs.len())
+            })
+            .unwrap();
+        assert!(editor);
+        assert_eq!(tabs, 1);
+    }
+
+    /// A pane added beside a session offers that session's host first (`EmptyPane` with
+    /// `pending`), lists this computer among the hosts, and Escape takes the pane away.
+    #[gpui::test]
+    fn a_pane_beside_a_session_offers_its_host_first(cx: &mut TestAppContext) {
+        let fx = Fixture::start(|_| {});
+        let window = page_window(&fx, cx);
+        let session = idle_tab(&window, cx);
+        let pending = ask(&window, Some(&session), cx);
+        assert_ne!(pending, session);
+        let page = shown(&window, &pending, cx);
+        assert!(page.focused);
+        assert_eq!(page.place.pending.as_deref(), Some(pending.as_str()));
+        assert_eq!(page.page.sections[0].title, "On box");
+        assert_eq!(
+            cards(&page),
+            [
+                "Terminal",
+                "File browser",
+                "Port forwarding",
+                "Source control",
+                "Workloads",
+                "Host monitor"
+            ]
+        );
+        assert_eq!(hosts(&page)[0], "Local terminal");
+        assert!(painted(&window, "new-pane-entry-tool:ports", cx).is_some());
+        // The page is as wide as its pane, which is half the canvas here: 20px on each side
+        // of the field.
+        let field = painted(&window, "new-pane-search", cx).expect("the field");
+        let root = painted(&window, format!("new-pane-{pending}"), cx).expect("the page");
+        assert!(field.size.width < px(560.), "{field:?}");
+        assert!((root.size.width - field.size.width - px(40.)).abs() <= px(1.));
+
+        press(&window, "escape", cx);
+        assert_eq!(tabs_of(&window, cx), [session]);
+    }
+
+    /// What else a host offers shows at the end of its row while the pointer is on it, or
+    /// while it is the chosen one; a press on a card opens it.
+    #[gpui::test]
+    fn the_pointer_shows_what_else_a_host_offers_and_a_press_opens(cx: &mut TestAppContext) {
+        let fx = Fixture::start(|_| {});
+        let window = page_window(&fx, cx);
+        let tab = ask(&window, None, cx);
+        let files = "File browser on build-01";
+        assert!(painted(&window, files, cx).is_none());
+        let row = painted(&window, "new-pane-entry-ssh:build-01", cx).expect("the row");
+        VisualTestContext::from_window(window.into(), cx).simulate_mouse_move(
+            row.center(),
+            None,
+            Modifiers::none(),
+        );
+        frames(&window, cx);
+        assert!(painted(&window, files, cx).is_some());
+        assert!(painted(&window, "Port forwarding on build-01", cx).is_some());
+        let card = painted(&window, "new-pane-entry-tool:stats", cx).expect("the card");
+        VisualTestContext::from_window(window.into(), cx).simulate_mouse_move(
+            card.center(),
+            None,
+            Modifiers::none(),
+        );
+        frames(&window, cx);
+        assert!(painted(&window, files, cx).is_none());
+        // The chosen row shows them without the pointer.
+        let page = shown(&window, &tab, cx);
+        let at = 5 + hosts(&page)
+            .iter()
+            .position(|host| *host == "build-01")
+            .expect("build-01");
+        press(&window, &vec!["down"; at].join(" "), cx);
+        assert_eq!(shown(&window, &tab, cx).chosen, "ssh:build-01");
+        assert!(painted(&window, files, cx).is_some());
+
+        let mut visual = VisualTestContext::from_window(window.into(), cx);
+        visual.simulate_mouse_down(card.center(), MouseButton::Left, Modifiers::none());
+        visual.simulate_mouse_up(card.center(), MouseButton::Left, Modifiers::none());
+        frames(&window, cx);
+        assert_eq!(tools_of(&window, cx), [Some(PaneTool::Stats)]);
+    }
+
+    /// The window's shortcuts go on working while the search field has the keyboard
+    /// (`data-app-shortcuts`), and the keyboard stays in the field.
+    #[gpui::test]
+    fn the_windows_shortcuts_work_while_the_field_has_the_keyboard(cx: &mut TestAppContext) {
+        let fx = Fixture::start(|_| {});
+        let window = page_window(&fx, cx);
+        let tab = ask(&window, None, cx);
+        assert!(shown(&window, &tab, cx).focused);
+        let sidebar = |cx: &mut TestAppContext| {
+            window
+                .update(cx, |shell, _, _| shell.prefs.sidebar_collapsed)
+                .unwrap()
+        };
+        let before = sidebar(cx);
+        // "Toggle sidebar".
+        let chord = if cfg!(target_os = "macos") {
+            "cmd-b"
+        } else {
+            "ctrl-alt-b"
+        };
+        press(&window, chord, cx);
+        assert_eq!(sidebar(cx), !before);
+        let page = shown(&window, &tab, cx);
+        assert!(page.focused);
+        assert_eq!(page.typed, "");
+    }
+
+    /// A host of the list opens in the tab's place, and the keyboard goes back to the search
+    /// field of a tab that still asks when that tab comes to the front again (`focusTab`).
+    #[gpui::test]
+    fn a_host_takes_the_tabs_place_and_the_field_gets_the_keyboard_back(cx: &mut TestAppContext) {
+        let fx = Fixture::start(|_| {});
+        let window = page_window(&fx, cx);
+        idle_tab(&window, cx);
+        let first = ask(&window, None, cx);
+        assert!(shown(&window, &first, cx).focused);
+        window.update(cx, |_, window, cx| window.blur(cx)).unwrap();
+        frames(&window, cx);
+        assert!(!shown(&window, &first, cx).focused);
+        window
+            .update(cx, |shell, window, cx| {
+                shell.focus_tab_content(&first, window, cx)
+            })
+            .unwrap();
+        frames(&window, cx);
+        assert!(shown(&window, &first, cx).focused);
+
+        let page = shown(&window, &first, cx);
+        let row = page.page.hosts.iter().find(|row| row.label == "web-02");
+        let pick = row.expect("web-02").pick.clone();
+        let titles = window
+            .update(cx, |shell, window, cx| {
+                shell.run_new_pane_pick(&page.place, pick, window, cx);
+                // Nothing dials in a test.
+                for tab in &mut shell.tabs.tabs {
+                    tab.connect_on_mount = false;
+                }
+                let tabs = shell.tabs.tabs.iter();
+                tabs.map(|tab| tab.title.clone()).collect::<Vec<_>>()
+            })
+            .unwrap();
+        assert_eq!(titles, ["box", "web-02"]);
+        let asks = window
+            .update(cx, |shell, window, cx| {
+                shell.focus_tab_content(&first, window, cx);
+                shell.new_pane_shown(&first, window, cx).is_some()
+            })
+            .unwrap();
+        assert!(!asks);
+    }
+}
