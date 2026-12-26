@@ -6,6 +6,9 @@
 //! - `emptytab`: web-01 connected and a blank tab beside it.
 //! - `overview`: web-01, after `status` and `ll conf/`.
 //! - `panes`: web-01 split right (`tailaccess`) and down (`ll`).
+//! - `search`: web-01 after `tailaccess`, with Find open on "healthz" (`terminal-search`).
+//! - `graphics`: build-01 showing what the file `MUXUS_SCENE_FEED` names as its program's
+//!   output: a picture, for comparing where it lands with `kitty-graphics`.
 //! - `local`: one local shell.
 //! - `localsplit`: two local shells side by side.
 //! - `many`: the demo plus 800 generated hosts.
@@ -32,6 +35,11 @@ enum Step {
     RunToPrompt(&'static str),
     /// Wait for the active terminal's prompt.
     Prompt,
+    /// Open Find in the active terminal on this text.
+    Find(&'static str),
+    /// Show the bytes of the file `MUXUS_SCENE_FEED` names in the active terminal, as output
+    /// of its program.
+    Feed,
     Split(PaneDirection),
     Wait(u64),
     /// A line in the performance log.
@@ -75,6 +83,18 @@ pub fn open_scene(shell: &mut AppShell, scene: &str, cx: &mut Context<AppShell>)
                 Step::Wait(1500),
                 Step::Run("ll", 800),
             ]
+        }
+        "search" => {
+            open_demo_host(shell, "web-01", cx);
+            shell.workspace_name = "Workspace 1".into();
+            shell.forwards.total = 1;
+            shell.forwards.active = 1;
+            vec![Step::Run("tailaccess", 800), Step::Find("healthz")]
+        }
+        "graphics" => {
+            open_demo_host(shell, "build-01", cx);
+            shell.workspace_name = "Workspace 1".into();
+            vec![Step::Prompt, Step::Wait(300), Step::Feed]
         }
         "local" => {
             shell.open_local(None, cx);
@@ -235,6 +255,31 @@ async fn run_steps(this: WeakEntity<AppShell>, steps: Vec<Step>, cx: &mut AsyncA
                 });
             }
             Step::Prompt => await_prompt(&this, cx).await,
+            Step::Find(query) => {
+                let _ = this.update(cx, |shell, cx| {
+                    let (Some(view), Some(window)) = (shell.active_terminal(), cx.active_window())
+                    else {
+                        return;
+                    };
+                    cx.defer(move |cx| {
+                        let _ = window.update(cx, |_, window, cx| {
+                            view.update(cx, |view, cx| {
+                                view.set_search_query(query, Default::default(), window, cx)
+                            });
+                        });
+                    });
+                });
+            }
+            Step::Feed => {
+                let bytes = std::env::var_os("MUXUS_SCENE_FEED")
+                    .and_then(|path| std::fs::read(path).ok())
+                    .unwrap_or_default();
+                let _ = this.update(cx, |shell, cx| {
+                    if let Some(view) = shell.active_terminal() {
+                        view.update(cx, |view, cx| view.write_output(&bytes, cx));
+                    }
+                });
+            }
             Step::Wait(ms) => pause(ms).await,
         }
     }

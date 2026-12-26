@@ -265,6 +265,8 @@ pub struct Emulator {
     allow_osc52_write: bool,
     /// Program status (OSC 7501) is shown: reports are passed on and the query is answered.
     program_status: bool,
+    /// Whether what programs ask of the terminal goes unanswered (see `set_replies_muted`).
+    replies_muted: bool,
     /// Lines the viewport is scrolled up from the bottom.
     display_offset: usize,
     /// Cell size in logical pixels, for the pixel-size reports.
@@ -278,6 +280,10 @@ pub struct Emulator {
     implicit_cr: bool,
     /// Pixels the stored images may hold (the image addon's `storageLimit`).
     image_pixel_limit: usize,
+    /// Lines somebody wants to find again (xterm's markers), by absolute line and by the
+    /// screen they are on: a full-screen program has lines of its own.
+    markers: HashMap<u64, (u64, bool)>,
+    next_marker: u64,
 }
 
 impl std::fmt::Debug for Emulator {
@@ -327,6 +333,7 @@ impl Emulator {
             theme: theme.clone(),
             allow_osc52_write: true,
             program_status: true,
+            replies_muted: false,
             display_offset: 0,
             cell_size: (8.0, 17.0),
             title: String::new(),
@@ -335,6 +342,8 @@ impl Emulator {
             scrollback_limit: config.scrollback,
             implicit_cr: false,
             image_pixel_limit: image_pixel_limit(ACTIVE_IMAGE_STORAGE_MB),
+            markers: HashMap::new(),
+            next_marker: 0,
         };
         emulator.init_pen();
         emulator.apply_palette();
@@ -413,6 +422,19 @@ impl Emulator {
     /// terminal does not claim the protocol at all.
     pub fn set_program_status(&mut self, enabled: bool) {
         self.program_status = enabled;
+    }
+
+    /// Keep this terminal from answering a program's questions to it (`muteTerminalReplies`
+    /// of `client/src/terminal/rex-replies.ts`).
+    ///
+    /// A server that keeps a terminal holds the one the program really talks to, and answers
+    /// what the program asks: which terminal it is, where the cursor stands, which colors and
+    /// modes are set, whether a picture arrived. The questions still pass through the output
+    /// this window draws, and would be answered a second time, as input the program never
+    /// expected. Muted, they are read and nothing is answered; what only sets something
+    /// works as ever, and so does what the person types and clicks, which is no reply.
+    pub fn set_replies_muted(&mut self, muted: bool) {
+        self.replies_muted = muted;
     }
 
     /// The cell size in logical pixels, for CSI 14/16 t reports and images.
@@ -558,6 +580,16 @@ impl Emulator {
             .collect();
         self.failed_commands.dedup();
         self.commands.map_marker(|line| marker(*line));
+        // The alternate screen is not reflowed, and its lines count on their own.
+        self.markers
+            .retain(|_, (line, alternate)| match (*alternate, marker(*line)) {
+                (true, _) => true,
+                (false, Some(moved)) => {
+                    *line = moved;
+                    true
+                }
+                (false, None) => false,
+            });
         let image = |line: u64| -> u64 {
             match line.checked_sub(floor) {
                 Some(index) if index < old_len => reflow
@@ -629,7 +661,7 @@ impl Emulator {
 
     fn collect_core_events(&mut self) {
         let responses = self.core.drain_responses();
-        if !responses.is_empty() {
+        if !responses.is_empty() && !self.replies_muted {
             self.events.push(EmulatorEvent::Reply(responses));
         }
         if self.core.title() != self.title {
@@ -656,6 +688,9 @@ impl Emulator {
         // Answers the engine queued for earlier sequences go first, so a program that fences
         // a query with DA1 reads the replies in the order it asked.
         let earlier = self.core.drain_responses();
+        if self.replies_muted {
+            return;
+        }
         if !earlier.is_empty() {
             self.events.push(EmulatorEvent::Reply(earlier));
         }
@@ -995,6 +1030,31 @@ impl Emulator {
         self.absolute_line(self.scrollback_len() + self.core.cursor().row)
     }
 
+    /// Remember a buffer line (xterm's `registerMarker`): the marker stays with the line while
+    /// the scrollback trims and while a resize wraps the lines anew.
+    pub fn register_marker(&mut self, line: usize) -> u64 {
+        self.next_marker += 1;
+        self.markers.insert(
+            self.next_marker,
+            (self.absolute_line(line), self.is_alt_screen()),
+        );
+        self.next_marker
+    }
+
+    /// The buffer line a marker is on now. `None` once the line is gone (trimmed, cleared, or
+    /// emptied when a resize joined it to the line above), and while the other screen is shown.
+    pub fn marker_line(&self, marker: u64) -> Option<usize> {
+        let (line, alternate) = *self.markers.get(&marker)?;
+        if alternate != self.is_alt_screen() {
+            return None;
+        }
+        self.buffer_line(line)
+    }
+
+    pub fn dispose_marker(&mut self, marker: u64) {
+        self.markers.remove(&marker);
+    }
+
     /// Lines the viewport is scrolled up from the bottom.
     pub fn display_offset(&self) -> usize {
         self.display_offset
@@ -1124,6 +1184,7 @@ impl Emulator {
         sequence.extend(format!("\x1b[0m\x1b[1;{}H", cursor.col + 1).into_bytes());
         self.core.process(&sequence);
         self.failed_commands.clear();
+        self.markers.retain(|_, (_, alternate)| *alternate);
         self.display_offset = 0;
         self.collect_core_events();
     }
@@ -1226,6 +1287,41 @@ impl TextBuffer for Emulator {
     fn line_cells(&self, line: usize) -> Option<Vec<CellText>> {
         self.core_line(line)
             .map(|cells| cells.iter().map(cell_text).collect())
+    }
+
+    fn is_underlined(&self, line: usize, col: usize) -> bool {
+        self.core_line(line)
+            .and_then(|cells| cells.get(col))
+            .is_some_and(|cell| cell.flags().underline())
+    }
+
+    // The same text as the cells give, read without building them.
+    fn line_string(&self, line: usize) -> Option<String> {
+        let cells = self.core_line(line)?;
+        let end = cells
+            .iter()
+            .rposition(|cell| !cell.flags().wide_char_spacer() && has_content(cell))
+            .map_or(0, |last| {
+                last + if cells[last].flags().wide_char() {
+                    2
+                } else {
+                    1
+                }
+            });
+        let mut text = String::with_capacity(end);
+        let mut column = 0;
+        while column < end.min(cells.len()) {
+            let cell = &cells[column];
+            if cell.flags().wide_char_spacer() || !has_content(cell) {
+                text.push(' ');
+            } else if cell.combining().is_empty() {
+                text.push(cell.c());
+            } else {
+                text.push_str(&cell.get_grapheme());
+            }
+            column += if cell.flags().wide_char() { 2 } else { 1 };
+        }
+        Some(text)
     }
 }
 
@@ -1723,6 +1819,56 @@ mod tests {
         assert_eq!(images[0].line, 1);
     }
 
+    /// The frames of `hack/terminal-graphics.test.mjs`: a full-screen program crops a picture
+    /// by sending it again, moves it by placing the picture it sent before, and drops it.
+    #[test]
+    fn a_picture_a_full_screen_program_crops_and_moves_stays_whole() {
+        let graphics = |command: &str, data: &str| format!("\x1b_G{command},q=2;{data}\x1b\\");
+        let place = |rows: usize, send: bool| {
+            if send {
+                graphics(&format!("a=T,i=1,C=1,c=60,r={rows},f=24,s=1,v=1"), "/wAA")
+            } else {
+                graphics(&format!("a=p,i=1,C=1,c=60,r={rows}"), "")
+            }
+        };
+        let remove = |selector: &str| graphics(&format!("a=d,d={selector},i=1"), "");
+        let mut term = emulator(100, 25);
+        term.set_cell_size(8.0, 16.0);
+        let mut frame = |name: &str, top: usize, rows: usize, data: String| {
+            term.write(format!("\x1b[?2026h\x1b[{};3H{data}\x1b[?2026l", top + 1).as_bytes());
+            let shown: Vec<_> = term
+                .images()
+                .iter()
+                .map(|image| {
+                    (
+                        image.line,
+                        image.col,
+                        image.cells,
+                        image.width,
+                        image.height,
+                    )
+                })
+                .collect();
+            let expected: Vec<_> = (rows > 0)
+                .then_some((top as isize, 2, Some((60, rows)), 1, 1))
+                .into_iter()
+                .collect();
+            assert_eq!(shown, expected, "{name}");
+        };
+        // The program sends a new bitmap at a viewport edge, but only moves its placement
+        // while the entire image stays in the viewport.
+        frame(
+            "initial",
+            0,
+            17,
+            format!("\x1b[?1049h\x1b[1;3H{}", place(17, true)),
+        );
+        frame("crop", 0, 14, remove("I") + &place(14, true));
+        frame("move down", 4, 14, remove("i") + &place(14, false));
+        frame("move up", 1, 14, remove("a") + &place(14, false));
+        frame("release", 0, 0, remove("I") + &place(14, false));
+    }
+
     fn kitty_image(id: u32, side: usize) -> String {
         use base64::Engine;
         let pixels = base64::engine::general_purpose::STANDARD.encode(vec![255u8; side * side * 4]);
@@ -1985,6 +2131,96 @@ mod tests {
             .flatten()
             .collect();
         String::from_utf8(bytes).unwrap()
+    }
+
+    /// What a program can ask of a terminal, by the list of `muteTerminalReplies`.
+    const QUESTIONS: [&str; 16] = [
+        // Device attributes: primary, secondary, tertiary.
+        "\x1b[c",
+        "\x1b[>c",
+        "\x1b[=c",
+        // Status and cursor position reports.
+        "\x1b[5n",
+        "\x1b[6n",
+        "\x1b[?6n",
+        // Mode requests.
+        "\x1b[4$p",
+        "\x1b[?2026$p",
+        // The terminal's name and version, the keyboard protocol's flags.
+        "\x1b[>q",
+        "\x1b[?u",
+        // Window reports.
+        "\x1b[18t",
+        "\x1b[14t",
+        // Settings and terminfo capabilities.
+        "\x1bP$qm\x1b\\",
+        // Colors, the clipboard and the program states the terminal shows.
+        "\x1b]11;?\x1b\\",
+        "\x1b]52;c;?\x1b\\",
+        "\x1b]7501;?\x1b\\",
+    ];
+
+    // Port of tests/unit/client/rex-replies.test.ts onto the emulator: the engine answers by
+    // itself, so the answers are held back in place of the questions.
+    #[test]
+    fn a_muted_terminal_takes_every_question_it_would_answer() {
+        let mut asked = emulator(20, 3);
+        let mut answered = 0;
+        for question in QUESTIONS {
+            asked.write(question.as_bytes());
+            answered += usize::from(!replies(&mut asked).is_empty());
+        }
+        // Without it, most of them are answered (the engine knows no `DECRQSS`).
+        assert!(answered >= 12, "{answered}");
+
+        let mut muted = emulator(20, 3);
+        muted.set_replies_muted(true);
+        for question in QUESTIONS {
+            muted.write(question.as_bytes());
+            assert_eq!(replies(&mut muted), "", "{question:?}");
+        }
+        // The answer to a picture as well, which the server has given already.
+        muted.write(b"\x1b_Gi=31,a=q,s=1,v=1,f=24;AAAA\x1b\\");
+        assert_eq!(replies(&mut muted), "");
+    }
+
+    #[test]
+    fn a_muted_terminal_lets_through_what_only_sets_something() {
+        let mut term = emulator(20, 3);
+        term.set_replies_muted(true);
+        term.write(
+            b"\x1b]0;a title?\x1b\\\x1b]52;c;aGk=\x1b\\\x1b]7501;state=working:app=make\x1b\\",
+        );
+        let events = term.take_events();
+        assert!(events.contains(&EmulatorEvent::TitleChanged("a title?".into())));
+        assert!(events.contains(&EmulatorEvent::ClipboardWrite("hi".into())));
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, EmulatorEvent::ProgramStatus(_)))
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, EmulatorEvent::Reply(_)))
+        );
+        // Colors that are set are set, and text is drawn.
+        term.write(b"\x1b]11;rgb:00/00/ff\x1b\\\x1b[1mbold");
+        assert_eq!(screen(&term)[0], "bold");
+    }
+
+    #[test]
+    fn a_terminal_answers_again_once_it_is_no_longer_muted() {
+        let mut term = emulator(20, 3);
+        term.set_replies_muted(true);
+        term.write(b"\x1b[c\x1b]7501;?\x1b\\");
+        assert_eq!(replies(&mut term), "");
+        term.set_replies_muted(false);
+        // What was asked meanwhile stays unanswered.
+        term.write(b"\x1b[6n");
+        assert_eq!(replies(&mut term), "\x1b[1;1R");
+        term.write(b"\x1b]7501;?\x1b\\");
+        assert_ne!(replies(&mut term), "");
     }
 
     #[test]

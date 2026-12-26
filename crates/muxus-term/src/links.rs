@@ -10,7 +10,10 @@ use std::sync::LazyLock;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
+use muxus_core::js::is_js_whitespace;
+
 use crate::buffer::{TextBuffer, translate_to_string};
+use crate::drop_paths::{wsl_path, wsl_windows_path};
 use crate::selection::BufferPoint;
 
 // ---------------------------------------------------------------------------------------------
@@ -54,6 +57,17 @@ pub fn link_activation_options(is_mac: bool) -> [(LinkActivation, &'static str);
             (LinkActivation::Direct, "Direct left click"),
         ]
     }
+}
+
+/// What a link says on hover while a plain click does not open it.
+pub fn terminal_link_hint(activation: LinkActivation, is_mac: bool) -> Option<String> {
+    if activation == LinkActivation::Direct {
+        return None;
+    }
+    link_activation_options(is_mac)
+        .into_iter()
+        .find(|(value, _)| *value == activation)
+        .map(|(_, label)| format!("{label} to open"))
 }
 
 /// Map a cross-platform backup to a gesture that is safe on this platform.
@@ -135,7 +149,9 @@ pub fn web_link_ranges(line: &str) -> Vec<(usize, usize)> {
 // ---------------------------------------------------------------------------------------------
 
 const MAX_LOGICAL_LINE_LENGTH: usize = 4_096;
-const TRAILING_PUNCTUATION: [char; 4] = [',', ';', '!', '?'];
+const TRAILING_PUNCTUATION: [char; 5] = [',', ';', '!', '?', '.'];
+/// `Number.MAX_SAFE_INTEGER`
+const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 const UNSAFE_PATH_CHARACTERS: [char; 9] = ['*', '?', '[', ']', '{', '}', '<', '>', '|'];
 const CONVENTIONAL_FILENAMES: [&str; 14] = [
     "brewfile",
@@ -172,10 +188,24 @@ static VERSION: LazyLock<Regex> =
 static PATH_PREFIX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(?:/|\.\.?/|~/)").unwrap());
 static EXTENSION: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\.[a-z\d][a-z\d+_-]{0,15}$").unwrap());
-static COMPILER_LOCATION: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^(.+?):\d+(?::\d+)?(?::.*)?$").unwrap());
+// `main.ts:42:7`, `doc.md#L7C2-L10` and `Program.cs(42,7)`.
+static COLON_LOCATION: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r":([0-9]+)(?::([0-9]+))?:?$").unwrap());
+static FRAGMENT_LOCATION: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"#L([0-9]+)(?:C([0-9]+))?(?:-L?[0-9]+(?:C[0-9]+)?)?$").unwrap());
 static PARENTHESIZED_LOCATION: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^(.+?)\(\d+(?:,\d+)?\)$").unwrap());
+    LazyLock::new(|| Regex::new(r"\(([0-9]+)(?:,([0-9]+))?\)$").unwrap());
+// Diagnostics can run directly after the location, as in main.ts:2:7:error.
+static DIAGNOSTIC_AFTER_LOCATION: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(:[0-9]+(?::[0-9]+)?):(?:[^0-9].*)?$").unwrap());
+static MARKDOWN_LINK: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^!?\[[^\]]*\]\(([^)]+)\)").unwrap());
+static FILE_SCHEME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^file:").unwrap());
+static FILE_URL_ROOT: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)^file://(?:localhost)?").unwrap());
+static ROOTED_PATH: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)^(?:/|\.{1,2}/|~/|[a-z]:[\\/])").unwrap());
+static LEADING_DRIVE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^/([a-z]:/)").unwrap());
 static WINDOWS_DRIVE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)^([a-z]:)\\(.*)$").unwrap());
 static WINDOWS_UNC: LazyLock<Regex> =
@@ -190,14 +220,41 @@ static ISO_TIME: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?$").unwrap());
 static TIMEZONE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[+-]\d{4}$").unwrap());
 
+/// A place in a file, counted from 1 (the editor's `EditorPosition`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EditorPosition {
+    pub line_number: u64,
+    pub column: u64,
+}
+
+/// The file a link names, and where in it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileTarget {
+    /// Decoded path passed to the path resolver.
+    pub path: String,
+    pub position: Option<EditorPosition>,
+}
+
 /// A path-shaped token in a logical terminal line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileLinkCandidate {
     /// Decoded path passed to the path resolver.
     pub path: String,
+    pub position: Option<EditorPosition>,
     /// Byte offsets into the logical terminal line.
     pub start: usize,
     pub end: usize,
+    /// Includes an optional line and column in the clickable area.
+    pub location_end: Option<usize>,
+}
+
+impl FileLinkCandidate {
+    pub fn target(&self) -> FileTarget {
+        FileTarget {
+            path: self.path.clone(),
+            position: self.position,
+        }
+    }
 }
 
 fn escaped_at(chars: &[char], index: usize) -> bool {
@@ -307,6 +364,95 @@ fn wrapper_close(c: char) -> Option<char> {
     }
 }
 
+/// Keep the location out of the filename, including in file: URI fragments.
+fn file_location(value: &str) -> (&str, Option<EditorPosition>) {
+    let Some(found) = COLON_LOCATION
+        .captures(value)
+        .or_else(|| FRAGMENT_LOCATION.captures(value))
+        .or_else(|| PARENTHESIZED_LOCATION.captures(value))
+    else {
+        return (value, None);
+    };
+    // `Number(..)` of digits, kept when it is a safe integer above zero.
+    let number = |group: usize| match found.get(group) {
+        Some(digits) => digits
+            .as_str()
+            .parse::<u64>()
+            .ok()
+            .filter(|number| (1..=MAX_SAFE_INTEGER).contains(number)),
+        None => Some(1),
+    };
+    let path = &value[..found.get(0).expect("the match").start()];
+    match (number(1), number(2)) {
+        (Some(line_number), Some(column)) => (
+            path,
+            Some(EditorPosition {
+                line_number,
+                column,
+            }),
+        ),
+        _ => (path, None),
+    }
+}
+
+/// `decodeURIComponent`: `None` for a sequence that is not UTF-8 written in percent escapes.
+fn decode_uri_component(value: &str) -> Option<String> {
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            let hex = value.get(index + 1..index + 3)?;
+            out.push(
+                u8::from_str_radix(hex, 16)
+                    .ok()
+                    .filter(|_| hex.bytes().all(|byte| byte.is_ascii_hexdigit()))?,
+            );
+            index += 3;
+        } else {
+            out.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// Resolve file links on the session's own host. Reject other schemes and network shares.
+pub fn terminal_file_target(uri: &str) -> Option<FileTarget> {
+    if uri.encode_utf16().count() > MAX_LOGICAL_LINE_LENGTH {
+        return None;
+    }
+    let (raw, position) = file_location(uri);
+    let mut path = raw;
+    if FILE_SCHEME.is_match(raw) {
+        // `file:///path` or `file://localhost/path`, and not a share (`file:////server`).
+        let root = FILE_URL_ROOT.find(raw)?;
+        let rest = &raw[root.end()..];
+        if !rest.starts_with('/') || rest.starts_with("//") || raw.contains(['?', '#', '\\']) {
+            return None;
+        }
+        path = rest;
+    } else {
+        let rooted = ROOTED_PATH.is_match(raw) && !raw.starts_with("//");
+        if !rooted && (raw.contains(':') || !looks_like_path(raw)) {
+            return None;
+        }
+    }
+    let path = decode_uri_component(path)?;
+    let share = path
+        .chars()
+        .take(2)
+        .filter(|c| matches!(c, '\\' | '/'))
+        .count()
+        == 2;
+    let control = |c: char| matches!(c as u32, 0x00..=0x1f | 0x7f..=0x9f);
+    if share || path.chars().any(control) || !safe_path_value(&path) {
+        return None;
+    }
+    let path = LEADING_DRIVE.replace(&path, "$1").into_owned();
+    Some(FileTarget { path, position })
+}
+
 /// A candidate from `chars[start..end]` (char indices), mapped back to byte offsets in `line`.
 fn candidate_from_range(
     line: &str,
@@ -339,28 +485,46 @@ fn candidate_from_range(
         return None;
     }
     let byte_start = offsets[start];
-    let mut byte_end = offsets[end];
-    let mut displayed = &line[byte_start..byte_end];
-    if looks_like_container_image_reference(&decode_shell_escapes(displayed)) {
+    let byte_end = offsets[end];
+    let displayed = &line[byte_start..byte_end];
+    if FILE_SCHEME.is_match(displayed) {
+        let target = terminal_file_target(displayed)?;
+        return Some(FileLinkCandidate {
+            path: target.path,
+            position: target.position,
+            start: byte_start,
+            end: byte_end,
+            location_end: None,
+        });
+    }
+    // Diagnostics can run directly after the location, as in main.ts:2:7:error.
+    let reference = match DIAGNOSTIC_AFTER_LOCATION.captures(displayed) {
+        Some(found) => &displayed[..found.get(1).expect("the location").end()],
+        None => displayed,
+    };
+    let (located, position) = file_location(reference);
+    let name = located.strip_suffix(':').unwrap_or(located);
+    let path = decode_shell_escapes(name);
+    // A numeric image tag can look like a line number. An extension or a conventional filename
+    // distinguishes src/main.ts:42 from team/image:42.
+    if looks_like_container_image_reference(displayed)
+        && !(position.is_some()
+            && looks_like_path(
+                path.rsplit_once('/')
+                    .map_or(path.as_str(), |(_, name)| name),
+            ))
+    {
         return None;
     }
-    if let Some(location) = COMPILER_LOCATION.captures(displayed) {
-        let prefix = location.get(1).expect("group 1").as_str();
-        byte_end = byte_start + prefix.len();
-        displayed = &line[byte_start..byte_end];
-    } else if let Some(location) = PARENTHESIZED_LOCATION.captures(displayed) {
-        let prefix = location.get(1).expect("group 1").as_str();
-        byte_end = byte_start + prefix.len();
-        displayed = &line[byte_start..byte_end];
-    } else if displayed.ends_with(':') {
-        byte_end -= 1;
-        displayed = &line[byte_start..byte_end];
+    if !looks_like_path(&path) {
+        return None;
     }
-    let path = decode_shell_escapes(displayed);
-    looks_like_path(&path).then_some(FileLinkCandidate {
+    Some(FileLinkCandidate {
         path,
+        position,
         start: byte_start,
-        end: byte_end,
+        end: byte_start + name.len(),
+        location_end: position.map(|_| byte_start + reference.len()),
     })
 }
 
@@ -414,7 +578,13 @@ fn long_listing_file_candidate(line: &str) -> Option<Vec<FileLinkCandidate>> {
     }
     let path = decode_shell_escapes(&line[start..end]);
     Some(if safe_path_value(&path) {
-        vec![FileLinkCandidate { path, start, end }]
+        vec![FileLinkCandidate {
+            path,
+            position: None,
+            start,
+            end,
+            location_end: None,
+        }]
     } else {
         Vec::new()
     })
@@ -432,14 +602,35 @@ pub fn terminal_file_link_candidates(line: &str) -> Vec<FileLinkCandidate> {
     let mut candidates = Vec::new();
     let mut cursor = 0;
     while cursor < chars.len() {
-        while cursor < chars.len() && chars[cursor].is_whitespace() {
+        while cursor < chars.len() && is_js_whitespace(chars[cursor]) {
             cursor += 1;
         }
         if cursor >= chars.len() {
             break;
         }
         let token_start = cursor;
-        let quote = (chars[cursor] == '\'' || chars[cursor] == '"').then_some(chars[cursor]);
+        // A transcript or a log may preserve the literal Markdown. Link the visible destination
+        // and leave any web URL to the web link provider.
+        if (chars[cursor] == '[' || line[offsets[cursor]..].starts_with("!["))
+            && let Some(markdown) = MARKDOWN_LINK.captures(&line[offsets[cursor]..])
+        {
+            let whole = markdown.get(0).expect("the match").as_str();
+            let destination = markdown.get(1).expect("the destination").as_str();
+            cursor += whole.chars().count();
+            // The closing parenthesis.
+            let end = offsets[cursor] - 1;
+            if let Some(target) = terminal_file_target(destination) {
+                candidates.push(FileLinkCandidate {
+                    path: target.path,
+                    position: target.position,
+                    start: end - destination.len(),
+                    end,
+                    location_end: None,
+                });
+            }
+            continue;
+        }
+        let quote = matches!(chars[cursor], '\'' | '"' | '`').then_some(chars[cursor]);
         if let Some(quote) = quote {
             cursor += 1;
             let content_start = cursor;
@@ -451,13 +642,22 @@ pub fn terminal_file_link_candidates(line: &str) -> Vec<FileLinkCandidate> {
             {
                 candidates.push(candidate);
             }
-            while cursor < chars.len() && !chars[cursor].is_whitespace() {
+            while cursor < chars.len() && !is_js_whitespace(chars[cursor]) {
                 cursor += 1;
             }
             continue;
         }
+        // TUIs often print "label (/path with spaces/file.ts:42)." with the path already
+        // decoded. Only join words inside an explicit path wrapper.
+        if chars[cursor] == '('
+            && cursor + 1 < chars.len()
+            && ROOTED_PATH.is_match(&line[offsets[cursor + 1]..])
+            && let Some(close) = (cursor + 1..chars.len()).find(|index| chars[*index] == ')')
+        {
+            cursor = close + 1;
+        }
         while cursor < chars.len() {
-            if chars[cursor].is_whitespace() && !escaped_at(&chars, cursor) {
+            if is_js_whitespace(chars[cursor]) && !escaped_at(&chars, cursor) {
                 break;
             }
             cursor += 1;
@@ -554,6 +754,31 @@ pub fn resolve_terminal_file_path(
     Some(normalize_absolute_path(&format!("{cwd}/{candidate}")))
 }
 
+/// A WSL distribution and the home folder of its user.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WslHome {
+    pub distribution: String,
+    pub home: String,
+}
+
+/// The Windows path of a file a program in a WSL distribution names. `cwd` is the Windows path
+/// of the folder its shell is in.
+pub fn wsl_terminal_file_path(candidate: &str, cwd: Option<&str>, wsl: &WslHome) -> Option<String> {
+    if windows_absolute_path_root(candidate).is_some() {
+        return resolve_terminal_file_path(candidate, None, None, PathSource::Local);
+    }
+    let cwd = cwd
+        .filter(|cwd| !cwd.is_empty())
+        .map(|cwd| wsl_path(cwd, Some(&wsl.distribution)));
+    let file = resolve_terminal_file_path(
+        candidate,
+        cwd.as_deref(),
+        Some(&wsl.home),
+        PathSource::Posix,
+    )?;
+    Some(wsl_windows_path(&file, &wsl.distribution))
+}
+
 // ---------------------------------------------------------------------------------------------
 // Links in a buffer
 // ---------------------------------------------------------------------------------------------
@@ -563,8 +788,12 @@ pub fn resolve_terminal_file_path(
 pub enum LinkTarget {
     /// An http(s) URL, as matched.
     Web(String),
-    /// A path as displayed (decoded); resolve it with [`resolve_terminal_file_path`].
-    File(String),
+    /// A path as displayed (decoded), with the place in it; resolve the path with
+    /// [`resolve_terminal_file_path`].
+    File(FileTarget),
+    /// Words that do something when clicked, named by whoever put them there (the last line
+    /// of an ended session: "any other key to reconnect").
+    Action(String),
 }
 
 /// A link found in the buffer, with the cells it covers.
@@ -585,28 +814,76 @@ impl BufferLink {
     }
 }
 
+/// Words of a line that do something when clicked: the bytes of the line they cover, the action
+/// they name and what hovering them says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActionWords {
+    pub action: String,
+    pub hint: String,
+    pub start: usize,
+    pub end: usize,
+}
+
+/// The words of one line that act when clicked, as links with what hovering each says (port of
+/// `client/src/terminal/recovery-links.ts`). `prompt_line` is a row of the line that holds
+/// them, and only rows of that same line have them: the older lines further up stay text.
+/// `words` finds them in the line's text.
+pub fn action_links_at<B: TextBuffer + ?Sized>(
+    buffer: &B,
+    prompt_line: usize,
+    line: usize,
+    words: impl FnOnce(&str) -> Vec<ActionWords>,
+) -> Vec<(BufferLink, String)> {
+    let Some((text, start_line)) = logical_line_at(buffer, prompt_line) else {
+        return Vec::new();
+    };
+    if logical_line_at(buffer, line).map(|(_, start)| start) != Some(start_line) {
+        return Vec::new();
+    }
+    words(&text)
+        .into_iter()
+        .filter_map(|word| {
+            let first = buffer_position(buffer, start_line, word.start)?;
+            let last = buffer_position(buffer, start_line, word.end.checked_sub(1)?)?;
+            Some((
+                BufferLink {
+                    target: LinkTarget::Action(word.action),
+                    start: first,
+                    end: last,
+                    text: text.get(word.start..word.end)?.to_owned(),
+                },
+                word.hint,
+            ))
+        })
+        .collect()
+}
+
 fn line_string<B: TextBuffer + ?Sized>(buffer: &B, line: usize) -> Option<String> {
     buffer
         .line_cells(line)
         .map(|cells| translate_to_string(&cells, true, 0, None))
 }
 
-/// The logical line around `line`: wrapped rows above and below joined, as file links read it.
-fn logical_line_at<B: TextBuffer + ?Sized>(buffer: &B, line: usize) -> Option<(String, usize)> {
+/// The logical line around `line`: wrapped rows above and below joined, as file links read it,
+/// with the row it starts on. A line of more than [`MAX_LOGICAL_LINE_LENGTH`] cells is read in
+/// part.
+pub fn logical_line_at<B: TextBuffer + ?Sized>(buffer: &B, line: usize) -> Option<(String, usize)> {
     let mut start_line = line;
     line_string(buffer, start_line)?;
+    let cols = buffer.cols();
     let mut scanned = 0;
     while buffer.is_wrapped(start_line) && scanned < MAX_LOGICAL_LINE_LENGTH && start_line > 0 {
-        let Some(previous) = line_string(buffer, start_line - 1) else {
+        if line_string(buffer, start_line - 1).is_none() {
             break;
-        };
-        scanned += previous.encode_utf16().count();
+        }
+        scanned += cols;
         start_line -= 1;
     }
     let mut parts = String::new();
     let mut index = start_line;
+    let mut scanned = 0;
     while let Some(content) = line_string(buffer, index) {
-        scanned += content.encode_utf16().count();
+        scanned += cols;
         parts.push_str(&content);
         index += 1;
         if index >= buffer.length()
@@ -662,7 +939,7 @@ fn windowed_line<B: TextBuffer + ?Sized>(buffer: &B, line: usize) -> Option<(Str
 /// Map a byte offset in a joined, right-trimmed line string back to a cell, xterm's `_mapStrIdx`:
 /// blank cells count one byte (the space they read as), and an empty last cell before a wrapped
 /// wide character — trimmed from the string — is corrected for.
-fn buffer_position<B: TextBuffer + ?Sized>(
+pub fn buffer_position<B: TextBuffer + ?Sized>(
     buffer: &B,
     initial_line: usize,
     offset: usize,
@@ -719,8 +996,13 @@ pub fn web_links_at<B: TextBuffer + ?Sized>(buffer: &B, line: usize) -> Vec<Buff
         .collect()
 }
 
-/// The file links on the logical line containing `line`.
-pub fn file_links_at<B: TextBuffer + ?Sized>(buffer: &B, line: usize) -> Vec<BufferLink> {
+/// The file links on the logical line containing `line`. `mouse_tracking` says that a program
+/// reads the mouse.
+pub fn file_links_at<B: TextBuffer + ?Sized>(
+    buffer: &B,
+    line: usize,
+    mouse_tracking: bool,
+) -> Vec<BufferLink> {
     let Some((text, start_line)) = logical_line_at(buffer, line) else {
         return Vec::new();
     };
@@ -730,11 +1012,17 @@ pub fn file_links_at<B: TextBuffer + ?Sized>(buffer: &B, line: usize) -> Vec<Buf
             let first = buffer_position(buffer, start_line, candidate.start)?;
             // Map the final character rather than the exclusive end, which rolls over to the next
             // row when the path ends in the last cell.
-            let last_char = text[..candidate.end].chars().next_back()?.len_utf8();
-            let last = buffer_position(buffer, start_line, candidate.end - last_char)?;
+            let end = candidate.location_end.unwrap_or(candidate.end);
+            let last_char = text[..end].chars().next_back()?.len_utf8();
+            let last = buffer_position(buffer, start_line, end - last_char)?;
+            // A mouse-driven application may show only an underlined filename for a different,
+            // hidden destination. Let it handle that label itself.
+            if mouse_tracking && buffer.is_underlined(first.line, first.col) {
+                return None;
+            }
             Some(BufferLink {
-                text: text[candidate.start..candidate.end].to_string(),
-                target: LinkTarget::File(candidate.path),
+                text: text[candidate.start..end].to_string(),
+                target: LinkTarget::File(candidate.target()),
                 start: first,
                 end: last,
             })
@@ -748,6 +1036,7 @@ pub fn link_at<B: TextBuffer + ?Sized>(
     buffer: &B,
     point: BufferPoint,
     file_links: bool,
+    mouse_tracking: bool,
 ) -> Option<BufferLink> {
     if let Some(link) = web_links_at(buffer, point.line)
         .into_iter()
@@ -758,7 +1047,7 @@ pub fn link_at<B: TextBuffer + ?Sized>(
     if !file_links {
         return None;
     }
-    file_links_at(buffer, point.line)
+    file_links_at(buffer, point.line, mouse_tracking)
         .into_iter()
         .find(|link| link.contains(point))
 }
@@ -767,6 +1056,20 @@ pub fn link_at<B: TextBuffer + ?Sized>(
 mod tests {
     use super::*;
     use crate::buffer::StringBuffer;
+
+    fn position(line_number: u64, column: u64) -> Option<EditorPosition> {
+        Some(EditorPosition {
+            line_number,
+            column,
+        })
+    }
+
+    fn file(path: &str, position: Option<EditorPosition>) -> LinkTarget {
+        LinkTarget::File(FileTarget {
+            path: path.into(),
+            position,
+        })
+    }
 
     fn paths(line: &str) -> Vec<String> {
         terminal_file_link_candidates(line)
@@ -922,29 +1225,200 @@ mod tests {
     #[test]
     fn maps_a_detected_path_to_its_cells() {
         let buffer = StringBuffer::new(20, &[("output: src/main.ts", false)]);
-        let links = file_links_at(&buffer, 0);
+        let links = file_links_at(&buffer, 0, false);
         assert_eq!(links.len(), 1);
         // xterm reports 1-based x 9..19 for this range.
         assert_eq!(
             (links[0].start, links[0].end),
             (BufferPoint::new(0, 8), BufferPoint::new(0, 18))
         );
-        assert_eq!(links[0].target, LinkTarget::File("src/main.ts".into()));
+        assert_eq!(links[0].target, file("src/main.ts", None));
+    }
+
+    #[test]
+    fn recognizes_locations_in_prose_code_spans_and_file_urls() {
+        let text = "Read (src/main.ts:42). See `doc.md#L7-L10`, (/tmp/my app/index.ts:6:2) and file:///tmp/a%20b#L3C5.";
+        let links: Vec<(String, Option<(u64, u64)>)> = terminal_file_link_candidates(text)
+            .into_iter()
+            .map(|link| {
+                (
+                    link.path,
+                    link.position.map(|at| (at.line_number, at.column)),
+                )
+            })
+            .collect();
+        assert_eq!(
+            links,
+            [
+                ("src/main.ts".to_string(), Some((42, 1))),
+                ("doc.md".to_string(), Some((7, 1))),
+                ("/tmp/my app/index.ts".to_string(), Some((6, 2))),
+                ("/tmp/a b".to_string(), Some((3, 5))),
+            ]
+        );
+    }
+
+    #[test]
+    fn finds_the_visible_destination_in_literal_markdown_and_excludes_diagnostic_text() {
+        let text =
+            "[entry point](src/main%20app.ts#L11) [web](https://example.test/) foo.ts:2:7:error";
+        let links = terminal_file_link_candidates(text);
+        assert_eq!(
+            links
+                .iter()
+                .map(|link| &text[link.start..link.location_end.unwrap_or(link.end)])
+                .collect::<Vec<_>>(),
+            ["src/main%20app.ts#L11", "foo.ts:2:7"]
+        );
+        assert_eq!(links[0].path, "src/main app.ts");
+        assert_eq!(links[0].position, position(11, 1));
+        assert_eq!(links[1].path, "foo.ts");
+        assert_eq!(links[1].position, position(2, 7));
+    }
+
+    #[test]
+    fn includes_the_position_in_the_clickable_area_and_passes_it_separately_to_the_editor() {
+        let buffer = StringBuffer::new(22, &[("See src/main.ts:42:7.", false)]);
+        let links = file_links_at(&buffer, 0, false);
+        // xterm reports 1-based x 5..20 for this range.
+        assert_eq!(
+            (links[0].start, links[0].end),
+            (BufferPoint::new(0, 4), BufferPoint::new(0, 19))
+        );
+        assert_eq!(links[0].text, "src/main.ts:42:7");
+        assert_eq!(links[0].target, file("src/main.ts", position(42, 7)));
+    }
+
+    /// A buffer whose every cell is underlined.
+    struct Underlined(StringBuffer);
+
+    impl TextBuffer for Underlined {
+        fn length(&self) -> usize {
+            self.0.length()
+        }
+        fn cols(&self) -> usize {
+            self.0.cols()
+        }
+        fn is_wrapped(&self, line: usize) -> bool {
+            self.0.is_wrapped(line)
+        }
+        fn line_cells(&self, line: usize) -> Option<Vec<crate::buffer::CellText>> {
+            self.0.line_cells(line)
+        }
+        fn is_underlined(&self, _line: usize, _col: usize) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn leaves_underlined_labels_to_a_mouse_tracking_application_that_knows_their_hidden_destination()
+     {
+        let buffer = Underlined(StringBuffer::new(10, &[("README.md", false)]));
+        assert!(file_links_at(&buffer, 0, true).is_empty());
+        // Without a program that reads the mouse, the label is a path like any other.
+        assert_eq!(file_links_at(&buffer, 0, false).len(), 1);
+        assert!(link_at(&buffer, BufferPoint::new(0, 2), true, true).is_none());
+    }
+
+    #[test]
+    fn names_the_key_a_click_needs_and_nothing_where_a_plain_click_opens_the_link() {
+        assert_eq!(
+            terminal_link_hint(LinkActivation::Alt, false).as_deref(),
+            Some("Alt + left click to open")
+        );
+        assert_eq!(
+            terminal_link_hint(LinkActivation::Ctrl, false).as_deref(),
+            Some("Ctrl + left click to open")
+        );
+        assert_eq!(
+            terminal_link_hint(LinkActivation::Alt, true).as_deref(),
+            Some("Option + left click to open")
+        );
+        assert_eq!(
+            terminal_link_hint(LinkActivation::Meta, true).as_deref(),
+            Some("Cmd + left click to open")
+        );
+        assert_eq!(terminal_link_hint(LinkActivation::Direct, false), None);
+    }
+
+    #[test]
+    fn decodes_session_file_urls_without_treating_other_schemes_or_hosts_as_local_paths() {
+        assert_eq!(
+            terminal_file_target("file://localhost/tmp/a%20b.ts:12:4"),
+            Some(FileTarget {
+                path: "/tmp/a b.ts".into(),
+                position: position(12, 4),
+            })
+        );
+        assert_eq!(
+            terminal_file_target("file:///C:/Projects/note.md#L9")
+                .unwrap()
+                .path,
+            "C:/Projects/note.md"
+        );
+        assert_eq!(
+            terminal_file_target("./src/a.ts#L9").unwrap().path,
+            "./src/a.ts"
+        );
+        for uri in [
+            "https://test.invalid/index.html",
+            "file://other/etc/hosts",
+            "file:////share/a.txt",
+            "file:///%2Fshare/a.txt",
+            "file:///a%00.txt",
+            "file:///a%ZZ",
+            "file:///a.txt?run",
+            "javascript:alert(1)",
+            "vscode://file/tmp/example.ts",
+            "//other/foo",
+        ] {
+            assert_eq!(terminal_file_target(uri), None, "{uri}");
+        }
+    }
+
+    #[test]
+    fn opens_files_a_program_in_wsl_names_by_their_windows_paths() {
+        let wsl = WslHome {
+            distribution: "Ubuntu".into(),
+            home: "/home/me".into(),
+        };
+        let share = r"\\wsl.localhost\Ubuntu";
+        assert_eq!(
+            wsl_terminal_file_path("/etc/hosts", None, &wsl),
+            Some(format!(r"{share}\etc\hosts"))
+        );
+        assert_eq!(
+            wsl_terminal_file_path("~/a.yml", None, &wsl),
+            Some(format!(r"{share}\home\me\a.yml"))
+        );
+        assert_eq!(
+            wsl_terminal_file_path("../b.yml", Some(&format!(r"{share}\home\me\lab")), &wsl),
+            Some(format!(r"{share}\home\me\b.yml"))
+        );
+        assert_eq!(
+            wsl_terminal_file_path("a.txt", Some(r"C:\Users\me"), &wsl).as_deref(),
+            Some(r"C:\Users\me\a.txt")
+        );
+        assert_eq!(
+            wsl_terminal_file_path(r"C:\a.txt", None, &wsl).as_deref(),
+            Some(r"C:\a.txt")
+        );
+        assert_eq!(wsl_terminal_file_path("a.txt", None, &wsl), None);
     }
 
     #[test]
     fn keeps_a_link_ending_in_the_last_column_on_the_current_row() {
         let text = "output: src/main.ts";
         let buffer = StringBuffer::new(text.len(), &[(text, false), ("next", false)]);
-        let links = file_links_at(&buffer, 0);
+        let links = file_links_at(&buffer, 0, false);
         assert_eq!(links[0].end, BufferPoint::new(0, text.len() - 1));
     }
 
     #[test]
     fn follows_a_path_across_a_soft_wrap() {
         let buffer = StringBuffer::new(10, &[("cat /etc/h", false), ("osts", true)]);
-        let links = file_links_at(&buffer, 1);
-        assert_eq!(links[0].target, LinkTarget::File("/etc/hosts".into()));
+        let links = file_links_at(&buffer, 1, false);
+        assert_eq!(links[0].target, file("/etc/hosts", None));
         assert_eq!(
             (links[0].start, links[0].end),
             (BufferPoint::new(0, 4), BufferPoint::new(1, 3))
@@ -1037,7 +1511,7 @@ mod tests {
             (links[0].start, links[0].end),
             (BufferPoint::new(0, 3), BufferPoint::new(1, 11))
         );
-        assert!(link_at(&buffer, BufferPoint::new(1, 5), false).is_some());
+        assert!(link_at(&buffer, BufferPoint::new(1, 5), false, false).is_some());
     }
 
     #[test]

@@ -14,8 +14,8 @@ use std::path::PathBuf;
 
 use gpui_kit::*;
 use muxus_core::stream::{TransportChannels, TransportEvent, TransportInput};
+use muxus_term_view::muxus_term::find::FindOptions;
 use muxus_term_view::muxus_term::palette::terminal_scheme;
-use muxus_term_view::muxus_term::search::SearchOptions;
 use muxus_term_view::{
     ClearScrollback, Copy, Find, Paste, TerminalSettings, TerminalView, TerminalViewEvent, ZoomIn,
     ZoomOut, ZoomReset, new_terminal_view,
@@ -224,7 +224,7 @@ fn main() {
                                 .timer(std::time::Duration::from_millis(2500))
                                 .await;
                             let _ = this.update_in(cx, |view, window, cx| {
-                                view.set_search_query(&term, SearchOptions::default(), window, cx)
+                                view.set_search_query(&term, FindOptions::default(), window, cx)
                             });
                         })
                         .detach();

@@ -6875,6 +6875,7 @@ dependencies = [
  "gpui-kit",
  "image",
  "muxus-core",
+ "muxus-os",
  "muxus-term",
  "muxus-ui",
  "portable-pty",

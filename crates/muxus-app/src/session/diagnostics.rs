@@ -6,7 +6,7 @@
 use muxus_core::api::{ConnectionCheckStatus, ConnectionDiagnosticsResponse};
 use muxus_core::protocol::TerminalProfile;
 use muxus_session::Backend;
-use muxus_session::recovery::{reconnect_prompt, terminal_notice};
+use muxus_session::recovery::terminal_notice;
 
 const RESET: &str = "\x1b[0m";
 const BOLD: &str = "\x1b[1m";
@@ -77,21 +77,19 @@ pub fn diagnosis_failed(message: &str) -> String {
 }
 
 /// What replaces the progress line once the checks settle: the report (or
-/// the failure), then the ended session's prompt again (`settle`).
+/// the failure). The terminal writes the ended session's prompt again after it (`settle`).
 pub fn settled_diagnosis(text: &str) -> String {
-    format!(
-        "\r\x1b[2K{text}\x1b[1;36m{}\x1b[0m\r\n",
-        reconnect_prompt(true, None)
-    )
+    format!("\r\x1b[2K{text}")
 }
 
 /// What the terminal writes the moment D is pressed.
 pub fn diagnosis_started() -> String {
-    format!("\r\n{DIAGNOSIS_PROGRESS}")
+    // The report is long: it takes the place of what a program left below.
+    format!("\r\n\x1b[J{DIAGNOSIS_PROGRESS}")
 }
 
 /// Run the checks for an ended tab's profile and return the text that
-/// replaces the progress line (report or failure, then the prompt).
+/// replaces the progress line (report or failure).
 pub async fn diagnose_connection(backend: &Backend, profile: TerminalProfile) -> String {
     let text = match backend.diagnose_connection(profile).await {
         Ok(report) => format_connection_diagnostics(&report),
@@ -227,14 +225,14 @@ mod tests {
     }
 
     #[test]
-    fn settles_with_the_prompt_again() {
+    fn settles_over_the_progress_line() {
         assert_eq!(
             settled_diagnosis(&diagnosis_failed("no route\r\nto host")),
-            "\r\x1b[2K\x1b[31m[diagnostics failed: no route to host]\x1b[0m\r\n\x1b[1;36mPress D to diagnose the connection, any other key to reconnect\x1b[0m\r\n"
+            "\r\x1b[2K\x1b[31m[diagnostics failed: no route to host]\x1b[0m\r\n"
         );
         assert_eq!(
             diagnosis_started(),
-            "\r\n\x1b[90mChecking the connection …\x1b[0m"
+            "\r\n\x1b[J\x1b[90mChecking the connection …\x1b[0m"
         );
     }
 
@@ -269,8 +267,10 @@ mod tests {
             "{plain}"
         );
         assert!(plain.contains("✘"), "{plain}");
+        // The terminal writes the prompt again after the report.
         assert!(
-            plain.ends_with("Press D to diagnose the connection, any other key to reconnect\r\n")
+            plain.ends_with("\r\n") && !plain.contains("Press D"),
+            "{plain}"
         );
         let local: TerminalProfile =
             serde_json::from_value(serde_json::json!({ "kind": "local" })).unwrap();

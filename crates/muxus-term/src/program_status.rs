@@ -189,6 +189,11 @@ fn is_control(c: char) -> bool {
     matches!(c, '\u{0}'..='\u{1f}' | '\u{7f}'..='\u{9f}')
 }
 
+/// Untrusted text without the bidi overrides and invisible characters that could disguise it.
+pub fn strip_invisible_characters(text: &str) -> String {
+    text.chars().filter(|c| !is_invisible(*c)).collect()
+}
+
 /// Bidi overrides and invisible characters that could disguise the text.
 fn is_invisible(c: char) -> bool {
     matches!(
@@ -215,7 +220,7 @@ fn decode_text(value: &str, max_bytes: usize) -> Option<String> {
     if text.chars().any(is_control) {
         return None;
     }
-    Some(text.chars().filter(|c| !is_invisible(*c)).collect())
+    Some(strip_invisible_characters(&text))
 }
 
 /// Parse one OSC 7501 payload (the part after `7501;`).
