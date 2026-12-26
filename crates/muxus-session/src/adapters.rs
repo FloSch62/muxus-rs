@@ -434,6 +434,14 @@ impl LoginSequenceSource for StoreLoginSequences {
             .flatten()
             .and_then(|row| row.login_sequence)
     }
+
+    fn shared_source_for_saved_host(&self, id: &str) -> Option<String> {
+        self.0
+            .saved_host_profile(id)
+            .ok()
+            .flatten()
+            .and_then(|host| host.metadata.shared_source_id)
+    }
 }
 
 // --- host statistics -------------------------------------------------------------------------
