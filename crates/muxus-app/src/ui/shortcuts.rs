@@ -3,17 +3,23 @@
 //! One key-down listener on the window root owns every app shortcut. A key
 //! press is translated to the DOM `KeyboardEvent` shape the keymap speaks
 //! (`ChordEvent`), looked up in the binding index, and the first command that
-//! applies runs. While a text field has focus nothing runs, as in the client.
+//! applies runs. While a text field has focus nothing runs, as in the client; a search
+//! field keeps only the chords that edit its text.
 //!
-//! Command button shortcuts are tried after the app's commands, and only while
-//! a terminal has focus: a button types into the focused session.
+//! Command button shortcuts go after the chords the user chose and before the defaults,
+//! and only while a terminal has focus: a button types into the focused session.
 
 use std::cell::RefCell;
 
 use muxus_app::features::command_buttons::run::run_command_button;
 use muxus_app::features::settings::vault_secrets::{find_vault_secret, vault_secret_missing};
 use muxus_app::keymap::bindings::{BindingIndex, KeybindingOverrides};
-use muxus_app::keymap::command_buttons::command_buttons_for_event;
+use muxus_app::keymap::command_buttons::{command_button_commands, command_button_id};
+use muxus_app::keymap::commands::CommandCategory;
+use muxus_app::keymap::dispatch::{
+    SEARCH_SHORTCUTS_KEY_CONTEXT, TypingTarget, command_answers, runs_once_per_press,
+    search_field_keeps_chord,
+};
 use muxus_app::keymap::keystroke::chord_event;
 use muxus_app::keymap::run::{CommandContext, CommandOutcome, run_tabs_command};
 use muxus_app::state::tabs::is_multi_exec_target;
@@ -24,9 +30,9 @@ use muxus_ui::gpui_kit::{Context, KeyDownEvent, Window};
 use crate::ui::shell::AppShell;
 
 thread_local! {
-    /// The button whose chord is held: a click never repeats, so a held button chord runs
-    /// once, and its auto-repeats are swallowed rather than typed into the shell.
-    static HELD_BUTTON: RefCell<Option<String>> = const { RefCell::new(None) };
+    /// The button or special key whose chord is held: one press runs it once, and its
+    /// auto-repeats are swallowed rather than typed into the shell.
+    static HELD_COMMAND: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
 impl AppShell {
@@ -39,14 +45,28 @@ impl AppShell {
             .collect()
     }
 
-    /// Text entry always wins: bindings never fire inside inputs. The
-    /// terminal is the exception — it is where terminal chords belong.
-    fn typing_in_text_field(window: &Window) -> bool {
+    /// `typingTarget`: text entry always wins, so bindings never fire inside inputs. The
+    /// terminal is the exception (it is where terminal chords belong), and a search field
+    /// keeps only the chords that edit its text.
+    fn typing_target(&self, window: &Window, cx: &Context<Self>) -> Option<TypingTarget> {
         let stack = window.context_stack();
-        let terminal = stack
+        if stack
             .iter()
-            .any(|context| context.contains(TERMINAL_KEY_CONTEXT));
-        !terminal && stack.iter().any(|context| context.contains("Input"))
+            .any(|context| context.contains(TERMINAL_KEY_CONTEXT))
+        {
+            return None;
+        }
+        if self.sidebar.read(cx).search_focused(window, cx)
+            || stack
+                .iter()
+                .any(|context| context.contains(SEARCH_SHORTCUTS_KEY_CONTEXT))
+        {
+            return Some(TypingTarget::Search);
+        }
+        stack
+            .iter()
+            .any(|context| context.contains("Input"))
+            .then_some(TypingTarget::Text)
     }
 
     pub fn on_key_down(
@@ -55,54 +75,54 @@ impl AppShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !event.is_held {
+            HELD_COMMAND.with(|held| held.borrow_mut().take());
+        }
         // The shortcuts editor is recording a chord: every key belongs to it.
         if muxus_app::features::settings::view::shortcuts::chord_capture_active(cx)
             || self.modal_open()
-            || Self::typing_in_text_field(window)
         {
-            return;
-        }
-        if self.sidebar.read(cx).search_focused(window, cx) {
             return;
         }
         let Some(chord) = chord_event(&event.keystroke) else {
             return;
         };
-        if !event.is_held {
-            HELD_BUTTON.with(|held| held.borrow_mut().take());
+        let typing = self.typing_target(window, cx);
+        if typing == Some(TypingTarget::Text)
+            || (typing == Some(TypingTarget::Search) && search_field_keeps_chord(&chord))
+        {
+            return;
         }
-        let index = BindingIndex::new(&self.keybinding_overrides());
         let in_terminal = window
             .context_stack()
             .iter()
             .any(|context| context.contains(TERMINAL_KEY_CONTEXT));
+        let buttons = self.prefs.command_buttons.clone();
+        let button_commands = command_button_commands(&buttons);
+        let overrides = self.keybinding_overrides();
+        let index = BindingIndex::with_extra(&overrides, &button_commands);
         for command in index.commands_for_event(&chord) {
-            // A command that types into the active session only answers keys the terminal
-            // itself would have taken, never one aimed at a dialog or the sidebar.
-            if command.types_into_session && !in_terminal {
+            if !command_answers(command, typing, in_terminal) {
                 continue;
             }
-            if self.run_command(&command.id, window, cx) {
-                cx.stop_propagation();
-                return;
-            }
-        }
-        // A button types into the focused session, so its shortcut answers only there.
-        if !in_terminal {
-            return;
-        }
-        let buttons = self.prefs.command_buttons.clone();
-        for button in command_buttons_for_event(&chord, &buttons) {
-            let handled = if event.is_held {
-                HELD_BUTTON.with(|held| held.borrow().as_deref() == Some(button.id.as_str()))
+            let once = runs_once_per_press(command);
+            let handled = if once && event.is_held {
+                HELD_COMMAND.with(|held| held.borrow().as_deref() == Some(command.id.as_str()))
+            } else if command.category == CommandCategory::Buttons {
+                command_button_id(&command.id)
+                    .and_then(|id| buttons.iter().find(|button| button.id == id))
+                    .is_some_and(|button| self.run_command_button_shortcut(button, window, cx))
             } else {
-                self.run_command_button_shortcut(button, window, cx)
+                self.run_command(&command.id, window, cx)
             };
-            if handled {
-                HELD_BUTTON.with(|held| *held.borrow_mut() = Some(button.id.clone()));
-                cx.stop_propagation();
-                return;
+            if !handled {
+                continue;
             }
+            if once {
+                HELD_COMMAND.with(|held| *held.borrow_mut() = Some(command.id.clone()));
+            }
+            cx.stop_propagation();
+            return;
         }
     }
 
