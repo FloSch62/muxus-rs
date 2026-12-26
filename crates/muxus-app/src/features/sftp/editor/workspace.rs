@@ -2483,20 +2483,10 @@ impl RemoteEditorWorkspace {
                 ),
             }
         });
-        let dark = theme.mode.is_dark();
-        let colors = MonacoColors::for_theme(theme.app);
-        let (bg, fg) = (colors.footer_background, colors.footer_ink);
-        let (border, hover) = if dark {
-            (
-                muxus_ui::color::rgba8(255, 255, 255, 0.09),
-                muxus_ui::color::rgba8(255, 255, 255, 0.1),
-            )
-        } else {
-            (
-                muxus_ui::color::rgba8(0, 0, 0, 0.1),
-                muxus_ui::color::rgba8(0, 0, 0, 0.08),
-            )
-        };
+        // The bar is the window's: the sidebar's ground, the divider, the secondary ink.
+        let p = theme.palette;
+        let (bg, fg) = (p.sidebar, p.text.secondary);
+        let (border, hover) = (p.divider, p.action.hover);
         let readonly = !self.options.source.available();
         let status = self.status_text(cx);
         let text = |value: String| {
@@ -2517,7 +2507,8 @@ impl RemoteEditorWorkspace {
                 .rounded(px(3.))
                 .child(text(content))
         };
-        // A native select is as wide as its widest option (and the arrow's room).
+        // A native select is as wide as its widest option, its own paddings (5px and 17px),
+        // the 4px the engine keeps before the text and the 16px of its arrow.
         let select = |id: &'static str, content: String, widest: f32, max: f32| {
             div()
                 .id(id)
@@ -2526,8 +2517,8 @@ impl RemoteEditorWorkspace {
                 .flex_none()
                 .items_center()
                 .h(px(22.))
-                .w(px((widest + 22.).min(max)))
-                .pl(px(5.))
+                .w(px((widest + 42.).min(max)))
+                .pl(px(9.))
                 .pr(px(17.))
                 .rounded(px(3.))
                 .cursor_pointer()
