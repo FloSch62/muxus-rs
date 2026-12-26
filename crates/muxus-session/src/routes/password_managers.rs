@@ -93,7 +93,6 @@ impl Backend {
         &self,
         input: PasswordManagerInput,
     ) -> ApiResult<PasswordManagerSource> {
-        check(&input)?;
         let valid_id = input
             .id
             .as_deref()
@@ -103,6 +102,7 @@ impl Backend {
                 "A valid password manager is required.",
             ));
         }
+        check(&input)?;
         self.run(|shared| async move {
             shared
                 .password_managers
