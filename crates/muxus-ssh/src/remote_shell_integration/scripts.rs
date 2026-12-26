@@ -1,8 +1,9 @@
 //! The remote shell-integration scripts, byte for byte as the TypeScript build writes them.
 //! Their content hash names the remote install directory, so both apps share one install.
 
-/// Prints the login shell, ZDOTDIR and HOME between markers.
-pub const SHELL_PROBE: &str = r##"command printf '\n__MUXUS_SHELL__=%s\n__MUXUS_ZDOTDIR__=%s\n__MUXUS_HOME__=%s\n' "${SHELL-}" "${ZDOTDIR-}" "${HOME-}""##;
+/// Prints the login shell, ZDOTDIR and HOME between markers, and what finding the last login
+/// takes: the user id and the processor. bash and zsh both set UID and MACHTYPE.
+pub const SHELL_PROBE: &str = r##"command printf '\n__MUXUS_SHELL__=%s\n__MUXUS_ZDOTDIR__=%s\n__MUXUS_HOME__=%s\n__MUXUS_UID__=%s\n__MUXUS_MACHINE__=%s\n' "${SHELL-}" "${ZDOTDIR-}" "${HOME-}" "${UID-}" "${MACHTYPE-}""##;
 
 /// The zsh bootstrap, the cwd prompt hook and the zsh rc shim are the local integration's
 /// (`local/shell-integration.ts`), shared through `muxus_core`.

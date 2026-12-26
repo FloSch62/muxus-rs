@@ -46,6 +46,9 @@ pub struct ServerSpec {
     /// Close the whole connection when an exec request arrives (a console server that dislikes
     /// the shell-integration probe).
     pub disconnect_on_exec: bool,
+    /// The same, switched on and off while the server runs: a network that cuts connections
+    /// off for a while.
+    pub drop_on_exec: Arc<std::sync::atomic::AtomicBool>,
     /// Never answer exec requests in time (the probe times out).
     pub exec_output: Option<String>,
     /// Serve the `sftp` subsystem from this directory.
@@ -108,6 +111,7 @@ impl ServerSpec {
             require_pty: false,
             reject_x11: false,
             disconnect_on_exec: false,
+            drop_on_exec: Arc::default(),
             exec_output: None,
             sftp_root: None,
             accept_none: false,
@@ -654,7 +658,12 @@ impl Handler for ServerHandler {
         let command = String::from_utf8_lossy(data).into_owned();
         self.event(format!("exec {command}"));
         self.log.lock().unwrap().execs.push(command.clone());
-        if self.spec.disconnect_on_exec {
+        if self.spec.disconnect_on_exec
+            || self
+                .spec
+                .drop_on_exec
+                .load(std::sync::atomic::Ordering::SeqCst)
+        {
             session.disconnect(russh::Disconnect::ProtocolError, "exec not supported", "en")?;
             return Ok(());
         }

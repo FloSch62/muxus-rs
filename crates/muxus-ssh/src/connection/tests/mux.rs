@@ -349,6 +349,59 @@ async fn automatically_redials_in_plain_console_mode_when_integration_drops_the_
 }
 
 #[tokio::test]
+async fn keeps_integration_for_a_host_that_ran_the_probe_when_a_later_connection_is_lost_in_setup()
+{
+    // A host that answered the probe is no console server. When the network cuts a later
+    // connection off, falling back to plain-console mode for the rest of the run would cost
+    // every new shell its integration.
+    let mut s = spec();
+    // A shell Muxus does not integrate: the probe is answered, the shell stays plain.
+    s.exec_output = Some("__MUXUS_SHELL__=/usr/bin/fish\n__MUXUS_HOME__=/home/tester\n".into());
+    let cut_off = s.drop_on_exec.clone();
+    let server = start(s).await;
+    let sandbox = Sandbox::new();
+    write(&sandbox, &[host("box", server.port(), &[])]);
+    let manager = sandbox.manager();
+
+    let first = shell(&manager, "box").await;
+    assert!(first.lease.connection().ran_command());
+    assert!(!first.lease.connection().commands_declined());
+    let first_connection = first.lease.connection().clone();
+    drop(first);
+    first_connection.closed().await;
+
+    cut_off.store(true, std::sync::atomic::Ordering::SeqCst);
+    let err = manager
+        .connect_shell(
+            &SshProfile::new("box"),
+            TestIo::accepting(PASSWORD),
+            80,
+            24,
+            "xterm-256color",
+            None,
+            None,
+        )
+        .await
+        .map(|_| ())
+        .expect_err("the connection is lost");
+    assert!(
+        err.to_string()
+            .starts_with("The SSH connection was lost while the shell was starting"),
+        "{err}"
+    );
+    // No third connection: nothing was redialed in plain-console mode.
+    assert_eq!(server.connections(), 2);
+
+    cut_off.store(false, std::sync::atomic::Ordering::SeqCst);
+    let next = shell(&manager, "box").await;
+    assert_eq!(next.transport, ShellTransport::New);
+    assert!(next.lease.connection().sftp_available);
+    assert!(next.lease.connection().ran_command());
+    assert_eq!(server.connections(), 3);
+    assert_eq!(server.log.lock().unwrap().execs.len(), 3);
+}
+
+#[tokio::test]
 async fn does_not_share_transports_between_disable_sftp_and_console_modes() {
     let server = start(spec()).await;
     let sandbox = Sandbox::new();
@@ -368,7 +421,67 @@ async fn does_not_share_transports_between_disable_sftp_and_console_modes() {
     let console = shell(&manager, "console").await;
     assert_ne!(console.lease.connection().id, legacy.lease.connection().id);
     assert_eq!(server.connections(), 2);
-    assert_eq!(server.log.lock().unwrap().env.len(), 1);
+    // The disable-SFTP host keeps its env requests; the console host gets none.
+    let mut expected = terminal_env();
+    expected.push(("MUXUS_TEST".into(), "from-config".into()));
+    assert_eq!(
+        sorted(server.log.lock().unwrap().env.clone()),
+        sorted(expected)
+    );
+}
+
+/// What every terminal session says about the terminal (`TERMINAL_ENV`).
+fn terminal_env() -> Vec<(String, String)> {
+    [
+        ("COLORTERM", "truecolor"),
+        ("TERM_PROGRAM", "muxus-kitty"),
+        ("PI_IMAGE_PROTOCOL", "kitty"),
+        ("PI_HYPERLINKS", "1"),
+    ]
+    .map(|(name, value)| (name.to_string(), value.to_string()))
+    .to_vec()
+}
+
+fn sorted(mut env: Vec<(String, String)>) -> Vec<(String, String)> {
+    env.sort();
+    env
+}
+
+#[tokio::test]
+async fn advertises_the_terminal_capabilities_unless_ssh_config_says_otherwise() {
+    let plain = start(spec()).await;
+    let chosen = start(spec()).await;
+    let sandbox = Sandbox::new();
+    write(
+        &sandbox,
+        &[
+            host("plain", plain.port(), &[]),
+            host(
+                "chosen",
+                chosen.port(),
+                &[
+                    "  SetEnv COLORTERM=24bit TERM_PROGRAM=custom PI_IMAGE_PROTOCOL=none PI_HYPERLINKS=0",
+                ],
+            ),
+        ],
+    );
+    let manager = sandbox.manager();
+    let _plain = shell(&manager, "plain").await;
+    let _chosen = shell(&manager, "chosen").await;
+
+    assert_eq!(
+        sorted(plain.log.lock().unwrap().env.clone()),
+        sorted(terminal_env())
+    );
+    let own = [
+        ("COLORTERM", "24bit"),
+        ("TERM_PROGRAM", "custom"),
+        ("PI_IMAGE_PROTOCOL", "none"),
+        ("PI_HYPERLINKS", "0"),
+    ]
+    .map(|(name, value)| (name.to_string(), value.to_string()))
+    .to_vec();
+    assert_eq!(sorted(chosen.log.lock().unwrap().env.clone()), sorted(own));
 }
 
 // --- jump-hops.test.ts ---

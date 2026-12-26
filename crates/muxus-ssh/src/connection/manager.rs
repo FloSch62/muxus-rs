@@ -27,7 +27,7 @@ use super::leases::{
 use super::profile::SshProfile;
 use super::session::{
     ChannelError, SessionChannel, SessionRequest, SessionSettings, environment_session,
-    open_session, probe_command, terminal_pty_options_for, wants_pty,
+    open_session, probe_command, terminal_environment, terminal_pty_options_for, wants_pty,
 };
 use super::transport::{
     AgentForwarding, BoxedStream, ConnectError, ConnectErrorKind, DialContext, HandshakeFacts,
@@ -38,8 +38,9 @@ use crate::folder_auth::FolderAuthDefaults;
 use crate::known_hosts::KnownHostsStore;
 use crate::local_env::LocalEnv;
 use crate::remote_shell_integration::{
-    MAX_PROBE_OUTPUT, OpenShellError, PROBE_TIMEOUT, RemoteFileKind, RemoteShellHost,
-    RemoteShellSftp, RemoteShellTransportLost, ShellProbeMemo, open_remote_shell,
+    MAX_PROBE_OUTPUT, OpenShellError, ProbeAnswer, RemoteFileKind, RemoteShellHost,
+    RemoteShellSftp, RemoteShellTransportLost, ShellProbeMemo, login_messages::RecordsRead,
+    open_remote_shell,
 };
 use crate::responsive_agent::{DEFAULT_AGENT_OPERATION_TIMEOUT, DEFAULT_AGENT_WAIT_STATUS};
 use crate::types::ConfigForward;
@@ -171,6 +172,12 @@ pub struct ManagedConnection {
     jump_route: Option<Arc<JumpHop>>,
     /// What the shell probe learned about this transport.
     shell_probe: ShellProbeMemo,
+    /// A shell was opened and the probe before it got no answer.
+    probe_unanswered: AtomicBool,
+    /// What this run learned about the hosts it opened shells on.
+    probe_memory: Arc<ProbeMemory>,
+    /// An SFTP session has opened on this connection.
+    sftp_opened: AtomicBool,
     /// The transport's X11 forwarding state (fake cookie, refusal).
     x11: Option<crate::x11::X11Transport>,
     sftp: tokio::sync::Mutex<Option<Arc<SftpChannel>>>,
@@ -288,6 +295,18 @@ impl ManagedConnection {
         self.shell_probe.ran_command()
     }
 
+    /// Something other than the shell probe ran a command on this transport.
+    pub fn note_ran_command(&self) {
+        self.shell_probe.note_ran_command();
+    }
+
+    /// Whether the host is one that is not asked to run commands: a console appliance, or one
+    /// that left the shell probe without an answer and has run nothing since.
+    pub fn commands_declined(&self) -> bool {
+        self.console_compatibility
+            || (self.probe_unanswered.load(Ordering::SeqCst) && !self.shell_probe.ran_command())
+    }
+
     pub fn superseded(&self) -> bool {
         self.superseded.load(Ordering::SeqCst)
     }
@@ -371,6 +390,7 @@ impl ManagedConnection {
             extensions: version.extensions,
         });
         *slot = Some(session.clone());
+        self.sftp_opened.store(true, Ordering::SeqCst);
         Ok(session)
     }
 
@@ -405,10 +425,12 @@ impl ManagedConnection {
     ) -> Result<SessionChannel, OpenShellError> {
         let pty = wants_pty(session.request_tty, session.remote_command.is_some())
             .then(|| terminal_pty_options_for(cols, rows, term, backspace_key));
+        // A serial console has no environment, and appliances behind console servers are the
+        // hosts least sure what to do with an env request.
         let env = if self.console_compatibility {
             None
         } else {
-            session.env.clone()
+            terminal_environment(session.env.as_ref(), pty.is_some())
         };
         let agent_forward = self.facts.handshake.agent_forwarding == AgentForwarding::On;
         // For the same reason console hosts only get x11-req when they ask for it.
@@ -478,7 +500,34 @@ impl ManagedConnection {
                 conn: self,
                 request,
             };
-            return open_remote_shell(&host, cwd, Some(&self.shell_probe)).await;
+            let opening = open_remote_shell(&host, cwd, Some(&self.shell_probe));
+            // The shell needs SFTP as soon as the probe has answered. A host that took both on
+            // an earlier connection is asked for them at once; one that does not take them
+            // together is asked again after the probe.
+            let early_sftp = async {
+                if self
+                    .probe_memory
+                    .has(&self.probe_memory.integrated, &self.mux_key)
+                {
+                    let _ = self.sftp().await;
+                }
+                std::future::pending::<()>().await
+            };
+            let channel = tokio::select! {
+                biased;
+                opened = opening => opened,
+                () = early_sftp => unreachable!("waits forever"),
+            }?;
+            let probe = &self.shell_probe;
+            if !probe.ran_command() {
+                self.probe_unanswered.store(true, Ordering::SeqCst);
+            }
+            let memory = &self.probe_memory;
+            memory.set(&memory.answered, &self.mux_key, probe.known_to_answer());
+            let integrated =
+                matches!(probe.shell(), Some(Some(_))) && self.sftp_opened.load(Ordering::SeqCst);
+            memory.set(&memory.integrated, &self.mux_key, integrated);
+            return Ok(channel);
         }
         // Console compatibility drops SendEnv/SetEnv: an env request before pty-req is an order
         // some appliances answer with a protocol-error disconnect, and a serial console has no
@@ -514,7 +563,70 @@ struct ConnectionShellHost<'a> {
 
 struct ConnectionSftp(Arc<SftpChannel>);
 
+/// What earlier shells of this run learned about hosts, by dial plan; reset on app restart.
+#[derive(Default)]
+struct ProbeMemory {
+    /// Dial plans that opened a shell on a host that answered the shell probe. Such a host runs
+    /// commands and lived through the setup. When it is silent later, or its connection ends
+    /// while a shell is set up, the network is the cause, and no reason to give up on
+    /// integration.
+    answered: Mutex<HashSet<String>>,
+    /// Those of them where Muxus set up a shell it integrates, so SFTP opened as well.
+    integrated: Mutex<HashSet<String>>,
+}
+
+impl ProbeMemory {
+    fn has(&self, hosts: &Mutex<HashSet<String>>, key: &str) -> bool {
+        lock(hosts).contains(key)
+    }
+
+    fn set(&self, hosts: &Mutex<HashSet<String>>, key: &str, known: bool) {
+        if known {
+            lock(hosts).insert(key.to_string());
+        } else {
+            lock(hosts).remove(key);
+        }
+    }
+}
+
 impl RemoteShellSftp for ConnectionSftp {
+    async fn read_records(
+        &self,
+        path: &str,
+        first: (u64, u32),
+        second: (u64, u32),
+    ) -> Result<RecordsRead, String> {
+        use russh_sftp::protocol::{FileAttributes, OpenFlags};
+        let session = &self.0.session;
+        let handle = session
+            .open(path, OpenFlags::READ, FileAttributes::empty())
+            .await
+            .map_err(|e| e.to_string())?
+            .handle;
+        // A read past the end of the file is answered with an end-of-file status.
+        let read = |(offset, length): (u64, u32)| {
+            let handle = handle.clone();
+            async move {
+                match session.read(handle, offset, length).await {
+                    Ok(data) => Ok(Some(data.data)),
+                    Err(russh_sftp::client::error::Error::Status(status))
+                        if status.status_code == russh_sftp::protocol::StatusCode::Eof =>
+                    {
+                        Ok(None)
+                    }
+                    Err(e) => Err(e.to_string()),
+                }
+            }
+        };
+        let (attrs, one, two) =
+            tokio::join!(session.fstat(handle.clone()), read(first), read(second));
+        let _ = session.close(handle).await;
+        Ok(RecordsRead {
+            size: attrs.map_err(|e| e.to_string())?.attrs.size,
+            records: [one?, two?],
+        })
+    }
+
     async fn stat(&self, path: &str) -> Result<RemoteFileKind, String> {
         let meta = self
             .0
@@ -581,15 +693,14 @@ impl RemoteShellHost for ConnectionShellHost<'_> {
     type Channel = SessionChannel;
     type Sftp = ConnectionSftp;
 
-    async fn probe(&self, command: &str) -> Result<String, String> {
-        probe_command(
-            &self.conn.transport.handle,
-            command,
-            PROBE_TIMEOUT,
-            MAX_PROBE_OUTPUT,
-        )
-        .await
-        .map_err(|e| e.to_string())
+    async fn probe(&self, command: &str, wait: Duration) -> Result<ProbeAnswer, String> {
+        probe_command(&self.conn.transport.handle, command, wait, MAX_PROBE_OUTPUT)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    fn env(&self) -> Option<&std::collections::BTreeMap<String, String>> {
+        self.request.env.as_ref()
     }
 
     async fn sftp(&self) -> Result<ConnectionSftp, String> {
@@ -808,6 +919,7 @@ struct ManagerInner {
     /// Dial plans whose optional integration setup killed the remote transport; reset on app
     /// restart.
     automatic_plain_shell_keys: Mutex<HashSet<String>>,
+    probe_memory: Arc<ProbeMemory>,
     /// The fallback route that worked last for a host (index into its routes), so a retry does
     /// not wait on a dead primary.
     last_working_route: Mutex<HashMap<String, usize>>,
@@ -844,6 +956,7 @@ impl SshConnectionManager {
                 pending_dials: Mutex::new(HashMap::new()),
                 next_dial: Mutex::new(0),
                 automatic_plain_shell_keys: Mutex::new(HashSet::new()),
+                probe_memory: Arc::default(),
                 last_working_route: Mutex::new(HashMap::new()),
                 system_sessions: crate::system_openssh::SystemOpenSshSessions::default(),
             }),
@@ -1585,6 +1698,7 @@ impl SshConnectionManager {
             }
             Err(OpenShellError::TransportLost(lost)) => {
                 lease.release();
+                self.fail_if_network_lost(&lease, &lost)?;
                 self.retry_plain_shell(
                     profile,
                     io,
@@ -1634,6 +1748,7 @@ impl SshConnectionManager {
                         .await),
                     Err(OpenShellError::TransportLost(lost)) => {
                         dedicated.release();
+                        self.fail_if_network_lost(&dedicated, &lost)?;
                         self.retry_plain_shell(
                             profile,
                             io,
@@ -1654,6 +1769,33 @@ impl SshConnectionManager {
                 }
             }
         }
+    }
+
+    /// A connection that ends while a shell is set up means a server that rejects shell
+    /// integration only on a host not known to run commands. One that answered the probe before
+    /// was cut off by the network, so its session fails like any other lost connection, and the
+    /// next one is set up in full.
+    fn fail_if_network_lost(
+        &self,
+        failed: &MuxedConnectionLease,
+        error: &RemoteShellTransportLost,
+    ) -> Result<(), ConnectFailure> {
+        let conn = failed.connection();
+        let memory = &self.inner.probe_memory;
+        if !memory.has(&memory.answered, &conn.mux_key) {
+            return Ok(());
+        }
+        let reason = conn
+            .transport
+            .close_reason()
+            .or_else(|| error.transport_error.clone());
+        tracing::info!(host = %conn.host, err = ?error.transport_error, "ssh connection lost while a shell was starting on a host that runs commands");
+        Err(ConnectFailure::Shell(match reason {
+            Some(reason) => {
+                format!("The SSH connection was lost while the shell was starting: {reason}")
+            }
+            None => "The SSH connection was lost while the shell was starting.".to_string(),
+        }))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2036,7 +2178,14 @@ impl SshConnectionManager {
             closed: closed_rx,
             ending: AtomicBool::new(false),
             jump_route: route.clone(),
-            shell_probe: ShellProbeMemo::default(),
+            shell_probe: ShellProbeMemo::known_to_answer_from(
+                self.inner
+                    .probe_memory
+                    .has(&self.inner.probe_memory.answered, key),
+            ),
+            probe_unanswered: AtomicBool::new(false),
+            probe_memory: self.inner.probe_memory.clone(),
+            sftp_opened: AtomicBool::new(false),
             x11,
             sftp: tokio::sync::Mutex::new(None),
         });
