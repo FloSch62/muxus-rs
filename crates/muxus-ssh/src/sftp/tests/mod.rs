@@ -1,6 +1,7 @@
 //! SFTP operations end to end: the service on a real connection to the in-process SSH server,
 //! whose SFTP subsystem serves a scratch directory.
 
+mod latency;
 mod lease_socket;
 #[cfg(unix)]
 mod modes;
