@@ -25,6 +25,7 @@ use muxus_app::state::session_actions::{connect_managed_host, connect_target};
 use muxus_app::state::tab_canvas::tabs_in_order;
 use muxus_app::state::tab_focus::go_to_tab;
 use muxus_app::state::tab_state::TerminalTab;
+use muxus_app::state::tab_strip::tool_icon;
 use muxus_ui::gpui_kit::{App, Context, Global, Pixels, Point, Window};
 use muxus_ui::theme::Status;
 
@@ -41,11 +42,14 @@ struct KeptHostsStore(KeptHosts);
 
 impl Global for KeptHostsStore {}
 
-/// What a tab shows where that is not a terminal (`paneIcon`): a remote desktop, a
-/// device or a page by its kind, and a container, a pod or a VM by what was entered. A
-/// terminal of a session a server keeps is a terminal like any other.
+/// What a tab shows where that is not a terminal (`paneIcon`): a tool by the tool, a remote
+/// desktop, a device or a page by its kind, and a container, a pod or a VM by what was
+/// entered. A terminal of a session a server keeps is a terminal like any other.
 fn shown_icon(tab: &TerminalTab) -> Option<&'static str> {
     let profile = tab.profile.as_ref()?;
+    if let Some(tool) = tab.tool {
+        return Some(tool_icon(tool));
+    }
     if !matches!(profile, SessionProfile::Local(_) | SessionProfile::Ssh(_)) {
         return Some(host_kind_icon_name(profile.kind()));
     }
