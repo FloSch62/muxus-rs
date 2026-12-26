@@ -988,6 +988,7 @@ impl Session {
                         .is_some_and(|reference| vault.has(&reference.account)),
                 }),
                 skip_label: (ask_username && !rejected).then(|| "Connect without a login".into()),
+                destination: None,
             })
             .await?;
         if response.skipped == Some(true) {

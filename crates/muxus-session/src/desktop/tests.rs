@@ -988,6 +988,7 @@ async fn linked_vnc_host(sandbox: &Sandbox, port: u16) -> (String, serde_json::V
         .password_manager_entries(&source.id, false)
         .await
         .unwrap()
+        .entries
         .into_iter()
         .find(|entry| entry.title == "web1")
         .unwrap();
