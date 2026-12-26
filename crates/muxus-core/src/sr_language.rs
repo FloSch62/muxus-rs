@@ -759,5 +759,32 @@ mod tests {
             port.attrs.as_ref().unwrap().keys().collect::<Vec<_>>(),
             ["speed", "admin"]
         );
+
+        // What srpls 0.1.8 answered for an SR OS config with one port: nothing of it is lost.
+        let answered = json!([{
+            "label": "Hardware",
+            "line": -1,
+            "children": [{
+                "label": "Card 1",
+                "kind": "card",
+                "attrs": { "id": "1", "title": "Card 1" },
+                "line": -1,
+                "children": [{
+                    "label": "MDA 1",
+                    "kind": "mda",
+                    "attrs": { "id": "1", "title": "MDA 1" },
+                    "line": -1,
+                    "children": [{
+                        "label": "1/1/c1",
+                        "kind": "port",
+                        "state": "up",
+                        "attrs": { "id": "1/1/c1", "title": "Port 1/1/c1" },
+                        "line": 2,
+                    }],
+                }],
+            }],
+        }]);
+        let nodes: Vec<SrInventoryNode> = serde_json::from_value(answered.clone()).unwrap();
+        assert_eq!(json!(nodes), answered);
     }
 }
