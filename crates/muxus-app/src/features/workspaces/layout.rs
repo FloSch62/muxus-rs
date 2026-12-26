@@ -58,6 +58,8 @@ fn tab_to_core(tab: &WorkspaceTabLayout) -> CoreTab {
             color: color.clone(),
             pinned: *pinned,
             offer_reconnect: *offer_reconnect,
+            auto_title: None,
+            tool: None,
         }),
         WorkspaceTabLayout::Sftp {
             id,
@@ -84,8 +86,11 @@ fn tab_to_core(tab: &WorkspaceTabLayout) -> CoreTab {
     }
 }
 
-fn tab_from_core(tab: &CoreTab) -> WorkspaceTabLayout {
-    match tab {
+/// `None` for a tab kind this pane tree has no tab for yet (the host monitor and the hosts
+/// tab of v0.18.0).
+fn tab_from_core(tab: &CoreTab) -> Option<WorkspaceTabLayout> {
+    Some(match tab {
+        CoreTab::Monitor(_) | CoreTab::Hosts(_) => return None,
         CoreTab::Terminal(tab) => WorkspaceTabLayout::Terminal {
             id: tab.id.clone(),
             title: tab.title.clone(),
@@ -107,7 +112,7 @@ fn tab_from_core(tab: &CoreTab) -> WorkspaceTabLayout {
             connection: connection_from_core(&tab.connection),
             path: tab.path.clone(),
         },
-    }
+    })
 }
 
 fn node_to_core(node: &WorkspaceNode) -> CoreNode {
@@ -142,7 +147,7 @@ fn node_from_core(node: &CoreNode) -> WorkspaceNode {
     match node {
         CoreNode::Pane(pane) => WorkspaceNode::Pane {
             id: pane.id.clone(),
-            tabs: pane.tabs.iter().map(tab_from_core).collect(),
+            tabs: pane.tabs.iter().filter_map(tab_from_core).collect(),
             active_tab_id: pane.active_tab_id.clone(),
         },
         CoreNode::Split(split) => WorkspaceNode::Split {
@@ -166,6 +171,9 @@ pub fn layout_to_core(layout: &WorkspaceLayout) -> WorkspaceLayoutV1 {
         version: LayoutVersion1,
         root: layout.root.as_ref().map(node_to_core),
         active_pane_id: layout.active_pane_id.clone(),
+        group_focus: None,
+        tab_views: None,
+        tiling: None,
     }
 }
 
