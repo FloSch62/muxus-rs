@@ -784,3 +784,156 @@ mod window_dial_prompts {
         assert_eq!(shown(&window, cx).len(), 0);
     }
 }
+
+/// The window's bars: `layout/TopBar.tsx`, `components/WorkspaceMenu.tsx` and
+/// `components/StatusBar.tsx`.
+mod bars {
+    use muxus_core::api::{CpuTime, DiskStats, HostStatsSample, MemoryStats, NetworkStats};
+    use muxus_store::prefs::layout::StatusBarItem;
+    use muxus_ui::gpui_kit::{px, size};
+
+    use super::*;
+
+    const GIB: u64 = 1 << 30;
+
+    /// A host with a long name, `seconds` after its counters started.
+    fn reading(seconds: u64) -> HostStatsSample {
+        HostStatsSample {
+            hostname: Some("edge-gateway-frankfurt-01.example.net".into()),
+            os: Some("Debian GNU/Linux 12 (bookworm)".into()),
+            kernel: Some("Linux 6.1.0-27-amd64".into()),
+            uptime_seconds: Some(13. * 86_400. + seconds as f64),
+            cpu_time: Some(CpuTime {
+                total: seconds as f64 * 400.,
+                idle: seconds as f64 * 304.,
+            }),
+            cores: Some(4),
+            load_average: Some([0.31, 0.28, 0.22]),
+            memory: Some(MemoryStats {
+                total_bytes: 8 * GIB,
+                available_bytes: 3 * GIB,
+                swap_total_bytes: None,
+                swap_free_bytes: None,
+            }),
+            network: Some(NetworkStats {
+                interface: "eth0".into(),
+                received_bytes: seconds * 1_840_000,
+                sent_bytes: seconds * 2_610_000,
+            }),
+            users: Some(vec!["deploy".into()]),
+            disk: Some(DiskStats {
+                mount: "/".into(),
+                total_bytes: 80 * GIB,
+                used_bytes: 37 * GIB,
+                available_bytes: 43 * GIB,
+            }),
+            disk_io: None,
+            gpus: None,
+        }
+    }
+
+    /// What the bar shows in a window `width` wide: every reading on its line with its width.
+    fn readings_at(
+        window: &WindowHandle<AppShell>,
+        width: f32,
+        cx: &mut TestAppContext,
+    ) -> Vec<(StatusBarItem, f32)> {
+        cx.simulate_window_resize((*window).into(), size(px(width), px(600.)));
+        // One frame lays the row out, the next has the bounds it was painted at.
+        for _ in 0..2 {
+            window.update(cx, |_, window, _| window.refresh()).unwrap();
+            cx.run_until_parked();
+        }
+        window
+            .update(cx, |shell, _, _| shell.status_bar_readings())
+            .unwrap()
+    }
+
+    /// `Stat` of `StatusBar.tsx`: no reading is cut in half. The system's name gives way
+    /// first (`flex: 1 1 0px`), the host's keeps 80px (`flex: 1000 0 80px`) and is the first
+    /// to get room back, and what still does not fit leaves from the end of the row, whole
+    /// (`flex-wrap` in a row as high as the bar).
+    #[gpui::test]
+    fn a_narrow_window_drops_the_names_first_and_then_readings_from_the_end(
+        cx: &mut TestAppContext,
+    ) {
+        let fx = Fixture::start(|_| {});
+        let window = main_window(&fx, cx);
+        let tab_id = window
+            .update(cx, |shell, window, cx| {
+                let id = shell.tabs.open(muxus_app::model::local_profile(), "bash");
+                shell.tabs_changed(cx);
+                window.refresh();
+                id
+            })
+            .unwrap();
+        wait_connected(&window, &tab_id, cx);
+        window
+            .update(cx, |shell, window, _| {
+                shell.host_stats.pin_reading(600_000, reading(600));
+                shell.host_stats.pin_reading(601_000, reading(601));
+                window.refresh();
+            })
+            .unwrap();
+
+        let all = window
+            .update(cx, |shell, _, _| shell.prefs.status_bar_items.clone())
+            .unwrap();
+        assert_eq!(all.len(), 8, "every reading is on by default");
+        let width_of = |shown: &[(StatusBarItem, f32)], item: StatusBarItem| {
+            shown
+                .iter()
+                .find(|(shown, _)| *shown == item)
+                .map(|(_, width)| *width)
+        };
+
+        let wide = readings_at(&window, 1600., cx);
+        assert_eq!(
+            wide.iter().map(|(item, _)| *item).collect::<Vec<_>>(),
+            all,
+            "a wide window shows every reading"
+        );
+        let host_name = width_of(&wide, StatusBarItem::Hostname).unwrap();
+        let system_name = width_of(&wide, StatusBarItem::Os).unwrap();
+        assert!(host_name > 80. && system_name > 24.);
+        let fixed: Vec<(StatusBarItem, f32)> = wide
+            .iter()
+            .filter(|(item, _)| !matches!(item, StatusBarItem::Hostname | StatusBarItem::Os))
+            .copied()
+            .collect();
+
+        let mut names_gave_way = false;
+        let mut dropped = false;
+        let mut count = all.len();
+        let mut width = 1600.;
+        while width >= 240. {
+            let shown = readings_at(&window, width, cx);
+            let items: Vec<StatusBarItem> = shown.iter().map(|(item, _)| *item).collect();
+            assert_eq!(items, all[..items.len()], "readings leave from the end at {width}");
+            assert!(items.len() <= count, "a narrower window shows no more at {width}");
+            count = items.len();
+            let host = width_of(&shown, StatusBarItem::Hostname).expect("the host's name stays");
+            let system = width_of(&shown, StatusBarItem::Os).unwrap_or(0.);
+            assert!(host >= 79.5 && host <= host_name + 0.5, "{host} at {width}");
+            // The host's name has all of its room before the system's gets any.
+            if system > 1. {
+                assert!(host > host_name - 1.5, "{host} beside {system} at {width}");
+            }
+            // The other readings are whole or not there.
+            for (item, full) in &fixed {
+                if let Some(now) = width_of(&shown, *item) {
+                    assert!((now - full).abs() < 0.5, "{item:?} is {now} wide at {width}");
+                }
+            }
+            if items.len() == all.len() && system < system_name - 1. {
+                names_gave_way = true;
+            }
+            if items.len() < all.len() {
+                assert!(names_gave_way, "the names give way before a reading leaves");
+                dropped = true;
+            }
+            width -= 20.;
+        }
+        assert!(dropped && count < all.len());
+    }
+}

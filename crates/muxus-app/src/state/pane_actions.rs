@@ -63,13 +63,7 @@ pub fn disconnects_on_close(tab: &TerminalTab) -> bool {
 }
 
 /// What the × of a terminal a server keeps does (`KeptTabCloseAction` of the preferences).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum KeptTabCloseAction {
-    #[default]
-    Ask,
-    Detach,
-    End,
-}
+pub use muxus_store::prefs::state::KeptTabCloseAction;
 
 /// Whether a tab shows a terminal a server keeps, which closing the tab leaves running
 /// (`isRexTab`).

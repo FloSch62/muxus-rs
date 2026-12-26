@@ -7,7 +7,7 @@
 //! pictures were taken ([`DEMO_CLOCK_MS`]) and runs on from there.
 
 use muxus_core::api::{
-    CpuTime, DiskStats, HostStatsResponse, HostStatsSample, MemoryStats, NetworkStats,
+    CpuTime, DiskIoStats, DiskStats, HostStatsResponse, HostStatsSample, MemoryStats, NetworkStats,
 };
 
 const GIB: f64 = 1024. * 1024. * 1024.;
@@ -185,6 +185,11 @@ pub fn demo_sample(name: &str, now_ms: i64, busy: f64) -> HostStatsSample {
             used_bytes: bytes(machine.disk[1]),
             available_bytes: bytes(machine.disk[0] - machine.disk[1]),
         }),
+        disk_io: Some(DiskIoStats {
+            read_bytes: (seconds * machine.received * 0.6).round() as u64,
+            written_bytes: (seconds * machine.sent * 0.9).round() as u64,
+        }),
+        gpus: None,
     }
 }
 
