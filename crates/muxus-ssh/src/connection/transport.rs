@@ -579,6 +579,19 @@ impl HopTransport {
             .await
     }
 
+    /// A channel to a Unix socket on the server (`direct-streamlocal@openssh.com`), the
+    /// `ssh -L local:/remote/socket` equivalent. A server that does not allow it
+    /// (`AllowStreamLocalForwarding` in sshd_config) answers with
+    /// [`russh::Error::ChannelOpenFailure`].
+    pub async fn open_direct_streamlocal(
+        &self,
+        socket_path: &str,
+    ) -> Result<Channel<Msg>, russh::Error> {
+        self.handle
+            .channel_open_direct_streamlocal(socket_path)
+            .await
+    }
+
     /// Waits for post-authentication password-vault prompts and saving.
     pub async fn wait_for_post_auth(&self) {
         let task = lock(&self.post_auth).take();

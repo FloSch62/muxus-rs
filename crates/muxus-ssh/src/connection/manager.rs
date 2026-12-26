@@ -311,6 +311,13 @@ impl ManagedConnection {
             .await
     }
 
+    /// A channel to the Unix socket `socket_path` on the server (`openUnix`): bytes written to
+    /// the channel reach whatever listens on the socket. A server that does not allow
+    /// connections to Unix sockets answers with [`russh::Error::ChannelOpenFailure`].
+    pub async fn open_unix(&self, socket_path: &str) -> Result<Channel<Msg>, russh::Error> {
+        self.transport.open_direct_streamlocal(socket_path).await
+    }
+
     /// The SSH handle, for global requests such as `tcpip-forward`.
     pub fn handle(&self) -> &russh::client::Handle<super::transport::ClientHandler> {
         &self.transport.handle
