@@ -716,7 +716,9 @@ pub fn change_row(spec: ChangeSpec<'_>, ctx: &RowContext) -> AnyElement {
                     .family(fonts::MONO)
                     .size(12.)
                     .line_height(18.)
-                    .weight(weight::SEMIBOLD)
+                    // Weight 600 of a family that has 400, 500 and 700: a browser takes
+                    // the heavier one.
+                    .weight(weight::BOLD)
                     .color(tone_color(theme, change_color(change.kind)))
                     .no_truncate(),
             ),

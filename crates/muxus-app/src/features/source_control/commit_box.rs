@@ -177,7 +177,8 @@ pub fn commit_box(spec: CommitBoxSpec<'_>, ctx: &RowContext) -> AnyElement {
         .flex_none()
         .items_center()
         .justify_center()
-        .w(px(30.))
+        // The button asks for 30; a button of a group is never narrower than 40.
+        .w(px(40.))
         .rounded_r(px(7.))
         .bg(p.primary.main)
         .cursor_pointer()
