@@ -241,11 +241,11 @@ impl AppShell {
     /// The menus' **Send special key** row for a tab, with the list it opens beside it
     /// (`SpecialKeyMenuItem`). `None` for a tab that takes no keys.
     pub fn special_key_menu(&mut self, tab_id: &str, cx: &mut Context<Self>) -> Option<Submenu> {
-        let (enabled, rows) = self.special_key_rows(tab_id, cx)?;
+        let (greyed, rows) = self.special_key_rows(tab_id, cx)?;
         Some(
             Submenu::new("send-special-key", "Send special key")
                 .icon("KeyboardOutlined")
-                .disabled(!enabled)
+                .disabled(greyed)
                 .children(rows),
         )
     }
@@ -269,24 +269,28 @@ impl AppShell {
         let focused = self.tabs.active_id.as_deref() == Some(tab_id);
         let libvirt = self.is_libvirt_console(tab_id);
         let enabled = self.can_send_special_key(tab_id);
-        let overrides = KeybindingOverrides::default();
+        // The chords as they are bound now (`usePrefsStore((state) => state.keybindings)`).
+        let overrides = self.keybinding_overrides();
+        // `keycapSx(11.5)` in a box 58px wide on a 20px line, and 12px from it what the key
+        // does (`gap: 1.5`).
         let keycap = |label: &'static str| {
-            div()
+            menu::keycap(label, 11.5, &theme)
                 .w(muxus_ui::gpui_kit::px(58.))
-                .flex()
-                .justify_center()
-                .child(menu::chord_hint(label, &theme))
+                .line_height(muxus_ui::gpui_kit::px(20.))
         };
         let mut rows: Vec<AnyElement> = SPECIAL_KEYS
             .iter()
             .map(|key| {
                 let (id, key_id) = (tab_id.to_string(), key.id);
                 MenuItem::new(key.id, special_key_description(key, libvirt))
-                    .leading(keycap(if key.label == "Escape" {
-                        "Esc"
-                    } else {
-                        key.label
-                    }))
+                    .prefix(
+                        keycap(if key.label == "Escape" {
+                            "Esc"
+                        } else {
+                            key.label
+                        }),
+                        12.,
+                    )
                     .chord(focused.then(|| chord_label(key.id, &overrides)).flatten())
                     .disabled(!enabled)
                     .on_click(cx.listener(move |this, _, window, cx| {
@@ -301,16 +305,17 @@ impl AppShell {
             rows.push(menu_divider(&theme).into_any_element());
             rows.push(
                 MenuItem::new("terminal-send-break", "Send BREAK")
-                    .leading(
+                    .prefix(
                         div()
                             .w(muxus_ui::gpui_kit::px(58.))
                             .flex()
                             .justify_center()
                             .child(muxus_ui::icon::icon(
                                 "PowerInputOutlined",
-                                20.,
+                                menu::ICON_SIZE,
                                 theme.palette.action.active,
                             )),
+                        12.,
                     )
                     .chord(
                         focused
@@ -403,6 +408,8 @@ impl AppShell {
                     })),
             )
             .child(menu_divider(&theme))
+            // `SplitMenuItems`: the pane splits from the menu of what it shows.
+            .children(self.split_menu_items(tab_id, cx))
             .child(
                 MenuItem::new("terminal-save-output", "Save output as text…")
                     .icon("DescriptionOutlined")
