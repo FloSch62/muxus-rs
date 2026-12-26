@@ -27,6 +27,29 @@ use super::vcxsrv::{BundledXServer, BundledXServerOptions, RunningXServer};
 use super::xauthority::{MIT_MAGIC_COOKIE, X11Auth, read_xauth_cookie, xauthority_path};
 use crate::local_env::LocalEnv;
 
+/// The copy of the bundled server all displays run from, made on first use. A copy that could
+/// not be made is tried again by the next X11 connection.
+#[cfg(any(windows, test))]
+fn staged_directory(
+    source: Option<PathBuf>,
+    target: Option<PathBuf>,
+) -> Option<super::vcxsrv::ResolveDirectory> {
+    let (source, target) = (source?, target?);
+    let staged: Arc<tokio::sync::Mutex<Option<PathBuf>>> = Arc::default();
+    Some(Arc::new(move || {
+        let (source, target, staged) = (source.clone(), target.clone(), staged.clone());
+        Box::pin(async move {
+            let mut staged = staged.lock().await;
+            if let Some(directory) = staged.as_ref() {
+                return Ok(directory.clone());
+            }
+            let directory = super::vcxsrv::stage_bundled_server(&source, &target).await?;
+            *staged = Some(directory.clone());
+            Ok(directory)
+        })
+    }))
+}
+
 /// Reads one environment variable. Injectable so tests never depend on the real environment.
 pub type EnvLookup = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
@@ -128,6 +151,9 @@ pub struct LocalX11Options {
     /// `COMSPEC` for that server (see `BundledXServerOptions::command_shell`): the app's
     /// helper that runs cmd.exe without a console window. Only Windows builds use it.
     pub bundled_server_shell: Option<PathBuf>,
+    /// Where to keep a copy of the bundled X server to run it from, for builds that cannot run
+    /// it in place (the Microsoft Store package).
+    pub bundled_server_run_directory: Option<PathBuf>,
     /// Reads `DISPLAY`, `XAUTHORITY` and `HOME`; default the process environment.
     pub env: EnvLookup,
     pub platform: Platform,
@@ -145,6 +171,7 @@ impl Default for LocalX11Options {
             xauthority: None,
             bundled_server_directory: None,
             bundled_server_shell: None,
+            bundled_server_run_directory: None,
             env: process_env(),
             platform: Platform::current(),
             hostname: None,
@@ -161,6 +188,10 @@ impl std::fmt::Debug for LocalX11Options {
             .field("xauthority", &self.xauthority)
             .field("bundled_server_directory", &self.bundled_server_directory)
             .field("bundled_server_shell", &self.bundled_server_shell)
+            .field(
+                "bundled_server_run_directory",
+                &self.bundled_server_run_directory,
+            )
             .field("platform", &self.platform)
             .field("hostname", &self.hostname)
             .finish_non_exhaustive()
@@ -267,14 +298,18 @@ impl LocalX11 {
                 platform: options.platform,
                 hostname,
                 #[cfg(any(windows, test))]
-                bundled_directory: options.bundled_server_directory,
-                #[cfg(any(windows, test))]
                 bundled_options: BundledXServerOptions {
                     // Display numbers held by this process's bundled servers.
                     claimed_displays: Some(Arc::default()),
                     command_shell: options.bundled_server_shell,
+                    resolve_directory: staged_directory(
+                        options.bundled_server_directory.clone(),
+                        options.bundled_server_run_directory,
+                    ),
                     ..options.bundled
                 },
+                #[cfg(any(windows, test))]
+                bundled_directory: options.bundled_server_directory,
                 #[cfg(any(windows, test))]
                 bundled_displays: Mutex::default(),
                 launchd_display: Mutex::default(),
@@ -847,6 +882,38 @@ mod tests {
         // Unset switches return to their platform default.
         mac.apply_settings(no_settings());
         assert!(!mac.enabled());
+    }
+
+    #[tokio::test]
+    async fn runs_every_bundled_display_from_one_copy_when_the_server_cannot_run_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let run = tempfile::tempdir().unwrap();
+        let run_directory = run.path().join("vcxsrv");
+        let children = FakeChildren::new(&[], &[]);
+        let x11 = LocalX11::new(LocalX11Options {
+            bundled_server_directory: Some(bundled_dir(dir.path())),
+            bundled_server_run_directory: Some(run_directory.clone()),
+            env: env(&[]),
+            platform: Platform::Windows,
+            hostname: Some("workstation".into()),
+            bundled: children.options(dir.path()),
+            ..LocalX11Options::default()
+        });
+        let (a, b) = tokio::join!(
+            x11.bundled_server(X11Domain::new()),
+            x11.bundled_server(X11Domain::new())
+        );
+        (a.unwrap(), b.unwrap());
+        // The copy is complete, and both displays run from it.
+        assert!(run_directory.join(VCXSRV_EXECUTABLE).exists());
+        let copy = std::fs::canonicalize(&run_directory).unwrap();
+        assert_eq!(children.count(), 2);
+        for index in 0..2 {
+            let spawn = children.get(index);
+            assert_eq!(spawn.executable, copy.join(VCXSRV_EXECUTABLE));
+            assert_eq!(spawn.cwd, copy);
+        }
+        x11.close();
     }
 
     #[tokio::test]
