@@ -1936,7 +1936,7 @@ mod canvas {
             window
                 .update(cx, |shell, window, cx| {
                     window.refresh();
-                    let answer = match shell.prompts.iter().next().map(|(_, prompt)| prompt) {
+                    let answer = match shell.prompts.first().map(|(_, prompt)| prompt) {
                         Some(SessionPrompt::HostKey(_)) => Some(PromptAnswer::HostKey(true)),
                         Some(SessionPrompt::Auth(_)) => {
                             Some(PromptAnswer::Auth(Some(AuthPromptResponse {
