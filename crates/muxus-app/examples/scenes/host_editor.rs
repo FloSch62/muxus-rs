@@ -14,7 +14,12 @@
 //!   (core-switch), `rdp` (win-build), `vnc`, `new` (Add host), `new-gnmi`,
 //!   `auth-linked` (db-primary logging in with a KeePass entry), `rdp-logon` (win-build
 //!   with one), and the entry picker over the editor: `picker` (an unlocked database),
-//!   `picker-locked`, `picker-empty` (no password manager connected)
+//!   `picker-locked`, `picker-empty` (no password manager connected); the kinds of a new
+//!   host: `new-telnet`, `new-serial`, `new-rdp`, `new-vnc`, `new-netconf`, `new-web`,
+//!   `new-muxus` (an SSH host saved in app data), `rex` (Rex / tmux, on a stand-in for the
+//!   Rex feature); `icon` (the icon picker open) and `discard` (the question Cancel asks)
+//! - `MUXUS_EDITOR_SECTION=<id>` opens that section instead of the scene's own
+//! - `MUXUS_EDITOR_MENU=<key>` opens the list of that field
 //! - `MUXUS_EDITOR_SCROLL=<px>` scrolls the section down that far
 //! - `MUXUS_WINDOW=fullscreen` fills the monitor
 //! - `MUXUS_DATA_DIR=<dir>` keeps the sandbox there instead of a temp dir
@@ -22,8 +27,11 @@
 use std::path::PathBuf;
 
 use muxus_app::features::host_editor::demo::{DemoSandbox, seed};
+use muxus_app::features::host_editor::view::rex::{
+    RexAdded, RexHostChoice, RexHosts, set_rex_hosts,
+};
 use muxus_app::features::host_editor::view::{
-    HostEditor, HostEditorTarget, NewHost, Section, open_host_editor,
+    HostEditor, HostEditorTarget, NewHost, Section, open_host_editor, open_rex_host_editor,
 };
 use muxus_app::features::password_managers::picker::{
     PasswordEntryPicker, open_password_entry_picker,
@@ -58,6 +66,54 @@ impl Render for Scene {
             .child(self.editor.clone())
             .children(self.picker.clone())
     }
+}
+
+/// A stand-in for the Rex feature: this computer and two hosts, none of which connects.
+struct DemoRexHosts;
+
+impl RexHosts for DemoRexHosts {
+    fn choices(&self, _: &muxus_ui::gpui_kit::App) -> Vec<RexHostChoice> {
+        vec![
+            RexHostChoice {
+                key: "local".into(),
+                label: "This computer".into(),
+                detail: Some("What Rex or tmux keeps running on this machine".into()),
+            },
+            RexHostChoice {
+                key: "ssh:build-01".into(),
+                label: "build-01".into(),
+                detail: None,
+            },
+            RexHostChoice {
+                key: "ssh:db-primary".into(),
+                label: "db-primary (eu-central)".into(),
+                detail: Some("db-primary".into()),
+            },
+        ]
+    }
+
+    fn typed(&self, text: &str, _: &muxus_ui::gpui_kit::App) -> Option<RexHostChoice> {
+        let text = text.trim();
+        (!text.is_empty() && !text.contains(' ')).then(|| RexHostChoice {
+            key: format!("ssh:{text}"),
+            label: text.to_owned(),
+            detail: None,
+        })
+    }
+
+    fn add(
+        &self,
+        host: &RexHostChoice,
+        _: &mut muxus_ui::gpui_kit::App,
+    ) -> muxus_ui::gpui_kit::Task<RexAdded> {
+        let problem = format!("{} has neither Rex nor tmux.", host.label);
+        muxus_ui::gpui_kit::Task::ready(RexAdded {
+            added: false,
+            problem: Some(problem),
+        })
+    }
+
+    fn cancel(&self, _: &str, _: &mut muxus_ui::gpui_kit::App) {}
 }
 
 /// Connect the KeePass database KeePassXC wrote and link its "web1" entry to db-primary
@@ -176,7 +232,7 @@ pub fn main() {
                 .expect("a demo saved host"),
         )
     };
-    let (target, section) = match scene.as_str() {
+    let (target, mut section) = match scene.as_str() {
         "route" => (HostEditorTarget::Edit(ssh("db-primary")), Section::Route),
         "forwards" => (HostEditorTarget::Edit(ssh("db-primary")), Section::Forwards),
         "advanced" => (HostEditorTarget::Edit(ssh("db-primary")), Section::Advanced),
@@ -210,7 +266,39 @@ pub fn main() {
             HostEditorTarget::Edit(profile("design-vm")),
             Section::General,
         ),
-        "new" => (HostEditorTarget::New(NewHost::default()), Section::General),
+        "new" | "rex" | "discard" => (HostEditorTarget::New(NewHost::default()), Section::General),
+        "new-muxus" => (
+            HostEditorTarget::New(NewHost {
+                draft: Some(Box::new(
+                    muxus_app::features::host_editor::logic::draft::HostDraft {
+                        alias_text: "edge-router".into(),
+                        hostname: "198.51.100.7".into(),
+                        ..muxus_app::features::host_editor::logic::draft::blank_draft(
+                            "",
+                            "Lab/Fabric",
+                            muxus_app::features::host_editor::logic::draft::Storage::Muxus,
+                        )
+                    },
+                )),
+                ..NewHost::default()
+            }),
+            Section::Advanced,
+        ),
+        "new-telnet" | "new-serial" | "new-rdp" | "new-vnc" | "new-netconf" | "new-web" => (
+            HostEditorTarget::New(NewHost {
+                kind: Some(match scene.as_str() {
+                    "new-telnet" => SavedHostKind::Telnet,
+                    "new-serial" => SavedHostKind::Serial,
+                    "new-rdp" => SavedHostKind::Rdp,
+                    "new-vnc" => SavedHostKind::Vnc,
+                    "new-netconf" => SavedHostKind::Netconf,
+                    _ => SavedHostKind::Web,
+                }),
+                ..NewHost::default()
+            }),
+            Section::General,
+        ),
+        "icon" => (HostEditorTarget::Edit(ssh("db-primary")), Section::General),
         "new-gnmi" => (
             HostEditorTarget::New(NewHost {
                 kind: Some(SavedHostKind::Gnmi),
@@ -220,6 +308,16 @@ pub fn main() {
         ),
         _ => (HostEditorTarget::Edit(ssh("db-primary")), Section::General),
     };
+
+    if let Some(wanted) = std::env::var("MUXUS_EDITOR_SECTION")
+        .ok()
+        .and_then(|id| Section::parse(&id))
+    {
+        section = wanted;
+    }
+    let menu = std::env::var("MUXUS_EDITOR_MENU")
+        .ok()
+        .or_else(|| (scene == "icon").then(|| "host-icon".to_owned()));
 
     muxus_ui::gpui_kit::application()
         .with_assets(muxus_ui::assets::Assets)
@@ -232,9 +330,23 @@ pub fn main() {
                     if fullscreen {
                         window.toggle_fullscreen();
                     }
-                    let editor = open_host_editor(window, cx, backend.clone(), target.clone());
+                    let editor = if scene == "rex" {
+                        set_rex_hosts(std::rc::Rc::new(DemoRexHosts), cx);
+                        let HostEditorTarget::New(new) = target.clone() else {
+                            unreachable!("the Rex scene adds a host");
+                        };
+                        open_rex_host_editor(window, cx, backend.clone(), new)
+                    } else {
+                        open_host_editor(window, cx, backend.clone(), target.clone())
+                    };
                     editor.update(cx, |editor, cx| {
                         editor.set_section(section, cx);
+                        if let Some(menu) = &menu {
+                            editor.open_menu(menu, cx);
+                        }
+                        if scene == "discard" {
+                            editor.ask_discard(cx);
+                        }
                         // The demo sandbox shows the Windows app's built-in X server, as the docs do.
                         editor.pin_x11_status(X11Status {
                             enabled: true,
