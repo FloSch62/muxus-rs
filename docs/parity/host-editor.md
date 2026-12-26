@@ -1,8 +1,9 @@
 # Parity: host editor (`muxus-app/src/features/host_editor`)
 
 Host editing screens: the host editor for every connection kind (SSH, Telnet,
-serial, Rex / tmux, RDP, VNC, gNMI, NETCONF, web pages), the persistent tunnel
-editor, bulk edit, organize, the folder dialog and the launch-group dialog.
+serial, Rex / tmux, RDP, VNC, gNMI, NETCONF, web pages), bulk edit, organize,
+the folder dialog and the launch-group dialog. The persistent tunnel editor
+is the forwarding feature's (see [forwarding.md](forwarding.md)).
 The state is the client at v0.18.0 (see [v0.18.0](#v0180)).
 
 ```bash
@@ -24,11 +25,11 @@ three tunnels).
 
 | Path | Contents |
 |---|---|
-| `logic/` | Pure drafts and plans, no GPUI: `draft` (SSH, with what is typed but not added and the sign-in choices), `draft_changes` (what closing would lose), `native_draft` (Telnet/serial), `desktop_draft` (RDP/VNC), `management_draft` (gNMI/NETCONF), `web_draft` (web pages), `advanced_options`, `session_logging`, `bulk_edit`, `forwards` (rule text + ForwardDiagram model), `tunnel`, `folder` (FolderDialog plan), `help` (field help texts), `js` (JS number/trim semantics) |
-| `services.rs` | Every backend write in the TypeScript mutation order (save SSH/native/desktop/management host, preview, delete, metadata, bulk apply, folder moves/settings/password, tunnel save) |
-| `widgets/` | Feature composites only: the editor shell and dialog frames (`shell`), section headings (`section`), host colour picker and ForwardDiagram (`visuals`), form state (`inputs`). Generic controls come from `muxus_ui::widgets` (see below) |
-| `view/` | `HostEditor` (all kinds), sections in `ssh.rs`, `ssh_access.rs` (sign-in, keys and route, shared with the tunnel editors through `SshForm`), `terminal.rs`, `native.rs`, `desktop.rs`, `management.rs`, `web.rs`, `rex.rs` (the Rex / tmux form and the `RexHosts` service behind it), `profile_fields.rs` (folder, colour and icon of a saved host), `icon_picker.rs`, shared editors in `shared.rs` (LoginSequenceEditor, VaultSecretField, SessionLoggingPolicyFields, colour override, paste delay, keyword rules) |
-| `dialogs/` | `tunnel`, `bulk`, `organize`, `folder`, `launch_group` |
+| `logic/` | Pure drafts and plans, no GPUI: `draft` (SSH, with what is typed but not added and the sign-in choices), `draft_changes` (what closing would lose), `native_draft` (Telnet/serial), `desktop_draft` (RDP/VNC), `management_draft` (gNMI/NETCONF), `web_draft` (web pages), `advanced_options`, `session_logging`, `bulk_edit`, `forwards` (the text of a rule and the rule being written), `folder` (FolderDialog plan), `help` (field help texts), `js` (JS number/trim semantics) |
+| `services.rs` | Every backend write in the TypeScript mutation order (save SSH/native/desktop/management host, preview, delete, metadata, bulk apply, folder moves/settings/password) |
+| `widgets/` | Feature composites only: the editor shell and dialog frames (`shell`), section headings (`section`), host colour picker (`visuals`), form state (`inputs`). Generic controls come from `muxus_ui::widgets` (see below) |
+| `view/` | `HostEditor` (all kinds), sections in `ssh.rs`, `ssh_access.rs` (sign-in, keys and route, shared with the tunnel editor of `features::forwarding` through `SshForm`), `terminal.rs`, `native.rs`, `desktop.rs`, `management.rs`, `web.rs`, `rex.rs` (the Rex / tmux form and the `RexHosts` service behind it), `profile_fields.rs` (folder, colour and icon of a saved host), `icon_picker.rs`, shared editors in `shared.rs` (LoginSequenceEditor, VaultSecretField, SessionLoggingPolicyFields, colour override, paste delay, keyword rules) |
+| `dialogs/` | `bulk`, `organize`, `folder`, `launch_group` |
 | `palette.rs` | Content colours: colour-input choices, a new highlight rule's colours, demo data colours |
 | `demo.rs` | Demo sandbox + seed used by the examples and the service tests |
 
@@ -56,8 +57,8 @@ MUI's 8px scale goes through `Theme::spacing` (`stack`/`row` take spacing
 units like `<Stack spacing>`), radii through `theme.radius`, weights and code
 sizes through the typography tokens. What stays literal is off-scale MUI
 geometry (the 14px input inset, 3px helper gap), component dimensions from the
-client's `sx` (rail width, dialog sizes, named as constants) and the forward
-diagram's own type sizes; the only literal colours left in the feature are
+client's `sx` (rail width, dialog sizes, named as constants); the only literal
+colours left in the feature are
 content (`palette.rs`) and test data.
 
 ## Status
@@ -82,7 +83,7 @@ content (`palette.rs`) and test data.
 | RDP / VNC editors (general, logon, gateway route, options) | `RemoteDesktopHostEditor.tsx`, `desktop-draft.ts` | done | |
 | gNMI / NETCONF editors (general, login, TLS security cards, files with Browse, route, options) | `ManagementHostEditor.tsx`, `management-draft.ts` | done | |
 | VaultSecretField | `VaultSecretField.tsx` | done | Field, missing-secret state and helper texts; "New secret…" opens the vault's secret dialog over the window (`secret_dialog::request_new_secret`, mounted by `ui/features.rs`) and the field takes the new secret |
-| TunnelEditorDialog (saved host or custom connection, rule, diagram, auto-start/reconnect, Save / Save & start) | `TunnelEditorDialog.tsx` | done | |
+| TunnelEditorDialog (saved host or custom connection, rule, diagram, auto-start/reconnect, Save / Save & start) | `TunnelEditorDialog.tsx` | moved | `features::forwarding::tunnel_editor` since v0.18.0 (see [forwarding.md](forwarding.md)); the editor of 0.15 that stood here is gone |
 | HostBulkEditDialog + plan | `HostBulkEditDialog.tsx`, `host-bulk-edit.ts` | done | prompt waiting, anti-idle, Backspace/Enter, implicit CR and local echo in the appearance section (`dialogs/bulk_typing.rs`); system OpenSSH is not shown yet |
 | Prompt waiting, anti-idle, keyboard and echo controls | `PastePromptFields.tsx`, `AntiIdleFields.tsx`, `TerminalAppearanceSection.tsx` | done | `view/session_input.rs`, shared by the host editor (SSH, Telnet, serial) and the bulk editor; counted in the Terminal appearance badge |
 | HostOrganizationDialog | `HostOrganizationDialog.tsx`, `host-organization.ts` | done | helpers already in `hosts::organization` (shell) |
@@ -104,7 +105,7 @@ What the client changed between v0.15 and v0.18.0 in these screens.
 | Host icons: **Icon** below the colour swatches in every editor, in Organize and in bulk edit ("Mixed" when the hosts differ); the picker has a search that reads the other names of an icon too, a Default row that follows the connection type, and sections | `HostIconPicker.tsx`, `host-icon-catalog.ts`, `host-icon.tsx`, `host-editor/ProfileMetadataFields.tsx` | done | `view/icon_picker.rs` over `muxus_ui::host_icon` (catalog and search; `host-icon-catalog.test.ts` lives there), `view/profile_fields.rs`. The arrow keys walk the cells with a highlight instead of the DOM focus; Enter takes the first match of a search |
 | **Advanced → Algorithms** for a host saved in app data: KexAlgorithms, HostKeyAlgorithms, Ciphers and MACs with the **Legacy device algorithms** preset | `host-editor/AdvancedSection.tsx`, `advanced-options.ts` (`algorithmOptions`), `draft.ts` | done | `logic::advanced_options`, `view/ssh.rs`. The copied ssh command passes them as `-o` (`hosts::managed::saved_ssh_copy_command`) |
 | Forwarding section: heading, caption and **Add rule** of 0.18, a rule typed but not added is kept and checked on save | `host-editor/ForwardsSection.tsx` | done | |
-| Forwarding section: the rule form shared with the Forwarding panel (kind tabs with their flags, four-node diagram, port fields under it) | `ForwardRuleForm.tsx`, `ForwardDiagram.tsx` | open | The form is `features::forwarding::rule_form::ForwardRuleForm`, built on the Workloads branch; this section still draws the form of 0.15. Once both are on one branch, `forward_rule_form` and `submit_forward` in `view/ssh.rs` embed it: `ForwardRuleForm::new` over `pending_forward`, `Changed` copies `draft()` back, **Add rule** and `Submit` push `rule()` and `clear_ports`, a rule that cannot be added calls `report_errors` |
+| Forwarding section: the rule form shared with the Forwarding panel (kinds with their flags, the route with its diagram, the fields under the machine they belong to) | `ForwardRuleForm.tsx`, `ForwardDiagram.tsx` | done | `view/ssh.rs` keeps one `features::forwarding::rule_form::ForwardRuleForm` over `pending_forward`: `Changed` copies `draft()` back, **Add rule** and Enter push `rule()` and call `clear_ports`, a rule that is not one yet calls `report_errors`. A listed rule draws its arrow in the system's monospace face, as the client does |
 | Rex / tmux in **Add host**: one field for the host (this computer, a host of the sidebar or a destination typed as for ssh), the note of what holds adding back, **Add**, the wait while the host answers and the problem it reports | `RexHostEditorContent.tsx` | done | `view/rex.rs`. The editor draws the form; the Rex feature registers a `RexHosts` (`set_rex_hosts`: the choices, reading typed text, adding a host, cancelling). Without one the type tab is not offered. `open_rex_host_editor` opens the editor on that tab |
 | Web pages: the icon, **Open in the browser instead of a tab** with what opening starts, more SSH gateways to try ("Then try", "Add fallback gateway") and **Try a direct connection first**; the route's badge counts every gateway | `WebHostEditorContent.tsx` (`browserName`), `web-draft.ts`, `web-hosts.ts` (`webBrowserOffer`) | done | `view/web.rs`, `logic::web_draft`. The caption names the browser once `HostEditor::set_web_browsers` has been told which ones the computer has; until then it says "your browser" |
 | RDP, VNC, gNMI and NETCONF: the user name in General, then folder, colour and icon | `RemoteDesktopHostEditorContent.tsx`, `ManagementHostEditorContent.tsx` (`UserNameField`) | done | `view/desktop.rs` (`desktop_user_field`, also in Logon), `view/management.rs` |
@@ -120,7 +121,9 @@ What the client changed between v0.15 and v0.18.0 in these screens.
 
 ## Tests
 
-177 tests in the feature (`cargo test -p muxus-app --lib host_editor`).
+172 tests in the feature (`cargo test -p muxus-app --lib host_editor`). The tests of the tunnel
+editor's draft and of the diagram went with them to `features::forwarding` (`tunnel_draft`,
+`rule`), and a tunnel is saved through the editor in `tests/it/ui_forwarding.rs`.
 
 | TypeScript test | Cases | Rust |
 |---|---|---|
@@ -137,12 +140,12 @@ What the client changed between v0.15 and v0.18.0 in these screens.
 stand-in for the Proton Pass CLI that cannot read one of its two vaults.
 
 Added: `session_logging` (5), `desktop_draft` (3), `management_draft` (2),
-`folder` (6), `forwards` (3), `tunnel` (3), `help` (2), `js` (1), `demo` (1)
-and `services` (8), which drives a sandboxed `Backend` over the demo data:
+`folder` (6), `forwards` (2), `help` (2), `js` (1), `demo` (1)
+and `services` (7), which drives a sandboxed `Backend` over the demo data:
 new OpenSSH host with forwards and metadata, alias rename, Muxus-owned SSH
 profile create + update with a logging override, Telnet save and deletes,
-bulk edit over two OpenSSH hosts, folder rename with shared credentials, tunnel
-save, `shortenSshPath`.
+bulk edit over two OpenSSH hosts, folder rename with shared credentials,
+`shortenSshPath`.
 
 ## Screens
 
@@ -176,7 +179,6 @@ scene; "docs" is the published screenshot in `docs/assets/screenshots`
 | Organize | 4.16% | 3.71% | | | |
 | Folder (edit) | 4.02% | 3.90% | | | |
 | Bulk edit | 1.27% | 1.16% | | | |
-| Tunnel editor | 3.00% | 2.89% | | | |
 
 ### v0.18.0
 
@@ -187,7 +189,7 @@ same demo sandbox and scene, compared on the dialog paper (`--crop 260,115,900,6
 |---|---|---|---|
 | SSH General (`general`) | host-editor | 2.29% | 2.19% |
 | SSH Connection route (`route`) | host-editor-route | 2.51% | 2.39% |
-| SSH Forwarding (`forwards`) | host-editor-forwards | 4.43% | 4.57% |
+| SSH Forwarding (`forwards`) | host-editor-forwards | 3.13% | 3.02% |
 | SSH Advanced (`advanced`) | host-editor-preview | 4.28% | 4.03% |
 | RDP Connection route (`rdp`, `MUXUS_EDITOR_SECTION=route`) | rdp-editor | 1.51% | 1.44% |
 | Serial line settings (`serial`) | serial-editor | 1.10% | 1.02% |
@@ -196,8 +198,8 @@ same demo sandbox and scene, compared on the dialog paper (`--crop 260,115,900,6
 
 `web-editor-route` is a picture of the dialog alone at 1x, so ours is cut to the paper and
 scaled down before the comparison, which costs sharpness on both sides of every glyph. General
-differs by the row "Key stored elsewhere? Browse files…" (desktop client only), Forwarding by
-the rule form (see [v0.18.0](#v0180)), the route pictures by `ssh -L` and `ssh -D` in the text
+differs by the row "Key stored elsewhere? Browse files…" (desktop client only), Forwarding stood
+at 4.43% and 4.57% until its rule form became the shared one, the route pictures differ by `ssh -L` and `ssh -D` in the text
 font and, in the web picture, by the focused "Then try" field with its clear button. Everything
 else is glyph rasterization and up to 5 device pixels of drift at the bottom of the longest
 sections.
@@ -225,10 +227,11 @@ mounts it and drops it on `Close`.
 | `dialogs::organize::open_organize(window, cx, backend, host)` | `OrganizeEvent::{Close, Saved, Toast}` | refresh |
 | `dialogs::folder::open_folder_dialog(window, cx, backend, FolderDialogState, FolderPrefs)` | `FolderDialogEvent::{Close, Submitted { prefs, toast }, Toast}` | apply each `FolderPrefsChange` to the folder prefs in order (`FolderPrefsChange::apply`) |
 | `dialogs::launch_group::open_launch_group(window, cx, LaunchTarget, live_sessions)` | `LaunchGroupEvent::{Close, Launch { hosts, layout, label }}` | start the hosts in the `SessionSetLayout`, then show `launch_toast` |
-| `dialogs::tunnel::open_tunnel_editor(window, cx, backend, TunnelEditorState)` | `TunnelEditorEvent::{Close, Saved { record, start }, Toast}` | start or restart the tunnel when `start` |
 
 `HostEditor::set_section` / `set_kind` open a specific section or kind (the
 examples use them); `services` can be called directly for writes without UI.
+The tunnel editor opens through `features::forwarding::tunnel_editor::open_tunnel_editor`
+(see [forwarding.md](forwarding.md#hook-points)).
 
 Since v0.18.0:
 
@@ -247,8 +250,6 @@ Since v0.18.0:
   navigation (autocomplete popups do).
 - A route's explanation prints `ssh -L`, `ssh -D` and `ssh -J` in the text font, not as inline
   code: a paragraph has one font.
-- The Forwarding section draws the rule form of 0.15 until the shared form can be embedded
-  (see [v0.18.0](#v0180)).
 - The icon picker walks its cells with a highlight; the client moves the DOM focus.
 - Choosing another way to sign in does not scroll the fields it shows into view.
 - A suggestion picked for the Rex / tmux host is let go as soon as the text is edited; the

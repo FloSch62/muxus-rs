@@ -616,7 +616,19 @@ impl Render for AppShell {
         if self.features.forwarding_open
             && let Some(panel) = self.features.forwarding.clone()
         {
-            canvas = canvas.child(panel);
+            // The panel fills what holds it: beside the canvas that is a column of its own.
+            canvas = canvas.child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .h_full()
+                    .w(muxus_ui::gpui_kit::px(
+                        muxus_ui::theme::layout::FORWARDING_PANEL_WIDTH,
+                    ))
+                    .border_l_1()
+                    .border_color(p.divider)
+                    .child(panel),
+            );
         }
         // The containers and VMs panel opens beside the sidebar it grows out of.
         let environments = self.render_environments_panel(window, cx);

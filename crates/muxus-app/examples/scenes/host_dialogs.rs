@@ -17,14 +17,14 @@
 
 use std::path::PathBuf;
 
+use muxus_app::features::forwarding::tunnel_draft::TunnelEditorState;
+use muxus_app::features::forwarding::tunnel_editor::open_tunnel_editor;
 use muxus_app::features::host_editor::demo::{DemoSandbox, seed};
 use muxus_app::features::host_editor::dialogs::bulk::open_bulk_edit;
 use muxus_app::features::host_editor::dialogs::folder::open_folder_dialog;
 use muxus_app::features::host_editor::dialogs::launch_group::{LaunchTarget, open_launch_group};
 use muxus_app::features::host_editor::dialogs::organize::open_organize;
-use muxus_app::features::host_editor::dialogs::tunnel::open_tunnel_editor;
 use muxus_app::features::host_editor::logic::folder::FolderDialogState;
-use muxus_app::features::host_editor::logic::tunnel::TunnelEditorState;
 use muxus_app::features::host_editor::palette::demo;
 use muxus_app::features::shared_sessions::dialog::open_shared_sessions_dialog;
 use muxus_app::features::shared_sessions::share::open_share_folder;

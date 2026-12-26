@@ -778,9 +778,11 @@ pub fn build_action_results(
         ),
         action_result(
             LauncherAction::Environments,
-            "Show containers & VMs",
+            "Open workloads",
             "Docker, Podman, Containerlab, Kubernetes, Proxmox and libvirt on your hosts",
             &[
+                "containers",
+                "VMs",
                 "docker",
                 "podman",
                 "kubernetes",
