@@ -83,8 +83,18 @@ pixels per px: **1.46%** (light) and **1.76%** (dark) of the pixels differ by mo
   and its menu, and `empty_list` takes the number of unsaved hosts.
 - The rows beneath a host are no keyboard stops of their own; they are reached with the pointer.
 - While a drag scrolls the list near an edge, it scrolls as the pointer moves, not on a timer.
-- A drag out of the tab (onto the sidebar's folders, a pane or the tab strip) and one from the
-  sidebar into it need the window: the payload is `DraggedHosts`, the source is announced with
-  `DragStarted`, and `set_host_drag`, `drag_moved`, `drag_left` and `drop_dragged` take a drag
-  that started elsewhere.
+- **In the window** (`ui/hosts_tab.rs`): a tab of the hosts gets its view when the window is next
+  drawn (`AppShell::sync_hosts_tabs`, called with what the Hosts panel is fed), and
+  `on_hosts_tab_event` does for it what the window does for the panel: `open_host_as`, the rows
+  beneath a host, the editors, the deletes, the script dialog, `hostsTabView` and `hostsTabSort`.
+  The menus of a host, a folder, this computer and a row are the panel's, drawn over the tab
+  (`SessionSidebar::open_menu_outside`), so they show with the panel folded away too. The
+  folder's menu acts on the whole folder, not on what a search left of it; the + of a host
+  starts a session without asking which kind; "Move up" and "Move down" follow the panel's order.
+- **Drags across the tab's edge**: hosts picked up in the tab are filed by a drop on the panel's
+  folders and open on the tab strip they are dropped on (`DraggedHosts`, `DragStarted`); hosts
+  picked up in the panel are filed where they are dropped in the tab (`set_host_drag`,
+  `drag_moved`, `drag_left`, `drop_dragged`). These paths have no test that presses, moves and
+  lets go: the screenshot harness cannot. The panes and the sides of the window take no hosts
+  yet (see `ui-shell.md`).
 - `OpenGesture::position` of a click on a table row is given in the window's coordinates.
