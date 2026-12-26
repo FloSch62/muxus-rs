@@ -28,7 +28,7 @@ pub const MAX_SPLIT_RATIO: f64 = 0.9;
 /// What one press of an arrow key moves a divider by.
 pub const KEY_STEP: f64 = 0.05;
 /// The connection of this computer's own files (`LOCAL_FILES_CONNECTION` of `@muxus/shared`).
-pub const LOCAL_FILES_CONNECTION: &str = "local";
+pub use muxus_core::local_files::LOCAL_FILES_CONNECTION;
 
 const EDGE_EPSILON: f64 = 1e-6;
 

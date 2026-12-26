@@ -96,6 +96,10 @@ pub struct SftpPanelOptions {
     pub width: f32,
     /// `sidebarPosition === 'left'`: mirrors the move-to-sidebar glyph.
     pub sidebar_on_left: bool,
+    /// Shown as a pane under a heading that says what it is and whose
+    /// (`PanelActionsSlotContext`): it fills the pane on the pane's sheet and draws no title
+    /// row of its own.
+    pub under_heading: bool,
 }
 
 impl SftpPanelOptions {
@@ -115,6 +119,7 @@ impl SftpPanelOptions {
             follow_terminal_folder_unavailable: false,
             width: DEFAULT_SFTP_PANEL_WIDTH,
             sidebar_on_left: true,
+            under_heading: false,
         }
     }
 }
@@ -2716,6 +2721,8 @@ impl Render for SftpPanel {
             .h_full()
             .bg(if self.options.in_sidebar {
                 p.sidebar
+            } else if self.options.under_heading {
+                p.sidebar_sheet
             } else {
                 p.background_paper
             })
@@ -2733,8 +2740,10 @@ impl Render for SftpPanel {
                 .border_color(p.divider)
                 .child(self.render_resize_grip(&theme, cx))
         };
+        if !self.options.under_heading {
+            root = root.child(self.render_header(&theme, cx));
+        }
         root = root
-            .child(self.render_header(&theme, cx))
             .child(self.render_toolbar(cx))
             .child(self.render_actions(&theme, narrow, compact, cx));
         if let Some(transfer) = &self.transfer {

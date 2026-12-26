@@ -13,6 +13,7 @@ use muxus_app::features::remote_desktop::view::{
     open_remote_desktop_view,
 };
 use muxus_app::model::SessionProfile;
+use muxus_app::state::pane_canvas::{TabContent, tab_content};
 use muxus_app::state::tabs::{DisconnectReason, TabPatch, TabStatus};
 use muxus_core::protocol::{DesktopProfile, ExitReason, ManagementProfile};
 use muxus_ui::gpui_kit::{AnyView, Context, Entity, Subscription, Window};
@@ -78,12 +79,10 @@ impl AppShell {
             .iter()
             .filter_map(|tab| {
                 let profile = tab.profile.clone()?;
+                // A pane that still asks what it should show of such a host starts nothing.
                 matches!(
-                    profile,
-                    SessionProfile::Rdp(_)
-                        | SessionProfile::Vnc(_)
-                        | SessionProfile::Gnmi(_)
-                        | SessionProfile::Netconf(_)
+                    tab_content(tab),
+                    TabContent::Desktop | TabContent::Management
                 )
                 .then(|| {
                     (
