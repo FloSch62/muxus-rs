@@ -111,6 +111,9 @@ fn label_line(theme: &Theme, label: &str) -> impl IntoElement {
     ))
 }
 
+/// Taking an icon (`None`: the default): the picker closes and the form has the focus again.
+type Choose<V> = Rc<dyn Fn(&mut V, Option<String>, &mut Window, &mut Context<V>)>;
+
 /// The picker: its label, the button and, while open, the popover.
 ///
 /// `key` names its open state among the form's menus and its search field among the form's
@@ -259,13 +262,12 @@ pub fn host_icon_picker<V: Form>(
         let first_match = matches.first().map(|icon| icon.id);
 
         let on_change = Rc::new(on_change);
-        let choose: Rc<dyn Fn(&mut V, Option<String>, &mut Window, &mut Context<V>)> =
-            Rc::new(move |this, icon, window, cx| {
-                this.menus().close();
-                on_change(this, icon, cx);
-                this.refocus(window, cx);
-                cx.notify();
-            });
+        let choose: Choose<V> = Rc::new(move |this, icon, window, cx| {
+            this.menus().close();
+            on_change(this, icon, cx);
+            this.refocus(window, cx);
+            cx.notify();
+        });
 
         let mut list = div()
             .id(SharedString::from(format!("{key}-list")))
