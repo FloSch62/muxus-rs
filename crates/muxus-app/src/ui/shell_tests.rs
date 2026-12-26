@@ -1860,7 +1860,7 @@ mod canvas {
                 .unwrap()
         };
         let move_to = |cx: &mut TestAppContext, at: Point<Pixels>| {
-            VisualTestContext::from_window((*window).into(), cx).simulate_mouse_move(
+            VisualTestContext::from_window(window.into(), cx).simulate_mouse_move(
                 at,
                 None::<MouseButton>,
                 Modifiers::none(),
@@ -3279,5 +3279,411 @@ mod rail {
             .unwrap();
         frames(&window, cx);
         assert_eq!(chosen(cx), (ThemeId::Latte, "latte", "fjord", false));
+    }
+}
+
+/// The rows of tabs (`components/TabStrip.tsx`, `GroupControls.tsx`, `TabPaneActions.tsx`) and
+/// the name a far end gives a tab (`attachProgramTitle` in `terminal-session.ts`).
+mod tab_rows {
+    use gpui::{Modifiers, MouseButton, VisualTestContext};
+    use muxus_app::state::tab_groups::tabs_in_strip;
+    use muxus_app::state::tab_strip::{FLAT_TAB_WIDTH, TAB_MARGIN};
+    use muxus_app::state::tab_views::view_of_pane;
+    use muxus_app::state::tabs::Edge;
+    use muxus_ui::gpui_kit::{Pixels, Point, point, px, size};
+
+    use super::*;
+    use crate::ui::prefs::TabNumberVisibility;
+    use crate::ui::shell::ShellMenu;
+    use crate::ui::strip::StripMenu;
+    use crate::ui::tab_drag::TabDropIndicator;
+
+    /// A few frames: a row is laid out by what the one before it measured.
+    fn frames(window: &WindowHandle<AppShell>, cx: &mut TestAppContext) {
+        for _ in 0..4 {
+            window.update(cx, |_, window, _| window.refresh()).unwrap();
+            cx.run_until_parked();
+        }
+    }
+
+    /// A window of 1200 by 800 with one tab for each of `hosts`, none of which connects.
+    fn window_with(
+        fx: &Fixture,
+        hosts: &[&str],
+        cx: &mut TestAppContext,
+    ) -> (WindowHandle<AppShell>, Vec<String>) {
+        let window = main_window(fx, cx);
+        cx.simulate_window_resize(window.into(), size(px(1200.), px(800.)));
+        let ids = window
+            .update(cx, |shell, _, cx| {
+                let ids: Vec<String> = hosts
+                    .iter()
+                    .map(|host| {
+                        let id = shell.tabs.open(muxus_app::model::ssh_profile(*host), *host);
+                        if let Some(tab) = shell.tabs.tabs.iter_mut().find(|tab| tab.id == id) {
+                            tab.connect_on_mount = false;
+                        }
+                        id
+                    })
+                    .collect();
+                shell.tabs_changed(cx);
+                ids
+            })
+            .unwrap();
+        frames(&window, cx);
+        (window, ids)
+    }
+
+    fn change(
+        window: &WindowHandle<AppShell>,
+        cx: &mut TestAppContext,
+        change: impl FnOnce(&mut AppShell),
+    ) {
+        window
+            .update(cx, |shell, _, cx| {
+                change(shell);
+                shell.tabs_changed(cx);
+            })
+            .unwrap();
+        frames(window, cx);
+    }
+
+    fn painted(
+        window: &WindowHandle<AppShell>,
+        selector: String,
+        cx: &mut TestAppContext,
+    ) -> Option<PxBounds> {
+        let selector: &'static str = Box::leak(selector.into_boxed_str());
+        VisualTestContext::from_window((*window).into(), cx).debug_bounds(selector)
+    }
+
+    fn click(
+        window: &WindowHandle<AppShell>,
+        at: Point<Pixels>,
+        button: MouseButton,
+        cx: &mut TestAppContext,
+    ) {
+        let mut visual = VisualTestContext::from_window((*window).into(), cx);
+        visual.simulate_mouse_down(at, button, Modifiers::none());
+        visual.simulate_mouse_up(at, button, Modifiers::none());
+        frames(window, cx);
+    }
+
+    fn front(window: &WindowHandle<AppShell>, cx: &mut TestAppContext) -> Option<String> {
+        window
+            .update(cx, |shell, _, _| shell.tabs.active_id.clone())
+            .unwrap()
+    }
+
+    /// The row the window's panes share, by its key, and its tabs in the order it shows them.
+    fn row(window: &WindowHandle<AppShell>, cx: &mut TestAppContext) -> (String, Vec<String>) {
+        window
+            .update(cx, |shell, _, _| {
+                let pane = shell.tabs.active_pane_id.clone();
+                let groups = match view_of_pane(&shell.tabs.tab_views, &pane) {
+                    Some(view) => view.groups.clone(),
+                    None => shell.tabs.groups.clone().unwrap_or_default(),
+                };
+                let order = tabs_in_strip(&groups, &shell.tabs.tabs, false)
+                    .into_iter()
+                    .map(|tab| tab.id.clone())
+                    .collect();
+                (shell.row_of_pane(&pane), order)
+            })
+            .unwrap()
+    }
+
+    /// `flatTabWidth` and `showTab`: in the row all panes share, tabs are equally wide with
+    /// 4px between them, and a press on one brings it to the front.
+    #[gpui::test]
+    fn tabs_of_the_shared_row_are_equally_wide_and_a_press_brings_one_to_the_front(
+        cx: &mut TestAppContext,
+    ) {
+        let fx = Fixture::start(|_| {});
+        let (window, ids) = window_with(&fx, &["a", "b", "c"], cx);
+        let places: Vec<PxBounds> = ids.iter().map(|id| tab_bounds(&window, id, cx)).collect();
+        for place in &places {
+            assert_eq!(place.size.width, px(FLAT_TAB_WIDTH));
+            assert_eq!(place.size.height, px(29.));
+        }
+        assert_eq!(places[1].left() - places[0].right(), px(TAB_MARGIN));
+        assert_eq!(places[2].left() - places[1].right(), px(TAB_MARGIN));
+        assert_eq!(front(&window, cx).as_ref(), Some(&ids[2]));
+        click(&window, places[0].center(), MouseButton::Left, cx);
+        assert_eq!(front(&window, cx).as_ref(), Some(&ids[0]));
+    }
+
+    /// `useTabViewport`: a row with more tabs than it has room for keeps the tab in front in
+    /// view and shows an arrow where tabs are out of sight. A press on an arrow scrolls the
+    /// row and is not a press on the tab beneath it; a right click lists every tab.
+    #[gpui::test]
+    fn a_full_row_scrolls_under_its_arrows_and_lists_its_tabs(cx: &mut TestAppContext) {
+        let fx = Fixture::start(|_| {});
+        let hosts: Vec<String> = (0..12).map(|index| format!("h{index}")).collect();
+        let hosts: Vec<&str> = hosts.iter().map(String::as_str).collect();
+        let (window, ids) = window_with(&fx, &hosts, cx);
+        let (key, _) = row(&window, cx);
+        let earlier = format!("tabs-scroll-earlier-{key}");
+        let later = format!("tabs-scroll-later-{key}");
+        // The last tab is in front, at the end of the row.
+        assert!(painted(&window, earlier.clone(), cx).is_some());
+        assert_eq!(painted(&window, later.clone(), cx), None);
+
+        change(&window, cx, |shell| shell.tabs.activate(&ids[0]));
+        assert_eq!(painted(&window, earlier.clone(), cx), None);
+        let arrow = painted(&window, later.clone(), cx).expect("the arrow to later tabs");
+        let before = tab_bounds(&window, &ids[0], cx).left();
+        click(&window, arrow.center(), MouseButton::Left, cx);
+        assert_eq!(front(&window, cx).as_ref(), Some(&ids[0]));
+        assert!(tab_bounds(&window, &ids[0], cx).left() < before);
+
+        let arrow = painted(&window, earlier, cx).expect("the arrow to earlier tabs");
+        click(&window, arrow.center(), MouseButton::Right, cx);
+        let listed = window
+            .update(cx, |shell, _, _| {
+                matches!(shell.menu, Some(ShellMenu::AllTabs { .. }))
+            })
+            .unwrap();
+        assert!(listed);
+    }
+
+    /// `GroupControls`: with the tab groups shown, the tabs of a host stand under its name.
+    /// The group in front shows its tabs, another one its name alone; a press on that name
+    /// brings the group's tab to the front, and the button at its end lists what the group
+    /// can do.
+    #[gpui::test]
+    fn tab_groups_stand_under_the_name_of_their_host(cx: &mut TestAppContext) {
+        let fx = Fixture::start(|_| {});
+        let (window, ids) = window_with(&fx, &["a", "a", "b"], cx);
+        change(&window, cx, |shell| {
+            if !shell.tabs.group_headers {
+                shell.tabs.toggle_group_headers();
+            }
+        });
+        let (key, _) = row(&window, cx);
+        let spots = |cx: &mut TestAppContext| -> Vec<(String, PxBounds, PxBounds)> {
+            window
+                .update(cx, |shell, _, _| {
+                    shell.strip.spots[&key]
+                        .iter()
+                        .map(|spot| {
+                            (
+                                spot.front.clone(),
+                                spot.header.get().expect("the name was drawn"),
+                                spot.field.get().expect("the group was drawn"),
+                            )
+                        })
+                        .collect()
+                })
+                .unwrap()
+        };
+        let groups = spots(cx);
+        assert_eq!(groups.len(), 2);
+        let (of_a, name, field) = groups[0].clone();
+        assert!(ids[..2].contains(&of_a));
+        assert_eq!(groups[1].0, ids[2]);
+        // Behind the group in front it is its name and no more: 2px around it.
+        assert!(field.size.width - name.size.width <= px(4.));
+        assert!(groups[1].2.size.width > groups[1].1.size.width + px(100.));
+
+        click(
+            &window,
+            point(name.left() + px(20.), name.center().y),
+            MouseButton::Left,
+            cx,
+        );
+        assert_eq!(front(&window, cx), Some(of_a.clone()));
+        let unfolded = spots(cx)[0].clone();
+        assert!(unfolded.2.size.width > unfolded.1.size.width + px(100.));
+
+        click(
+            &window,
+            point(unfolded.1.right() - px(13.), unfolded.1.center().y),
+            MouseButton::Left,
+            cx,
+        );
+        let menu = window
+            .update(cx, |shell, _, _| match &shell.menu {
+                Some(ShellMenu::Strip(StripMenu::Group { front, .. })) => Some(front.clone()),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(menu, Some(of_a));
+    }
+
+    /// `useTabDrop` within a row all panes share: the row keeps its order while a tab is
+    /// dragged along it, a line shows where the tab would stand, and it goes there when it
+    /// is let go.
+    #[gpui::test]
+    fn a_tab_let_go_in_the_shared_row_lands_where_the_line_shows(cx: &mut TestAppContext) {
+        let fx = Fixture::start(|_| {});
+        let (window, ids) = window_with(&fx, &["a", "b", "c"], cx);
+        let third = tab_bounds(&window, &ids[2], cx);
+        let mut whole = tab_bounds(&window, &ids[0], cx);
+        whole.origin.x = px(0.);
+        let whole = strip_from(whole, 4000.);
+        let (_, order) = row(&window, cx);
+        assert_eq!(order, ids);
+        window
+            .update(cx, |shell, _, cx| {
+                let pane = shell.tabs.active_pane_id.clone();
+                shell.tab_motion.settle_until = None;
+                shell.tab_drag_started(&ids[0], cx);
+                shell.tab_dragged_over(
+                    &pane,
+                    &ids[0],
+                    point(third.right() - px(5.), third.center().y),
+                    whole,
+                    cx,
+                );
+                assert_eq!(
+                    shell.tab_motion.drop,
+                    Some(TabDropIndicator {
+                        pane_id: pane.clone(),
+                        target: Some(ids[2].clone()),
+                        edge: Edge::After,
+                        group: false,
+                    })
+                );
+            })
+            .unwrap();
+        assert_eq!(row(&window, cx).1, ids);
+        window
+            .update(cx, |shell, _, cx| {
+                let pane = shell.tabs.active_pane_id.clone();
+                shell.drop_tab(&ids[0], &pane, Some(&ids[2]), Edge::After, cx);
+                assert_eq!(shell.tab_motion.drop, None);
+            })
+            .unwrap();
+        assert_eq!(
+            row(&window, cx).1,
+            [ids[1].clone(), ids[2].clone(), ids[0].clone()]
+        );
+    }
+
+    /// `tabNumberVisibility`: a tab shows its number in place of its icon while the modifier
+    /// of the shortcut that goes to it is held, or always.
+    #[gpui::test]
+    fn the_numbers_of_the_tabs_show_while_their_modifier_is_held(cx: &mut TestAppContext) {
+        let fx = Fixture::start(|_| {});
+        let (window, ids) = window_with(&fx, &["a", "b"], cx);
+        let numbered = |cx: &mut TestAppContext| -> Vec<bool> {
+            ids.iter()
+                .map(|id| painted(&window, format!("tab-number-{id}"), cx).is_some())
+                .collect()
+        };
+        assert_eq!(numbered(cx), [false, false]);
+        window
+            .update(cx, |shell, _, cx| {
+                shell.alt_held = true;
+                cx.notify();
+            })
+            .unwrap();
+        frames(&window, cx);
+        assert_eq!(numbered(cx), [true, true]);
+        window
+            .update(cx, |shell, _, cx| {
+                shell.alt_held = false;
+                cx.notify();
+            })
+            .unwrap();
+        frames(&window, cx);
+        assert_eq!(numbered(cx), [false, false]);
+        window
+            .update(cx, |shell, _, cx| {
+                shell.prefs.tab_number_visibility = TabNumberVisibility::Always;
+                cx.notify();
+            })
+            .unwrap();
+        frames(&window, cx);
+        assert_eq!(numbered(cx), [true, true]);
+    }
+
+    /// The pointer on a tab is known to the window: its close button gets its room in the
+    /// row of equal tabs, and the tab is linked with its pane (`tabLinksSx`).
+    #[gpui::test]
+    fn the_window_knows_the_tab_under_the_pointer(cx: &mut TestAppContext) {
+        let fx = Fixture::start(|_| {});
+        let (window, ids) = window_with(&fx, &["a", "b"], cx);
+        let first = tab_bounds(&window, &ids[0], cx);
+        let over = |cx: &mut TestAppContext, at: Point<Pixels>| -> Vec<bool> {
+            VisualTestContext::from_window(window.into(), cx).simulate_mouse_move(
+                at,
+                None,
+                Modifiers::none(),
+            );
+            frames(&window, cx);
+            window
+                .update(cx, |shell, _, _| {
+                    ids.iter().map(|id| shell.strip.is_hovered(id)).collect()
+                })
+                .unwrap()
+        };
+        assert_eq!(over(cx, first.center()), [true, false]);
+        assert_eq!(over(cx, point(px(600.), px(600.))), [false, false]);
+    }
+
+    /// `attachProgramTitle` and its use in `terminal-session.ts`: a session opened by its
+    /// address is called what its far end says it is, by the last title of every 200ms. A
+    /// program's own title says nothing over SSH, and the name is forgotten when the next
+    /// session of the tab starts to speak.
+    #[gpui::test]
+    fn a_session_opened_by_its_address_takes_the_name_its_far_end_gives(cx: &mut TestAppContext) {
+        let fx = Fixture::start(|_| {});
+        let (window, ids) = window_with(&fx, &["10.0.0.7"], cx);
+        let id = ids[0].clone();
+        let named = |cx: &mut TestAppContext| -> Option<String> {
+            window
+                .update(cx, |shell, _, _| {
+                    shell
+                        .tabs
+                        .tab(&id)
+                        .and_then(|tab| tab.program_title.clone())
+                })
+                .unwrap()
+        };
+        let titled = |cx: &mut TestAppContext, titles: &[&str]| {
+            window
+                .update(cx, |shell, _, cx| {
+                    for title in titles {
+                        shell.on_program_title(&id, title, cx);
+                    }
+                })
+                .unwrap();
+            cx.run_until_parked();
+        };
+        let later = |cx: &mut TestAppContext| {
+            cx.executor().advance_clock(Duration::from_millis(250));
+            cx.run_until_parked();
+        };
+        // Until the OpenSSH configuration is read, an alias cannot be told from an address.
+        let read = window
+            .update(cx, |shell, _, _| {
+                std::mem::take(&mut shell.catalog.ssh.path)
+            })
+            .unwrap();
+        assert!(!read.is_empty());
+        titled(cx, &["root@edge-7: ~"]);
+        later(cx);
+        assert_eq!(named(cx), None);
+        window
+            .update(cx, |shell, _, _| shell.catalog.ssh.path = read)
+            .unwrap();
+        titled(cx, &["vim notes.txt", "root@edge-7: ~/src"]);
+        assert_eq!(named(cx), None);
+        later(cx);
+        assert_eq!(named(cx).as_deref(), Some("edge-7"));
+        titled(cx, &["htop"]);
+        later(cx);
+        assert_eq!(named(cx).as_deref(), Some("edge-7"));
+        // A title that waits is dropped with the session that set it.
+        titled(cx, &["root@edge-8: ~"]);
+        let renamed = window
+            .update(cx, |shell, _, _| shell.session_output_began(&id))
+            .unwrap();
+        assert!(renamed);
+        assert_eq!(named(cx), None);
+        later(cx);
+        assert_eq!(named(cx), None);
     }
 }

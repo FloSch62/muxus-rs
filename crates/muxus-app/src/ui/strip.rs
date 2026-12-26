@@ -195,6 +195,10 @@ pub struct StripState {
     pub(crate) spots: HashMap<String, Vec<GroupSpot>>,
     /// The titles programs set, which name a tab opened by its address (`ui::program_titles`).
     pub(crate) titles: crate::ui::program_titles::ProgramTitleState,
+    /// Where each tab's title was drawn last. A tooltip is built a while after the pointer
+    /// came, by the frame that was on screen then, and that frame gave the close button no
+    /// room yet: the place it reads has to be the one of the frame that is on screen now.
+    title_anchors: HashMap<String, AnchorBounds>,
 }
 
 impl StripState {
@@ -216,6 +220,11 @@ impl StripState {
         }
         self.hovered = over.then(|| id.to_owned());
         true
+    }
+
+    /// Where the title of the tab `id` is drawn, kept from frame to frame.
+    fn title_anchor(&self, id: &str) -> AnchorBounds {
+        self.title_anchors.get(id).cloned().unwrap_or_default()
     }
 
     /// Whether the pointer is over the tab `id`.
@@ -415,6 +424,13 @@ impl AppShell {
     ) -> AnyElement {
         let theme = *cx.theme();
         let p = theme.palette;
+        let tabs = &self.tabs;
+        self.strip
+            .title_anchors
+            .retain(|id, _| tabs.tab(id).is_some());
+        for tab in &tabs.tabs {
+            self.strip.title_anchors.entry(tab.id.clone()).or_default();
+        }
         // Each tab view is a row of tabs of its own, with what it shows and the tab it has in
         // front.
         let view = view_id
@@ -1099,7 +1115,7 @@ impl AppShell {
         } else {
             label(look.title.clone())
         };
-        let title_anchor = AnchorBounds::default();
+        let title_anchor = self.strip.title_anchor(&tab.id);
         let mut title_box = div()
             .id(ElementId::Name(format!("tab-title-{}", tab.id).into()))
             .relative()
