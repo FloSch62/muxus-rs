@@ -474,6 +474,8 @@ pub fn parse_host_stats(output: &str) -> Option<HostStatsSample> {
         network,
         users,
         disk: df_disk(lines("df")),
+        disk_io: None,
+        gpus: None,
     };
     Some(sample)
 }
