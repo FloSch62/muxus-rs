@@ -123,6 +123,38 @@ pub fn apply_legacy_preset(extras: &[HostOptionExtra]) -> Vec<HostOptionExtra> {
     next
 }
 
+/// The value ssh_config uses for `keyword` (`optionValue`): its first row's, empty when
+/// there is none.
+pub fn option_value(extras: &[HostOptionExtra], keyword: &str) -> String {
+    find_row(extras, keyword)
+        .map(|extra| extra.value.clone())
+        .unwrap_or_default()
+}
+
+/// One `keyword` row holding `value`, where its first row was (`withOptionValue`); a blank
+/// value removes it.
+pub fn with_option_value(
+    extras: &[HostOptionExtra],
+    keyword: &str,
+    value: &str,
+) -> Vec<HostOptionExtra> {
+    let same = |extra: &HostOptionExtra| js_trim(&extra.keyword).eq_ignore_ascii_case(keyword);
+    let at = extras.iter().position(same);
+    let mut rest: Vec<HostOptionExtra> = extras.iter().filter(|e| !same(e)).cloned().collect();
+    if !js_trim(value).is_empty() {
+        // `at` counts the rows before the first one of this keyword, none of which is removed.
+        let index = at.unwrap_or(rest.len()).min(rest.len());
+        rest.insert(
+            index,
+            HostOptionExtra {
+                keyword: keyword.to_owned(),
+                value: value.to_owned(),
+            },
+        );
+    }
+    rest
+}
+
 /// Entries of an algorithm-list option the dialer would have to skip: not
 /// `*`/`?` patterns, and absent from the SSH engine's supported table for the
 /// keyword. Non-algorithm keywords and a missing table return nothing.
@@ -199,12 +231,45 @@ mod tests {
             vec!["serpent-cbc"]
         );
         assert_eq!(
-            unsupported_entries(
-                "KexAlgorithms",
-                "sntrup761x25519-sha512@openssh.com",
-                Some(&tables)
-            ),
-            vec!["sntrup761x25519-sha512@openssh.com"]
+            unsupported_entries("KexAlgorithms", "curve448-sha512", Some(&tables)),
+            vec!["curve448-sha512"]
+        );
+    }
+
+    fn one_option_rows() -> Vec<HostOptionExtra> {
+        vec![
+            row("Compression", "yes"),
+            row("kexalgorithms", "+diffie-hellman-group14-sha1"),
+            row("KexAlgorithms", "+diffie-hellman-group1-sha1"),
+        ]
+    }
+
+    #[test]
+    fn reads_the_first_row_of_a_keyword_whatever_its_case_as_ssh_config_does() {
+        let extras = one_option_rows();
+        assert_eq!(
+            option_value(&extras, "KexAlgorithms"),
+            "+diffie-hellman-group14-sha1"
+        );
+        assert_eq!(option_value(&extras, "Ciphers"), "");
+    }
+
+    #[test]
+    fn keeps_one_row_per_keyword_where_the_first_one_was_and_drops_it_when_blank() {
+        let extras = one_option_rows();
+        assert_eq!(
+            with_option_value(&extras, "KexAlgorithms", "^ecdh-sha2-nistp256"),
+            vec![
+                row("Compression", "yes"),
+                row("KexAlgorithms", "^ecdh-sha2-nistp256")
+            ]
+        );
+        let mut added = extras.clone();
+        added.push(row("Ciphers", "+aes128-cbc"));
+        assert_eq!(with_option_value(&extras, "Ciphers", "+aes128-cbc"), added);
+        assert_eq!(
+            with_option_value(&extras, "KexAlgorithms", " "),
+            vec![row("Compression", "yes")]
         );
     }
 

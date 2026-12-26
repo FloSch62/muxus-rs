@@ -12,10 +12,11 @@ use muxus_app::features::settings::view::shortcuts::{ShortcutsDialog, ShortcutsE
 use muxus_app::features::settings::{
     PrefsChanged, SettingsPrefs, SettingsTarget, open_settings_window,
 };
+use muxus_app::features::sr_language::downloads::SrLanguageDownloads;
 use muxus_import::review::ImportVendor;
 use muxus_session::Backend;
 use muxus_ui::gpui_kit::{
-    App, AppContext, Context, Entity, Global, SharedString, WeakEntity, Window,
+    App, AppContext, Context, Entity, Global, IntoElement, SharedString, WeakEntity, Window,
 };
 use muxus_ui::theme::Status;
 
@@ -185,6 +186,17 @@ pub fn install(backend: &Backend, cx: &mut App) {
     }));
     hooks.workspaces_changed = Some(std::rc::Rc::new(|cx| {
         crate::ui::window_features::workspace_bus(cx).announce_catalog_change();
+    }));
+    // Sidebar & files → Downloaded for checking: the view lives while the page shows it,
+    // so nothing reads the downloads once the settings are closed.
+    let downloads_backend = backend.clone();
+    hooks.sr_language_downloads = Some(std::rc::Rc::new(move |window, cx| {
+        let backend = downloads_backend.clone();
+        window
+            .use_keyed_state("settings-sr-language-downloads", cx, move |_, cx| {
+                SrLanguageDownloads::new(backend, cx)
+            })
+            .into_any_element()
     }));
     set_settings_hooks(hooks, cx);
     // "New secret…" in host editor fields opens the vault dialog over the active window.

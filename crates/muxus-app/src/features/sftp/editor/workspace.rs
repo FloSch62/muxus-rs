@@ -9,7 +9,7 @@
 //! status bar) and the save, dirty and conflict handling are the client's.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -21,10 +21,10 @@ use muxus_ui::gpui_kit::base::input::{
     Position, RopeExt as _, TabSize,
 };
 use muxus_ui::gpui_kit::{
-    AnyElement, App, AppContext, Context, Edges, ElementId, Entity, EventEmitter, FocusHandle,
-    Focusable, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ParentElement, Pixels,
-    Point, Render, SharedString, StatefulInteractiveElement, Styled, Subscription, Task, Window,
-    div, px, relative,
+    AnyElement, App, AppContext, AsyncWindowContext, ClickEvent, Context, Edges, ElementId, Entity,
+    EventEmitter, FocusHandle, Focusable, InteractiveElement, IntoElement, KeyDownEvent,
+    MouseButton, ParentElement, Pixels, Point, Render, SharedString, StatefulInteractiveElement,
+    Styled, Subscription, Task, WeakEntity, Window, div, px, relative,
 };
 use muxus_ui::icon::icon;
 use muxus_ui::label::{label, paragraph};
@@ -32,30 +32,40 @@ use muxus_ui::theme::{ActiveTheme, Status, Theme, fonts};
 use muxus_ui::widgets::menu::{self, MenuItem};
 use muxus_ui::widgets::{Button, ButtonColor, IconButton, Tooltip};
 
-use super::super::dialogs::{ConfirmOptions, DialogQueue, QueueOf};
+use super::super::dialogs::{ConfirmOptions, DialogQueue, QueueOf, UnsavedFileChoice};
 use super::super::format::base_name;
 use super::super::icons::file_type_icon;
 use super::super::services::{notify, notify_error, services};
 use super::features::DocumentFeatures;
+use super::files::read_editor_file;
+use super::foreign::{
+    ForeignTab, ForeignTabHost, ForeignTabKind, ForeignTabLabel, ForeignTabRequest, kind_for,
+    kind_for_refused,
+};
 use super::formatting::format_document;
 use super::general_text::remote_editor_highlighters;
 use super::goto_line::{GotoTarget, parse_position};
 use super::language::{
-    GENERAL_TEXT_LANGUAGE_ID, header_language_label, highlighter_language, language_for_path,
-    language_label, language_options,
+    GENERAL_TEXT_LANGUAGE_ID, header_language_label, highlighter_language, is_sr_language,
+    language_for_path, language_label, language_options,
 };
 use super::minimap::{MinimapFrame, SharedMinimap, minimap_layer};
 use super::overlays::{
     EditorFrame, RULER_WIDTH, char_width, content_left, gutter_layer, under_text_layer,
 };
 use super::problem_widget::{WidgetActions, WidgetPlace, render_problem_widget};
-use super::registry::{RemoteEditorHandle, RemoteEditorRegistration, register_remote_editor};
+use super::registry::{
+    Answer, Questions, RemoteEditorHandle, RemoteEditorRegistration, SaveFile, UnsavedFile,
+    WindowKey, confirm_unsaved_file, note_unsaved_files, register_remote_editor_in,
+    save_before_closing,
+};
+use super::tabs::{EditorPosition, EditorTabs};
 use crate::util::code_editor::{HighlighterProbe, MAX_HIGHLIGHT_BYTES, SharedProbe};
 use muxus_ui::syntax::MonacoColors;
 use muxus_ui::widgets::progress::CircularProgress;
 
 /// Where the files live (`sourceKind`, with the SFTP connection).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum EditorSource {
     /// The local machine (`/api/local-files`).
     Local,
@@ -85,8 +95,14 @@ pub type ProblemsInFront = ((usize, usize), Option<(usize, usize)>);
 pub enum RemoteEditorEvent {
     /// Bring this file to the front (`onActivate`).
     Activate(String),
+    /// Keep the file that is only being looked at: it was changed, or its tab double-clicked
+    /// (`onKeep`).
+    Keep(String),
     /// The file was closed (`onClose`); the tab drops it from its list.
     Close(String),
+    /// Open another file beside the ones that are open (`openEditor(tabId, path)`), as a
+    /// comparison does for the file it compares.
+    Open(String),
     /// Show the session's terminal (`onShowTerminal`).
     ShowTerminal,
 }
@@ -100,6 +116,11 @@ pub struct RemoteEditorOptions {
     pub source: EditorSource,
     pub paths: Vec<String>,
     pub active_path: Option<String>,
+    /// Where the cursor goes in the file in front once it is loaded (`position`).
+    pub position: Option<EditorPosition>,
+    /// The file that is only being looked at: its tab goes to the next file opened that way
+    /// (`previewPath`).
+    pub preview_path: Option<String>,
     /// The workspace is in front of the focused pane, so it takes focus.
     pub active: bool,
     pub terminal_shown: bool,
@@ -107,6 +128,9 @@ pub struct RemoteEditorOptions {
     pub terminal_entry: bool,
     /// The chord that toggles between terminal and editor, for the tooltip.
     pub terminal_chord: Option<String>,
+    /// What the strip calls the entry that leads it, where that is not a terminal
+    /// (`paneLabel`: a tool tab's title).
+    pub pane_label: Option<String>,
 }
 
 impl RemoteEditorOptions {
@@ -116,10 +140,13 @@ impl RemoteEditorOptions {
             source,
             paths: Vec::new(),
             active_path: None,
+            position: None,
+            preview_path: None,
             active: false,
             terminal_shown: false,
             terminal_entry: false,
             terminal_chord: None,
+            pane_label: None,
         }
     }
 }
@@ -140,8 +167,8 @@ struct Document {
     hard_tabs: bool,
     crlf: bool,
     wrap: bool,
-    /// The theme mode and grammar the editor was last styled for.
-    styled: Option<(bool, &'static str)>,
+    /// The window theme and grammar the editor was last styled for.
+    styled: Option<(muxus_ui::theme::ThemeId, &'static str)>,
     /// Links, highlights and problems (Monaco's language features).
     features: DocumentFeatures,
     /// The minimap's hover, drag and drawn lines, and its width as the last frame laid it out.
@@ -149,6 +176,8 @@ struct Document {
     minimap_room: Rc<Cell<f32>>,
     /// A later look at a large text after typing pauses.
     analysis: Option<Task<()>>,
+    /// The file as its language server knows it, while it is a Nokia SR config.
+    sr: Option<Rc<crate::features::sr_language::providers::SrDocument>>,
     _events: Subscription,
 }
 
@@ -181,6 +210,8 @@ struct GotoLine {
     _events: Subscription,
 }
 
+mod sr;
+
 /// The paddings the editor is given (Monaco's 12px above and below, the gutter's start).
 const EDITOR_PADDING_TOP: f32 = 11.;
 const EDITOR_PADDING_BOTTOM: f32 = 12.;
@@ -188,17 +219,27 @@ const EDITOR_PADDING_LEFT: f32 = 34.;
 /// Larger texts are looked at again only after typing pauses this long.
 const ANALYSIS_DELAY: Duration = Duration::from_millis(300);
 const ANALYSIS_IMMEDIATE_BYTES: usize = 256 * 1024;
+/// Frames the place a link named waits for the editor to be drawn before centering it is
+/// given up.
+const REVEAL_FRAMES: u8 = 3;
 
 /// What the registry asks, answered from the workspace.
 struct Handle {
-    dirty: std::cell::Cell<bool>,
+    /// The edited files, in the strip's order, as of the last change.
+    unsaved: RefCell<Vec<UnsavedFile>>,
     file_in_front: std::cell::Cell<bool>,
     close: async_channel::Sender<()>,
+    /// Resolves once the workspace's own questions are answered.
+    answered: Box<dyn Fn() -> Answer<()>>,
 }
 
 impl RemoteEditorHandle for Handle {
-    fn has_dirty(&self) -> bool {
-        self.dirty.get()
+    fn unsaved(&self) -> Vec<UnsavedFile> {
+        self.unsaved.borrow().clone()
+    }
+
+    fn questions_answered(&self) -> Answer<()> {
+        (self.answered)()
     }
 
     fn close_active(&self) -> bool {
@@ -207,6 +248,72 @@ impl RemoteEditorHandle for Handle {
         }
         let _ = self.close.try_send(());
         true
+    }
+}
+
+/// The workspace's own questions, asked over the editor (`state/dialogs.ts` for one file).
+struct OwnQuestions {
+    workspace: WeakEntity<RemoteEditorWorkspace>,
+    cx: AsyncWindowContext,
+}
+
+impl Questions for OwnQuestions {
+    fn choose_unsaved_file(&self, name: &str) -> Answer<Option<UnsavedFileChoice>> {
+        let asked = self
+            .workspace
+            .update_in(&mut self.cx.clone(), |workspace, window, cx| {
+                workspace.dialogs.choose_unsaved_file(name, window, cx)
+            });
+        match asked {
+            Ok(answer) => Box::pin(answer),
+            Err(_) => Box::pin(async { None }),
+        }
+    }
+
+    fn confirm(&self, options: ConfirmOptions) -> Answer<bool> {
+        let asked = self
+            .workspace
+            .update_in(&mut self.cx.clone(), |workspace, window, cx| {
+                workspace.dialogs.confirm(options, window, cx)
+            });
+        match asked {
+            Ok(answer) => Box::pin(async move { answer.await.confirmed }),
+            Err(_) => Box::pin(async { false }),
+        }
+    }
+
+    fn answered(&self) -> Answer<()> {
+        match self.workspace.update(&mut self.cx.clone(), |workspace, _| {
+            workspace.dialogs.answered()
+        }) {
+            Ok(answered) => Box::pin(answered),
+            Err(_) => Box::pin(async {}),
+        }
+    }
+}
+
+/// Tells the desktop shell that the tab has no unsaved file left once its editor is gone.
+struct UnsavedNote {
+    tab_id: String,
+    window: WindowKey,
+}
+
+impl Drop for UnsavedNote {
+    fn drop(&mut self) {
+        note_unsaved_files(&self.tab_id, Some(self.window), false);
+    }
+}
+
+/// A tab that is not a file's text, open.
+struct OpenForeign {
+    kind: Rc<dyn ForeignTabKind>,
+    tab: ForeignTab,
+}
+
+fn folder_of(path: &str) -> String {
+    match path.rfind('/') {
+        Some(0) | None => "/".into(),
+        Some(end) => path[..end].to_string(),
     }
 }
 
@@ -226,9 +333,27 @@ pub struct RemoteEditorWorkspace {
     dialogs: DialogQueue,
     handle: Rc<Handle>,
     _registration: RemoteEditorRegistration,
+    _unsaved_note: UnsavedNote,
+    this: WeakEntity<Self>,
+    async_cx: AsyncWindowContext,
+    window_key: WindowKey,
+    /// The tabs that are not text, by their strip entry.
+    foreign: HashMap<String, OpenForeign>,
+    /// Files that would be shown as themselves, opened as text all the same (`asText`).
+    as_text: HashSet<String>,
+    /// Waiting for a save that is on its way to end.
+    save_waits: Vec<async_channel::Sender<()>>,
+    /// The place a link named, until the file it is in is loaded and in front.
+    reveal: Option<(String, EditorPosition)>,
+    /// The line of that place, until the editor was drawn and has a height to center it in:
+    /// the file, the line from 0 and the frames waited so far.
+    center: Option<(String, usize, u8)>,
     /// `Ctrl/Cmd+K` was pressed; the next key may finish the chord.
     chord_started: Option<Instant>,
     status_menu: Option<(StatusMenu, Point<Pixels>)>,
+    /// The Nokia SR item of the status bar: its menus, Go to path and the SR Tree.
+    sr_ui: sr::SrUi,
+    _sr_events: Subscription,
     select_widths: Option<SelectWidths>,
     focus: FocusHandle,
     loads: HashMap<String, Task<()>>,
@@ -249,7 +374,7 @@ impl Focusable for RemoteEditorWorkspace {
 const QUEUE: QueueOf<RemoteEditorWorkspace> = |workspace| &mut workspace.dialogs;
 
 /// `editorFileUrl`'s two sources.
-async fn read_file(
+pub(super) async fn read_file(
     backend: &muxus_session::Backend,
     source: &EditorSource,
     path: &str,
@@ -288,15 +413,109 @@ fn is_conflict(error: &ApiError) -> bool {
         )
 }
 
+/// Once no save of the file is on its way, write what it has left to save (`settledDirty`,
+/// `saveBeforeClosing`). False when that did not work or more was typed meanwhile: the file
+/// is then in front.
+async fn save_to_close(
+    workspace: WeakEntity<RemoteEditorWorkspace>,
+    mut cx: AsyncWindowContext,
+    path: String,
+) -> bool {
+    loop {
+        let saving = workspace.update(&mut cx, |workspace, _| {
+            workspace
+                .documents
+                .get(&path)
+                .is_some_and(|doc| doc.saving)
+                .then(|| {
+                    let (done, wait) = async_channel::bounded(1);
+                    workspace.save_waits.push(done);
+                    wait
+                })
+        });
+        match saving {
+            Ok(Some(wait)) => {
+                let _ = wait.recv().await;
+            }
+            Ok(None) => break,
+            Err(_) => return false,
+        }
+    }
+    let dirty = workspace
+        .read_with(&cx, |workspace, _| {
+            workspace.documents.get(&path).is_some_and(|doc| doc.dirty)
+        })
+        .unwrap_or(false);
+    if !dirty {
+        return true;
+    }
+    let text = {
+        let (workspace, cx, path) = (workspace.clone(), cx.clone(), path.clone());
+        move || {
+            workspace
+                .read_with(&cx, |workspace, cx| {
+                    workspace
+                        .documents
+                        .get(&path)
+                        .map(|doc| doc.editor.read(cx).value().to_string())
+                })
+                .ok()
+                .flatten()
+        }
+    };
+    let save = {
+        let (workspace, mut cx, path) = (workspace.clone(), cx.clone(), path.clone());
+        move || -> Answer<bool> {
+            let saving = workspace
+                .update(&mut cx, |workspace, cx| {
+                    workspace.save(path, false, true, cx)
+                })
+                .ok()
+                .flatten();
+            Box::pin(async move {
+                match saving {
+                    Some(saving) => saving.await,
+                    None => false,
+                }
+            })
+        }
+    };
+    let saved = save_before_closing(text, save).await;
+    if !saved {
+        let _ = workspace.update_in(&mut cx, |workspace, window, cx| {
+            if workspace.options.paths.contains(&path) {
+                workspace.activate(path, window, cx);
+            }
+        });
+    }
+    saved
+}
+
 impl RemoteEditorWorkspace {
     pub fn new(options: RemoteEditorOptions, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let (close_tx, close_rx) = async_channel::unbounded::<()>();
+        let this = cx.weak_entity();
+        let async_cx = window.to_async(cx);
+        let window_key = window.window_handle().window_id().as_u64();
+        let own_questions = (this.clone(), async_cx.clone());
         let handle = Rc::new(Handle {
-            dirty: std::cell::Cell::new(false),
+            unsaved: RefCell::new(Vec::new()),
             file_in_front: std::cell::Cell::new(false),
             close: close_tx,
+            answered: Box::new(move || {
+                OwnQuestions {
+                    workspace: own_questions.0.clone(),
+                    cx: own_questions.1.clone(),
+                }
+                .answered()
+            }),
         });
-        let registration = register_remote_editor(&options.tab_id, handle.clone());
+        let registration =
+            register_remote_editor_in(Some(window_key), &options.tab_id, handle.clone());
+        let reveal = options
+            .position
+            .zip(options.active_path.clone())
+            .map(|(position, path)| (path, position));
         let closer = cx.spawn_in(window, async move |this, cx| {
             while close_rx.recv().await.is_ok() {
                 let _ = this.update_in(cx, |this, window, cx| {
@@ -308,6 +527,22 @@ impl RemoteEditorWorkspace {
                 });
             }
         });
+        let unsaved_note = UnsavedNote {
+            tab_id: options.tab_id.clone(),
+            window: window_key,
+        };
+        let sr_store = crate::features::sr_language::connection::SrLanguageStore::global(cx);
+        let sr_events = cx.subscribe(&sr_store, |this, _, event, cx| this.sr_event(event, cx));
+        if let Some(prefs) = crate::features::settings::SettingsPrefs::global(cx) {
+            cx.observe(&prefs, |this, _, cx| this.sr_setting_changed(cx))
+                .detach();
+        }
+        cx.on_release(|this, cx| {
+            for document in this.documents.values() {
+                Self::forget_sr(document, cx);
+            }
+        })
+        .detach();
         let mut workspace = Self {
             options,
             documents: HashMap::new(),
@@ -315,8 +550,19 @@ impl RemoteEditorWorkspace {
             dialogs: DialogQueue::new(),
             handle,
             _registration: registration,
+            _unsaved_note: unsaved_note,
+            this,
+            async_cx,
+            window_key,
+            foreign: HashMap::new(),
+            as_text: HashSet::new(),
+            save_waits: Vec::new(),
+            reveal,
+            center: None,
             chord_started: None,
             status_menu: None,
+            sr_ui: sr::SrUi::default(),
+            _sr_events: sr_events,
             select_widths: None,
             focus: cx.focus_handle(),
             loads: HashMap::new(),
@@ -338,10 +584,60 @@ impl RemoteEditorWorkspace {
     ) {
         self.options.paths = paths;
         self.options.active_path = active_path;
-        // Files no longer listed are gone (closed elsewhere).
-        let open: std::collections::HashSet<&String> = self.options.paths.iter().collect();
+        // A file whose tab another one took over is let go like one that was closed.
+        let open: HashSet<&String> = self.options.paths.iter().collect();
         self.documents.retain(|path, _| open.contains(path));
+        self.foreign.retain(|path, _| open.contains(path));
+        self.as_text.retain(|path| open.contains(path));
+        self.language_overrides
+            .retain(|path, _| open.contains(path));
+        self.loads.retain(|path, _| open.contains(path));
+        if self
+            .options
+            .preview_path
+            .as_ref()
+            .is_some_and(|path| !open.contains(path))
+        {
+            self.options.preview_path = None;
+        }
+        if self
+            .reveal
+            .as_ref()
+            .is_some_and(|(path, _)| !open.contains(path))
+        {
+            self.reveal = None;
+        }
         self.sync(window, cx);
+        cx.notify();
+    }
+
+    /// The file that is only being looked at (`previewPath`).
+    pub fn set_preview_path(&mut self, path: Option<String>, cx: &mut Context<Self>) {
+        if self.options.preview_path != path {
+            self.options.preview_path = path;
+            // One with changes is kept all the same.
+            self.unsaved_changed(cx);
+            cx.notify();
+        }
+    }
+
+    pub fn preview_path(&self) -> Option<&str> {
+        self.options.preview_path.as_deref()
+    }
+
+    /// What the strip calls the entry that leads it (`paneLabel`).
+    pub fn set_pane_label(&mut self, label: Option<String>, cx: &mut Context<Self>) {
+        if self.options.pane_label != label {
+            self.options.pane_label = label;
+            cx.notify();
+        }
+    }
+
+    /// A link named a place in `path` (`position`): the cursor goes there, in the middle of
+    /// the view, once the file is loaded and in front. Once per call, as the client jumps once
+    /// per link; bringing another file or the terminal to the front forgets it.
+    pub fn reveal(&mut self, path: &str, position: EditorPosition, cx: &mut Context<Self>) {
+        self.reveal = Some((path.to_string(), position));
         cx.notify();
     }
 
@@ -366,6 +662,8 @@ impl RemoteEditorWorkspace {
                 .editor
                 .update(cx, |state, cx| state.set_readonly(readonly, cx));
         }
+        // Whether the edited files can be written changed with it.
+        self.unsaved_changed(cx);
         cx.notify();
     }
 
@@ -394,6 +692,27 @@ impl RemoteEditorWorkspace {
         Some(document.editor.read(cx).cursor())
     }
 
+    /// The text of the file in front.
+    pub fn front_text(&self, cx: &App) -> Option<String> {
+        let document = self.documents.get(self.options.active_path.as_ref()?)?;
+        Some(document.editor.read(cx).value().to_string())
+    }
+
+    /// The title of the question the workspace asks over the editor.
+    pub fn question(&self) -> Option<&str> {
+        self.dialogs.title()
+    }
+
+    /// Answer the question about an edited file that is about to close, as its buttons do.
+    pub fn answer_unsaved_file(
+        &mut self,
+        choice: Option<UnsavedFileChoice>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.dialogs.answer_unsaved_file(choice, window, cx);
+    }
+
     /// Whether any open file has unsaved changes.
     pub fn has_dirty(&self) -> bool {
         self.documents.values().any(|document| document.dirty)
@@ -415,14 +734,18 @@ impl RemoteEditorWorkspace {
         // Typing rewrites the document; only whether the active file has been
         // opened at all decides whether it still needs loading.
         if let Some(path) = self.options.active_path.clone()
-            && !self.documents.contains_key(&path)
+            && !self.foreign.contains_key(&path)
         {
-            self.load(path, window, cx);
+            if let Some(kind) = self.foreign_kind(&path, cx) {
+                self.open_foreign(path, kind, None, window, cx);
+            } else if !self.documents.contains_key(&path) {
+                self.load(path, window, cx);
+            }
         }
         self.handle
             .file_in_front
             .set(self.options.active_path.is_some() && !self.options.terminal_shown);
-        self.handle.dirty.set(self.has_dirty());
+        self.unsaved_changed(cx);
         // The file takes the keyboard when it comes to the front (activated, revealed, done
         // loading), once: the shell syncs on every render, and taking it back each time
         // sent everything typed anywhere else in the window (the file browser's path, the
@@ -432,16 +755,222 @@ impl RemoteEditorWorkspace {
             self.focused_for = None;
         } else if let Some(path) = self.options.active_path.clone()
             && self.focused_for.as_deref() != Some(path.as_str())
-            && let Some(document) = self.documents.get(&path)
-            && !document.loading
             && !self.dialogs.is_open()
         {
-            let focus = document.editor.read(cx).focus_handle(cx);
-            if !focus.is_focused(window) {
-                window.focus(&focus, cx);
+            let focus = match self.foreign.get(&path) {
+                // A view that takes no keys leaves them to the strip and its chords.
+                Some(open) => Some(Some(
+                    open.tab.focus.clone().unwrap_or_else(|| self.focus.clone()),
+                )),
+                None => self
+                    .documents
+                    .get(&path)
+                    .filter(|document| !document.loading)
+                    .map(|document| Some(document.editor.read(cx).focus_handle(cx))),
+            };
+            if let Some(focus) = focus {
+                if let Some(focus) = focus
+                    && !focus.is_focused(window)
+                {
+                    window.focus(&focus, cx);
+                }
+                self.focused_for = Some(path);
             }
-            self.focused_for = Some(path);
         }
+        self.apply_reveal(window, cx);
+    }
+
+    /// The kind of tab `path` is shown as instead of as text.
+    fn foreign_kind(&self, path: &str, cx: &App) -> Option<Rc<dyn ForeignTabKind>> {
+        if self.as_text.contains(path) {
+            return None;
+        }
+        kind_for(path, &self.options.source, cx)
+    }
+
+    fn open_foreign(
+        &mut self,
+        path: String,
+        kind: Rc<dyn ForeignTabKind>,
+        refused: Option<ApiError>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let request = ForeignTabRequest {
+            tab_id: self.options.tab_id.clone(),
+            path: path.clone(),
+            source: self.options.source.clone(),
+            refused,
+            host: ForeignTabHost {
+                workspace: self.this.clone(),
+                path: path.clone(),
+            },
+        };
+        let tab = kind.open(request, window, cx);
+        self.foreign.insert(path, OpenForeign { kind, tab });
+    }
+
+    /// `setShownAsText`: a file that would be shown as itself, opened as text all the same,
+    /// or shown as itself again.
+    pub(super) fn set_shown_as_text(
+        &mut self,
+        path: &str,
+        text: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let changed = if text {
+            self.as_text.insert(path.to_string())
+        } else {
+            self.as_text.remove(path)
+        };
+        if !changed {
+            return;
+        }
+        if text {
+            self.foreign.remove(path);
+        }
+        self.focused_for = None;
+        self.sync(window, cx);
+        cx.notify();
+    }
+
+    /// Open a tab that is not text anew.
+    pub(super) fn reopen_foreign(
+        &mut self,
+        path: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.foreign.remove(path).is_none() {
+            return;
+        }
+        self.focused_for = None;
+        if self.documents.contains_key(path) && self.foreign_kind(path, cx).is_none() {
+            // It stood in for a file the editor turned down: the text is asked for again.
+            self.load(path.to_string(), window, cx);
+        }
+        self.sync(window, cx);
+        cx.notify();
+    }
+
+    /// `openEditor(tabId, path)` from one of the tabs: the tab around the editor opens it.
+    pub(super) fn open_beside(&mut self, path: &str, cx: &mut Context<Self>) {
+        cx.emit(RemoteEditorEvent::Open(path.to_string()));
+    }
+
+    /// Keep the file that is only being looked at (`onKeep`).
+    pub fn keep(&mut self, path: &str, cx: &mut Context<Self>) {
+        if self.options.preview_path.as_deref() == Some(path) {
+            self.options.preview_path = None;
+            cx.emit(RemoteEditorEvent::Keep(path.to_string()));
+            cx.notify();
+        }
+    }
+
+    /// The edited files changed, or whether they can be written: the registry's answers and
+    /// the desktop shell's note follow.
+    fn unsaved_changed(&mut self, cx: &mut Context<Self>) {
+        let unsaved: Vec<UnsavedFile> = self
+            .dirty_paths()
+            .iter()
+            .map(|path| self.unsaved_file(path))
+            .collect();
+        note_unsaved_files(
+            &self.options.tab_id,
+            Some(self.window_key),
+            !unsaved.is_empty(),
+        );
+        *self.handle.unsaved.borrow_mut() = unsaved;
+        // A file with changes is no longer one that was only looked at.
+        if let Some(preview) = self.options.preview_path.clone()
+            && self.documents.get(&preview).is_some_and(|doc| doc.dirty)
+        {
+            self.keep(&preview, cx);
+        }
+    }
+
+    /// An edited file as the questions about closing it name it, with the way to save it
+    /// where it can be written now.
+    fn unsaved_file(&self, path: &str) -> UnsavedFile {
+        let writable = self.options.source.available()
+            && self.documents.get(path).is_some_and(Document::savable);
+        UnsavedFile {
+            name: base_name(path),
+            folder: folder_of(path),
+            save: writable.then(|| self.saver(path)),
+        }
+    }
+
+    /// Writes `path` for a question about closing it. The question stays open for a while;
+    /// what is saved is the file as it is by then.
+    fn saver(&self, path: &str) -> SaveFile {
+        let (workspace, cx, path) = (self.this.clone(), self.async_cx.clone(), path.to_string());
+        Rc::new(move || Box::pin(save_to_close(workspace.clone(), cx.clone(), path.clone())))
+    }
+
+    /// Jump once per link, after the file is loaded and in front (`setPosition`).
+    fn apply_reveal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((path, position)) = self.reveal.clone() else {
+            return;
+        };
+        if self.options.terminal_shown
+            || self.options.active_path.as_deref() != Some(path.as_str())
+            || self.foreign.contains_key(&path)
+        {
+            return;
+        }
+        let Some(document) = self.documents.get(&path).filter(|doc| doc.savable()) else {
+            return;
+        };
+        self.reveal = None;
+        let editor = document.editor.clone();
+        // `model.validatePosition`: a line of the file, a column of the line.
+        let lines = editor.read(cx).text().lines_len().max(1);
+        let line = (position.line_number.max(1) as usize).min(lines) - 1;
+        let target = Position::new(line as u32, position.column.max(1) - 1);
+        editor.update(cx, |state, cx| {
+            state.set_cursor_position(target, window, cx)
+        });
+        self.center = Some((path, line, 0));
+        self.apply_center(window, cx);
+        cx.notify();
+    }
+
+    /// `revealPositionInCenter`, once the editor was drawn with the file: a file that arrived
+    /// in this frame has no height to center in yet.
+    fn apply_center(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((path, line, frames)) = self.center.clone() else {
+            return;
+        };
+        let shown = !self.options.terminal_shown
+            && self.options.active_path.as_deref() == Some(path.as_str());
+        let Some(document) = self.documents.get(&path).filter(|_| shown) else {
+            self.center = None;
+            return;
+        };
+        let editor = document.editor.clone();
+        let (line_height, viewport, scroll_x) = {
+            let state = editor.read(cx);
+            (
+                state.line_height().unwrap_or(px(18.)),
+                state.input_bounds().size.height,
+                state.scroll_offset().x,
+            )
+        };
+        if viewport <= px(0.) {
+            self.center = (frames < REVEAL_FRAMES).then(|| {
+                cx.on_next_frame(window, |_, _, cx| cx.notify());
+                (path, line, frames + 1)
+            });
+            return;
+        }
+        self.center = None;
+        let top = px(EDITOR_PADDING_TOP) + line_height * line as f32;
+        let y = ((viewport - line_height) / 2. - top).min(px(0.));
+        editor.update(cx, |state, cx| {
+            state.set_scroll_offset(muxus_ui::gpui_kit::point(scroll_x, y), cx)
+        });
     }
 
     fn new_editor(
@@ -475,23 +1004,24 @@ impl RemoteEditorWorkspace {
             state
         });
         let watched = path.to_string();
-        let events = cx.subscribe_in(&editor, window, move |this, editor, event, _, cx| {
+        let events = cx.subscribe_in(&editor, window, move |this, editor, event, window, cx| {
             if let InputEvent::Change = event
                 && let Some(document) = this.documents.get_mut(&watched)
             {
                 let text = editor.read(cx).value();
                 document.dirty = text.as_ref() != document.saved_content;
                 document.conflict = false;
-                this.handle.dirty.set(this.has_dirty());
+                this.unsaved_changed(cx);
                 this.text_changed(&watched, cx);
+                this.sr_text_changed(&watched, window, cx);
                 cx.notify();
             }
         });
         let observed = path.to_string();
         cx.observe(&editor, move |this, editor, cx| {
-            let dark = cx.theme().mode.is_dark();
+            let app = cx.theme().app;
             if let Some(document) = this.documents.get_mut(&observed) {
-                document.features.cursor_moved(&editor, dark, cx);
+                document.features.cursor_moved(&editor, app, cx);
             }
             cx.notify();
         })
@@ -505,7 +1035,7 @@ impl RemoteEditorWorkspace {
     /// not on every render (that, and detecting the language on the whole text each time,
     /// made typing lag and fast keystrokes go missing).
     fn style_editor(&mut self, path: &str, editor: &Entity<EditorState>, cx: &mut App) {
-        let dark = cx.theme().mode.is_dark();
+        let app = cx.theme().app;
         let grammar = {
             // Only the first line (a shebang) says anything the path does not.
             let first_line = {
@@ -518,14 +1048,24 @@ impl RemoteEditorWorkspace {
         let Some(document) = self.documents.get_mut(path) else {
             return;
         };
-        if document.styled == Some((dark, grammar)) {
+        if document.styled == Some((app.id, grammar)) {
             return;
         }
-        document.styled = Some((dark, grammar));
-        let base = muxus_ui::syntax::code_editor_style(dark, grammar);
-        let colors = MonacoColors::new(dark);
+        document.styled = Some((app.id, grammar));
+        // The Nokia grammars name their tokens as Monarch does, like General Text.
+        let tokens = if is_sr_language(grammar) {
+            muxus_ui::syntax::MONARCH_GENERAL_TEXT
+        } else {
+            grammar
+        };
+        // Monaco's own colors in Light and Dark, the window theme's in the others
+        // (`defineTheme` in `editor/monaco-setup.ts`).
+        let base = muxus_ui::syntax::code_editor_style_for(app, tokens);
+        let colors = MonacoColors::for_theme(app);
         let style = InputEditorStyle {
-            fold_icon_renderer: Some(crate::util::code_editor::mouseover_fold_icons(dark)),
+            fold_icon_renderer: Some(crate::util::code_editor::mouseover_fold_icons_in(
+                colors.line_number,
+            )),
             // Monaco's squiggles.
             diagnostics: DiagnosticColors {
                 error: colors.error,
@@ -582,6 +1122,7 @@ impl RemoteEditorWorkspace {
                     minimap: SharedMinimap::default(),
                     minimap_room: Rc::new(Cell::new(0.)),
                     analysis: None,
+                    sr: None,
                     _events: events,
                 },
             );
@@ -597,26 +1138,43 @@ impl RemoteEditorWorkspace {
             cx.notify();
             return;
         }
-        let backend = services(cx).backend;
         let task_path = path.clone();
+        // The read the file browser started when the button went down, where there is one.
+        let read = read_editor_file(&source, &path, cx);
         let task = cx.spawn_in(window, async move |this, cx| {
-            let result = read_file(&backend, &source, &task_path).await;
+            let result = read.await;
             let _ = this.update_in(cx, |this, window, cx| {
                 this.loads.remove(&task_path);
                 let Some(document) = this.documents.get_mut(&task_path) else {
                     return;
                 };
                 document.loading = false;
+                let mut refused = None;
                 match result {
                     Ok(file) => {
                         document.saved_content = file.content.clone();
                         document.mtime_ms = file.mtime_ms;
-                        document.loaded = true;
                         document.dirty = false;
+                        // What the file is indented with is guessed once, when it is first
+                        // read (Monaco's `detectIndentation` of a new model).
+                        let guessed = (!document.loaded)
+                            .then(|| super::indentation::guess_indentation(&file.content, 2, true));
+                        document.loaded = true;
                         document.crlf = file.content.contains("\r\n");
                         let editor = document.editor.clone();
                         let content = file.content;
-                        editor.update(cx, |state, cx| state.set_value(content.clone(), window, cx));
+                        if let Some((insert_spaces, tab_size)) = guessed {
+                            document.tab_size = tab_size;
+                            document.hard_tabs = !insert_spaces;
+                        }
+                        let tab = TabSize {
+                            tab_size: document.tab_size,
+                            hard_tabs: document.hard_tabs,
+                        };
+                        editor.update(cx, |state, cx| {
+                            state.set_value(content.clone(), window, cx);
+                            state.set_tab_size(tab, cx);
+                        });
                         // The language follows the contents (a shebang) once they are here.
                         let language = this.language(&task_path, &content);
                         let grammar = if content.len() > MAX_HIGHLIGHT_BYTES {
@@ -630,9 +1188,18 @@ impl RemoteEditorWorkspace {
                         }
                         this.text_changed(&task_path, cx);
                     }
-                    Err(error) => document.error = Some(error.message),
+                    Err(error) => {
+                        document.error = Some(error.message.clone());
+                        refused = Some(error);
+                    }
                 }
-                this.handle.dirty.set(this.has_dirty());
+                // What the editor turns down for what it is goes to whoever offers it to
+                // other programs (`FileFallback`).
+                if let Some(error) = refused
+                    && let Some(kind) = kind_for_refused(&task_path, &error, cx)
+                {
+                    this.open_foreign(task_path.clone(), kind, Some(error), window, cx);
+                }
                 this.sync(window, cx);
                 cx.notify();
             });
@@ -680,6 +1247,8 @@ impl RemoteEditorWorkspace {
         Some(cx.spawn(async move |this, cx| {
             let result = save_file(&backend, &source, &path, request).await;
             this.update(cx, |this, cx| {
+                // Whoever waited for this save goes on once it is known how it ended.
+                let waiting = std::mem::take(&mut this.save_waits);
                 let saved = {
                     let Some(document) = this.documents.get_mut(&path) else {
                         return false;
@@ -708,7 +1277,10 @@ impl RemoteEditorWorkspace {
                         }
                     }
                 };
-                this.handle.dirty.set(this.has_dirty());
+                this.unsaved_changed(cx);
+                for wait in waiting {
+                    let _ = wait.try_send(());
+                }
                 cx.notify();
                 saved
             })
@@ -760,28 +1332,21 @@ impl RemoteEditorWorkspace {
         .detach();
     }
 
-    /// `close`: asks first when the file has unsaved changes.
+    /// `close`: an edited file offers to save it first, and stays when that is turned down,
+    /// does not work, or more was typed while it was written.
     pub fn close(&mut self, path: String, window: &mut Window, cx: &mut Context<Self>) {
         let dirty = self.documents.get(&path).is_some_and(|doc| doc.dirty);
         if !dirty {
             self.drop_file(path, window, cx);
             return;
         }
-        let answer = self.dialogs.confirm(
-            ConfirmOptions {
-                title: format!("Discard changes to {}?", base_name(&path)),
-                description: Some(
-                    "This file has unsaved changes. Closing it now loses those edits.".into(),
-                ),
-                confirm_label: "Discard changes".into(),
-                destructive: true,
-                ..ConfirmOptions::default()
-            },
-            window,
-            cx,
-        );
+        let file = self.unsaved_file(&path);
+        let questions = OwnQuestions {
+            workspace: self.this.clone(),
+            cx: self.async_cx.clone(),
+        };
         cx.spawn_in(window, async move |this, cx| {
-            if answer.await.confirmed {
+            if confirm_unsaved_file(&file, &questions).await {
                 let _ = this.update_in(cx, |this, window, cx| this.drop_file(path, window, cx));
             }
         })
@@ -789,19 +1354,26 @@ impl RemoteEditorWorkspace {
     }
 
     fn drop_file(&mut self, path: String, window: &mut Window, cx: &mut Context<Self>) {
-        self.documents.remove(&path);
+        if let Some(document) = self.documents.remove(&path) {
+            Self::forget_sr(&document, cx);
+        }
         self.language_overrides.remove(&path);
         self.loads.remove(&path);
+        self.foreign.remove(&path);
+        self.as_text.remove(&path);
         // As the tab store does: the neighbour takes its place.
-        if let Some(index) = self.options.paths.iter().position(|p| *p == path) {
-            self.options.paths.remove(index);
-            if self.options.active_path.as_deref() == Some(path.as_str()) {
-                self.options.active_path = self
-                    .options
-                    .paths
-                    .get(index.min(self.options.paths.len().saturating_sub(1)))
-                    .cloned();
-            }
+        let mut tabs = EditorTabs {
+            paths: std::mem::take(&mut self.options.paths),
+            active: self.options.active_path.take(),
+            preview: self.options.preview_path.take(),
+        };
+        let was_active = tabs.active.as_deref() == Some(path.as_str());
+        tabs.close(&path);
+        self.options.paths = tabs.paths;
+        self.options.active_path = tabs.active;
+        self.options.preview_path = tabs.preview;
+        if was_active {
+            self.reveal = None;
         }
         self.sync(window, cx);
         cx.emit(RemoteEditorEvent::Close(path));
@@ -811,6 +1383,7 @@ impl RemoteEditorWorkspace {
     fn activate(&mut self, path: String, window: &mut Window, cx: &mut Context<Self>) {
         self.options.active_path = Some(path.clone());
         self.options.terminal_shown = false;
+        self.reveal = None;
         self.sync(window, cx);
         cx.emit(RemoteEditorEvent::Activate(path));
         cx.notify();
@@ -818,6 +1391,7 @@ impl RemoteEditorWorkspace {
 
     fn show_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.options.terminal_shown = true;
+        self.reveal = None;
         self.sync(window, cx);
         cx.emit(RemoteEditorEvent::ShowTerminal);
         cx.notify();
@@ -888,6 +1462,32 @@ impl RemoteEditorWorkspace {
         let modifiers = keystroke.modifiers;
         let primary = modifiers.platform || modifiers.control;
         let key = keystroke.key.as_str();
+        if self
+            .options
+            .active_path
+            .as_ref()
+            .is_some_and(|path| self.foreign.contains_key(path))
+        {
+            // A tab that is not text has the strip's chords only.
+            match (primary, modifiers.shift, modifiers.alt, key) {
+                (true, false, false, "w") => {
+                    cx.stop_propagation();
+                    if let Some(path) = self.options.active_path.clone() {
+                        self.close(path, window, cx);
+                    }
+                }
+                (true, false, false, "pagedown") => {
+                    cx.stop_propagation();
+                    self.activate_relative(1, window, cx);
+                }
+                (true, false, false, "pageup") => {
+                    cx.stop_propagation();
+                    self.activate_relative(-1, window, cx);
+                }
+                _ => {}
+            }
+            return;
+        }
         if let Some(started) = self.chord_started.take()
             && started.elapsed() < Duration::from_secs(5)
             && key == "s"
@@ -1128,16 +1728,17 @@ impl RemoteEditorWorkspace {
     }
 
     fn analyze(&mut self, path: &str, cx: &mut Context<Self>) {
-        let dark = cx.theme().mode.is_dark();
+        let app = cx.theme().app;
         let Some(document) = self.documents.get(path) else {
             return;
         };
         let first_line = document.editor.read(cx).text().slice_line(0).to_string();
         let language = self.language(path, &first_line);
+        self.sync_sr(path, &language, cx);
         if let Some(document) = self.documents.get_mut(path) {
             document.analysis = None;
             let editor = document.editor.clone();
-            document.features.text_changed(&editor, &language, dark, cx);
+            document.features.text_changed(&editor, &language, app, cx);
         }
     }
 
@@ -1156,6 +1757,12 @@ impl RemoteEditorWorkspace {
         if document.loading {
             return;
         }
+        if self.sr_format(window, cx) {
+            return;
+        }
+        let Some(document) = self.documents.get(&path) else {
+            return;
+        };
         let text = document.editor.read(cx).value().to_string();
         let first_line = text.lines().next().unwrap_or("");
         let language = self.language(&path, first_line);
@@ -1252,7 +1859,7 @@ impl RemoteEditorWorkspace {
     fn render_problem_widget(
         &self,
         frame: EditorFrame,
-        dark: bool,
+        app: &'static muxus_ui::theme::AppTheme,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
@@ -1297,7 +1904,7 @@ impl RemoteEditorWorkspace {
             widget,
             base_name(path).to_string().into(),
             place,
-            dark,
+            app,
             actions,
         ))
     }
@@ -1420,7 +2027,7 @@ impl RemoteEditorWorkspace {
 
     fn render_goto_line(&self, theme: &Theme) -> Option<AnyElement> {
         let goto = self.goto.as_ref()?;
-        let colors = MonacoColors::new(theme.mode.is_dark());
+        let colors = MonacoColors::for_theme(theme.app);
         let widget = div()
             .w(relative(0.62))
             .max_w(px(600.))
@@ -1517,6 +2124,23 @@ impl RemoteEditorWorkspace {
         tab
     }
 
+    /// What a strip entry is called and shows (`entryName`): a file's name, or what the kind
+    /// of tab it is says.
+    fn strip_label(&self, path: &str, cx: &App) -> ForeignTabLabel {
+        let kind = match self.foreign.get(path) {
+            Some(open) => Some(open.kind.clone()),
+            None => self.foreign_kind(path, cx),
+        };
+        kind.and_then(|kind| kind.label(path)).unwrap_or_else(|| {
+            let name = base_name(path);
+            ForeignTabLabel {
+                icon_name: name.clone(),
+                name,
+                tooltip: None,
+            }
+        })
+    }
+
     fn render_strip(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
         let p = theme.palette;
         let selected = if self.options.terminal_shown {
@@ -1534,17 +2158,28 @@ impl RemoteEditorWorkspace {
             .border_color(p.divider)
             .overflow_x_scroll();
         if self.options.terminal_entry {
+            let pane_label = self.options.pane_label.clone();
+            let name = pane_label.clone().unwrap_or_else(|| "Terminal".into());
+            // `withChord`.
             let title = match &self.options.terminal_chord {
-                Some(chord) => format!("Terminal ({chord})"),
-                None => "Terminal".into(),
+                Some(chord) => format!("{name} · {chord}"),
+                None => name.clone(),
             };
             strip = strip.child(
                 self.strip_tab("editor-terminal".into(), self.options.terminal_shown, theme)
                     .tooltip(Tooltip::text(title))
                     .on_click(cx.listener(|this, _, window, cx| this.show_terminal(window, cx)))
-                    .child(icon("Terminal", 18., p.text.secondary))
+                    .child(icon(
+                        if pane_label.is_some() {
+                            "FolderOpenOutlined"
+                        } else {
+                            "Terminal"
+                        },
+                        18.,
+                        p.text.secondary,
+                    ))
                     .child(
-                        label("Terminal")
+                        label(name)
                             .size(12.5)
                             .line_height(12.5 * 1.43)
                             .color(p.text.primary)
@@ -1555,7 +2190,8 @@ impl RemoteEditorWorkspace {
         for (index, path) in self.options.paths.iter().enumerate() {
             let active = selected.as_deref() == Some(path.as_str());
             let dirty = self.documents.get(path).is_some_and(|doc| doc.dirty);
-            let name = base_name(path);
+            let entry = self.strip_label(path, cx);
+            let looked_at = self.options.preview_path.as_deref() == Some(path.as_str());
             let group: SharedString = format!("editor-tab-{index}").into();
             let activate_path = path.clone();
             let close_path = path.clone();
@@ -1607,9 +2243,15 @@ impl RemoteEditorWorkspace {
                     theme,
                 )
                 .group(group)
-                .tooltip(Tooltip::text(path.clone()))
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.activate(activate_path.clone(), window, cx)
+                .tooltip(Tooltip::text(
+                    entry.tooltip.clone().unwrap_or_else(|| path.clone()),
+                ))
+                .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                    this.activate(activate_path.clone(), window, cx);
+                    // `onDoubleClick`.
+                    if event.click_count() == 2 {
+                        this.keep(&activate_path, cx);
+                    }
                 }))
                 .on_mouse_down(
                     MouseButton::Middle,
@@ -1617,14 +2259,19 @@ impl RemoteEditorWorkspace {
                         this.close(middle_path.clone(), window, cx)
                     }),
                 )
-                .child(file_type_icon(&name, muxus_core::api::SftpEntryType::File))
-                .child(
-                    label(name)
+                .child(file_type_icon(
+                    &entry.icon_name,
+                    muxus_core::api::SftpEntryType::File,
+                ))
+                .child({
+                    let name = label(entry.name)
                         .size(12.5)
                         .line_height(12.5 * 1.43)
                         .color(p.text.primary)
-                        .grow(),
-                )
+                        .grow();
+                    // Slanted while it is only being looked at, as editors mark such a tab.
+                    if looked_at { name.italic() } else { name }
+                })
                 .child(close),
             );
         }
@@ -1690,6 +2337,18 @@ impl RemoteEditorWorkspace {
                     .disabled(loading && document.is_some_and(|doc| doc.loading))
                     .on_click(cx.listener(|this, _, window, cx| this.reload(window, cx))),
             );
+        if self.as_text.contains(path)
+            && kind_for(path, &self.options.source, cx).is_some_and(|kind| kind.also_text(path))
+        {
+            let shown = path.to_string();
+            header = header.child(
+                IconButton::new("editor-show-preview", "VisibilityOutlined")
+                    .tooltip("Show preview")
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.set_shown_as_text(&shown, false, window, cx)
+                    })),
+            );
+        }
         if !local {
             header = header.child(
                 IconButton::new("editor-download", "DownloadOutlined")
@@ -1871,20 +2530,10 @@ impl RemoteEditorWorkspace {
                 ),
             }
         });
-        let dark = theme.mode.is_dark();
-        let colors = MonacoColors::new(dark);
-        let (bg, fg) = (colors.footer_background, colors.footer_ink);
-        let (border, hover) = if dark {
-            (
-                muxus_ui::color::rgba8(255, 255, 255, 0.09),
-                muxus_ui::color::rgba8(255, 255, 255, 0.1),
-            )
-        } else {
-            (
-                muxus_ui::color::rgba8(0, 0, 0, 0.1),
-                muxus_ui::color::rgba8(0, 0, 0, 0.08),
-            )
-        };
+        // The bar is the window's: the sidebar's ground, the divider, the secondary ink.
+        let p = theme.palette;
+        let (bg, fg) = (p.sidebar, p.text.secondary);
+        let (border, hover) = (p.divider, p.action.hover);
         let readonly = !self.options.source.available();
         let status = self.status_text(cx);
         let text = |value: String| {
@@ -1905,7 +2554,8 @@ impl RemoteEditorWorkspace {
                 .rounded(px(3.))
                 .child(text(content))
         };
-        // A native select is as wide as its widest option (and the arrow's room).
+        // A native select is as wide as its widest option, its own paddings (5px and 17px),
+        // the 4px the engine keeps before the text and the 16px of its arrow.
         let select = |id: &'static str, content: String, widest: f32, max: f32| {
             div()
                 .id(id)
@@ -1914,8 +2564,8 @@ impl RemoteEditorWorkspace {
                 .flex_none()
                 .items_center()
                 .h(px(22.))
-                .w(px((widest + 22.).min(max)))
-                .pl(px(5.))
+                .w(px((widest + 42.).min(max)))
+                .pl(px(9.))
                 .pr(px(17.))
                 .rounded(px(3.))
                 .cursor_pointer()
@@ -1970,6 +2620,9 @@ impl RemoteEditorWorkspace {
             );
         }
         bar = bar.child(div().flex_1().min_w(px(8.)));
+        if let Some(sr) = self.render_sr_status(theme, cx) {
+            bar = bar.child(sr);
+        }
         let wrap = div()
             .id("editor-status-wrap")
             .flex()
@@ -2211,6 +2864,8 @@ impl Render for RemoteEditorWorkspace {
         let p = theme.palette;
         let terminal_shown = self.options.terminal_shown;
         let active_path = self.options.active_path.clone();
+        self.apply_reveal(window, cx);
+        self.apply_center(window, cx);
         if let Some(path) = &active_path
             && let Some(document) = self.documents.get(path)
         {
@@ -2261,6 +2916,19 @@ impl Render for RemoteEditorWorkspace {
         } else {
             root.size_full()
         };
+        // A tab that is not text: everything below the strip is its view's.
+        let foreign = active_path
+            .as_ref()
+            .filter(|_| !terminal_shown)
+            .and_then(|path| self.foreign.get(path))
+            .map(|open| open.tab.view.clone());
+        if let Some(view) = foreign {
+            root = root.child(div().flex_1().min_h_0().flex().flex_col().child(view));
+            if let Some(dialog) = self.dialogs.render(QUEUE, window, cx) {
+                root = root.child(dialog);
+            }
+            return root;
+        }
         if let Some(path) = active_path.clone()
             && !terminal_shown
         {
@@ -2277,6 +2945,8 @@ impl Render for RemoteEditorWorkspace {
         }
         // Hidden rather than dropped behind the terminal: every open file keeps
         // its editor state, and with it the undo history.
+        self.sr_follow(cx);
+        let sr_tree = self.render_sr_tree(&theme, cx);
         let mut body = div().relative().flex_1().min_h_0().flex().flex_col();
         if terminal_shown {
             body = body.hidden();
@@ -2310,9 +2980,9 @@ impl Render for RemoteEditorWorkspace {
                     )
             }
             Some(document) if !document.loading => {
-                let dark = theme.mode.is_dark();
-                let colors = MonacoColors::new(dark);
-                let mut overlay = document.features.overlay_data(&document.editor, dark, cx);
+                let app = theme.app;
+                let colors = MonacoColors::for_theme(app);
+                let mut overlay = document.features.overlay_data(&document.editor, app, cx);
                 overlay.minimap_room = Some(document.minimap_room.clone());
                 overlay.previewed_line = self
                     .goto
@@ -2338,32 +3008,40 @@ impl Render for RemoteEditorWorkspace {
                     document.minimap.clone(),
                     Rc::new(document.features.minimap_data(document.tab_size)),
                     minimap_frame,
-                    dark,
+                    app,
                 );
-                let problem_widget = self.render_problem_widget(frame, dark, window, cx);
+                let problem_widget = self.render_problem_widget(frame, app, window, cx);
                 body.child(
                     div()
-                        .relative()
+                        .flex()
                         .flex_1()
                         .min_h_0()
-                        .bg(colors.background)
-                        .font_family(fonts::MONO)
-                        .text_size(px(13.))
-                        .line_height(px(18.))
-                        .text_color(colors.foreground)
-                        // Under the text: the current line's box and the overview ruler;
-                        // over the gutter: the line box's gutter part.
-                        .child(under_text_layer(
-                            document.editor.clone(),
-                            overlay.clone(),
-                            frame,
-                            dark,
-                        ))
-                        .child(Editor::new(&document.editor))
-                        .child(minimap)
-                        .child(gutter_layer(document.editor.clone(), overlay, frame, dark))
-                        .children(problem_widget)
-                        .children(self.render_goto_line(&theme)),
+                        .child(
+                            div()
+                                .relative()
+                                .flex_1()
+                                .min_w_0()
+                                .h_full()
+                                .bg(colors.background)
+                                .font_family(fonts::MONO)
+                                .text_size(px(13.))
+                                .line_height(px(18.))
+                                .text_color(colors.foreground)
+                                // Under the text: the current line's box and the overview ruler;
+                                // over the gutter: the line box's gutter part.
+                                .child(under_text_layer(
+                                    document.editor.clone(),
+                                    overlay.clone(),
+                                    frame,
+                                    app,
+                                ))
+                                .child(Editor::new(&document.editor))
+                                .child(minimap)
+                                .child(gutter_layer(document.editor.clone(), overlay, frame, app))
+                                .children(problem_widget)
+                                .children(self.render_goto_line(&theme)),
+                        )
+                        .children(sr_tree),
                 )
                 .child(self.render_status(&theme, window, cx))
             }
@@ -2379,6 +3057,12 @@ impl Render for RemoteEditorWorkspace {
         root = root.child(body);
         if let Some(menu) = self.render_status_menu(&theme, cx) {
             root = root.child(menu);
+        }
+        if let Some(menu) = self.render_sr_menu(&theme, cx) {
+            root = root.child(menu);
+        }
+        if let Some(dialog) = self.render_sr_goto(&theme, window, cx) {
+            root = root.child(dialog);
         }
         if let Some(dialog) = self.dialogs.render(QUEUE, window, cx) {
             root = root.child(dialog);

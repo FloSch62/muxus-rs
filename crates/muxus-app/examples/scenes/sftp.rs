@@ -183,9 +183,9 @@ fn seed_local(home: &Path) {
     }
 }
 
-struct Demo {
-    backend: Backend,
-    conn_id: String,
+pub(super) struct Demo {
+    pub(super) backend: Backend,
+    pub(super) conn_id: String,
     /// web-02's connection, in the scenes with a second server.
     second: Option<String>,
     _servers: Vec<TestServer>,
@@ -194,7 +194,7 @@ struct Demo {
 }
 
 /// Start the server and the backend, sign in to web-01 and return its connection.
-fn start_demo(scratch: &Path, with_second: bool) -> Demo {
+pub(super) fn start_demo(scratch: &Path, with_second: bool) -> Demo {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()

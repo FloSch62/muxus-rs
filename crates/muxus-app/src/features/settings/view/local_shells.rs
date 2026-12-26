@@ -455,14 +455,22 @@ impl SettingsWindow {
                 .chain(launch.args.iter().cloned())
                 .collect::<Vec<_>>()
                 .join(" ");
-            let detail = format!(
-                "{}{command}",
-                if distribution.is_default {
-                    "Default distribution \u{b7} "
-                } else {
-                    ""
-                }
-            );
+            // Whether it runs, whether plain wsl.exe starts it, and what opens it.
+            let detail = [
+                texts::wsl_state_label(
+                    distribution.running,
+                    distribution.kept,
+                    distribution.sessions,
+                ),
+                distribution
+                    .is_default
+                    .then(|| "Default distribution".to_string()),
+                Some(command),
+            ]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join(" \u{b7} ");
             let trailing: AnyElement = match saved {
                 Some(profile) => {
                     let name = muxus_core::js::js_trim(&profile.name);
