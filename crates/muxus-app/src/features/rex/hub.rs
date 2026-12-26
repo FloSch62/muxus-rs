@@ -1100,6 +1100,12 @@ impl RexHub {
         self.change_hosts(cx, |hosts| hosts.remember(host, found, now));
     }
 
+    /// The list itself, for a case to arrange what an earlier run or look left behind.
+    #[cfg(test)]
+    pub(crate) fn hosts_mut(&mut self) -> &mut RexHosts {
+        &mut self.hosts
+    }
+
     /// Take a host out of the sidebar, or put it back. One that is taken out is no longer
     /// kept connected.
     pub fn set_hidden(&mut self, key: &str, hidden: bool, cx: &mut Context<Self>) {

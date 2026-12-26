@@ -26,11 +26,11 @@ use crate::state::tab_titles::rename_patch;
 use crate::state::tabs::{IdGen, TabPatch, TabsState, TerminalTab};
 use crate::state::workspace_layout::{PaneDirection, PaneNode};
 
-fn store() -> TabsState {
+pub(super) fn store() -> TabsState {
     TabsState::with_pane("pane-test", IdGen::sequential())
 }
 
-fn shell() -> SessionProfile {
+pub(super) fn shell() -> SessionProfile {
     crate::model::local_profile()
 }
 
@@ -50,7 +50,7 @@ fn environment_of(profile: Option<&SessionProfile>) -> Value {
     profile.get("environment").cloned().unwrap_or(Value::Null)
 }
 
-fn target_of(tabs: &TabsState, id: &str) -> Value {
+pub(super) fn target_of(tabs: &TabsState, id: &str) -> Value {
     environment_of(tabs.tab(id).and_then(|tab| tab.profile.as_ref()))
 }
 
@@ -62,7 +62,7 @@ fn targets(tabs: &TabsState) -> Vec<Value> {
 }
 
 /// The canvas as nested arrays of tab titles, with each split's direction and share.
-fn shape(tabs: &TabsState) -> Value {
+pub(super) fn shape(tabs: &TabsState) -> Value {
     fn of(tabs: &TabsState, node: &PaneNode) -> Value {
         match node {
             PaneNode::Pane(pane) => {
@@ -87,14 +87,14 @@ fn shape(tabs: &TabsState) -> Value {
 }
 
 /// What the rename dialog of a tab does.
-fn rename(tabs: &mut TabsState, id: &str, name: &str) {
+pub(super) fn rename(tabs: &mut TabsState, id: &str, name: &str) {
     let patch = rename_patch(tabs.tab(id).expect("the tab"), name);
     if let Some(patch) = patch {
         tabs.update(id, patch);
     }
 }
 
-fn kept(session: Option<&str>, block: Option<&str>, name: Option<&str>) -> KeptTerminal {
+pub(super) fn kept(session: Option<&str>, block: Option<&str>, name: Option<&str>) -> KeptTerminal {
     KeptTerminal {
         session: session.map(str::to_owned),
         block: block.map(str::to_owned),
@@ -103,7 +103,7 @@ fn kept(session: Option<&str>, block: Option<&str>, name: Option<&str>) -> KeptT
     }
 }
 
-fn rex(host: &EnvironmentHost, target: KeptTerminal) -> SessionProfile {
+pub(super) fn rex(host: &EnvironmentHost, target: KeptTerminal) -> SessionProfile {
     rex_profile(host, target, SessionServer::Rex)
 }
 
