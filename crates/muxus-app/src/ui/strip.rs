@@ -11,8 +11,6 @@ use indexmap::IndexMap;
 use muxus_app::features::notices::tab_strip::{
     TabScrollState, earlier_tabs_button, later_tabs_button, scroll_row_by, scroll_step, wheel_delta,
 };
-use muxus_app::model::SessionProfile;
-use muxus_app::sidebar::kind_icon::{environment_tab_icon, host_kind_icon_name};
 use muxus_app::state::pane_actions::{close_button_label, named_by_host};
 use muxus_app::state::tab_groups::{
     TabGroup, TabLabel, groups_in_strip, tab_labels, tabs_in_strip,
@@ -88,23 +86,6 @@ impl Render for DraggedTabView {
                     .text_color(p.text.primary)
                     .child(self.0.title.clone()),
             )
-    }
-}
-
-/// The icon of a tab by its kind of connection, for what is drawn without the host lists at
-/// hand (a drag image). A row and a heading show [`AppShell::tab_glyph`], which knows the icon
-/// chosen for the host.
-pub(crate) fn tab_icon(tab: &TerminalTab) -> &'static str {
-    if let Some(tool) = tab.tool {
-        return muxus_app::state::tab_strip::tool_icon(tool);
-    }
-    if let Some(icon) = tab.profile.as_ref().and_then(environment_tab_icon) {
-        return icon;
-    }
-    match &tab.profile {
-        None => muxus_app::state::tab_strip::view_tab_icon(tab.view),
-        Some(SessionProfile::Local(_)) => "Terminal",
-        Some(profile) => host_kind_icon_name(profile.kind()),
     }
 }
 
@@ -188,9 +169,10 @@ pub struct StripState {
     /// Which groups have their tabs folded away or out, in each row (`expansion` of each
     /// `TabStrip`): by the row, then by the group's key.
     pub expansion: HashMap<String, HashMap<String, bool>>,
-    /// The tab the pointer is over, in a row or on the heading of its pane, and whether that
-    /// is the tab itself or only the name of its group (`tabLinksSx`).
-    hovered: Option<(String, bool)>,
+    /// The tab the pointer is over, in a row or on the heading of its pane, or the front tab
+    /// of the folded group whose name it is over: the tabs of its split wear the split's color
+    /// (`tabLinksSx`).
+    hovered: Option<String>,
     /// Each row as it was laid out last, by its tab view or pane.
     pub rows: HashMap<String, RowLayout>,
     /// The groups of each row of the shared strip, as a dragged tab finds them.
@@ -206,37 +188,21 @@ impl StripState {
             .insert(group.to_owned(), !expanded);
     }
 
-    /// The pointer came over the tab `id`, in a row or on the heading of its pane, or left
-    /// it. `linked` is false over the name of a group whose tabs are folded away, which
-    /// stands for its front tab's split but for no pane. True when that changes what is drawn.
-    pub fn hover(&mut self, id: &str, linked: bool, over: bool) -> bool {
-        let here = self
-            .hovered
-            .as_ref()
-            .is_some_and(|(hovered, _)| hovered == id);
+    /// The pointer came over the tab `id`, in a row or on the heading of its pane, or over
+    /// the name of the folded group it is in front of, or left it. True when that changes what
+    /// is drawn.
+    pub fn hover(&mut self, id: &str, over: bool) -> bool {
+        let here = self.hovered.as_deref() == Some(id);
         if over == here {
             return false;
         }
-        self.hovered = over.then(|| (id.to_owned(), linked));
+        self.hovered = over.then(|| id.to_owned());
         true
     }
 
     /// `data-muxus-layout` under the pointer: the split whose tabs wear its color.
     pub fn hovered_layout(&self, labels: &IndexMap<String, TabLabel>) -> Option<usize> {
-        let (id, _) = self.hovered.as_ref()?;
-        Some(labels.get(id)?.tile.as_ref()?.index)
-    }
-
-    /// `data-muxus-linked` under the pointer: the number of the tab whose pane is on screen.
-    /// That tab is outlined, and its pane's sheet takes the primary color.
-    pub fn hovered_link(&self, labels: &IndexMap<String, TabLabel>) -> Option<usize> {
-        let (id, linked) = self.hovered.as_ref()?;
-        let label = labels.get(id).filter(|_| *linked)?;
-        label
-            .tile
-            .as_ref()
-            .filter(|tile| tile.visible)
-            .map(|_| label.number)
+        Some(labels.get(self.hovered.as_deref()?)?.tile.as_ref()?.index)
     }
 }
 
@@ -266,8 +232,8 @@ pub(crate) struct RowContext {
     pub tab_count: usize,
     /// The tabs selected for multi-execution.
     pub multi_exec: Vec<String>,
+    /// The split whose tabs wear its color, with the pointer on one of them.
     pub hovered_layout: Option<usize>,
-    pub hovered_link: Option<usize>,
 }
 
 /// The buttons at the end of a row, and how wide they are in all: the tabs share what is left.
@@ -485,7 +451,6 @@ impl AppShell {
             tab_count: listed.len(),
             multi_exec: self.multi_exec.read(cx).state().selected_ids.clone(),
             hovered_layout: self.strip.hovered_layout(&labels),
-            hovered_link: self.strip.hovered_link(&labels),
             labels,
         };
 
@@ -1185,9 +1150,7 @@ impl AppShell {
         if surface.paints_bg {
             el = el.bg(rest(surface.bg));
         }
-        if let Some(hover) = surface.hover_bg.map(rest) {
-            el = el.hover(move |s| s.bg(hover));
-        }
+        let hover_bg = surface.hover_bg.map(rest);
 
         let mut shadows = Vec::new();
         match &look.tile {
@@ -1231,7 +1194,7 @@ impl AppShell {
                 }
                 let hovered = id.clone();
                 el = el.on_hover(cx.listener(move |this, over: &bool, _, cx| {
-                    if this.strip.hover(&hovered, true, *over) {
+                    if this.strip.hover(&hovered, *over) {
                         cx.notify();
                     }
                 }));
@@ -1251,15 +1214,38 @@ impl AppShell {
                 }
             }
         }
-        // Its menu is open, or the pointer is on the heading of its pane or on the tab itself.
+        // Its menu is open (`aria-expanded`).
         let menu_open =
             matches!(&self.menu, Some(ShellMenu::Tab { tab_id, .. }) if *tab_id == tab.id);
-        let linked = on_screen && look.number.is_some() && ctx.hovered_link == look.number;
-        if menu_open || linked {
+        if menu_open {
             shadows.push(ring(p.primary.main));
         }
         if !shadows.is_empty() {
             el = el.shadow(shadows.clone());
+        }
+        // `tabLinksSx`: the tab of a pane on screen is outlined while the pointer is on it or
+        // on the heading of its pane, as the pane's sheet is.
+        let linked = on_screen.then(|| {
+            let mut all = shadows.clone();
+            all.push(ring(p.primary.main));
+            all
+        });
+        if let Some(linked) = linked.clone() {
+            el = el.group_hover(crate::ui::canvas::heading_group(&tab.id), move |s| {
+                s.shadow(linked)
+            });
+        }
+        if hover_bg.is_some() || linked.is_some() {
+            el = el.hover(move |s| {
+                let s = match hover_bg {
+                    Some(bg) => s.bg(bg),
+                    None => s,
+                };
+                match linked {
+                    Some(linked) => s.shadow(linked),
+                    None => s,
+                }
+            });
         }
         el = el.focus_visible({
             let focus = alpha(p.text.primary, 0.5);

@@ -445,7 +445,7 @@ impl AppShell {
             // the split its front tab is part of.
             let hovered = front.clone();
             header = header.on_hover(cx.listener(move |this, over: &bool, _, cx| {
-                if this.strip.hover(&hovered, false, *over) {
+                if this.strip.hover(&hovered, *over) {
                     cx.notify();
                 }
             }));
