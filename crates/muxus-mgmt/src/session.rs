@@ -78,12 +78,37 @@ pub trait SshLease: Send + Sync + 'static {
         host: &'a str,
         port: u16,
     ) -> BoxFuture<'a, Result<BoxedStream, DialError>>;
-    /// An SSH subsystem channel (`netconf`).
-    fn open_subsystem<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<BoxedChannel, String>>;
+    /// An SSH subsystem channel (`netconf`), once the server has started the subsystem.
+    fn open_subsystem<'a>(
+        &'a self,
+        name: &'a str,
+    ) -> BoxFuture<'a, Result<BoxedChannel, SubsystemError>>;
     /// `user@host:port` as dialed.
     fn address(&self) -> String;
     /// Resolves when the SSH connection closes, with the reason if there is one.
     fn closed(&self) -> BoxFuture<'static, Option<String>>;
+}
+
+/// Why an SSH subsystem did not start.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SubsystemError {
+    /// The server answered the request with a failure (`SUBSYSTEM_REFUSED`): it has no
+    /// subsystem of that name.
+    Refused,
+    /// Anything else, in the SSH layer's words.
+    Failed(String),
+}
+
+impl From<String> for SubsystemError {
+    fn from(message: String) -> Self {
+        Self::Failed(message)
+    }
+}
+
+impl From<&str> for SubsystemError {
+    fn from(message: &str) -> Self {
+        Self::Failed(message.to_owned())
+    }
 }
 
 /// A password's place in the vault, and how prompts name it.
@@ -127,6 +152,12 @@ pub struct TrustedIdentity {
 pub trait ManagementEnv: Send + Sync + 'static {
     /// A saved host's current settings; `None` when it no longer exists.
     fn saved_profile(&self, _profile_id: &str) -> Option<ManagementProfile> {
+        None
+    }
+
+    /// What the person calls a saved host (`database.savedHostName`): the name a gateway's
+    /// questions give for where the connection is going.
+    fn saved_host_name(&self, _profile_id: &str) -> Option<String> {
         None
     }
 
@@ -350,6 +381,9 @@ struct Inner {
 #[derive(Clone)]
 pub struct SessionIo {
     session: Session,
+    /// Set for the sign-in to a jump host: the device the connection is for, which the jump
+    /// host's questions then name (`jumpHostIo`).
+    destination: Option<String>,
 }
 
 impl SessionIo {
@@ -358,11 +392,20 @@ impl SessionIo {
     }
 
     /// Ask the UI; `Err` when the session closed or another prompt replaced this one.
-    pub async fn prompt(&self, info: AuthPromptInfo) -> Result<AuthPromptResponse, String> {
+    pub async fn prompt(&self, mut info: AuthPromptInfo) -> Result<AuthPromptResponse, String> {
+        // A question without a host, such as the vault's, is not the jump host's.
+        if info.host.is_some()
+            && let Some(destination) = &self.destination
+        {
+            info.destination = Some(destination.clone());
+        }
         self.session.prompt(info).await
     }
 
-    pub async fn host_key(&self, challenge: HostKeyChallenge) -> Result<bool, String> {
+    pub async fn host_key(&self, mut challenge: HostKeyChallenge) -> Result<bool, String> {
+        if let Some(destination) = &self.destination {
+            challenge.destination = Some(destination.clone());
+        }
         let reply = self.session.expect(ResponseOp::HostKey)?;
         self.session
             .send(ManagementServerMessage::HostKey(challenge));
@@ -444,12 +487,20 @@ fn request_id(message: &ManagementClientMessage) -> Option<&str> {
     }
 }
 
-fn subsystem_error(message: &str) -> String {
-    let lower = message.to_lowercase();
-    if lower.contains("unknown") || lower.contains("not supported") || lower.contains("fail") {
-        "The SSH server has no NETCONF subsystem. Check that NETCONF is enabled on the device and the port is right (usually 830).".into()
-    } else {
-        format!("Could not open the NETCONF subsystem: {message}")
+fn subsystem_error(error: &SubsystemError) -> String {
+    let message = match error {
+        SubsystemError::Refused => None,
+        SubsystemError::Failed(message) => {
+            let lower = message.to_lowercase();
+            let missing = lower.contains("unknown")
+                || lower.contains("not supported")
+                || lower.contains("fail");
+            (!missing).then_some(message)
+        }
+    };
+    match message {
+        None => "The SSH server has no NETCONF subsystem. Check that NETCONF is enabled on the device and the port is right (usually 830).".into(),
+        Some(message) => format!("Could not open the NETCONF subsystem: {message}"),
     }
 }
 
@@ -508,17 +559,23 @@ impl Session {
 
     /// Connect to the first gateway that answers (`connectGateway`). A gateway that fails passes
     /// the attempt to the next, saying so in the status line; a cancelled sign-in or a rejected
-    /// host key stops there. The last failure is returned.
+    /// host key stops there. The last failure is returned. What a gateway asks on the way names
+    /// `destination`, the device the connection is for.
     async fn connect_gateway(
         &self,
         candidates: &[SshGateway],
+        destination: &str,
     ) -> Result<(Arc<dyn SshLease>, SshGateway), ConnectFailure> {
         for (index, gateway) in candidates.iter().enumerate() {
             self.status(
                 &format!("Connecting to the SSH gateway {} …", gateway.target),
                 true,
             );
-            match self.inner.env.connect_ssh_gateway(gateway, self.io()).await {
+            let io = SessionIo {
+                destination: Some(destination.to_owned()),
+                ..self.io()
+            };
+            match self.inner.env.connect_ssh_gateway(gateway, io).await {
                 Ok(lease) => return Ok((lease, gateway.clone())),
                 Err(message) => {
                     let Some(next) = candidates.get(index + 1) else {
@@ -561,7 +618,13 @@ impl Session {
     fn io(&self) -> SessionIo {
         SessionIo {
             session: self.clone(),
+            destination: None,
         }
+    }
+
+    /// What the person calls the host of `profile`, when it is a saved one (`savedName`).
+    fn saved_name(&self, profile: &ManagementProfile) -> Option<String> {
+        profile_id(profile).and_then(|id| self.inner.env.saved_host_name(id))
     }
 
     async fn run(self, input: async_channel::Receiver<ManagementClientMessage>) {
@@ -798,7 +861,10 @@ impl Session {
             profile.ssh_gateway_fallbacks.as_deref(),
         );
         if !candidates.is_empty() {
-            let (lease, gateway) = self.connect_gateway(&candidates).await?;
+            let destination = self
+                .saved_name(full)
+                .unwrap_or_else(|| profile.host.clone());
+            let (lease, gateway) = self.connect_gateway(&candidates, &destination).await?;
             if self.is_closed() {
                 return Ok(());
             }
@@ -1886,9 +1952,13 @@ mod tests {
             desktop_password_label("rdp", "bob", "pc", 3389, "", None, "CORP"),
             "RDP CORP\\bob@pc:3389"
         );
+        let missing = "The SSH server has no NETCONF subsystem. Check that NETCONF is enabled on the device and the port is right (usually 830).";
+        assert_eq!(subsystem_error(&"subsystem request failed".into()), missing);
+        // A server that answers the request with a failure says nothing more than that.
+        assert_eq!(subsystem_error(&SubsystemError::Refused), missing);
         assert_eq!(
-            subsystem_error("subsystem request failed"),
-            "The SSH server has no NETCONF subsystem. Check that NETCONF is enabled on the device and the port is right (usually 830)."
+            subsystem_error(&"channel closed".into()),
+            "Could not open the NETCONF subsystem: channel closed"
         );
     }
 }

@@ -24,7 +24,7 @@ use muxus_mgmt::library::{self, LibraryError, ManagementRequestStore};
 use muxus_mgmt::netconf::BoxedChannel;
 use muxus_mgmt::session::{
     BoxFuture as MgmtFuture, BoxedStream, ManagementEnv, ManagementSession, PasswordRef,
-    PasswordVault as MgmtPasswordVault, SessionIo, SshLease, TrustedIdentity,
+    PasswordVault as MgmtPasswordVault, SessionIo, SshLease, SubsystemError, TrustedIdentity,
 };
 use muxus_ssh::connection::{
     BoxFuture, Cancelled, ConnectIo, ConnectOptions, ConnectionLeaseOwner, MuxedConnectionLease,
@@ -159,6 +159,10 @@ impl ManagementEnv for BackendManagementEnv {
         }
     }
 
+    fn saved_host_name(&self, profile_id: &str) -> Option<String> {
+        crate::desktop::saved_host_name(&self.database, profile_id)
+    }
+
     fn record_connection(&self, profile_id: &str) {
         if let Err(error) = self.database.record_saved_host_connection(profile_id) {
             tracing::warn!(%error, "could not record recent connection");
@@ -218,7 +222,7 @@ impl ManagementEnv for BackendManagementEnv {
                 profile_id: gateway.profile_id.clone(),
                 ..SshProfile::new(gateway.target.clone())
             };
-            self.connect(&profile, io).await
+            self.connect(&profile, io, None).await
         })
     }
 
@@ -227,7 +231,16 @@ impl ManagementEnv for BackendManagementEnv {
         profile: &'a NetconfProfile,
         io: SessionIo,
     ) -> MgmtFuture<'a, Result<Arc<dyn SshLease>, String>> {
-        Box::pin(async move { self.connect(&netconf_ssh_profile(profile), io).await })
+        Box::pin(async move {
+            // The device's own SSH is dialled as a host of no saved SSH profile, so the
+            // questions of its jump hosts take the name from the saved NETCONF host.
+            let destination = profile
+                .profile_id
+                .as_deref()
+                .and_then(|id| self.saved_host_name(id));
+            self.connect(&netconf_ssh_profile(profile), io, destination)
+                .await
+        })
     }
 }
 
@@ -263,10 +276,12 @@ pub fn netconf_ssh_profile(profile: &NetconfProfile) -> SshProfile {
 }
 
 impl BackendManagementEnv {
+    /// `destination` is what the person calls the target, when the SSH profile does not say.
     async fn connect(
         &self,
         profile: &SshProfile,
         io: SessionIo,
+        destination: Option<String>,
     ) -> Result<Arc<dyn SshLease>, String> {
         let lease = self
             .connections
@@ -274,7 +289,10 @@ impl BackendManagementEnv {
                 profile,
                 Arc::new(ManagementConnectIo { io }),
                 ConnectionLeaseOwner::Management,
-                ConnectOptions::default(),
+                ConnectOptions {
+                    destination,
+                    ..ConnectOptions::default()
+                },
             )
             .await
             .map_err(|error| error.to_string())?;
@@ -336,9 +354,12 @@ impl SshLease for Lease {
         })
     }
 
-    fn open_subsystem<'a>(&'a self, name: &'a str) -> MgmtFuture<'a, Result<BoxedChannel, String>> {
+    fn open_subsystem<'a>(
+        &'a self,
+        name: &'a str,
+    ) -> MgmtFuture<'a, Result<BoxedChannel, SubsystemError>> {
         Box::pin(async move {
-            let channel = self
+            let mut channel = self
                 .0
                 .connection()
                 .handle()
@@ -349,6 +370,22 @@ impl SshLease for Lease {
                 .request_subsystem(true, name)
                 .await
                 .map_err(|error| error.to_string())?;
+            // The server says whether it has the subsystem; a device without NETCONF answers
+            // with a failure and leaves the channel open, where a client would wait for a
+            // hello that never comes.
+            loop {
+                match channel.wait().await {
+                    Some(russh::ChannelMsg::Success) => break,
+                    Some(russh::ChannelMsg::Failure) => {
+                        let _ = channel.close().await;
+                        return Err(SubsystemError::Refused);
+                    }
+                    Some(russh::ChannelMsg::Close) | None => {
+                        return Err(SubsystemError::Failed("connection closed".into()));
+                    }
+                    Some(_) => {}
+                }
+            }
             Ok(Box::new(channel.into_stream()) as BoxedChannel)
         })
     }
@@ -591,6 +628,169 @@ mod tests {
             }
         }
         assert!(exit.unwrap_or_default().contains("refused"));
+        backend.shutdown().await;
+    }
+
+    /// One question a session asked on its way: who asked, and where they said it leads.
+    #[derive(Debug, PartialEq)]
+    struct Asked {
+        host: String,
+        destination: Option<String>,
+    }
+
+    /// Connect, accept every host key and answer every password with what `password` gives
+    /// for the question; the questions and how the session ended.
+    async fn sign_in(
+        backend: &Backend,
+        profile: serde_json::Value,
+        password: impl Fn(&AuthPromptInfo) -> &'static str,
+    ) -> (Vec<Asked>, String) {
+        let channels = backend.open_management_session();
+        let profile: ManagementProfile = serde_json::from_value(profile).unwrap();
+        channels
+            .input
+            .send(ManagementClientMessage::Connect { profile })
+            .await
+            .unwrap();
+        let mut asked = Vec::new();
+        let ended = async {
+            while let Ok(message) = channels.output.recv().await {
+                match message {
+                    ManagementServerMessage::HostKey(challenge) => {
+                        asked.push(Asked {
+                            host: challenge.host.clone(),
+                            destination: challenge.destination.clone(),
+                        });
+                        let accept = ManagementClientMessage::HostKeyResponse { accept: true };
+                        channels.input.send(accept).await.unwrap();
+                    }
+                    ManagementServerMessage::AuthPrompt(info) => {
+                        asked.push(Asked {
+                            host: info.host.clone().unwrap_or_default(),
+                            destination: info.destination.clone(),
+                        });
+                        let answer = ManagementClientMessage::AuthResponse(AuthPromptResponse {
+                            answers: vec![password(&info).to_owned()],
+                            ..AuthPromptResponse::default()
+                        });
+                        channels.input.send(answer).await.unwrap();
+                    }
+                    ManagementServerMessage::Exit { message, .. } => {
+                        return message.unwrap_or_default();
+                    }
+                    ManagementServerMessage::Ready { .. } => return "connected".to_owned(),
+                    _ => {}
+                }
+            }
+            "the session closed without a word".to_owned()
+        };
+        let ended = tokio::time::timeout(std::time::Duration::from_secs(30), ended)
+            .await
+            .expect("the session ends in time");
+        (asked, ended)
+    }
+
+    const NO_SUBSYSTEM: &str = "The SSH server has no NETCONF subsystem. Check that NETCONF is enabled on the device and the port is right (usually 830).";
+
+    #[tokio::test]
+    async fn explains_an_ssh_server_that_refuses_the_netconf_subsystem() {
+        use muxus_ssh::testing::server::{ServerSpec, start};
+        // The test server has SFTP at most: it answers the request for `netconf` with a
+        // failure and keeps the channel, as sshd does.
+        let sshd = start(
+            ServerSpec::new()
+                .password("pw")
+                .methods(&[russh::MethodKind::Password]),
+        )
+        .await;
+        let (_dir, backend) = sandbox().await;
+        let (asked, ended) = sign_in(
+            &backend,
+            serde_json::json!({
+                "kind": "netconf", "host": "127.0.0.1", "port": sshd.port(), "username": "admin",
+            }),
+            |_| "pw",
+        )
+        .await;
+        assert_eq!(ended, NO_SUBSYSTEM);
+        assert!(
+            sshd.events().contains(&"subsystem netconf".to_owned()),
+            "{:?}",
+            sshd.events()
+        );
+        // Nobody is a jump host here: no question names a destination.
+        assert!(
+            asked.iter().all(|asked| asked.destination.is_none()),
+            "{asked:?}"
+        );
+        backend.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_jump_hosts_questions_name_the_saved_netconf_host() {
+        use muxus_ssh::testing::server::{ServerSpec, start};
+        let server = |password: &str| {
+            start(
+                ServerSpec::new()
+                    .password(password)
+                    .methods(&[russh::MethodKind::Password]),
+            )
+        };
+        let jump = server("jump-pw").await;
+        let device = server("device-pw").await;
+        let (dir, backend) = sandbox().await;
+        let ssh = dir.path().join("home").join(".ssh");
+        std::fs::create_dir_all(&ssh).unwrap();
+        std::fs::write(
+            ssh.join("config"),
+            format!(
+                "Host lab\n  HostName 127.0.0.1\n  User tester\n  Port {}\n",
+                jump.port()
+            ),
+        )
+        .unwrap();
+        let saved = backend
+            .save_saved_host(
+                serde_json::from_value(serde_json::json!({
+                    "name": "core-router",
+                    "profile": {
+                        "kind": "netconf", "host": "127.0.0.1", "port": device.port(),
+                        "username": "admin", "sshGateway": { "target": "lab" },
+                    },
+                }))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        let (asked, ended) = sign_in(
+            &backend,
+            serde_json::json!({
+                "kind": "netconf", "host": "127.0.0.1", "port": device.port(),
+                "profileId": saved.id,
+            }),
+            |info| {
+                if info.destination.is_some() {
+                    "jump-pw"
+                } else {
+                    "device-pw"
+                }
+            },
+        )
+        .await;
+        // Both servers were signed in to, and the device has no NETCONF either.
+        assert_eq!(ended, NO_SUBSYSTEM, "{asked:?}");
+        let (through, at): (Vec<_>, Vec<_>) =
+            asked.iter().partition(|asked| asked.destination.is_some());
+        // The jump host's key and its password say where the connection leads, in the name
+        // the sidebar has for the device; the device's own questions name nobody.
+        assert_eq!(through.len(), 2, "{asked:?}");
+        assert!(
+            through
+                .iter()
+                .all(|asked| asked.destination.as_deref() == Some("core-router")),
+            "{asked:?}"
+        );
+        assert_eq!(at.len(), 2, "{asked:?}");
         backend.shutdown().await;
     }
 }
