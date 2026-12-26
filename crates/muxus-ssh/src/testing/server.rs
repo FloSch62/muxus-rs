@@ -46,8 +46,14 @@ pub struct ServerSpec {
     /// Close the whole connection when an exec request arrives (a console server that dislikes
     /// the shell-integration probe).
     pub disconnect_on_exec: bool,
+    /// The same, switched on and off while the server runs: a network that cuts connections
+    /// off for a while.
+    pub drop_on_exec: Arc<std::sync::atomic::AtomicBool>,
     /// Never answer exec requests in time (the probe times out).
     pub exec_output: Option<String>,
+    /// The first exec of a connection that has no pty ends only once SFTP has been asked for
+    /// too. Read at each exec, so a test can turn it on for a later connection.
+    pub probe_waits_for_sftp: Arc<std::sync::atomic::AtomicBool>,
     /// Serve the `sftp` subsystem from this directory.
     pub sftp_root: Option<std::path::PathBuf>,
     /// Let anyone in without credentials (the `none` method), as a test sshd for the `ssh`
@@ -55,6 +61,12 @@ pub struct ServerSpec {
     pub accept_none: bool,
     /// Answer `direct-tcpip` requests with a refusal (a jump host that cannot reach the target).
     pub refuse_direct_tcpip: bool,
+    /// Answer `direct-streamlocal@openssh.com` requests with a refusal, as an sshd with
+    /// `AllowStreamLocalForwarding no` does.
+    pub refuse_direct_streamlocal: bool,
+    /// Never answer a `direct-tcpip` request to this port, as a jump host does whose target
+    /// drops what it is sent. Shared, so a test sets it once its other connections are up.
+    pub silent_forward_port: Arc<Mutex<Option<u16>>>,
     /// Run exec requests through this: it gets the command and everything the client sent
     /// before EOF, and answers with output and exit status, or `None` for 127.
     pub exec_handler: Option<ExecHandler>,
@@ -102,10 +114,14 @@ impl ServerSpec {
             require_pty: false,
             reject_x11: false,
             disconnect_on_exec: false,
+            drop_on_exec: Arc::default(),
             exec_output: None,
+            probe_waits_for_sftp: Arc::default(),
             sftp_root: None,
             accept_none: false,
             refuse_direct_tcpip: false,
+            refuse_direct_streamlocal: false,
+            silent_forward_port: Arc::default(),
             exec_handler: None,
             exec_shell: false,
             exec_env: Vec::new(),
@@ -225,6 +241,8 @@ pub async fn start(spec: ServerSpec) -> TestServer {
                 ptys: HashMap::new(),
                 x11: HashMap::new(),
                 pending_exec: HashMap::new(),
+                asked_for_sftp: false,
+                held_exec: None,
             };
             let config = config.clone();
             let log_for_session = server_log.clone();
@@ -260,11 +278,32 @@ struct ServerHandler {
     x11: HashMap<ChannelId, String>,
     /// Exec requests waiting for their input's EOF: the command and the input so far.
     pending_exec: HashMap<ChannelId, (String, Vec<u8>)>,
+    asked_for_sftp: bool,
+    /// An exec whose answer waits for the SFTP request ([`ServerSpec::probe_waits_for_sftp`]).
+    held_exec: Option<(ChannelId, String)>,
 }
 
 impl ServerHandler {
     fn event(&self, event: String) {
         self.log.lock().unwrap().events.push(event);
+    }
+
+    /// Send an exec's output and end its channel.
+    fn answer_exec(
+        &mut self,
+        channel: ChannelId,
+        output: String,
+        session: &mut Session,
+    ) -> Result<(), russh::Error> {
+        session.data(channel, output.into_bytes())?;
+        session.exit_status_request(channel, 0)?;
+        session.eof(channel)?;
+        session.close(channel)?;
+        // The channel is gone as far as session limits go.
+        if self.channels.remove(&channel).is_some() {
+            self.sessions = self.sessions.saturating_sub(1);
+        }
+        Ok(())
     }
 
     /// The required methods still to pass that the server advertises.
@@ -646,7 +685,12 @@ impl Handler for ServerHandler {
         let command = String::from_utf8_lossy(data).into_owned();
         self.event(format!("exec {command}"));
         self.log.lock().unwrap().execs.push(command.clone());
-        if self.spec.disconnect_on_exec {
+        if self.spec.disconnect_on_exec
+            || self
+                .spec
+                .drop_on_exec
+                .load(std::sync::atomic::Ordering::SeqCst)
+        {
             session.disconnect(russh::Disconnect::ProtocolError, "exec not supported", "en")?;
             return Ok(());
         }
@@ -672,15 +716,15 @@ impl Handler for ServerHandler {
             .exec_output
             .clone()
             .unwrap_or_else(|| format!("ran: {command}\n"));
-        session.data(channel, output.into_bytes())?;
-        session.exit_status_request(channel, 0)?;
-        session.eof(channel)?;
-        session.close(channel)?;
-        // The channel is gone as far as session limits go.
-        if self.channels.remove(&channel).is_some() {
-            self.sessions = self.sessions.saturating_sub(1);
+        let waits = self
+            .spec
+            .probe_waits_for_sftp
+            .load(std::sync::atomic::Ordering::SeqCst);
+        if waits && !self.asked_for_sftp && !self.ptys.contains_key(&channel) {
+            self.held_exec = Some((channel, output));
+            return Ok(());
         }
-        Ok(())
+        self.answer_exec(channel, output, session)
     }
 
     async fn subsystem_request(
@@ -690,6 +734,12 @@ impl Handler for ServerHandler {
         session: &mut Session,
     ) -> Result<(), Self::Error> {
         self.event(format!("subsystem {name}"));
+        if name == "sftp" {
+            self.asked_for_sftp = true;
+            if let Some((held, output)) = self.held_exec.take() {
+                self.answer_exec(held, output, session)?;
+            }
+        }
         if name == "sftp"
             && let Some(root) = self.spec.sftp_root.clone()
             && let Some(ch) = self.channels.remove(&channel)
@@ -719,6 +769,13 @@ impl Handler for ServerHandler {
                 .await;
             return Ok(());
         }
+        if *self.spec.silent_forward_port.lock().unwrap() == u16::try_from(port_to_connect).ok() {
+            tokio::spawn(async move {
+                let _unanswered = (channel, reply);
+                std::future::pending::<()>().await;
+            });
+            return Ok(());
+        }
         let target = format!("{host_to_connect}:{port_to_connect}");
         match tokio::net::TcpStream::connect(&target).await {
             Ok(mut tcp) => {
@@ -729,6 +786,39 @@ impl Handler for ServerHandler {
                 });
             }
             Err(_) => reply.reject(russh::ChannelOpenFailure::ConnectFailed).await,
+        }
+        Ok(())
+    }
+
+    async fn channel_open_direct_streamlocal(
+        &mut self,
+        channel: Channel<Msg>,
+        socket_path: &str,
+        reply: russh::server::ChannelOpenHandle,
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        self.event(format!("direct-streamlocal {socket_path}"));
+        if self.spec.refuse_direct_streamlocal {
+            reply
+                .reject(russh::ChannelOpenFailure::AdministrativelyProhibited)
+                .await;
+            return Ok(());
+        }
+        #[cfg(unix)]
+        match tokio::net::UnixStream::connect(socket_path).await {
+            Ok(mut socket) => {
+                reply.accept().await;
+                tokio::spawn(async move {
+                    let mut stream = channel.into_stream();
+                    let _ = tokio::io::copy_bidirectional(&mut stream, &mut socket).await;
+                });
+            }
+            Err(_) => reply.reject(russh::ChannelOpenFailure::ConnectFailed).await,
+        }
+        #[cfg(not(unix))]
+        {
+            drop(channel);
+            reply.reject(russh::ChannelOpenFailure::ConnectFailed).await;
         }
         Ok(())
     }

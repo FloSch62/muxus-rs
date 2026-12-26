@@ -6,8 +6,13 @@
 //!   (`"#rrggbb"`, `hex("…")`, `rgb(0x…)`, `rgba(0x…)`, `hsla(<number>…)`) in the UI crates
 //!   outside the theme files, `palette.rs` files and tests, and on generic widget types
 //!   (buttons, fields, switches, spinners, …) defined outside `muxus-ui`.
+//! - `targets`: every crate has at most one integration test binary (`tests/it/main.rs`, the
+//!   test files its modules) and at most one example binary. Each such binary links the crate
+//!   and all it depends on again, hundreds of megabytes for the UI crates.
 //! - `ci`: `cargo fmt --check`, `cargo clippy --workspace --all-targets -D warnings`,
-//!   `cargo test --workspace`, then `layering` and `style`.
+//!   `cargo test --workspace --lib --tests` and `--doc`, then `layering`, `style` and
+//!   `targets`. The tests are asked for by kind because a plain `cargo test` also links
+//!   every example, which clippy has already compiled.
 //! - `vcxsrv`: prepares the X server Windows builds ship for X11 forwarding in
 //!   `vendor/vcxsrv` (see `vcxsrv.rs`).
 
@@ -367,6 +372,80 @@ fn style() -> Result<(), Vec<String>> {
     }
 }
 
+/// The targets Cargo finds by itself in `tests/` or `examples/` of a crate: every `*.rs`
+/// file there and every folder with a `main.rs`.
+fn discovered_targets(dir: &Path) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut targets: Vec<String> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            let name = path.file_stem()?.to_str()?.to_owned();
+            let is_target = if path.is_dir() {
+                path.join("main.rs").is_file()
+            } else {
+                path.extension().is_some_and(|extension| extension == "rs")
+            };
+            is_target.then_some(name)
+        })
+        .collect();
+    targets.sort();
+    targets
+}
+
+/// How many `[[example]]` tables of a manifest are behind `required-features`: those are
+/// built only on request and may stay binaries of their own.
+fn gated_examples(manifest: &str) -> usize {
+    manifest
+        .split("[[example]]")
+        .skip(1)
+        .filter(|table| {
+            table
+                .lines()
+                .take_while(|line| !line.trim_start().starts_with('['))
+                .any(|line| line.trim_start().starts_with("required-features"))
+        })
+        .count()
+}
+
+fn targets() -> Result<(), Vec<String>> {
+    let mut problems = Vec::new();
+    let Ok(crates) = std::fs::read_dir(root().join("crates")) else {
+        return Err(vec!["cannot read crates/".into()]);
+    };
+    let mut crates: Vec<PathBuf> = crates.flatten().map(|entry| entry.path()).collect();
+    crates.sort();
+    for dir in crates {
+        let name = dir.file_name().unwrap_or_default().to_string_lossy();
+        let tests = discovered_targets(&dir.join("tests"));
+        if tests.len() > 1 {
+            problems.push(format!(
+                "{name}: {} integration test binaries ({}); keep one, tests/it/main.rs, and make \
+                 the other files its modules (tests/it/<file>.rs with a `mod` line)",
+                tests.len(),
+                tests.join(", ")
+            ));
+        }
+        let examples = discovered_targets(&dir.join("examples"));
+        let manifest = std::fs::read_to_string(dir.join("Cargo.toml")).unwrap_or_default();
+        if examples.len() > 1 && gated_examples(&manifest) < examples.len() {
+            problems.push(format!(
+                "{name}: {} example binaries ({}); keep one and make the others its modules, \
+                 picked by the first argument (see crates/muxus-app/examples/scenes)",
+                examples.len(),
+                examples.join(", ")
+            ));
+        }
+    }
+    if problems.is_empty() {
+        Ok(())
+    } else {
+        Err(problems)
+    }
+}
+
 fn cargo(args: &[&str]) -> bool {
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
     eprintln!("$ cargo {}", args.join(" "));
@@ -398,6 +477,7 @@ fn main() -> ExitCode {
     let ok = match command.as_str() {
         "layering" => report("layering", layering()),
         "style" => report("style", style()),
+        "targets" => report("targets", targets()),
         "ci" => {
             cargo(&["fmt", "--all", "--check"])
                 && cargo(&[
@@ -408,9 +488,11 @@ fn main() -> ExitCode {
                     "-D",
                     "warnings",
                 ])
-                && cargo(&["test", "--workspace"])
+                && cargo(&["test", "--workspace", "--lib", "--tests"])
+                && cargo(&["test", "--workspace", "--doc"])
                 && report("layering", layering())
                 && report("style", style())
+                && report("targets", targets())
         }
         "vcxsrv" => {
             let args: Vec<String> = std::env::args().skip(2).collect();
@@ -433,7 +515,7 @@ fn main() -> ExitCode {
             }
         }
         _ => {
-            eprintln!("usage: cargo xtask <ci|layering|style|vcxsrv>");
+            eprintln!("usage: cargo xtask <ci|layering|style|targets|vcxsrv>");
             false
         }
     };
@@ -499,5 +581,11 @@ mod tests {
             internal_dependencies(manifest),
             vec!["muxus-core", "muxus-local"]
         );
+    }
+
+    #[test]
+    fn counts_the_examples_behind_a_feature() {
+        let manifest = "[features]\nwebview = []\n\n[[example]]\nname = \"web_window\"\nrequired-features = [\"webview\"]\n\n[[example]]\nname = \"plain\"\n\n[package.metadata.x]\nrequired-features = [\"not an example's\"]\n";
+        assert_eq!(gated_examples(manifest), 1);
     }
 }

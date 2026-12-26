@@ -52,31 +52,33 @@ pub fn modal_layer(
     window_layer(
         window,
         DIALOG_LAYER,
-        div()
-            .id(id)
-            .size_full()
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(rgba8(0, 0, 0, 0.5))
-            .occlude()
-            .on_mouse_down(
-                MouseButton::Left,
-                move |_, window: &mut Window, cx: &mut App| {
-                    if let Some(close) = &on_close {
-                        close(window, cx);
-                    }
-                },
-            )
-            .child(crate::widgets::hover::hover_refresh("modal-layer-hover"))
-            .child(FocusTrap::new(
-                trap,
-                div()
-                    .id("modal-layer-paper")
-                    .flex()
-                    .max_h(size.height - px(64.))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .child(paper),
-            )),
+        crate::widgets::dialog::fade_in(
+            div()
+                .id(id)
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(rgba8(0, 0, 0, crate::widgets::dialog::BACKDROP_ALPHA))
+                .occlude()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    move |_, window: &mut Window, cx: &mut App| {
+                        if let Some(close) = &on_close {
+                            close(window, cx);
+                        }
+                    },
+                )
+                .child(crate::widgets::hover::hover_refresh("modal-layer-hover"))
+                .child(FocusTrap::new(
+                    trap,
+                    div()
+                        .id("modal-layer-paper")
+                        .flex()
+                        .max_h(size.height - px(64.))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(paper),
+                )),
+        ),
     )
 }

@@ -9,7 +9,6 @@
 //! character as Chrome does (the trailing one included), with optional
 //! ligatures off while tracking is non-zero, as CSS requires.
 
-use std::ops::Range;
 use std::sync::Arc;
 
 use crate::zoom::{css, layout_px, px};
@@ -36,8 +35,15 @@ pub fn label(text: impl Into<SharedString>) -> Label {
         tabular: false,
         nudge: 0.,
         strut: None,
+        middle: None,
+        narrow: crate::host_name::NARROW,
+        truncation: None,
     }
 }
+
+/// Whether a label was cut when it was last painted, for the tooltip that
+/// then shows all of it ([`crate::widgets::tooltip::Tooltip::truncated`]).
+pub type Truncation = std::rc::Rc<std::cell::Cell<bool>>;
 
 pub struct Label {
     text: SharedString,
@@ -52,9 +58,35 @@ pub struct Label {
     tabular: bool,
     nudge: f32,
     strut: Option<f32>,
+    /// The byte where the end of the name starts, kept when the line is cut.
+    middle: Option<usize>,
+    /// Up to this width only the start is kept.
+    narrow: f32,
+    truncation: Option<Truncation>,
 }
 
 impl Label {
+    /// Cut a line that does not fit in its middle instead of at its end: the
+    /// letters that fit, the dots, and the text from byte `end_from` on
+    /// (`HostName.tsx`). `None` cuts at the end as usual.
+    pub fn elide_middle(mut self, end_from: Option<usize>) -> Self {
+        self.middle = end_from.filter(|at| *at > 0 && self.text.is_char_boundary(*at));
+        self
+    }
+
+    /// The width up to which a line cut in its middle keeps only its start
+    /// (the `narrow` container query; 110px by default).
+    pub fn narrow(mut self, width: f32) -> Self {
+        self.narrow = width;
+        self
+    }
+
+    /// Record in `flag` whether the line is cut, every time it is painted.
+    pub fn truncation(mut self, flag: &Truncation) -> Self {
+        self.truncation = Some(flag.clone());
+        self
+    }
+
     /// Lay the line out as inline text inside a block whose font is `size`
     /// px (same family): Chrome's line box then has that font's strut, so the
     /// baseline sits where the block's own text would put it (a caption
@@ -192,6 +224,45 @@ impl Shaped {
             .min(f32::from(self.layout.width))
     }
 
+    /// How the line is cut to fit `available` px, with `tracking` after every
+    /// character: at its end, or in its middle when `middle` names the byte
+    /// where the end starts and there is room for more than the dots and
+    /// that end.
+    fn cut(
+        &self,
+        available: f32,
+        tracking: f32,
+        middle: Option<usize>,
+        narrow: f32,
+        justified_from: f32,
+    ) -> Cut {
+        let total = self.boundaries.len() - 1;
+        let at = cut_at(
+            total,
+            |chars| self.tracked_width(chars, tracking),
+            f32::from(self.ellipsis.width) + tracking,
+            available,
+            middle.map(|byte| self.char_count_before(byte)),
+            narrow,
+            justified_from,
+        );
+        match at {
+            CutAt::None => Cut::None,
+            CutAt::End(keep) => Cut::End(self.boundaries[keep]),
+            CutAt::Middle {
+                keep,
+                spread,
+                dots_x,
+                end,
+            } => Cut::Middle {
+                start_end: self.boundaries[keep],
+                spread,
+                dots_x,
+                end_from: self.boundaries[end],
+            },
+        }
+    }
+
     fn char_count_before(&self, byte: usize) -> usize {
         self.boundaries.iter().take_while(|&&b| b < byte).count()
     }
@@ -207,9 +278,84 @@ impl Shaped {
     }
 }
 
+/// [`Cut`] in characters instead of bytes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum CutAt {
+    None,
+    End(usize),
+    Middle {
+        keep: usize,
+        spread: f32,
+        dots_x: f32,
+        end: usize,
+    },
+}
+
+/// Where a line of `total` characters is cut to fit `available` px.
+/// `width_of(n)` is the width of its first `n` characters, `dots` that of the
+/// dots, and `middle` the number of characters before its end part.
+fn cut_at(
+    total: usize,
+    width_of: impl Fn(usize) -> f32,
+    dots: f32,
+    available: f32,
+    middle: Option<usize>,
+    narrow: f32,
+    justified_from: f32,
+) -> CutAt {
+    if width_of(total) <= available + 0.01 {
+        return CutAt::None;
+    }
+    if let Some(end) = middle.filter(|end| available > narrow && *end <= total) {
+        let room = available - dots - (width_of(total) - width_of(end));
+        if room > 0. {
+            let keep = (0..=end)
+                .rev()
+                .find(|chars| width_of(*chars) <= room)
+                .unwrap_or(0);
+            // `text-justify: inter-character`: the letters fill their line,
+            // so the dots follow them without a gap.
+            let spread = if available >= justified_from && keep > 1 {
+                (room - width_of(keep)) / (keep - 1) as f32
+            } else {
+                0.
+            };
+            return CutAt::Middle {
+                keep,
+                spread,
+                dots_x: room,
+                end,
+            };
+        }
+    }
+    // Keep as many characters as fit in front of the dots.
+    let keep = (0..total)
+        .rev()
+        .find(|chars| width_of(*chars) + dots <= available)
+        .unwrap_or(0);
+    CutAt::End(keep)
+}
+
+/// Where a line that does not fit is cut.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Cut {
+    /// It fits.
+    None,
+    /// The bytes before this one, then the dots.
+    End(usize),
+    /// The bytes before `start_end`, each letter `spread` px further apart,
+    /// the dots at `dots_x` and the bytes from `end_from` on after them.
+    Middle {
+        start_end: usize,
+        spread: f32,
+        dots_x: f32,
+        end_from: usize,
+    },
+}
+
 impl Element for Label {
     type RequestLayoutState = ();
-    type PrepaintState = Option<(Shaped, Range<usize>, bool)>;
+    type PrepaintState = Option<(Shaped, Cut)>;
 
     fn id(&self) -> Option<ElementId> {
         None
@@ -273,24 +419,21 @@ impl Element for Label {
             boundaries,
             ellipsis,
         };
-        let total_chars = shaped.boundaries.len() - 1;
-        let available = f32::from(bounds.size.width);
-        let tracking = css(self.tracking);
-        let full = shaped.tracked_width(total_chars, tracking);
-        if !self.truncate || full <= available + 0.01 {
-            return Some((shaped, 0..self.text.len(), false));
+        let cut = if self.truncate {
+            shaped.cut(
+                f32::from(bounds.size.width),
+                css(self.tracking),
+                self.middle,
+                css(self.narrow),
+                css(crate::host_name::JUSTIFIED_FROM),
+            )
+        } else {
+            Cut::None
+        };
+        if let Some(flag) = &self.truncation {
+            flag.set(cut != Cut::None);
         }
-        // Keep as many characters as fit in front of the ellipsis.
-        let ellipsis_width = f32::from(shaped.ellipsis.width) + tracking;
-        let mut keep = 0;
-        for chars in (0..total_chars).rev() {
-            if shaped.tracked_width(chars, tracking) + ellipsis_width <= available {
-                keep = chars;
-                break;
-            }
-        }
-        let end = shaped.boundaries[keep];
-        Some((shaped, 0..end, true))
+        Some((shaped, cut))
     }
 
     fn paint(
@@ -303,7 +446,7 @@ impl Element for Label {
         window: &mut Window,
         _: &mut App,
     ) {
-        let Some((shaped, range, ellipsized)) = prepaint.take() else {
+        let Some((shaped, cut)) = prepaint.take() else {
             return;
         };
         // Everything below is in layout space (scaled with the interface).
@@ -330,16 +473,27 @@ impl Element for Label {
             },
         };
         window.with_content_mask(Some(gpui_kit::ContentMask { bounds: mask }), |window| {
+            let dots_width = f32::from(shaped.ellipsis.width) + tracking;
             for run in &layout.runs {
                 for glyph in &run.glyphs {
-                    if !range.contains(&glyph.index) {
-                        continue;
-                    }
                     let chars = shaped.char_count_before(glyph.index) as f32;
-                    let origin = point(
-                        layout_px(left + f32::from(glyph.position.x) + tracking * chars),
-                        layout_px(baseline),
-                    );
+                    let at = f32::from(glyph.position.x);
+                    let x = match cut {
+                        Cut::None => at + tracking * chars,
+                        Cut::End(end) if glyph.index < end => at + tracking * chars,
+                        Cut::Middle {
+                            start_end, spread, ..
+                        } if glyph.index < start_end => at + (tracking + spread) * chars,
+                        Cut::Middle {
+                            dots_x, end_from, ..
+                        } if glyph.index >= end_from => {
+                            let skipped = shaped.char_count_before(end_from) as f32;
+                            dots_x + dots_width + at - shaped.x_at(end_from)
+                                + tracking * (chars - skipped)
+                        }
+                        _ => continue,
+                    };
+                    let origin = point(layout_px(left + x), layout_px(baseline));
                     let result = if glyph.is_emoji {
                         window.paint_emoji(origin, run.font_id, glyph.id, font_size)
                     } else {
@@ -348,8 +502,15 @@ impl Element for Label {
                     let _ = result;
                 }
             }
-            if ellipsized {
-                let x = left + shaped.tracked_width(shaped.char_count_before(range.end), tracking);
+            let dots = match cut {
+                Cut::None => None,
+                Cut::End(end) => {
+                    Some(shaped.tracked_width(shaped.char_count_before(end), tracking))
+                }
+                Cut::Middle { dots_x, .. } => Some(dots_x),
+            };
+            if let Some(dots) = dots {
+                let x = left + dots;
                 for run in &shaped.ellipsis.runs {
                     for glyph in &run.glyphs {
                         let origin = point(
@@ -619,5 +780,84 @@ impl Element for Paragraph {
                 };
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// "customer-east-prod-web-01" in a font whose every character is 7px
+    /// wide: 25 characters, the end "-web-01" from the 18th on.
+    fn cut(available: f32, middle: Option<usize>) -> CutAt {
+        cut_at(
+            25,
+            |chars| chars as f32 * 7.,
+            7.,
+            available,
+            middle,
+            110.,
+            120.,
+        )
+    }
+
+    #[test]
+    fn a_line_that_fits_is_left_whole() {
+        assert_eq!(cut(175., Some(18)), CutAt::None);
+        assert_eq!(cut(300., None), CutAt::None);
+    }
+
+    #[test]
+    fn a_line_is_cut_at_its_end_unless_it_names_the_end_to_keep() {
+        // 19 characters and the dots are 140px.
+        assert_eq!(cut(140., None), CutAt::End(19));
+        assert_eq!(cut(139., None), CutAt::End(18));
+    }
+
+    #[test]
+    fn a_name_is_cut_in_its_middle_and_its_letters_fill_the_line() {
+        // 140px less the dots (7) and "-web-01" (49) leaves 84px: 12 letters.
+        assert_eq!(
+            cut(140., Some(18)),
+            CutAt::Middle {
+                keep: 12,
+                spread: 0.,
+                dots_x: 84.,
+                end: 18
+            }
+        );
+        // Three more pixels are shared out between the 12 letters.
+        let CutAt::Middle {
+            keep,
+            spread,
+            dots_x,
+            ..
+        } = cut(143., Some(18))
+        else {
+            panic!("cut in the middle");
+        };
+        assert_eq!((keep, dots_x), (12, 87.));
+        assert!((spread - 3. / 11.).abs() < 1e-6);
+    }
+
+    #[test]
+    fn under_120px_the_letters_are_not_torn_apart_and_at_110px_only_the_start_is_kept() {
+        assert_eq!(
+            cut(115., Some(18)),
+            CutAt::Middle {
+                keep: 8,
+                spread: 0.,
+                dots_x: 59.,
+                end: 18
+            }
+        );
+        assert_eq!(cut(110., Some(18)), CutAt::End(14));
+        assert_eq!(cut(100., Some(18)), CutAt::End(13));
+    }
+
+    #[test]
+    fn a_line_with_no_room_for_its_end_is_cut_at_its_end() {
+        // The dots and an end of 20 characters are wider than the line.
+        assert_eq!(cut(140., Some(5)), CutAt::End(19));
     }
 }

@@ -28,7 +28,7 @@ use crate::certificates::{
     OpenSshCertificate, certificate_algorithms, certificate_matches_key, parse_openssh_certificate,
 };
 use crate::folder_auth::{ssh_password_account, ssh_password_label};
-use crate::key_scan::is_passphrase_error;
+use crate::keys::{KeyError, parse_private_key};
 use crate::known_hosts::fingerprint_sha256;
 use crate::local_env::LocalEnv;
 use crate::responsive_agent::{AgentSigner, ResponsiveAgent, identity_blob, identity_type};
@@ -551,9 +551,12 @@ impl AuthLadder {
                 } else {
                     None
                 };
-                // A key file signs inside the client, which picks the RSA hash itself.
-                self.key_algorithm =
-                    (!key.algorithm().is_rsa()).then(|| key.algorithm().as_str().to_string());
+                // rsa-sha2-512 or rsa-sha2-256 as the server takes them, ssh-rsa for one that only
+                // knows SHA-1; every other key type has just the one.
+                self.key_algorithm = Some(crate::security_keys::signature_algorithm(
+                    key.algorithm().as_str(),
+                    hash,
+                ));
                 let result = handle
                     .authenticate_publickey(user, PrivateKeyWithHashAlg::new(key, hash))
                     .await
@@ -680,6 +683,8 @@ impl AuthLadder {
                 return Ok(Outcome::Unavailable);
             }
         };
+        // Certificates first, as OpenSSH offers them.
+        let identities = crate::identity::order_agent_identities(identities);
         let identities = if self.cx.hop.resolved.identities_only {
             let allowed = self.configured_identity_blobs();
             let (offered, skipped): (Vec<_>, Vec<_>) = identities
@@ -1095,11 +1100,8 @@ impl AuthLadder {
         if security_key_file(&content).is_some() {
             return Ok(None);
         }
-        let text = String::from_utf8_lossy(&content).into_owned();
-        let mut parsed = russh::keys::decode_secret_key(&text, None);
-        if let Err(err) = &parsed
-            && is_passphrase_error(err)
-        {
+        let mut parsed = parse_private_key(&content, None);
+        if parsed == Err(KeyError::Encrypted) {
             // Encrypted. A default (unconfigured) key the agent already holds was covered by the
             // agent attempt: skip it silently. Anything else prompts for its passphrase, like
             // ssh(1).
@@ -1131,7 +1133,7 @@ impl AuthLadder {
                 if passphrase.is_empty() {
                     return Ok(None); // empty answer = skip this key
                 }
-                parsed = russh::keys::decode_secret_key(&text, Some(&passphrase));
+                parsed = parse_private_key(&content, Some(&passphrase));
                 if parsed.is_ok() {
                     break;
                 }

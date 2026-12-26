@@ -1,0 +1,1488 @@
+light	ink #ef5350	#ea4e4c
+light	tab flat active #ef5350	#ffc8c3
+light	tab flat rest #ef5350	#f5d8d7
+light	tab flat hover #ef5350	#f7cecb
+light	tab independent active #ef5350	#ffc8c3
+light	tab independent rest #ef5350	#f5d8d7
+light	tab independent hover #ef5350	#f7cecb
+light	group current open bg #ef5350	#e0e0e2
+light	group current open label #ef5350	#e6cecd
+light	group current folded bg #ef5350	#e6cecd
+light	group current folded label #ef5350	#e6cecd
+light	group rest open bg #ef5350	#e6e6e8
+light	group rest open label #ef5350	#e9dcdc
+light	group rest folded bg #ef5350	#e9dcdc
+light	group rest folded label #ef5350	#e9dcdc
+light	ink #ffa726	#ca7500
+light	tab flat active #ffa726	#ffe2c1
+light	tab flat rest #ffa726	#f5e5d6
+light	tab flat hover #ffa726	#f6e0cb
+light	tab independent active #ffa726	#ffe2c1
+light	tab independent rest #ffa726	#f5e5d6
+light	tab independent hover #ffa726	#f6e0cb
+light	group current open bg #ffa726	#e0e0e2
+light	group current open label #ffa726	#e6d9cd
+light	group current folded bg #ffa726	#e6d9cd
+light	group current folded label #ffa726	#e6d9cd
+light	group rest open bg #ffa726	#e6e6e8
+light	group rest open label #ffa726	#e9e2dc
+light	group rest folded bg #ffa726	#e9e2dc
+light	group rest folded label #ffa726	#e9e2dc
+light	ink #ffee58	#a08e00
+light	tab flat active #ffee58	#fffacf
+light	tab flat rest #ffee58	#f3f1de
+light	tab flat hover #ffee58	#f4f1d4
+light	tab independent active #ffee58	#fffacf
+light	tab independent rest #ffee58	#f3f1de
+light	tab independent hover #ffee58	#f4f1d4
+light	group current open bg #ffee58	#e0e0e2
+light	group current open label #ffee58	#e4e3d3
+light	group current folded bg #ffee58	#e4e3d3
+light	group current folded label #ffee58	#e4e3d3
+light	group rest open bg #ffee58	#e6e6e8
+light	group rest open label #ffee58	#e8e7df
+light	group rest folded bg #ffee58	#e8e7df
+light	group rest folded label #ffee58	#e8e7df
+light	ink #66bb6a	#4da252
+light	tab flat active #66bb6a	#cce8cc
+light	tab flat rest #66bb6a	#dae8dc
+light	tab flat hover #66bb6a	#d1e5d2
+light	tab independent active #66bb6a	#cce8cc
+light	tab independent rest #66bb6a	#dae8dc
+light	tab independent hover #66bb6a	#d1e5d2
+light	group current open bg #66bb6a	#e0e0e2
+light	group current open label #66bb6a	#d0dbd1
+light	group current folded bg #66bb6a	#d0dbd1
+light	group current folded label #66bb6a	#d0dbd1
+light	group rest open bg #66bb6a	#e6e6e8
+light	group rest open label #66bb6a	#dce3de
+light	group rest folded bg #66bb6a	#dce3de
+light	group rest folded label #66bb6a	#dce3de
+light	ink #26c6da	#00a0b4
+light	tab flat active #26c6da	#c4ecf3
+light	tab flat rest #26c6da	#d7eaef
+light	tab flat hover #26c6da	#cce7ed
+light	tab independent active #26c6da	#c4ecf3
+light	tab independent rest #26c6da	#d7eaef
+light	tab independent hover #26c6da	#cce7ed
+light	group current open bg #26c6da	#e0e0e2
+light	group current open label #26c6da	#cddde1
+light	group current folded bg #26c6da	#cddde1
+light	group current folded label #26c6da	#cddde1
+light	group rest open bg #26c6da	#e6e6e8
+light	group rest open label #26c6da	#dbe4e7
+light	group rest folded bg #26c6da	#dbe4e7
+light	group rest folded label #26c6da	#dbe4e7
+light	ink #42a5f5	#2b92e1
+light	tab flat active #42a5f5	#c3e1fe
+light	tab flat rest #42a5f5	#d6e5f5
+light	tab flat hover #42a5f5	#cae0f5
+light	tab independent active #42a5f5	#c3e1fe
+light	tab independent rest #42a5f5	#d6e5f5
+light	tab independent hover #42a5f5	#cae0f5
+light	group current open bg #42a5f5	#e0e0e2
+light	group current open label #42a5f5	#ccd9e6
+light	group current folded bg #42a5f5	#ccd9e6
+light	group current folded label #42a5f5	#ccd9e6
+light	group rest open bg #42a5f5	#e6e6e8
+light	group rest open label #42a5f5	#dae1ea
+light	group rest folded bg #42a5f5	#dae1ea
+light	group rest folded label #42a5f5	#dae1ea
+light	ink #ab47bc	#ab47bc
+light	tab flat active #ab47bc	#e4c2ea
+light	tab flat rest #ab47bc	#e6d5eb
+light	tab flat hover #ab47bc	#e2cae7
+light	tab independent active #ab47bc	#e4c2ea
+light	tab independent rest #ab47bc	#e6d5eb
+light	tab independent hover #ab47bc	#e2cae7
+light	group current open bg #ab47bc	#e0e0e2
+light	group current open label #ab47bc	#daccde
+light	group current folded bg #ab47bc	#daccde
+light	group current folded label #ab47bc	#daccde
+light	group rest open bg #ab47bc	#e6e6e8
+light	group rest open label #ab47bc	#e2dae5
+light	group rest folded bg #ab47bc	#e2dae5
+light	group rest folded label #ab47bc	#e2dae5
+light	ink #ec407a	#ec407a
+light	tab flat active #ec407a	#ffc4d0
+light	tab flat rest #ec407a	#f5d6dd
+light	tab flat hover #ec407a	#f7cbd5
+light	tab independent active #ec407a	#ffc4d0
+light	tab independent rest #ec407a	#f5d6dd
+light	tab independent hover #ec407a	#f7cbd5
+light	group current open bg #ec407a	#e0e0e2
+light	group current open label #ec407a	#e6cdd3
+light	group current folded bg #ec407a	#e6cdd3
+light	group current folded label #ec407a	#e6cdd3
+light	group rest open bg #ec407a	#e6e6e8
+light	group rest open label #ec407a	#e9dadf
+light	group rest folded bg #ec407a	#e9dadf
+light	group rest folded label #ec407a	#e9dadf
+light	ink #1b5e20	#337435
+light	tab flat active #1b5e20	#b0c6b0
+light	tab flat rest #1b5e20	#ccd7cd
+light	tab flat hover #1b5e20	#bdccbe
+light	tab independent active #1b5e20	#b0c6b0
+light	tab independent rest #1b5e20	#ccd7cd
+light	tab independent hover #1b5e20	#bdccbe
+light	group current open bg #1b5e20	#e0e0e2
+light	group current open label #1b5e20	#c4cdc6
+light	group current folded bg #1b5e20	#c4cdc6
+light	group current folded label #1b5e20	#c4cdc6
+light	group rest open bg #1b5e20	#e6e6e8
+light	group rest open label #1b5e20	#d6dbd7
+light	group rest folded bg #1b5e20	#d6dbd7
+light	group rest folded label #1b5e20	#d6dbd7
+light	ink #ffffff	#8c8c8c
+light	tab flat active #ffffff	#ffffff
+light	tab flat rest #ffffff	#f3f3f5
+light	tab flat hover #ffffff	#f4f4f6
+light	tab independent active #ffffff	#ffffff
+light	tab independent rest #ffffff	#f3f3f5
+light	tab independent hover #ffffff	#f4f4f6
+light	group current open bg #ffffff	#e0e0e2
+light	group current open label #ffffff	#e4e4e6
+light	group current folded bg #ffffff	#e4e4e6
+light	group current folded label #ffffff	#e4e4e6
+light	group rest open bg #ffffff	#e6e6e8
+light	group rest open label #ffffff	#e8e8ea
+light	group rest folded bg #ffffff	#e8e8ea
+light	group rest folded label #ffffff	#e8e8ea
+light	ink #000000	#636363
+light	tab flat active #000000	#929292
+light	tab flat rest #000000	#bcbcbe
+light	tab flat hover #000000	#a7a7a8
+light	tab independent active #000000	#929292
+light	tab independent rest #000000	#bcbcbe
+light	tab independent hover #000000	#a7a7a8
+light	group current open bg #000000	#e0e0e2
+light	group current open label #000000	#b7b7b9
+light	group current folded bg #000000	#b7b7b9
+light	group current folded label #000000	#b7b7b9
+light	group rest open bg #000000	#e6e6e8
+light	group rest open label #000000	#ceced0
+light	group rest folded bg #000000	#ceced0
+light	group rest folded label #000000	#ceced0
+light	group current open bg -	#e0e0e2
+light	tab grouped-current active -	#ffffff
+light	tab grouped-current rest -	#e0e0e2
+light	tab grouped-current hover -	#d6d6d8
+light	group rest open bg -	#e6e6e8
+light	tab grouped-rest active -	#ffffff
+light	tab grouped-rest rest -	#e6e6e8
+light	tab grouped-rest hover -	#dcdcde
+light	tab flat active -	#ffffff
+light	tab flat rest -	#f1f1f3
+light	tab flat hover -	#e6e6e8
+light	flat-rest -	#e6e6e9
+light	tab independent active -	#ffffff
+light	tab independent rest -	#f1f1f3
+light	tab independent hover -	#e6e6e8
+light	sheet-tab independent rest #ef5350	#ffe4e1
+light	sheet-tab independent rest #ffa726	#fff1e0
+light	sheet-tab independent rest #ffee58	#fffde7
+light	accent 0	#365cce
+light	accent 3	#a3540c
+light	accent 9	#047d70
+cloud	ink #ef5350	#ea4e4c
+cloud	tab flat active #ef5350	#ffc8c3
+cloud	tab flat rest #ef5350	#f2d8da
+cloud	tab flat hover #ef5350	#f4cece
+cloud	tab independent active #ef5350	#ffc8c3
+cloud	tab independent rest #ef5350	#f2d8da
+cloud	tab independent hover #ef5350	#f4cece
+cloud	group current open bg #ef5350	#d9e1f2
+cloud	group current open label #ef5350	#e0d0db
+cloud	group current folded bg #ef5350	#e0d0db
+cloud	group current folded label #ef5350	#e0d0db
+cloud	group rest open bg #ef5350	#e2e7ed
+cloud	group rest open label #ef5350	#e6dce1
+cloud	group rest folded bg #ef5350	#e6dce1
+cloud	group rest folded label #ef5350	#e6dce1
+cloud	ink #ffa726	#ca7500
+cloud	tab flat active #ffa726	#ffe2c1
+cloud	tab flat rest #ffa726	#f2e5da
+cloud	tab flat hover #ffa726	#f3e1ce
+cloud	tab independent active #ffa726	#ffe2c1
+cloud	tab independent rest #ffa726	#f2e5da
+cloud	tab independent hover #ffa726	#f3e1ce
+cloud	group current open bg #ffa726	#d9e1f2
+cloud	group current open label #ffa726	#dfdadb
+cloud	group current folded bg #ffa726	#dfdadb
+cloud	group current folded label #ffa726	#dfdadb
+cloud	group rest open bg #ffa726	#e2e7ed
+cloud	group rest open label #ffa726	#e5e2e1
+cloud	group rest folded bg #ffa726	#e5e2e1
+cloud	group rest folded label #ffa726	#e5e2e1
+cloud	ink #ffee58	#a08e00
+cloud	tab flat active #ffee58	#fffacf
+cloud	tab flat rest #ffee58	#f0f1e1
+cloud	tab flat hover #ffee58	#f1f1d8
+cloud	tab independent active #ffee58	#fffacf
+cloud	tab independent rest #ffee58	#f0f1e1
+cloud	tab independent hover #ffee58	#f1f1d8
+cloud	group current open bg #ffee58	#d9e1f2
+cloud	group current open label #ffee58	#dee4e1
+cloud	group current folded bg #ffee58	#dee4e1
+cloud	group current folded label #ffee58	#dee4e1
+cloud	group rest open bg #ffee58	#e2e7ed
+cloud	group rest open label #ffee58	#e4e8e4
+cloud	group rest folded bg #ffee58	#e4e8e4
+cloud	group rest folded label #ffee58	#e4e8e4
+cloud	ink #66bb6a	#4da252
+cloud	tab flat active #66bb6a	#cce8cc
+cloud	tab flat rest #66bb6a	#d7e8df
+cloud	tab flat hover #66bb6a	#cee5d5
+cloud	tab independent active #66bb6a	#cce8cc
+cloud	tab independent rest #66bb6a	#d7e8df
+cloud	tab independent hover #66bb6a	#cee5d5
+cloud	group current open bg #66bb6a	#d9e1f2
+cloud	group current open label #66bb6a	#c9dddf
+cloud	group current folded bg #66bb6a	#c9dddf
+cloud	group current folded label #66bb6a	#c9dddf
+cloud	group rest open bg #66bb6a	#e2e7ed
+cloud	group rest open label #66bb6a	#d9e3e3
+cloud	group rest folded bg #66bb6a	#d9e3e3
+cloud	group rest folded label #66bb6a	#d9e3e3
+cloud	ink #26c6da	#00a0b4
+cloud	tab flat active #26c6da	#c4ecf3
+cloud	tab flat rest #26c6da	#d3eaf2
+cloud	tab flat hover #26c6da	#c8e7f0
+cloud	tab independent active #26c6da	#c4ecf3
+cloud	tab independent rest #26c6da	#d3eaf2
+cloud	tab independent hover #26c6da	#c8e7f0
+cloud	group current open bg #26c6da	#d9e1f2
+cloud	group current open label #26c6da	#c6deef
+cloud	group current folded bg #26c6da	#c6deef
+cloud	group current folded label #26c6da	#c6deef
+cloud	group rest open bg #26c6da	#e2e7ed
+cloud	group rest open label #26c6da	#d7e4ec
+cloud	group rest folded bg #26c6da	#d7e4ec
+cloud	group rest folded label #26c6da	#d7e4ec
+cloud	ink #42a5f5	#2b92e1
+cloud	tab flat active #42a5f5	#c3e1fe
+cloud	tab flat rest #42a5f5	#d2e5f8
+cloud	tab flat hover #42a5f5	#c7e0f8
+cloud	tab independent active #42a5f5	#c3e1fe
+cloud	tab independent rest #42a5f5	#d2e5f8
+cloud	tab independent hover #42a5f5	#c7e0f8
+cloud	group current open bg #42a5f5	#d9e1f2
+cloud	group current open label #42a5f5	#c6d9f3
+cloud	group current folded bg #42a5f5	#c6d9f3
+cloud	group current folded label #42a5f5	#c6d9f3
+cloud	group rest open bg #42a5f5	#e2e7ed
+cloud	group rest open label #42a5f5	#d7e2ef
+cloud	group rest folded bg #42a5f5	#d7e2ef
+cloud	group rest folded label #42a5f5	#d7e2ef
+cloud	ink #ab47bc	#ab47bc
+cloud	tab flat active #ab47bc	#e4c2ea
+cloud	tab flat rest #ab47bc	#e3d5ee
+cloud	tab flat hover #ab47bc	#dfcaea
+cloud	tab independent active #ab47bc	#e4c2ea
+cloud	tab independent rest #ab47bc	#e3d5ee
+cloud	tab independent hover #ab47bc	#dfcaea
+cloud	group current open bg #ab47bc	#d9e1f2
+cloud	group current open label #ab47bc	#d4cdeb
+cloud	group current folded bg #ab47bc	#d4cdeb
+cloud	group current folded label #ab47bc	#d4cdeb
+cloud	group rest open bg #ab47bc	#e2e7ed
+cloud	group rest open label #ab47bc	#dfdaea
+cloud	group rest folded bg #ab47bc	#dfdaea
+cloud	group rest folded label #ab47bc	#dfdaea
+cloud	ink #ec407a	#ec407a
+cloud	tab flat active #ec407a	#ffc4d0
+cloud	tab flat rest #ec407a	#f2d6e1
+cloud	tab flat hover #ec407a	#f4cbd8
+cloud	tab independent active #ec407a	#ffc4d0
+cloud	tab independent rest #ec407a	#f2d6e1
+cloud	tab independent hover #ec407a	#f4cbd8
+cloud	group current open bg #ec407a	#d9e1f2
+cloud	group current open label #ec407a	#e1cee1
+cloud	group current folded bg #ec407a	#e1cee1
+cloud	group current folded label #ec407a	#e1cee1
+cloud	group rest open bg #ec407a	#e2e7ed
+cloud	group rest open label #ec407a	#e6dbe4
+cloud	group rest folded bg #ec407a	#e6dbe4
+cloud	group rest folded label #ec407a	#e6dbe4
+cloud	ink #1b5e20	#337435
+cloud	tab flat active #1b5e20	#b0c6b0
+cloud	tab flat rest #1b5e20	#c9d7d0
+cloud	tab flat hover #1b5e20	#baccc1
+cloud	tab independent active #1b5e20	#b0c6b0
+cloud	tab independent rest #1b5e20	#c9d7d0
+cloud	tab independent hover #1b5e20	#baccc1
+cloud	group current open bg #1b5e20	#d9e1f2
+cloud	group current open label #1b5e20	#beced3
+cloud	group current folded bg #1b5e20	#beced3
+cloud	group current folded label #1b5e20	#beced3
+cloud	group rest open bg #1b5e20	#e2e7ed
+cloud	group rest open label #1b5e20	#d2dbdc
+cloud	group rest folded bg #1b5e20	#d2dbdc
+cloud	group rest folded label #1b5e20	#d2dbdc
+cloud	ink #ffffff	#8c8c8c
+cloud	tab flat active #ffffff	#ffffff
+cloud	tab flat rest #ffffff	#f0f3f8
+cloud	tab flat hover #ffffff	#f1f4f9
+cloud	tab independent active #ffffff	#ffffff
+cloud	tab independent rest #ffffff	#f0f3f8
+cloud	tab independent hover #ffffff	#f1f4f9
+cloud	group current open bg #ffffff	#d9e1f2
+cloud	group current open label #ffffff	#dee6f4
+cloud	group current folded bg #ffffff	#dee6f4
+cloud	group current folded label #ffffff	#dee6f4
+cloud	group rest open bg #ffffff	#e2e7ed
+cloud	group rest open label #ffffff	#e5e9ef
+cloud	group rest folded bg #ffffff	#e5e9ef
+cloud	group rest folded label #ffffff	#e5e9ef
+cloud	ink #000000	#636363
+cloud	tab flat active #000000	#929292
+cloud	tab flat rest #000000	#b9bcc1
+cloud	tab flat hover #000000	#a4a7ab
+cloud	tab independent active #000000	#929292
+cloud	tab independent rest #000000	#b9bcc1
+cloud	tab independent hover #000000	#a4a7ab
+cloud	group current open bg #000000	#d9e1f2
+cloud	group current open label #000000	#b1b8c6
+cloud	group current folded bg #000000	#b1b8c6
+cloud	group current folded label #000000	#b1b8c6
+cloud	group rest open bg #000000	#e2e7ed
+cloud	group rest open label #000000	#cbced5
+cloud	group rest folded bg #000000	#cbced5
+cloud	group rest folded label #000000	#cbced5
+cloud	group current open bg -	#d9e1f2
+cloud	tab grouped-current active -	#ffffff
+cloud	tab grouped-current rest -	#d9e1f2
+cloud	tab grouped-current hover -	#cfd8e9
+cloud	group rest open bg -	#e2e7ed
+cloud	tab grouped-rest active -	#ffffff
+cloud	tab grouped-rest rest -	#e2e7ed
+cloud	tab grouped-rest hover -	#d8dde4
+cloud	tab flat active -	#ffffff
+cloud	tab flat rest -	#edf1f7
+cloud	tab flat hover -	#e2e7ed
+cloud	flat-rest -	#e2e7ed
+cloud	tab independent active -	#ffffff
+cloud	tab independent rest -	#edf1f7
+cloud	tab independent hover -	#e2e7ed
+cloud	sheet-tab independent rest #ef5350	#ffe4e1
+cloud	sheet-tab independent rest #ffa726	#fff1e0
+cloud	sheet-tab independent rest #ffee58	#fffde7
+cloud	accent 0	#365cce
+cloud	accent 3	#a3540c
+cloud	accent 9	#047d70
+linen	ink #ef5350	#ea4e4c
+linen	tab flat active #ef5350	#ffc4ba
+linen	tab flat rest #ef5350	#f2d1c5
+linen	tab flat hover #ef5350	#f4c7bb
+linen	tab independent active #ef5350	#ffc4ba
+linen	tab independent rest #ef5350	#f2d1c5
+linen	tab independent hover #ef5350	#f4c7bb
+linen	group current open bg #ef5350	#e7d8ca
+linen	group current open label #ef5350	#ebc7b9
+linen	group current folded bg #ef5350	#ebc7b9
+linen	group current folded label #ef5350	#ebc7b9
+linen	group rest open bg #ef5350	#e5dfd4
+linen	group rest open label #ef5350	#e8d5c9
+linen	group rest folded bg #ef5350	#e8d5c9
+linen	group rest folded label #ef5350	#e8d5c9
+linen	ink #ffa726	#ca7500
+linen	tab flat active #ffa726	#ffdeb8
+linen	tab flat rest #ffa726	#f2dec4
+linen	tab flat hover #ffa726	#f4d9b9
+linen	tab independent active #ffa726	#ffdeb8
+linen	tab independent rest #ffa726	#f2dec4
+linen	tab independent hover #ffa726	#f4d9b9
+linen	group current open bg #ffa726	#e7d8ca
+linen	group current open label #ffa726	#ebd1b8
+linen	group current folded bg #ffa726	#ebd1b8
+linen	group current folded label #ffa726	#ebd1b8
+linen	group rest open bg #ffa726	#e5dfd4
+linen	group rest open label #ffa726	#e7dbc9
+linen	group rest folded bg #ffa726	#e7dbc9
+linen	group rest folded label #ffa726	#e7dbc9
+linen	ink #ffee58	#a08e00
+linen	tab flat active #ffee58	#fdf6c6
+linen	tab flat rest #ffee58	#f1eacb
+linen	tab flat hover #ffee58	#f2eac3
+linen	tab independent active #ffee58	#fdf6c6
+linen	tab independent rest #ffee58	#f1eacb
+linen	tab independent hover #ffee58	#f2eac3
+linen	group current open bg #ffee58	#e7d8ca
+linen	group current open label #ffee58	#eadbbe
+linen	group current folded bg #ffee58	#eadbbe
+linen	group current folded label #ffee58	#eadbbe
+linen	group rest open bg #ffee58	#e5dfd4
+linen	group rest open label #ffee58	#e7e0cc
+linen	group rest folded bg #ffee58	#e7e0cc
+linen	group rest folded label #ffee58	#e7e0cc
+linen	ink #66bb6a	#4da252
+linen	tab flat active #66bb6a	#cbe5c4
+linen	tab flat rest #66bb6a	#d8e1ca
+linen	tab flat hover #66bb6a	#cfdec2
+linen	tab independent active #66bb6a	#cbe5c4
+linen	tab independent rest #66bb6a	#d8e1ca
+linen	tab independent hover #66bb6a	#cfdec2
+linen	group current open bg #66bb6a	#e7d8ca
+linen	group current open label #66bb6a	#d6d4bd
+linen	group current folded bg #66bb6a	#d6d4bd
+linen	group current folded label #66bb6a	#d6d4bd
+linen	group rest open bg #66bb6a	#e5dfd4
+linen	group rest open label #66bb6a	#dbdccb
+linen	group rest folded bg #66bb6a	#dbdccb
+linen	group rest folded label #66bb6a	#dbdccb
+linen	ink #26c6da	#00a0b4
+linen	tab flat active #26c6da	#c3e9ea
+linen	tab flat rest #26c6da	#d5e3dd
+linen	tab flat hover #26c6da	#cae1dd
+linen	tab independent active #26c6da	#c3e9ea
+linen	tab independent rest #26c6da	#d5e3dd
+linen	tab independent hover #26c6da	#cae1dd
+linen	group current open bg #26c6da	#e7d8ca
+linen	group current open label #26c6da	#d3d6cd
+linen	group current folded bg #26c6da	#d3d6cd
+linen	group current folded label #26c6da	#d3d6cd
+linen	group rest open bg #26c6da	#e5dfd4
+linen	group rest open label #26c6da	#daddd5
+linen	group rest folded bg #26c6da	#daddd5
+linen	group rest folded label #26c6da	#daddd5
+linen	ink #42a5f5	#2b92e1
+linen	tab flat active #42a5f5	#c1def6
+linen	tab flat rest #42a5f5	#d4dee3
+linen	tab flat hover #42a5f5	#c9d9e5
+linen	tab independent active #42a5f5	#c1def6
+linen	tab independent rest #42a5f5	#d4dee3
+linen	tab independent hover #42a5f5	#c9d9e5
+linen	group current open bg #42a5f5	#e7d8ca
+linen	group current open label #42a5f5	#d2d1d2
+linen	group current folded bg #42a5f5	#d2d1d2
+linen	group current folded label #42a5f5	#d2d1d2
+linen	group rest open bg #42a5f5	#e5dfd4
+linen	group rest open label #42a5f5	#d9dbd7
+linen	group rest folded bg #42a5f5	#d9dbd7
+linen	group rest folded label #42a5f5	#d9dbd7
+linen	ink #ab47bc	#ab47bc
+linen	tab flat active #ab47bc	#e2bee2
+linen	tab flat rest #ab47bc	#e4ced9
+linen	tab flat hover #ab47bc	#dfc3d7
+linen	tab independent active #ab47bc	#e2bee2
+linen	tab independent rest #ab47bc	#e4ced9
+linen	tab independent hover #ab47bc	#dfc3d7
+linen	group current open bg #ab47bc	#e7d8ca
+linen	group current open label #ab47bc	#dfc4ca
+linen	group current folded bg #ab47bc	#dfc4ca
+linen	group current folded label #ab47bc	#dfc4ca
+linen	group rest open bg #ab47bc	#e5dfd4
+linen	group rest open label #ab47bc	#e1d3d3
+linen	group rest folded bg #ab47bc	#e1d3d3
+linen	group rest folded label #ab47bc	#e1d3d3
+linen	ink #ec407a	#ec407a
+linen	tab flat active #ec407a	#fec0c8
+linen	tab flat rest #ec407a	#f2cfcb
+linen	tab flat hover #ec407a	#f4c4c4
+linen	tab independent active #ec407a	#fec0c8
+linen	tab independent rest #ec407a	#f2cfcb
+linen	tab independent hover #ec407a	#f4c4c4
+linen	group current open bg #ec407a	#e7d8ca
+linen	group current open label #ec407a	#ebc5be
+linen	group current folded bg #ec407a	#ebc5be
+linen	group current folded label #ec407a	#ebc5be
+linen	group rest open bg #ec407a	#e5dfd4
+linen	group rest open label #ec407a	#e8d4cc
+linen	group rest folded bg #ec407a	#e8d4cc
+linen	group rest folded label #ec407a	#e8d4cc
+linen	ink #1b5e20	#337435
+linen	tab flat active #1b5e20	#afc2a7
+linen	tab flat rest #1b5e20	#cad0bb
+linen	tab flat hover #1b5e20	#bbc6ae
+linen	tab independent active #1b5e20	#afc2a7
+linen	tab independent rest #1b5e20	#cad0bb
+linen	tab independent hover #1b5e20	#bbc6ae
+linen	group current open bg #1b5e20	#e7d8ca
+linen	group current open label #1b5e20	#cac6b1
+linen	group current folded bg #1b5e20	#cac6b1
+linen	group current folded label #1b5e20	#cac6b1
+linen	group rest open bg #1b5e20	#e5dfd4
+linen	group rest open label #1b5e20	#d4d4c5
+linen	group rest folded bg #1b5e20	#d4d4c5
+linen	group rest folded label #1b5e20	#d4d4c5
+linen	ink #ffffff	#8c8c8c
+linen	tab flat active #ffffff	#fdfbf6
+linen	tab flat rest #ffffff	#f1ece3
+linen	tab flat hover #ffffff	#f2ede5
+linen	tab independent active #ffffff	#fdfbf6
+linen	tab independent rest #ffffff	#f1ece3
+linen	tab independent hover #ffffff	#f2ede5
+linen	group current open bg #ffffff	#e7d8ca
+linen	group current open label #ffffff	#eaddd1
+linen	group current folded bg #ffffff	#eaddd1
+linen	group current folded label #ffffff	#eaddd1
+linen	group rest open bg #ffffff	#e5dfd4
+linen	group rest open label #ffffff	#e7e1d7
+linen	group rest folded bg #ffffff	#e7e1d7
+linen	group rest folded label #ffffff	#e7e1d7
+linen	ink #000000	#636363
+linen	tab flat active #000000	#908e8a
+linen	tab flat rest #000000	#bab5ac
+linen	tab flat hover #000000	#a5a199
+linen	tab independent active #000000	#908e8a
+linen	tab independent rest #000000	#bab5ac
+linen	tab independent hover #000000	#a5a199
+linen	group current open bg #000000	#e7d8ca
+linen	group current open label #000000	#bcb0a5
+linen	group current folded bg #000000	#bcb0a5
+linen	group current folded label #000000	#bcb0a5
+linen	group rest open bg #000000	#e5dfd4
+linen	group rest open label #000000	#cdc7bd
+linen	group rest folded bg #000000	#cdc7bd
+linen	group rest folded label #000000	#cdc7bd
+linen	group current open bg -	#e7d8ca
+linen	tab grouped-current active -	#fffcf6
+linen	tab grouped-current rest -	#e7d8ca
+linen	tab grouped-current hover -	#decfc2
+linen	group rest open bg -	#e5dfd4
+linen	tab grouped-rest active -	#fffcf6
+linen	tab grouped-rest rest -	#e5dfd4
+linen	tab grouped-rest hover -	#dcd6cb
+linen	tab flat active -	#fffcf6
+linen	tab flat rest -	#eee8dd
+linen	tab flat hover -	#e5dfd4
+linen	flat-rest -	#e5dfd4
+linen	tab independent active -	#fcf9f2
+linen	tab independent rest -	#eee8dd
+linen	tab independent hover -	#e5dfd4
+linen	sheet-tab independent rest #ef5350	#fedfd6
+linen	sheet-tab independent rest #ffa726	#feecd5
+linen	sheet-tab independent rest #ffee58	#fcf8dc
+linen	accent 0	#365cce
+linen	accent 3	#a3540c
+linen	accent 9	#047d70
+latte	ink #ef5350	#ea4e4c
+latte	tab flat active #ef5350	#f6bfbc
+latte	tab flat rest #ef5350	#ecd2d4
+latte	tab flat hover #ef5350	#eec8c9
+latte	tab independent active #ef5350	#f6bfbc
+latte	tab independent rest #ef5350	#ecd2d4
+latte	tab independent hover #ef5350	#eec8c9
+latte	group current open bg #ef5350	#dbd6ec
+latte	group current open label #ef5350	#e1c6d6
+latte	group current folded bg #ef5350	#e1c6d6
+latte	group current folded label #ef5350	#e1c6d6
+latte	group rest open bg #ef5350	#dde0e7
+latte	group rest open label #ef5350	#e1d6db
+latte	group rest folded bg #ef5350	#e1d6db
+latte	group rest folded label #ef5350	#e1d6db
+latte	ink #ffa726	#ca7500
+latte	tab flat active #ffa726	#f7d9bb
+latte	tab flat rest #ffa726	#ecdfd3
+latte	tab flat hover #ffa726	#eedbc8
+latte	tab independent active #ffa726	#f7d9bb
+latte	tab independent rest #ffa726	#ecdfd3
+latte	tab independent hover #ffa726	#eedbc8
+latte	group current open bg #ffa726	#dbd6ec
+latte	group current open label #ffa726	#e1d1d6
+latte	group current folded bg #ffa726	#e1d1d6
+latte	group current folded label #ffa726	#e1d1d6
+latte	group rest open bg #ffa726	#dde0e7
+latte	group rest open label #ffa726	#e1dcdb
+latte	group rest folded bg #ffa726	#e1dcdb
+latte	group rest folded label #ffa726	#e1dcdb
+latte	ink #ffee58	#a08e00
+latte	tab flat active #ffee58	#f4f1c9
+latte	tab flat rest #ffee58	#eaebda
+latte	tab flat hover #ffee58	#ecebd2
+latte	tab independent active #ffee58	#f4f1c9
+latte	tab independent rest #ffee58	#eaebda
+latte	tab independent hover #ffee58	#ecebd2
+latte	group current open bg #ffee58	#dbd6ec
+latte	group current open label #ffee58	#dfdbdc
+latte	group current folded bg #ffee58	#dfdbdc
+latte	group current folded label #ffee58	#dfdbdc
+latte	group rest open bg #ffee58	#dde0e7
+latte	group rest open label #ffee58	#e0e2de
+latte	group rest folded bg #ffee58	#e0e2de
+latte	group rest folded label #ffee58	#e0e2de
+latte	ink #66bb6a	#4da252
+latte	tab flat active #66bb6a	#c2dfc6
+latte	tab flat rest #66bb6a	#d1e2d9
+latte	tab flat hover #66bb6a	#c9dfcf
+latte	tab independent active #66bb6a	#c2dfc6
+latte	tab independent rest #66bb6a	#d1e2d9
+latte	tab independent hover #66bb6a	#c9dfcf
+latte	group current open bg #66bb6a	#dbd6ec
+latte	group current open label #66bb6a	#cbd3da
+latte	group current folded bg #66bb6a	#cbd3da
+latte	group current folded label #66bb6a	#cbd3da
+latte	group rest open bg #66bb6a	#dde0e7
+latte	group rest open label #66bb6a	#d4dedd
+latte	group rest folded bg #66bb6a	#d4dedd
+latte	group rest folded label #66bb6a	#d4dedd
+latte	ink #26c6da	#00a0b4
+latte	tab flat active #26c6da	#bae3ec
+latte	tab flat rest #26c6da	#cee4ec
+latte	tab flat hover #26c6da	#c3e1ea
+latte	tab independent active #26c6da	#bae3ec
+latte	tab independent rest #26c6da	#cee4ec
+latte	tab independent hover #26c6da	#c3e1ea
+latte	group current open bg #26c6da	#dbd6ec
+latte	group current open label #26c6da	#c9d5ea
+latte	group current folded bg #26c6da	#c9d5ea
+latte	group current folded label #26c6da	#c9d5ea
+latte	group rest open bg #26c6da	#dde0e7
+latte	group rest open label #26c6da	#d3dee6
+latte	group rest folded bg #26c6da	#d3dee6
+latte	group rest folded label #26c6da	#d3dee6
+latte	ink #42a5f5	#2b92e1
+latte	tab flat active #42a5f5	#b9d8f7
+latte	tab flat rest #42a5f5	#cddef1
+latte	tab flat hover #42a5f5	#c2daf2
+latte	tab independent active #42a5f5	#b9d8f7
+latte	tab independent rest #42a5f5	#cddef1
+latte	tab independent hover #42a5f5	#c2daf2
+latte	group current open bg #42a5f5	#dbd6ec
+latte	group current open label #42a5f5	#c8d0ee
+latte	group current folded bg #42a5f5	#c8d0ee
+latte	group current folded label #42a5f5	#c8d0ee
+latte	group rest open bg #42a5f5	#dde0e7
+latte	group rest open label #42a5f5	#d2dce9
+latte	group rest folded bg #42a5f5	#d2dce9
+latte	group rest folded label #42a5f5	#d2dce9
+latte	ink #ab47bc	#ab47bc
+latte	tab flat active #ab47bc	#dab9e3
+latte	tab flat rest #ab47bc	#decfe7
+latte	tab flat hover #ab47bc	#dac4e4
+latte	tab independent active #ab47bc	#dab9e3
+latte	tab independent rest #ab47bc	#decfe7
+latte	tab independent hover #ab47bc	#dac4e4
+latte	group current open bg #ab47bc	#dbd6ec
+latte	group current open label #ab47bc	#d5c3e6
+latte	group current folded bg #ab47bc	#d5c3e6
+latte	group current folded label #ab47bc	#d5c3e6
+latte	group rest open bg #ab47bc	#dde0e7
+latte	group rest open label #ab47bc	#dad5e4
+latte	group rest folded bg #ab47bc	#dad5e4
+latte	group rest folded label #ab47bc	#dad5e4
+latte	ink #ec407a	#ec407a
+latte	tab flat active #ec407a	#f6bbca
+latte	tab flat rest #ec407a	#edd0da
+latte	tab flat hover #ec407a	#eec5d2
+latte	tab independent active #ec407a	#f6bbca
+latte	tab independent rest #ec407a	#edd0da
+latte	tab independent hover #ec407a	#eec5d2
+latte	group current open bg #ec407a	#dbd6ec
+latte	group current open label #ec407a	#e1c4dc
+latte	group current folded bg #ec407a	#e1c4dc
+latte	group current folded label #ec407a	#e1c4dc
+latte	group rest open bg #ec407a	#dde0e7
+latte	group rest open label #ec407a	#e1d5de
+latte	group rest folded bg #ec407a	#e1d5de
+latte	group rest folded label #ec407a	#e1d5de
+latte	ink #1b5e20	#337435
+latte	tab flat active #1b5e20	#a6bdaa
+latte	tab flat rest #1b5e20	#c3d1ca
+latte	tab flat hover #1b5e20	#b5c7bb
+latte	tab independent active #1b5e20	#a6bdaa
+latte	tab independent rest #1b5e20	#c3d1ca
+latte	tab independent hover #1b5e20	#b5c7bb
+latte	group current open bg #1b5e20	#dbd6ec
+latte	group current open label #1b5e20	#c0c5ce
+latte	group current folded bg #1b5e20	#c0c5ce
+latte	group current folded label #1b5e20	#c0c5ce
+latte	group rest open bg #1b5e20	#dde0e7
+latte	group rest open label #1b5e20	#cdd5d6
+latte	group rest folded bg #1b5e20	#cdd5d6
+latte	group rest folded label #1b5e20	#cdd5d6
+latte	ink #ffffff	#8c8c8c
+latte	tab flat active #ffffff	#f4f6f8
+latte	tab flat rest #ffffff	#eaedf2
+latte	tab flat hover #ffffff	#eceef3
+latte	tab independent active #ffffff	#f4f6f8
+latte	tab independent rest #ffffff	#eaedf2
+latte	tab independent hover #ffffff	#eceef3
+latte	group current open bg #ffffff	#dbd6ec
+latte	group current open label #ffffff	#e0dcef
+latte	group current folded bg #ffffff	#e0dcef
+latte	group current folded label #ffffff	#e0dcef
+latte	group rest open bg #ffffff	#dde0e7
+latte	group rest open label #ffffff	#e0e3e9
+latte	group rest folded bg #ffffff	#e0e3e9
+latte	group rest folded label #ffffff	#e0e3e9
+latte	ink #000000	#636363
+latte	tab flat active #000000	#888a8c
+latte	tab flat rest #000000	#b3b6ba
+latte	tab flat hover #000000	#9fa1a6
+latte	tab independent active #000000	#888a8c
+latte	tab independent rest #000000	#b3b6ba
+latte	tab independent hover #000000	#9fa1a6
+latte	group current open bg #000000	#dbd6ec
+latte	group current open label #000000	#b3afc1
+latte	group current folded bg #000000	#b3afc1
+latte	group current folded label #000000	#b3afc1
+latte	group rest open bg #000000	#dde0e7
+latte	group rest open label #000000	#c6c9cf
+latte	group rest folded bg #000000	#c6c9cf
+latte	group rest folded label #000000	#c6c9cf
+latte	group current open bg -	#dbd6ec
+latte	tab grouped-current active -	#fafbfe
+latte	tab grouped-current rest -	#dbd6ec
+latte	tab grouped-current hover -	#d3cfe5
+latte	group rest open bg -	#dde0e7
+latte	tab grouped-rest active -	#fafbfe
+latte	tab grouped-rest rest -	#dde0e7
+latte	tab grouped-rest hover -	#d5d8e0
+latte	tab flat active -	#fafbfe
+latte	tab flat rest -	#e6e9ef
+latte	tab flat hover -	#dde0e7
+latte	flat-rest -	#dde0e7
+latte	tab independent active -	#eff1f5
+latte	tab independent rest -	#e6e9ef
+latte	tab independent hover -	#dde0e7
+latte	sheet-tab independent rest #ef5350	#f4d8d9
+latte	sheet-tab independent rest #ffa726	#f3e5d8
+latte	sheet-tab independent rest #ffee58	#f1f1df
+latte	accent 0	#365cce
+latte	accent 3	#a3540c
+latte	accent 9	#047d70
+dark	ink #ef5350	#ff6964
+dark	tab flat active #ef5350	#653c3e
+dark	tab flat rest #ef5350	#3c292c
+dark	tab flat hover #ef5350	#4b2f31
+dark	tab independent active #ef5350	#653c3e
+dark	tab independent rest #ef5350	#3c292c
+dark	tab independent hover #ef5350	#4b2f31
+dark	group current open bg #ef5350	#343438
+dark	group current open label #ef5350	#5c4142
+dark	group current folded bg #ef5350	#5c4142
+dark	group current folded label #ef5350	#5c4142
+dark	group rest open bg #ef5350	#2b2b2f
+dark	group rest open label #ef5350	#3f3235
+dark	group rest folded bg #ef5350	#3f3235
+dark	group rest folded label #ef5350	#3f3235
+dark	ink #ffa726	#ffa726
+dark	tab flat active #ffa726	#614b37
+dark	tab flat rest #ffa726	#3a3029
+dark	tab flat hover #ffa726	#48392c
+dark	tab independent active #ffa726	#614b37
+dark	tab independent rest #ffa726	#3a3029
+dark	tab independent hover #ffa726	#48392c
+dark	group current open bg #ffa726	#343438
+dark	group current open label #ffa726	#584a3e
+dark	group current folded bg #ffa726	#584a3e
+dark	group current folded label #ffa726	#584a3e
+dark	group rest open bg #ffa726	#2b2b2f
+dark	group rest open label #ffa726	#3d3633
+dark	group rest folded bg #ffa726	#3d3633
+dark	group rest folded label #ffa726	#3d3633
+dark	ink #ffee58	#e6d537
+dark	tab flat active #ffee58	#59563a
+dark	tab flat rest #ffee58	#36352b
+dark	tab flat hover #ffee58	#43412f
+dark	tab independent active #ffee58	#59563a
+dark	tab independent rest #ffee58	#36352b
+dark	tab independent hover #ffee58	#43412f
+dark	group current open bg #ffee58	#343438
+dark	group current open label #ffee58	#535140
+dark	group current folded bg #ffee58	#535140
+dark	group current folded label #ffee58	#535140
+dark	group rest open bg #ffee58	#2b2b2f
+dark	group rest open label #ffee58	#3a3a34
+dark	group rest folded bg #ffee58	#3a3a34
+dark	group rest folded label #ffee58	#3a3a34
+dark	ink #66bb6a	#66bb6a
+dark	tab flat active #66bb6a	#3a4f40
+dark	tab flat rest #66bb6a	#28322d
+dark	tab flat hover #66bb6a	#2d3c32
+dark	tab independent active #66bb6a	#3a4f40
+dark	tab independent rest #66bb6a	#28322d
+dark	tab independent hover #66bb6a	#2d3c32
+dark	group current open bg #66bb6a	#343438
+dark	group current open label #66bb6a	#3f4d43
+dark	group current folded bg #66bb6a	#3f4d43
+dark	group current folded label #66bb6a	#3f4d43
+dark	group rest open bg #66bb6a	#2b2b2f
+dark	group rest open label #66bb6a	#313836
+dark	group rest folded bg #66bb6a	#313836
+dark	group rest folded label #66bb6a	#313836
+dark	ink #26c6da	#26c6da
+dark	tab flat active #26c6da	#33525b
+dark	tab flat rest #26c6da	#25333a
+dark	tab flat hover #26c6da	#293e45
+dark	tab independent active #26c6da	#33525b
+dark	tab independent rest #26c6da	#25333a
+dark	tab independent hover #26c6da	#293e45
+dark	group current open bg #26c6da	#343438
+dark	group current open label #26c6da	#3b4e55
+dark	group current folded bg #26c6da	#3b4e55
+dark	group current folded label #26c6da	#3b4e55
+dark	group rest open bg #26c6da	#2b2b2f
+dark	group rest open label #26c6da	#2f383e
+dark	group rest folded bg #26c6da	#2f383e
+dark	group rest folded label #26c6da	#2f383e
+dark	ink #42a5f5	#49abfc
+dark	tab flat active #42a5f5	#354b64
+dark	tab flat rest #42a5f5	#26303e
+dark	tab flat hover #42a5f5	#2a394c
+dark	tab independent active #42a5f5	#354b64
+dark	tab independent rest #42a5f5	#26303e
+dark	tab independent hover #42a5f5	#2a394c
+dark	group current open bg #42a5f5	#343438
+dark	group current open label #42a5f5	#3c4a5c
+dark	group current folded bg #42a5f5	#3c4a5c
+dark	group current folded label #42a5f5	#3c4a5c
+dark	group rest open bg #42a5f5	#2b2b2f
+dark	group rest open label #42a5f5	#303641
+dark	group rest folded bg #42a5f5	#303641
+dark	group rest folded label #42a5f5	#303641
+dark	ink #ab47bc	#db75ec
+dark	tab flat active #ab47bc	#583e60
+dark	tab flat rest #ab47bc	#362a3c
+dark	tab flat hover #ab47bc	#423049
+dark	tab independent active #ab47bc	#583e60
+dark	tab independent rest #ab47bc	#362a3c
+dark	tab independent hover #ab47bc	#423049
+dark	group current open bg #ab47bc	#343438
+dark	group current open label #ab47bc	#534159
+dark	group current folded bg #ab47bc	#534159
+dark	group current folded label #ab47bc	#534159
+dark	group rest open bg #ab47bc	#2b2b2f
+dark	group rest open label #ab47bc	#3a3240
+dark	group rest folded bg #ab47bc	#3a3240
+dark	group rest folded label #ab47bc	#3a3240
+dark	ink #ec407a	#ff5d92
+dark	tab flat active #ec407a	#663a49
+dark	tab flat rest #ec407a	#3d2831
+dark	tab flat hover #ec407a	#4c2d38
+dark	tab independent active #ec407a	#663a49
+dark	tab independent rest #ec407a	#3d2831
+dark	tab independent hover #ec407a	#4c2d38
+dark	group current open bg #ec407a	#343438
+dark	group current open label #ec407a	#5c3f49
+dark	group current folded bg #ec407a	#5c3f49
+dark	group current folded label #ec407a	#5c3f49
+dark	group rest open bg #ec407a	#2b2b2f
+dark	group rest open label #ec407a	#3f3138
+dark	group rest folded bg #ec407a	#3f3138
+dark	group rest folded label #ec407a	#3f3138
+dark	ink #1b5e20	#75b876
+dark	tab flat active #1b5e20	#3d4e42
+dark	tab flat rest #1b5e20	#2a312e
+dark	tab flat hover #1b5e20	#2f3b34
+dark	tab independent active #1b5e20	#3d4e42
+dark	tab independent rest #1b5e20	#2a312e
+dark	tab independent hover #1b5e20	#2f3b34
+dark	group current open bg #1b5e20	#343438
+dark	group current open label #1b5e20	#414c45
+dark	group current folded bg #1b5e20	#414c45
+dark	group current folded label #1b5e20	#414c45
+dark	group rest open bg #1b5e20	#2b2b2f
+dark	group rest open label #1b5e20	#323736
+dark	group rest folded bg #1b5e20	#323736
+dark	group rest folded label #1b5e20	#323736
+dark	ink #ffffff	#d1d1d1
+dark	tab flat active #ffffff	#545459
+dark	tab flat rest #ffffff	#343439
+dark	tab flat hover #ffffff	#3f3f44
+dark	tab independent active #ffffff	#545459
+dark	tab independent rest #ffffff	#343439
+dark	tab independent hover #ffffff	#3f3f44
+dark	group current open bg #ffffff	#343438
+dark	group current open label #ffffff	#505054
+dark	group current folded bg #ffffff	#505054
+dark	group current folded label #ffffff	#505054
+dark	group rest open bg #ffffff	#2b2b2f
+dark	group rest open label #ffffff	#39393d
+dark	group rest folded bg #ffffff	#39393d
+dark	group rest folded label #ffffff	#39393d
+dark	ink #000000	#a4a4a4
+dark	tab flat active #000000	#49494d
+dark	tab flat rest #000000	#2f2f33
+dark	tab flat hover #000000	#37373c
+dark	tab independent active #000000	#49494d
+dark	tab independent rest #000000	#2f2f33
+dark	tab independent hover #000000	#37373c
+dark	group current open bg #000000	#343438
+dark	group current open label #000000	#48484c
+dark	group current folded bg #000000	#48484c
+dark	group current folded label #000000	#48484c
+dark	group rest open bg #000000	#2b2b2f
+dark	group rest open label #000000	#35353a
+dark	group rest folded bg #000000	#35353a
+dark	group rest folded label #000000	#35353a
+dark	group current open bg -	#343438
+dark	tab grouped-current active -	#47474d
+dark	tab grouped-current rest -	#343438
+dark	tab grouped-current hover -	#404044
+dark	group rest open bg -	#2b2b2f
+dark	tab grouped-rest active -	#47474d
+dark	tab grouped-rest rest -	#2b2b2f
+dark	tab grouped-rest hover -	#37373c
+dark	tab flat active -	#47474d
+dark	tab flat rest -	#1d1d22
+dark	tab flat hover -	#2b2b2f
+dark	flat-rest -	#27272c
+dark	tab independent active -	#26262c
+dark	tab independent rest -	#1d1d22
+dark	tab independent hover -	#2b2b2f
+dark	sheet-tab independent rest #ef5350	#453135
+dark	sheet-tab independent rest #ffa726	#423832
+dark	sheet-tab independent rest #ffee58	#3f3d34
+dark	accent 0	#9bb7ff
+dark	accent 3	#f4ab60
+dark	accent 9	#58d5be
+fjord	ink #ef5350	#ff6964
+fjord	tab flat active #ef5350	#664751
+fjord	tab flat rest #ef5350	#3b303c
+fjord	tab flat hover #ef5350	#4a3640
+fjord	tab independent active #ef5350	#664751
+fjord	tab independent rest #ef5350	#3b303c
+fjord	tab independent hover #ef5350	#4a3640
+fjord	group current open bg #ef5350	#25404a
+fjord	group current open label #ef5350	#554c51
+fjord	group current folded bg #ef5350	#554c51
+fjord	group current folded label #ef5350	#554c51
+fjord	group rest open bg #ef5350	#263140
+fjord	group rest open label #ef5350	#3c3945
+fjord	group rest folded bg #ef5350	#3c3945
+fjord	group rest folded label #ef5350	#3c3945
+fjord	ink #ffa726	#ffa726
+fjord	tab flat active #ffa726	#61554b
+fjord	tab flat rest #ffa726	#383739
+fjord	tab flat hover #ffa726	#46403c
+fjord	tab independent active #ffa726	#61554b
+fjord	tab independent rest #ffa726	#383739
+fjord	tab independent hover #ffa726	#46403c
+fjord	group current open bg #ffa726	#25404a
+fjord	group current open label #ffa726	#50554d
+fjord	group current folded bg #ffa726	#50554d
+fjord	group current folded label #ffa726	#50554d
+fjord	group rest open bg #ffa726	#263140
+fjord	group rest open label #ffa726	#3a3d43
+fjord	group rest folded bg #ffa726	#3a3d43
+fjord	group rest folded label #ffa726	#3a3d43
+fjord	ink #ffee58	#e6d537
+fjord	tab flat active #ffee58	#586050
+fjord	tab flat rest #ffee58	#333c3c
+fjord	tab flat hover #ffee58	#40483f
+fjord	tab independent active #ffee58	#586050
+fjord	tab independent rest #ffee58	#333c3c
+fjord	tab independent hover #ffee58	#40483f
+fjord	group current open bg #ffee58	#25404a
+fjord	group current open label #ffee58	#485c50
+fjord	group current folded bg #ffee58	#485c50
+fjord	group current folded label #ffee58	#485c50
+fjord	group rest open bg #ffee58	#263140
+fjord	group rest open label #ffee58	#374044
+fjord	group rest folded bg #ffee58	#374044
+fjord	group rest folded label #ffee58	#374044
+fjord	ink #66bb6a	#66bb6a
+fjord	tab flat active #66bb6a	#365953
+fjord	tab flat rest #66bb6a	#23393d
+fjord	tab flat hover #66bb6a	#284241
+fjord	tab independent active #66bb6a	#365953
+fjord	tab independent rest #66bb6a	#23393d
+fjord	tab independent hover #66bb6a	#284241
+fjord	group current open bg #66bb6a	#25404a
+fjord	group current open label #66bb6a	#305753
+fjord	group current folded bg #66bb6a	#305753
+fjord	group current folded label #66bb6a	#305753
+fjord	group rest open bg #66bb6a	#263140
+fjord	group rest open label #66bb6a	#2c3e45
+fjord	group rest folded bg #66bb6a	#2c3e45
+fjord	group rest folded label #66bb6a	#2c3e45
+fjord	ink #26c6da	#26c6da
+fjord	tab flat active #26c6da	#2e5b6f
+fjord	tab flat rest #26c6da	#203949
+fjord	tab flat hover #26c6da	#224454
+fjord	tab independent active #26c6da	#2e5b6f
+fjord	tab independent rest #26c6da	#203949
+fjord	tab independent hover #26c6da	#224454
+fjord	group current open bg #26c6da	#25404a
+fjord	group current open label #26c6da	#2a5965
+fjord	group current folded bg #26c6da	#2a5965
+fjord	group current folded label #26c6da	#2a5965
+fjord	group rest open bg #26c6da	#263140
+fjord	group rest open label #26c6da	#2a3f4e
+fjord	group rest folded bg #26c6da	#2a3f4e
+fjord	group rest folded label #26c6da	#2a3f4e
+fjord	ink #42a5f5	#49abfc
+fjord	tab flat active #42a5f5	#315477
+fjord	tab flat rest #42a5f5	#21364d
+fjord	tab flat hover #42a5f5	#253f5a
+fjord	tab independent active #42a5f5	#315477
+fjord	tab independent rest #42a5f5	#21364d
+fjord	tab independent hover #42a5f5	#253f5a
+fjord	group current open bg #42a5f5	#25404a
+fjord	group current open label #42a5f5	#2c546b
+fjord	group current folded bg #42a5f5	#2c546b
+fjord	group current folded label #42a5f5	#2c546b
+fjord	group rest open bg #42a5f5	#263140
+fjord	group rest open label #42a5f5	#2b3c50
+fjord	group rest folded bg #42a5f5	#2b3c50
+fjord	group rest folded label #42a5f5	#2b3c50
+fjord	ink #ab47bc	#db75ec
+fjord	tab flat active #ab47bc	#594773
+fjord	tab flat rest #ab47bc	#34304b
+fjord	tab flat hover #ab47bc	#413657
+fjord	tab independent active #ab47bc	#594773
+fjord	tab independent rest #ab47bc	#34304b
+fjord	tab independent hover #ab47bc	#413657
+fjord	group current open bg #ab47bc	#25404a
+fjord	group current open label #ab47bc	#4a4c68
+fjord	group current folded bg #ab47bc	#4a4c68
+fjord	group current folded label #ab47bc	#4a4c68
+fjord	group rest open bg #ab47bc	#263140
+fjord	group rest open label #ab47bc	#38394f
+fjord	group rest folded bg #ab47bc	#38394f
+fjord	group rest folded label #ab47bc	#38394f
+fjord	ink #ec407a	#ff5d92
+fjord	tab flat active #ec407a	#68445c
+fjord	tab flat rest #ec407a	#3c2f41
+fjord	tab flat hover #ec407a	#4b3447
+fjord	tab independent active #ec407a	#68445c
+fjord	tab independent rest #ec407a	#3c2f41
+fjord	tab independent hover #ec407a	#4b3447
+fjord	group current open bg #ec407a	#25404a
+fjord	group current open label #ec407a	#564b58
+fjord	group current folded bg #ec407a	#564b58
+fjord	group current folded label #ec407a	#564b58
+fjord	group rest open bg #ec407a	#263140
+fjord	group rest open label #ec407a	#3d3848
+fjord	group rest folded bg #ec407a	#3d3848
+fjord	group rest folded label #ec407a	#3d3848
+fjord	ink #1b5e20	#75b876
+fjord	tab flat active #1b5e20	#3a5856
+fjord	tab flat rest #1b5e20	#25383e
+fjord	tab flat hover #1b5e20	#2b4243
+fjord	tab independent active #1b5e20	#3a5856
+fjord	tab independent rest #1b5e20	#25383e
+fjord	tab independent hover #1b5e20	#2b4243
+fjord	group current open bg #1b5e20	#25404a
+fjord	group current open label #1b5e20	#335754
+fjord	group current folded bg #1b5e20	#335754
+fjord	group current folded label #1b5e20	#335754
+fjord	group rest open bg #1b5e20	#263140
+fjord	group rest open label #1b5e20	#2d3e46
+fjord	group rest folded bg #1b5e20	#2d3e46
+fjord	group rest folded label #1b5e20	#2d3e46
+fjord	ink #ffffff	#d1d1d1
+fjord	tab flat active #ffffff	#535e6d
+fjord	tab flat rest #ffffff	#313b48
+fjord	tab flat hover #ffffff	#3c4653
+fjord	tab independent active #ffffff	#535e6d
+fjord	tab independent rest #ffffff	#313b48
+fjord	tab independent hover #ffffff	#3c4653
+fjord	group current open bg #ffffff	#25404a
+fjord	group current open label #ffffff	#455b63
+fjord	group current folded bg #ffffff	#455b63
+fjord	group current folded label #ffffff	#455b63
+fjord	group rest open bg #ffffff	#263140
+fjord	group rest open label #ffffff	#353f4d
+fjord	group rest folded bg #ffffff	#353f4d
+fjord	group rest folded label #ffffff	#353f4d
+fjord	ink #000000	#a4a4a4
+fjord	tab flat active #000000	#485261
+fjord	tab flat rest #000000	#2b3543
+fjord	tab flat hover #000000	#343e4a
+fjord	tab independent active #000000	#485261
+fjord	tab independent rest #000000	#2b3543
+fjord	tab independent hover #000000	#343e4a
+fjord	group current open bg #000000	#25404a
+fjord	group current open label #000000	#3d535b
+fjord	group current folded bg #000000	#3d535b
+fjord	group current folded label #000000	#3d535b
+fjord	group rest open bg #000000	#263140
+fjord	group rest open label #000000	#323c49
+fjord	group rest folded bg #000000	#323c49
+fjord	group rest folded label #000000	#323c49
+fjord	group current open bg -	#25404a
+fjord	tab grouped-current active -	#445468
+fjord	tab grouped-current rest -	#25404a
+fjord	tab grouped-current hover -	#314c56
+fjord	group rest open bg -	#263140
+fjord	tab grouped-rest active -	#445468
+fjord	tab grouped-rest rest -	#263140
+fjord	tab grouped-rest hover -	#333e4c
+fjord	tab flat active -	#445468
+fjord	tab flat rest -	#192433
+fjord	tab flat hover -	#263140
+fjord	flat-rest -	#232e3d
+fjord	tab independent active -	#243245
+fjord	tab independent rest -	#192433
+fjord	tab independent hover -	#263140
+fjord	sheet-tab independent rest #ef5350	#463d4c
+fjord	sheet-tab independent rest #ffa726	#424449
+fjord	sheet-tab independent rest #ffee58	#3d494b
+fjord	accent 0	#9bb7ff
+fjord	accent 3	#f4ab60
+fjord	accent 9	#58d5be
+dracula	ink #ef5350	#ff6964
+dracula	tab flat active #ef5350	#674046
+dracula	tab flat rest #ef5350	#402e35
+dracula	tab flat hover #ef5350	#4f333a
+dracula	tab independent active #ef5350	#674046
+dracula	tab independent rest #ef5350	#402e35
+dracula	tab independent hover #ef5350	#4f333a
+dracula	group current open bg #ef5350	#38334b
+dracula	group current open label #ef5350	#5f4052
+dracula	group current folded bg #ef5350	#5f4052
+dracula	group current folded label #ef5350	#5f4052
+dracula	group rest open bg #ef5350	#2f3039
+dracula	group rest open label #ef5350	#43373e
+dracula	group rest folded bg #ef5350	#43373e
+dracula	group rest folded label #ef5350	#43373e
+dracula	ink #ffa726	#ffa726
+dracula	tab flat active #ffa726	#624e3f
+dracula	tab flat rest #ffa726	#3e3533
+dracula	tab flat hover #ffa726	#4c3d35
+dracula	tab independent active #ffa726	#624e3f
+dracula	tab independent rest #ffa726	#3e3533
+dracula	tab independent hover #ffa726	#4c3d35
+dracula	group current open bg #ffa726	#38334b
+dracula	group current open label #ffa726	#5c4a4f
+dracula	group current folded bg #ffa726	#5c4a4f
+dracula	group current folded label #ffa726	#5c4a4f
+dracula	group rest open bg #ffa726	#2f3039
+dracula	group rest open label #ffa726	#413b3c
+dracula	group rest folded bg #ffa726	#413b3c
+dracula	group rest folded label #ffa726	#413b3c
+dracula	ink #ffee58	#e6d537
+dracula	tab flat active #ffee58	#5a5943
+dracula	tab flat rest #ffee58	#3a3a35
+dracula	tab flat hover #ffee58	#464538
+dracula	tab independent active #ffee58	#5a5943
+dracula	tab independent rest #ffee58	#3a3a35
+dracula	tab independent hover #ffee58	#464538
+dracula	group current open bg #ffee58	#38334b
+dracula	group current open label #ffee58	#575152
+dracula	group current folded bg #ffee58	#575152
+dracula	group current folded label #ffee58	#575152
+dracula	group rest open bg #ffee58	#2f3039
+dracula	group rest open label #ffee58	#3f3f3e
+dracula	group rest folded bg #ffee58	#3f3f3e
+dracula	group rest folded label #ffee58	#3f3f3e
+dracula	ink #66bb6a	#66bb6a
+dracula	tab flat active #66bb6a	#3b5348
+dracula	tab flat rest #66bb6a	#2c3736
+dracula	tab flat hover #66bb6a	#30413b
+dracula	tab independent active #66bb6a	#3b5348
+dracula	tab independent rest #66bb6a	#2c3736
+dracula	tab independent hover #66bb6a	#30413b
+dracula	group current open bg #66bb6a	#38334b
+dracula	group current open label #66bb6a	#434d54
+dracula	group current folded bg #66bb6a	#434d54
+dracula	group current folded label #66bb6a	#434d54
+dracula	group rest open bg #66bb6a	#2f3039
+dracula	group rest open label #66bb6a	#353d3f
+dracula	group rest folded bg #66bb6a	#353d3f
+dracula	group rest folded label #66bb6a	#353d3f
+dracula	ink #26c6da	#26c6da
+dracula	tab flat active #26c6da	#345563
+dracula	tab flat rest #26c6da	#293843
+dracula	tab flat hover #26c6da	#2c424e
+dracula	tab independent active #26c6da	#345563
+dracula	tab independent rest #26c6da	#293843
+dracula	tab independent hover #26c6da	#2c424e
+dracula	group current open bg #26c6da	#38334b
+dracula	group current open label #26c6da	#3f4e65
+dracula	group current folded bg #26c6da	#3f4e65
+dracula	group current folded label #26c6da	#3f4e65
+dracula	group rest open bg #26c6da	#2f3039
+dracula	group rest open label #26c6da	#333d47
+dracula	group rest folded bg #26c6da	#333d47
+dracula	group rest folded label #26c6da	#333d47
+dracula	ink #42a5f5	#49abfc
+dracula	tab flat active #42a5f5	#364e6c
+dracula	tab flat rest #42a5f5	#293447
+dracula	tab flat hover #42a5f5	#2d3d54
+dracula	tab independent active #42a5f5	#364e6c
+dracula	tab independent rest #42a5f5	#293447
+dracula	tab independent hover #42a5f5	#2d3d54
+dracula	group current open bg #42a5f5	#38334b
+dracula	group current open label #42a5f5	#40496b
+dracula	group current folded bg #42a5f5	#40496b
+dracula	group current folded label #42a5f5	#40496b
+dracula	group rest open bg #42a5f5	#2f3039
+dracula	group rest open label #42a5f5	#343b4a
+dracula	group rest folded bg #42a5f5	#343b4a
+dracula	group rest folded label #42a5f5	#343b4a
+dracula	ink #ab47bc	#db75ec
+dracula	tab flat active #ab47bc	#5a4168
+dracula	tab flat rest #ab47bc	#3a2e45
+dracula	tab flat hover #ab47bc	#463451
+dracula	tab independent active #ab47bc	#5a4168
+dracula	tab independent rest #ab47bc	#3a2e45
+dracula	tab independent hover #ab47bc	#463451
+dracula	group current open bg #ab47bc	#38334b
+dracula	group current open label #ab47bc	#574068
+dracula	group current folded bg #ab47bc	#574068
+dracula	group current folded label #ab47bc	#574068
+dracula	group rest open bg #ab47bc	#2f3039
+dracula	group rest open label #ab47bc	#3f3749
+dracula	group rest folded bg #ab47bc	#3f3749
+dracula	group rest folded label #ab47bc	#3f3749
+dracula	ink #ec407a	#ff5d92
+dracula	tab flat active #ec407a	#683d50
+dracula	tab flat rest #ec407a	#412d3a
+dracula	tab flat hover #ec407a	#503241
+dracula	tab independent active #ec407a	#683d50
+dracula	tab independent rest #ec407a	#412d3a
+dracula	tab independent hover #ec407a	#503241
+dracula	group current open bg #ec407a	#38334b
+dracula	group current open label #ec407a	#603e59
+dracula	group current folded bg #ec407a	#603e59
+dracula	group current folded label #ec407a	#603e59
+dracula	group rest open bg #ec407a	#2f3039
+dracula	group rest open label #ec407a	#443641
+dracula	group rest folded bg #ec407a	#443641
+dracula	group rest folded label #ec407a	#443641
+dracula	ink #1b5e20	#75b876
+dracula	tab flat active #1b5e20	#3e514a
+dracula	tab flat rest #1b5e20	#2d3637
+dracula	tab flat hover #1b5e20	#33403d
+dracula	tab independent active #1b5e20	#3e514a
+dracula	tab independent rest #1b5e20	#2d3637
+dracula	tab independent hover #1b5e20	#33403d
+dracula	group current open bg #1b5e20	#38334b
+dracula	group current open label #1b5e20	#454c55
+dracula	group current folded bg #1b5e20	#454c55
+dracula	group current folded label #1b5e20	#454c55
+dracula	group rest open bg #1b5e20	#2f3039
+dracula	group rest open label #1b5e20	#363c3f
+dracula	group rest folded bg #1b5e20	#363c3f
+dracula	group rest folded label #1b5e20	#363c3f
+dracula	ink #ffffff	#d1d1d1
+dracula	tab flat active #ffffff	#565761
+dracula	tab flat rest #ffffff	#383942
+dracula	tab flat hover #ffffff	#43444d
+dracula	tab independent active #ffffff	#565761
+dracula	tab independent rest #ffffff	#383942
+dracula	tab independent hover #ffffff	#43444d
+dracula	group current open bg #ffffff	#38334b
+dracula	group current open label #ffffff	#545064
+dracula	group current folded bg #ffffff	#545064
+dracula	group current folded label #ffffff	#545064
+dracula	group rest open bg #ffffff	#2f3039
+dracula	group rest open label #ffffff	#3d3e46
+dracula	group rest folded bg #ffffff	#3d3e46
+dracula	group rest folded label #ffffff	#3d3e46
+dracula	ink #000000	#a4a4a4
+dracula	tab flat active #000000	#4a4c55
+dracula	tab flat rest #000000	#32333c
+dracula	tab flat hover #000000	#3b3c44
+dracula	tab independent active #000000	#4a4c55
+dracula	tab independent rest #000000	#32333c
+dracula	tab independent hover #000000	#3b3c44
+dracula	group current open bg #000000	#38334b
+dracula	group current open label #000000	#4c485c
+dracula	group current folded bg #000000	#4c485c
+dracula	group current folded label #000000	#4c485c
+dracula	group rest open bg #000000	#2f3039
+dracula	group rest open label #000000	#3a3a43
+dracula	group rest folded bg #000000	#3a3a43
+dracula	group rest folded label #000000	#3a3a43
+dracula	group current open bg -	#38334b
+dracula	tab grouped-current active -	#4c4d5a
+dracula	tab grouped-current rest -	#38334b
+dracula	tab grouped-current hover -	#454056
+dracula	group rest open bg -	#2f3039
+dracula	tab grouped-rest active -	#4c4d5a
+dracula	tab grouped-rest rest -	#2f3039
+dracula	tab grouped-rest hover -	#3c3d45
+dracula	tab flat active -	#4c4d5a
+dracula	tab flat rest -	#21222c
+dracula	tab flat hover -	#2f3039
+dracula	flat-rest -	#2c2d36
+dracula	tab independent active -	#282a36
+dracula	tab independent rest -	#21222c
+dracula	tab independent hover -	#2f3039
+dracula	sheet-tab independent rest #ef5350	#47353e
+dracula	sheet-tab independent rest #ffa726	#443c3b
+dracula	sheet-tab independent rest #ffee58	#40413d
+dracula	accent 0	#9bb7ff
+dracula	accent 3	#f4ab60
+dracula	accent 9	#58d5be
+nord	ink #ef5350	#ff6964
+nord	tab flat active #ef5350	#6d474d
+nord	tab flat rest #ef5350	#45353c
+nord	tab flat hover #ef5350	#543a40
+nord	tab independent active #ef5350	#6d474d
+nord	tab independent rest #ef5350	#45353c
+nord	tab independent hover #ef5350	#543a40
+nord	group current open bg #ef5350	#34404b
+nord	group current open label #ef5350	#5e4c52
+nord	group current folded bg #ef5350	#5e4c52
+nord	group current folded label #ef5350	#5e4c52
+nord	group rest open bg #ef5350	#323740
+nord	group rest open label #ef5350	#473d45
+nord	group rest folded bg #ef5350	#473d45
+nord	group rest folded label #ef5350	#473d45
+nord	ink #ffa726	#ffa726
+nord	tab flat active #ffa726	#685646
+nord	tab flat rest #ffa726	#423c3a
+nord	tab flat hover #ffa726	#50443c
+nord	tab independent active #ffa726	#685646
+nord	tab independent rest #ffa726	#423c3a
+nord	tab independent hover #ffa726	#50443c
+nord	group current open bg #ffa726	#34404b
+nord	group current open label #ffa726	#5a554e
+nord	group current folded bg #ffa726	#5a554e
+nord	group current folded label #ffa726	#5a554e
+nord	group rest open bg #ffa726	#323740
+nord	group rest open label #ffa726	#444243
+nord	group rest folded bg #ffa726	#444243
+nord	group rest folded label #ffa726	#444243
+nord	ink #ffee58	#e6d537
+nord	tab flat active #ffee58	#5f614a
+nord	tab flat rest #ffee58	#3e413c
+nord	tab flat hover #ffee58	#4a4c3f
+nord	tab independent active #ffee58	#5f614a
+nord	tab independent rest #ffee58	#3e413c
+nord	tab independent hover #ffee58	#4a4c3f
+nord	group current open bg #ffee58	#34404b
+nord	group current open label #ffee58	#545d51
+nord	group current folded bg #ffee58	#545d51
+nord	group current folded label #ffee58	#545d51
+nord	group rest open bg #ffee58	#323740
+nord	group rest open label #ffee58	#414545
+nord	group rest folded bg #ffee58	#414545
+nord	group rest folded label #ffee58	#414545
+nord	ink #66bb6a	#66bb6a
+nord	tab flat active #66bb6a	#3f5a4f
+nord	tab flat rest #66bb6a	#2f3e3d
+nord	tab flat hover #66bb6a	#334741
+nord	tab independent active #66bb6a	#3f5a4f
+nord	tab independent rest #66bb6a	#2f3e3d
+nord	tab independent hover #66bb6a	#334741
+nord	group current open bg #66bb6a	#34404b
+nord	group current open label #66bb6a	#3e5853
+nord	group current folded bg #66bb6a	#3e5853
+nord	group current folded label #66bb6a	#3e5853
+nord	group rest open bg #66bb6a	#323740
+nord	group rest open label #66bb6a	#384346
+nord	group rest folded bg #66bb6a	#384346
+nord	group rest folded label #66bb6a	#384346
+nord	ink #26c6da	#26c6da
+nord	tab flat active #26c6da	#375d6b
+nord	tab flat rest #26c6da	#2c3f4a
+nord	tab flat hover #26c6da	#2e4955
+nord	tab independent active #26c6da	#375d6b
+nord	tab independent rest #26c6da	#2c3f4a
+nord	tab independent hover #26c6da	#2e4955
+nord	group current open bg #26c6da	#34404b
+nord	group current open label #26c6da	#395966
+nord	group current folded bg #26c6da	#395966
+nord	group current folded label #26c6da	#395966
+nord	group rest open bg #26c6da	#323740
+nord	group rest open label #26c6da	#36444e
+nord	group rest folded bg #26c6da	#36444e
+nord	group rest folded label #26c6da	#36444e
+nord	ink #42a5f5	#49abfc
+nord	tab flat active #42a5f5	#3a5674
+nord	tab flat rest #42a5f5	#2c3c4e
+nord	tab flat hover #42a5f5	#30445b
+nord	tab independent active #42a5f5	#3a5674
+nord	tab independent rest #42a5f5	#2c3c4e
+nord	tab independent hover #42a5f5	#30445b
+nord	group current open bg #42a5f5	#34404b
+nord	group current open label #42a5f5	#3a556c
+nord	group current folded bg #42a5f5	#3a556c
+nord	group current folded label #42a5f5	#3a556c
+nord	group rest open bg #42a5f5	#323740
+nord	group rest open label #42a5f5	#364251
+nord	group rest folded bg #42a5f5	#364251
+nord	group rest folded label #42a5f5	#364251
+nord	ink #ab47bc	#db75ec
+nord	tab flat active #ab47bc	#5f4870
+nord	tab flat rest #ab47bc	#3e364c
+nord	tab flat hover #ab47bc	#4a3b58
+nord	tab independent active #ab47bc	#5f4870
+nord	tab independent rest #ab47bc	#3e364c
+nord	tab independent hover #ab47bc	#4a3b58
+nord	group current open bg #ab47bc	#34404b
+nord	group current open label #ab47bc	#544c69
+nord	group current folded bg #ab47bc	#544c69
+nord	group current folded label #ab47bc	#544c69
+nord	group rest open bg #ab47bc	#323740
+nord	group rest open label #ab47bc	#423e50
+nord	group rest folded bg #ab47bc	#423e50
+nord	group rest folded label #ab47bc	#423e50
+nord	ink #ec407a	#ff5d92
+nord	tab flat active #ec407a	#6e4558
+nord	tab flat rest #ec407a	#453441
+nord	tab flat hover #ec407a	#553848
+nord	tab independent active #ec407a	#6e4558
+nord	tab independent rest #ec407a	#453441
+nord	tab independent hover #ec407a	#553848
+nord	group current open bg #ec407a	#34404b
+nord	group current open label #ec407a	#5f4a59
+nord	group current folded bg #ec407a	#5f4a59
+nord	group current folded label #ec407a	#5f4a59
+nord	group rest open bg #ec407a	#323740
+nord	group rest open label #ec407a	#473d48
+nord	group rest folded bg #ec407a	#473d48
+nord	group rest folded label #ec407a	#473d48
+nord	ink #1b5e20	#75b876
+nord	tab flat active #1b5e20	#435951
+nord	tab flat rest #1b5e20	#303d3e
+nord	tab flat hover #1b5e20	#364643
+nord	tab independent active #1b5e20	#435951
+nord	tab independent rest #1b5e20	#303d3e
+nord	tab independent hover #1b5e20	#364643
+nord	group current open bg #1b5e20	#34404b
+nord	group current open label #1b5e20	#405755
+nord	group current folded bg #1b5e20	#405755
+nord	group current folded label #1b5e20	#405755
+nord	group rest open bg #1b5e20	#323740
+nord	group rest open label #1b5e20	#384346
+nord	group rest folded bg #1b5e20	#384346
+nord	group rest folded label #1b5e20	#384346
+nord	ink #ffffff	#d1d1d1
+nord	tab flat active #ffffff	#5a5f68
+nord	tab flat rest #ffffff	#3b4049
+nord	tab flat hover #ffffff	#464b53
+nord	tab independent active #ffffff	#5a5f68
+nord	tab independent rest #ffffff	#3b4049
+nord	tab independent hover #ffffff	#464b53
+nord	group current open bg #ffffff	#34404b
+nord	group current open label #ffffff	#505b64
+nord	group current folded bg #ffffff	#505b64
+nord	group current folded label #ffffff	#505b64
+nord	group rest open bg #ffffff	#323740
+nord	group rest open label #ffffff	#40454e
+nord	group rest folded bg #ffffff	#40454e
+nord	group rest folded label #ffffff	#40454e
+nord	ink #000000	#a4a4a4
+nord	tab flat active #000000	#4f535d
+nord	tab flat rest #000000	#363b43
+nord	tab flat hover #000000	#3e434b
+nord	tab independent active #000000	#4f535d
+nord	tab independent rest #000000	#363b43
+nord	tab independent hover #000000	#3e434b
+nord	group current open bg #000000	#34404b
+nord	group current open label #000000	#49535c
+nord	group current folded bg #000000	#49535c
+nord	group current folded label #000000	#49535c
+nord	group rest open bg #000000	#323740
+nord	group rest open label #000000	#3c414a
+nord	group rest folded bg #000000	#3c414a
+nord	group rest folded label #000000	#3c414a
+nord	group current open bg -	#34404b
+nord	tab grouped-current active -	#525867
+nord	tab grouped-current rest -	#34404b
+nord	tab grouped-current hover -	#404c56
+nord	group rest open bg -	#323740
+nord	tab grouped-rest active -	#525867
+nord	tab grouped-rest rest -	#323740
+nord	tab grouped-rest hover -	#3e434c
+nord	tab flat active -	#525867
+nord	tab flat rest -	#252a34
+nord	tab flat hover -	#323740
+nord	flat-rest -	#2f343e
+nord	tab independent active -	#2e3440
+nord	tab independent rest -	#252a34
+nord	tab independent hover -	#323740
+nord	sheet-tab independent rest #ef5350	#4d3e47
+nord	sheet-tab independent rest #ffa726	#4a4544
+nord	sheet-tab independent rest #ffee58	#464a46
+nord	accent 0	#9bb7ff
+nord	accent 3	#f4ab60
+nord	accent 9	#58d5be

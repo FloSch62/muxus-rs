@@ -314,6 +314,8 @@ mod tests {
             cwd: None,
             cols: 100,
             rows: 30,
+            logging: None,
+            unattended: None,
         }
     }
 
@@ -356,6 +358,7 @@ mod tests {
             vars,
             integration_root: None,
             platform: muxus_local::Platform::current(),
+            system_locale: None,
         };
         let profile = LocalProfile {
             shell: Some("/bin/sh".into()),

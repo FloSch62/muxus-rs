@@ -139,6 +139,11 @@ pub struct SshProfile {
     /// saved host.
     pub environment: Option<EnvironmentTarget>,
     pub strict_host_key_checking: Option<StrictHostKeyChecking>,
+    /// KexAlgorithms, HostKeyAlgorithms, Ciphers and MACs, in ssh_config list syntax.
+    pub kex_algorithms: Option<String>,
+    pub host_key_algorithms: Option<String>,
+    pub ciphers: Option<String>,
+    pub macs: Option<String>,
     /// Host key the target must present, from an ssh:// link's fingerprint, in
     /// canonical form. It only tightens verification and is never saved with a host.
     pub host_key_fingerprint: Option<String>,
@@ -734,6 +739,20 @@ impl Validate for ConfigForward {
     }
 }
 
+/// An algorithm list as ssh_config writes it (`ALGORITHM_LIST_PATTERN`): names or `*`/`?`
+/// patterns separated by commas, after an optional `+` (add to the defaults), `^` (put first)
+/// or `-` (remove from the defaults).
+pub fn is_algorithm_list(value: &str) -> bool {
+    let list = value.strip_prefix(['+', '^', '-']).unwrap_or(value);
+    !list.is_empty()
+        && list.split(',').all(|name| {
+            !name.is_empty()
+                && name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "_.@*?-".contains(c))
+        })
+}
+
 impl Validate for SshProfile {
     fn validate_at(&mut self, path: &str) -> Result<(), ValidationError> {
         profile_id(path, &self.profile_id)?;
@@ -776,6 +795,20 @@ impl Validate for SshProfile {
             32_768,
         )?;
         self.environment.validate_at(&join(path, "environment"))?;
+        for (key, list) in [
+            ("kexAlgorithms", &self.kex_algorithms),
+            ("hostKeyAlgorithms", &self.host_key_algorithms),
+            ("ciphers", &self.ciphers),
+            ("macs", &self.macs),
+        ] {
+            if let Some(list) = list {
+                let at = join(path, key);
+                validate::string(&at, list, 0, 4096)?;
+                if !is_algorithm_list(list) {
+                    return Err(ValidationError::new(at, "invalid algorithm list"));
+                }
+            }
+        }
         if let Some(fingerprint) = &self.host_key_fingerprint {
             let at = join(path, "hostKeyFingerprint");
             validate::string(&at, fingerprint, 0, 200)?;
@@ -1008,6 +1041,8 @@ pub struct AuthPromptInfo {
     pub instructions: Option<String>,
     /// Which host in the connection chain is asking ("bastion", "user@web1").
     pub host: Option<String>,
+    /// Set when a jump host is asking: the host the connection is for.
+    pub destination: Option<String>,
     pub prompts: Vec<AuthPromptField>,
     pub purpose: Option<AuthPromptPurpose>,
     pub remember_password: Option<RememberPasswordOffer>,
@@ -1055,11 +1090,31 @@ pub struct HostKeyChallenge {
     pub previous: Option<String>,
     /// Set when this is an intermediate ProxyJump hop, not the final target.
     pub hop: Option<String>,
+    /// Set for a jump host: the host the connection is for.
+    pub destination: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
 // Terminal sessions
 // ---------------------------------------------------------------------------
+
+/// The logging a dropped session had, which its redial goes on with (`CarriedLogging`).
+#[skip_serializing_none]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CarriedLogging {
+    pub enabled: bool,
+    pub paused: bool,
+    pub capture_input: bool,
+    /// The log file to go on writing; absent writes none.
+    pub log_file_path: Option<String>,
+}
+
+impl Validate for CarriedLogging {
+    fn validate_at(&mut self, path: &str) -> Result<(), ValidationError> {
+        validate::opt_trimmed(&join(path, "logFilePath"), &mut self.log_file_path, 1, 4096)
+    }
+}
 
 /// What the UI sends to a terminal session.
 #[skip_serializing_none]
@@ -1080,6 +1135,14 @@ pub enum TerminalClientMessage {
         /// started through the remote shell integration changes into it
         /// during startup; every other shell ignores it.
         cwd: Option<String>,
+        /// The tab comes back by itself, restored with its workspace or redialed
+        /// after a drop, and nobody is asking for it just now. A terminal kept by
+        /// a Rex or tmux server is then attached to as it is: a session or terminal
+        /// that has ended meanwhile is said to be gone and not started again.
+        unattended: Option<bool>,
+        /// The logging a dropped session had, which its redial goes on with; absent
+        /// starts by the stored policy.
+        logging: Option<CarriedLogging>,
         cols: u32,
         rows: u32,
     },
@@ -1087,9 +1150,16 @@ pub enum TerminalClientMessage {
     /// the protocol, used to start tunnels without opening a terminal. The
     /// backend runs the same status/auth-prompt/host-key round-trips, then
     /// answers `ready`; the transport lives until every lease on it is gone.
+    ///
+    /// `quiet` is a connection nobody asked for, made to keep something on
+    /// screen current: it joins a live transport or logs in where the login
+    /// asks nothing, and ends with `exit` and `unanswered` where a person would
+    /// be asked for a password, a code, a passphrase, a host key or a security
+    /// key to touch. Nothing is put to the person and no key is made to blink.
     Dial {
         #[serde(with = "tagged_ssh")]
         profile: SshProfile,
+        quiet: Option<bool>,
     },
     /// Attach to a live terminal after an interruption or window handoff.
     #[serde(rename_all = "camelCase")]
@@ -1190,6 +1260,8 @@ impl Validate for TerminalClientMessage {
                 fresh_transport,
                 title,
                 cwd,
+                unattended: _,
+                logging,
                 cols,
                 rows,
             } => {
@@ -1197,10 +1269,15 @@ impl Validate for TerminalClientMessage {
                 validate::opt_string(&join(path, "freshTransport"), fresh_transport, 1, 100)?;
                 validate::opt_trimmed(&join(path, "title"), title, 1, 500)?;
                 validate::opt_string(&join(path, "cwd"), cwd, 1, 4096)?;
+                if let Some(logging) = logging {
+                    logging.validate_at(&join(path, "logging"))?;
+                }
                 validate::positive(&join(path, "cols"), *cols)?;
                 validate::positive(&join(path, "rows"), *rows)
             }
-            TerminalClientMessage::Dial { profile } => profile.validate_at(&join(path, "profile")),
+            TerminalClientMessage::Dial { profile, quiet: _ } => {
+                profile.validate_at(&join(path, "profile"))
+            }
             TerminalClientMessage::Attach {
                 terminal_id,
                 cols,
@@ -1441,7 +1518,10 @@ pub enum TerminalServerMessage {
     Exit {
         code: Option<i32>,
         message: Option<String>,
+        /// Whether the shell ended normally, setup failed, or a live transport was lost.
         reason: ExitReason,
+        /// A quiet dial stopped where the login would have asked the person something.
+        unanswered: Option<bool>,
     },
     /// Paced paste progress over every queued paste, throttled while it runs.
     #[serde(rename_all = "camelCase")]
@@ -2226,6 +2306,38 @@ mod tests {
     }
 
     #[test]
+    fn takes_algorithm_lists_in_ssh_config_syntax_and_nothing_else() {
+        for list in [
+            "+diffie-hellman-group14-sha1",
+            "^ssh-rsa,rsa-sha2-256",
+            "-*cbc",
+            "aes128-gcm@openssh.com,aes256-ctr",
+        ] {
+            let parsed =
+                profile(json!({ "kind": "ssh", "target": "x", "kexAlgorithms": list })).unwrap();
+            let SessionProfile::Ssh(ssh) = parsed else {
+                panic!("ssh")
+            };
+            assert_eq!(ssh.kex_algorithms.as_deref(), Some(list));
+        }
+        for list in [
+            "",
+            "+",
+            "aes128-ctr, aes256-ctr",
+            "aes128-ctr,,aes256-ctr",
+            "++aes128-ctr",
+            "aes128-ctr\nProxyCommand x",
+        ] {
+            assert!(
+                profile(json!({ "kind": "ssh", "target": "x", "ciphers": list })).is_err(),
+                "{list:?}"
+            );
+        }
+        let long = format!("hmac-sha1{}", ",hmac-sha1".repeat(500));
+        assert!(profile(json!({ "kind": "ssh", "target": "x", "macs": long })).is_err());
+    }
+
+    #[test]
     fn rejects_out_of_range_ports() {
         assert!(profile(json!({ "kind": "ssh", "target": "x", "port": 0 })).is_err());
         assert!(profile(json!({ "kind": "ssh", "target": "x", "port": 65536 })).is_err());
@@ -2414,6 +2526,7 @@ mod tests {
             state: TrustState::New,
             previous: None,
             hop: None,
+            destination: None,
         });
         assert_eq!(
             serde_json::to_string(&host_key).unwrap(),
@@ -2435,6 +2548,7 @@ mod tests {
             code: Some(0),
             message: None,
             reason: ExitReason::Completed,
+            unanswered: None,
         };
         assert_eq!(
             serde_json::to_string(&exit).unwrap(),

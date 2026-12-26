@@ -10,8 +10,8 @@ Both crates are the foundation of the next wave; their public API is listed at
 the end of this file. Run their tests with:
 
 ```bash
-CARGO_TARGET_DIR=target-core cargo test -p muxus-core -p muxus-store
-CARGO_TARGET_DIR=target-core cargo test -p muxus-store --test it vault:: -- --ignored   # default-KDF vault (8 s unoptimized)
+cargo test -p muxus-core -p muxus-store
+cargo test -p muxus-store --test it vault:: -- --ignored   # default-KDF vault (8 s unoptimized)
 ```
 
 ## Status

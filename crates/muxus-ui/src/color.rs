@@ -83,13 +83,29 @@ pub fn alpha(color: Hsla, value: f32) -> Hsla {
     }
 }
 
+/// A channel as MUI's `decomposeColor` reads it from a hex color: a whole number, 0–255.
+fn channel8(value: f32) -> f32 {
+    (value.clamp(0., 1.) * 255.).round()
+}
+
+/// A channel as MUI's `recomposeColor` writes it into `rgb()`: `parseInt`, so the fraction
+/// is cut off (`lighten('#3b66f5', 0.2)` is `rgb(98, 132, 247)`, not 133).
+fn recompose(value: f32) -> f32 {
+    // The sum is done in f32 on whole numbers; a hair under a whole number is that number.
+    (value + 1e-3).floor().clamp(0., 255.) / 255.
+}
+
 /// MUI `lighten(color, coefficient)`: each channel moves toward white.
 pub fn lighten(color: Hsla, coefficient: f32) -> Hsla {
     let c = color.to_rgb();
+    let channel = |value: f32| {
+        let value = channel8(value);
+        recompose(value + (255. - value) * coefficient)
+    };
     Rgba {
-        r: c.r + (1. - c.r) * coefficient,
-        g: c.g + (1. - c.g) * coefficient,
-        b: c.b + (1. - c.b) * coefficient,
+        r: channel(c.r),
+        g: channel(c.g),
+        b: channel(c.b),
         a: c.a,
     }
     .into()
@@ -98,10 +114,11 @@ pub fn lighten(color: Hsla, coefficient: f32) -> Hsla {
 /// MUI `darken(color, coefficient)`: each channel scales toward black.
 pub fn darken(color: Hsla, coefficient: f32) -> Hsla {
     let c = color.to_rgb();
+    let channel = |value: f32| recompose(channel8(value) * (1. - coefficient));
     Rgba {
-        r: c.r * (1. - coefficient),
-        g: c.g * (1. - coefficient),
-        b: c.b * (1. - coefficient),
+        r: channel(c.r),
+        g: channel(c.g),
+        b: channel(c.b),
         a: c.a,
     }
     .into()
@@ -141,6 +158,88 @@ pub fn over(top: Hsla, bottom: Hsla) -> Hsla {
     .into()
 }
 
+/// CSS `color-mix(in srgb, top share, bottom)` for opaque colors: `share` (0–1) of `top`
+/// and the rest of `bottom`, channel by channel in sRGB.
+pub fn mix_srgb(top: Hsla, share: f32, bottom: Hsla) -> Hsla {
+    over(alpha(top, share), Hsla { a: 1., ..bottom })
+}
+
+/// A color in OKLab (CSS Color 4): lightness 0–1 and the two opponent axes. Values outside
+/// the sRGB gamut are kept as they are, as CSS keeps them between two color functions.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Oklab {
+    pub l: f32,
+    pub a: f32,
+    pub b: f32,
+}
+
+impl Oklab {
+    /// The opaque sRGB color as OKLab.
+    pub fn from_color(color: Hsla) -> Self {
+        let c = color.to_rgb();
+        let linear = |v: f32| {
+            let v = v as f64;
+            if v <= 0.04045 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        let (r, g, b) = (linear(c.r), linear(c.g), linear(c.b));
+        let l = (0.412_221_470_8 * r + 0.536_332_536_3 * g + 0.051_445_992_9 * b).cbrt();
+        let m = (0.211_903_498_2 * r + 0.680_699_545_1 * g + 0.107_396_956_6 * b).cbrt();
+        let s = (0.088_302_461_9 * r + 0.281_718_837_6 * g + 0.629_978_700_5 * b).cbrt();
+        Self {
+            l: (0.210_454_255_3 * l + 0.793_617_785_0 * m - 0.004_072_046_8 * s) as f32,
+            a: (1.977_998_495_1 * l - 2.428_592_205_0 * m + 0.450_593_709_9 * s) as f32,
+            b: (0.025_904_037_1 * l + 0.782_771_766_2 * m - 0.808_675_766_0 * s) as f32,
+        }
+    }
+
+    /// The color a screen shows for it: sRGB, with channels outside the gamut cut off at its
+    /// edge (what Chromium paints; it does not run the CSS gamut mapping).
+    pub fn to_color(self) -> Hsla {
+        let (l, a, b) = (self.l as f64, self.a as f64, self.b as f64);
+        let l_ = (l + 0.396_337_777_4 * a + 0.215_803_757_3 * b).powi(3);
+        let m_ = (l - 0.105_561_345_8 * a - 0.063_854_172_8 * b).powi(3);
+        let s_ = (l - 0.089_484_177_5 * a - 1.291_485_548_0 * b).powi(3);
+        let gamma = |v: f64| {
+            let v = v.clamp(0., 1.);
+            (if v <= 0.003_130_8 {
+                12.92 * v
+            } else {
+                1.055 * v.powf(1. / 2.4) - 0.055
+            }) as f32
+        };
+        Rgba {
+            r: gamma(4.076_741_662_1 * l_ - 3.307_711_591_3 * m_ + 0.230_969_929_2 * s_),
+            g: gamma(-1.268_438_004_6 * l_ + 2.609_757_401_1 * m_ - 0.341_319_396_5 * s_),
+            b: gamma(-0.004_196_086_3 * l_ - 0.703_418_614_7 * m_ + 1.707_614_701_0 * s_),
+            a: 1.,
+        }
+        .into()
+    }
+
+    /// CSS `oklch(from color clamp(min, l, max) c h)`: the same hue and chroma, with the
+    /// lightness moved into a band.
+    pub fn clamp_lightness(self, min: f32, max: f32) -> Self {
+        Self {
+            l: self.l.clamp(min, max),
+            ..self
+        }
+    }
+
+    /// CSS `color-mix(in oklab, self share, other)` for opaque colors.
+    pub fn mix(self, share: f32, other: Oklab) -> Self {
+        let rest = 1. - share;
+        Self {
+            l: self.l * share + other.l * rest,
+            a: self.a * share + other.a * rest,
+            b: self.b * share + other.b * rest,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -164,9 +263,38 @@ mod tests {
 
     #[test]
     fn lighten_and_darken_match_mui() {
-        // MUI: lighten('#3b66f5', 0.2) = rgb(98, 133, 247); darken(…, 0.3) = rgb(41, 71, 171)
-        assert_eq!(rgb8(lighten(hex("#3b66f5"), 0.2)), (98, 133, 247));
-        assert_eq!(rgb8(darken(hex("#3b66f5"), 0.3)), (41, 71, 172));
+        // MUI writes the result with `parseInt`: lighten('#3b66f5', 0.2) is
+        // rgb(98, 132, 247) and darken('#3b66f5', 0.3) is rgb(41, 71, 171).
+        assert_eq!(rgb8(lighten(hex("#3b66f5"), 0.2)), (98, 132, 247));
+        assert_eq!(rgb8(darken(hex("#3b66f5"), 0.3)), (41, 71, 171));
+        // Channels that land on a whole number stay there.
+        assert_eq!(rgb8(lighten(hex("#000000"), 0.2)), (51, 51, 51));
+        assert_eq!(rgb8(darken(hex("#ffffff"), 0.6)), (102, 102, 102));
+        assert_eq!(rgb8(lighten(hex("#7b95fc"), 0.2)), (149, 170, 252));
+        assert_eq!(rgb8(darken(hex("#7b95fc"), 0.3)), (86, 104, 176));
+    }
+
+    #[test]
+    fn oklab_round_trips_and_mixes() {
+        for value in [
+            "#000000", "#ffffff", "#ef5350", "#ffee58", "#ab47bc", "#1d1d22",
+        ] {
+            assert_eq!(
+                rgb8(Oklab::from_color(hex(value)).to_color()),
+                rgb8(hex(value))
+            );
+        }
+        // CSS Color 4: white is oklab(1 0 0), sRGB red is oklab(0.628 0.225 0.126).
+        let white = Oklab::from_color(hex("#fff"));
+        assert!((white.l - 1.).abs() < 1e-4 && white.a.abs() < 1e-4 && white.b.abs() < 1e-4);
+        let red = Oklab::from_color(hex("#f00"));
+        assert!((red.l - 0.628).abs() < 1e-3 && (red.a - 0.225).abs() < 1e-3);
+        assert!((red.b - 0.126).abs() < 1e-3);
+        // Half of each in sRGB is the plain average.
+        assert_eq!(
+            rgb8(mix_srgb(hex("#ffffff"), 0.5, hex("#000000"))),
+            (128, 128, 128)
+        );
     }
 
     #[test]

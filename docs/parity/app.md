@@ -9,8 +9,8 @@ bar, sidebar, tab strip, panes) is tracked in `ui-shell.md`; each feature's
 own screens in its parity file.
 
 ```bash
-CARGO_TARGET_DIR=target cargo run -p muxus-app                        # the app (debug: development data folder)
-MUXUS_SCENE=overview CARGO_TARGET_DIR=target cargo run -p muxus-app   # docs demo catalog, no backend
+cargo run -p muxus-app                        # the app (debug: development data folder)
+MUXUS_SCENE=overview cargo run -p muxus-app   # docs demo catalog, no backend
 hack/app-shots.sh                                     # screenshot set against the docs screenshots
 hack/regress.py capture <dir> --bin <examples> --app <muxus>   # every scene of every feature, light and dark
 hack/regress.py compare <before> <after>              # share of differing pixels per scene
@@ -33,7 +33,7 @@ cd muxus-rs
 CARGO_TARGET_DIR=target-release cargo build --release -p muxus-app
 MUXUS_DEV=1 target-release/release/muxus          # release build on the development folder
 # or simply the debug build, which always uses the development folder:
-CARGO_TARGET_DIR=target-ui-b cargo run -p muxus-app
+cargo run -p muxus-app
 ```
 
 On every start the development folder is refreshed from the installed one,

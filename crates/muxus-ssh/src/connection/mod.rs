@@ -18,7 +18,7 @@ pub use chain::{ChainHop, DialPlanError, build_chain, mux_key};
 pub use io::{
     AuthPromptInfo, AuthPromptPurpose, AuthPromptResponse, BoxFuture, Cancelled, ConnectIo,
     ExternalPasswordRef, HostKeyChallenge, HostKeyState, LinkedPasswords, PasswordVault,
-    PromptField, VaultError, VaultStatus,
+    PromptField, VaultError, VaultStatus, jump_host_io,
 };
 pub use leases::{ConnectionLeaseOwner, TransportLease};
 pub use manager::{
@@ -27,7 +27,9 @@ pub use manager::{
 };
 pub use profile::SshProfile;
 pub use session::{SessionChannel, SessionSettings, X11Request};
-pub use transport::{ConnectError, ConnectErrorKind, HopTransport, ServerChannelSink};
+pub use transport::{
+    ConnectError, ConnectErrorKind, DIAL_CANCELLED, HopTransport, ServerChannelSink,
+};
 
 #[cfg(test)]
 pub(crate) mod tests;

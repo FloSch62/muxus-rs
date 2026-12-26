@@ -1303,6 +1303,75 @@ async fn closed_port() -> u16 {
     listener.local_addr().unwrap().port()
 }
 
+// `POST /api/diagnostics/reachable`
+
+#[tokio::test]
+async fn says_whether_something_accepts_connections_at_an_address() {
+    let sandbox = start().await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let open = sandbox.backend.reachable("127.0.0.1", port).await.unwrap();
+    assert!(open.reachable);
+    assert_eq!(
+        serde_json::to_value(open).unwrap(),
+        json!({ "reachable": true })
+    );
+    // A bracketed IPv6 literal, as a URL writes it.
+    let listener6 = tokio::net::TcpListener::bind("[::1]:0").await;
+    if let Ok(listener6) = listener6 {
+        let port = listener6.local_addr().unwrap().port();
+        assert!(
+            sandbox
+                .backend
+                .reachable("[::1]", port)
+                .await
+                .unwrap()
+                .reachable
+        );
+    }
+    drop(listener);
+    let closed = sandbox
+        .backend
+        .reachable("127.0.0.1", closed_port().await)
+        .await
+        .unwrap();
+    assert!(!closed.reachable);
+    sandbox.stop().await;
+}
+
+#[tokio::test]
+async fn says_no_for_a_name_that_does_not_exist() {
+    let sandbox = start().await;
+    let missing = sandbox
+        .backend
+        .reachable("no-such-host.invalid", 443)
+        .await
+        .unwrap();
+    assert!(!missing.reachable);
+    sandbox.stop().await;
+}
+
+#[tokio::test]
+async fn refuses_a_reachability_request_without_a_usable_address() {
+    let sandbox = start().await;
+    for (host, port) in [("", 443), ("  ", 443), ("ilo.lab", 0)] {
+        let refused = sandbox.backend.reachable(host, port).await.unwrap_err();
+        assert_eq!(refused.status, 400);
+        assert_eq!(refused.message, "invalid reachability request");
+    }
+    let long = "a".repeat(254);
+    assert_eq!(
+        sandbox
+            .backend
+            .reachable(&long, 443)
+            .await
+            .unwrap_err()
+            .status,
+        400
+    );
+    sandbox.stop().await;
+}
+
 #[tokio::test]
 async fn diagnostics_find_a_telnet_port_nothing_listens_on() {
     let sandbox = start().await;
