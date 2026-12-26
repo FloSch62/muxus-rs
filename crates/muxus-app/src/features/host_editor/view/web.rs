@@ -8,7 +8,7 @@ use muxus_ui::gpui_kit::{
 use muxus_ui::theme::ActiveTheme;
 use muxus_ui::widgets::form_control::{FormControl, FormControlLabel};
 use muxus_ui::widgets::form_field::FormField;
-use muxus_ui::widgets::typography::{body2, inline_caption, para};
+use muxus_ui::widgets::typography::{body2, caption, para};
 
 use super::HostEditor;
 use super::form;
@@ -26,7 +26,7 @@ impl HostEditor {
         id: &'static str,
         checked: bool,
         title: &'static str,
-        caption: String,
+        help: String,
         flip: fn(&mut HostEditor),
         cx: &mut Context<Self>,
     ) -> FormControlLabel {
@@ -37,8 +37,10 @@ impl HostEditor {
                 div()
                     .flex()
                     .flex_col()
+                    // A stack lays the caption out as a block: its lines keep the
+                    // caption's own height.
                     .child(para(title, body2(), p.text.primary))
-                    .child(inline_caption(caption, p.text.secondary)),
+                    .child(para(help, caption(), p.text.secondary)),
             )
             .flush()
             .on_click(move |_, _, cx| {

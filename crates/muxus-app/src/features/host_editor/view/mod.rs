@@ -1064,6 +1064,16 @@ impl HostEditor {
 
     /// Open the list of a field (a select, an autocomplete, the icon picker) by the key of
     /// its menu, as a click on it does; for a screenshot.
+    /// Change the web page being edited, as its fields would; for a screenshot or a test.
+    pub fn edit_web_draft(
+        &mut self,
+        change: impl FnOnce(&mut WebHostDraft),
+        cx: &mut Context<Self>,
+    ) {
+        change(&mut self.web);
+        cx.notify();
+    }
+
     pub fn open_menu(&mut self, key: &str, cx: &mut Context<Self>) {
         self.menus.open(key);
         cx.notify();
