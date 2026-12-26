@@ -64,6 +64,8 @@ pub struct PasswordEntryPicker {
     /// The manager `entries` belongs to.
     entries_of: Option<String>,
     entries: Entries,
+    /// What the manager left out of `entries`, in its own words.
+    warnings: Vec<String>,
     /// The entries are being read again.
     syncing: bool,
     unlock: Option<Entity<PasswordManagerUnlockForm>>,
@@ -142,6 +144,7 @@ impl PasswordEntryPicker {
             query,
             entries_of: None,
             entries: Entries::None,
+            warnings: Vec::new(),
             syncing: false,
             unlock: None,
             connecting: None,
@@ -165,6 +168,14 @@ impl PasswordEntryPicker {
                 .map(|entry| entry.title)
                 .collect(),
             _ => Vec::new(),
+        }
+    }
+
+    /// What had to be left out of the list, such as one vault of several, and why.
+    pub fn entry_warnings(&self) -> &[String] {
+        match &self.entries {
+            Entries::Ready(_) => &self.warnings,
+            _ => &[],
         }
     }
 
@@ -289,7 +300,10 @@ impl PasswordEntryPicker {
                 }
                 this.syncing = false;
                 match result {
-                    Ok(listed) => this.entries = Entries::Ready(listed.entries),
+                    Ok(listed) => {
+                        this.warnings = listed.warnings.unwrap_or_default();
+                        this.entries = Entries::Ready(listed.entries);
+                    }
                     Err(error) => {
                         this.entries = Entries::Failed(if error.message.is_empty() {
                             "The entries could not be read.".to_owned()
@@ -630,6 +644,21 @@ impl Render for PasswordEntryPicker {
                                     ),
                                 ),
                             );
+                        }
+                        let warnings = self.entry_warnings();
+                        if !warnings.is_empty() {
+                            // Two vaults can fail with the same words: every one is said.
+                            let lines =
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .children(warnings.iter().map(|warning| {
+                                        div().child(SharedString::from(warning.clone()))
+                                    }));
+                            content =
+                                content.child(div().mt(Theme::spacing(1.5)).child(
+                                    Alert::new(Status::Warning, "").content(lines).outlined(),
+                                ));
                         }
                         match &self.entries {
                             Entries::Failed(error) => {
