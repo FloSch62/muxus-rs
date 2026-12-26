@@ -1,14 +1,21 @@
 //! `client/src/components/StatusBar.tsx` and `api/host-stats.ts`: the active
 //! session's host at a glance along the bottom of the window. Only the tab in
-//! front is polled (every 3 s, the second reading after 1 s so rates appear
-//! at once); readings outlive the bar's attention, so switching back to a tab
-//! shows its last values at once.
+//! front is polled (every 3 s while the window has the focus and every 15 s
+//! while it has not, the second reading after 1 s so rates appear at once);
+//! readings outlive the bar's attention, so switching back to a tab shows its
+//! last values at once.
+//!
+//! The bar is part of the window's canvas, like the top bar: no line parts it
+//! from the sheets above. A reading that has no room is not cut in half: the
+//! system's name gives way first, then the host's down to 80px, then the
+//! readings leave from the end of the row, whole.
 
 use std::collections::HashMap;
 use std::time::Duration;
 
+use muxus_app::keymap::hints::console_escape_labels;
 use muxus_app::model::SessionProfile;
-use muxus_app::state::tabs::{TabStatus, TerminalTab};
+use muxus_app::state::tabs::{TabStatus, TabsState, TerminalTab};
 use muxus_core::api::HostStatsResponse;
 use muxus_session::ApiError;
 use muxus_session::stats::view::{
@@ -16,29 +23,37 @@ use muxus_session::stats::view::{
     format_rate, format_uptime, host_stats_view, js_to_fixed, memory_used, meter_level,
     timed_sample,
 };
-use muxus_store::prefs::layout::StatusBarItem;
+use muxus_store::prefs::layout::{StatusBarItem, with_status_bar_item};
+use muxus_term::special_keys::CONSOLE_ESCAPE;
 use muxus_ui::gpui_kit::{
     AnyElement, ClickEvent, Context, Div, Hsla, InteractiveElement, IntoElement, MouseButton,
     MouseDownEvent, ParentElement, SharedString, StatefulInteractiveElement, Styled, Task, Window,
-    div, px, relative,
+    div, px,
 };
-use muxus_ui::label::label;
+use muxus_ui::icon::icon;
+use muxus_ui::label::{Label, label};
 use muxus_ui::text::TextStyleExt;
-use muxus_ui::theme::{ActiveTheme, Status, Theme, layout};
+use muxus_ui::theme::{ActiveTheme, Theme, layout};
+use muxus_ui::widgets::focus::{KeepFocus, TabStop};
 use muxus_ui::widgets::menu::{self, MenuItem, menu_divider};
+use muxus_ui::widgets::meter::METER_WIDTH;
 use muxus_ui::widgets::tooltip::{AnchorBounds, Tooltip, bounds_probe};
-use muxus_ui::widgets::{IconButton, Placement};
+use muxus_ui::widgets::{IconButton, Placement, UsageLevel, usage_meter};
 
 use crate::ui::prefs::STATUS_BAR_ITEMS;
 use crate::ui::shell::{AppShell, ShellMenu};
 
-/// How often the bar refreshes.
+/// How often the bar refreshes while the window has the focus.
 const POLL: Duration = Duration::from_secs(3);
+/// Without the focus the bar stays visible but is rarely read.
+const UNFOCUSED_POLL: Duration = Duration::from_secs(15);
 /// The second reading comes sooner, so CPU and traffic appear right away.
 const FIRST_RATE: Duration = Duration::from_secs(1);
 const RETRY: Duration = Duration::from_secs(15);
 /// Rates over a longer gap (a tab shown again) are not current.
 const MAX_RATE_GAP_SECONDS: f64 = 30.;
+/// Between the parts of one reading (`gap: 0.75` of `Stat`).
+const STAT_GAP: f32 = 6.;
 
 /// Where a tab's statistics come from.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -52,6 +67,14 @@ impl StatsSource {
         match self {
             StatsSource::Local => "local".into(),
             StatsSource::Ssh(conn_id) => format!("ssh:{conn_id}"),
+        }
+    }
+
+    /// The SSH session's connection; `None` for this computer.
+    fn conn_id(&self) -> Option<&str> {
+        match self {
+            StatsSource::Local => None,
+            StatsSource::Ssh(conn_id) => Some(conn_id),
         }
     }
 }
@@ -80,6 +103,8 @@ pub struct HostStatsPoller {
     pub key: Option<String>,
     cache: HashMap<String, StatsEntry>,
     task: Option<Task<()>>,
+    /// Where each reading was painted last, by item: its tooltip's anchor.
+    anchors: HashMap<&'static str, AnchorBounds>,
 }
 
 impl HostStatsPoller {
@@ -90,11 +115,24 @@ impl HostStatsPoller {
             .map(|entry| &entry.state)
     }
 
+    /// Tests: take `sample` as the reading of the source in front, read at
+    /// `sampled_at`, and stop asking the host.
+    #[cfg(test)]
+    pub fn pin_reading(&mut self, sampled_at: i64, sample: muxus_core::api::HostStatsSample) {
+        self.task = None;
+        if let Some(key) = self.key.clone() {
+            let reading = HostStatsResponse::Ok { sampled_at, sample };
+            self.store(&key, Ok(reading), true);
+        }
+    }
+
     /// Take one reading in; the delay before the next, or `None` to stop.
+    /// `focused`: the window has the focus (`document.hasFocus()`).
     fn store(
         &mut self,
         key: &str,
         response: Result<HostStatsResponse, ApiError>,
+        focused: bool,
     ) -> Option<Duration> {
         let entry = self
             .cache
@@ -123,7 +161,13 @@ impl HostStatsPoller {
                     stale: false,
                 };
                 entry.latest = Some(current);
-                Some(if previous.is_some() { POLL } else { FIRST_RATE })
+                Some(if previous.is_none() {
+                    FIRST_RATE
+                } else if focused {
+                    POLL
+                } else {
+                    UNFOCUSED_POLL
+                })
             }
             Err(error) => {
                 match &mut entry.state {
@@ -165,6 +209,17 @@ fn tab_source(tab: Option<&TerminalTab>) -> Result<StatsSource, &'static str> {
         .ok_or("Not connected")
 }
 
+/// The tab the bar speaks of: the one in front, and for a pane that still asks
+/// what to show the session it was added beside (`activeTab` of
+/// `StatusBarContent`).
+fn status_tab(tabs: &TabsState) -> Option<&TerminalTab> {
+    let tab = tabs.active_tab()?;
+    tab.new_pane
+        .as_ref()
+        .and_then(|new_pane| tabs.tab(&new_pane.source))
+        .or(Some(tab))
+}
+
 /// Tooltip lines that exist, on one line (`details`).
 fn details<'a>(parts: impl IntoIterator<Item = Option<&'a str>>) -> String {
     parts
@@ -191,9 +246,21 @@ struct StatParts {
     label: Option<&'static str>,
     tooltip: String,
     meter: Option<f64>,
-    /// Long free text (a host or system name) gives way first.
-    shrink: bool,
+    flex: StatFlex,
     value: StatValue,
+}
+
+/// How a reading takes its place in the row (`flex` of `Stat`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StatFlex {
+    /// As wide as its text, never narrower (`flex: none`).
+    Fixed,
+    /// The host's name (`flex: 1000 0 80px`): 80px, or its own width when
+    /// that is less, and first to grow into the room the readings leave.
+    Hostname,
+    /// The system's name (`flex: 1 1 0px`): what is left over, up to its own
+    /// width, and nothing at all below 24px.
+    Os,
 }
 
 enum StatValue {
@@ -212,7 +279,7 @@ fn stat_parts(item: StatusBarItem, view: &HostStatsView) -> Option<StatParts> {
                 label: None,
                 tooltip: details([Some(hostname), sample.kernel.as_deref()]),
                 meter: None,
-                shrink: true,
+                flex: StatFlex::Hostname,
                 value: StatValue::Ink(hostname.to_string()),
             }
         }
@@ -222,7 +289,7 @@ fn stat_parts(item: StatusBarItem, view: &HostStatsView) -> Option<StatParts> {
                 label: None,
                 tooltip: sample.kernel.clone().unwrap_or_else(|| os.to_string()),
                 meter: None,
-                shrink: true,
+                flex: StatFlex::Os,
                 value: StatValue::Muted(os.to_string()),
             }
         }
@@ -244,7 +311,7 @@ fn stat_parts(item: StatusBarItem, view: &HostStatsView) -> Option<StatParts> {
                     label: Some("Load"),
                     tooltip: details([load.as_deref(), cores.as_deref()]),
                     meter: None,
-                    shrink: false,
+                    flex: StatFlex::Fixed,
                     value: StatValue::Ink(js_to_fixed(first, 2)),
                 });
             }
@@ -257,7 +324,7 @@ fn stat_parts(item: StatusBarItem, view: &HostStatsView) -> Option<StatParts> {
                 label: Some("CPU"),
                 tooltip: details([Some(usage.as_str()), cores.as_deref(), load.as_deref()]),
                 meter: Some(view.cpu.unwrap_or(0.)),
-                shrink: false,
+                flex: StatFlex::Fixed,
                 value: StatValue::Ink(view.cpu.map_or("…".into(), format_percent)),
             }
         }
@@ -282,7 +349,7 @@ fn stat_parts(item: StatusBarItem, view: &HostStatsView) -> Option<StatParts> {
                 label: Some("RAM"),
                 tooltip: details([Some(summary.as_str()), swap.as_deref()]),
                 meter: Some(used as f64 / memory.total_bytes as f64),
-                shrink: false,
+                flex: StatFlex::Fixed,
                 value: StatValue::Ink(format!(
                     "{} / {}",
                     format_bytes(used as f64),
@@ -309,7 +376,7 @@ fn stat_parts(item: StatusBarItem, view: &HostStatsView) -> Option<StatParts> {
                 label: Some("Disk"),
                 tooltip: details([Some(disk.mount.as_str()), Some(summary.as_str())]),
                 meter: Some(fraction),
-                shrink: false,
+                flex: StatFlex::Fixed,
                 value: StatValue::Ink(format_percent(fraction)),
             }
         }
@@ -324,7 +391,7 @@ fn stat_parts(item: StatusBarItem, view: &HostStatsView) -> Option<StatParts> {
                 label: None,
                 tooltip: details([Some(network.interface.as_str()), Some(summary.as_str())]),
                 meter: None,
-                shrink: false,
+                flex: StatFlex::Fixed,
                 value: StatValue::Traffic(
                     view.receive_rate.map_or("…".into(), format_rate),
                     view.send_rate.map_or("…".into(), format_rate),
@@ -337,7 +404,7 @@ fn stat_parts(item: StatusBarItem, view: &HostStatsView) -> Option<StatParts> {
                 label: Some("Up"),
                 tooltip: format!("Up since {}", up_since(uptime)),
                 meter: None,
-                shrink: false,
+                flex: StatFlex::Fixed,
                 value: StatValue::Ink(format_uptime(uptime)),
             }
         }
@@ -351,7 +418,7 @@ fn stat_parts(item: StatusBarItem, view: &HostStatsView) -> Option<StatParts> {
                     describe_users(users)
                 },
                 meter: None,
-                shrink: false,
+                flex: StatFlex::Fixed,
                 value: StatValue::Ink(users.len().to_string()),
             }
         }
@@ -359,7 +426,7 @@ fn stat_parts(item: StatusBarItem, view: &HostStatsView) -> Option<StatParts> {
     Some(parts)
 }
 
-fn status_text(text: impl Into<SharedString>, color: Hsla) -> impl IntoElement {
+fn status_text(text: impl Into<SharedString>, color: Hsla) -> Label {
     label(text)
         .size(12.)
         .weight(450.)
@@ -369,77 +436,148 @@ fn status_text(text: impl Into<SharedString>, color: Hsla) -> impl IntoElement {
         .color(color)
 }
 
-/// A small usage bar; neutral until usage gets high.
-fn meter(fraction: f64, theme: &Theme) -> impl IntoElement {
-    let p = theme.palette;
-    let clamped = fraction.clamp(0., 1.);
-    let fill = match meter_level(clamped) {
-        MeterLevel::Critical => theme.status_text_color(Status::Error),
-        MeterLevel::Warning => theme.status_text_color(Status::Warning),
-        MeterLevel::Normal => p.text.secondary.opacity(0.75),
+/// `<UsageMeter fraction=… />`: neutral until usage gets high (`meterLevel`).
+fn meter(fraction: f64, theme: &Theme) -> Div {
+    let clamped = if fraction.is_finite() {
+        fraction.clamp(0., 1.)
+    } else {
+        0.
     };
-    div()
-        .flex_none()
-        .w(px(32.))
-        .h(px(4.))
-        .rounded(px(2.))
-        .overflow_hidden()
-        .bg(p.text.secondary.opacity(0.2))
-        .child(div().h_full().w(relative(clamped as f32)).bg(fill))
+    let level = match meter_level(clamped) {
+        MeterLevel::Critical => UsageLevel::Critical,
+        MeterLevel::Warning => UsageLevel::Warning,
+        MeterLevel::Normal => UsageLevel::Normal,
+    };
+    usage_meter(theme, clamped as f32, level)
 }
 
-fn stat_element(item: StatusBarItem, parts: StatParts, theme: &Theme) -> AnyElement {
+/// `Stat`: a label in the secondary ink, a meter, and the value.
+fn stat_element(
+    item: StatusBarItem,
+    parts: StatParts,
+    anchor: AnchorBounds,
+    theme: &Theme,
+    window: &Window,
+) -> AnyElement {
     let p = theme.palette;
-    let anchor = AnchorBounds::default();
     let mut stat = div()
         .id(SharedString::from(format!("status-{}", item.id())))
         .relative()
         .flex()
         .items_center()
-        .gap(px(6.))
+        .gap(px(STAT_GAP))
+        // Every reading is as high as the bar, so one that wraps is out of sight.
+        .h(px(layout::STATUS_BAR_HEIGHT))
         .tooltip(Tooltip::anchored(
             parts.tooltip,
             anchor.clone(),
             Placement::Top,
         ));
-    stat = if parts.shrink {
-        stat.flex_shrink(1.).min_w(px(24.)).overflow_hidden()
-    } else {
-        stat.flex_none()
+    // What a reading of fixed width adds up to, fractions of a pixel included. The
+    // layout rounds every line up to whole device pixels, which over eight readings
+    // moves the last one four pixels to the right of where the client has it; a box
+    // of the exact sum keeps each reading in its place, and its lines are never cut.
+    let mut exact = 0.;
+    let mut pieces = 0;
+    let mut line = |text: Label| {
+        exact += text.exact_width(window);
+        text.no_truncate()
     };
     if let Some(text) = parts.label {
-        stat = stat.child(status_text(text, p.text.secondary));
+        stat = stat.child(line(status_text(text, p.text.secondary)));
+        pieces += 1;
     }
     if let Some(fraction) = parts.meter {
         stat = stat.child(meter(fraction, theme));
+        pieces += 1;
     }
-    stat = match parts.value {
-        StatValue::Ink(text) => stat.child(status_text(text, p.sidebar_ink)),
-        StatValue::Muted(text) => stat.child(status_text(text, p.text.secondary)),
-        StatValue::Traffic(down, up) => stat.child(
-            div()
+    let gaps = STAT_GAP * pieces as f32
+        + if parts.meter.is_some() {
+            METER_WIDTH
+        } else {
+            0.
+        };
+    stat = match (parts.value, parts.flex) {
+        (StatValue::Ink(text) | StatValue::Muted(text), StatFlex::Hostname) => {
+            let value = status_text(text, p.sidebar_ink);
+            // `max-width: max-content`: it grows no wider than its name.
+            let width = value.natural_width(window);
+            stat.flex_grow(1000.)
+                .flex_shrink(0.)
+                .flex_basis(px(80.))
+                .min_w_0()
+                .max_w(px(width))
+                .child(value)
+        }
+        (StatValue::Ink(text) | StatValue::Muted(text), StatFlex::Os) => {
+            // Below 24px nothing, rather than a lone letter.
+            let value = status_text(text, p.text.secondary).hide_below(24.);
+            let width = value.natural_width(window);
+            stat.flex_grow(1.)
+                .flex_shrink(1.)
+                .flex_basis(px(0.))
+                .min_w_0()
+                .max_w(px(width))
+                .child(value)
+        }
+        (StatValue::Ink(text), _) => {
+            let value = line(status_text(text, p.sidebar_ink));
+            stat.flex_none().w(px(exact + gaps)).child(value)
+        }
+        (StatValue::Muted(text), _) => {
+            let value = line(status_text(text, p.text.secondary));
+            stat.flex_none().w(px(exact + gaps)).child(value)
+        }
+        (StatValue::Traffic(down, up), _) => {
+            let value = div()
                 .flex()
                 .items_center()
-                .child(status_text("↓", p.text.secondary))
-                .child(status_text(format!(" {down} "), p.sidebar_ink))
-                .child(div().ml(px(6.)).child(status_text("↑", p.text.secondary)))
-                .child(status_text(format!(" {up}"), p.sidebar_ink)),
-        ),
+                .min_w_0()
+                .child(line(status_text("↓", p.text.secondary)))
+                .child(line(status_text(format!(" {down} "), p.sidebar_ink)))
+                .child(
+                    div()
+                        .flex()
+                        .min_w_0()
+                        .ml(px(STAT_GAP))
+                        .child(line(status_text("↑", p.text.secondary))),
+                )
+                .child(line(status_text(format!(" {up}"), p.sidebar_ink)));
+            stat.flex_none().w(px(exact + gaps + STAT_GAP)).child(value)
+        }
     };
     stat.child(bounds_probe(&anchor)).into_any_element()
 }
 
 impl AppShell {
-    pub fn render_status_bar(
-        &mut self,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    pub fn render_status_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let theme = *cx.theme();
         let p = theme.palette;
-        let source = tab_source(self.tabs.active_tab());
+        let tab = status_tab(&self.tabs);
+        let source = tab_source(tab);
+        // A new pane can borrow another tab's statistics, but never its detach button.
+        let console_tab = tab
+            .map(|tab| tab.id.clone())
+            .filter(|id| self.tabs.active_id.as_ref() == Some(id))
+            .filter(|id| self.is_libvirt_console(id) && self.can_send_special_key(id));
         let items = self.prefs.status_bar_items.clone();
         self.poll_host_stats(source.clone().ok().filter(|_| !items.is_empty()), cx);
+        // Where each reading is painted: its tooltip's anchor, kept between frames.
+        for (id, anchor) in &self.host_stats.anchors {
+            if !items.iter().any(|item| item.id() == *id) {
+                anchor.set(None);
+            }
+        }
+        let anchors: Vec<AnchorBounds> = items
+            .iter()
+            .map(|item| {
+                self.host_stats
+                    .anchors
+                    .entry(item.id())
+                    .or_default()
+                    .clone()
+            })
+            .collect();
         let content: AnyElement = match (&source, self.host_stats.current()) {
             (Err(reason), _) => muted(*reason, &theme),
             (Ok(_), _) if items.is_empty() => muted("No statistics selected", &theme),
@@ -456,18 +594,31 @@ impl AppShell {
                 muted("Statistics unavailable", &theme),
                 message.clone(),
             ),
-            (Ok(_), Some(HostStatsState::Ok { view, stale })) => div()
-                .flex()
-                .items_center()
-                .gap(px(16.))
-                .min_w_0()
-                .opacity(if *stale { 0.55 } else { 1. })
-                .children(items.iter().filter_map(|item| {
-                    stat_parts(*item, view).map(|parts| stat_element(*item, parts, &theme))
-                }))
-                .into_any_element(),
+            (Ok(_), Some(HostStatsState::Ok { view, stale })) => {
+                let mut row = div()
+                    .flex()
+                    .items_center()
+                    .gap(px(16.))
+                    .flex_1()
+                    .min_w_0()
+                    // A reading without room wraps out of sight instead of being cut in half.
+                    .flex_wrap()
+                    .h(px(layout::STATUS_BAR_HEIGHT))
+                    .overflow_hidden()
+                    .opacity(if *stale { 0.55 } else { 1. });
+                for (item, anchor) in items.iter().zip(anchors) {
+                    match stat_parts(*item, view) {
+                        Some(parts) => {
+                            row = row.child(stat_element(*item, parts, anchor, &theme, window))
+                        }
+                        // Not in the row: nowhere on the bar.
+                        None => anchor.set(None),
+                    }
+                }
+                row.into_any_element()
+            }
         };
-        div()
+        let mut bar = div()
             .id("status-bar")
             .flex()
             .flex_none()
@@ -476,13 +627,14 @@ impl AppShell {
             .h(px(layout::STATUS_BAR_HEIGHT))
             .pl(px(12.))
             .pr(px(4.))
+            // Part of the canvas, like the top bar: the sheets above end on their own edge.
             .bg(p.sidebar)
-            .border_t_1()
-            .border_color(p.divider)
             .ui_font(12., 450.)
             .line_height(px(18.))
             .whitespace_nowrap()
             .overflow_hidden()
+            // A press on the bar leaves the keyboard with the terminal (`keepFocusOnPress`).
+            .keep_focus_on_press()
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(|this, event: &MouseDownEvent, _, cx| {
@@ -500,28 +652,126 @@ impl AppShell {
                     .items_center()
                     .overflow_hidden()
                     .child(content),
-            )
-            .child(
-                IconButton::new("status-bar-items", "TuneOutlined")
-                    .icon_size(16.)
-                    .padding(2.)
-                    .ink(p.text.secondary)
-                    .tooltip("Status bar items")
-                    .tooltip_placement(Placement::Top)
-                    .track_bounds(&self.anchors.status_items)
-                    .on_click(cx.listener(|this, event: &ClickEvent, _, cx| {
-                        // MUI anchors this menu at the button's top-left corner.
-                        let position = this
-                            .anchors
-                            .status_items
-                            .get()
-                            .map(|bounds| bounds.origin)
-                            .unwrap_or_else(|| event.mouse_position().unwrap_or_default());
-                        this.menu = Some(ShellMenu::StatusBar { position });
-                        cx.notify();
-                    })),
-            )
-            .into_any_element()
+            );
+        if let Some(tab_id) = console_tab {
+            bar = bar.child(self.detach_console_button(tab_id, cx));
+        }
+        bar.child(
+            IconButton::new("status-bar-items", "TuneOutlined")
+                .icon_size(16.)
+                .padding(2.)
+                .ink(p.text.secondary)
+                .tooltip("Status bar items")
+                .tooltip_placement(Placement::Top)
+                .track_bounds(&self.anchors.status_items)
+                .on_click(cx.listener(|this, event: &ClickEvent, _, cx| {
+                    // MUI anchors this menu at the button's top-left corner.
+                    let position = this
+                        .anchors
+                        .status_items
+                        .get()
+                        .map(|bounds| bounds.origin)
+                        .unwrap_or_else(|| event.mouse_position().unwrap_or_default());
+                    this.menu = Some(ShellMenu::StatusBar { position });
+                    cx.notify();
+                })),
+        )
+        .into_any_element()
+    }
+
+    /// `DetachConsole`: the libvirt profile starts virsh with its default
+    /// escape, so the bar offers it by name beside the keys that type it.
+    fn detach_console_button(&mut self, tab_id: String, cx: &mut Context<Self>) -> AnyElement {
+        const GROUP: &str = "detach-console";
+        let theme = *cx.theme();
+        let p = theme.palette;
+        let keys = console_escape_labels(&self.keybinding_overrides());
+        let anchor = AnchorBounds::default();
+        let lit =
+            move |style: muxus_ui::gpui_kit::StyleRefinement| style.text_color(p.primary.main);
+        let mut button = div()
+            .id(GROUP)
+            .group(GROUP)
+            .relative()
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .h(px(22.))
+            .px(px(6.))
+            .gap(px(6.))
+            .rounded(px(5.))
+            .cursor_pointer()
+            .text_color(p.sidebar_ink)
+            .ui_font(12., 500.)
+            .tab_stop_with_ripple(p.action.selected, true)
+            .hover(move |style| style.bg(p.action.selected).text_color(p.primary.main))
+            .tooltip(Tooltip::anchored(
+                "Leave the serial console and keep the VM running",
+                anchor.clone(),
+                Placement::Top,
+            ))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                if this.send_special_key(&tab_id, CONSOLE_ESCAPE.id, cx) {
+                    this.focus_terminal(&tab_id, window, cx);
+                }
+            }))
+            .child(icon("LinkOffOutlined", 15., p.sidebar_ink).group_hover(GROUP, lit))
+            .child("Detach console");
+        for (index, key) in keys.into_iter().enumerate() {
+            let mut pair = div().flex().items_center().gap(px(6.));
+            if index > 0 {
+                pair = pair.child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(p.text.secondary)
+                        .child("or"),
+                );
+            }
+            button = button.child(
+                pair.child(
+                    menu::keycap(key, 10.5, &theme)
+                        .px(px(4.))
+                        .line_height(px(15.))
+                        .text_color(p.sidebar_ink)
+                        .group_hover(GROUP, lit),
+                ),
+            );
+        }
+        button.child(bounds_probe(&anchor)).into_any_element()
+    }
+
+    /// Tests: the readings on the bar's line at the last frame, in order, each
+    /// with its width. A reading that wrapped out of sight starts below the
+    /// line and is not among them.
+    #[cfg(test)]
+    pub fn status_bar_readings(&self) -> Vec<(StatusBarItem, f32)> {
+        let Some(bar) = self.anchors.status_items.get() else {
+            return Vec::new();
+        };
+        self.prefs
+            .status_bar_items
+            .iter()
+            .filter_map(|item| {
+                let bounds = self.host_stats.anchors.get(item.id())?.get()?;
+                (bounds.origin.y < bar.origin.y + bar.size.height)
+                    .then(|| (*item, f32::from(bounds.size.width)))
+            })
+            .collect()
+    }
+
+    /// The seam of the files package: the progress of the transfers no file
+    /// browser on screen shows (`components/BackgroundTransferProgress.tsx`,
+    /// which `App.tsx` mounts beside the shell while a transfer runs). It
+    /// stands at the window's bottom left, over the status bar: a column of
+    /// cards 360px wide (never wider than the window less 32px), 8px apart,
+    /// 16px from the left and the bottom edge, 104px from the bottom while a
+    /// local copy is being uploaded back; each card is paper of elevation 6
+    /// with 12px corners around one `TransferProgress`, with the host's name
+    /// and its cancel button. [`AppShell::feature_layers`] draws what this
+    /// returns over the window, whether the status bar is shown or not.
+    pub fn background_transfer_progress(&self) -> Option<AnyElement> {
+        None
     }
 
     /// Poll `source` while the bar shows it; `None` stops polling.
@@ -546,10 +796,8 @@ impl AppShell {
         if matches!(entry.state, HostStatsState::Unsupported) {
             return;
         }
-        // The demo source has no sampler: the bar keeps reading.
-        let Some(backend) = self.data.backend() else {
-            return;
-        };
+        let backend = self.data.backend();
+        let data = self.data.clone();
         self.host_stats.task = Some(cx.spawn(async move |this, cx| {
             loop {
                 // A hidden window stops asking; showing it again starts over.
@@ -564,12 +812,21 @@ impl AppShell {
                 if !visible {
                     return;
                 }
-                let response = match &source {
-                    StatsSource::Local => backend.local_host_stats().await,
-                    StatsSource::Ssh(conn_id) => backend.ssh_host_stats(conn_id).await,
+                let response = match (&backend, &source) {
+                    (Some(backend), StatsSource::Local) => backend.local_host_stats().await,
+                    (Some(backend), StatsSource::Ssh(conn_id)) => {
+                        backend.ssh_host_stats(conn_id).await
+                    }
+                    // A source with readings of its own (the demo's invented hosts,
+                    // `DataSource::host_stats`) is read as the route is: once, a second
+                    // later, then every few seconds. One without keeps the bar reading.
+                    (None, source) => match data.host_stats(source.conn_id()) {
+                        Some(response) => Ok(response),
+                        None => return,
+                    },
                 };
                 let Ok(Some(delay)) = this.update(cx, |this, cx| {
-                    let delay = this.host_stats.store(&key, response);
+                    let delay = this.host_stats.store(&key, response, this.window_active);
                     cx.notify();
                     delay
                 }) else {
@@ -580,6 +837,8 @@ impl AppShell {
         }));
     }
 
+    /// The bar's menu (the tune button, or a right click on the bar): which
+    /// readings it shows, and hiding it.
     pub fn status_bar_menu(&mut self, cx: &mut Context<Self>) -> Div {
         let theme = *cx.theme();
         let mut paper = menu::paper(&theme);
@@ -587,7 +846,6 @@ impl AppShell {
             let shown = self.prefs.status_bar_items.contains(&item);
             paper = paper.child(
                 MenuItem::new(item.label(), item.label())
-                    .dense()
                     .icon(if shown {
                         "CheckBox"
                     } else {
@@ -600,23 +858,14 @@ impl AppShell {
                     })
                     // Stays open, so several items can be switched in one go.
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        let items = &mut this.prefs.status_bar_items;
-                        if items.contains(&item) {
-                            items.retain(|candidate| *candidate != item);
-                        } else {
-                            // Keep the canonical order.
-                            items.push(item);
-                            items.sort_by_key(|candidate| {
-                                STATUS_BAR_ITEMS.iter().position(|i| i == candidate)
-                            });
-                        }
+                        this.prefs.status_bar_items =
+                            with_status_bar_item(&this.prefs.status_bar_items, item, !shown);
                         this.prefs_changed(cx);
                     })),
             );
         }
         paper.child(menu_divider(&theme)).child(
             MenuItem::new("hide-status-bar", "Hide status bar")
-                .dense()
                 .icon("VisibilityOffOutlined")
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.menu = None;
@@ -685,11 +934,11 @@ mod tests {
     fn polls_faster_until_rates_exist() {
         let mut poller = HostStatsPoller::default();
         assert_eq!(
-            poller.store("local", Ok(sample(50., 100., 0, 10.))),
+            poller.store("local", Ok(sample(50., 100., 0, 10.)), true),
             Some(FIRST_RATE)
         );
         assert_eq!(
-            poller.store("local", Ok(sample(80., 200., 2048, 12.))),
+            poller.store("local", Ok(sample(80., 200., 2048, 12.)), true),
             Some(POLL)
         );
         poller.key = Some("local".into());
@@ -701,7 +950,7 @@ mod tests {
         assert_eq!(view.receive_rate, Some(1024.));
         // A gap of more than 30 s gives no rates.
         assert_eq!(
-            poller.store("local", Ok(sample(90., 300., 4096, 50.))),
+            poller.store("local", Ok(sample(90., 300., 4096, 50.)), true),
             Some(FIRST_RATE)
         );
     }
@@ -713,12 +962,12 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            poller.store("ssh:c1", Err(ApiError::internal("boom"))),
+            poller.store("ssh:c1", Err(ApiError::internal("boom")), true),
             Some(RETRY)
         );
         assert!(matches!(poller.current(), Some(HostStatsState::Error(_))));
-        poller.store("ssh:c1", Ok(sample(1., 2., 0, 1.)));
-        poller.store("ssh:c1", Err(ApiError::internal("boom")));
+        poller.store("ssh:c1", Ok(sample(1., 2., 0, 1.)), true);
+        poller.store("ssh:c1", Err(ApiError::internal("boom")), true);
         assert!(matches!(
             poller.current(),
             Some(HostStatsState::Ok { stale: true, .. })
@@ -728,7 +977,8 @@ mod tests {
                 "ssh:c1",
                 Ok(HostStatsResponse::Unsupported {
                     message: "no shell".into()
-                })
+                }),
+                true
             ),
             None
         );
@@ -736,6 +986,103 @@ mod tests {
             poller.current(),
             Some(HostStatsState::Unsupported)
         ));
+    }
+
+    /// `unfocused-polling.test.ts`, "status bar": the host is read every 3
+    /// seconds while the window has the focus and every 15 while it has not;
+    /// the second reading still comes after a second, so rates appear.
+    #[test]
+    fn reads_the_host_less_often_while_the_window_is_not_focused() {
+        let mut poller = HostStatsPoller::default();
+        let first = |poller: &mut HostStatsPoller, key: &str, focused: bool| {
+            poller.store(key, Ok(sample(50., 100., 0, 10.)), focused)
+        };
+        let second = |poller: &mut HostStatsPoller, key: &str, focused: bool| {
+            poller.store(key, Ok(sample(80., 200., 2048, 11.)), focused)
+        };
+        assert_eq!(first(&mut poller, "ssh:in-front", true), Some(FIRST_RATE));
+        assert_eq!(second(&mut poller, "ssh:in-front", true), Some(POLL));
+        assert_eq!(first(&mut poller, "ssh:behind", false), Some(FIRST_RATE));
+        assert_eq!(
+            second(&mut poller, "ssh:behind", false),
+            Some(UNFOCUSED_POLL)
+        );
+        assert_eq!(
+            (FIRST_RATE, POLL, UNFOCUSED_POLL),
+            (
+                Duration::from_secs(1),
+                Duration::from_secs(3),
+                Duration::from_secs(15)
+            )
+        );
+    }
+
+    fn tab_mut<'a>(tabs: &'a mut TabsState, id: &str) -> &'a mut TerminalTab {
+        tabs.tabs.iter_mut().find(|tab| tab.id == id).unwrap()
+    }
+
+    #[test]
+    fn says_why_a_tab_has_no_statistics() {
+        assert_eq!(tab_source(None), Err("No session in this tab"));
+        let mut tabs = TabsState::default();
+        let blank = tabs.open_empty();
+        assert_eq!(tab_source(tabs.tab(&blank)), Err("No session in this tab"));
+        let telnet = tabs.open(muxus_app::model::telnet_profile("router", 23), "router");
+        assert_eq!(
+            tab_source(tabs.tab(&telnet)),
+            Err("Statistics are shown for SSH and local sessions")
+        );
+        let ssh = tabs.open(muxus_app::model::ssh_profile("web-01"), "web-01");
+        tab_mut(&mut tabs, &ssh).status = TabStatus::Connecting;
+        assert_eq!(tab_source(tabs.tab(&ssh)), Err("Not connected"));
+        tab_mut(&mut tabs, &ssh).status = TabStatus::Connected;
+        assert_eq!(tab_source(tabs.tab(&ssh)), Err("Not connected"));
+        tab_mut(&mut tabs, &ssh).conn_id = Some("c1".into());
+        assert_eq!(
+            tab_source(tabs.tab(&ssh)),
+            Ok(StatsSource::Ssh("c1".into()))
+        );
+        let system = tab_mut(&mut tabs, &ssh);
+        system.system_open_ssh = Some(true);
+        system.sftp_available = Some(false);
+        assert_eq!(
+            tab_source(tabs.tab(&ssh)),
+            Err("Statistics are not available for this system OpenSSH session")
+        );
+        let local = tabs.open(muxus_app::model::local_profile(), "bash");
+        tab_mut(&mut tabs, &local).status = TabStatus::Connected;
+        assert_eq!(tab_source(tabs.tab(&local)), Ok(StatsSource::Local));
+        assert_eq!(StatsSource::Local.key(), "local");
+        assert_eq!(StatsSource::Ssh("c1".into()).key(), "ssh:c1");
+    }
+
+    /// `StatusBarContent`: a pane that still asks what to show stands for the
+    /// session it was added beside.
+    #[test]
+    fn a_pane_that_still_asks_stands_for_the_session_beside_it() {
+        use muxus_app::state::tab_state::NewPane;
+        use muxus_app::state::workspace_layout::PaneDirection;
+
+        let mut tabs = TabsState::default();
+        let session = tabs.open(muxus_app::model::ssh_profile("web-01"), "web-01");
+        let asking = tabs.open(muxus_app::model::ssh_profile("web-01"), "web-01");
+        assert_eq!(status_tab(&tabs).map(|tab| tab.id.as_str()), Some(&*asking));
+        tab_mut(&mut tabs, &asking).new_pane = Some(NewPane {
+            group: String::new(),
+            source: session.clone(),
+            direction: PaneDirection::Right,
+        });
+        assert_eq!(
+            status_tab(&tabs).map(|tab| tab.id.as_str()),
+            Some(&*session)
+        );
+        // Its session gone, the pane speaks for itself.
+        tab_mut(&mut tabs, &asking)
+            .new_pane
+            .as_mut()
+            .unwrap()
+            .source = "gone".into();
+        assert_eq!(status_tab(&tabs).map(|tab| tab.id.as_str()), Some(&*asking));
     }
 
     #[test]
@@ -750,6 +1097,12 @@ mod tests {
         let cpu = stat_parts(StatusBarItem::Cpu, &view).unwrap();
         assert!(matches!(cpu.value, StatValue::Ink(ref text) if text == "…"));
         assert_eq!(cpu.tooltip, "Measuring CPU usage…");
+        assert_eq!(memory.flex, StatFlex::Fixed);
+        // The names are what gives way: the host's down to 80px, the system's to nothing.
+        let host = stat_parts(StatusBarItem::Hostname, &view).unwrap();
+        assert_eq!(host.flex, StatFlex::Hostname);
+        assert!(matches!(host.value, StatValue::Ink(ref text) if text == "web-01"));
+        assert!(stat_parts(StatusBarItem::Os, &view).is_none());
         let up = stat_parts(StatusBarItem::Uptime, &view).unwrap();
         assert!(matches!(up.value, StatValue::Ink(ref text) if text == "1h 1m"));
         assert!(stat_parts(StatusBarItem::Disk, &view).is_none());
