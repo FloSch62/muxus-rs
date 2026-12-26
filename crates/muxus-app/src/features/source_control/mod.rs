@@ -15,3 +15,9 @@ pub mod rows;
 
 #[cfg(test)]
 mod tests;
+
+/// What the app does once for source control, before its first window: the editors learn to
+/// show a comparison as a tab.
+pub fn init(backend: muxus_session::Backend, cx: &mut muxus_ui::gpui_kit::App) {
+    diff_view::register_diff_tabs(backend, cx);
+}

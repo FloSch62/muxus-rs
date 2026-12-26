@@ -13,6 +13,11 @@ pub fn diagonal_fill(dark: bool) -> Hsla {
     }
 }
 
+/// `editorIndentGuide.background1`: the lines that show how far a line is indented.
+pub fn indent_guide(dark: bool) -> Hsla {
+    hex(if dark { "#404040" } else { "#d3d3d3" })
+}
+
 /// `scrollbar.shadow` where it is deepest: the shadow the changed file's side casts on the
 /// original's.
 pub fn sash_shadow(dark: bool) -> Hsla {

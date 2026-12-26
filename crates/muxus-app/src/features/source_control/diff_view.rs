@@ -11,15 +11,16 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use muxus_core::api::SftpEntryType;
-use muxus_core::source_control::{GitFileVersion, SourceControlFileResponse};
+use muxus_core::source_control::{GitFileVersion, SourceControlFileResponse, SourceControlTarget};
 use muxus_session::Backend;
 use muxus_ui::color::alpha;
 use muxus_ui::gpui_kit::base::input::Rope;
 use muxus_ui::gpui_kit::component::highlighter::{LanguageRegistry, SyntaxHighlighter};
 use muxus_ui::gpui_kit::{
-    AnyElement, App, AppContext, Bounds, ContentMask, Context, Div, Entity, EventEmitter,
-    HighlightStyle, Hsla, InteractiveElement, IntoElement, ParentElement, PathBuilder, Pixels,
-    Render, SharedString, StatefulInteractiveElement, Styled, StyledText, Subscription, Task,
+    AnyElement, App, AppContext, Bounds, ContentMask, Context, Div, ElementId, Entity,
+    EventEmitter, FocusHandle, Focusable, Global, HighlightStyle, Hsla, InteractiveElement,
+    InteractiveText, IntoElement, ParentElement, PathBuilder, Pixels, Render, SharedString,
+    StatefulInteractiveElement, Styled, StyledText, Subscription, Task, UnderlineStyle,
     UniformListScrollHandle, Window, canvas, combine_highlights, div, linear_color_stop,
     linear_gradient, point, px, uniform_list,
 };
@@ -32,14 +33,20 @@ use muxus_ui::widgets::{Alert, AnchorBounds, IconButton, Placement, Tooltip, bou
 
 use super::hub::FileGenerations;
 use super::model::{
-    DiffSide, DiffTab, diff_tab_file, is_diff_tab_path, parse_diff_tab_path, repository_file_path,
+    DiffRequest, DiffSide, DiffTab, diff_tab_file, is_diff_tab_path, parse_diff_tab_path,
+    repository_file_path,
 };
-use super::palette::{diagonal_fill, sash_shadow};
+use super::palette::{diagonal_fill, indent_guide, sash_shadow};
 use crate::features::compare::rows::{
     DiffModel, InlineRow, Line, SideRow, Visible, diff_model, visible_rows,
 };
 use crate::features::management::palette::{DiffColors, diff_colors};
+use crate::features::sftp::editor::foreign::{
+    ForeignTab, ForeignTabKind, ForeignTabLabel, ForeignTabRequest, register_foreign_tab_kind,
+};
+use crate::features::sftp::editor::indentation::guess_indentation;
 use crate::features::sftp::editor::language::{highlighter_language, language_for_path};
+use crate::features::sftp::editor::workspace::EditorSource;
 use crate::features::sftp::icons::file_type_icon;
 use crate::util::code_editor::MAX_HIGHLIGHT_BYTES;
 
@@ -57,16 +64,16 @@ pub const INLINE_BREAKPOINT: f32 = 700.;
 /// The line numbers of the changed file, and of the inline view's two columns.
 const NUMBERS: f32 = 39.;
 /// The line numbers of the original, which stand further in.
-const ORIGINAL_NUMBERS: f32 = 59.;
-/// The column of the mark of a line taken out, and of one put in: the mark, then the room
-/// before the text.
-const REMOVED_MARK: f32 = 8.;
-const ADDED_MARK: f32 = 10.;
+const ORIGINAL_NUMBERS: f32 = 57.;
+/// The column of the mark of a line taken out or put in, between its number and its text.
+const MARK: f32 = 10.;
 /// The stripes of the side a line is missing on come every 8px and are 2px wide.
 const STRIPE_EVERY: f32 = 8.;
 const STRIPE: f32 = 2.;
 /// The shadow the changed file's side casts on the original's.
 const SASH_SHADOW: f32 = 6.;
+/// How far a character of the text goes on: the font's are all as wide.
+const CHAR: f32 = FONT_SIZE * 0.6;
 
 /// How a comparison is laid out.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -177,10 +184,135 @@ pub fn inline_reach(rows: &[InlineRow]) -> Vec<Reach> {
 }
 
 /// The rows of a comparison and how far each change reaches on them.
+/// The columns a line is indented by, a tab reaching the next stop; `None` for a line of
+/// nothing but white space (`computeIndentLevel`).
+fn indent_columns(line: &str, tab: usize) -> Option<usize> {
+    let mut columns = 0;
+    for byte in line.bytes() {
+        match byte {
+            b' ' => columns += 1,
+            b'\t' => columns = columns - columns % tab + tab,
+            b'\r' => {}
+            _ => return Some(columns),
+        }
+    }
+    None
+}
+
+/// The indent guides of a text's lines, as an editor draws them (`getLinesIndentGuides`).
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Guides {
+    /// The columns of one step of indentation, as the text itself tells
+    /// (`detectIndentation`).
+    pub size: usize,
+    /// For each line, how many guides it has: in any language, and in one whose blocks end
+    /// with their indentation (`offSide`), where a blank line after a block has fewer.
+    pub counts: Vec<(u8, u8)>,
+}
+
+pub fn indent_guides(text: &str) -> Guides {
+    let (_, size) = guess_indentation(text, 4, true);
+    let size = size.max(1);
+    let indents: Vec<Option<usize>> = text
+        .split('\n')
+        .map(|line| indent_columns(line, size))
+        .collect();
+    // For each line, the indentation of the nearest line below it that has text.
+    let mut below = vec![None; indents.len()];
+    let mut next = None;
+    for (index, indent) in indents.iter().enumerate().rev() {
+        below[index] = next;
+        if indent.is_some() {
+            next = *indent;
+        }
+    }
+    let cap = |count: usize| count.min(usize::from(u8::MAX)) as u8;
+    let mut above = None;
+    let counts = indents
+        .iter()
+        .zip(below)
+        .map(|(indent, below)| {
+            if let Some(indent) = *indent {
+                above = Some(indent);
+                let count = cap(indent.div_ceil(size));
+                return (count, count);
+            }
+            // A blank line takes its guides from the lines around it.
+            match (above, below) {
+                (Some(above), Some(below)) if above < below => {
+                    let count = cap(1 + above / size);
+                    (count, count)
+                }
+                (Some(above), Some(below)) if above == below => {
+                    let count = cap(below.div_ceil(size));
+                    (count, count)
+                }
+                (Some(_), Some(below)) => (cap(1 + below / size), cap(below.div_ceil(size))),
+                _ => (0, 0),
+            }
+        })
+        .collect();
+    Guides { size, counts }
+}
+
+/// The web addresses in a line, as an editor underlines them (`LinkComputer`, for the
+/// addresses people write): from the scheme to the white space, quote or unopened bracket
+/// that ends them, without the punctuation a sentence puts after them.
+pub fn links(text: &str) -> Vec<Range<usize>> {
+    const SCHEMES: [&str; 3] = ["http://", "https://", "file://"];
+    let mut found = Vec::new();
+    let mut from = 0;
+    while from < text.len() {
+        let Some((start, scheme)) = SCHEMES
+            .iter()
+            .filter_map(|scheme| text[from..].find(scheme).map(|at| (from + at, *scheme)))
+            .min_by_key(|(at, _)| *at)
+        else {
+            break;
+        };
+        let body = start + scheme.len();
+        let mut end = body;
+        let mut open = Vec::new();
+        for (at, c) in text[body..].char_indices() {
+            let ends = match c {
+                c if c.is_whitespace() => true,
+                '"' | '\'' | '`' | '<' | '>' => true,
+                '(' | '[' | '{' => {
+                    open.push(c);
+                    false
+                }
+                ')' | ']' | '}' => {
+                    let opener = match c {
+                        ')' => '(',
+                        ']' => '[',
+                        _ => '{',
+                    };
+                    open.pop() != Some(opener)
+                }
+                _ => false,
+            };
+            if ends {
+                break;
+            }
+            end = body + at + c.len_utf8();
+        }
+        while end > body && text[..end].ends_with(['.', ',', ';', ':', '!', '?']) {
+            end -= 1;
+        }
+        if end > body {
+            found.push(start..end);
+        }
+        from = end.max(body);
+    }
+    found
+}
+
 struct Computed {
     model: DiffModel,
     side_reach: Vec<(Reach, Reach)>,
     inline_reach: Vec<Reach>,
+    /// Of the original, then of the changed text.
+    guides: [Guides; 2],
 }
 
 impl Computed {
@@ -189,6 +321,7 @@ impl Computed {
         Self {
             side_reach: side_reach(&model.side),
             inline_reach: inline_reach(&model.inline),
+            guides: [indent_guides(original), indent_guides(modified)],
             model,
         }
     }
@@ -252,6 +385,8 @@ pub struct DiffView {
     mode: DiffMode,
     /// The tree-sitter grammar the texts are colored with; none for plain text.
     grammar: Option<SharedString>,
+    /// The texts are in a language whose blocks end with their indentation.
+    off_side: bool,
     syntax: [Option<Syntax>; 2],
     computed: Option<Rc<Computed>>,
     expanded_side: HashSet<usize>,
@@ -285,6 +420,7 @@ impl DiffView {
             texts: (original, modified),
             mode,
             grammar: None,
+            off_side: false,
             syntax: [None, None],
             computed: None,
             expanded_side: HashSet::new(),
@@ -298,8 +434,12 @@ impl DiffView {
     /// Color the texts as the editor colors a file at `path`; a path of no known language
     /// leaves them plain.
     pub fn colored_as(mut self, path: &str) -> Self {
-        let grammar = highlighter_language(language_for_path(path, &self.texts.1), path);
-        self.grammar = Some(grammar.into());
+        let language = language_for_path(path, &self.texts.1);
+        self.off_side = matches!(
+            language,
+            "yaml" | "python" | "coffeescript" | "pug" | "fsharp"
+        );
+        self.grammar = Some(highlighter_language(language, path).into());
         self.read_syntax();
         self
     }
@@ -386,6 +526,8 @@ struct Paint<'a> {
     monaco: MonacoColors,
     syntax: [Option<&'a Syntax>; 2],
     tokens: Option<&'a MonacoTokens>,
+    guides: [&'a Guides; 2],
+    off_side: bool,
 }
 
 /// Which text a line is of.
@@ -431,7 +573,7 @@ fn mark(sign: Option<bool>, width: f32, paint: &Paint) -> impl IntoElement {
         Some(false) => column.child(
             div()
                 .absolute()
-                .left_0()
+                .left(px(2.))
                 .top(px(middle))
                 .w(px(7.))
                 .h(px(1.))
@@ -441,7 +583,7 @@ fn mark(sign: Option<bool>, width: f32, paint: &Paint) -> impl IntoElement {
             .child(
                 div()
                     .absolute()
-                    .left(px(1.))
+                    .left(px(2.))
                     .top(px(middle))
                     .w(px(7.))
                     .h(px(1.))
@@ -450,7 +592,7 @@ fn mark(sign: Option<bool>, width: f32, paint: &Paint) -> impl IntoElement {
             .child(
                 div()
                     .absolute()
-                    .left(px(4.))
+                    .left(px(5.))
                     .top(px(middle - 3.))
                     .w(px(1.))
                     .h(px(7.))
@@ -482,16 +624,79 @@ impl Paint<'_> {
                 },
             )
         });
-        let highlights: Vec<_> = combine_highlights(tokens, marks).collect();
-        raised()
-            .child(StyledText::new(SharedString::from(text.to_owned())).with_highlights(highlights))
+        let links = links(text);
+        let underlined = links.iter().map(|range| {
+            (
+                range.clone(),
+                HighlightStyle {
+                    underline: Some(UnderlineStyle {
+                        thickness: px(1.),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            )
+        });
+        let highlights: Vec<_> =
+            combine_highlights(combine_highlights(tokens, marks), underlined).collect();
+        let styled =
+            StyledText::new(SharedString::from(text.to_owned())).with_highlights(highlights);
+        if links.is_empty() {
+            return raised().child(styled);
+        }
+        // An address opens in the browser on a click with Ctrl, or Cmd on a Mac, held.
+        let urls: Vec<String> = links
+            .iter()
+            .map(|range| text[range.clone()].to_owned())
+            .collect();
+        let id = ElementId::NamedInteger(
+            "source-control-diff-links".into(),
+            (line_number * 2 + of) as u64,
+        );
+        raised().child(InteractiveText::new(id, styled).on_click(
+            links,
+            move |index, window, cx| {
+                if let Some(url) = urls.get(index)
+                    && window.modifiers().secondary(cx)
+                {
+                    cx.open_url(url);
+                }
+            },
+        ))
+    }
+
+    /// What lies under a line's text: its indent guides, and over them the tint of a changed
+    /// line.
+    fn under(&self, of: usize, line_number: usize, tint: Option<Hsla>) -> Vec<Div> {
+        let guides = self.guides[of];
+        let count = line_number
+            .checked_sub(1)
+            .and_then(|index| guides.counts.get(index))
+            .map_or(
+                0,
+                |&(plain, off_side)| if self.off_side { off_side } else { plain },
+            );
+        let ink = indent_guide(self.theme.mode.is_dark());
+        let mut layers: Vec<Div> = (0..usize::from(count))
+            .map(|level| {
+                div()
+                    .absolute()
+                    .top_0()
+                    .left(px(((level * guides.size) as f32 * CHAR).round()))
+                    .w(px(1.))
+                    .h_full()
+                    .bg(ink)
+            })
+            .collect();
+        layers.extend(tint.map(|tint| div().absolute().inset_0().bg(tint)));
+        layers
     }
 
     /// A changed line from the end of its gutter to the end of its row: the line's tint,
     /// and the darker one as far as the change reaches.
     fn changed(&self, of: usize, line: &Line, reach: Reach, tints: (Hsla, Hsla)) -> Div {
         let (line_tint, text_tint) = tints;
-        let cell = text_cell().bg(line_tint);
+        let cell = text_cell().children(self.under(of, line.number, Some(line_tint)));
         match reach {
             Reach::Whole => cell.child(
                 div()
@@ -529,6 +734,7 @@ impl Paint<'_> {
 /// The text of a line, from the end of its gutter to the end of its side.
 fn text_cell() -> Div {
     div()
+        .relative()
         .flex()
         .flex_1()
         .min_w_0()
@@ -549,7 +755,8 @@ fn filler(dark: bool) -> AnyElement {
                     let mut builder = PathBuilder::fill();
                     // A stripe leans to the right: it starts under the row as far to the
                     // left as the row is high.
-                    let mut x = bounds.left() + every - stripe;
+                    // Half a pixel on, each row of pixels holds whole pixels of it.
+                    let mut x = bounds.left() + every - stripe + px(0.5);
                     while x - height < bounds.right() {
                         builder.move_to(point(x, bounds.top()));
                         builder.line_to(point(x + stripe, bounds.top()));
@@ -586,33 +793,41 @@ fn side_row(row: &SideRow, reach: (Reach, Reach), last: bool, paint: &Paint) -> 
             (
                 half()
                     .child(number(Some(*left), ORIGINAL_NUMBERS, dim, paint))
-                    .child(mark(None, REMOVED_MARK, paint))
-                    .child(text_cell().child(paint.text(ORIGINAL, *left, text, &[], none))),
+                    .child(mark(None, MARK, paint))
+                    .child(
+                        text_cell()
+                            .children(paint.under(ORIGINAL, *left, None))
+                            .child(paint.text(ORIGINAL, *left, text, &[], none)),
+                    ),
                 half()
                     .child(number(Some(*right), NUMBERS, dim, paint))
-                    .child(mark(None, ADDED_MARK, paint))
-                    .child(text_cell().child(paint.text(MODIFIED, *right, right_text, &[], none))),
+                    .child(mark(None, MARK, paint))
+                    .child(
+                        text_cell()
+                            .children(paint.under(MODIFIED, *right, None))
+                            .child(paint.text(MODIFIED, *right, right_text, &[], none)),
+                    ),
             )
         }
         SideRow::Changed { left, right } => (
             match left {
                 Some(line) => half()
                     .child(number(Some(line.number), ORIGINAL_NUMBERS, false, paint))
-                    .child(mark(Some(false), REMOVED_MARK, paint))
+                    .child(mark(Some(false), MARK, paint))
                     .child(paint.changed(ORIGINAL, line, reach.0, paint.removed_tints())),
                 None => half()
                     .child(number(None, ORIGINAL_NUMBERS, false, paint))
-                    .child(mark(None, REMOVED_MARK, paint))
+                    .child(mark(None, MARK, paint))
                     .child(filler(dark)),
             },
             match right {
                 Some(line) => half()
                     .child(number(Some(line.number), NUMBERS, false, paint))
-                    .child(mark(Some(true), ADDED_MARK, paint))
+                    .child(mark(Some(true), MARK, paint))
                     .child(paint.changed(MODIFIED, line, reach.1, paint.added_tints())),
                 None => half()
                     .child(number(None, NUMBERS, false, paint))
-                    .child(mark(None, ADDED_MARK, paint))
+                    .child(mark(None, MARK, paint))
                     .child(filler(dark)),
             },
         ),
@@ -634,13 +849,16 @@ fn inline_row(row: &InlineRow, reach: Reach, last: bool, paint: &Paint) -> AnyEl
             .h(px(LINE))
             .child(number(left, NUMBERS, dim, paint))
             .child(number(right, NUMBERS, dim, paint))
-            .child(mark(sign, ADDED_MARK, paint))
+            .child(mark(sign, MARK, paint))
     };
     match row {
         InlineRow::Same { left, right, text } => {
             let none = Hsla::transparent_black();
-            line(Some(*left), Some(*right), None, last && text.is_empty())
-                .child(text_cell().child(paint.text(MODIFIED, *right, text, &[], none)))
+            line(Some(*left), Some(*right), None, last && text.is_empty()).child(
+                text_cell()
+                    .children(paint.under(MODIFIED, *right, None))
+                    .child(paint.text(MODIFIED, *right, text, &[], none)),
+            )
         }
         InlineRow::Removed(removed) => line(Some(removed.number), None, Some(false), false)
             .child(paint.changed(ORIGINAL, removed, reach, paint.removed_tints())),
@@ -742,6 +960,8 @@ impl Render for DiffView {
                         monaco,
                         syntax: [this.syntax[0].as_ref(), this.syntax[1].as_ref()],
                         tokens: tokens.as_deref(),
+                        guides: [&computed.guides[0], &computed.guides[1]],
+                        off_side: this.off_side,
                     };
                     let drawn = match row {
                         Visible::Row(index) if inline => inline_row(
@@ -810,9 +1030,16 @@ pub enum GitDiffEvent {
     OpenFile { path: String },
     /// "Close comparison".
     Close,
-    /// The layout was picked: an editor keeps it for its other comparisons.
-    Inline(bool),
 }
+
+/// The layout last picked in a comparison's heading: every comparison open follows it
+/// (`inlineDiff` of the editor workspace).
+#[derive(Clone, Copy, Default)]
+struct DiffLayout {
+    inline: bool,
+}
+
+impl Global for DiffLayout {}
 
 /// One side as read.
 type SideReading = Result<SourceControlFileResponse, String>;
@@ -882,10 +1109,12 @@ pub struct GitDiffTab {
     /// The repository's files as they were when the sides were read.
     generation: u64,
     inline: bool,
-    /// The comparison draws its own heading; an editor that has one of its own turns it off.
-    heading: bool,
     view: Option<Entity<DiffView>>,
-    _subscription: Subscription,
+    /// The keyboard is the comparison's while its tab is in front.
+    focus: FocusHandle,
+    _subscriptions: [Subscription; 2],
+    /// Reads the sides again when the tab comes to the front.
+    _front: Option<Subscription>,
 }
 
 impl EventEmitter<GitDiffEvent> for GitDiffTab {}
@@ -901,16 +1130,23 @@ impl GitDiffTab {
                 this.refresh(cx);
             }
         });
+        let layout = cx.observe_global::<DiffLayout>(|this, cx| {
+            let inline = cx.global::<DiffLayout>().inline;
+            this.set_inline(inline, cx);
+        });
         let mut this = Self {
             tab,
             backend,
             sides: [None, None],
             reading: 0,
             generation,
-            inline: false,
-            heading: true,
+            inline: cx
+                .try_global::<DiffLayout>()
+                .is_some_and(|layout| layout.inline),
             view: None,
-            _subscription: subscription,
+            focus: cx.focus_handle(),
+            _subscriptions: [subscription, layout],
+            _front: None,
         };
         this.read(true, cx);
         this
@@ -941,17 +1177,17 @@ impl GitDiffTab {
         cx.notify();
     }
 
-    /// Draw no heading: the editor has the comparison's name and buttons on its own.
-    pub fn without_heading(mut self) -> Self {
-        self.heading = false;
-        self
-    }
-
     /// Read the sides that change under the view again: the working tree and the index.
-    /// What a commit holds never changes, so it is read once. Call it when the tab comes to
-    /// the front.
+    /// What a commit holds never changes, so it is read once.
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
         self.read(false, cx);
+    }
+
+    /// Read again whenever the keyboard comes to the comparison, which is when its tab comes
+    /// to the front: the file may have been changed in the terminal meanwhile.
+    pub fn refresh_when_in_front(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let focus = self.focus.clone();
+        self._front = Some(cx.on_focus_in(&focus, window, |this, _, cx| this.refresh(cx)));
     }
 
     fn side(&self, index: usize) -> Option<&DiffSide> {
@@ -971,8 +1207,10 @@ impl GitDiffTab {
                 self.sides[index] = Some(Ok(SourceControlFileResponse::Missing));
                 continue;
             };
-            let failed = matches!(self.sides[index], Some(Err(_)));
-            if !all && !failed && !side.version.changes_under_the_view() {
+            // A side that was read and cannot change is kept; one still awaited is asked
+            // for again, since the answer under way belongs to the reading before.
+            let read = matches!(self.sides[index], Some(Ok(_)));
+            if !all && read && !side.version.changes_under_the_view() {
                 continue;
             }
             let backend = self.backend.clone();
@@ -1109,10 +1347,7 @@ impl GitDiffTab {
             toggle_options(&["Side by side", "Inline"]),
             Some(usize::from(self.inline)),
             move |index, _, cx| {
-                let _ = entity.update(cx, |this, cx| {
-                    this.set_inline(index == 1, cx);
-                    cx.emit(GitDiffEvent::Inline(index == 1));
-                });
+                let _ = entity.update(cx, |this, cx| this.pick_layout(index == 1, cx));
             },
         )
         .inline(0., 8., 12.);
@@ -1147,21 +1382,38 @@ impl GitDiffTab {
                     .tooltip(Tooltip::anchored(heading, anchor, Placement::Bottom)),
             )
             .child(div().flex().flex_none().mr(px(4.)).child(toggle));
-        if let Some(path) = diff_open_file(&self.tab, cfg!(windows)) {
+        if diff_open_file(&self.tab, cfg!(windows)).is_some() {
             row = row.child(
                 IconButton::new("source-control-diff-open-file", "InsertDriveFileOutlined")
                     .tooltip("Open file")
-                    .on_click(cx.listener(move |_, _, _, cx| {
-                        cx.emit(GitDiffEvent::OpenFile { path: path.clone() });
-                    })),
+                    .on_click(cx.listener(|this, _, _, cx| this.open_file(cx))),
             );
         }
         row.child(
             IconButton::new("source-control-diff-close", "Close")
                 .tooltip("Close comparison")
-                .on_click(cx.listener(|_, _, _, cx| cx.emit(GitDiffEvent::Close))),
+                .on_click(cx.listener(|this, _, _, cx| this.close(cx))),
         )
         .into_any_element()
+    }
+
+    /// "Open file": the changed file itself, in the editor the comparison is a tab of.
+    pub fn open_file(&mut self, cx: &mut Context<Self>) {
+        if let Some(path) = diff_open_file(&self.tab, cfg!(windows)) {
+            cx.emit(GitDiffEvent::OpenFile { path });
+        }
+    }
+
+    /// "Close comparison".
+    pub fn close(&mut self, cx: &mut Context<Self>) {
+        cx.emit(GitDiffEvent::Close);
+    }
+
+    /// The layout picked in the heading: every open comparison takes it, and the ones
+    /// opened after it.
+    pub fn pick_layout(&mut self, inline: bool, cx: &mut Context<Self>) {
+        self.set_inline(inline, cx);
+        cx.set_global(DiffLayout { inline });
     }
 }
 
@@ -1176,7 +1428,7 @@ fn mode_of(inline: bool) -> DiffMode {
 impl Render for GitDiffTab {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = *cx.theme();
-        let heading = self.heading.then(|| self.render_heading(cx));
+        let heading = self.render_heading(cx);
         let state = self.state();
         let body = if state == GitDiffState::Reading {
             div()
@@ -1216,27 +1468,140 @@ impl Render for GitDiffTab {
                 .into_any_element()
         };
         div()
+            .track_focus(&self.focus)
             .flex()
             .flex_col()
             .size_full()
             .min_h_0()
             .font_family(fonts::UI)
             .bg(theme.palette.background_paper)
-            .children(heading)
+            .child(heading)
             .child(body)
     }
 }
 
-/// The one call an editor makes for a tab whose path is a comparison's ([`is_diff_tab_path`]):
-/// the view that tab shows, or `None` for any other path. The editor mounts it where the
-/// file's text would be, listens for [`GitDiffEvent`], and calls [`GitDiffTab::refresh`] when
-/// the tab comes to the front.
-pub fn git_diff_tab(path: &str, backend: Backend, cx: &mut App) -> Option<Entity<GitDiffTab>> {
-    if !is_diff_tab_path(path) {
-        return None;
+impl Focusable for GitDiffTab {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
     }
+}
+
+/// The view of the comparison an editor path names, or `None` for any other path.
+pub fn git_diff_tab(path: &str, backend: Backend, cx: &mut App) -> Option<Entity<GitDiffTab>> {
     let tab = parse_diff_tab_path(path)?;
     Some(cx.new(|cx| GitDiffTab::new(tab, backend, cx)))
+}
+
+// --- in the editor -------------------------------------------------------------------------
+
+/// The editor's tabs that are comparisons: it mounts a [`GitDiffTab`] below its strip for
+/// every path [`diff_tab_path`](super::model::diff_tab_path) wrote.
+struct Comparisons {
+    backend: Backend,
+}
+
+impl ForeignTabKind for Comparisons {
+    fn claims(&self, path: &str, _: &EditorSource) -> bool {
+        is_diff_tab_path(path) && parse_diff_tab_path(path).is_some()
+    }
+
+    fn label(&self, path: &str) -> Option<ForeignTabLabel> {
+        let tab = parse_diff_tab_path(path)?;
+        let file = diff_tab_file(&tab);
+        Some(ForeignTabLabel {
+            name: tab.request.title.clone(),
+            tooltip: Some(diff_heading(&tab)),
+            icon_name: file.rsplit(['/', '\\']).next().unwrap_or(file).to_owned(),
+        })
+    }
+
+    fn open(&self, request: ForeignTabRequest, window: &mut Window, cx: &mut App) -> ForeignTab {
+        // `claims` answered for this path, so it names a comparison; one that names nothing
+        // after all compares nothing with nothing.
+        let tab = parse_diff_tab_path(&request.path).unwrap_or_else(|| DiffTab {
+            target: SourceControlTarget::Local,
+            root: String::new(),
+            request: DiffRequest {
+                title: String::new(),
+                original: None,
+                modified: None,
+            },
+        });
+        let backend = self.backend.clone();
+        let view = cx.new(|cx| {
+            let mut view = GitDiffTab::new(tab, backend, cx);
+            view.refresh_when_in_front(window, cx);
+            view
+        });
+        let host = request.host;
+        window
+            .subscribe(
+                &view,
+                cx,
+                move |_, event: &GitDiffEvent, window, cx| match event {
+                    GitDiffEvent::OpenFile { path } => host.open_file(path, cx),
+                    GitDiffEvent::Close => host.close(window, cx),
+                },
+            )
+            .detach();
+        ForeignTab {
+            focus: Some(view.read(cx).focus.clone()),
+            view: view.into(),
+        }
+    }
+}
+
+/// Let the editors show comparisons: the one call the app makes, once, before a window opens
+/// a `git-diff:` path.
+pub fn register_diff_tabs(backend: Backend, cx: &mut App) {
+    register_foreign_tab_kind(Rc::new(Comparisons { backend }), cx);
+}
+
+#[cfg(test)]
+mod guide_tests {
+    use super::*;
+
+    #[test]
+    fn a_line_has_a_guide_for_each_step_it_is_indented_by() {
+        let text =
+            "services:\n  edge:\n    ports:\n      - \"80:8080\"\n\n    restart: no\n\nvolumes:\n";
+        let guides = indent_guides(text);
+        assert_eq!(guides.size, 2);
+        assert_eq!(
+            guides.counts,
+            [
+                (0, 0),
+                (1, 1),
+                (2, 2),
+                (3, 3),
+                // A blank line after a deeper block: as deep as the line below it, and one
+                // deeper where the language has brackets to close.
+                (3, 2),
+                (2, 2),
+                (1, 0),
+                (0, 0),
+                // Nothing follows the last line break.
+                (0, 0),
+            ]
+        );
+        // Tabs reach the next stop.
+        assert_eq!(indent_columns("\t  x", 4), Some(6));
+        assert_eq!(indent_columns("  \tx", 4), Some(4));
+        assert_eq!(indent_columns("   \r", 4), None);
+        assert_eq!(indent_guides("").counts, [(0, 0)]);
+    }
+
+    #[test]
+    fn web_addresses_are_found_in_a_line() {
+        let line = "      UPSTREAM: http://cache-01:6379";
+        assert_eq!(links(line), [16..line.len()]);
+        let line = "see (https://example.org/a_(b)), then \"file:///etc/hosts\".";
+        let found: Vec<&str> = links(line).into_iter().map(|range| &line[range]).collect();
+        assert_eq!(found, ["https://example.org/a_(b)", "file:///etc/hosts"]);
+        assert_eq!(links("Read https://example.org/docs."), [5..29]);
+        assert!(links("http:// and https://").is_empty());
+        assert!(links("no address here").is_empty());
+    }
 }
 
 #[cfg(test)]
