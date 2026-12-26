@@ -632,6 +632,68 @@ fn tells_the_tabs_of_a_host_by_its_profile_and_of_a_distribution_by_its_launch()
     assert_eq!(TmuxCanvas::tmux_tabs(&state, &by_address).len(), 1);
 }
 
+/// `rex-session-tabs.test.ts`, "are told apart by host, and found from one of them".
+#[test]
+fn finds_the_tabs_of_a_session_from_one_of_them_on_its_host_and_server_only() {
+    let saved = ListedHost::remote(
+        "profile:lab",
+        "saved",
+        json!({ "kind": "ssh", "target": "lab.example.test", "profileId": "lab", "useConfig": false }),
+    );
+    let mut state = store();
+    open_session(&mut state, &build(), &deploy());
+    open_session(&mut state, &build(), &single());
+    open_session(&mut state, &local(), &deploy());
+    open_session(&mut state, &saved, &deploy());
+    let plain = TabsState::open(
+        &mut state,
+        crate::model::ssh_profile("build-01"),
+        "build-01",
+    );
+    // What Rex keeps under the same id on the same host is another session.
+    let rex: SessionProfile = serde_json::from_value(json!({
+        "kind": "ssh",
+        "target": "build-01",
+        "useConfig": true,
+        "environment": { "kind": "rex", "session": id("$0"), "block": "block:a" },
+    }))
+    .expect("a profile");
+    let of_rex = TabsState::open(&mut state, rex, "work · build-01");
+    let of = |state: &TabsState, tab_id: &str| -> Vec<String> {
+        kept_session_tabs(&state.tabs, tab(state, tab_id))
+            .into_iter()
+            .map(|tab| tab.title.clone())
+            .collect()
+    };
+    // From one of its tabs: the others of the same session on the same host.
+    let logs = state.tabs[2].id.clone();
+    assert_eq!(
+        of(&state, &logs),
+        [
+            "deploy · bash · build-01",
+            "deploy · tail · build-01",
+            "deploy · less · build-01"
+        ]
+    );
+    let here = TmuxCanvas::tmux_tabs(&state, &local())[0].id.clone();
+    assert_eq!(
+        of(&state, &here),
+        ["deploy · bash", "deploy · tail", "deploy · less"]
+    );
+    let there = TmuxCanvas::tmux_tabs(&state, &saved)[0].id.clone();
+    assert_eq!(of(&state, &there).len(), 3);
+    assert!(
+        of(&state, &there)
+            .iter()
+            .all(|title| title.ends_with("saved"))
+    );
+    assert_eq!(of(&state, &of_rex), ["work · build-01"]);
+    // A tab that shows no session a server keeps has none, nor one that has not attached.
+    assert!(of(&state, &plain).is_empty());
+    let straight = connect_in_tmux(&mut state, &build());
+    assert!(of(&state, &straight).is_empty());
+}
+
 // a tab that started its session (`new-terminals.test.ts`)
 
 fn attachment(session: &str, block: &str, name: &str) -> KeptAttachment {

@@ -12,6 +12,7 @@
 //! ([`TmuxCanvas::split`]); with the one shared strip each pane is a tab and the tree is laid
 //! out as it is ([`TmuxCanvas::show_together`]).
 //!
+//! [`kept_session_tabs`] finds the tabs of the session a tab shows, of Rex or tmux alike.
 //! The rest is what a tab takes over from the server that keeps its terminal, Rex or tmux:
 //! the terminal it attached to ([`kept_tab_attached`]), a new name of its session
 //! ([`kept_session_news`]), a new reading of its host ([`follow_tmux_reading`]), the folder
@@ -27,7 +28,7 @@ use muxus_session::tmux::terminal::TmuxTarget;
 use crate::features::tmux::pinned_size::{TerminalCells, pinned_size_noted};
 use crate::features::tmux::plan::{self, Followed, TabShell, Tiled, TmuxCanvas, TmuxTab};
 use crate::features::tmux::records::ListedHost;
-use crate::state::tab_groups::{SplitRequest, kept_target};
+use crate::state::tab_groups::{SplitRequest, kept_session, kept_target, target_key};
 use crate::state::tab_state::{SessionSetEntry, TabPatch, TabsState, TerminalTab};
 use crate::state::tab_titles::{automatic_title, automatic_title_patch};
 use crate::state::workspace_layout::{PaneDirection, parent_split};
@@ -190,6 +191,34 @@ impl TmuxCanvas for TabsState {
             None,
         )
     }
+}
+
+/// The tabs of this window attached to the session `tab` shows, itself included: what
+/// opening the session with its layout put on screen (`rexSessionTabs`). They are of the
+/// same server, session and host. None for a tab that shows no session a server keeps.
+pub fn kept_session_tabs<'a>(tabs: &'a [TerminalTab], tab: &TerminalTab) -> Vec<&'a TerminalTab> {
+    let named = |profile: &SessionProfile| {
+        kept_session(Some(profile))
+            .filter(|kept| kept.session.as_deref().is_some_and(|id| !id.is_empty()))
+    };
+    let Some((profile, kept)) = tab
+        .profile
+        .as_ref()
+        .and_then(|profile| Some((profile, named(profile)?)))
+    else {
+        return Vec::new();
+    };
+    tabs.iter()
+        .filter(|candidate| {
+            candidate.profile.as_ref().is_some_and(|other| {
+                other.kind() == profile.kind()
+                    && named(other).is_some_and(|theirs| {
+                        theirs.kind == kept.kind && theirs.session == kept.session
+                    })
+                    && target_key(other) == target_key(profile)
+            })
+        })
+        .collect()
 }
 
 /// A tab has attached, and comes back to this very terminal from here on. One that started
