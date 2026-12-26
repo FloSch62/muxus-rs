@@ -244,12 +244,15 @@ impl Shared {
     async fn claim_size(&self) -> Result<(), RexError> {
         let under_way = {
             let mut size = lock(&self.size);
+            // Whether a claim is under way decides, not what an earlier one left behind: one
+            // that failed while another waited leaves its size marked stale.
             if size.sizing {
                 size.stale = true;
+                true
             } else {
                 size.sizing = true;
+                false
             }
-            size.stale
         };
         if under_way {
             loop {
@@ -890,9 +893,9 @@ impl Actor {
             format!("{RESET}{}{}", drawn.screen, drawn.reports).into_bytes(),
         )
         .await;
-        if why == Draw::First
-            && let Some(first) = self.first.take()
-        {
+        // The attach waits for the first screen, whichever reading drew it: the stream may
+        // have broken and been opened again before the first one came back.
+        if let Some(first) = self.first.take() {
             let _ = first.send(Ok(()));
         }
         if !after.is_empty() {

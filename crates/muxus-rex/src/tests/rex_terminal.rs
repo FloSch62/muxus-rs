@@ -1673,3 +1673,61 @@ mod what_the_server_says_meanwhile {
         rex.stop().await;
     }
 }
+
+/// Not upstream's cases: what was wrong in this crate's terminal and is kept right by these.
+mod found_while_porting {
+    use super::*;
+
+    #[tokio::test]
+    async fn attaches_when_the_stream_breaks_while_the_screen_is_first_read() {
+        let rex = FakeRex::start().await;
+        let (block, session) = one(&rex, "screen");
+        let readings = Arc::new(AtomicUsize::new(0));
+        let counted = readings.clone();
+        rex.on_format(move |rex, target| {
+            let reading = counted.fetch_add(1, Ordering::SeqCst) + 1;
+            async move {
+                if reading == 1 {
+                    // The terminal hears of the broken stream before the reading is answered.
+                    rex.drop_streams(&target, 1011, "restart");
+                    wait(50).await;
+                }
+            }
+        });
+        let attached = open(ask(&rex, Some(session.id()), Some(block.id())));
+        let tab = tokio::time::timeout(Duration::from_secs(5), attached)
+            .await
+            .expect("the attach settles")
+            .expect("the terminal attaches");
+        assert_eq!(tab.text(), format!("{RESET}screen"));
+        assert_eq!(rex.calls_of("data.connect").len(), 2);
+        rex.output(&block, "!");
+        eventually("the output follows the screen", || {
+            tab.text() == format!("{RESET}screen!")
+        })
+        .await;
+        rex.stop().await;
+    }
+
+    #[tokio::test]
+    async fn types_on_after_a_resize_the_server_refused_while_another_waited() {
+        let rex = FakeRex::start().await;
+        let (block, session) = one(&rex, PROMPT);
+        let tab = attach(&rex, &session, &block).await;
+        rex.clear_calls();
+        rex.refuse("resize");
+        // The second size is asked for while the first is on its way, and that one fails.
+        tab.resize(120, 40);
+        tab.resize(132, 43);
+        eventually("the size is refused", || {
+            order(&rex).iter().any(|method| method == "resize")
+        })
+        .await;
+        wait(30).await;
+        // Typing takes the size first, since the terminal does not have the window's.
+        tab.write(b"x");
+        tab.drain().await;
+        assert_eq!(block.written(), ["x"]);
+        rex.stop().await;
+    }
+}
