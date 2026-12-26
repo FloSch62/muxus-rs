@@ -6,6 +6,8 @@ mod cancel;
 mod fallbacks;
 mod linked_passwords;
 mod mux;
+#[cfg(unix)]
+mod openssh;
 mod security_keys;
 mod session;
 #[cfg(unix)]
