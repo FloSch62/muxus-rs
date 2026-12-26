@@ -166,6 +166,8 @@ pub fn compile_wait_pattern(pattern: &str, regex: bool) -> Result<WaitPattern, S
     }
     fancy_regex::RegexBuilder::new(pattern)
         .backtrack_limit(LOGIN_PATTERN_BACKTRACK_LIMIT)
+        // For a pattern that sets `i` inline, as in `(?i:(a)\\1)`.
+        .backref_fold(Some(muxus_core::js::regexp_canonicalize))
         .build()
         .map(WaitPattern::Regex)
         .map_err(|err| err.to_string())

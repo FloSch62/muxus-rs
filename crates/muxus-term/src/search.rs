@@ -174,6 +174,7 @@ fn compile(term: &str, options: &SearchOptions) -> Option<fancy_regex::Regex> {
     };
     fancy_regex::RegexBuilder::new(&source)
         .backtrack_limit(200_000)
+        .backref_fold(Some(muxus_core::js::regexp_canonicalize))
         .build()
         .ok()
 }

@@ -176,11 +176,11 @@ fn open_element(start: &BytesStart<'_>, scope: &mut Scope) -> Result<(XmlElement
     let mark = scope.bindings.len();
     let mut attributes = Vec::new();
     for attribute in start.attributes() {
-        let attribute = attribute.map_err(|err| err.to_string())?;
+        let attribute = attribute.map_err(|err| describe(&err))?;
         let key = attribute.key.as_ref().to_owned();
         let value = attribute
             .normalized_value(XmlVersion::Implicit1_0)
-            .map_err(|err| err.to_string())?
+            .map_err(|err| describe(&err))?
             .into_owned();
         if let Some(prefix) = declaration(&key) {
             scope.bindings.push((prefix, value.clone()));
@@ -237,6 +237,19 @@ fn predefined_entity(name: &str) -> Option<&'static str> {
     })
 }
 
+/// A parser error with its reason: quick-xml's errors name only their kind ("ill-formed
+/// XML") and keep what is wrong, the part worth showing, in `source()`.
+fn describe(error: &dyn std::error::Error) -> String {
+    let mut out = error.to_string();
+    let mut source = error.source();
+    while let Some(reason) = source {
+        out.push_str(": ");
+        out.push_str(&reason.to_string());
+        source = reason.source();
+    }
+    out
+}
+
 /// Parse a whole document; the error is a one-line description.
 pub fn parse_document(text: &str) -> Result<XmlDocument, String> {
     let mut reader = Reader::from_str(text);
@@ -248,7 +261,7 @@ pub fn parse_document(text: &str) -> Result<XmlDocument, String> {
     loop {
         let event = reader
             .read_event()
-            .map_err(|err| format!("{err} (at byte {})", position(&reader)))?;
+            .map_err(|err| format!("{} (at byte {})", describe(&err), position(&reader)))?;
         match event {
             Event::Start(start) | Event::Empty(start) if stack.is_empty() && root.is_some() => {
                 let _ = start;
@@ -283,10 +296,7 @@ pub fn parse_document(text: &str) -> Result<XmlDocument, String> {
             }
             Event::GeneralRef(reference) => {
                 let name: &str = &reference;
-                let resolved = match reference
-                    .resolve_char_ref()
-                    .map_err(|err| err.to_string())?
-                {
+                let resolved = match reference.resolve_char_ref().map_err(|err| describe(&err))? {
                     Some(c) => c.to_string(),
                     None => predefined_entity(name)
                         .ok_or_else(|| format!("Entity '{name}' not defined"))?
@@ -917,6 +927,36 @@ mod tests {
             "<?xml version=\"1.0\"?>\n<a>\n  <b x=\"1&amp;&apos;\">t</b>\n  <!--c-->\n</a>"
         );
         assert_eq!(pretty_xml("<a"), "<a");
+    }
+
+    #[test]
+    fn says_what_is_wrong_with_a_document() {
+        let error = |text: &str| parse_document(text).unwrap_err();
+        assert_eq!(
+            error("<a><b></a>"),
+            "ill-formed XML: expected `</b>`, but `</a>` was found (at byte 10)"
+        );
+        assert_eq!(
+            error("<a><b"),
+            "syntax error: tag not closed: `>` not found before end of input (at byte 5)"
+        );
+        assert_eq!(
+            error("<a><!-- x </a>"),
+            "syntax error: comment not closed: `-->` not found before end of input (at byte 14)"
+        );
+        assert_eq!(
+            error("<a x=\"1\" x=\"2\"/>"),
+            "position 8: duplicated attribute, previous declaration at position 2"
+        );
+        assert_eq!(
+            error("<a x=\"&#0;\"/>"),
+            "ill-formed XML: invalid character reference: 0x0 character is not permitted in XML"
+        );
+        assert_eq!(
+            error("<a>&#xZ;</a>"),
+            "ill-formed XML: invalid character reference: invalid digit found in string"
+        );
+        assert_eq!(error("<a>&nope;</a>"), "Entity 'nope' not defined");
     }
 
     #[test]

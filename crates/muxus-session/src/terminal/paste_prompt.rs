@@ -63,6 +63,7 @@ fn compile(pattern: &str, multi_line: bool) -> Result<fancy_regex::Regex, String
     };
     fancy_regex::RegexBuilder::new(&source)
         .backtrack_limit(LOGIN_PATTERN_BACKTRACK_LIMIT)
+        .backref_fold(Some(muxus_core::js::regexp_canonicalize))
         .build()
         .map_err(|error| error.to_string())
 }

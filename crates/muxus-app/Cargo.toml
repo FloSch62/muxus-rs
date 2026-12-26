@@ -46,7 +46,7 @@ async-channel = "2"
 indexmap = "2"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 # Lookarounds of the compare dialog's timestamp pattern (already in the tree via muxus-term).
-fancy-regex = "0.20"
+fancy-regex = "0.22"
 futures-lite = "2"
 regex = "1"
 # Anchored multi-pattern matching for the General Text tokenizer (already in the tree via regex).
