@@ -73,9 +73,12 @@ pub fn row_key(key: &str, open: bool) -> RowKey {
 
 /// Whether the list opens to the right of its row: on the side with more
 /// room, which is the right one while the row's middle is in the left half of
-/// the window (the list's own width weighs the same on both sides).
+/// the window (the list's own width weighs the same on both sides). With as
+/// much room on either side it is the right one, the first of the two
+/// placements the client allows (`auto-start` among `right-start` and
+/// `left-start`).
 pub fn opens_right(row: Bounds<Pixels>, window_width: Pixels) -> bool {
-    row.left() + row.right() < window_width
+    row.left() + row.right() <= window_width
 }
 
 /// The corner of the list that is placed, and where: its top `lift` above
@@ -429,6 +432,9 @@ mod tests {
         let window = px(1000.);
         assert!(opens_right(row(21., 100.), window));
         assert!(!opens_right(row(700., 100.), window));
+        // In the very middle (397 + 603) it is the right, the first placement allowed.
+        assert!(opens_right(row(397., 100.), window));
+        assert!(!opens_right(row(398., 100.), window));
         // 8px from the row, 6px above it, on either side.
         let (gap, lift) = (px(DISTANCE), px(-SKID));
         assert_eq!(
