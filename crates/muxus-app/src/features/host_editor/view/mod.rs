@@ -8,6 +8,7 @@ mod gateway_route;
 pub mod icon_picker;
 mod management;
 mod native;
+mod profile_fields;
 mod range;
 pub mod rex;
 mod route_fallbacks;
@@ -30,7 +31,7 @@ use muxus_session::Backend;
 use muxus_session::login_sequence::editor::LoginSequenceDraft;
 use muxus_store::prefs::state::NewSshHostStorage;
 use muxus_ui::gpui_kit::{
-    AnyElement, AnyView, App, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable,
+    AnyElement, App, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable,
     InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render, ScrollHandle,
     SharedString, Styled, Task, Window, div,
 };
@@ -187,7 +188,7 @@ pub struct HostEditor {
     /// form ([`rex`]).
     rex: bool,
     rex_host: String,
-    rex_form: Option<AnyView>,
+    rex_form: rex::RexFormState,
     opened: OpenedDrafts,
     pub(super) section: Section,
     pub(super) data: EditorData,
@@ -212,6 +213,10 @@ pub struct HostEditor {
     confirm_delete: bool,
     /// "Discard changes?" is asked.
     confirm_discard: bool,
+    /// The name of a new host takes the focus when its General section comes up.
+    focus_name: bool,
+    /// The browsers of this computer a web page can open in, once they were looked up.
+    web_browsers: Option<crate::features::host_editor::logic::web_draft::WebBrowsers>,
     pub(super) inputs: InputCache,
     pub(super) menus: Menus,
     pub(super) pending: ssh_access::SshPending,
@@ -341,7 +346,11 @@ impl HostEditor {
             |_, cx| cx.notify(),
         )
         .detach();
+        // An editor that goes away gives up on a Rex connection its form still waits for.
+        cx.on_release(|this: &mut Self, cx| this.rex_leave(cx))
+            .detach();
         let kind = editor_kind(&target);
+        let focus_name = matches!(target, HostEditorTarget::New(_));
         let mut editor = Self {
             backend: backend.clone(),
             kind,
@@ -352,7 +361,7 @@ impl HostEditor {
             web: WebHostDraft::default(),
             rex: false,
             rex_host: String::new(),
-            rex_form: None,
+            rex_form: rex::RexFormState::default(),
             opened: OpenedDrafts::default(),
             section: Section::General,
             data: EditorData::default(),
@@ -373,6 +382,8 @@ impl HostEditor {
             delete_pending: false,
             confirm_delete: false,
             confirm_discard: false,
+            focus_name,
+            web_browsers: None,
             inputs: InputCache::default(),
             menus: Menus::default(),
             pending: ssh_access::SshPending::default(),
@@ -930,7 +941,14 @@ impl HostEditor {
                     Section::Route,
                     "Connection route",
                     "AltRoute",
-                    self.web.ssh_gateway.as_ref().map(|_| 1),
+                    self.web.ssh_gateway.as_ref().map(|_| {
+                        1 + self
+                            .web
+                            .ssh_gateway_fallbacks
+                            .iter()
+                            .filter(|gateway| !gateway.target.is_empty())
+                            .count()
+                    }),
                 ),
             ],
         }
@@ -958,6 +976,10 @@ impl HostEditor {
     }
 
     pub fn set_section(&mut self, section: Section, cx: &mut Context<Self>) {
+        // The General section of a new host comes up with its name focused, each time.
+        if section == Section::General && self.section != section && self.is_new() {
+            self.focus_name = true;
+        }
         self.section = section;
         self.menus.close();
         cx.notify();
@@ -985,7 +1007,9 @@ impl HostEditor {
             // The form is its own component in the client: leaving it ends it, and with it
             // a connection it was waiting for. What was typed stays.
             self.rex = false;
-            self.rex_form = None;
+            self.rex_leave(cx);
+            self.inputs.remove("rex-host");
+            self.focus_name = true;
             window.focus(&self.focus, cx);
             if self.kind == kind {
                 self.changed(cx);
@@ -1008,41 +1032,46 @@ impl HostEditor {
             self.section = Section::General;
         }
         self.kind = kind;
+        // The content of a kind is mounted anew, and its name takes the focus again.
+        self.focus_name = true;
         self.menus.close();
         self.changed(cx);
     }
 
-    /// Show the "Rex / tmux" form, where one is built.
+    /// What the web pages feature found: the browsers of this computer a page can open in
+    /// (`useWebBrowsers`). Until it is told, the editor speaks of "your browser".
+    pub fn set_web_browsers(
+        &mut self,
+        browsers: Option<crate::features::host_editor::logic::web_draft::WebBrowsers>,
+        cx: &mut Context<Self>,
+    ) {
+        self.web_browsers = browsers;
+        cx.notify();
+    }
+
+    /// Show the "Rex / tmux" form, where the Rex feature answers it.
     fn show_rex_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.rex {
+        if self.rex || !rex::rex_form_offered(cx) {
             return;
         }
-        let entity = cx.entity().downgrade();
-        let (typed, kind, cancel, added) = (entity.clone(), entity.clone(), entity.clone(), entity);
-        let props = rex::RexFormProps {
-            typed: self.rex_host.clone(),
-            on_typed: std::rc::Rc::new(move |text, _, cx| {
-                let _ = typed.update(cx, |this, cx| {
-                    this.rex_host = text;
-                    cx.notify();
-                });
-            }),
-            on_kind: std::rc::Rc::new(move |next, window, cx| {
-                let _ = kind.update(cx, |this, cx| this.set_kind(next, window, cx));
-            }),
-            on_cancel: std::rc::Rc::new(move |_, cx| {
-                let _ = cancel.update(cx, |this, cx| this.close(cx));
-            }),
-            on_added: std::rc::Rc::new(move |_, cx| {
-                let _ = added.update(cx, |_, cx| cx.emit(HostEditorEvent::Close));
-            }),
-        };
-        let Some(form) = rex::build_rex_form(props, window, cx) else {
-            return;
-        };
         self.rex = true;
-        self.rex_form = Some(form);
+        self.rex_form = rex::RexFormState::default();
+        self.focus_name = true;
         self.menus.close();
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    /// Open the list of a field (a select, an autocomplete, the icon picker) by the key of
+    /// its menu, as a click on it does; for a screenshot.
+    pub fn open_menu(&mut self, key: &str, cx: &mut Context<Self>) {
+        self.menus.open(key);
+        cx.notify();
+    }
+
+    /// Ask "Discard changes?" as Cancel does over a changed host; for a screenshot.
+    pub fn ask_discard(&mut self, cx: &mut Context<Self>) {
+        self.confirm_discard = true;
         cx.notify();
     }
 
@@ -1050,7 +1079,7 @@ impl HostEditor {
     fn close(&mut self, cx: &mut Context<Self>) {
         // Nothing closes the editor while it saves (`editorSaving`); a range save keeps
         // running after its dialog is gone.
-        if self.busy || self.range_progress.is_some() {
+        if self.busy || self.rex_form.busy || self.range_progress.is_some() {
             return;
         }
         if self.unsaved() {
@@ -1286,25 +1315,11 @@ impl Render for HostEditor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = *cx.theme();
         let entity = cx.entity().downgrade();
-        if self.rex
-            && let Some(form) = self.rex_form.clone()
-        {
-            let backdrop_close = entity.clone();
-            let root = div()
-                .id("host-editor")
-                .absolute()
-                .inset_0()
-                .track_focus(&self.focus)
-                .on_key_down(cx.listener(Self::on_key_down))
-                .child(modal(
-                    form,
-                    Some(std::rc::Rc::new(move |_: &mut Window, cx: &mut App| {
-                        let _ = backdrop_close.update(cx, |this, cx| this.close(cx));
-                    })),
-                ));
-            return self.with_discard_question(root, &theme, entity);
-        }
-        let content = self.content(window, cx);
+        let content = if self.rex {
+            self.rex_content(window, cx)
+        } else {
+            self.content(window, cx)
+        };
         let (close, section, kind, save, delete) = (
             entity.clone(),
             entity.clone(),
@@ -1313,17 +1328,16 @@ impl Render for HostEditor {
             entity.clone(),
         );
         let deletable = self.editing();
-        let props = ShellProps {
+        let on_kind: super::widgets::shell::KindHandler = std::rc::Rc::new(
+            move |next: ConnectionKind, window: &mut Window, cx: &mut App| {
+                let _ = kind.update(cx, |this, cx| this.set_kind(next, window, cx));
+            },
+        );
+        let mut props = ShellProps {
             title: self.title().into(),
             storage: self.storage_caption(cx).into(),
             kind: self.is_new().then_some(ConnectionKind::Saved(self.kind)),
-            on_kind: self.is_new().then(|| {
-                std::rc::Rc::new(
-                    move |next: ConnectionKind, window: &mut Window, cx: &mut App| {
-                        let _ = kind.update(cx, |this, cx| this.set_kind(next, window, cx));
-                    },
-                ) as super::widgets::shell::KindHandler
-            }),
+            on_kind: self.is_new().then(|| on_kind.clone()),
             rex_offered: rex::rex_form_offered(cx),
             sections: self.sections(),
             section: SharedString::from(self.visible_section().id()),
@@ -1356,6 +1370,9 @@ impl Render for HostEditor {
             connect_action: true,
             scroll: self.scroll.clone(),
         };
+        if self.rex {
+            self.rex_shell_props(&mut props, on_kind, cx);
+        }
         let backdrop_close = entity.clone();
         let mut root = div()
             .id("host-editor")

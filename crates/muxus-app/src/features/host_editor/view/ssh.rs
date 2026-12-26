@@ -106,7 +106,6 @@ impl HostEditor {
 
         // A new host is filled in from the top: its name, its address, how to sign in and
         // its folder come first, and the rest of the page follows the divider.
-        let focus_name = self.is_new() && self.inputs.existing("alias").is_none();
         let alias = form::text_input(
             self,
             "alias",
@@ -119,9 +118,7 @@ impl HostEditor {
                 None
             },
         );
-        if focus_name {
-            alias.update(cx, |state, cx| state.focus(window, cx));
-        }
+        self.focus_new_name(&alias, window, cx);
         let alias_help = if let Some(helper) = self.range_helper() {
             helper
         } else if config_backed {

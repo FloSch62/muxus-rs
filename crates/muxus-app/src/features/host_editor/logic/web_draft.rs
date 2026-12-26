@@ -71,6 +71,59 @@ pub fn web_draft_from_profile(saved: &SavedHostProfile, duplicate: bool) -> Opti
     })
 }
 
+/// The browsers of this computer a page can open in (`WebPageBrowsers` of `web-pages.ts`),
+/// as the web pages feature finds them.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct WebBrowsers {
+    /// Short name of the default browser when it is a known one: "Chrome", "Firefox".
+    pub default_name: Option<String>,
+    /// The browser a page behind an SSH gateway opens in; `None` when no installed browser
+    /// can be given a proxy.
+    pub gateway_name: Option<String>,
+}
+
+/// `webBrowserOffer` in the desktop app: the label of the offer to open the page in a
+/// browser, `None` when no browser of this computer can take it (or none was looked up yet
+/// for a page behind a gateway).
+pub fn web_browser_offer(draft: &WebHostDraft, browsers: Option<&WebBrowsers>) -> Option<String> {
+    let named = |name: Option<&String>| match name {
+        Some(name) if !name.is_empty() => format!("Open in {name}"),
+        _ => "Open in browser".to_owned(),
+    };
+    if draft.ssh_gateway.is_none() {
+        return Some(named(browsers.and_then(|b| b.default_name.as_ref())));
+    }
+    let browsers = browsers?;
+    let has = |name: &Option<String>| name.as_ref().is_some_and(|name| !name.is_empty());
+    if draft.direct_first {
+        // Which browser it will be depends on the route that answers.
+        return (has(&browsers.gateway_name) || has(&browsers.default_name))
+            .then(|| "Open in browser".to_owned());
+    }
+    has(&browsers.gateway_name).then(|| named(browsers.gateway_name.as_ref()))
+}
+
+/// `browserName`: "Open in Chrome" → "Chrome"; a browser that is not a known one is
+/// "your browser".
+pub fn browser_name(label: Option<&str>) -> String {
+    match label.map(|label| label.strip_prefix("Open in ").unwrap_or(label)) {
+        Some(name) if !name.is_empty() && name != "browser" => name.to_owned(),
+        _ => "your browser".to_owned(),
+    }
+}
+
+/// The caption of "Open in the browser instead of a tab".
+pub fn open_in_browser_help(draft: &WebHostDraft, browsers: Option<&WebBrowsers>) -> String {
+    let offer = web_browser_offer(draft, browsers);
+    if draft.open_in_browser && browsers.is_some() && offer.is_none() {
+        return "No browser on this computer can open a page through a gateway, so it opens in a tab here.".to_owned();
+    }
+    format!(
+        "Opening the page starts {}. It still opens in Muxus when you drag it into a pane or choose Open in tab in its menu.",
+        browser_name(offer.as_deref())
+    )
+}
+
 /// `intranet:8080/app` → `http://intranet:8080/app`; an explicit scheme
 /// (`/^[a-z][a-z0-9+.-]*:\/\//i`) is kept.
 pub fn normalize_web_url(value: &str) -> String {
@@ -359,5 +412,78 @@ mod tests {
         assert_eq!(draft.url, "http://intranet:8080");
         assert_eq!(draft.group, "Lab");
         assert_eq!(draft.ssh_gateway, Some(gateway));
+    }
+
+    fn bastion() -> Option<SshGateway> {
+        Some(SshGateway {
+            target: "bastion".into(),
+            profile_id: None,
+        })
+    }
+
+    #[test]
+    fn names_the_browser_a_page_opens_in() {
+        let direct = WebHostDraft::default();
+        assert_eq!(
+            web_browser_offer(&direct, None).as_deref(),
+            Some("Open in browser")
+        );
+        let found = WebBrowsers {
+            default_name: Some("Firefox".into()),
+            gateway_name: Some("Chrome".into()),
+        };
+        assert_eq!(
+            web_browser_offer(&direct, Some(&found)).as_deref(),
+            Some("Open in Firefox")
+        );
+        let behind = WebHostDraft {
+            ssh_gateway: bastion(),
+            ..WebHostDraft::default()
+        };
+        // Not looked up yet: nothing is promised for a page behind a gateway.
+        assert_eq!(web_browser_offer(&behind, None), None);
+        assert_eq!(
+            web_browser_offer(&behind, Some(&found)).as_deref(),
+            Some("Open in Chrome")
+        );
+        let either = WebHostDraft {
+            direct_first: true,
+            ..behind.clone()
+        };
+        assert_eq!(
+            web_browser_offer(&either, Some(&found)).as_deref(),
+            Some("Open in browser")
+        );
+        let none = WebBrowsers::default();
+        assert_eq!(web_browser_offer(&behind, Some(&none)), None);
+        assert_eq!(web_browser_offer(&either, Some(&none)), None);
+    }
+
+    #[test]
+    fn says_what_opening_in_the_browser_starts() {
+        assert_eq!(browser_name(Some("Open in Chrome")), "Chrome");
+        assert_eq!(browser_name(Some("Open in browser")), "your browser");
+        assert_eq!(browser_name(None), "your browser");
+        let behind = WebHostDraft {
+            ssh_gateway: bastion(),
+            open_in_browser: true,
+            ..WebHostDraft::default()
+        };
+        assert_eq!(
+            open_in_browser_help(&behind, None),
+            "Opening the page starts your browser. It still opens in Muxus when you drag it into a pane or choose Open in tab in its menu."
+        );
+        assert_eq!(
+            open_in_browser_help(&behind, Some(&WebBrowsers::default())),
+            "No browser on this computer can open a page through a gateway, so it opens in a tab here."
+        );
+        let found = WebBrowsers {
+            default_name: None,
+            gateway_name: Some("Chrome".into()),
+        };
+        assert_eq!(
+            open_in_browser_help(&behind, Some(&found)),
+            "Opening the page starts Chrome. It still opens in Muxus when you drag it into a pane or choose Open in tab in its menu."
+        );
     }
 }
