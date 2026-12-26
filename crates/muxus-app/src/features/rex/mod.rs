@@ -12,6 +12,7 @@ pub mod hosts;
 pub mod info;
 pub mod open;
 pub mod replies;
+pub mod sessions;
 pub mod tabs;
 
 #[cfg(test)]
