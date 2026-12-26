@@ -62,7 +62,7 @@ impl RowContext {
 
 /// The indent guides of a row: one hairline per level above it.
 pub(super) fn guides(depth: usize, color: Hsla) -> Vec<Div> {
-    indent_guides(depth, None)
+    indent_guides(depth, None, None)
         .into_iter()
         .map(|guide| {
             div()

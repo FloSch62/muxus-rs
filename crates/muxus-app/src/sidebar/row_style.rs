@@ -14,6 +14,8 @@ pub const TREE_ROW_GAP: f32 = 1.0;
 pub const TREE_ROW_PITCH: f32 = TREE_ROW_HEIGHT + TREE_ROW_GAP;
 pub const TREE_INDENT_STEP: f32 = 18.0;
 pub const TREE_BASE_INSET: f32 = 8.0;
+/// Padding after what ends a row.
+pub const TREE_ROW_END: f32 = 4.0;
 /// Width of a folder's expand chevron plus the gap after it. Host rows have no
 /// chevron and leave this much space instead, so a host's icon lines up with
 /// the folder icons at its level and sits clearly inside its parent.
@@ -42,11 +44,23 @@ pub struct IndentGuide {
 /// Indent guides: one hairline per ancestor, plus a thicker line in the
 /// folder's colour for the nearest coloured one (the innermost guide marks the
 /// row's own parent, so it carries the colour).
-pub fn indent_guides(depth: usize, rail_color: Option<&str>) -> Vec<IndentGuide> {
+///
+/// `rail_level` is the guide that carries the colour, counted from the outside:
+/// the innermost unless said otherwise. A row beneath a host names the level of
+/// the host's folder, so the folder's line runs on past what the host lists.
+pub fn indent_guides(
+    depth: usize,
+    rail_color: Option<&str>,
+    rail_level: Option<usize>,
+) -> Vec<IndentGuide> {
     let levels = depth.min(MAX_INDENT_DEPTH);
+    if levels == 0 {
+        return Vec::new();
+    }
+    let coloured = rail_level.unwrap_or(levels - 1).min(levels - 1);
     (0..levels)
         .map(|level| {
-            let colored = level == levels - 1 && rail_color.is_some();
+            let colored = level == coloured && rail_color.is_some();
             IndentGuide {
                 x: TREE_BASE_INSET + level as f32 * TREE_INDENT_STEP + 6.0,
                 width: if colored { 2.0 } else { 1.0 },
@@ -73,8 +87,8 @@ mod tests {
 
     #[test]
     fn colours_only_the_innermost_guide() {
-        assert!(indent_guides(0, Some("#fff")).is_empty());
-        let guides = indent_guides(2, Some("#ef4444"));
+        assert!(indent_guides(0, Some("#fff"), None).is_empty());
+        let guides = indent_guides(2, Some("#ef4444"), None);
         assert_eq!(
             guides,
             [
@@ -91,12 +105,26 @@ mod tests {
             ]
         );
         assert_eq!(
-            indent_guides(1, None),
+            indent_guides(1, None, None),
             [IndentGuide {
                 x: 14.0,
                 width: 1.0,
                 color: None
             }]
         );
+    }
+
+    #[test]
+    fn a_row_beneath_a_host_keeps_the_colour_on_the_line_of_the_hosts_folder() {
+        // A host at depth 2 lists a row at depth 3: the folder's line is the second one.
+        let widths: Vec<(f32, bool)> = indent_guides(3, Some("#ef4444"), Some(1))
+            .into_iter()
+            .map(|guide| (guide.width, guide.color.is_some()))
+            .collect();
+        assert_eq!(widths, [(1.0, false), (2.0, true), (1.0, false)]);
+        // A level past the row's own guides is the innermost one.
+        let last = indent_guides(2, Some("#ef4444"), Some(7));
+        assert_eq!(last[1].width, 2.0);
+        assert_eq!(last[0].color, None);
     }
 }

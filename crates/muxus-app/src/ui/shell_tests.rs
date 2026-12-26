@@ -784,3 +784,117 @@ mod window_dial_prompts {
         assert_eq!(shown(&window, cx).len(), 0);
     }
 }
+
+/// A host dragged out of the Hosts panel and let go over a tab strip opens in that strip's
+/// pane; over a tab, it is shown beside it (`useTabDrop.ts`, `openDraggedHosts`).
+#[gpui::test]
+fn hosts_dragged_out_of_the_panel_open_where_they_are_dropped(cx: &mut TestAppContext) {
+    use muxus_app::hosts::ManagedHost;
+    use muxus_app::model::{Catalog, ResolvedHostSettings, SshHostEntry};
+    use muxus_app::sidebar::tree_dnd::{DragSource, DraggedHost};
+
+    let fx = Fixture::start(|_| {});
+    let window = main_window(&fx, cx);
+    let entry = |alias: &str| SshHostEntry {
+        alias: alias.into(),
+        aliases: vec![alias.into()],
+        file: "/home/test/.ssh/config".into(),
+        resolved: ResolvedHostSettings {
+            hostname: "127.0.0.1".into(),
+            port: 1,
+            ..Default::default()
+        },
+        metadata: None,
+        description: None,
+        options: Default::default(),
+    };
+    let keys: Vec<String> = ["alpha", "beta"]
+        .iter()
+        .map(|alias| ManagedHost::ssh(entry(alias)).key())
+        .collect();
+    let drag = |keys: &[String]| DragSource::Host {
+        hosts: keys
+            .iter()
+            .map(|key| DraggedHost {
+                host_key: key.clone(),
+                parent_key: String::new(),
+            })
+            .collect(),
+    };
+    let (pane, first) = window
+        .update(cx, |shell, _, cx| {
+            let mut catalog = Catalog::default();
+            catalog.ssh.hosts = vec![entry("alpha"), entry("beta")];
+            shell.set_catalog(catalog, cx);
+            let pane = shell.tabs.active_pane_id.clone();
+            // Past the last tab of the strip: a tab in that pane.
+            shell.sidebar.update(cx, |sidebar, _| {
+                sidebar.drag.source = Some(drag(&keys[..1]))
+            });
+            shell.drop_sidebar_hosts(&pane, None, cx);
+            let first = shell.tabs.tabs.last().expect("a tab").clone();
+            (pane, first)
+        })
+        .unwrap();
+    assert_eq!(first.pane_id, pane);
+    assert_eq!(first.title, "alpha");
+    window
+        .update(cx, |shell, _, cx| {
+            assert!(
+                shell.sidebar.read(cx).drag.source.is_none(),
+                "the drag is over"
+            );
+            // On a tab: beside it, in a view of its own.
+            shell.sidebar.update(cx, |sidebar, _| {
+                sidebar.drag.source = Some(drag(&keys[1..]))
+            });
+            shell.drop_sidebar_hosts(&pane, Some(&first.id), cx);
+            let second = shell.tabs.tabs.last().expect("a tab");
+            assert_eq!(second.title, "beta");
+            assert_eq!(shell.tabs.tabs.len(), 2);
+            // Nothing dragged, nothing opened.
+            shell.drop_sidebar_hosts(&pane, None, cx);
+            assert_eq!(shell.tabs.tabs.len(), 2);
+        })
+        .unwrap();
+}
+
+/// A tab of the hosts gets its view when the window is next drawn, and what the view asks
+/// for is the window's to do: the layout it switches to is the preference `hostsTabView`.
+#[gpui::test]
+fn the_hosts_tab_is_mounted_and_its_layout_is_the_preference(cx: &mut TestAppContext) {
+    use muxus_app::features::hosts_tab::HostsTabEvent;
+    use muxus_store::prefs::state::HostsTabView;
+
+    let fx = Fixture::start(|_| {});
+    let window = main_window(&fx, cx);
+    let id = window
+        .update(cx, |shell, window, cx| {
+            let id = shell.tabs.open_hosts();
+            shell.tabs_changed(cx);
+            window.refresh();
+            id
+        })
+        .unwrap();
+    cx.run_until_parked();
+    let view = window
+        .update(cx, |shell, _, _| shell.hosts_tab_of(&id))
+        .unwrap()
+        .expect("the view of the hosts tab");
+    assert_eq!(
+        window
+            .update(cx, |shell, _, _| shell.prefs.hosts_tab_view)
+            .unwrap(),
+        HostsTabView::Cards
+    );
+    view.update(cx, |_, cx| {
+        cx.emit(HostsTabEvent::SetView(HostsTabView::Table))
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        window
+            .update(cx, |shell, _, _| shell.prefs.hosts_tab_view)
+            .unwrap(),
+        HostsTabView::Table
+    );
+}
