@@ -789,47 +789,4 @@ impl AppShell {
         self.mirror_input(&id, data, cx);
         true
     }
-
-    /// `requestForceReconnectAll`: replace every remote connection, after asking.
-    pub fn request_force_reconnect_all(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        let remote: Vec<_> = self
-            .tabs
-            .tabs
-            .iter()
-            .filter(|tab| muxus_app::state::tabs::is_remote_session_tab(tab))
-            .collect();
-        if remote.is_empty() {
-            return false;
-        }
-        let count = remote.len();
-        let live = remote
-            .iter()
-            .filter(|tab| tab.status != muxus_app::state::tabs::TabStatus::Closed)
-            .count();
-        let plural = |n: usize| if n == 1 { "" } else { "s" };
-        self.open_confirm(
-            crate::ui::confirm::ConfirmRequest {
-                title: format!("Force reconnect {count} remote session{}?", plural(count)),
-                description: Some(if live > 0 {
-                    format!(
-                        "This ends {live} live or connecting session{} and starts fresh connections in the same tabs. Remote programs survive only when they run in tmux or screen.",
-                        plural(live)
-                    )
-                } else {
-                    "This starts fresh connections for every remote tab.".into()
-                }),
-                confirm_label: "Force reconnect all".into(),
-                destructive: live > 0,
-                checkbox: None,
-                action: crate::ui::confirm::ConfirmAction::ForceReconnectAll,
-            },
-            window,
-            cx,
-        );
-        true
-    }
 }

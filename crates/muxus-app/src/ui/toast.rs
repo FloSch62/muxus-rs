@@ -12,6 +12,7 @@ use muxus_ui::gpui_kit::{
     SharedString, StatefulInteractiveElement, Styled, Window, deferred, div, px,
 };
 use muxus_ui::theme::{Status, fonts};
+use muxus_ui::widgets::focus::KeepFocus;
 use muxus_ui::widgets::layer::TOAST_LAYER;
 use muxus_ui::widgets::{Alert, Button, ButtonColor, IconButton};
 
@@ -187,7 +188,8 @@ impl AppShell {
             .bottom(px(24.))
             .flex()
             .justify_center()
-            .child(alert);
+            // A press on the toast leaves the keyboard with the terminal (`keepFocusOnPress`).
+            .child(div().keep_focus_on_press().child(alert));
         // Above dialogs and menus, as MUI stacks its snackbar.
         Some(
             deferred(snackbar)
