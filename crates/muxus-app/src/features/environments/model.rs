@@ -22,8 +22,11 @@ pub const LOCAL_ENVIRONMENT_KEY: &str = "local";
 pub struct EnvironmentHost {
     pub key: String,
     pub label: String,
-    /// How sessions on this host connect; `None` for this computer.
+    /// How sessions on this host connect; `None` for this computer and for a WSL distribution
+    /// on it.
     pub profile: Option<SshProfile>,
+    /// The WSL distribution it is, reached through `wsl.exe` whenever it runs.
+    pub wsl: Option<String>,
     pub color: Option<String>,
     /// The host's own choice to be read on connect; `None` follows Settings.
     pub discover: Option<bool>,
@@ -183,6 +186,7 @@ pub fn environment_host_for_managed(host: &ManagedHost) -> Option<EnvironmentHos
             key: host.key(),
             label: host.display_name().to_string(),
             profile: Some(SshProfile::new(entry.alias.clone())),
+            wsl: None,
             color: entry.metadata.as_ref().and_then(|m| m.color.clone()),
             discover: entry
                 .metadata
@@ -201,6 +205,7 @@ pub fn environment_host_for_managed(host: &ManagedHost) -> Option<EnvironmentHos
                     profile_id: Some(entry.id.clone()),
                     ..profile.clone()
                 }),
+                wsl: None,
                 color: entry.metadata.color.clone(),
                 discover: entry.metadata.discover_environments,
                 system_open_ssh: entry.metadata.system_open_ssh,
