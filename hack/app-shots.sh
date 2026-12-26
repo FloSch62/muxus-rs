@@ -89,6 +89,11 @@ setup() {
     auth-prompt) dialog=488,330,444,220 ;;
     host-key) dialog=410,334,600,212 ;;
   esac
+  # Before a picture the capture parks the pointer low in the middle of the window, unless
+  # the picture is of what the pointer is on.
+  if [[ ${#steps[@]} -eq 0 ]]; then
+    steps=(--step "move:$(( ${size%x*} / 2 )),$(( ${size#*x} - 60 ))" --step wait:0.3)
+  fi
 }
 
 # clip_png WINDOW.png OUT.png X,Y,W,H: the clip, in CSS pixels of the 2x picture.
