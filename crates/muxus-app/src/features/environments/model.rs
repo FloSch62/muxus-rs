@@ -330,6 +330,8 @@ pub enum EnvironmentKind {
     Kubernetes,
     Proxmox,
     Libvirt,
+    Rex,
+    Tmux,
 }
 
 impl EnvironmentKind {
@@ -349,6 +351,8 @@ impl EnvironmentKind {
             EnvironmentKind::Kubernetes => "Kubernetes",
             EnvironmentKind::Proxmox => "Proxmox VE",
             EnvironmentKind::Libvirt => "libvirt",
+            EnvironmentKind::Rex => "Rex",
+            EnvironmentKind::Tmux => "tmux",
         }
     }
 
@@ -361,6 +365,8 @@ impl EnvironmentKind {
             EnvironmentKind::Kubernetes => "KUBERNETES",
             EnvironmentKind::Proxmox => "PROXMOX VE",
             EnvironmentKind::Libvirt => "LIBVIRT",
+            EnvironmentKind::Rex => "REX",
+            EnvironmentKind::Tmux => "TMUX",
         }
     }
 
@@ -372,6 +378,8 @@ impl EnvironmentKind {
             HostEnvironment::Kubernetes(_) => EnvironmentKind::Kubernetes,
             HostEnvironment::Proxmox(_) => EnvironmentKind::Proxmox,
             HostEnvironment::Libvirt(_) => EnvironmentKind::Libvirt,
+            HostEnvironment::Rex(_) => EnvironmentKind::Rex,
+            HostEnvironment::Tmux(_) => EnvironmentKind::Tmux,
         }
     }
 }
@@ -389,7 +397,8 @@ pub fn is_running(state: &str) -> bool {
     normalized == "running" || normalized == "up" || normalized.starts_with("up ")
 }
 
-/// Containers of a runtime that are not a lab's nodes; those are listed under their lab.
+/// Containers of a runtime that belong to no lab. A lab's nodes are listed
+/// under the lab, and containerlab's own helper containers are not listed.
 pub fn plain_containers(containers: &[ContainerInfo]) -> Vec<&ContainerInfo> {
     containers
         .iter()
@@ -468,9 +477,91 @@ pub fn environment_badges(environments: &[HostEnvironment]) -> Vec<EnvironmentCo
                     label: format!("libvirt: {}", plural(running, "running VM", "running VMs")),
                 });
             }
+            // A server without sessions, or one that is not running, is nothing to point at.
+            HostEnvironment::Rex(rex) => {
+                let terminals: Vec<_> = rex
+                    .sessions
+                    .iter()
+                    .flat_map(|session| &session.windows)
+                    .flat_map(|window| &window.terminals)
+                    .collect();
+                if terminals.is_empty() {
+                    continue;
+                }
+                let waiting = terminals
+                    .iter()
+                    .filter(|terminal| {
+                        terminal
+                            .status
+                            .as_ref()
+                            .is_some_and(|status| status.state == "blocked")
+                    })
+                    .count();
+                badges.push(EnvironmentCount {
+                    kind: EnvironmentKind::Rex,
+                    count: terminals.len(),
+                    label: format!(
+                        "Rex: {} in {}{}",
+                        plural(terminals.len(), "terminal", "terminals"),
+                        plural(rex.sessions.len(), "session", "sessions"),
+                        if waiting > 0 {
+                            format!(", {waiting} waiting for you")
+                        } else {
+                            String::new()
+                        }
+                    ),
+                });
+            }
+            // tmux's sessions are counted the way Rex's are.
+            HostEnvironment::Tmux(tmux) => {
+                let terminals: Vec<_> = tmux
+                    .sessions
+                    .iter()
+                    .flat_map(|session| session.terminals())
+                    .collect();
+                if terminals.is_empty() {
+                    continue;
+                }
+                let waiting = terminals
+                    .iter()
+                    .filter(|terminal| {
+                        terminal
+                            .status
+                            .as_ref()
+                            .is_some_and(|status| status.state == "blocked")
+                    })
+                    .count();
+                badges.push(EnvironmentCount {
+                    kind: EnvironmentKind::Tmux,
+                    count: terminals.len(),
+                    label: format!(
+                        "tmux: {} in {}{}",
+                        plural(terminals.len(), "terminal", "terminals"),
+                        plural(tmux.sessions.len(), "session", "sessions"),
+                        if waiting > 0 {
+                            format!(", {waiting} waiting for you")
+                        } else {
+                            String::new()
+                        }
+                    ),
+                });
+            }
         }
     }
     badges
+}
+
+/// What a host runs that is worth listing it for. tmux is installed nearly
+/// everywhere, and one that keeps no session is nothing a host runs
+/// (`listableEnvironments`).
+pub fn listable_environments(environments: &[HostEnvironment]) -> Vec<&HostEnvironment> {
+    environments
+        .iter()
+        .filter(|environment| match environment {
+            HostEnvironment::Tmux(tmux) => !tmux.sessions.is_empty(),
+            _ => true,
+        })
+        .collect()
 }
 
 /// The workload a pod belongs to: a ReplicaSet's pods belong to its Deployment (`podWorkload`).

@@ -12,7 +12,7 @@ use muxus_core::environments::{
 };
 use serde_json::json;
 
-use super::discovery::{action_argv, discover_environments};
+use super::discovery::{action_argv, discover_environments, libvirt_addresses, libvirt_display};
 use super::kubus_url;
 use super::parse::{
     NodeAddress, containerlab_labs, parse_docker_ports, parse_docker_ps, parse_inspect_addresses,
@@ -64,6 +64,29 @@ fn runs_each_probe_on_its_own_and_keeps_stderr_out_of_stdout() {
         probe_failure(results.get("fails")).as_deref(),
         Some("permission denied")
     );
+}
+
+/// The way a WSL distribution is asked: the batch goes to an `sh` that another program of
+/// this computer starts, here `env` in place of `wsl.exe`.
+#[cfg(unix)]
+#[test]
+fn feeds_a_batch_to_the_sh_another_program_starts() {
+    let run = probe::shell_probe_runner(
+        "env",
+        vec!["MUXUS_INSIDE=distribution".into(), "sh".into(), "-s".into()],
+        None,
+    );
+    let results = block_on(run(vec![
+        Probe::new("inside", &["sh", "-c", "printf %s \"$MUXUS_INSIDE\""]),
+        Probe::new("missing", &["muxus-no-such-tool-anywhere"]),
+    ]))
+    .expect("ran");
+    assert_eq!(results["inside"], ProbeResult::ran("distribution", 0, ""));
+    assert_eq!(results["missing"], ProbeResult::Missing);
+    // A program that is not there answers nothing, as a host that could not be asked.
+    let gone = probe::shell_probe_runner("muxus-no-such-program", Vec::new(), None);
+    let results = block_on(gone(vec![Probe::new("any", &["true"])])).expect("ran");
+    assert!(results.is_empty());
 }
 
 /// A system OpenSSH session runs the batch as one script over its shared login.
@@ -241,8 +264,111 @@ fn reads_docker_ps_lines_with_compose_and_containerlab_labels() {
             root_container: None,
         })
     );
-    // Containerlab's own helpers are not nodes.
-    assert_eq!(containers[1].containerlab, None);
+    // Containerlab's own helpers belong to the lab without being nodes of it.
+    assert_eq!(
+        containers[1].containerlab,
+        Some(ContainerlabLabels {
+            lab: "evpn".into(),
+            node: "sshx".into(),
+            kind: String::new(),
+            topology_file: None,
+            owner: None,
+            internal: Some(true),
+            root_container: None,
+        })
+    );
+}
+
+#[test]
+fn hides_a_labs_helper_containers_behind_the_lab_and_counts_them() {
+    let line = |name: &str, fields: serde_json::Value| {
+        let mut row = json!({
+            "id": format!("{name}-0123456789"),
+            "name": name,
+            "image": "ghcr.io/nokia/srlinux:25.10",
+            "state": "running",
+            "status": "Up 12 days",
+            "ports": "",
+        });
+        for (key, value) in fields.as_object().expect("fields") {
+            row[key] = value.clone();
+        }
+        row.to_string()
+    };
+    let containers = parse_docker_ps(
+        &[
+            line("leaf1", json!({ "clab": "st", "clabNode": "leaf1", "clabKind": "nokia_srlinux" })),
+            // The container that holds leaf1's network namespace while the node restarts.
+            line("leaf1-netns", json!({ "clab": "st", "clabNode": "leaf1-netns", "clabKind": "nokia_srlinux", "clabInternal": "true" })),
+            line("spine1-netns", json!({ "clab": "st", "clabNode": "spine1-netns", "clabKind": "nokia_srlinux", "clabInternal": "true" })),
+            line("buildkit", json!({})),
+        ]
+        .join("\n"),
+    );
+    // Neither a node of the lab …
+    let labs = containerlab_labs(ContainerRuntime::Docker, &containers, &HashMap::new());
+    assert_eq!(labs.len(), 1);
+    assert_eq!(labs[0].name, "st");
+    assert_eq!(labs[0].runtime, ContainerRuntime::Docker);
+    assert_eq!(labs[0].helpers, Some(2));
+    assert_eq!(labs[0].nodes.len(), 1);
+    assert_eq!(labs[0].nodes[0].name, "leaf1");
+    assert_eq!(labs[0].nodes[0].container, "leaf1");
+    // … nor a container of its own: only what belongs to no lab is left for the runtime's list.
+    let plain: Vec<&str> = containers
+        .iter()
+        .filter(|container| container.containerlab.is_none())
+        .map(|container| container.name.as_str())
+        .collect();
+    assert_eq!(plain, ["buildkit"]);
+}
+
+#[test]
+fn keeps_a_helper_whose_lab_has_no_node_here_as_an_ordinary_container() {
+    let containers = parse_docker_ps(
+        &json!({
+            "id": "feedfacecafe0000",
+            "name": "clab-gone-gotty",
+            "image": "ghcr.io/srl-labs/network-multitool",
+            "state": "running",
+            "status": "Up 2 hours",
+            "ports": "0.0.0.0:8080->8080/tcp",
+            "clab": "gone",
+            "clabNode": "gotty",
+            "clabInternal": "true",
+        })
+        .to_string(),
+    );
+    // Hidden behind nothing, it would be in no list at all.
+    assert_eq!(containers[0].containerlab, None);
+    assert_eq!(
+        containerlab_labs(ContainerRuntime::Docker, &containers, &HashMap::new()),
+        vec![]
+    );
+}
+
+#[test]
+fn hides_podman_helpers_the_same_way() {
+    let containers = parse_podman_ps(
+        &json!([
+            { "Id": "a".repeat(16), "Names": ["leaf1"], "Image": "srl", "State": "running", "Status": "Up", "Labels": { "containerlab": "st", "clab-node-name": "leaf1", "clab-node-kind": "nokia_srlinux" } },
+            {
+                "Id": "b".repeat(16), "Names": ["leaf1-netns"], "Image": "srl", "State": "running", "Status": "Up",
+                "Labels": { "containerlab": "st", "clab-node-name": "leaf1-netns", "clab-internal-node": "true", "clab-root-node-longname": "leaf1" },
+            },
+        ])
+        .to_string(),
+    );
+    let helper = containers[1].containerlab.as_ref().expect("labels");
+    assert_eq!(helper.lab, "st");
+    assert_eq!(helper.internal, Some(true));
+    assert_eq!(helper.root_container.as_deref(), Some("leaf1"));
+    let labs = containerlab_labs(ContainerRuntime::Podman, &containers, &HashMap::new());
+    assert_eq!(labs.len(), 1);
+    assert_eq!(labs[0].name, "st");
+    assert_eq!(labs[0].helpers, Some(1));
+    assert_eq!(labs[0].nodes.len(), 1);
+    assert_eq!(labs[0].nodes[0].name, "leaf1");
 }
 
 #[test]
@@ -295,6 +421,7 @@ fn builds_labs_with_management_addresses_from_inspect() {
             "nets": { "clab": { "IPAddress": "172.20.20.2", "GlobalIPv6Address": "3fff:172:20:20::2" } },
         })
         .to_string(),
+        None,
     );
     assert_eq!(
         addresses.get("clab-evpn-spine1"),
@@ -658,6 +785,312 @@ fn asks_for_lab_addresses_only_when_there_are_lab_nodes() {
         .expect("a call");
     assert_eq!(&last[..2], ["docker", "inspect"]);
     assert_eq!(last.last().map(String::as_str), Some("clab-x-n1"));
+}
+
+#[test]
+fn uses_the_namespace_holders_addresses_for_its_node_and_keeps_the_node_as_the_session_target() {
+    let calls: Arc<Mutex<Vec<Vec<String>>>> = Arc::default();
+    let node = json!({ "id": "a", "name": "clab-vlan-srl1", "state": "running", "clab": "vlan", "clabNode": "srl1", "clabKind": "nokia_srlinux" });
+    let holder = json!({ "id": "b", "name": "holder", "state": "running", "clab": "vlan", "clabNode": "srl1-netns", "clabKind": "nokia_srlinux", "clabInternal": "true", "clabRoot": "clab-vlan-srl1" });
+    let client = json!({ "id": "c", "name": "clab-vlan-client1", "state": "running", "clab": "vlan", "clabNode": "client1", "clabKind": "linux" });
+    let runner = fake_runner(
+        HashMap::from([
+            (
+                "docker-ps",
+                ran(&[holder.to_string(), node.to_string(), client.to_string()].join("\n")),
+            ),
+            (
+                "docker-inspect",
+                ran(&[
+                    json!({ "name": "/holder", "nets": { "clab": { "IPAddress": "172.20.20.4", "GlobalIPv6Address": "3fff:172:20:20::4" } } }).to_string(),
+                    json!({ "name": "/clab-vlan-client1", "nets": { "clab": { "IPAddress": "172.20.20.2" } } }).to_string(),
+                ]
+                .join("\n")),
+            ),
+        ]),
+        calls.clone(),
+    );
+    let found = block_on(discover_environments(&runner)).expect("discovered");
+    let last = calls
+        .lock()
+        .expect("calls")
+        .last()
+        .cloned()
+        .expect("a call");
+    assert_eq!(&last[4..], ["clab-vlan-client1", "holder"]);
+    let labs = found
+        .environments
+        .iter()
+        .find_map(|environment| match environment {
+            HostEnvironment::Containerlab(lab) => Some(&lab.labs),
+            _ => None,
+        })
+        .expect("labs");
+    assert_eq!(labs.len(), 1);
+    assert_eq!(labs[0].name, "vlan");
+    assert_eq!(labs[0].helpers, Some(1));
+    let nodes: Vec<(&str, &str, Option<&str>, Option<&str>)> = labs[0]
+        .nodes
+        .iter()
+        .map(|node| {
+            (
+                node.name.as_str(),
+                node.container.as_str(),
+                node.ipv4.as_deref(),
+                node.ipv6.as_deref(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        nodes,
+        [
+            ("client1", "clab-vlan-client1", Some("172.20.20.2"), None),
+            (
+                "srl1",
+                "clab-vlan-srl1",
+                Some("172.20.20.4"),
+                Some("3fff:172:20:20::4")
+            ),
+        ]
+    );
+}
+
+#[test]
+fn leaves_helpers_without_a_root_label_out_of_the_lab_and_out_of_the_address_lookup() {
+    let calls: Arc<Mutex<Vec<Vec<String>>>> = Arc::default();
+    let runner = fake_runner(
+        HashMap::from([(
+            "docker-ps",
+            ran(&[
+                json!({ "id": "a", "name": "leaf1", "state": "running", "clab": "st", "clabNode": "leaf1", "clabKind": "nokia_srlinux" }).to_string(),
+                json!({ "id": "b", "name": "leaf1-netns", "state": "running", "clab": "st", "clabNode": "leaf1-netns", "clabInternal": "true" }).to_string(),
+            ]
+            .join("\n")),
+        )]),
+        calls.clone(),
+    );
+    let found = block_on(discover_environments(&runner)).expect("discovered");
+    // Only the node's address is asked for.
+    let last = calls
+        .lock()
+        .expect("calls")
+        .last()
+        .cloned()
+        .expect("a call");
+    assert!(last.contains(&"leaf1".to_string()));
+    assert!(!last.contains(&"leaf1-netns".to_string()));
+    let labs = found
+        .environments
+        .iter()
+        .find_map(|environment| match environment {
+            HostEnvironment::Containerlab(lab) => Some(&lab.labs),
+            _ => None,
+        })
+        .expect("labs");
+    assert_eq!(labs.len(), 1);
+    assert_eq!(labs[0].name, "st");
+    assert_eq!(labs[0].helpers, Some(1));
+    assert_eq!(labs[0].nodes.len(), 1);
+    assert_eq!(labs[0].nodes[0].name, "leaf1");
+}
+
+fn virsh_addresses(address: &str) -> ProbeResult {
+    ran(&format!(
+        " Name   MAC address         Protocol   Address\n------\n vnet0  52:54:00:aa:bb:cc   ipv4       {address}/24\n"
+    ))
+}
+
+fn words(argv: &[&str]) -> Vec<String> {
+    argv.iter().map(|word| word.to_string()).collect()
+}
+
+#[test]
+fn leaves_the_guest_agent_alone_when_a_dhcp_lease_answers() {
+    let calls: Arc<Mutex<Vec<Vec<String>>>> = Arc::default();
+    let runner = fake_runner(
+        HashMap::from([("lease", virsh_addresses("192.168.122.10"))]),
+        calls.clone(),
+    );
+    let addresses = block_on(libvirt_addresses(
+        &runner,
+        Some(LibvirtUri::System),
+        "runner",
+    ))
+    .expect("addresses");
+    assert_eq!(addresses, ["192.168.122.10"]);
+    assert_eq!(
+        *calls.lock().expect("calls"),
+        [words(&[
+            "virsh",
+            "-c",
+            "qemu:///system",
+            "--readonly",
+            "domifaddr",
+            "runner"
+        ])]
+    );
+}
+
+#[test]
+fn asks_the_agent_over_a_full_connection_then_reads_the_arp_table() {
+    let calls: Arc<Mutex<Vec<Vec<String>>>> = Arc::default();
+    let answers = HashMap::from([
+        ("lease", ran("")),
+        (
+            "agent",
+            ProbeResult::ran("", 1, "error: agent not connected"),
+        ),
+        ("arp", virsh_addresses("10.0.0.7")),
+    ]);
+    let runner = fake_runner(answers.clone(), calls.clone());
+    let addresses = block_on(libvirt_addresses(
+        &runner,
+        Some(LibvirtUri::System),
+        "runner",
+    ))
+    .expect("addresses");
+    assert_eq!(addresses, ["10.0.0.7"]);
+    assert_eq!(
+        calls.lock().expect("calls")[1..],
+        [
+            words(&[
+                "virsh",
+                "-c",
+                "qemu:///system",
+                "domifaddr",
+                "runner",
+                "--source",
+                "agent"
+            ]),
+            words(&[
+                "virsh",
+                "-c",
+                "qemu:///system",
+                "--readonly",
+                "domifaddr",
+                "runner",
+                "--source",
+                "arp"
+            ]),
+        ]
+    );
+    let mut both = answers;
+    both.insert("agent", virsh_addresses("10.0.0.8"));
+    let runner = fake_runner(both, Arc::default());
+    let addresses = block_on(libvirt_addresses(
+        &runner,
+        Some(LibvirtUri::System),
+        "runner",
+    ))
+    .expect("addresses");
+    assert_eq!(addresses, ["10.0.0.8"]);
+}
+
+#[test]
+fn says_when_virsh_is_missing() {
+    let runner = fake_runner(HashMap::new(), Arc::default());
+    let error = block_on(libvirt_addresses(&runner, None, "runner")).unwrap_err();
+    assert!(
+        error.message.contains("virsh is not installed"),
+        "{}",
+        error.message
+    );
+}
+
+#[test]
+fn reads_the_display_over_a_read_only_connection() {
+    let calls: Arc<Mutex<Vec<Vec<String>>>> = Arc::default();
+    let runner = fake_runner(
+        HashMap::from([("display", ran("vnc://127.0.0.1:0\n"))]),
+        calls.clone(),
+    );
+    let display =
+        block_on(libvirt_display(&runner, Some(LibvirtUri::System), "runner")).expect("display");
+    assert_eq!(
+        display,
+        Some(VncEndpoint {
+            host: "127.0.0.1".into(),
+            port: 5900
+        })
+    );
+    assert_eq!(
+        *calls.lock().expect("calls"),
+        [words(&[
+            "virsh",
+            "-c",
+            "qemu:///system",
+            "--readonly",
+            "domdisplay",
+            "runner"
+        ])]
+    );
+}
+
+// A full connection to the system daemon makes polkit ask for a password.
+#[test]
+fn lists_libvirt_vms_over_read_only_connections() {
+    let calls: Arc<Mutex<Vec<Vec<String>>>> = Arc::default();
+    let runner = fake_runner(HashMap::new(), calls.clone());
+    block_on(discover_environments(&runner)).expect("discovered");
+    let virsh: Vec<Vec<String>> = calls
+        .lock()
+        .expect("calls")
+        .iter()
+        .filter(|argv| argv[0] == "virsh" && argv.contains(&"-c".to_string()))
+        .cloned()
+        .collect();
+    assert_eq!(
+        virsh,
+        [
+            words(&[
+                "virsh",
+                "-c",
+                "qemu:///system",
+                "--readonly",
+                "list",
+                "--all"
+            ]),
+            words(&[
+                "virsh",
+                "-c",
+                "qemu:///session",
+                "--readonly",
+                "list",
+                "--all"
+            ]),
+        ]
+    );
+}
+
+#[test]
+fn lists_a_hosts_tmux_with_the_rest_of_what_it_runs() {
+    // A tmux without a server keeps nothing: it is listed, with no sessions.
+    let result = discover(HashMap::from([
+        ("tmux-version", ran("tmux 3.4\n")),
+        (
+            "tmux-list",
+            ProbeResult::ran("", 1, "no server running on /tmp/tmux-1000/default"),
+        ),
+    ]));
+    let tmux = result
+        .environments
+        .iter()
+        .find_map(|environment| match environment {
+            HostEnvironment::Tmux(tmux) => Some(tmux),
+            _ => None,
+        })
+        .expect("tmux");
+    assert_eq!(tmux.version.as_deref(), Some("3.4"));
+    assert!(tmux.sessions.is_empty());
+    assert_eq!(result.problems, vec![]);
+    // A host without tmux lists none.
+    let result = discover(HashMap::new());
+    assert!(
+        !result
+            .environments
+            .iter()
+            .any(|environment| matches!(environment, HostEnvironment::Tmux(_)))
+    );
 }
 
 #[test]

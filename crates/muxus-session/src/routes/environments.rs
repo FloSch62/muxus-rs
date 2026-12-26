@@ -1,7 +1,8 @@
 //! Containers, clusters, labs and VMs (`server/src/routes/environments.ts`): on the computer
-//! running Muxus ([`EnvironmentSource::Local`]) or on the far end of a live SSH connection
-//! ([`EnvironmentSource::Ssh`]). Each request runs the host's own tools over one exec channel of
-//! that connection; nothing is installed.
+//! running Muxus ([`EnvironmentSource::Local`]), on the far end of a live SSH connection
+//! ([`EnvironmentSource::Ssh`]) or in one of the computer's WSL distributions
+//! ([`EnvironmentSource::Wsl`]). Each request runs the host's own tools over one exec channel of
+//! that connection, or through `wsl.exe`; nothing is installed.
 //!
 //! Automatic discovery (`auto`) skips a connection whose server never ran a command, the way
 //! the shell probe tells: some network devices drop the whole connection when a second channel
@@ -16,8 +17,8 @@ use muxus_core::environments::{
     EnvironmentAddressesResponse, EnvironmentPortRequest, EnvironmentPortResponse,
     EnvironmentsResponse, KUBE_CONTEXT_PATTERN, KUBE_NAME_PATTERN, KubernetesNamespacesResponse,
     KubernetesPodsResponse, LIBVIRT_DOMAIN_PATTERN, LibvirtDisplayResponse, LibvirtUri,
-    PROXMOX_MAX_VMID, PROXMOX_MIN_VMID, ProxmoxGuestType, is_kube_context, is_kube_name,
-    is_libvirt_domain,
+    ListeningPortsResponse, PROXMOX_MAX_VMID, PROXMOX_MIN_VMID, ProxmoxGuestType, is_kube_context,
+    is_kube_name, is_libvirt_domain,
 };
 use muxus_core::validate::Validate;
 use muxus_ssh::connection::ConnectionLeaseOwner;
@@ -30,6 +31,7 @@ use crate::environments::discovery::{
     containerlab_topology, discover_environments, kubernetes_namespaces, kubernetes_pods,
     libvirt_addresses, libvirt_display, proxmox_addresses, run_environment_action,
 };
+use crate::environments::ports::listening_ports;
 use crate::environments::probe::{
     ProbeRunner, local_probe_runner, remote_probe_runner, script_probe_runner,
 };
@@ -76,6 +78,7 @@ fn runner(shared: &Shared, source: &EnvironmentSource) -> ApiResult<Runner> {
             run: local_probe_runner(Some(shared.local_environment().vars)),
             lease: None,
         }),
+        EnvironmentSource::Wsl { distribution } => Err(wsl_unreachable(distribution)),
         EnvironmentSource::Ssh { conn_id } => {
             if let Some(lease) = shared.connections.system_sessions().acquire(conn_id) {
                 let session = lease.connection().clone();
@@ -121,6 +124,29 @@ fn check_domain(domain: &str) -> ApiResult<()> {
     } else {
         Err(pattern_error("domain", LIBVIRT_DOMAIN_PATTERN))
     }
+}
+
+/// Why a WSL distribution cannot be asked (`inWsl`). Off Windows there is none. On Windows
+/// the probes run through `wsl.exe` ([`crate::environments::probe::shell_probe_runner`]) once
+/// something keeps the distributions (which run, which Muxus holds, how seldom an idle one
+/// is read): that keeper is the WSL hosts feature's, and until it is here the answer is the
+/// one a stopped distribution gets, so that the panel shows the host as not running.
+pub(crate) fn wsl_unreachable(distribution: &str) -> ApiError {
+    if cfg!(windows) {
+        ApiError::new(409, format!("“{distribution}” is not running."))
+    } else {
+        ApiError::not_found("WSL is part of Windows.")
+    }
+}
+
+/// Ports below this need privileges to listen on.
+const FIRST_UNPRIVILEGED_PORT: u16 = 1024;
+
+/// Whether nothing listens on a loopback port yet.
+async fn local_port_free(port: u16) -> bool {
+    tokio::net::TcpListener::bind(("127.0.0.1", port))
+        .await
+        .is_ok()
 }
 
 /// A free loopback port for a new listener.
@@ -288,6 +314,18 @@ impl Backend {
         .await
     }
 
+    /// `GET …/ports`: the TCP ports the host listens on, with the program behind each where
+    /// the host tells.
+    pub async fn environment_listening_ports(
+        &self,
+        source: EnvironmentSource,
+    ) -> ApiResult<ListeningPortsResponse> {
+        self.with_environment_runner(source, move |run| async move {
+            listening_ports(&run).await.map_err(ApiError::internal)
+        })
+        .await
+    }
+
     /// `POST …/actions`: a power or lifecycle action.
     pub async fn environment_action(
         &self,
@@ -304,7 +342,8 @@ impl Backend {
 
     /// `POST /api/environments/ssh/:connId/ports`: open a port on the far side of an SSH host
     /// on this computer (a published container port, a hypervisor's web interface, a guest's
-    /// service). An existing forward to the same place is reused.
+    /// service, a port the host listens on). An existing forward to the same place is reused.
+    /// `samePort` asks for the same number here when nothing listens on it yet.
     pub async fn environment_port(
         &self,
         conn_id: &str,
@@ -336,18 +375,38 @@ impl Backend {
                     local_port: existing.bind_port,
                 });
             }
-            let bind_port = free_local_port().await?;
+            let forward = |bind_port: u16| ForwardRequest {
+                conn_id: conn_id.clone(),
+                kind: ForwardType::Local,
+                bind_port,
+                target_host: Some(request.host.clone()),
+                target_port: Some(request.port),
+                tunnel_id: None,
+                independent: None,
+            };
+            if request.same_port == Some(true)
+                && request.port >= FIRST_UNPRIVILEGED_PORT
+                && local_port_free(request.port).await
+            {
+                match shared.forwards.start(forward(request.port)).await {
+                    Ok(info) => {
+                        return Ok(EnvironmentPortResponse {
+                            forward_id: info.id,
+                            local_port: info.bind_port,
+                        });
+                    }
+                    Err(error) => {
+                        // Someone took the number meanwhile: any free one will do.
+                        let error = ApiError::from(error);
+                        if error.status != 400 {
+                            return Err(error);
+                        }
+                    }
+                }
+            }
             let info = shared
                 .forwards
-                .start(ForwardRequest {
-                    conn_id,
-                    kind: ForwardType::Local,
-                    bind_port,
-                    target_host: Some(request.host),
-                    target_port: Some(request.port),
-                    tunnel_id: None,
-                    independent: None,
-                })
+                .start(forward(free_local_port().await?))
                 .await?;
             Ok(EnvironmentPortResponse {
                 forward_id: info.id,

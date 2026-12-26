@@ -719,6 +719,7 @@ impl EnvironmentsPanel {
                         muxus_core::environments::EnvironmentPortRequest {
                             host: super::sessions::loopback_for(address.as_deref()),
                             port,
+                            same_port: None,
                         },
                     )
                     .await
@@ -1392,6 +1393,8 @@ impl EnvironmentsPanel {
                 HostEnvironment::Libvirt(libvirt) => {
                     self.libvirt_section(entry, libvirt, theme, window, cx)
                 }
+                // The Rex section draws a server's sessions, and tmux's with them.
+                HostEnvironment::Rex(_) | HostEnvironment::Tmux(_) => Vec::new(),
             };
             card = card.children(section);
         }

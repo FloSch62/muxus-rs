@@ -2200,6 +2200,7 @@ impl AppShell {
             let request = muxus_core::environments::EnvironmentPortRequest {
                 host: target.to_owned(),
                 port,
+                same_port: None,
             };
             let forwarded = backend.environment_port(&conn_id, request).await;
             let _ = this.update(cx, |this, cx| match forwarded {
