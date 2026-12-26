@@ -413,10 +413,10 @@ impl Emulator {
             match segment {
                 Segment::Bytes(bytes) => self.core.process(&bytes),
                 Segment::Osc { code, data } => self.handle_osc(code, &data),
-                // ED 2. On the normal screen the engine scrolls the screen's lines into the
-                // scrollback instead of blanking them (xterm.js's `scrollOnEraseInDisplay`), so a
-                // shell that clears on login cannot destroy restored history.
-                Segment::EraseDisplay => self.core.process(b"\x1b[2J"),
+                // ED 2. On the normal screen the screen's lines scroll into the scrollback
+                // instead of being blanked (xterm.js's `scrollOnEraseInDisplay`), so a shell
+                // that clears on login cannot destroy restored history.
+                Segment::EraseDisplay => self.core.erase_display(),
                 Segment::Reset { hard } => {
                     if hard && self.implicit_cr {
                         // The option outlives a reset, as xterm.js's does.
@@ -2246,5 +2246,60 @@ mod tests {
         term.resize(10, 6);
         term.write(b"\x1b8S");
         assert_eq!(screen(&term)[4..], ["gS", "more"]);
+    }
+
+    #[test]
+    fn the_cursor_line_is_rewrapped_once_a_line_below_it_takes_more_rows() {
+        // xterm.js finds the line it leaves to the program by a count the rows added below
+        // have moved on (`Buffer._reflowSmaller`); corpus case
+        // `resize-cursor-line-with-longer-below`.
+        let mut term = emulator(20, 6);
+        term.write(b"old 0\r\nold 1\r\nold 2\r\nold 3\r\nold 4\r\nold 5\r\n");
+        term.write(b"The quick brown fox jumps over\r\nthe lazy dog and runs far away\r\n$ ");
+        term.write(b"\x1b[3;5H");
+        term.resize(12, 6);
+        term.write(b"#");
+        assert_eq!(
+            screen(&term),
+            [
+                "own fox jump",
+                "s over",
+                "the #azy dog",
+                " and runs fa",
+                "r away",
+                "$ "
+            ]
+        );
+        // Nothing below it grows on the way back, so this time the line stays as it is.
+        term.resize(20, 6);
+        assert_eq!(
+            screen(&term)[2..5],
+            ["the #azy dog", " and runs fa", "r away"]
+        );
+    }
+
+    #[test]
+    fn rows_cut_from_the_bottom_take_the_end_of_a_wrapped_line_with_them() {
+        let mut term = emulator(20, 6);
+        term.write(b"The quick brown fox jumps over the lazy dog and runs\x1b[1;4H");
+        term.resize(20, 2);
+        term.resize(12, 4);
+        // No row was added for a line that goes on below the screen.
+        assert_eq!(screen(&term), ["The quick br", "jumps over t", "", ""]);
+        assert_eq!(term.scrollback_len(), 0);
+    }
+
+    #[test]
+    fn erase_display_scrolls_the_rows_down_to_the_last_one_with_text() {
+        // xterm.js with `scrollOnEraseInDisplay`; corpus case `ed2-scrolls-the-text-only`.
+        let mut term = emulator(20, 6);
+        term.write(b"one\r\ntwo\r\n\x1b[5;3H\x1b[2J");
+        assert_eq!(term.scrollback_len(), 2);
+        assert_eq!(term.cursor().line, 2 + 4);
+        // A screen without text stays where it is.
+        term.write(b"\x1b[2J");
+        assert_eq!(term.scrollback_len(), 2);
+        term.write(b"c\x1b[2J");
+        assert_eq!(term.scrollback_len(), 2 + 5);
     }
 }

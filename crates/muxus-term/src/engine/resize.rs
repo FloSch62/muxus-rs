@@ -67,11 +67,8 @@ pub(super) fn detach_cursor_line<L: EventListener>(
     let old_cols = term.columns();
     let cursor = term.grid.cursor.pos.row.0;
     let (first, last) = line_around(term, cursor);
+    keep_cursor_in(term, new_cols);
     let grid = &mut term.grid;
-    if grid.cursor.pos.col.0 >= new_cols {
-        grid.cursor.pos.col = Column(new_cols - 1);
-        grid.cursor.should_wrap = false;
-    }
     for line in first..=last {
         grid[pos(line, old_cols - 1)].set_wrapline(false);
         for col in new_cols..old_cols {
@@ -85,6 +82,16 @@ pub(super) fn detach_cursor_line<L: EventListener>(
     Kept {
         above: cursor - first,
         below: last - cursor,
+    }
+}
+
+/// Before a width change: the cursor comes into the columns the screen will have, as in
+/// xterm.js. The engine would add a row to keep a cursor that is further right in its column.
+pub(super) fn keep_cursor_in<L: EventListener>(term: &mut Crosswords<L>, new_cols: usize) {
+    let cursor = &mut term.grid.cursor;
+    if cursor.pos.col.0 >= new_cols {
+        cursor.pos.col = Column(new_cols - 1);
+        cursor.should_wrap = false;
     }
 }
 
@@ -111,6 +118,124 @@ fn line_around<L: EventListener>(term: &Crosswords<L>, row: i32) -> (i32, i32) {
         last += 1;
     }
     (first, last)
+}
+
+/// How many cells of a row xterm.js counts as written (`BufferLine.getTrimmedLength`): up to
+/// the last one that holds a character, both cells of a wide one.
+fn written<L: EventListener>(term: &Crosswords<L>, line: i32) -> usize {
+    let row = term.grid.row(Line(line));
+    row.iter()
+        .rposition(|square| has_content(*square))
+        .map_or(0, |col| match term.grid[pos(line, col)].wide() {
+            Wide::Wide => col + 2,
+            _ => col + 1,
+        })
+}
+
+/// The rows a wrapped line takes on a narrower screen, by xterm.js's count
+/// (`reflowSmallerGetNewLineLengths`): a wide character that does not fit at the end of a row
+/// goes to the next one whole.
+fn rows_narrower<L: EventListener>(
+    term: &Crosswords<L>,
+    first: i32,
+    last: i32,
+    new_cols: usize,
+) -> i64 {
+    let cols = term.columns();
+    let wide = |line: i32, col: usize| term.grid[pos(line, col)].wide() == Wide::Wide;
+    // What a row holds: all of it, less the cell a wide character left empty at its end.
+    let holds = |line: i32| {
+        if line == last {
+            written(term, line)
+        } else if term.grid[pos(line, cols - 1)].wide() == Wide::LeadingSpacer {
+            cols - 1
+        } else {
+            cols
+        }
+    };
+    let needed: usize = (first..=last).map(holds).sum();
+    let (mut line, mut col, mut placed, mut rows) = (first, 0, 0, 0);
+    while placed < needed {
+        rows += 1;
+        if needed - placed < new_cols {
+            break;
+        }
+        col += new_cols;
+        if col > holds(line) && line < last {
+            col -= holds(line);
+            line += 1;
+        }
+        // The row ends on the first half of a wide character, which moves on.
+        let cut = col >= 2 && col <= cols && wide(line, col - 2);
+        if cut {
+            col -= 1;
+        }
+        placed += if cut { new_cols - 1 } else { new_cols };
+    }
+    rows
+}
+
+/// Whether xterm.js leaves the line the cursor is on out of a rewrap to a narrower screen.
+///
+/// It means to (`reflowCursorLine` is off), but finds that line by a count it moves on the
+/// way: `Buffer._reflowSmaller` goes through the wrapped lines from the last one up, and for
+/// every row one of them takes more it moves `ybase` or `y` before those rows are in the
+/// buffer. With nothing below the cursor that takes another row, which is how a shell leaves
+/// the screen, the count still points at the cursor's line and the line is kept as it is.
+/// Once a line below took more rows, the count points further down, and the cursor's line is
+/// rewrapped like any other. (The line it then points at is kept instead and loses what the
+/// narrower screen cuts off; that is not done here, the text stays.)
+pub(super) fn keeps_cursor_line<L: EventListener>(
+    term: &Crosswords<L>,
+    new_cols: usize,
+    scrollback_limit: usize,
+) -> bool {
+    let history = term.history_size() as i64;
+    let rows = term.screen_lines() as i64;
+    let longest = scrollback_limit as i64 + rows;
+    let (own_first, _) = line_around(term, term.grid.cursor.pos.row.0);
+    // xterm.js's `lines.length`, `ybase` and `y`, and the rows waiting to be put in.
+    let (mut length, mut ybase, mut y) = (
+        history + rows,
+        history,
+        i64::from(term.grid.cursor.pos.row.0),
+    );
+    let mut waiting = 0;
+    let mut line = rows as i32 - 1;
+    while line >= own_first {
+        let (first, last) = line_around(term, line);
+        line = first - 1;
+        if first == last && written(term, first) <= new_cols {
+            continue;
+        }
+        let cursor = ybase + y - history;
+        if (i64::from(first)..=i64::from(last)).contains(&cursor) {
+            if first == own_first {
+                return true;
+            }
+            continue;
+        }
+        let more = rows_narrower(term, first, last, new_cols) - i64::from(last - first + 1);
+        let trimmed = if ybase == 0 && y != length - 1 {
+            y - longest + more
+        } else {
+            length - longest + more
+        };
+        waiting += more;
+        for _ in 0..more - trimmed.max(0) {
+            if ybase == 0 {
+                if y < rows - 1 {
+                    y += 1;
+                    length -= 1;
+                } else {
+                    ybase += 1;
+                }
+            } else if ybase < longest.min(length + waiting) - rows {
+                ybase += 1;
+            }
+        }
+    }
+    false
 }
 
 /// The rows the buffer's text takes, from its first line to the last one that holds any.
@@ -140,26 +265,43 @@ fn text_rows<L: EventListener>(term: &Crosswords<L>) -> i64 {
 pub(super) struct Layout {
     scrollback: i64,
     cursor: i64,
+    /// The cursor's column, where its line goes through the rewrap and the engine moves the
+    /// cursor with the text.
+    column: Option<usize>,
     /// The buffer line of the saved cursor.
     saved: i64,
     text: i64,
+    /// The lines that had left the top of the scrollback.
+    evicted: u64,
 }
 
 impl Layout {
-    pub fn capture<L: EventListener>(term: &Crosswords<L>) -> Self {
+    /// `saved` is the buffer line of the saved cursor, where it is not the engine's;
+    /// `own_line` says the cursor's line was taken out of the rewrap.
+    pub fn capture<L: EventListener>(
+        term: &Crosswords<L>,
+        saved: Option<i64>,
+        own_line: bool,
+    ) -> Self {
         let scrollback = term.history_size() as i64;
+        let engine = scrollback + i64::from(term.grid.saved_cursor.pos.row.0);
         Self {
             scrollback,
             cursor: i64::from(term.grid.cursor.pos.row.0),
-            saved: scrollback + i64::from(term.grid.saved_cursor.pos.row.0),
+            column: (!own_line).then_some(term.grid.cursor.pos.col.0),
+            saved: saved.unwrap_or(engine),
             text: text_rows(term),
+            evicted: term.lines_evicted(),
         }
     }
 
-    /// Lay the screen over the rewrapped buffer as xterm.js would have.
-    pub fn settle<L: EventListener>(self, term: &mut Crosswords<L>) {
+    /// Lay the screen over the rewrapped buffer as xterm.js would have. Returns the buffer
+    /// line of the saved cursor.
+    pub fn settle<L: EventListener>(self, term: &mut Crosswords<L>) -> i64 {
         let rows = term.screen_lines() as i64;
-        let grown = text_rows(term) - self.text;
+        // What the rewrap trimmed off the top counts as rows the text took, too.
+        let trimmed = (term.lines_evicted() - self.evicted) as i64;
+        let grown = text_rows(term) + trimmed - self.text;
         let (scrollback, cursor) = if grown >= 0 {
             if self.scrollback > 0 {
                 (self.scrollback + grown, self.cursor)
@@ -171,20 +313,16 @@ impl Layout {
             let back = (-grown).min(self.scrollback);
             (self.scrollback - back, (self.cursor + grown + back).max(0))
         };
-        let cursor = scrollback + cursor;
-        let saved = if grown >= 0 {
-            (self.saved + grown).min(scrollback + rows - 1)
-        } else {
-            (self.saved + grown).max(0)
-        };
-        let history = term.history_size() as i64;
+        // The scrollback as it would be with nothing trimmed.
+        let history = term.history_size() as i64 + trimmed;
         if scrollback > history {
-            // Rows the engine filled at the bottom of the screen are blank ones again.
+            // Rows the engine filled at the bottom of the screen are blank ones again. What
+            // the scrollback cannot hold leaves its top.
             return_to_scrollback(term, (scrollback - history).min(rows - 1) as usize);
         } else if scrollback < history {
             // Lines the engine left in the scrollback come back, as far as blank rows at
             // the bottom of the screen make room for them.
-            let text = text_rows(term) - history;
+            let text = text_rows(term) - term.history_size() as i64;
             let used = text.max(i64::from(term.grid.cursor.pos.row.0) + 1);
             let lines = (history - scrollback).min(rows - used);
             if lines > 0 {
@@ -192,9 +330,22 @@ impl Layout {
             }
         }
         let history = term.history_size() as i64;
-        let row = |line: i64| Line((line - history).clamp(0, rows - 1) as i32);
-        term.grid.cursor.pos.row = row(cursor);
-        term.grid.saved_cursor.pos.row = row(saved);
+        // xterm.js does not count what was trimmed against the saved cursor's line.
+        let saved = if grown >= 0 {
+            (self.saved + grown).min(history + rows - 1)
+        } else {
+            (self.saved + grown).max(0)
+        };
+        let last = term.columns() - 1;
+        let grid = &mut term.grid;
+        // The cursor stays in its column as well, whatever became of the text under it.
+        if let Some(column) = self.column {
+            grid.cursor.pos.col = Column(column.min(last));
+            grid.cursor.should_wrap = false;
+        }
+        grid.cursor.pos.row = Line(cursor.clamp(0, rows - 1) as i32);
+        grid.saved_cursor.pos.row = Line((saved - history).clamp(0, rows - 1) as i32);
+        saved
     }
 }
 

@@ -96,14 +96,18 @@ pub(crate) struct Core {
     generation: u64,
     /// The scrollback's length and what left it when the generation was last looked at.
     history: (usize, u64),
+    /// How many lines the scrollback keeps.
+    scrollback_limit: usize,
     /// The scrollback size asked for while the alternate screen hid the primary one.
     pending_scrollback: Option<usize>,
     /// What DECSC had saved on the primary screen when `?47h` or `?1047h` left it, see
     /// [`Core::enter_alt_screen`].
     saved_before_alt: Option<Cursor<Square>>,
-    /// How long the scrollback was when the cursor was saved, on the primary screen and on the
-    /// alternate one, see [`Core::cursor_restored`].
-    saved_at: [Option<usize>; 2],
+    /// The buffer line of the saved cursor, on the primary screen and on the alternate one
+    /// (xterm.js's `savedY`), see [`Core::cursor_restored`]. A cursor never saved is on the
+    /// first line of the buffer; `None` is one saved or moved while its screen was hidden,
+    /// which is on the row the engine keeps it on.
+    saved_line: [Option<i64>; 2],
     images: images::Store,
 }
 
@@ -142,9 +146,10 @@ impl Core {
             cell,
             generation: 0,
             history: (0, 0),
+            scrollback_limit: scrollback,
             pending_scrollback: None,
             saved_before_alt: None,
-            saved_at: [None; 2],
+            saved_line: [Some(0); 2],
             images: images::Store::default(),
         };
         core.settle();
@@ -187,6 +192,7 @@ impl Core {
             && let Some(lines) = self.pending_scrollback.take()
         {
             self.term.grid.update_history(lines);
+            self.scrollback_limit = lines;
         }
         // The scrollback has no damage of its own: it changed when lines came or went.
         let history = (self.term.history_size(), self.term.lines_evicted());
@@ -245,9 +251,7 @@ impl Core {
         let (old_cols, old_rows) = self.size();
         let alternate = self.is_alt_screen();
         let at_bottom = viewport_top >= self.scrollback_len();
-        // The saved cursor goes through the resize as the row it would be restored to now.
-        let saved = self.saved_row(self.term.grid.saved_cursor.pos.row.0);
-        self.term.grid.saved_cursor.pos.row = Line(saved);
+        let screen = usize::from(alternate);
         let mut top = viewport_top;
         // Only a rewrap moves lines: a taller or shorter screen keeps their numbers.
         let mut before =
@@ -261,6 +265,10 @@ impl Core {
                 && rows > old_rows
                 && self.term.grid.cursor.pos.row.0 + 1 < old_rows as i32;
             self.term.resize(size(old_cols, rows, self.cell));
+            // Rows that left the bottom took the end of a wrapped line with them.
+            if rows < old_rows {
+                self.term.grid[pos(rows as i32 - 1, old_cols - 1)].set_wrapline(false);
+            }
             if keep {
                 let came_back = history - self.scrollback_len();
                 resize::return_to_scrollback(&mut self.term, came_back);
@@ -268,6 +276,9 @@ impl Core {
             // xterm.js's ydisp: one line down for every line that left for the scrollback, one
             // up for every line that came back, and back with what was trimmed off the top.
             let trimmed = (self.lines_trimmed() - evicted) as usize;
+            // What is trimmed off the top takes the saved cursor's line up with it.
+            self.saved_line[screen] =
+                self.saved_line[screen].map(|line| (line - trimmed as i64).max(0));
             let now = self.scrollback_len() + trimmed;
             top = if now >= history {
                 top + (now - history)
@@ -279,16 +290,24 @@ impl Core {
         if cols != old_cols {
             // Only the primary screen has a line to keep: the alternate one never rewraps.
             let kept = (!alternate).then(|| {
-                let layout = resize::Layout::capture(&self.term);
-                (layout, resize::detach_cursor_line(&mut self.term, cols))
+                let own = cols > old_cols
+                    || resize::keeps_cursor_line(&self.term, cols, self.scrollback_limit);
+                // What a narrower screen cuts off the cursor's line is gone before the rows
+                // of text are counted.
+                let kept = own.then(|| resize::detach_cursor_line(&mut self.term, cols));
+                resize::keep_cursor_in(&mut self.term, cols);
+                let layout = resize::Layout::capture(&self.term, self.saved_line[0], own);
+                (layout, kept)
             });
             let evicted = self.lines_trimmed();
             self.term.resize(size(cols, rows, self.cell));
             if let Some((layout, kept)) = kept {
-                resize::attach_cursor_line(&mut self.term, kept);
+                if let Some(kept) = kept {
+                    resize::attach_cursor_line(&mut self.term, kept);
+                }
                 // The lines are counted from the cursor's, which is still on its text here.
                 lines = before.take().map(|before| before.follow(&self.term));
-                layout.settle(&mut self.term);
+                self.saved_line[0] = Some(layout.settle(&mut self.term));
             }
             // The index stays through a rewrap; only what was trimmed moves it.
             top = top.saturating_sub((self.lines_trimmed() - evicted) as usize);
@@ -296,12 +315,10 @@ impl Core {
         if at_bottom {
             top = self.scrollback_len();
         }
-        let screen = usize::from(alternate);
-        self.saved_at[screen] = self.saved_at[screen].map(|_| self.term.history_size());
         if alternate {
             // The primary screen's lines moved out of sight; its saved cursor is where the
             // engine put it.
-            self.saved_at[0] = None;
+            self.saved_line[0] = None;
         }
         if let Some(before) = before {
             lines = Some(before.follow(&self.term));
@@ -332,6 +349,7 @@ impl Core {
             return;
         }
         self.term.grid.update_history(lines);
+        self.scrollback_limit = lines;
         self.settle();
     }
 
@@ -361,6 +379,35 @@ impl Core {
     }
 
     // ---- what the engine does differently from xterm.js -----------------------------------
+
+    /// ED 2 as xterm.js does it with `scrollOnEraseInDisplay`: the screen scrolls once for every
+    /// row down to the last one that holds text, so those rows go into the scrollback (where
+    /// the scroll region starts on the first row of the primary screen) and none is erased
+    /// in place. A screen without text stays as it is. The engine's own ED 2 scrolls by
+    /// another count.
+    pub fn erase_display(&mut self) {
+        let rows = self.term.screen_lines() as i32;
+        let text = (0..rows).rev().find(|row| {
+            let row = self.term.grid.row(Line(*row));
+            row.iter().any(|square| has_content(*square))
+        });
+        let Some(last) = text else {
+            return;
+        };
+        // An index on the last row of the scroll region scrolls it. The cursor gets there
+        // in origin mode, where it cannot leave the region.
+        let cursor = self.term.grid.cursor.clone();
+        let origin = self.mode(Mode::ORIGIN);
+        let mut sequence = b"\x1b[?6h\x1b[9999B".to_vec();
+        for _ in 0..=last {
+            sequence.extend_from_slice(b"\x1bD");
+        }
+        if !origin {
+            sequence.extend_from_slice(b"\x1b[?6l");
+        }
+        self.parser.advance(&mut self.term, &sequence);
+        self.term.grid.cursor = cursor;
+    }
 
     /// ED 0, erase from the cursor to the end of the screen. A cursor waiting to wrap is past
     /// the last column in xterm.js, so its line keeps the character there; the engine would
@@ -499,42 +546,45 @@ impl Core {
         self.cursor_restored();
     }
 
-    /// After a full reset: nothing of an alternate screen is left to come back from, and no
-    /// cursor is saved.
+    /// After a full reset: nothing of an alternate screen is left to come back from, and the
+    /// saved cursor is the first line of an empty buffer again.
     pub fn after_reset(&mut self) {
         self.saved_before_alt = None;
-        self.saved_at = [None; 2];
+        self.saved_line = [Some(0); 2];
     }
 
     /// After the engine saved the cursor (DECSC, SCOSC).
     pub fn cursor_saved(&mut self) {
-        self.saved_at[usize::from(self.is_alt_screen())] = Some(self.term.history_size());
+        let line = self.term.history_size() as i64 + i64::from(self.term.grid.cursor.pos.row.0);
+        self.saved_line[usize::from(self.is_alt_screen())] = Some(line);
     }
 
     /// After `?1049h`, which saved the primary screen's cursor: nothing scrolls there until
     /// the program is back.
     pub fn cursor_saved_for_alt(&mut self) {
-        self.saved_at[0] = None;
+        self.saved_line[0] = None;
     }
 
     /// After the engine restored the cursor (DECRC, SCORC, `?1049l`). xterm.js saves the
     /// cursor's line of the buffer, not its row of the screen: lines that went into the
-    /// scrollback since bring it back that many rows higher (`savedY - ybase`). It also puts the
-    /// cursor inside the line (`_restrictCursor`): a wrap that was pending when it was saved is
-    /// not pending now.
+    /// scrollback since bring it back that many rows higher (`savedY - ybase`), down to the
+    /// first row. It also puts the cursor inside the line (`_restrictCursor`): a wrap that
+    /// was pending when it was saved is not pending now.
     pub fn cursor_restored(&mut self) {
         self.term.grid.cursor.should_wrap = false;
-        let row = self.saved_row(self.term.grid.cursor.pos.row.0);
-        self.term.grid.cursor.pos.row = Line(row);
-    }
-
-    /// The row a cursor saved on `row` of the active screen is restored to now.
-    fn saved_row(&self, row: i32) -> i32 {
-        let Some(then) = self.saved_at[usize::from(self.is_alt_screen())] else {
-            return row;
-        };
-        let scrolled = self.term.history_size() as i32 - then as i32;
-        (row - scrolled).clamp(0, self.term.screen_lines() as i32 - 1)
+        let screen = usize::from(self.is_alt_screen());
+        let history = self.term.history_size() as i64;
+        match self.saved_line[screen] {
+            Some(line) => {
+                let last = self.term.screen_lines() as i64 - 1;
+                self.term.grid.cursor.pos.row = Line((line - history).clamp(0, last) as i32);
+            }
+            // From here on its line scrolls like any other.
+            None => {
+                let row = i64::from(self.term.grid.cursor.pos.row.0);
+                self.saved_line[screen] = Some(history + row);
+            }
+        }
     }
 
     /// The rows the scroll region spans, first and last. The engine keeps them to itself, so

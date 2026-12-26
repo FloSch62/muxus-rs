@@ -6,6 +6,9 @@
 //! node hack/term-oracle.mjs /tmp/states
 //! ```
 //!
+//! `MUXUS_TERM_RESIZES=500` adds that many made-up resize cases to the corpus (see
+//! `random_resizes`), for a new engine release or a change to the resize.
+//!
 //! `engine.txt` holds every step of every case in full (cells with their styles and wrap flags,
 //! cursor, modes, replies, events, images), and the hash of the lines after a tenth of each
 //! `throughput` stream and two resizes: diff the files of two engine versions. `engine.txt.grid`
@@ -1040,7 +1043,107 @@ fn corpus() -> Vec<Case> {
                 w("#"),
             ],
         ),
+        // The cursor's line is left out of a rewrap only while no line below it takes more
+        // rows: xterm.js finds the line by a count those rows move.
+        case(
+            "resize-cursor-line-with-longer-below",
+            20,
+            6,
+            vec![
+                w("old 0\r\nold 1\r\nold 2\r\nold 3\r\nold 4\r\nold 5\r\n"),
+                w("The quick brown fox jumps over\r\nthe lazy dog and runs far away\r\n$ "),
+                w("\x1b[3;5H"),
+                r(12, 6),
+                w("#"),
+                r(20, 6),
+                w("#"),
+            ],
+        ),
+        // ED 2 scrolls the rows down to the last one with text, no further.
+        case(
+            "ed2-scrolls-the-text-only",
+            20,
+            6,
+            vec![
+                w("one\r\ntwo\r\n\x1b[5;3H\x1b[2J"),
+                w("c"),
+                w("\x1b[2J\x1b[2J"),
+                w("d"),
+            ],
+        ),
+        // Rows cut from the bottom take the end of a wrapped line with them.
+        case(
+            "resize-shorter-cuts-a-wrapped-line",
+            20,
+            6,
+            vec![
+                w("The quick brown fox jumps over the lazy dog and runs\x1b[1;4H"),
+                r(20, 2),
+                w("#"),
+                r(12, 4),
+                w("#"),
+            ],
+        ),
     ]
+}
+
+/// Resize cases made up by a fixed sequence of numbers, the same on every run: lines of every
+/// length, now and then a cleared screen, a cursor moved off the last line or a saved cursor,
+/// then a few changes of size with a mark written after each. `MUXUS_TERM_RESIZES` says how many
+/// to add to the corpus.
+fn random_resizes(count: usize) -> Vec<Case> {
+    let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+    let mut below = move |limit: u64| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state % limit
+    };
+    (0..count)
+        .map(|index| {
+            let cols = 8 + below(30) as u16;
+            let rows = 3 + below(10) as u16;
+            let mut text = String::new();
+            for line in 0..below(16) as usize {
+                let len = below(u64::from(cols) * 3) as usize;
+                text.extend((0..len).map(|i| char::from(b'a' + ((line + i) % 26) as u8)));
+                text.push_str("\r\n");
+            }
+            if below(4) == 0 {
+                text.push_str("\x1b[2J\x1b[H");
+            }
+            text.push_str("$ ");
+            let mut steps = vec![w(&text)];
+            if below(3) == 0 {
+                let (row, col) = (1 + below(u64::from(rows)), 1 + below(u64::from(cols)));
+                steps.push(w(&format!("\x1b[{row};{col}H")));
+            }
+            if below(3) == 0 {
+                steps.push(w("\x1b7"));
+                if below(2) == 0 {
+                    steps.push(w("\r\nmore\r\n"));
+                }
+            }
+            for mark in 0..2 + below(3) {
+                steps.push(r(4 + below(40) as u16, 2 + below(12) as u16));
+                steps.push(w(&mark.to_string()));
+                if below(4) == 0 {
+                    steps.push(w("\x1b8!"));
+                }
+            }
+            let name = Box::leak(format!("random-resize-{index}").into_boxed_str());
+            case(name, cols, rows, steps)
+        })
+        .collect()
+}
+
+/// The corpus, and the random cases asked for.
+fn cases() -> Vec<Case> {
+    let mut cases = corpus();
+    if let Ok(count) = std::env::var("MUXUS_TERM_RESIZES") {
+        cases.extend(random_resizes(count.parse().expect("a number of cases")));
+    }
+    cases
 }
 
 /// The grid alone, in a form xterm.js can be dumped in too.
@@ -1124,7 +1227,7 @@ fn run(case: &Case, split: bool, out: &mut String, full: bool) {
 fn write_the_states() {
     let path = std::env::var("MUXUS_TERM_STATES").expect("MUXUS_TERM_STATES names the file");
     let mut out = String::new();
-    for case in corpus() {
+    for case in cases() {
         let _ = writeln!(out, "== {} ({}x{})", case.name, case.cols, case.rows);
         run(&case, false, &mut out, true);
         let mut whole = String::new();
@@ -1165,7 +1268,7 @@ fn write_the_states() {
     let mut grids = String::new();
     let mut replies = String::new();
     let mut list = String::new();
-    for case in corpus() {
+    for case in cases() {
         let _ = writeln!(grids, "== {}", case.name);
         run_grid(&case, &mut grids, &mut replies);
         let steps: Vec<String> = case
