@@ -6778,8 +6778,11 @@ dependencies = [
 name = "muxus-ssh"
 version = "0.16.0"
 dependencies = [
+ "aes",
  "async-channel",
  "base64 0.23.1",
+ "cbc",
+ "des",
  "futures",
  "hex",
  "hmac 0.13.0",
@@ -9054,6 +9057,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "rand_chacha"
+version = "0.10.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "436542124ba846055e06bed3f40c2705a86c310daa8bb89c8304ff34f0e4a69c"
+dependencies = [
+ "ppv-lite86",
+ "rand_core 0.10.1",
+]
+
+[[package]]
 name = "rand_core"
 version = "0.6.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9598,6 +9611,7 @@ dependencies = [
  "sha2 0.11.3",
  "sha3",
  "signature",
+ "sntrup-kem",
  "spki 0.8.1",
  "ssh-encoding",
  "ssh-key",
@@ -10530,6 +10544,21 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "eeb7109d23f319619d4cc0de5464613c8b7b1a09db2774a58101459cf6be2f10"
 dependencies = [
  "serde_core",
+]
+
+[[package]]
+name = "sntrup-kem"
+version = "0.1.0-rc.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "86b48594a12d974c3918201c617b839e60a0a493fbc19a137047972b3fca5ff0"
+dependencies = [
+ "ctutils",
+ "hex",
+ "rand 0.10.5",
+ "rand_chacha 0.10.1",
+ "sha2 0.11.3",
+ "thiserror 2.0.24",
+ "zeroize",
 ]
 
 [[package]]

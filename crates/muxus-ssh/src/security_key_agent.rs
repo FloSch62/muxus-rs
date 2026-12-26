@@ -328,8 +328,9 @@ impl Shared {
         if kind == SecurityKeyQuestionKind::Pin {
             self.state().pin_entered = true;
         }
-        if presence {
-            self.hooks.on_security_key(&self.public_key);
+        if presence && self.hooks.on_security_key(&self.public_key).is_err() {
+            // Nobody is there to touch the key: as if the question had been dismissed.
+            return None;
         }
         Some(answer)
     }
@@ -429,8 +430,8 @@ impl AgentHooks for PrivateAgentHooks {
     fn on_waiting(&self, operation: AgentOperation) {
         self.inner.on_waiting(operation);
     }
-    fn on_security_key(&self, key: &PublicKey) {
-        self.inner.on_security_key(key);
+    fn on_security_key(&self, key: &PublicKey) -> Result<(), String> {
+        self.inner.on_security_key(key)
     }
     fn on_signature(&self, algorithm: &str) {
         self.inner

@@ -63,6 +63,15 @@ impl FolderAuthSource for StoreFolderAuth {
     fn group_for_saved_host(&self, id: &str) -> Option<String> {
         self.0.group_for_saved_host(id).ok().flatten()
     }
+
+    fn shared_source_for_saved_host(&self, id: &str) -> Option<String> {
+        self.0
+            .saved_host_profile(id)
+            .ok()
+            .flatten()?
+            .metadata
+            .shared_source_id
+    }
 }
 
 // --- external password managers --------------------------------------------------------------
@@ -459,6 +468,7 @@ impl RemoteCommand for ConnectionCommand {
     ) -> Result<Box<dyn AsyncRead + Send + Unpin>, String> {
         let request = SessionRequest {
             command: Some(command.to_string()),
+            agent_forward: self.0.forwards_agent(),
             ..SessionRequest::default()
         };
         let mut session = open_session(self.0.handle(), &request)

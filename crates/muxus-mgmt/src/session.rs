@@ -965,6 +965,7 @@ impl Session {
             .prompt(AuthPromptInfo {
                 name: Some("gNMI login".into()),
                 host: Some(format!("{}:{}", profile.host, profile.port)),
+                destination: None,
                 purpose: Some(AuthPromptPurpose::Authentication),
                 instructions: if rejected {
                     Some(if used_saved {

@@ -142,6 +142,7 @@ impl ScriptRuns {
             conn.handle(),
             &SessionRequest {
                 command: Some(script_command()),
+                agent_forward: conn.forwards_agent(),
                 ..SessionRequest::default()
             },
         )

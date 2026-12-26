@@ -23,6 +23,8 @@ pub fn stops_fallback(message: &str) -> bool {
     let lower = message.to_lowercase();
     [
         "authentication cancelled",
+        "connection cancelled",
+        "host key was not accepted",
         "host key verification failed",
         "host denied",
     ]
@@ -62,6 +64,8 @@ mod tests {
     #[test]
     fn stops_at_a_cancelled_sign_in_or_a_host_key_problem() {
         assert!(stops_fallback("authentication cancelled"));
+        assert!(stops_fallback("connection cancelled"));
+        assert!(stops_fallback("the host key was not accepted"));
         assert!(stops_fallback("Host key verification failed."));
         assert!(stops_fallback("host denied by the user"));
         assert!(!stops_fallback("connection refused by a:22"));

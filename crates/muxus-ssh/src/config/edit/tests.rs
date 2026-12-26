@@ -92,6 +92,39 @@ fn aliases(v: &[&str]) -> Vec<String> {
 
 // --- upsertHost ---
 
+/// The host editor hands back what it was given, so `ProxyJump none` has to read as an empty
+/// list and an empty list has to write as `none`: without the line a general ProxyJump applies
+/// to the host again, also for plain ssh.
+#[test]
+fn a_host_with_proxy_jump_none_keeps_that_line_when_it_is_saved() {
+    let h = Homes::new();
+    let root = h.seed(&lines(&[
+        "Host web",
+        "  HostName web.example.com",
+        "  ProxyJump none",
+        "",
+        "Host *",
+        "  ProxyJump bastion",
+        "",
+    ]));
+    let doc = load_config_document(&root, &h.env);
+    let listed = list_hosts(&doc, None);
+    let web = listed.iter().find(|host| host.alias == "web").unwrap();
+    assert_eq!(web.options.proxy_jump, Some(Vec::new()));
+    assert!(web.resolved.proxy_jump.is_empty());
+
+    upsert_host(
+        &HostUpsertRequest {
+            options: web.options.clone(),
+            ..editing("web")
+        },
+        &root,
+        &h.env,
+    )
+    .unwrap();
+    assert!(read(&root).contains("Host web\n  HostName web.example.com\n  ProxyJump none\n"));
+}
+
 #[test]
 fn creates_the_config_0600_when_none_exists() {
     let h = Homes::new();

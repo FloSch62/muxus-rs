@@ -779,9 +779,28 @@ fn manager_options(
     options.system_open_ssh_for_host = Some(Arc::new(move |alias: &str| {
         db.system_open_ssh_for_alias(alias).unwrap_or(false)
     }));
-    let db = database;
+    let db = database.clone();
     options.system_open_ssh_for_profile = Some(Arc::new(move |id: &str| {
         db.system_open_ssh_for_saved_host(id).unwrap_or(false)
+    }));
+    // What the sidebar calls a host, for the questions of its jump hosts.
+    let db = database.clone();
+    options.saved_host_name = Some(Arc::new(move |id: &str| {
+        let host = db.saved_host_profile(id).ok().flatten()?;
+        Some(host.metadata.display_name.unwrap_or(host.name))
+    }));
+    let db = database.clone();
+    options.open_ssh_host_name = Some(Arc::new(move |alias: &str| {
+        let (_, metadata) = db.open_ssh_metadata(&[alias]).ok()?.into_iter().next()?;
+        metadata.display_name
+    }));
+    let db = database;
+    options.shared_source_for_profile = Some(Arc::new(move |id: &str| {
+        db.saved_host_profile(id)
+            .ok()
+            .flatten()?
+            .metadata
+            .shared_source_id
     }));
     options.x11 = Some(x11);
     options

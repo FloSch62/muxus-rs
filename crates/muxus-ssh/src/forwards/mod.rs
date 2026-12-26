@@ -22,6 +22,7 @@
 mod listeners;
 mod manager;
 mod socks;
+pub mod tunnel;
 mod types;
 
 #[cfg(test)]

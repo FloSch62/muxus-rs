@@ -21,6 +21,10 @@ pub mod ids {
     }
 }
 
+/// `muxus_ssh::agent_pipe`: the named pipe of an ssh-agent on Windows, however it is written.
+#[path = "../../../crates/muxus-ssh/src/agent_pipe.rs"]
+pub mod agent_pipe;
+
 /// `muxus_store::history::disk`: free space of the history root (`GetDiskFreeSpaceExW`).
 #[path = "../../../crates/muxus-store/src/history/disk.rs"]
 pub mod disk;

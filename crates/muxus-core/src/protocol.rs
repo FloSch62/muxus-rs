@@ -139,6 +139,11 @@ pub struct SshProfile {
     /// saved host.
     pub environment: Option<EnvironmentTarget>,
     pub strict_host_key_checking: Option<StrictHostKeyChecking>,
+    /// KexAlgorithms, HostKeyAlgorithms, Ciphers and MACs, in ssh_config list syntax.
+    pub kex_algorithms: Option<String>,
+    pub host_key_algorithms: Option<String>,
+    pub ciphers: Option<String>,
+    pub macs: Option<String>,
     /// Host key the target must present, from an ssh:// link's fingerprint, in
     /// canonical form. It only tightens verification and is never saved with a host.
     pub host_key_fingerprint: Option<String>,
@@ -734,6 +739,20 @@ impl Validate for ConfigForward {
     }
 }
 
+/// An algorithm list as ssh_config writes it (`ALGORITHM_LIST_PATTERN`): names or `*`/`?`
+/// patterns separated by commas, after an optional `+` (add to the defaults), `^` (put first)
+/// or `-` (remove from the defaults).
+pub fn is_algorithm_list(value: &str) -> bool {
+    let list = value.strip_prefix(['+', '^', '-']).unwrap_or(value);
+    !list.is_empty()
+        && list.split(',').all(|name| {
+            !name.is_empty()
+                && name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "_.@*?-".contains(c))
+        })
+}
+
 impl Validate for SshProfile {
     fn validate_at(&mut self, path: &str) -> Result<(), ValidationError> {
         profile_id(path, &self.profile_id)?;
@@ -776,6 +795,20 @@ impl Validate for SshProfile {
             32_768,
         )?;
         self.environment.validate_at(&join(path, "environment"))?;
+        for (key, list) in [
+            ("kexAlgorithms", &self.kex_algorithms),
+            ("hostKeyAlgorithms", &self.host_key_algorithms),
+            ("ciphers", &self.ciphers),
+            ("macs", &self.macs),
+        ] {
+            if let Some(list) = list {
+                let at = join(path, key);
+                validate::string(&at, list, 0, 4096)?;
+                if !is_algorithm_list(list) {
+                    return Err(ValidationError::new(at, "invalid algorithm list"));
+                }
+            }
+        }
         if let Some(fingerprint) = &self.host_key_fingerprint {
             let at = join(path, "hostKeyFingerprint");
             validate::string(&at, fingerprint, 0, 200)?;
@@ -1008,6 +1041,8 @@ pub struct AuthPromptInfo {
     pub instructions: Option<String>,
     /// Which host in the connection chain is asking ("bastion", "user@web1").
     pub host: Option<String>,
+    /// Set when a jump host is asking: the host the connection is for.
+    pub destination: Option<String>,
     pub prompts: Vec<AuthPromptField>,
     pub purpose: Option<AuthPromptPurpose>,
     pub remember_password: Option<RememberPasswordOffer>,
@@ -1055,6 +1090,8 @@ pub struct HostKeyChallenge {
     pub previous: Option<String>,
     /// Set when this is an intermediate ProxyJump hop, not the final target.
     pub hop: Option<String>,
+    /// Set for a jump host: the host the connection is for.
+    pub destination: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -2269,6 +2306,38 @@ mod tests {
     }
 
     #[test]
+    fn takes_algorithm_lists_in_ssh_config_syntax_and_nothing_else() {
+        for list in [
+            "+diffie-hellman-group14-sha1",
+            "^ssh-rsa,rsa-sha2-256",
+            "-*cbc",
+            "aes128-gcm@openssh.com,aes256-ctr",
+        ] {
+            let parsed =
+                profile(json!({ "kind": "ssh", "target": "x", "kexAlgorithms": list })).unwrap();
+            let SessionProfile::Ssh(ssh) = parsed else {
+                panic!("ssh")
+            };
+            assert_eq!(ssh.kex_algorithms.as_deref(), Some(list));
+        }
+        for list in [
+            "",
+            "+",
+            "aes128-ctr, aes256-ctr",
+            "aes128-ctr,,aes256-ctr",
+            "++aes128-ctr",
+            "aes128-ctr\nProxyCommand x",
+        ] {
+            assert!(
+                profile(json!({ "kind": "ssh", "target": "x", "ciphers": list })).is_err(),
+                "{list:?}"
+            );
+        }
+        let long = format!("hmac-sha1{}", ",hmac-sha1".repeat(500));
+        assert!(profile(json!({ "kind": "ssh", "target": "x", "macs": long })).is_err());
+    }
+
+    #[test]
     fn rejects_out_of_range_ports() {
         assert!(profile(json!({ "kind": "ssh", "target": "x", "port": 0 })).is_err());
         assert!(profile(json!({ "kind": "ssh", "target": "x", "port": 65536 })).is_err());
@@ -2457,6 +2526,7 @@ mod tests {
             state: TrustState::New,
             previous: None,
             hop: None,
+            destination: None,
         });
         assert_eq!(
             serde_json::to_string(&host_key).unwrap(),
