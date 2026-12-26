@@ -94,7 +94,10 @@ pub fn scene_prefs(scene: &str, prefs: &mut Prefs) {
     if scene == "rail-right" {
         prefs.sidebar_position = crate::ui::prefs::Side::Right;
     }
-    crate::ui::strip_scenes::prefs(scene, prefs);
+    // Only its own scenes: `grouped-panes` has "-panes" in its name too.
+    if scene.starts_with("strip-") {
+        crate::ui::strip_scenes::prefs(scene, prefs);
+    }
 }
 
 /// What every reference picture has around its tabs: the workspace's name, the one port
