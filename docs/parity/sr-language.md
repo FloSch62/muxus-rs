@@ -97,3 +97,42 @@ Seen with the networked test (SR OS 25.10.R1, SR Linux 26.3.1):
   empty one for SR OS; `inventory` a tree for SR OS and null for SR Linux.
 - A file with Windows line endings is checked like any other, but `convert`, `setVersion`
   and `setPlatform` answer text whose new lines end in `\n` only.
+
+## Client
+
+The editor's half lives in `crates/muxus-app/src/features/sr_language/` (the logic, one module
+per TypeScript file) and `features/sftp/editor/workspace/sr.rs` (what the editor workspace
+draws and wires).
+
+```bash
+cargo test -p muxus-app --lib sr_language::          # grammar, line, providers, status, tree, paths, downloads
+cargo test -p muxus-app --test it ui_editor::an_sr   # a config in the editor, against a stand-in line
+hack/shot.sh --env MUXUS_WINDOW=fullscreen --env MUXUS_SCENE=sr out.png -- target/debug/examples/scenes editor
+```
+
+The scenes `sr` (the SR Tree beside the text), `sr-menu` (the status bar item's menu) and
+`sr-goto` (Go to path) of the `editor` scene module show an SR OS config checked by a stand-in
+for srpls (`connection::testing::FakeLine` with canned answers): nothing is downloaded or run.
+The 0.18 documentation has no picture of these; they were checked by eye in both themes.
+
+| Feature | TypeScript source | Status | Note |
+|---|---|---|---|
+| SR OS and SR Linux told by name or content | client/src/editor/language-detection.ts | done | `sftp/editor/language.rs`; the test file's cases ported |
+| Highlighting without a server (`sros`, `srlinux` Monarch grammars) | editor/sr-language/grammar.ts | done | `grammar.rs`: the rules matched as Monarch does, a string and a quiet `persistent-indices` block carried from line to line; Monaco's token colors, bracket colors for braces and square brackets |
+| One line to the language servers, files mirrored 120 ms after typing stops and before each question, answers within 30 s, the texts of a line that is closed or silent | editor/sr-language/connection.ts | done | `connection.rs` (`SrLanguageStore`, one per app): the session of the backend in the same process, so there is no socket to reconnect. Files are named `<tab id>:<path>` |
+| Models follow by themselves after "Set up checking" | connection.ts | done | |
+| Completions after a space, `/`, `"` and on a new line in a block; a block in braces for a container | editor/sr-language/providers.ts | partial | `providers.rs`. srpls counts columns in UTF-8 bytes; the list is narrowed by the word typed (its letters in order). The code editor has no snippets: the block is inserted as srpls writes it (which carries the line's indentation; Monaco adds it a second time) and the cursor is put at its `$0`. An item's description (`detail`) is handed to the list as srpls gives it |
+| Descriptions on hover; the SR Linux front panel | providers.ts | done | srpls's markdown as it is, in the editor's hover |
+| Problems (owner `srpls`) | providers.ts | partial | squiggles, hover, overview ruler, minimap, the status bar's count and F8. Severity 1 is an error, 2 and 3 a warning (the editor has two kinds; srpls 0.1.8 sends 1 only), 4 is not shown |
+| Semantic highlighting | providers.ts | done | laid over the grammar as decorations: asked for when a file opens, 300 ms after a change and when srpls says its models changed; the token types of the running server, else those of 0.1.8 |
+| Format Document | providers.ts | done | Shift+Alt+F and `{ }`: srpls's edits as one undo step, with the file's tab size and line ending |
+| Folding | providers.ts | partial | folds follow the indentation (the General Text folds), which are the blocks of a saved config; srpls's own ranges are not asked for |
+| Outline and sticky scroll | providers.ts | not done | the code editor has neither, for any language |
+| Status bar item: what the file is checked against, ✓ or ⚠, the reason on hover | components/sr-language/SrLanguageStatus.tsx | done | `status.rs` (`summarize`, every text of the TypeScript), drawn by `workspace/sr.rs` |
+| Its menu: Set up checking, Download the … YANG models, Check against release…, Platform…, Convert to flat paths / braces, Go to path…, Show / Hide SR Tree, Restart srpls, Settings… | SrLanguageStatus.tsx | done | opens upward from the item's corner. "Settings…" opens the settings at `sidebar` / `sr-language` once the settings have that section; until then at their first page |
+| Releases newest first with "on this computer"; picking one writes it into the first line and downloads its models | SrLanguageStatus.tsx | done | `status::release_choices` |
+| Rewrites as one edit that Ctrl+Z takes back; the line shown in the middle with the cursor at its text | components/sr-language/sr-edits.ts | done | Windows line endings are kept (srpls answers `\n`) |
+| Go to path | components/sr-language/SrGoToPathDialog.tsx | partial | `goto_path.rs`; the first 200 matching paths are a list in the dialog (MUI's `Autocomplete` opens them as a popup), Enter takes the first, a path that is not listed goes to srpls |
+| SR Tree | components/sr-language/SrTreePanel.tsx | done | `tree.rs`; 280px beside the text, read again 400 ms after typing stops; at most 2,000 rows are drawn |
+| Downloaded for checking (the settings) | components/sr-language/SrLanguageDownloads.tsx, api/sr-language.ts | partial | `downloads.rs`: the view (`SrLanguageDownloads::new(backend, cx)`, read every 5 s, a chip per release with its remover). The settings page that mounts it under "Nokia SR configs" belongs to the settings |
+| `srLanguageServer` preference (on unless turned off) | state/prefs.ts, components/SidebarSection.tsx | partial | read by `connection::enabled` from the preferences as they are stored, and applied at once to open files; its switch belongs to the settings |
