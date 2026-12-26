@@ -314,6 +314,8 @@ mod tests {
             cwd: None,
             cols: 100,
             rows: 30,
+            logging: None,
+            unattended: None,
         }
     }
 

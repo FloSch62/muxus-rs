@@ -793,6 +793,8 @@ impl AppShell {
                     cwd,
                     cols: u32::from(size.cols),
                     rows: u32::from(size.rows),
+                    logging: None,
+                    unattended: None,
                 };
                 debug_assert_eq!(connect_size(&connect).cols, size.cols.max(1));
                 connect
@@ -1345,6 +1347,7 @@ impl AppShell {
                 code,
                 message,
                 reason,
+                ..
             } => {
                 if let Some(session) = self
                     .terminals

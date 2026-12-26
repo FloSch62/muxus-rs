@@ -55,6 +55,7 @@ fn exit_of(events: &[SessionEvent]) -> (Option<i32>, Option<String>, ExitReason)
                 code,
                 message,
                 reason,
+                ..
             }) => Some((*code, message.clone(), *reason)),
             _ => None,
         })
