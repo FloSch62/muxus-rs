@@ -1,6 +1,7 @@
 //! Which hosts git runs on (`client/src/components/source-control-hosts.tsx`): the sidebar
-//! host a session is connected to with its own choice, and the list Settings shows of every
-//! host source control leaves alone.
+//! host a session is connected to with its own choice, and the addresses typed that the view
+//! turned off. The list Settings shows of them (`SourceControlOffHosts`) is the settings
+//! page's: `features::settings::view::sidebar`.
 
 use muxus_core::api::OpenSshMetadataPatch;
 use muxus_core::js::Patch;
@@ -10,9 +11,7 @@ use super::model::{SourceControlHost, SourceControlHostRecord};
 use crate::hosts::managed::{
     ManagedHost, editable_managed_host_for_profile, managed_host_display_name, managed_host_key,
 };
-use crate::model::{
-    ProfileKind, SavedHostProfile, SavedHostProfileExt, SessionProfile, SshHostEntry,
-};
+use crate::model::{ProfileKind, SavedHostProfile, SessionProfile, SshHostEntry};
 
 fn record_of(host: &ManagedHost) -> SourceControlHostRecord {
     match host {
@@ -57,55 +56,6 @@ pub fn source_control_patch(value: Option<bool>) -> OpenSshMetadataPatch {
         },
         ..OpenSshMetadataPatch::default()
     }
-}
-
-/// How a host of the list is turned on again.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum TurnOn {
-    /// A sidebar host: its own choice goes back to following Settings.
-    Host(SourceControlHostRecord),
-    /// An address typed: it leaves the `sourceControlOffHosts` preference.
-    Listed,
-}
-
-/// A host git is never run on, as Settings lists it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct OffHost {
-    pub key: String,
-    pub label: String,
-    pub turn_on: TurnOn,
-}
-
-/// Every host git is never run on (`SourceControlOffHosts`): sidebar hosts set to off, in
-/// their editor or from the view, and addresses typed that were turned off in the view.
-/// Empty reads "None" in Settings.
-pub fn off_hosts(
-    ssh_hosts: &[SshHostEntry],
-    saved_profiles: &[SavedHostProfile],
-    off_list: &[SourceControlHostChoice],
-) -> Vec<OffHost> {
-    let managed = ssh_hosts
-        .iter()
-        .map(|entry| ManagedHost::ssh(entry.clone()))
-        .chain(
-            saved_profiles
-                .iter()
-                .filter(|entry| entry.profile_kind() == ProfileKind::Ssh)
-                .map(|entry| ManagedHost::profile(entry.clone())),
-        );
-    managed
-        .filter(|host| choice_of(host) == Some(false))
-        .map(|host| OffHost {
-            key: managed_host_key(&host),
-            label: managed_host_display_name(&host).to_owned(),
-            turn_on: TurnOn::Host(record_of(&host)),
-        })
-        .chain(off_list.iter().map(|host| OffHost {
-            key: host.key.clone(),
-            label: host.label.clone(),
-            turn_on: TurnOn::Listed,
-        }))
-        .collect()
 }
 
 /// The `sourceControlOffHosts` preference without one host.
@@ -217,44 +167,6 @@ mod tests {
             source_control_host_for(&local_profile(), &hosts, &profiles),
             None
         );
-    }
-
-    #[test]
-    fn lists_every_host_git_is_never_run_on() {
-        let hosts = [config("web-01", Some(false)), config("db-01", Some(true))];
-        let profiles = [
-            saved("p-edge", "Edge", Some(false)),
-            saved("p-lab", "Lab", None),
-        ];
-        let typed = [SourceControlHostChoice {
-            key: "target:203.0.113.7".into(),
-            label: "203.0.113.7".into(),
-        }];
-        assert_eq!(
-            off_hosts(&hosts, &profiles, &typed),
-            vec![
-                OffHost {
-                    key: "ssh:web-01".into(),
-                    label: "web-01".into(),
-                    turn_on: TurnOn::Host(SourceControlHostRecord::Ssh {
-                        alias: "web-01".into()
-                    }),
-                },
-                OffHost {
-                    key: "profile:p-edge".into(),
-                    label: "Edge".into(),
-                    turn_on: TurnOn::Host(SourceControlHostRecord::Profile {
-                        id: "p-edge".into()
-                    }),
-                },
-                OffHost {
-                    key: "target:203.0.113.7".into(),
-                    label: "203.0.113.7".into(),
-                    turn_on: TurnOn::Listed,
-                },
-            ]
-        );
-        assert!(off_hosts(&[config("db-01", None)], &[], &[]).is_empty());
     }
 
     #[test]
