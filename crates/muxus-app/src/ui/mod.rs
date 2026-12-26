@@ -186,7 +186,8 @@ pub fn run() {
     let development = location.paths.development;
     if use_backend {
         if let Err(error) = location.create_folder() {
-            eprintln!(
+            // Whoever started the app may read its console no longer.
+            muxus_os::console_error!(
                 "could not create {}: {error}",
                 location.paths.user_data.display()
             );
