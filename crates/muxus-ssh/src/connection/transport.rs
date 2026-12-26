@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use russh::client::{Config, Handle, Msg, Session};
+use russh::client::{Config, Handle, Msg, RekeyServerKey, Session};
 use russh::keys::PublicKeyOrCertificate;
 use russh::{Channel, ChannelOpenFailure, Disconnect};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -176,10 +176,6 @@ impl russh::client::Handler for ClientHandler {
             // Certificates are never requested (no cert host key algorithms are offered).
             PublicKeyOrCertificate::Certificate(_) => return Ok(false),
         };
-        if let Some(accepted) = lock(&self.shared.accepted_key).clone() {
-            // A re-key must present the key the user already accepted.
-            return Ok(accepted == blob);
-        }
         let verifier = lock(&self.shared.verifier).clone();
         let Some(verifier) = verifier else {
             return Ok(false);
@@ -191,6 +187,19 @@ impl russh::client::Handler for ClientHandler {
         Ok(accepted)
     }
 
+    /// A re-key must present the key the user already accepted: nobody is asked again in the
+    /// middle of a session, so any other key ends it.
+    async fn check_server_key_rekey(
+        &mut self,
+        server_key: RekeyServerKey<'_>,
+    ) -> Result<bool, Self::Error> {
+        let PublicKeyOrCertificate::PublicKey { key, .. } = server_key.presented else {
+            return Ok(false);
+        };
+        let blob = crate::security_keys::public_key_blob(key);
+        Ok(lock(&self.shared.accepted_key).as_ref() == Some(&blob))
+    }
+
     async fn kex_done(
         &mut self,
         _shared_secret: Option<&[u8]>,
@@ -199,7 +208,9 @@ impl russh::client::Handler for ClientHandler {
     ) -> Result<(), Self::Error> {
         *lock(&self.shared.names) = Some((
             names.kex.as_ref().to_string(),
-            names.cipher.as_ref().to_string(),
+            // The cipher of the client to server direction, as the summary always meant: with
+            // the lists Muxus offers both directions negotiate the same one.
+            names.client_cipher.as_ref().to_string(),
             match names.client_compression {
                 russh::compression::Compression::None => "none".to_string(),
                 russh::compression::Compression::Zlib => "zlib".to_string(),
@@ -729,16 +740,15 @@ pub(crate) async fn dial_hop(
         hop.resolved.server_alive_interval,
         hop.resolved.server_alive_count_max,
     );
-    let config = Arc::new(Config {
-        preferred: algorithms.preferred(),
-        keepalive_interval: (!keepalive.interval.is_zero()).then_some(keepalive.interval),
-        keepalive_max: keepalive.count_max,
-        // Interactive input consists of tiny packets. Disable Nagle explicitly so a keystroke
-        // never waits for a previous packet's acknowledgement.
-        nodelay: true,
-        gex: russh::client::GexParams::new(2048, 4096, 8192).unwrap_or_default(),
-        ..Config::default()
-    });
+    let mut config = Config::default();
+    config.preferred = algorithms.preferred();
+    config.keepalive_interval = (!keepalive.interval.is_zero()).then_some(keepalive.interval);
+    config.keepalive_max = keepalive.count_max;
+    // Interactive input consists of tiny packets. Disable Nagle explicitly so a keystroke
+    // never waits for a previous packet's acknowledgement.
+    config.nodelay = true;
+    config.gex = russh::client::GexParams::new(2048, 4096, 8192).unwrap_or_default();
+    let config = Arc::new(config);
 
     let shared = HandlerShared::new();
     *lock(&shared.verifier) = Some(Arc::new(HostKeyVerifier {

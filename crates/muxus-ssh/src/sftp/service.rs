@@ -13,7 +13,7 @@ use std::task::{Context, Poll, ready};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
-use russh_sftp::protocol::{FileAttributes, OpenFlags, StatusCode};
+use russh_sftp::protocol::{FileAttributes, OpenFlags, SftpHandle, StatusCode};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::mpsc;
@@ -750,7 +750,7 @@ struct DownloadHead {
 }
 
 impl SftpDownload {
-    fn begin(lease: SftpLease, fs: &RemoteFs, handle: String, head: DownloadHead) -> Self {
+    fn begin(lease: SftpLease, fs: &RemoteFs, handle: SftpHandle, head: DownloadHead) -> Self {
         let lease = Arc::new(lease);
         // The lease outlives this call: it goes when the remote stream ends or the download is
         // dropped, whichever comes first.
@@ -1014,7 +1014,7 @@ fn temp_file_mode(mode: Option<u32>) -> u32 {
 /// through the server's umask, which would turn a 0664 file into 0644 on save. A server that
 /// refuses keeps the umask result, as `sftp put -p` does after its warning. A new file keeps
 /// what the umask left of [`NEW_FILE_MODE`].
-async fn restore_mode(fs: &RemoteFs, handle: &str, temp: &str, mode: Option<u32>) {
+async fn restore_mode(fs: &RemoteFs, handle: &SftpHandle, temp: &str, mode: Option<u32>) {
     let Some(mode) = mode.map(|mode| mode & 0o7777) else {
         return;
     };
@@ -1051,7 +1051,7 @@ struct StreamUpload<'a> {
 
 /// What an interrupted attempt left in a staged file: open where it ends, with its last bytes.
 struct StagedPart {
-    handle: String,
+    handle: SftpHandle,
     offset: u64,
     tail: Vec<u8>,
 }

@@ -196,18 +196,17 @@ pub async fn start(spec: ServerSpec) -> TestServer {
     let addr = listener.local_addr().unwrap();
     let log = Arc::new(Mutex::new(ServerLog::default()));
     let host_key = spec.host_key.public_key().clone();
-    let config = Arc::new(russh::server::Config {
-        keys: std::iter::once(&spec.host_key)
-            .chain(&spec.extra_host_keys)
-            .cloned()
-            .collect(),
-        preferred: spec.preferred.clone(),
-        methods: MethodSet::from(spec.methods.as_slice()),
-        auth_rejection_time: std::time::Duration::from_millis(0),
-        auth_rejection_time_initial: Some(std::time::Duration::from_millis(0)),
-        max_auth_attempts: 30,
-        ..russh::server::Config::default()
-    });
+    let mut config = russh::server::Config::default();
+    config.keys = std::iter::once(&spec.host_key)
+        .chain(&spec.extra_host_keys)
+        .cloned()
+        .collect();
+    config.preferred = spec.preferred.clone();
+    config.methods = MethodSet::from(spec.methods.as_slice());
+    config.auth_rejection_time = std::time::Duration::from_millis(0);
+    config.auth_rejection_time_initial = Some(std::time::Duration::from_millis(0));
+    config.max_auth_attempts = 30;
+    let config = Arc::new(config);
     let spec = Arc::new(spec);
     let server_log = log.clone();
     let task = tokio::spawn(async move {

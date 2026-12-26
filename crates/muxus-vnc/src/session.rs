@@ -1890,7 +1890,7 @@ mod auth_tests {
     use md5::{Digest, Md5};
     use num_bigint::BigUint;
     use rsa::traits::PublicKeyParts;
-    use rsa::{BoxedUint, Pkcs1v15Encrypt, RsaPrivateKey, RsaPublicKey};
+    use rsa::{BoxedUint, Pkcs1v15Encrypt, PrivateKey as RsaPrivateKey, PublicKey as RsaPublicKey};
     use tokio::io::DuplexStream;
 
     #[derive(Default)]

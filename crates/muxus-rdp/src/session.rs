@@ -16,8 +16,8 @@ use ironrdp::cliprdr::pdu::{ClipboardFormat, ClipboardFormatId, FormatDataRespon
 use ironrdp::connector::connection_activation::ConnectionActivationState;
 use ironrdp::connector::sspi::generator::NetworkRequest;
 use ironrdp::connector::{
-    self, BitmapConfig, ClientConnector, ConnectionOutcome, ConnectionResult, ConnectorResult,
-    Credentials, DesktopSize, ServerName,
+    self, AudioPlaybackMode, BitmapConfig, ClientConnector, ConnectionOutcome, ConnectionResult,
+    ConnectorResult, Credentials, DesktopSize, ServerName,
 };
 use ironrdp::core::{IntoOwned as _, WriteBuf};
 use ironrdp::displaycontrol::client::DisplayControlClient;
@@ -507,6 +507,10 @@ impl ironrdp_tokio::NetworkClient for NoNetworkClient {
     }
 }
 
+#[expect(
+    deprecated,
+    reason = "a struct literal has to name `enable_audio_playback`; `audio_playback_mode` decides"
+)]
 fn connector_config(options: &RdpConnectOptions) -> connector::Config {
     let logon = rdp_logon(&options.username, options.domain.as_deref());
     let (width, height) = rdp_desktop_size(options.width, options.height);
@@ -540,6 +544,8 @@ fn connector_config(options: &RdpConnectOptions) -> connector::Config {
             color_depth: 16,
             lossy_compression: true,
             codecs: client_codecs_capabilities(&[]).unwrap_or_else(|_| BitmapCodecs(Vec::new())),
+            // Bitmap updates only, as before drawing orders could be advertised.
+            drawing_orders: false,
         }),
         client_build: 0,
         client_name: options.client_name.clone(),
@@ -551,6 +557,8 @@ fn connector_config(options: &RdpConnectOptions) -> connector::Config {
         // Log on with the supplied credentials instead of stopping at the server's own logon
         // screen (TLS-only servers such as xrdp).
         autologon: true,
+        // No sound: nothing here would play it.
+        audio_playback_mode: Some(AudioPlaybackMode::Disabled),
         enable_audio_playback: false,
         enable_audio_capture: false,
         request_data: None,
@@ -562,6 +570,7 @@ fn connector_config(options: &RdpConnectOptions) -> connector::Config {
         hardware_id: None,
         license_cache: None,
         timezone_info: TimezoneInfo::default(),
+        dynamic_time_zone: None,
         alternate_shell: String::new(),
         work_dir: String::new(),
         remote_application_mode: false,
@@ -1208,7 +1217,13 @@ impl SessionLoop {
             | ActiveStageOutput::LogonErrors(_)
             | ActiveStageOutput::MultitransportRequest(_)
             | ActiveStageOutput::AutoDetect(_)
-            | ActiveStageOutput::AutoReconnectCookie(_) => {}
+            | ActiveStageOutput::AutoReconnectCookie(_)
+            // The session's lock keys, IME state, beeps and a broker's progress reports: PDUs
+            // IronRDP used to drop itself.
+            | ActiveStageOutput::KeyboardIndicators(_)
+            | ActiveStageOutput::KeyboardImeStatus(_)
+            | ActiveStageOutput::PlaySound(_)
+            | ActiveStageOutput::ServerStatus(_) => {}
         }
         Flow::Continue
     }
