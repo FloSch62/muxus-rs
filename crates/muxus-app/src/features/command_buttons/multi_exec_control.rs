@@ -109,6 +109,11 @@ impl MultiExecControl {
         cx.notify();
     }
 
+    /// Whether the popover is open: focus mode keeps the button of an open list.
+    pub fn is_open(&self) -> bool {
+        self.open
+    }
+
     /// Open the popover (the window's shortcut or the top bar).
     pub fn open(&mut self, cx: &mut Context<Self>) {
         self.open = true;

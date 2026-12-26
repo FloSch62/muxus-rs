@@ -1,55 +1,120 @@
 //! `client/src/layout/TopBar.tsx`: the 52px toolbar that doubles as the
 //! window's title bar. It is a drag region; a double-click maximizes; the
 //! window controls sit at its right edge, as Electron's title bar overlay
-//! puts them on Linux.
+//! puts them on Linux. It is part of the window's canvas: no line parts it
+//! from the sheets below.
+//!
+//! From the left: the sidebar's toggle, the logo and name, the workspace's
+//! name with its menu (`components/WorkspaceMenu.tsx`); from the right: focus
+//! mode, the terminal's actions, the saved command buttons, mirrored input
+//! (`MultiExecControl.tsx`) and the quick launcher. What stood here before
+//! 0.18 beyond that (files, workloads, forwarding, history, appearance,
+//! shortcuts, settings) stands on the sidebar's rail (`ui/rail.rs`), which
+//! calls the same actions of the window.
+//!
+//! `titlebar-overlay.ts` has no part here: Electron's window buttons are a
+//! native overlay no backdrop of the page reaches, so the page tells it the
+//! colours to take under a dialog. This window draws its buttons itself
+//! (`window_frame::window_controls`), in the bar, under the same backdrops
+//! as everything else; only the bar's height is told to the platform
+//! (`place_traffic_lights`, the macOS buttons).
 
+use muxus_app::features::command_buttons::{MultiExecControl, multi_exec_control};
+use muxus_app::features::launcher::kit::{AskAnswer, AskDialog, AskRequest, PromptField};
+use muxus_app::features::workspaces::actions::{
+    LISTED_WORKSPACES, NamedWorkspace, WorkspaceNameAction, WorkspaceSwitch, opened_message,
+    switch_workspace,
+};
+use muxus_app::features::workspaces::list::{WorkspaceSort, select_workspaces};
 use muxus_app::keymap::bindings::KeybindingOverrides;
 use muxus_app::keymap::hints::chord_label;
+use muxus_core::api::{WorkspaceRecord, WorkspaceSummary};
 use muxus_ui::gpui_kit::{
-    AnyElement, Context, Div, InteractiveElement, IntoElement, ParentElement, Styled, Window, div,
-    px,
+    AnyElement, App, AppContext, ClickEvent, Context, Div, Entity, InteractiveElement, IntoElement,
+    ParentElement, Pixels, Point, Styled, Subscription, Task, Window, div, point, px,
 };
-use muxus_ui::icon::SMALL;
+use muxus_ui::icon::icon;
 use muxus_ui::label::label;
-use muxus_ui::theme::{ActiveTheme, layout};
-use muxus_ui::widgets::display::badge;
-use muxus_ui::widgets::menu::{self, MenuItem};
+use muxus_ui::theme::{ActiveTheme, Status, layout};
+use muxus_ui::widgets::focus::KeepFocus;
+use muxus_ui::widgets::menu::{self, MenuItem, menu_divider};
+use muxus_ui::widgets::tooltip::{AnchorBounds, bounds_probe};
 use muxus_ui::widgets::{Button, ButtonColor, IconButton};
 
-use crate::ui::prefs::{THEME_MODE_OPTIONS, theme_mode_icon, theme_mode_label};
 use crate::ui::shell::{AppShell, ShellMenu};
 use muxus_ui::widgets::window_frame::{
     title_bar, traffic_light_inset, window_controls, window_corner_radius,
 };
 
-/// `withChord`: "New tab · Ctrl+Shift+T".
+/// `withChord`: "New tab · Ctrl+Shift+T", with the chord the command has
+/// before the user rebinds it. A hint that follows the user's keymap is
+/// [`AppShell::chord_tooltip`].
 pub fn with_chord(label: &str, command: &str) -> String {
-    match chord_label(command, &KeybindingOverrides::default()) {
+    chord_text(label, chord_label(command, &KeybindingOverrides::default()))
+}
+
+fn chord_text(label: &str, chord: Option<String>) -> String {
+    match chord {
         Some(chord) => format!("{label} · {chord}"),
         None => label.to_string(),
     }
 }
 
+/// A menu row that closes the menu and asks for the name of `action`.
+fn ask_name(
+    action: WorkspaceNameAction,
+    cx: &mut Context<AppShell>,
+) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
+    cx.listener(move |this, _: &ClickEvent, window, cx| {
+        this.menu = None;
+        this.ask_workspace_name(action.clone(), window, cx);
+        cx.notify();
+    })
+}
+
+/// Below this width the name beside the logo gives its room to the buttons
+/// (`@media (max-width: 440px)` of the `Muxus` heading).
+const NAME_MIN_WINDOW_WIDTH: f32 = 440.;
+
+/// The keys of the two questions the workspace's menu asks.
+const NAME_DIALOG: &str = "workspace-name";
+const OPEN_DIALOG: &str = "workspace-open";
+
+/// What the window keeps for its bars.
+#[derive(Default)]
+pub struct BarsState {
+    /// Where the workspace's name was painted: its menu opens below it.
+    pub workspace: AnchorBounds,
+    /// Whether the catalog of workspaces was read when the bar was drawn.
+    workspaces_ready: bool,
+    /// Redraws the name's button and its open menu with the catalog.
+    workspaces_watch: Option<Subscription>,
+    /// Redraws the bar with the mirrored input's button: focus mode shows
+    /// that button only while it has something to say.
+    multi_exec_watch: Option<Subscription>,
+}
+
 impl AppShell {
+    /// `withChord(label, useChordLabel(command))`: the hint names the chord
+    /// the user has bound.
+    pub fn chord_tooltip(&self, label: &str, command: &str) -> String {
+        chord_text(label, chord_label(command, &self.keybinding_overrides()))
+    }
+
     pub fn render_top_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let theme = *cx.theme();
         let p = theme.palette;
-        let height = if self.focus_mode {
+        let focus_mode = self.focus_mode;
+        // `setTitleBarHeight`: the bar is lower in focus mode.
+        let height = if focus_mode {
             layout::FOCUS_TOP_BAR_HEIGHT
         } else {
             layout::TOP_BAR_HEIGHT
         };
         // The traffic lights stay centered in the bar, focus mode's shorter one included.
         muxus_ui::widgets::window_frame::place_traffic_lights(window, height);
-        let active_tab = self.tabs.active_tab().cloned();
-        let ssh_ready = active_tab
-            .as_ref()
-            .is_some_and(|tab| tab.conn_id.is_some() && tab.sftp_available != Some(false));
-        let terminal_ready = active_tab.as_ref().is_some_and(|tab| tab.profile.is_some());
-        // With the file browser docked in it, the sidebar is more than the hosts.
-        let sidebar_name = "hosts";
-        let collapsed = self.prefs.sidebar_collapsed;
-        let mode = self.prefs.theme_mode;
+        let multi_exec = self.top_bar_multi_exec(window, cx);
+        self.watch_workspaces(cx);
 
         let bar = div()
             .id("top-bar")
@@ -60,68 +125,35 @@ impl AppShell {
             .h(px(height))
             .pl(px(traffic_light_inset(window).unwrap_or(16.)))
             .pr(px(16.));
-        let mut bar = title_bar(bar);
+        // A press of the main button on the bar itself moves the window and goes no
+        // further, so the keyboard stays where it is; the secondary button's is held
+        // back here (`keepFocusOnPress`). The bar's buttons keep the focus away
+        // themselves.
+        let mut bar = title_bar(bar).keep_focus_on_secondary_press();
 
-        if self.focus_mode {
+        if focus_mode {
+            // Only what is marked `data-focus-mode-control` is left: room that pushes it to
+            // the right, the sign of mirrored typing (and the button of its open list),
+            // and the way out.
             bar = bar.child(div().flex_1());
+            let shown = self.multi_exec.read(cx).state().active() || multi_exec.read(cx).is_open();
+            if shown {
+                bar = bar.child(multi_exec);
+            }
         } else {
             bar = bar
-                .child(
-                    div().mr(px(4.)).child(
-                        IconButton::new("toggle-sidebar", "Menu")
-                            .tooltip(with_chord(
-                                &format!(
-                                    "{} {sidebar_name}",
-                                    if collapsed { "Show" } else { "Hide" }
-                                ),
-                                "app.sidebar",
-                            ))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.prefs.sidebar_collapsed = !this.prefs.sidebar_collapsed;
-                                this.prefs_changed(cx);
-                                cx.notify();
-                            })),
-                    ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(8.))
-                        .mr(px(12.))
-                        .child(muxus_ui::icon::logo(28., window, cx))
-                        .child(
-                            label("Muxus")
-                                .size(theme.typography.h6.size)
-                                .weight(700.)
-                                .line_height(theme.typography.h6.line_height)
-                                .color(p.text.primary)
-                                .no_truncate(),
-                        ),
-                )
-                .child(
-                    Button::new("workspaces", self.workspace_name.clone())
-                        .color(ButtonColor::Inherit)
-                        .start_icon("WorkspacesOutlined")
-                        .disabled(
-                            self.workspaces
-                                .as_ref()
-                                .is_some_and(|workspaces| !workspaces.read(cx).state().ready),
-                        )
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.open_workspaces(window, cx);
-                        }))
-                        .label_element(
-                            div().flex().min_w_0().max_w(px(240. - 10. - 26.)).child(
-                                label(self.workspace_name.clone())
-                                    .size(theme.typography.body2.size)
-                                    .line_height(theme.typography.body2.line_height)
-                                    .color(p.text.primary),
-                            ),
-                        ),
-                )
+                .child(self.sidebar_toggle(cx))
+                .child(self.brand(window, cx))
+                .child(self.workspace_button(cx))
                 .child(div().flex_1())
-                .children(self.features.multi_exec_control.clone())
+                .child(
+                    IconButton::new("quick-launcher", "SearchOutlined")
+                        .tooltip(self.chord_tooltip("Quick launcher", "app.quick-launcher"))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.run_command("app.quick-launcher", window, cx);
+                        })),
+                )
+                .child(multi_exec)
                 .child(
                     IconButton::new("command-buttons", "BoltOutlined")
                         .tooltip("Saved command buttons")
@@ -129,128 +161,51 @@ impl AppShell {
                             this.open_command_buttons(window, cx);
                         })),
                 );
-            if ssh_ready {
-                let shown = active_tab
-                    .as_ref()
-                    .is_some_and(|tab| self.file_browser_shown(&tab.id));
-                let tab_id = active_tab.as_ref().map(|tab| tab.id.clone());
-                bar = bar.child(
-                    IconButton::new("file-browser", "FolderOutlined")
-                        .tooltip(if shown {
-                            "Hide file browser"
-                        } else {
-                            "Show file browser (SFTP)"
-                        })
-                        .color(if shown {
-                            ButtonColor::Primary
-                        } else {
-                            ButtonColor::Default
-                        })
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if let Some(id) = &tab_id {
-                                this.toggle_file_browser(id, cx);
-                            }
-                        })),
-                );
-            }
-            bar = bar.children(self.environments_control(cx));
-            let forwarding_open = self.features.forwarding_open;
-            let summary = self.forwards;
-            let mut forwarding = IconButton::new("forwarding", "SwapHorizOutlined")
-                .tooltip(summary.tooltip())
-                .color(if forwarding_open {
-                    ButtonColor::Primary
-                } else {
-                    ButtonColor::Default
-                })
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.set_forwarding_open(!forwarding_open, cx);
-                }));
-            // MUI hides a badge whose content is 0; it turns amber while a forward is
-            // interrupted.
-            if summary.total > 0 {
-                let (fill, ink) = if summary.warns() {
-                    (p.warning.main, p.warning.contrast_text)
-                } else {
-                    (p.success.main, p.success.contrast_text)
-                };
-                forwarding = forwarding.badge(badge(summary.total.min(99), fill, ink, 5., SMALL));
-            }
-            bar = bar.child(forwarding);
+            // `terminalReady`: a tab with a session, not a tool beside one.
+            let terminal_ready = self
+                .tabs
+                .active_tab()
+                .is_some_and(|tab| tab.profile.is_some() && tab.tool.is_none());
             if terminal_ready {
                 bar = bar.child(
                     IconButton::new("terminal-actions", "Terminal")
                         .tooltip("Terminal actions")
                         .track_bounds(&self.anchors.terminal)
-                        .on_click(cx.listener(
-                            |this, event: &muxus_ui::gpui_kit::ClickEvent, _, cx| {
-                                let position = menu::below(&this.anchors.terminal)
-                                    .unwrap_or_else(|| event.mouse_position().unwrap_or_default());
-                                this.menu = Some(ShellMenu::TerminalActions { position });
-                                cx.notify();
-                            },
-                        )),
+                        .on_click(cx.listener(|this, event: &ClickEvent, _, cx| {
+                            let position = menu::below(&this.anchors.terminal)
+                                .unwrap_or_else(|| event.mouse_position().unwrap_or_default());
+                            this.menu = Some(ShellMenu::TerminalActions { position });
+                            cx.notify();
+                        })),
                 );
             }
-            bar = bar
-                .child(
-                    IconButton::new("history", "HistoryOutlined")
-                        .tooltip("Session history")
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.open_history("", None, window, cx);
-                        })),
-                )
-                .child(
-                    IconButton::new("appearance", theme_mode_icon(mode))
-                        .tooltip(format!("Appearance: {}", theme_mode_label(mode)))
-                        .track_bounds(&self.anchors.appearance)
-                        .on_click(cx.listener(
-                            |this, event: &muxus_ui::gpui_kit::ClickEvent, _, cx| {
-                                let position = menu::below(&this.anchors.appearance)
-                                    .unwrap_or_else(|| event.mouse_position().unwrap_or_default());
-                                this.menu = Some(ShellMenu::Appearance { position });
-                                cx.notify();
-                            },
-                        )),
-                )
-                .child(
-                    IconButton::new("shortcuts", "KeyboardOutlined")
-                        .tooltip("Keyboard shortcuts")
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.open_shortcuts(window, cx);
-                        })),
-                )
-                .child(
-                    IconButton::new("settings", "SettingsOutlined")
-                        .tooltip("Settings")
-                        .on_click(cx.listener(|this, _, _, cx| this.open_settings(None, cx))),
-                );
         }
         bar = bar.child(
             IconButton::new(
                 "focus-mode",
-                if self.focus_mode {
+                if focus_mode {
                     "FullscreenExitOutlined"
                 } else {
                     "CenterFocusStrongOutlined"
                 },
             )
-            .color(if self.focus_mode {
+            .color(if focus_mode {
                 ButtonColor::Primary
             } else {
                 ButtonColor::Default
             })
-            .tooltip(with_chord(
-                if self.focus_mode {
+            .tooltip(self.chord_tooltip(
+                if focus_mode {
                     "Exit focus mode"
                 } else {
                     "Enter focus mode"
                 },
                 "app.focus-mode",
             ))
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.focus_mode = !this.focus_mode;
-                this.menu = None;
+            // The command closes the bar's open menus on the way in, for the button and
+            // the shortcut alike.
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.run_command("app.focus-mode", window, cx);
                 cx.notify();
             })),
         );
@@ -268,10 +223,430 @@ impl AppShell {
             .flex_none()
             .bg(p.sidebar)
             .rounded_t(px(radius))
-            .border_b_1()
-            .border_color(p.divider)
             .child(bar)
             .into_any_element()
+    }
+
+    /// "Toggle sidebar": the rail and its panel, shown or put away.
+    fn sidebar_toggle(&mut self, cx: &mut Context<Self>) -> Div {
+        let label = if self.prefs.sidebar_collapsed {
+            "Show sidebar"
+        } else {
+            "Hide sidebar"
+        };
+        div().flex_none().mr(px(4.)).child(
+            IconButton::new("toggle-sidebar", "Menu")
+                .tooltip(self.chord_tooltip(label, "app.sidebar"))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.run_command("app.sidebar", window, cx);
+                    cx.notify();
+                })),
+        )
+    }
+
+    /// The logo and the name beside it.
+    fn brand(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let theme = *cx.theme();
+        let h6 = theme.typography.h6;
+        let brand = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(8.))
+            .mr(px(12.))
+            .child(muxus_ui::icon::logo(28., window, cx));
+        if muxus_ui::zoom::unzoom(window.viewport_size().width) <= NAME_MIN_WINDOW_WIDTH {
+            return brand;
+        }
+        brand.child(
+            label("Muxus")
+                .size(h6.size)
+                .weight(700.)
+                .line_height(h6.line_height)
+                .color(theme.palette.text.primary)
+                .no_truncate(),
+        )
+    }
+
+    /// The workspace's name: a press opens the menu of the workspaces used last.
+    fn workspace_button(&mut self, cx: &mut Context<Self>) -> Div {
+        let theme = *cx.theme();
+        let body2 = theme.typography.body2;
+        // Until the catalog is read there is nothing to choose from; a window without
+        // workspaces of its own (a demo scene) only shows the name.
+        let ready = self
+            .workspaces
+            .as_ref()
+            .is_none_or(|workspaces| workspaces.read(cx).state().ready);
+        div()
+            .relative()
+            .flex()
+            .flex_none()
+            .child(
+                Button::new("workspaces", self.workspace_name.clone())
+                    .color(ButtonColor::Inherit)
+                    .start_icon("WorkspacesOutlined")
+                    .disabled(!ready)
+                    .on_click(cx.listener(|this, event: &ClickEvent, _, cx| {
+                        // `mt: 0.5` under the button's bottom-left corner.
+                        let position = menu::below(&this.bars.workspace)
+                            .map(|corner| corner + point(px(0.), px(4.)))
+                            .unwrap_or_else(|| event.mouse_position().unwrap_or_default());
+                        this.open_workspace_menu(position, cx);
+                    }))
+                    .label_element(
+                        div().flex().min_w_0().max_w(px(240. - 10. - 26.)).child(
+                            label(self.workspace_name.clone())
+                                .size(body2.size)
+                                .line_height(body2.line_height)
+                                .color(theme.palette.text.primary),
+                        ),
+                    ),
+            )
+            .child(bounds_probe(&self.bars.workspace))
+    }
+
+    /// `<MultiExecControl />`. The window's features make it for a window with a backend;
+    /// a window without one (a demo scene) gets it here, on the same model.
+    fn top_bar_multi_exec(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<MultiExecControl> {
+        let control = match &self.features.multi_exec_control {
+            Some(control) => control.clone(),
+            None => {
+                let control = multi_exec_control(self.multi_exec.clone(), window, cx);
+                let tabs = self.tabs.clone();
+                control.update(cx, |control, cx| control.set_tabs(&tabs, cx));
+                self.features.multi_exec_control = Some(control.clone());
+                control
+            }
+        };
+        if self.bars.multi_exec_watch.is_none() {
+            // Its list opening or closing decides whether focus mode shows the button.
+            self.bars.multi_exec_watch = Some(cx.observe(&control, |this, _, cx| {
+                if this.focus_mode {
+                    cx.notify();
+                }
+            }));
+        }
+        control
+    }
+
+    /// Follow the catalog of workspaces: the name's button waits for it, and its open
+    /// menu lists it (the menu asks for a fresh one when it opens).
+    fn watch_workspaces(&mut self, cx: &mut Context<Self>) {
+        let Some(workspaces) = &self.workspaces else {
+            return;
+        };
+        self.bars.workspaces_ready = workspaces.read(cx).state().ready;
+        if self.bars.workspaces_watch.is_some() {
+            return;
+        }
+        self.bars.workspaces_watch = Some(cx.observe(workspaces, |this, workspaces, cx| {
+            let ready = workspaces.read(cx).state().ready;
+            if ready != this.bars.workspaces_ready
+                || matches!(this.menu, Some(ShellMenu::Workspaces { .. }))
+            {
+                cx.notify();
+            }
+        }));
+    }
+
+    /// Open the menu of the workspace's name at `position`. The windows that show a
+    /// workspace are asked to say so and the catalog is read again, as the menu lists
+    /// what other windows may have changed (`useEffect` of `WorkspaceMenu`).
+    pub fn open_workspace_menu(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        if let Some(workspaces) = self.workspaces.clone() {
+            workspaces.update(cx, |workspaces, cx| {
+                workspaces.request_presence();
+                workspaces.refresh_catalog(cx).detach();
+            });
+        }
+        self.menu = Some(ShellMenu::Workspaces { position });
+        cx.notify();
+    }
+
+    /// `WorkspaceMenu.tsx`: switch to one of the workspaces used last, name what this
+    /// window shows, or go on to the dialog.
+    pub fn workspace_menu(&mut self, cx: &mut Context<Self>) -> Div {
+        let theme = *cx.theme();
+        let p = theme.palette;
+        let state = self
+            .workspaces
+            .as_ref()
+            .map(|workspaces| workspaces.read(cx).state().clone())
+            .unwrap_or_default();
+        let busy = state.busy;
+        let active = state.active().cloned();
+        let mut paper = menu::paper(&theme).min_w(px(216.)).max_w(px(320.));
+        let listed = select_workspaces(
+            &state.workspaces,
+            "",
+            WorkspaceSort::Recent,
+            state.active_id.as_deref(),
+        );
+        for workspace in listed.into_iter().take(LISTED_WORKSPACES) {
+            let mut item = MenuItem::new(
+                format!("workspace-{}", workspace.id),
+                workspace.name.clone(),
+            )
+            .disabled(busy);
+            // The one this window shows is checked; the others keep the column empty.
+            item = if state.active_id.as_deref() == Some(workspace.id.as_str()) {
+                item.icon("Check")
+            } else {
+                item.leading(div())
+            };
+            if workspace.is_locked {
+                item = item.trailing(div().flex().flex_none().ml(px(12.)).child(icon(
+                    "LockOutlined",
+                    16.,
+                    p.text.secondary,
+                )));
+            }
+            paper = paper.child(item.on_click(cx.listener(move |this, _, window, cx| {
+                this.menu = None;
+                this.switch_workspace(&workspace, window, cx);
+                cx.notify();
+            })));
+        }
+        if !state.workspaces.is_empty() {
+            paper = paper.child(menu_divider(&theme));
+        }
+        let mut rename = MenuItem::new(
+            "workspace-rename",
+            match &active {
+                Some(active) => format!("Rename {}…", active.name),
+                None => "Rename…".to_owned(),
+            },
+        )
+        .icon("DriveFileRenameOutline")
+        .disabled(active.is_none() || busy);
+        if let Some(active) = active {
+            rename = rename.on_click(ask_name(
+                WorkspaceNameAction::Rename {
+                    id: active.id,
+                    previous_name: active.name,
+                },
+                cx,
+            ));
+        }
+        paper
+            .child(
+                MenuItem::new("workspace-new", "New workspace…")
+                    .icon("Add")
+                    .disabled(busy)
+                    .on_click(ask_name(WorkspaceNameAction::NewWindow, cx)),
+            )
+            .child(
+                MenuItem::new("workspace-save-as", "Save a copy as…")
+                    .icon("SaveAsOutlined")
+                    .disabled(busy)
+                    .on_click(ask_name(WorkspaceNameAction::SaveAs, cx)),
+            )
+            .child(rename)
+            .child(menu_divider(&theme))
+            .child(
+                MenuItem::new("workspace-manage", "Manage workspaces…")
+                    .icon("WorkspacesOutlined")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.menu = None;
+                        this.open_workspaces(window, cx);
+                        cx.notify();
+                    })),
+            )
+    }
+
+    /// `askWorkspaceName`: ask for the name in a dialog of its own, then carry the
+    /// action out under it.
+    pub fn ask_workspace_name(
+        &mut self,
+        action: WorkspaceNameAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(workspaces) = self.workspaces.clone() else {
+            return;
+        };
+        let question = {
+            let state = workspaces.read(cx).state();
+            action.question(&state.active_name, &state.workspaces)
+        };
+        let request = AskRequest {
+            title: question.title,
+            description: None,
+            confirm_label: question.confirm_label.to_owned(),
+            destructive: false,
+            prompt: Some(PromptField {
+                label: question.label.to_owned(),
+                initial_value: question.initial_value,
+                placeholder: None,
+                allow_empty: false,
+                max_len: None,
+            }),
+        };
+        let dialog = cx.new(|cx| AskDialog::new(request, window, cx));
+        self.mount_overlay(
+            NAME_DIALOG,
+            dialog,
+            window,
+            cx,
+            move |this, _, answer: &AskAnswer, window, cx| {
+                // Closing gives the keyboard back to the tab in front (`focusActiveTabIfLost`).
+                this.close_overlay(NAME_DIALOG, window, cx);
+                let name = match answer {
+                    AskAnswer::Value(name) => Some(name.as_str()),
+                    _ => None,
+                };
+                if let Some(named) = action.answered(name) {
+                    this.name_workspace(named, cx);
+                }
+            },
+        );
+    }
+
+    /// `nameWorkspace`: carry the action out under a name, and say so or say what failed.
+    pub fn name_workspace(&mut self, named: NamedWorkspace, cx: &mut Context<Self>) {
+        let Some(workspaces) = self.workspaces.clone() else {
+            return;
+        };
+        let message = named.done_message();
+        let task = match named {
+            NamedWorkspace::NewWindow { name } => {
+                crate::ui::open_main_window(
+                    crate::ui::MainWindowLaunch::Workspace { id: None, name },
+                    cx,
+                );
+                self.show_toast(Status::Info, message, cx);
+                return;
+            }
+            NamedWorkspace::SaveAs { name } => {
+                workspaces.update(cx, |workspaces, cx| workspaces.save_as(&name, cx))
+            }
+            NamedWorkspace::Rename { id, name } => {
+                workspaces.update(cx, |workspaces, cx| workspaces.rename(&id, &name, cx))
+            }
+        };
+        self.report_workspace(task, move |_| message, cx);
+    }
+
+    /// Say that a change of the catalog is done (`showToast('success', …)`), or what
+    /// went wrong (`showErrorToast`).
+    fn report_workspace(
+        &mut self,
+        task: Task<Result<WorkspaceRecord, String>>,
+        message: impl FnOnce(&WorkspaceRecord) -> String + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| match result {
+                Ok(workspace) => this.show_toast(Status::Success, message(&workspace), cx),
+                Err(error) => this.show_toast(Status::Error, error, cx),
+            });
+        })
+        .detach();
+    }
+
+    /// `switchWorkspace`: open a workspace from outside the dialog. The one this window
+    /// shows stays; one another window shows brings that window forward; and sessions
+    /// that would end are asked about first.
+    pub fn switch_workspace(
+        &mut self,
+        workspace: &WorkspaceSummary,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(workspaces) = self.workspaces.clone() else {
+            return;
+        };
+        let decision = {
+            let workspaces = workspaces.read(cx);
+            switch_workspace(
+                workspace,
+                workspaces.state().active_id.as_deref(),
+                &self.tabs.tabs,
+                |id| workspaces.focus_open_workspace(id),
+            )
+        };
+        match decision {
+            WorkspaceSwitch::Stay => {}
+            WorkspaceSwitch::Shown { message } => self.show_toast(Status::Info, message, cx),
+            WorkspaceSwitch::Open => self.open_workspace_here(workspace.id.clone(), window, cx),
+            WorkspaceSwitch::Ask {
+                title,
+                description,
+                confirm_label,
+            } => {
+                let request = AskRequest::confirm(title, description, confirm_label);
+                self.ask_then_open(request, workspace.id.clone(), false, window, cx);
+            }
+        }
+    }
+
+    /// `openWorkspaceHere`: put the workspace in the place of what this window shows,
+    /// once files with unsaved changes are given up (`confirmDiscardRemoteEditors`).
+    pub fn open_workspace_here(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        let tabs: Vec<&str> = self.tabs.tabs.iter().map(|tab| tab.id.as_str()).collect();
+        let unsaved =
+            muxus_app::features::sftp::editor::registry::confirm_discard_remote_editors(&tabs);
+        match unsaved {
+            Some(options) => {
+                let request = AskRequest {
+                    title: options.title,
+                    description: options.description,
+                    confirm_label: options.confirm_label,
+                    destructive: options.destructive,
+                    prompt: None,
+                };
+                self.ask_then_open(request, id, true, window, cx);
+            }
+            None => self.open_workspace_now(&id, cx),
+        }
+    }
+
+    /// Ask `request`; a yes opens workspace `id` here. `discarding`: the question was
+    /// the one about unsaved files, so nothing more is asked.
+    fn ask_then_open(
+        &mut self,
+        request: AskRequest,
+        id: String,
+        discarding: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let dialog = cx.new(|cx| AskDialog::new(request, window, cx));
+        self.mount_overlay(
+            OPEN_DIALOG,
+            dialog,
+            window,
+            cx,
+            move |this, _, answer: &AskAnswer, window, cx| {
+                this.close_overlay(OPEN_DIALOG, window, cx);
+                if *answer != AskAnswer::Confirmed {
+                    return;
+                }
+                if discarding {
+                    this.open_workspace_now(&id, cx);
+                } else {
+                    // The next question, if there is one, opens once this one has gone.
+                    let id = id.clone();
+                    cx.defer_in(window, move |this, window, cx| {
+                        this.open_workspace_here(id, window, cx);
+                    });
+                }
+            },
+        );
+    }
+
+    fn open_workspace_now(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(workspaces) = self.workspaces.clone() else {
+            return;
+        };
+        let task = workspaces.update(cx, |workspaces, cx| workspaces.open(id, cx));
+        self.report_workspace(task, |workspace| opened_message(&workspace.name), cx);
     }
 
     pub fn render_shell_menu(
@@ -280,33 +655,14 @@ impl AppShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let theme = *cx.theme();
         let shell = cx.entity().downgrade();
         let dismiss = move |_: &mut Window, cx: &mut muxus_ui::gpui_kit::App| {
             let _ = shell.update(cx, |this, cx| this.close_menu(cx));
         };
         let (position, content): (_, Div) = match menu {
-            ShellMenu::Appearance { position } => {
-                let current = self.prefs.theme_mode;
-                let mut paper = menu::paper(&theme);
-                for mode in THEME_MODE_OPTIONS {
-                    paper = paper.child(
-                        MenuItem::new(
-                            format!("appearance-{}", theme_mode_label(mode)),
-                            theme_mode_label(mode),
-                        )
-                        .icon(theme_mode_icon(mode))
-                        .selected(mode == current)
-                        .on_click(cx.listener(
-                            move |this, _, window, cx| {
-                                this.menu = None;
-                                this.set_theme_mode(mode, window, cx);
-                            },
-                        )),
-                    );
-                }
-                (position, paper)
-            }
+            ShellMenu::Workspaces { position } => (position, self.workspace_menu(cx)),
+            // The rail's menu places itself beside its item.
+            ShellMenu::RailAppearance => return self.render_rail_appearance_menu(window, cx),
             ShellMenu::TerminalActions { position } => (position, self.terminal_actions_menu(cx)),
             ShellMenu::Terminal {
                 tab_id,
@@ -318,6 +674,7 @@ impl AppShell {
             ShellMenu::AllTabs { pane_id, position } => {
                 (position, self.all_tabs_menu(&pane_id, window, cx))
             }
+            ShellMenu::Strip(menu) => (menu.position(), self.strip_menu(&menu, cx)),
             ShellMenu::HostSessions { host, position } => {
                 // Toward the panes: from the row's right edge, or its left edge when the
                 // sidebar docks right.

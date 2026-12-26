@@ -2,6 +2,7 @@
 //! the catalog list (`workspace-list.ts`) and the cross-window sync
 //! (`workspace-sync.ts`).
 
+pub mod actions;
 pub mod layout;
 pub mod list;
 pub mod model;
