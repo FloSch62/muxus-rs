@@ -79,6 +79,14 @@ impl Backend {
         })
     }
 
+    /// `GET /api/management/requests/all`: every saved request of every host and
+    /// protocol, as a backup needs them.
+    pub fn all_management_requests(
+        &self,
+    ) -> impl Future<Output = ApiResult<Vec<SavedManagementRequest>>> + Send + 'static {
+        self.blocking(|shared| Ok(shared.database.list_all_management_requests()?))
+    }
+
     /// `PUT /api/management/requests`: create or replace a saved request
     /// (`{ id?, protocol, profileId?, name, request }`).
     pub fn save_management_request(
@@ -560,6 +568,67 @@ mod tests {
                 .await
                 .unwrap()
         );
+        backend.shutdown().await;
+    }
+
+    fn names(requests: &[SavedManagementRequest]) -> Vec<&str> {
+        requests.iter().map(|saved| saved.name.as_str()).collect()
+    }
+
+    #[tokio::test]
+    async fn lists_the_requests_of_one_host_and_all_of_them_for_a_backup() {
+        let (_dir, backend) = sandbox().await;
+        for body in [
+            serde_json::json!({
+                "protocol": "gnmi", "profileId": "leaf-1", "name": "Counters",
+                "request": { "operation": "subscribe" },
+            }),
+            serde_json::json!({
+                "protocol": "gnmi", "profileId": "leaf-2", "name": "Neighbors",
+                "request": { "operation": "get" },
+            }),
+            serde_json::json!({ "protocol": "gnmi", "name": "System", "request": {} }),
+            serde_json::json!({ "protocol": "netconf", "name": "Running", "request": {} }),
+        ] {
+            backend.save_management_request(body).await.unwrap();
+        }
+
+        // One host sees its own and the shared ones of its protocol.
+        let own = backend
+            .management_requests(ManagementProtocol::Gnmi, Some("leaf-1".into()))
+            .await
+            .unwrap();
+        assert_eq!(names(&own), ["Counters", "System"]);
+        let all = backend.all_management_requests().await.unwrap();
+        assert_eq!(names(&all), ["Counters", "Neighbors", "System", "Running"]);
+        backend.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn puts_a_request_back_under_the_id_a_restore_gives() {
+        let (_dir, backend) = sandbox().await;
+        let saved = backend
+            .save_management_request(serde_json::json!({
+                "id": "from-a-backup", "protocol": "netconf", "name": "Running",
+                "request": { "operation": "get-config" },
+            }))
+            .await
+            .unwrap();
+        assert_eq!(saved.id, "from-a-backup");
+        assert_eq!(saved.protocol, ManagementProtocol::Netconf);
+        assert_eq!(saved.name, "Running");
+
+        backend
+            .save_management_request(serde_json::json!({
+                "id": "from-a-backup", "protocol": "netconf", "name": "Candidate",
+                "request": { "operation": "get-config", "source": "candidate" },
+            }))
+            .await
+            .unwrap();
+        let all = backend.all_management_requests().await.unwrap();
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].id, "from-a-backup");
+        assert_eq!(all[0].name, "Candidate");
         backend.shutdown().await;
     }
 
