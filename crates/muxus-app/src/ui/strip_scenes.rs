@@ -6,7 +6,9 @@
 //! - `strip-numbers`: the same with the numbers of the tabs always shown.
 //! - `strip-colors`: the same, flagged red, yellow, green and purple; `strip-colors-grouped`
 //!   with the tab groups shown, `strip-colors-pinned` with the first tab pinned,
-//!   `strip-colors-panes` in the row of a pane of its own.
+//!   `strip-colors-panes` in the row of a pane of its own. `strip-colors-in-<theme>` (and
+//!   `strip-colors-panes-in-<theme>`) in one of the window's themes, by its id, with
+//!   `MUXUS_THEME` on the theme's side.
 //! - `strip-full`: more tabs than the row has room for; `strip-full-first` with the first of
 //!   them in front, `strip-full-unread` with the output of the others not seen yet.
 //! - `strip-split`: web-02, and web-01 with its file browser in a pane beside it, the tab
@@ -47,6 +49,11 @@ pub fn prefs(scene: &str, prefs: &mut Prefs) {
     }
     if scene == "strip-numbers" {
         prefs.tab_number_visibility = TabNumberVisibility::Always;
+    }
+    // The id of a theme names one side's theme only: the other side keeps its own.
+    if let Some((_, theme)) = scene.rsplit_once("-in-") {
+        window_prefs::set_light_theme(prefs, theme);
+        window_prefs::set_dark_theme(prefs, theme);
     }
 }
 
