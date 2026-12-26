@@ -370,7 +370,16 @@ pub async fn exec_command(
         env: env.cloned(),
         ..SessionRequest::default()
     };
-    let mut session = open_session(handle, &request).await?;
+    exec_request(handle, &request, timeout).await
+}
+
+/// Runs the command of `request` and collects its output, up to `timeout`.
+pub async fn exec_request(
+    handle: &russh::client::Handle<super::transport::ClientHandler>,
+    request: &SessionRequest,
+    timeout: Duration,
+) -> Result<ExecOutput, ChannelError> {
+    let mut session = open_session(handle, request).await?;
     let mut out = ExecOutput::default();
     let collect = async {
         while let Some(msg) = session.wait().await {

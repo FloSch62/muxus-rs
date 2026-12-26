@@ -358,7 +358,18 @@ impl ManagedConnection {
         command: &str,
         timeout: Duration,
     ) -> Result<super::session::ExecOutput, ChannelError> {
-        super::session::exec_command(&self.transport.handle, command, None, timeout).await
+        // Like ssh(1), a command gets the agent a connection with ForwardAgent forwards.
+        let request = SessionRequest {
+            command: Some(command.to_string()),
+            agent_forward: self.forwards_agent(),
+            ..SessionRequest::default()
+        };
+        super::session::exec_request(&self.transport.handle, &request, timeout).await
+    }
+
+    /// The connection forwards the local agent: its commands and shells ask for it.
+    pub fn forwards_agent(&self) -> bool {
+        self.facts.handshake.agent_forwarding == AgentForwarding::On
     }
 
     /// One SFTP session per connection, shared by every file operation.
@@ -432,7 +443,7 @@ impl ManagedConnection {
         } else {
             terminal_environment(session.env.as_ref(), pty.is_some())
         };
-        let agent_forward = self.facts.handshake.agent_forwarding == AgentForwarding::On;
+        let agent_forward = self.forwards_agent();
         // For the same reason console hosts only get x11-req when they ask for it.
         let x11_request = match &self.x11 {
             Some(x11) if !(self.console_compatibility && session.forward_x11 != Some(true)) => {
