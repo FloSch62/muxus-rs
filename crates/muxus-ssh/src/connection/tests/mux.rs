@@ -369,6 +369,61 @@ async fn honors_the_fresh_transport_escape_hatch_and_retires_the_replaced_transp
 }
 
 #[tokio::test]
+async fn lists_the_saved_host_a_connection_was_dialed_for() {
+    let server = start(spec()).await;
+    let sandbox = Sandbox::new();
+    write(&sandbox, &[host("lab", server.port(), &[])]);
+    let saved = SshProfile {
+        profile_id: Some("host-1".into()),
+        use_config: Some(false),
+        // Another user, so it does not ride the connection of the config's host.
+        ..SshProfile::new(format!("other@127.0.0.1:{}", server.port()))
+    };
+    let mut options = sandbox.options();
+    let stored = saved.clone();
+    options.saved_ssh_profile = Some(Arc::new(move |id: &str| {
+        (id == "host-1").then(|| stored.clone())
+    }));
+    let manager = SshConnectionManager::new(options);
+    let connect = async |profile: SshProfile| {
+        manager
+            .connect(
+                &profile,
+                TestIo::accepting(PASSWORD),
+                ConnectionLeaseOwner::Terminal,
+                ConnectOptions::default(),
+            )
+            .await
+            .unwrap()
+    };
+
+    let from_config = connect(SshProfile::new("lab")).await;
+    let own = connect(saved).await;
+
+    let listed = manager.list();
+    let of = |id: &str| listed.iter().find(|c| c.id == id).unwrap();
+    let config = of(&from_config.connection().id);
+    assert_eq!(
+        (config.profile_id.as_deref(), config.use_config),
+        (None, None)
+    );
+    let own = of(&own.connection().id);
+    assert_eq!(
+        (own.profile_id.as_deref(), own.use_config),
+        (Some("host-1"), Some(false))
+    );
+    let json = serde_json::to_value(own).unwrap();
+    assert_eq!(json["profileId"], "host-1");
+    assert_eq!(json["useConfig"], false);
+    assert!(
+        serde_json::to_value(config)
+            .unwrap()
+            .get("profileId")
+            .is_none()
+    );
+}
+
+#[tokio::test]
 async fn closes_a_transport_after_its_last_lease() {
     let server = start(spec()).await;
     let sandbox = Sandbox::new();

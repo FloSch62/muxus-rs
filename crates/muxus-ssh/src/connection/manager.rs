@@ -997,6 +997,8 @@ impl SshConnectionManager {
                 port: c.port,
                 user: c.user.clone(),
                 metadata_alias: c.metadata_alias.clone(),
+                profile_id: c.profile.profile_id.clone().filter(|id| !id.is_empty()),
+                use_config: (c.profile.use_config == Some(false)).then_some(false),
                 sftp_available: c.sftp_available,
             })
             .collect()
