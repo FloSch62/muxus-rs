@@ -139,6 +139,26 @@ fn passes_a_saved_hosts_settings_on_the_command_line_and_asks_for_gssapi() {
 }
 
 #[test]
+fn passes_a_saved_hosts_algorithm_lists_as_ssh_writes_them() {
+    let profile = SshProfile {
+        kex_algorithms: Some("+diffie-hellman-group14-sha1".into()),
+        macs: Some("^hmac-sha1".into()),
+        ..saved()
+    };
+    assert_eq!(
+        saved_host_options(&profile),
+        s(&[
+            "-o",
+            "KexAlgorithms=+diffie-hellman-group14-sha1",
+            "-o",
+            "MACs=^hmac-sha1",
+            "-o",
+            "GSSAPIAuthentication=yes",
+        ])
+    );
+}
+
+#[test]
 fn does_not_ask_for_gssapi_on_a_password_only_saved_host() {
     let profile = SshProfile {
         password_only: Some(true),
@@ -341,6 +361,48 @@ fn refuses_a_link_that_pins_a_host_key() {
         .start(&profile, true, &SessionTools::default())
         .unwrap_err();
     assert!(err.contains("pins a host key"), "{err}");
+}
+
+#[test]
+fn lists_the_running_sessions_and_what_each_was_dialed_with_oldest_first() {
+    let registry = SystemOpenSshSessions::default();
+    let tools = SessionTools {
+        // Any program will do: nothing is started here.
+        binary: Some(PathBuf::from("/bin/true")),
+        ..SessionTools::default()
+    };
+    let targets = ["one", "two", "three", "four"];
+    let started: Vec<_> = targets
+        .iter()
+        .map(|target| {
+            registry
+                .start(&SshProfile::new(*target), false, &tools)
+                .unwrap()
+        })
+        .collect();
+    let listed = registry.list();
+    assert_eq!(
+        listed.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(),
+        started
+            .iter()
+            .map(|session| session.id.as_str())
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        listed
+            .iter()
+            .map(|(_, profile)| profile.target.as_str())
+            .collect::<Vec<_>>(),
+        targets
+    );
+
+    started[1].destroy();
+    let left: Vec<_> = registry
+        .list()
+        .into_iter()
+        .map(|(_, profile)| profile.target)
+        .collect();
+    assert_eq!(left, ["one", "three", "four"]);
 }
 
 // --- A session through the real ssh program ---------------------------------------------
