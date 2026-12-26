@@ -33,6 +33,28 @@ pub fn is_file_browser_shown(placement: &FileBrowserPlacement) -> bool {
         && placement.sidebar_view == SidebarView::Files
 }
 
+/// `setSidebarView`: showing a view also brings back a hidden sidebar and a closed panel.
+fn show_sidebar_view(placement: &mut FileBrowserPlacement, view: SidebarView) {
+    placement.sidebar_view = view;
+    placement.sidebar_panel_open = true;
+    placement.sidebar_collapsed = false;
+}
+
+/// `showFileBrowser`: bring the browser on screen. It follows the active tab, so the caller
+/// activates the one whose files it wants.
+pub fn show_file_browser(placement: &mut FileBrowserPlacement) {
+    show_sidebar_view(placement, SidebarView::Files);
+}
+
+/// `toggleFileBrowser`: show the browser, or put it away and bring the hosts back.
+pub fn toggle_file_browser(placement: &mut FileBrowserPlacement) {
+    if is_file_browser_shown(placement) {
+        show_sidebar_view(placement, SidebarView::Hosts);
+    } else {
+        show_file_browser(placement);
+    }
+}
+
 /// What the docked browser knows about the active tab.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BrowserTabFacts {
@@ -329,6 +351,72 @@ mod tests {
             sidebar_panel_open: false,
             ..shown
         }));
+    }
+
+    /// The stores as the client's tests start with them: the hosts in front, the sidebar open.
+    fn at_first() -> FileBrowserPlacement {
+        FileBrowserPlacement {
+            sidebar_collapsed: false,
+            focus_mode: false,
+            sidebar_view: SidebarView::Hosts,
+            sidebar_panel_open: true,
+        }
+    }
+
+    #[test]
+    fn opening_the_file_browser_brings_its_panel_to_the_front() {
+        let mut placement = at_first();
+        show_file_browser(&mut placement);
+        assert_eq!(placement.sidebar_view, SidebarView::Files);
+        assert!(placement.sidebar_panel_open);
+    }
+
+    #[test]
+    fn opening_the_file_browser_brings_a_hidden_sidebar_and_a_closed_panel_back_for_it() {
+        let mut placement = FileBrowserPlacement {
+            sidebar_collapsed: true,
+            sidebar_panel_open: false,
+            ..at_first()
+        };
+        show_file_browser(&mut placement);
+        assert!(!placement.sidebar_collapsed);
+        assert_eq!(placement.sidebar_view, SidebarView::Files);
+        assert!(placement.sidebar_panel_open);
+    }
+
+    #[test]
+    fn toggling_the_file_browser_switches_back_to_the_hosts_and_keeps_the_sidebar_open() {
+        let mut placement = at_first();
+        toggle_file_browser(&mut placement);
+        assert_eq!(placement.sidebar_view, SidebarView::Files);
+        toggle_file_browser(&mut placement);
+        assert_eq!(placement.sidebar_view, SidebarView::Hosts);
+        assert!(placement.sidebar_panel_open);
+        assert!(!placement.sidebar_collapsed);
+    }
+
+    #[test]
+    fn toggling_opens_the_browser_when_the_sidebar_is_hidden_on_its_panel() {
+        let mut placement = FileBrowserPlacement {
+            sidebar_collapsed: true,
+            sidebar_view: SidebarView::Files,
+            ..at_first()
+        };
+        toggle_file_browser(&mut placement);
+        assert!(!placement.sidebar_collapsed);
+        assert_eq!(placement.sidebar_view, SidebarView::Files);
+    }
+
+    #[test]
+    fn toggling_opens_the_browser_when_only_the_rail_is_showing() {
+        let mut placement = FileBrowserPlacement {
+            sidebar_view: SidebarView::Files,
+            sidebar_panel_open: false,
+            ..at_first()
+        };
+        toggle_file_browser(&mut placement);
+        assert_eq!(placement.sidebar_view, SidebarView::Files);
+        assert!(placement.sidebar_panel_open);
     }
 
     #[test]

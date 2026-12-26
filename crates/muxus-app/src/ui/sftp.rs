@@ -97,9 +97,16 @@ impl AppShell {
     /// files it wants.
     pub fn show_file_browser(&mut self, tab_id: &str, cx: &mut Context<Self>) {
         self.tabs.activate(tab_id);
-        self.sftp.sidebar_view = SidebarView::Files;
-        if self.prefs.sidebar_collapsed {
-            self.prefs.sidebar_collapsed = false;
+        let mut placement = self.placement();
+        placement::show_file_browser(&mut placement);
+        self.place_file_browser(placement, cx);
+    }
+
+    /// Where the browser is now, written back to what the placement was read from.
+    fn place_file_browser(&mut self, placement: FileBrowserPlacement, cx: &mut Context<Self>) {
+        self.sftp.sidebar_view = placement.sidebar_view;
+        if self.prefs.sidebar_collapsed != placement.sidebar_collapsed {
+            self.prefs.sidebar_collapsed = placement.sidebar_collapsed;
             self.prefs_changed(cx);
         }
         self.tabs_changed(cx);
@@ -107,12 +114,12 @@ impl AppShell {
 
     /// `toggleFileBrowser`: show the browser, or put it away and bring the hosts back.
     pub fn toggle_file_browser(&mut self, tab_id: &str, cx: &mut Context<Self>) {
-        if placement::is_file_browser_shown(&self.placement()) {
-            self.sftp.sidebar_view = SidebarView::Hosts;
-            self.tabs_changed(cx);
-        } else {
-            self.show_file_browser(tab_id, cx);
+        let mut placement = self.placement();
+        if !placement::is_file_browser_shown(&placement) {
+            self.tabs.activate(tab_id);
         }
+        placement::toggle_file_browser(&mut placement);
+        self.place_file_browser(placement, cx);
     }
 
     /// Whether the browser is on screen (the top bar's button).
