@@ -11,19 +11,16 @@ use muxus_core::api::{
 };
 use muxus_core::protocol::TerminalProfile;
 use muxus_core::validate::Validate;
-use muxus_ssh::connection::ConnectionLeaseOwner;
 
-use crate::adapters::{ConnectionCommand, diagnostic_hops};
+use crate::adapters::diagnostic_hops;
 use crate::backend::Backend;
 use crate::diagnostics::{
     AgentProbe, DiagnosticProbes, FileAccess, LookupError, PingResult, SystemProbes, TcpProbe,
     diagnose_ssh, diagnose_telnet,
 };
 use crate::error::{ApiError, ApiResult};
-use crate::stats::{
-    HostStatsReading, host_stats_response, read_host_stats_with, read_local_host_stats,
-    read_remote_host_stats,
-};
+use crate::stats::HostStatsDetail;
+use crate::stats::reader::{HostStatsRequest, host_stats_response};
 
 /// The real network, `ping`, agent and disk, with the backend's own environment and home (so a
 /// sandboxed backend never asks the user's real agent).
@@ -142,65 +139,30 @@ impl Backend {
     /// `GET /api/host-stats/local`: the computer local terminals run on.
     pub async fn local_host_stats(&self) -> ApiResult<HostStatsResponse> {
         self.run(|shared| async move {
-            let reading = shared
-                .host_stats
-                .read("local", || async {
-                    Ok(HostStatsReading::Supported(Box::new(
-                        read_local_host_stats().await,
-                    )))
-                })
-                .await
-                .map_err(ApiError::internal)?;
+            let outcome = shared.host_stats.local(HostStatsDetail::default()).await?;
             Ok(host_stats_response(
-                &reading,
+                outcome,
                 chrono::Utc::now().timestamp_millis(),
             ))
         })
         .await
     }
 
-    /// `GET /api/host-stats/ssh/:connId`: the far end of a live SSH connection. Several windows
-    /// polling the same connection share one exec channel. A connection whose server never ran
-    /// a command (a router CLI, a console server) is not asked at all: some of them drop the
-    /// whole connection when another channel asks to exec. A system OpenSSH session reads over
-    /// the login its terminal shares, once the host has shown it runs commands.
+    /// `GET /api/host-stats/ssh/:connId`: the far end of a live SSH connection. Whoever reads
+    /// the same connection at that moment, another window or the host monitor, shares one
+    /// exec channel with it. A connection whose server never ran a command (a router CLI, a
+    /// console server) is not asked at all: some of them drop the whole connection when
+    /// another channel asks to exec. A system OpenSSH session reads over the login its
+    /// terminal shares, once the host has shown it runs commands.
     pub async fn ssh_host_stats(&self, conn_id: &str) -> ApiResult<HostStatsResponse> {
         let conn_id = conn_id.to_string();
         self.run(move |shared| async move {
-            let key = format!("ssh:{conn_id}");
-            let connections = shared.connections.clone();
-            let reading = shared
+            let outcome = shared
                 .host_stats
-                .read(&key, || async move {
-                    if let Some(system) = connections.system_sessions().acquire(&conn_id) {
-                        let session = system.connection().clone();
-                        if !session.runs_commands().await? {
-                            return Ok(HostStatsReading::Unsupported);
-                        }
-                        return read_host_stats_with(|script| {
-                            let session = session.clone();
-                            async move { session.run_script(&script).await }
-                        })
-                        .await;
-                    }
-                    let lease = connections
-                        .acquire(&conn_id, ConnectionLeaseOwner::Stats)
-                        .ok_or_else(|| "\u{0}connection not found".to_string())?;
-                    if !lease.connection().ran_command() {
-                        return Ok(HostStatsReading::Unsupported);
-                    }
-                    let command = ConnectionCommand(lease.connection().clone());
-                    let reading = read_remote_host_stats(&command).await;
-                    drop(lease);
-                    reading
-                })
-                .await
-                .map_err(|message| match message.strip_prefix('\u{0}') {
-                    Some(missing) => ApiError::not_found(missing),
-                    None => ApiError::internal(message),
-                })?;
+                .ssh(&conn_id, HostStatsRequest::default())
+                .await?;
             Ok(host_stats_response(
-                &reading,
+                outcome,
                 chrono::Utc::now().timestamp_millis(),
             ))
         })

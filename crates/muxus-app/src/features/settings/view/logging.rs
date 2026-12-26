@@ -1,8 +1,7 @@
-//! `SessionLoggingSection` of `SettingsDialog.tsx` with
-//! `SessionLoggingPolicyFields.tsx`: the default and local-terminal
-//! policies, log files, and history storage. Unlike the rest of Settings,
-//! these forms save explicitly; unsaved edits mark the section and hold the
-//! window.
+//! `components/SessionLoggingSection.tsx` with `SessionLoggingPolicyFields.tsx`:
+//! terminal history, the default and local-terminal policies, log files, and history
+//! storage. Unlike the rest of Settings, the recording and log file forms save
+//! explicitly; unsaved edits mark the section and hold the window.
 
 use muxus_core::api::{SessionHistorySettings, SessionLogFileSettings};
 use muxus_ui::gpui_kit::base::input::InputState;
@@ -107,14 +106,25 @@ impl SettingsWindow {
         let local = self.policy_group(&theme, PolicyForm::Local, window, cx);
         let files = self.log_file_group(&theme, window, cx);
         let storage = self.storage_group(&theme, window, cx);
+        let restore_scrollback = self.prefs(cx).restore_scrollback;
+        let history = group("Terminal history")
+            .row(self.switch_row(
+                &theme,
+                "settings-restore-scrollback",
+                "Restore terminal history",
+                Some("Recent output is saved locally every few seconds and shown again above the new session after a restore or reconnect."),
+                restore_scrollback,
+                |p, value| p.restore_scrollback = value,
+            ))
+            .render(&theme);
         page(
             &theme,
-            "Session logging",
+            "History & logging",
             Some(secondary_text(
                 &theme,
-                "Record terminal sessions to search and replay them later, or write them to plain-text log files. Off by default. Unlike the rest of Settings, changes here apply once saved, and only to sessions opened afterwards.",
+                "Recent output brought back after a restart, and recorded sessions to search and replay later or write to plain-text log files. Recording is off by default. Unlike the rest of Settings, recording and log file changes apply once saved, and only to sessions opened afterwards.",
             )),
-            vec![default, local, files, storage],
+            vec![history, default, local, files, storage],
         )
         .into_any_element()
     }
@@ -256,7 +266,7 @@ impl SettingsWindow {
                 theme,
                 format!("logging-{key}-enabled"),
                 "Log terminal sessions",
-                "Store timestamped raw activity and a searchable normalized transcript.".into(),
+                "Store timestamped raw activity and a searchable text copy.".into(),
                 (draft.enabled, disabled),
                 form,
                 |d, value| d.enabled = value,
@@ -342,7 +352,7 @@ impl SettingsWindow {
                 .gap(px(12.))
                 .child(
                     field(SharedString::from(format!("{part_key}-field")), &part_input)
-                        .label("Rotate part at", paper)
+                        .label("Start a new part at", paper)
                         .end_text("MiB")
                         .width(190.)
                         .disabled(numbers_disabled)
@@ -681,7 +691,7 @@ impl SettingsWindow {
         group("Storage & retention")
             .description(secondary_text(
                 theme,
-                "The quota counts compressed recordings, the search database and its WAL. Cleanup removes the oldest unpinned finished sessions down to about 85% of the limit.",
+                "The quota counts compressed recordings and the search index. Cleanup removes the oldest unpinned finished sessions down to about 85% of the limit.",
             ))
             .flush()
             .row(usage_row.render())

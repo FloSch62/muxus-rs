@@ -6,10 +6,10 @@
 //! after a rejected logon. This feature draws what it reports and feeds it input:
 //!
 //! - [`view::RemoteDesktopView`]: the picture fitted into the pane (tiled images updated from
-//!   the session's dirty rectangles, [`picture`]), the hover toolbar (Ctrl+Alt+Del, Windows
-//!   key, Reconnect, Disconnect), the connecting and ended screens, auto-reconnect, clipboard
-//!   sync, focus and key grabbing, pointer and wheel input, remote resizes after the pane
-//!   settles;
+//!   the session's dirty rectangles, [`picture`]), the toolbar the pointer brings up anywhere
+//!   along the pane's top edge (Ctrl+Alt+Del, Windows key, Reconnect, Disconnect), the
+//!   connecting and ended screens, auto-reconnect, clipboard sync, focus and key grabbing,
+//!   pointer and wheel input, remote resizes after the pane settles;
 //! - [`keys`]: GPUI keystrokes as the DOM `KeyboardEvent`s the RDP and VNC clients take.
 //!
 //! # Hooking it into the window
@@ -19,7 +19,14 @@
 //!   returned entity as the pane's content and keep it while the tab lives (dropping it closes
 //!   the session).
 //! - Tell it whether its tab is shown with [`view::RemoteDesktopView::set_active`], and pass
-//!   the `autoReconnectRemote` preference with `set_auto_reconnect`.
+//!   the `autoReconnectRemote` preference with `set_auto_reconnect`. A tab that comes to the
+//!   front because the one before it closed by itself (`Arrival::Unattended`) is told with
+//!   `set_active_unattended` instead: it leaves the keyboard with whoever is typing.
+//! - The tab's menu sends Ctrl+Alt+Del (`desktop-handles.ts`): the window finds the view of
+//!   the tab the menu is for, shows a row with [`SEND_CTRL_ALT_DEL`] and
+//!   [`SEND_CTRL_ALT_DEL_ICON`] while `takes_input()` holds, and calls `send_ctrl_alt_del`
+//!   when it is chosen. The views a window holds are the registry: a tab's id says nothing
+//!   outside its window.
 //! - Subscribe to [`view::RemoteDesktopViewEvent`]: tab status (dot, failure and disconnect
 //!   reasons), prompts to show in the shared auth / host-key / certificate dialogs (answer with
 //!   `answer_auth`, `answer_host_key`, `answer_certificate`), and toasts.
@@ -32,8 +39,8 @@ pub mod view;
 use muxus_ui::gpui_kit::{App, KeyBinding, NoAction};
 
 pub use view::{
-    DesktopPrompt, Phase, RemoteDesktopView, RemoteDesktopViewEvent, TabStatus,
-    open_remote_desktop_view,
+    DesktopPrompt, Phase, RemoteDesktopView, RemoteDesktopViewEvent, SEND_CTRL_ALT_DEL,
+    SEND_CTRL_ALT_DEL_ICON, TabStatus, open_remote_desktop_view,
 };
 
 /// The key context a focused desktop puts on the window's key dispatch path.

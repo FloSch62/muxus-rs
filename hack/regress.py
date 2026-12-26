@@ -31,9 +31,12 @@ def add(name, binary, env=(), opts=()):
     SCENES.append((name, binary, list(env), list(opts)))
 
 
-for section in ["appearance", "terminal", "local-shells", "logging", "highlighting", "behavior",
-                "x11", "keyboard", "passwords", "data", "debug", "about"]:
+for section in ["appearance", "tabs", "sidebar", "keyboard", "terminal", "input", "highlighting",
+                "local-shells", "ssh", "rex", "passwords", "logging", "data", "about"]:
     add(f"settings-{section}", "settings", [f"MUXUS_SETTINGS_SECTION={section}"], ["--size", "1000x720"])
+# X11 forwarding is a group of the SSH section: the picture starts at its heading.
+add("settings-x11", "settings", ["MUXUS_SETTINGS_SECTION=ssh", "MUXUS_SETTINGS_SCROLL=338"],
+    ["--size", "1000x720"])
 add("settings-shortcuts", "settings", ["MUXUS_SETTINGS_SECTION=keyboard", "MUXUS_SETTINGS_SHORTCUTS=1"],
     ["--size", "1000x720"])
 for scene in ["general", "route", "forwards", "advanced", "auth", "appearance", "login", "logging",

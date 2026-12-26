@@ -169,7 +169,8 @@ async fn run(
         "conn-1",
         directory,
         payload,
-        cancel,
+        &job(cancel),
+        None,
         &mut |update| progress.push(update.clone()),
         deps,
     )
@@ -457,6 +458,148 @@ async fn sends_small_files_whole_without_reading_them_for_a_fingerprint() {
     assert!(upload_source(&gone).await.is_err());
 }
 
+/// A remote side that takes a moment for each request and counts what is under way.
+#[derive(Default)]
+struct Slow {
+    events: Mutex<Vec<String>>,
+    under_way: Mutex<usize>,
+    most: Mutex<usize>,
+    /// How many uploads were under way when each one ended.
+    beside: Mutex<Vec<(String, usize)>>,
+}
+
+impl UploadDeps for Slow {
+    fn mkdir<'a>(
+        &'a self,
+        _conn_id: &'a str,
+        path: &'a str,
+    ) -> BoxFuture<'a, Result<(), UploadError>> {
+        Box::pin(async move {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+            self.events.lock().unwrap().push(format!("made {path}"));
+            Ok(())
+        })
+    }
+
+    fn upload<'a>(
+        &'a self,
+        _conn_id: &'a str,
+        path: &'a str,
+        _overwrite: bool,
+        _source: Option<&'a UploadSource>,
+        file: &'a DroppedFile,
+        _cancel: &'a CancelSignal,
+        on_step: &'a mut (dyn FnMut(UploadStep) + Send),
+    ) -> BoxFuture<'a, Result<(), UploadError>> {
+        Box::pin(async move {
+            let progress = |loaded| {
+                UploadStep::Progress(ByteProgress {
+                    loaded,
+                    total: Some(file.size),
+                    bytes_per_second: 0.0,
+                })
+            };
+            self.events.lock().unwrap().push(format!("send {path}"));
+            {
+                let mut under_way = self.under_way.lock().unwrap();
+                *under_way += 1;
+                let mut most = self.most.lock().unwrap();
+                *most = (*most).max(*under_way);
+            }
+            on_step(progress(0));
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            let mut under_way = self.under_way.lock().unwrap();
+            self.beside
+                .lock()
+                .unwrap()
+                .push((path.to_string(), *under_way));
+            on_step(progress(file.size));
+            *under_way -= 1;
+            Ok(())
+        })
+    }
+
+    fn confirm(&self, _request: ConfirmRequest) -> BoxFuture<'_, bool> {
+        Box::pin(async { false })
+    }
+}
+
+#[tokio::test]
+async fn sends_small_files_a_few_at_once_creates_their_folders_first_and_large_ones_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let small = |index: usize| {
+        let mut file = dropped(&dir, &format!("{index}.txt"), b"text");
+        file.relative_path = format!("d{}/{index}.txt", index % 3);
+        file
+    };
+    let mut large = dropped(&dir, "image.bin", &vec![0u8; 1024 * 1024]);
+    large.relative_path = "d0/image.bin".into();
+    let files: Vec<DroppedFile> = (0..8)
+        .map(small)
+        .chain([large])
+        .chain((8..12).map(small))
+        .collect();
+    let drop = DropPayload {
+        files,
+        directories: Vec::new(),
+    };
+    let deps = Slow::default();
+
+    let (result, progress) = run("/srv", &drop, &deps, &CancelSignal::new()).await;
+
+    assert_eq!(
+        result.unwrap(),
+        UploadResult {
+            uploaded: 13,
+            directories: 3
+        }
+    );
+    let events = deps.events.lock().unwrap().clone();
+    let mut made = events[..3].to_vec();
+    made.sort();
+    assert_eq!(made, ["made /srv/d0", "made /srv/d1", "made /srv/d2"]);
+    let sent: Vec<String> = drop
+        .files
+        .iter()
+        .map(|file| format!("send /srv/{}", file.relative_path))
+        .collect();
+    assert_eq!(events[3..], sent);
+    assert_eq!(*deps.most.lock().unwrap(), 3);
+    let beside = deps.beside.lock().unwrap();
+    let image = beside.iter().find(|(path, _)| path == "/srv/d0/image.bin");
+    assert_eq!(image.map(|(_, count)| *count), Some(1));
+    let loaded: Vec<u64> = progress.iter().map(|update| update.loaded).collect();
+    assert!(loaded.is_sorted());
+    let indexes: Vec<usize> = progress.iter().map(|update| update.file_index).collect();
+    assert!(indexes.is_sorted());
+    let last = progress.last().unwrap();
+    assert_eq!(last.phase, TransferPhase::Complete);
+    assert_eq!(last.loaded, 1024 * 1024 + 48);
+    assert_eq!(last.total, Some(1024 * 1024 + 48));
+}
+
+#[tokio::test]
+async fn says_where_the_file_exists_when_it_asks_to_replace_it() {
+    let (_dir, drop) = payload(&[("a.txt", "new")], &[]);
+    let harness = Harness::new(&["/srv/a.txt"], &[false]);
+    upload_to_remote(
+        "local",
+        "/srv",
+        &drop,
+        &job(&CancelSignal::new()),
+        Some("this computer"),
+        &mut |_| {},
+        &harness,
+    )
+    .await
+    .unwrap();
+    let asked = harness.asked.lock().unwrap();
+    assert_eq!(
+        asked[0].description,
+        "a.txt already exists on this computer."
+    );
+}
+
 #[tokio::test]
 async fn keeps_file_names_from_climbing_out_of_the_directory() {
     let harness = Harness::new(&[], &[]);
@@ -548,7 +691,8 @@ async fn uploads_a_dropped_folder_over_the_connection() {
         &fx.conn_id,
         "/srv",
         &drop,
-        &CancelSignal::new(),
+        &job(&CancelSignal::new()),
+        None,
         &mut |update| {
             if phases.last() != Some(&update.phase) {
                 phases.push(update.phase);
@@ -586,7 +730,8 @@ async fn a_declined_replacement_keeps_the_remote_file() {
         &fx.conn_id,
         "/srv",
         &drop,
-        &CancelSignal::new(),
+        &job(&CancelSignal::new()),
+        None,
         &mut |_| {},
         &deps(&fx, false),
     )
@@ -609,7 +754,8 @@ async fn cancelling_mid_transfer_removes_the_staged_file() {
         &fx.conn_id,
         "/srv",
         &drop,
-        &cancel,
+        &job(&cancel),
+        None,
         &mut |update| {
             if update.phase == TransferPhase::Transferring {
                 cancel.cancel();

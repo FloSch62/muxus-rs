@@ -9,7 +9,8 @@
 //! the same validation, errors ([`ApiError`]: status, message, code) and side effects. The
 //! `/ws/terminal` socket is [`Backend::open_session`], which hands back a [`SessionHandle`]
 //! speaking the `muxus_core::protocol` terminal messages. Call [`Backend::shutdown`] before the
-//! process exits.
+//! process exits. The `/ws/sr-language` socket of the Nokia SR config files is
+//! [`Backend::open_sr_language_session`] and its [`SrLanguageSessionHandle`] ([`sr_language`]).
 //!
 //! # Threading model
 //!
@@ -48,13 +49,16 @@ pub mod routes;
 pub mod scripts;
 pub mod shared_sessions;
 pub mod source_control;
+pub mod sr_language;
 pub mod stats;
 pub mod terminal;
 pub mod tmux;
 pub mod updater;
 
 pub use backend::{
-    Backend, BackendOptions, EnvLookup, RuntimeChoice, UPDATE_FEED_VAR, process_update_manifest_url,
+    Backend, BackendOptions, EnvLookup, RuntimeChoice, SrLanguageConfigure, UPDATE_FEED_VAR,
+    process_update_manifest_url,
 };
 pub use error::{ApiError, ApiResult};
+pub use routes::sr_language::SrLanguageSessionHandle;
 pub use terminal::{SessionEvent, SessionHandle};

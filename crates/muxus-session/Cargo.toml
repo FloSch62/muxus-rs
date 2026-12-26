@@ -27,6 +27,8 @@ base64 = "0.23"
 chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
 dns-lookup = "4"
 fancy-regex = "0.22"
+# Unpacking the YANG model archives GitHub serves (gzipped tar) for the SR language servers.
+flate2 = "1"
 # Shared futures for the updater's single in-flight check and download.
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 http-body-util = "0.1"

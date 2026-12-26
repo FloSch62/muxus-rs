@@ -5,6 +5,7 @@ pub mod bindings;
 pub mod chords;
 pub mod command_buttons;
 pub mod commands;
+pub mod dispatch;
 pub mod hints;
 pub mod keystroke;
 pub mod run;

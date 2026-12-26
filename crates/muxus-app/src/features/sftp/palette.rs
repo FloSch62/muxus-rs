@@ -7,6 +7,12 @@ use super::icons::{FileIconKind, FileVisual, FolderIconKind};
 pub const LABEL_INK: &str = "#fff";
 /// A symbolic link's icon.
 pub const LINK_COLOR: &str = "#78909c";
+/// The squares behind a picture, so what is transparent reads as transparent: the two
+/// colors in a light window and in a dark one (`ImageViewer` of `FilePreview.tsx`).
+pub const PICTURE_SQUARES_LIGHT: (&str, &str) = ("#ffffff", "#e9ebee");
+pub const PICTURE_SQUARES_DARK: (&str, &str) = ("#2b2f36", "#23262c");
+/// How wide one square is.
+pub const PICTURE_SQUARE: f32 = 8.;
 
 impl FileIconKind {
     /// Badge color, glyph or label (`FILE_VISUALS`).

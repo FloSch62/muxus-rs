@@ -33,6 +33,7 @@ pub struct ManagementHostDraft {
     pub name: String,
     pub group: String,
     pub color: Option<String>,
+    pub icon: Option<String>,
     pub host: String,
     pub port: String,
     pub username: String,
@@ -54,6 +55,7 @@ pub fn blank_management_draft(prefill_target: &str, group: &str) -> ManagementHo
         name: String::new(),
         group: group.to_owned(),
         color: None,
+        icon: None,
         host: target.host,
         port: target.port.unwrap_or_default(),
         username: target.user.unwrap_or_default(),
@@ -109,6 +111,7 @@ pub fn management_draft_from_profile(
         },
         group: saved.metadata.group.clone().unwrap_or_default(),
         color: saved.metadata.color.clone(),
+        icon: saved.metadata.icon.clone(),
         host: host.clone(),
         port: if port == kind.default_port() {
             String::new()
@@ -208,6 +211,7 @@ pub fn management_draft_metadata_patch(draft: &ManagementHostDraft) -> OpenSshMe
     OpenSshMetadataPatch {
         group: group_patch(&draft.group),
         color: optional_patch(&draft.color),
+        icon: optional_patch(&draft.icon),
         ..OpenSshMetadataPatch::default()
     }
 }

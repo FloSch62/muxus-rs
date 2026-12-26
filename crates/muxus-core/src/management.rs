@@ -44,14 +44,6 @@ pub enum GnmiEncoding {
     Bytes,
 }
 
-pub const GNMI_ENCODINGS: [GnmiEncoding; 5] = [
-    GnmiEncoding::JsonIetf,
-    GnmiEncoding::Json,
-    GnmiEncoding::Proto,
-    GnmiEncoding::Ascii,
-    GnmiEncoding::Bytes,
-];
-
 /// The encodings a gNMI Set value may use.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -70,13 +62,6 @@ pub enum GnmiDataType {
     State,
     Operational,
 }
-
-pub const GNMI_DATA_TYPES: [GnmiDataType; 4] = [
-    GnmiDataType::All,
-    GnmiDataType::Config,
-    GnmiDataType::State,
-    GnmiDataType::Operational,
-];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]

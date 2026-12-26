@@ -257,7 +257,8 @@ async fn drop_upload(
         &login.conn_id,
         directory,
         &payload,
-        &CancelSignal::new(),
+        &job(&CancelSignal::new()),
+        None,
         &mut |update| loaded.push(update.loaded),
         &deps(login),
     )
