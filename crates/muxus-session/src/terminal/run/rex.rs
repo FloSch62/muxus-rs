@@ -26,8 +26,8 @@ use crate::terminal::link::TransportLink;
 
 /// The host a kept terminal is on.
 pub(super) enum KeptProfile {
-    Local(LocalProfile),
-    Ssh(SshProfile),
+    Local(Box<LocalProfile>),
+    Ssh(Box<SshProfile>),
 }
 
 /// The Rex terminal a profile asks for, when it asks for one.
@@ -35,13 +35,13 @@ pub(super) fn rex_target(profile: &TerminalProfile) -> Option<(KeptProfile, Kept
     match profile {
         TerminalProfile::Local(local) => match &local.environment {
             Some(EnvironmentTarget::Rex(target)) => {
-                Some((KeptProfile::Local(local.clone()), target.clone()))
+                Some((KeptProfile::Local(Box::new(local.clone())), target.clone()))
             }
             _ => None,
         },
         TerminalProfile::Ssh(ssh) => match &ssh.environment {
             Some(EnvironmentTarget::Rex(target)) => {
-                Some((KeptProfile::Ssh(ssh.clone()), target.clone()))
+                Some((KeptProfile::Ssh(Box::new(ssh.clone())), target.clone()))
             }
             _ => None,
         },
