@@ -9,8 +9,8 @@
 //! [`Backend::set_prefs`], one at a time and always the newest state.
 //!
 //! What `App.tsx` does on every change is done here too: the application
-//! theme follows `themeMode`, and the X11 switches and the debug log level
-//! are sent to the backend.
+//! theme follows `themeMode` and the window theme chosen for each mode, and
+//! the X11 switches and the debug log level are sent to the backend.
 
 use muxus_core::api::X11SettingsUpdate;
 use muxus_session::Backend;
@@ -19,7 +19,7 @@ use muxus_store::prefs::state::ThemeMode;
 use muxus_ui::gpui_kit::{
     App, AppContext, Context, Entity, EventEmitter, Global, WindowAppearance,
 };
-use muxus_ui::theme::{Mode, Theme};
+use muxus_ui::theme::{AppTheme, Mode, Theme, ThemePreferences, theme_for_mode};
 
 /// The preferences changed. Both states are whole snapshots, so a listener
 /// can check just the fields it cares about with [`PrefsChanged::changed`].
@@ -63,6 +63,14 @@ pub fn effective_mode(mode: ThemeMode, appearance: WindowAppearance) -> Mode {
             WindowAppearance::Light | WindowAppearance::VibrantLight => Mode::Light,
         },
     }
+}
+
+/// `themeForMode`: the window theme the preferences remember for the appearance their
+/// mode resolves to.
+pub fn wanted_theme(prefs: &PrefsState, appearance: WindowAppearance) -> &'static AppTheme {
+    let pair =
+        ThemePreferences::from_saved(Some(prefs.light_theme.id()), Some(prefs.dark_theme.id()));
+    theme_for_mode(&pair, effective_mode(prefs.theme_mode, appearance))
 }
 
 impl SettingsPrefs {
@@ -151,12 +159,12 @@ impl SettingsPrefs {
     /// Install the theme the preferences ask for under the OS appearance.
     /// Windows call this again when the OS appearance changes.
     pub fn apply_theme(&self, cx: &mut App) {
-        let mode = effective_mode(self.prefs.theme_mode, cx.window_appearance());
+        let wanted = wanted_theme(&self.prefs, cx.window_appearance());
         if cx
             .try_global::<Theme>()
-            .is_none_or(|theme| theme.mode != mode)
+            .is_none_or(|theme| theme.app.id != wanted.id)
         {
-            Theme::install(mode, cx);
+            Theme::install_theme(wanted, cx);
         }
     }
 
@@ -164,7 +172,17 @@ impl SettingsPrefs {
         let changed = |field: X11Fields| {
             previous.is_none_or(|previous| field(previous) != field(&self.prefs))
         };
-        if previous.is_none_or(|previous| previous.theme_mode != self.prefs.theme_mode) {
+        if previous.is_none_or(|previous| {
+            (
+                previous.theme_mode,
+                previous.light_theme,
+                previous.dark_theme,
+            ) != (
+                self.prefs.theme_mode,
+                self.prefs.light_theme,
+                self.prefs.dark_theme,
+            )
+        }) {
             self.apply_theme(cx);
         }
         let backend = self.backend.clone();
@@ -249,6 +267,43 @@ mod tests {
         assert_eq!(
             effective_mode(ThemeMode::Dark, WindowAppearance::Light),
             Mode::Dark
+        );
+    }
+
+    #[test]
+    fn each_mode_brings_the_window_theme_chosen_for_it() {
+        use muxus_store::prefs::appearance::{DarkTheme, LightTheme};
+        use muxus_ui::theme::ThemeId;
+
+        let mut prefs = PrefsState {
+            theme_mode: ThemeMode::Light,
+            light_theme: LightTheme::Linen,
+            dark_theme: DarkTheme::Nord,
+            ..PrefsState::default()
+        };
+        assert_eq!(
+            wanted_theme(&prefs, WindowAppearance::Dark).id,
+            ThemeId::Linen
+        );
+        prefs.theme_mode = ThemeMode::Dark;
+        assert_eq!(
+            wanted_theme(&prefs, WindowAppearance::Light).id,
+            ThemeId::Nord
+        );
+        // System follows the device between the two.
+        prefs.theme_mode = ThemeMode::Os;
+        assert_eq!(
+            wanted_theme(&prefs, WindowAppearance::Light).id,
+            ThemeId::Linen
+        );
+        assert_eq!(
+            wanted_theme(&prefs, WindowAppearance::VibrantDark).id,
+            ThemeId::Nord
+        );
+        let plain = PrefsState::default();
+        assert_eq!(
+            wanted_theme(&plain, WindowAppearance::Light).id,
+            ThemeId::Light
         );
     }
 

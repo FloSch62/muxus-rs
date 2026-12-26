@@ -49,7 +49,8 @@ enum Entries {
     /// Nothing asked yet.
     None,
     Loading,
-    Ready(Vec<PasswordManagerEntry>),
+    /// The entries, and what had to be left out of the list, such as one vault of several.
+    Ready(Vec<PasswordManagerEntry>, Vec<String>),
     Failed(String),
 }
 
@@ -159,12 +160,20 @@ impl PasswordEntryPicker {
     /// The titles of the entries listed, as the search narrows them.
     pub fn entry_titles(&self, cx: &App) -> Vec<String> {
         match &self.entries {
-            Entries::Ready(entries) => filter_entries(entries, &self.typed(cx))
+            Entries::Ready(entries, _) => filter_entries(entries, &self.typed(cx))
                 .into_iter()
                 .take(MAX_ROWS)
                 .map(|entry| entry.title)
                 .collect(),
             _ => Vec::new(),
+        }
+    }
+
+    /// What the manager left out of the entries listed.
+    pub fn entry_warnings(&self) -> &[String] {
+        match &self.entries {
+            Entries::Ready(_, warnings) => warnings,
+            _ => &[],
         }
     }
 
@@ -191,7 +200,7 @@ impl PasswordEntryPicker {
     /// The search the picker offers for what the entry is for, when it finds something.
     pub fn suggested_search(&self, cx: &App) -> Option<String> {
         match &self.entries {
-            Entries::Ready(entries) => {
+            Entries::Ready(entries, _) => {
                 offered_suggestion(entries, self.suggestion.as_deref(), &self.typed(cx))
             }
             _ => None,
@@ -200,7 +209,7 @@ impl PasswordEntryPicker {
 
     /// Pick the listed entry titled `title`; false when none is.
     pub fn pick_titled(&mut self, title: &str, cx: &mut Context<Self>) -> bool {
-        let Entries::Ready(entries) = &self.entries else {
+        let Entries::Ready(entries, _) = &self.entries else {
             return false;
         };
         let Some(entry) = filter_entries(entries, &self.typed(cx))
@@ -289,7 +298,10 @@ impl PasswordEntryPicker {
                 }
                 this.syncing = false;
                 match result {
-                    Ok(listed) => this.entries = Entries::Ready(listed.entries),
+                    Ok(listed) => {
+                        this.entries =
+                            Entries::Ready(listed.entries, listed.warnings.unwrap_or_default())
+                    }
                     Err(error) => {
                         this.entries = Entries::Failed(if error.message.is_empty() {
                             "The entries could not be read.".to_owned()
@@ -604,7 +616,7 @@ impl Render for PasswordEntryPicker {
                         content = content.child(self.search(source, cx));
                         let query = self.typed(cx);
                         let listed: &[PasswordManagerEntry] = match &self.entries {
-                            Entries::Ready(entries) => entries,
+                            Entries::Ready(entries, _) => entries,
                             _ => &[],
                         };
                         if let Some(suggested) =
@@ -631,6 +643,21 @@ impl Render for PasswordEntryPicker {
                                 ),
                             );
                         }
+                        let warnings = self.entry_warnings();
+                        if !warnings.is_empty() {
+                            // Two vaults can fail with the same words: a line for each.
+                            let lines =
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .children(warnings.iter().map(|warning| {
+                                        div().child(SharedString::from(warning.clone()))
+                                    }));
+                            content =
+                                content.child(div().mt(Theme::spacing(1.5)).child(
+                                    Alert::new(Status::Warning, "").outlined().content(lines),
+                                ));
+                        }
                         match &self.entries {
                             Entries::Failed(error) => {
                                 content =
@@ -653,7 +680,7 @@ impl Render for PasswordEntryPicker {
                                         ))),
                                 );
                             }
-                            Entries::Ready(entries) => {
+                            Entries::Ready(entries, _) => {
                                 let matches = filter_entries(entries, &query);
                                 if matches.is_empty() {
                                     content = content.child(centered(&theme).child(text(

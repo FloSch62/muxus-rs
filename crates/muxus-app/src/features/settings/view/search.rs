@@ -12,7 +12,7 @@
 //! [`kit::Row`]: super::kit::Row
 //! [`kit::Group`]: super::kit::Group
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::time::Duration;
 
 use muxus_ui::gpui_kit::base::input::InputState;
@@ -26,8 +26,8 @@ use muxus_ui::widgets::form_field::FormField;
 use muxus_ui::widgets::{AnchorBounds, Autocomplete, AutocompleteOption, bounds_probe};
 
 use super::super::search::{
-    EntryKind, SETTINGS_SEARCH_INDEX, SettingsFocusTarget, SettingsSearchContext,
-    SettingsSearchEntry, search_settings, settings_title_key,
+    EntryKind, SettingsFocusTarget, SettingsSearchContext, SettingsSearchEntry,
+    all_settings_search_entries, search_entries, settings_title_key,
 };
 use super::super::section::SettingsTarget;
 use super::window::SettingsWindow;
@@ -50,14 +50,29 @@ pub struct SearchState {
     anchor: AnchorBounds,
     /// Frames left to bring the picked setting into view; 0 once it is there.
     scroll_tries: u8,
+    /// The picked setting itself was drawn the last time its section rendered.
+    seen: bool,
+}
+
+impl SearchState {
+    /// After a section rendered: whether the picked setting itself was in it.
+    pub fn rendered(&mut self, seen: bool) {
+        self.seen = seen;
+    }
 }
 
 /// The setting to outline while a section renders.
 struct FocusFrame {
-    label: &'static str,
+    label: String,
     kind: EntryKind,
+    /// The group that stands in for the setting while the setting is not shown.
+    group: Option<&'static str>,
     color: Hsla,
     anchor: AnchorBounds,
+    /// The setting itself rendered in this pass, so far.
+    seen: Cell<bool>,
+    /// It rendered in the pass before.
+    seen_before: bool,
 }
 
 thread_local! {
@@ -67,6 +82,13 @@ thread_local! {
 /// While alive, rows and groups rendered see `state`'s picked setting
 /// (`SettingsFocusContext.Provider`); dropping it restores what was there.
 pub struct FocusScope(Option<FocusFrame>);
+
+impl FocusScope {
+    /// End the scope: whether the picked setting itself rendered in it.
+    pub fn finish(self) -> bool {
+        FRAME.with(|slot| slot.borrow().as_ref().is_some_and(|frame| frame.seen.get()))
+    }
+}
 
 impl Drop for FocusScope {
     fn drop(&mut self) {
@@ -78,10 +100,13 @@ impl Drop for FocusScope {
 /// Outline `state`'s picked setting in what renders until the scope drops.
 pub fn focus_scope(state: &SearchState, color: Hsla) -> FocusScope {
     let frame = state.focus.as_ref().map(|focus| FocusFrame {
-        label: focus.label,
+        label: focus.label.clone(),
         kind: focus.kind,
+        group: focus.group,
         color,
         anchor: state.anchor.clone(),
+        seen: Cell::new(false),
+        seen_before: state.seen,
     });
     FocusScope(FRAME.with(|slot| slot.replace(frame)))
 }
@@ -107,6 +132,7 @@ pub fn row_focus(label: &str) -> Option<AnyElement> {
         let frame = slot
             .as_ref()
             .filter(|frame| frame.kind == EntryKind::Row && frame.label == label)?;
+        frame.seen.set(true);
         Some(
             outline(frame.color, 0.)
                 .child(bounds_probe(&frame.anchor))
@@ -118,13 +144,22 @@ pub fn row_focus(label: &str) -> Option<AnyElement> {
 /// `SettingsGroup`'s focus: for the group titled `title`, a probe recording
 /// where the whole group is (put it in the group) and the outline to put last
 /// in its card (both must be `relative`).
+///
+/// A group also stands in for a setting of its own that is not shown: a
+/// shortcut the filter hides, a row another platform has. The rows of a group
+/// render before the group does, so a row that is there has been seen by now;
+/// a group that is the setting renders after the one standing in for it, and
+/// is known from the pass before.
 pub fn group_focus(title: Option<&str>, radius: f32) -> Option<(AnyElement, AnyElement)> {
     FRAME.with(|slot| {
         let slot = slot.borrow();
-        let frame = slot.as_ref().filter(|frame| {
-            frame.kind == EntryKind::Group
-                && title.is_some_and(|title| frame.label == settings_title_key(title))
-        })?;
+        let key = settings_title_key(title?);
+        let frame = slot.as_ref()?;
+        if frame.kind == EntryKind::Group && frame.label == key {
+            frame.seen.set(true);
+        } else if frame.group != Some(key) || frame.seen.get() || frame.seen_before {
+            return None;
+        }
         Some((
             bounds_probe(&frame.anchor).into_any_element(),
             outline(frame.color, radius).into_any_element(),
@@ -137,6 +172,7 @@ impl SettingsWindow {
     fn search_context(&self) -> SettingsSearchContext {
         SettingsSearchContext {
             desktop: true,
+            mac: crate::keymap::chords::IS_MAC,
             platform: self
                 .data
                 .app_info
@@ -165,7 +201,11 @@ impl SettingsWindow {
         let input = self.search_input(window, cx);
         let theme = *cx.theme();
         let query = self.state.search.query.clone();
-        let results = search_settings(&query, &self.search_context());
+        let results = search_entries(
+            &query,
+            &self.search_context(),
+            all_settings_search_entries(),
+        );
         let options: Vec<AutocompleteOption> = results
             .iter()
             .map(|entry| {
@@ -197,7 +237,7 @@ impl SettingsWindow {
             .no_options_text("No settings match")
             .open_when(!query.trim().is_empty())
             .on_pick(move |option, window, cx| {
-                let Some(entry) = SETTINGS_SEARCH_INDEX
+                let Some(entry) = all_settings_search_entries()
                     .iter()
                     .find(|entry| entry.key() == option.value)
                 else {
@@ -237,17 +277,36 @@ impl SettingsWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.focus_setting(
+            Some((entry.focus_label().to_string(), entry.kind, entry.group)),
+            cx,
+        );
+        self.open(SettingsTarget::section(entry.section), window, cx);
+    }
+
+    /// `setFocusSetting`: the setting to bring into view and outline for a moment, or none.
+    pub fn focus_setting(
+        &mut self,
+        setting: Option<(String, EntryKind, Option<&'static str>)>,
+        cx: &mut Context<Self>,
+    ) {
         let search = &mut self.state.search;
         search.nonce += 1;
         let nonce = search.nonce;
+        search.seen = false;
+        search.anchor = AnchorBounds::default();
+        let Some((label, kind, group)) = setting else {
+            search.focus = None;
+            search.scroll_tries = 0;
+            return;
+        };
         search.focus = Some(SettingsFocusTarget {
-            label: entry.focus_label(),
-            kind: entry.kind,
+            label,
+            kind,
+            group,
             nonce,
         });
-        search.anchor = AnchorBounds::default();
         search.scroll_tries = SCROLL_TRIES;
-        self.show(SettingsTarget::section(entry.section), window, cx);
         cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(FOCUS_HIGHLIGHT_MS))

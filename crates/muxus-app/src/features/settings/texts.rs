@@ -96,6 +96,114 @@ pub fn background_color_description(overridden: bool) -> &'static str {
     }
 }
 
+/// The choices of a refresh select of Sidebar & files (`refreshOptions`): `manual` names
+/// the choice that never refreshes on its own.
+pub fn refresh_options(values: &[u32], manual: &str) -> Vec<(u32, String)> {
+    values
+        .iter()
+        .map(|&seconds| {
+            let text = match seconds {
+                0 => manual.to_string(),
+                seconds if seconds < 60 => format!("Every {seconds} seconds"),
+                60 => "Every minute".to_string(),
+                seconds => format!(
+                    "Every {} minutes",
+                    number_to_string(f64::from(seconds) / 60.)
+                ),
+            };
+            (seconds, text)
+        })
+        .collect()
+}
+
+/// The choices of "Show tab numbers": the key that shows them is the platform's.
+pub fn tab_number_options(is_mac: bool) -> [(&'static str, &'static str); 2] {
+    [
+        (
+            "shortcut",
+            if is_mac {
+                "While \u{2318} is held"
+            } else {
+                "While Alt is held"
+            },
+        ),
+        ("always", "Always"),
+    ]
+}
+
+/// What a terminal theme row says about the scheme its window theme brings
+/// (`terminalThemeDescription`). `original` is the first theme of its mode, Light or Dark.
+pub fn terminal_theme_description(theme: &str, original: bool, scheme: &str) -> String {
+    if original {
+        format!("Uses {scheme} by default.")
+    } else if scheme == theme {
+        format!("Follows the {theme} window theme by default.")
+    } else {
+        format!("{theme} uses {scheme} by default.")
+    }
+}
+
+/// The Theme row's explanation: System keeps one theme for each appearance.
+pub fn theme_description(system: bool) -> &'static str {
+    if system {
+        "Choose one light and one dark theme. System switches between them automatically."
+    } else {
+        "Pick a theme, or use System to follow your device."
+    }
+}
+
+/// The Middle-click row: its explanation and the name of its paste choice. Linux pastes
+/// the primary selection.
+pub fn middle_click_texts(is_linux: bool) -> (&'static str, &'static str) {
+    if is_linux {
+        (
+            "What a middle-click in a terminal does. Linux pastes the text you selected last, not the clipboard.",
+            "Paste the selection",
+        )
+    } else {
+        ("What a middle-click in a terminal does.", "Paste")
+    }
+}
+
+/// What the Passwords page says under its groups: how "Never" keeps the vault key, once
+/// there is a vault, and what is never remembered.
+pub fn vault_caption(configured: bool) -> String {
+    format!(
+        "{}Two-factor codes and private-key passphrases are never remembered.",
+        if configured {
+            "\u{201c}Never\u{201d} stores the vault key in the operating-system credential store; the other policies keep no usable vault key on disk. "
+        } else {
+            ""
+        }
+    )
+}
+
+/// Whether a WSL distribution runs, in a few words (`wslStateLabel`); none when WSL did
+/// not say.
+pub fn wsl_state_label(
+    running: Option<bool>,
+    kept: Option<bool>,
+    sessions: Option<u32>,
+) -> Option<String> {
+    Some(
+        match (running?, kept.unwrap_or(false), sessions.unwrap_or(0)) {
+            (false, _, _) => "Stopped".to_string(),
+            (true, true, _) => "Kept running".to_string(),
+            (true, false, 0) => "Running".to_string(),
+            (true, false, 1) => "Kept running for its session".to_string(),
+            (true, false, sessions) => format!("Kept running for its {sessions} sessions"),
+        },
+    )
+}
+
+/// The choices of the Option key row (macOS).
+pub const MAC_OPTION_OPTIONS: [(&str, &str); 4] = [
+    ("off", "Types characters"),
+    ("left", "Left Option is Meta"),
+    ("right", "Right Option is Meta"),
+    ("both", "Both are Meta"),
+];
+
 /// `SSH_KEEPALIVE_CHOICES` as options. A hand-edited or newer-version value
 /// must stay visible and active instead of rendering the select blank.
 pub fn keepalive_options(current: f64) -> Vec<(f64, String)> {
@@ -330,15 +438,6 @@ pub fn counted_title(title: &str, count: usize) -> String {
     }
 }
 
-/// The Keyboard section's button: `All shortcuts · 2 customized`.
-pub fn all_shortcuts_label(customized: usize) -> String {
-    if customized > 0 {
-        format!("All shortcuts \u{b7} {customized} customized")
-    } else {
-        "All shortcuts".into()
-    }
-}
-
 /// The local-terminal logging override's caption.
 pub fn inherited_logging_caption(inherit: bool, enabled: bool, log_to_file: bool) -> String {
     if inherit {
@@ -500,7 +599,75 @@ mod tests {
         assert_eq!(highlight_profile_option(&profile("SR OS")), "SR OS (0)");
         assert_eq!(counted_title("Secrets", 2), "Secrets \u{b7} 2");
         assert_eq!(counted_title("Secrets", 0), "Secrets");
-        assert_eq!(all_shortcuts_label(1), "All shortcuts \u{b7} 1 customized");
+    }
+
+    #[test]
+    fn regrouped_settings_texts() {
+        assert_eq!(
+            tab_number_options(false),
+            [("shortcut", "While Alt is held"), ("always", "Always")]
+        );
+        assert_eq!(tab_number_options(true)[0].1, "While \u{2318} is held");
+        assert_eq!(
+            refresh_options(&[0, 15, 60, 120], "Only when connecting")
+                .into_iter()
+                .map(|(_, text)| text)
+                .collect::<Vec<_>>(),
+            [
+                "Only when connecting",
+                "Every 15 seconds",
+                "Every minute",
+                "Every 2 minutes"
+            ]
+        );
+        assert_eq!(
+            terminal_theme_description("Light", true, "Light (VS Code)"),
+            "Uses Light (VS Code) by default."
+        );
+        assert_eq!(
+            terminal_theme_description("Nord", false, "Nord"),
+            "Follows the Nord window theme by default."
+        );
+        assert_eq!(
+            terminal_theme_description("Linen", false, "Paper"),
+            "Linen uses Paper by default."
+        );
+        assert!(theme_description(true).starts_with("Choose one light and one dark theme."));
+        assert_eq!(
+            theme_description(false),
+            "Pick a theme, or use System to follow your device."
+        );
+        assert_eq!(
+            vault_caption(false),
+            "Two-factor codes and private-key passphrases are never remembered."
+        );
+        assert!(vault_caption(true).starts_with("\u{201c}Never\u{201d} stores the vault key"));
+        assert!(vault_caption(true).ends_with(
+            "on disk. Two-factor codes and private-key passphrases are never remembered."
+        ));
+        assert_eq!(wsl_state_label(None, Some(true), Some(2)), None);
+        assert_eq!(
+            wsl_state_label(Some(false), Some(true), None).unwrap(),
+            "Stopped"
+        );
+        assert_eq!(
+            wsl_state_label(Some(true), Some(true), Some(3)).unwrap(),
+            "Kept running"
+        );
+        assert_eq!(wsl_state_label(Some(true), None, None).unwrap(), "Running");
+        assert_eq!(
+            wsl_state_label(Some(true), Some(false), Some(1)).unwrap(),
+            "Kept running for its session"
+        );
+        assert_eq!(
+            wsl_state_label(Some(true), None, Some(4)).unwrap(),
+            "Kept running for its 4 sessions"
+        );
+        assert_eq!(middle_click_texts(true).1, "Paste the selection");
+        assert_eq!(
+            middle_click_texts(false),
+            ("What a middle-click in a terminal does.", "Paste")
+        );
     }
 
     #[test]

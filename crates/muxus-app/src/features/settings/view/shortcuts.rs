@@ -1,12 +1,14 @@
-//! `components/ShortcutsDialog.tsx`: every keyboard command with its chords,
-//! searchable, rebindable by recording a new chord, plus the mouse gestures
-//! and file editor keys no keymap entry can express.
+//! `components/ShortcutEditor.tsx` and `components/ShortcutsDialog.tsx`: every
+//! keyboard command with its chords, searchable, rebindable by recording a new chord,
+//! plus the mouse gestures and file editor keys no keymap entry can express.
 //!
-//! Any window can mount the dialog: create it with [`ShortcutsDialog::new`],
-//! render the entity as an overlay, and drop it on [`ShortcutsEvent::Close`].
-//! While it records a chord, [`chord_capture_active`] is true, and the
-//! window's own shortcut dispatcher must stand down (`setChordCaptureActive`)
-//! so the chord being captured cannot fire the command it replaces.
+//! The editor shows in two places. Any window can mount the sheet: create it with
+//! [`ShortcutsDialog::new`], render the entity as an overlay, and drop it on
+//! [`ShortcutsEvent::Close`]. Settings → Keyboard holds the same editor in place
+//! ([`ShortcutsDialog::inline`], drawn by [`ShortcutsDialog::settings_parts`]).
+//! While it records a chord, [`chord_capture_active`] is true, and the window's own
+//! shortcut dispatcher must stand down (`setChordCaptureActive`) so the chord being
+//! captured cannot fire the command it replaces.
 
 use std::collections::HashMap;
 
@@ -23,11 +25,17 @@ use muxus_ui::label::label;
 use muxus_ui::theme::{ActiveTheme, Status, Theme, fonts};
 use muxus_ui::widgets::{Alert, Button, ButtonColor, IconButton, Tooltip};
 
+use muxus_store::prefs::state::TerminalFileLinkActivation;
+
 use super::super::prefs_model::SettingsPrefs;
+use super::super::search::{SHORTCUT_EDITOR_TITLE, SHORTCUT_GESTURES_TITLE};
 use super::appearance::keybinding_overrides;
 use super::fields::field;
-use super::kit::{BODY2, CAPTION, snap};
-use crate::keymap::bindings::{chords_are_default, command_chords, is_command_customized};
+use super::input::link_activation_for_platform;
+use super::kit::{BODY2, CAPTION, group, row, secondary_text, snap};
+use crate::keymap::bindings::{
+    chords_are_default, command_chords, commands_sharing_chords, is_command_customized,
+};
 use crate::keymap::chords::{
     IS_MAC, chord_from_event, chord_signature, chord_to_string, format_chord_string,
     is_bindable_chord, is_modifier_code, parse_chord,
@@ -67,41 +75,92 @@ pub fn set_chord_capture(active: bool, cx: &mut App) {
     cx.set_global(ChordCapture(active));
 }
 
-/// Interactions worth documenting that no keymap entry can express.
-pub fn extras() -> Vec<(&'static str, String)> {
+/// How to change a shortcut, told above the list in the sheet and in Settings.
+pub const SHORTCUTS_DESCRIPTION: &str = "Every shortcut, by what it acts on. Click a shortcut to record another, + adds a second one, and the arrow restores the default.";
+
+/// The click that opens a terminal path (`PATH_CLICK`).
+fn path_click(activation: TerminalFileLinkActivation, is_mac: bool) -> &'static str {
+    match activation {
+        TerminalFileLinkActivation::Alt if is_mac => "\u{2325} Click",
+        TerminalFileLinkActivation::Alt => "Alt+Click",
+        TerminalFileLinkActivation::Ctrl => "Ctrl+Click",
+        TerminalFileLinkActivation::Meta => "\u{2318} Click",
+        TerminalFileLinkActivation::Direct => "Click",
+    }
+}
+
+/// Interactions worth documenting that no keymap entry can express, as the present
+/// settings make them work (`shortcutGestures`).
+pub fn shortcut_gestures(
+    terminal_file_link_activation: TerminalFileLinkActivation,
+    group_tabs: bool,
+) -> Vec<(&'static str, String)> {
+    shortcut_gestures_on(terminal_file_link_activation, group_tabs, IS_MAC)
+}
+
+fn shortcut_gestures_on(
+    terminal_file_link_activation: TerminalFileLinkActivation,
+    group_tabs: bool,
+    is_mac: bool,
+) -> Vec<(&'static str, String)> {
+    let path_click = path_click(
+        link_activation_for_platform(terminal_file_link_activation, is_mac),
+        is_mac,
+    );
     vec![
         (
             "Zoom the terminal with the mouse",
-            format!("{}Scroll wheel", if IS_MAC { "\u{2303} " } else { "Ctrl+" }),
+            format!("{}Scroll wheel", if is_mac { "\u{2303} " } else { "Ctrl+" }),
         ),
         (
             "Open a terminal path in the editor",
-            "Click the underlined path".into(),
+            format!("{path_click} the underlined path"),
         ),
         (
             "Resize a split / reset it to half",
             "Drag the divider \u{b7} double-click".into(),
         ),
-        (
-            "Pane actions (split, zoom, close)",
-            "Right-click the tab strip".into(),
-        ),
+        if group_tabs {
+            (
+                "Pane actions (split, show alone, hide)",
+                "Right-click a tab".into(),
+            )
+        } else {
+            (
+                "Pane actions (split, maximize, close)",
+                "Right-click the tab strip".into(),
+            )
+        },
         (
             "Rename a tab / close a tab",
             "Double-click it \u{b7} middle-click it".into(),
         ),
         (
             "New session to a host with one open",
-            format!(
-                "{}Click \u{b7} middle-click",
-                if IS_MAC { "\u{21e7} " } else { "Shift+" }
-            ),
+            "Middle-click it".into(),
         ),
         (
-            "Search next / previous match",
+            "Find the older / newer match",
             format!("Enter / {}", format_chord_string("Shift+Enter")),
         ),
     ]
+}
+
+/// The rows of a list that cannot be changed which a search finds, by the same words as
+/// the commands: the list's title, a row's label and its keys.
+pub fn matching_static(
+    title: &str,
+    rows: Vec<(&'static str, String)>,
+    query: &str,
+) -> Vec<(&'static str, String)> {
+    let needle = muxus_core::js::js_trim(query).to_lowercase();
+    rows.into_iter()
+        .filter(|(label, keys)| {
+            format!("{title} {label} {keys}")
+                .to_lowercase()
+                .contains(&needle)
+        })
+        .collect()
 }
 
 /// Monaco's own bindings, in the platform's notation.
@@ -213,6 +272,8 @@ pub struct ShortcutsDialog {
     capture_error: Option<String>,
     scroll: ScrollHandle,
     focus: FocusHandle,
+    /// Shown in place in Settings → Keyboard: Esc cancels a recording and nothing else.
+    inline: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -225,8 +286,30 @@ impl Focusable for ShortcutsDialog {
 }
 
 impl ShortcutsDialog {
+    /// The sheet over a window, its search field focused.
     pub fn new(prefs: Entity<SettingsPrefs>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search commands"));
+        let this = Self::create(prefs, "Search commands", false, window, cx);
+        this.search.update(cx, |state, cx| state.focus(window, cx));
+        this
+    }
+
+    /// The editor of Settings → Keyboard, drawn by [`Self::settings_parts`].
+    pub fn inline(
+        prefs: Entity<SettingsPrefs>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::create(prefs, "Filter shortcuts", true, window, cx)
+    }
+
+    fn create(
+        prefs: Entity<SettingsPrefs>,
+        placeholder: &'static str,
+        inline: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
         let subscriptions = vec![
             cx.subscribe_in(&search, window, |this, state, event, _, cx| {
                 if matches!(event, InputEvent::Change) {
@@ -236,7 +319,6 @@ impl ShortcutsDialog {
             }),
             cx.observe(&prefs, |_, _, cx| cx.notify()),
         ];
-        search.update(cx, |state, cx| state.focus(window, cx));
         Self {
             prefs,
             search,
@@ -245,6 +327,7 @@ impl ShortcutsDialog {
             capture_error: None,
             scroll: ScrollHandle::new(),
             focus: cx.focus_handle(),
+            inline,
             _subscriptions: subscriptions,
         }
     }
@@ -323,7 +406,8 @@ impl ShortcutsDialog {
 
     fn on_key_down(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         let Some(recording) = self.recording.clone() else {
-            if event.keystroke.key == "escape" {
+            // The sheet closes on Esc; in Settings the key is the window's.
+            if event.keystroke.key == "escape" && !self.inline {
                 cx.stop_propagation();
                 self.close(cx);
             }
@@ -382,15 +466,80 @@ impl ShortcutsDialog {
         self.stop_recording(cx);
     }
 
-    fn command_row(
+    /// What one render of the editor shows: the commands the query finds, grouped, and
+    /// which of them share a chord.
+    fn model(&self, cx: &App) -> EditorModel {
+        let prefs = self.prefs.read(cx).prefs();
+        let overrides = keybinding_overrides(prefs);
+        let button_commands = command_button_commands(&prefs.command_buttons);
+        let conflicts = conflicting_ids_with_buttons(&overrides, &prefs.command_buttons);
+        let customized = key_commands()
+            .iter()
+            .any(|command| is_command_customized(command, &overrides));
+        let sections = matching_commands(&self.query, &overrides, &button_commands);
+        let gestures = matching_static(
+            SHORTCUT_GESTURES_TITLE,
+            shortcut_gestures(prefs.terminal_file_link_activation, prefs.group_tabs),
+            &self.query,
+        );
+        let editor_shortcuts =
+            matching_static(SHORTCUT_EDITOR_TITLE, editor_shortcuts(), &self.query);
+        EditorModel {
+            overrides,
+            button_commands,
+            conflicts,
+            customized,
+            sections,
+            gestures,
+            editor_shortcuts,
+        }
+    }
+
+    /// What the editor says above the list: how to record while it records, or that
+    /// commands share a shortcut.
+    fn notice(&self, model: &EditorModel) -> Option<Alert> {
+        if self.recording.is_some() {
+            return Some(
+                Alert::new(
+                    Status::Info,
+                    self.capture_error.clone().unwrap_or_else(|| {
+                        "Press the key combination you want. Esc cancels.".into()
+                    }),
+                )
+                .icon("KeyboardOutlined"),
+            );
+        }
+        (!model.conflicts.is_empty()).then(|| {
+            Alert::new(
+                Status::Warning,
+                "Some commands share a shortcut. Your own choice goes before a default.",
+            )
+        })
+    }
+
+    fn restore_defaults(&self, cx: &mut Context<Self>) -> Button {
+        Button::new("shortcuts-restore", "Restore defaults")
+            .color(ButtonColor::Inherit)
+            .start_icon("ReplayOutlined")
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.prefs.update(cx, |model, cx| {
+                    model.update(cx, |prefs| prefs.keybindings.clear())
+                });
+            }))
+    }
+
+    /// `ChordControls`: the warning of a shared chord, the chords of one command, then
+    /// add and reset, which show while the row (`row_group`) is hovered.
+    fn chord_controls(
         &self,
         theme: &Theme,
         command: &KeyCommand,
-        overrides: &crate::keymap::bindings::KeybindingOverrides,
-        conflicting: bool,
+        model: &EditorModel,
+        row_group: SharedString,
         cx: &mut Context<Self>,
-    ) -> AnyElement {
+    ) -> Vec<AnyElement> {
         let p = theme.palette;
+        let overrides = &model.overrides;
         let chords = command_chords(command, overrides).to_vec();
         // A command button takes one chord, changed by clicking it; unbound is its default.
         let single = command_button_id(&command.id).is_some();
@@ -400,7 +549,23 @@ impl ShortcutsDialog {
             .as_ref()
             .filter(|recording| recording.command_id == command.id)
             .cloned();
-        let group_name: SharedString = format!("shortcut-row-{}", command.id).into();
+        let mut parts = Vec::new();
+        if model.conflicts.contains(&command.id) {
+            let shared: Vec<String> =
+                commands_sharing_chords(command, overrides, &model.button_commands)
+                    .iter()
+                    .map(|other| other.title.clone())
+                    .collect();
+            if !shared.is_empty() {
+                parts.push(
+                    div()
+                        .id(SharedString::from(format!("conflict-{}", command.id)))
+                        .tooltip(Tooltip::text(format!("Also used by {}", shared.join(", "))))
+                        .child(icon("WarningAmberOutlined", 16., p.warning.main))
+                        .into_any_element(),
+                );
+            }
+        }
         let mut chips = div().flex().flex_wrap().items_center().gap(px(4.));
         for (index, chord) in chords.iter().enumerate() {
             let pressing = recording.as_ref().is_some_and(|r| r.index == Some(index));
@@ -416,7 +581,7 @@ impl ShortcutsDialog {
                 SharedString::from(format!("chip-{}-{index}", command.id)),
                 text,
                 pressing,
-                group_name.clone(),
+                row_group.clone(),
                 cx.listener(move |this, _, window, cx| {
                     this.start_recording(&id, Some(index), window, cx)
                 }),
@@ -440,7 +605,7 @@ impl ShortcutsDialog {
         }
         if chords.is_empty() && recording.is_none() {
             chips = chips.child(
-                label("Unbound")
+                label("None")
                     .size(CAPTION)
                     .line_height(snap(CAPTION * 1.66))
                     .color(p.text.disabled),
@@ -466,13 +631,76 @@ impl ShortcutsDialog {
                     ),
             );
         }
+        parts.push(chips.into_any_element());
         let add_id = command.id.clone();
         let reset_id = command.id.clone();
         let actions_visible = recording.is_some();
+        parts.push(
+            div()
+                .flex()
+                .when(!actions_visible, |actions| {
+                    actions.invisible().group_hover(row_group, |s| s.visible())
+                })
+                .child(
+                    IconButton::new(
+                        SharedString::from(format!("add-chord-{}", command.id)),
+                        "Add",
+                    )
+                    .icon_size(16.)
+                    .disabled(single)
+                    .tooltip(if single {
+                        "A command button takes one shortcut"
+                    } else {
+                        "Add a shortcut"
+                    })
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.start_recording(&add_id, None, window, cx)
+                    })),
+                )
+                .child(
+                    IconButton::new(
+                        SharedString::from(format!("reset-chord-{}", command.id)),
+                        "ReplayOutlined",
+                    )
+                    .icon_size(15.)
+                    .disabled(!customized)
+                    .tooltip(if customized {
+                        "Restore the default"
+                    } else {
+                        "Default shortcut"
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let id = reset_id.clone();
+                        if command_button_id(&id).is_some() {
+                            this.set_button_shortcut(&id, None, cx);
+                            return;
+                        }
+                        this.prefs.update(cx, |model, cx| {
+                            model.update(cx, |prefs| {
+                                prefs.keybindings.shift_remove(&id);
+                            })
+                        });
+                    })),
+                )
+                .into_any_element(),
+        );
+        parts
+    }
+
+    /// A command's line in the sheet: compact, under the small label of its category.
+    fn command_row(
+        &self,
+        theme: &Theme,
+        command: &KeyCommand,
+        model: &EditorModel,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let p = theme.palette;
+        let row_group: SharedString = format!("shortcut-row-{}", command.id).into();
         let hover = alpha(p.text.primary, 0.04);
         div()
             .id(SharedString::from(format!("shortcut-{}", command.id)))
-            .group(group_name.clone())
+            .group(row_group.clone())
             .flex()
             .items_center()
             .gap(px(12.))
@@ -489,67 +717,145 @@ impl ShortcutsDialog {
                     .color(p.text.primary)
                     .grow(),
             )
-            .when(conflicting, |row| {
-                row.child(
-                    div()
-                        .id(SharedString::from(format!("conflict-{}", command.id)))
-                        .tooltip(Tooltip::text("Another command uses this chord"))
-                        .child(icon("WarningAmberOutlined", 16., p.warning.main)),
-                )
-            })
-            .child(chips)
-            .child(
-                div()
-                    .flex()
-                    .when(!actions_visible, |actions| {
-                        actions.invisible().group_hover(group_name, |s| s.visible())
-                    })
-                    .child(
-                        IconButton::new(
-                            SharedString::from(format!("add-chord-{}", command.id)),
-                            "Add",
-                        )
-                        .icon_size(16.)
-                        .disabled(single)
-                        .tooltip(if single {
-                            "A command button takes one chord"
-                        } else {
-                            "Add a chord"
-                        })
-                        .on_click(cx.listener(
-                            move |this, _, window, cx| {
-                                this.start_recording(&add_id, None, window, cx)
-                            },
-                        )),
-                    )
-                    .child(
-                        IconButton::new(
-                            SharedString::from(format!("reset-chord-{}", command.id)),
-                            "ReplayOutlined",
-                        )
-                        .icon_size(15.)
-                        .disabled(!customized)
-                        .tooltip(if customized {
-                            "Restore the default"
-                        } else {
-                            "Default chord"
-                        })
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            let id = reset_id.clone();
-                            if command_button_id(&id).is_some() {
-                                this.set_button_shortcut(&id, None, cx);
-                                return;
-                            }
-                            this.prefs.update(cx, |model, cx| {
-                                model.update(cx, |prefs| {
-                                    prefs.keybindings.shift_remove(&id);
-                                })
-                            });
-                        })),
-                    ),
-            )
+            .children(self.chord_controls(theme, command, model, row_group, cx))
             .into_any_element()
     }
+
+    /// `ShortcutSettings`, the editor of Settings → Keyboard: the filter and Restore
+    /// defaults, the notice, then every command as a setting row in groups by category.
+    /// The parts go into the page one under the other.
+    pub fn settings_parts(
+        &mut self,
+        theme: &Theme,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let p = theme.palette;
+        let model = self.model(cx);
+        let mut parts = Vec::new();
+        parts.push(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(12.))
+                .child(
+                    div()
+                        .flex_grow(1.)
+                        .flex_shrink(1.)
+                        .flex_basis(px(240.))
+                        .max_w(px(320.))
+                        .child(
+                            field("shortcut-filter", &self.search)
+                                .start_icon("Search", 17.)
+                                .render(theme, window, cx),
+                        ),
+                )
+                .child(div().flex_1())
+                .child(self.restore_defaults(cx).disabled(!model.customized))
+                .into_any_element(),
+        );
+        if let Some(notice) = self.notice(&model) {
+            // While recording, the groups move up to the notice.
+            let recording = self.recording.is_some();
+            parts.push(
+                div()
+                    .when(recording, |notice| notice.mb(px(-8.)))
+                    .child(notice)
+                    .into_any_element(),
+            );
+        }
+        let mut groups = div().flex().flex_col().gap(px(24.));
+        for (category, commands) in &model.sections {
+            let mut section = group(category.label());
+            for command in commands {
+                let row_group: SharedString = format!("shortcut-row-{}", command.id).into();
+                let mut setting = row(theme, command.title.clone())
+                    .dense()
+                    .hover_group(row_group.clone());
+                for part in self.chord_controls(theme, command, &model, row_group, cx) {
+                    setting = setting.control(part);
+                }
+                section = section.row(setting.render());
+            }
+            groups = groups.child(section.render(theme));
+        }
+        if model.match_count() == 0 {
+            groups = groups.child(no_match(theme, &self.query, 16.));
+        }
+        for (title, rows) in [
+            (SHORTCUT_GESTURES_TITLE, &model.gestures),
+            (SHORTCUT_EDITOR_TITLE, &model.editor_shortcuts),
+        ] {
+            if rows.is_empty() {
+                continue;
+            }
+            let mut section = group(title);
+            for (text, keys) in rows {
+                section = section.row(
+                    row(theme, *text)
+                        .dense()
+                        .control(super::kit::chord_text(keys.clone(), p.text.secondary))
+                        .render(),
+                );
+            }
+            groups = groups.child(section.render(theme));
+        }
+        // Keys go to the list while a chord is recorded.
+        parts.push(
+            div()
+                .id("shortcut-settings")
+                .track_focus(&self.focus)
+                .on_key_down(cx.listener(Self::on_key_down))
+                .child(groups)
+                .into_any_element(),
+        );
+        parts
+    }
+}
+
+/// What one render of the editor shows.
+struct EditorModel {
+    overrides: crate::keymap::bindings::KeybindingOverrides,
+    /// Command buttons with a shortcut, as commands.
+    button_commands: Vec<KeyCommand>,
+    /// The commands that share a chord with another.
+    conflicts: std::collections::HashSet<String>,
+    /// Some command has chords of the user's own.
+    customized: bool,
+    sections: Vec<(crate::keymap::commands::CommandCategory, Vec<KeyCommand>)>,
+    gestures: Vec<(&'static str, String)>,
+    editor_shortcuts: Vec<(&'static str, String)>,
+}
+
+impl EditorModel {
+    /// Everything the query finds: commands and the rows that cannot be changed.
+    fn match_count(&self) -> usize {
+        self.sections
+            .iter()
+            .map(|(_, commands)| commands.len())
+            .sum::<usize>()
+            + self.gestures.len()
+            + self.editor_shortcuts.len()
+    }
+}
+
+/// The line that says a search found nothing, `padding` above and below it.
+fn no_match(theme: &Theme, query: &str, padding: f32) -> AnyElement {
+    div()
+        .py(px(padding))
+        .flex()
+        .justify_center()
+        .child(
+            label(format!(
+                "No shortcut matches \u{201c}{}\u{201d}.",
+                muxus_core::js::js_trim(query)
+            ))
+            .size(BODY2)
+            .line_height(snap(BODY2 * 1.43))
+            .color(theme.palette.text.secondary),
+        )
+        .into_any_element()
 }
 
 /// An outlined small `Chip` in the chord tier, with a delete icon that shows
@@ -626,28 +932,14 @@ impl Render for ShortcutsDialog {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = *cx.theme();
         let p = theme.palette;
-        let overrides = self.overrides(cx);
-        let buttons = self.prefs.read(cx).prefs().command_buttons.clone();
-        let button_commands = command_button_commands(&buttons);
-        let conflicts = conflicting_ids_with_buttons(&overrides, &buttons);
-        let customized = key_commands()
-            .iter()
-            .any(|command| is_command_customized(command, &overrides));
-        let groups = matching_commands(&self.query, &overrides, &button_commands);
-        let mut content = div().flex().flex_col();
-        if self.recording.is_some() {
-            content =
-                content.child(div().mb(px(12.)).child(Alert::new(
-                    Status::Info,
-                    self.capture_error.clone().unwrap_or_else(|| {
-                        "Press the key combination you want. Esc cancels.".into()
-                    }),
-                )));
-        } else if !conflicts.is_empty() {
-            content = content.child(div().mb(px(12.)).child(Alert::new(
-                Status::Warning,
-                "Some commands share a chord. The first one that applies wins.",
-            )));
+        let model = self.model(cx);
+        let mut content = div().flex().flex_col().child(
+            div()
+                .mb(px(16.))
+                .child(secondary_text(&theme, SHORTCUTS_DESCRIPTION)),
+        );
+        if let Some(notice) = self.notice(&model) {
+            content = content.child(div().mb(px(12.)).child(notice));
         }
         let overline = |text: &str| {
             label(text.to_uppercase())
@@ -656,41 +948,27 @@ impl Render for ShortcutsDialog {
                 .tracking(0.8)
                 .color(p.text.secondary)
         };
-        let any_match = !groups.is_empty();
-        for (category, commands) in groups {
+        for (category, commands) in &model.sections {
             let mut section = div()
                 .flex()
                 .flex_col()
                 .mb(px(20.))
                 .child(overline(category.label()));
             for command in commands {
-                section = section.child(self.command_row(
-                    &theme,
-                    &command,
-                    &overrides,
-                    conflicts.contains(&command.id),
-                    cx,
-                ));
+                section = section.child(self.command_row(&theme, command, &model, cx));
             }
             content = content.child(section);
         }
-        if !any_match {
-            content = content.child(
-                div().py(px(24.)).flex().justify_center().child(
-                    label(format!(
-                        "No command matches \u{201c}{}\u{201d}.",
-                        muxus_core::js::js_trim(&self.query)
-                    ))
-                    .size(BODY2)
-                    .line_height(snap(BODY2 * 1.43))
-                    .color(p.text.secondary),
-                ),
-            );
+        if model.match_count() == 0 {
+            content = content.child(no_match(&theme, &self.query, 24.));
         }
         for (title, rows) in [
-            ("Mouse and other gestures", extras()),
-            ("File editor", editor_shortcuts()),
+            (SHORTCUT_GESTURES_TITLE, &model.gestures),
+            (SHORTCUT_EDITOR_TITLE, &model.editor_shortcuts),
         ] {
+            if rows.is_empty() {
+                continue;
+            }
             let mut section = div().flex().flex_col().mb(px(16.)).child(overline(title));
             for (text, keys) in rows {
                 section = section.child(
@@ -700,13 +978,13 @@ impl Render for ShortcutsDialog {
                         .gap(px(16.))
                         .h(px(27.5))
                         .child(
-                            label(text)
+                            label(*text)
                                 .size(BODY2)
                                 .line_height(snap(BODY2 * 1.43))
                                 .color(p.text.primary)
                                 .grow(),
                         )
-                        .child(super::kit::chord_text(keys, p.text.secondary)),
+                        .child(super::kit::chord_text(keys.clone(), p.text.secondary)),
                 );
             }
             content = content.child(section);
@@ -722,7 +1000,7 @@ impl Render for ShortcutsDialog {
             .pt(px(16.))
             .pb(px(8.))
             .child(icon("KeyboardOutlined", 22.2857, p.primary.main))
-            .child(super::kit::dialog_title(&theme, "Keyboard"))
+            .child(super::kit::dialog_title(&theme, "Keyboard shortcuts"))
             .child(div().flex_1())
             .child(
                 field("shortcuts-search", &self.search)
@@ -746,17 +1024,7 @@ impl Render for ShortcutsDialog {
             .flex()
             .items_center()
             .p(px(8.))
-            .child(
-                Button::new("shortcuts-restore", "Restore defaults")
-                    .color(ButtonColor::Inherit)
-                    .start_icon("ReplayOutlined")
-                    .disabled(!customized)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.prefs.update(cx, |model, cx| {
-                            model.update(cx, |prefs| prefs.keybindings.clear())
-                        });
-                    })),
-            )
+            .child(self.restore_defaults(cx).disabled(!model.customized))
             .child(div().flex_1())
             .child(
                 Button::new("shortcuts-done", "Done")
@@ -829,7 +1097,85 @@ mod tests {
         );
         assert!(!panes.is_empty());
         assert!(matching_commands("no such command at all", &none, &[]).is_empty());
-        assert_eq!(extras().len(), 7);
         assert_eq!(editor_shortcuts().len(), 5);
+    }
+
+    #[test]
+    fn gestures_follow_the_settings_that_make_them_work() {
+        use TerminalFileLinkActivation::*;
+        let keys = |activation, group_tabs, is_mac| -> Vec<String> {
+            shortcut_gestures_on(activation, group_tabs, is_mac)
+                .into_iter()
+                .map(|(label, keys)| format!("{label}: {keys}"))
+                .collect()
+        };
+        assert_eq!(
+            keys(Ctrl, true, false),
+            [
+                "Zoom the terminal with the mouse: Ctrl+Scroll wheel",
+                "Open a terminal path in the editor: Ctrl+Click the underlined path",
+                "Resize a split / reset it to half: Drag the divider \u{b7} double-click",
+                "Pane actions (split, show alone, hide): Right-click a tab",
+                "Rename a tab / close a tab: Double-click it \u{b7} middle-click it",
+                "New session to a host with one open: Middle-click it",
+                "Find the older / newer match: Enter / Shift+Enter",
+            ]
+        );
+        // A separate strip in each pane has the pane's menu on the strip.
+        assert_eq!(
+            keys(Direct, false, false)[1..4],
+            [
+                "Open a terminal path in the editor: Click the underlined path",
+                "Resize a split / reset it to half: Drag the divider \u{b7} double-click",
+                "Pane actions (split, maximize, close): Right-click the tab strip",
+            ]
+        );
+        assert_eq!(
+            keys(Alt, true, false)[1],
+            "Open a terminal path in the editor: Alt+Click the underlined path"
+        );
+        // A Mac writes its keys as symbols, and has no Ctrl-click that is not a right-click.
+        let mac = keys(Alt, true, true);
+        assert_eq!(
+            mac[0],
+            "Zoom the terminal with the mouse: \u{2303} Scroll wheel"
+        );
+        assert_eq!(
+            mac[1],
+            "Open a terminal path in the editor: \u{2325} Click the underlined path"
+        );
+        assert_eq!(
+            keys(Meta, true, true)[1],
+            "Open a terminal path in the editor: \u{2318} Click the underlined path"
+        );
+    }
+
+    #[test]
+    fn the_rows_that_cannot_be_changed_are_found_by_the_same_words() {
+        let gestures = || shortcut_gestures_on(TerminalFileLinkActivation::Ctrl, true, false);
+        assert_eq!(
+            matching_static(SHORTCUT_GESTURES_TITLE, gestures(), "").len(),
+            7
+        );
+        // The list's own title finds all of its rows.
+        assert_eq!(
+            matching_static(SHORTCUT_GESTURES_TITLE, gestures(), " Gestures ").len(),
+            7
+        );
+        let found = matching_static(SHORTCUT_GESTURES_TITLE, gestures(), "middle-click");
+        assert_eq!(
+            found.iter().map(|(label, _)| *label).collect::<Vec<_>>(),
+            [
+                "Rename a tab / close a tab",
+                "New session to a host with one open"
+            ]
+        );
+        assert!(
+            matching_static(SHORTCUT_EDITOR_TITLE, editor_shortcuts(), "split pane").is_empty()
+        );
+        assert_eq!(
+            matching_static(SHORTCUT_EDITOR_TITLE, editor_shortcuts(), "format")[0].0,
+            "Format document"
+        );
     }
 }

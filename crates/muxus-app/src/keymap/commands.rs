@@ -8,8 +8,15 @@
 use std::collections::HashMap;
 use std::sync::LazyLock;
 
+use muxus_term::special_keys::{SPECIAL_KEYS, SpecialKey, special_key};
+
 use super::chords::IS_MAC;
 use crate::state::workspace_layout::PaneDirection;
+
+/// True where the windowing system lets a program keep its window on top (CAN_STAY_ON_TOP).
+/// GPUI has no call that changes the level of an open window, so the command is left out, as
+/// the client leaves it out on Wayland and in a browser.
+pub const CAN_STAY_ON_TOP: bool = false;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CommandCategory {
@@ -59,9 +66,28 @@ pub struct KeyCommand {
     pub types_into_session: bool,
 }
 
+impl KeyCommand {
+    /// One literal control character, shared with the terminal's special key menu
+    /// (specialKey): such a command runs once per key press.
+    pub fn special_key(&self) -> Option<&'static SpecialKey> {
+        special_key(&self.id)
+    }
+}
+
 /// Chords only offered where Command is the modifier: Ctrl belongs to the shell.
 fn mac_only(is_mac: bool, chord: String) -> Vec<String> {
     if is_mac { vec![chord] } else { Vec::new() }
+}
+
+/// Chords on Alt alone over a character key. On macOS that is Option, which
+/// types with it: # is Option+3 on a British keyboard, { } | are Option+8, 9
+/// and 7 on a German one. A default there would take the character away.
+fn except_mac(is_mac: bool, chord: &str) -> Vec<String> {
+    if is_mac {
+        Vec::new()
+    } else {
+        vec![chord.to_owned()]
+    }
 }
 
 fn arrow(direction: PaneDirection) -> &'static str {
@@ -101,10 +127,10 @@ fn hidden(mut command: KeyCommand) -> KeyCommand {
     command
 }
 
-fn split_command(direction: PaneDirection, extra_chords: &[&str]) -> KeyCommand {
+fn split_command(direction: PaneDirection, extra_chords: Vec<String>) -> KeyCommand {
     let name = direction.as_str();
     let mut chords = vec![format!("Mod+Shift+{}", arrow(direction))];
-    chords.extend(strings(extra_chords));
+    chords.extend(extra_chords);
     KeyCommand {
         id: format!("pane.split.{name}"),
         title: format!("Split pane {name}"),
@@ -156,7 +182,8 @@ fn select_tab_command(position: usize, id: Option<&str>, is_mac: bool) -> KeyCom
     let id = id.map_or_else(|| position.to_string(), str::to_owned);
     // Ctrl+2…Ctrl+8 are control characters (Ctrl+3 is Escape); leave them
     // to the terminal and take the Alt row that every terminal app uses.
-    let mut chords = vec![format!("Alt+Digit{position}")];
+    // macOS has Command free for the row, and Option types characters there.
+    let mut chords = except_mac(is_mac, &format!("Alt+Digit{position}"));
     chords.extend(mac_only(is_mac, format!("Mod+Digit{position}")));
     KeyCommand {
         id: format!("tab.select.{id}"),
@@ -183,17 +210,57 @@ fn line_jump(id: &str, title: &str, chord: &str, keywords: &[&str], is_mac: bool
     command
 }
 
-/// The catalog as one platform sees it: `Mod` and the macOS-only chords follow `is_mac`.
+/// ALWAYS_ON_TOP_COMMAND: only in the catalog where the window can stay on top.
+fn always_on_top_command() -> KeyCommand {
+    command(
+        "app.always-on-top",
+        "Toggle always on top",
+        CommandCategory::App,
+        &[],
+        &[
+            "window",
+            "pin",
+            "float",
+            "topmost",
+            "above",
+            "in front",
+            "foreground",
+        ],
+    )
+}
+
+/// A command that sends one of the terminal's special keys.
+fn special_key_command(key: &SpecialKey) -> KeyCommand {
+    let mut keywords = vec!["send special key".to_owned(), key.description.to_owned()];
+    keywords.extend(key.keywords.iter().map(|keyword| (*keyword).to_owned()));
+    KeyCommand {
+        id: key.id.into(),
+        title: format!("Send {}", key.label),
+        category: CommandCategory::Terminal,
+        default_chords: Vec::new(),
+        keywords,
+        palette: true,
+        in_editor: false,
+        types_into_session: true,
+    }
+}
+
+/// The catalog as one platform sees it: Mod and the macOS-only chords follow is_mac.
 pub(crate) fn build_commands_for(is_mac: bool) -> Vec<KeyCommand> {
+    build_commands_on(is_mac, CAN_STAY_ON_TOP)
+}
+
+/// The catalog of a platform whose windows can, or cannot, stay on top.
+pub(crate) fn build_commands_on(is_mac: bool, can_stay_on_top: bool) -> Vec<KeyCommand> {
     use CommandCategory::{App, Panes, Tabs, Terminal};
     use PaneDirection::{Down, Left, Right, Up};
 
     let mut commands = vec![
         // Panes
-        split_command(Right, &["Alt+Shift+Equal"]),
-        split_command(Down, &["Alt+Shift+Minus"]),
-        split_command(Left, &[]),
-        split_command(Up, &[]),
+        split_command(Right, except_mac(is_mac, "Alt+Shift+Equal")),
+        split_command(Down, except_mac(is_mac, "Alt+Shift+Minus")),
+        split_command(Left, Vec::new()),
+        split_command(Up, Vec::new()),
         focus_command(Left, is_mac),
         focus_command(Right, is_mac),
         focus_command(Up, is_mac),
@@ -214,10 +281,10 @@ pub(crate) fn build_commands_for(is_mac: bool) -> Vec<KeyCommand> {
         ),
         command(
             "pane.zoom",
-            "Zoom pane / restore layout",
+            "Maximize pane / restore panes",
             Panes,
             &["Mod+Shift+Z"],
-            &["maximize", "fullscreen", "expand", "tmux"],
+            &["zoom", "layout", "fullscreen", "expand", "tmux"],
         ),
         command(
             "pane.grow",
@@ -241,6 +308,50 @@ pub(crate) fn build_commands_for(is_mac: bool) -> Vec<KeyCommand> {
             &["balance", "reset", "equal", "layout"],
         ),
         command(
+            "pane.tile.vertical",
+            "Tile tabs vertically",
+            Panes,
+            &[],
+            &[
+                "arrange",
+                "layout",
+                "side by side",
+                "columns",
+                "left to right",
+                "grid",
+            ],
+        ),
+        command(
+            "pane.tile.horizontal",
+            "Tile tabs horizontally",
+            Panes,
+            &[],
+            &[
+                "arrange",
+                "layout",
+                "stack",
+                "rows",
+                "top to bottom",
+                "grid",
+            ],
+        ),
+        command(
+            "pane.tabs",
+            "Gather tabs into one pane",
+            Panes,
+            &[],
+            &[
+                "arrange",
+                "layout",
+                "gather",
+                "merge",
+                "join",
+                "untile",
+                "single pane",
+                "one pane",
+            ],
+        ),
+        command(
             "pane.close",
             "Close pane",
             Panes,
@@ -254,6 +365,32 @@ pub(crate) fn build_commands_for(is_mac: bool) -> Vec<KeyCommand> {
             Tabs,
             &["Mod+Shift+T"],
             &["open", "session"],
+        ),
+        command(
+            "tab-view.new",
+            "New tab view",
+            Tabs,
+            &[],
+            &[
+                "split tabs",
+                "row of tabs",
+                "side by side",
+                "column",
+                "second strip",
+            ],
+        ),
+        command(
+            "tab-view.split",
+            "Split tab view",
+            Tabs,
+            &[],
+            &[
+                "split tabs",
+                "row of tabs",
+                "side by side",
+                "column",
+                "same host",
+            ],
         ),
         command(
             "tab.duplicate",
@@ -406,6 +543,36 @@ pub(crate) fn build_commands_for(is_mac: bool) -> Vec<KeyCommand> {
             &["erase", "reset"],
         ),
         command(
+            "terminal.save-output",
+            "Save terminal output as text…",
+            Terminal,
+            &[],
+            &[
+                "export",
+                "file",
+                "scrollback",
+                "buffer",
+                "download",
+                "txt",
+                "log",
+            ],
+        ),
+        command(
+            "terminal.save-output-html",
+            "Save terminal output as HTML…",
+            Terminal,
+            &[],
+            &[
+                "export",
+                "file",
+                "scrollback",
+                "buffer",
+                "download",
+                "colors",
+                "colours",
+            ],
+        ),
+        command(
             "terminal.multi-exec",
             "Toggle multi-execution",
             Terminal,
@@ -433,9 +600,19 @@ pub(crate) fn build_commands_for(is_mac: bool) -> Vec<KeyCommand> {
             Terminal,
             &[],
             &[
-                "break", "serial", "telnet", "ssh", "console", "rommon", "sysrq", "openboot",
+                "send special key",
+                "break",
+                "serial",
+                "telnet",
+                "console",
+                "rommon",
+                "sysrq",
+                "openboot",
             ],
         ),
+    ]);
+    commands.extend(SPECIAL_KEYS.iter().map(special_key_command));
+    commands.extend([
         command(
             "terminal.send-text-file",
             "Send text file…",
@@ -489,11 +666,12 @@ pub(crate) fn build_commands_for(is_mac: bool) -> Vec<KeyCommand> {
             &["Mod+K"],
             &[],
         )),
+        // Ctrl+B is tmux's prefix and moves back a character in every shell.
         command(
             "app.sidebar",
-            "Toggle hosts sidebar",
+            "Toggle sidebar",
             App,
-            &["Mod+B"],
+            &[if is_mac { "Mod+B" } else { "Ctrl+Alt+B" }],
             &["hosts", "sessions", "sidebar", "hide", "show"],
         ),
         command(
@@ -513,19 +691,59 @@ pub(crate) fn build_commands_for(is_mac: bool) -> Vec<KeyCommand> {
             ],
         ),
         command(
+            "app.hosts-tab",
+            "Open hosts tab",
+            App,
+            &[],
+            &[
+                "hosts",
+                "sessions",
+                "inventory",
+                "cards",
+                "table",
+                "all hosts",
+                "arrange",
+                "folders",
+            ],
+        ),
+        command(
+            "app.host-monitor",
+            "Open host monitor",
+            App,
+            &[],
+            &[
+                "monitor",
+                "statistics",
+                "cpu",
+                "memory",
+                "disk",
+                "network",
+                "latency",
+                "load",
+                "gpu",
+                "hosts",
+                "fleet",
+            ],
+        ),
+        command(
             "app.focus-mode",
             "Toggle focus mode",
             App,
             &["Mod+Shift+B"],
             &["distraction free", "zen", "fullscreen", "hide chrome"],
         ),
+    ]);
+    if can_stay_on_top {
+        commands.push(always_on_top_command());
+    }
+    commands.extend([
         command(
             "app.scripts",
             "Run a script on hosts…",
             App,
             &[],
             &[
-                "script",
+                "scripts",
                 "batch",
                 "bulk",
                 "run",
@@ -581,14 +799,27 @@ mod tests {
 
     #[test]
     fn catalog_matches_the_typescript_table() {
-        assert_eq!(KEY_COMMANDS.len(), 60);
-        let first = &KEY_COMMANDS[0];
+        let commands = build_commands_for(false);
+        assert_eq!(commands.len(), 75);
+        let first = &commands[0];
         assert_eq!(first.id, "pane.split.right");
         assert_eq!(first.title, "Split pane right");
         assert_eq!(
             first.default_chords,
             vec!["Mod+Shift+ArrowRight", "Alt+Shift+Equal"]
         );
+        let ids: Vec<&str> = commands.iter().map(|command| command.id.as_str()).collect();
+        let after = |id: &str| ids[ids.iter().position(|other| *other == id).unwrap() + 1];
+        assert_eq!(after("pane.equalize"), "pane.tile.vertical");
+        assert_eq!(after("pane.tabs"), "pane.close");
+        assert_eq!(after("tab.new"), "tab-view.new");
+        assert_eq!(after("tab-view.split"), "tab.duplicate");
+        assert_eq!(after("terminal.clear"), "terminal.save-output");
+        assert_eq!(after("terminal.send-break"), "terminal.send-ctrl-c");
+        assert_eq!(after("terminal.send-escape"), "terminal.send-text-file");
+        assert_eq!(after("app.status-bar"), "app.hosts-tab");
+        assert_eq!(after("app.host-monitor"), "app.focus-mode");
+        assert_eq!(after("app.focus-mode"), "app.scripts");
         let last = key_command("tab.select.last").unwrap();
         assert_eq!(last.title, "Go to tab 9");
         assert!(!last.palette);
@@ -596,5 +827,59 @@ mod tests {
             key_command("app.shortcuts").unwrap().category.label(),
             "Application"
         );
+    }
+
+    #[test]
+    fn special_keys_are_commands_that_type_into_the_session() {
+        let commands = build_commands_for(false);
+        let interrupt = commands
+            .iter()
+            .find(|command| command.id == "terminal.send-ctrl-c")
+            .unwrap();
+        assert_eq!(interrupt.title, "Send Ctrl+C");
+        assert_eq!(
+            interrupt.keywords,
+            ["send special key", "Interrupt", "^C", "cancel", "SIGINT"]
+        );
+        assert!(interrupt.types_into_session);
+        assert!(interrupt.default_chords.is_empty());
+        assert!(interrupt.special_key().is_some());
+        let send_break = commands
+            .iter()
+            .find(|command| command.id == "terminal.send-break")
+            .unwrap();
+        assert!(send_break.special_key().is_none());
+        assert_eq!(send_break.keywords[0], "send special key");
+    }
+
+    /// tests/unit/client/always-on-top.test.ts: the command half.
+    #[test]
+    fn always_on_top_is_left_out_where_the_window_cannot_stay_on_top() {
+        let without = build_commands_on(false, false);
+        assert!(
+            !without
+                .iter()
+                .any(|command| command.id == "app.always-on-top")
+        );
+        let with = build_commands_on(false, true);
+        let position = with
+            .iter()
+            .position(|command| command.id == "app.always-on-top")
+            .unwrap();
+        assert_eq!(with[position].title, "Toggle always on top");
+        assert_eq!(with[position].category.label(), "Application");
+        assert!(with[position].default_chords.is_empty());
+        assert_eq!(with[position - 1].id, "app.focus-mode");
+        assert_eq!(with[position + 1].id, "app.scripts");
+    }
+
+    #[test]
+    fn tab_arrangement_is_unbound_and_listed_in_the_launcher() {
+        for id in ["pane.tile.vertical", "pane.tile.horizontal", "pane.tabs"] {
+            let command = key_command(id).unwrap();
+            assert_eq!(command.category, CommandCategory::Panes, "{id}");
+            assert!(command.default_chords.is_empty(), "{id}");
+            assert!(command.palette, "{id}");
+        }
     }
 }

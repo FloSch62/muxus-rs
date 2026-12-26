@@ -1,5 +1,5 @@
 //! `components/SharedSessionsGroup.tsx`: every session list Muxus follows, in Settings →
-//! Backup & data. The same actions sit on each link's folder in the sidebar; this is the
+//! Backup & import. The same actions sit on each link's folder in the sidebar; this is the
 //! overview.
 
 use muxus_core::api::SharedSessionSource;
@@ -50,7 +50,7 @@ impl SettingsWindow {
     ) -> AnyElement {
         let p = theme.palette;
         let sources = store::listed(cx).to_vec();
-        let mut section = group(texts::counted_title("Shared sessions", sources.len()))
+        let mut section = group(texts::counted_title("Shared hosts", sources.len()))
             .description(secondary_text(theme, GROUP_DESCRIPTION))
             .action(
                 Button::new("shared-sessions-add", "Add link")
