@@ -166,9 +166,10 @@ impl AppShell {
         cx: &mut Context<Self>,
     ) -> Self {
         let sidebar = cx.new(|cx| SessionSidebar::new(catalog.clone(), folders, window, cx));
-        sidebar.update(cx, |sidebar, _| {
+        sidebar.update(cx, |sidebar, cx| {
             sidebar.set_open_gesture(prefs.sidebar_open_gesture);
             sidebar.set_on_right(prefs.sidebar_position == Side::Right);
+            sidebar.set_host_layout(prefs.sidebar_host_view, prefs.sidebar_host_grouping, cx);
         });
         let mut subscriptions = vec![
             cx.subscribe_in(&sidebar, window, Self::on_sidebar_event),
@@ -354,10 +355,16 @@ impl AppShell {
         };
         let gesture = self.prefs.sidebar_open_gesture;
         let on_right = self.prefs.sidebar_position == Side::Right;
+        let layout = (
+            self.prefs.sidebar_host_view,
+            self.prefs.sidebar_host_grouping,
+        );
         self.sidebar.update(cx, |sidebar, cx| {
             sidebar.folders = folders;
             sidebar.set_open_gesture(gesture);
             sidebar.set_on_right(on_right);
+            sidebar.host_view = layout.0;
+            sidebar.host_grouping = layout.1;
             sidebar.rebuild();
             cx.notify();
         });
@@ -438,7 +445,7 @@ impl AppShell {
                 new_session,
                 repeat,
                 anchor,
-            } => self.open_host(host, *new_session || *repeat, *anchor, cx),
+            } => self.open_sidebar_host(host, *new_session, *repeat, *anchor, window, cx),
             SidebarEvent::OpenLocalTerminal => self.open_local(None, cx),
             SidebarEvent::OpenLocalShell(profile) => {
                 muxus_app::features::launcher::sessions::open_local_shell_profile(
@@ -586,6 +593,7 @@ impl Render for AppShell {
         self.sync_prompt_dialog(window, cx);
         self.sync_environments(cx);
         self.sync_program_status();
+        self.feed_sidebar(cx);
         let theme = *cx.theme();
         let p = theme.palette;
         let show_sidebar = self.show_sidebar();
