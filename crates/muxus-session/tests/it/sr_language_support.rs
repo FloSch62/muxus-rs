@@ -531,10 +531,7 @@ impl FakeSrpls {
                 std::process::exit(0);
             }
             input.extend_from_slice(&chunk[..read]);
-            loop {
-                let Some(end) = input.windows(4).position(|window| window == b"\r\n\r\n") else {
-                    break;
-                };
+            while let Some(end) = input.windows(4).position(|window| window == b"\r\n\r\n") {
                 let header = String::from_utf8_lossy(&input[..end]).to_lowercase();
                 let length: usize = header
                     .split("content-length:")

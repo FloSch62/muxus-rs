@@ -549,7 +549,7 @@ async fn keeps_the_program_only_when_its_digest_is_the_pinned_one() {
     })
     .await
     .unwrap();
-    assert_eq!(http.calls(), [asset.url.clone()]);
+    assert_eq!(http.calls(), std::slice::from_ref(&asset.url));
     assert_eq!(std::fs::read(&binary).unwrap(), PROGRAM);
     #[cfg(unix)]
     {
