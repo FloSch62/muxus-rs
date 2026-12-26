@@ -370,6 +370,7 @@ impl SftpService {
                     mode: Some(mode & 0o7777),
                     owner,
                     group,
+                    target: None,
                     download_ticket,
                 }
             })

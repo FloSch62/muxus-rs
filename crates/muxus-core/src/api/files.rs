@@ -27,6 +27,8 @@ pub struct SftpEntry {
     pub mode: Option<u32>,
     pub owner: Option<String>,
     pub group: Option<String>,
+    /// What a symbolic link leads to; absent for anything else, and for a link that leads nowhere.
+    pub target: Option<SftpEntryType>,
     /// Single-file capability for native drag-out downloads, valid while the connection lasts.
     pub download_ticket: Option<String>,
 }

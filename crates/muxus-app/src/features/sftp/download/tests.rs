@@ -486,6 +486,7 @@ fn entry(folder: &str, (name, kind, size): RemoteEntry) -> SftpEntry {
         mode: None,
         owner: None,
         group: None,
+        target: None,
         download_ticket: None,
     }
 }
