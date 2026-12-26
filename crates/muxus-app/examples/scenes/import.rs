@@ -8,7 +8,8 @@
 //!
 //! `MUXUS_SCENE`: `mobaxterm` (default, choosing a source), `securecrt`,
 //! `review` (a MobaXterm file with SSH and RDP sessions in folders and one
-//! unsupported Telnet bookmark). `MUXUS_THEME=dark` for the dark variant.
+//! unsupported Telnet bookmark), `bars` (a SecureCRT export with an SSH, a Telnet and a
+//! local-shell session and three button bars). `MUXUS_THEME=dark` for the dark variant.
 
 use crate::support::scene;
 
@@ -29,6 +30,43 @@ Windows desk=#91#4%desk.lab.example%3389%admin%0
 Old telnet=#98#1%switch.lab.example%23%%%2%%22%%%0
 ";
 
+/// A SecureCRT export with sessions of three kinds and button bars, one of them with a
+/// button that is skipped and one with a note.
+const SECURECRT: &str = r#"<VanDyke>
+  <key name="Sessions">
+    <key name="Edge">
+      <key name="PE1">
+        <dword name="Is Session">1</dword>
+        <string name="Protocol Name">SSH2</string>
+        <string name="Hostname">pe1.example.test</string>
+        <string name="User Button Bar Name">Junos</string>
+      </key>
+      <key name="Looking glass">
+        <dword name="Is Session">1</dword>
+        <string name="Protocol Name">Telnet</string>
+        <string name="Hostname">lg.example.test</string>
+        <string name="User Button Bar Name">Tools</string>
+      </key>
+      <key name="Bash">
+        <dword name="Is Session">1</dword>
+        <string name="Protocol Name">Local Shell</string>
+        <string name="Shell Path">/bin/bash</string>
+        <string name="Shell Arguments">-l</string>
+        <string name="Local Shell Initial Folder">/srv</string>
+      </key>
+    </key>
+  </key>
+  <key name="ButtonBarV5">
+    <array name="Default"><string>SEND,uptime\r,uptime,,,0,1,</string></array>
+    <array name="Junos">
+      <string>SEND,show version\r,version,,,0,1,</string>
+      <string>SEND,ena\pble\r,,,,0,1,</string>
+      <string>MENU_PRINT,,Print,,,0,0,</string>
+    </array>
+    <array name="Tools"><string>SEND,date\r,date,,,0,1,</string></array>
+  </key>
+</VanDyke>"#;
+
 pub fn main() {
     let scratch = tempfile::tempdir().unwrap();
     let (backend, runtime) = scene::demo_backend(scratch.path());
@@ -40,7 +78,7 @@ pub fn main() {
             let backend = backend.clone();
             let which = which.clone();
             scene::open(cx, move |window, cx| {
-                let vendor = if which == "securecrt" {
+                let vendor = if which == "securecrt" || which == "bars" {
                     ImportVendor::SecureCrt
                 } else {
                     ImportVendor::MobaXterm
@@ -49,6 +87,9 @@ pub fn main() {
                     let mut dialog = SessionImportDialog::new(backend, vendor, window, cx);
                     if which == "review" {
                         dialog.review_content(MOBAXTERM, "MobaXterm.ini", window, cx);
+                    }
+                    if which == "bars" {
+                        dialog.review_content(SECURECRT, "SecureCRT.xml", window, cx);
                     }
                     dialog
                 });

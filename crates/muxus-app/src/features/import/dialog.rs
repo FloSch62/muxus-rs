@@ -11,7 +11,8 @@
 use std::rc::Rc;
 
 use muxus_import::review::{
-    ImportVendor, SkippedPage, session_details, session_kind_label, skipped_session_name,
+    ImportVendor, SkippedPage, command_bar_details, command_bar_notes, session_details,
+    session_kind_label, skipped_session_name,
 };
 use muxus_import::{
     ConflictStrategy, ExistingHosts, ImportError, ImportReview, ImportedSession,
@@ -24,7 +25,7 @@ use muxus_ui::gpui_kit::{
     Hsla, InteractiveElement, IntoElement, KeyDownEvent, ParentElement, PathPromptOptions, Render,
     SharedString, StatefulInteractiveElement, Styled, Subscription, Window, div, px, relative,
 };
-use muxus_ui::icon::{MEDIUM, icon};
+use muxus_ui::icon::{MEDIUM, SMALL, icon};
 use muxus_ui::label::{label, paragraph};
 use muxus_ui::text::measure_text;
 use muxus_ui::theme::{ActiveTheme, Status, Theme, fonts, weight};
@@ -44,6 +45,10 @@ use crate::features::launcher::kit::show_toast;
 /// `SourceCard`'s minimum height and a session list's maximum height (`sx`).
 const SOURCE_CARD_MIN_HEIGHT: f32 = 180.;
 const SESSION_LIST_MAX_HEIGHT: f32 = 330.;
+/// The list of button bars scrolls past this height (`maxHeight: 260`).
+const COMMAND_BAR_LIST_MAX_HEIGHT: f32 = 260.;
+/// A bar lists this many of its notes, then how many more there are.
+const COMMAND_BAR_NOTES_SHOWN: usize = 20;
 const SKIPPED_LIST_MAX_HEIGHT: f32 = 180.;
 /// The skipped list's name column (`minmax(180px, 0.7fr) 1fr`).
 const SKIPPED_NAME_MIN_WIDTH: f32 = 180.;
@@ -88,6 +93,7 @@ pub fn kind_icon(session: &ImportedSession) -> &'static str {
         ImportedSessionKind::Serial => "UsbOutlined",
         ImportedSessionKind::Rdp => "DesktopWindowsOutlined",
         ImportedSessionKind::Vnc => "ScreenShareOutlined",
+        ImportedSessionKind::Local => "ComputerOutlined",
         _ => "DnsOutlined",
     }
 }
@@ -776,56 +782,12 @@ impl SessionImportDialog {
                     ),
             );
         }
-        let toggle_all = cx.entity().downgrade();
-        stack = stack.child(
-            div()
-                .flex()
-                .items_center()
-                .gap(Theme::spacing(1.5))
-                .child(
-                    div().flex_1().min_w_0().child(
-                        FormField::input("import-search", &self.search)
-                            .placeholder("Filter sessions")
-                            .start(icon("SearchOutlined", SEARCH_ICON, p.text.secondary)),
-                    ),
-                )
-                .child(
-                    Button::new("import-toggle-all", review.toggle_all_label()).on_click(
-                        move |_, _, cx| {
-                            let _ = toggle_all.update(cx, |this, cx| {
-                                this.update_review(cx, ImportReview::toggle_all)
-                            });
-                        },
-                    ),
-                ),
-        );
-        let filtered: Vec<ImportedSession> =
-            review.filtered_sessions().into_iter().cloned().collect();
-        let mut list = div()
-            .id("import-sessions")
-            .flex()
-            .flex_col()
-            .max_h(px(SESSION_LIST_MAX_HEIGHT))
-            .overflow_y_scroll()
-            .rounded(px(theme.radius))
-            .border_1()
-            .border_color(p.divider)
-            .bg(p.background_paper);
-        for (index, session) in filtered.iter().enumerate() {
-            let row = self.render_session(theme, review, index, session, cx);
-            list = list.child(row);
+        if !review.sessions().is_empty() {
+            stack = stack.children(self.render_sessions(theme, review, cx));
         }
-        if filtered.is_empty() {
-            list = list.child(
-                div().p(Theme::spacing(3.)).flex().justify_center().child(
-                    label("No sessions match that filter.")
-                        .variant(typography.body2)
-                        .color(p.text.secondary)
-                        .no_truncate(),
-                ),
-            );
+        if !review.command_bars().is_empty() {
+            stack = stack.child(self.render_command_bars(theme, review, cx));
         }
-        stack = stack.child(list);
         if review.has_conflicts(&self.existing) {
             let keep = review.conflicts == ConflictStrategy::Keep;
             let keep_label = review.keep_label(&self.existing);
@@ -856,6 +818,204 @@ impl SessionImportDialog {
             );
         }
         stack.into_any_element()
+    }
+
+    /// The filter with its "select all" button, and the sessions under it.
+    fn render_sessions(
+        &self,
+        theme: &Theme,
+        review: &ImportReview,
+        cx: &mut Context<Self>,
+    ) -> [AnyElement; 2] {
+        let p = theme.palette;
+        let typography = theme.typography;
+        let toggle_all = cx.entity().downgrade();
+        let filter = div()
+            .flex()
+            .items_center()
+            .gap(Theme::spacing(1.5))
+            .child(
+                div().flex_1().min_w_0().child(
+                    FormField::input("import-search", &self.search)
+                        .placeholder("Filter sessions")
+                        .start(icon("SearchOutlined", SEARCH_ICON, p.text.secondary)),
+                ),
+            )
+            .child(
+                Button::new("import-toggle-all", review.toggle_all_label()).on_click(
+                    move |_, _, cx| {
+                        let _ = toggle_all.update(cx, |this, cx| {
+                            this.update_review(cx, ImportReview::toggle_all)
+                        });
+                    },
+                ),
+            );
+        let filtered: Vec<ImportedSession> =
+            review.filtered_sessions().into_iter().cloned().collect();
+        let mut list = div()
+            .id("import-sessions")
+            .flex()
+            .flex_col()
+            .max_h(px(SESSION_LIST_MAX_HEIGHT))
+            .overflow_y_scroll()
+            .rounded(px(theme.radius))
+            .border_1()
+            .border_color(p.divider)
+            .bg(p.background_paper);
+        for (index, session) in filtered.iter().enumerate() {
+            let row = self.render_session(theme, review, index, session, cx);
+            list = list.child(row);
+        }
+        if filtered.is_empty() {
+            list = list.child(
+                div().p(Theme::spacing(3.)).flex().justify_center().child(
+                    label("No sessions match that filter.")
+                        .variant(typography.body2)
+                        .color(p.text.secondary)
+                        .no_truncate(),
+                ),
+            );
+        }
+        [filter.into_any_element(), list.into_any_element()]
+    }
+
+    /// The button bars of the file with their skipped buttons and conversion notes, one
+    /// checkbox per bar (`CommandBarList`).
+    fn render_command_bars(
+        &self,
+        theme: &Theme,
+        review: &ImportReview,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let p = theme.palette;
+        let typography = theme.typography;
+        let mut list = div()
+            .id("import-command-bars")
+            .flex()
+            .flex_col()
+            .max_h(px(COMMAND_BAR_LIST_MAX_HEIGHT))
+            .overflow_y_scroll()
+            .rounded(px(theme.radius))
+            .border_1()
+            .border_color(p.divider)
+            .bg(p.background_paper);
+        for (index, bar) in review.command_bars().iter().enumerate() {
+            let conflict = review.is_bar_conflict(bar, &self.existing);
+            let entity = cx.entity().downgrade();
+            let toggle_id = bar.id.clone();
+            let checkbox = Checkbox::new(
+                SharedString::from(format!("import-bar-check-{}", bar.id)),
+                review.is_bar_selected(&bar.id),
+            )
+            .on_click(move |_, _, cx| {
+                let id = toggle_id.clone();
+                let _ = entity.update(cx, |this, cx| {
+                    this.update_review(cx, |review| review.toggle_bar(&id))
+                });
+            });
+            let mut text = div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w_0()
+                .my(Theme::spacing(0.75))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(Theme::spacing(1.))
+                        .min_w_0()
+                        .child(icon("FlashOnOutlined", SMALL, p.action.active))
+                        .child(
+                            label(bar.name.clone())
+                                .variant(typography.body2)
+                                .weight(weight::STRONG)
+                                .color(p.text.primary),
+                        ),
+                )
+                .child(
+                    paragraph(command_bar_details(bar))
+                        .variant(typography.body2)
+                        .color(p.text.secondary),
+                );
+            let notes = command_bar_notes(bar);
+            if !notes.is_empty() {
+                let more = notes.len().saturating_sub(COMMAND_BAR_NOTES_SHOWN);
+                let mut items = div()
+                    .flex()
+                    .flex_col()
+                    .mt(Theme::spacing(0.5))
+                    .pl(Theme::spacing(2.));
+                let shown = notes
+                    .into_iter()
+                    .take(COMMAND_BAR_NOTES_SHOWN)
+                    .chain((more > 0).then(|| format!("…and {more} more")));
+                for note in shown {
+                    items = items.child(
+                        div()
+                            .flex()
+                            .items_start()
+                            .gap(Theme::spacing(0.75))
+                            .child(label("•").variant(typography.body2).color(p.text.secondary))
+                            .child(
+                                div().flex_1().min_w_0().child(
+                                    paragraph(note)
+                                        .variant(typography.body2)
+                                        .color(p.text.secondary),
+                                ),
+                            ),
+                    );
+                }
+                text = text.child(items);
+            }
+            let mut row = div()
+                .relative()
+                .flex()
+                .items_start()
+                .w(relative(1.))
+                .pl(Theme::spacing(2.))
+                .pr(if conflict {
+                    Theme::spacing(CONFLICT_ROW_PADDING)
+                } else {
+                    Theme::spacing(2.)
+                })
+                .py(Theme::spacing(1.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .min_w(px(CHECK_COLUMN))
+                        // `edge="start"`: the checkbox's padding hangs into the gutter.
+                        .child(div().ml(-Theme::spacing(1.5)).child(checkbox)),
+                )
+                .child(text);
+            if conflict {
+                row = row.child(
+                    div()
+                        .absolute()
+                        .right(Theme::spacing(2.))
+                        .top_0()
+                        .bottom_0()
+                        .flex()
+                        .items_center()
+                        .child(Chip::new("Already exists").palette(p.warning)),
+                );
+            }
+            if index > 0 {
+                list = list.child(muxus_ui::widgets::display::divider(theme));
+            }
+            list = list.child(row);
+        }
+        div()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .mb(Theme::spacing(0.75))
+                    .child(form_label("Button bars → command button groups", cx)),
+            )
+            .child(list)
+            .into_any_element()
     }
 }
 
