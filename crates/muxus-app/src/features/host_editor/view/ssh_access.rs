@@ -48,10 +48,28 @@ const HOP_INDEX_SIZE: f32 = 12.;
 /// (`pendingKey`, `pendingCertificate`, `pendingJump`, `pendingFallback`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SshPending {
+    /// The key file typed but not added. The draft holds it (`pending_key`); this copy is
+    /// for a form that keeps what was typed beside its draft.
+    pub key: String,
+    /// The jump host typed but not added, a copy of the draft's `pending_jump`.
+    pub hop: String,
     /// The fallback route field is open.
     pub adding_fallback: bool,
     /// The jump host text that was not added and why, until the text changes.
     pub hop_refused: Option<(String, String)>,
+}
+
+/// Keep [`SshPending`]'s copies of what the draft holds typed but not added.
+fn copy_pending<V: SshForm>(view: &mut V) {
+    let draft = view.ssh_draft();
+    let (key, hop) = (draft.pending_key.clone(), draft.pending_jump.clone());
+    let pending = view.pending();
+    if pending.key != key {
+        pending.key = key;
+    }
+    if pending.hop != hop {
+        pending.hop = hop;
+    }
 }
 
 /// A view that edits an SSH [`HostDraft`] (the host editor, the tunnel editor).
@@ -80,6 +98,7 @@ pub fn auth_section<V: SshForm>(
     window: &mut Window,
     cx: &mut Context<V>,
 ) -> AnyElement {
+    copy_pending(view);
     let theme = *cx.theme();
     let p = theme.palette;
     let config_backed = view.ssh_draft().storage == Storage::Openssh;
@@ -508,6 +527,7 @@ pub fn key_files_field<V: SshForm>(
         AutocompleteHandlers {
             on_input: Rc::new(|this: &mut V, v, cx| {
                 this.ssh_draft_mut().pending_key = v;
+                copy_pending(this);
                 this.ssh_changed(cx);
                 None
             }),
@@ -678,6 +698,7 @@ fn add_key<V: SshForm>(view: &mut V, value: String, window: &mut Window, cx: &mu
         auth_choice(view.ssh_draft_mut());
     }
     view.ssh_draft_mut().pending_key.clear();
+    copy_pending(view);
     view.inputs().set("add-key", "", window, cx);
     view.ssh_changed(cx);
 }
@@ -701,6 +722,7 @@ pub fn route_section<V: SshForm>(
     window: &mut Window,
     cx: &mut Context<V>,
 ) -> AnyElement {
+    copy_pending(view);
     let theme = *cx.theme();
     let p = theme.palette;
     let config_backed = view.ssh_draft().storage == Storage::Openssh;
@@ -975,6 +997,7 @@ pub fn route_section<V: SshForm>(
                     AutocompleteHandlers {
                         on_input: Rc::new(|this: &mut V, v, cx| {
                             this.ssh_draft_mut().pending_jump = v;
+                            copy_pending(this);
                             this.ssh_changed(cx);
                             None
                         }),
@@ -1055,6 +1078,7 @@ fn add_hop<V: SshForm>(view: &mut V, value: String, window: &mut Window, cx: &mu
     let draft = view.ssh_draft_mut();
     draft.proxy_jump.extend(hops);
     draft.pending_jump.clear();
+    copy_pending(view);
     view.inputs().set("add-hop", "", window, cx);
     view.ssh_changed(cx);
 }
