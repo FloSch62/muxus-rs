@@ -60,6 +60,32 @@ pub struct HostStatsSample {
     /// One user name per login session, as `who` lists them.
     pub users: Option<Vec<String>>,
     pub disk: Option<DiskStats>,
+    /// Bytes read and written since boot, summed over the whole disks (Linux).
+    pub disk_io: Option<DiskIoStats>,
+    /// NVIDIA cards, as nvidia-smi reports them.
+    pub gpus: Option<Vec<HostGpuSample>>,
+}
+
+/// Bytes read and written since boot (`HostStatsSample.diskIo`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiskIoStats {
+    pub read_bytes: u64,
+    pub written_bytes: u64,
+}
+
+/// One graphics card of a host.
+#[skip_serializing_none]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostGpuSample {
+    pub index: u32,
+    pub name: Option<String>,
+    /// Share of the last sample period the card was busy, 0–1.
+    pub utilization: Option<f64>,
+    pub memory_used_bytes: Option<u64>,
+    pub memory_total_bytes: Option<u64>,
+    pub temperature_celsius: Option<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
