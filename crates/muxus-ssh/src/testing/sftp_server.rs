@@ -210,8 +210,13 @@ where
 }
 
 enum OpenHandle {
-    File { file: std::fs::File, path: String },
-    Dir { entries: std::collections::VecDeque<File> },
+    File {
+        file: std::fs::File,
+        path: String,
+    },
+    Dir {
+        entries: std::collections::VecDeque<File>,
+    },
 }
 
 struct LocalFs {

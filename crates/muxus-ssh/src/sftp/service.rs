@@ -1,13 +1,21 @@
-//! SFTP file operations on a live SSH connection (port of `server/src/routes/sftp.ts`).
+//! SFTP file operations on a live SSH connection (port of `server/src/routes/sftp.ts` and
+//! `sftp-upload.ts`).
 //!
 //! The connection id comes from the terminal's `ready` message, so the file panel shares the
 //! session's single SSH connection (MobaXterm-style) instead of dialing a second one. Each
 //! operation holds an SFTP lease on that connection while it runs, and every operation shares the
 //! connection's one SFTP session. The HTTP routes became methods; their failures are [`Problem`]s
 //! carrying the status the route answered with.
+//!
+//! The connection [`LOCAL_FILES_CONNECTION`] is this computer's own files, served by the same
+//! operations: a local session's browser, and the local side of a transfer.
+//!
+//! On a slow link every answer waited for is a round trip, so requests that do not need each
+//! other's answers are sent together.
 
 use std::collections::{HashMap, HashSet};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, ready};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -17,14 +25,18 @@ use russh_sftp::protocol::{FileAttributes, OpenFlags, SftpHandle, StatusCode};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
 
-use super::fs::{CHUNK, RemoteFs, SftpError, SftpResult, WriteError};
+use super::delete::delete_tree;
+use super::fs::{CHUNK, RemoteFs, SftpError, SftpResult, WriteError, sent};
 use super::lease::{SftpLease, SftpWindowLease};
+use super::local::{LOCAL_FILES_CONNECTION, LocalFiles};
 use super::paths;
 use super::progress::{ByteProgress, ProgressMeter, UploadStep};
 use super::types::{
-    SftpClipboardImageResponse, SftpEntry, SftpEntryType, SftpFileResponse, SftpFileSaveRequest,
-    SftpFileSaveResponse, SftpHomeResponse, SftpListResponse, SftpOkResponse, SftpUploadResponse,
+    SftpClipboardImageResponse, SftpCopyRequest, SftpEntry, SftpEntryType, SftpFileResponse,
+    SftpFileSaveRequest, SftpFileSaveResponse, SftpHomeResponse, SftpListResponse, SftpOkResponse,
+    SftpUploadResponse,
 };
 use crate::Problem;
 use crate::connection::leases::ConnectionLeaseOwner;
@@ -41,6 +53,8 @@ pub const CLIPBOARD_IMAGE_MODE: u32 = 0o600;
 pub const CLIPBOARD_IMAGE_TEMP_DIR: &str = "/tmp";
 /// How many bytes just before where an upload continues must match the staged file.
 pub const RESUME_CHECK_BYTES: u64 = 64 * 1024;
+/// How many links of a listing are followed at once to see what they lead to.
+const LINK_TARGET_CONCURRENCY: usize = 16;
 
 /// Problem codes the client acts on.
 pub const SFTP_DESTINATION_EXISTS: &str = "SFTP_DESTINATION_EXISTS";
@@ -50,6 +64,13 @@ pub const SFTP_EDITOR_SYMLINK: &str = "SFTP_EDITOR_SYMLINK";
 pub const SFTP_FILE_CHANGED: &str = "SFTP_FILE_CHANGED";
 /// What the server kept of an interrupted upload is not this file's: send it again, whole.
 pub const SFTP_UPLOAD_MISMATCH: &str = "SFTP_UPLOAD_MISMATCH";
+/// A copy takes one file; a folder is walked by who asks for it.
+pub const SFTP_NOT_A_FILE: &str = "SFTP_NOT_A_FILE";
+pub const SFTP_SAME_FILE: &str = "SFTP_SAME_FILE";
+/// Why a file is not one for the editor: the client offers its other ways to open it.
+pub const EDITOR_FILE_TOO_LARGE: &str = "EDITOR_FILE_TOO_LARGE";
+pub const EDITOR_BINARY_FILE: &str = "EDITOR_BINARY_FILE";
+pub const EDITOR_NOT_UTF8: &str = "EDITOR_NOT_UTF8";
 
 const S_IFMT: u32 = 0o170000;
 const S_IFDIR: u32 = 0o040000;
@@ -251,17 +272,30 @@ impl Drop for StagedUpload {
 #[derive(Clone)]
 pub struct SftpService {
     manager: SshConnectionManager,
+    local: Arc<LocalFiles>,
     tickets: Arc<Mutex<DownloadTickets>>,
     staged_uploads: StagedUploads,
 }
 
 impl SftpService {
     pub fn new(manager: SshConnectionManager) -> Self {
+        let home = crate::local_env::LocalEnv::current().home;
+        Self::with_local_files(manager, LocalFiles::new(home))
+    }
+
+    /// The service with `local` as this computer's files (the connection `local`).
+    pub fn with_local_files(manager: SshConnectionManager, local: LocalFiles) -> Self {
         Self {
             manager,
+            local: Arc::new(local),
             tickets: Arc::new(Mutex::new(DownloadTickets::default())),
             staged_uploads: StagedUploads::default(),
         }
+    }
+
+    /// This computer's files as the connection `local` serves them.
+    pub fn local_files(&self) -> &Arc<LocalFiles> {
+        &self.local
     }
 
     pub fn manager(&self) -> &SshConnectionManager {
@@ -275,6 +309,9 @@ impl SftpService {
 
     /// A further lease on the connection, for work that outlives the operation's own.
     fn lease(&self, conn_id: &str) -> Option<SftpLease> {
+        if conn_id == LOCAL_FILES_CONNECTION {
+            return Some(SftpLease::Local);
+        }
         SftpLease::acquire(&self.manager, conn_id, ConnectionLeaseOwner::Sftp)
     }
 
@@ -284,10 +321,11 @@ impl SftpService {
         let lease = self
             .lease(conn_id)
             .ok_or_else(|| Problem::not_found("connection not found"))?;
+        let Some(source) = lease.source() else {
+            return Ok((lease, RemoteFs::local(self.local.clone())));
+        };
         // A failed session open drops (releases) the lease again.
-        let fs = RemoteFs::open_on(lease.source())
-            .await
-            .map_err(Problem::internal)?;
+        let fs = RemoteFs::open_on(source).await.map_err(Problem::internal)?;
         Ok((lease, fs))
     }
 
@@ -350,16 +388,17 @@ impl SftpService {
     pub async fn list(&self, conn_id: &str, path: &str) -> Result<SftpListResponse, Problem> {
         let (lease, fs) = self.acquire(conn_id).await?;
         let dir = require_path(path)?;
-        let resolved = fs.realpath(dir).await?;
-        let listing = fs.read_dir(&resolved).await?;
-        let entries = listing
+        let (resolved, listing) = list_resolved(&fs, dir).await?;
+        // A file of this computer is not dragged out of the window to download it.
+        let tickets = !fs.is_local();
+        let mut entries: Vec<SftpEntry> = listing
             .into_iter()
             .filter(|item| item.filename != "." && item.filename != "..")
             .map(|item| {
                 let mode = item.attrs.permissions.unwrap_or(0);
                 let kind = entry_type(mode);
                 let (owner, group) = owner_from_longname(&item.longname);
-                let download_ticket = (kind == SftpEntryType::File).then(|| {
+                let download_ticket = (tickets && kind == SftpEntryType::File).then(|| {
                     self.issue_download_ticket(&lease, paths::join(&resolved, &item.filename))
                 });
                 SftpEntry {
@@ -375,6 +414,7 @@ impl SftpService {
                 }
             })
             .collect();
+        resolve_link_targets(&fs, &resolved, &mut entries).await;
         Ok(SftpListResponse {
             path: resolved,
             entries,
@@ -398,15 +438,28 @@ impl SftpService {
     ) -> Result<SftpDownload, Problem> {
         let (lease, fs) = self.acquire(conn_id).await?;
         let file = require_path(path)?;
-        let stat = fs.stat(file).await?;
+        // Opened before anything is answered, so a file the user may not read fails with that
+        // error instead of a download that never delivers a byte.
+        let (stated, opened) = tokio::join!(fs.stat(file), fs.open(file, OpenFlags::READ, None));
+        let (stat, handle) = match (stated, opened) {
+            (Ok(stat), Ok(handle)) => (stat, handle),
+            (stated, opened) => {
+                let asked = stated.err();
+                return Err(match opened {
+                    Ok(handle) => {
+                        // The session is kept until the file is closed again.
+                        close_unread(&fs, handle, Some(lease));
+                        asked.map_or_else(|| Problem::internal("Failure"), Problem::from)
+                    }
+                    Err(err) => asked.unwrap_or(err).into(),
+                });
+            }
+        };
         let etag = download_etag(lease.mux_key(), file, &stat);
         let start = match (&etag, stat.size) {
             (Some(etag), Some(size)) => range_start(range, etag, size),
             _ => 0,
         };
-        // Opened before anything is answered, so a file the user may not read fails with that
-        // error instead of a download that never delivers a byte.
-        let handle = fs.open(file, OpenFlags::READ, None).await?;
         Ok(SftpDownload::begin(
             lease,
             &fs,
@@ -453,32 +506,60 @@ impl SftpService {
 
     /// Opens a UTF-8 text file for the editor, with the metadata a later save checks against.
     pub async fn read_file(&self, conn_id: &str, path: &str) -> Result<SftpFileResponse, Problem> {
-        let (_lease, fs) = self.acquire(conn_id).await?;
+        let (lease, fs) = self.acquire(conn_id).await?;
         let file = require_path(path)?;
-        let attrs = fs.lstat(file).await?;
-        if is_dir(&attrs) {
-            return Err(Problem::bad_request("cannot edit a directory"));
-        }
-        if is_symlink(&attrs) {
-            return Err(Problem::with_code(
+        let (stated, opened) = tokio::join!(fs.lstat(file), fs.open(file, OpenFlags::READ, None));
+        // The editor has its answer before the file is closed again: that is a round trip it
+        // does not wait for, and the session is kept until it is done.
+        let mut handle = opened.as_ref().ok().cloned();
+        let unread = |handle: &mut Option<SftpHandle>, lease: SftpLease| {
+            if let Some(handle) = handle.take() {
+                close_unread(&fs, handle, Some(lease));
+            }
+        };
+        // What the file is decides first, as it did when it was asked about before it was opened.
+        let attrs = match stated {
+            Ok(attrs) => attrs,
+            Err(err) => {
+                unread(&mut handle, lease);
+                return Err(err.into());
+            }
+        };
+        let refusal = if is_dir(&attrs) {
+            Some(Problem::bad_request("cannot edit a directory"))
+        } else if is_symlink(&attrs) {
+            Some(Problem::with_code(
                 409,
                 "open the symbolic link target explicitly",
                 SFTP_EDITOR_SYMLINK,
-            ));
+            ))
+        } else if attrs.size.unwrap_or(0) > MAX_EDITOR_BYTES {
+            Some(too_large_to_open())
+        } else {
+            opened.err().map(Problem::from)
+        };
+        if let Some(refusal) = refusal {
+            unread(&mut handle, lease);
+            return Err(refusal);
         }
-        if attrs.size.unwrap_or(0) > MAX_EDITOR_BYTES {
-            return Err(too_large_to_open());
-        }
-        let bytes = read_bounded(&fs, file, MAX_EDITOR_BYTES).await?;
+        let Some(handle) = handle else {
+            return Err(Problem::internal("Failure"));
+        };
+        let bytes = read_bounded(&fs, handle, MAX_EDITOR_BYTES, lease).await?;
         if bytes.contains(&0) {
-            return Err(Problem::new(
+            return Err(Problem::with_code(
                 415,
                 "this appears to be a binary file and cannot be opened as text",
+                EDITOR_BINARY_FILE,
             ));
         }
         let size = bytes.len() as u64;
         let mut content = String::from_utf8(bytes).map_err(|_| {
-            Problem::new(415, "the remote editor currently supports UTF-8 text files")
+            Problem::with_code(
+                415,
+                "the remote editor currently supports UTF-8 text files",
+                EDITOR_NOT_UTF8,
+            )
         })?;
         // TextDecoder drops a leading byte order mark.
         if content.starts_with('\u{feff}') {
@@ -563,6 +644,14 @@ impl SftpService {
         options.validate()?;
         let overwrite = options.overwrite;
 
+        // What an earlier attempt left does not depend on what is at the destination.
+        let left_over = match &options.source {
+            Some(source) => {
+                let (fs, staged) = (fs.clone(), staged_path(file, source));
+                Some(sent(async move { fs.lstat_if_present(&staged).await }).await)
+            }
+            None => None,
+        };
         let existing = fs.lstat_if_present(file).await?;
         if let Some(expected) = options.expected_mtime_ms {
             let current = existing
@@ -608,8 +697,10 @@ impl SftpService {
             file,
             overwrite,
             mode,
+            exact_mode: true,
             size: options.size,
             source: staging.as_ref().map(|(source, _)| *source),
+            left_over: left_over.filter(|_| staging.is_some()),
         };
         let uploaded = upload.run(&mut body, on_progress).await;
         drop(staging);
@@ -622,11 +713,16 @@ impl SftpService {
             }
             return Err(err);
         }
-        let mtime_ms = fs
-            .stat(file)
-            .await
-            .ok()
-            .and_then(|saved| mtime_ms(saved.mtime));
+        // Only who replaces a file goes on comparing its time; a new file is not worth the
+        // question.
+        let mtime_ms = if overwrite {
+            fs.stat(file)
+                .await
+                .ok()
+                .and_then(|saved| mtime_ms(saved.mtime))
+        } else {
+            None
+        };
         Ok(SftpUploadResponse { ok: true, mtime_ms })
     }
 
@@ -654,8 +750,10 @@ impl SftpService {
             file: &file,
             overwrite: false,
             mode: Some(CLIPBOARD_IMAGE_MODE),
+            exact_mode: true,
             size: None,
             source: None,
+            left_over: None,
         };
         upload.run(&mut body, &mut |_| {}).await?;
         Ok(SftpClipboardImageResponse { path: file })
@@ -699,12 +797,118 @@ impl SftpService {
         let target = require_path(path)?;
         let attrs = fs.lstat(target).await?;
         if is_dir(&attrs) {
-            let mut budget = MAX_RECURSIVE_DELETE;
-            delete_tree(&fs, target, &mut budget, MAX_RECURSIVE_DELETE).await?;
+            delete_tree(&fs, target, MAX_RECURSIVE_DELETE).await?;
         } else {
             fs.remove(target).await?;
         }
         Ok(SftpOkResponse::OK)
+    }
+
+    /// Brings one file to `conn_id` from another connection, or from another folder of this
+    /// one: from this computer to a host, back, or from host to host (`POST
+    /// /api/sftp/:connId/copy`). The bytes go from one to the other here. What can be refused
+    /// up front is, as any other operation refuses. Dropping the copy stops it and removes its
+    /// temporary file.
+    pub async fn copy(
+        &self,
+        conn_id: &str,
+        request: &SftpCopyRequest,
+        on_progress: &mut (dyn FnMut(ByteProgress) + Send),
+    ) -> Result<(), Problem> {
+        let (from, file) = (&request.from, request.path.as_str());
+        if from.path.is_empty() || file.is_empty() {
+            return Err(Problem::bad_request("from and path are required"));
+        }
+        let overwrite = request.overwrite == Some(true);
+        let (_target_lease, target) = self.acquire(conn_id).await?;
+        let (source_lease, source) = self.acquire(&from.conn_id).await?;
+
+        // Neither side's answer depends on the other's; the source's is the one that counts
+        // first.
+        let (destination, found) =
+            tokio::join!(target.lstat_if_present(file), source.stat(&from.path));
+        let found = found?;
+        if !is_regular(&found) {
+            return Err(Problem::with_code(
+                400,
+                "only files can be copied",
+                SFTP_NOT_A_FILE,
+            ));
+        }
+        let existing = destination?;
+        if existing.as_ref().is_some_and(is_dir) {
+            return Err(Problem::with_code(
+                409,
+                "a directory already exists at the destination",
+                SFTP_DESTINATION_IS_DIRECTORY,
+            ));
+        }
+        if existing.as_ref().is_some_and(is_symlink) {
+            return Err(Problem::with_code(
+                409,
+                "refusing to overwrite a symbolic link",
+                SFTP_DESTINATION_IS_SYMLINK,
+            ));
+        }
+        if existing.is_some() && !overwrite {
+            return Err(Problem::with_code(
+                409,
+                "a file already exists at the destination",
+                SFTP_DESTINATION_EXISTS,
+            ));
+        }
+        if existing.is_some()
+            && from.conn_id == conn_id
+            && source.realpath(&from.path).await? == target.realpath(file).await?
+        {
+            return Err(Problem::with_code(
+                409,
+                "a file cannot be copied onto itself",
+                SFTP_SAME_FILE,
+            ));
+        }
+
+        let handle = source.open(&from.path, OpenFlags::READ, None).await?;
+        // The source's session is held until its file is read through or the copy is dropped.
+        let mut body = SftpDownload::begin(
+            source_lease,
+            &source,
+            handle,
+            DownloadHead {
+                name: paths::basename(&from.path),
+                size: found.size,
+                mtime_ms: None,
+                etag: None,
+                start: 0,
+            },
+        );
+        // An existing file keeps its permissions. A new one asks for the source's, which the
+        // receiving side's umask may narrow, as `sftp put` does.
+        let source_bits = found.permissions.map(|mode| mode & 0o777);
+        let portable_bits = if source.is_local() && cfg!(windows) {
+            None
+        } else {
+            source_bits
+        };
+        let existing_mode = existing.as_ref().and_then(|attrs| attrs.permissions);
+        let upload = StreamUpload {
+            fs: &target,
+            lease: self.lease(conn_id),
+            file,
+            overwrite,
+            mode: existing_mode.or(portable_bits),
+            exact_mode: existing.is_some(),
+            size: found.size,
+            source: None,
+            left_over: None,
+        };
+        upload
+            .run(&mut body, &mut |step| {
+                if let UploadStep::Progress(progress) = step {
+                    on_progress(progress);
+                }
+            })
+            .await
     }
 }
 
@@ -901,12 +1105,13 @@ fn destination_exists() -> Problem {
 }
 
 fn too_large_to_open() -> Problem {
-    Problem::new(
+    Problem::with_code(
         413,
         format!(
             "files larger than {} cannot be opened in the editor",
             format_bytes(MAX_EDITOR_BYTES)
         ),
+        EDITOR_FILE_TOO_LARGE,
     )
 }
 
@@ -943,7 +1148,7 @@ fn is_regular(attrs: &FileAttributes) -> bool {
     file_format(attrs) == Some(S_IFREG)
 }
 
-fn entry_type(mode: u32) -> SftpEntryType {
+pub(super) fn entry_type(mode: u32) -> SftpEntryType {
     match mode & S_IFMT {
         S_IFDIR => SftpEntryType::Dir,
         S_IFREG => SftpEntryType::File,
@@ -962,9 +1167,82 @@ fn owner_from_longname(longname: &str) -> (Option<String>, Option<String>) {
     }
 }
 
-async fn read_bounded(fs: &RemoteFs, file: &str, max_bytes: u64) -> Result<Vec<u8>, Problem> {
-    let handle = fs.open(file, OpenFlags::READ, None).await?;
-    let mut chunks = fs.stream_reader(handle, Box::new(|| {}));
+/// Closes an open file without anybody waiting for it; `lease` is kept until that is settled.
+fn close_unread(fs: &RemoteFs, handle: SftpHandle, lease: Option<SftpLease>) {
+    let fs = fs.clone();
+    tokio::spawn(async move {
+        let _ = fs.close(&handle).await;
+        drop(lease);
+    });
+}
+
+/// The real path of a folder, and what is in it.
+async fn list_resolved(
+    fs: &RemoteFs,
+    dir: &str,
+) -> Result<(String, Vec<russh_sftp::protocol::File>), Problem> {
+    // Both are asked at once: a server reads the folder under either name.
+    let listing = {
+        let (fs, dir) = (fs.clone(), dir.to_string());
+        sent(async move { fs.read_dir(&dir).await }).await
+    };
+    let resolved = fs.realpath(dir).await?;
+    match listing.await {
+        Ok(Ok(listing)) => Ok((resolved, listing)),
+        // One that wants the real path gets it, and the error is the one it answers to that.
+        Ok(Err(err)) if resolved == dir => Err(err.into()),
+        Ok(Err(_)) => {
+            let listing = fs.read_dir(&resolved).await?;
+            Ok((resolved, listing))
+        }
+        Err(join) => Err(Problem::internal(join.to_string())),
+    }
+}
+
+/// Says what each symbolic link of a listing leads to, so a link to a folder opens like one.
+async fn resolve_link_targets(fs: &RemoteFs, directory: &str, entries: &mut [SftpEntry]) {
+    let links: Vec<(usize, String)> = entries
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| entry.kind == SftpEntryType::Link)
+        .map(|(index, entry)| (index, paths::join(directory, &entry.name)))
+        .collect();
+    if links.is_empty() {
+        return;
+    }
+    let links = Arc::new(links);
+    let next = Arc::new(AtomicUsize::new(0));
+    let followers: Vec<_> = (0..LINK_TARGET_CONCURRENCY.min(links.len()))
+        .map(|_| {
+            let (fs, links, next) = (fs.clone(), links.clone(), next.clone());
+            tokio::spawn(async move {
+                let mut found = Vec::new();
+                while let Some((index, path)) = links.get(next.fetch_add(1, Ordering::SeqCst)) {
+                    // A failure: it leads nowhere, or somewhere this user may not look.
+                    if let Ok(attrs) = fs.stat(path).await {
+                        found.push((*index, entry_type(attrs.permissions.unwrap_or(0))));
+                    }
+                }
+                found
+            })
+        })
+        .collect();
+    for follower in followers {
+        for (index, target) in follower.await.unwrap_or_default() {
+            entries[index].target = Some(target);
+        }
+    }
+}
+
+/// Reads an open file whole, up to `max_bytes`. The file is closed, and `lease` released,
+/// once it is read through; nobody waits for that.
+async fn read_bounded(
+    fs: &RemoteFs,
+    handle: SftpHandle,
+    max_bytes: u64,
+    lease: SftpLease,
+) -> Result<Vec<u8>, Problem> {
+    let mut chunks = fs.stream_reader(handle, Box::new(move || lease.release()));
     let mut bytes = Vec::new();
     while let Some(chunk) = chunks.recv().await {
         bytes.extend_from_slice(&chunk?);
@@ -989,14 +1267,15 @@ async fn atomic_text_save(
         let handle = fs
             .open(&temp, write_exclusive(), Some(temp_file_mode(mode)))
             .await?;
+        let moded = restore_mode(fs, &handle, &temp, mode).await;
         let written = fs.write_from(&handle, &mut &bytes[..], &mut |_| {}).await;
-        if written.is_ok() {
-            restore_mode(fs, &handle, &temp, mode).await;
-        }
         let closed = fs.close(&handle).await;
+        if let Some(moded) = moded {
+            let _ = moded.await;
+        }
         written?;
         closed?;
-        commit_temp_file(fs, &temp, file, true).await
+        commit_temp_file(fs, &temp, file, true, None).await
     }
     .await;
     if result.is_err() {
@@ -1015,14 +1294,32 @@ fn temp_file_mode(mode: Option<u32>) -> u32 {
 /// through the server's umask, which would turn a 0664 file into 0644 on save. A server that
 /// refuses keeps the umask result, as `sftp put -p` does after its warning. A new file keeps
 /// what the umask left of [`NEW_FILE_MODE`].
-async fn restore_mode(fs: &RemoteFs, handle: &SftpHandle, temp: &str, mode: Option<u32>) {
-    let Some(mode) = mode.map(|mode| mode & 0o7777) else {
-        return;
+///
+/// The request is on its way when this returns. The bytes need not wait for the answer: it is
+/// due before the rename.
+async fn restore_mode(
+    fs: &RemoteFs,
+    handle: &SftpHandle,
+    temp: &str,
+    mode: Option<u32>,
+) -> Option<JoinHandle<()>> {
+    let mode = mode.map(|mode| mode & 0o7777)?;
+    let (fs, handle, temp) = (fs.clone(), handle.clone(), temp.to_string());
+    let asked = async move {
+        if let Err(err) = fs.set_mode(&handle, mode).await {
+            tracing::warn!(path = temp, mode = %format!("{mode:o}"), %err, "could not set the mode of a saved file");
+        }
     };
-    if let Err(err) = fs.set_mode(handle, mode).await {
-        tracing::warn!(path = temp, mode = %format!("{mode:o}"), %err, "could not set the mode of a saved file");
-    }
+    Some(sent(asked).await)
 }
+
+/// Where an upload of `source` to `file` is staged.
+fn staged_path(file: &str, source: &UploadSource) -> String {
+    format!("{file}.muxus-{}.upload", source.key())
+}
+
+/// The answer to a question asked ahead.
+type Asked<T> = JoinHandle<SftpResult<T>>;
 
 /// `wx`: create a new file for writing, failing if it exists.
 fn write_exclusive() -> OpenFlags {
@@ -1046,8 +1343,12 @@ struct StreamUpload<'a> {
     file: &'a str,
     overwrite: bool,
     mode: Option<u32>,
+    /// Whether the new file gets `mode` exactly, or what the server's umask leaves of it.
+    exact_mode: bool,
     size: Option<u64>,
     source: Option<UploadSource>,
+    /// What holds the staged file's name so far, asked ahead.
+    left_over: Option<Asked<Option<FileAttributes>>>,
 }
 
 /// What an interrupted attempt left in a staged file: open where it ends, with its last bytes.
@@ -1059,32 +1360,36 @@ struct StagedPart {
 
 impl StreamUpload<'_> {
     async fn run<R>(
-        self,
+        mut self,
         body: &mut R,
         on_progress: &mut (dyn FnMut(UploadStep) + Send),
     ) -> Result<(), Problem>
     where
         R: AsyncRead + Unpin + Send + ?Sized,
     {
+        let left_over = self.left_over.take();
         let (temp, part) = match self.source {
-            Some(source) => self.staged_file(&source).await?,
+            Some(source) => self.staged_file(&source, left_over).await?,
             None => (self.random_temp(), None),
         };
         let mut guard = TempFileGuard {
             fs: Some(self.fs.clone()),
             path: temp.clone(),
-            lease: self.lease,
+            lease: self.lease.take(),
         };
         let result: Result<(), Problem> = async {
             let total = self.size;
-            let (handle, offset, tail) = match part {
-                Some(part) => (part.handle, part.offset, part.tail),
+            let (handle, offset, tail, moded) = match part {
+                // A continued upload keeps the mode its staged file was created with.
+                Some(part) => (part.handle, part.offset, part.tail, None),
                 None => {
                     let handle = self
                         .fs
                         .open(&temp, write_exclusive(), Some(temp_file_mode(self.mode)))
                         .await?;
-                    (handle, 0, Vec::new())
+                    let mode = self.mode.filter(|_| self.exact_mode);
+                    let moded = restore_mode(self.fs, &handle, &temp, mode).await;
+                    (handle, 0, Vec::new(), moded)
                 }
             };
             let continued = offset > 0;
@@ -1114,18 +1419,25 @@ impl StreamUpload<'_> {
                 Ok(written)
             }
             .await;
-            // A continued upload keeps the mode its staged file was created with.
-            if written.is_ok() && !continued {
-                restore_mode(self.fs, &handle, &temp, self.mode).await;
-            }
+            // Whether something took the destination meanwhile. It is asked while the temporary
+            // file is being closed, which its answer has nothing to do with.
+            let taken = if written.is_ok() && !continued && !self.overwrite {
+                let (fs, file) = (self.fs.clone(), self.file.to_string());
+                Some(sent(async move { fs.lstat_if_present(&file).await }).await)
+            } else {
+                None
+            };
             let closed = self.fs.close(&handle).await;
+            if let Some(moded) = moded {
+                let _ = moded.await;
+            }
             let written = written?;
             closed?;
             on_progress(UploadStep::Finalizing);
             if let Some(progress) = meter.report(written, total.or(Some(written)), true) {
                 on_progress(UploadStep::Progress(progress));
             }
-            commit_temp_file(self.fs, &temp, self.file, self.overwrite).await
+            commit_temp_file(self.fs, &temp, self.file, self.overwrite, taken).await
         }
         .await;
         match result {
@@ -1140,13 +1452,19 @@ impl StreamUpload<'_> {
     }
 
     /// The temporary file of an upload that can be continued, and what an interrupted attempt
-    /// left in it.
+    /// left in it. `left_over` is what holds that name so far.
     async fn staged_file(
         &self,
         source: &UploadSource,
+        left_over: Option<Asked<Option<FileAttributes>>>,
     ) -> Result<(String, Option<StagedPart>), Problem> {
-        let staged = format!("{}.muxus-{}.upload", self.file, source.key());
-        let found = self.fs.lstat_if_present(&staged).await?;
+        let staged = staged_path(self.file, source);
+        let found = match left_over {
+            Some(asked) => asked
+                .await
+                .map_err(|join| Problem::internal(join.to_string()))??,
+            None => self.fs.lstat_if_present(&staged).await?,
+        };
         // Only a regular file is opened: opening a FIFO or a device can block, or act on it.
         let part = match &found {
             Some(attrs) if is_regular(attrs) => open_staged(self.fs, &staged, source.size).await,
@@ -1266,14 +1584,23 @@ impl Drop for TempFileGuard {
     }
 }
 
+/// Moves a finished temporary file to its destination. `taken` is whether something is at
+/// the destination by now, where that was asked ahead.
 async fn commit_temp_file(
     fs: &RemoteFs,
     temp: &str,
     destination: &str,
     overwrite: bool,
+    taken: Option<Asked<Option<FileAttributes>>>,
 ) -> Result<(), Problem> {
     if !overwrite {
-        if fs.lstat_if_present(destination).await?.is_some() {
+        let taken = match taken {
+            Some(asked) => asked
+                .await
+                .map_err(|join| Problem::internal(join.to_string()))??,
+            None => fs.lstat_if_present(destination).await?,
+        };
+        if taken.is_some() {
             return Err(destination_exists());
         }
         fs.rename(temp, destination).await?;
@@ -1297,53 +1624,39 @@ async fn commit_temp_file(
 
 async fn mkdir_recursive(fs: &RemoteFs, target: &str) -> Result<(), Problem> {
     let normalized = paths::normalize(target);
-    let absolute = normalized.starts_with('/');
-    let mut current = if absolute {
+    let mut folders = Vec::new();
+    let mut current = if normalized.starts_with('/') {
         "/".to_string()
     } else {
         ".".to_string()
     };
     for part in normalized.split('/').filter(|part| !part.is_empty()) {
         current = paths::join(&current, part);
-        if let Err(err) = fs.mkdir(&current).await {
-            let existing = fs.lstat_if_present(&current).await?;
+        folders.push(current.clone());
+    }
+    // Most of the path is there already, which one round trip tells for all of it.
+    let mut asked = Vec::with_capacity(folders.len());
+    for folder in &folders {
+        let (fs, folder) = (fs.clone(), folder.clone());
+        asked.push(sent(async move { fs.lstat(&folder).await.ok() }).await);
+    }
+    let mut missing = None;
+    for (index, answer) in asked.into_iter().enumerate() {
+        let existing = answer.await.ok().flatten();
+        // A link is not followed into: `lstat` calls it a link, not a folder.
+        if missing.is_none() && !existing.as_ref().is_some_and(is_dir) {
+            missing = Some(index);
+        }
+    }
+    for current in missing.map_or(&[][..], |from| &folders[from..]) {
+        if let Err(err) = fs.mkdir(current).await {
+            let existing = fs.lstat_if_present(current).await?;
             if !existing.as_ref().is_some_and(is_dir) {
                 return Err(err.into());
             }
         }
     }
     Ok(())
-}
-
-/// Removes a directory tree, `budget` entries at most.
-fn delete_tree<'a>(
-    fs: &'a RemoteFs,
-    dir: &'a str,
-    budget: &'a mut usize,
-    limit: usize,
-) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), Problem>> + Send + 'a>> {
-    Box::pin(async move {
-        let listing = fs.read_dir(dir).await?;
-        for item in listing {
-            if item.filename == "." || item.filename == ".." {
-                continue;
-            }
-            if *budget == 0 {
-                return Err(Problem::bad_request(format!(
-                    "refusing to delete more than {limit} entries"
-                )));
-            }
-            *budget -= 1;
-            let child = paths::join(dir, &item.filename);
-            if entry_type(item.attrs.permissions.unwrap_or(0)) == SftpEntryType::Dir {
-                delete_tree(fs, &child, budget, limit).await?;
-            } else {
-                fs.remove(&child).await?;
-            }
-        }
-        fs.rmdir(dir).await?;
-        Ok(())
-    })
 }
 
 #[cfg(test)]
@@ -1354,8 +1667,7 @@ pub(crate) async fn delete_tree_with_budget(
     limit: usize,
 ) -> Result<(), Problem> {
     let (_lease, fs) = service.acquire(conn_id).await?;
-    let mut budget = limit;
-    delete_tree(&fs, dir, &mut budget, limit).await
+    delete_tree(&fs, dir, limit).await
 }
 
 #[cfg(test)]

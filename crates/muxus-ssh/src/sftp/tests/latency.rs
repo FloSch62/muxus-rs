@@ -92,7 +92,11 @@ async fn deleting_a_folder_of_120_files() {
     let before = fx.ops().len();
     let started = Instant::now();
     fx.service.delete(&fx.conn_id, "/srv/out").await.unwrap();
-    report("deleting a folder of 120 files", started, fx.ops().len() - before);
+    report(
+        "deleting a folder of 120 files",
+        started,
+        fx.ops().len() - before,
+    );
     assert!(!fx.exists("/srv/out"));
 }
 
@@ -107,6 +111,10 @@ async fn opening_a_folder_of_5000_files() {
     let before = fx.ops().len();
     let started = Instant::now();
     let listing = fx.service.list(&fx.conn_id, "/srv/many").await.unwrap();
-    report("opening a folder of 5,000 files", started, fx.ops().len() - before);
+    report(
+        "opening a folder of 5,000 files",
+        started,
+        fx.ops().len() - before,
+    );
     assert_eq!(listing.entries.len(), 5000);
 }
