@@ -173,6 +173,11 @@ impl SshForm for TunnelEditorDialog {
     fn pending(&mut self) -> &mut SshPending {
         &mut self.pending
     }
+
+    /// A tunnel stores jump hosts only.
+    fn tunnel_route(&self) -> bool {
+        true
+    }
 }
 
 /// Open the editor on a new tunnel (for a host, if `state` names one) or on a saved one.
