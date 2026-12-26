@@ -485,6 +485,7 @@ async fn verify_host_key(v: &HostKeyVerifier, key: &[u8]) -> bool {
             hop: v.hop.hop_label.clone(),
         })
         .await
+            destination: None,
         .unwrap_or(false);
     v.deadline.resume();
     tracing::debug!(host, port, accepted, "host key decision from the user");
