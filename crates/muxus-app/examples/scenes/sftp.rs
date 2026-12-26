@@ -14,6 +14,8 @@
 //!
 //! More of the file browser: `sides` (two sides filling the window, `sftp-sides.png`: web-02
 //! beside web-01) and `local` (this computer's files, in the sidebar).
+//! `MUXUS_SCENE=preview` shows a file as itself or the page that stands in for it, by
+//! `MUXUS_PREVIEW=picture|font|pdf|binary`.
 //! `MUXUS_SFTP_VIEW=details|tree|icons|large-icons` picks the view (the tree opens `conf` and
 //! `logs`), `MUXUS_SFTP_SELECT=a,b` selects entries, `MUXUS_SFTP_SECOND=local` shows this
 //! computer's files on the second side.
@@ -32,6 +34,9 @@ use muxus_app::features::sftp::editor::workspace::{
 use muxus_app::features::sftp::file_side::FileSideSession;
 use muxus_app::features::sftp::panel::{SftpPanel, SftpPanelEvent, SftpPanelOptions};
 use muxus_app::features::sftp::placement::SftpPlace;
+use muxus_app::features::sftp::preview_page::{
+    FilePreviewPage, FilePreviewRequest, PreviewHooks, Refused,
+};
 use muxus_app::features::sftp::selection::SftpSelectGesture;
 use muxus_app::features::sftp::view::FileBrowserView;
 use muxus_app::features::sftp::window::{SftpWindow, SftpWindowLaunch};
@@ -98,6 +103,29 @@ fn seed_remote(root: &Path) -> PathBuf {
     if let Ok(file) = std::env::var("MUXUS_EDITOR_FILE") {
         let file = Path::new(&file);
         std::fs::copy(file, home.join(file.file_name().unwrap())).unwrap();
+    }
+    if std::env::var("MUXUS_SCENE").as_deref() == Ok("preview") {
+        // What the page shows as itself, and what it leaves to other programs.
+        image::RgbaImage::from_fn(480, 300, |x, y| {
+            let inside = (x as i32 - 240).pow(2) + (y as i32 - 150).pow(2) < 140 * 140;
+            let shade = |base: u8| base.saturating_add(((x + y) / 6) as u8);
+            image::Rgba([
+                shade(40),
+                shade(110),
+                shade(190),
+                if inside { 255 } else { 0 },
+            ])
+        })
+        .save(home.join("harbour.png"))
+        .unwrap();
+        let fonts = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts");
+        std::fs::copy(
+            fonts.join("JetBrainsMono-700-Italic.ttf"),
+            home.join("JetBrainsMono-BoldItalic.ttf"),
+        )
+        .unwrap();
+        std::fs::write(home.join("backup.tar.gz"), [0x1f, 0x8b, 8, 0, 0, 0, 0, 0]).unwrap();
+        std::fs::write(home.join("manual.pdf"), b"%PDF-1.7\n").unwrap();
     }
     let when = Local
         .with_ymd_and_hms(2026, 7, 25, 20, 17, 0)
@@ -382,6 +410,7 @@ impl Render for Scene {
 enum Wrapper {
     Scene(Entity<Scene>),
     Window(Entity<SftpWindow>),
+    Preview(Entity<FilePreviewPage>),
 }
 
 impl Render for Wrapper {
@@ -389,6 +418,7 @@ impl Render for Wrapper {
         match self {
             Wrapper::Scene(scene) => div().size_full().child(scene.clone()),
             Wrapper::Window(window) => div().size_full().child(window.clone()),
+            Wrapper::Preview(page) => div().size_full().child(page.clone()),
         }
     }
 }
@@ -443,6 +473,36 @@ pub fn main() {
                     };
                     let root = cx.new(|cx| SftpWindow::new(launch, window, cx));
                     return cx.new(|_| Wrapper::Window(root));
+                }
+                if scene == "preview" {
+                    // `MUXUS_PREVIEW`: `picture`, `font`, `pdf`, or `binary` (a file the editor
+                    // turned down).
+                    let shown = std::env::var("MUXUS_PREVIEW").unwrap_or_default();
+                    let (name, refused) = match shown.as_str() {
+                        "font" => ("JetBrainsMono-BoldItalic.ttf", None),
+                        "pdf" => ("manual.pdf", None),
+                        "binary" => (
+                            "backup.tar.gz",
+                            Some(Refused {
+                                code: Some("EDITOR_BINARY_FILE".into()),
+                                message: "binary files cannot be opened in the editor".into(),
+                            }),
+                        ),
+                        _ => ("harbour.png", None),
+                    };
+                    let request = FilePreviewRequest {
+                        conn_id: Some(conn_id.clone()),
+                        path: format!("/home/deploy/{name}"),
+                        host: Some("web-01".into()),
+                        refused,
+                        hooks: PreviewHooks {
+                            show_as_text: None,
+                            save_all: None,
+                            close: Some(std::rc::Rc::new(|_, _| {})),
+                        },
+                    };
+                    let page = cx.new(|cx| FilePreviewPage::new(request, cx));
+                    return cx.new(|_| Wrapper::Preview(page));
                 }
                 let filled = scene == "sides";
                 let local = scene == "local";

@@ -1,0 +1,1143 @@
+//! A file shown as itself, and the page that stands where a file cannot be shown: port of
+//! `client/src/components/FilePreview.tsx` (`FilePreview`, `FileFallback`) with the header
+//! and the ways out `RemoteEditorWorkspace.tsx` gives them.
+//!
+//! Pictures and fonts are drawn here. Sound, video and PDFs have no player in this app: they
+//! get the same page as a file the editor turned down, which hands them to the programs of
+//! this computer (**Open with default program**, **Open with…**, **Show in file manager**,
+//! **Download**).
+//!
+//! The page is a view for the editor's tab strip: [`FilePreviewPage::new`] with the file and
+//! what the tab offers ([`PreviewHooks`]). [`shows_file`], [`also_text`] and [`stands_in_for`]
+//! say which files it takes.
+
+use std::borrow::Cow;
+use std::cell::Cell;
+use std::path::Path;
+use std::rc::Rc;
+use std::sync::Arc;
+
+use muxus_core::api::{LocalOpenTarget, SftpEntryType};
+use muxus_ssh::sftp::local::local_native_path;
+use muxus_ui::color::hex;
+use muxus_ui::gpui_kit::{
+    AnyElement, App, AppContext, Bounds, Context, Entity, FontWeight, Image, ImageFormat,
+    ImageSource, InteractiveElement, IntoElement, ObjectFit, ParentElement, Pixels, Render,
+    RenderImage, SharedString, StatefulInteractiveElement, Styled, StyledImage, Subscription, Task,
+    Window, canvas, div, fill, img, point, px, size,
+};
+use muxus_ui::label::{label, paragraph};
+use muxus_ui::theme::{ActiveTheme, Status, Theme, fonts};
+use muxus_ui::widgets::button::ButtonColor;
+use muxus_ui::widgets::progress::CircularProgress;
+use muxus_ui::widgets::progress::{linear_progress_determinate, linear_progress_indeterminate};
+use muxus_ui::widgets::{Button, IconButton, Tooltip};
+
+use super::copy::is_local_side;
+use super::file_preview::{
+    FileFallbackReason, FilePreviewFormat, FilePreviewKind, MAX_PREVIEW_BYTES, editor_refusal,
+    file_fallback_text, file_preview_format,
+};
+use super::format::format_size;
+use super::icons::file_type_icon_scaled;
+use super::local_open::{self, DownloadedFile, OpenWithChooser};
+use super::open_with::{OpenWithDialog, OpenWithEvent, PICKED_PREFIX};
+use super::palette::{PICTURE_SQUARE, PICTURE_SQUARES_DARK, PICTURE_SQUARES_LIGHT};
+use super::services::{notify, services};
+
+/// Something the tab around the page does for it.
+pub type Hook = Rc<dyn Fn(&mut Window, &mut App)>;
+
+/// What the tab around the page offers.
+#[derive(Clone, Default)]
+pub struct PreviewHooks {
+    /// Show the file as text instead (**Edit as text**, **Open as text**).
+    pub show_as_text: Option<Hook>,
+    /// Save the unsaved files of the other tabs; none while there are none.
+    pub save_all: Option<Hook>,
+    /// Close the tab.
+    pub close: Option<Hook>,
+}
+
+/// Why the editor turned a file down: the code and the message of its server's answer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Refused {
+    pub code: Option<String>,
+    pub message: String,
+}
+
+/// A file to show.
+pub struct FilePreviewRequest {
+    /// The connection the file is on, `local` for this computer's; none while the session is
+    /// not connected.
+    pub conn_id: Option<String>,
+    /// The file's path, as a file browser writes it.
+    pub path: String,
+    /// The session's name, for the copy a program opens.
+    pub host: Option<String>,
+    /// Set where the page stands in for a file the editor turned down.
+    pub refused: Option<Refused>,
+    pub hooks: PreviewHooks,
+}
+
+/// Whether a file is shown as itself rather than as text (`filePreviewFormat`).
+pub fn shows_file(path: &str) -> bool {
+    file_preview_format(base_name(path)).is_some()
+}
+
+/// Whether a file shown as itself can also be edited as text, as an SVG can.
+pub fn also_text(path: &str) -> bool {
+    file_preview_format(base_name(path)).is_some_and(|format| format.text)
+}
+
+/// Whether the page stands in for a file the editor's server answered `code` for.
+pub fn stands_in_for(code: Option<&str>) -> bool {
+    editor_refusal(code).is_some()
+}
+
+fn base_name(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ImageZoom {
+    Fit,
+    Actual,
+    Fill,
+}
+
+enum Shown {
+    /// Being fetched: how much has arrived, of how much.
+    Loading {
+        loaded: u64,
+        total: Option<u64>,
+    },
+    Picture(Picture),
+    /// A typeface, as its file names it.
+    Typeface(Typeface),
+    /// What stands where the file cannot be shown.
+    Fallback(FileFallbackReason),
+    /// The file could not be fetched: trying again may show it.
+    Failed(String),
+}
+
+/// A picture to draw.
+#[derive(Clone)]
+struct Picture {
+    source: ImageSource,
+    /// Its own size; a drawing has none.
+    size: Option<(u32, u32)>,
+    /// Some of it lets through what is behind it.
+    transparent: bool,
+}
+
+/// The bytes of a file as they were fetched.
+#[derive(Clone)]
+struct Fetched {
+    bytes: Arc<Vec<u8>>,
+    mtime_ms: Option<i64>,
+}
+
+pub struct FilePreviewPage {
+    conn_id: Option<String>,
+    path: String,
+    name: String,
+    host: Option<String>,
+    refused: Option<Refused>,
+    hooks: PreviewHooks,
+    format: Option<FilePreviewFormat>,
+    shown: Shown,
+    fetched: Option<Fetched>,
+    zoom: ImageZoom,
+    /// The room the picture has, to tell whether it was scaled down.
+    room: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// A program is being started for the file.
+    opening: bool,
+    open_with: Option<(Entity<OpenWithDialog>, Subscription)>,
+    load: Option<Task<()>>,
+}
+
+/// A picture as it was read off the thread that draws: its pixels, its size, and whether some
+/// of it lets through what is behind it.
+struct Decoded {
+    image: Arc<RenderImage>,
+    size: (u32, u32),
+    transparent: bool,
+}
+
+impl From<Decoded> for Picture {
+    fn from(decoded: Decoded) -> Self {
+        Self {
+            source: ImageSource::Render(decoded.image),
+            size: Some(decoded.size),
+            transparent: decoded.transparent,
+        }
+    }
+}
+
+/// A picture ready to draw.
+fn decoded_picture(bytes: &[u8]) -> Option<Decoded> {
+    let decoded = image::load_from_memory(bytes).ok()?;
+    let mut pixels = decoded.into_rgba8();
+    let size = pixels.dimensions();
+    let mut transparent = false;
+    // The renderer reads blue first.
+    for pixel in pixels.as_chunks_mut::<4>().0 {
+        pixel.swap(0, 2);
+        transparent |= pixel[3] < u8::MAX;
+    }
+    let frame = image::Frame::new(pixels);
+    Some(Decoded {
+        image: Arc::new(RenderImage::new(vec![frame])),
+        size,
+        transparent,
+    })
+}
+
+/// How large a picture is drawn while it is made to fit: never larger than it is, and
+/// within the room.
+fn fitted(natural: (u32, u32), room: (f32, f32)) -> (f32, f32) {
+    let (width, height) = (natural.0 as f32, natural.1 as f32);
+    if width <= 0. || height <= 0. {
+        return (0., 0.);
+    }
+    let scale = (room.0 / width).min(room.1 / height).clamp(0., 1.);
+    (width * scale, height * scale)
+}
+
+/// A font file's face: what to ask the text system for to get this file's letters.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Typeface {
+    pub family: SharedString,
+    pub weight: f32,
+    pub italic: bool,
+}
+
+/// The face a font file holds: its family (the typographic one where it names one), its
+/// weight and whether it slants.
+pub fn typeface(bytes: &[u8]) -> Option<Typeface> {
+    let face = ttf_parser::Face::parse(bytes, 0).ok()?;
+    Some(Typeface {
+        family: font_family(&face)?.into(),
+        weight: f32::from(face.weight().to_number()),
+        italic: face.is_italic(),
+    })
+}
+
+fn font_family(face: &ttf_parser::Face<'_>) -> Option<String> {
+    let named = |id: u16| {
+        let names = face.names();
+        let mut found = None;
+        for name in names {
+            if name.name_id != id || !name.is_unicode() {
+                continue;
+            }
+            let Some(text) = name.to_string() else {
+                continue;
+            };
+            // English (United States) where the file has it.
+            if name.language_id == 0x0409 {
+                return Some(text);
+            }
+            found.get_or_insert(text);
+        }
+        found
+    };
+    // The family as programs list it comes first: it is the one the text system files the
+    // face under.
+    named(ttf_parser::name_id::FAMILY).or_else(|| named(ttf_parser::name_id::TYPOGRAPHIC_FAMILY))
+}
+
+/// The room left around a picture that is made to fit.
+const PICTURE_MARGIN: f32 = 16.;
+
+const SPECIMEN_SIZES: [f32; 5] = [48., 32., 24., 18., 14.];
+const SPECIMEN_LINE: &str = "The quick brown fox jumps over the lazy dog";
+const SPECIMEN_GLYPHS: [&str; 3] = [
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+    "abcdefghijklmnopqrstuvwxyz",
+    "0123456789 .,:;!? @#&%$ ()[]{} +-=/*<>",
+];
+
+/// Squares behind a picture, so what is transparent reads as transparent.
+fn picture_squares(theme: &Theme) -> impl IntoElement {
+    let (even, odd) = if theme.mode.is_dark() {
+        PICTURE_SQUARES_DARK
+    } else {
+        PICTURE_SQUARES_LIGHT
+    };
+    let (even, odd) = (hex(even), hex(odd));
+    canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            window.paint_quad(fill(bounds, even));
+            let side = px(PICTURE_SQUARE);
+            let columns = (f32::from(bounds.size.width) / PICTURE_SQUARE).ceil() as usize;
+            let rows = (f32::from(bounds.size.height) / PICTURE_SQUARE).ceil() as usize;
+            for row in 0..rows {
+                // Every other square of a row, starting one further in on every other row.
+                for column in ((row + 1) % 2..columns).step_by(2) {
+                    let origin = bounds.origin + point(side * column as f32, side * row as f32);
+                    let square = Bounds::new(origin, size(side, side)).intersect(&bounds);
+                    window.paint_quad(fill(square, odd));
+                }
+            }
+        },
+    )
+    .absolute()
+    .size_full()
+}
+
+impl FilePreviewPage {
+    pub fn new(request: FilePreviewRequest, cx: &mut Context<Self>) -> Self {
+        let name = base_name(&request.path).to_string();
+        let mut page = Self {
+            format: file_preview_format(&name),
+            conn_id: request.conn_id,
+            path: request.path,
+            name,
+            host: request.host,
+            refused: request.refused,
+            hooks: request.hooks,
+            shown: Shown::Loading {
+                loaded: 0,
+                total: None,
+            },
+            fetched: None,
+            zoom: ImageZoom::Fit,
+            room: Rc::new(Cell::new(None)),
+            opening: false,
+            open_with: None,
+            load: None,
+        };
+        page.load(cx);
+        page
+    }
+
+    fn is_local(&self) -> bool {
+        self.conn_id.as_deref().is_some_and(is_local_side)
+    }
+
+    /// The kind of preview the file gets here: pictures and fonts are drawn, the rest is
+    /// handed to the programs of this computer.
+    fn drawn(&self) -> Option<FilePreviewKind> {
+        self.format
+            .map(|format| format.kind)
+            .filter(|kind| matches!(kind, FilePreviewKind::Image | FilePreviewKind::Font))
+    }
+
+    /// Something worth saying beside the file's kind, such as a picture's size.
+    pub fn detail(&self) -> Option<String> {
+        match &self.shown {
+            Shown::Picture(Picture {
+                size: Some((width, height)),
+                ..
+            }) => Some(format!("{width} × {height}")),
+            _ => None,
+        }
+    }
+
+    /// Fetch the file and show it: again after **Reload**.
+    pub fn load(&mut self, cx: &mut Context<Self>) {
+        self.fetched = None;
+        self.zoom = ImageZoom::Fit;
+        if let Some(refused) = &self.refused
+            && let Some(refusal) = editor_refusal(refused.code.as_deref())
+        {
+            self.shown = Shown::Fallback(FileFallbackReason::Editor(refusal));
+            cx.notify();
+            return;
+        }
+        let Some(kind) = self.drawn() else {
+            // Sound, video and PDFs: nothing here plays or reads them.
+            self.shown = Shown::Fallback(FileFallbackReason::LeftToPrograms);
+            cx.notify();
+            return;
+        };
+        let Some(conn_id) = self.conn_id.clone() else {
+            self.shown = Shown::Failed("The session is not connected.".into());
+            cx.notify();
+            return;
+        };
+        self.shown = Shown::Loading {
+            loaded: 0,
+            total: None,
+        };
+        let backend = services(cx).backend;
+        let path = self.path.clone();
+        let vector = self
+            .format
+            .is_some_and(|format| format.mime == "image/svg+xml");
+        self.load = Some(cx.spawn(async move |this, cx| {
+            let fetched = async {
+                let stream = backend.sftp_download(&conn_id, &path).await?;
+                if stream.size.is_some_and(|size| size > MAX_PREVIEW_BYTES) {
+                    return Ok(None);
+                }
+                let (mtime_ms, total) = (stream.mtime_ms, stream.size);
+                let mut bytes = Vec::with_capacity(total.unwrap_or_default() as usize);
+                while let Some(chunk) = stream.next_chunk().await {
+                    bytes.extend_from_slice(&chunk?);
+                    // A file that grew past what its server said is still too large.
+                    if bytes.len() as u64 > MAX_PREVIEW_BYTES {
+                        return Ok(None);
+                    }
+                    let loaded = bytes.len() as u64;
+                    let _ = this.update(cx, |this, cx| {
+                        this.shown = Shown::Loading { loaded, total };
+                        cx.notify();
+                    });
+                }
+                Ok::<_, muxus_session::ApiError>(Some(Fetched {
+                    bytes: Arc::new(bytes),
+                    mtime_ms,
+                }))
+            }
+            .await;
+            let fetched = match fetched {
+                Ok(Some(fetched)) => fetched,
+                Ok(None) => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.shown = Shown::Fallback(FileFallbackReason::PreviewTooLarge);
+                        cx.notify();
+                    });
+                    return;
+                }
+                Err(error) => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.shown = Shown::Failed(error.message);
+                        cx.notify();
+                    });
+                    return;
+                }
+            };
+            let bytes = fetched.bytes.clone();
+            let shown = match kind {
+                FilePreviewKind::Image if vector => Some(Shown::Picture(Picture {
+                    source: ImageSource::Image(Arc::new(Image::from_bytes(
+                        ImageFormat::Svg,
+                        bytes.to_vec(),
+                    ))),
+                    size: None,
+                    transparent: false,
+                })),
+                FilePreviewKind::Image => cx
+                    .background_executor()
+                    .spawn(async move { decoded_picture(&bytes) })
+                    .await
+                    .map(|decoded| Shown::Picture(decoded.into())),
+                _ => typeface(&bytes).and_then(|face| {
+                    // From the bytes: the typeface is this file's, whatever is installed.
+                    cx.update(|cx| {
+                        cx.text_system()
+                            .add_fonts(vec![Cow::Owned(bytes.to_vec())])
+                            .ok()
+                    })
+                    .map(|()| Shown::Typeface(face))
+                }),
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.fetched = Some(fetched);
+                // The bytes are not what the name promised, or nothing here can read them.
+                this.shown = shown.unwrap_or(Shown::Fallback(FileFallbackReason::PreviewFailed));
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    /// The file's bytes: what is on screen is what opens, a file already fetched is not
+    /// fetched twice.
+    fn fetch(&self, cx: &mut Context<Self>) -> Task<Result<Fetched, String>> {
+        if let Some(fetched) = self.fetched.clone() {
+            return Task::ready(Ok(fetched));
+        }
+        let Some(conn_id) = self.conn_id.clone() else {
+            return Task::ready(Err("The session is not connected.".into()));
+        };
+        let backend = services(cx).backend;
+        let path = self.path.clone();
+        cx.spawn(async move |_, _| {
+            let stream = backend
+                .sftp_download(&conn_id, &path)
+                .await
+                .map_err(|error| error.message)?;
+            let mtime_ms = stream.mtime_ms;
+            let bytes = stream.read_all().await.map_err(|error| error.message)?;
+            Ok(Fetched {
+                bytes: Arc::new(bytes),
+                mtime_ms,
+            })
+        })
+    }
+
+    /// This computer's files open where they are. A remote file is copied here first, and
+    /// saves in the program are offered for upload back to the file.
+    fn open_externally(&mut self, target: LocalOpenTarget, cx: &mut Context<Self>) {
+        if self.is_local() {
+            let Some(native) = local_native_path(&self.path, cfg!(windows)) else {
+                return;
+            };
+            cx.spawn(async move |_, cx| {
+                let opened = cx
+                    .background_executor()
+                    .spawn(async move { local_open::open_local_copy(Path::new(&native), &target) })
+                    .await;
+                if let Err(message) = opened {
+                    cx.update(|cx| notify(Status::Error, message, cx));
+                }
+            })
+            .detach();
+            return;
+        }
+        let Some(conn_id) = self.conn_id.clone() else {
+            return;
+        };
+        if self.opening {
+            return;
+        }
+        self.opening = true;
+        cx.notify();
+        let fetch = self.fetch(cx);
+        let (remote_path, name, host) = (self.path.clone(), self.name.clone(), self.host.clone());
+        cx.spawn(async move |this, cx| {
+            let fetched = fetch.await;
+            let _ = this.update(cx, |this, cx| {
+                this.opening = false;
+                cx.notify();
+                match fetched {
+                    Ok(fetched) => local_open::open_downloaded_file(
+                        DownloadedFile {
+                            conn_id,
+                            remote_path,
+                            name,
+                            host,
+                            remote_mtime_ms: fetched.mtime_ms,
+                            bytes: fetched.bytes.to_vec(),
+                        },
+                        target,
+                        cx,
+                    ),
+                    Err(message) => notify(Status::Error, message, cx),
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// "Open with…": the system's own chooser, the list of this computer's programs, or a
+    /// program picked from its files.
+    fn open_with(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match local_open::open_with_chooser() {
+            Some(OpenWithChooser::System) => {
+                self.open_externally(LocalOpenTarget::SystemChooser, cx)
+            }
+            Some(OpenWithChooser::ApplicationList) => {
+                let dialog = cx.new(|cx| OpenWithDialog::new(self.name.clone(), window, cx));
+                let subscription = cx.subscribe(&dialog, |this, _, event: &OpenWithEvent, cx| {
+                    let event = event.clone();
+                    this.open_with = None;
+                    if let OpenWithEvent::Open(target) = event {
+                        this.open_externally(target, cx);
+                    }
+                    cx.notify();
+                });
+                self.open_with = Some((dialog, subscription));
+                cx.notify();
+            }
+            Some(OpenWithChooser::ProgramPicker) => {
+                let picked = crate::util::file_dialog::pick_paths(
+                    muxus_ui::gpui_kit::PathPromptOptions {
+                        files: true,
+                        directories: false,
+                        multiple: false,
+                        prompt: Some("Open".into()),
+                    },
+                    cx,
+                );
+                cx.spawn(async move |this, cx| {
+                    let Some(program) = picked.await.and_then(|paths| paths.into_iter().next())
+                    else {
+                        return;
+                    };
+                    let _ = this.update(cx, |this, cx| {
+                        if let Err(message) = local_open::check_picked_program(&program) {
+                            notify(Status::Error, message, cx);
+                            return;
+                        }
+                        let id = format!("{PICKED_PREFIX}{}", program.display());
+                        this.open_externally(LocalOpenTarget::Application { id }, cx);
+                    });
+                })
+                .detach();
+            }
+            None => {}
+        }
+    }
+
+    /// "Download": the file goes where the save dialog says.
+    fn download(&mut self, cx: &mut Context<Self>) {
+        let fetch = self.fetch(cx);
+        let name = self.name.clone();
+        cx.spawn(async move |_, cx| {
+            let fetched = fetch.await;
+            cx.update(|cx| match fetched {
+                Ok(fetched) => super::panel::save_bytes(name, fetched.bytes.to_vec(), cx),
+                Err(message) => notify(Status::Error, message, cx),
+            });
+        })
+        .detach();
+    }
+
+    fn reveal(&self, cx: &mut Context<Self>) {
+        if let Some(native) = local_native_path(&self.path, cfg!(windows)) {
+            cx.reveal_path(Path::new(&native));
+        }
+    }
+
+    fn can_open_externally(&self) -> bool {
+        self.is_local() || (self.conn_id.is_some() && local_open::can_open_locally())
+    }
+
+    /// The room a picture has inside the page's margin.
+    fn picture_room(&self) -> Option<(f32, f32)> {
+        let room = self.room.get()?;
+        Some((
+            (f32::from(room.size.width) - 2. * PICTURE_MARGIN).max(0.),
+            (f32::from(room.size.height) - 2. * PICTURE_MARGIN).max(0.),
+        ))
+    }
+
+    /// A click on the picture: enlarged where it was scaled down to fit, filling the room
+    /// where it is smaller, and back.
+    fn toggle_zoom(&mut self, cx: &mut Context<Self>) {
+        self.zoom = match (self.zoom, &self.shown) {
+            (
+                ImageZoom::Fit,
+                Shown::Picture(Picture {
+                    size: Some(natural),
+                    ..
+                }),
+            ) => {
+                let scaled_down = self.picture_room().is_some_and(|room| {
+                    let (width, height) = fitted(*natural, room);
+                    natural.0 as f32 > width + 1. || natural.1 as f32 > height + 1.
+                });
+                if scaled_down {
+                    ImageZoom::Actual
+                } else {
+                    ImageZoom::Fill
+                }
+            }
+            (ImageZoom::Fit, _) => ImageZoom::Fill,
+            _ => ImageZoom::Fit,
+        };
+        cx.notify();
+    }
+
+    /// The row above the file: where it is, what it is, and what to do with it.
+    fn render_header(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let p = theme.palette;
+        let caption = theme.typography.caption;
+        let local = self.is_local();
+        // Beside the kind: a picture's size, and how much was fetched.
+        let said = match (&self.shown, self.format) {
+            (Shown::Fallback(FileFallbackReason::Editor(_)), _) | (_, None) => String::new(),
+            (_, Some(format)) => [
+                Some(format.kind.name().to_string()),
+                self.detail(),
+                self.fetched
+                    .as_ref()
+                    .map(|fetched| format_size(Some(fetched.bytes.len() as u64))),
+            ]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join(" · "),
+        };
+        let reload = if local {
+            "Reload from disk"
+        } else {
+            "Reload from remote"
+        };
+        let mut row = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(4.))
+            .min_h(px(38.))
+            .px(px(10.))
+            .border_b_1()
+            .border_color(p.divider)
+            .child(file_type_icon_scaled(&self.name, SftpEntryType::File, 1.))
+            .child(
+                div()
+                    .id("preview-path")
+                    .flex_1()
+                    .min_w_0()
+                    .tooltip(Tooltip::text(self.path.clone()))
+                    .child(
+                        label(self.path.clone())
+                            .family(fonts::MONO)
+                            .size(caption.size)
+                            .line_height(caption.line_height)
+                            .color(p.text.secondary),
+                    ),
+            )
+            .child(
+                div().mr(px(4.)).child(
+                    label(said)
+                        .size(caption.size)
+                        .line_height(caption.line_height)
+                        .color(p.text.disabled)
+                        .no_truncate(),
+                ),
+            )
+            .child(
+                IconButton::new("preview-reload", "Refresh")
+                    .tooltip(reload)
+                    .disabled(matches!(self.shown, Shown::Loading { .. }))
+                    .on_click(cx.listener(|this, _, _, cx| this.load(cx))),
+            );
+        if self.format.is_some_and(|format| format.text)
+            && let Some(show_as_text) = self.hooks.show_as_text.clone()
+        {
+            row = row.child(
+                IconButton::new("preview-as-text", "CodeOutlined")
+                    .tooltip("Edit as text")
+                    .on_click(move |_, window, cx| show_as_text(window, cx)),
+            );
+        }
+        if self.can_open_externally() {
+            row = row.child(
+                IconButton::new("preview-open", "LaunchOutlined")
+                    .tooltip("Open with default program")
+                    .disabled(self.opening)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.open_externally(LocalOpenTarget::Default, cx)
+                    })),
+            );
+        }
+        if !local {
+            row = row.child(
+                IconButton::new("preview-download", "DownloadOutlined")
+                    .tooltip("Download")
+                    .disabled(self.conn_id.is_none())
+                    .on_click(cx.listener(|this, _, _, cx| this.download(cx))),
+            );
+        }
+        // A file shown as itself has nothing to save; the other files of the strip may.
+        row = row.child(
+            IconButton::new("preview-save", "SaveOutlined")
+                .tooltip("Save (Ctrl/Cmd+S)")
+                .disabled(true),
+        );
+        let mut save_all = IconButton::new("preview-save-all", "SaveAsOutlined")
+            .tooltip("Save all (Ctrl/Cmd+K, S)")
+            .disabled(self.hooks.save_all.is_none());
+        if let Some(hook) = self.hooks.save_all.clone() {
+            save_all = save_all
+                .color(ButtonColor::Primary)
+                .on_click(move |_, window, cx| hook(window, cx));
+        }
+        row = row.child(save_all);
+        if let Some(close) = self.hooks.close.clone() {
+            row = row.child(
+                IconButton::new("preview-close", "Close")
+                    .on_click(move |_, window, cx| close(window, cx)),
+            );
+        }
+        row.into_any_element()
+    }
+
+    fn render_picture(&self, picture: &Picture, cx: &mut Context<Self>) -> AnyElement {
+        let theme = *cx.theme();
+        let probe = self.room.clone();
+        let was = probe.get().map(|room| room.size);
+        let entity = cx.entity().downgrade();
+        let shown = img(picture.source.clone()).id("preview-picture");
+        // A picture with a size of its own is laid out at the size it is drawn, so the
+        // squares behind it end where it ends.
+        let fit = picture
+            .size
+            .zip(self.picture_room())
+            .map(|(natural, room)| fitted(natural, room));
+        let (shown, squares) = match (self.zoom, picture.size, fit) {
+            // In reach of the scrollbars once it does not fit.
+            (ImageZoom::Actual, Some((width, height)), _) => (
+                shown.flex_none().w(px(width as f32)).h(px(height as f32)),
+                true,
+            ),
+            (ImageZoom::Fit, Some(_), Some((width, height))) => {
+                (shown.flex_none().w(px(width)).h(px(height)), true)
+            }
+            (ImageZoom::Fit, _, _) => (shown.size_full().object_fit(ObjectFit::ScaleDown), false),
+            _ => (shown.size_full().object_fit(ObjectFit::Contain), false),
+        };
+        let shown = shown
+            .cursor_pointer()
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_zoom(cx)));
+        let shown = if squares && picture.transparent {
+            div()
+                .relative()
+                .flex_none()
+                .child(picture_squares(&theme))
+                .child(shown)
+                .into_any_element()
+        } else {
+            shown.into_any_element()
+        };
+        let actual = self.zoom == ImageZoom::Actual && picture.size.is_some();
+        let mut frame = div()
+            .id("preview-picture-room")
+            .relative()
+            .flex()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .child(
+                canvas(
+                    move |bounds, window, _| {
+                        probe.set(Some(bounds));
+                        // The first measure, or another room: the picture is fitted anew,
+                        // once this frame is drawn (nothing is told while one is).
+                        if was != Some(bounds.size) {
+                            window.on_next_frame(move |_, cx| {
+                                let _ = entity.update(cx, |_, cx| cx.notify());
+                            });
+                        }
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .size_full(),
+            );
+        frame = if actual {
+            frame.overflow_scroll()
+        } else {
+            frame.p(px(PICTURE_MARGIN)).items_center().justify_center()
+        };
+        frame.child(shown).into_any_element()
+    }
+
+    fn render_typeface(&self, face: Typeface, theme: &Theme) -> AnyElement {
+        let p = theme.palette;
+        let lettered = |size: f32, line_height: f32, text: &'static str| {
+            let line = div()
+                .font_family(face.family.clone())
+                .font_weight(FontWeight(face.weight))
+                .text_size(px(size))
+                .line_height(px(line_height))
+                .child(text);
+            if face.italic { line.italic() } else { line }
+        };
+        let caption = theme.typography.caption;
+        let mut page = div()
+            .id("preview-typeface")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .p(px(24.))
+            .text_color(p.text.primary);
+        for line in SPECIMEN_GLYPHS {
+            page = page.child(lettered(22., 33., line));
+        }
+        let mut sizes = div().mt(px(24.)).flex().flex_col();
+        for size in SPECIMEN_SIZES {
+            sizes = sizes.child(
+                div()
+                    .flex()
+                    .items_baseline()
+                    .gap(px(16.))
+                    .mb(px(8.))
+                    .child(
+                        div().w(px(28.)).flex_none().flex().justify_end().child(
+                            label(format!("{size}"))
+                                .size(caption.size)
+                                .line_height(caption.line_height)
+                                .color(p.text.disabled)
+                                .no_truncate(),
+                        ),
+                    )
+                    .child(lettered(size, size * 1.25, SPECIMEN_LINE)),
+            );
+        }
+        page.child(sizes).into_any_element()
+    }
+
+    /// What stands where a file cannot be shown: what it is, why it is not here, and the
+    /// ways that do open it (`FileFallback`).
+    fn render_fallback(
+        &self,
+        reason: FileFallbackReason,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let p = theme.palette;
+        let subtitle1 = theme.typography.subtitle1;
+        let body2 = theme.typography.body2;
+        let text = file_fallback_text(
+            &self.name,
+            reason,
+            self.format.map(|format| format.kind),
+            self.refused
+                .as_ref()
+                .map(|refused| refused.message.as_str()),
+        );
+        let mut ways: Vec<AnyElement> = Vec::new();
+        if self.can_open_externally() {
+            ways.push(
+                Button::new("fallback-open", "Open with default program")
+                    .contained()
+                    .start_icon("LaunchOutlined")
+                    .disabled(self.opening)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.open_externally(LocalOpenTarget::Default, cx)
+                    }))
+                    .into_any_element(),
+            );
+            if local_open::open_with_chooser().is_some() {
+                ways.push(
+                    Button::new("fallback-open-with", "Open with…")
+                        .start_icon("AppsOutlined")
+                        .disabled(self.opening)
+                        .on_click(cx.listener(|this, _, window, cx| this.open_with(window, cx)))
+                        .into_any_element(),
+                );
+            }
+        }
+        if self.is_local() {
+            ways.push(
+                Button::new("fallback-reveal", "Show in file manager")
+                    .start_icon("FolderOpenOutlined")
+                    .on_click(cx.listener(|this, _, _, cx| this.reveal(cx)))
+                    .into_any_element(),
+            );
+        } else if self.conn_id.is_some() {
+            ways.push(
+                Button::new("fallback-download", "Download")
+                    .start_icon("DownloadOutlined")
+                    .on_click(cx.listener(|this, _, _, cx| this.download(cx)))
+                    .into_any_element(),
+            );
+        }
+        // A picture or a font that could not be read may still be text.
+        if reason == FileFallbackReason::PreviewFailed
+            && self.drawn().is_some()
+            && let Some(show_as_text) = self.hooks.show_as_text.clone()
+        {
+            ways.push(
+                Button::new("fallback-as-text", "Open as text")
+                    .start_icon("CodeOutlined")
+                    .on_click(move |_, window, cx| show_as_text(window, cx))
+                    .into_any_element(),
+            );
+        }
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .items_center()
+            .justify_center()
+            .gap(px(12.))
+            .p(px(24.))
+            .child(div().flex().mb(px(12.)).child(file_type_icon_scaled(
+                &self.name,
+                SftpEntryType::File,
+                2.4,
+            )))
+            .child(
+                div().max_w(px(520.)).child(
+                    paragraph(text.title)
+                        .size(subtitle1.size)
+                        .weight(subtitle1.weight)
+                        .line_height(subtitle1.line_height)
+                        .color(p.text.primary)
+                        .center(),
+                ),
+            )
+            .child(
+                div().max_w(px(520.)).child(
+                    paragraph(text.detail)
+                        .size(body2.size)
+                        .line_height(body2.line_height)
+                        .color(p.text.secondary)
+                        .center(),
+                ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .justify_center()
+                    .gap(px(8.))
+                    .pt(px(4.))
+                    .children(ways),
+            )
+            .into_any_element()
+    }
+
+    /// The bar under the header while the file is fetched or a program is started for it.
+    fn progress_bar(&self, theme: &Theme) -> Option<AnyElement> {
+        match self.shown {
+            Shown::Loading {
+                loaded,
+                total: Some(total),
+            } if total > 0 => Some(
+                linear_progress_determinate(
+                    theme,
+                    theme.palette.primary.main,
+                    (loaded as f32 / total as f32 * 100.).min(100.),
+                    0.,
+                )
+                .into_any_element(),
+            ),
+            Shown::Loading { .. } => {
+                Some(linear_progress_indeterminate(theme, 4.).into_any_element())
+            }
+            _ if self.opening => Some(linear_progress_indeterminate(theme, 4.).into_any_element()),
+            _ => None,
+        }
+    }
+
+    fn render_failed(&self, message: String, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let p = theme.palette;
+        let body2 = theme.typography.body2;
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .items_center()
+            .justify_center()
+            .gap(px(12.))
+            .p(px(24.))
+            .child(
+                paragraph(message)
+                    .size(body2.size)
+                    .line_height(body2.line_height)
+                    .color(p.error.main)
+                    .center(),
+            )
+            .child(
+                Button::new("preview-try-again", "Try again")
+                    .start_icon("Refresh")
+                    .disabled(self.conn_id.is_none())
+                    .on_click(cx.listener(|this, _, _, cx| this.load(cx))),
+            )
+            .into_any_element()
+    }
+}
+
+impl Render for FilePreviewPage {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = *cx.theme();
+        let p = theme.palette;
+        let caption = theme.typography.caption;
+        let body = match &self.shown {
+            Shown::Loading { loaded, total } => div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h_0()
+                .items_center()
+                .justify_center()
+                .gap(px(10.))
+                .child(CircularProgress::new(
+                    "preview-loading",
+                    22.,
+                    p.primary.main,
+                ))
+                .children(total.filter(|total| *total > 0).map(|total| {
+                    label(format!(
+                        "{} / {}",
+                        format_size(Some(*loaded)),
+                        format_size(Some(total))
+                    ))
+                    .size(caption.size)
+                    .line_height(caption.line_height)
+                    .color(p.text.secondary)
+                    .no_truncate()
+                }))
+                .into_any_element(),
+            Shown::Picture(picture) => self.render_picture(&picture.clone(), cx),
+            Shown::Typeface(face) => self.render_typeface(face.clone(), &theme),
+            Shown::Fallback(reason) => self.render_fallback(*reason, &theme, cx),
+            Shown::Failed(message) => self.render_failed(message.clone(), &theme, cx),
+        };
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(p.background_paper)
+            .font_family(fonts::UI)
+            .text_color(p.text.primary)
+            .child(self.render_header(&theme, cx))
+            .children(self.progress_bar(&theme))
+            .child(body)
+            .children(self.open_with.as_ref().map(|(dialog, _)| dialog.clone()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn takes_the_files_shown_as_themselves_and_the_ones_the_editor_turns_down() {
+        assert!(shows_file("/home/deploy/shot.png"));
+        assert!(shows_file("/home/deploy/Inter.ttf"));
+        assert!(shows_file("/home/deploy/manual.pdf"));
+        assert!(!shows_file("/home/deploy/notes.txt"));
+        // A drawing is a picture and text at once.
+        assert!(also_text("/srv/logo.svg"));
+        assert!(!also_text("/srv/shot.png"));
+        assert!(stands_in_for(Some("EDITOR_BINARY_FILE")));
+        assert!(!stands_in_for(Some("SFTP_STATUS")));
+        assert!(!stands_in_for(None));
+    }
+
+    #[test]
+    fn reads_a_picture_with_its_size_and_nothing_from_what_is_none() {
+        let mut png = Vec::new();
+        image::RgbaImage::from_pixel(3, 2, image::Rgba([10, 20, 30, 255]))
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let picture = decoded_picture(&png).expect("a picture");
+        assert_eq!(picture.size, (3, 2));
+        assert!(!picture.transparent);
+        let mut clear = Vec::new();
+        image::RgbaImage::from_pixel(2, 2, image::Rgba([10, 20, 30, 0]))
+            .write_to(
+                &mut std::io::Cursor::new(&mut clear),
+                image::ImageFormat::Png,
+            )
+            .unwrap();
+        assert!(decoded_picture(&clear).expect("a picture").transparent);
+        assert!(decoded_picture(b"not a picture").is_none());
+        assert!(typeface(b"not a font").is_none());
+    }
+
+    #[test]
+    fn a_picture_is_fitted_into_its_room_and_never_enlarged() {
+        assert_eq!(fitted((480, 300), (1000., 800.)), (480., 300.));
+        assert_eq!(fitted((2000, 1000), (1000., 800.)), (1000., 500.));
+        assert_eq!(fitted((1000, 2000), (1000., 800.)), (400., 800.));
+        assert_eq!(fitted((0, 10), (1000., 800.)), (0., 0.));
+    }
+
+    #[test]
+    fn a_font_file_says_its_family_its_weight_and_its_slant() {
+        let fonts = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts");
+        let regular = typeface(&std::fs::read(fonts.join("Inter-400.ttf")).unwrap()).unwrap();
+        assert_eq!(regular.family.as_ref(), "Inter");
+        assert_eq!((regular.weight, regular.italic), (400., false));
+        let slanted =
+            typeface(&std::fs::read(fonts.join("JetBrainsMono-700-Italic.ttf")).unwrap()).unwrap();
+        assert_eq!(slanted.family.as_ref(), "JetBrains Mono");
+        assert_eq!((slanted.weight, slanted.italic), (700., true));
+    }
+}

@@ -25,6 +25,7 @@ pub mod open_with;
 pub mod palette;
 pub mod panel;
 pub mod placement;
+pub mod preview_page;
 pub mod selection;
 pub mod services;
 pub mod sort;
