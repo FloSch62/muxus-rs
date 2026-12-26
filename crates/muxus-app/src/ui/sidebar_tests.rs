@@ -387,3 +387,1474 @@ fn the_selection_bar_follows_the_selection(cx: &mut TestAppContext) {
         .read_with(h.cx, |sidebar, _| sidebar.selection.len());
     assert_eq!(selected, 0);
 }
+
+/// The menus of the panel, read as rows: `HostContextMenu.tsx`, `FolderContextMenu.tsx`,
+/// `PanelContextMenu.tsx`, `AddMenu.tsx` and `LocalShellContextMenu.tsx` at v0.18.0.
+mod menus {
+    use std::sync::Arc;
+
+    use muxus_app::features::tmux::records::{TmuxHostRecord, TmuxInfo};
+    use muxus_app::hosts::ManagedHost;
+    use muxus_app::hosts::sidebar_sessions::{
+        HostSessionRow, KeptLink, KeptLinkReason, KeptLinkState, SessionNode,
+    };
+    use muxus_app::hosts::system_openssh::{
+        SYSTEM_OPENSSH_UNAVAILABLE, SYSTEM_OPENSSH_WINDOWS_UNAVAILABLE,
+    };
+    use muxus_app::state::tabs::TabStatus;
+    use muxus_core::api::{SavedHostKind, SavedHostProfile, WslDistribution};
+    use muxus_core::protocol::{SavedHostSessionProfile, SshGateway, TelnetProfile, WebProfile};
+    use muxus_core::tmux::SessionServer;
+    use muxus_store::prefs::state::{LocalShellProfileConfig, NewTerminalKind};
+    use serde_json::json;
+
+    use super::*;
+    use crate::ui::sidebar_menus::{
+        FolderLink, FolderMenuInput, HostMenuInput, KeptAsk, KeptFacts, LocalShellMenuInput,
+        MenuCommand, MenuEntry, MenuRow, PanelMenuInput, SidebarMenu, add_menu_rows,
+        folder_menu_rows, host_menu_rows, local_shell_menu_rows, panel_menu_rows,
+        selected_hosts_menu_rows, session_menu_rows,
+    };
+
+    /// A menu as its labels from the top: `---` for a divider, and the rows of a submenu
+    /// indented beneath its own.
+    fn labels(rows: &[MenuRow]) -> Vec<String> {
+        fn walk(rows: &[MenuRow], indent: &str, out: &mut Vec<String>) {
+            for row in rows {
+                match row {
+                    MenuRow::Item(entry) => out.push(format!("{indent}{}", entry.label)),
+                    MenuRow::Divider => out.push(format!("{indent}---")),
+                    MenuRow::Submenu { label, rows, .. } => {
+                        out.push(format!("{indent}{label} >"));
+                        walk(rows, &format!("{indent}  "), out);
+                    }
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(rows, "", &mut out);
+        out
+    }
+
+    /// Every row that does something, those of the submenus too.
+    fn entries(rows: &[MenuRow]) -> Vec<&MenuEntry> {
+        rows.iter()
+            .flat_map(|row| match row {
+                MenuRow::Item(entry) => vec![&**entry],
+                MenuRow::Divider => Vec::new(),
+                MenuRow::Submenu { rows, .. } => entries(rows),
+            })
+            .collect()
+    }
+
+    fn row<'a>(rows: &'a [MenuRow], label: &str) -> &'a MenuEntry {
+        entries(rows)
+            .into_iter()
+            .find(|entry| entry.label == label)
+            .unwrap_or_else(|| panic!("no row {label} in {:?}", labels(rows)))
+    }
+
+    fn has_row(rows: &[MenuRow], label: &str) -> bool {
+        entries(rows).iter().any(|entry| entry.label == label)
+    }
+
+    /// The rows a submenu opens.
+    fn submenu<'a>(rows: &'a [MenuRow], label: &str) -> &'a [MenuRow] {
+        rows.iter()
+            .find_map(|row| match row {
+                MenuRow::Submenu {
+                    label: found, rows, ..
+                } if *found == label => Some(rows.as_slice()),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("no submenu {label} in {:?}", labels(rows)))
+    }
+
+    /// The labels of the rows that cannot be chosen.
+    fn disabled(rows: &[MenuRow]) -> Vec<&str> {
+        entries(rows)
+            .into_iter()
+            .filter(|entry| entry.disabled)
+            .map(|entry| entry.label.as_str())
+            .collect()
+    }
+
+    /// What a row asks of the window.
+    fn action(entry: &MenuEntry) -> &SidebarAction {
+        match &entry.command {
+            MenuCommand::Emit(SidebarEvent::Action(action)) => action,
+            other => panic!("{} does {other:?}", entry.label),
+        }
+    }
+
+    fn keys(hosts: &[ManagedHost]) -> Vec<String> {
+        hosts.iter().map(ManagedHost::key).collect()
+    }
+
+    fn at() -> Point<Pixels> {
+        point(px(0.), px(0.))
+    }
+
+    fn ssh(alias: &str) -> ManagedHost {
+        ManagedHost::ssh(host(alias, Some("Prod")))
+    }
+
+    /// An SSH host set to connect with the system's ssh.
+    fn system_ssh(alias: &str) -> ManagedHost {
+        let mut entry = host(alias, Some("Prod"));
+        if let Some(metadata) = entry.metadata.as_mut() {
+            metadata.system_open_ssh = Some(true);
+        }
+        ManagedHost::ssh(entry)
+    }
+
+    fn saved(id: &str, kind: SavedHostKind, profile: SavedHostSessionProfile) -> ManagedHost {
+        ManagedHost::profile(SavedHostProfile {
+            id: id.into(),
+            kind,
+            name: id.into(),
+            profile,
+            metadata: HostMetadata {
+                profile_id: id.into(),
+                ..Default::default()
+            },
+            created_at: String::new(),
+            updated_at: String::new(),
+        })
+    }
+
+    fn page(gateway: bool, in_browser: bool) -> ManagedHost {
+        saved(
+            "wiki",
+            SavedHostKind::Web,
+            SavedHostSessionProfile::Web(WebProfile {
+                url: "https://wiki.example.test/".into(),
+                ssh_gateway: gateway.then(|| SshGateway {
+                    target: "jump".into(),
+                    profile_id: None,
+                }),
+                open_in_browser: in_browser.then_some(true),
+                ..Default::default()
+            }),
+        )
+    }
+
+    /// A host's menu with nothing known about the host but its place: in the middle of
+    /// its folder.
+    fn menu_of(host: &ManagedHost) -> HostMenuInput<'_> {
+        HostMenuInput {
+            host,
+            profiles: &[],
+            can_move_up: true,
+            can_move_down: true,
+            open_tabs: &[],
+            kept: KeptFacts::default(),
+            live_connection: false,
+            new_terminals: NewTerminalKind::default(),
+            stay_connected: false,
+            windows: false,
+        }
+    }
+
+    /// What was last read of a host on which tmux was found, keeping this many sessions.
+    fn tmux_record(key: &str, sessions: usize) -> TmuxHostRecord {
+        let sessions: Vec<serde_json::Value> = (0..sessions)
+            .map(|index| {
+                json!({
+                    "id": format!("session-{index}"),
+                    "name": format!("work-{index}"),
+                    "server": "tmux",
+                })
+            })
+            .collect();
+        let mut record: TmuxHostRecord =
+            serde_json::from_value(json!({ "key": key, "label": key, "sessions": sessions }))
+                .expect("a record");
+        record.servers = Some(vec![SessionServer::Tmux]);
+        record.tmux = Some(TmuxInfo {
+            version: Some("3.4".into()),
+            unsupported: None,
+        });
+        record
+    }
+
+    /// `HostContextMenu.tsx`: an ssh_config host nothing was read from yet.
+    #[test]
+    fn the_menu_of_an_ssh_host() {
+        let alpha = ssh("alpha");
+        let rows = host_menu_rows(&menu_of(&alpha));
+        assert_eq!(
+            labels(&rows),
+            [
+                "Connect",
+                "Open in new window",
+                "Open file browser",
+                "---",
+                "Edit host…",
+                "Duplicate…",
+                "Color & icon…",
+                "Move >",
+                "  To folder…",
+                "  Up",
+                "  Down",
+                "Copy ssh command",
+                "---",
+                "Tools >",
+                "  Workloads",
+                "  Run script…",
+                "  Look for Rex and tmux sessions",
+                "  ---",
+                "  Add gNMI host for it…",
+                "  Add NETCONF host for it…",
+                "---",
+                "Delete host…",
+            ]
+        );
+        assert!(disabled(&rows).is_empty());
+        assert!(entries(&rows).iter().all(|entry| entry.detail.is_none()));
+        // Only the delete is drawn as one.
+        let destructive: Vec<&str> = entries(&rows)
+            .into_iter()
+            .filter(|entry| entry.destructive)
+            .map(|entry| entry.label.as_str())
+            .collect();
+        assert_eq!(destructive, ["Delete host…"]);
+        match &row(&rows, "Copy ssh command").command {
+            MenuCommand::Copy(text) => assert_eq!(text, "ssh alpha"),
+            other => panic!("unexpected {other:?}"),
+        }
+        match action(row(&rows, "Run script…")) {
+            SidebarAction::RunScript { hosts, what } => {
+                assert_eq!(keys(hosts), [alpha.key()]);
+                assert_eq!(what, "This host");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        match action(row(&rows, "Look for Rex and tmux sessions")) {
+            SidebarAction::KeptSessions { key, ask } => {
+                assert_eq!(key, &alpha.key());
+                assert_eq!(*ask, KeptAsk::Look);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    /// Up and Down are the keyboard's way of dragging a host: disabled where there is
+    /// nowhere to go.
+    #[test]
+    fn a_host_at_an_end_of_its_folder_cannot_move_past_it() {
+        let alpha = ssh("alpha");
+        let rows = host_menu_rows(&HostMenuInput {
+            can_move_up: false,
+            ..menu_of(&alpha)
+        });
+        assert_eq!(disabled(&rows), ["Up"]);
+        let rows = host_menu_rows(&HostMenuInput {
+            can_move_up: false,
+            can_move_down: false,
+            ..menu_of(&alpha)
+        });
+        assert_eq!(disabled(&rows), ["Up", "Down"]);
+        match action(row(&rows, "Down")) {
+            SidebarAction::MoveHost { key, delta } => {
+                assert_eq!((key, *delta), (&alpha.key(), 1))
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_host_with_tabs_offers_to_close_them() {
+        let alpha = ssh("alpha");
+        let one = ["tab-1".to_owned()];
+        let rows = host_menu_rows(&HostMenuInput {
+            open_tabs: &one,
+            ..menu_of(&alpha)
+        });
+        let all = labels(&rows);
+        assert_eq!(
+            all[all.len() - 3..],
+            ["---", "Close its tab", "Delete host…"]
+        );
+        let three = ["tab-1".to_owned(), "tab-2".to_owned(), "tab-3".to_owned()];
+        let rows = host_menu_rows(&HostMenuInput {
+            open_tabs: &three,
+            ..menu_of(&alpha)
+        });
+        match action(row(&rows, "Close its 3 tabs")) {
+            SidebarAction::CloseTabs(ids) => assert_eq!(ids, &three),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    /// A host reached with the system's ssh is only read over a terminal's login, and on
+    /// Windows nothing runs beside that terminal.
+    #[test]
+    fn a_system_openssh_host_says_what_it_cannot_do() {
+        let alpha = system_ssh("alpha");
+        let rows = host_menu_rows(&menu_of(&alpha));
+        assert_eq!(
+            labels(submenu(&rows, "Tools")),
+            [
+                "Workloads",
+                "Run script…",
+                "---",
+                "Add gNMI host for it…",
+                "Add NETCONF host for it…",
+            ]
+        );
+        assert_eq!(disabled(&rows), ["Workloads", "Run script…"]);
+        assert_eq!(
+            row(&rows, "Workloads").detail,
+            Some("Connect a terminal to this host first")
+        );
+        assert_eq!(
+            row(&rows, "Run script…").detail,
+            Some(SYSTEM_OPENSSH_UNAVAILABLE)
+        );
+
+        // A terminal of the window holds its login.
+        let rows = host_menu_rows(&HostMenuInput {
+            live_connection: true,
+            ..menu_of(&alpha)
+        });
+        assert_eq!(disabled(&rows), ["Run script…"]);
+        assert_eq!(row(&rows, "Workloads").detail, None);
+
+        let rows = host_menu_rows(&HostMenuInput {
+            live_connection: true,
+            windows: true,
+            ..menu_of(&alpha)
+        });
+        assert_eq!(
+            disabled(&rows),
+            ["Open file browser", "Workloads", "Run script…"]
+        );
+        for label in ["Open file browser", "Workloads"] {
+            assert_eq!(
+                row(&rows, label).detail,
+                Some(SYSTEM_OPENSSH_WINDOWS_UNAVAILABLE)
+            );
+        }
+
+        // What tmux keeps there cannot be attached to either.
+        let record = tmux_record(&alpha.key(), 1);
+        let rows = host_menu_rows(&HostMenuInput {
+            kept: KeptFacts {
+                record: Some(&record),
+                link: None,
+            },
+            ..menu_of(&alpha)
+        });
+        assert_eq!(
+            labels(submenu(&rows, "Tools"))[..3],
+            ["Workloads", "Run script…", "Connect in tmux session"]
+        );
+        let connect = row(&rows, "Connect in tmux session");
+        assert!(connect.disabled);
+        assert_eq!(connect.detail, Some(SYSTEM_OPENSSH_UNAVAILABLE));
+        assert!(!has_row(&rows, "Hide its tmux sessions"));
+    }
+
+    /// Only an SSH host has tools, and only it has files to browse.
+    #[test]
+    fn a_telnet_host_has_no_tools() {
+        let console = saved(
+            "console",
+            SavedHostKind::Telnet,
+            SavedHostSessionProfile::Telnet(TelnetProfile {
+                profile_id: Some("console".into()),
+                host: "10.0.0.9".into(),
+                port: 23,
+            }),
+        );
+        assert_eq!(
+            labels(&host_menu_rows(&menu_of(&console))),
+            [
+                "Connect",
+                "Open in new window",
+                "---",
+                "Edit host…",
+                "Duplicate…",
+                "Color & icon…",
+                "Move >",
+                "  To folder…",
+                "  Up",
+                "  Down",
+                "Copy telnet command",
+                "---",
+                "Delete host…",
+            ]
+        );
+    }
+
+    /// A saved page is opened, not connected, and a browser of this computer can show it
+    /// too (`webBrowserOffer`).
+    #[test]
+    fn a_page_opens_in_a_tab_or_in_a_browser() {
+        let rows = host_menu_rows(&menu_of(&page(false, false)));
+        assert_eq!(
+            labels(&rows)[..4],
+            ["Open", "Open in new window", "Open in browser", "---"]
+        );
+        assert!(matches!(
+            action(row(&rows, "Open in browser")),
+            SidebarAction::OpenPage {
+                in_browser: true,
+                ..
+            }
+        ));
+        assert!(has_row(&rows, "Copy address"));
+        assert!(!has_row(&rows, "Open file browser"));
+
+        // Set to open in the browser: that is what opening it does, and the tab is the
+        // other way.
+        let rows = host_menu_rows(&menu_of(&page(false, true)));
+        assert_eq!(
+            labels(&rows)[..4],
+            [
+                "Open in browser",
+                "Open in tab",
+                "Open in new window",
+                "---"
+            ]
+        );
+        assert!(matches!(
+            action(row(&rows, "Open in browser")),
+            SidebarAction::OpenPage {
+                in_browser: true,
+                ..
+            }
+        ));
+        assert!(matches!(
+            action(row(&rows, "Open in tab")),
+            SidebarAction::OpenPage {
+                in_browser: false,
+                ..
+            }
+        ));
+
+        // Behind a gateway only a browser that takes a proxy could show it.
+        let rows = host_menu_rows(&menu_of(&page(true, true)));
+        assert_eq!(labels(&rows)[..3], ["Open", "Open in new window", "---"]);
+    }
+
+    /// Where tmux keeps sessions, a terminal can be one of them, and the host's menu looks
+    /// after what is listed beneath it (`rexHostMenuItems`, compact).
+    #[test]
+    fn a_host_with_tmux_sessions() {
+        let alpha = ssh("alpha");
+        let key = alpha.key();
+        let record = tmux_record(&key, 1);
+        let live = KeptLink::of(KeptLinkState::Live);
+        let input = HostMenuInput {
+            kept: KeptFacts {
+                record: Some(&record),
+                link: Some(&live),
+            },
+            ..menu_of(&alpha)
+        };
+        let rows = host_menu_rows(&input);
+        assert_eq!(
+            labels(submenu(&rows, "Tools")),
+            [
+                "Workloads",
+                "Run script…",
+                "Connect in tmux session",
+                "New tmux session…",
+                "Monitor tmux in the background",
+                "Hide its tmux sessions",
+                "---",
+                "Add gNMI host for it…",
+                "Add NETCONF host for it…",
+            ]
+        );
+        assert!(disabled(&rows).is_empty());
+        let connect = row(&rows, "Connect in tmux session");
+        assert_eq!(connect.detail, Some("A shell that keeps running"));
+        let asked = |label: &str| match action(row(&rows, label)) {
+            SidebarAction::KeptSessions { key: of, ask } => {
+                assert_eq!(of, &key);
+                *ask
+            }
+            other => panic!("unexpected {other:?}"),
+        };
+        assert_eq!(
+            asked("Connect in tmux session"),
+            KeptAsk::Connect(SessionServer::Tmux)
+        );
+        assert_eq!(
+            asked("New tmux session…"),
+            KeptAsk::NewSession(SessionServer::Tmux)
+        );
+        assert_eq!(
+            asked("Monitor tmux in the background"),
+            KeptAsk::Monitor(true)
+        );
+        assert_eq!(asked("Hide its tmux sessions"), KeptAsk::Hide(true));
+        assert_eq!(
+            row(&rows, "Monitor tmux in the background").icon,
+            Some("CheckBoxOutlineBlank")
+        );
+        // New terminals are ordinary ones unless set otherwise: there is nothing to go
+        // around.
+        assert!(!has_row(&rows, "Connect without tmux"));
+
+        let rows = host_menu_rows(&HostMenuInput {
+            new_terminals: NewTerminalKind::Tmux,
+            ..input
+        });
+        assert_eq!(
+            labels(&rows)[..3],
+            ["Connect", "Connect without tmux", "Open in new window"]
+        );
+        assert!(matches!(
+            action(row(&rows, "Connect without tmux")),
+            SidebarAction::ConnectPlain(_)
+        ));
+
+        // Read over connections that stay up anyway: nothing to opt into.
+        let rows = host_menu_rows(&HostMenuInput {
+            stay_connected: true,
+            ..input
+        });
+        assert!(!has_row(&rows, "Monitor tmux in the background"));
+
+        // Watched already: the row turns it off.
+        let mut watched = record.clone();
+        watched.monitor_sessions = Some(true);
+        let rows = host_menu_rows(&HostMenuInput {
+            kept: KeptFacts {
+                record: Some(&watched),
+                link: Some(&live),
+            },
+            ..input
+        });
+        let monitor = row(&rows, "Monitor tmux in the background");
+        assert_eq!(monitor.icon, Some("CheckBoxOutlined"));
+        assert!(matches!(
+            action(monitor),
+            SidebarAction::KeptSessions {
+                ask: KeptAsk::Monitor(false),
+                ..
+            }
+        ));
+    }
+
+    /// One row brings the list of a host's sessions up to date, in whatever way its
+    /// connection calls for.
+    #[test]
+    fn the_way_to_a_hosts_tmux_sessions_follows_its_connection() {
+        let alpha = ssh("alpha");
+        let record = tmux_record(&alpha.key(), 2);
+        let link = |state, reason| KeptLink {
+            state,
+            reason,
+            problem: None,
+        };
+        for (link, label, glyph, ask) in [
+            // Nothing was tried yet.
+            (
+                None,
+                "Read its tmux sessions",
+                "RefreshOutlined",
+                KeptAsk::Read,
+            ),
+            (
+                Some(link(KeptLinkState::Offline, None)),
+                "Read its tmux sessions",
+                "RefreshOutlined",
+                KeptAsk::Read,
+            ),
+            (
+                Some(link(KeptLinkState::Offline, Some(KeptLinkReason::Login))),
+                "Sign in for its tmux sessions…",
+                "KeyOutlined",
+                KeptAsk::Read,
+            ),
+            (
+                Some(link(
+                    KeptLinkState::Offline,
+                    Some(KeptLinkReason::Unreachable),
+                )),
+                "Try its tmux sessions again",
+                "RefreshOutlined",
+                KeptAsk::Read,
+            ),
+            (
+                Some(link(KeptLinkState::Connecting, None)),
+                "Stop connecting",
+                "StopCircleOutlined",
+                KeptAsk::StopConnecting,
+            ),
+        ] {
+            let rows = host_menu_rows(&HostMenuInput {
+                kept: KeptFacts {
+                    record: Some(&record),
+                    link: link.as_ref(),
+                },
+                ..menu_of(&alpha)
+            });
+            assert_eq!(
+                labels(submenu(&rows, "Tools"))[2..7],
+                [
+                    "Connect in tmux session",
+                    "New tmux session…",
+                    label,
+                    "Monitor tmux in the background",
+                    "Hide its tmux sessions",
+                ]
+            );
+            let entry = row(&rows, label);
+            assert_eq!(entry.icon, Some(glyph));
+            assert!(matches!(
+                action(entry),
+                SidebarAction::KeptSessions { ask: asked, .. } if *asked == ask
+            ));
+        }
+    }
+
+    /// tmux is installed nearly everywhere: a host on which it keeps nothing gets the way
+    /// in and no more, and one whose sessions were hidden the way to put them back.
+    #[test]
+    fn a_host_whose_tmux_lists_nothing() {
+        let alpha = ssh("alpha");
+        // What Tools offers between "Run script…" and the hosts to add.
+        let offered = |record: &TmuxHostRecord| {
+            let rows = host_menu_rows(&HostMenuInput {
+                kept: KeptFacts {
+                    record: Some(record),
+                    link: None,
+                },
+                ..menu_of(&alpha)
+            });
+            labels(submenu(&rows, "Tools"))[2..]
+                .iter()
+                .take_while(|label| *label != "---")
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            offered(&tmux_record(&alpha.key(), 0)),
+            ["Connect in tmux session"]
+        );
+
+        let mut hidden = tmux_record(&alpha.key(), 1);
+        hidden.hidden = Some(true);
+        assert_eq!(
+            offered(&hidden),
+            ["Connect in tmux session", "Show its tmux sessions"]
+        );
+        // Connecting to it starts no session of a server whose sessions are not shown.
+        let rows = host_menu_rows(&HostMenuInput {
+            kept: KeptFacts {
+                record: Some(&hidden),
+                link: None,
+            },
+            new_terminals: NewTerminalKind::Tmux,
+            ..menu_of(&alpha)
+        });
+        assert!(!has_row(&rows, "Connect without tmux"));
+
+        // Older than control mode: listed, and no tab can attach to it.
+        let mut old = tmux_record(&alpha.key(), 1);
+        old.tmux = Some(TmuxInfo {
+            version: Some("1.6".into()),
+            unsupported: Some("tmux 1.8 or newer is needed".into()),
+        });
+        let rows = host_menu_rows(&HostMenuInput {
+            kept: KeptFacts {
+                record: Some(&old),
+                link: None,
+            },
+            new_terminals: NewTerminalKind::Tmux,
+            ..menu_of(&alpha)
+        });
+        assert!(!has_row(&rows, "Connect in tmux session"));
+        assert!(!has_row(&rows, "Connect without tmux"));
+        assert!(!has_row(&rows, "New tmux session…"));
+        assert!(has_row(&rows, "Read its tmux sessions"));
+    }
+
+    /// `SelectedHostsMenu`: every row names what it acts on, and the hosts open in the
+    /// order the list shows them.
+    #[test]
+    fn the_menu_of_several_selected_hosts() {
+        let listed = [ssh("alpha"), ssh("beta"), ssh("gamma")];
+        let selected = [listed[2].clone(), listed[0].clone()];
+        let rows = selected_hosts_menu_rows(&listed[2], &selected, &listed);
+        assert_eq!(
+            labels(&rows),
+            [
+                "Open 2 hosts",
+                "---",
+                "Edit 2 hosts…",
+                "Edit gamma…",
+                "Move 2 hosts…",
+                "Run script on 2 hosts…",
+                "---",
+                "Delete 2 hosts…",
+            ]
+        );
+        assert!(disabled(&rows).is_empty());
+        assert!(row(&rows, "Delete 2 hosts…").destructive);
+        match action(row(&rows, "Open 2 hosts")) {
+            SidebarAction::OpenHosts(hosts) => {
+                assert_eq!(keys(hosts), [listed[0].key(), listed[2].key()])
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        match action(row(&rows, "Edit gamma…")) {
+            SidebarAction::EditHosts(hosts) => assert_eq!(keys(hosts), [listed[2].key()]),
+            other => panic!("unexpected {other:?}"),
+        }
+        match action(row(&rows, "Run script on 2 hosts…")) {
+            SidebarAction::RunScript { hosts, what } => {
+                assert_eq!(hosts.len(), 2);
+                assert_eq!(what, "The selection");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    fn host_named(h: &mut Harness<'_>, name: &str) -> ManagedHost {
+        h.sidebar.read_with(h.cx, |sidebar, _| {
+            sidebar
+                .all_hosts()
+                .into_iter()
+                .find(|host| host.display_name() == name)
+                .unwrap_or_else(|| panic!("no host {name}"))
+        })
+    }
+
+    fn menu_rows(h: &mut Harness<'_>, menu: &SidebarMenu) -> Vec<MenuRow> {
+        h.sidebar
+            .read_with(h.cx, |sidebar, cx| sidebar.menu_rows(menu, cx))
+    }
+
+    fn host_menu(h: &mut Harness<'_>, name: &str) -> Vec<MenuRow> {
+        let host = host_named(h, name);
+        menu_rows(
+            h,
+            &SidebarMenu::Host {
+                host,
+                position: at(),
+            },
+        )
+    }
+
+    /// A right-click inside a selection of several acts on all of them; anywhere else it
+    /// is that host's own menu.
+    #[gpui::test]
+    fn a_host_inside_a_selection_opens_the_selections_menu(cx: &mut TestAppContext) {
+        let mut h = harness(cx);
+        // Chosen from the bottom up: they still open from the top down.
+        for label in ["beta", "alpha"] {
+            let at = h.row_point(label, 0.5);
+            h.cx.simulate_click(at, Modifiers::control());
+        }
+        let (alpha, beta) = (h.key_of("alpha"), h.key_of("beta"));
+        let rows = host_menu(&mut h, "beta");
+        assert_eq!(
+            labels(&rows)[..4],
+            ["Open 2 hosts", "---", "Edit 2 hosts…", "Edit beta…"]
+        );
+        match action(row(&rows, "Open 2 hosts")) {
+            SidebarAction::OpenHosts(hosts) => assert_eq!(keys(hosts), [alpha, beta]),
+            other => panic!("unexpected {other:?}"),
+        }
+        assert_eq!(labels(&host_menu(&mut h, "gamma"))[0], "Connect");
+
+        // One selected host is no selection of several.
+        let at = h.row_point("beta", 0.5);
+        h.cx.simulate_click(at, Modifiers::control());
+        assert_eq!(labels(&host_menu(&mut h, "alpha"))[0], "Connect");
+    }
+
+    /// Where a host sits among its siblings decides which way it can still move.
+    #[gpui::test]
+    fn a_hosts_menu_knows_its_place_in_the_folder(cx: &mut TestAppContext) {
+        let mut h = harness(cx);
+        assert_eq!(disabled(&host_menu(&mut h, "alpha")), ["Up"]);
+        assert_eq!(disabled(&host_menu(&mut h, "beta")), ["Down"]);
+        assert_eq!(disabled(&host_menu(&mut h, "gamma")), ["Up", "Down"]);
+    }
+
+    fn folder_of<'a>(hosts: &'a [ManagedHost], direct: &'a [ManagedHost]) -> FolderMenuInput<'a> {
+        FolderMenuInput {
+            key: "folder:Prod",
+            path: "Prod",
+            label: "Prod",
+            hosts,
+            direct_hosts: direct,
+            can_move_up: true,
+            can_move_down: true,
+            reorder_enabled: true,
+            link: None,
+        }
+    }
+
+    /// `FolderContextMenu.tsx`.
+    #[test]
+    fn the_menu_of_a_folder() {
+        let hosts = [ssh("alpha"), ssh("beta"), ssh("gamma")];
+        let rows = folder_menu_rows(&folder_of(&hosts, &hosts[..2]));
+        assert_eq!(
+            labels(&rows),
+            [
+                "Launch 3 hosts…",
+                "Edit 3 hosts…",
+                "Run script on hosts in this folder…",
+                "---",
+                "Move up",
+                "Move down",
+                "Sort hosts alphabetically",
+                "---",
+                "Add host…",
+                "Add folder inside…",
+                "Rename, move & style…",
+                "Collapse all inside",
+                "Share folder…",
+                "---",
+                "Delete folder…",
+            ]
+        );
+        assert!(disabled(&rows).is_empty());
+        assert!(row(&rows, "Delete folder…").destructive);
+        match action(row(&rows, "Run script on hosts in this folder…")) {
+            SidebarAction::RunScript { hosts, what } => {
+                assert_eq!(hosts.len(), 3);
+                assert_eq!(what, "“Prod”");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        // Sorting puts the hosts directly inside in order, not those of nested folders.
+        match action(row(&rows, "Sort hosts alphabetically")) {
+            SidebarAction::SortHosts(sorted) => assert_eq!(sorted.len(), 2),
+            other => panic!("unexpected {other:?}"),
+        }
+        match action(row(&rows, "Add host…")) {
+            SidebarAction::NewHost(new) => assert_eq!(new.group.as_deref(), Some("Prod")),
+            other => panic!("unexpected {other:?}"),
+        }
+
+        // One host inside, and it sits in a nested folder.
+        let rows = folder_menu_rows(&folder_of(&hosts[..1], &[]));
+        assert_eq!(labels(&rows)[..2], ["Launch 1 host…", "Edit host…"]);
+        assert_eq!(disabled(&rows), ["Sort hosts alphabetically"]);
+
+        // An empty folder has nothing to launch, edit, run a script on or share.
+        let rows = folder_menu_rows(&FolderMenuInput {
+            can_move_up: false,
+            ..folder_of(&[], &[])
+        });
+        assert_eq!(labels(&rows)[..2], ["Launch hosts…", "Edit hosts…"]);
+        assert_eq!(
+            disabled(&rows),
+            [
+                "Launch hosts…",
+                "Edit hosts…",
+                "Run script on hosts in this folder…",
+                "Move up",
+                "Sort hosts alphabetically",
+                "Share folder…",
+            ]
+        );
+
+        // The order is not written while the list is narrowed or a write is under way.
+        let rows = folder_menu_rows(&FolderMenuInput {
+            reorder_enabled: false,
+            ..folder_of(&hosts, &hosts)
+        });
+        assert_eq!(disabled(&rows), ["Sort hosts alphabetically"]);
+    }
+
+    /// A folder that follows a shared hosts link is kept up to date by it: the link can be
+    /// read again, edited, and let go of, and the folder is not deleted.
+    #[test]
+    fn the_menu_of_a_folder_that_follows_a_link() {
+        let hosts = [ssh("alpha")];
+        let followed = |busy| {
+            folder_menu_rows(&FolderMenuInput {
+                link: Some(FolderLink { id: "link-1", busy }),
+                ..folder_of(&hosts, &hosts)
+            })
+        };
+        let rows = followed(false);
+        let all = labels(&rows);
+        assert_eq!(
+            all[3..8],
+            [
+                "---",
+                "Refresh shared hosts",
+                "Edit shared hosts link…",
+                "---",
+                "Move up",
+            ]
+        );
+        assert_eq!(all[all.len() - 2..], ["---", "Stop following…"]);
+        assert!(!has_row(&rows, "Delete folder…"));
+        let stop = row(&rows, "Stop following…");
+        assert!(stop.destructive);
+        assert!(matches!(action(stop), SidebarAction::StopFollowing(id) if id == "link-1"));
+        assert!(matches!(
+            action(row(&rows, "Edit shared hosts link…")),
+            SidebarAction::FollowLink { source: Some(id) } if id == "link-1"
+        ));
+
+        let rows = followed(true);
+        assert_eq!(labels(&rows)[4], "Reading shared hosts…");
+        assert!(row(&rows, "Reading shared hosts…").disabled);
+    }
+
+    /// The folders of the panel: Lab holds gamma, Prod alpha and beta.
+    #[gpui::test]
+    fn a_folders_menu_counts_its_hosts_and_knows_its_place(cx: &mut TestAppContext) {
+        let mut h = harness(cx);
+        let (lab, prod) = (h.key_of("Lab"), h.key_of("Prod"));
+        let folder = |key: &str| SidebarMenu::Folder {
+            key: key.to_owned(),
+            position: at(),
+        };
+        let rows = menu_rows(&mut h, &folder(&prod));
+        assert_eq!(labels(&rows)[..2], ["Launch 2 hosts…", "Edit 2 hosts…"]);
+        assert_eq!(disabled(&rows), ["Move down"]);
+        let rows = menu_rows(&mut h, &folder(&lab));
+        assert_eq!(labels(&rows)[..2], ["Launch 1 host…", "Edit host…"]);
+        assert_eq!(disabled(&rows), ["Move up", "Sort hosts alphabetically"]);
+
+        // "Move up" trades the folder's place with the one above it.
+        let rows = menu_rows(&mut h, &folder(&prod));
+        let up = row(&rows, "Move up").command.clone();
+        h.sidebar
+            .update(h.cx, |sidebar, cx| sidebar.run_menu_command(up, cx));
+        h.redraw();
+        assert!(h.index_of("Prod") < h.index_of("Lab"));
+    }
+
+    /// `AddMenu.tsx` and `PanelContextMenu.tsx`: the same three rows add things, and the
+    /// panel's own menu also sorts the hosts and moves the sidebar.
+    #[test]
+    fn what_the_add_button_and_the_panel_offer() {
+        let rows = add_menu_rows(true);
+        assert_eq!(
+            labels(&rows),
+            ["Add host…", "Add folder…", "Shared hosts link…"]
+        );
+        assert!(disabled(&rows).is_empty());
+        // Folder paths are rewritten across the full list, never a narrowed one.
+        assert_eq!(disabled(&add_menu_rows(false)), ["Add folder…"]);
+
+        let hosts = [ssh("alpha"), ssh("beta")];
+        let panel = PanelMenuInput {
+            folder_edits: true,
+            all_hosts: &hosts,
+            reorder_enabled: true,
+            on_right: false,
+        };
+        let rows = panel_menu_rows(&panel);
+        assert_eq!(
+            labels(&rows),
+            [
+                "Add host…",
+                "Add folder…",
+                "Shared hosts link…",
+                "---",
+                "Sort all hosts alphabetically",
+                "---",
+                "Move sidebar to the right",
+            ]
+        );
+        assert!(disabled(&rows).is_empty());
+        assert!(!row(&rows, "Move sidebar to the right").mirrored);
+
+        // On the right, the row says the other side and its glyph shows it.
+        let rows = panel_menu_rows(&PanelMenuInput {
+            on_right: true,
+            ..panel
+        });
+        assert!(row(&rows, "Move sidebar to the left").mirrored);
+
+        // Sorting is only safe against the complete, settled list, and needs two hosts.
+        let rows = panel_menu_rows(&PanelMenuInput {
+            folder_edits: false,
+            reorder_enabled: false,
+            ..panel
+        });
+        assert_eq!(
+            disabled(&rows),
+            ["Add folder…", "Sort all hosts alphabetically"]
+        );
+        let rows = panel_menu_rows(&PanelMenuInput {
+            all_hosts: &hosts[..1],
+            ..panel
+        });
+        assert_eq!(disabled(&rows), ["Sort all hosts alphabetically"]);
+    }
+
+    /// Choosing a row closes the menu and does what the row says.
+    #[gpui::test]
+    fn choosing_a_row_closes_the_menu(cx: &mut TestAppContext) {
+        let mut h = harness(cx);
+        let menu = SidebarMenu::Panel { position: at() };
+        let rows = menu_rows(&mut h, &menu);
+        assert!(disabled(&rows).is_empty());
+        let sort = row(&rows, "Sort all hosts alphabetically").command.clone();
+        h.sidebar.update(h.cx, |sidebar, cx| {
+            sidebar.menu = Some(menu);
+            sidebar.run_menu_command(sort, cx);
+        });
+        h.sidebar
+            .read_with(h.cx, |sidebar, _| assert!(sidebar.menu.is_none()));
+        match h.actions().as_slice() {
+            [SidebarAction::SortHosts(hosts)] => assert_eq!(hosts.len(), 4),
+            other => panic!("unexpected {other:?}"),
+        }
+
+        // Copying a host's command also says that it was copied.
+        let rows = host_menu(&mut h, "alpha");
+        let copy = row(&rows, "Copy ssh command").command.clone();
+        h.sidebar
+            .update(h.cx, |sidebar, cx| sidebar.run_menu_command(copy, cx));
+        let events: Vec<SidebarEvent> = h.events.borrow_mut().drain(..).collect();
+        assert!(matches!(
+            events.as_slice(),
+            [SidebarEvent::Copied(text)] if text == "ssh alpha"
+        ));
+        assert_eq!(
+            h.cx.read_from_clipboard().and_then(|item| item.text()),
+            Some("ssh alpha".to_owned())
+        );
+    }
+
+    /// The row of this computer's shell, with nothing known about it.
+    fn local_row<'a>() -> LocalShellMenuInput<'a> {
+        LocalShellMenuInput {
+            profile: None,
+            wsl: false,
+            open_tabs: &[],
+            kept: KeptFacts::default(),
+            distribution: None,
+            stay_connected: false,
+        }
+    }
+
+    /// `LocalShellContextMenu.tsx`: Local terminal, and a saved shell profile.
+    #[test]
+    fn the_menu_of_a_local_shell() {
+        let rows = local_shell_menu_rows(&local_row());
+        assert_eq!(
+            labels(&rows),
+            ["New terminal", "---", "Local shell settings…"]
+        );
+        assert!(matches!(
+            row(&rows, "New terminal").command,
+            MenuCommand::Emit(SidebarEvent::OpenLocalTerminal)
+        ));
+        assert!(matches!(
+            action(row(&rows, "Local shell settings…")),
+            SidebarAction::LocalShellSettings { item: None }
+        ));
+
+        let tabs = ["tab-1".to_owned(), "tab-2".to_owned()];
+        let rows = local_shell_menu_rows(&LocalShellMenuInput {
+            open_tabs: &tabs,
+            ..local_row()
+        });
+        assert_eq!(
+            labels(&rows),
+            [
+                "New terminal",
+                "Close its 2 tabs",
+                "---",
+                "Local shell settings…",
+            ]
+        );
+
+        let fish = LocalShellProfileConfig {
+            id: "fish".into(),
+            name: "fish".into(),
+            shell: "/usr/bin/fish".into(),
+            ..Default::default()
+        };
+        let rows = local_shell_menu_rows(&LocalShellMenuInput {
+            profile: Some(&fish),
+            ..local_row()
+        });
+        assert_eq!(labels(&rows), ["Open", "---", "Local shell settings…"]);
+        assert!(matches!(
+            &row(&rows, "Open").command,
+            MenuCommand::Emit(SidebarEvent::OpenLocalShell(profile)) if profile.id == "fish"
+        ));
+        assert!(matches!(
+            action(row(&rows, "Local shell settings…")),
+            SidebarAction::LocalShellSettings { item: Some(id) } if id == "fish"
+        ));
+    }
+
+    /// A WSL distribution can be kept running without a terminal, and stopped with
+    /// everything in it.
+    #[test]
+    fn the_menu_of_a_wsl_distribution() {
+        let ubuntu = LocalShellProfileConfig {
+            id: "wsl:Ubuntu".into(),
+            name: "Ubuntu".into(),
+            shell: "wsl.exe".into(),
+            args: vec!["-d".into(), "Ubuntu".into()],
+            ..Default::default()
+        };
+        let menu = |running: Option<bool>, kept: Option<bool>, wsl: bool| {
+            let distribution = WslDistribution {
+                name: "Ubuntu".into(),
+                is_default: true,
+                running,
+                kept,
+                sessions: None,
+                icon: None,
+            };
+            local_shell_menu_rows(&LocalShellMenuInput {
+                profile: Some(&ubuntu),
+                wsl,
+                distribution: Some(&distribution),
+                ..local_row()
+            })
+        };
+        let rows = menu(Some(true), None, true);
+        assert_eq!(
+            labels(&rows),
+            [
+                "Open",
+                "Keep running in background",
+                "Stop…",
+                "Save as profile",
+                "---",
+                "WSL settings…",
+            ]
+        );
+        assert!(disabled(&rows).is_empty());
+        assert!(matches!(
+            action(row(&rows, "Keep running in background")),
+            SidebarAction::Wsl { name, start: true } if name == "Ubuntu"
+        ));
+        assert!(matches!(
+            action(row(&rows, "Stop…")),
+            SidebarAction::Wsl { name, start: false } if name == "Ubuntu"
+        ));
+        assert!(matches!(
+            action(row(&rows, "Save as profile")),
+            SidebarAction::SaveWslProfile(profile) if profile.id == "wsl:Ubuntu"
+        ));
+
+        // Not running: nothing to stop.
+        assert_eq!(
+            labels(&menu(Some(false), None, true))[..3],
+            ["Open", "Start in background", "Save as profile"]
+        );
+        // WSL did not say whether it runs.
+        assert_eq!(
+            labels(&menu(None, None, true))[..3],
+            ["Open", "Start in background", "Stop…"]
+        );
+        // Kept running already.
+        assert_eq!(
+            labels(&menu(Some(true), Some(true), true))[..3],
+            ["Open", "Stop…", "Save as profile"]
+        );
+        // A saved profile that opens the distribution is a profile already.
+        assert_eq!(
+            labels(&menu(Some(true), None, false)),
+            [
+                "Open",
+                "Keep running in background",
+                "Stop…",
+                "---",
+                "Local shell settings…",
+            ]
+        );
+    }
+
+    /// This computer's row looks after what tmux keeps here: nothing to connect to, so the
+    /// list is only read again (`rexHostMenuItems`, not compact).
+    #[test]
+    fn this_computers_row_looks_after_its_tmux_sessions() {
+        let record = tmux_record("local", 2);
+        let rows = local_shell_menu_rows(&LocalShellMenuInput {
+            kept: KeptFacts {
+                record: Some(&record),
+                link: None,
+            },
+            ..local_row()
+        });
+        assert_eq!(
+            labels(&rows),
+            [
+                "New terminal",
+                "New tmux session…",
+                "Refresh its tmux sessions",
+                "Hide its tmux sessions",
+                "---",
+                "Local shell settings…",
+            ]
+        );
+        assert!(matches!(
+            action(row(&rows, "Refresh its tmux sessions")),
+            SidebarAction::KeptSessions { key, ask: KeptAsk::Refresh } if key == "local"
+        ));
+
+        let mut hidden = record.clone();
+        hidden.hidden = Some(true);
+        let rows = local_shell_menu_rows(&LocalShellMenuInput {
+            kept: KeptFacts {
+                record: Some(&hidden),
+                link: None,
+            },
+            ..local_row()
+        });
+        assert_eq!(
+            labels(&rows),
+            [
+                "New terminal",
+                "Show its Rex sessions",
+                "---",
+                "Local shell settings…",
+            ]
+        );
+        assert!(matches!(
+            action(row(&rows, "Show its Rex sessions")),
+            SidebarAction::KeptSessions {
+                ask: KeptAsk::Hide(false),
+                ..
+            }
+        ));
+    }
+
+    /// The menus of the Local terminal row and of the + as the panel opens them.
+    #[gpui::test]
+    fn the_local_terminal_rows_menu_in_the_panel(cx: &mut TestAppContext) {
+        let mut h = harness(cx);
+        let rows = menu_rows(
+            &mut h,
+            &SidebarMenu::LocalShell {
+                position: at(),
+                profile: None,
+                wsl: false,
+            },
+        );
+        assert_eq!(
+            labels(&rows),
+            ["New terminal", "---", "Local shell settings…"]
+        );
+        let rows = menu_rows(&mut h, &SidebarMenu::Add { position: at() });
+        assert_eq!(
+            labels(&rows),
+            ["Add host…", "Add folder…", "Shared hosts link…"]
+        );
+        assert!(disabled(&rows).is_empty());
+    }
+
+    /// A tab listed beneath its host: shown, or closed.
+    #[test]
+    fn the_menu_of_a_tab_beneath_a_host() {
+        let tab = |status| {
+            Arc::new(SessionNode {
+                key: "tab:tab-1".into(),
+                host_key: "ssh:alpha".into(),
+                label: "alpha".into(),
+                row: HostSessionRow::Tab {
+                    tab_id: "tab-1".into(),
+                    title: "alpha".into(),
+                    status,
+                    cwd: None,
+                    failure: None,
+                    detaches: false,
+                    current: false,
+                },
+                children: Vec::new(),
+            })
+        };
+        let rows = session_menu_rows(&tab(TabStatus::Connected), (false, false));
+        assert_eq!(labels(&rows), ["Show its tab", "Close tab"]);
+        assert!(matches!(
+            action(row(&rows, "Close tab")),
+            SidebarAction::CloseSession(node) if node.key == "tab:tab-1"
+        ));
+        let rows = session_menu_rows(&tab(TabStatus::Closed), (false, false));
+        assert_eq!(labels(&rows), ["Show and reconnect", "Close tab"]);
+    }
+}
+
+/// The layouts of 0.18 and what a host lists beneath itself (`useSidebarTree.ts`,
+/// `HostViewBar.tsx`, `SessionRow.tsx`).
+mod layouts {
+    use muxus_app::hosts::RowNode;
+    use muxus_app::hosts::sidebar_sessions::SidebarTab;
+    use muxus_app::state::tab_state::TabStatus;
+    use muxus_store::prefs::state::{SidebarHostGrouping, SidebarHostView};
+
+    use super::*;
+    use crate::ui::sidebar::SidebarFeed;
+
+    fn labels(h: &mut Harness<'_>) -> Vec<String> {
+        h.sidebar.read_with(h.cx, |sidebar, _| {
+            sidebar
+                .rows
+                .iter()
+                .map(|row| row.node.label().to_string())
+                .collect()
+        })
+    }
+
+    fn lay_out(h: &mut Harness<'_>, view: SidebarHostView, grouping: SidebarHostGrouping) {
+        h.sidebar.update(h.cx, |sidebar, cx| {
+            sidebar.set_host_layout(view, grouping, cx)
+        });
+        h.redraw();
+    }
+
+    /// A tab of this window on `host_key`.
+    fn tab(id: &str, host_key: &str, title: &str) -> SidebarTab {
+        SidebarTab {
+            id: id.into(),
+            host_key: host_key.into(),
+            title: title.into(),
+            status: TabStatus::Connected,
+            cwd: None,
+            failure: None,
+            kept: None,
+        }
+    }
+
+    fn feed(h: &mut Harness<'_>, tabs: Vec<SidebarTab>) {
+        let active_id = tabs.first().map(|tab| tab.id.clone());
+        h.sidebar.update(h.cx, |sidebar, cx| {
+            sidebar.set_feed(
+                SidebarFeed {
+                    tabs,
+                    active_id,
+                    ..SidebarFeed::default()
+                },
+                cx,
+            )
+        });
+        h.redraw();
+    }
+
+    #[gpui::test]
+    fn the_flat_list_is_one_run_from_a_to_z_or_a_section_for_each_kind(cx: &mut TestAppContext) {
+        let mut h = harness(cx);
+        lay_out(&mut h, SidebarHostView::List, SidebarHostGrouping::Name);
+        // One run of every host has no heading above it.
+        assert_eq!(labels(&mut h), ["alpha", "beta", "delta", "gamma"]);
+        lay_out(&mut h, SidebarHostView::List, SidebarHostGrouping::Kind);
+        assert_eq!(labels(&mut h), ["SSH", "alpha", "beta", "delta", "gamma"]);
+        // A heading folds like a folder does.
+        let heading = h.key_of("SSH");
+        h.sidebar.update(h.cx, |sidebar, cx| {
+            sidebar.set_expanded(&heading, false, cx)
+        });
+        assert_eq!(labels(&mut h), ["SSH"]);
+        // The folder tree is what it was.
+        lay_out(&mut h, SidebarHostView::Tree, SidebarHostGrouping::Kind);
+        assert_eq!(
+            labels(&mut h),
+            ["Lab", "gamma", "Prod", "alpha", "beta", "delta"]
+        );
+    }
+
+    #[gpui::test]
+    fn one_folder_at_a_time_steps_in_with_a_click_and_out_with_backspace(cx: &mut TestAppContext) {
+        let mut h = harness(cx);
+        lay_out(&mut h, SidebarHostView::Scope, SidebarHostGrouping::Recent);
+        // The folders of the top, then every host under it.
+        assert_eq!(&labels(&mut h)[..2], ["Lab", "Prod"]);
+        let prod = h.key_of("Prod");
+        h.sidebar
+            .update(h.cx, |sidebar, cx| sidebar.set_expanded(&prod, true, cx));
+        h.redraw();
+        assert_eq!(labels(&mut h), ["alpha", "beta"]);
+        assert!(
+            h.sidebar
+                .read_with(h.cx, |sidebar, _| sidebar.can_scope_up())
+        );
+        h.sidebar.update_in(h.cx, |sidebar, window, cx| {
+            sidebar.focus_index(0, window, cx)
+        });
+        h.cx.simulate_keystrokes("backspace");
+        h.redraw();
+        assert_eq!(&labels(&mut h)[..2], ["Lab", "Prod"]);
+        assert!(
+            !h.sidebar
+                .read_with(h.cx, |sidebar, _| sidebar.can_scope_up())
+        );
+    }
+
+    #[gpui::test]
+    fn a_tab_is_listed_beneath_its_host_and_enter_on_it_goes_to_the_tab(cx: &mut TestAppContext) {
+        let mut h = harness(cx);
+        let alpha = h.key_of("alpha");
+        feed(&mut h, vec![tab("tab-1", &alpha, "alpha")]);
+        let rows = labels(&mut h);
+        let at = h.index_of("alpha");
+        assert_eq!(rows[at + 1], "alpha", "its tab follows the host");
+        let is_session = h.sidebar.read_with(h.cx, |sidebar, _| {
+            matches!(sidebar.rows[at + 1].node, RowNode::Session(_))
+        });
+        assert!(is_session);
+        h.sidebar.update_in(h.cx, |sidebar, window, cx| {
+            sidebar.focus_index(at + 1, window, cx)
+        });
+        h.cx.simulate_keystrokes("enter");
+        match h.actions().as_slice() {
+            [SidebarAction::OpenSession(node)] => assert_eq!(node.host_key, alpha),
+            other => panic!("unexpected {other:?}"),
+        }
+        // Folded, the host keeps what it lists to itself.
+        h.sidebar
+            .update(h.cx, |sidebar, cx| sidebar.set_expanded(&alpha, false, cx));
+        h.redraw();
+        assert_eq!(labels(&mut h).len(), rows.len() - 1);
+        match h.actions().as_slice() {
+            [SidebarAction::FoldSessions { key, folded }] => {
+                assert_eq!((key, *folded), (&alpha, true));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[gpui::test]
+    fn narrowed_to_what_runs_only_the_hosts_with_something_on_them_are_left(
+        cx: &mut TestAppContext,
+    ) {
+        let mut h = harness(cx);
+        let gamma = h.key_of("gamma");
+        feed(&mut h, vec![tab("tab-1", &gamma, "gamma")]);
+        h.sidebar
+            .update(h.cx, |sidebar, cx| sidebar.toggle_active_only(cx));
+        h.redraw();
+        assert_eq!(labels(&mut h), ["Lab", "gamma", "gamma"]);
+        // Hosts keep their place while the list is narrowed.
+        assert!(
+            !h.sidebar
+                .read_with(h.cx, |sidebar, _| sidebar.reorder_enabled())
+        );
+        h.sidebar
+            .update(h.cx, |sidebar, cx| sidebar.toggle_active_only(cx));
+        h.redraw();
+        assert!(
+            h.sidebar
+                .read_with(h.cx, |sidebar, _| sidebar.reorder_enabled())
+        );
+    }
+
+    /// Only the tree shows the hosts in their own order: a drop between two rows of the
+    /// flat list says nothing.
+    #[gpui::test]
+    fn the_flat_list_takes_no_drops(cx: &mut TestAppContext) {
+        let mut h = harness(cx);
+        lay_out(&mut h, SidebarHostView::List, SidebarHostGrouping::Name);
+        let from = h.row_point("alpha", 0.5);
+        let to = h.row_point("gamma", 0.9);
+        h.drag(from, to);
+        assert!(h.actions().is_empty());
+    }
+}

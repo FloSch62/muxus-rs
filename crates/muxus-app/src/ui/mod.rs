@@ -35,13 +35,17 @@ mod shell_tests;
 mod shortcuts;
 mod sidebar;
 mod sidebar_dnd;
+mod sidebar_feed;
 mod sidebar_keys;
 mod sidebar_menus;
 mod sidebar_panel;
+mod sidebar_rows;
+mod sidebar_scenes;
 mod sidebar_selection;
 mod sidebar_shells;
 #[cfg(test)]
 mod sidebar_tests;
+mod sidebar_view_bar;
 mod status_bar;
 mod tab_actions;
 mod tab_drag;

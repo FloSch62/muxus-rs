@@ -1,0 +1,255 @@
+//! What the window tells the Hosts panel of what runs where, and what it does for the rows
+//! beneath a host and for the bar above them (`useSidebarSessions`,
+//! `session-row-actions.ts`, the handlers of `SessionSidebar.tsx`).
+
+use std::collections::{BTreeSet, HashMap};
+use std::time::Instant;
+
+use muxus_app::features::settings::section::{SettingsSection, SettingsTarget};
+use muxus_app::features::tmux::records::ListedHost;
+use muxus_app::hosts::ManagedHost;
+use muxus_app::hosts::kept_hosts::{KeptHosts, listed_host_for_managed};
+use muxus_app::hosts::session_row_actions::{
+    SessionRowOpening, close_session_row, open_session_row,
+};
+use muxus_app::hosts::sidebar_sessions::{
+    KeptHostsInput, KeptListing, list_kept_hosts, sidebar_tabs,
+};
+use muxus_app::model::SessionProfile;
+use muxus_app::sidebar::kind_icon::{environment_tab_icon, host_kind_icon_name};
+use muxus_app::sidebar::open_host::{HostOpening, OpenGesture, open_host, typed_host};
+use muxus_app::state::pane_actions::shows_kept_terminal;
+use muxus_app::state::session_actions::connect_target;
+use muxus_app::state::tab_canvas::tabs_in_order;
+use muxus_app::state::tab_focus::go_to_tab;
+use muxus_app::state::tab_state::TerminalTab;
+use muxus_ui::gpui_kit::{App, Context, Global, Pixels, Point, Window};
+use muxus_ui::theme::Status;
+
+use crate::ui::shell::{AppShell, ShellMenu};
+use crate::ui::sidebar::{SidebarAction, SidebarFeed};
+
+/// The hosts on which something keeps sessions running, and their sessions as they were
+/// last read (`useRexHostsStore`): one for every window, as the client state it is kept in
+/// is. Whoever reads the servers puts what they found here (`KeptHosts::remember`,
+/// `set_link`), and whoever keeps the client state reads and writes its item
+/// (`KeptHosts::take_item`, `to_item`); the Hosts panel lists what is in it.
+#[derive(Default)]
+struct KeptHostsStore(KeptHosts);
+
+impl Global for KeptHostsStore {}
+
+/// What a tab shows where that is not a terminal (`paneIcon`): a remote desktop, a
+/// device or a page by its kind, and a container, a pod or a VM by what was entered. A
+/// terminal of a session a server keeps is a terminal like any other.
+fn shown_icon(tab: &TerminalTab) -> Option<&'static str> {
+    let profile = tab.profile.as_ref()?;
+    if !matches!(profile, SessionProfile::Local(_) | SessionProfile::Ssh(_)) {
+        return Some(host_kind_icon_name(profile.kind()));
+    }
+    if shows_kept_terminal(tab) {
+        return None;
+    }
+    environment_tab_icon(profile)
+}
+
+fn kept_hosts(cx: &mut App) -> &mut KeptHosts {
+    &mut cx.default_global::<KeptHostsStore>().0
+}
+
+impl AppShell {
+    /// The hosts whose kept sessions the panel lists (`listRexHosts`), and the rows whose
+    /// sessions are folded away.
+    fn kept_listings(&self, cx: &mut Context<Self>) -> (Vec<KeptListing>, BTreeSet<String>) {
+        let kept = kept_hosts(cx);
+        let folded: BTreeSet<String> = kept.collapsed.iter().cloned().collect();
+        // Nothing was found anywhere: no host has to be looked up for it.
+        if kept.order.is_empty() {
+            return (Vec::new(), folded);
+        }
+        let hosts: HashMap<String, ListedHost> = self
+            .sidebar
+            .read(cx)
+            .all_hosts()
+            .iter()
+            .filter_map(listed_host_for_managed)
+            .map(|host| (host.key.clone(), host))
+            .collect();
+        let kept = kept_hosts(cx);
+        let listings = list_kept_hosts(KeptHostsInput {
+            order: &kept.order,
+            records: &kept.hosts,
+            links: &kept.links,
+            hosts: &hosts,
+            local: &ListedHost::local(),
+            // The panel is built from hosts that were read: one missing from them is gone.
+            config_ready: true,
+            saved_ready: true,
+        });
+        (listings, folded)
+    }
+
+    /// Before each frame: what runs where, for the rows beneath the hosts. The panel
+    /// compares it with what it had and draws again only for a change it shows.
+    pub(crate) fn feed_sidebar(&mut self, cx: &mut Context<Self>) {
+        let tabs = sidebar_tabs(tabs_in_order(&self.tabs.root, &self.tabs.tabs));
+        // What programs report is only said where the setting shows it.
+        let reports: HashMap<_, _> = if self.prefs.show_program_status {
+            tabs.iter()
+                .filter_map(|tab| {
+                    let report = self.program_status.tab(&tab.id)?;
+                    Some((tab.id.clone(), report.clone()))
+                })
+                .collect()
+        } else {
+            HashMap::new()
+        };
+        let icons = self
+            .tabs
+            .tabs
+            .iter()
+            .filter_map(|tab| Some((tab.id.clone(), shown_icon(tab)?)))
+            .collect();
+        let (listings, folded) = self.kept_listings(cx);
+        let feed = SidebarFeed {
+            tabs,
+            active_id: self.tabs.active_id.clone(),
+            reports,
+            icons,
+            listings,
+            folded,
+        };
+        if self.sidebar.read(cx).feed != feed {
+            self.sidebar
+                .update(cx, |sidebar, cx| sidebar.set_feed(feed, cx));
+        }
+    }
+
+    /// A click or Enter on a host of the panel (`openHost`): one with a single session in
+    /// this window goes to its tab, one with several lists them beside its row, and one
+    /// with none connects. Middle-click, Shift+Enter and the + always start another
+    /// session.
+    pub(crate) fn open_sidebar_host(
+        &mut self,
+        host: &ManagedHost,
+        new_session: bool,
+        repeat: bool,
+        anchor: Option<Point<Pixels>>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let gesture = OpenGesture {
+            new_session,
+            repeat,
+            ..OpenGesture::default()
+        };
+        match open_host(self.tabs.tabs.iter(), &host.key(), gesture) {
+            HostOpening::GoToTab(tab) => go_to_tab(&mut self.tabs, &tab),
+            HostOpening::ListSessions => {
+                self.menu = Some(ShellMenu::HostSessions {
+                    host: Box::new(host.clone()),
+                    position: anchor.unwrap_or_else(|| window.mouse_position()),
+                });
+                cx.notify();
+            }
+            HostOpening::Connect { .. } => {
+                self.connect_host(host, None, cx);
+            }
+            HostOpening::Nothing => {}
+        }
+    }
+
+    /// What the bar above the hosts and the rows beneath them ask of the window.
+    pub(crate) fn on_hosts_panel_action(
+        &mut self,
+        action: SidebarAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            SidebarAction::SetHostView(view) => {
+                self.prefs.sidebar_host_view = view;
+                self.prefs_changed(cx);
+            }
+            SidebarAction::SetHostGrouping(grouping) => {
+                self.prefs.sidebar_host_grouping = grouping;
+                self.prefs_changed(cx);
+            }
+            SidebarAction::OpenHostsTab => {
+                self.tabs.open_hosts();
+            }
+            SidebarAction::OpenSession(node) => match open_session_row(&node) {
+                SessionRowOpening::GoToTab(tab) => go_to_tab(&mut self.tabs, tab),
+                // A session a server keeps: the tab that shows it comes to the front.
+                // Attaching to one that has no tab here is the server's package's.
+                SessionRowOpening::KeptSession { .. } | SessionRowOpening::KeptTerminal { .. } => {
+                    match close_session_row(&node).first() {
+                        Some(tab) => go_to_tab(&mut self.tabs, tab),
+                        None => self.show_toast(
+                            Status::Info,
+                            "This session has no tab in this window.",
+                            cx,
+                        ),
+                    }
+                }
+            },
+            SidebarAction::CloseSession(node) => {
+                self.request_close_tabs(close_session_row(&node), window, cx);
+            }
+            SidebarAction::CloseTabs(ids) => self.request_close_tabs(ids, window, cx),
+            // Both are kept with the records of the hosts that keep sessions; the next
+            // frame's feed says them back to every window.
+            SidebarAction::MoveSession { node, up } => {
+                let placement = self.sidebar.read(cx).session_placement(&node, up);
+                if let Some(placement) = placement
+                    && kept_hosts(cx).place_session(
+                        &placement.host_key,
+                        &placement.session,
+                        &placement.target,
+                        placement.edge,
+                    )
+                {
+                    cx.notify();
+                }
+            }
+            SidebarAction::FoldSessions { key, folded } => {
+                if kept_hosts(cx).set_collapsed(&key, folded) {
+                    cx.notify();
+                }
+            }
+            SidebarAction::ImportHosts => self.open_settings(
+                Some(SettingsTarget {
+                    section: SettingsSection::Data,
+                    item: Some("Import from other clients".into()),
+                }),
+                cx,
+            ),
+            SidebarAction::OpenTypedHost {
+                target,
+                new_session,
+            } => {
+                let host = typed_host(target.clone());
+                let gesture = OpenGesture {
+                    new_session,
+                    ..OpenGesture::default()
+                };
+                match open_host(self.tabs.tabs.iter(), &host.key(), gesture) {
+                    HostOpening::GoToTab(tab) => go_to_tab(&mut self.tabs, &tab),
+                    HostOpening::Connect { .. } => {
+                        connect_target(
+                            &mut self.tabs,
+                            &mut self.launch_guard,
+                            &target,
+                            &target,
+                            None,
+                            Instant::now(),
+                        );
+                    }
+                    // Its tabs are listed beneath its row: there is no second list to open.
+                    HostOpening::ListSessions | HostOpening::Nothing => {}
+                }
+            }
+            _ => {}
+        }
+    }
+}
