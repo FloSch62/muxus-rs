@@ -105,6 +105,10 @@ fn reads_connected_hosts_that_run_commands_and_the_panel_reads_the_rest(cx: &mut
     });
 }
 
+/// One thing done to the panel between two drawings.
+type Step =
+    dyn Fn(&mut EnvironmentsPanel, &mut gpui::Window, &mut gpui::Context<EnvironmentsPanel>);
+
 /// What a hypervisor with every tool reports, as the backend sends it.
 fn every_tool() -> Vec<HostEnvironment> {
     serde_json::from_value(serde_json::json!([
@@ -236,11 +240,7 @@ fn draws_every_view_of_what_hosts_run(cx: &mut TestAppContext) {
             cx.simulate_resize(gpui::size(gpui::px(width), gpui::px(700.)));
             for grouping in [WorkloadGrouping::Host, WorkloadGrouping::Tool] {
                 panel.update(cx, |panel, cx| panel.group_by(grouping, cx));
-                let steps: [&dyn Fn(
-                    &mut EnvironmentsPanel,
-                    &mut gpui::Window,
-                    &mut gpui::Context<EnvironmentsPanel>,
-                ); 9] = [
+                let steps: [&Step; 9] = [
                     &|panel, _, cx| panel.pick_host(Some("ssh:hv-01".into()), cx),
                     &|panel, _, cx| panel.pick_host(None, cx),
                     &|panel, _, cx| panel.show_tool("all", cx),

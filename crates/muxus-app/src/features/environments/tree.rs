@@ -234,6 +234,9 @@ pub fn small_text(text: impl Into<SharedString>, theme: &Theme) -> impl IntoElem
 /// A line's click handler.
 pub type Click = Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
 
+/// The same, for the pointer and for the keys.
+type SharedClick = std::rc::Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
+
 /// One line of the tree. `on_click` runs on every click, with the click count, so a single
 /// click can toggle and a double click open the line's main action.
 pub fn tree_line(
@@ -509,7 +512,7 @@ struct KeyboardLine {
     row: Stateful<gpui_kit::Div>,
     id: ElementId,
     open: Option<bool>,
-    click: Option<std::rc::Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>>,
+    click: Option<SharedClick>,
     ring: Hsla,
 }
 
