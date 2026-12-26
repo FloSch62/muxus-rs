@@ -384,6 +384,16 @@ impl FakeSrpls {
             && !self.reloaded.iter().any(|known| known == uri)
         {
             notify(
+                "srpls/versionDetected",
+                json!({
+                    "uri": uri,
+                    "version": version,
+                    "platform": "",
+                    "format": "brace",
+                    "modelsLoaded": false,
+                }),
+            );
+            notify(
                 "srpls/modelsNotFound",
                 json!({ "uri": uri, "version": version }),
             );
@@ -427,6 +437,10 @@ impl FakeSrpls {
     }
 
     fn handle(&mut self, message: &Value) {
+        // An answer to a request of its own (the refresh below) asks for nothing.
+        if message.get("method").is_none() {
+            return;
+        }
         let id = message.get("id");
         let params = &message["params"];
         let text = |value: &Value| value.as_str().unwrap_or_default().to_string();

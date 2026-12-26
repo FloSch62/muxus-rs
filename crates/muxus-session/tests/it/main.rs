@@ -30,6 +30,8 @@ mod shared_sessions;
 mod shared_sessions_portal;
 mod sr_language_models;
 mod sr_language_process_memory;
+mod sr_language_routes;
+mod sr_language_service;
 mod sr_language_support;
 mod support;
 mod system_openssh;
