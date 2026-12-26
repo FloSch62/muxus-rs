@@ -551,9 +551,12 @@ impl AuthLadder {
                 } else {
                     None
                 };
-                // A key file signs inside the client, which picks the RSA hash itself.
-                self.key_algorithm =
-                    (!key.algorithm().is_rsa()).then(|| key.algorithm().as_str().to_string());
+                // rsa-sha2-512 or rsa-sha2-256 as the server takes them, ssh-rsa for one that only
+                // knows SHA-1; every other key type has just the one.
+                self.key_algorithm = Some(crate::security_keys::signature_algorithm(
+                    key.algorithm().as_str(),
+                    hash,
+                ));
                 let result = handle
                     .authenticate_publickey(user, PrivateKeyWithHashAlg::new(key, hash))
                     .await
