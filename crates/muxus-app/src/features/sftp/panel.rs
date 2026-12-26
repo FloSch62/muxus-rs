@@ -2063,8 +2063,10 @@ impl SftpPanel {
     /// the window, and a window of its own.
     pub fn header_actions(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let beside = self.shows_second_side(cx);
+        // In a pane's heading the buttons are as small as the heading's own (`PaneHeading`).
+        let size = if self.options.headless { 15. } else { 18. };
         let mut sides = IconButton::new("sftp-sides", "VerticalSplitOutlined")
-            .icon_size(18.)
+            .icon_size(size)
             .tooltip(if beside {
                 "Hide the second side"
             } else {
@@ -2092,7 +2094,7 @@ impl SftpPanel {
                         "OpenInFull"
                     },
                 )
-                .icon_size(18.)
+                .icon_size(size)
                 .tooltip(if full {
                     "Back to the sidebar (Esc)"
                 } else {
@@ -2107,7 +2109,7 @@ impl SftpPanel {
         if self.options.opens_in_new_window {
             actions.push(
                 IconButton::new("sftp-new-window", "OpenInNewOutlined")
-                    .icon_size(18.)
+                    .icon_size(size)
                     .tooltip("Open file browser in new window")
                     .on_click(cx.listener(|this, _, _, cx| {
                         let path = this.current_path();
