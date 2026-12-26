@@ -386,7 +386,7 @@ show:
 
 - **DECSEL and DECSED** (`CSI ? Ps K`, `CSI ? Ps J`) leave cells protected with DECSCA alone,
   as xterm.js does; 0.84.1 ran them as plain EL and ED (engine 0.93.0). Test
-  `selective_erase_keeps_protected_cells` (`tests/engine_write.rs`).
+  `selective_erase_keeps_protected_cells` (`tests/it/engine_write.rs`).
 - **kitty graphics:** a chunked transmission survives a command sent between its chunks, and
   chunks of two images sent in turns no longer merge into one (0.92.0, 0.93.0).
 - XTVERSION (`CSI > q`) answers with the engine's version, so `par-term(0.98.0)`.
@@ -394,7 +394,7 @@ show:
   Muxus does not.
 
 Checked beyond the tests (372 + 6 in `muxus-term`, 29 in the view): the emulator's state after
-the 91 short streams of `tests/engine_states.rs`, fed whole and byte by byte (pending wraps,
+the 91 short streams of `tests/it/engine_states.rs`, fed whole and byte by byte (pending wraps,
 DECSC/DECRC, the alternate screens, scroll regions, margins, tabs, REP, erases, wide and
 combining characters, SGR forms, reports, kitty keyboard, OSC 8, kitty/Sixel/iTerm2 images,
 resizes in every direction), and after a tenth of each benchmark stream with two resizes: every
@@ -476,12 +476,12 @@ screenful.
 
 ### Comparing engine versions
 
-`crates/muxus-term/tests/engine_states.rs` (ignored unless asked for) writes the emulator's
+`crates/muxus-term/tests/it/engine_states.rs` (ignored unless asked for) writes the emulator's
 state after each step of its corpus, and `hack/term-oracle.mjs` runs the same streams through
 the xterm.js build of the Muxus checkout and names the cases that read differently:
 
 ```bash
-MUXUS_TERM_STATES=/tmp/states/engine.txt cargo test -p muxus-term --test engine_states -- --ignored
+MUXUS_TERM_STATES=/tmp/states/engine.txt cargo test -p muxus-term --test it engine_states:: -- --ignored
 node hack/term-oracle.mjs /tmp/states
 ```
 
