@@ -85,7 +85,9 @@ setup() {
     grouped-panes) clip=333,58,1087,490 ;;
     tab-views) wait=12; clip=287,58,1133,350 ;;
     tab-menu) size=1140x700; clip=330,54,810,610; steps=(--step move:554,458 --step wait:0.8) ;;
-    sidebar) clip=0,0,620,880; steps=(--step move:194,440 --step wait:1.2) ;;
+    # 432 is on the row of db-primary with and without the line that counts the hosts above
+    # the list (the row is 15px further down with it, where the capture's pointer is at 440).
+    sidebar) clip=0,0,620,880; steps=(--step move:194,432 --step wait:1.2) ;;
     auth-prompt) dialog=488,330,444,220 ;;
     host-key) dialog=410,334,600,212 ;;
   esac
