@@ -279,6 +279,7 @@ pub fn run() {
             };
             muxus_ui::init(mode, cx);
             muxus_app::features::desktop::app_menu::install(cx);
+            desktop::install(cx);
             // The taskbar jump list (Windows) or Dock menu (macOS). Windows need the jump
             // list's AppUserModelID before the first of them opens; the menu itself follows
             // once the backend runs.
