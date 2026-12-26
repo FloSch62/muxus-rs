@@ -459,8 +459,8 @@ async fn verify_host_key(v: &HostKeyVerifier, key: &[u8]) -> bool {
             StrictHostKeyChecking::AcceptNew | StrictHostKeyChecking::No
         )
     {
-        if let Err(err) = v.store.record(host, port, key) {
-            tracing::warn!(%err, "could not record the host key");
+        if !recorded(&v.store, host, port, key) {
+            return false;
         }
         v.io.status(
             &format!(
@@ -493,10 +493,25 @@ async fn verify_host_key(v: &HostKeyVerifier, key: &[u8]) -> bool {
     tracing::debug!(host, port, accepted, "host key decision from the user");
     if !accepted {
         v.declined.store(true, std::sync::atomic::Ordering::Relaxed);
-    } else if let Err(err) = v.store.record(host, port, key) {
-        tracing::warn!(%err, "could not record the host key");
+        return false;
     }
-    accepted
+    recorded(&v.store, host, port, key)
+}
+
+/// Records an accepted key. A file that cannot be written costs the memory of the key, not the
+/// connection; a host name that is no plain name or address is not accepted at all.
+fn recorded(store: &KnownHostsStore, host: &str, port: u16, key: &[u8]) -> bool {
+    match store.record(host, port, key) {
+        Ok(()) => true,
+        Err(err) if err.kind() == std::io::ErrorKind::InvalidInput => {
+            tracing::warn!(%err, host, "host key verification failed");
+            false
+        }
+        Err(err) => {
+            tracing::warn!(%err, "could not record the host key");
+            true
+        }
+    }
 }
 
 /// One authenticated SSH connection to one hop.
