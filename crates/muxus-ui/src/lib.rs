@@ -42,12 +42,29 @@ pub fn keep_terminal_chords(cx: &mut App) {
 }
 
 /// Initialize everything the widgets need: the component layers, the bundled
-/// fonts and the theme for `mode`. Call once at startup, before opening
-/// windows, and register [`assets::Assets`] with the application.
+/// fonts and the default theme of `mode` (Light or Dark). Call once at startup,
+/// before opening windows, and register [`assets::Assets`] with the application.
 pub fn init(mode: theme::Mode, cx: &mut App) {
+    init_with_theme(&theme::app_themes(mode)[0], cx);
+}
+
+/// [`init`] with one of the window themes (`theme::theme_for_mode` picks the one the
+/// preferences ask for).
+pub fn init_with_theme(theme: &'static theme::AppTheme, cx: &mut App) {
     ::gpui_kit::init(cx);
     keep_terminal_chords(cx);
     fonts::register(cx);
-    theme::Theme::install(mode, cx);
+    theme::Theme::install_theme(theme, cx);
     widgets::init(cx);
+}
+
+/// The window theme a development run asks for with `MUXUS_THEME`: a theme's id
+/// (`fjord`, `linen`…), or `light` / `dark` for the two original themes. Light when the
+/// variable is unset or names no theme. The examples and scenes read it.
+pub fn theme_from_env() -> &'static theme::AppTheme {
+    std::env::var("MUXUS_THEME")
+        .ok()
+        .and_then(|name| theme::ThemeId::parse(&name))
+        .unwrap_or_default()
+        .theme()
 }

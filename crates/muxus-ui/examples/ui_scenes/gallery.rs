@@ -1,10 +1,11 @@
-//! Every shared widget in both themes, for screenshot review:
-//! `hack/shot.sh --env MUXUS_THEME=dark out.png -- target/debug/examples/ui_scenes gallery`.
+//! Every shared widget, for screenshot review, in the window theme `MUXUS_THEME` names
+//! (`light`, `dark`, `cloud`, `linen`, `latte`, `fjord`, `dracula`, `nord`):
+//! `hack/shot.sh --env MUXUS_THEME=fjord out.png -- target/debug/examples/ui_scenes gallery`.
 
 use gpui_kit::base::input::InputState;
 use gpui_kit::*;
 use muxus_ui::label::{label, paragraph};
-use muxus_ui::theme::{ActiveTheme, Mode, Status};
+use muxus_ui::theme::{ActiveTheme, Status};
 use muxus_ui::widgets::autocomplete::{Autocomplete, AutocompleteOption};
 use muxus_ui::widgets::display::{badge, divider, linear_progress};
 use muxus_ui::widgets::form_field::FormField;
@@ -178,15 +179,10 @@ impl Render for Gallery {
 }
 
 pub fn main() {
-    let mode = if std::env::var("MUXUS_THEME").as_deref() == Ok("dark") {
-        Mode::Dark
-    } else {
-        Mode::Light
-    };
     gpui_kit::application()
         .with_assets(muxus_ui::assets::Assets)
         .run(move |cx| {
-            muxus_ui::init(mode, cx);
+            muxus_ui::init_with_theme(muxus_ui::theme_from_env(), cx);
             let opening = gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
                 window.toggle_fullscreen();
                 let search =
