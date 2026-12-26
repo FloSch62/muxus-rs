@@ -83,22 +83,21 @@ fn save_and_start_lists_starts_and_carries_traffic(cx: &mut TestAppContext) {
         .expect("the tunnel saves");
 
     let backend = fx.backend.clone();
-    let host = cx.add_window(move |_, cx| ForwardingPanel::new(backend, cx));
+    let host = cx.add_window(move |_, cx| ForwardingPanel::new(backend, None, cx));
     let panel = host.update(cx, |_, _, cx| cx.entity()).unwrap();
     // Answer the dial's questions as the window's prompt dialogs would.
     cx.update(|cx| {
         cx.subscribe(&panel, |_, event: &ForwardingPanelEvent, _| {
-            if let ForwardingPanelEvent::Prompt { prompt, reply } = event {
-                let answer = match prompt {
-                    DialPrompt::HostKey(_) => DialAnswer::HostKey(true),
-                    DialPrompt::Auth(_) => DialAnswer::Auth(Some(AuthPromptResponse {
-                        answers: vec!["pw".into()],
-                        remember_password: None,
-                        skipped: None,
-                    })),
-                };
-                let _ = reply.try_send(answer);
-            }
+            let ForwardingPanelEvent::Prompt { prompt, reply } = event;
+            let answer = match prompt {
+                DialPrompt::HostKey(_) => DialAnswer::HostKey(true),
+                DialPrompt::Auth(_) => DialAnswer::Auth(Some(AuthPromptResponse {
+                    answers: vec!["pw".into()],
+                    remember_password: None,
+                    skipped: None,
+                })),
+            };
+            let _ = reply.try_send(answer);
         })
         .detach();
     });
@@ -115,7 +114,10 @@ fn save_and_start_lists_starts_and_carries_traffic(cx: &mut TestAppContext) {
         .read_with(cx, |panel, _| panel.editor())
         .expect("the editor opens");
     wait_until(cx, Duration::from_millis(500), "the editor", |_| true);
-    editor.update(cx, |editor, cx| editor.save(true, cx));
+    host.update(cx, |_, window, cx| {
+        editor.update(cx, |editor, cx| editor.submit(true, window, cx))
+    })
+    .unwrap();
 
     wait_until(cx, Duration::from_secs(20), "the tunnel to run", |cx| {
         panel.read_with(cx, |panel, _| {

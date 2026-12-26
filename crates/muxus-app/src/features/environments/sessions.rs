@@ -13,7 +13,7 @@ use crate::state::tabs::SessionSetEntry;
 
 /// " · <host>" after a title, for sessions on a remote host.
 pub fn host_suffix(host: &EnvironmentHost) -> String {
-    if host.profile.is_some() {
+    if host.profile.is_some() || host.wsl.is_some() {
         format!(" · {}", host.label)
     } else {
         String::new()
@@ -22,6 +22,16 @@ pub fn host_suffix(host: &EnvironmentHost) -> String {
 
 /// The profile of a session that enters `target` on `host` (`environmentProfile`).
 pub fn environment_profile(host: &EnvironmentHost, target: EnvironmentTarget) -> SessionProfile {
+    // Something a WSL distribution runs names the distribution the way a shell profile
+    // does (`wslProfile`).
+    if let Some(distribution) = &host.wsl {
+        return SessionProfile::Local(LocalProfile {
+            shell: Some("wsl.exe".into()),
+            args: Some(vec!["-d".into(), distribution.clone()]),
+            environment: Some(target),
+            ..LocalProfile::default()
+        });
+    }
     match &host.profile {
         Some(profile) => SessionProfile::Ssh(SshProfile {
             environment: Some(target),

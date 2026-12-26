@@ -1,25 +1,35 @@
-//! Containers, clusters, labs and VMs on the computer running Muxus and on the
-//! far end of live SSH connections (`server/src/environments`). Each request
-//! runs the host's own tools (docker, podman, kubectl, pvesh, virsh) over one
-//! exec channel of that connection; nothing is installed.
+//! Containers, clusters, labs and VMs on the computer running Muxus, in its WSL
+//! distributions and on the far end of live SSH connections
+//! (`server/src/environments`). Each request runs the host's own tools (docker,
+//! podman, kubectl, pvesh, virsh, ss) over one exec channel of that connection,
+//! or through `wsl.exe`; nothing is installed.
 //!
 //! The routes are `Backend` methods in [`crate::routes::environments`].
 
 pub mod discovery;
 pub mod parse;
+pub mod ports;
 pub mod probe;
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use muxus_core::environments::EnvironmentsResponse;
 use tokio::sync::OnceCell;
 
-/// Where a host's tools run: this computer, or the far end of a live SSH connection.
+/// Where a host's tools run: this computer, one of its WSL distributions, or the far end of
+/// a live SSH connection.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum EnvironmentSource {
     Local,
-    Ssh { conn_id: String },
+    /// A WSL distribution of this computer, reached through `wsl.exe` whenever it runs.
+    Wsl {
+        distribution: String,
+    },
+    Ssh {
+        conn_id: String,
+    },
 }
 
 impl EnvironmentSource {
@@ -29,10 +39,21 @@ impl EnvironmentSource {
         }
     }
 
-    fn key(&self) -> &str {
+    pub fn wsl(distribution: impl Into<String>) -> Self {
+        EnvironmentSource::Wsl {
+            distribution: distribution.into(),
+        }
+    }
+
+    /// What readings of the same host share: the connection, or the distribution whatever
+    /// the case its name was typed in.
+    fn key(&self) -> Cow<'_, str> {
         match self {
-            EnvironmentSource::Local => "local",
-            EnvironmentSource::Ssh { conn_id } => conn_id,
+            EnvironmentSource::Local => "local".into(),
+            EnvironmentSource::Wsl { distribution } => {
+                format!("wsl:{}", distribution.to_lowercase()).into()
+            }
+            EnvironmentSource::Ssh { conn_id } => conn_id.into(),
         }
     }
 }

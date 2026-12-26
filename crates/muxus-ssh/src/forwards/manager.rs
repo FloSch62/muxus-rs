@@ -160,8 +160,8 @@ struct Binding {
     listener: Option<AbortHandle>,
     remote: Option<RemoteRoute>,
     watcher: Option<AbortHandle>,
-    /// The local port the listener got (the system picks one for port 0); `None` for a
-    /// remote forward, whose port is the one asked for.
+    /// The port the listener got: this computer's, or the server's for a remote forward.
+    /// Asked for port 0, the system or the server picks one.
     port: Option<u16>,
 }
 
@@ -731,7 +731,9 @@ async fn bind(
             binding.port = Some(port);
         }
         ForwardType::Remote => {
-            binding.remote = Some(listeners::start_remote(&shared.remote, conn, rule).await?)
+            let route = listeners::start_remote(&shared.remote, conn, rule).await?;
+            binding.port = route.port();
+            binding.remote = Some(route);
         }
     }
     Ok(binding)
@@ -741,8 +743,8 @@ async fn bind(
 fn install(shared: &Arc<Shared>, entry: &mut ActiveForward, mut binding: Binding) {
     let conn = binding.connection().clone();
     entry.info.conn_id = conn.id.clone();
-    // Port 0 lets the system pick a free one (a web host's private proxy); the forward then
-    // reports the port it got, and a redial binds that same port again.
+    // Port 0 lets the system pick a free one (a web host's private proxy), or the server for
+    // a remote forward; the forward then reports the port it got.
     if let Some(port) = binding.port {
         entry.info.bind_port = port;
     }

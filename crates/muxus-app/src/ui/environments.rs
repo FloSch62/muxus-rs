@@ -15,7 +15,7 @@ use muxus_app::features::environments::model::{
     EnvironmentCount, LiveTab, environment_host_for_managed,
 };
 use muxus_app::features::environments::panel::{
-    EnvironmentsPanel, EnvironmentsPanelEvent, environments_panel,
+    EnvironmentsPanel, EnvironmentsPanelEvent, PanelPlacement, workloads_view,
 };
 use muxus_app::features::host_editor::view::{HostEditorTarget, NewHost};
 use muxus_app::hosts::ManagedHost;
@@ -55,7 +55,7 @@ pub struct SidebarMarks {
 pub enum EnvironmentsRequest {
     /// The mark at the end of a row: open the panel on that host, or close it.
     Toggle(String),
-    /// "Containers & VMs" in a host's menu.
+    /// "Workloads" in a host's menu.
     Show(ManagedHost),
 }
 
@@ -157,6 +157,7 @@ impl AppShell {
             refresh_seconds: self.prefs.environment_refresh_seconds,
             keepalive_seconds: self.prefs.ssh_keepalive_interval_seconds,
             visible: self.window_visible,
+            focused: self.window_active,
         };
         hub.update(cx, |hub, cx| hub.sync(input, cx));
     }
@@ -234,7 +235,8 @@ impl AppShell {
         let panel = match existing {
             Some(panel) => panel,
             None => {
-                let panel = environments_panel(hub, window, cx);
+                // In the sidebar's panel, which gives it its size (`layout/Sidebar.tsx`).
+                let panel = workloads_view(hub, PanelPlacement::Sidebar, window, cx);
                 let subscription = cx.subscribe_in(
                     &panel,
                     window,
@@ -251,7 +253,7 @@ impl AppShell {
         };
         // Its fill button shows whether the sidebar lets it fill the window.
         let fills = self.sidebar_full();
-        panel.update(cx, |panel, cx| panel.set_fills_window(fills, cx));
+        panel.update(cx, |panel, cx| panel.set_full(fills, cx));
         Some(panel.into_any_element())
     }
 
@@ -265,7 +267,6 @@ impl AppShell {
             EnvironmentsPanelEvent::Open(entry) => {
                 self.open_environment_session((**entry).clone(), cx)
             }
-            EnvironmentsPanelEvent::FillWindow(fill) => self.set_sidebar_full(*fill, cx),
             EnvironmentsPanelEvent::EditHost(draft) => self.open_host_editor(
                 HostEditorTarget::New(NewHost {
                     draft: Some(draft.clone()),
@@ -274,6 +275,8 @@ impl AppShell {
                 window,
                 cx,
             ),
+            // The sidebar gives the panel the whole window beside its rail, and takes it back.
+            EnvironmentsPanelEvent::Fill(fill) => self.set_sidebar_full(*fill, cx),
         }
     }
 

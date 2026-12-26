@@ -666,12 +666,11 @@ impl AppShell {
             let Some(backend) = self.data.backend() else {
                 return;
             };
-            let panel = forwarding_panel(backend, cx);
+            let panel = forwarding_panel(backend, None, cx);
             let subscription =
                 cx.subscribe(
                     &panel,
                     |this, _, event: &ForwardingPanelEvent, cx| match event {
-                        ForwardingPanelEvent::Close => this.set_forwarding_open(false, cx),
                         ForwardingPanelEvent::Prompt { prompt, reply } => {
                             use muxus_app::features::forwarding::start::DialPrompt;
                             let prompt = match prompt.clone() {

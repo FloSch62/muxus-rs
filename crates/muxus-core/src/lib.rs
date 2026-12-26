@@ -32,6 +32,7 @@ pub mod rex;
 pub mod session_log_file;
 pub mod session_transcript;
 pub mod shell_integration;
+pub mod source_control;
 pub mod sr_language;
 pub mod stream;
 pub mod text_decoding;
