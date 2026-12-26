@@ -139,6 +139,7 @@ mod migrations {
             "host-system-openssh",
             "password-managers",
             "shared-sessions",
+            "host-source-control",
         ];
         let expected: Vec<(i64, String)> = expected
             .iter()
@@ -270,7 +271,7 @@ mod migrations {
         }
 
         let db = Database::open(&path).unwrap();
-        assert_eq!(db.applied_migrations().unwrap().last().unwrap().version, 39);
+        assert_eq!(db.applied_migrations().unwrap().last().unwrap().version, 40);
         let restored = db.saved_host_profile(&telnet_host.id).unwrap().unwrap();
         assert_eq!(restored.name, "Core switch");
         assert_eq!(restored.metadata.group.as_deref(), Some("Lab"));
@@ -420,7 +421,7 @@ mod migrations {
         let db = Database::open(&path).unwrap();
         assert_eq!(
             db.applied_migrations().unwrap().last().unwrap().name,
-            "shared-sessions"
+            "host-source-control"
         );
         assert_eq!(
             db.saved_host_profile(&rdp.id)
@@ -588,6 +589,7 @@ mod migrations {
                 target: "bastion-a".into(),
                 profile_id: None,
             }),
+            ..Default::default()
         };
         let web = db
             .save_saved_host_profile(&saved(
@@ -791,6 +793,7 @@ mod migrations {
         DROP TABLE scripts;
         DROP TABLE password_manager_sources;
         DROP TABLE shared_session_sources;
+        ALTER TABLE connection_profiles DROP COLUMN source_control;
         ALTER TABLE connection_profiles DROP COLUMN shared_source_id;
         ALTER TABLE connection_profiles DROP COLUMN shared_entry_json;
         ALTER TABLE connection_profiles DROP COLUMN password_ref_json;
@@ -827,6 +830,7 @@ mod migrations {
                 (37, "host-system-openssh"),
                 (38, "password-managers"),
                 (39, "shared-sessions"),
+                (40, "host-source-control"),
             ]
             .map(|(version, name)| (version, name.to_owned()))
         );
@@ -1058,7 +1062,7 @@ mod migrations {
         }
 
         let db = Database::open(&path).unwrap();
-        assert_eq!(db.applied_migrations().unwrap().last().unwrap().version, 39);
+        assert_eq!(db.applied_migrations().unwrap().last().unwrap().version, 40);
         let config = db.password_vault_config().unwrap().unwrap().config;
         assert_eq!(config.format_version, 2);
         assert_eq!(
@@ -1421,6 +1425,174 @@ mod metadata {
 
     fn get(db: &Database, alias: &str) -> muxus_core::api::OpenSshProfileMetadata {
         db.open_ssh_metadata(&[alias]).unwrap().remove(0).1
+    }
+
+    fn group(name: &str) -> OpenSshMetadataPatch {
+        OpenSshMetadataPatch {
+            group: Patch::Set(name.into()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn reads_the_metadata_of_every_openssh_host_when_no_aliases_are_given() {
+        let db = memory();
+        db.update_open_ssh_metadata(
+            "web",
+            &OpenSshMetadataPatch {
+                group: Patch::Set("Prod".into()),
+                color: Patch::Set("#d32f2f".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        db.update_open_ssh_metadata("db", &group("Prod/EU"))
+            .unwrap();
+        db.save_saved_host_profile(&SavedHostProfileInput {
+            id: None,
+            name: "Core router".into(),
+            profile: SavedHostSessionProfile::Telnet(TelnetProfile {
+                profile_id: None,
+                host: "router.example.test".into(),
+                port: 23,
+            }),
+        })
+        .unwrap();
+
+        let metadata = db.all_open_ssh_metadata().unwrap();
+        let mut aliases: Vec<&str> = metadata.keys().map(String::as_str).collect();
+        aliases.sort_unstable();
+        assert_eq!(aliases, ["db", "web"]);
+        assert_eq!(metadata["web"].group.as_deref(), Some("Prod"));
+        assert_eq!(metadata["web"].color.as_deref(), Some("#d32f2f"));
+        assert_eq!(metadata["db"].group.as_deref(), Some("Prod/EU"));
+    }
+
+    #[test]
+    fn keeps_distinct_display_name_and_jump_route_semantics_when_a_patch_is_shared() {
+        let db = memory();
+        let saved = db
+            .save_saved_host_profile(&SavedHostProfileInput {
+                id: None,
+                name: "Router".into(),
+                profile: SavedHostSessionProfile::Ssh(SshProfile {
+                    use_config: Some(false),
+                    ..SshProfile::new("router.example")
+                }),
+            })
+            .unwrap();
+        let settings = OpenSshMetadataPatch {
+            display_name: Patch::Set("Edge".into()),
+            color: Patch::Set("#123456".into()),
+            proxy_jump_fallbacks: Patch::Set(vec![vec!["jump".into()]]),
+            paste_line_delay_ms: Patch::Set(0),
+            console_compatibility: Some(true),
+            source_control: Patch::Set(false),
+            discover_environments: Patch::Set(true),
+            ..Default::default()
+        };
+        db.update_open_ssh_metadata("router", &settings).unwrap();
+        db.update_saved_host_metadata(&saved.id, &settings).unwrap();
+        let clear = OpenSshMetadataPatch {
+            display_name: Patch::Clear,
+            color: Patch::Clear,
+            discover_environments: Patch::Clear,
+            ..Default::default()
+        };
+        let alias = db.update_open_ssh_metadata("router", &clear).unwrap();
+        let updated = db.update_saved_host_metadata(&saved.id, &clear).unwrap();
+
+        assert_eq!(alias.display_name, None);
+        assert_eq!(
+            alias.proxy_jump_fallbacks,
+            Some(vec![vec!["jump".to_owned()]])
+        );
+        assert_eq!(alias.shared_source_id, None);
+        assert_eq!(updated.name, "Edge");
+        assert_eq!(updated.metadata.display_name, None);
+        assert_eq!(updated.metadata.proxy_jump_fallbacks, None);
+        for metadata in [&alias, &updated.metadata] {
+            assert_eq!(metadata.color, None);
+            assert_eq!(metadata.discover_environments, None);
+            assert_eq!(metadata.paste_line_delay_ms, Some(0));
+            assert_eq!(metadata.console_compatibility, Some(true));
+            assert_eq!(metadata.source_control, Some(false));
+        }
+        // Null follows the global setting again.
+        let follows = db
+            .update_open_ssh_metadata(
+                "router",
+                &OpenSshMetadataPatch {
+                    source_control: Patch::Clear,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(follows.source_control, None);
+    }
+
+    #[test]
+    fn returns_the_requested_order_skipping_absent_and_repeated_aliases_in_small_and_large_reads() {
+        let db = memory();
+        let names: Vec<String> = (0..100).map(|index| format!("router-{index}")).collect();
+        for name in &names {
+            db.update_open_ssh_metadata(name, &group("Lab")).unwrap();
+        }
+
+        let all = db.all_open_ssh_metadata().unwrap();
+        assert_eq!(all.len(), names.len());
+        for subset in [&names[..0], &names[..3], &names[..]] {
+            let expected: Vec<(String, muxus_core::api::OpenSshProfileMetadata)> = subset
+                .iter()
+                .rev()
+                .map(|name| (name.clone(), all[name].clone()))
+                .collect();
+            let mut requested: Vec<String> = subset.iter().rev().cloned().collect();
+            requested.push("missing".into());
+            requested.extend(subset.iter().cloned());
+            assert_eq!(db.open_ssh_metadata(&requested).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn rolls_back_both_lazily_created_metadata_and_earlier_writes_after_a_failed_reorder() {
+        let db = memory();
+        let before = db
+            .update_open_ssh_metadata("original", &group("Lab"))
+            .unwrap();
+        let failed = db.reorder_managed_hosts(&[
+            ManagedHostRef::Ssh {
+                alias: "temporary".into(),
+            },
+            ManagedHostRef::Ssh {
+                alias: "original".into(),
+            },
+            ManagedHostRef::Profile {
+                id: "missing".into(),
+            },
+        ]);
+        assert_eq!(failed.unwrap_err().to_string(), "saved host not found");
+        let all = db.all_open_ssh_metadata().unwrap();
+        assert_eq!(all.len(), 1);
+        assert_eq!(all["original"], before);
+        db.reorder_managed_hosts(&[ManagedHostRef::Ssh {
+            alias: "original".into(),
+        }])
+        .unwrap();
+        assert_eq!(
+            db.all_open_ssh_metadata().unwrap()["original"].sort_order,
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn says_when_a_host_was_used_in_utc_not_in_a_time_without_a_zone() {
+        let db = memory();
+        let connected = db.record_open_ssh_connection("production").unwrap();
+        let at = connected.last_connected_at.unwrap();
+        assert_eq!(at.len(), 20, "{at}");
+        assert!(at.ends_with('Z') && at.as_bytes()[10] == b'T', "{at}");
+        assert!(muxus_core::js::parse_timestamp(&at).is_some());
     }
 
     #[test]
@@ -3054,6 +3226,7 @@ mod password_managers {
         let db = Database::open(&path).unwrap();
         let keepass = db
             .create_password_manager_source(
+                None,
                 "keepass",
                 "  work  ",
                 &PasswordManagerConfig {
@@ -3065,9 +3238,9 @@ mod password_managers {
             .unwrap();
         assert_eq!(keepass.name, "work");
         assert_eq!(keepass.kind, "keepass");
-        db.create_password_manager_source("bitwarden", "Bitwarden", &Default::default())
+        db.create_password_manager_source(None, "bitwarden", "Bitwarden", &Default::default())
             .unwrap();
-        db.create_password_manager_source("pass", "pass", &Default::default())
+        db.create_password_manager_source(None, "pass", "pass", &Default::default())
             .unwrap();
         let names: Vec<String> = db
             .list_password_manager_sources()
@@ -3096,7 +3269,7 @@ mod password_managers {
     fn renames_and_removes_a_password_manager() {
         let db = memory();
         let source = db
-            .create_password_manager_source("onepassword", "1Password", &Default::default())
+            .create_password_manager_source(None, "onepassword", "1Password", &Default::default())
             .unwrap();
         let updated = db
             .update_password_manager_source(
@@ -3123,7 +3296,7 @@ mod password_managers {
             Err(DbError::Invalid(message)) if message == "name is required"
         ));
         assert!(matches!(
-            db.create_password_manager_source("pass", "", &Default::default()),
+            db.create_password_manager_source(None, "pass", "", &Default::default()),
             Err(DbError::Invalid(_))
         ));
         assert!(db.delete_password_manager_source(&source.id).unwrap());

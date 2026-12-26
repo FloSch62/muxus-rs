@@ -2,7 +2,7 @@
 //! sidebar groups and order, saved management requests and pinned remote
 //! desktop identities.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use muxus_core::api::{
     AntiIdle, ExternalPasswordRef, HostKeywordHighlightConfig, LoginSequence, ManagedHostRef,
@@ -18,14 +18,18 @@ use muxus_core::protocol::SavedHostSessionProfile;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde_json::{Map, Value};
 
-use super::{Database, DbError, DbResult, assert_secret_free, optional_string, require_non_empty};
+use super::{
+    Database, DbError, DbResult, assert_secret_free, optional_string, optional_timestamp,
+    require_non_empty, utc_timestamp,
+};
 use crate::ids::nanoid;
 
 /// Kinds stored as Muxus-owned saved hosts (everything but OpenSSH metadata rows).
 pub(super) const SAVED_HOST_KINDS_SQL: &str =
     "('ssh', 'serial', 'telnet', 'rdp', 'vnc', 'gnmi', 'netconf', 'web')";
 
-const METADATA_BY_ALIAS_SQL: &str = "
+/// The metadata of every OpenSSH alias; [`metadata_by_alias_sql`] narrows it to one.
+const OPEN_SSH_METADATA_SQL: &str = "
       SELECT
         profiles.id,
         profiles.name,
@@ -51,6 +55,7 @@ const METADATA_BY_ALIAS_SQL: &str = "
         profiles.console_compatibility,
         profiles.system_openssh,
         profiles.discover_environments,
+        profiles.source_control,
         profiles.login_sequence_json,
         profiles.password_ref_json,
         profiles.shared_source_id,
@@ -60,8 +65,15 @@ const METADATA_BY_ALIAS_SQL: &str = "
         groups.name AS group_name
       FROM connection_profiles AS profiles
       LEFT JOIN connection_groups AS groups ON groups.id = profiles.group_id
-      WHERE profiles.kind = 'openssh' AND profiles.ssh_alias = ?
-    ";
+      WHERE profiles.kind = 'openssh'";
+
+fn metadata_by_alias_sql() -> String {
+    format!("{OPEN_SSH_METADATA_SQL} AND profiles.ssh_alias = ?")
+}
+
+/// Asking for more aliases than this reads the table once instead of one
+/// lookup per alias (`aliasMetadata`).
+const BULK_ALIAS_LOOKUP: usize = 64;
 
 fn saved_host_sql(filter: &str) -> String {
     format!(
@@ -101,6 +113,7 @@ struct MetadataRow {
     console_compatibility: bool,
     system_openssh: bool,
     discover_environments: Option<i64>,
+    source_control: Option<i64>,
     login_sequence_json: Option<String>,
     password_ref_json: Option<String>,
     shared_source_id: Option<String>,
@@ -136,6 +149,7 @@ fn metadata_row(row: &Row<'_>) -> rusqlite::Result<MetadataRow> {
         console_compatibility: row.get::<_, i64>("console_compatibility")? == 1,
         system_openssh: row.get::<_, i64>("system_openssh")? == 1,
         discover_environments: row.get("discover_environments")?,
+        source_control: row.get("source_control")?,
         login_sequence_json: row.get("login_sequence_json")?,
         password_ref_json: row.get("password_ref_json")?,
         shared_source_id: row.get("shared_source_id")?,
@@ -186,6 +200,7 @@ impl MetadataRow {
             system_open_ssh: self.system_openssh.then_some(true),
             // NULL follows the global setting and is left out.
             discover_environments: self.discover_environments.map(|value| value == 1),
+            source_control: self.source_control.map(|value| value == 1),
             login_sequence: login_sequence_from_json(self.login_sequence_json.as_deref()),
             password_ref: password_ref_from_json(self.password_ref_json.as_deref()),
             // Only Muxus-owned hosts are kept by a shared session list.
@@ -199,7 +214,7 @@ impl MetadataRow {
             } else {
                 None
             },
-            last_connected_at: optional_string(self.last_connected_at.clone()),
+            last_connected_at: optional_timestamp(self.last_connected_at.clone()),
             connect_count: self.connect_count.max(0) as u64,
         }
     }
@@ -420,8 +435,38 @@ pub struct DesktopIdentity {
 
 fn metadata_by_alias(conn: &Connection, alias: &str) -> DbResult<Option<MetadataRow>> {
     Ok(conn
-        .query_row(METADATA_BY_ALIAS_SQL, [alias], metadata_row)
+        .prepare_cached(&metadata_by_alias_sql())?
+        .query_row([alias], metadata_row)
         .optional()?)
+}
+
+/// Every OpenSSH alias's row, read in one query.
+fn open_ssh_rows(conn: &Connection) -> DbResult<HashMap<String, MetadataRow>> {
+    let mut statement = conn.prepare_cached(OPEN_SSH_METADATA_SQL)?;
+    let rows = statement.query_map([], metadata_row)?;
+    let mut by_alias = HashMap::new();
+    for row in rows {
+        let row = row?;
+        if let Some(alias) = row.ssh_alias.clone() {
+            by_alias.insert(alias, row);
+        }
+    }
+    Ok(by_alias)
+}
+
+/// The shared hosts link a Muxus-owned host came from, on a connection the caller holds.
+pub(super) fn shared_source_for_saved_host_on(
+    conn: &Connection,
+    id: &str,
+) -> DbResult<Option<String>> {
+    let source: Option<Option<String>> = conn
+        .query_row(
+            "SELECT shared_source_id FROM connection_profiles WHERE id = ?",
+            [id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(optional_string(source.flatten()))
 }
 
 fn ensure_open_ssh_profile(conn: &Connection, alias: &str) -> DbResult<MetadataRow> {
@@ -518,6 +563,7 @@ fn apply_metadata_patch(
             console_compatibility = ?,
             system_openssh = ?,
             discover_environments = ?,
+            source_control = ?,
             login_sequence_json = ?,
             password_ref_json = ?,
             proxy_jump_fallbacks_json = ?,
@@ -580,6 +626,11 @@ fn apply_metadata_patch(
                 Patch::Clear => None,
                 Patch::Set(value) => Some(i64::from(value)),
             },
+            match patch.source_control {
+                Patch::Keep => current.source_control,
+                Patch::Clear => None,
+                Patch::Set(value) => Some(i64::from(value)),
+            },
             login_sequence_column(&patch.login_sequence, current.login_sequence_json.clone())?,
             // Absent keeps the linked entry, null unlinks it (`setPasswordRef`).
             match &patch.password_ref {
@@ -635,8 +686,8 @@ fn saved_host_from_row(row: &Row<'_>) -> rusqlite::Result<DbResult<SavedHostProf
             name: metadata.name.clone(),
             profile,
             metadata: metadata.metadata(false),
-            created_at,
-            updated_at,
+            created_at: utc_timestamp(created_at),
+            updated_at: utc_timestamp(updated_at),
         })
     })())
 }
@@ -664,8 +715,8 @@ fn management_request_from_row(
             profile_id: optional_string(profile_id),
             name,
             request,
-            created_at,
-            updated_at,
+            created_at: utc_timestamp(created_at),
+            updated_at: utc_timestamp(updated_at),
         })
     })())
 }
@@ -775,20 +826,67 @@ pub(super) fn delete_saved_host_on(conn: &Connection, id: &str) -> DbResult<bool
 
 impl Database {
     /// Muxus metadata for the given OpenSSH aliases, in the order asked;
-    /// aliases the database knows nothing about are left out.
+    /// aliases the database knows nothing about are left out, and one asked
+    /// for twice is given once. A few aliases are looked up one by one
+    /// through the unique alias index; many read the table once
+    /// (`aliasMetadata`).
     pub fn open_ssh_metadata<S: AsRef<str>>(
         &self,
         aliases: &[S],
     ) -> DbResult<Vec<(String, OpenSshProfileMetadata)>> {
         let conn = self.lock();
         let mut result = Vec::new();
+        let mut seen = HashSet::new();
+        if aliases.len() > BULK_ALIAS_LOOKUP {
+            let mut rows = open_ssh_rows(&conn)?;
+            for alias in aliases {
+                let alias = alias.as_ref();
+                if !seen.insert(alias) {
+                    continue;
+                }
+                if let Some(row) = rows.remove(alias) {
+                    result.push((alias.to_owned(), row.metadata(true)));
+                }
+            }
+            return Ok(result);
+        }
         for alias in aliases {
             let alias = alias.as_ref();
+            if !seen.insert(alias) {
+                continue;
+            }
             if let Some(row) = metadata_by_alias(&conn, alias)? {
                 result.push((alias.to_owned(), row.metadata(true)));
             }
         }
         Ok(result)
+    }
+
+    /// Muxus metadata of every OpenSSH alias the database knows, read in one
+    /// query: the host list wants every alias, and one pass beats a lookup
+    /// per host (`aliasMetadata()` without aliases).
+    pub fn all_open_ssh_metadata(&self) -> DbResult<HashMap<String, OpenSshProfileMetadata>> {
+        Ok(open_ssh_rows(&self.lock())?
+            .into_iter()
+            .map(|(alias, row)| (alias, row.metadata(true)))
+            .collect())
+    }
+
+    /// The name an OpenSSH alias is shown by, when it was given one (`openSshHostName`).
+    pub fn open_ssh_host_name(&self, alias: &str) -> DbResult<Option<String>> {
+        Ok(metadata_by_alias(&self.lock(), alias)?.and_then(|row| row.metadata(true).display_name))
+    }
+
+    /// The name of a Muxus-owned host (`savedHostName`).
+    pub fn saved_host_name(&self, id: &str) -> DbResult<Option<String>> {
+        Ok(saved_host_on(&self.lock(), id)?
+            .map(|saved| saved.metadata.display_name.unwrap_or(saved.name)))
+    }
+
+    /// The shared hosts link a Muxus-owned host came from, if any
+    /// (`sharedSourceForProfile`).
+    pub fn shared_source_for_saved_host(&self, id: &str) -> DbResult<Option<String>> {
+        shared_source_for_saved_host_on(&self.lock(), id)
     }
 
     /// The sidebar folder an OpenSSH alias lives in, for dial-time folder defaults.
@@ -1203,6 +1301,24 @@ impl Database {
             params![protocol.as_str(), profile_id],
             management_request_from_row,
         )?;
+        let mut requests = Vec::new();
+        for row in rows {
+            requests.push(row??);
+        }
+        Ok(requests)
+    }
+
+    /// Every saved request of every host and protocol, as a backup needs them.
+    pub fn list_all_management_requests(&self) -> DbResult<Vec<SavedManagementRequest>> {
+        let conn = self.lock();
+        let mut statement = conn.prepare(
+            "
+        SELECT id, protocol, profile_id, name, request_json, created_at, updated_at
+        FROM management_requests
+        ORDER BY protocol, name COLLATE NOCASE, created_at
+      ",
+        )?;
+        let rows = statement.query_map([], management_request_from_row)?;
         let mut requests = Vec::new();
         for row in rows {
             requests.push(row??);

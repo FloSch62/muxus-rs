@@ -7,7 +7,7 @@ use super::migration_sql as sql;
 use super::{DbError, DbResult};
 
 /// The newest schema version this build knows (the last TypeScript migration).
-pub const SUPPORTED_SCHEMA_VERSION: i64 = 39;
+pub const SUPPORTED_SCHEMA_VERSION: i64 = 40;
 
 /// One row of `schema_migrations`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -237,15 +237,23 @@ const MIGRATIONS: &[Migration] = &[
         name: "shared-sessions",
         step: Step::Sql(sql::MIGRATION_39),
     },
+    // NULL follows the global setting; 0 and 1 override it for this host.
+    Migration {
+        version: 40,
+        name: "host-source-control",
+        step: Step::Sql(sql::MIGRATION_40),
+    },
 ];
 
+// The text SQLite stores for the table is this text, so its indentation is
+// the TypeScript's.
 const SCHEMA_MIGRATIONS_SQL: &str = "
-      CREATE TABLE IF NOT EXISTS schema_migrations (
-        version INTEGER PRIMARY KEY,
-        name TEXT NOT NULL UNIQUE,
-        applied_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-      ) STRICT;
-    ";
+    CREATE TABLE IF NOT EXISTS schema_migrations (
+      version INTEGER PRIMARY KEY,
+      name TEXT NOT NULL UNIQUE,
+      applied_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    ) STRICT;
+  ";
 
 /// Create `schema_migrations`, refuse a newer schema, then apply every
 /// missing migration in its own `BEGIN IMMEDIATE` transaction.
