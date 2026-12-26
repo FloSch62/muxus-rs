@@ -170,7 +170,10 @@ fn parses_the_registry_on_windows() {
         WslDistribution {
             name: "Debian".into(),
             is_default: true,
-            icon: None
+            icon: None,
+            kept: None,
+            running: None,
+            sessions: None,
         }
     );
 }
@@ -195,17 +198,26 @@ fn attaches_the_icon_each_distribution_ships_without_its_folder() {
             WslDistribution {
                 name: "Debian".into(),
                 is_default: true,
-                icon: Some("data:image/x-icon;base64,AAABAA==".into())
+                icon: Some("data:image/x-icon;base64,AAABAA==".into()),
+                kept: None,
+                running: None,
+                sessions: None,
             },
             WslDistribution {
                 name: "Ubuntu".into(),
                 is_default: false,
-                icon: None
+                icon: None,
+                kept: None,
+                running: None,
+                sessions: None,
             },
             WslDistribution {
                 name: "Ubuntu-24.04".into(),
                 is_default: false,
-                icon: None
+                icon: None,
+                kept: None,
+                running: None,
+                sessions: None,
             },
         ]
     );
