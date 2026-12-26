@@ -187,6 +187,7 @@ fn with_profile_id(mut profile: SessionProfile, id: &str) -> SessionProfile {
         SessionProfile::Vnc(p) => p.profile_id = Some(id.to_string()),
         SessionProfile::Gnmi(p) => p.profile_id = Some(id.to_string()),
         SessionProfile::Netconf(p) => p.profile_id = Some(id.to_string()),
+        SessionProfile::Web(p) => p.profile_id = Some(id.to_string()),
     }
     profile
 }
