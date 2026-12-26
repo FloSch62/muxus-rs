@@ -1,0 +1,241 @@
+//! The Workloads panel on the documentation's demo hosts: web-01 with its Compose project
+//! and the ports it listens on, one of them forwarded to this computer
+//! (`environments.png`). No host is asked: the readings of `hack/capture-fakes.mjs` are
+//! handed to the list. Nothing touches the real home directory.
+//!
+//! ```text
+//! hack/shot.sh --env MUXUS_WINDOW=fullscreen out.png -- target/debug/examples/scenes workloads
+//! ```
+//!
+//! `MUXUS_SCENE`: `host` (default, `environments.png`: the sidebar's sheet on web-01),
+//! `hosts` (every host), `tools` (grouped by tool, on the index of every tool), `tool`
+//! (grouped by tool, on Docker), `pane` (dropped onto a tab as a tool pane of web-01,
+//! 900 px wide). `MUXUS_THEME=dark` for the dark variant.
+
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use crate::support::scene;
+
+use muxus_app::features::environments::hub::{EnvironmentsHub, PanelScope};
+use muxus_app::features::environments::model::EnvironmentHost;
+use muxus_app::features::environments::panel::{EnvironmentsPanel, PanelPlacement, workloads_view};
+use muxus_app::features::settings::SettingsPrefs;
+use muxus_app::model::SshProfile;
+use muxus_core::api::{ForwardInfo, ForwardLifecycle, ForwardOrigin, ForwardStatus, ForwardType};
+use muxus_core::environments::{
+    ContainerInfo, ContainerPort, ContainerRuntime, ContainerRuntimeEnvironment, HostEnvironment,
+    ListeningPort,
+};
+use muxus_store::prefs::state::{ThemeMode, WorkloadGrouping};
+use muxus_ui::gpui_kit::{
+    AppContext, Context, Entity, IntoElement, ParentElement, Render, Styled, Window, div, px,
+};
+use muxus_ui::theme::{ActiveTheme, Mode};
+
+/// The connection the demo forward runs on.
+const CONNECTION: &str = "demo-web-01";
+
+fn published(host_ip: &str, port: u16) -> ContainerPort {
+    ContainerPort {
+        host_ip: Some(host_ip.into()),
+        host_port: Some(port),
+        container_port: port,
+        protocol: "tcp".into(),
+    }
+}
+
+fn container(id: &str, name: &str, image: &str, ports: Vec<ContainerPort>) -> ContainerInfo {
+    ContainerInfo {
+        id: id.into(),
+        name: name.into(),
+        image: image.into(),
+        state: "running".into(),
+        status: "Up 12 days".into(),
+        ports,
+        compose_project: Some("edge".into()),
+        containerlab: None,
+    }
+}
+
+/// The Compose project the demo web servers run (`WEB_CONTAINERS`).
+fn web_containers(host: &str) -> Vec<HostEnvironment> {
+    vec![HostEnvironment::Containers(ContainerRuntimeEnvironment {
+        runtime: ContainerRuntime::Docker,
+        version: Some("27.3.1".into()),
+        containers: vec![
+            container(
+                &format!("{host}a1"),
+                "edge",
+                "registry.internal/edge:2.14.1",
+                vec![published("127.0.0.1", 8080)],
+            ),
+            container(
+                &format!("{host}b2"),
+                "nginx",
+                "nginx:1.27-alpine",
+                vec![published("0.0.0.0", 443), published("0.0.0.0", 80)],
+            ),
+            container(
+                &format!("{host}c3"),
+                "node-exporter",
+                "prom/node-exporter:v1.8.2",
+                vec![published("0.0.0.0", 9100)],
+            ),
+        ],
+    })]
+}
+
+fn listening(port: u16, addresses: &[&str], process: &str) -> ListeningPort {
+    ListeningPort {
+        port,
+        addresses: addresses.iter().map(|address| (*address).into()).collect(),
+        process: Some(process.into()),
+        pid: None,
+    }
+}
+
+/// What web-01 listens on (`PORTS`).
+fn web_ports() -> Vec<ListeningPort> {
+    vec![
+        listening(22, &["0.0.0.0", "::"], "sshd"),
+        listening(80, &["0.0.0.0"], "docker-proxy"),
+        listening(443, &["0.0.0.0"], "docker-proxy"),
+        listening(8080, &["127.0.0.1"], "docker-proxy"),
+        listening(9100, &["0.0.0.0"], "docker-proxy"),
+    ]
+}
+
+/// The `LocalForward 8080 127.0.0.1:8080` of web-01's ssh_config, running.
+fn web_forward() -> ForwardInfo {
+    ForwardInfo {
+        id: "demo-forward".into(),
+        conn_id: CONNECTION.into(),
+        kind: ForwardType::Local,
+        bind_port: 8080,
+        target_host: Some("127.0.0.1".into()),
+        target_port: Some(8080),
+        origin: ForwardOrigin::Config,
+        lifecycle: ForwardLifecycle::Session,
+        status: ForwardStatus::Active,
+        error: None,
+        tunnel_id: None,
+    }
+}
+
+fn web_host(alias: &str) -> EnvironmentHost {
+    EnvironmentHost {
+        key: format!("ssh:{alias}"),
+        label: alias.into(),
+        profile: Some(SshProfile::new(alias)),
+        color: Some("#3b82f6".into()),
+        icon: Some("debian".into()),
+        ..EnvironmentHost::default()
+    }
+}
+
+/// Where the reference pictures have the sidebar's sheet, and the panel in it.
+struct Sheet {
+    panel: Entity<EnvironmentsPanel>,
+    /// Left, top, width and height, in px.
+    frame: (f32, f32, f32, f32),
+}
+
+impl Render for Sheet {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = cx.theme().palette;
+        let (left, top, width, height) = self.frame;
+        div()
+            .absolute()
+            .left(px(left))
+            .top(px(top))
+            .w(px(width))
+            .h(px(height))
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .rounded(px(10.))
+            .border_1()
+            .border_color(p.sidebar_edge)
+            .bg(p.sidebar_sheet)
+            .child(self.panel.clone())
+    }
+}
+
+pub fn main() {
+    let which = scene::scene("host");
+    let scratch = tempfile::tempdir().unwrap();
+    let (backend, runtime) = scene::demo_backend(scratch.path());
+    let by_tool = matches!(which.as_str(), "tools" | "tool");
+    let prefs = runtime.block_on(async {
+        let mut prefs = backend.prefs().await.expect("read the preferences");
+        prefs.workload_grouping = if by_tool {
+            WorkloadGrouping::Tool
+        } else {
+            WorkloadGrouping::Host
+        };
+        prefs.theme_mode = match scene::mode() {
+            Mode::Dark => ThemeMode::Dark,
+            _ => ThemeMode::Light,
+        };
+        prefs
+    });
+    muxus_ui::gpui_kit::application()
+        .with_assets(muxus_ui::assets::Assets)
+        .run(move |cx| {
+            muxus_ui::init(scene::mode(), cx);
+            SettingsPrefs::init(backend.clone(), prefs.clone(), cx);
+            let backend = backend.clone();
+            let which = which.clone();
+            scene::open(cx, move |window, cx| {
+                let now = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|elapsed| elapsed.as_millis() as u64)
+                    .unwrap_or_default();
+                let web = web_host("web-01");
+                let hub = cx.new(|_| EnvironmentsHub::new(backend));
+                hub.update(cx, |hub, cx| {
+                    hub.show_reading(web.clone(), web_containers("web-01"), now, cx);
+                    if which != "host" && which != "pane" {
+                        hub.show_reading(web_host("web-02"), web_containers("web-02"), now, cx);
+                        hub.show_reading(EnvironmentHost::local(), Vec::new(), now, cx);
+                    }
+                    let scope = match which.as_str() {
+                        "host" => PanelScope::Host(web.key.clone()),
+                        _ => PanelScope::All,
+                    };
+                    hub.set_panel(scope, cx);
+                });
+                let pane = which == "pane";
+                let placement = if pane {
+                    PanelPlacement::Pane {
+                        host_key: web.key.clone(),
+                    }
+                } else {
+                    PanelPlacement::Sidebar
+                };
+                let panel = workloads_view(hub, placement, window, cx);
+                panel.update(cx, |panel, cx| {
+                    panel.show_ports(
+                        &web.key,
+                        web_ports(),
+                        Some(CONNECTION.into()),
+                        vec![web_forward()],
+                        cx,
+                    );
+                    match which.as_str() {
+                        "hosts" => panel.pick_host(None, cx),
+                        "tools" => panel.show_tool("all", cx),
+                        "tool" => panel.show_tool("docker", cx),
+                        _ => {}
+                    }
+                });
+                let frame = if pane {
+                    (260., 58., 900., 790.)
+                } else {
+                    (47., 58., 554., 790.)
+                };
+                cx.new(|_| Sheet { panel, frame }).into()
+            });
+        });
+    drop(runtime);
+}
