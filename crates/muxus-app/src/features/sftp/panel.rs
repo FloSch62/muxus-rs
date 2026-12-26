@@ -49,7 +49,7 @@ use super::download::{
     new_file_in, remove_if_empty,
 };
 use super::download_file::{PickedDownload, PickedSink, SinkOutcome, SinkWork};
-use super::file_targets::copied_paths;
+use super::file_targets::{copied_paths, delete_in_turn, deletion_roots};
 use super::file_transfers::{
     FileTransferRun, PaneSide, cancel_file_transfer, pane_slot, start_file_transfer, terminal_slot,
 };
@@ -72,6 +72,7 @@ use super::transfer::{
     StopMessages, StopReason, StoppedTransfer, TransferDirection, TransferPhase, TransferProgress,
     TransferProgressState, TransferStop, stopped_transfer,
 };
+use super::view::FileRow;
 use crate::features::settings::SettingsPrefs;
 use muxus_ui::widgets::form_field::FormField;
 use muxus_ui::widgets::progress::CircularProgress;
@@ -1555,27 +1556,37 @@ impl SftpPanel {
 
     /// Delete the entries, after asking once for all of them.
     fn remove(&mut self, targets: Vec<SftpEntry>, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(entry) = targets.first().cloned() else {
+        if targets.is_empty() {
             return;
-        };
+        }
         if self.is_busy(cx) {
             Self::warn_busy(cx);
             return;
         }
-        let files: Vec<String> = targets
+        let rows: Vec<FileRow> = targets
             .iter()
-            .map(|target| self.remote_path(target))
+            .map(|target| FileRow {
+                key: target.name.clone(),
+                path: self.remote_path(target),
+                entry: target.clone(),
+                depth: 0,
+                expanded: false,
+                loading: false,
+            })
             .collect();
-        let folders = targets
-            .iter()
-            .any(|target| target.kind == SftpEntryType::Dir);
+        // A folder takes what is in it along: nothing below it is deleted a second time.
+        let tops = deletion_roots(&rows);
+        let Some(first) = tops.first() else {
+            return;
+        };
+        let folders = tops.iter().any(|row| row.entry.kind == SftpEntryType::Dir);
         let from = if self.is_local() {
             "this computer, not moved to its trash"
         } else {
             "the remote host"
         };
-        let description = if targets.len() > 1 {
-            let refs: Vec<&SftpEntry> = targets.iter().collect();
+        let description = if tops.len() > 1 {
+            let refs: Vec<&SftpEntry> = tops.iter().map(|row| &row.entry).collect();
             format!(
                 "{} are removed from {from}{}. This cannot be undone.",
                 sftp_entry_count(&refs),
@@ -1585,7 +1596,7 @@ impl SftpPanel {
                     ""
                 }
             )
-        } else if entry.kind == SftpEntryType::Dir {
+        } else if first.entry.kind == SftpEntryType::Dir {
             format!(
                 "The folder and everything inside it is removed from {from}. This cannot be undone."
             )
@@ -1594,10 +1605,10 @@ impl SftpPanel {
         };
         let answer = self.dialogs.confirm(
             ConfirmOptions {
-                title: if targets.len() == 1 {
-                    format!("Delete {}?", entry.name)
+                title: if tops.len() == 1 {
+                    format!("Delete {}?", first.entry.name)
                 } else {
-                    format!("Delete {} items?", targets.len())
+                    format!("Delete {} items?", tops.len())
                 },
                 description: Some(description),
                 confirm_label: "Delete".into(),
@@ -1619,12 +1630,18 @@ impl SftpPanel {
                 }
                 this.run(
                     async move {
-                        // One at a time: the SFTP channel is shared, and a failure stops the
-                        // rest.
-                        for file in files {
-                            backend.sftp_delete(&conn, &file).await?;
-                        }
-                        Ok(())
+                        // A few files at a time; a failure stops the rest.
+                        let delete = |path: &str| {
+                            let (backend, conn, path) =
+                                (backend.clone(), conn.clone(), path.to_string());
+                            async move { backend.sftp_delete(&conn, &path).await.map(|_| ()) }
+                        };
+                        delete_in_turn(
+                            &tops,
+                            delete,
+                            muxus_ssh::sftp::transfer_queue::Places::shared(),
+                        )
+                        .await
                     },
                     cx,
                 )
