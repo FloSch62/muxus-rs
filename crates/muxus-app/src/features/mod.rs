@@ -18,6 +18,7 @@ pub mod scripts;
 pub mod settings;
 pub mod sftp;
 pub mod shared_sessions;
+pub mod sr_language;
 pub mod vault;
 pub mod web_hosts;
 pub mod workspaces;
