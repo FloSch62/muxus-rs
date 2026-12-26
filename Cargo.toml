@@ -19,6 +19,7 @@ muxus-store = { path = "crates/muxus-store" }
 muxus-ssh = { path = "crates/muxus-ssh" }
 muxus-local = { path = "crates/muxus-local" }
 muxus-telnet = { path = "crates/muxus-telnet" }
+muxus-tmux = { path = "crates/muxus-tmux" }
 muxus-serial = { path = "crates/muxus-serial" }
 muxus-rdp = { path = "crates/muxus-rdp" }
 muxus-vnc = { path = "crates/muxus-vnc" }

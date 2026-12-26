@@ -6754,6 +6754,7 @@ dependencies = [
  "muxus-ssh",
  "muxus-store",
  "muxus-telnet",
+ "muxus-tmux",
  "muxus-vnc",
  "regex",
  "rusqlite",
