@@ -48,7 +48,7 @@ pub trait FolderAuthSource: Send + Sync {
     fn group_for_saved_host(&self, _id: &str) -> Option<String> {
         None
     }
-    /// The shared hosts link a Muxus-owned profile came from, if any.
+    /// The shared sessions list a Muxus-owned profile came from, if any.
     fn shared_source_for_saved_host(&self, _id: &str) -> Option<String> {
         None
     }
@@ -106,8 +106,8 @@ pub fn saved_profile_folder_auth_resolver<S: FolderAuthSource + 'static>(
 ) -> FolderAuthLookup {
     Box::new(move |id| {
         let defaults = folder_auth_for_group(&*source, source.group_for_saved_host(id).as_deref())?;
-        // A shared list changes without the user looking: its hosts get the folder's names
-        // and keys, not its passwords or agent forwarding.
+        // A shared list changes without the user looking: its hosts get the folder's names and
+        // keys, not its passwords or agent forwarding.
         if source.shared_source_for_saved_host(id).is_none() {
             return Some(defaults);
         }

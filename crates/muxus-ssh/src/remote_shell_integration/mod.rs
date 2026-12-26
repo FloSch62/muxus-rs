@@ -2,13 +2,36 @@
 //! shims once per content hash under `~/.cache/muxus/shell-integration/<hash>` over SFTP, and
 //! start the shell through them. Every other host gets a plain shell.
 
+pub mod login_messages;
 pub mod scripts;
+
+use std::collections::BTreeMap;
+use std::sync::Mutex;
+use std::time::Duration;
 
 use sha2::{Digest, Sha256};
 
+use login_messages::{LastLogin, RecordsRead, login_messages_command, read_last_login};
 pub use scripts::{BASH_INIT, REMOTE_ZSHRC, SHELL_PROBE, ZPROFILE, ZSHENV};
 
-pub const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+pub const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long a host that is known to answer the probe may stay silent. Such a host has not
+/// started to swallow commands: the network has stalled, and the answer comes once it is back.
+/// Only after this long does a shell open without integration.
+pub const KNOWN_HOST_PROBE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// The native tmux control client also receives kitty graphics and OSC 8 links (`PI_DEFAULTS`).
+pub const PI_DEFAULTS: [(&str, &str); 2] = [("PI_IMAGE_PROTOCOL", "kitty"), ("PI_HYPERLINKS", "1")];
+
+/// What a terminal session says about the terminal (`TERMINAL_DEFAULTS`). Some programs look for
+/// "kitty" in the terminal name to enable inline images. TERM stays separate, so hosts go on
+/// using their xterm-256color entry.
+pub const TERMINAL_DEFAULTS: [(&str, &str); 4] = [
+    ("COLORTERM", "truecolor"),
+    ("TERM_PROGRAM", "muxus-kitty"),
+    PI_DEFAULTS[0],
+    PI_DEFAULTS[1],
+];
 pub const MAX_PROBE_OUTPUT: usize = 8 * 1024;
 const INSTALL_COMPLETE: &str = ".complete";
 
@@ -31,6 +54,9 @@ pub struct SupportedShell {
     pub kind: ShellKind,
     pub home: String,
     pub zdotdir: Option<String>,
+    /// The user's id and the shell's `MACHTYPE`, for the last login.
+    pub uid: Option<u64>,
+    pub machine: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,11 +98,22 @@ pub fn parse_shell_probe(output: &str) -> Option<SupportedShell> {
     let zdotdir = marker(output, "__MUXUS_ZDOTDIR__")
         .map(str::trim)
         .filter(|z| !z.is_empty());
+    let uid = marker(output, "__MUXUS_UID__")
+        .filter(|uid| (1..=10).contains(&uid.len()) && uid.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|uid| uid.parse().ok());
+    let machine = marker(output, "__MUXUS_MACHINE__").filter(|machine| {
+        !machine.is_empty()
+            && machine
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+    });
     Some(SupportedShell {
         path: shell_path.to_string(),
         kind,
         home: home.to_string(),
         zdotdir: zdotdir.map(str::to_string),
+        uid,
+        machine: machine.map(str::to_string),
     })
 }
 
@@ -99,23 +136,45 @@ fn posix_join(parts: &[&str]) -> String {
     out
 }
 
-/// Muxus renders 24-bit color, but sshd drops a forwarded COLORTERM unless the server lists it in
-/// AcceptEnv, and remote programs then round their colors to the 256-color palette.
-const COLORTERM_EXPORT: &str = "export COLORTERM=truecolor; ";
-
-/// The exec command for an integrated shell. `cwd` is the directory a reconnecting tab was last
-/// in; the startup files change into it.
-pub fn remote_shell_command(shell: &SupportedShell, root: &str, cwd: Option<&str>) -> String {
+/// The exec command for an integrated shell. It first prints what sshd says at a login and
+/// keeps to itself when a session has a command: the message of the day and, if it could be
+/// read, the last login. `cwd` is the directory a reconnecting tab was last in; the startup files
+/// change into it. Most servers drop the terminal environment requests. Export only the terminal
+/// settings here, never arbitrary SendEnv or SetEnv entries.
+pub fn remote_shell_command(
+    shell: &SupportedShell,
+    root: &str,
+    cwd: Option<&str>,
+    env: Option<&BTreeMap<String, String>>,
+    last_login: Option<&LastLogin>,
+) -> String {
     let executable = quote_shell_word(&shell.path);
-    let restore_cwd = match cwd {
+    let messages = login_messages_command(last_login);
+    let mut exports = match cwd {
         Some(cwd) if cwd.starts_with('/') && !cwd.contains('\0') => {
             format!("export MUXUS_RESTORE_CWD={}; ", quote_shell_word(cwd))
         }
         _ => String::new(),
     };
+    for (name, fallback) in TERMINAL_DEFAULTS {
+        let Some(value) = env
+            .and_then(|env| env.get(name))
+            .filter(|value| !value.contains('\0'))
+        else {
+            continue;
+        };
+        // Keep an existing setting on the host when supplying a default. Explicit overrides
+        // from the SSH config are passed through verbatim.
+        let quoted = quote_shell_word(value);
+        if value == fallback {
+            exports.push_str(&format!("export {name}=${{{name}-{quoted}}}; "));
+        } else {
+            exports.push_str(&format!("export {name}={quoted}; "));
+        }
+    }
     match shell.kind {
         ShellKind::Bash => format!(
-            "{restore_cwd}{COLORTERM_EXPORT}exec {executable} --noprofile --rcfile {} -i",
+            "{messages}{exports}exec {executable} --noprofile --rcfile {} -i",
             quote_shell_word(&posix_join(&[root, "bash-init.bash"]))
         ),
         ShellKind::Zsh => {
@@ -124,7 +183,7 @@ pub fn remote_shell_command(shell: &SupportedShell, root: &str, cwd: Option<&str
                 None => "unset MUXUS_USER_ZDOTDIR; ".to_string(),
             };
             format!(
-                "{restore_cwd}{user_zdotdir}export ZDOTDIR={}; {COLORTERM_EXPORT}exec {executable} -l",
+                "{messages}{exports}{user_zdotdir}export ZDOTDIR={}; exec {executable} -l",
                 quote_shell_word(&posix_join(&[root, "zsh"]))
             )
         }
@@ -164,8 +223,17 @@ pub trait RemoteShellHost: Send + Sync {
     type Channel: Send;
     type Sftp: RemoteShellSftp;
 
-    /// Runs `command` without a tty and returns its output (bounded by size and time).
-    fn probe(&self, command: &str) -> impl Future<Output = Result<String, String>> + Send;
+    /// Runs `command` without a tty and returns its output (bounded by size, and by `wait`).
+    fn probe(
+        &self,
+        command: &str,
+        wait: Duration,
+    ) -> impl Future<Output = Result<ProbeAnswer, String>> + Send;
+    /// The environment of the session, whose terminal settings an integrated shell exports
+    /// where the server dropped the requests.
+    fn env(&self) -> Option<&BTreeMap<String, String>> {
+        None
+    }
     /// Opens (or reuses) the connection's SFTP session.
     fn sftp(&self) -> impl Future<Output = Result<Self::Sftp, String>> + Send;
     /// Starts `command` with the session's tty, environment and X11 settings.
@@ -179,8 +247,25 @@ pub trait RemoteShellHost: Send + Sync {
     fn transport_lost(&self) -> Option<Option<String>>;
 }
 
+/// What a probe printed, and whether the wait for it ran out.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProbeAnswer {
+    pub output: String,
+    pub timed_out: bool,
+}
+
 /// The SFTP operations the install uses.
 pub trait RemoteShellSftp: Send + Sync {
+    /// The size of the file at `path` and what it holds at two places, each an offset and a
+    /// length, asked for at once. Only the last login is read with it.
+    fn read_records(
+        &self,
+        _path: &str,
+        _first: (u64, u32),
+        _second: (u64, u32),
+    ) -> impl Future<Output = Result<RecordsRead, String>> + Send {
+        async { Err("reading is not supported".to_string()) }
+    }
     fn stat(&self, path: &str) -> impl Future<Output = Result<RemoteFileKind, String>> + Send;
     fn mkdir(&self, path: &str, mode: u32) -> impl Future<Output = Result<(), String>> + Send;
     fn write_file(
@@ -200,9 +285,42 @@ pub struct ShellProbeMemo {
     /// until the connection closes, so later shells on the transport skip the probe instead of
     /// spending another slot on it.
     exec_refused: std::sync::atomic::AtomicBool,
+    /// The host answered the probe, on this connection or on an earlier one, so its silence is
+    /// waited out as a stalled network. Cleared when the host stays silent through that wait
+    /// as well.
+    known_to_answer: std::sync::atomic::AtomicBool,
+    /// Its whole answer; the inner `None` is a shell Muxus does not integrate. A login keeps its
+    /// shell and home as long as the connection lasts, so later shells go by it instead of
+    /// probing again.
+    shell: Mutex<Option<Option<SupportedShell>>>,
 }
 
 impl ShellProbeMemo {
+    /// The memo of a new connection to a host that answered the probe on an earlier one, or
+    /// did not.
+    pub fn known_to_answer_from(known: bool) -> Self {
+        let memo = Self::default();
+        memo.known_to_answer
+            .store(known, std::sync::atomic::Ordering::SeqCst);
+        memo
+    }
+
+    pub fn known_to_answer(&self) -> bool {
+        self.known_to_answer
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// The shell the probe found, once it answered in full.
+    pub fn shell(&self) -> Option<Option<SupportedShell>> {
+        self.shell.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Something else ran a command on the transport (`noteRanCommand`).
+    pub fn note_ran_command(&self) {
+        self.ran_command
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
     pub fn ran_command(&self) -> bool {
         self.ran_command.load(std::sync::atomic::Ordering::SeqCst)
     }
@@ -274,31 +392,59 @@ async fn try_open_integrated_remote_shell<H: RemoteShellHost>(
     // Do not speculatively open SFTP against console appliances. Many expose only a plain shell
     // channel and some disconnect the whole transport when an unsupported subsystem is
     // requested.
-    let output = match host.probe(SHELL_PROBE).await {
-        Ok(output) => output,
+    let shell = match memo.and_then(ShellProbeMemo::shell) {
+        Some(known) => known,
+        None => probe_shell(host, memo).await,
+    }?;
+    let sftp = host.sftp().await.ok()?;
+    // The last login has to be read before the terminal session opens, which is when sshd
+    // records this one in its place.
+    let (root, last_login) = tokio::join!(
+        install_integration(&sftp, &shell),
+        read_last_login(&sftp, shell.uid, shell.machine.as_deref()),
+    );
+    let command = remote_shell_command(&shell, &root.ok()?, cwd, host.env(), last_login.as_ref());
+    host.open_exec(&command).await.ok()
+}
+
+async fn probe_shell<H: RemoteShellHost>(
+    host: &H,
+    memo: Option<&ShellProbeMemo>,
+) -> Option<SupportedShell> {
+    use std::sync::atomic::Ordering::SeqCst;
+    let wait = if memo.is_some_and(ShellProbeMemo::known_to_answer) {
+        KNOWN_HOST_PROBE_TIMEOUT
+    } else {
+        PROBE_TIMEOUT
+    };
+    let answer = match host.probe(SHELL_PROBE, wait).await {
+        Ok(answer) => answer,
         Err(error) => {
             if let Some(memo) = memo
                 && is_exec_rejection(&error)
             {
-                memo.exec_refused
-                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                memo.exec_refused.store(true, SeqCst);
             }
             return None;
         }
     };
-    // Any shell printed the marker, even one Muxus does not integrate.
-    if let Some(memo) = memo
-        && marker(&output, "__MUXUS_SHELL__").is_some()
-    {
-        memo.ran_command
-            .store(true, std::sync::atomic::Ordering::SeqCst);
+    let shell = parse_shell_probe(&answer.output);
+    if let Some(memo) = memo {
+        // Silent through the longer wait too: whatever it was, it answers no more.
+        if answer.timed_out {
+            memo.known_to_answer.store(false, SeqCst);
+        }
+        // Any shell printed the marker, even one Muxus does not integrate.
+        if marker(&answer.output, "__MUXUS_SHELL__").is_some() {
+            memo.ran_command.store(true, SeqCst);
+            memo.known_to_answer.store(true, SeqCst);
+            // The probe's last line, so nothing of the answer is missing.
+            if marker(&answer.output, "__MUXUS_MACHINE__").is_some() {
+                *memo.shell.lock().unwrap_or_else(|e| e.into_inner()) = Some(shell.clone());
+            }
+        }
     }
-    let shell = parse_shell_probe(&output)?;
-    let sftp = host.sftp().await.ok()?;
-    let root = install_integration(&sftp, &shell).await.ok()?;
-    host.open_exec(&remote_shell_command(&shell, &root, cwd))
-        .await
-        .ok()
+    shell
 }
 
 async fn install_integration<S: RemoteShellSftp>(

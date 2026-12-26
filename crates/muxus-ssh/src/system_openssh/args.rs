@@ -193,6 +193,18 @@ pub fn saved_host_options(profile: &SshProfile) -> Vec<String> {
     if let Some(seconds) = profile.keepalive_interval_seconds.filter(|s| *s > 0) {
         args.extend(option("ServerAliveInterval", seconds));
     }
+    // The algorithm lists a saved host sets, by ssh_config keyword in the order the editor
+    // shows them (`savedHostAlgorithmOptions`).
+    for (keyword, list) in [
+        ("KexAlgorithms", &profile.kex_algorithms),
+        ("HostKeyAlgorithms", &profile.host_key_algorithms),
+        ("Ciphers", &profile.ciphers),
+        ("MACs", &profile.macs),
+    ] {
+        if let Some(list) = list.as_deref().filter(|list| !list.is_empty()) {
+            args.extend(option(keyword, list));
+        }
+    }
     for forward in profile.forwards.iter().flatten() {
         match forward.kind {
             ForwardType::Dynamic => args.extend(["-D".to_string(), forward.bind_port.to_string()]),

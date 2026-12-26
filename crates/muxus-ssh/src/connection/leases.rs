@@ -23,6 +23,8 @@ pub enum ConnectionLeaseOwner {
     Environments,
     /// A script running on hosts (`features::scripts` in the app).
     Script,
+    /// The source control view's readings and actions on a remote repository.
+    SourceControl,
 }
 
 /// A transport the registry can close.

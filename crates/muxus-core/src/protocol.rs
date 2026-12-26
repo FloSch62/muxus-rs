@@ -2458,6 +2458,38 @@ mod tests {
     }
 
     #[test]
+    fn takes_algorithm_lists_in_ssh_config_syntax_and_nothing_else() {
+        for list in [
+            "+diffie-hellman-group14-sha1",
+            "^ssh-rsa,rsa-sha2-256",
+            "-*cbc",
+            "aes128-gcm@openssh.com,aes256-ctr",
+        ] {
+            let parsed =
+                profile(json!({ "kind": "ssh", "target": "x", "kexAlgorithms": list })).unwrap();
+            let SessionProfile::Ssh(ssh) = parsed else {
+                panic!("ssh")
+            };
+            assert_eq!(ssh.kex_algorithms.as_deref(), Some(list));
+        }
+        for list in [
+            "",
+            "+",
+            "aes128-ctr, aes256-ctr",
+            "aes128-ctr,,aes256-ctr",
+            "++aes128-ctr",
+            "aes128-ctr\nProxyCommand x",
+        ] {
+            assert!(
+                profile(json!({ "kind": "ssh", "target": "x", "ciphers": list })).is_err(),
+                "{list:?}"
+            );
+        }
+        let long = format!("hmac-sha1{}", ",hmac-sha1".repeat(500));
+        assert!(profile(json!({ "kind": "ssh", "target": "x", "macs": long })).is_err());
+    }
+
+    #[test]
     fn rejects_out_of_range_ports() {
         assert!(profile(json!({ "kind": "ssh", "target": "x", "port": 0 })).is_err());
         assert!(profile(json!({ "kind": "ssh", "target": "x", "port": 65536 })).is_err());
@@ -2764,36 +2796,6 @@ mod tests {
             profile(json!({ "kind": "web", "url": "https://ilo.lab/", "openInBrowser": 1 }))
                 .is_err()
         );
-    }
-
-    #[test]
-    fn takes_algorithm_lists_in_ssh_config_syntax_and_nothing_else() {
-        for kex in [
-            "+diffie-hellman-group14-sha1",
-            "^ssh-rsa,rsa-sha2-256",
-            "-*cbc",
-            "aes128-gcm@openssh.com,aes256-ctr",
-        ] {
-            let parsed =
-                profile(json!({ "kind": "ssh", "target": "x", "kexAlgorithms": kex })).unwrap();
-            assert_eq!(
-                serde_json::to_value(&parsed).unwrap()["kexAlgorithms"],
-                json!(kex)
-            );
-        }
-        for ciphers in [
-            "",
-            "+",
-            "aes128-ctr, aes256-ctr",
-            "aes128-ctr,,aes256-ctr",
-            "++aes128-ctr",
-            "aes128-ctr\nProxyCommand x",
-        ] {
-            let refused = profile(json!({ "kind": "ssh", "target": "x", "ciphers": ciphers }));
-            assert!(refused.is_err(), "{ciphers:?}");
-        }
-        let long = format!("hmac-sha1{}", ",hmac-sha1".repeat(500));
-        assert!(profile(json!({ "kind": "ssh", "target": "x", "macs": long })).is_err());
     }
 
     #[test]
