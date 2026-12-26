@@ -1,7 +1,9 @@
-//! Source control (`client/src/source-control.ts` and the `SourceControl*` components): the
-//! git repositories of the folders open in a window's sessions, with what is changed in them
-//! and what can be done about it.
+//! Source control: the Git repositories of the folders a session is in, with their changes,
+//! stashes and commits (`client/src/source-control.ts` and the `SourceControl*` components).
 
+pub mod activity;
+pub mod hosts;
+pub mod hub;
 pub mod model;
 
 #[cfg(test)]
