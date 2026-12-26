@@ -30,9 +30,7 @@ use crate::environments::discovery::{
     containerlab_topology, discover_environments, kubernetes_namespaces, kubernetes_pods,
     libvirt_addresses, libvirt_display, proxmox_addresses, run_environment_action,
 };
-use crate::environments::probe::{
-    ProbeRunner, local_probe_runner, remote_probe_runner, script_probe_runner,
-};
+use crate::environments::probe::{ProbeRunner, remote_probe_runner, script_probe_runner};
 use crate::environments::{EnvironmentSource, kubus_available};
 use crate::error::{ApiError, ApiResult};
 
@@ -73,7 +71,7 @@ impl Runner {
 fn runner(shared: &Shared, source: &EnvironmentSource) -> ApiResult<Runner> {
     match source {
         EnvironmentSource::Local => Ok(Runner {
-            run: local_probe_runner(Some(shared.local_environment().vars)),
+            run: crate::rex::local_probes(shared),
             lease: None,
         }),
         EnvironmentSource::Ssh { conn_id } => {

@@ -93,6 +93,10 @@ pub struct BackendOptions {
     /// Put before every other argument of the `ssh` a host set to "Use system OpenSSH" runs;
     /// tests point it at a config of their own (`-F`).
     pub system_openssh_args: Vec<String>,
+    /// The `rex` this computer's Rex server is asked with, in place of the one found on the
+    /// PATH; `None` looks it up there. A sandbox names the one under its home, so that a test
+    /// never asks the Rex server of whoever sits at the machine.
+    pub rex_program: Option<PathBuf>,
 }
 
 impl std::fmt::Debug for BackendOptions {
@@ -141,12 +145,13 @@ impl BackendOptions {
             autostart_tunnels: true,
             diagnostic_probes: None,
             system_openssh_args: Vec::new(),
+            rex_program: None,
         }
     }
 
     /// A backend that touches nothing outside `data_dir` and `home`: an in-memory vault key
-    /// store, no SSH agent, local shells started with `HOME=home` and no shell integration, and
-    /// a cheap vault KDF. For tests and sandboxed runs.
+    /// store, no SSH agent, local shells started with `HOME=home` and no shell integration, a
+    /// `rex` looked for in `home` alone, and a cheap vault KDF. For tests and sandboxed runs.
     pub fn sandbox(data_dir: impl Into<PathBuf>, home: impl Into<PathBuf>) -> Self {
         let home = home.into();
         let mut vars: std::collections::HashMap<String, String> = std::collections::HashMap::new();
@@ -157,6 +162,7 @@ impl BackendOptions {
             }
         }
         vars.insert("SHELL".into(), "/bin/sh".into());
+        let rex_program = home.join(".local").join("bin").join("rex");
         Self {
             data: DataLocation {
                 paths: muxus_store::paths::AppPaths::at(data_dir),
@@ -186,6 +192,7 @@ impl BackendOptions {
             autostart_tunnels: true,
             diagnostic_probes: None,
             system_openssh_args: Vec::new(),
+            rex_program: Some(rex_program),
         }
     }
 }
@@ -201,6 +208,8 @@ pub(crate) struct Config {
     pub reattach_grace: Duration,
     pub app_version: String,
     pub update_manifest_url: String,
+    /// The `rex` asked in place of the one on the PATH (`BackendOptions::rex_program`).
+    pub rex_program: Option<PathBuf>,
 }
 
 /// The state every backend clone shares (`AppContext`).
@@ -533,6 +542,7 @@ async fn initialize(options: BackendOptions, runtime: Handle) -> ApiResult<Parts
         autostart_tunnels,
         diagnostic_probes,
         system_openssh_args,
+        rex_program,
         runtime: _,
     } = options;
     let key_store: Arc<dyn VaultKeyStore> =
@@ -659,6 +669,7 @@ async fn initialize(options: BackendOptions, runtime: Handle) -> ApiResult<Parts
             reattach_grace,
             app_version,
             update_manifest_url,
+            rex_program,
         },
         local_env,
         env_lookup,

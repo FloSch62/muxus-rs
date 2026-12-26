@@ -149,11 +149,32 @@ pub(crate) fn ssh_dial_failure(socket: &str, message: &str) -> String {
     }
 }
 
+/// Runs this computer's own tools, for the Workloads panel and for Rex. A backend told which
+/// `rex` to ask (`BackendOptions::rex_program`) asks that one wherever a command names `rex`,
+/// and no other: a test's backend never finds the one on the PATH.
+pub(crate) fn local_probes(shared: &Shared) -> ProbeRunner {
+    let run = local_probe_runner(Some(shared.local_environment().vars));
+    let Some(program) = &shared.config.rex_program else {
+        return run;
+    };
+    let program = program.to_string_lossy().into_owned();
+    Arc::new(move |mut probes: Vec<Probe>| {
+        for probe in &mut probes {
+            if let Some(name) = probe.argv.first_mut()
+                && name == "rex"
+            {
+                name.clone_from(&program);
+            }
+        }
+        run(probes)
+    })
+}
+
 /// This computer's own server.
 pub(crate) fn local_rex_host(shared: &Shared) -> RexHost {
     RexHost {
         key: LOCAL_HOST_KEY.into(),
-        run: rex_runner(local_probe_runner(Some(shared.local_environment().vars))),
+        run: rex_runner(local_probes(shared)),
         dial: Some(Arc::new(local_rex_dial)),
     }
 }
