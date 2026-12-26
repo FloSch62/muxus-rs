@@ -96,6 +96,15 @@ fn prompt_text(prompt: &str) -> PromptText {
     }
 }
 
+/// Which host is asking, and for a jump host, which host the sign-in leads to
+/// (`askingHostText`).
+fn asking_host_text(host: &str, destination: Option<&str>) -> String {
+    match destination.filter(|destination| !destination.is_empty()) {
+        Some(destination) => format!("{host}, jump host for {destination}"),
+        None => host.to_owned(),
+    }
+}
+
 /// Checks before a new vault's master password is sent.
 fn vault_create_problem(answers: &[String]) -> Option<&'static str> {
     let first = answers.first().map(String::as_str).unwrap_or("");
@@ -244,7 +253,8 @@ impl PromptDialog {
                 }
             });
         if let Some(host) = info.host.clone().filter(|host| !host.is_empty()) {
-            dialog = dialog.subtitle(host);
+            // The prompt does not say yet which host a jump host's sign-in leads to.
+            dialog = dialog.subtitle(asking_host_text(&host, None));
         }
         let mut stack = div().mt(px(4.)).flex().flex_col().gap(px(12.));
         if let Some(instructions) = info.instructions.clone().filter(|text| !text.is_empty()) {
@@ -816,6 +826,17 @@ mod tests {
             }
         );
         assert_eq!(prompt_text("\n\nToken: \n"), label_only("Token"));
+    }
+
+    // describe: the host that asks (tests/unit/client/auth-prompt-text.test.ts)
+
+    #[test]
+    fn is_named_alone_or_as_the_jump_host_for_where_the_connection_is_going() {
+        assert_eq!(asking_host_text("db-01", None), "db-01");
+        assert_eq!(
+            asking_host_text("bastion", Some("db-01")),
+            "bastion, jump host for db-01"
+        );
     }
 
     #[test]
