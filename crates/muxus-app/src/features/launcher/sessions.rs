@@ -15,13 +15,17 @@ use muxus_store::prefs::state::LocalShellProfileConfig;
 
 use crate::state::session_actions::{LaunchGuard, open_local_terminal};
 use crate::state::tabs::{TabsState, TerminalTab, tabs_in_order};
-use crate::state::workspace_layout::PaneNode;
+use crate::state::workspace_layout::{PaneNode, PaneTool};
 
 /// The sidebar host a tab was opened from, keyed like `managed_host_key`.
 /// Local shells and ad-hoc remote sessions without a saved profile belong to
 /// no host.
 pub fn tab_host_key(tab: &TerminalTab) -> Option<String> {
     let profile = tab.profile.as_ref()?;
+    // A pane that still asks what to show is no session of its host yet.
+    if tab.tool == Some(PaneTool::New) {
+        return None;
+    }
     if let SessionProfile::Local(_) = profile {
         return None;
     }
