@@ -24,6 +24,7 @@ use muxus_app::features::sftp::window::{SftpWindowLaunch, open_sftp_window};
 use muxus_app::keymap::bindings::KeybindingOverrides;
 use muxus_app::keymap::hints::chord_label;
 use muxus_app::model::SessionProfile;
+use muxus_app::state::tab_state::EditorPosition;
 use muxus_app::state::tabs::{TabPatch, TabStatus, TerminalTab, tab_lost_connection};
 use muxus_ssh::sftp::local::local_native_path;
 use muxus_term::drop_paths::{DroppedPathStyle, ShellQuoting};
@@ -129,7 +130,27 @@ impl AppShell {
 
     /// `openEditor`: a remote (or local) file above the tab's terminal.
     pub fn open_editor(&mut self, tab_id: &str, path: &str, cx: &mut Context<Self>) {
-        self.tabs.open_editor(tab_id, path);
+        self.open_editor_file(tab_id, path, false, None, cx);
+    }
+
+    /// `openEditor(tabId, path, preview, position)`: as a `preview`, the file takes the tab of
+    /// the one that was only being looked at; with a `position`, the cursor goes to that line
+    /// and column once the file is loaded.
+    pub fn open_editor_file(
+        &mut self,
+        tab_id: &str,
+        path: &str,
+        preview: bool,
+        position: Option<EditorPosition>,
+        cx: &mut Context<Self>,
+    ) {
+        self.tabs.open_editor_at(tab_id, path, preview, position);
+        // An editor that is open already jumps once per call; a new one takes the tab's.
+        if let Some(position) = position
+            && let Some((editor, _)) = self.sftp.editors.get(tab_id)
+        {
+            editor.update(cx, |editor, cx| editor.reveal(path, position, cx));
+        }
         self.tabs.activate(tab_id);
         self.tabs_changed(cx);
     }
@@ -236,6 +257,7 @@ impl AppShell {
                             cx,
                         );
                     }
+                    editor.set_preview_path(tab.preview_editor_path.clone(), cx);
                     editor.set_source(source, cx);
                     editor.set_terminal_shown(!editor_shown, window, cx);
                     editor.set_active(active, window, cx);
@@ -245,6 +267,8 @@ impl AppShell {
             let mut options = RemoteEditorOptions::new(tab_id.clone(), source);
             options.paths = tab.editor_paths.clone();
             options.active_path = tab.active_editor_path.clone();
+            options.position = tab.editor_position;
+            options.preview_path = tab.preview_editor_path.clone();
             options.active = active;
             options.terminal_shown = !editor_shown;
             options.terminal_entry = true;
@@ -255,7 +279,9 @@ impl AppShell {
                 cx.subscribe(&editor, move |this, _, event: &RemoteEditorEvent, cx| {
                     match event {
                         RemoteEditorEvent::Activate(path) => this.tabs.activate_editor(&id, path),
+                        RemoteEditorEvent::Keep(path) => this.tabs.keep_editor(&id, path),
                         RemoteEditorEvent::Close(path) => this.tabs.close_editor(&id, path),
+                        RemoteEditorEvent::Open(path) => this.tabs.open_editor(&id, path),
                         RemoteEditorEvent::ShowTerminal => {
                             this.tabs.show_terminal(&id);
                         }

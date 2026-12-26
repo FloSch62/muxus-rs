@@ -4,9 +4,23 @@ use crate::support;
 
 use std::time::Duration;
 
-use gpui::{Focusable, TestAppContext};
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use gpui::{Focusable, TestAppContext, WindowHandle};
+use muxus_app::features::sftp::dialogs::UnsavedFileChoice;
+use muxus_app::features::sftp::editor::foreign::{
+    ForeignTab, ForeignTabKind, ForeignTabLabel, ForeignTabRequest, register_foreign_tab_kind,
+};
+use muxus_app::features::sftp::editor::registry::{remote_editor_tabs, unsaved_files};
+use muxus_app::features::sftp::editor::tabs::EditorPosition;
 use muxus_app::features::sftp::editor::workspace::{
-    EditorSource, RemoteEditorOptions, RemoteEditorWorkspace,
+    EditorSource, RemoteEditorEvent, RemoteEditorOptions, RemoteEditorWorkspace,
+};
+use muxus_app::features::sr_language::connection::SrLanguageStore;
+use muxus_app::features::sr_language::connection::testing::FakeLine;
+use muxus_core::sr_language::{
+    SrLanguageCall, SrLanguageClientMessage, SrLanguageId, SrLanguageServerMessage,
 };
 use muxus_ui::gpui_kit::{
     AppContext, Context, Entity, FocusHandle, IntoElement, ParentElement, Render, Window, div,
@@ -149,4 +163,481 @@ fn f8_opens_the_problem_widget_on_a_syntax_error(cx: &mut TestAppContext) {
     cx.simulate_keystrokes(window.into(), "escape");
     settle(cx, Duration::from_millis(20));
     assert_eq!(problems(cx).unwrap().1, None);
+}
+
+/// A window with the workspace on `paths`, the first of them in front, and what it asked of
+/// the tab around it.
+fn open_files(
+    fx: &Fixture,
+    paths: &[&str],
+    configure: impl FnOnce(&mut RemoteEditorOptions) + 'static,
+    cx: &mut TestAppContext,
+) -> (WindowHandle<Scene>, Rc<RefCell<Vec<RemoteEditorEvent>>>) {
+    allow_backend_threads(cx);
+    cx.update(|cx| {
+        init_ui(&fx.backend, cx);
+    });
+    let conn = fx.conn_id.clone();
+    let paths: Vec<String> = paths.iter().map(|path| path.to_string()).collect();
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let log = events.clone();
+    let window = cx.add_window(move |window, cx| {
+        let mut options = RemoteEditorOptions::new("tab-1", EditorSource::Sftp(Some(conn)));
+        options.active_path = paths.first().cloned();
+        options.paths = paths;
+        options.active = true;
+        configure(&mut options);
+        let editor = cx.new(|cx| RemoteEditorWorkspace::new(options, window, cx));
+        cx.subscribe(&editor, move |_, _, event: &RemoteEditorEvent, _| {
+            log.borrow_mut().push(event.clone())
+        })
+        .detach();
+        Scene {
+            editor,
+            elsewhere: cx.focus_handle(),
+        }
+    });
+    (window, events)
+}
+
+fn front_text(window: WindowHandle<Scene>, cx: &mut TestAppContext) -> Option<String> {
+    window
+        .update(cx, |scene, _, cx| scene.editor.read(cx).front_text(cx))
+        .unwrap()
+}
+
+fn cursor(window: WindowHandle<Scene>, cx: &mut TestAppContext) -> Option<usize> {
+    window
+        .update(cx, |scene, _, cx| scene.editor.read(cx).cursor_offset(cx))
+        .unwrap()
+}
+
+fn question(window: WindowHandle<Scene>, cx: &mut TestAppContext) -> Option<String> {
+    window
+        .update(cx, |scene, _, cx| {
+            scene.editor.read(cx).question().map(str::to_owned)
+        })
+        .unwrap()
+}
+
+fn open_paths(window: WindowHandle<Scene>, cx: &mut TestAppContext) -> Vec<String> {
+    window
+        .update(cx, |scene, _, cx| scene.editor.read(cx).paths().to_vec())
+        .unwrap()
+}
+
+/// A file link of the terminal names a line and a column: the cursor goes there once the
+/// file is loaded, and again for the next link, once per link.
+#[gpui::test]
+fn a_file_opens_at_the_line_and_column_a_link_names(cx: &mut TestAppContext) {
+    let fx = Fixture::start(|root| {
+        std::fs::write(root.join("notes.txt"), "one\ntwo\nthree four\nfive\n").unwrap();
+    });
+    let (window, _) = open_files(
+        &fx,
+        &["/notes.txt"],
+        |options| {
+            options.position = Some(EditorPosition {
+                line_number: 3,
+                column: 7,
+            })
+        },
+        cx,
+    );
+    wait_until(
+        cx,
+        Duration::from_secs(20),
+        "the cursor to go to line 3, column 7",
+        |cx| cursor(window, cx) == Some(14),
+    );
+    window
+        .update(cx, |scene, _, cx| {
+            scene.editor.update(cx, |editor, cx| {
+                editor.reveal(
+                    "/notes.txt",
+                    EditorPosition {
+                        line_number: 2,
+                        column: 2,
+                    },
+                    cx,
+                )
+            })
+        })
+        .unwrap();
+    wait_until(
+        cx,
+        Duration::from_secs(5),
+        "the cursor to go to line 2, column 2",
+        |cx| cursor(window, cx) == Some(5),
+    );
+    // A line past the end is the file's last one (`validatePosition`).
+    window
+        .update(cx, |scene, _, cx| {
+            scene.editor.update(cx, |editor, cx| {
+                editor.reveal(
+                    "/notes.txt",
+                    EditorPosition {
+                        line_number: 400,
+                        column: 1,
+                    },
+                    cx,
+                )
+            })
+        })
+        .unwrap();
+    wait_until(
+        cx,
+        Duration::from_secs(5),
+        "the cursor to go to the last line",
+        |cx| cursor(window, cx).is_some_and(|offset| offset >= 19),
+    );
+}
+
+/// A file that is only being looked at is kept once it is changed: the tab is told, and the
+/// next file opened to look at no longer takes its place.
+#[gpui::test]
+fn a_file_that_is_only_looked_at_is_kept_once_it_is_changed(cx: &mut TestAppContext) {
+    let fx = Fixture::start(|root| {
+        std::fs::write(root.join("notes.txt"), "keep me\n").unwrap();
+    });
+    let (window, events) = open_files(
+        &fx,
+        &["/notes.txt"],
+        |options| options.preview_path = Some("/notes.txt".into()),
+        cx,
+    );
+    wait_until(cx, Duration::from_secs(20), "the file to load", |cx| {
+        front_text(window, cx).as_deref() == Some("keep me\n")
+    });
+    let looked_at = |cx: &mut TestAppContext| {
+        window
+            .update(cx, |scene, _, cx| {
+                scene.editor.read(cx).preview_path().map(str::to_owned)
+            })
+            .unwrap()
+    };
+    assert_eq!(looked_at(cx).as_deref(), Some("/notes.txt"));
+    assert!(events.borrow().is_empty());
+    cx.simulate_input(window.into(), "x");
+    settle(cx, Duration::from_millis(20));
+    assert_eq!(front_text(window, cx).as_deref(), Some("xkeep me\n"));
+    assert_eq!(looked_at(cx), None);
+    assert_eq!(
+        *events.borrow(),
+        [RemoteEditorEvent::Keep("/notes.txt".into())]
+    );
+}
+
+/// Closing an edited file offers to save it: Escape keeps it open, Save writes it and then
+/// closes it, and the registry names it as unsaved in between.
+#[gpui::test]
+fn closing_an_edited_file_offers_to_save_it(cx: &mut TestAppContext) {
+    let fx = Fixture::start(|root| {
+        std::fs::write(root.join("notes.txt"), "keep me\n").unwrap();
+    });
+    let (window, events) = open_files(&fx, &["/notes.txt"], |_| {}, cx);
+    wait_until(cx, Duration::from_secs(20), "the file to load", |cx| {
+        front_text(window, cx).as_deref() == Some("keep me\n")
+    });
+    cx.simulate_input(window.into(), "x");
+    settle(cx, Duration::from_millis(20));
+    let window_key = window.window_id().as_u64();
+    let unsaved = cx.update(|_| unsaved_files(Some(window_key)));
+    assert_eq!(unsaved.len(), 1);
+    assert_eq!(
+        (
+            unsaved[0].file.name.as_str(),
+            unsaved[0].file.folder.as_str()
+        ),
+        ("notes.txt", "/")
+    );
+    assert!(unsaved[0].file.save.is_some());
+    assert_eq!(
+        cx.update(|_| remote_editor_tabs(Some(window_key))),
+        ["tab-1"]
+    );
+
+    cx.simulate_keystrokes(window.into(), "ctrl-w");
+    settle(cx, Duration::from_millis(20));
+    assert_eq!(
+        question(window, cx).as_deref(),
+        Some("Save changes to notes.txt?")
+    );
+    // Escape: the file stays, with its edits.
+    cx.simulate_keystrokes(window.into(), "escape");
+    settle(cx, Duration::from_millis(20));
+    assert_eq!(question(window, cx), None);
+    assert_eq!(open_paths(window, cx), ["/notes.txt"]);
+    assert_eq!(front_text(window, cx).as_deref(), Some("xkeep me\n"));
+
+    cx.simulate_keystrokes(window.into(), "ctrl-w");
+    settle(cx, Duration::from_millis(20));
+    window
+        .update(cx, |scene, window, cx| {
+            scene.editor.update(cx, |editor, cx| {
+                editor.answer_unsaved_file(Some(UnsavedFileChoice::Save), window, cx)
+            })
+        })
+        .unwrap();
+    wait_until(
+        cx,
+        Duration::from_secs(20),
+        "the file to be saved and closed",
+        |cx| open_paths(window, cx).is_empty(),
+    );
+    assert_eq!(
+        std::fs::read_to_string(fx.remote.join("notes.txt")).unwrap(),
+        "xkeep me\n"
+    );
+    assert_eq!(
+        events.borrow().last(),
+        Some(&RemoteEditorEvent::Close("/notes.txt".into()))
+    );
+    assert!(cx.update(|_| unsaved_files(Some(window_key))).is_empty());
+}
+
+/// **Discard changes** closes the file as it is on the server.
+#[gpui::test]
+fn discarding_closes_an_edited_file_without_writing_it(cx: &mut TestAppContext) {
+    let fx = Fixture::start(|root| {
+        std::fs::write(root.join("notes.txt"), "keep me\n").unwrap();
+    });
+    let (window, _) = open_files(&fx, &["/notes.txt"], |_| {}, cx);
+    wait_until(cx, Duration::from_secs(20), "the file to load", |cx| {
+        front_text(window, cx).as_deref() == Some("keep me\n")
+    });
+    cx.simulate_input(window.into(), "x");
+    settle(cx, Duration::from_millis(20));
+    cx.simulate_keystrokes(window.into(), "ctrl-w");
+    settle(cx, Duration::from_millis(20));
+    window
+        .update(cx, |scene, window, cx| {
+            scene.editor.update(cx, |editor, cx| {
+                editor.answer_unsaved_file(Some(UnsavedFileChoice::Discard), window, cx)
+            })
+        })
+        .unwrap();
+    wait_until(cx, Duration::from_secs(5), "the file to close", |cx| {
+        open_paths(window, cx).is_empty()
+    });
+    assert_eq!(
+        std::fs::read_to_string(fx.remote.join("notes.txt")).unwrap(),
+        "keep me\n"
+    );
+}
+
+/// A comparison's view, as source control would register one.
+struct Comparison;
+
+impl Render for Comparison {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div().child("comparison")
+    }
+}
+
+struct Comparisons {
+    opened: Rc<RefCell<Vec<ForeignTabRequest>>>,
+}
+
+impl ForeignTabKind for Comparisons {
+    fn claims(&self, path: &str, _: &EditorSource) -> bool {
+        path.starts_with("diff:")
+    }
+
+    fn label(&self, _: &str) -> Option<ForeignTabLabel> {
+        Some(ForeignTabLabel {
+            name: "notes.txt (Working tree)".into(),
+            tooltip: Some("notes.txt".into()),
+            icon_name: "notes.txt".into(),
+        })
+    }
+
+    fn open(&self, request: ForeignTabRequest, _: &mut Window, cx: &mut gpui::App) -> ForeignTab {
+        self.opened.borrow_mut().push(request);
+        ForeignTab {
+            view: cx.new(|_| Comparison).into(),
+            focus: None,
+        }
+    }
+}
+
+/// A tab that is not a file's text: its kind's view is mounted, no file is read for it, it
+/// is never unsaved, it can open a file beside itself, and the close chord closes it.
+#[gpui::test]
+fn a_tab_of_another_feature_is_hosted_without_being_read_as_a_file(cx: &mut TestAppContext) {
+    let fx = Fixture::start(|root| {
+        std::fs::write(root.join("notes.txt"), "keep me\n").unwrap();
+    });
+    let opened = Rc::new(RefCell::new(Vec::new()));
+    let kind = Rc::new(Comparisons {
+        opened: opened.clone(),
+    });
+    cx.update(|cx| register_foreign_tab_kind(kind, cx));
+    let (window, events) = open_files(&fx, &["diff:1", "/notes.txt"], |_| {}, cx);
+    settle(cx, Duration::from_millis(50));
+    {
+        let opened = opened.borrow();
+        assert_eq!(opened.len(), 1);
+        assert_eq!(
+            (opened[0].path.as_str(), opened[0].tab_id.as_str()),
+            ("diff:1", "tab-1")
+        );
+        assert!(opened[0].refused.is_none());
+    }
+    assert_eq!(front_text(window, cx), None);
+    // **Open file** of a comparison.
+    let host = opened.borrow()[0].host.clone();
+    cx.update(|cx| host.open_file("/notes.txt", cx));
+    assert_eq!(
+        *events.borrow(),
+        [RemoteEditorEvent::Open("/notes.txt".into())]
+    );
+    cx.simulate_keystrokes(window.into(), "ctrl-w");
+    settle(cx, Duration::from_millis(50));
+    assert_eq!(open_paths(window, cx), ["/notes.txt"]);
+    assert_eq!(opened.borrow().len(), 1);
+    wait_until(
+        cx,
+        Duration::from_secs(20),
+        "the file beside it to load",
+        |cx| front_text(window, cx).as_deref() == Some("keep me\n"),
+    );
+}
+
+/// A Nokia SR OS config is mirrored to its language server: what srpls finds shows as
+/// problems, the status bar says what it is checked against, a conversion replaces the text
+/// and the SR Tree lists what the file configures. Another file is not sent anywhere.
+#[gpui::test]
+fn an_sr_config_is_checked_by_its_language_server(cx: &mut TestAppContext) {
+    const CONFIG: &str = "configure {\n    port 1/1/c1 {\n        admin-state enabel\n    }\n}\n";
+    const DOC: &str = "tab-1:/pe1.sros.cfg";
+    let fx = Fixture::start(|root| {
+        std::fs::write(root.join("pe1.sros.cfg"), CONFIG).unwrap();
+        std::fs::write(root.join("notes.txt"), "configure this\n").unwrap();
+    });
+    let line = FakeLine::default();
+    cx.update(|cx| {
+        let store = line.store(cx);
+        SrLanguageStore::set_global(store, cx);
+    });
+    let (window, _) = open_files(&fx, &["/pe1.sros.cfg", "/notes.txt"], |_| {}, cx);
+    let summary = |cx: &mut TestAppContext| {
+        window
+            .update(cx, |scene, _, cx| {
+                scene.editor.update(cx, |editor, cx| editor.sr_summary(cx))
+            })
+            .unwrap()
+    };
+    wait_until(
+        cx,
+        Duration::from_secs(20),
+        "the config to be sent to its language server",
+        |_| !line.sent.borrow().is_empty(),
+    );
+    // The file, and at once the question for the colors srpls knows.
+    assert_eq!(
+        line.take_sent(),
+        [
+            SrLanguageClientMessage::Open {
+                doc: DOC.into(),
+                language: SrLanguageId::Sros,
+                text: CONFIG.into(),
+            },
+            SrLanguageClientMessage::Call {
+                id: 1,
+                call: SrLanguageCall::SemanticTokens { doc: DOC.into() },
+            }
+        ]
+    );
+    assert_eq!(summary(cx).as_deref(), Some("SR OS"));
+
+    let tell = |value: serde_json::Value| {
+        line.tell(serde_json::from_value::<SrLanguageServerMessage>(value).unwrap())
+    };
+    tell(serde_json::json!({
+        "op": "server", "language": "sros",
+        "state": {"status": "running", "serverVersion": "0.1.8"}
+    }));
+    tell(serde_json::json!({
+        "op": "document", "doc": DOC,
+        "state": {"format": "brace", "version": "25.10", "loadedVersion": "25.10", "modelsLoaded": true}
+    }));
+    tell(serde_json::json!({
+        "op": "diagnostics", "doc": DOC,
+        "diagnostics": [{
+            "range": {"start": {"line": 2, "character": 20}, "end": {"line": 2, "character": 26}},
+            "severity": 1,
+            "message": "enabel is not one of: enable, disable"
+        }]
+    }));
+    wait_until(
+        cx,
+        Duration::from_secs(5),
+        "the problem srpls found to show",
+        |cx| {
+            window
+                .update(cx, |scene, _, cx| scene.editor.read(cx).problems())
+                .unwrap()
+                .is_some_and(|(counts, _)| counts == (1, 0))
+        },
+    );
+    assert_eq!(summary(cx).as_deref(), Some("SR OS 25.10"));
+
+    // Braces to flat paths: the answer replaces the text.
+    window
+        .update(cx, |scene, window, cx| {
+            scene
+                .editor
+                .update(cx, |editor, cx| editor.sr_convert(window, cx))
+        })
+        .unwrap();
+    cx.run_until_parked();
+    let (id, call) = line.last_call().expect("a conversion was asked for");
+    assert_eq!(
+        call,
+        SrLanguageCall::Convert {
+            doc: DOC.into(),
+            cursor_line: 0
+        }
+    );
+    const FLAT: &str = "/configure port 1/1/c1 admin-state enabel\n";
+    tell(serde_json::json!({
+        "op": "result", "id": id, "result": {"content": FLAT, "cursorLine": 0}
+    }));
+    wait_until(
+        cx,
+        Duration::from_secs(5),
+        "the flat paths to replace the braces",
+        |cx| front_text(window, cx).as_deref() == Some(FLAT),
+    );
+
+    // The SR Tree asks for what the file configures.
+    window
+        .update(cx, |scene, _, cx| {
+            scene
+                .editor
+                .update(cx, |editor, cx| editor.show_sr_tree(true, cx))
+        })
+        .unwrap();
+    cx.run_until_parked();
+    let (id, call) = line.last_call().expect("the tree was asked for");
+    assert_eq!(call, SrLanguageCall::Inventory { doc: DOC.into() });
+    tell(serde_json::json!({
+        "op": "result", "id": id,
+        "result": [{"label": "Hardware", "line": -1, "children": [
+            {"label": "1/1/c1", "kind": "port", "state": "up", "line": 0}
+        ]}]
+    }));
+    wait_until(cx, Duration::from_secs(5), "the SR Tree to be read", |cx| {
+        window
+            .update(cx, |scene, _, cx| scene.editor.read(cx).sr_tree_rows())
+            .unwrap()
+            == Some(vec![(0, "Hardware".to_string()), (1, "1/1/c1".to_string())])
+    });
+
+    // The other file was never a config of this kind.
+    assert!(line.sent.borrow().iter().all(|message| !matches!(
+        message,
+        SrLanguageClientMessage::Open { doc, .. } if doc != DOC
+    )));
 }
