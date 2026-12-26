@@ -24,6 +24,7 @@ use gpui_kit::{
 };
 
 use crate::color::rgba8;
+use crate::label::{label, paragraph};
 use crate::theme::{ActiveTheme, Theme, fonts};
 use crate::widgets::button::elevation;
 use crate::widgets::focus::FocusTrap;
@@ -221,21 +222,36 @@ impl RenderOnce for Dialog {
         let has_title = self.title.is_some();
         if let Some(title) = self.title {
             let caption = theme.typography.caption;
-            let mut block = div()
+            // The h6 of a `DialogTitle` is set 0.2px tighter than the font gives it, which
+            // GPUI's own text cannot do. A title that fits on one line, as nearly all do, is
+            // a [`Label`] with that tracking; a longer one wraps the way GPUI sets it.
+            let room = self
+                .width
+                .px()
+                .min(crate::zoom::unzoom(window.viewport_size().width) - 64.)
+                - 50.;
+            let line = label(title.clone())
+                .variant(h6)
+                .color(theme.palette.text.primary)
+                .no_truncate();
+            let block = div()
                 .px(px(24.))
                 .py(px(16.))
                 .text_size(px(h6.size))
                 .font_weight(FontWeight(h6.weight))
-                .line_height(px(h6.line_height))
-                .child(title);
+                .line_height(px(h6.line_height));
+            let mut block = if line.exact_width(window) <= room {
+                block.child(line)
+            } else {
+                block.child(title)
+            };
             if let Some(subtitle) = self.subtitle {
+                // A block of its own under the title: its lines are the caption's, to the
+                // fraction of a pixel (GPUI's own text rounds a line's height).
                 block = block.child(
-                    div()
-                        .text_size(px(caption.size))
-                        .font_weight(FontWeight(caption.weight))
-                        .line_height(px(caption.line_height))
-                        .text_color(theme.palette.text.secondary)
-                        .child(subtitle),
+                    paragraph(subtitle)
+                        .variant(caption)
+                        .color(theme.palette.text.secondary),
                 );
             }
             paper = paper.child(block);
