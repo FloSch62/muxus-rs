@@ -31,6 +31,7 @@ pub mod sort;
 pub mod terminal_drop;
 pub mod terminal_upload;
 pub mod thumbnails;
+pub mod tool_pane;
 pub mod transfer;
 pub mod view;
 pub mod window;

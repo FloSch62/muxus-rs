@@ -105,6 +105,10 @@ pub struct SftpPanelOptions {
     pub follow_terminal_folder_unavailable: bool,
     /// `sftpPanelWidth` preference.
     pub width: f32,
+    /// Shown as a pane under a heading that already says what it shows and whose it is: the
+    /// browser draws no title row of its own, and whoever draws the heading puts
+    /// [`SftpPanel::header_actions`] there (`PanelActionsSlotContext`).
+    pub headless: bool,
     /// One side of a browser with two: it has no header of its own and shares the width.
     pub pane: bool,
     /// The second side, whose title offers other files to show in its place.
@@ -140,6 +144,7 @@ impl SftpPanelOptions {
             follow_toggle: false,
             follow_terminal_folder_unavailable: false,
             width: DEFAULT_SFTP_PANEL_WIDTH,
+            headless: false,
             pane: false,
             beside: false,
             opens_files: true,
@@ -2034,6 +2039,12 @@ impl SftpPanel {
         } else {
             None
         };
+        panel_header(theme, title, caption, self.header_actions(cx))
+    }
+
+    /// The browser's few actions, at the far end of its title row: the second side, filling
+    /// the window, and a window of its own.
+    pub fn header_actions(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let beside = self.shows_second_side(cx);
         let mut sides = IconButton::new("sftp-sides", "VerticalSplitOutlined")
             .icon_size(18.)
@@ -2088,7 +2099,7 @@ impl SftpPanel {
                     .into_any_element(),
             );
         }
-        panel_header(theme, title, caption, actions)
+        actions
     }
 
     fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -3094,7 +3105,7 @@ impl Render for SftpPanel {
                 .border_color(p.divider)
                 .child(self.render_resize_grip(&theme, cx))
         };
-        if !pane {
+        if !pane && !self.options.headless {
             root = root.child(self.render_header(&theme, cx));
         }
         // The files of one side: what is dropped on them is uploaded there.
