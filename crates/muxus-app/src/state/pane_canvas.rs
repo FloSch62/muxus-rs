@@ -190,6 +190,17 @@ pub struct StripBox {
     pub pad_right: f32,
 }
 
+/// The part of a sheet a point is on, for what is dragged over the canvas.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SheetPart {
+    /// The heading of a pane in a split (`[data-muxus-pane-heading]`).
+    Heading,
+    /// The pane's own row of tabs (`[role="tablist"]`).
+    Strip,
+    /// What the pane shows.
+    Content,
+}
+
 /// Everything the canvas places: the rows of tabs over it, the sheets and the dividers.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CanvasPlan {
@@ -213,6 +224,44 @@ impl CanvasPlan {
             .filter(|pane| pane.in_view)
             .filter_map(|pane| pane.pane.active_tab_id.clone())
             .collect()
+    }
+
+    /// The sheet on screen under a point of the canvas, and the part of it there: what
+    /// `PaneCanvas` asks the element under the pointer (`closest('[data-muxus-pane-heading]')`,
+    /// `closest('[role="tablist"]')`). `x` and `y` are pixels from the canvas's corner, `width`
+    /// and `height` its size, `strip_height` the height of a row of tabs and `frame` the
+    /// hairline around a sheet. `None` in the gaps between the sheets.
+    pub fn sheet_at(
+        &self,
+        x: f32,
+        y: f32,
+        (width, height): (f32, f32),
+        strip_height: f32,
+        frame: f32,
+    ) -> Option<(&PaneBox, SheetPart)> {
+        // A pane that fills its tab view lies over the others of that view, which are not
+        // in view.
+        self.panes
+            .iter()
+            .filter(|pane| pane.in_view)
+            .find_map(|pane| {
+                let within = pane.within;
+                let left = within.x as f32 * width + pane.gutter.left;
+                let right = (within.x + within.width) as f32 * width - pane.gutter.right;
+                let top = within.y as f32 * height + pane.gutter.top;
+                let bottom = (within.y + within.height) as f32 * height - pane.gutter.bottom;
+                if x < left || x >= right || y < top || y >= bottom {
+                    return None;
+                }
+                let header = top + frame;
+                let on_header = y >= header && y < header + pane.header.height(strip_height);
+                let part = match pane.header {
+                    PaneHeader::Heading if on_header => SheetPart::Heading,
+                    PaneHeader::Strip if on_header => SheetPart::Strip,
+                    _ => SheetPart::Content,
+                };
+                Some((pane, part))
+            })
     }
 }
 
@@ -629,6 +678,54 @@ mod tests {
         assert_eq!(PaneHeader::Strip.height(38.), 38.);
         assert_eq!(PaneHeader::Heading.height(38.), HEADING_HEIGHT);
         assert_eq!(PaneHeader::None.height(38.), 0.);
+    }
+
+    #[test]
+    fn a_point_of_the_canvas_is_on_a_part_of_a_sheet_or_in_a_gap() {
+        let mut state = independent();
+        state.open(ssh("a"), "a");
+        let right = state.split("pane-test", PaneDirection::Right).unwrap();
+        state.open(ssh("b"), "b");
+        let plan = plan_canvas(&state, None, false);
+        let at = |x: f32, y: f32| {
+            plan.sheet_at(x, y, (1000., 600.), 38., 1.)
+                .map(|(pane, part)| (pane.pane.id.as_str(), part))
+        };
+        // The hairline, the row of tabs under it, and what the pane shows.
+        assert_eq!(at(10., 0.5), Some(("pane-test", SheetPart::Content)));
+        assert_eq!(at(10., 1.), Some(("pane-test", SheetPart::Strip)));
+        assert_eq!(at(10., 38.5), Some(("pane-test", SheetPart::Strip)));
+        assert_eq!(at(10., 39.), Some(("pane-test", SheetPart::Content)));
+        // Each sheet leaves half the gap toward the other.
+        assert_eq!(at(496.5, 300.), Some(("pane-test", SheetPart::Content)));
+        assert_eq!(at(497., 300.), None);
+        assert_eq!(at(502.5, 300.), None);
+        assert_eq!(at(503., 20.), Some((right.as_str(), SheetPart::Strip)));
+        assert_eq!(at(1000., 300.), None);
+
+        // With the one shared strip the panes of a split are headed.
+        let mut state = grouped();
+        let a = state.open(ssh("a"), "a");
+        let b = state.open(ssh("b"), "b");
+        state.show_beside(&b, PaneDirection::Right, Some(&a), None);
+        let plan = plan_canvas(&state, None, false);
+        let part = |x: f32, y: f32| {
+            plan.sheet_at(x, y, (1000., 600.), 38., 1.)
+                .map(|(pane, part)| (pane.pane.active_tab_id.clone(), part))
+        };
+        assert_eq!(part(10., 5.), Some((Some(a.clone()), SheetPart::Heading)));
+        assert_eq!(
+            part(10., 1. + HEADING_HEIGHT),
+            Some((Some(a), SheetPart::Content))
+        );
+        assert_eq!(part(900., 30.), Some((Some(b.clone()), SheetPart::Heading)));
+        // Without chrome there is nothing on top of a sheet.
+        let bare = plan_canvas(&state, None, true);
+        assert_eq!(
+            bare.sheet_at(900., 5., (1000., 600.), 38., 0.)
+                .map(|(_, part)| part),
+            Some(SheetPart::Content)
+        );
     }
 
     #[test]
