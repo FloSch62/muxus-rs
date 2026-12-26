@@ -86,6 +86,24 @@ pub enum RexLayout {
     },
 }
 
+impl RexLayout {
+    /// The terminals of a layout in reading order (`rexLayoutTerminals`).
+    pub fn terminals(&self) -> Vec<&str> {
+        fn visit<'a>(node: &'a RexLayout, ids: &mut Vec<&'a str>) {
+            match node {
+                RexLayout::Terminal { terminal } => ids.push(terminal),
+                RexLayout::Split { first, second, .. } => {
+                    visit(first, ids);
+                    visit(second, ids);
+                }
+            }
+        }
+        let mut ids = Vec::new();
+        visit(self, &mut ids);
+        ids
+    }
+}
+
 #[skip_serializing_none]
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct RexWindow {
@@ -114,9 +132,30 @@ pub struct RexSession {
     pub windows: Vec<RexWindow>,
 }
 
+impl RexSession {
+    /// The server that keeps a session: Rex unless it says otherwise (`sessionServer`).
+    pub fn server(&self) -> SessionServer {
+        self.server.unwrap_or(SessionServer::Rex)
+    }
+
+    /// Every terminal of the session, window by window (`rexTerminals`).
+    pub fn terminals(&self) -> impl Iterator<Item = &RexTerminalInfo> {
+        self.windows
+            .iter()
+            .flat_map(|window| window.terminals.iter())
+    }
+
+    /// The window that holds a terminal (`rexWindowOf`).
+    pub fn window_of(&self, terminal: &str) -> Option<&RexWindow> {
+        self.windows
+            .iter()
+            .find(|window| window.terminals.iter().any(|held| held.id == terminal))
+    }
+}
+
 /// The server that keeps a session: Rex unless it says otherwise.
 pub fn session_server(session: &RexSession) -> SessionServer {
-    session.server.unwrap_or(SessionServer::Rex)
+    session.server()
 }
 
 /// A Rex server: the sessions it keeps running, each with windows of terminals
@@ -305,6 +344,24 @@ pub struct KeptActionResponse {
     pub output: String,
     /// The terminal the action made, ready to open.
     pub made: Option<KeptMade>,
+}
+
+impl KeptActionResponse {
+    pub fn done(made: Option<KeptMade>) -> Self {
+        Self {
+            ok: true,
+            output: String::new(),
+            made,
+        }
+    }
+
+    pub fn failed(output: impl Into<String>) -> Self {
+        Self {
+            ok: false,
+            output: output.into(),
+            made: None,
+        }
+    }
 }
 
 #[cfg(test)]
