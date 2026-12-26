@@ -324,7 +324,7 @@ impl Database {
             }
         }
         source_on(&conn, &id)?
-            .ok_or_else(|| DbError::NotFound("shared sessions link not found".into()))
+            .ok_or_else(|| DbError::NotFound("shared hosts link not found".into()))
     }
 
     /// A link's folder follows when it, or a folder around it, is renamed or moved in the
@@ -403,7 +403,7 @@ impl Database {
             "UPDATE shared_session_sources SET last_error = ? WHERE id = ?",
             params![
                 if said.is_empty() {
-                    "The shared sessions could not be read."
+                    "The shared hosts could not be read."
                 } else {
                     said
                 },
@@ -434,7 +434,7 @@ impl Database {
             for host in hosts {
                 if !seen.insert(host.id.as_str()) {
                     return Err(DbError::Invalid(format!(
-                        "The shared sessions list “{}” twice.",
+                        "The shared list names “{}” twice.",
                         host.name
                     )));
                 }
@@ -451,7 +451,7 @@ impl Database {
                     && other != source_id
                 {
                     return Err(DbError::Invalid(format!(
-                        "“{}” already belongs to another shared sessions link.",
+                        "“{}” already belongs to another shared hosts link.",
                         host.name
                     )));
                 }

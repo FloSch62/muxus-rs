@@ -1429,12 +1429,19 @@ impl Database {
     /// host's own, or else the nearest folder's that sets one. An empty
     /// sequence on the host or on a folder means "none" and ends the search,
     /// so a folder's sequence can be switched off for one host or subfolder.
+    ///
+    /// A folder's sequence may type vault secrets; a shared list changes without
+    /// the user looking, so its hosts do not inherit one.
     pub fn resolve_login_sequence(&self, host: HostRef<'_>) -> DbResult<Option<LoginSequence>> {
+        let listed = match host {
+            HostRef::ProfileId(id) => self.shared_source_for_saved_host(id)?.is_some(),
+            HostRef::Alias(_) => false,
+        };
         let Some(entry) = self.host_login_sequence(host)? else {
             return Ok(None);
         };
         let mut sequence = entry.login_sequence;
-        if sequence.is_none() {
+        if sequence.is_none() && !listed {
             for path in
                 muxus_core::folder_paths::folder_chain(entry.group.as_deref().unwrap_or_default())
             {

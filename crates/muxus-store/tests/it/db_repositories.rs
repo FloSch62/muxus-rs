@@ -3641,7 +3641,7 @@ mod shared_sessions {
             .unwrap();
         assert_eq!(
             blank.last_error.as_deref(),
-            Some("The shared sessions could not be read.")
+            Some("The shared hosts could not be read.")
         );
         assert!(matches!(
             db.save_shared_session_source(&link(None, " ", "https://x.example", "Lab", 60), now),

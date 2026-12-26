@@ -63,6 +63,10 @@ impl FolderAuthSource for StoreFolderAuth {
     fn group_for_saved_host(&self, id: &str) -> Option<String> {
         self.0.group_for_saved_host(id).ok().flatten()
     }
+
+    fn shared_source_for_saved_host(&self, id: &str) -> Option<String> {
+        self.0.shared_source_for_saved_host(id).ok().flatten()
+    }
 }
 
 // --- external password managers --------------------------------------------------------------
@@ -421,6 +425,10 @@ impl LoginSequenceSource for StoreLoginSequences {
             .ok()
             .flatten()
             .and_then(|row| row.login_sequence)
+    }
+
+    fn shared_source_for_saved_host(&self, id: &str) -> Option<String> {
+        self.0.shared_source_for_saved_host(id).ok().flatten()
     }
 }
 
