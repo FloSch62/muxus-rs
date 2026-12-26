@@ -7,8 +7,8 @@ tree, tabs and pane layout, keymap) and the `muxus` binary holds the GPUI
 views of the window chrome.
 
 ```bash
-CARGO_TARGET_DIR=target cargo test -p muxus-app -p muxus-ui
-CARGO_TARGET_DIR=target cargo run -p muxus-app                   # the window
+cargo test -p muxus-app -p muxus-ui --lib --tests
+cargo run -p muxus-app                   # the window
 hack/shot.sh --env MUXUS_WINDOW=fullscreen --env MUXUS_SCENE=emptytab out.png -- target/debug/muxus
 ```
 

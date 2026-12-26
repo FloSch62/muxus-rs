@@ -9,7 +9,7 @@ folder choice of `electron/src/{main,development-database}.ts`, and the backend-
 Run the tests with:
 
 ```bash
-CARGO_TARGET_DIR=target-session cargo test -p muxus-session
+cargo test -p muxus-session
 ```
 
 Every backend test runs against a sandbox (`BackendOptions::sandbox`): its own data folder and

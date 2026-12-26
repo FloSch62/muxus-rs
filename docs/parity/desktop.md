@@ -6,8 +6,8 @@ updater (and its Microsoft Store variant), the shell's log file, and the Linux p
 Windows, tabs, detaching and window placement belong to the app integration.
 
 ```bash
-CARGO_TARGET_DIR=target-ui-a cargo test -p muxus-session --lib -- updater links    # 68 tests
-CARGO_TARGET_DIR=target-ui-a cargo test -p muxus-app --lib features::desktop        # 34 tests
+cargo test -p muxus-session --lib -- updater links    # 68 tests
+cargo test -p muxus-app --lib features::desktop        # 34 tests
 cargo test -p muxus-os                                                             # 17 tests
 hack/cross-check.sh       # clippy for x86_64-pc-windows-gnu and x86_64-apple-darwin
 CARGO_TARGET_DIR=target-release cargo build --release -p muxus-app
