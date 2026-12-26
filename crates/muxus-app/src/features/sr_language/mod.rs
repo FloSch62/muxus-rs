@@ -4,6 +4,7 @@
 //! srpls language server the backend runs.
 
 pub mod connection;
+pub mod downloads;
 pub mod goto_path;
 pub mod grammar;
 pub mod providers;
