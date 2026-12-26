@@ -32,10 +32,10 @@ use muxus_app::state::session_actions::{
 };
 use muxus_app::state::tabs::{TabStatus, TerminalTab};
 use muxus_core::api::HostOrderRequest;
-use muxus_ui::gpui_kit::{AppContext, Context, Window};
+use muxus_ui::gpui_kit::{Context, Window};
 use muxus_ui::theme::Status;
 
-use crate::ui::confirm::{ConfirmAction, ConfirmDialog, ConfirmEvent, ConfirmRequest};
+use crate::ui::confirm::{ConfirmAction, ConfirmRequest};
 use crate::ui::shell::AppShell;
 use crate::ui::sidebar::SidebarAction;
 use crate::ui::sidebar_menus::KeptAsk;
@@ -561,35 +561,20 @@ impl AppShell {
             self.open_hosts_now(&hosts, window, cx);
             return;
         };
-        // The window's own confirmations (`ConfirmAction`) have no answer for this question,
-        // so its dialog is mounted like a feature's and answers here; nothing reads the
-        // `action` it is given.
-        let dialog = cx.new(|cx| {
-            ConfirmDialog::new(
-                ConfirmRequest {
-                    title: question.title,
-                    description: Some(question.description),
-                    confirm_label: question.confirm_label,
-                    destructive: question.destructive,
-                    checkbox: None,
-                    action: ConfirmAction::CloseTabs(Vec::new()),
-                },
-                window,
-                cx,
-            )
-        });
-        self.mount_overlay(
-            "open-hosts",
-            dialog,
-            window,
-            cx,
-            move |this, _, event: &ConfirmEvent, window, cx| {
-                this.close_overlay("open-hosts", window, cx);
-                if matches!(event, ConfirmEvent::Confirmed { .. }) {
-                    this.open_hosts_now(&hosts, window, cx);
-                }
-            },
-        );
+        let keys = hosts.iter().map(ManagedHost::key).collect();
+        self.ask(&question, ConfirmAction::OpenHosts(keys), window, cx);
+    }
+
+    /// The yes to "Open n hosts?": the hosts are looked up again, so one deleted while the
+    /// question stood is left out.
+    pub(crate) fn open_hosts_confirmed(
+        &mut self,
+        keys: &[String],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let hosts = self.hosts_by_keys(keys);
+        self.open_hosts_now(&hosts, window, cx);
     }
 
     /// `openManagedHosts`, once it was confirmed. A host with a tab keeps to it, and one

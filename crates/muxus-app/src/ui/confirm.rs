@@ -32,6 +32,8 @@ pub enum ConfirmAction {
     ForceReconnect(String),
     /// Delete these hosts (by key).
     DeleteHosts(Vec<String>),
+    /// Open these hosts (by key), each in a tab of its own: so many were asked about.
+    OpenHosts(Vec<String>),
     DeleteFolder {
         key: String,
         path: String,

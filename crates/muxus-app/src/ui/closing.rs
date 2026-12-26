@@ -377,6 +377,7 @@ impl AppShell {
                 ConfirmAction::CloseTabs(ids) => self.close_tabs_now(&ids, cx),
                 ConfirmAction::ClosePane(pane) => self.close_pane_now(&pane, cx),
                 ConfirmAction::DeleteHosts(keys) => self.delete_hosts_now(&keys, cx),
+                ConfirmAction::OpenHosts(keys) => self.open_hosts_confirmed(&keys, window, cx),
                 ConfirmAction::ForceReconnect(id) => {
                     self.force_reconnect_after_question(id, window, cx)
                 }
