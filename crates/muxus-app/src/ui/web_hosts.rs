@@ -161,7 +161,12 @@ impl AppShell {
                             Some(proxy) if forward_running(&backend, &proxy.forward_id).await => {
                                 Ok(proxy)
                             }
-                            _ => start_proxy(&backend, &gateway, ask).await,
+                            _ => {
+                                let mut ask = ask;
+                                start_proxy(&backend, &gateway, None, &mut |_| {}, None, &mut ask)
+                                    .await
+                                    .map_err(|error| error.message().to_owned())
+                            }
                         };
                         proxy.map(|proxy| {
                             let notice = browser_proxy_notice(
@@ -239,8 +244,13 @@ where
     if windows.focus(&host.id) {
         return Ok(());
     }
+    let mut ask = ask;
     let proxy = match gateway {
-        Some(gateway) => Some(start_proxy(backend, gateway, ask).await?),
+        Some(gateway) => Some(
+            start_proxy(backend, gateway, None, &mut |_| {}, None, &mut ask)
+                .await
+                .map_err(|error| error.message().to_owned())?,
+        ),
         None => None,
     };
     let Some(request) = window_request(host, proxy.as_ref()) else {
