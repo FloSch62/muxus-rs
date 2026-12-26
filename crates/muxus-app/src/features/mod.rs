@@ -14,6 +14,7 @@ pub mod management;
 pub mod notices;
 pub mod password_managers;
 pub mod remote_desktop;
+pub mod rex;
 pub mod scripts;
 pub mod settings;
 pub mod sftp;
