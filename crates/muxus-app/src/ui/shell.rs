@@ -11,13 +11,12 @@ use muxus_app::hosts::ManagedHost;
 use muxus_app::model::Catalog;
 use muxus_app::sidebar::folder_prefs::FolderPrefs;
 use muxus_app::sidebar::live_counts::{LiveStatus, live_host_counts};
-use muxus_app::sidebar_width::clamp_sidebar_width;
 use muxus_app::state::session_actions::{LaunchGuard, connect_target};
+use muxus_app::state::sidebar_rail::canvas_gaps;
 use muxus_app::state::tabs::{TabStatus, TabsState};
 use muxus_ui::gpui_kit::{
-    AnyWindowHandle, AppContext, Context, Entity, InteractiveElement, IntoElement, MouseButton,
-    MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render, Styled, Subscription,
-    Window, WindowAppearance, div,
+    AnyWindowHandle, AppContext, Context, Entity, InteractiveElement, IntoElement, ParentElement,
+    Pixels, Point, Render, Styled, Subscription, Window, WindowAppearance, div, px,
 };
 use muxus_ui::theme::{ActiveTheme, Mode, Status, Theme};
 
@@ -31,7 +30,8 @@ use crate::ui::terminal::TabTerminal;
 /// Menus owned by the window chrome (the sidebar owns its own).
 #[derive(Clone, Debug)]
 pub enum ShellMenu {
-    Appearance {
+    /// The menu of the workspace's name in the top bar (`WorkspaceMenu.tsx`).
+    Workspaces {
         position: Point<Pixels>,
     },
     TerminalActions {
@@ -63,21 +63,15 @@ pub enum ShellMenu {
         position: Point<Pixels>,
         selection: String,
     },
+    /// The appearance menu of the sidebar's rail, beside its item (`ui::rail`).
+    RailAppearance,
 }
 
 /// Painted bounds of the controls menus open from.
 #[derive(Default)]
 pub struct Anchors {
-    pub appearance: muxus_ui::widgets::AnchorBounds,
     pub terminal: muxus_ui::widgets::AnchorBounds,
     pub status_items: muxus_ui::widgets::AnchorBounds,
-}
-
-/// A sidebar resize in progress.
-#[derive(Clone, Copy, Debug)]
-pub struct SidebarDrag {
-    pub start_x: f32,
-    pub start_width: f32,
 }
 
 pub struct AppShell {
@@ -89,7 +83,6 @@ pub struct AppShell {
     pub menu: Option<ShellMenu>,
     pub focus_mode: bool,
     pub workspace_name: String,
-    pub sidebar_drag: Option<SidebarDrag>,
     /// Forwards the backend reports (the top bar badge). The backend is not
     /// wired yet; the demo scenes set the count the docs screenshots show.
     /// The top bar's forwarding badge and tooltip, live from the backend.
@@ -99,7 +92,8 @@ pub struct AppShell {
     pub toast_seq: u64,
     /// The tab-switch modifier (Alt) is held: tab numbers show in place of icons.
     pub alt_held: bool,
-    pub split_drag: Option<crate::ui::canvas::SplitDrag>,
+    /// The pane canvas: a divider being dragged, the surfaces of the panes, the tool panes.
+    pub canvas: crate::ui::canvas::CanvasState,
     pub geometry: std::rc::Rc<crate::ui::canvas::PaneGeometry>,
     /// The pane whose strip the pointer last focused, for strip focus styling.
     pub window_active: bool,
@@ -153,6 +147,10 @@ pub struct AppShell {
     /// What has the keyboard when no control does (a page's `body`): the
     /// window's shortcuts and its Tab order answer from there.
     pub body_focus: muxus_ui::gpui_kit::FocusHandle,
+    /// What the top bar keeps between frames (`ui::top_bar`).
+    pub bars: crate::ui::top_bar::BarsState,
+    /// The sidebar: what its panel shows, and its rail (`ui::rail`).
+    pub rail: crate::ui::rail::RailState,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -228,13 +226,12 @@ impl AppShell {
             menu: None,
             focus_mode: false,
             workspace_name: "Unsaved workspace".into(),
-            sidebar_drag: None,
             alt_held: false,
             toast: None,
             anchors: Anchors::default(),
             toast_seq: 0,
             forwards: Default::default(),
-            split_drag: None,
+            canvas: Default::default(),
             geometry: Default::default(),
             window_active: true,
             data,
@@ -263,8 +260,11 @@ impl AppShell {
             program_status: Default::default(),
             tab_motion: Default::default(),
             body_focus: cx.focus_handle(),
+            bars: Default::default(),
+            rail: Default::default(),
             _subscriptions: subscriptions,
         };
+        shell.sync_tab_grouping(cx);
         shell.apply_theme(window, cx);
         shell.load_catalog(cx);
         shell.sync_sidebar_shells(cx);
@@ -346,6 +346,7 @@ impl AppShell {
     /// Replace the preferences (another window or the settings changed them).
     pub fn apply_prefs(&mut self, prefs: Prefs, window: &mut Window, cx: &mut Context<Self>) {
         self.prefs = prefs;
+        self.sync_tab_grouping(cx);
         let folders = FolderPrefs {
             collapsed: self.prefs.sidebar_collapsed_folders.clone(),
             styles: self.prefs.sidebar_folder_styles.clone(),
@@ -411,17 +412,13 @@ impl AppShell {
 
     pub fn apply_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let mode = self.resolved_mode(window);
-        if cx.theme().mode != mode {
-            Theme::install(mode, cx);
+        // The theme the preferences remember for that mode (`themeForMode`).
+        let wanted = muxus_ui::theme::theme_for_mode(&self.theme_preferences(), mode);
+        if cx.theme().app.id != wanted.id {
+            Theme::install_theme(wanted, cx);
             // Terminals follow the light or dark scheme preference.
             self.refresh_terminal_settings(cx);
         }
-    }
-
-    pub fn set_theme_mode(&mut self, mode: ThemeMode, window: &mut Window, cx: &mut Context<Self>) {
-        self.prefs.theme_mode = mode;
-        self.apply_theme(window, cx);
-        self.prefs_changed(cx);
     }
 
     fn on_sidebar_event(
@@ -539,40 +536,10 @@ impl AppShell {
         }
     }
 
-    fn show_sidebar(&self) -> bool {
+    /// `showSidebar` of `AppShell.tsx`: the sidebar is on screen unless it was put away or
+    /// the window is in focus mode.
+    pub fn show_sidebar(&self) -> bool {
         !self.focus_mode && !self.prefs.sidebar_collapsed
-    }
-
-    fn on_drag_move(
-        &mut self,
-        event: &MouseMoveEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(drag) = self.sidebar_drag else {
-            return;
-        };
-        if !event.dragging() {
-            return;
-        }
-        let delta = muxus_ui::zoom::unzoom(event.position.x) - drag.start_x;
-        let direction = if self.prefs.sidebar_position == Side::Right {
-            -1.
-        } else {
-            1.
-        };
-        let container = muxus_ui::zoom::unzoom(window.viewport_size().width);
-        self.prefs.sidebar_width = clamp_sidebar_width(
-            (drag.start_width + delta * direction) as f64,
-            container as f64,
-        );
-        cx.notify();
-    }
-
-    fn on_drag_end(&mut self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
-        if self.sidebar_drag.take().is_some() {
-            self.prefs_changed(cx);
-        }
     }
 }
 
@@ -580,6 +547,7 @@ impl Render for AppShell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         muxus_ui::zoom::apply_to_window(window);
         self.sync_feature_state(cx);
+        self.sync_rail(window, cx);
         self.sync_terminals(window, cx);
         self.sync_session_views(window, cx);
         self.sync_sftp(window, cx);
@@ -589,36 +557,59 @@ impl Render for AppShell {
         let theme = *cx.theme();
         let p = theme.palette;
         let show_sidebar = self.show_sidebar();
-        let on_right = self.prefs.sidebar_position == Side::Right;
+        let on_right = self.sidebar_on_right();
         let command_bar_bottom = self.command_bar_at_bottom(cx);
 
-        let mut middle = div().flex().flex_1().min_h_0();
-        let sidebar = show_sidebar.then(|| self.render_sidebar(window, cx));
-        let mut canvas = div().flex_1().min_w_0().min_h_0().flex().child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .min_h_0()
-                .child(self.render_pane_canvas(window, cx)),
+        // The pane canvas keeps the gap of a sheet on every side but the sidebar's, which
+        // brings the gap on its own side; with the sidebar's panel closed the panes stand a
+        // pixel into the rail, where its card would (`AppShell.tsx`).
+        let gaps = canvas_gaps(
+            self.focus_mode,
+            show_sidebar,
+            on_right,
+            self.rail.sidebar.sidebar_panel_open,
         );
-        if self.features.forwarding_open
-            && let Some(panel) = self.features.forwarding.clone()
-        {
-            canvas = canvas.child(panel);
-        }
-        // The containers and VMs panel opens beside the sidebar it grows out of.
-        let environments = self.render_environments_panel(window, cx);
-        middle = if on_right {
-            middle
-                .child(canvas)
-                .children(environments)
-                .children(sidebar)
+        let (beside_left, beside_right) = if on_right {
+            (0., gaps.beside_rail)
         } else {
-            middle
-                .children(sidebar)
-                .children(environments)
-                .child(canvas)
+            (gaps.beside_rail, 0.)
         };
+        let canvas = div()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .flex()
+            .mt(px(gaps.top))
+            .mb(px(gaps.bottom))
+            .ml(px(gaps.left + beside_left))
+            .mr(px(gaps.right + beside_right))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .child(self.render_pane_canvas(window, cx)),
+            );
+        // The sidebar on its side of the panes. Its rail, and a panel that fills the window,
+        // are drawn over the row: a label carved out of the rail lies over panel and panes.
+        let mut middle = div().relative().flex().flex_1().min_h_0();
+        if show_sidebar {
+            let sidebar = self.render_sidebar(window, cx);
+            middle = if on_right {
+                middle
+                    .child(canvas)
+                    .children(sidebar.frame)
+                    .child(sidebar.spacer)
+            } else {
+                middle
+                    .child(sidebar.spacer)
+                    .children(sidebar.frame)
+                    .child(canvas)
+            };
+            middle = middle.children(sidebar.over);
+        } else {
+            middle = middle.child(canvas);
+        }
 
         // Nothing has the keyboard (the window just opened, or what had it went
         // away): the body takes it, so shortcuts and Tab still reach the window.
@@ -635,7 +626,8 @@ impl Render for AppShell {
             .flex()
             .flex_col()
             .size_full()
-            .bg(p.background_default)
+            // Everything is on the one canvas color; the sheets sit on it.
+            .bg(p.sidebar)
             .text_color(p.text.primary)
             .font_family(muxus_ui::theme::fonts::UI)
             // App shortcuts run before the terminal sees the key, so a bound
@@ -649,8 +641,6 @@ impl Render for AppShell {
                     }
                 },
             ))
-            .on_mouse_move(cx.listener(Self::on_drag_move))
-            .on_mouse_up(MouseButton::Left, cx.listener(Self::on_drag_end))
             .child(
                 div()
                     .id("shell-body-focus")

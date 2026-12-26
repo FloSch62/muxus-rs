@@ -17,16 +17,11 @@ use muxus_core::environments::{
     LibvirtUri, ProxmoxGuestType,
 };
 use muxus_session::environments::EnvironmentSource;
-use muxus_store::prefs::layout::{
-    DEFAULT_ENVIRONMENTS_PANEL_WIDTH, MIN_ENVIRONMENTS_PANEL_WIDTH, clamp_environments_panel_width,
-};
-use muxus_store::prefs::state::SidebarPosition;
 use muxus_ui::gpui_kit::base::input::{InputEvent, InputState};
 use muxus_ui::gpui_kit::{
-    AnyElement, App, AppContext, ClickEvent, ClipboardItem, Context, CursorStyle, ElementId,
-    Entity, EventEmitter, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render, SharedString,
-    StatefulInteractiveElement, Styled, Subscription, Task, Window, canvas, div, px,
+    AnyElement, App, AppContext, ClickEvent, ClipboardItem, Context, ElementId, Entity,
+    EventEmitter, InteractiveElement, IntoElement, ParentElement, Pixels, Point, Render,
+    SharedString, StatefulInteractiveElement, Styled, Subscription, Task, Window, div, px,
 };
 use muxus_ui::icon::{SMALL, icon};
 use muxus_ui::label::{label, paragraph};
@@ -59,15 +54,14 @@ use crate::features::settings::SettingsPrefs;
 use crate::features::sftp::dialogs::{ConfirmOptions, DialogQueue, PromptOptions};
 use crate::state::tabs::SessionSetEntry;
 
-/// Room the panel leaves for the host sidebar beside it and a usable workspace when widened.
-const WIDENED_RESERVE: f32 = 560.;
-
 /// What the panel asks its window to do.
 pub enum EnvironmentsPanelEvent {
     /// Open a session in the window's focused pane.
     Open(Box<SessionSetEntry>),
     /// Open the host editor with a new host filled in, to name and file before saving.
     EditHost(Box<HostDraft>),
+    /// Fill the window beside the sidebar's rail, or go back to the sidebar's width.
+    FillWindow(bool),
 }
 
 /// A guest whose addresses the hypervisor knows.
@@ -211,12 +205,6 @@ impl Default for ContextPods {
     }
 }
 
-struct WidthDrag {
-    start_x: f32,
-    start_width: f32,
-    width: f32,
-}
-
 pub struct EnvironmentsPanel {
     pub(super) hub: Entity<EnvironmentsHub>,
     filter_input: Entity<InputState>,
@@ -230,7 +218,6 @@ pub struct EnvironmentsPanel {
     topology: Option<(Entity<TopologyDialog>, Subscription)>,
     /// Remembered per host: the user each SSH to a guest last logged in as.
     last_users: HashMap<String, String>,
-    drag: Option<WidthDrag>,
     now: u64,
     _subscriptions: Vec<Subscription>,
     _clock: Task<()>,
@@ -286,7 +273,6 @@ impl EnvironmentsPanel {
             dialogs: DialogQueue::new(),
             topology: None,
             last_users: HashMap::new(),
-            drag: None,
             now: now_ms(),
             _subscriptions: subscriptions,
             _clock: clock,
@@ -882,143 +868,18 @@ impl EnvironmentsPanel {
         }
     }
 
+    /// Whether the window's sidebar lets the panel fill the window: what its fill button
+    /// shows and offers.
+    pub fn set_fills_window(&mut self, fills: bool, cx: &mut Context<Self>) {
+        if self.widened != fills {
+            self.widened = fills;
+            cx.notify();
+        }
+    }
+
     fn close(&mut self, cx: &mut Context<Self>) {
         self.hub
             .update(cx, |hub, cx| hub.set_panel(PanelScope::Closed, cx));
-    }
-
-    fn panel_width(&self, window: &Window, cx: &App) -> f32 {
-        let container = muxus_ui::zoom::unzoom(window.viewport_size().width);
-        if self.widened {
-            // Expanded, it takes what the sidebar and a usable workspace leave.
-            return (container - WIDENED_RESERVE)
-                .min(container * 0.75)
-                .max(MIN_ENVIRONMENTS_PANEL_WIDTH as f32);
-        }
-        if let Some(drag) = &self.drag {
-            return drag.width;
-        }
-        let stored = SettingsPrefs::global(cx)
-            .map(|prefs| prefs.read(cx).prefs().environments_panel_width)
-            .unwrap_or(DEFAULT_ENVIRONMENTS_PANEL_WIDTH);
-        clamp_environments_panel_width(stored, container as f64) as f32
-    }
-
-    fn sidebar_on_right(cx: &App) -> bool {
-        SettingsPrefs::global(cx)
-            .is_some_and(|prefs| prefs.read(cx).prefs().sidebar_position == SidebarPosition::Right)
-    }
-
-    /// The edge grip: the panel sits between the sidebar and the panes and grows toward the
-    /// panes (`PanelResizeHandle`).
-    fn render_grip(
-        &self,
-        width: f32,
-        on_right: bool,
-        theme: &Theme,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let group: SharedString = "environments-resize".into();
-        let dragging = self.drag.is_some();
-        let line = div()
-            .absolute()
-            .top_0()
-            .bottom_0()
-            .left(px(2.5))
-            .w(px(3.))
-            .bg(theme.palette.primary.main);
-        let grip = div()
-            .id("environments-resize")
-            .group(group.clone())
-            .absolute()
-            .top_0()
-            .bottom_0()
-            .w(px(8.))
-            .cursor(CursorStyle::ResizeLeftRight)
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                    cx.stop_propagation();
-                    if event.click_count == 2 {
-                        let default = DEFAULT_ENVIRONMENTS_PANEL_WIDTH;
-                        if let Some(prefs) = SettingsPrefs::global(cx) {
-                            prefs.update(cx, |prefs, cx| {
-                                prefs.update(cx, |state| state.environments_panel_width = default)
-                            });
-                        }
-                    } else {
-                        this.drag = Some(WidthDrag {
-                            start_x: muxus_ui::zoom::unzoom(event.position.x),
-                            start_width: width,
-                            width,
-                        });
-                    }
-                    cx.notify();
-                }),
-            )
-            .child(if dragging {
-                line
-            } else {
-                line.invisible().group_hover(group, |s| s.visible())
-            });
-        if on_right {
-            grip.left(px(-4.)).into_any_element()
-        } else {
-            grip.right(px(-4.)).into_any_element()
-        }
-    }
-
-    /// While resizing, follow the pointer anywhere in the window.
-    fn render_drag_tracker(&self, on_right: bool, cx: &mut Context<Self>) -> Option<AnyElement> {
-        self.drag.as_ref()?;
-        let entity = cx.entity().downgrade();
-        Some(
-            canvas(
-                |_, _, _| (),
-                move |_, _, window, _| {
-                    let moving = entity.clone();
-                    window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
-                        if !phase.bubble() {
-                            return;
-                        }
-                        let _ = moving.update(cx, |this, cx| {
-                            let container = muxus_ui::zoom::unzoom(window.viewport_size().width);
-                            if let Some(drag) = &mut this.drag {
-                                let delta = muxus_ui::zoom::unzoom(event.position.x) - drag.start_x;
-                                let direction = if on_right { -1. } else { 1. };
-                                drag.width = clamp_environments_panel_width(
-                                    (drag.start_width + delta * direction) as f64,
-                                    container as f64,
-                                ) as f32;
-                                cx.notify();
-                            }
-                        });
-                    });
-                    let ending = entity.clone();
-                    window.on_mouse_event(move |_: &MouseUpEvent, phase, _, cx| {
-                        if !phase.bubble() {
-                            return;
-                        }
-                        let _ = ending.update(cx, |this, cx| {
-                            if let Some(drag) = this.drag.take() {
-                                let width = f64::from(drag.width);
-                                if let Some(prefs) = SettingsPrefs::global(cx) {
-                                    prefs.update(cx, |prefs, cx| {
-                                        prefs.update(cx, |state| {
-                                            state.environments_panel_width = width
-                                        })
-                                    });
-                                }
-                                cx.notify();
-                            }
-                        });
-                    });
-                },
-            )
-            .absolute()
-            .size_0()
-            .into_any_element(),
-        )
     }
 
     fn render_menu(&self, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -1136,15 +997,14 @@ impl EnvironmentsPanel {
                         "OpenInFull"
                     },
                 )
-                .tooltip(if self.widened {
-                    "Back to the set width"
-                } else {
-                    "Widen to see more"
-                })
+                // `PanelFillButton`: the window's sidebar gives the panel the whole window
+                // beside its rail, and takes it back.
+                .tooltip(muxus_ui::widgets::panel_header::panel_fill_label(
+                    self.widened,
+                ))
                 .on_click(move |_, _, cx| {
                     let _ = widen.update(cx, |this, cx| {
-                        this.widened = !this.widened;
-                        cx.notify();
+                        cx.emit(EnvironmentsPanelEvent::FillWindow(!this.widened));
                     });
                 }),
             )
@@ -1438,8 +1298,6 @@ impl Render for EnvironmentsPanel {
                 })
                 .collect(),
         };
-        let on_right = Self::sidebar_on_right(cx);
-        let width = self.panel_width(window, cx);
         let header = self.render_header(scoped_entry.as_ref(), &hosts, &theme, cx);
         let filter = self.render_filter(&theme, cx);
         let mut tree = div()
@@ -1470,27 +1328,20 @@ impl Render for EnvironmentsPanel {
         let dialogs = self
             .dialogs
             .render(|this: &mut Self| &mut this.dialogs, window, cx);
-        let grip = (!self.widened).then(|| self.render_grip(width, on_right, &theme, cx));
-        let tracker = self.render_drag_tracker(on_right, cx);
+        // The panel fills the card of the sidebar's panel: its frame, its width and the grip
+        // that resizes it are the sidebar's (`layout/Sidebar.tsx`).
         div()
             .id("environments-panel")
             .relative()
-            .w(px(width))
-            .min_w(px(MIN_ENVIRONMENTS_PANEL_WIDTH as f32))
-            .flex_none()
-            .h_full()
+            .size_full()
+            .min_w_0()
             .flex()
             .flex_col()
             .bg(p.sidebar)
-            .border_l_1()
-            .border_r_1()
-            .border_color(p.divider)
             .font_family(fonts::UI)
             .child(header)
             .child(filter)
             .child(tree)
-            .children(grip)
-            .children(tracker)
             .children(menu)
             .children(
                 self.topology

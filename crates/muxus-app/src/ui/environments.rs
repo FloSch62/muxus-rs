@@ -1,5 +1,5 @@
 //! The window's containers and VMs (`AppShell.tsx`'s `useEnvironmentDiscovery` and
-//! `EnvironmentsPanel` placement, the top bar control of `TopBar.tsx`): the hub that reads
+//! `EnvironmentsPanel` placement): the hub that reads
 //! hosts as this window's tabs connect, the panel between the sidebar and the panes, and what
 //! they ask of the window (sessions, the host editor, sign-in questions).
 //!
@@ -9,9 +9,7 @@
 use std::collections::HashMap;
 use std::time::Instant;
 
-use muxus_app::features::environments::hub::{
-    EnvironmentsHub, EnvironmentsHubEvent, HubInput, PanelScope,
-};
+use muxus_app::features::environments::hub::{EnvironmentsHub, EnvironmentsHubEvent, HubInput};
 use muxus_app::features::environments::launcher::{EnvironmentLaunch, EnvironmentLaunchItem};
 use muxus_app::features::environments::model::{
     EnvironmentCount, LiveTab, environment_host_for_managed,
@@ -26,7 +24,6 @@ use muxus_ui::gpui_kit::{
     AnyElement, App, AppContext, Context, Entity, EntityId, Global, IntoElement, Subscription,
     Window,
 };
-use muxus_ui::widgets::{ButtonColor, IconButton};
 
 use crate::ui::shell::AppShell;
 
@@ -198,21 +195,6 @@ impl AppShell {
             .update(cx, |sidebar, cx| sidebar.set_environment_marks(marks, cx));
     }
 
-    /// Open the panel on everything, or close it (the top bar control and the launcher action).
-    pub fn toggle_environments_panel(&mut self, cx: &mut Context<Self>) {
-        let Some(hub) = self.environments_hub(cx) else {
-            return;
-        };
-        hub.update(cx, |hub, cx| {
-            let scope = if hub.panel().is_open() {
-                PanelScope::Closed
-            } else {
-                PanelScope::All
-            };
-            hub.set_panel(scope, cx);
-        });
-    }
-
     /// A sidebar row's request.
     pub fn on_environments_request(
         &mut self,
@@ -267,6 +249,9 @@ impl AppShell {
                 panel
             }
         };
+        // Its fill button shows whether the sidebar lets it fill the window.
+        let fills = self.sidebar_full();
+        panel.update(cx, |panel, cx| panel.set_fills_window(fills, cx));
         Some(panel.into_any_element())
     }
 
@@ -280,6 +265,7 @@ impl AppShell {
             EnvironmentsPanelEvent::Open(entry) => {
                 self.open_environment_session((**entry).clone(), cx)
             }
+            EnvironmentsPanelEvent::FillWindow(fill) => self.set_sidebar_full(*fill, cx),
             EnvironmentsPanelEvent::EditHost(draft) => self.open_host_editor(
                 HostEditorTarget::New(NewHost {
                     draft: Some(draft.clone()),
@@ -339,22 +325,5 @@ impl AppShell {
         };
         let entries = hub.read(cx).ready_entries();
         muxus_app::features::environments::launcher::environment_launch_items(&entries)
-    }
-
-    /// The top bar's containers and VMs control.
-    pub fn environments_control(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let hub = self.environments_hub(cx)?;
-        let open = hub.read(cx).panel().is_open();
-        Some(
-            IconButton::new("environments", "ViewInArOutlined")
-                .tooltip("Containers & VMs")
-                .color(if open {
-                    ButtonColor::Primary
-                } else {
-                    ButtonColor::Default
-                })
-                .on_click(cx.listener(|this, _, _, cx| this.toggle_environments_panel(cx)))
-                .into_any_element(),
-        )
     }
 }

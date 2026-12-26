@@ -631,8 +631,21 @@ impl AppShell {
         view.read(cx).cursor_anchor()
     }
 
-    /// The forwarding panel beside the canvas.
+    /// The sidebar's Port forwarding view: bring it to the front, or put it away, which
+    /// brings the hosts back (`setForwardingOpen` of `state/ui.ts`).
     pub fn set_forwarding_open(&mut self, open: bool, cx: &mut Context<Self>) {
+        let shows = self.rail.sidebar.set_forwarding_open(open);
+        self.sidebar_asked(shows, cx);
+    }
+
+    /// The forwarding panel is made when its view first comes to the front; whether it is
+    /// in front is the sidebar's to say (`forwardingOpen`).
+    pub fn sync_forwarding_panel(&mut self, cx: &mut Context<Self>) {
+        let open = self.rail.sidebar.forwarding_open;
+        // `useDialPrompts`: the questions the panel started leave the window with it.
+        if self.features.forwarding_open && !open {
+            self.close_prompts_under("tunnel-prompt:", cx);
+        }
         self.features.forwarding_open = open;
         if open && self.features.forwarding.is_none() {
             let Some(backend) = self.data.backend() else {
@@ -668,7 +681,6 @@ impl AppShell {
             self.features._subscriptions.push(subscription);
             self.features.forwarding = Some(panel);
         }
-        cx.notify();
     }
 
     /// Forwards changed elsewhere (a tunnel started from the launcher).
@@ -737,6 +749,7 @@ impl AppShell {
         if let Some(notice) = &self.features.update_notice {
             layers.push(notice.clone().into_any_element());
         }
+        layers.extend(self.background_transfer_progress());
         layers
     }
 }

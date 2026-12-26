@@ -27,7 +27,7 @@ use muxus_ui::gpui_kit::{
 };
 use muxus_ui::icon::{SMALL, icon};
 use muxus_ui::label::{Label, label, paragraph};
-use muxus_ui::theme::{ActiveTheme, Status, Theme, fonts, layout, sizes, weight};
+use muxus_ui::theme::{ActiveTheme, Status, Theme, fonts, sizes, weight};
 use muxus_ui::widgets::dialog::{
     DialogWidth, dialog_actions, dialog_content, dialog_paper, dialog_title,
 };
@@ -1380,16 +1380,15 @@ impl Render for ForwardingPanel {
         let dialogs = self
             .dialogs
             .render(|this: &mut Self| &mut this.dialogs, window, cx);
+        // The panel fills the card of the sidebar's panel: its frame and its width are the
+        // sidebar's (`layout/Sidebar.tsx`).
         div()
             .id("forwarding-panel")
-            .w(px(layout::FORWARDING_PANEL_WIDTH))
-            .flex_none()
-            .h_full()
+            .size_full()
+            .min_w_0()
             .flex()
             .flex_col()
             .bg(p.sidebar)
-            .border_l_1()
-            .border_color(p.divider)
             .font_family(fonts::UI)
             .child(header)
             .child(body)
