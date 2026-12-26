@@ -24,16 +24,11 @@ pub struct FontMetrics {
 }
 
 /// The font height xterm measures (`fontBoundingBoxAscent + fontBoundingBoxDescent` of a canvas
-/// `measureText`) as Chromium reports it on Linux: the ascent rounded, and the descent rounded up
-/// when rounding would cut glyphs off at the bottom. JetBrains Mono at 14 px: 14 + 5 = 19.
+/// `measureText`) as Chromium reports it: the ascent and the descent, each rounded to whole
+/// pixels. JetBrains Mono at 14 px: 14 + 4 = 18, which the rows of the 0.18 documentation
+/// pictures have (39 device pixels at twice the scale with a line height of 1.1).
 pub fn chromium_font_height(ascent: f32, descent: f32) -> f32 {
-    let ascent = ascent.abs().round();
-    let exact = descent.abs();
-    let mut rounded = exact.round();
-    if rounded < exact {
-        rounded += 1.0;
-    }
-    ascent + rounded
+    ascent.abs().round() + descent.abs().round()
 }
 
 /// The size of one cell, as xterm's DOM renderer computes it.
@@ -45,9 +40,11 @@ pub struct CellMetrics {
     pub height: f32,
 }
 
-/// Cell metrics for a font at a device pixel ratio, xterm's `DomRenderer._updateDimensions`:
-/// the character height is rounded up to whole device pixels and the line height multiplies it,
-/// rounded down; the width keeps the fractional advance (plus integer letter spacing).
+/// Cell metrics for a font at a device pixel ratio, xterm's `DomRenderer._updateDimensions`
+/// with Muxus' patch to it: the character height is rounded up to whole device pixels and the
+/// line height multiplies it, rounded down; the width is rounded down to whole device pixels,
+/// as the WebGL renderer has it (plus integer letter spacing), so 14 px JetBrains Mono has
+/// cells 8 px wide, not 8.4.
 pub fn cell_metrics(
     font: FontMetrics,
     line_height: f32,
@@ -59,7 +56,7 @@ pub fn cell_metrics(
     } else {
         1.0
     };
-    let device_char_width = font.char_width * dpr;
+    let device_char_width = (font.char_width * dpr).floor();
     let device_char_height = (font.char_height * dpr).ceil();
     let device_cell_width = device_char_width + letter_spacing.round();
     let device_cell_height = (device_char_height * line_height).floor();
@@ -120,27 +117,50 @@ mod tests {
             char_height: 18.48,
         };
         let cell = cell_metrics(font, 1.0, 0.0, 2.0);
-        assert!((cell.width - 8.4).abs() < 1e-4);
+        assert!((cell.width - 8.0).abs() < 1e-4);
         assert!((cell.height - 18.5).abs() < 1e-4);
         let cell = cell_metrics(font, 1.1, 0.0, 1.0);
         assert!((cell.height - 20.0).abs() < 1e-4);
     }
 
     #[test]
+    fn the_cell_is_a_whole_number_of_device_pixels_wide() {
+        let font = FontMetrics {
+            char_width: 8.4,
+            char_height: 18.0,
+        };
+        for (scale, width) in [(1.0, 8.0), (1.25, 8.0), (1.5, 8.0), (1.75, 8.0), (2.0, 8.0)] {
+            let cell = cell_metrics(font, 1.0, 0.0, scale);
+            assert!((cell.width - width).abs() < 1e-4, "{scale}: {}", cell.width);
+        }
+        // A pane 873 pixels wide held 104 columns of the measured width and holds 109 now, as
+        // with the WebGL renderer.
+        let cell = cell_metrics(font, 1.0, 0.0, 1.0);
+        assert_eq!(
+            fit_grid(873.0, 400.0, cell).map(|(cols, _)| cols),
+            Some(109)
+        );
+        // Letter spacing is added in whole device pixels.
+        let spaced = cell_metrics(font, 1.0, 1.0, 2.0);
+        assert!((spaced.width - 8.5).abs() < 1e-4);
+    }
+
+    #[test]
     fn measures_the_font_height_as_chromium_does() {
         // JetBrains Mono: ascent 1020, descent 300 per 1000 units.
-        assert_eq!(chromium_font_height(14.28, -4.2), 19.0);
+        assert_eq!(chromium_font_height(14.28, -4.2), 18.0);
         let cell = cell_metrics(
             FontMetrics {
                 char_width: 8.4,
-                char_height: 19.0,
+                char_height: 18.0,
             },
             1.1,
             0.0,
             2.0,
         );
-        // The docs screenshots (line height 1.1 at 2x) have 41-device-pixel rows.
-        assert!((cell.height - 20.5).abs() < 1e-4);
+        // The docs screenshots (line height 1.1 at 2x) have cells of 16 by 39 device pixels.
+        assert!((cell.width - 8.0).abs() < 1e-4);
+        assert!((cell.height - 19.5).abs() < 1e-4);
     }
 
     #[test]

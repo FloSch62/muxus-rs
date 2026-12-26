@@ -29,7 +29,9 @@ done
 if [[ -z "$out" ]]; then out="$(mktemp -d "${TMPDIR:-/tmp}/muxus-shots-XXXXXX")"; fi
 mkdir -p "$out"
 out="$(realpath "$out")"
-refs="$root/../muxus/docs/assets/screenshots"
+# The Muxus checkout sits beside the main checkout, also when this runs from a worktree.
+main="$(dirname "$(cd "$root" && cd "$(git rev-parse --git-common-dir)" && pwd)")"
+refs="${MUXUS_UPSTREAM:-$main/../muxus}/docs/assets/screenshots"
 
 for scene in overview panes local localsplit; do
   for theme in light dark; do

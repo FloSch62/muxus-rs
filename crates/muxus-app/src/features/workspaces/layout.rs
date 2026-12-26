@@ -3,186 +3,53 @@
 //! the wire type the backend saves ([`WorkspaceLayoutV1`]), and the snapshot
 //! the autosave compares (`currentSnapshot` in `workspace-persistence.ts`).
 
-use std::collections::HashSet;
-
-use muxus_core::api::{
-    LayoutVersion1, SplitDirection as CoreSplit, WorkspaceConnectionRef as CoreConnection,
-    WorkspaceConnectionSource, WorkspaceConnectionTab, WorkspaceLayoutV1, WorkspaceMultiExecGroup,
-    WorkspaceNode as CoreNode, WorkspacePane, WorkspaceSplit, WorkspaceTabLayout as CoreTab,
-    WorkspaceTerminalTab,
-};
+use muxus_core::api::{WorkspaceLayoutV1, WorkspaceMultiExecGroup};
 
 use crate::features::command_buttons::multi_exec::MultiExecState;
 use crate::state::tabs::TabsState;
-use crate::state::workspace_layout::{
-    PersistableTerminalTab, SplitDirection, WorkspaceConnectionRef, WorkspaceLayout, WorkspaceNode,
-    WorkspaceTabLayout, serialize_workspace,
-};
+use crate::state::workspace_layout::WorkspaceLayout;
+use crate::state::workspace_snapshot::window_layout;
 
-fn connection_to_core(connection: &WorkspaceConnectionRef) -> CoreConnection {
-    CoreConnection {
-        source: if connection.source == "profile" {
-            WorkspaceConnectionSource::Profile
-        } else {
-            WorkspaceConnectionSource::Openssh
-        },
-        id: connection.id.clone(),
+/// The tab kinds [`WorkspaceLayoutV1`] reads. A layout holding another kind is stored without
+/// those tabs rather than not at all.
+const STORED_TAB_KINDS: [&str; 3] = ["terminal", "sftp", "editor"];
+
+fn without_unstored_tabs(node: &mut serde_json::Value) {
+    if let Some(children) = node
+        .get_mut("children")
+        .and_then(|children| children.as_array_mut())
+    {
+        children.iter_mut().for_each(without_unstored_tabs);
+    }
+    if let Some(tabs) = node.get_mut("tabs").and_then(|tabs| tabs.as_array_mut()) {
+        tabs.retain(|tab| {
+            tab.get("kind")
+                .and_then(|kind| kind.as_str())
+                .is_some_and(|kind| STORED_TAB_KINDS.contains(&kind))
+        });
     }
 }
 
-fn connection_from_core(connection: &CoreConnection) -> WorkspaceConnectionRef {
-    WorkspaceConnectionRef {
-        source: match connection.source {
-            WorkspaceConnectionSource::Profile => "profile".into(),
-            WorkspaceConnectionSource::Openssh => "openssh".into(),
-        },
-        id: connection.id.clone(),
-    }
-}
-
-fn tab_to_core(tab: &WorkspaceTabLayout) -> CoreTab {
-    match tab {
-        WorkspaceTabLayout::Terminal {
-            id,
-            title,
-            profile,
-            cwd_hint,
-            color,
-            pinned,
-            offer_reconnect,
-        } => CoreTab::Terminal(WorkspaceTerminalTab {
-            id: id.clone(),
-            title: title.clone(),
-            profile: (**profile).clone(),
-            cwd_hint: cwd_hint.clone(),
-            color: color.clone(),
-            pinned: *pinned,
-            offer_reconnect: *offer_reconnect,
-            auto_title: None,
-            tool: None,
-        }),
-        WorkspaceTabLayout::Sftp {
-            id,
-            title,
-            connection,
-            path,
-        } => CoreTab::Sftp(WorkspaceConnectionTab {
-            id: id.clone(),
-            title: title.clone(),
-            connection: connection_to_core(connection),
-            path: path.clone(),
-        }),
-        WorkspaceTabLayout::Editor {
-            id,
-            title,
-            connection,
-            path,
-        } => CoreTab::Editor(WorkspaceConnectionTab {
-            id: id.clone(),
-            title: title.clone(),
-            connection: connection_to_core(connection),
-            path: path.clone(),
-        }),
-    }
-}
-
-/// `None` for a tab kind this pane tree has no tab for yet (the host monitor and the hosts
-/// tab of v0.18.0).
-fn tab_from_core(tab: &CoreTab) -> Option<WorkspaceTabLayout> {
-    Some(match tab {
-        CoreTab::Monitor(_) | CoreTab::Hosts(_) => return None,
-        CoreTab::Terminal(tab) => WorkspaceTabLayout::Terminal {
-            id: tab.id.clone(),
-            title: tab.title.clone(),
-            profile: Box::new(tab.profile.clone()),
-            cwd_hint: tab.cwd_hint.clone(),
-            color: tab.color.clone(),
-            pinned: tab.pinned,
-            offer_reconnect: tab.offer_reconnect,
-        },
-        CoreTab::Sftp(tab) => WorkspaceTabLayout::Sftp {
-            id: tab.id.clone(),
-            title: tab.title.clone(),
-            connection: connection_from_core(&tab.connection),
-            path: tab.path.clone(),
-        },
-        CoreTab::Editor(tab) => WorkspaceTabLayout::Editor {
-            id: tab.id.clone(),
-            title: tab.title.clone(),
-            connection: connection_from_core(&tab.connection),
-            path: tab.path.clone(),
-        },
-    })
-}
-
-fn node_to_core(node: &WorkspaceNode) -> CoreNode {
-    match node {
-        WorkspaceNode::Pane {
-            id,
-            tabs,
-            active_tab_id,
-        } => CoreNode::Pane(WorkspacePane {
-            id: id.clone(),
-            tabs: tabs.iter().map(tab_to_core).collect(),
-            active_tab_id: active_tab_id.clone(),
-        }),
-        WorkspaceNode::Split {
-            id,
-            direction,
-            ratio,
-            children,
-        } => CoreNode::Split(WorkspaceSplit {
-            id: id.clone(),
-            direction: match direction {
-                SplitDirection::Horizontal => CoreSplit::Horizontal,
-                SplitDirection::Vertical => CoreSplit::Vertical,
-            },
-            ratio: *ratio,
-            children: Box::new([node_to_core(&children[0]), node_to_core(&children[1])]),
-        }),
-    }
-}
-
-fn node_from_core(node: &CoreNode) -> WorkspaceNode {
-    match node {
-        CoreNode::Pane(pane) => WorkspaceNode::Pane {
-            id: pane.id.clone(),
-            tabs: pane.tabs.iter().filter_map(tab_from_core).collect(),
-            active_tab_id: pane.active_tab_id.clone(),
-        },
-        CoreNode::Split(split) => WorkspaceNode::Split {
-            id: split.id.clone(),
-            direction: match split.direction {
-                CoreSplit::Horizontal => SplitDirection::Horizontal,
-                CoreSplit::Vertical => SplitDirection::Vertical,
-            },
-            ratio: split.ratio,
-            children: Box::new([
-                node_from_core(&split.children[0]),
-                node_from_core(&split.children[1]),
-            ]),
-        },
-    }
-}
-
-/// The app's layout as the backend stores it.
+/// The app's layout as the backend stores it. Both are the JSON the Electron app writes, so
+/// one is read from the other's.
 pub fn layout_to_core(layout: &WorkspaceLayout) -> WorkspaceLayoutV1 {
-    WorkspaceLayoutV1 {
-        version: LayoutVersion1,
-        root: layout.root.as_ref().map(node_to_core),
-        active_pane_id: layout.active_pane_id.clone(),
-        group_focus: None,
-        tab_views: None,
-        tiling: None,
+    let Ok(mut value) = serde_json::to_value(layout) else {
+        return WorkspaceLayoutV1::empty();
+    };
+    if let Ok(stored) = serde_json::from_value(value.clone()) {
+        return stored;
     }
+    if let Some(root) = value.get_mut("root") {
+        without_unstored_tabs(root);
+    }
+    serde_json::from_value(value).unwrap_or_else(|_| WorkspaceLayoutV1::empty())
 }
 
 /// A stored layout as the app's pane tree.
 pub fn layout_from_core(layout: &WorkspaceLayoutV1) -> WorkspaceLayout {
-    WorkspaceLayout {
-        root: layout.root.as_ref().map(node_from_core),
-        active_pane_id: layout.active_pane_id.clone(),
-    }
+    serde_json::to_value(layout)
+        .and_then(serde_json::from_value)
+        .unwrap_or_default()
 }
 
 /// What the autosave writes, and the text it compares to tell a change.
@@ -220,25 +87,15 @@ pub fn serialize(layout: &WorkspaceLayoutV1, groups: &[WorkspaceMultiExecGroup])
     .unwrap_or_default()
 }
 
-/// `currentSnapshot`: the window's session tabs and the multi-exec groups
-/// that still name two of them.
+/// `currentSnapshot`: the window's layout and the multi-exec groups that still name two of
+/// its sessions.
 pub fn window_snapshot(tabs: &TabsState, multi_exec: &MultiExecState) -> WorkspaceSnapshot {
-    let session_tabs: Vec<PersistableTerminalTab> = tabs
-        .tabs
-        .iter()
-        .filter_map(|tab| {
-            Some(PersistableTerminalTab {
-                id: tab.id.clone(),
-                pane_id: tab.pane_id.clone(),
-                title: tab.title.clone(),
-                profile: tab.profile.clone()?,
-                color: tab.color.clone(),
-                pinned: tab.pinned,
-            })
-        })
-        .collect();
-    let layout = serialize_workspace(&tabs.root, &session_tabs, &tabs.active_pane_id);
-    let ids: HashSet<&str> = session_tabs.iter().map(|tab| tab.id.as_str()).collect();
+    // Without a split to save alone, the window always has a layout.
+    let (layout, ids) = match window_layout(tabs, None) {
+        Ok(window) => (window.layout, window.session_tab_ids),
+        Err(_) => Default::default(),
+    };
+    let ids = ids.iter().map(String::as_str).collect();
     WorkspaceSnapshot::new(layout_to_core(&layout), multi_exec.persistable_groups(&ids))
 }
 

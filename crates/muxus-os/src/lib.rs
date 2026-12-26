@@ -7,6 +7,7 @@
 //!
 //! - [`jump_list`]: the Windows taskbar jump list (`app.setJumpList`,
 //!   `app.getJumpListSettings` in Electron).
+//! - [`keys`]: which Option key is held on macOS (`KeyboardEvent.code` in Chromium).
 //! - [`machine`]: readings of this computer that Node's `os` module gave the TypeScript
 //!   (`os.cpus()`, and on Windows the whole status bar sample).
 //!
@@ -14,4 +15,5 @@
 //! behind `cfg`.
 
 pub mod jump_list;
+pub mod keys;
 pub mod machine;

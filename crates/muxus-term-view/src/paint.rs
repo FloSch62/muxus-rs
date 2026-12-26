@@ -258,8 +258,26 @@ pub(crate) struct Frame {
 
 /// Width reserved at the right for the scrollbar and the overview ruler (`scrollbar.width`).
 pub(crate) const SCROLLBAR_WIDTH_CSS: f32 = 14.0;
-/// Padding of the `.xterm` element inside the bordered box.
-pub(crate) const INNER_PADDING_CSS: f32 = 4.0;
+/// Padding of the `.xterm` element (`p: '8px 6px 6px 10px'`): the pane's sheet is the terminal's
+/// edge, so the text keeps its distance from it by itself.
+pub(crate) const PADDING_CSS: Padding = Padding {
+    top: 8.0,
+    right: 6.0,
+    bottom: 6.0,
+    left: 10.0,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Padding {
+    pub top: f32,
+    pub right: f32,
+    pub bottom: f32,
+    pub left: f32,
+}
+
+/// The transparent border around the slider, and the radius of its border box.
+const SLIDER_INSET_CSS: f32 = 4.0;
+const SLIDER_RADIUS_CSS: f32 = 7.0;
 
 /// The scrollbar's width in layout space.
 pub(crate) fn scrollbar_width() -> f32 {
@@ -267,8 +285,13 @@ pub(crate) fn scrollbar_width() -> f32 {
 }
 
 /// The padding inside the terminal's box, in layout space.
-pub(crate) fn inner_padding() -> f32 {
-    css(INNER_PADDING_CSS)
+pub(crate) fn padding() -> Padding {
+    Padding {
+        top: css(PADDING_CSS.top),
+        right: css(PADDING_CSS.right),
+        bottom: css(PADDING_CSS.bottom),
+        left: css(PADDING_CSS.left),
+    }
 }
 
 fn cell_x(origin: f32, col: usize, cell: CellSize) -> f32 {
@@ -282,8 +305,8 @@ pub(crate) fn paint_frame(
     window: &mut Window,
     cx: &mut App,
 ) {
-    let origin_x = f32::from(bounds.origin.x) + inner_padding();
-    let origin_y = f32::from(bounds.origin.y) + inner_padding();
+    let origin_x = f32::from(bounds.origin.x) + padding().left;
+    let origin_y = f32::from(bounds.origin.y) + padding().top;
     let cell = frame.cell;
     let line_height = px(cell.height);
     // xterm's WebGL renderer rasterizes glyphs with grayscale antialiasing. ClearType's colored
@@ -350,14 +373,21 @@ pub(crate) fn paint_frame(
     paint_ruler(frame, bounds, grid_height, window);
     if let Some(scrollbar) = &frame.scrollbar {
         let track_x =
-            f32::from(bounds.origin.x + bounds.size.width) - inner_padding() - scrollbar_width();
-        window.paint_quad(fill(
-            Bounds::new(
-                point(px(track_x), px(origin_y + scrollbar.top)),
-                size(px(scrollbar_width()), px(scrollbar.height)),
+            f32::from(bounds.origin.x + bounds.size.width) - padding().right - scrollbar_width();
+        // The slider fills the 14px the marks beside it need; it is drawn as the slim rounded
+        // thumb every other list of the app scrolls with (`border: 4px solid transparent`,
+        // `border-radius: 7px`, `background-clip: padding-box`).
+        let inset = css(SLIDER_INSET_CSS);
+        let thumb = Bounds::new(
+            point(px(track_x + inset), px(origin_y + scrollbar.top + inset)),
+            size(
+                px(scrollbar_width() - 2.0 * inset),
+                px((scrollbar.height - 2.0 * inset).max(0.0)),
             ),
-            scrollbar.color,
-        ));
+        );
+        window.paint_quad(
+            fill(thumb, scrollbar.color).corner_radii(px(css(SLIDER_RADIUS_CSS) - inset)),
+        );
     }
 }
 
