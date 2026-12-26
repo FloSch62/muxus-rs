@@ -2,9 +2,14 @@
 //! stashes and commits (`client/src/source-control.ts` and the `SourceControl*` components).
 
 pub mod activity;
+pub mod commit_box;
 pub mod hosts;
 pub mod hub;
+pub mod menus;
 pub mod model;
+pub mod panel;
+pub mod repository;
+pub mod rows;
 
 #[cfg(test)]
 mod tests;
