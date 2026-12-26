@@ -576,7 +576,7 @@ impl AppShell {
         // The menu opens over the button, with "New tab" under the pointer: a second click
         // there is a new tab.
         let anchor = AnchorBounds::default();
-        row = row.button(
+        row = row.add(
             IconButton::new(id("strip-new"), "Add")
                 .tooltip("New")
                 .track_bounds(&anchor)
@@ -603,7 +603,7 @@ impl AppShell {
         // pointer.
         if actions.laid_out.is_some() {
             let anchor = AnchorBounds::default();
-            row = row.button(
+            row = row.add(
                 IconButton::new(id("strip-layout"), "ViewQuiltOutlined")
                     .icon_size(17.)
                     .tooltip("Pane layout")
@@ -625,7 +625,7 @@ impl AppShell {
             if let Some(zoomed) = actions.zoomed.clone() {
                 // Blue marks a pane that fills the window for now, with the others still
                 // behind it.
-                row = row.button(
+                row = row.add(
                     IconButton::new(id("strip-restore"), "CloseFullscreenOutlined")
                         .icon_size(15.)
                         .ink(p.primary.main)
@@ -655,7 +655,7 @@ impl AppShell {
                 ),
             ] {
                 let source = session.clone();
-                row = row.button(
+                row = row.add(
                     IconButton::new(id(name), glyph)
                         .icon_size(17.)
                         .tooltip(
@@ -678,7 +678,7 @@ impl AppShell {
                 );
             }
             let (view, source) = (ctx.view_id.clone(), session.clone());
-            row = row.button(
+            row = row.add(
                 IconButton::new(id("strip-split-view"), "TabView")
                     .icon_size(17.)
                     .disabled(!room_for_view)
@@ -733,7 +733,7 @@ impl AppShell {
                     this.tabs.toggle_group_headers();
                     this.tabs_changed(cx);
                 }));
-            row = row.divider(theme).button(switch, ACTION_SIZE);
+            row = row.divider(theme).add(switch, ACTION_SIZE);
         }
         row
     }
@@ -867,6 +867,8 @@ impl AppShell {
             })));
         }
         let view = view_id.map(str::to_owned);
+        // `saveSplitAction`: what is on screen can be kept as a workspace.
+        let save_split = self.save_split_menu_item(&tab.id, cx);
         menu::paper(&theme)
             .child(
                 div()
@@ -893,6 +895,7 @@ impl AppShell {
                         this.tabs_changed(cx);
                     })),
             )
+            .child(save_split)
     }
 
     /// The menu of a group: its tabs, whether they show in the row, where its panes stand, and
@@ -947,6 +950,7 @@ impl AppShell {
         let kept = is_kept_tab(named);
         let members: Vec<String> = entry.members.iter().map(|item| item.id.clone()).collect();
         let actions = group_actions(entry.placement);
+        let tiled = labels.get(front).is_some_and(|label| label.tile.is_some());
         if members.len() > 1 {
             for member in &entry.members {
                 let Some(profile) = member.profile.as_ref().or(named.profile.as_ref()) else {
@@ -1007,6 +1011,10 @@ impl AppShell {
                     this.run_group_action(action, &front, &members, cx);
                 })),
             );
+        }
+        // A group whose tabs stand side by side can be kept as a workspace (`saveSplitAction`).
+        if tiled {
+            paper = paper.child(self.save_split_menu_item(front, cx));
         }
         if !actions.is_empty() {
             paper = paper.child(menu_divider(&theme));

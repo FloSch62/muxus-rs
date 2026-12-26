@@ -22,12 +22,13 @@ use muxus_app::state::tabs::TabPatch;
 use muxus_app::state::window_prefs;
 use muxus_app::state::workspace_layout::{PaneDirection, PaneTool};
 use muxus_ui::gpui_kit::Context;
+use muxus_ui::theme::TAB_FLAG_COLORS;
 
 use crate::ui::prefs::{Prefs, TabNumberVisibility};
 use crate::ui::shell::AppShell;
 
-/// `FLAGS` of `TabContextMenu.tsx`: red, yellow, green and purple.
-const FLAGS: [&str; 4] = ["#ef5350", "#ffee58", "#66bb6a", "#ab47bc"];
+/// Red, yellow, green and purple among the flags a tab can wear (`TAB_FLAG_COLORS`).
+const FLAGS: [usize; 4] = [0, 2, 3, 6];
 
 /// The demo hosts a scene connects to, in this order.
 pub fn hosts(scene: &str) -> &'static [&'static str] {
@@ -58,7 +59,7 @@ pub fn arrange(shell: &mut AppShell, cx: &mut Context<AppShell>) {
             shell.tabs.update(
                 id,
                 TabPatch {
-                    color: Some(Some(flag.to_owned())),
+                    color: Some(Some(TAB_FLAG_COLORS[flag].to_owned())),
                     ..Default::default()
                 },
             );

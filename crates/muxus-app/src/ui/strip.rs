@@ -298,7 +298,7 @@ impl ActionsRow {
     }
 
     /// A button `size` px wide.
-    pub fn button(mut self, button: impl IntoElement, size: f32) -> Self {
+    pub fn add(mut self, button: impl IntoElement, size: f32) -> Self {
         self.row = self.row.child(button);
         self.width += size;
         self

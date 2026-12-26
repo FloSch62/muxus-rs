@@ -54,7 +54,7 @@ impl AppShell {
         let pane = &ctx.pane_id;
         let id = |name: &str| ElementId::Name(format!("{name}-{pane}").into());
         let can_close_pane = matches!(self.tabs.root, PaneNode::Split(_));
-        let mut row = ActionsRow::new(theme).button(
+        let mut row = ActionsRow::new(theme).add(
             IconButton::new(id("new-tab"), "Add")
                 .tooltip(self.chord_tooltip("New tab", "tab.new"))
                 .on_click(cx.listener({
@@ -68,7 +68,7 @@ impl AppShell {
         );
         if ctx.tab_count > 1 {
             let anchor = AnchorBounds::default();
-            row = row.button(
+            row = row.add(
                 IconButton::new(id("all-tabs"), "KeyboardArrowDown")
                     .ink(if ctx.overflow {
                         p.text.primary
@@ -94,7 +94,7 @@ impl AppShell {
         }
         row = row.divider(theme);
         if ctx.compact {
-            row = row.button(
+            row = row.add(
                 IconButton::new(id("pane-more"), "MoreHoriz")
                     .tooltip("More pane actions")
                     .on_click(cx.listener({
@@ -126,7 +126,7 @@ impl AppShell {
                     "pane.split.down",
                 ),
             ] {
-                row = row.button(
+                row = row.add(
                     IconButton::new(id(name), glyph)
                         .icon_size(17.)
                         .tooltip(self.chord_tooltip(label, command))
@@ -138,7 +138,7 @@ impl AppShell {
                 );
             }
             let anchor = AnchorBounds::default();
-            row = row.button(
+            row = row.add(
                 IconButton::new(id("arrange-tabs"), "ViewQuiltOutlined")
                     .icon_size(17.)
                     .tooltip("Arrange tabs")
@@ -161,7 +161,7 @@ impl AppShell {
                 } else {
                     "Maximize pane"
                 };
-                row = row.button(
+                row = row.add(
                     IconButton::new(
                         id("zoom"),
                         if zoomed {
@@ -190,7 +190,7 @@ impl AppShell {
         }
         if can_close_pane {
             row = row
-                .button(
+                .add(
                     IconButton::new(id("close-pane"), "Close")
                         .icon_size(16.)
                         .tooltip(self.chord_tooltip("Close pane", "pane.close"))
