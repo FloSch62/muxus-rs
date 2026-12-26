@@ -23,6 +23,27 @@ pub struct WindowLayout {
     pub session_tab_ids: HashSet<String>,
 }
 
+/// A tab as a workspace keeps it. None for one that still asks what to show.
+pub fn persistable_tab(tab: &TerminalTab) -> Option<PersistableTab> {
+    let content = match (&tab.profile, tab.view) {
+        (Some(profile), _) => PersistableContent::Session {
+            profile: Box::new(profile.clone()),
+            tool: tab.tool,
+        },
+        (None, Some(view)) => PersistableContent::View(view),
+        (None, None) => return None,
+    };
+    Some(PersistableTab {
+        id: tab.id.clone(),
+        pane_id: tab.pane_id.clone(),
+        title: tab.title.clone(),
+        auto_title: tab.auto_title.clone(),
+        content,
+        color: tab.color.clone(),
+        pinned: tab.pinned,
+    })
+}
+
 /// The layout of the window, or of the split `only_split_of` is tiled in alone. With the one
 /// shared strip, the tabs and layouts of every tab view are saved as one strip, and beside it
 /// which tabs each tab view has.
@@ -74,28 +95,7 @@ pub fn window_layout(
         .is_some()
         .then(|| workspace_strip(&views, &listed));
     // The monitor is part of the layout too; a tab still choosing a session is not.
-    let kept: Vec<PersistableTab> = tabs
-        .iter()
-        .filter_map(|tab| {
-            let content = match (&tab.profile, tab.view) {
-                (Some(profile), _) => PersistableContent::Session {
-                    profile: Box::new(profile.clone()),
-                    tool: tab.tool,
-                },
-                (None, Some(view)) => PersistableContent::View(view),
-                (None, None) => return None,
-            };
-            Some(PersistableTab {
-                id: tab.id.clone(),
-                pane_id: tab.pane_id.clone(),
-                title: tab.title.clone(),
-                auto_title: tab.auto_title.clone(),
-                content,
-                color: tab.color.clone(),
-                pinned: tab.pinned,
-            })
-        })
-        .collect();
+    let kept: Vec<PersistableTab> = tabs.iter().filter_map(|tab| persistable_tab(tab)).collect();
     let root = match &strip {
         Some(strip) => workspace_root(&strip.groups, &state.root, None, Some(&strip.layouts)),
         None => state.root.clone(),

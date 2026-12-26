@@ -1300,8 +1300,9 @@ impl TabsState {
 
     /// Close a pane and every tab in it; the last pane of the canvas stays.
     pub fn close_pane(&mut self, pane_id: &str) {
+        // No pane closes; a window that tiles lays its tabs out again all the same.
         let Some((root, focus)) = collapse_pane(&part_of(self, pane_id), pane_id) else {
-            return;
+            return self.retile();
         };
         let focused = self.active_pane_id == pane_id;
         let zoomed_pane_id = self
@@ -1935,7 +1936,10 @@ impl TabsState {
     }
 
     pub fn close(&mut self, id: &str) {
-        let Some(closing) = self.tab(id) else { return };
+        // Nothing closes; a window that tiles lays its tabs out again all the same.
+        let Some(closing) = self.tab(id) else {
+            return self.retile();
+        };
         let closing_pane = closing.pane_id.clone();
         let without: Vec<TerminalTab> = self
             .tabs

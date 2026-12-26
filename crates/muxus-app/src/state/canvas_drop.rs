@@ -495,9 +495,7 @@ pub fn aim_canvas_drop(
             };
             match zone {
                 DropZone::Edge { direction, .. } => {
-                    if state.groups.is_none() {
-                        return None;
-                    }
+                    state.groups.as_ref()?;
                     let side = match direction {
                         PaneDirection::Up => "top",
                         PaneDirection::Down => "bottom",
@@ -567,9 +565,7 @@ pub fn aim_canvas_drop(
             Some(aim(label, effect))
         }
         CanvasDrag::Rail(item) => {
-            if state.groups.is_none() {
-                return None;
-            }
+            state.groups.as_ref()?;
             let front = front_at(state, zone);
             let beside = there.or_else(|| front.as_deref().and_then(|id| state.tab(id)));
             let open_here = center.then_some("Open here");
