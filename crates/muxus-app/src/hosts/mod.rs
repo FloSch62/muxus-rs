@@ -3,12 +3,21 @@
 //! folder tree. Ported from `client/src/{host-organization,saved-hosts,
 //! managed-hosts,host-search,host-tree}.ts`.
 
+pub mod drop;
+pub mod host_sessions;
+pub mod kept_hosts;
 pub mod managed;
+pub mod navigation;
 pub mod organization;
 pub mod saved;
 pub mod search;
+pub mod sections;
+pub mod session_row_actions;
+pub mod sidebar_sessions;
 pub mod system_openssh;
+pub mod table;
 pub mod tree;
+pub mod views;
 
 #[cfg(test)]
 pub(crate) mod test_support;

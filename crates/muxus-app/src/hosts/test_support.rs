@@ -64,5 +64,6 @@ pub fn visible_row(
         expanded,
         rail_color: None,
         ancestors: Vec::<String>::new().into(),
+        host: None,
     }
 }

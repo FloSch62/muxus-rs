@@ -102,6 +102,37 @@ async fn a_remote_forward_routes_server_connections_to_the_local_target() {
 }
 
 #[tokio::test]
+async fn a_remote_forward_on_port_0_reports_the_port_the_server_picked() {
+    let (lab, first, manager) = lab_with_manager().await;
+    let echo = echo_server().await;
+
+    let info = manager
+        .start(ForwardRequest::to(
+            &first.connection().id,
+            ForwardType::Remote,
+            0,
+            "127.0.0.1",
+            echo.port,
+        ))
+        .await
+        .unwrap();
+
+    // The server picked the port, and the forward says which.
+    assert!(info.bind_port > 0);
+    assert_eq!(manager.list(None), vec![info.clone()]);
+    assert!(
+        lab.server
+            .events()
+            .contains(&format!("tcpip-forward 127.0.0.1:0 -> {}", info.bind_port))
+    );
+    assert_eq!(
+        echo_through(info.bind_port, "picked").await.unwrap(),
+        "picked"
+    );
+    manager.stop_all();
+}
+
+#[tokio::test]
 async fn a_dynamic_forward_speaks_socks5() {
     let (_lab, first, manager) = lab_with_manager().await;
     let echo = echo_server().await;
@@ -209,10 +240,9 @@ async fn refuses_requests_it_cannot_serve() {
         .await
         .unwrap_err();
     assert_eq!(remote.status, 400);
-    assert!(
-        remote.message.starts_with("remote bind failed: "),
-        "{}",
-        remote.message
+    assert_eq!(
+        remote.message,
+        format!("remote bind failed: the server refused to listen on 127.0.0.1:{port}")
     );
 
     assert!(manager.list(None).is_empty());

@@ -235,6 +235,15 @@ fn counts_what_runs_leaving_lab_nodes_to_their_lab() {
                 container("1", "web", "running", None),
                 container("2", "old", "exited", None),
                 container("3", "clab-x-n1", "running", Some("x")),
+                // Containerlab's own helper for that node: counted nowhere.
+                {
+                    let mut helper = container("4", "clab-x-n1-netns", "running", Some("x"));
+                    if let Some(labels) = helper.containerlab.as_mut() {
+                        labels.node = "n1-netns".into();
+                        labels.internal = Some(true);
+                    }
+                    helper
+                },
             ],
         }),
         HostEnvironment::Containerlab(ContainerlabEnvironment {
@@ -244,7 +253,7 @@ fn counts_what_runs_leaving_lab_nodes_to_their_lab() {
                 topology_file: None,
                 owner: None,
                 nodes: Vec::new(),
-                helpers: None,
+                helpers: Some(1),
             }],
         }),
         HostEnvironment::Kubernetes(KubernetesEnvironment {
@@ -293,6 +302,77 @@ fn counts_what_runs_leaving_lab_nodes_to_their_lab() {
                 guests: Vec::new(),
             }),
         ]),
+        []
+    );
+}
+
+/// `environmentBadges`, the `rex` case: its count and its words.
+#[test]
+fn counts_the_terminals_a_rex_server_keeps_and_those_waiting() {
+    use muxus_core::rex::{
+        RexEnvironment, RexProgramStatus, RexSession, RexTerminalInfo, RexWindow,
+    };
+    let terminal = |id: &str, state: Option<&str>| RexTerminalInfo {
+        id: id.into(),
+        label: "shell".into(),
+        status: state.map(|state| RexProgramStatus {
+            state: state.into(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let session = |id: &str, terminals: Vec<RexTerminalInfo>| RexSession {
+        id: id.into(),
+        label: id.into(),
+        windows: vec![RexWindow {
+            id: format!("window:{id}"),
+            label: "Window".into(),
+            terminals,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let rex = |sessions: Vec<RexSession>| {
+        HostEnvironment::Rex(RexEnvironment {
+            version: Some("1.0.2".into()),
+            running: true,
+            sessions,
+        })
+    };
+    let one = rex(vec![session("work", vec![terminal("block:a", None)])]);
+    assert_eq!(EnvironmentKind::of(&one), EnvironmentKind::Rex);
+    assert_eq!(EnvironmentKind::Rex.label(), "Rex");
+    assert_eq!(EnvironmentKind::Rex.tag(), "REX");
+    assert_eq!(
+        environment_badges(&[one]),
+        [EnvironmentCount {
+            kind: EnvironmentKind::Rex,
+            count: 1,
+            label: "Rex: 1 terminal in 1 session".into(),
+        }]
+    );
+    let waiting = rex(vec![
+        session(
+            "work",
+            vec![
+                terminal("block:a", Some("blocked")),
+                terminal("block:b", Some("working")),
+            ],
+        ),
+        session("deploys", vec![terminal("block:c", Some("blocked"))]),
+    ]);
+    assert_eq!(
+        environment_badges(&[waiting]),
+        [EnvironmentCount {
+            kind: EnvironmentKind::Rex,
+            count: 3,
+            label: "Rex: 3 terminals in 2 sessions, 2 waiting for you".into(),
+        }]
+    );
+    // A server without sessions, or one that is not running, is nothing to point at.
+    assert_eq!(environment_badges(&[rex(Vec::new())]), []);
+    assert_eq!(
+        environment_badges(&[HostEnvironment::Rex(RexEnvironment::default())]),
         []
     );
 }
@@ -688,19 +768,50 @@ fn jumps_through_the_host_to_an_address_only_it_reaches() {
 
 #[test]
 fn keeps_a_container_on_this_computer_as_a_local_terminal_profile() {
-    let profile = local_enter_profile(
-        "web",
-        &EnvironmentTarget::Container {
-            runtime: ContainerRuntime::Docker,
-            container: "web".into(),
-            shell: None,
-        },
-    );
+    let target = EnvironmentTarget::Container {
+        runtime: ContainerRuntime::Docker,
+        container: "web".into(),
+        shell: None,
+    };
+    let profile = local_enter_profile("web", &target, None);
     assert_eq!(profile.name, "web");
     assert_eq!(profile.shell, "docker");
     for arg in ["exec", "-it", "web"] {
         assert!(profile.args.iter().any(|candidate| candidate == arg));
     }
+
+    // From inside a WSL distribution, with the distribution's own tool.
+    let inside = local_enter_profile("web", &target, Some("Ubuntu"));
+    assert_eq!(inside.shell, "wsl.exe");
+    assert_eq!(
+        inside.args[..6],
+        ["-d", "Ubuntu", "--cd", "~", "--exec", "docker"]
+    );
+    assert_eq!(inside.args[6..], profile.args[..]);
+}
+
+#[test]
+fn a_wsl_distribution_is_a_place_of_its_own() {
+    let host = EnvironmentHost::wsl("Ubuntu");
+    assert_eq!(host.key, "wsl:ubuntu");
+    assert_eq!(host.label, "Ubuntu");
+    assert!(host.profile.is_none());
+    let target = EnvironmentTarget::Container {
+        runtime: ContainerRuntime::Docker,
+        container: "web".into(),
+        shell: None,
+    };
+    let entry = environment_entry(&host, target.clone());
+    assert!(entry.title.ends_with(" · Ubuntu"));
+    assert_eq!(
+        entry.profile,
+        SessionProfile::Local(LocalProfile {
+            shell: Some("wsl.exe".into()),
+            args: Some(vec!["-d".into(), "Ubuntu".into()]),
+            environment: Some(target),
+            ..LocalProfile::default()
+        })
+    );
 }
 
 #[test]
@@ -834,4 +945,45 @@ fn offers_the_refresh_intervals_of_settings() {
             "Every 5 minutes",
         ]
     );
+}
+
+#[test]
+fn reads_a_press_on_a_line_as_its_main_action_or_as_opening_it() {
+    use muxus_ui::gpui_kit::{
+        ClickEvent, KeyboardButton, KeyboardClickEvent, MouseClickEvent, MouseUpEvent,
+    };
+
+    use super::panel::{LinePress, line_press};
+
+    let key = |button| {
+        ClickEvent::Keyboard(KeyboardClickEvent {
+            button,
+            bounds: Default::default(),
+        })
+    };
+    let clicks = |click_count| {
+        ClickEvent::Mouse(MouseClickEvent {
+            down: Default::default(),
+            up: MouseUpEvent {
+                click_count,
+                ..Default::default()
+            },
+        })
+    };
+    // Enter is the main action of a line that has one, and opens or closes any other.
+    assert_eq!(
+        line_press(&key(KeyboardButton::Enter), true),
+        LinePress::Open
+    );
+    assert_eq!(
+        line_press(&key(KeyboardButton::Enter), false),
+        LinePress::Toggle
+    );
+    // Space and the arrows, which arrive as Space, never run the main action.
+    assert_eq!(
+        line_press(&key(KeyboardButton::Space), true),
+        LinePress::Toggle
+    );
+    assert_eq!(line_press(&clicks(1), true), LinePress::Toggle);
+    assert_eq!(line_press(&clicks(2), true), LinePress::Open);
 }

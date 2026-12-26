@@ -946,6 +946,27 @@ fn shows_why_a_system_ssh_session_cannot_use_sftp_and_omits_unavailable_key_comm
     assert!(by_id("keymap:terminal.send-text-file").is_some());
 }
 
+/// The dialog that was "Follow shared sessions" is found by its old name, too.
+#[test]
+fn finds_shared_hosts_by_their_old_name_too() {
+    let keybindings = KeybindingOverrides::default();
+    let actions = build_action_results(no_session(&keybindings));
+    let entry = actions
+        .iter()
+        .find(|result| result.item.id == "action:shared-sessions")
+        .expect("shared hosts listed");
+    assert_eq!(entry.item.label, "Follow shared hosts…");
+    for query in ["shared hosts", "shared sessions", "mxtsessions"] {
+        let found = select_quick_launcher_items(&actions, query, RESULT_LIMIT);
+        assert!(
+            found
+                .iter()
+                .any(|result| result.item.id == "action:shared-sessions"),
+            "{query}"
+        );
+    }
+}
+
 // always-on-top.test.ts
 
 #[test]

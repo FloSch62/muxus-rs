@@ -11,7 +11,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
-use muxus_core::environments::EnvironmentsResponse;
+use muxus_core::environments::{EnvironmentsResponse, HostEnvironment};
 use muxus_core::protocol::{TerminalClientMessage, TerminalServerMessage};
 use muxus_session::environments::EnvironmentSource;
 use muxus_session::{Backend, SessionEvent, SessionHandle};
@@ -37,6 +37,8 @@ pub struct HubInput {
     pub keepalive_seconds: f64,
     /// A hidden window does not read again.
     pub visible: bool,
+    /// Nor does one that is not in front: nobody watches the badges then.
+    pub focused: bool,
 }
 
 impl Default for HubInput {
@@ -47,6 +49,7 @@ impl Default for HubInput {
             refresh_seconds: 30.,
             keepalive_seconds: 0.,
             visible: true,
+            focused: true,
         }
     }
 }
@@ -304,11 +307,7 @@ impl EnvironmentsHub {
                 cx.background_executor()
                     .timer(Duration::from_secs_f64(seconds))
                     .await;
-                let alive = this.update(cx, |this, cx| {
-                    if this.input.visible {
-                        this.refresh_connected_hosts(cx);
-                    }
-                });
+                let alive = this.update(cx, |this, cx| this.refresh_connected_hosts(cx));
                 if alive.is_err() {
                     return;
                 }
@@ -322,7 +321,8 @@ impl EnvironmentsHub {
     }
 
     /// Whether Muxus can read the host now without connecting: this computer, a connected tab,
-    /// or the panel's own connection (`hostConnected`).
+    /// a WSL distribution (listed only while it runs), or the panel's own connection
+    /// (`hostConnected`).
     pub fn host_connected(&self, host: &EnvironmentHost) -> bool {
         host.profile.is_none()
             || self.dials.contains_key(&host.key)
@@ -348,9 +348,13 @@ impl EnvironmentsHub {
     }
 
     /// Read every host that can be read without connecting again, quietly. Hosts that run no
-    /// commands, and hosts found automatically whose discovery is now off, are left alone
-    /// (`refreshConnectedHosts`).
+    /// commands, and hosts found automatically whose discovery is now off, are left alone.
+    /// Nothing is read while the window is hidden or not focused, when nobody watches the
+    /// badges (`refreshConnectedHosts`).
     pub fn refresh_connected_hosts(&mut self, cx: &mut Context<Self>) {
+        if !self.input.visible || !self.input.focused {
+            return;
+        }
         let due: Vec<(EnvironmentHost, bool)> = self
             .store
             .entries()
@@ -467,6 +471,28 @@ impl EnvironmentsHub {
         cx.notify();
     }
 
+    /// List a host as a reading left it, without asking the host: what the scenes show.
+    pub fn show_reading(
+        &mut self,
+        host: EnvironmentHost,
+        environments: Vec<HostEnvironment>,
+        sampled_at: u64,
+        cx: &mut Context<Self>,
+    ) {
+        self.store.update(
+            &host,
+            EntryPatch {
+                status: Some(EnvironmentStatus::Ready),
+                message: Some(None),
+                environments: Some(environments),
+                problems: Some(Vec::new()),
+                sampled_at: Some(Some(sampled_at)),
+                automatic: Some(false),
+            },
+        );
+        cx.notify();
+    }
+
     /// Toggle the panel from a sidebar mark: open on `key`, or close when it already shows it.
     pub fn toggle_host(&mut self, key: &str, cx: &mut Context<Self>) {
         let scope = if self.panel.host_key() == Some(key) {
@@ -521,6 +547,9 @@ impl EnvironmentsHub {
         interactive: bool,
         cx: &mut Context<Self>,
     ) -> Task<Result<Option<EnvironmentSource>, String>> {
+        if let Some(distribution) = &host.wsl {
+            return Task::ready(Ok(Some(EnvironmentSource::wsl(distribution))));
+        }
         let Some(profile) = host.profile.clone() else {
             return Task::ready(Ok(Some(EnvironmentSource::Local)));
         };
@@ -768,6 +797,12 @@ async fn read_host(
                     continue;
                 }
                 return EntryPatch::status(EnvironmentStatus::Error, Some(error.message));
+            }
+            // The distribution stopped since it was last listed.
+            Err(error)
+                if error.status == 409 && matches!(source, EnvironmentSource::Wsl { .. }) =>
+            {
+                return EntryPatch::status(EnvironmentStatus::Offline, Some(error.message));
             }
             Err(error) => return EntryPatch::status(EnvironmentStatus::Error, Some(error.message)),
         }

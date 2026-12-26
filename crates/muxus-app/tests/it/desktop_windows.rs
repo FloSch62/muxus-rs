@@ -7,7 +7,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use gpui::{AnyWindowHandle, AppContext, Empty, TestAppContext};
+use gpui::{AnyWindowHandle, Empty, TestAppContext};
 use muxus_app::features::desktop::always_on_top::{self, MenuItemState};
 use muxus_app::features::desktop::unsaved_files::{self, WindowQuestions};
 use muxus_app::features::sftp::editor::registry::note_unsaved_files;

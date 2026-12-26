@@ -63,6 +63,8 @@ fn web_containers(host: &str) -> Vec<EnvironmentLaunchItem> {
             color: None,
             discover: None,
             system_open_ssh: None,
+            icon: None,
+            wsl: None,
         },
         status: EnvironmentStatus::Ready,
         message: None,

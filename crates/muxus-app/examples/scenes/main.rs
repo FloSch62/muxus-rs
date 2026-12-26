@@ -19,6 +19,7 @@ mod history;
 mod host_dialogs;
 mod host_editor;
 mod host_monitor;
+mod hosts_tab;
 mod import;
 mod installed_fixture;
 mod launcher;
@@ -32,6 +33,7 @@ mod sftp;
 mod support;
 mod tmux;
 mod vault;
+mod workloads;
 mod workspaces;
 
 /// The features, by the name the first argument gives.
@@ -43,6 +45,7 @@ const FEATURES: &[(&str, fn())] = &[
     ("host_dialogs", host_dialogs::main),
     ("host_editor", host_editor::main),
     ("host_monitor", host_monitor::main),
+    ("hosts_tab", hosts_tab::main),
     ("import", import::main),
     ("installed_fixture", installed_fixture::main),
     ("launcher", launcher::main),
@@ -55,6 +58,7 @@ const FEATURES: &[(&str, fn())] = &[
     ("sftp", sftp::main),
     ("tmux", tmux::main),
     ("vault", vault::main),
+    ("workloads", workloads::main),
     ("workspaces", workspaces::main),
 ];
 

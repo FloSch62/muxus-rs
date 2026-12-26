@@ -1,30 +1,21 @@
-//! Host color swatches (`HostColorPicker.tsx`), the color override input,
-//! and the port-forwarding diagram (`ForwardDiagram.tsx`).
+//! Host color swatches (`HostColorPicker.tsx`) and the color override input.
 
 use std::rc::Rc;
 
-use muxus_core::api::ForwardType;
 use muxus_ui::color::hex;
 use muxus_ui::gpui_kit::{
-    AnyElement, App, BoxShadow, Hsla, InteractiveElement, IntoElement, ParentElement, PathBuilder,
-    SharedString, StatefulInteractiveElement, Styled, Window, canvas, div, point, px,
+    AnyElement, App, BoxShadow, Hsla, InteractiveElement, IntoElement, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, Window, div, point, px,
 };
-use muxus_ui::icon::{MEDIUM, icon};
-use muxus_ui::theme::{Theme, fonts};
+use muxus_ui::icon::icon;
+use muxus_ui::theme::Theme;
 use muxus_ui::widgets::Tooltip;
 
-use crate::features::host_editor::logic::forwards::forward_diagram;
 use crate::features::host_editor::palette::COLOR_CHOICES;
 use crate::hosts::organization::HOST_COLORS;
 use muxus_ui::widgets::typography::VariantExt;
 use muxus_ui::widgets::typography::weight;
-use muxus_ui::widgets::typography::{body2, para, text};
-
-/// `ForwardDiagram`'s type: the "SSH" badge (`fontSize: 10`), node titles
-/// (`fontSize: 12`) and their mono sub lines (`fontSize: 10.5`).
-const DIAGRAM_BADGE_SIZE: f32 = 10.;
-const DIAGRAM_TITLE_SIZE: f32 = 12.;
-const DIAGRAM_SUB_SIZE: f32 = 10.5;
+use muxus_ui::widgets::typography::{body2, text};
 
 pub type ColorHandler = Rc<dyn Fn(Option<String>, &mut Window, &mut App)>;
 /// Called with the color picked in a color input's choices.
@@ -180,180 +171,4 @@ pub fn color_choices(theme: &Theme, current: &str, on_pick: PickColor) -> impl I
         );
     }
     grid
-}
-
-/// A dashed connector line, `repeating-linear-gradient(90deg, c 0 6px, transparent 6px 12px)`.
-fn dashes(color: Hsla) -> impl IntoElement {
-    let mut line = div().flex().h(px(2.)).w_full().overflow_hidden();
-    for _ in 0..80 {
-        line = line
-            .child(div().flex_none().w(px(6.)).h(px(2.)).bg(color))
-            .child(div().flex_none().w(px(6.)));
-    }
-    line
-}
-
-fn arrowhead(color: Hsla) -> impl IntoElement {
-    canvas(
-        |_, _, _| {},
-        move |bounds, _, window, _| {
-            let mut path = PathBuilder::fill();
-            let o = bounds.origin;
-            path.move_to(o);
-            path.line_to(point(o.x + px(6.), o.y + px(4.)));
-            path.line_to(point(o.x, o.y + px(8.)));
-            path.close();
-            if let Ok(path) = path.build() {
-                window.paint_path(path, color);
-            }
-        },
-    )
-    .w(px(6.))
-    .h(px(8.))
-}
-
-fn connector(theme: &Theme, tunnel: bool) -> impl IntoElement {
-    let p = &theme.palette;
-    let color = if tunnel {
-        p.primary.main
-    } else {
-        p.text.disabled
-    };
-    let mut connector = div()
-        .relative()
-        .flex_1()
-        .min_w(px(24.))
-        .h(px(30.))
-        .mx(Theme::spacing(0.5))
-        .mt(-Theme::spacing(3.5))
-        .child(
-            div()
-                .absolute()
-                .top(px(14.))
-                .left(px(0.))
-                .right(px(0.))
-                .child(dashes(color)),
-        )
-        .child(
-            div()
-                .absolute()
-                .top(px(12.))
-                .right(px(-1.))
-                .child(arrowhead(color)),
-        );
-    if tunnel {
-        connector = connector.child(
-            div()
-                .absolute()
-                .top(px(-2.))
-                .left(px(0.))
-                .right(px(0.))
-                .flex()
-                .justify_center()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(Theme::spacing(0.25))
-                        .px(Theme::spacing(0.5))
-                        .rounded(px(theme.radius * 0.5))
-                        .bg(p.background_paper)
-                        .child(icon("LockOutlined", 11., p.primary.main))
-                        .child(
-                            text(
-                                "SSH",
-                                body2()
-                                    .size(DIAGRAM_BADGE_SIZE)
-                                    .weight(weight::BOLD)
-                                    .line_height(DIAGRAM_BADGE_SIZE * 1.5)
-                                    .tracking(0.4),
-                                p.primary.main,
-                            )
-                            .no_truncate(),
-                        ),
-                ),
-        );
-    }
-    connector
-}
-
-/// The "what does this tunnel actually do?" picture.
-pub fn diagram(
-    theme: &Theme,
-    kind: ForwardType,
-    bind_port: &str,
-    target_host: &str,
-    target_port: &str,
-    server: &str,
-) -> AnyElement {
-    let p = &theme.palette;
-    let model = forward_diagram(kind, bind_port, target_host, target_port, server);
-    let mut row = div().flex().items_stretch();
-    let count = model.nodes.len();
-    for (index, node) in model.nodes.iter().enumerate() {
-        let last = index + 1 == count;
-        let node_el = div()
-            .flex()
-            .flex_col()
-            .items_center()
-            .gap(Theme::spacing(0.5))
-            .w(px(118.))
-            .flex_none()
-            .child(
-                div()
-                    .size(px(44.))
-                    .rounded_full()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .bg(p.action.hover)
-                    .border_1()
-                    .border_color(p.divider)
-                    .child(icon(node.icon.icon_name(), MEDIUM, p.primary.main)),
-            )
-            .child(
-                div().max_w(px(118.)).overflow_hidden().child(text(
-                    node.title.clone(),
-                    body2()
-                        .size(DIAGRAM_TITLE_SIZE)
-                        .weight(weight::SEMIBOLD)
-                        .line_height(DIAGRAM_TITLE_SIZE * 1.43)
-                        .tracking(DIAGRAM_TITLE_SIZE * 0.01071),
-                    p.text.primary,
-                )),
-            )
-            .child(
-                div()
-                    .w_full()
-                    .text_center()
-                    .font_family(fonts::MONO)
-                    .text_size(px(DIAGRAM_SUB_SIZE))
-                    .line_height(px(DIAGRAM_SUB_SIZE * 1.43))
-                    .text_color(p.text.secondary)
-                    .child(node.sub.clone()),
-            );
-        let mut cell = div().flex().items_center().min_w_0();
-        cell = if last {
-            cell.flex_none()
-        } else {
-            cell.flex_1().flex_basis(px(0.))
-        };
-        cell = cell.child(node_el);
-        if !last {
-            cell = cell.child(connector(theme, index == 0));
-        }
-        row = row.child(cell);
-    }
-    div()
-        .flex()
-        .flex_col()
-        .child(row)
-        .child(
-            div()
-                .mt(Theme::spacing(1.5))
-                .flex()
-                .justify_center()
-                .child(para(model.summary, body2(), p.text.secondary).center()),
-        )
-        .into_any_element()
 }
