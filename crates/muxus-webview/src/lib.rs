@@ -16,7 +16,9 @@
 //! app opens pages the way the browser build of Muxus does (and draws topologies itself).
 
 pub mod browser;
+pub mod keys;
 mod manager;
+pub mod pages;
 pub mod protocol;
 pub mod request;
 pub mod topology;
