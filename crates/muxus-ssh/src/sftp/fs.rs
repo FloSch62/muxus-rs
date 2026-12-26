@@ -1,8 +1,8 @@
-//! Typed requests on a connection's shared SFTP session, with pipelined reads and writes.
+//! Typed requests on a connection's shared SFTP session, with pipelined reads and writes, and
+//! the same requests on this computer's own files.
 
 use std::collections::VecDeque;
 use std::future::Future;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use russh_sftp::client::error::Error as ClientError;
@@ -11,6 +11,7 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
+use super::local::LocalFiles;
 use crate::connection::BoxFuture;
 use crate::connection::manager::{ManagedConnection, SftpChannel};
 
@@ -37,6 +38,13 @@ impl SftpSource for ManagedConnection {
 pub(crate) const POSIX_RENAME: &str = "posix-rename@openssh.com";
 /// Read and write request size. Every SFTP server must accept 32 KiB data packets.
 pub(crate) const CHUNK: usize = 32 * 1024;
+/// What only OpenSSH's own server announces, since version 8.7.
+const EXPAND_PATH: &str = "expand-path@openssh.com";
+/// Requests for the names of one folder kept out at once, where the server is known to take
+/// them in turn.
+const MAX_LISTINGS: usize = 8;
+/// How much of a file of this computer is read or written at once.
+const LOCAL_CHUNK: usize = 256 * 1024;
 /// Read requests kept in flight once a transfer is under way.
 const READ_WINDOW: usize = 16;
 /// Write requests kept in flight.
@@ -138,6 +146,21 @@ pub(crate) type SftpResult<T> = Result<T, SftpError>;
 /// One outstanding read request: the data at its offset.
 type ReadTask = JoinHandle<Result<Vec<u8>, ClientError>>;
 
+/// Puts `request` on its way: its first poll hands it to the session, so what is started
+/// after this reaches the server after it. The answer follows from the task.
+pub(crate) async fn sent<T, F>(request: F) -> JoinHandle<T>
+where
+    T: Send + 'static,
+    F: Future<Output = T> + Send + 'static,
+{
+    let mut request = Box::pin(request);
+    let first = std::future::poll_fn(|cx| std::task::Poll::Ready(request.as_mut().poll(cx))).await;
+    match first {
+        std::task::Poll::Ready(answer) => tokio::spawn(async move { answer }),
+        std::task::Poll::Pending => tokio::spawn(request),
+    }
+}
+
 /// Status-only results (rename, remove, ...) from a raw request.
 fn status_only<T>(result: Result<T, ClientError>) -> Result<(), ClientError> {
     result.map(|_| ())
@@ -149,35 +172,102 @@ fn status_only<T>(result: Result<T, ClientError>) -> Result<(), ClientError> {
 /// connection, so the next operation opens a fresh one, as the TypeScript manager did on the
 /// channel's `close`. When an operation's very first request finds the session already ended,
 /// nothing reached the server yet and the request is repeated on a fresh session.
+///
+/// The same requests reach this computer's own files (`RemoteFs::local`), which is how a
+/// local session's browser and the local side of a copy are served.
 #[derive(Clone)]
 pub(crate) struct RemoteFs {
     inner: Arc<Inner>,
 }
 
-struct Inner {
+enum Inner {
+    Sftp(Session),
+    Local(Arc<LocalFiles>),
+}
+
+struct Session {
     connection: Arc<dyn SftpSource>,
-    channel: Mutex<Arc<SftpChannel>>,
-    started: AtomicBool,
+    current: Mutex<Current>,
+    /// Held by whoever replaces a session that had ended.
+    reopening: tokio::sync::Mutex<()>,
+}
+
+struct Current {
+    channel: Arc<SftpChannel>,
+    /// Whether it has answered anything since it was taken from the connection.
+    answered: bool,
+}
+
+/// Runs a request on this computer's files off the async threads.
+async fn on_disk<T, F>(files: &Arc<LocalFiles>, work: F) -> SftpResult<T>
+where
+    T: Send + 'static,
+    F: FnOnce(&LocalFiles) -> SftpResult<T> + Send + 'static,
+{
+    let files = files.clone();
+    tokio::task::spawn_blocking(move || work(&files))
+        .await
+        .unwrap_or_else(|join| Err(SftpError::Other(join.to_string())))
 }
 
 impl RemoteFs {
     pub(crate) async fn open_on(connection: Arc<dyn SftpSource>) -> Result<Self, String> {
         let channel = connection.sftp().await?;
         Ok(Self {
-            inner: Arc::new(Inner {
+            inner: Arc::new(Inner::Sftp(Session {
                 connection,
-                channel: Mutex::new(channel),
-                started: AtomicBool::new(false),
-            }),
+                current: Mutex::new(Current {
+                    channel,
+                    answered: false,
+                }),
+                reopening: tokio::sync::Mutex::new(()),
+            })),
         })
     }
 
-    pub(crate) fn channel(&self) -> Arc<SftpChannel> {
-        self.inner
-            .channel
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+    /// This computer's files.
+    pub(crate) fn local(files: Arc<LocalFiles>) -> Self {
+        Self {
+            inner: Arc::new(Inner::Local(files)),
+        }
+    }
+
+    /// Whether these are this computer's files.
+    pub(crate) fn is_local(&self) -> bool {
+        matches!(*self.inner, Inner::Local(_))
+    }
+
+    /// The session, or this computer's files to answer from instead.
+    fn session(&self) -> Result<&Session, &Arc<LocalFiles>> {
+        match &*self.inner {
+            Inner::Sftp(session) => Ok(session),
+            Inner::Local(files) => Err(files),
+        }
+    }
+}
+
+impl Session {
+    fn current(&self) -> std::sync::MutexGuard<'_, Current> {
+        self.current.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn channel(&self) -> Arc<SftpChannel> {
+        self.current().channel.clone()
+    }
+
+    /// Whether a request asked of `asked` that ended in `result` is asked again of a fresh
+    /// session. A session that ended while nobody used it shows on what is asked of it first,
+    /// which can be several requests sent together.
+    fn asks_again<T>(&self, asked: &Arc<SftpChannel>, result: &SftpResult<T>) -> bool {
+        let mut current = self.current();
+        let same = Arc::ptr_eq(asked, &current.channel);
+        if matches!(result, Err(SftpError::Closed)) {
+            return !same || !current.answered;
+        }
+        if same {
+            current.answered = true;
+        }
+        false
     }
 
     fn supports(&self, extension: &str) -> bool {
@@ -190,30 +280,49 @@ impl RemoteFs {
         F: Fn(Arc<SftpChannel>) -> Fut,
         Fut: Future<Output = Result<T, ClientError>>,
     {
-        let result = request(self.channel()).await.map_err(SftpError::from);
-        let first = !self.inner.started.swap(true, Ordering::SeqCst);
-        match &result {
-            Err(SftpError::Closed) => {
-                self.inner.connection.reset_sftp().await;
-                if first {
-                    let fresh = self
-                        .inner
-                        .connection
-                        .sftp()
-                        .await
-                        .map_err(SftpError::Other)?;
-                    *self.inner.channel.lock().unwrap_or_else(|e| e.into_inner()) = fresh.clone();
-                    return request(fresh).await.map_err(SftpError::from);
-                }
+        let asked = self.channel();
+        let result = request(asked.clone()).await.map_err(SftpError::from);
+        if self.asks_again(&asked, &result) {
+            let fresh = self.reopened(&asked).await?;
+            let again = request(fresh.clone()).await.map_err(SftpError::from);
+            if self.asks_again(&fresh, &again) || matches!(again, Err(SftpError::Lost(_))) {
+                self.connection.reset_sftp().await;
             }
-            Err(SftpError::Lost(_)) => self.inner.connection.reset_sftp().await,
-            _ => {}
+            return again;
+        }
+        if matches!(result, Err(SftpError::Closed | SftpError::Lost(_))) {
+            self.connection.reset_sftp().await;
         }
         result
     }
 
+    /// The session that replaces `ended`: opened now, or by a request that noticed sooner.
+    async fn reopened(&self, ended: &Arc<SftpChannel>) -> SftpResult<Arc<SftpChannel>> {
+        let _one = self.reopening.lock().await;
+        let current = self.channel();
+        if !Arc::ptr_eq(&current, ended) {
+            return Ok(current);
+        }
+        self.connection.reset_sftp().await;
+        let fresh = self.connection.sftp().await.map_err(SftpError::Other)?;
+        *self.current() = Current {
+            channel: fresh.clone(),
+            answered: false,
+        };
+        Ok(fresh)
+    }
+}
+
+impl RemoteFs {
     pub(crate) async fn realpath(&self, path: &str) -> SftpResult<String> {
-        let name = self
+        let session = match self.session() {
+            Ok(session) => session,
+            Err(files) => {
+                let path = path.to_string();
+                return on_disk(files, move |files| files.realpath(&path)).await;
+            }
+        };
+        let name = session
             .call(|c| {
                 let path = path.to_string();
                 async move { c.session.realpath(path).await }
@@ -228,44 +337,93 @@ impl RemoteFs {
 
     /// Every entry of a directory, `.` and `..` included, with the server's long names.
     pub(crate) async fn read_dir(&self, path: &str) -> SftpResult<Vec<russh_sftp::protocol::File>> {
-        let handle = self
+        let session = match self.session() {
+            Ok(session) => session,
+            Err(files) => {
+                let path = path.to_string();
+                return on_disk(files, move |files| files.read_dir(&path)).await;
+            }
+        };
+        let handle = session
             .call(|c| {
                 let path = path.to_string();
                 async move { c.session.opendir(path).await }
             })
             .await?
             .handle;
-        let session = self.channel();
+        // OpenSSH takes its requests one after the other, so the next names can be asked for
+        // ahead of the last ones. Another server may handle two at once, and list the same
+        // names twice.
+        let ahead = session.supports(EXPAND_PATH);
+        let channel = session.channel();
         let mut entries = Vec::new();
+        let mut waiting: VecDeque<JoinHandle<Result<russh_sftp::protocol::Name, ClientError>>> =
+            VecDeque::new();
+        // Most folders fit one reply, and the second says so; a long one is worth more.
+        let mut depth = if ahead { 2 } else { 1 };
         let result = loop {
-            match session.session.readdir(handle.clone()).await {
-                Ok(name) => entries.extend(name.files),
-                Err(err) => {
+            while waiting.len() < depth {
+                let (channel, handle) = (channel.clone(), handle.clone());
+                waiting.push_back(sent(async move { channel.session.readdir(handle).await }).await);
+            }
+            let Some(reply) = waiting.pop_front() else {
+                break Err(SftpError::Other("Unexpected packet".into()));
+            };
+            match reply.await {
+                Ok(Ok(name)) => entries.extend(name.files),
+                Ok(Err(err)) => {
                     let err = SftpError::from(err);
                     break if err.is_eof() { Ok(()) } else { Err(err) };
                 }
+                Err(join) => break Err(SftpError::Other(join.to_string())),
+            }
+            if ahead {
+                depth = (depth * 2).min(MAX_LISTINGS);
             }
         };
-        let _ = session.session.close(handle).await;
+        if ahead {
+            // Whatever is asked for next comes after this anyway.
+            drop(sent(async move { channel.session.close(handle).await }).await);
+        } else {
+            // Next the folder may be deleted, which another server could refuse while it is
+            // open.
+            let _ = channel.session.close(handle).await;
+        }
         result.map(|()| entries)
     }
 
     pub(crate) async fn stat(&self, path: &str) -> SftpResult<FileAttributes> {
-        self.call(|c| {
-            let path = path.to_string();
-            async move { c.session.stat(path).await }
-        })
-        .await
-        .map(|attrs| attrs.attrs)
+        let session = match self.session() {
+            Ok(session) => session,
+            Err(files) => {
+                let path = path.to_string();
+                return on_disk(files, move |files| files.stat(&path)).await;
+            }
+        };
+        session
+            .call(|c| {
+                let path = path.to_string();
+                async move { c.session.stat(path).await }
+            })
+            .await
+            .map(|attrs| attrs.attrs)
     }
 
     pub(crate) async fn lstat(&self, path: &str) -> SftpResult<FileAttributes> {
-        self.call(|c| {
-            let path = path.to_string();
-            async move { c.session.lstat(path).await }
-        })
-        .await
-        .map(|attrs| attrs.attrs)
+        let session = match self.session() {
+            Ok(session) => session,
+            Err(files) => {
+                let path = path.to_string();
+                return on_disk(files, move |files| files.lstat(&path)).await;
+            }
+        };
+        session
+            .call(|c| {
+                let path = path.to_string();
+                async move { c.session.lstat(path).await }
+            })
+            .await
+            .map(|attrs| attrs.attrs)
     }
 
     /// `lstat`, with a missing file as `None`.
@@ -278,41 +436,80 @@ impl RemoteFs {
     }
 
     pub(crate) async fn mkdir(&self, path: &str) -> SftpResult<()> {
-        self.call(|c| {
-            let path = path.to_string();
-            async move { status_only(c.session.mkdir(path, FileAttributes::empty()).await) }
-        })
-        .await
+        let session = match self.session() {
+            Ok(session) => session,
+            Err(files) => {
+                let path = path.to_string();
+                return on_disk(files, move |files| files.mkdir(&path)).await;
+            }
+        };
+        session
+            .call(|c| {
+                let path = path.to_string();
+                async move { status_only(c.session.mkdir(path, FileAttributes::empty()).await) }
+            })
+            .await
     }
 
     pub(crate) async fn rmdir(&self, path: &str) -> SftpResult<()> {
-        self.call(|c| {
-            let path = path.to_string();
-            async move { status_only(c.session.rmdir(path).await) }
-        })
-        .await
+        let session = match self.session() {
+            Ok(session) => session,
+            Err(files) => {
+                let path = path.to_string();
+                return on_disk(files, move |files| files.rmdir(&path)).await;
+            }
+        };
+        session
+            .call(|c| {
+                let path = path.to_string();
+                async move { status_only(c.session.rmdir(path).await) }
+            })
+            .await
     }
 
     pub(crate) async fn remove(&self, path: &str) -> SftpResult<()> {
-        self.call(|c| {
-            let path = path.to_string();
-            async move { status_only(c.session.remove(path).await) }
-        })
-        .await
+        let session = match self.session() {
+            Ok(session) => session,
+            Err(files) => {
+                let path = path.to_string();
+                return on_disk(files, move |files| files.remove(&path)).await;
+            }
+        };
+        session
+            .call(|c| {
+                let path = path.to_string();
+                async move { status_only(c.session.remove(path).await) }
+            })
+            .await
     }
 
     pub(crate) async fn rename(&self, from: &str, to: &str) -> SftpResult<()> {
-        self.call(|c| {
-            let (from, to) = (from.to_string(), to.to_string());
-            async move { status_only(c.session.rename(from, to).await) }
-        })
-        .await
+        let session = match self.session() {
+            Ok(session) => session,
+            Err(files) => {
+                let (from, to) = (from.to_string(), to.to_string());
+                return on_disk(files, move |files| files.rename(&from, &to)).await;
+            }
+        };
+        session
+            .call(|c| {
+                let (from, to) = (from.to_string(), to.to_string());
+                async move { status_only(c.session.rename(from, to).await) }
+            })
+            .await
     }
 
     /// `posix-rename@openssh.com`: replaces the destination atomically. A server that never
     /// advertised it gets no request; that answers "unsupported", as `ssh2` did.
     pub(crate) async fn posix_rename(&self, from: &str, to: &str) -> SftpResult<()> {
-        if !self.supports(POSIX_RENAME) {
+        let session = match self.session() {
+            Ok(session) => session,
+            Err(files) => {
+                let (from, to) = (from.to_string(), to.to_string());
+                return on_disk(files, move |files| files.posix_rename(&from, &to)).await;
+            }
+        };
+        if !session.supports(POSIX_RENAME) {
             return Err(SftpError::Status {
                 code: StatusCode::OpUnsupported,
                 message: "Server does not support this extended request".into(),
@@ -323,7 +520,7 @@ impl RemoteFs {
             data.extend_from_slice(&(part.len() as u32).to_be_bytes());
             data.extend_from_slice(part.as_bytes());
         }
-        let reply = self
+        let reply = session
             .call(|c| {
                 let data = data.clone();
                 async move { c.session.extended(POSIX_RENAME, data).await }
@@ -343,48 +540,77 @@ impl RemoteFs {
         flags: OpenFlags,
         mode: Option<u32>,
     ) -> SftpResult<SftpHandle> {
+        let session = match self.session() {
+            Ok(session) => session,
+            Err(files) => {
+                let path = path.to_string();
+                return on_disk(files, move |files| files.open(&path, flags, mode)).await;
+            }
+        };
         let attrs = FileAttributes {
             permissions: mode,
             ..FileAttributes::empty()
         };
-        self.call(|c| {
-            let (path, attrs) = (path.to_string(), attrs.clone());
-            async move { c.session.open(path, flags, attrs).await }
-        })
-        .await
-        .map(|handle| handle.handle)
+        session
+            .call(|c| {
+                let (path, attrs) = (path.to_string(), attrs.clone());
+                async move { c.session.open(path, flags, attrs).await }
+            })
+            .await
+            .map(|handle| handle.handle)
     }
 
     /// Sets an open file's permission bits. Unlike the mode given to `open`, the server's umask
     /// does not apply.
     pub(crate) async fn set_mode(&self, handle: &SftpHandle, mode: u32) -> SftpResult<()> {
+        let session = match self.session() {
+            Ok(session) => session,
+            Err(files) => {
+                let handle = handle.clone();
+                return on_disk(files, move |files| files.set_mode(&handle, mode)).await;
+            }
+        };
         let attrs = FileAttributes {
             permissions: Some(mode),
             ..FileAttributes::empty()
         };
-        self.call(|c| {
-            let (handle, attrs) = (handle.clone(), attrs.clone());
-            async move { status_only(c.session.fsetstat(handle, attrs).await) }
-        })
-        .await
+        session
+            .call(|c| {
+                let (handle, attrs) = (handle.clone(), attrs.clone());
+                async move { status_only(c.session.fsetstat(handle, attrs).await) }
+            })
+            .await
     }
 
     pub(crate) async fn close(&self, handle: &SftpHandle) -> SftpResult<()> {
-        self.call(|c| {
-            let handle = handle.clone();
-            async move { status_only(c.session.close(handle).await) }
-        })
-        .await
+        let session = match self.session() {
+            Ok(session) => session,
+            Err(files) => return files.close(handle),
+        };
+        session
+            .call(|c| {
+                let handle = handle.clone();
+                async move { status_only(c.session.close(handle).await) }
+            })
+            .await
     }
 
     /// The attributes of an open file, whatever its name points to by now.
     pub(crate) async fn fstat(&self, handle: &SftpHandle) -> SftpResult<FileAttributes> {
-        self.call(|c| {
-            let handle = handle.clone();
-            async move { c.session.fstat(handle).await }
-        })
-        .await
-        .map(|attrs| attrs.attrs)
+        let session = match self.session() {
+            Ok(session) => session,
+            Err(files) => {
+                let handle = handle.clone();
+                return on_disk(files, move |files| files.fstat(&handle)).await;
+            }
+        };
+        session
+            .call(|c| {
+                let handle = handle.clone();
+                async move { c.session.fstat(handle).await }
+            })
+            .await
+            .map(|attrs| attrs.attrs)
     }
 
     /// Bytes `start` to `end` of an open file, or `None` when the file ends sooner.
@@ -394,11 +620,20 @@ impl RemoteFs {
         start: u64,
         end: u64,
     ) -> SftpResult<Option<Vec<u8>>> {
+        let session = match self.session() {
+            Ok(session) => session,
+            Err(files) => {
+                let handle = handle.clone();
+                let length = (end - start) as usize;
+                let bytes = on_disk(files, move |files| files.read(&handle, start, length)).await?;
+                return Ok((bytes.len() == length).then_some(bytes));
+            }
+        };
         let mut bytes = Vec::with_capacity((end - start) as usize);
         while (bytes.len() as u64) < end - start {
             let at = start + bytes.len() as u64;
             let want = (end - at).min(CHUNK as u64) as u32;
-            let read = self
+            let read = session
                 .call(|c| {
                     let handle = handle.clone();
                     async move { c.session.read(handle, at, want).await }
@@ -416,7 +651,7 @@ impl RemoteFs {
 
     /// Streams an open file from its start: chunks in order on the returned channel, ending with
     /// the channel closing at EOF or after an error. The handle is closed and `on_end` runs once
-    /// the file is read through or the receiver is dropped.
+    /// the file is read through or the receiver is dropped; the channel closes before that.
     pub(crate) fn stream_reader(
         &self,
         handle: SftpHandle,
@@ -436,6 +671,8 @@ impl RemoteFs {
         let fs = self.clone();
         tokio::spawn(async move {
             fs.pump_reads(&handle, start, &tx).await;
+            // The reader has the whole file: closing it is a round trip nobody waits for.
+            drop(tx);
             let _ = fs.close(&handle).await;
             on_end();
         });
@@ -448,7 +685,33 @@ impl RemoteFs {
         start: u64,
         tx: &mpsc::Sender<SftpResult<Vec<u8>>>,
     ) {
-        let session = self.channel();
+        let session = match self.session() {
+            Ok(session) => session.channel(),
+            Err(files) => {
+                // A disk answers at once: one read after the other, in larger pieces.
+                let mut at = start;
+                loop {
+                    let handle = handle.clone();
+                    let read = tokio::select! {
+                        read = on_disk(files, move |files| files.read(&handle, at, LOCAL_CHUNK)) => read,
+                        () = tx.closed() => return,
+                    };
+                    match read {
+                        Ok(bytes) if bytes.is_empty() => return,
+                        Ok(bytes) => {
+                            at += bytes.len() as u64;
+                            if tx.send(Ok(bytes)).await.is_err() {
+                                return;
+                            }
+                        }
+                        Err(err) => {
+                            let _ = tx.send(Err(err)).await;
+                            return;
+                        }
+                    }
+                }
+            }
+        };
         let mut in_flight: VecDeque<(u64, ReadTask)> = VecDeque::new();
         let mut next = start;
         // Ramp up like a slow start, so small files cost one request plus the EOF probe.
@@ -539,7 +802,28 @@ impl RemoteFs {
     where
         R: AsyncRead + Unpin + ?Sized,
     {
-        let session = self.channel();
+        let session = match self.session() {
+            Ok(session) => session,
+            Err(files) => {
+                let mut offset = start;
+                loop {
+                    let mut chunk = vec![0u8; LOCAL_CHUNK];
+                    let read = body.read(&mut chunk).await.map_err(WriteError::Body)?;
+                    if read == 0 {
+                        return Ok(offset);
+                    }
+                    chunk.truncate(read);
+                    let (handle, at) = (handle.clone(), offset);
+                    on_disk(files, move |files| files.write(&handle, at, &chunk))
+                        .await
+                        .map_err(WriteError::Sftp)?;
+                    offset += read as u64;
+                    on_written(offset);
+                }
+            }
+        };
+        let connection = session.connection.clone();
+        let session = session.channel();
         let mut in_flight: VecDeque<JoinHandle<Result<usize, ClientError>>> = VecDeque::new();
         let mut offset = start;
         let mut acknowledged = start;
@@ -588,7 +872,7 @@ impl RemoteFs {
             task.abort();
         }
         if let Err(WriteError::Sftp(SftpError::Lost(_))) = &result {
-            self.inner.connection.reset_sftp().await;
+            connection.reset_sftp().await;
         }
         result
     }

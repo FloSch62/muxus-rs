@@ -282,7 +282,7 @@ impl AppShell {
             let mut options = SftpPanelOptions::new(conn_id.clone());
             options.fill = true;
             // The pane's heading says what this is and whose.
-            options.under_heading = true;
+            options.headless = true;
             options.host_label = Some(tab.title.clone());
             options.terminal_path = tab.terminal_cwd.clone();
             if let Some(place) = &tab.sftp_place {

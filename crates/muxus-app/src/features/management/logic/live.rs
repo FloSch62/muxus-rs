@@ -243,6 +243,21 @@ pub fn status_label(streaming: bool, paused: bool, synced: bool) -> &'static str
     }
 }
 
+/// How long the ring around the dot of a running stream takes to go out and come back.
+pub const PULSE_MS: u64 = 1600;
+
+/// The ring around the dot of a running stream, `progress` (0 to 1) through its run
+/// (`muxus-pulse`): 3px of the success color at 20%, out to 5px at 5% by the half, and back.
+/// The spread in px and the opacity.
+pub fn pulse_ring(progress: f32) -> (f32, f32) {
+    let out = if progress < 0.5 {
+        progress * 2.
+    } else {
+        (1. - progress) * 2.
+    };
+    (3. + 2. * out, 0.2 - 0.15 * out)
+}
+
 /// What the empty table says.
 pub fn empty_message(streaming: bool, filter: &str) -> &'static str {
     if streaming {
@@ -416,5 +431,19 @@ mod tests {
         assert_eq!(empty_message(true, "x"), "Waiting for the first update …");
         assert_eq!(empty_message(false, "x"), "Nothing matches the filter.");
         assert_eq!(empty_message(false, ""), "No values were received.");
+    }
+
+    #[test]
+    fn pulses_the_ring_of_a_running_stream_out_and_back() {
+        let close =
+            |a: (f32, f32), b: (f32, f32)| (a.0 - b.0).abs() < 1e-5 && (a.1 - b.1).abs() < 1e-5;
+        // At rest it is the ring the dot has without the animation.
+        assert!(close(pulse_ring(0.), (3., 0.2)));
+        // `50%`: 5px at 5%.
+        assert!(close(pulse_ring(0.5), (5., 0.05)));
+        // Each half has 16 of the run's 32 steps (`inSteps(800)`), and they mirror.
+        assert!(close(pulse_ring(8. / 32.), (4., 0.125)));
+        assert!(close(pulse_ring(24. / 32.), (4., 0.125)));
+        assert!(close(pulse_ring(31. / 32.), pulse_ring(1. / 32.)));
     }
 }

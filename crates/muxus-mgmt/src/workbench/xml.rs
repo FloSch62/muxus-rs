@@ -723,22 +723,6 @@ pub fn xpath_for(chain: &[&DataNode]) -> String {
     format!("/{}", steps.join("/"))
 }
 
-/// The config subtree of a node wrapped in its ancestors, for edit-config.
-pub fn config_skeleton_for(chain: &[&DataNode], leaf_value: Option<&str>) -> String {
-    let Some(target) = chain.last() else {
-        return String::new();
-    };
-    let inner = leaf_value.map(escape_xml).unwrap_or_default();
-    if target.kind == DataNodeKind::Leaf {
-        let name = &target.name;
-        return subtree_filter_for(
-            &chain[..chain.len() - 1],
-            &format!("<{name}>{inner}</{name}>"),
-        );
-    }
-    subtree_filter_for(chain, "")
-}
-
 fn scalar_text(value: &serde_json::Value) -> String {
     match value {
         serde_json::Value::String(text) => text.clone(),

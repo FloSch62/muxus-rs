@@ -4,17 +4,21 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use crate::host_stats_reader::{FakeHost, reader_for};
+
 use async_trait::async_trait;
 use muxus_core::api::{
-    CpuTime, DiskStats, HostStatsResponse, HostStatsSample, MemoryStats, NetworkStats,
+    CpuTime, DiskIoStats, DiskStats, HostGpuSample, HostStatsResponse, HostStatsSample,
+    MemoryStats, NetworkStats,
 };
+use muxus_session::stats::reader::{HostStatsRequest, host_stats_response};
 use muxus_session::stats::view::{
     MeterLevel, StatusBarItem, describe_users, format_bytes, format_percent, format_rate,
     format_uptime, host_stats_view, meter_level, status_bar_item_list, timed_sample,
     with_status_bar_item,
 };
 use muxus_session::stats::{
-    HOST_STATS_SCRIPT, HostStatsReading, RemoteCommand, SharedReadings, host_stats_response,
+    HOST_STATS_SCRIPT, HostStatsDetail, HostStatsReading, RemoteCommand, host_stats_script,
     parse_host_stats, read_remote_host_stats,
 };
 use serde_json::json;
@@ -328,11 +332,13 @@ impl RemoteCommand for StubHost {
 #[tokio::test]
 async fn runs_the_script_through_sh_on_stdin_so_the_login_shell_never_parses_it() {
     let host = StubHost::new(Ok(&linux_output()));
-    let reading = read_remote_host_stats(&host).await.unwrap();
+    let reading = read_remote_host_stats(&host, HOST_STATS_SCRIPT)
+        .await
+        .unwrap();
     let (command, stdin) = host.last.lock().unwrap().clone().unwrap();
     assert_eq!(command, "sh -s");
     assert_eq!(stdin, HOST_STATS_SCRIPT.as_bytes());
-    let HostStatsReading::Supported(sample) = reading else {
+    let HostStatsReading::Supported { sample, .. } = reading else {
         panic!("unsupported")
     };
     assert_eq!(sample.hostname.as_deref(), Some("web-01"));
@@ -342,8 +348,8 @@ async fn runs_the_script_through_sh_on_stdin_so_the_login_shell_never_parses_it(
 async fn reports_a_host_that_answers_without_the_markers_as_unsupported() {
     let host = StubHost::new(Ok("Command not allowed\r\n"));
     assert_eq!(
-        read_remote_host_stats(&host).await,
-        Ok(HostStatsReading::Unsupported)
+        read_remote_host_stats(&host, HOST_STATS_SCRIPT).await,
+        Ok(HostStatsReading::Unsupported { timed_out: false })
     );
 }
 
@@ -351,7 +357,7 @@ async fn reports_a_host_that_answers_without_the_markers_as_unsupported() {
 async fn rejects_when_the_server_refuses_the_channel() {
     let host = StubHost::new(Err("(SSH) Channel open failure: open failed"));
     assert!(
-        read_remote_host_stats(&host)
+        read_remote_host_stats(&host, HOST_STATS_SCRIPT)
             .await
             .unwrap_err()
             .contains("Channel open failure")
@@ -380,8 +386,10 @@ async fn gives_up_on_a_host_that_never_finishes() {
             Ok(Box::new(rx))
         }
     }
-    let reading = read_remote_host_stats(&Hanging).await.unwrap();
-    let HostStatsReading::Supported(sample) = reading else {
+    let reading = read_remote_host_stats(&Hanging, HOST_STATS_SCRIPT)
+        .await
+        .unwrap();
+    let HostStatsReading::Supported { sample, .. } = reading else {
         panic!("unsupported")
     };
     assert_eq!(sample.hostname.as_deref(), Some("slow-01"));
@@ -390,7 +398,7 @@ async fn gives_up_on_a_host_that_never_finishes() {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn runs_the_real_script_on_this_linux_machine_and_gets_every_source() {
-    let sample = muxus_session::stats::read_local_host_stats().await;
+    let sample = muxus_session::stats::read_local_host_stats(HOST_STATS_SCRIPT).await;
     assert!(sample.hostname.is_some_and(|name| !name.is_empty()));
     assert!(
         sample
@@ -409,49 +417,261 @@ async fn runs_the_real_script_on_this_linux_machine_and_gets_every_source() {
     assert!(disk.total_bytes > 0);
 }
 
-#[tokio::test]
-async fn shares_one_reading_between_requests_for_the_same_connection() {
-    let host = Arc::new(StubHost {
-        delay: Duration::from_millis(50),
-        ..StubHost::new(Ok(&linux_output()))
-    });
-    let readings = Arc::new(SharedReadings::new());
-    let read = |readings: Arc<SharedReadings>, host: Arc<StubHost>| async move {
-        readings
-            .read("ssh:conn-1", || async {
-                read_remote_host_stats(host.as_ref()).await
-            })
-            .await
-    };
-    let (first, second) = tokio::join!(
-        read(readings.clone(), host.clone()),
-        read(readings.clone(), host.clone())
-    );
-    assert_eq!(host.execs.load(Ordering::SeqCst), 1);
-    assert_eq!(first, second);
-    // Once it is done, the next poll reads again.
-    read(readings, host.clone()).await.unwrap();
-    assert_eq!(host.execs.load(Ordering::SeqCst), 2);
+// --- readings for the host monitor -------------------------------------------
+
+fn with_sections(extra: &[String]) -> String {
+    [section("begin", &[]), section("hostname", &["gpu-01"])]
+        .into_iter()
+        .chain(extra.iter().cloned())
+        .chain([section("end", &[])])
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn detail(disk_io: bool, gpu: bool) -> HostStatsDetail {
+    HostStatsDetail { disk_io, gpu }
 }
 
 #[test]
-fn answers_ok_with_the_sample_or_unsupported() {
-    let sample = HostStatsSample {
-        hostname: Some("web-01".into()),
-        ..HostStatsSample::default()
-    };
-    let ok = host_stats_response(
-        &HostStatsReading::Supported(Box::new(sample)),
-        1_700_000_000_000,
+fn asks_for_disk_counters_and_gpus_only_when_told_to() {
+    assert!(!HOST_STATS_SCRIPT.contains("diskstats"));
+    assert!(!HOST_STATS_SCRIPT.contains("nvidia-smi"));
+    assert_eq!(host_stats_script(detail(false, false)), HOST_STATS_SCRIPT);
+    assert!(host_stats_script(detail(true, false)).contains("cat /proc/diskstats"));
+    assert!(!host_stats_script(detail(true, false)).contains("nvidia-smi"));
+    assert!(host_stats_script(detail(false, true)).contains("command -v nvidia-smi"));
+    // Whatever is added, the end marker stays last.
+    assert!(
+        host_stats_script(detail(true, true))
+            .trim_end()
+            .ends_with("muxus_section end")
     );
+}
+
+#[test]
+fn sums_whole_disks_only_no_partitions_device_mapper_raid_or_loop_devices() {
+    let sample = parse_host_stats(&with_sections(&[
+        section(
+            "blockdevs",
+            &["dm-0", "loop0", "md0", "nvme0n1", "sda", "sr0"],
+        ),
+        section(
+            "diskstats",
+            &[
+                "   7       0 loop0 100 0 2000 10 0 0 0 0 0 10 10",
+                "   8       0 sda 5000 10 100000 900 3000 20 60000 700 0 1500 1600",
+                "   8       1 sda1 4000 10 80000 800 2500 20 50000 600 0 1300 1400",
+                "   8       2 sda2 1000 0 20000 100 500 0 10000 100 0 200 200",
+                " 259       0 nvme0n1 9000 0 400000 300 7000 0 200000 200 0 400 500",
+                " 259       1 nvme0n1p1 9000 0 400000 300 7000 0 200000 200 0 400 500",
+                " 253       0 dm-0 9000 0 400000 300 7000 0 200000 200 0 400 500",
+                "   9       0 md0 9000 0 400000 300 7000 0 200000 200 0 400 500",
+                "  11       0 sr0 5 0 40 1 0 0 0 0 0 1 1",
+            ],
+        ),
+    ]))
+    .unwrap();
+    // sda + nvme0n1, in 512-byte sectors.
     assert_eq!(
-        serde_json::to_value(&ok).unwrap(),
-        json!({ "status": "ok", "sampledAt": 1_700_000_000_000_i64, "sample": { "hostname": "web-01" } })
+        sample.disk_io,
+        Some(DiskIoStats {
+            read_bytes: (100_000 + 400_000) * 512,
+            written_bytes: (60_000 + 200_000) * 512,
+        })
     );
+}
+
+#[test]
+fn tells_partitions_by_their_names_when_sys_block_cannot_be_listed() {
+    let sample = parse_host_stats(&with_sections(&[section(
+        "diskstats",
+        &[
+            " 252       0 vda 10 0 1000 0 10 0 2000 0 0 0 0",
+            " 252       1 vda1 10 0 1000 0 10 0 2000 0 0 0 0",
+            " 179       0 mmcblk0 10 0 300 0 10 0 400 0 0 0 0",
+            " 179       1 mmcblk0p1 10 0 300 0 10 0 400 0 0 0 0",
+            " 202       0 xvda 10 0 50 0 10 0 60 0 0 0 0",
+            " 202       1 xvda1 10 0 50 0 10 0 60 0 0 0 0",
+        ],
+    )]))
+    .unwrap();
+    assert_eq!(
+        sample.disk_io,
+        Some(DiskIoStats {
+            read_bytes: 1350 * 512,
+            written_bytes: 2460 * 512,
+        })
+    );
+}
+
+#[test]
+fn leaves_disk_counters_out_on_a_host_without_them() {
+    assert_eq!(parse_host_stats(&with_sections(&[])).unwrap().disk_io, None);
+    let empty = with_sections(&[section("diskstats", &[])]);
+    assert_eq!(parse_host_stats(&empty).unwrap().disk_io, None);
+}
+
+#[test]
+fn reads_nvidia_cards_including_what_the_driver_cannot_tell() {
+    let sample = parse_host_stats(&with_sections(&[section(
+        "gpu",
+        &[
+            "0, NVIDIA GeForce RTX 4090, 37, 8123, 24564, 61",
+            "1, Tesla T4, [N/A], 15, 15360, [N/A]",
+            "NVIDIA-SMI has failed because it couldn't communicate with the NVIDIA driver.",
+        ],
+    )]))
+    .unwrap();
+    assert_eq!(
+        sample.gpus,
+        Some(vec![
+            HostGpuSample {
+                index: 0,
+                name: Some("NVIDIA GeForce RTX 4090".into()),
+                utilization: Some(0.37),
+                memory_used_bytes: Some(8123 * 1024 * 1024),
+                memory_total_bytes: Some(24564 * 1024 * 1024),
+                temperature_celsius: Some(61.0),
+            },
+            HostGpuSample {
+                index: 1,
+                name: Some("Tesla T4".into()),
+                utilization: None,
+                memory_used_bytes: Some(15 * 1024 * 1024),
+                memory_total_bytes: Some(15360 * 1024 * 1024),
+                temperature_celsius: None,
+            },
+        ])
+    );
+}
+
+#[tokio::test]
+async fn times_how_long_the_host_takes_to_start_answering() {
+    let host = StubHost::new(Ok(&linux_output()));
+    let script = host_stats_script(detail(true, false));
+    let reading = read_remote_host_stats(&host, &script).await.unwrap();
+    let (_, stdin) = host.last.lock().unwrap().clone().unwrap();
+    assert_eq!(stdin, script.as_bytes());
+    let HostStatsReading::Supported { latency_ms, .. } = reading else {
+        panic!("unsupported")
+    };
+    assert!(latency_ms.is_some_and(|latency| (0.0..1000.0).contains(&latency)));
+}
+
+#[tokio::test(start_paused = true)]
+async fn tells_a_host_that_said_nothing_in_time_from_one_that_answered_otherwise() {
+    /// Opens the channel and never writes to it.
+    struct Silent;
+    #[async_trait]
+    impl RemoteCommand for Silent {
+        async fn exec(
+            &self,
+            _command: &str,
+            _stdin: Vec<u8>,
+        ) -> Result<Box<dyn AsyncRead + Send + Unpin>, String> {
+            let (tx, rx) = tokio::io::duplex(1024);
+            tokio::spawn(async move {
+                let _held = tx;
+                std::future::pending::<()>().await;
+            });
+            Ok(Box::new(rx))
+        }
+    }
+    assert_eq!(
+        read_remote_host_stats(&Silent, HOST_STATS_SCRIPT).await,
+        Ok(HostStatsReading::Unsupported { timed_out: true })
+    );
+}
+
+// --- the status bar's route -----------------------------------------------------
+
+fn responding(outcome: muxus_session::stats::reader::HostStatsOutcome) -> HostStatsResponse {
+    host_stats_response(outcome, 1_700_000_000_000)
+}
+
+#[tokio::test]
+async fn reads_a_live_connection_under_its_own_lease_and_releases_it() {
+    let host = Arc::new(FakeHost::replying("conn-1", Ok(&linux_output())));
+    let reader = reader_for(&[&host]);
+    let response = responding(
+        reader
+            .ssh("conn-1", HostStatsRequest::default())
+            .await
+            .unwrap(),
+    );
+    assert_eq!(host.execs(), 1);
+    assert_eq!(host.releases(), 1);
+    let HostStatsResponse::Ok { sampled_at, sample } = response else {
+        panic!("unsupported")
+    };
+    assert_eq!(sampled_at, 1_700_000_000_000);
+    assert_eq!(sample.hostname.as_deref(), Some("web-01"));
+}
+
+#[tokio::test]
+async fn shares_one_reading_between_requests_for_the_same_connection() {
+    let host = Arc::new(FakeHost::replying("conn-1", Ok(&linux_output())));
+    let reader = reader_for(&[&host]);
+    let (first, second) = tokio::join!(
+        reader.ssh("conn-1", HostStatsRequest::default()),
+        reader.ssh("conn-1", HostStatsRequest::default())
+    );
+    assert_eq!(host.execs(), 1);
+    assert_eq!(first, second);
     assert!(matches!(
-        host_stats_response(&HostStatsReading::Unsupported, 0),
+        responding(first.unwrap()),
+        HostStatsResponse::Ok { .. }
+    ));
+    // Once it is done, the next poll reads again.
+    reader
+        .ssh("conn-1", HostStatsRequest::default())
+        .await
+        .unwrap();
+    assert_eq!(host.execs(), 2);
+}
+
+#[tokio::test]
+async fn answers_unsupported_for_a_host_without_a_posix_shell() {
+    let host = Arc::new(FakeHost::replying("conn-1", Ok("Invalid command\r\n")));
+    let reader = reader_for(&[&host]);
+    let outcome = reader
+        .ssh("conn-1", HostStatsRequest::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(responding(outcome)).unwrap(),
+        json!({ "status": "unsupported", "message": "The host does not run the statistics command." })
+    );
+}
+
+#[tokio::test]
+async fn never_opens_a_channel_on_a_connection_whose_server_has_not_run_a_command() {
+    // Old SR OS releases drop the whole transport when a second channel asks to exec.
+    let host = Arc::new(FakeHost {
+        ran_command: false,
+        ..FakeHost::replying("conn-1", Ok(&linux_output()))
+    });
+    let reader = reader_for(&[&host]);
+    let outcome = reader
+        .ssh("conn-1", HostStatsRequest::default())
+        .await
+        .unwrap();
+    assert!(matches!(
+        responding(outcome),
         HostStatsResponse::Unsupported { .. }
     ));
+    assert_eq!(host.execs(), 0);
+    assert_eq!(host.releases(), 1);
+}
+
+#[tokio::test]
+async fn answers_ok_with_the_sample() {
+    let reader = reader_for(&[]);
+    let ok = responding(reader.local(HostStatsDetail::default()).await.unwrap());
+    assert_eq!(
+        serde_json::to_value(&ok).unwrap(),
+        json!({ "status": "ok", "sampledAt": 1_700_000_000_000_i64, "sample": { "hostname": "this-computer" } })
+    );
 }
 
 // --- client view -------------------------------------------------------------

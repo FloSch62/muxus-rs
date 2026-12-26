@@ -5,7 +5,7 @@
 use std::time::Duration;
 
 use bytes::Bytes;
-use muxus_core::gnmi_path::{GnmiPathError, format_gnmi_path, join_gnmi_paths, parse_gnmi_path};
+use muxus_core::gnmi_path::{GnmiPathError, format_gnmi_path, join_gnmi_paths};
 use muxus_core::js::js_trim;
 use muxus_core::management::{
     GnmiDataType, GnmiEncoding, GnmiModel, GnmiNotification, GnmiSetOp, GnmiSetResult,
@@ -162,18 +162,6 @@ fn decode<M: Message + Default>(bytes: &[u8]) -> Result<M, GrpcError> {
             format!("Could not decode the response: {err}"),
         )
     })
-}
-
-/// Reject malformed path text up front with a readable message.
-pub fn validate_gnmi_paths<'a>(
-    paths: impl IntoIterator<Item = Option<&'a str>>,
-) -> Result<(), GnmiPathError> {
-    for path in paths.into_iter().flatten() {
-        if !js_trim(path).is_empty() {
-            parse_gnmi_path(path)?;
-        }
-    }
-    Ok(())
 }
 
 /// One gNMI target, one HTTP/2 connection, any number of calls on it.

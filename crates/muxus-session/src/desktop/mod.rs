@@ -57,6 +57,13 @@ pub use vault::StoreDesktopVault;
 
 use crate::Backend;
 
+/// What the sidebar calls a saved host (`database.savedHostName`): the name a gateway's
+/// questions give for where the connection is going.
+pub(crate) fn saved_host_name(database: &muxus_store::Database, id: &str) -> Option<String> {
+    let host = database.saved_host_profile(id).ok().flatten()?;
+    Some(host.metadata.display_name.unwrap_or(host.name))
+}
+
 /// How long the view waits for the pane to settle before asking the server to resize.
 pub const RESIZE_SETTLE_MS: u64 = muxus_rdp::params::RESIZE_SETTLE_MS;
 

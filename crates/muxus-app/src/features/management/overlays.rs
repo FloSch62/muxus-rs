@@ -15,13 +15,16 @@ use muxus_ui::gpui_kit::{
 };
 use muxus_ui::icon::{SMALL, icon};
 use muxus_ui::label::{label, paragraph};
+use muxus_ui::theme::menu_text;
 use muxus_ui::theme::{ActiveTheme, Status, Theme};
 use muxus_ui::widgets::dialog::{
     CloseHandler, DialogWidth, dialog_actions, dialog_content, dialog_paper, dialog_title,
 };
 use muxus_ui::widgets::form_control::{FormControl, FormControlLabel};
 use muxus_ui::widgets::layer::modal_layer;
-use muxus_ui::widgets::menu::{menu_divider, paper, popup};
+use muxus_ui::widgets::menu::{
+    self, item_line_height, menu_divider, paper, popup, select_paper, short_window,
+};
 use muxus_ui::widgets::{Alert, Button, ButtonColor, MenuItem};
 
 use super::fields::FieldKey;
@@ -35,7 +38,60 @@ use muxus_ui::widgets::display::Chip;
 use muxus_ui::widgets::form_field::FormField;
 use muxus_ui::widgets::progress::CircularProgress;
 
-/// A menu item with a second, dimmer line (`ListItemText secondary`).
+/// A row of a menu (role `menu`) with a second, dimmer line (`ListItemText secondary`): the
+/// one size every menu's rows have, where [`two_line_item`] is an option of a select field's
+/// list and keeps the size of its field.
+fn two_line_menu_item(
+    id: impl Into<SharedString>,
+    icon_name: &str,
+    primary: &str,
+    secondary: &str,
+    short: bool,
+    theme: &Theme,
+) -> muxus_ui::gpui_kit::Stateful<Div> {
+    let p = &theme.palette;
+    let body2 = theme.typography.body2;
+    let (pad_y, min_height) = if short {
+        (menu::ITEM_PADDING_Y_SHORT, menu::ITEM_MIN_HEIGHT_SHORT)
+    } else {
+        (menu::ITEM_PADDING_Y, menu::ITEM_MIN_HEIGHT)
+    };
+    div()
+        .id(id.into())
+        .flex()
+        .items_center()
+        .px(px(menu::ITEM_PADDING_X))
+        .py(px(pad_y))
+        .min_h(px(min_height))
+        .rounded(px(menu::ITEM_RADIUS))
+        .child(div().min_w(px(menu::ICON_COLUMN)).flex_none().child(icon(
+            icon_name,
+            menu::ICON_SIZE,
+            p.action.active,
+        )))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .child(
+                    label(primary.to_owned())
+                        .size(menu_text::FONT_SIZE)
+                        .weight(menu_text::FONT_WEIGHT)
+                        .tracking(menu_text::LETTER_SPACING)
+                        .line_height(item_line_height(theme))
+                        .color(p.text.primary)
+                        .no_truncate(),
+                )
+                .child(
+                    label(secondary.to_owned())
+                        .size(body2.size)
+                        .line_height(body2.line_height)
+                        .color(p.text.secondary),
+                ),
+        )
+}
+
+/// An option of a select field's list with a second, dimmer line (`ListItemText secondary`).
 fn two_line_item(
     id: impl Into<SharedString>,
     icon_name: Option<&str>,
@@ -110,28 +166,28 @@ impl ManagementView {
                 node_id,
                 position,
             } => {
-                let content = self.render_node_menu(&source, &node_id, &theme, cx);
+                let short = short_window(window);
+                let content = self.render_node_menu(&source, &node_id, short, &theme, cx);
                 popup(position, dismiss, content).into_any_element()
             }
             Menu::CopyAs(position) => {
+                let short = short_window(window);
+                let hover = theme.palette.action.hover;
                 let mut list = paper(&theme);
                 for (index, (text, detail, icon_name)) in
                     copy_as_items(self.is_gnmi()).iter().enumerate()
                 {
-                    let primary = label(*text)
-                        .size(theme.typography.body1.size)
-                        .line_height(theme.typography.body1.line_height)
-                        .color(theme.palette.text.primary)
-                        .no_truncate()
-                        .into_any_element();
                     list = list.child(
-                        two_line_item(
+                        two_line_menu_item(
                             format!("copy-as-{index}"),
-                            Some(icon_name),
-                            primary,
-                            Some(((*detail).to_owned(), theme.palette.text.secondary)),
+                            icon_name,
+                            text,
+                            detail,
+                            short,
                             &theme,
                         )
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(hover))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.ui.menu = None;
                             this.copy_as(index, cx);
@@ -147,7 +203,8 @@ impl ManagementView {
                     ManagementDraft::Gnmi(_) => None,
                 });
                 let controller = self.controller.clone();
-                let mut list = paper(&theme)
+                // The list of a select field: its options keep the size of the field.
+                let mut list = select_paper(&theme)
                     .max_h(px(520.))
                     .id("netconf-operations")
                     .overflow_y_scroll();
@@ -283,7 +340,7 @@ impl ManagementView {
             }
             SelectField::Tool(_) | SelectField::ToolRow(..) => self.tool_select_options(field),
         };
-        let mut list = paper(theme).min_w(px(width));
+        let mut list = select_paper(theme).min_w(px(width));
         for (index, (text, detail)) in options.into_iter().enumerate() {
             let field = field.clone();
             let primary = label(text.clone())
@@ -301,7 +358,9 @@ impl ManagementView {
                     theme,
                 )
                 .into_any_element(),
-                None => MenuItem::new(("option", index), text).into_any_element(),
+                None => MenuItem::new(("option", index), text)
+                    .option()
+                    .into_any_element(),
             };
             list = list.child(
                 div()
@@ -324,6 +383,7 @@ impl ManagementView {
         &mut self,
         source: &TreeSource,
         node_id: &str,
+        short: bool,
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> Div {
@@ -362,7 +422,6 @@ impl ManagementView {
             let node_id = id.clone();
             MenuItem::new(id_name, text.to_owned())
                 .icon(icon_name)
-                .dense()
                 .disabled(disabled)
                 .on_click(cx.listener(move |this, _, _, cx| {
                     action(
@@ -385,17 +444,25 @@ impl ManagementView {
             kind,
             ..blank.clone()
         };
+        // The node's name: a row of the menu that cannot be chosen and is not dimmed.
         let mut menu = paper(theme).min_w(px(240.)).child(
             div()
-                .px(px(16.))
-                .h(px(2. * 4. + theme.typography.body2.line_height))
+                .px(px(menu::ITEM_PADDING_X))
+                .h(px(if short {
+                    menu::ITEM_MIN_HEIGHT_SHORT
+                } else {
+                    menu::ITEM_MIN_HEIGHT
+                }))
                 .flex()
+                .flex_none()
                 .items_center()
                 .child(
                     label(title)
                         .family(MONO)
                         .size(12.)
-                        .line_height(theme.typography.body2.line_height)
+                        .weight(menu_text::FONT_WEIGHT)
+                        .tracking(menu_text::LETTER_SPACING)
+                        .line_height(18.)
                         .color(p.text.primary)
                         .no_truncate(),
                 ),
@@ -421,21 +488,17 @@ impl ManagementView {
         if gnmi {
             let watch_source = source.clone();
             let watch_id = id.clone();
-            let primary = label("Watch")
-                .size(theme.typography.body2.size)
-                .line_height(theme.typography.body2.line_height)
-                .color(p.text.primary)
-                .no_truncate()
-                .into_any_element();
-            let mut watch = two_line_item(
+            let mut watch = two_line_menu_item(
                 "node-watch",
-                Some("MonitorHeartOutlined"),
-                primary,
-                Some(("Subscribe and stream updates".into(), p.text.secondary)),
+                "MonitorHeartOutlined",
+                "Watch",
+                "Subscribe and stream updates",
+                short,
                 theme,
-            )
-            .py(px(4.));
+            );
             if connected {
+                let hover = p.action.hover;
+                watch = watch.cursor_pointer().hover(move |s| s.bg(hover));
                 watch = watch.on_click(cx.listener(move |this, _, _, cx| {
                     this.ui.menu = None;
                     this.node_action(
@@ -1350,6 +1413,8 @@ fn diff_cell(
     let dark = theme.mode.is_dark();
     let line = super::editor::CODE_LINE;
     let colors = diff_colors(dark);
+    // The diff editor is in the window's theme too: its line numbers are that theme's.
+    let line_number = muxus_ui::syntax::MonacoColors::for_theme(theme.app).line_number;
     let row_tint = if added {
         colors.inserted_line
     } else {
@@ -1367,7 +1432,7 @@ fn diff_cell(
             .pr(px(10.))
             .flex()
             .justify_end()
-            .text_color(colors.line_number)
+            .text_color(line_number)
             .child(number.map(|number| number.to_string()).unwrap_or_default())
     };
     let cell = div()

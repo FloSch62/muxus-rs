@@ -23,10 +23,10 @@ use muxus_ui::gpui_kit::{
     AnyElement, App, AppContext, Bounds, ClipboardItem, Context, CursorStyle, DispatchPhase,
     ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable,
     HitboxBehavior, InteractiveElement, IntoElement, KeyDownEvent, KeyUpEvent,
-    ModifiersChangedEvent, MouseButton as GpuiButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    NavigationDirection, ParentElement, Pixels, Render, ScrollDelta, ScrollEvent, SharedString,
-    StatefulInteractiveElement, Styled, Subscription, Task, UTF16Selection, Window, canvas, div,
-    px, relative,
+    ModifiersChangedEvent, MouseButton as GpuiButton, MouseDownEvent, MouseExitEvent,
+    MouseMoveEvent, MouseUpEvent, NavigationDirection, ParentElement, Pixels, Render, ScrollDelta,
+    ScrollEvent, SharedString, StatefulInteractiveElement, Styled, Subscription, Task,
+    UTF16Selection, Window, canvas, div, px,
 };
 use muxus_ui::icon::icon;
 use muxus_ui::label::{label, paragraph};
@@ -38,10 +38,16 @@ use super::KEY_CONTEXT;
 use super::keys::{KeyDown, KeyTranslator, TextDelivery};
 use super::picture::{Picture, PictureSnapshot};
 
-/// The toolbar's distance from the top of the pane (`top: 6`), and the height of the strip
-/// along the top edge that brings it back (`height: 6`).
+/// The toolbar's distance from the top of the pane (`top: 6`) and, at least, from its sides
+/// (`maxWidth: calc(100% - 12px)`).
 const TOOLBAR_TOP: f32 = 6.;
-const TOOLBAR_STRIP: f32 = 6.;
+const TOOLBAR_SIDE: f32 = 6.;
+/// How near to the pane's top edge the pointer brings up the toolbar, and how far below it
+/// the toolbar goes again.
+const TOOLBAR_SHOW_PX: f32 = 8.;
+const TOOLBAR_HIDE_PX: f32 = 64.;
+/// How far above its place the hidden toolbar waits (`translate(-50%, -4px)`).
+const TOOLBAR_LIFT: f32 = 4.;
 /// The ended screen's message is at most this wide (`maxWidth: 520`).
 const MESSAGE_MAX_WIDTH: f32 = 520.;
 /// `<CircularProgress size={28} />` and the ended screen's icon (`fontSize: 40`).
@@ -56,11 +62,14 @@ const TOOLBAR_INTRO: Duration = Duration::from_millis(2500);
 const UNMEASURED_CONNECT: Duration = Duration::from_millis(250);
 /// The toolbar's slide and fade (`transition: transform 160ms ease, opacity 160ms ease`).
 const TOOLBAR_TRANSITION: Duration = Duration::from_millis(160);
-/// The toolbar Paper's height: a small IconButton plus 2px padding above and below.
-const TOOLBAR_HEIGHT: f32 = 28.571 + 4.;
 /// Pixels a GPUI wheel line is worth: a notch is three lines, and 120 pixels is one notch of
 /// the RDP wheel (`WHEEL_DELTA`).
 const PIXELS_PER_LINE: f64 = 40.0;
+
+/// The words and the icon of the action that sends Ctrl+Alt+Del: the toolbar's button and the
+/// row of the tab's menu (`TabContextMenu.tsx`).
+pub const SEND_CTRL_ALT_DEL: &str = "Send Ctrl+Alt+Del";
+pub const SEND_CTRL_ALT_DEL_ICON: &str = "KeyboardOutlined";
 
 /// Where the connection stands (`Phase`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -122,6 +131,55 @@ struct Toolbar {
     changed: Instant,
     /// Kept in view regardless of the pointer (screenshots).
     pinned: bool,
+    /// The pointer brought up the toolbar at the top edge and has not left it since.
+    at_top_edge: bool,
+}
+
+/// What a pointer move in the pane does to the toolbar (`followPointer`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EdgeMove {
+    Show,
+    Hide,
+    Keep,
+}
+
+/// The desktop reaches up to the pane's edge, so nothing may lie over it to notice the
+/// pointer there: the pane watches the pointer on its way down. `y` is how far below the
+/// pane's top edge the pointer is.
+fn follow_pointer(y: f32, dragging: bool, at_top_edge: bool) -> EdgeMove {
+    // A drag along the edge belongs to the desktop.
+    if dragging {
+        EdgeMove::Keep
+    } else if y < TOOLBAR_SHOW_PX {
+        EdgeMove::Show
+    } else if y > TOOLBAR_HIDE_PX && at_top_edge {
+        EdgeMove::Hide
+    } else {
+        EdgeMove::Keep
+    }
+}
+
+/// Whether a tab that comes to the front leaves the keyboard where it is (`leavesKeyboard`):
+/// it came because the tab in front closed by itself, and someone goes on typing elsewhere.
+fn leaves_keyboard(unattended: bool, typing_elsewhere: bool) -> bool {
+    unattended && typing_elsewhere
+}
+
+/// Whether a desktop takes input (`registerDesktop`): not while it connects, and not for a
+/// VNC host that is only watched.
+fn takes_input(phase: Phase, view_only: bool) -> bool {
+    phase == Phase::Connected && !view_only
+}
+
+/// Where the pointer is in the pane, for one mouse move.
+#[derive(Debug, Clone, Copy)]
+struct PanePointer {
+    /// The desktop itself is under the pointer: nothing of the window lies over it there.
+    hovered: bool,
+    /// The pointer is over the pane, whatever lies between.
+    inside: bool,
+    /// How far below the pane's top edge.
+    y: f32,
 }
 
 impl Toolbar {
@@ -364,6 +422,7 @@ impl RemoteDesktopView {
                 visible: false,
                 changed: Instant::now() - TOOLBAR_TRANSITION,
                 pinned: false,
+                at_top_edge: false,
             },
             _events: None,
             _redial: None,
@@ -400,8 +459,9 @@ impl RemoteDesktopView {
         self.dialed.as_ref().unwrap_or(&self.profile)
     }
 
-    /// The pointer the server last asked for. GPUI 0.3.12 can neither show an image cursor
-    /// nor hide the pointer, so the view keeps the system arrow over the desktop.
+    /// The pointer the server last asked for. GPUI 0.3.0 can neither show an image cursor
+    /// nor hide the pointer (`CursorStyle` has the system's shapes only), so the view keeps
+    /// the system arrow over the desktop.
     pub fn cursor(&self) -> &DesktopCursor {
         &self.cursor
     }
@@ -424,6 +484,23 @@ impl RemoteDesktopView {
     /// Whether this tab is the one shown in its pane. A hidden desktop lets go of every key;
     /// a shown, connected one takes focus and the local clipboard.
     pub fn set_active(&mut self, active: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.come_to_front(active, false, window, cx);
+    }
+
+    /// [`Self::set_active`] for a tab that comes to the front because the one before it
+    /// closed by itself (`comeToFront('unattended', …)`): the desktop is shown and offered
+    /// the clipboard, but the keyboard stays with whoever is typing elsewhere.
+    pub fn set_active_unattended(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.come_to_front(true, true, window, cx);
+    }
+
+    fn come_to_front(
+        &mut self,
+        active: bool,
+        unattended: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.active == active {
             return;
         }
@@ -431,9 +508,37 @@ impl RemoteDesktopView {
         if !active {
             self.release_all();
         } else if self.phase == Phase::Connected {
-            self.focus_desktop(window, cx);
+            // Nothing focused is the page's body having the keyboard: nobody types.
+            let typing_elsewhere =
+                window.focused(cx).is_some() && !self.focus.contains_focused(window, cx);
+            if leaves_keyboard(unattended, typing_elsewhere) {
+                self.push_clipboard(cx);
+            } else {
+                self.focus_desktop(window, cx);
+            }
         }
         cx.notify();
+    }
+
+    /// Whether the desktop takes input: connected, and not a VNC host that is only watched.
+    /// The tab's menu offers "Send Ctrl+Alt+Del" exactly then (`desktopHandle(tabId)`).
+    pub fn takes_input(&self) -> bool {
+        takes_input(self.phase, self.view_only())
+    }
+
+    /// Send Ctrl+Alt+Del to the remote computer (the toolbar's button and the row of the
+    /// tab's menu, which reaches a tab that is not in front too). The desktop gets the
+    /// keyboard back when it is the tab shown.
+    pub fn send_ctrl_alt_del(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.takes_input() {
+            return;
+        }
+        if let Some(connection) = &self.connection {
+            connection.send_ctrl_alt_del();
+        }
+        if self.active {
+            self.focus_desktop(window, cx);
+        }
     }
 
     /// The open prompts, oldest first.
@@ -906,16 +1011,30 @@ impl RemoteDesktopView {
     fn on_mouse_move(
         &mut self,
         event: &MouseMoveEvent,
-        hovered: bool,
-        inside: bool,
+        pointer: PanePointer,
         cx: &mut Context<Self>,
     ) {
-        // Leaving the pane hides the toolbar (`onMouseLeave` of the root box; its children,
-        // the toolbar and the strip above the desktop, count as inside).
-        if !inside && std::mem::replace(&mut self.pointer_inside, false) {
-            self.set_toolbar(false, cx);
+        // Leaving the pane hides the toolbar (`onMouseLeave` of the root box; the toolbar,
+        // its child, counts as inside).
+        if !pointer.inside && std::mem::replace(&mut self.pointer_inside, false) {
+            self.hide_toolbar(cx);
         }
-        self.pointer_inside = inside;
+        self.pointer_inside = pointer.inside;
+        // The toolbar comes up wherever the pointer touches the top edge, and is remembered
+        // while the desktop still connects. Over the toolbar itself nothing changes: it lies
+        // between the two distances.
+        if pointer.hovered {
+            let dragging = event.pressed_button.is_some() || !self.pressed.is_empty();
+            match follow_pointer(pointer.y, dragging, self.toolbar.at_top_edge) {
+                EdgeMove::Show => {
+                    self.toolbar.at_top_edge = true;
+                    self.set_toolbar(true, cx);
+                }
+                EdgeMove::Hide => self.hide_toolbar(cx),
+                EdgeMove::Keep => {}
+            }
+        }
+        let hovered = pointer.hovered;
         if !hovered && self.pressed.is_empty() {
             return;
         }
@@ -994,6 +1113,13 @@ impl RemoteDesktopView {
         cx.notify();
     }
 
+    fn hide_toolbar(&mut self, cx: &mut Context<Self>) {
+        self.toolbar.at_top_edge = false;
+        self.set_toolbar(false, cx);
+    }
+
+    /// Keep the toolbar in view briefly after connecting so it can be found. It stays when
+    /// the pointer is at the top edge, or resting on it, by then.
     fn show_toolbar_briefly(&mut self, cx: &mut Context<Self>) {
         self.set_toolbar(true, cx);
         let generation = self.generation;
@@ -1001,7 +1127,7 @@ impl RemoteDesktopView {
             cx.background_executor().timer(TOOLBAR_INTRO).await;
             let _ = this.update(cx, |this, cx| {
                 if this.generation == generation {
-                    this.set_toolbar(false, cx);
+                    this.set_toolbar(this.toolbar.at_top_edge, cx);
                 }
             });
         }));
@@ -1029,14 +1155,17 @@ impl RemoteDesktopView {
             DesktopProfile::Vnc(_) => "VNC",
         };
         let rdp = matches!(self.profile, DesktopProfile::Rdp(_));
-        // Only a toolbar at rest takes the pointer (`pointerEvents` follows the target state):
-        // one sliding in under a still pointer must not count as entered and left.
-        let interactive = self.toolbar.visible && !self.toolbar.animating();
+        // Only a toolbar in view takes the pointer (`pointerEvents` follows `toolbarVisible`).
+        let interactive = self.toolbar.visible;
         let view = cx.entity();
+        // `width: max-content` up to the pane's width: in a narrow pane the caption gives way
+        // (`noWrap`, `minWidth: 0`) and the buttons keep their size (`flexShrink: 0`).
         let mut paper = div()
             .id("remote-desktop-toolbar")
             .flex()
             .items_center()
+            .min_w_0()
+            .max_w_full()
             .gap(Theme::spacing(0.25))
             .px(Theme::spacing(0.5))
             .py(Theme::spacing(0.25))
@@ -1044,29 +1173,25 @@ impl RemoteDesktopView {
             .bg(p.background_paper)
             .shadow(elevation(4, theme))
             .child(
-                div().px(Theme::spacing(1.)).child(
-                    label(format!("{kind} · {host}:{port}"))
-                        .size(typo.caption.size)
-                        .weight(typo.caption.weight)
-                        .line_height(typo.caption.line_height)
-                        // `color="textSecondary"` is no colour MUI 9 knows, so the caption
-                        // inherits the Paper's primary text colour.
-                        .color(p.text.primary)
-                        .no_truncate(),
-                ),
+                div()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .px(Theme::spacing(1.))
+                    .child(
+                        label(format!("{kind} · {host}:{port}"))
+                            .size(typo.caption.size)
+                            .weight(typo.caption.weight)
+                            .line_height(typo.caption.line_height)
+                            .color(p.text.secondary),
+                    ),
             );
         if !self.view_only() {
             let view = view.clone();
             paper = paper.child(
-                IconButton::new("desktop-ctrl-alt-del", "KeyboardOutlined")
-                    .tooltip("Send Ctrl+Alt+Del")
+                IconButton::new("desktop-ctrl-alt-del", SEND_CTRL_ALT_DEL_ICON)
+                    .tooltip(SEND_CTRL_ALT_DEL)
                     .on_click(move |_, window, cx| {
-                        view.update(cx, |this, cx| {
-                            if let Some(connection) = &this.connection {
-                                connection.send_ctrl_alt_del();
-                            }
-                            this.focus_desktop(window, cx);
-                        });
+                        view.update(cx, |this, cx| this.send_ctrl_alt_del(window, cx));
                     }),
             );
         }
@@ -1103,18 +1228,37 @@ impl RemoteDesktopView {
                     }),
             );
         if interactive {
-            let view = view.clone();
-            paper = paper.occlude().on_hover(move |hovered, _, cx| {
-                view.update(cx, |this, cx| this.set_toolbar(*hovered, cx));
-            });
+            // The pointer may rest on it from the start, while it shows by itself: a pointer
+            // that does not move enters nothing, so the toolbar looks for it when painted.
+            let entered = view.clone();
+            let resting = view.clone();
+            paper = paper
+                .occlude()
+                .on_hover(move |hovered, _, cx| {
+                    if *hovered {
+                        entered.update(cx, |this, _| this.toolbar.at_top_edge = true);
+                    }
+                })
+                .child(
+                    canvas(
+                        |_, _, _| (),
+                        move |bounds, (), window, cx| {
+                            if bounds.contains(&window.mouse_position()) {
+                                resting.update(cx, |this, _| this.toolbar.at_top_edge = true);
+                            }
+                        },
+                    )
+                    .absolute()
+                    .inset_0(),
+                );
         }
-        let offset = (1. - shown) * (TOOLBAR_HEIGHT + 8.);
+        let lift = (1. - shown) * TOOLBAR_LIFT;
         Some(
             div()
                 .absolute()
-                .top(px(TOOLBAR_TOP - offset))
-                .left_0()
-                .right_0()
+                .top(px(TOOLBAR_TOP - lift))
+                .left(px(TOOLBAR_SIDE))
+                .right(px(TOOLBAR_SIDE))
                 .flex()
                 .justify_center()
                 .opacity(shown)
@@ -1282,10 +1426,22 @@ impl RemoteDesktopView {
                 let over = hitbox.clone();
                 window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
                     if phase == DispatchPhase::Bubble {
-                        let hovered = over.is_hovered(window);
-                        let inside = pane.contains(&event.position);
+                        let pointer = PanePointer {
+                            hovered: over.is_hovered(window),
+                            inside: pane.contains(&event.position),
+                            y: f32::from(event.position.y - pane.origin.y),
+                        };
+                        target.update(cx, |this, cx| this.on_mouse_move(event, pointer, cx));
+                    }
+                });
+                // The pointer left the window straight from the pane.
+                let target = view.clone();
+                window.on_mouse_event(move |_: &MouseExitEvent, phase, _, cx| {
+                    if phase == DispatchPhase::Bubble {
                         target.update(cx, |this, cx| {
-                            this.on_mouse_move(event, hovered, inside, cx)
+                            if std::mem::replace(&mut this.pointer_inside, false) {
+                                this.hide_toolbar(cx);
+                            }
                         });
                     }
                 });
@@ -1430,22 +1586,8 @@ impl Render for RemoteDesktopView {
             }))
             .child(self.render_desktop(cx));
         if connected {
-            // A strip along the top edge brings the toolbar back.
-            root = root.child(
-                div()
-                    .id("remote-desktop-toolbar-strip")
-                    .absolute()
-                    .top_0()
-                    .left(relative(0.3))
-                    .right(relative(0.3))
-                    .h(px(TOOLBAR_STRIP))
-                    .occlude()
-                    .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                        if *hovered {
-                            this.set_toolbar(true, cx);
-                        }
-                    })),
-            );
+            // Nothing lies over the desktop along its top edge: the pane follows the pointer
+            // there itself, and a click at the edge reaches the remote computer.
             if let Some(toolbar) = self.render_toolbar(window, cx) {
                 root = root.child(toolbar);
             }
@@ -1519,6 +1661,7 @@ mod tests {
             visible: true,
             changed: Instant::now() - TOOLBAR_TRANSITION,
             pinned: false,
+            at_top_edge: false,
         };
         assert_eq!(shown.shown(), 1.);
         assert!(!shown.animating());
@@ -1531,8 +1674,54 @@ mod tests {
             visible: true,
             changed: Instant::now(),
             pinned: false,
+            at_top_edge: false,
         };
         assert!(starting.shown() < 0.5);
         assert!(starting.animating());
+    }
+
+    #[test]
+    fn brings_the_toolbar_up_along_the_whole_top_edge() {
+        // Touching the edge brings it up, wherever along the pane that is: only the
+        // distance from the edge counts.
+        assert_eq!(follow_pointer(0., false, false), EdgeMove::Show);
+        assert_eq!(follow_pointer(7.9, false, false), EdgeMove::Show);
+        assert_eq!(follow_pointer(8., false, false), EdgeMove::Keep);
+        // It stays while the pointer is near, over its buttons for one, and goes once the
+        // pointer is well below it.
+        assert_eq!(follow_pointer(30., false, true), EdgeMove::Keep);
+        assert_eq!(follow_pointer(64., false, true), EdgeMove::Keep);
+        assert_eq!(follow_pointer(64.5, false, true), EdgeMove::Hide);
+        // The toolbar that shows by itself after connecting is not the pointer's to hide.
+        assert_eq!(follow_pointer(300., false, false), EdgeMove::Keep);
+        // A drag along the edge belongs to the desktop.
+        assert_eq!(follow_pointer(2., true, false), EdgeMove::Keep);
+        assert_eq!(follow_pointer(300., true, true), EdgeMove::Keep);
+    }
+
+    /// `desktop-handles.test.ts`: the tab menu reaches the desktop of a tab until that
+    /// desktop goes. The view is its own handle here, so what is left of the registry is
+    /// when it offers itself: while its desktop takes input.
+    #[test]
+    fn offers_ctrl_alt_del_only_while_the_desktop_takes_input() {
+        assert!(takes_input(Phase::Connected, false));
+        // Not while it connects, nor once the desktop is gone.
+        assert!(!takes_input(Phase::Connecting, false));
+        assert!(!takes_input(Phase::Ended, false));
+        assert!(!takes_input(Phase::Idle, false));
+        // Not for a VNC host that is only watched.
+        assert!(!takes_input(Phase::Connected, true));
+        assert_eq!(SEND_CTRL_ALT_DEL, "Send Ctrl+Alt+Del");
+    }
+
+    #[test]
+    fn leaves_the_keyboard_to_whoever_types_when_it_comes_to_the_front_by_itself() {
+        // The tab in front closed by itself while someone types in a field elsewhere.
+        assert!(leaves_keyboard(true, true));
+        // Nobody has the keyboard: the desktop takes it.
+        assert!(!leaves_keyboard(true, false));
+        // The tab was asked for: it takes the keyboard whoever had it.
+        assert!(!leaves_keyboard(false, true));
+        assert!(!leaves_keyboard(false, false));
     }
 }

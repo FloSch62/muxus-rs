@@ -8,17 +8,27 @@ Feature folder: `crates/muxus-app/src/features/sftp/` (`pub mod sftp` in
 `read_local_file`, `save_local_file`).
 
 ```bash
-cargo test -p muxus-app --lib sftp::    # 232 tests
-cargo test -p muxus-app --test it ui_sftp:: # the panel on a live SFTP server
-cargo build -p muxus-app --example scenes
-hack/shot.sh --env MUXUS_WINDOW=fullscreen --env MUXUS_SCENE=sftp out.png -- target/debug/examples/scenes sftp
+hack/cargo-gate.sh test -p muxus-app --lib --tests -- sftp::    # 395 tests
+hack/cargo-gate.sh test -p muxus-app --lib --tests -- ui_sftp   # the panel on a live SFTP server
+hack/cargo-gate.sh test -p muxus-ssh -p muxus-session --lib --tests
+hack/cargo-gate.sh build -p muxus-app --example scenes
+hack/shot.sh --env MUXUS_WINDOW=fullscreen --env MUXUS_SCENE=sidebar out.png -- target/debug/examples/scenes sftp
 ```
 
 The example starts the in-process SSH/SFTP server of `muxus_ssh::testing`
 with web-01's `/home/deploy` from `hack/demo-env.mjs` (entries dated
 2026-07-25 20:17), a sandboxed `Backend`, signs in and shows a scene:
-`MUXUS_SCENE=sftp` (beside the terminal), `remote-editor`, `sidebar`,
-`window`; `MUXUS_THEME=dark`.
+`MUXUS_SCENE=sidebar` (the sidebar's panel, `sftp.png`), `sides` (two servers
+side by side filling the window, `sftp-sides.png`), `local` (this computer's
+files, a scratch home), `preview` (a file shown as itself or the page that
+stands in for it: `MUXUS_PREVIEW=picture|font|pdf|binary`), `window`,
+`remote-editor`, `sftp` (0.15's panel beside a terminal, kept for the SFTP
+window's layout). `MUXUS_SFTP_VIEW=details|tree|icons|large-icons`,
+`MUXUS_SFTP_SELECT=a,b`, `MUXUS_SFTP_SECOND=1`, `MUXUS_THEME=dark`.
+
+The state after the port of 0.18 is in [0.18](#018) below; the tables before
+it are 0.15's, with the rows 0.18 changed brought up to date.
+
 
 ## Logic (UI-free, tested)
 
@@ -28,7 +38,7 @@ with web-01's `/home/deploy` from `hack/demo-env.mjs` (entries dated
 | Size, speed, mtime formatting, parent path | components/TransferProgress.tsx, SftpPanel.tsx | done | `format.rs`; JS `toFixed` rounding |
 | Column sort (name, size, modified; folders first, ties by name; a click reverses, another column starts A to Z or largest and newest) | client/src/sftp-sort.ts | done | `sort.rs`; sftp-sort.test.ts ported; names in `localeCompare` order |
 | Rows on show (hidden files, name filter) and the empty-listing label | client/src/sftp-panel-state.ts | done | `placement.rs` (`visible_sftp_entries`, `empty_sftp_listing_label`); test file ported |
-| Browser placement (pane/sidebar, show/toggle/move, unavailable reasons) | client/src/file-browser.ts | done | `placement.rs` over a `FileBrowserStores` trait the app implements; file-browser.test.ts ported |
+| Browser placement (a panel of the sidebar: shown, show, toggle; whose files a tab shows; why there are none) | client/src/file-browser.ts | done | `placement.rs` on a `FileBrowserPlacement` the window reads and writes back; file-browser.test.ts ported. 0.15's pane beside the terminal and *Move* are gone |
 | Panel width, initial path | sftp-panel-width.ts, sftp-panel-state.ts | done | both test files ported |
 | Transfer progress state and labels | transfer-progress.ts, TransferProgress.tsx | done | `transfer.rs` |
 | Why a transfer stopped (Cancel, a lost connection, the closing browser, a failure) | transfer-progress.ts (`TRANSFER_CANCELLED`, `CONNECTION_LOST`, `reportStoppedTransfer`), state/tabs.ts (`tabLostConnection`) | done | `transfer.rs`: `TransferStop` carries the reason an `AbortSignal` does, `stopped_transfer` says what to show; transfer-progress.test.ts ported. `state::tabs::tab_lost_connection` with its test |
@@ -58,7 +68,7 @@ with web-01's `/home/deploy` from `hack/demo-env.mjs` (entries dated
 | Listing cache and refresh | api/queries.ts `useSftpList` | done | `services::SftpListings`: 15 s stale time, one retry, refresh per connection |
 | File type icons | components/FileTypeIcon.tsx | done | Inter 800 stands in for the folder labels' 850 |
 | Transfer progress bar | components/TransferProgress.tsx | done | indeterminate bar animated |
-| Docked browser and sidebar rail | layout/Sidebar.tsx | done | `docked.rs`: `DockedFileBrowser` (held session, per-connection panel, unavailable state) and `sidebar_rail` (arrow keys, tooltips) |
+| The sidebar's file browser | layout/Sidebar.tsx (`SidebarFileBrowser`) | done | `docked.rs`: `DockedFileBrowser` (held session, one pane per connection, each tab's folder and tree kept, this computer's files for a local session, the page that says why there are none) |
 | SFTP window | layout/SftpWindow.tsx | done | `window.rs`: lease held while open, files open beside the browser, Ctrl/Cmd+W closes the file in front, then the window. Client decorations with the window controls (`app_window_options`, as every window); without them GNOME on Wayland drew no frame and the window could not be closed |
 | Open with dialog | components/OpenWithDialog.tsx | done | `open_with.rs`: search, Recommended/Other subheaders, arrows, Enter, double-click, Browse… |
 | Remote editor workspace (strip with terminal entry, dirty dot, middle-click close, header, reload/download/save/save all, conflict alert, error and retry, loading) | components/RemoteEditorWorkspace.tsx | done | `editor/workspace.rs` |
@@ -73,7 +83,96 @@ with web-01's `/home/deploy` from `hack/demo-env.mjs` (entries dated
 | Marker navigation widget | Monaco `editor.action.marker.next`/`prev`, `nextInFiles`/`prevInFiles` (F8, Shift+F8, Alt+F8, Shift+Alt+F8), `gotoErrorWidget.ts` | done | `editor/markers.rs` (`MarkerList`'s order and steps, tested), `editor/problem_widget.rs`: the peek view under the problem's line with its arrow, the frame and header in the severity's color, the file name and `N of M problems`, next/previous/close buttons, the message with its faded `source(code)`, stale (italic) when the text changed under it; the cursor goes to the problem and the view centers it when it was out of sight; Escape closes it (`tests/it/ui_editor.rs`). The editor has no view zones, so the widget lies over the lines below the problem instead of pushing them down; F8 walks the file in front only (the standalone editor cannot open another file either) |
 | General Text tokenizer | client/src/editor/monaco-setup.ts | done | `editor/general_text.rs` (tested): the Monarch rules matched as Monarch does (against the rest of the line, `^` rules at its start), Monaco's token colors (`muxus_ui::syntax::monarch_color`), bracket colors in every token that is not a string, comment or regular expression, indentation folds; lines retokenized where an edit touched them |
 | Terminal file drop overlay and handler | components/TerminalFileDrop.tsx | done | `terminal_drop.rs`; needs hooking into the terminal view |
-| Corner bar for terminal uploads without a browser | terminal-upload.ts | done | `terminal_drop::terminal_upload_corner` |
+| Transfers whose browser is not on screen | components/BackgroundTransferProgress.tsx | done | `background_transfers.rs` (0.15's corner bar for terminal uploads is gone: they are transfers like the others) |
+
+## 0.18
+
+Upstream v0.18.0. `partial` rows say what is missing; `window` in a note means the
+piece is built and tested here and still has to be mounted by the window (see
+[What the window still has to do](#what-the-window-still-has-to-do)).
+
+### Backend and transfers
+
+| Feature | TypeScript source | Status | Note |
+|---|---|---|---|
+| This computer's files as a connection (`local`): list, read, write, rename, delete, home | shared/src/local-files.ts, server routes | done | `muxus-ssh/src/sftp/local.rs`, `muxus-session/src/routes/local_files.rs`; shared local-files.test.ts and the routes of local-file-browser.test.ts ported |
+| A listed link says what it leads to | shared `SftpEntry.target` | done | `muxus-core` |
+| Large downloads go to disk as they arrive; where to save is asked before the first byte | api/transfers.ts (`downloadToStreamWithProgress`, `downloadSingleFile`), electron/src/download-file.ts | done | `download.rs` (`DownloadSink`), `download_file.rs` (`PickedDownload`, `PickedSink`); download-file.test.ts ported |
+| A replaced file stays until the new one is complete | electron/src/download-file.ts | done | a `.part` beside the target takes its name at the end; what a stopped download left is swept by `Partials::shared().remove_all()` (window: at quit) |
+| Small files three at a time, folders listed ahead, deleting a few at a time | server/src/sftp (upload, delete, list) | done | `muxus-ssh/src/sftp/transfer_queue.rs`, `upload.rs`, `delete.rs`; measured below |
+| Uploading a file that exists asks whether to replace it (and for every file) | sftp-upload.ts | done | *Replace the existing file?* |
+| Copies between two connections pass through this computer | sftp-copy.ts, the copy route | done | `copy.rs`, `Backend::sftp_copy` with progress and Cancel; sftp-copy.test.ts ported |
+| Transfers belong to the window: they go on when their tab or browser is gone, with progress and Cancel at the bottom left | state/file-transfers.ts, components/BackgroundTransferProgress.tsx | done | `file_transfers.rs`, `background_transfers.rs`; file-transfers.test.ts ported. window: mounted for now inside the terminal box by `ui/sftp.rs` |
+| Copy path | components/files (`copyPaths`) | done | `file_targets.rs`; file-targets.test.ts ported |
+| A remote file opened with a program goes into its copy as it arrives | client/src/local-open.ts (`openDownloadedFile`) | done | `local_open::LocalCopySink`; a preview on screen opens from the bytes that are here |
+| Open with, the fixes of 0.16.4 (copies marked as downloaded, a name a shell acts on stays one argument) | electron/src/local-open.ts | done | `local_open.rs` |
+
+### The file pane
+
+| Feature | TypeScript source | Status | Note |
+|---|---|---|---|
+| Local sessions: the browser of a local terminal shows this computer's files and follows the shell's folder | file-browser.ts (`fileBrowserConnection`), layout/Sidebar.tsx | done | the folder of PowerShell, tmux and WSL shells is what the terminal packages report as the tab's `terminal_cwd` |
+| Two sides: *Show other files beside*, the picker, pane titles, the status page, the copy arrows, dragging from one side to the other, stacking under 640px | SftpPanel.tsx, components/files/FilePaneTitle.tsx, FileSideStatus.tsx, FileSidePicker.tsx, state/file-side.ts, file-side-sources.ts, files-drag.ts | partial | `panel/sides.rs`, `file_side.rs` (file-side.test.ts ported for what is here): this computer, the same server in another folder, and the open sessions. Missing: saved hosts in the picker, connecting to one for the side, and *Reconnect* — they need the window's sign-in prompts |
+| Views: Details, Tree, Icons, Large icons with thumbnails of pictures; the view and sort menu | sftp-view.ts, components/files/FileListing.tsx, FileViewMenu.tsx, sftp-thumbnails.ts | done | `view.rs`, `panel/listing.rs`, `thumbnails.rs`; the three test files ported |
+| One click opens, or a double click by a setting | sftp-view.ts (`fileOpenGesture`) | done | the setting is read through `browser_prefs.rs` (keys `fileBrowserView`, `fileBrowserOpenGesture`, `fileBrowserLocalSide` of `prefs.extra` until the store has typed fields); its row in the settings is the settings package's |
+| Keyboard: arrows (Left and Right open and close a folder of the tree), Home/End, Page Up/Down, Enter, Backspace for the folder above, F2, typing a name's start, Ctrl/Cmd+A, Esc, Delete | components/files/FileListing.tsx | done | `view.rs` (`moved_cursor`, `type_ahead_index`), `panel/listing.rs`, `selection.rs`; sftp-selection.test.ts ported |
+| The row menu of 0.18 | components/files/FilePane.tsx | done | |
+| Each tab remembers its folder and its tree | state/tabs.ts (`sftpPlace`) | done | kept by `DockedFileBrowser` per tab (tabs have no `sftp_place` field yet) |
+| Typing a folder over the old one (a click selects it all, Esc puts it back) | components/files/FilePane.tsx (`useSelectOnFocus`) | done | |
+| A panel of the sidebar only, with the 0.18 header | file-browser.ts, layout/Sidebar.tsx, SftpPanel.tsx (`PanelHeader`) | done | the sheet theme and 30px fields in the sidebar |
+| *Fill the window* and Esc | layout/Sidebar.tsx (`fullView`) | partial | the browser's part is done (`SftpPanelEvent::FullChanged`, `DockedFileBrowser::set_full`). window: drawn for now as a sheet over the window from `ui/sftp.rs`; the 0.18 sidebar's `fullView` replaces it |
+| The file browser as a tool pane in a tab | components/ToolPane.tsx | partial | `tool_pane.rs`: `files_tool_pane` builds the browser (no title row of its own, `SftpPanel::header_actions` for the pane's heading). window: the tool tab, its notices (*Connecting…*, *This host offers no SFTP*) and keeping `place_now()` are not there |
+| Rename selects the name without its extension | components/files/file-targets.ts (`renamedPart`) | partial | `file_targets::renamed_part` ported and tested; the prompt still selects the whole name |
+| Files dropped from the desktop onto a folder row go into that folder | files-drag.ts | missing | they go into the folder on show; entries dragged from the other side do go into the folder row |
+
+### Previews and opening
+
+| Feature | TypeScript source | Status | Note |
+|---|---|---|---|
+| Which files are shown as themselves, what is said of one that is not | client/src/file-preview.ts | done | `file_preview.rs`; file-preview.test.ts ported |
+| Pictures: fitted, enlarged or filling by a click, squares behind what is transparent, size in the header | components/FilePreview.tsx (`ImageViewer`) | done | `preview_page.rs`. The engine has no zoom cursors (a hand), smooths an enlarged picture instead of showing its pixels, and an SVG gets no squares |
+| Fonts: the letters and the line at five sizes | components/FilePreview.tsx (`FontViewer`) | partial | TTF and OTF in the file's own family, weight and slant. WOFF and WOFF2 get the page below: the text system does not read them |
+| Sound, video, PDF | components/FilePreview.tsx (`AudioViewer`, `VideoViewer`, `PdfViewer`) | partial | no player and no reader in this app: the page below with the same actions, saying *Sound and video are left to your own programs.* / *PDFs are left to your own programs.* |
+| The page for a binary, non-UTF-8 or too large file: *Open with default program*, *Open with…*, *Show in file manager*, *Download*, *Open as text* | components/FilePreview.tsx (`FileFallback`), RemoteEditorWorkspace.tsx | done | `preview_page.rs` with the header of 0.18 (reload, open, download, save, close) and the bar while a file loads. window: a view for the editor's tab strip, not registered there yet |
+| This computer's files open in your programs where they are | client/src/local-open.ts (`openLocalFile`) | done | no copy is made |
+| The temporary editor tab of a single click | state/tabs.ts (`previewPath`) | other package | the browser sends `SftpPanelEvent::PreviewFile`; the tab is the editor package's |
+
+### Measurements
+
+Against the test server with 50 ms added to every round trip
+(`hack/cargo-gate.sh test -p muxus-ssh -p muxus-session --lib --tests -- --ignored --nocapture latency::`),
+before and after the port, and the client's own figures for the same change:
+
+| Operation | Before | After | Upstream before → after |
+|---|---|---|---|
+| Uploading 40 small files | 14.86 s | 4.03 s | 15.9 s → 4.3 s |
+| Deleting a folder of 120 files | 6.73 s | 0.52 s | 7.0 s → 0.6 s |
+| Opening a folder of 5,000 files | 3.01 s | 0.55 s | 2.91 s → 0.51 s |
+
+### Screenshots of 0.18
+
+`sides` against `sftp-sides.png` and `sidebar` against `sftp.png` were compared as crops side
+by side: layout, labels, arrows, the hint, the selection and the columns are within 1 to 3
+px. What differs is the window's: the sidebar card's rounded corner, its 1px border and 6px
+inset (the scene draws a plain panel), and the dates of the seeded files. Tree, Icons, Large
+icons, this computer's files, the dark two sides and the four preview pages were checked by
+eye; they have no reference picture.
+
+### What the window still has to do
+
+- Mount `background_transfers::background_transfer_progress(cx)` at the bottom left of the
+  window; `ui/sftp.rs` draws it inside the terminal box until then.
+- Replace the sheet `ui/sftp.rs` draws for *Fill the window* (`AppShell.sftp.full`) by the
+  0.18 sidebar's `fullView`, and its `sidebar_panel_open: true` by the sidebar's own state.
+- Open a tool tab for files with `tool_pane::files_tool_pane` and keep its `place_now()`.
+- Register `preview_page::FilePreviewPage` with the editor's tab strip (`shows_file`,
+  `also_text`, `stands_in_for` say which files it takes) and open a temporary tab on
+  `SftpPanelEvent::PreviewFile`.
+- Call `download_file::Partials::shared().remove_all()` at quit.
+- Settings: the row for the opening click; remove 0.15's *file browser position* row. When the
+  store has typed fields for the three keys above, `browser_prefs.rs` switches to them (its
+  test says when).
+
 
 ## Screenshots (device pixels differing by more than 24/255)
 
@@ -124,7 +223,7 @@ and theme colors (MIT) were used as data.
 
 ## Integration pass
 
-- Wired into the window (`app.md`): the panel beside SSH terminals, the browser docked in the
+- Wired into the window (`app.md`): the browser docked in the
   sidebar with its rail, the SFTP window, the remote editor above its terminal, file links
   from terminals, drop to upload or type paths, unsaved-file questions before tabs close.
 - `widgets.rs` is gone: the spinner is `muxus_ui::widgets::progress::CircularProgress`, text
