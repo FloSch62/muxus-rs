@@ -16,7 +16,7 @@ use super::migrate::{merge_persisted_prefs, migrate_prefs_state};
 use super::state::PrefsState;
 
 /// The preferences store's persist version.
-pub const PREFS_VERSION: u32 = 17;
+pub const PREFS_VERSION: u32 = 23;
 
 /// The default state object, as the TypeScript store writes it.
 pub fn default_state_map() -> Map<String, Value> {

@@ -15,7 +15,7 @@ use muxus_import::review::{
 };
 use muxus_import::{
     ConflictStrategy, ExistingHosts, ImportError, ImportReview, ImportedSession,
-    ImportedSessionKind, ImportedSshStorage, RestoreResult,
+    ImportedSessionKind, ImportedSshStorage, RestorePlan,
 };
 use muxus_session::Backend;
 use muxus_ui::gpui_kit::base::input::{InputEvent, InputState};
@@ -38,7 +38,7 @@ use muxus_ui::widgets::layer::modal_layer;
 use muxus_ui::widgets::progress::CircularProgress;
 use muxus_ui::widgets::{Alert, Button, ButtonColor, Checkbox, Chip};
 
-use super::apply::{existing_hosts, import_reviewed};
+use super::apply::{ImportPrefs, existing_hosts, import_reviewed};
 use crate::features::launcher::kit::show_toast;
 
 /// `SourceCard`'s minimum height and a session list's maximum height (`sx`).
@@ -66,11 +66,12 @@ pub enum ImportBusy {
 }
 
 /// What the dialog tells its owner.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum SessionImportEvent {
     Close,
-    /// Sessions were written: refresh the host catalog, then close.
-    Imported(RestoreResult),
+    /// Sessions were written: store the plan's local shell profiles and button
+    /// groups in the preferences, refresh the host catalog, then close.
+    Imported(RestorePlan),
 }
 
 /// The vendor's icon in the title and on the local-discovery card.
@@ -104,6 +105,9 @@ pub struct SessionImportDialog {
     backend: Backend,
     vendor: ImportVendor,
     review: Option<ImportReview>,
+    /// The preferences an import is matched against, as the window had them
+    /// when the dialog opened.
+    prefs: ImportPrefs,
     existing: ExistingHosts,
     busy: Option<ImportBusy>,
     error: Option<String>,
@@ -144,6 +148,7 @@ impl SessionImportDialog {
             backend,
             vendor,
             review: None,
+            prefs: ImportPrefs::default(),
             existing: ExistingHosts::default(),
             busy: None,
             error: None,
@@ -156,11 +161,19 @@ impl SessionImportDialog {
         dialog
     }
 
+    /// The window's saved local shell profiles and command buttons, which
+    /// imported local-shell sessions and button bars are matched against.
+    pub fn set_prefs(&mut self, prefs: ImportPrefs, cx: &mut Context<Self>) {
+        self.prefs = prefs;
+        self.load_existing(cx);
+    }
+
     /// Read the hosts Muxus has, for the "Already exists" marks.
     fn load_existing(&mut self, cx: &mut Context<Self>) {
         let backend = self.backend.clone();
+        let prefs = self.prefs.clone();
         cx.spawn(async move |this, cx| {
-            if let Ok(existing) = existing_hosts(&backend).await {
+            if let Ok(existing) = existing_hosts(&backend, &prefs).await {
                 let _ = this.update(cx, |this, cx| {
                     this.existing = existing;
                     cx.notify();
@@ -292,22 +305,30 @@ impl SessionImportDialog {
         let Some(review) = self.review.clone() else {
             return;
         };
-        if review.selected_count() == 0 || self.busy.is_some() {
+        if !review.can_import() || self.busy.is_some() {
             return;
         }
         self.busy = Some(ImportBusy::Import);
         self.error = None;
         cx.notify();
         let backend = self.backend.clone();
+        let prefs = self.prefs.clone();
         let vendor = self.vendor;
         cx.spawn(async move |this, cx| {
-            let result = import_reviewed(&backend, &review).await;
+            let result = import_reviewed(&backend, &review, &prefs).await;
             let _ = this.update(cx, |this, cx| {
                 this.busy = None;
                 match result {
-                    Ok(Some(result)) => {
-                        show_toast(Status::Success, vendor.import_complete_message(&result), cx);
-                        cx.emit(SessionImportEvent::Imported(result));
+                    Ok(Some(plan)) => {
+                        let dropped = plan
+                            .command_bars
+                            .as_ref()
+                            .and_then(|bars| bars.dropped_warning());
+                        if let Some(warning) = dropped {
+                            show_toast(Status::Warning, warning, cx);
+                        }
+                        show_toast(Status::Success, vendor.plan_complete_message(&plan), cx);
+                        cx.emit(SessionImportEvent::Imported(plan));
                     }
                     Ok(None) => {}
                     Err(error) => {
@@ -805,17 +826,14 @@ impl SessionImportDialog {
             );
         }
         stack = stack.child(list);
-        if review.conflicting_count(&self.existing) > 0 {
+        if review.has_conflicts(&self.existing) {
             let keep = review.conflicts == ConflictStrategy::Keep;
             let keep_label = review.keep_label(&self.existing);
             stack = stack.child(
                 div()
                     .flex()
                     .flex_col()
-                    .child(form_label(
-                        "When a Muxus host already matches an imported session",
-                        cx,
-                    ))
+                    .child(form_label(self.vendor.conflict_label(), cx))
                     .child(
                         div()
                             .flex()
@@ -936,7 +954,7 @@ impl Render for SessionImportDialog {
             let import = entity.clone();
             let mut button = Button::new("import-run", import_button_label(review, self.busy))
                 .contained()
-                .disabled(busy || review.selected_count() == 0)
+                .disabled(busy || !review.can_import())
                 .on_click(move |_, _, cx| {
                     let _ = import.update(cx, |this, cx| this.import(cx));
                 });

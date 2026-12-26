@@ -232,6 +232,8 @@ pub fn demo_pane_layout(name: &str, hosts: &[&str]) -> WorkspaceLayoutV1 {
                 color: None,
                 pinned: None,
                 offer_reconnect: true,
+                auto_title: None,
+                tool: None,
             })
         })
         .collect();
@@ -244,6 +246,9 @@ pub fn demo_pane_layout(name: &str, hosts: &[&str]) -> WorkspaceLayoutV1 {
             active_tab_id: first,
         })),
         active_pane_id: Some(format!("{slug}-pane")),
+        group_focus: None,
+        tab_views: None,
+        tiling: None,
     }
 }
 

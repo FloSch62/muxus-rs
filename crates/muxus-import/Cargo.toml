@@ -19,6 +19,7 @@ thiserror = "2"
 tokio = { version = "1", features = ["fs", "io-util", "process", "rt", "time"] }
 
 [dev-dependencies]
+muxus-store.workspace = true
 tempfile = "3"
 tokio = { version = "1", features = ["fs", "macros", "process", "rt", "time"] }
 

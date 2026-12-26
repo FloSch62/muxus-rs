@@ -14,7 +14,7 @@
 //! once the window's own state is no longer borrowed.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::rc::{Rc, Weak};
 use std::time::{Duration, Instant};
 
@@ -461,6 +461,26 @@ impl Drop for WorkspaceWindowSync {
     }
 }
 
+impl WorkspaceBus {
+    /// The workspaces open in a window right now, asked by code that has no workspace of
+    /// its own, such as a restore started from the settings window (`openWorkspaceIds`).
+    /// Every window is in this process and answers at once, so there is nothing to wait
+    /// for.
+    pub fn open_workspace_ids(&self) -> HashSet<String> {
+        let sync = WorkspaceWindowSync::new(self);
+        sync.start(|_| {});
+        sync.open_window_counts().into_keys().collect()
+    }
+
+    /// Have every window read the list of workspaces again, after a change made outside
+    /// one (`announceWorkspaceCatalogChange`).
+    pub fn announce_catalog_change(&self) {
+        let sync = WorkspaceWindowSync::new(self);
+        sync.start(|_| {});
+        sync.invalidate_catalog();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::cell::{Cell, RefCell};
@@ -548,6 +568,43 @@ mod tests {
         assert_eq!(first_events.last_counts(), Some(HashMap::new()));
 
         first.stop();
+    }
+
+    #[test]
+    fn learns_which_workspaces_are_open_and_leaves_no_window_behind() {
+        let bus = WorkspaceBus::default();
+        let window = WorkspaceWindowSync::new(&bus);
+        window.set_active_workspace(Some("operations"));
+        window.start(|_| {});
+
+        assert_eq!(
+            bus.open_workspace_ids(),
+            HashSet::from(["operations".to_owned()])
+        );
+        // Only the app window is left on the bus: it sees no other.
+        assert_eq!(window.open_window_counts(), HashMap::new());
+        window.stop();
+    }
+
+    #[test]
+    fn has_every_window_read_the_list_of_workspaces_again() {
+        let bus = WorkspaceBus::default();
+        let events = Rc::new(Recorded::default());
+        let window = WorkspaceWindowSync::new(&bus);
+        window.set_active_workspace(Some("operations"));
+        window.start(events.sink());
+
+        bus.announce_catalog_change();
+
+        assert_eq!(events.count(&SyncEvent::CatalogChanged), 1);
+        window.stop();
+    }
+
+    #[test]
+    fn finds_nothing_open_where_there_is_no_window_to_ask() {
+        let bus = WorkspaceBus::default();
+        assert_eq!(bus.open_workspace_ids(), HashSet::new());
+        bus.announce_catalog_change();
     }
 
     #[test]

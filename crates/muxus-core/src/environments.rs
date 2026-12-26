@@ -667,6 +667,12 @@ pub struct ContainerlabLabels {
     pub kind: String,
     pub topology_file: Option<String>,
     pub owner: Option<String>,
+    /// One of containerlab's own helper containers, such as the one that
+    /// holds a node's network namespace: part of the lab, not a node of its
+    /// topology.
+    pub internal: Option<bool>,
+    /// Full container name of the node whose network namespace this helper holds.
+    pub root_container: Option<String>,
 }
 
 #[skip_serializing_none]
@@ -717,6 +723,8 @@ pub struct ContainerlabLab {
     pub topology_file: Option<String>,
     pub owner: Option<String>,
     pub nodes: Vec<ContainerlabNode>,
+    /// How many helper containers of containerlab's own the lab has; they are not listed.
+    pub helpers: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1031,6 +1039,76 @@ impl Validate for EnvironmentPortRequest {
 pub struct EnvironmentPortResponse {
     pub forward_id: String,
     pub local_port: u16,
+}
+
+// ---------------------------------------------------------------------------
+// Listening ports
+// ---------------------------------------------------------------------------
+
+/// A TCP port a host listens on.
+#[skip_serializing_none]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListeningPort {
+    pub port: u16,
+    /// Addresses it is bound to, without brackets or zone names. `*`,
+    /// `0.0.0.0` and `::` mean every address of their family and come first.
+    pub addresses: Vec<String>,
+    /// The program behind it, when the host tells: other users' programs need root.
+    pub process: Option<String>,
+    pub pid: Option<u32>,
+}
+
+/// The tool a host's listening ports were read with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ListeningPortsTool {
+    Ss,
+    Netstat,
+    Lsof,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "lowercase")]
+pub enum ListeningPortsResponse {
+    Ok {
+        tool: ListeningPortsTool,
+        ports: Vec<ListeningPort>,
+    },
+    /// The host has none of the tools, or none of them answered.
+    Unavailable { message: String },
+}
+
+/// Whether only the host itself can reach the port: every address it is bound to is loopback.
+pub fn is_loopback_only_port(port: &ListeningPort) -> bool {
+    port.addresses
+        .iter()
+        .all(|address| address == "::1" || address.starts_with("127."))
+}
+
+/// The address to reach a listening port at from the host itself, which is
+/// where an SSH forward connects from: loopback when the port accepts it,
+/// else the one address it is bound to.
+pub fn listening_port_target(port: &ListeningPort) -> String {
+    let addresses = &port.addresses;
+    if addresses
+        .iter()
+        .any(|address| address == "*" || address == "0.0.0.0")
+    {
+        return "127.0.0.1".to_owned();
+    }
+    if let Some(loopback) = addresses.iter().find(|address| address.starts_with("127.")) {
+        return loopback.clone();
+    }
+    if addresses
+        .iter()
+        .any(|address| address == "::" || address == "::1")
+    {
+        return "::1".to_owned();
+    }
+    addresses
+        .first()
+        .cloned()
+        .unwrap_or_else(|| "127.0.0.1".to_owned())
 }
 
 #[cfg(test)]

@@ -206,6 +206,30 @@ pub(crate) fn optional_string(value: Option<String>) -> Option<String> {
     value.filter(|value| !value.is_empty())
 }
 
+/// `isoTimestamp`: a time as the API gives it. SQLite's CURRENT_TIMESTAMP is in
+/// UTC without saying so ("2026-12-22 09:09:44"), which a reader takes for
+/// local time; that form gets its `T` and `Z`. Anything else stays as stored.
+pub(crate) fn utc_timestamp(value: String) -> String {
+    let bytes = value.as_bytes();
+    let unmarked = bytes.len() == 19
+        && bytes.iter().enumerate().all(|(index, byte)| match index {
+            4 | 7 => *byte == b'-',
+            10 => *byte == b' ',
+            13 | 16 => *byte == b':',
+            _ => byte.is_ascii_digit(),
+        });
+    if unmarked {
+        format!("{}T{}Z", &value[..10], &value[11..])
+    } else {
+        value
+    }
+}
+
+/// `optionalTimestamp`: [`utc_timestamp`] of a non-empty text column.
+pub(crate) fn optional_timestamp(value: Option<String>) -> Option<String> {
+    optional_string(value).map(utc_timestamp)
+}
+
 /// The trimmed value, or `None` when blank (`value?.trim() || null`).
 pub(crate) fn trimmed_or_none(value: Option<&str>) -> Option<String> {
     value

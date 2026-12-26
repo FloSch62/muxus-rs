@@ -1,11 +1,14 @@
-//! Backups, restores and connection exports (`client/src/data-transfer.ts`),
-//! plus the non-visual parts of the Backup & data section
+//! Backups, restores and connection exports (`client/src/data-transfer.ts` with
+//! `transfer-format.ts`, `transfer-preferences.ts` and `transfer-restore.ts`),
+//! plus the non-visual parts of the Backup & import section
 //! (`client/src/components/DataTransferSection.tsx`, in [`section`]).
 //!
 //! A backup is one portable JSON document (`.muxus`): connections (OpenSSH
 //! hosts with their inherited values materialized, saved hosts, the sidebar
-//! order), preferences, saved tunnels, logging policies and limits, and
-//! folder defaults. It never holds passwords, private keys or recordings.
+//! order), preferences, saved tunnels, logging policies and limits, folder
+//! defaults, shared host links, connected password managers, workspaces,
+//! scripts and saved NETCONF and gNMI requests. It never holds passwords,
+//! private keys or recordings.
 //! Both builds write the same shape, so a backup made by either restores in
 //! the other. Every read and write goes through [`Backend`], the way the
 //! TypeScript went through the server routes.
@@ -26,20 +29,25 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use muxus_core::api::{
-    AntiIdle, FolderAuthSettings, FolderSettingsRecord, HostBlockOptions,
-    HostKeywordHighlightConfig, HostOrderRequest, HostUpsertRequest, LoginSequence, ManagedHostRef,
-    OpenSshMetadataPatch, OpenSshProfileMetadata, SavedHostProfile, SavedHostProfileInput,
-    SessionLoggingPolicyInput, SharedSessionSourceInput, SshHostEntry, TerminalBackspaceKey,
-    TerminalEnterKey, TunnelInput, TunnelRecord, is_anti_idle, is_jump_routes,
+    AntiIdle, ExternalPasswordRef, FolderAuthSettings, FolderSettingsRecord, HostBlockOptions,
+    HostKeywordHighlightConfig, HostOptionExtra, HostOrderRequest, HostUpsertRequest,
+    LoginSequence, ManagedHostRef, OpenSshMetadataPatch, OpenSshProfileMetadata,
+    PasswordManagerConfig, PasswordManagerInput, PasswordManagerKind, SavedHostProfile,
+    SavedHostProfileInput, SavedScriptInput, SessionLoggingPolicyInput, SharedSessionSourceInput,
+    SshHostEntry, TerminalBackspaceKey, TerminalEnterKey, TunnelInput, TunnelRecord,
+    WorkspaceLayoutV1, WorkspaceMultiExecGroup, WorkspaceSaveRequest, is_anti_idle, is_jump_routes,
+    saved_host_algorithm_options,
 };
 use muxus_core::collate::locale_compare;
 use muxus_core::input_modes::{TerminalInputModes, apply_terminal_input_modes_patch};
 use muxus_core::js::{self, Patch};
+use muxus_core::management::ManagementProtocol;
 use muxus_core::paste_pacing::{PastePromptWaitSetting, is_paste_prompt_wait};
 use muxus_core::protocol::SavedHostSessionProfile;
 use muxus_import::saved_profile_folder_defaults;
 use muxus_session::login_sequence::editor::is_login_sequence;
 use muxus_session::routes::folders::FolderSettingsUpsert;
+use muxus_session::routes::workspaces::WorkspacePatch;
 use muxus_session::{ApiError, Backend};
 
 use crate::hosts::saved::open_ssh_jump_hops;
@@ -61,10 +69,12 @@ const LEGACY_TRANSFER_VERSION: u32 = 1;
 /// Larger files are refused before they are read.
 pub const MAX_TRANSFER_FILE_BYTES: u64 = 20 * 1024 * 1024;
 
-/// The preferences a backup carries, in the order it writes them. Window
-/// state, workspaces and other per-machine state stay behind.
+/// The preferences a backup carries, in the order it writes them (`PREFERENCE_KEYS`).
+/// The interface zoom and the debug switch belong to one computer and stay behind.
 pub const PREFERENCE_KEYS: &[&str] = &[
     "themeMode",
+    "lightTheme",
+    "darkTheme",
     "monoFontSize",
     "fontFamily",
     "lineHeight",
@@ -84,21 +94,46 @@ pub const PREFERENCE_KEYS: &[&str] = &[
     "localShellProfiles",
     "defaultLocalShellProfileId",
     "showWslDistributions",
+    "wslHostPlacement",
     "copyOnSelect",
     "allowOsc52ClipboardWrite",
     "rightClickAction",
+    "middleClickAction",
     "terminalFileLinkActivation",
     "pasteWarnMultiline",
     "pasteWarnLookalikes",
     "pasteLineDelayMs",
     "pasteCharDelayMs",
     "confirmCloseConnected",
+    "confirmDisconnectOnClose",
     "closeTabOnCleanExit",
     "showProgramStatus",
+    "discoverEnvironments",
+    "environmentRefreshSeconds",
+    "sourceControlEnabled",
+    "sourceControlRemote",
+    "sourceControlRefreshSeconds",
+    "sourceControlOffHosts",
+    "rexStayConnected",
+    "confirmRexEnd",
+    "keptTabCloseAction",
+    "newTerminals",
+    "rexOpenLinks",
+    "autoReconnectRemote",
+    "sshKeepaliveIntervalSeconds",
     "sshSessionSummary",
     "rememberPasswordsByDefault",
     "newSshHostStorage",
+    "x11Enabled",
+    "x11ForwardByDefault",
+    "x11ClipboardSharing",
     "notifyOnNewVersion",
+    "restoreScrollback",
+    "splitInheritsSession",
+    "groupTabs",
+    "tabNumberVisibility",
+    "macOptionAsMeta",
+    "keybindings",
     "commandButtons",
     "commandButtonGroups",
     "selectedCommandButtonGroup",
@@ -106,19 +141,32 @@ pub const PREFERENCE_KEYS: &[&str] = &[
     "commandBarPosition",
     "showStatusBar",
     "statusBarItems",
+    "monitorColumns",
+    "monitorSort",
+    "monitorIntervalMs",
+    "monitorKeptHosts",
     "keywordHighlights",
     "keywordHighlightProfiles",
     "sidebarCollapsed",
     "sidebarPosition",
-    "fileBrowserPosition",
     "sidebarOpenGesture",
+    "sidebarRailPinned",
+    "sidebarHostView",
+    "sidebarHostGrouping",
+    "hostsTabView",
+    "hostsTabSort",
     "sidebarWidth",
     "sidebarCollapsedFolders",
     "sidebarFolderStyles",
     "sidebarFolderOrder",
     "sidebarEmptyFolders",
-    "sftpPanelWidth",
     "showHiddenFiles",
+    "fileBrowserView",
+    "fileBrowserOpenGesture",
+    "fileBrowserLocalSide",
+    "environmentsPanelWidth",
+    "workloadGrouping",
+    "srLanguageServer",
 ];
 
 /// A failed read, backup, export or restore. The message is what the
@@ -236,6 +284,23 @@ impl TransferDocument {
         self.list("sharedSessionSources")
     }
 
+    /// This and the three below are absent in backups from before they were kept.
+    pub fn password_managers(&self) -> &[Value] {
+        self.list("passwordManagers")
+    }
+
+    pub fn workspaces(&self) -> &[Value] {
+        self.list("workspaces")
+    }
+
+    pub fn scripts(&self) -> &[Value] {
+        self.list("scripts")
+    }
+
+    pub fn management_requests(&self) -> &[Value] {
+        self.list("managementRequests")
+    }
+
     pub fn preferences(&self) -> &Map<String, Value> {
         self.data()
             .get("preferences")
@@ -283,6 +348,9 @@ pub struct RestoreSelection {
     pub connections: bool,
     pub tunnels: bool,
     pub logging: bool,
+    pub workspaces: bool,
+    /// Saved scripts and saved NETCONF and gNMI requests.
+    pub library: bool,
 }
 
 impl Default for RestoreSelection {
@@ -292,6 +360,8 @@ impl Default for RestoreSelection {
             connections: true,
             tunnels: true,
             logging: true,
+            workspaces: true,
+            library: true,
         }
     }
 }
@@ -303,6 +373,8 @@ impl RestoreSelection {
             RestoreCategory::Connections => self.connections,
             RestoreCategory::Tunnels => self.tunnels,
             RestoreCategory::Logging => self.logging,
+            RestoreCategory::Workspaces => self.workspaces,
+            RestoreCategory::Library => self.library,
         }
     }
 
@@ -312,6 +384,8 @@ impl RestoreSelection {
             RestoreCategory::Connections => self.connections = selected,
             RestoreCategory::Tunnels => self.tunnels = selected,
             RestoreCategory::Logging => self.logging = selected,
+            RestoreCategory::Workspaces => self.workspaces = selected,
+            RestoreCategory::Library => self.library = selected,
         }
     }
 
@@ -322,6 +396,8 @@ impl RestoreSelection {
             self.connections,
             self.tunnels,
             self.logging,
+            self.workspaces,
+            self.library,
         ]
         .into_iter()
         .filter(|selected| *selected)
@@ -383,7 +459,15 @@ pub struct PortableHostMetadata {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub discover_environments: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_control: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub login_sequence: Option<LoginSequence>,
+    /// The password-manager entry the host logs in with. A backup writes `null` for a
+    /// host without one, so a restore that replaces takes a link away; a backup from
+    /// before these links were kept, and a session imported from another client, say
+    /// nothing, and the host keeps the link it has.
+    #[serde(default, skip_serializing_if = "Patch::is_keep")]
+    pub password_ref: Patch<ExternalPasswordRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy_jump_fallbacks: Option<Vec<Vec<String>>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -415,7 +499,13 @@ impl PortableHostMetadata {
             console_compatibility: metadata.console_compatibility,
             system_open_ssh: metadata.system_open_ssh,
             discover_environments: metadata.discover_environments,
+            source_control: metadata.source_control,
             login_sequence: metadata.login_sequence.clone(),
+            // Null says the host has no link, so a restore that replaces takes one away.
+            password_ref: metadata
+                .password_ref
+                .clone()
+                .map_or(Patch::Clear, Patch::Set),
             proxy_jump_fallbacks: metadata.proxy_jump_fallbacks.clone(),
             sort_order: metadata.sort_order,
         }
@@ -503,6 +593,49 @@ pub struct PortableSharedSessionSource {
     pub refresh_minutes: u32,
 }
 
+/// A connected password manager: where its database or program is, never a password.
+/// Hosts and folders refer to it by its ID, so it keeps that ID.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PortablePasswordManager {
+    pub id: String,
+    pub kind: PasswordManagerKind,
+    pub name: String,
+    pub config: PasswordManagerConfig,
+}
+
+/// A saved layout of tabs and panes. The scrollback of its terminals and when it was
+/// last opened stay behind.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PortableWorkspace {
+    pub id: String,
+    pub name: String,
+    pub layout: WorkspaceLayoutV1,
+    pub multi_exec_groups: Vec<WorkspaceMultiExecGroup>,
+    pub is_locked: bool,
+    pub is_startup: bool,
+}
+
+/// A script kept in Muxus to run on hosts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PortableScript {
+    pub id: String,
+    pub name: String,
+    pub body: String,
+}
+
+/// A saved NETCONF or gNMI request, for one saved host or for every host of its protocol.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PortableManagementRequest {
+    pub id: String,
+    pub protocol: ManagementProtocol,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_id: Option<String>,
+    pub name: String,
+    pub request: Map<String, Value>,
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct BackupDocumentOut<'a> {
@@ -529,6 +662,10 @@ struct BackupDataOut {
     folder_settings: Vec<PortableFolderSettings>,
     /// The links only: how following each one is going stays behind.
     shared_session_sources: Vec<PortableSharedSessionSource>,
+    password_managers: Vec<PortablePasswordManager>,
+    workspaces: Vec<PortableWorkspace>,
+    scripts: Vec<PortableScript>,
+    management_requests: Vec<PortableManagementRequest>,
 }
 
 /// Read the lightweight counts shown in Settings without downloading the
@@ -594,6 +731,14 @@ pub async fn create_backup_document(
     )
     .await?;
     let shared_sessions = backend.shared_session_sources().await?;
+    let password_managers = backend.password_managers_list().await?;
+    // The list has no layouts, so each workspace is read in full.
+    let mut workspaces = Vec::new();
+    for summary in backend.workspaces().await? {
+        workspaces.push(backend.workspace(&summary.id).await?);
+    }
+    let (scripts, management_requests) =
+        try_zip(backend.scripts(), backend.all_management_requests()).await?;
     let prefs = backend.prefs().await?;
 
     let document = BackupDocumentOut {
@@ -627,6 +772,46 @@ pub async fn create_backup_document(
                     url: source.url,
                     folder: source.folder,
                     refresh_minutes: source.refresh_minutes,
+                })
+                .collect(),
+            password_managers: password_managers
+                .sources
+                .into_iter()
+                .map(|source| PortablePasswordManager {
+                    id: source.id,
+                    kind: source.kind,
+                    name: source.name,
+                    config: source.config,
+                })
+                .collect(),
+            workspaces: workspaces
+                .into_iter()
+                .map(|workspace| PortableWorkspace {
+                    id: workspace.id,
+                    name: workspace.name,
+                    layout: workspace.layout,
+                    multi_exec_groups: workspace.multi_exec_groups,
+                    is_locked: workspace.is_locked,
+                    is_startup: workspace.is_startup,
+                })
+                .collect(),
+            scripts: scripts
+                .scripts
+                .into_iter()
+                .map(|script| PortableScript {
+                    id: script.id,
+                    name: script.name,
+                    body: script.body,
+                })
+                .collect(),
+            management_requests: management_requests
+                .into_iter()
+                .map(|request| PortableManagementRequest {
+                    id: request.id,
+                    protocol: request.protocol,
+                    profile_id: request.profile_id.filter(|id| !id.is_empty()),
+                    name: request.name,
+                    request: request.request,
                 })
                 .collect(),
         },
@@ -739,6 +924,14 @@ fn portable_saved_ssh_options(
     let SavedHostSessionProfile::Ssh(saved) = &profile.profile else {
         return HostBlockOptions::default();
     };
+    // The algorithm lists a saved host sets are option lines in ssh_config.
+    let algorithms: Vec<HostOptionExtra> = saved_host_algorithm_options(saved)
+        .into_iter()
+        .map(|(keyword, value)| HostOptionExtra {
+            keyword: keyword.to_owned(),
+            value,
+        })
+        .collect();
     HostBlockOptions {
         hostname: Some(saved.target.clone()),
         user: saved.user.clone().or_else(|| inherited.user.clone()),
@@ -762,7 +955,7 @@ fn portable_saved_ssh_options(
         remote_command: saved.remote_command.clone(),
         request_tty: saved.request_tty,
         strict_host_key_checking: saved.strict_host_key_checking,
-        extras: None,
+        extras: (!algorithms.is_empty()).then_some(algorithms),
     }
 }
 
@@ -911,21 +1104,34 @@ fn backup_preferences(prefs: &Map<String, Value>) -> Map<String, Value> {
         .collect()
 }
 
-/// Apply the chosen parts of a backup. Connections and tunnels follow the
-/// conflict strategy; preferences and logging settings are replaced when
-/// selected. Nothing missing from the file is deleted.
+/// Apply the chosen parts of a backup. Preferences and logging settings are
+/// replaced when selected; everything else follows the conflict strategy.
+/// Nothing missing from the file is deleted.
+///
+/// `open_workspaces` are the workspaces open in a window right now
+/// (`openWorkspaceIds`): each is left as it is, whatever was chosen for conflicts.
 ///
 /// Restored preferences are written through the backend: whatever holds the
-/// preferences in memory must read them again afterwards.
+/// preferences in memory must read them again afterwards, and the windows must
+/// read the list of workspaces again when those were restored.
 pub async fn restore_transfer_document(
     backend: &Backend,
     document: &TransferDocument,
     selection: RestoreSelection,
     conflicts: TransferConflictStrategy,
+    open_workspaces: &HashSet<String>,
 ) -> Result<RestoreResult, TransferError> {
     let mut result = RestoreResult::default();
     let data = document.data();
     if selection.connections {
+        // First, so the hosts and folders restored after them find their manager.
+        restore_password_managers(
+            backend,
+            document.password_managers(),
+            conflicts,
+            &mut result,
+        )
+        .await?;
         restore_connections(backend, data, conflicts, &mut result).await?;
         restore_folder_settings(backend, document.folder_settings(), conflicts, &mut result)
             .await?;
@@ -1004,6 +1210,28 @@ pub async fn restore_transfer_document(
                 .await?;
         }
         result.updated += policies.len() + if log_file_settings.is_some() { 2 } else { 1 };
+    }
+
+    if selection.library {
+        restore_scripts(backend, document.scripts(), conflicts, &mut result).await?;
+        restore_management_requests(
+            backend,
+            document.management_requests(),
+            conflicts,
+            &mut result,
+        )
+        .await?;
+    }
+
+    if selection.workspaces {
+        restore_workspaces(
+            backend,
+            document.workspaces(),
+            conflicts,
+            open_workspaces,
+            &mut result,
+        )
+        .await?;
     }
 
     if selection.preferences {
@@ -1327,6 +1555,19 @@ fn metadata_patch(metadata: &Value) -> Result<OpenSshMetadataPatch, TransferErro
             Some(Value::Bool(value)) => Patch::Set(*value),
             _ => Patch::Clear,
         },
+        source_control: match metadata.get("sourceControl") {
+            Some(Value::Bool(value)) => Patch::Set(*value),
+            _ => Patch::Clear,
+        },
+        // A backup from before these links were kept, and a session imported from
+        // another client, say nothing about one: the host keeps the link it has.
+        password_ref: match metadata.get("passwordRef") {
+            Some(Value::Null) => Patch::Clear,
+            Some(entry) if is_password_ref(entry) => {
+                serde_json::from_value(entry.clone()).map_or(Patch::Keep, Patch::Set)
+            }
+            _ => Patch::Keep,
+        },
         login_sequence: match metadata.get("loginSequence") {
             Some(sequence) if is_login_sequence(sequence) => {
                 serde_json::from_value(sequence.clone()).map_or(Patch::Clear, Patch::Set)
@@ -1338,6 +1579,269 @@ fn metadata_patch(metadata: &Value) -> Result<OpenSshMetadataPatch, TransferErro
     };
     apply_terminal_input_modes_patch(&modes, &mut patch);
     Ok(patch)
+}
+
+/// `isPasswordRef`: a link to a password-manager entry, bounded throughout.
+fn is_password_ref(value: &Value) -> bool {
+    let Some(entry) = value.as_object() else {
+        return false;
+    };
+    let text = |key: &str, max: usize| {
+        entry
+            .get(key)
+            .and_then(Value::as_str)
+            .filter(|text| js::utf16_len(text) <= max)
+    };
+    text("sourceId", 200).is_some_and(|id| !id.is_empty())
+        && text("entryId", 2_000).is_some_and(|id| !id.is_empty())
+        && text("title", 500).is_some()
+        && (!entry.contains_key("username") || text("username", 500).is_some())
+}
+
+/// What a restore does with one item (`restoreAction`).
+#[derive(Debug, Clone, Copy)]
+enum RestoreAction {
+    Added,
+    Updated,
+}
+
+impl RestoreAction {
+    /// A missing item is added and an existing one replaced when that was chosen;
+    /// otherwise it is counted as kept and there is nothing to do.
+    fn of(
+        exists: bool,
+        conflicts: TransferConflictStrategy,
+        result: &mut RestoreResult,
+    ) -> Option<Self> {
+        if !exists {
+            return Some(Self::Added);
+        }
+        if conflicts == TransferConflictStrategy::Replace {
+            return Some(Self::Updated);
+        }
+        result.skipped += 1;
+        None
+    }
+
+    fn count(self, result: &mut RestoreResult) {
+        match self {
+            Self::Added => result.added += 1,
+            Self::Updated => result.updated += 1,
+        }
+    }
+}
+
+/// A text field of a backup entry. Checked when the file was read: it is there.
+fn entry_text<'a>(entry: &'a Value, key: &str) -> &'a str {
+    entry.get(key).and_then(Value::as_str).unwrap_or_default()
+}
+
+/// A connected password manager comes back under its own ID, which is what a host or
+/// folder linked to one of its entries refers to. One this build does not know, or
+/// cannot take, is left out rather than failing the restore.
+async fn restore_password_managers(
+    backend: &Backend,
+    entries: &[Value],
+    conflicts: TransferConflictStrategy,
+    result: &mut RestoreResult,
+) -> Result<(), TransferError> {
+    if entries.is_empty() {
+        return Ok(());
+    }
+    let current = backend.password_managers_list().await?;
+    let existing_ids: HashSet<&str> = current
+        .sources
+        .iter()
+        .map(|source| source.id.as_str())
+        .collect();
+    for entry in entries {
+        let id = entry_text(entry, "id");
+        let exists = existing_ids.contains(id);
+        let Some(action) = RestoreAction::of(exists, conflicts, result) else {
+            continue;
+        };
+        let input = || {
+            Some(PasswordManagerInput {
+                id: (!exists).then(|| id.to_owned()),
+                kind: serde_json::from_value(entry.get("kind")?.clone()).ok()?,
+                name: Some(entry_text(entry, "name").to_owned()),
+                config: serde_json::from_value(entry.get("config")?.clone()).ok()?,
+            })
+        };
+        let saved = match input() {
+            Some(input) if exists => backend.update_password_manager(id, input).await.is_ok(),
+            Some(input) => backend.create_password_manager(input).await.is_ok(),
+            None => false,
+        };
+        if saved {
+            action.count(result);
+        } else {
+            result.skipped += 1;
+        }
+    }
+    Ok(())
+}
+
+async fn restore_scripts(
+    backend: &Backend,
+    entries: &[Value],
+    conflicts: TransferConflictStrategy,
+    result: &mut RestoreResult,
+) -> Result<(), TransferError> {
+    if entries.is_empty() {
+        return Ok(());
+    }
+    let current = backend.scripts().await?;
+    let existing_ids: HashSet<&str> = current
+        .scripts
+        .iter()
+        .map(|script| script.id.as_str())
+        .collect();
+    for entry in entries {
+        let id = entry_text(entry, "id");
+        let Some(action) = RestoreAction::of(existing_ids.contains(id), conflicts, result) else {
+            continue;
+        };
+        backend
+            .save_script(SavedScriptInput {
+                id: Some(id.to_owned()),
+                name: entry_text(entry, "name").to_owned(),
+                body: entry_text(entry, "body").to_owned(),
+            })
+            .await?;
+        action.count(result);
+    }
+    Ok(())
+}
+
+async fn restore_management_requests(
+    backend: &Backend,
+    entries: &[Value],
+    conflicts: TransferConflictStrategy,
+    result: &mut RestoreResult,
+) -> Result<(), TransferError> {
+    if entries.is_empty() {
+        return Ok(());
+    }
+    let current = backend.all_management_requests().await?;
+    let existing_ids: HashSet<&str> = current.iter().map(|request| request.id.as_str()).collect();
+    for entry in entries {
+        let id = entry_text(entry, "id");
+        let Some(action) = RestoreAction::of(existing_ids.contains(id), conflicts, result) else {
+            continue;
+        };
+        let mut body = JsObject(Vec::new());
+        body.assign("id", Some(id.into()));
+        body.assign("protocol", entry.get("protocol").cloned());
+        body.assign(
+            "profileId",
+            entry
+                .get("profileId")
+                .filter(|profile| profile.as_str().is_some_and(|profile| !profile.is_empty()))
+                .cloned(),
+        );
+        body.assign("name", entry.get("name").cloned());
+        body.assign("request", entry.get("request").cloned());
+        backend
+            .save_management_request(Value::Object(body.into_map()))
+            .await?;
+        action.count(result);
+    }
+    Ok(())
+}
+
+/// A workspace that is open in a window is left as it is, whatever was chosen for
+/// conflicts: that window saves its own tabs and panes over the stored layout, and
+/// putting the restored layout into the window would close the sessions in it. One the
+/// backend does not take, such as a layout from a release with other tab kinds, is left
+/// out rather than failing the restore.
+async fn restore_workspaces(
+    backend: &Backend,
+    entries: &[Value],
+    conflicts: TransferConflictStrategy,
+    open: &HashSet<String>,
+    result: &mut RestoreResult,
+) -> Result<(), TransferError> {
+    if entries.is_empty() {
+        return Ok(());
+    }
+    let current = backend.workspaces().await?;
+    let existing_ids: HashSet<&str> = current
+        .iter()
+        .map(|workspace| workspace.id.as_str())
+        .collect();
+    let mut present: HashSet<&str> = existing_ids.clone();
+    for entry in entries {
+        let id = entry_text(entry, "id");
+        let exists = existing_ids.contains(id);
+        let strategy = if open.contains(id) {
+            TransferConflictStrategy::Keep
+        } else {
+            conflicts
+        };
+        let Some(action) = RestoreAction::of(exists, strategy, result) else {
+            continue;
+        };
+        if restore_workspace(backend, entry, exists).await.is_err() {
+            result.skipped += 1;
+            continue;
+        }
+        present.insert(id);
+        action.count(result);
+    }
+
+    // The workspace that opens at startup follows the file, unless this
+    // computer has its own choice and existing items are being kept.
+    let startup = entries
+        .iter()
+        .filter(|entry| entry.get("isStartup") == Some(&Value::Bool(true)))
+        .map(|entry| entry_text(entry, "id"))
+        .find(|id| present.contains(id));
+    let current_startup = current
+        .iter()
+        .find(|workspace| workspace.is_startup)
+        .map(|workspace| workspace.id.as_str());
+    if let Some(startup) = startup
+        && Some(startup) != current_startup
+        && (conflicts == TransferConflictStrategy::Replace || current_startup.is_none())
+    {
+        backend.set_startup_workspace(Some(startup)).await?;
+    }
+    Ok(())
+}
+
+/// One workspace of a backup, saved under its ID with its name and lock.
+async fn restore_workspace(
+    backend: &Backend,
+    entry: &Value,
+    exists: bool,
+) -> Result<(), TransferError> {
+    let id = entry_text(entry, "id");
+    let name = entry_text(entry, "name");
+    let is_locked = entry.get("isLocked") == Some(&Value::Bool(true));
+    let saved = backend
+        .save_workspace(WorkspaceSaveRequest {
+            id: Some(id.to_owned()),
+            name: name.to_owned(),
+            layout: deserialize(entry.get("layout").unwrap_or(&Value::Null))?,
+            overwrite_locked: exists,
+            create_if_missing: !exists,
+            allocate_default_name: false,
+            multi_exec_groups: deserialize(entry.get("multiExecGroups").unwrap_or(&Value::Null))?,
+        })
+        .await?;
+    // Saving over a workspace keeps the name it has; a rename is its own request.
+    if saved.name != name {
+        backend
+            .patch_workspace(id, WorkspacePatch::Rename(name.to_owned()))
+            .await?;
+    }
+    if saved.is_locked != is_locked {
+        backend
+            .patch_workspace(id, WorkspacePatch::SetLocked(is_locked))
+            .await?;
+    }
+    Ok(())
 }
 
 /// The restored log file settings, written into this machine's log folder.

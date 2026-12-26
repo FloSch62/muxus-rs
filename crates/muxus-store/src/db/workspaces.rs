@@ -9,7 +9,10 @@ use muxus_core::api::{
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde_json::Value;
 
-use super::{Database, DbError, DbResult, assert_secret_free, optional_string, require_non_empty};
+use super::{
+    Database, DbError, DbResult, assert_secret_free, optional_timestamp, require_non_empty,
+    utc_timestamp,
+};
 use crate::ids::nanoid;
 
 /// A workspace to save. The layout is stored as given (its shape is not
@@ -100,9 +103,9 @@ fn workspace_from_row(row: &Row<'_>) -> rusqlite::Result<DbResult<StoredWorkspac
     let name: String = row.get("name")?;
     let is_locked = row.get::<_, i64>("is_locked")? == 1;
     let is_startup = row.get::<_, i64>("is_startup")? == 1;
-    let created_at: String = row.get("created_at")?;
-    let updated_at: String = row.get("updated_at")?;
-    let last_opened_at = optional_string(row.get("last_opened_at")?);
+    let created_at = utc_timestamp(row.get("created_at")?);
+    let updated_at = utc_timestamp(row.get("updated_at")?);
+    let last_opened_at = optional_timestamp(row.get("last_opened_at")?);
     Ok((|| {
         Ok(StoredWorkspace {
             id,
@@ -286,9 +289,9 @@ impl Database {
                 name: row.get(1)?,
                 is_locked: row.get::<_, i64>(2)? == 1,
                 is_startup: row.get::<_, i64>(3)? == 1,
-                created_at: row.get(4)?,
-                updated_at: row.get(5)?,
-                last_opened_at: optional_string(row.get(6)?),
+                created_at: utc_timestamp(row.get(4)?),
+                updated_at: utc_timestamp(row.get(5)?),
+                last_opened_at: optional_timestamp(row.get(6)?),
             })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
@@ -422,7 +425,7 @@ impl Database {
                         tab_id: row.get(0)?,
                         data: row.get(1)?,
                         format_version: row.get::<_, i64>(2)?.clamp(0, i64::from(u32::MAX)) as u32,
-                        updated_at: row.get(3)?,
+                        updated_at: utc_timestamp(row.get(3)?),
                     })
                 },
             )

@@ -268,6 +268,7 @@ pub fn parse_mobaxterm_sessions(text: &str) -> Result<ImportedSessionParseResult
                 identity_file,
                 remote_command,
                 jump_host: gateway,
+                command_button_group: None,
             }));
             continue;
         }
@@ -294,6 +295,7 @@ pub fn parse_mobaxterm_sessions(text: &str) -> Result<ImportedSessionParseResult
             username,
             folder: current_folder.clone(),
             jump_host: gateway,
+            command_button_group: None,
         }));
     }
 
@@ -306,6 +308,7 @@ pub fn parse_mobaxterm_sessions(text: &str) -> Result<ImportedSessionParseResult
         sessions,
         ignored_count: skipped_sessions.len(),
         skipped_sessions,
+        command_bars: Vec::new(),
     })
 }
 

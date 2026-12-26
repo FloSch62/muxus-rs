@@ -155,13 +155,16 @@
   {
    "version": 39,
    "name": "shared-sessions"
+  },
+  {
+   "version": 40,
+   "name": "host-source-control"
   }
  ],
  "openSshMetadata": {
   "production": {
-   "profileId": "ZEEzRpUThMTALlhFqe-MF",
+   "profileId": "EAK05yxTukP3CkJAI_9LK",
    "sortOrder": 2,
-   "displayName": "Production",
    "group": "Work/EU",
    "color": "#3b82f6",
    "icon": "server",
@@ -196,14 +199,6 @@
     "text": " ",
     "enter": false
    },
-   "backspaceKey": "ctrl-h",
-   "enterKey": "crlf",
-   "implicitCr": true,
-   "localEcho": true,
-   "disableSftp": true,
-   "consoleCompatibility": true,
-   "systemOpenSsh": true,
-   "discoverEnvironments": false,
    "loginSequence": {
     "steps": [
      {
@@ -227,11 +222,14 @@
     ]
    },
    "passwordRef": {
-    "sourceId": "2mbcpFnPfOZk3tkeYpuTh",
+    "sourceId": "gXfCGH65mAw5U4Q5KAFk1",
     "entryId": "AAECAwQFBgcICQoLDA0ODw==",
     "title": "production root",
     "username": "root"
    },
+   "lastConnectedAt": "2026-12-26T19:14:01Z",
+   "connectCount": 1,
+   "displayName": "Production",
    "proxyJumpFallbacks": [
     [
      "bastion-b"
@@ -241,21 +239,135 @@
      "bastion-c"
     ]
    ],
-   "lastConnectedAt": "2026-11-20 23:53:35",
-   "connectCount": 1
+   "backspaceKey": "ctrl-h",
+   "enterKey": "crlf",
+   "implicitCr": true,
+   "localEcho": true,
+   "disableSftp": true,
+   "consoleCompatibility": true,
+   "systemOpenSsh": true,
+   "discoverEnvironments": false,
+   "sourceControl": false
   },
   "bastion": {
-   "profileId": "RpdEgzMdw9uizi4KoedW9",
+   "profileId": "yHxlwhKhJI7WGieo1b7mn",
    "sortOrder": 0,
    "group": "Work/EU",
    "connectCount": 0
   },
   "new-name": {
-   "profileId": "hbteLn8A1mdGB9ZdzsOHq",
+   "profileId": "OaM0Z6SRNjwYvoFvo0IxY",
    "color": "#ef4444",
    "connectCount": 0
   }
  },
+ "allOpenSshMetadata": {
+  "production": {
+   "profileId": "EAK05yxTukP3CkJAI_9LK",
+   "sortOrder": 2,
+   "group": "Work/EU",
+   "color": "#3b82f6",
+   "icon": "server",
+   "terminalScheme": "nord",
+   "terminalFontColor": "#f8f8f2",
+   "terminalBackgroundColor": "#282a36",
+   "keywordHighlights": {
+    "inheritGlobal": false,
+    "profileId": "builtin-cisco",
+    "rules": [
+     {
+      "id": "r1",
+      "name": "Errors",
+      "keyword": "ERROR",
+      "foreground": "#ffffff",
+      "background": "#b91c1c",
+      "caseSensitive": false,
+      "wholeWord": true,
+      "regex": false
+     }
+    ]
+   },
+   "commandButtonGroup": "command-group-juniper",
+   "pasteLineDelayMs": 250,
+   "pasteCharDelayMs": 0,
+   "pastePromptWait": {
+    "promptPattern": "[>#\\]]\\s*$",
+    "timeoutMs": 20000
+   },
+   "antiIdle": {
+    "intervalSeconds": 240,
+    "text": " ",
+    "enter": false
+   },
+   "loginSequence": {
+    "steps": [
+     {
+      "id": "w1",
+      "kind": "wait",
+      "pattern": "Password:",
+      "timeoutSeconds": 10
+     },
+     {
+      "id": "s1",
+      "kind": "secret",
+      "secretId": "secret-1",
+      "enter": true
+     },
+     {
+      "id": "t1",
+      "kind": "send",
+      "text": "terminal length 0",
+      "enter": true
+     }
+    ]
+   },
+   "passwordRef": {
+    "sourceId": "gXfCGH65mAw5U4Q5KAFk1",
+    "entryId": "AAECAwQFBgcICQoLDA0ODw==",
+    "title": "production root",
+    "username": "root"
+   },
+   "lastConnectedAt": "2026-12-26T19:14:01Z",
+   "connectCount": 1,
+   "displayName": "Production",
+   "proxyJumpFallbacks": [
+    [
+     "bastion-b"
+    ],
+    [
+     "edge",
+     "bastion-c"
+    ]
+   ],
+   "backspaceKey": "ctrl-h",
+   "enterKey": "crlf",
+   "implicitCr": true,
+   "localEcho": true,
+   "disableSftp": true,
+   "consoleCompatibility": true,
+   "systemOpenSsh": true,
+   "discoverEnvironments": false,
+   "sourceControl": false
+  },
+  "bastion": {
+   "profileId": "yHxlwhKhJI7WGieo1b7mn",
+   "sortOrder": 0,
+   "group": "Work/EU",
+   "connectCount": 0
+  },
+  "new-name": {
+   "profileId": "OaM0Z6SRNjwYvoFvo0IxY",
+   "color": "#ef4444",
+   "connectCount": 0
+  }
+ },
+ "openSshHostName": "Production",
+ "openSshHostNamePlain": null,
+ "savedHostName": "Core router",
+ "savedHostNamePlain": "Switch",
+ "savedHostNameMissing": null,
+ "sharedSourceForSavedHost": "02Dng6QXpo6C-a_W_n7bn",
+ "sharedSourceForOwnHost": null,
  "groupForAlias": "Work/EU",
  "groupForSavedHost": "Work/EU",
  "sftpDisabledForAlias": true,
@@ -294,15 +406,15 @@
    "id": "script-df",
    "name": "Free space",
    "body": "df -h /\n",
-   "createdAt": "2026-11-20 23:53:35",
-   "updatedAt": "2026-11-20 23:53:35"
+   "createdAt": "2026-12-26T19:14:01Z",
+   "updatedAt": "2026-12-26T19:14:01Z"
   },
   {
-   "id": "XMuJkGM2kcMMoIhD0cpPS",
+   "id": "_a93oBaxDUldbrB2neRXU",
    "name": "uptime",
    "body": "uptime\n",
-   "createdAt": "2026-11-20 23:53:35",
-   "updatedAt": "2026-11-20 23:53:35"
+   "createdAt": "2026-12-26T19:14:01Z",
+   "updatedAt": "2026-12-26T19:14:01Z"
   }
  ],
  "sharedSessionSources": [
@@ -314,11 +426,11 @@
    "refreshMinutes": 0,
    "hostCount": 0,
    "lastError": "hosts.muxus-sessions.json was not found. Check the path, and that the drive or share is connected.",
-   "createdAt": "2026-11-20 23:53:35",
-   "updatedAt": "2026-11-20 23:53:35"
+   "createdAt": "2026-12-26T19:14:01Z",
+   "updatedAt": "2026-12-26T19:14:01Z"
   },
   {
-   "id": "P2WF5AzAh18UpGh9a9TWn",
+   "id": "02Dng6QXpo6C-a_W_n7bn",
    "name": "Lab hosts",
    "url": "https://portal.example.com/lab.mxtsessions",
    "folder": "Lab/Shared",
@@ -326,12 +438,12 @@
    "hostCount": 3,
    "lastCheckedAt": "2026-07-24T12:00:00.000Z",
    "lastSyncedAt": "2026-07-24T12:00:00.000Z",
-   "createdAt": "2026-11-20 23:53:35",
-   "updatedAt": "2026-11-20 23:53:35"
+   "createdAt": "2026-12-26T19:14:01Z",
+   "updatedAt": "2026-12-26T19:14:01Z"
   }
  ],
  "sharedSessionSource": {
-  "id": "P2WF5AzAh18UpGh9a9TWn",
+  "id": "02Dng6QXpo6C-a_W_n7bn",
   "name": "Lab hosts",
   "url": "https://portal.example.com/lab.mxtsessions",
   "folder": "Lab/Shared",
@@ -339,63 +451,71 @@
   "hostCount": 3,
   "lastCheckedAt": "2026-07-24T12:00:00.000Z",
   "lastSyncedAt": "2026-07-24T12:00:00.000Z",
-  "createdAt": "2026-11-20 23:53:35",
-  "updatedAt": "2026-11-20 23:53:35"
+  "createdAt": "2026-12-26T19:14:01Z",
+  "updatedAt": "2026-12-26T19:14:01Z"
  },
  "sharedSessionSourceMissing": null,
  "passwordManagerSources": [
   {
-   "id": "UxEL04oshzqE870EhEb6y",
+   "id": "9GCTY4oMLUBG-_-tknofm",
    "kind": "onepassword",
    "name": "1Password",
    "config": {
     "account": "my.1password.eu"
    },
-   "createdAt": "2026-11-20 23:53:35",
-   "updatedAt": "2026-11-20 23:53:35"
+   "createdAt": "2026-12-26T19:14:01Z",
+   "updatedAt": "2026-12-26T19:14:01Z"
   },
   {
-   "id": "2mbcpFnPfOZk3tkeYpuTh",
+   "id": "gXfCGH65mAw5U4Q5KAFk1",
    "kind": "keepass",
    "name": "KeePass – Work",
    "config": {
     "path": "~/Passwords/Work.kdbx",
     "keyFile": "~/Passwords/work.keyx"
    },
-   "createdAt": "2026-11-20 23:53:35",
-   "updatedAt": "2026-11-20 23:53:35"
+   "createdAt": "2026-12-26T19:14:01Z",
+   "updatedAt": "2026-12-26T19:14:01Z"
   },
   {
-   "id": "30NK2mxl_hfeUvDd6U8Ca",
+   "id": "restored-manager",
+   "kind": "protonpass",
+   "name": "Proton Pass",
+   "config": {},
+   "createdAt": "2026-12-26T19:14:01Z",
+   "updatedAt": "2026-12-26T19:14:01Z"
+  },
+  {
+   "id": "ntEl5_CG8Zg0W8awVzhRZ",
    "kind": "bitwarden",
    "name": "Vaultwarden",
    "config": {
     "program": "/opt/bw/bw"
    },
-   "createdAt": "2026-11-20 23:53:35",
-   "updatedAt": "2026-11-20 23:53:35"
+   "createdAt": "2026-12-26T19:14:01Z",
+   "updatedAt": "2026-12-26T19:14:01Z"
   }
  ],
  "passwordManagerSource": {
-  "id": "30NK2mxl_hfeUvDd6U8Ca",
+  "id": "ntEl5_CG8Zg0W8awVzhRZ",
   "kind": "bitwarden",
   "name": "Vaultwarden",
   "config": {
    "program": "/opt/bw/bw"
   },
-  "createdAt": "2026-11-20 23:53:35",
-  "updatedAt": "2026-11-20 23:53:35"
+  "createdAt": "2026-12-26T19:14:01Z",
+  "updatedAt": "2026-12-26T19:14:01Z"
  },
  "passwordManagerSourceRemoved": null,
  "passwordRefForAlias": {
-  "sourceId": "2mbcpFnPfOZk3tkeYpuTh",
+  "sourceId": "gXfCGH65mAw5U4Q5KAFk1",
   "entryId": "AAECAwQFBgcICQoLDA0ODw==",
   "title": "production root",
   "username": "root"
  },
  "passwordRefForAliasUnlinked": null,
  "passwordRefForSavedHost": {
-  "sourceId": "30NK2mxl_hfeUvDd6U8Ca",
+  "sourceId": "ntEl5_CG8Zg0W8awVzhRZ",
   "entryId": "6c1d0e7e-3f0a-4b1c-9d2e-5a6b7c8d9e0f",
   "title": "ci@win-build",
   "username": "ci"
@@ -403,7 +523,30 @@
  "passwordRefForSavedHostMissing": null,
  "savedHosts": [
   {
-   "id": "10uCRHPgnnXanOBu_F0FF",
+   "id": "saved-kept",
+   "kind": "ssh",
+   "name": "Build box",
+   "profile": {
+    "kind": "ssh",
+    "target": "build.lab",
+    "useConfig": false,
+    "forwardX11": true,
+    "environment": {
+     "kind": "rex",
+     "name": "deploys"
+    },
+    "profileId": "saved-kept"
+   },
+   "metadata": {
+    "profileId": "saved-kept",
+    "icon": "vendor:nokia",
+    "connectCount": 0
+   },
+   "createdAt": "2026-12-26T19:14:01Z",
+   "updatedAt": "2026-12-26T19:14:01Z"
+  },
+  {
+   "id": "n8v_FfVtoBTwRherFxr6j",
    "kind": "rdp",
    "name": "Build server",
    "profile": {
@@ -425,23 +568,23 @@
      }
     ],
     "shareClipboard": false,
-    "profileId": "10uCRHPgnnXanOBu_F0FF"
+    "profileId": "n8v_FfVtoBTwRherFxr6j"
    },
    "metadata": {
-    "profileId": "10uCRHPgnnXanOBu_F0FF",
+    "profileId": "n8v_FfVtoBTwRherFxr6j",
     "passwordRef": {
-     "sourceId": "30NK2mxl_hfeUvDd6U8Ca",
+     "sourceId": "ntEl5_CG8Zg0W8awVzhRZ",
      "entryId": "6c1d0e7e-3f0a-4b1c-9d2e-5a6b7c8d9e0f",
      "title": "ci@win-build",
      "username": "ci"
     },
     "connectCount": 0
    },
-   "createdAt": "2026-11-20 23:53:35",
-   "updatedAt": "2026-11-20 23:53:35"
+   "createdAt": "2026-12-26T19:14:01Z",
+   "updatedAt": "2026-12-26T19:14:01Z"
   },
   {
-   "id": "eXoHLXzgtSYQMWkSAv7vA",
+   "id": "xSferaLncCNx08QdDxHsa",
    "kind": "serial",
    "name": "Console",
    "profile": {
@@ -453,14 +596,14 @@
     "parity": "even",
     "flowControl": "hardware",
     "breakDurationMs": 500,
-    "profileId": "eXoHLXzgtSYQMWkSAv7vA"
+    "profileId": "xSferaLncCNx08QdDxHsa"
    },
    "metadata": {
-    "profileId": "eXoHLXzgtSYQMWkSAv7vA",
+    "profileId": "xSferaLncCNx08QdDxHsa",
     "connectCount": 0
    },
-   "createdAt": "2026-11-20 23:53:35",
-   "updatedAt": "2026-11-20 23:53:35"
+   "createdAt": "2026-12-26T19:14:01Z",
+   "updatedAt": "2026-12-26T19:14:01Z"
   },
   {
    "id": "shared-host-2",
@@ -475,14 +618,14 @@
    "metadata": {
     "profileId": "shared-host-2",
     "group": "Lab/Shared",
-    "sharedSourceId": "P2WF5AzAh18UpGh9a9TWn",
-    "connectCount": 0
+    "connectCount": 0,
+    "sharedSourceId": "02Dng6QXpo6C-a_W_n7bn"
    },
-   "createdAt": "2026-11-20 23:53:35",
-   "updatedAt": "2026-11-20 23:53:35"
+   "createdAt": "2026-12-26T19:14:01Z",
+   "updatedAt": "2026-12-26T19:14:01Z"
   },
   {
-   "id": "2xe3hA0p-FDywK0y8Y1PV",
+   "id": "_89TAB11UFwrVNpcJkWRN",
    "kind": "web",
    "name": "Grafana",
    "profile": {
@@ -491,16 +634,27 @@
     "sshGateway": {
      "target": "bastion"
     },
-    "profileId": "2xe3hA0p-FDywK0y8Y1PV"
+    "sshGatewayFallbacks": [
+     {
+      "target": "bastion-b"
+     },
+     {
+      "target": "router.lab",
+      "profileId": "saved-ssh"
+     }
+    ],
+    "directFirst": true,
+    "openInBrowser": true,
+    "profileId": "_89TAB11UFwrVNpcJkWRN"
    },
    "metadata": {
-    "profileId": "2xe3hA0p-FDywK0y8Y1PV",
+    "profileId": "_89TAB11UFwrVNpcJkWRN",
     "group": "Lab",
     "color": "#22c55e",
     "connectCount": 0
    },
-   "createdAt": "2026-11-20 23:53:35",
-   "updatedAt": "2026-11-20 23:53:35"
+   "createdAt": "2026-12-26T19:14:01Z",
+   "updatedAt": "2026-12-26T19:14:01Z"
   },
   {
    "id": "shared-host-3",
@@ -515,14 +669,14 @@
    "metadata": {
     "profileId": "shared-host-3",
     "group": "Elsewhere",
-    "sharedSourceId": "P2WF5AzAh18UpGh9a9TWn",
-    "connectCount": 0
+    "connectCount": 0,
+    "sharedSourceId": "02Dng6QXpo6C-a_W_n7bn"
    },
-   "createdAt": "2026-11-20 23:53:35",
-   "updatedAt": "2026-11-20 23:53:35"
+   "createdAt": "2026-12-26T19:14:01Z",
+   "updatedAt": "2026-12-26T19:14:01Z"
   },
   {
-   "id": "T8A0NGYKVOFw_xm7_oEBj",
+   "id": "RINjiUfY6Y3Wy5_EiFpn4",
    "kind": "vnc",
    "name": "Lab VM",
    "profile": {
@@ -534,17 +688,17 @@
      "profileId": "saved-ssh"
     },
     "viewOnly": true,
-    "profileId": "T8A0NGYKVOFw_xm7_oEBj"
+    "profileId": "RINjiUfY6Y3Wy5_EiFpn4"
    },
    "metadata": {
-    "profileId": "T8A0NGYKVOFw_xm7_oEBj",
+    "profileId": "RINjiUfY6Y3Wy5_EiFpn4",
     "connectCount": 0
    },
-   "createdAt": "2026-11-20 23:53:35",
-   "updatedAt": "2026-11-20 23:53:35"
+   "createdAt": "2026-12-26T19:14:01Z",
+   "updatedAt": "2026-12-26T19:14:01Z"
   },
   {
-   "id": "jF7Bh_gR3cVY614nsSigi",
+   "id": "SwU0EQreINl0biB_SGqn5",
    "kind": "gnmi",
    "name": "leaf1",
    "profile": {
@@ -555,14 +709,14 @@
     "tls": "skip-verify",
     "caFile": "/lab/ca.pem",
     "encoding": "json_ietf",
-    "profileId": "jF7Bh_gR3cVY614nsSigi"
+    "profileId": "SwU0EQreINl0biB_SGqn5"
    },
    "metadata": {
-    "profileId": "jF7Bh_gR3cVY614nsSigi",
+    "profileId": "SwU0EQreINl0biB_SGqn5",
     "connectCount": 0
    },
-   "createdAt": "2026-11-20 23:53:35",
-   "updatedAt": "2026-11-20 23:53:35"
+   "createdAt": "2026-12-26T19:14:01Z",
+   "updatedAt": "2026-12-26T19:14:01Z"
   },
   {
    "id": "shared-host-1",
@@ -584,41 +738,41 @@
     "group": "Lab/Shared/Fabric",
     "color": "#3b82f6",
     "icon": "router",
-    "sharedSourceId": "P2WF5AzAh18UpGh9a9TWn",
-    "connectCount": 0
+    "connectCount": 0,
+    "sharedSourceId": "02Dng6QXpo6C-a_W_n7bn"
    },
-   "createdAt": "2026-11-20 23:53:35",
-   "updatedAt": "2026-11-20 23:53:35"
+   "createdAt": "2026-12-26T19:14:01Z",
+   "updatedAt": "2026-12-26T19:14:01Z"
   },
   {
-   "id": "Z1OUS8DEqbZwwY3-IJEfX",
+   "id": "REqDrHB_cr7d2FRzI6lwL",
    "kind": "netconf",
    "name": "leaf1 netconf",
    "profile": {
     "kind": "netconf",
     "host": "leaf1",
     "port": 830,
-    "profileId": "Z1OUS8DEqbZwwY3-IJEfX"
+    "profileId": "REqDrHB_cr7d2FRzI6lwL"
    },
    "metadata": {
-    "profileId": "Z1OUS8DEqbZwwY3-IJEfX",
+    "profileId": "REqDrHB_cr7d2FRzI6lwL",
     "connectCount": 0
    },
-   "createdAt": "2026-11-20 23:53:35",
-   "updatedAt": "2026-11-20 23:53:35"
+   "createdAt": "2026-12-26T19:14:01Z",
+   "updatedAt": "2026-12-26T19:14:01Z"
   },
   {
-   "id": "h6Vyq8f4yz73ylgYmfZ5Q",
+   "id": "0vlfZ-F2u1xMlEkf5Lf1g",
    "kind": "telnet",
    "name": "Switch",
    "profile": {
     "kind": "telnet",
     "host": "switch.lab",
     "port": 23,
-    "profileId": "h6Vyq8f4yz73ylgYmfZ5Q"
+    "profileId": "0vlfZ-F2u1xMlEkf5Lf1g"
    },
    "metadata": {
-    "profileId": "h6Vyq8f4yz73ylgYmfZ5Q",
+    "profileId": "0vlfZ-F2u1xMlEkf5Lf1g",
     "group": "Lab",
     "pasteCharDelayMs": 5,
     "pastePromptWait": {},
@@ -627,12 +781,12 @@
      "text": "",
      "enter": true
     },
+    "connectCount": 0,
     "enterKey": "lf",
-    "localEcho": true,
-    "connectCount": 0
+    "localEcho": true
    },
-   "createdAt": "2026-11-20 23:53:35",
-   "updatedAt": "2026-11-20 23:53:35"
+   "createdAt": "2026-12-26T19:14:01Z",
+   "updatedAt": "2026-12-26T19:14:01Z"
   },
   {
    "id": "saved-ssh",
@@ -675,31 +829,36 @@
     "passwordOnly": true,
     "requestTty": "force",
     "strictHostKeyChecking": "accept-new",
+    "kexAlgorithms": "+diffie-hellman-group14-sha1",
+    "hostKeyAlgorithms": "+ssh-rsa",
+    "ciphers": "^aes128-ctr",
+    "macs": "-hmac-sha2-512",
     "profileId": "saved-ssh"
    },
    "metadata": {
     "profileId": "saved-ssh",
     "sortOrder": 1,
     "group": "Work/EU",
-    "systemOpenSsh": true,
-    "discoverEnvironments": true,
     "loginSequence": {
      "steps": []
     },
     "passwordRef": {
-     "sourceId": "2mbcpFnPfOZk3tkeYpuTh",
+     "sourceId": "gXfCGH65mAw5U4Q5KAFk1",
      "entryId": "EBESExQVFhcYGRobHB0eHw==",
      "title": "Core router"
     },
-    "lastConnectedAt": "2026-11-20 23:53:35",
-    "connectCount": 1
+    "lastConnectedAt": "2026-12-26T19:14:01Z",
+    "connectCount": 1,
+    "systemOpenSsh": true,
+    "discoverEnvironments": true,
+    "sourceControl": true
    },
-   "createdAt": "2026-11-20 23:53:35",
-   "updatedAt": "2026-11-20 23:53:35"
+   "createdAt": "2026-12-26T19:14:01Z",
+   "updatedAt": "2026-12-26T19:14:01Z"
   }
  ],
  "savedHost": {
-  "id": "T8A0NGYKVOFw_xm7_oEBj",
+  "id": "RINjiUfY6Y3Wy5_EiFpn4",
   "kind": "vnc",
   "name": "Lab VM",
   "profile": {
@@ -711,14 +870,14 @@
     "profileId": "saved-ssh"
    },
    "viewOnly": true,
-   "profileId": "T8A0NGYKVOFw_xm7_oEBj"
+   "profileId": "RINjiUfY6Y3Wy5_EiFpn4"
   },
   "metadata": {
-   "profileId": "T8A0NGYKVOFw_xm7_oEBj",
+   "profileId": "RINjiUfY6Y3Wy5_EiFpn4",
    "connectCount": 0
   },
-  "createdAt": "2026-11-20 23:53:35",
-  "updatedAt": "2026-11-20 23:53:35"
+  "createdAt": "2026-12-26T19:14:01Z",
+  "updatedAt": "2026-12-26T19:14:01Z"
  },
  "workspaceSummaries": [
   {
@@ -726,23 +885,28 @@
    "name": "Daily",
    "isLocked": false,
    "isStartup": true,
-   "createdAt": "2026-11-20 23:53:35",
-   "updatedAt": "2026-11-20 23:53:35",
-   "lastOpenedAt": "2026-11-20 23:53:35"
+   "createdAt": "2026-12-26T19:14:01Z",
+   "updatedAt": "2026-12-26T19:14:01Z",
+   "lastOpenedAt": "2026-12-26T19:14:01Z"
   },
   {
    "id": "ws-empty",
    "name": "Empty",
    "isLocked": true,
    "isStartup": false,
-   "createdAt": "2026-11-20 23:53:35",
-   "updatedAt": "2026-11-20 23:53:35"
+   "createdAt": "2026-12-26T19:14:01Z",
+   "updatedAt": "2026-12-26T19:14:01Z"
   }
  ],
  "workspaces": [
   {
    "id": "ws-daily",
    "name": "Daily",
+   "isLocked": false,
+   "isStartup": true,
+   "createdAt": "2026-12-26T19:14:01Z",
+   "updatedAt": "2026-12-26T19:14:01Z",
+   "lastOpenedAt": "2026-12-26T19:14:01Z",
    "layout": {
     "version": 1,
     "root": {
@@ -759,6 +923,7 @@
          "id": "tab-1",
          "kind": "terminal",
          "title": "Router",
+         "autoTitle": "router",
          "profile": {
           "kind": "ssh",
           "target": "router"
@@ -794,12 +959,115 @@
           "id": "router"
          },
          "path": "/var/log"
+        },
+        {
+         "id": "tab-4",
+         "kind": "terminal",
+         "tool": "files",
+         "title": "Files",
+         "profile": {
+          "kind": "ssh",
+          "target": "router"
+         },
+         "offerReconnect": true
+        },
+        {
+         "id": "tab-5",
+         "kind": "terminal",
+         "title": "Grafana",
+         "profile": {
+          "kind": "web",
+          "profileId": "web-1",
+          "url": "https://grafana.internal:3000",
+          "sshGateway": {
+           "target": "bastion"
+          },
+          "sshGatewayFallbacks": [
+           {
+            "target": "bastion-b"
+           }
+          ],
+          "directFirst": true,
+          "openInBrowser": false
+         },
+         "offerReconnect": false
+        },
+        {
+         "id": "tab-6",
+         "kind": "terminal",
+         "title": "deploys",
+         "profile": {
+          "kind": "ssh",
+          "target": "build.lab",
+          "environment": {
+           "kind": "rex",
+           "session": "session:01a25722-cfb3-7ca1-9fc8-365903e81072",
+           "block": "block:01a25722-cfb4-736a-afb7-d802d1ed0e19",
+           "name": "deploys"
+          }
+         },
+         "offerReconnect": true
+        },
+        {
+         "id": "tab-7",
+         "kind": "terminal",
+         "title": "tmux",
+         "profile": {
+          "kind": "local",
+          "environment": {
+           "kind": "tmux",
+           "session": "1766000000$3",
+           "name": "main"
+          }
+         },
+         "offerReconnect": true
+        },
+        {
+         "id": "tab-8",
+         "kind": "monitor",
+         "title": "Graphs",
+         "autoTitle": "Host monitor",
+         "pinned": true
+        },
+        {
+         "id": "tab-9",
+         "kind": "hosts",
+         "title": "Hosts"
         }
        ]
       }
      ]
     },
-    "activePaneId": "pane-1"
+    "groupFocus": [
+     {
+      "tabId": "tab-1",
+      "tabsOnly": true,
+      "visible": false,
+      "order": 2
+     },
+     {
+      "tabId": "tab-6",
+      "tabsOnly": false
+     }
+    ],
+    "activePaneId": "pane-1",
+    "tiling": "columns",
+    "tabViews": [
+     {
+      "tabIds": [
+       "tab-1"
+      ],
+      "share": 0.35,
+      "front": "tab-1"
+     },
+     {
+      "tabIds": [
+       "tab-2",
+       "tab-3"
+      ],
+      "share": 0.65
+     }
+    ]
    },
    "multiExecGroups": [
     {
@@ -810,30 +1078,30 @@
       "tab-2"
      ]
     }
-   ],
-   "isLocked": false,
-   "isStartup": true,
-   "createdAt": "2026-11-20 23:53:35",
-   "updatedAt": "2026-11-20 23:53:35",
-   "lastOpenedAt": "2026-11-20 23:53:35"
+   ]
   },
   {
    "id": "ws-empty",
    "name": "Empty",
+   "isLocked": true,
+   "isStartup": false,
+   "createdAt": "2026-12-26T19:14:01Z",
+   "updatedAt": "2026-12-26T19:14:01Z",
    "layout": {
     "version": 1,
     "root": null
    },
-   "multiExecGroups": [],
-   "isLocked": true,
-   "isStartup": false,
-   "createdAt": "2026-11-20 23:53:35",
-   "updatedAt": "2026-11-20 23:53:35"
+   "multiExecGroups": []
   }
  ],
  "latestWorkspace": {
   "id": "ws-daily",
   "name": "Daily",
+  "isLocked": false,
+  "isStartup": true,
+  "createdAt": "2026-12-26T19:14:01Z",
+  "updatedAt": "2026-12-26T19:14:01Z",
+  "lastOpenedAt": "2026-12-26T19:14:01Z",
   "layout": {
    "version": 1,
    "root": {
@@ -850,6 +1118,7 @@
         "id": "tab-1",
         "kind": "terminal",
         "title": "Router",
+        "autoTitle": "router",
         "profile": {
          "kind": "ssh",
          "target": "router"
@@ -885,12 +1154,115 @@
          "id": "router"
         },
         "path": "/var/log"
+       },
+       {
+        "id": "tab-4",
+        "kind": "terminal",
+        "tool": "files",
+        "title": "Files",
+        "profile": {
+         "kind": "ssh",
+         "target": "router"
+        },
+        "offerReconnect": true
+       },
+       {
+        "id": "tab-5",
+        "kind": "terminal",
+        "title": "Grafana",
+        "profile": {
+         "kind": "web",
+         "profileId": "web-1",
+         "url": "https://grafana.internal:3000",
+         "sshGateway": {
+          "target": "bastion"
+         },
+         "sshGatewayFallbacks": [
+          {
+           "target": "bastion-b"
+          }
+         ],
+         "directFirst": true,
+         "openInBrowser": false
+        },
+        "offerReconnect": false
+       },
+       {
+        "id": "tab-6",
+        "kind": "terminal",
+        "title": "deploys",
+        "profile": {
+         "kind": "ssh",
+         "target": "build.lab",
+         "environment": {
+          "kind": "rex",
+          "session": "session:01a25722-cfb3-7ca1-9fc8-365903e81072",
+          "block": "block:01a25722-cfb4-736a-afb7-d802d1ed0e19",
+          "name": "deploys"
+         }
+        },
+        "offerReconnect": true
+       },
+       {
+        "id": "tab-7",
+        "kind": "terminal",
+        "title": "tmux",
+        "profile": {
+         "kind": "local",
+         "environment": {
+          "kind": "tmux",
+          "session": "1766000000$3",
+          "name": "main"
+         }
+        },
+        "offerReconnect": true
+       },
+       {
+        "id": "tab-8",
+        "kind": "monitor",
+        "title": "Graphs",
+        "autoTitle": "Host monitor",
+        "pinned": true
+       },
+       {
+        "id": "tab-9",
+        "kind": "hosts",
+        "title": "Hosts"
        }
       ]
      }
     ]
    },
-   "activePaneId": "pane-1"
+   "groupFocus": [
+    {
+     "tabId": "tab-1",
+     "tabsOnly": true,
+     "visible": false,
+     "order": 2
+    },
+    {
+     "tabId": "tab-6",
+     "tabsOnly": false
+    }
+   ],
+   "activePaneId": "pane-1",
+   "tiling": "columns",
+   "tabViews": [
+    {
+     "tabIds": [
+      "tab-1"
+     ],
+     "share": 0.35,
+     "front": "tab-1"
+    },
+    {
+     "tabIds": [
+      "tab-2",
+      "tab-3"
+     ],
+     "share": 0.65
+    }
+   ]
   },
   "multiExecGroups": [
    {
@@ -901,16 +1273,16 @@
      "tab-2"
     ]
    }
-  ],
-  "isLocked": false,
-  "isStartup": true,
-  "createdAt": "2026-11-20 23:53:35",
-  "updatedAt": "2026-11-20 23:53:35",
-  "lastOpenedAt": "2026-11-20 23:53:35"
+  ]
  },
  "startupWorkspace": {
   "id": "ws-daily",
   "name": "Daily",
+  "isLocked": false,
+  "isStartup": true,
+  "createdAt": "2026-12-26T19:14:01Z",
+  "updatedAt": "2026-12-26T19:14:01Z",
+  "lastOpenedAt": "2026-12-26T19:14:01Z",
   "layout": {
    "version": 1,
    "root": {
@@ -927,6 +1299,7 @@
         "id": "tab-1",
         "kind": "terminal",
         "title": "Router",
+        "autoTitle": "router",
         "profile": {
          "kind": "ssh",
          "target": "router"
@@ -962,12 +1335,115 @@
          "id": "router"
         },
         "path": "/var/log"
+       },
+       {
+        "id": "tab-4",
+        "kind": "terminal",
+        "tool": "files",
+        "title": "Files",
+        "profile": {
+         "kind": "ssh",
+         "target": "router"
+        },
+        "offerReconnect": true
+       },
+       {
+        "id": "tab-5",
+        "kind": "terminal",
+        "title": "Grafana",
+        "profile": {
+         "kind": "web",
+         "profileId": "web-1",
+         "url": "https://grafana.internal:3000",
+         "sshGateway": {
+          "target": "bastion"
+         },
+         "sshGatewayFallbacks": [
+          {
+           "target": "bastion-b"
+          }
+         ],
+         "directFirst": true,
+         "openInBrowser": false
+        },
+        "offerReconnect": false
+       },
+       {
+        "id": "tab-6",
+        "kind": "terminal",
+        "title": "deploys",
+        "profile": {
+         "kind": "ssh",
+         "target": "build.lab",
+         "environment": {
+          "kind": "rex",
+          "session": "session:01a25722-cfb3-7ca1-9fc8-365903e81072",
+          "block": "block:01a25722-cfb4-736a-afb7-d802d1ed0e19",
+          "name": "deploys"
+         }
+        },
+        "offerReconnect": true
+       },
+       {
+        "id": "tab-7",
+        "kind": "terminal",
+        "title": "tmux",
+        "profile": {
+         "kind": "local",
+         "environment": {
+          "kind": "tmux",
+          "session": "1766000000$3",
+          "name": "main"
+         }
+        },
+        "offerReconnect": true
+       },
+       {
+        "id": "tab-8",
+        "kind": "monitor",
+        "title": "Graphs",
+        "autoTitle": "Host monitor",
+        "pinned": true
+       },
+       {
+        "id": "tab-9",
+        "kind": "hosts",
+        "title": "Hosts"
        }
       ]
      }
     ]
    },
-   "activePaneId": "pane-1"
+   "groupFocus": [
+    {
+     "tabId": "tab-1",
+     "tabsOnly": true,
+     "visible": false,
+     "order": 2
+    },
+    {
+     "tabId": "tab-6",
+     "tabsOnly": false
+    }
+   ],
+   "activePaneId": "pane-1",
+   "tiling": "columns",
+   "tabViews": [
+    {
+     "tabIds": [
+      "tab-1"
+     ],
+     "share": 0.35,
+     "front": "tab-1"
+    },
+    {
+     "tabIds": [
+      "tab-2",
+      "tab-3"
+     ],
+     "share": 0.65
+    }
+   ]
   },
   "multiExecGroups": [
    {
@@ -978,18 +1454,13 @@
      "tab-2"
     ]
    }
-  ],
-  "isLocked": false,
-  "isStartup": true,
-  "createdAt": "2026-11-20 23:53:35",
-  "updatedAt": "2026-11-20 23:53:35",
-  "lastOpenedAt": "2026-11-20 23:53:35"
+  ]
  },
  "snapshot": {
   "tabId": "tab-1",
   "data": "\u001b[1mbold\u001b[0m\r\n",
   "formatVersion": 2,
-  "updatedAt": "2026-11-20 23:53:35"
+  "updatedAt": "2026-12-26T19:14:01Z"
  },
  "tunnels": [
   {
@@ -999,8 +1470,8 @@
    "bindPort": 1080,
    "autoStart": false,
    "autoReconnect": true,
-   "createdAt": "2026-11-20 23:53:35",
-   "updatedAt": "2026-11-20 23:53:35"
+   "createdAt": "2026-12-26T19:14:01Z",
+   "updatedAt": "2026-12-26T19:14:01Z"
   },
   {
    "id": "tunnel-db",
@@ -1022,8 +1493,8 @@
    "targetPort": 5432,
    "autoStart": true,
    "autoReconnect": false,
-   "createdAt": "2026-11-20 23:53:35",
-   "updatedAt": "2026-11-20 23:53:35"
+   "createdAt": "2026-12-26T19:14:01Z",
+   "updatedAt": "2026-12-26T19:14:01Z"
   }
  ],
  "tunnel": {
@@ -1033,8 +1504,8 @@
   "bindPort": 1080,
   "autoStart": false,
   "autoReconnect": true,
-  "createdAt": "2026-11-20 23:53:35",
-  "updatedAt": "2026-11-20 23:53:35"
+  "createdAt": "2026-12-26T19:14:01Z",
+  "updatedAt": "2026-12-26T19:14:01Z"
  },
  "policyExact": {
   "profileKey": "ssh:production",
@@ -1077,17 +1548,17 @@
  },
  "folders": [
   {
-   "id": "Vh7Iiu49z9ZcPqROQ2TZu",
+   "id": "-xL-bDak_P7PtqNg9eFeo",
    "path": "Lab",
    "pathKey": "lab",
    "auth": {
     "user": "root"
    },
-   "createdAt": "2026-11-20 23:53:35",
-   "updatedAt": "2026-11-20 23:53:35"
+   "createdAt": "2026-12-26T19:14:01Z",
+   "updatedAt": "2026-12-26T19:14:01Z"
   },
   {
-   "id": "s0DKaXSzgpFaWjyvQjuBw",
+   "id": "RDjeuEwJyFY7ijPQ6FeUE",
    "path": "Work/EU",
    "pathKey": "work/eu",
    "auth": {
@@ -1100,7 +1571,7 @@
     "identityAgent": "none",
     "forwardAgent": false,
     "passwordRef": {
-     "sourceId": "2mbcpFnPfOZk3tkeYpuTh",
+     "sourceId": "gXfCGH65mAw5U4Q5KAFk1",
      "entryId": "ICEiIyQlJicoKSorLC0uLw==",
      "title": "EU ops",
      "username": "ops"
@@ -1128,12 +1599,12 @@
      }
     ]
    },
-   "createdAt": "2026-11-20 23:53:35",
-   "updatedAt": "2026-11-20 23:53:35"
+   "createdAt": "2026-12-26T19:14:01Z",
+   "updatedAt": "2026-12-26T19:14:01Z"
   }
  ],
  "folder": {
-  "id": "s0DKaXSzgpFaWjyvQjuBw",
+  "id": "RDjeuEwJyFY7ijPQ6FeUE",
   "path": "Work/EU",
   "pathKey": "work/eu",
   "auth": {
@@ -1146,7 +1617,7 @@
    "identityAgent": "none",
    "forwardAgent": false,
    "passwordRef": {
-    "sourceId": "2mbcpFnPfOZk3tkeYpuTh",
+    "sourceId": "gXfCGH65mAw5U4Q5KAFk1",
     "entryId": "ICEiIyQlJicoKSorLC0uLw==",
     "title": "EU ops",
     "username": "ops"
@@ -1174,8 +1645,8 @@
     }
    ]
   },
-  "createdAt": "2026-11-20 23:53:35",
-  "updatedAt": "2026-11-20 23:53:35"
+  "createdAt": "2026-12-26T19:14:01Z",
+  "updatedAt": "2026-12-26T19:14:01Z"
  },
  "hostLoginSequenceAlias": {
   "loginSequence": {
@@ -1221,12 +1692,12 @@
   "masterKeyCiphertext": "AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM=",
   "masterKeyTag": "BAQEBAQEBAQEBAQEBAQEBA==",
   "keyCheck": "BQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQU=",
-  "createdAt": "2026-11-20 23:53:35",
-  "updatedAt": "2026-11-20 23:53:35"
+  "createdAt": "2026-12-26T19:14:01Z",
+  "updatedAt": "2026-12-26T19:14:01Z"
  },
  "sshPasswords": [
   {
-   "id": "o-uoODdHK3Mw0UB48IPPd",
+   "id": "8oUBSMiN2HMuetdlbjhlt",
    "provider": "muxus-master-vault",
    "service": "muxus/ssh-password/v1",
    "account": "acct-1",
@@ -1235,13 +1706,13 @@
    "nonce": "BgYGBgYGBgYGBgYG",
    "ciphertext": "Y2lwaGVy",
    "authTag": "BwcHBwcHBwcHBwcHBwcHBw==",
-   "createdAt": "2026-11-20 23:53:35",
-   "updatedAt": "2026-11-20 23:53:35"
+   "createdAt": "2026-12-26T19:14:01Z",
+   "updatedAt": "2026-12-26T19:14:01Z"
   }
  ],
  "namedSecrets": [
   {
-   "id": "ZSei0VTcdcZDOb3W_31AY",
+   "id": "_KQN75jYQS1mmejJcXpht",
    "provider": "muxus-master-vault",
    "service": "muxus/named-secret/v1",
    "account": "acct-2",
@@ -1251,8 +1722,8 @@
    "nonce": "CAgICAgICAgICAgI",
    "ciphertext": "ZW5hYmxlLWNpcGhlcg==",
    "authTag": "CQkJCQkJCQkJCQkJCQkJCQ==",
-   "createdAt": "2026-11-20 23:53:35",
-   "updatedAt": "2026-11-20 23:53:35"
+   "createdAt": "2026-12-26T19:14:01Z",
+   "updatedAt": "2026-12-26T19:14:01Z"
   }
  ],
  "pendingCleanup": [
@@ -1266,7 +1737,7 @@
   {
    "id": "req-own",
    "protocol": "gnmi",
-   "profileId": "jF7Bh_gR3cVY614nsSigi",
+   "profileId": "SwU0EQreINl0biB_SGqn5",
    "name": "Counters",
    "request": {
     "operation": "subscribe",
@@ -1278,8 +1749,8 @@
      "sample": 10
     }
    },
-   "createdAt": "2026-11-20 23:53:35",
-   "updatedAt": "2026-11-20 23:53:35"
+   "createdAt": "2026-12-26T19:14:01Z",
+   "updatedAt": "2026-12-26T19:14:01Z"
   },
   {
    "id": "req-shared",
@@ -1291,8 +1762,8 @@
      "/system"
     ]
    },
-   "createdAt": "2026-11-20 23:53:35",
-   "updatedAt": "2026-11-20 23:53:35"
+   "createdAt": "2026-12-26T19:14:01Z",
+   "updatedAt": "2026-12-26T19:14:01Z"
   }
  ],
  "managementShared": [
@@ -1306,22 +1777,67 @@
      "/system"
     ]
    },
-   "createdAt": "2026-11-20 23:53:35",
-   "updatedAt": "2026-11-20 23:53:35"
+   "createdAt": "2026-12-26T19:14:01Z",
+   "updatedAt": "2026-12-26T19:14:01Z"
+  }
+ ],
+ "managementAll": [
+  {
+   "id": "req-own",
+   "protocol": "gnmi",
+   "profileId": "SwU0EQreINl0biB_SGqn5",
+   "name": "Counters",
+   "request": {
+    "operation": "subscribe",
+    "paths": [
+     "/interface[name=*]/statistics"
+    ],
+    "options": {
+     "mode": "stream",
+     "sample": 10
+    }
+   },
+   "createdAt": "2026-12-26T19:14:01Z",
+   "updatedAt": "2026-12-26T19:14:01Z"
+  },
+  {
+   "id": "req-shared",
+   "protocol": "gnmi",
+   "name": "System",
+   "request": {
+    "operation": "get",
+    "paths": [
+     "/system"
+    ]
+   },
+   "createdAt": "2026-12-26T19:14:01Z",
+   "updatedAt": "2026-12-26T19:14:01Z"
+  },
+  {
+   "id": "req-netconf",
+   "protocol": "netconf",
+   "profileId": "REqDrHB_cr7d2FRzI6lwL",
+   "name": "Running",
+   "request": {
+    "operation": "get-config"
+   },
+   "createdAt": "2026-12-26T19:14:01Z",
+   "updatedAt": "2026-12-26T19:14:01Z"
   }
  ],
  "ids": {
+  "kept": "saved-kept",
   "ssh": "saved-ssh",
-  "telnet": "h6Vyq8f4yz73ylgYmfZ5Q",
-  "serial": "eXoHLXzgtSYQMWkSAv7vA",
-  "rdp": "10uCRHPgnnXanOBu_F0FF",
-  "vnc": "T8A0NGYKVOFw_xm7_oEBj",
-  "gnmi": "jF7Bh_gR3cVY614nsSigi",
-  "netconf": "Z1OUS8DEqbZwwY3-IJEfX",
-  "web": "2xe3hA0p-FDywK0y8Y1PV",
+  "telnet": "0vlfZ-F2u1xMlEkf5Lf1g",
+  "serial": "xSferaLncCNx08QdDxHsa",
+  "rdp": "n8v_FfVtoBTwRherFxr6j",
+  "vnc": "RINjiUfY6Y3Wy5_EiFpn4",
+  "gnmi": "SwU0EQreINl0biB_SGqn5",
+  "netconf": "REqDrHB_cr7d2FRzI6lwL",
+  "web": "_89TAB11UFwrVNpcJkWRN",
   "tunnel": "tunnel-db",
-  "bitwarden": "30NK2mxl_hfeUvDd6U8Ca",
-  "pass": "JWfM7VlxGFxgngIU_2W5W",
-  "sharedSource": "P2WF5AzAh18UpGh9a9TWn"
+  "bitwarden": "ntEl5_CG8Zg0W8awVzhRZ",
+  "pass": "NwxzkwvHLmq5u53VKlIwJ",
+  "sharedSource": "02Dng6QXpo6C-a_W_n7bn"
  }
 }

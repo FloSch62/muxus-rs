@@ -23,13 +23,44 @@ pub struct WorkspaceConnectionRef {
     pub id: String,
 }
 
-/// A terminal tab of a saved layout.
+/// What a pane shows in place of a terminal. A `new` pane still asks what it
+/// should show, and is never saved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PaneTool {
+    Files,
+    Ports,
+    Git,
+    Workloads,
+    Stats,
+    New,
+}
+
+impl PaneTool {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PaneTool::Files => "files",
+            PaneTool::Ports => "ports",
+            PaneTool::Git => "git",
+            PaneTool::Workloads => "workloads",
+            PaneTool::Stats => "stats",
+            PaneTool::New => "new",
+        }
+    }
+}
+
+/// A terminal tab of a saved layout. A saved web page is one too: its profile
+/// is a web page, and its tab shows the page in place of a terminal.
 #[skip_serializing_none]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkspaceTerminalTab {
     pub id: String,
+    /// The tool the tab's pane shows in place of the terminal.
+    pub tool: Option<PaneTool>,
     pub title: String,
+    /// The name Muxus gives the tab, while `title` is one the person gave it.
+    pub auto_title: Option<String>,
     pub profile: SessionProfile,
     pub cwd_hint: Option<String>,
     /// User-set color flag marking the tab.
@@ -51,9 +82,24 @@ pub struct WorkspaceConnectionTab {
     pub path: Option<String>,
 }
 
+/// The host monitor or the hosts tab of a saved layout: a view of Muxus
+/// itself, with no session to restore.
+#[skip_serializing_none]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceViewTab {
+    pub id: String,
+    pub title: String,
+    pub auto_title: Option<String>,
+    pub color: Option<String>,
+    pub pinned: Option<bool>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum WorkspaceTabLayout {
     Terminal(WorkspaceTerminalTab),
+    Monitor(WorkspaceViewTab),
+    Hosts(WorkspaceViewTab),
     Sftp(WorkspaceConnectionTab),
     Editor(WorkspaceConnectionTab),
 }
@@ -62,7 +108,19 @@ impl WorkspaceTabLayout {
     pub fn id(&self) -> &str {
         match self {
             WorkspaceTabLayout::Terminal(tab) => &tab.id,
+            WorkspaceTabLayout::Monitor(tab) | WorkspaceTabLayout::Hosts(tab) => &tab.id,
             WorkspaceTabLayout::Sftp(tab) | WorkspaceTabLayout::Editor(tab) => &tab.id,
+        }
+    }
+
+    /// The `kind` the tab is stored with.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            WorkspaceTabLayout::Terminal(_) => "terminal",
+            WorkspaceTabLayout::Monitor(_) => "monitor",
+            WorkspaceTabLayout::Hosts(_) => "hosts",
+            WorkspaceTabLayout::Sftp(_) => "sftp",
+            WorkspaceTabLayout::Editor(_) => "editor",
         }
     }
 }
@@ -77,12 +135,25 @@ impl Serialize for WorkspaceTabLayout {
         struct Terminal<'a> {
             id: &'a str,
             kind: &'static str,
+            tool: Option<PaneTool>,
             title: &'a str,
+            auto_title: Option<&'a str>,
             profile: &'a SessionProfile,
             cwd_hint: Option<&'a str>,
             color: Option<&'a str>,
             pinned: Option<bool>,
             offer_reconnect: bool,
+        }
+        #[skip_serializing_none]
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct View<'a> {
+            id: &'a str,
+            kind: &'static str,
+            title: &'a str,
+            auto_title: Option<&'a str>,
+            color: Option<&'a str>,
+            pinned: Option<bool>,
         }
         #[skip_serializing_none]
         #[derive(Serialize)]
@@ -97,8 +168,10 @@ impl Serialize for WorkspaceTabLayout {
         match self {
             WorkspaceTabLayout::Terminal(tab) => Terminal {
                 id: &tab.id,
-                kind: "terminal",
+                kind: self.kind(),
+                tool: tab.tool,
                 title: &tab.title,
+                auto_title: tab.auto_title.as_deref(),
                 profile: &tab.profile,
                 cwd_hint: tab.cwd_hint.as_deref(),
                 color: tab.color.as_deref(),
@@ -106,13 +179,18 @@ impl Serialize for WorkspaceTabLayout {
                 offer_reconnect: tab.offer_reconnect,
             }
             .serialize(serializer),
+            WorkspaceTabLayout::Monitor(tab) | WorkspaceTabLayout::Hosts(tab) => View {
+                id: &tab.id,
+                kind: self.kind(),
+                title: &tab.title,
+                auto_title: tab.auto_title.as_deref(),
+                color: tab.color.as_deref(),
+                pinned: tab.pinned,
+            }
+            .serialize(serializer),
             WorkspaceTabLayout::Sftp(tab) | WorkspaceTabLayout::Editor(tab) => Connection {
                 id: &tab.id,
-                kind: if matches!(self, WorkspaceTabLayout::Sftp(_)) {
-                    "sftp"
-                } else {
-                    "editor"
-                },
+                kind: self.kind(),
                 title: &tab.title,
                 connection: &tab.connection,
                 path: tab.path.as_deref(),
@@ -128,11 +206,15 @@ impl<'de> Deserialize<'de> for WorkspaceTabLayout {
         #[serde(tag = "kind", rename_all = "lowercase")]
         enum Wire {
             Terminal(WorkspaceTerminalTab),
+            Monitor(WorkspaceViewTab),
+            Hosts(WorkspaceViewTab),
             Sftp(WorkspaceConnectionTab),
             Editor(WorkspaceConnectionTab),
         }
         Ok(match Wire::deserialize(deserializer)? {
             Wire::Terminal(tab) => WorkspaceTabLayout::Terminal(tab),
+            Wire::Monitor(tab) => WorkspaceTabLayout::Monitor(tab),
+            Wire::Hosts(tab) => WorkspaceTabLayout::Hosts(tab),
             Wire::Sftp(tab) => WorkspaceTabLayout::Sftp(tab),
             Wire::Editor(tab) => WorkspaceTabLayout::Editor(tab),
         })
@@ -259,6 +341,42 @@ impl<'de> Deserialize<'de> for LayoutVersion1 {
     }
 }
 
+/// Focus and tabs-only mode of one target or kept session, identified by a member tab.
+#[skip_serializing_none]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceGroupFocus {
+    pub tab_id: String,
+    pub tabs_only: bool,
+    pub visible: Option<bool>,
+    pub order: Option<u64>,
+}
+
+/// How tabs are kept tiled as they open and close.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WorkspaceTiling {
+    Columns,
+    Rows,
+}
+
+/// One of the tab views the one tab strip was split into.
+#[skip_serializing_none]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceTabView {
+    /// The view's tabs in the order of its row.
+    pub tab_ids: Vec<String>,
+    /// Its share of the width.
+    #[serde(with = "js::number")]
+    pub share: f64,
+    /// The tab it had in focus.
+    pub front: Option<String>,
+}
+
+/// The most tab views a window is split into (`tabViews` of `workspaceLayoutSchema`).
+pub const WORKSPACE_MAX_TAB_VIEWS: usize = 4;
+
 #[skip_serializing_none]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -268,7 +386,14 @@ pub struct WorkspaceLayoutV1 {
     #[serialize_always]
     #[serde(serialize_with = "serialize_root")]
     pub root: Option<WorkspaceNode>,
+    /// Focus and tabs-only mode per target or kept session.
+    pub group_focus: Option<Vec<WorkspaceGroupFocus>>,
     pub active_pane_id: Option<String>,
+    /// Tabs kept tiled as they open and close; absent while they join the focused pane.
+    pub tiling: Option<WorkspaceTiling>,
+    /// The tab views the one tab strip was split into, left to right. Absent
+    /// while the window has one row of tabs.
+    pub tab_views: Option<Vec<WorkspaceTabView>>,
 }
 
 fn serialize_root<S: serde::Serializer>(
@@ -287,7 +412,10 @@ impl WorkspaceLayoutV1 {
         Self {
             version: LayoutVersion1,
             root: None,
+            group_focus: None,
             active_pane_id: None,
+            tiling: None,
+            tab_views: None,
         }
     }
 
@@ -411,8 +539,22 @@ impl Validate for WorkspaceTabLayout {
         match self {
             WorkspaceTabLayout::Terminal(tab) => {
                 validate::string(&join(path, "id"), &tab.id, 1, usize::MAX)?;
+                // A pane that still asks what it should show is not saved.
+                if tab.tool == Some(PaneTool::New) {
+                    return Err(ValidationError::new(
+                        join(path, "tool"),
+                        "Invalid option: expected one of \"files\"|\"ports\"|\"git\"|\"workloads\"|\"stats\"",
+                    ));
+                }
                 validate::string(&join(path, "title"), &tab.title, 0, 500)?;
+                validate::opt_string(&join(path, "autoTitle"), &tab.auto_title, 0, 500)?;
                 tab.profile.validate_at(&join(path, "profile"))?;
+                validate::opt_string(&join(path, "color"), &tab.color, 0, 32)
+            }
+            WorkspaceTabLayout::Monitor(tab) | WorkspaceTabLayout::Hosts(tab) => {
+                validate::string(&join(path, "id"), &tab.id, 1, usize::MAX)?;
+                validate::string(&join(path, "title"), &tab.title, 0, 500)?;
+                validate::opt_string(&join(path, "autoTitle"), &tab.auto_title, 0, 500)?;
                 validate::opt_string(&join(path, "color"), &tab.color, 0, 32)
             }
             WorkspaceTabLayout::Sftp(tab) | WorkspaceTabLayout::Editor(tab) => {
@@ -446,10 +588,28 @@ impl Validate for WorkspaceLayoutV1 {
     /// `workspaceLayoutSchema`: unique node and tab ids, an active tab inside
     /// its pane, and an active pane that exists.
     fn validate_at(&mut self, path: &str) -> Result<(), ValidationError> {
-        let Some(root) = &mut self.root else {
+        if let Some(root) = &mut self.root {
+            root.validate_at(&join(path, "root"))?;
+        }
+        for (index, focus) in self.group_focus.iter().flatten().enumerate() {
+            let at = join(path, &format!("groupFocus.{index}.tabId"));
+            validate::string(&at, &focus.tab_id, 1, usize::MAX)?;
+        }
+        validate::opt_items(
+            &join(path, "tabViews"),
+            &self.tab_views,
+            0,
+            WORKSPACE_MAX_TAB_VIEWS,
+        )?;
+        for (index, view) in self.tab_views.iter().flatten().enumerate() {
+            let at = join(path, &format!("tabViews.{index}"));
+            validate::each_string(&join(&at, "tabIds"), &view.tab_ids, 1, usize::MAX)?;
+            validate::range(&join(&at, "share"), view.share, 0.05, 0.95)?;
+            validate::opt_string(&join(&at, "front"), &view.front, 1, usize::MAX)?;
+        }
+        let Some(root) = &self.root else {
             return Ok(());
         };
-        root.validate_at(&join(path, "root"))?;
         let mut node_ids = HashSet::new();
         let mut pane_ids = HashSet::new();
         let mut tab_ids = HashSet::new();
@@ -625,5 +785,91 @@ mod tests {
         let mut duplicate = body;
         duplicate["layout"]["root"]["tabs"][1]["id"] = serde_json::json!("a");
         assert!(validate::parse_value::<WorkspaceSaveRequest>(duplicate).is_err());
+    }
+
+    #[test]
+    fn layouts_keep_the_tab_views_groups_and_tools_of_a_window() {
+        // Keys in the order the route's schema writes them.
+        let json = r#"{"version":1,"root":{"id":"p1","type":"pane","tabs":[{"id":"t1","kind":"terminal","tool":"files","title":"Production","autoTitle":"production","profile":{"kind":"ssh","target":"production"},"cwdHint":"/srv/app","pinned":true,"offerReconnect":true},{"id":"w1","kind":"terminal","title":"iLO","profile":{"kind":"web","profileId":"w1","url":"https://ilo.lab/","sshGateway":{"target":"bastion-a"},"sshGatewayFallbacks":[{"target":"bastion-b","profileId":"p2"}],"directFirst":true,"openInBrowser":true},"offerReconnect":false},{"id":"m1","kind":"monitor","title":"Graphs","autoTitle":"Host monitor","pinned":true},{"id":"h1","kind":"hosts","title":"Hosts"}],"activeTabId":"t1"},"groupFocus":[{"tabId":"t1","tabsOnly":true,"visible":false,"order":2}],"activePaneId":"p1","tiling":"rows","tabViews":[{"tabIds":["t1"],"share":0.35,"front":"t1"},{"tabIds":["w1","m1"],"share":0.65}]}"#;
+        let mut layout: WorkspaceLayoutV1 = serde_json::from_str(json).unwrap();
+        layout.validate().unwrap();
+        assert_eq!(serde_json::to_string(&layout).unwrap(), json);
+        assert_eq!(layout.tab_ids(), vec!["t1", "w1", "m1", "h1"]);
+        assert_eq!(layout.tiling, Some(WorkspaceTiling::Rows));
+    }
+
+    fn save_with(layout_field: &str, value: serde_json::Value) -> Result<(), ValidationError> {
+        let mut body = serde_json::json!({
+            "name": "Tab views",
+            "layout": {"version": 1, "root": {"id": "p", "type": "pane", "tabs": [
+                {"id": "terminal-1", "kind": "terminal", "title": "a", "profile": {"kind": "local"}, "offerReconnect": true}
+            ]}}
+        });
+        body["layout"][layout_field] = value;
+        validate::parse_value::<WorkspaceSaveRequest>(body).map(|_| ())
+    }
+
+    #[test]
+    fn keeps_a_tiled_window_tiling_and_rejects_an_unknown_tiling() {
+        save_with("tiling", serde_json::json!("rows")).unwrap();
+        save_with("tiling", serde_json::json!("columns")).unwrap();
+        assert!(save_with("tiling", serde_json::json!("grid")).is_err());
+    }
+
+    #[test]
+    fn keeps_the_tab_views_of_a_window_and_rejects_ones_out_of_bounds() {
+        let view =
+            serde_json::json!({"tabIds": ["terminal-1"], "share": 0.35, "front": "terminal-1"});
+        let with = |change: &dyn Fn(&mut serde_json::Value)| {
+            let mut changed = view.clone();
+            change(&mut changed);
+            changed
+        };
+        save_with(
+            "tabViews",
+            serde_json::json!([view, {"tabIds": ["terminal-2", "terminal-3"], "share": 0.65}]),
+        )
+        .unwrap();
+        for bad in [
+            serde_json::json!([with(&|v| v["share"] = 0.99.into())]),
+            serde_json::json!([with(&|v| v["share"] = 0.into())]),
+            serde_json::json!([with(&|v| v["tabIds"] = serde_json::json!([""]))]),
+            serde_json::json!([with(&|v| v["front"] = "".into())]),
+            serde_json::json!([view, view, view, view, view]),
+            view.clone(),
+        ] {
+            assert!(save_with("tabViews", bad.clone()).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn refuses_a_pane_that_still_asks_what_to_show_and_an_odd_group_focus() {
+        let tab = |tool: &str| {
+            serde_json::json!({
+                "name": "Tools",
+                "layout": {"version": 1, "root": {"id": "p", "type": "pane", "tabs": [
+                    {"id": "a", "kind": "terminal", "tool": tool, "title": "a", "profile": {"kind": "local"}, "offerReconnect": true}
+                ]}}
+            })
+        };
+        for tool in ["files", "ports", "git", "workloads", "stats"] {
+            validate::parse_value::<WorkspaceSaveRequest>(tab(tool)).unwrap();
+        }
+        assert!(validate::parse_value::<WorkspaceSaveRequest>(tab("new")).is_err());
+        assert!(validate::parse_value::<WorkspaceSaveRequest>(tab("shell")).is_err());
+
+        save_with(
+            "groupFocus",
+            serde_json::json!([{"tabId": "terminal-1", "tabsOnly": false}]),
+        )
+        .unwrap();
+        for bad in [
+            serde_json::json!([{"tabId": "", "tabsOnly": false}]),
+            serde_json::json!([{"tabId": "terminal-1"}]),
+            serde_json::json!([{"tabId": "terminal-1", "tabsOnly": true, "order": -1}]),
+            serde_json::json!([{"tabId": "terminal-1", "tabsOnly": true, "order": 1.5}]),
+        ] {
+            assert!(save_with("groupFocus", bad.clone()).is_err(), "{bad}");
+        }
     }
 }

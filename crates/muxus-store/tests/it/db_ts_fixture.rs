@@ -78,6 +78,42 @@ fn reads_match_the_typescript_database_layer() {
         .map(|(alias, metadata)| (alias, value(metadata)))
         .collect();
     check("openSshMetadata", Value::Object(metadata));
+    // Every alias in one query, as the host list reads them.
+    let all: Map<String, Value> = db
+        .all_open_ssh_metadata()
+        .unwrap()
+        .into_iter()
+        .map(|(alias, metadata)| (alias, value(metadata)))
+        .collect();
+    check("allOpenSshMetadata", Value::Object(all));
+    check(
+        "openSshHostName",
+        value(db.open_ssh_host_name("production").unwrap()),
+    );
+    check(
+        "openSshHostNamePlain",
+        value(db.open_ssh_host_name("bastion").unwrap()),
+    );
+    check(
+        "savedHostName",
+        value(db.saved_host_name(&id("ssh")).unwrap()),
+    );
+    check(
+        "savedHostNamePlain",
+        value(db.saved_host_name(&id("telnet")).unwrap()),
+    );
+    check(
+        "savedHostNameMissing",
+        value(db.saved_host_name("missing").unwrap()),
+    );
+    check(
+        "sharedSourceForSavedHost",
+        value(db.shared_source_for_saved_host("shared-host-1").unwrap()),
+    );
+    check(
+        "sharedSourceForOwnHost",
+        value(db.shared_source_for_saved_host(&id("ssh")).unwrap()),
+    );
     check(
         "groupForAlias",
         value(db.group_for_alias("production").unwrap()),
@@ -322,6 +358,10 @@ fn reads_match_the_typescript_database_layer() {
             db.list_management_requests(ManagementProtocol::Gnmi, None)
                 .unwrap(),
         ),
+    );
+    check(
+        "managementAll",
+        value(db.list_all_management_requests().unwrap()),
     );
 }
 

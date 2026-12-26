@@ -14,7 +14,7 @@ use muxus_ssh::config::edit::{
     UpsertResult, create_hosts, delete_host, delete_hosts, patch_hosts, preview_host, upsert_host,
 };
 use muxus_ssh::config::{OptionLine, list_hosts, load_config_document};
-use muxus_ssh::folder_auth::batch_folder_auth_resolver;
+use muxus_ssh::folder_auth::{FolderAuthSource, FolderSettingsRow, batch_folder_auth_resolver};
 
 use crate::adapters::StoreFolderAuth;
 use crate::backend::Backend;
@@ -59,6 +59,23 @@ fn check_upsert(request: &HostUpsertRequest) -> ApiResult<()> {
     }
 }
 
+/// The folders of the host list: each alias's folder comes from the one read of the
+/// metadata, not from a lookup per host.
+struct ListedFolders<'a> {
+    metadata: &'a std::collections::HashMap<String, OpenSshProfileMetadata>,
+    settings: &'a StoreFolderAuth,
+}
+
+impl FolderAuthSource for ListedFolders<'_> {
+    fn group_for_alias(&self, alias: &str) -> Option<String> {
+        self.metadata.get(alias)?.group.clone()
+    }
+
+    fn folder_settings_for_path(&self, path: &str) -> Option<FolderSettingsRow> {
+        self.settings.folder_settings_for_path(path)
+    }
+}
+
 fn check_aliases(aliases: &[String]) -> ApiResult<()> {
     if aliases.is_empty() {
         return Err(ApiError::bad_request(
@@ -83,20 +100,20 @@ impl Backend {
         self.blocking(|shared| {
             let path = shared.ssh_config_path();
             let doc = load_config_document(&path, &shared.local_env);
-            let source = StoreFolderAuth(shared.database.clone());
+            let metadata = shared.database.all_open_ssh_metadata()?;
+            let settings = StoreFolderAuth(shared.database.clone());
+            let source = ListedFolders {
+                metadata: &metadata,
+                settings: &settings,
+            };
             let mut folder_auth = batch_folder_auth_resolver(&source);
             let mut fallback = |alias: &str| -> Option<Vec<OptionLine>> {
                 folder_auth(alias).map(|defaults| defaults.option_lines)
             };
             let mut hosts = list_hosts(&doc, Some(&mut fallback));
             hosts.sort_by(|a, b| locale_compare(&a.alias, &b.alias));
-            let aliases: Vec<&str> = hosts.iter().map(|host| host.alias.as_str()).collect();
-            let metadata = shared.database.open_ssh_metadata(&aliases)?;
             for host in &mut hosts {
-                host.metadata = metadata
-                    .iter()
-                    .find(|(alias, _)| *alias == host.alias)
-                    .map(|(_, metadata)| metadata.clone());
+                host.metadata = metadata.get(&host.alias).cloned();
             }
             Ok(SshConfigResponse {
                 path: path.to_string_lossy().into_owned(),

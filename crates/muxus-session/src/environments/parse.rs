@@ -140,6 +140,8 @@ fn clab_labels(fields: ClabFields) -> Option<ContainerlabLabels> {
         kind: fields.kind.unwrap_or_default(),
         topology_file: fields.topo,
         owner: fields.owner,
+        internal: None,
+        root_container: None,
     })
 }
 
@@ -327,6 +329,7 @@ pub fn containerlab_labs(
                 topology_file: labels.topology_file.clone(),
                 owner: labels.owner.clone(),
                 nodes: Vec::new(),
+                helpers: None,
             });
         let address = addresses.get(&container.name);
         lab.nodes.push(ContainerlabNode {

@@ -5,7 +5,7 @@ use rusqlite::{OptionalExtension, Row, params};
 
 use super::{
     Database, DbError, DbResult, assert_secret_free, optional_string, require_non_empty,
-    trimmed_or_none,
+    trimmed_or_none, utc_timestamp,
 };
 use crate::ids::nanoid;
 
@@ -47,8 +47,8 @@ fn tunnel_from_row(row: &Row<'_>) -> rusqlite::Result<DbResult<TunnelRecord>> {
             },
             auto_start,
             auto_reconnect,
-            created_at,
-            updated_at,
+            created_at: utc_timestamp(created_at),
+            updated_at: utc_timestamp(updated_at),
         })
     })())
 }

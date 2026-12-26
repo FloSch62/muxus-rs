@@ -103,6 +103,9 @@ impl ProviderStatus {
     }
 }
 
+/// Hears of each part of a manager that had to be left out of a listing.
+pub type Warn<'a> = &'a (dyn Fn(String) + Send + Sync);
+
 /// One password manager. A provider only reads: it never writes to the manager, and a
 /// password it returns is handed straight to the login that asked for it. Providers keep
 /// whatever unlocks the manager in memory only.
@@ -137,6 +140,17 @@ pub trait PasswordManagerProvider: Send + Sync {
 
     /// Every entry that can hold a login password.
     async fn entries(&self) -> PasswordManagerResult<Vec<PasswordManagerEntry>>;
+
+    /// [`Self::entries`] of a manager that can be read in part: a part that cannot be
+    /// read, such as one vault of several, is left out and named through `warn`
+    /// (`entries(warn)`). Most managers are read whole or not at all.
+    async fn entries_naming_unread(
+        &self,
+        warn: Warn<'_>,
+    ) -> PasswordManagerResult<Vec<PasswordManagerEntry>> {
+        let _ = warn;
+        self.entries().await
+    }
 
     async fn password(&self, entry_id: &str) -> PasswordManagerResult<String>;
 

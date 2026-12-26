@@ -4,22 +4,26 @@
 //! Everything lives in `client-state.json` in the app's data folder (see
 //! [`crate::paths::AppPaths::client_state_file`]): a JSON object of string
 //! items, the way the renderer's zustand storage sees it. The preferences are
-//! the `muxus-prefs` item, `{"state":{…},"version":17}`. [`PrefsStore`] reads
+//! the `muxus-prefs` item, `{"state":{…},"version":23}`. [`PrefsStore`] reads
 //! and writes them, running the same migrations as the TypeScript store, so
 //! either build can open what the other wrote.
 //!
 //! The submodules hold the pure helpers the preferences depend on: command
 //! buttons, highlighting profiles (with the built-in ones), custom terminal
-//! schemes, layout bounds and window placement.
+//! schemes, window themes, the host monitor's columns, the hosts table's sort,
+//! layout bounds and window placement.
 
+pub mod appearance;
 pub mod builtin_highlight_profiles;
 pub mod client_state;
 pub mod command_buttons;
 pub mod custom_schemes;
 pub mod document;
 pub mod highlight_profiles;
+pub mod hosts_table_sort;
 pub mod layout;
 pub mod migrate;
+pub mod monitor;
 pub mod state;
 pub mod window_state;
 

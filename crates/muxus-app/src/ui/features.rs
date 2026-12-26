@@ -2,6 +2,7 @@
 //! once at startup), the registry of main windows, and the window's openers for the feature
 //! dialogs (`App.tsx`, `AppShell.tsx`).
 
+use muxus_app::features::import::apply::{ImportPrefs, store_imported_prefs};
 use muxus_app::features::import::dialog::{SessionImportEvent, open_session_import};
 use muxus_app::features::logs::view::{LogViewerEvent, open_log_viewer};
 use muxus_app::features::settings::hooks::{
@@ -177,6 +178,14 @@ pub fn install(backend: &Backend, cx: &mut App) {
             shell.open_session_import(vendor, window, cx)
         });
     }));
+    // A restore started from the settings window has no workspace of its own: it asks the
+    // windows which ones are open, and tells them when it wrote some.
+    hooks.open_workspace_ids = Some(std::rc::Rc::new(|cx| {
+        crate::ui::window_features::workspace_bus(cx).open_workspace_ids()
+    }));
+    hooks.workspaces_changed = Some(std::rc::Rc::new(|cx| {
+        crate::ui::window_features::workspace_bus(cx).announce_catalog_change();
+    }));
     set_settings_hooks(hooks, cx);
     // "New secret…" in host editor fields opens the vault dialog over the active window.
     muxus_app::features::vault::secret_dialog::set_new_secret_hook(
@@ -318,6 +327,8 @@ impl AppShell {
             return;
         };
         let dialog = open_session_import(backend, vendor, window, cx);
+        let prefs = ImportPrefs::of(&self.prefs);
+        dialog.update(cx, |dialog, cx| dialog.set_prefs(prefs, cx));
         self.mount_overlay(
             "session-import",
             dialog,
@@ -325,7 +336,12 @@ impl AppShell {
             cx,
             |this, _, event: &SessionImportEvent, window, cx| match event {
                 SessionImportEvent::Close => this.close_overlay("session-import", window, cx),
-                SessionImportEvent::Imported(_) => {
+                SessionImportEvent::Imported(plan) => {
+                    // Local shell profiles and button groups are preferences.
+                    if store_imported_prefs(plan, &mut this.prefs) {
+                        this.sync_sidebar_shells(cx);
+                        this.prefs_changed(cx);
+                    }
                     this.load_catalog(cx);
                     this.close_overlay("session-import", window, cx);
                 }

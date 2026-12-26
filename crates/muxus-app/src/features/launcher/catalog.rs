@@ -875,6 +875,7 @@ pub fn profile_summary(profile: &SessionProfile) -> String {
         SessionProfile::Vnc(p) => format!("VNC · {}:{}", p.host, p.port),
         SessionProfile::Gnmi(p) => format!("gNMI · {}:{}", p.host, p.port),
         SessionProfile::Netconf(p) => format!("NETCONF · {}:{}", p.host, p.port),
+        SessionProfile::Web(p) => format!("Web · {}", p.url),
         SessionProfile::Local(p) => match p.cwd.as_deref().filter(|cwd| !cwd.is_empty()) {
             Some(cwd) => format!("Local · {cwd}"),
             None => "Local".into(),

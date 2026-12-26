@@ -52,7 +52,7 @@ struct GlobalWorkspaceBus(WorkspaceBus);
 
 impl Global for GlobalWorkspaceBus {}
 
-fn workspace_bus(cx: &mut App) -> WorkspaceBus {
+pub(crate) fn workspace_bus(cx: &mut App) -> WorkspaceBus {
     if let Some(bus) = cx.try_global::<GlobalWorkspaceBus>() {
         return bus.0.clone();
     }
