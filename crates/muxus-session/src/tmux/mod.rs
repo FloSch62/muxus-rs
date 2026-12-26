@@ -17,6 +17,7 @@
 //! [`Backend::attach_tmux`]: crate::Backend::attach_tmux
 
 mod open;
+mod routes;
 pub mod terminal;
 #[cfg(test)]
 mod tests;

@@ -30,3 +30,4 @@ mod shared_sessions_portal;
 mod support;
 mod system_openssh;
 mod terminal_sessions;
+mod tmux;
