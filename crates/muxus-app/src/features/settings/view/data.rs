@@ -230,7 +230,7 @@ impl SettingsWindow {
                 // The longer sentence wraps inside the page's column.
                 div().flex_1().min_w_0().child(
                     paragraph(
-                        "Backups never include private key files, passwords or recorded session history. Key file paths are kept so profiles still know where to look, and the links of your shared sessions are included.",
+                        "Backups never include private key files, passwords or recorded session history. Key file paths are kept so profiles still know where to look, and the links of your shared hosts are included.",
                     )
                     .size(CAPTION)
                     .line_height(snap(CAPTION * 1.66))

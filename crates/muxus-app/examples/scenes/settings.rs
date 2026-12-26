@@ -247,7 +247,7 @@ async fn seed_shared_sessions(backend: &Backend, scratch: &std::path::Path) {
                 let _ = backend.sync_shared_sessions(&source.id, true).await;
             }
             Ok(_) => {}
-            Err(error) => eprintln!("could not follow a shared sessions link: {error}"),
+            Err(error) => eprintln!("could not follow a shared hosts link: {error}"),
         }
     }
 }

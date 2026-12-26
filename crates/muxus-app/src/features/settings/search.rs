@@ -637,12 +637,12 @@ pub static SETTINGS_SEARCH_INDEX: &[SettingsSearchEntry] = &[
     ),
     group(
         Data,
-        "Shared sessions",
+        "Shared hosts",
         &[
             "link",
             "url",
             "subscribe",
-            "shared hosts",
+            "shared sessions",
             "lab",
             "team",
             "mobaxterm",
