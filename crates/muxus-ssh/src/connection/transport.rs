@@ -483,6 +483,7 @@ async fn verify_host_key(v: &HostKeyVerifier, key: &[u8]) -> bool {
             },
             previous,
             hop: v.hop.hop_label.clone(),
+            destination: None,
         })
         .await
         .unwrap_or(false);

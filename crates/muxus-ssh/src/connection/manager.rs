@@ -775,6 +775,8 @@ impl SshConnectionManager {
                 user: c.user.clone(),
                 metadata_alias: c.metadata_alias.clone(),
                 sftp_available: c.sftp_available,
+                profile_id: None,
+                use_config: None,
             })
             .collect()
     }
