@@ -403,6 +403,8 @@ fn blank_tabs(
 ) -> Vec<String> {
     let ids = window
         .update(cx, |shell, window, cx| {
+            // The tests of these tabs are about the row of tabs a pane has of its own.
+            shell.tabs.set_grouped(false);
             let ids: Vec<String> = (0..count)
                 .map(|index| {
                     let id = shell.tabs.open_empty();
@@ -545,6 +547,7 @@ fn dragged_tabs_resort_live_and_land_where_the_line_shows(cx: &mut TestAppContex
                     pane_id: right_pane.clone(),
                     target: Some(ids[0].clone()),
                     edge: Edge::Before,
+                    group: false,
                 })
             );
             shell.drop_tab(&ids[1], &right_pane, Some(&ids[0]), Edge::Before, cx);
@@ -790,7 +793,7 @@ mod window_dial_prompts {
 mod bars {
     use muxus_core::api::{CpuTime, DiskStats, HostStatsSample, MemoryStats, NetworkStats};
     use muxus_store::prefs::layout::StatusBarItem;
-    use muxus_ui::gpui_kit::{px, size};
+    use muxus_ui::gpui_kit::{point, px, size};
 
     use super::*;
 
@@ -909,8 +912,15 @@ mod bars {
         while width >= 240. {
             let shown = readings_at(&window, width, cx);
             let items: Vec<StatusBarItem> = shown.iter().map(|(item, _)| *item).collect();
-            assert_eq!(items, all[..items.len()], "readings leave from the end at {width}");
-            assert!(items.len() <= count, "a narrower window shows no more at {width}");
+            assert_eq!(
+                items,
+                all[..items.len()],
+                "readings leave from the end at {width}"
+            );
+            assert!(
+                items.len() <= count,
+                "a narrower window shows no more at {width}"
+            );
             count = items.len();
             let host = width_of(&shown, StatusBarItem::Hostname).expect("the host's name stays");
             let system = width_of(&shown, StatusBarItem::Os).unwrap_or(0.);
@@ -922,7 +932,10 @@ mod bars {
             // The other readings are whole or not there.
             for (item, full) in &fixed {
                 if let Some(now) = width_of(&shown, *item) {
-                    assert!((now - full).abs() < 0.5, "{item:?} is {now} wide at {width}");
+                    assert!(
+                        (now - full).abs() < 0.5,
+                        "{item:?} is {now} wide at {width}"
+                    );
                 }
             }
             if items.len() == all.len() && system < system_name - 1. {
@@ -935,5 +948,1850 @@ mod bars {
             width -= 20.;
         }
         assert!(dropped && count < all.len());
+    }
+
+    use muxus_app::features::launcher::kit::{AskAnswer, AskDialog, AskRequest};
+    use muxus_app::features::workspaces::actions::{NamedWorkspace, WorkspaceNameAction};
+    use muxus_core::api::WorkspaceSummary;
+    use muxus_ui::gpui_kit::Entity;
+
+    use crate::ui::shell::ShellMenu;
+
+    const NAME_DIALOG: &str = "workspace-name";
+    const OPEN_DIALOG: &str = "workspace-open";
+
+    /// A main window whose catalog of workspaces is read.
+    fn window_with_workspaces(fx: &Fixture, cx: &mut TestAppContext) -> WindowHandle<AppShell> {
+        let window = main_window(fx, cx);
+        wait_until(cx, Duration::from_secs(20), "the workspaces", |cx| {
+            window
+                .update(cx, |shell, _, cx| {
+                    let workspaces = shell.workspaces.as_ref().expect("a workspace runtime");
+                    workspaces.read(cx).state().ready
+                })
+                .unwrap()
+        });
+        window
+    }
+
+    /// The question of kind `key` on screen: its dialog and what it asks.
+    fn question(
+        window: &WindowHandle<AppShell>,
+        key: &str,
+        cx: &mut TestAppContext,
+    ) -> Option<(Entity<AskDialog>, AskRequest)> {
+        cx.run_until_parked();
+        window
+            .update(cx, |shell, _, cx| {
+                let overlay = shell.overlays.iter().find(|overlay| overlay.key == key)?;
+                let dialog = overlay.view.clone().downcast::<AskDialog>().ok()?;
+                let request = dialog.read(cx).request.clone();
+                Some((dialog, request))
+            })
+            .unwrap()
+    }
+
+    /// Answer the question of kind `key`, as its dialog does.
+    fn answer(
+        window: &WindowHandle<AppShell>,
+        key: &str,
+        answer: AskAnswer,
+        cx: &mut TestAppContext,
+    ) {
+        let (dialog, _) = question(window, key, cx).expect("a question on screen");
+        window
+            .update(cx, |_, _, cx| dialog.update(cx, |_, cx| cx.emit(answer)))
+            .unwrap();
+        cx.run_until_parked();
+        assert!(question(window, key, cx).is_none(), "the question is gone");
+    }
+
+    /// The workspace this window shows and the catalog's names, sorted.
+    fn workspaces_of(
+        window: &WindowHandle<AppShell>,
+        cx: &mut TestAppContext,
+    ) -> (Option<WorkspaceSummary>, Vec<String>) {
+        window
+            .update(cx, |shell, _, cx| {
+                let state = shell.workspaces.as_ref().unwrap().read(cx).state().clone();
+                let mut names: Vec<String> = state
+                    .workspaces
+                    .iter()
+                    .map(|workspace| workspace.name.clone())
+                    .collect();
+                names.sort();
+                (state.active().cloned(), names)
+            })
+            .unwrap()
+    }
+
+    fn wait_for_active(window: &WindowHandle<AppShell>, name: &str, cx: &mut TestAppContext) {
+        wait_until(cx, Duration::from_secs(20), name, |cx| {
+            let (active, _) = workspaces_of(window, cx);
+            let busy = window
+                .update(cx, |shell, _, cx| {
+                    shell.workspaces.as_ref().unwrap().read(cx).state().busy
+                })
+                .unwrap();
+            !busy && active.is_some_and(|active| active.name == name)
+        });
+    }
+
+    fn toast(window: &WindowHandle<AppShell>, cx: &mut TestAppContext) -> Option<String> {
+        cx.run_until_parked();
+        window
+            .update(cx, |shell, _, _| {
+                shell.toast.as_ref().map(|toast| toast.message.to_string())
+            })
+            .unwrap()
+    }
+
+    /// Save what the window shows under `name`, as "Save a copy as…" does once it has the name.
+    fn save_as(window: &WindowHandle<AppShell>, name: &str, cx: &mut TestAppContext) {
+        window
+            .update(cx, |shell, _, cx| {
+                shell.name_workspace(NamedWorkspace::SaveAs { name: name.into() }, cx)
+            })
+            .unwrap();
+        wait_for_active(window, name, cx);
+    }
+
+    /// `tests/unit/client/workspace-actions.test.ts`, "naming a workspace", carried out by
+    /// the window against the backend: a copy is saved under the name given and nothing when
+    /// the question is dismissed, and a rename starts from the present name.
+    #[gpui::test]
+    fn the_workspace_menu_names_what_the_window_shows(cx: &mut TestAppContext) {
+        let fx = Fixture::start(|_| {});
+        let window = window_with_workspaces(&fx, cx);
+        let ask = |action: WorkspaceNameAction, cx: &mut TestAppContext| {
+            window
+                .update(cx, |shell, window, cx| {
+                    shell.ask_workspace_name(action, window, cx)
+                })
+                .unwrap();
+        };
+
+        ask(WorkspaceNameAction::SaveAs, cx);
+        let (_, asked) = question(&window, NAME_DIALOG, cx).expect("the name is asked for");
+        assert_eq!(asked.title, "Save a copy of “Unsaved workspace”");
+        assert_eq!(asked.confirm_label, "Save");
+        let field = asked.prompt.expect("a field for the name");
+        assert_eq!(field.label, "Workspace name");
+        assert_eq!(field.initial_value, "Unsaved workspace copy");
+        answer(&window, NAME_DIALOG, AskAnswer::Cancelled, cx);
+        support::settle(cx, Duration::from_millis(200));
+        assert_eq!(workspaces_of(&window, cx), (None, Vec::new()));
+
+        ask(WorkspaceNameAction::SaveAs, cx);
+        answer(&window, NAME_DIALOG, AskAnswer::Value("Lab".into()), cx);
+        wait_for_active(&window, "Lab", cx);
+        assert_eq!(
+            toast(&window, cx).as_deref(),
+            Some("Saved workspace “Lab”.")
+        );
+
+        let (lab, _) = workspaces_of(&window, cx);
+        let lab = lab.unwrap();
+        ask(
+            WorkspaceNameAction::Rename {
+                id: lab.id.clone(),
+                previous_name: lab.name,
+            },
+            cx,
+        );
+        let (_, asked) = question(&window, NAME_DIALOG, cx).expect("the name is asked for");
+        assert_eq!(asked.title, "Rename “Lab”");
+        assert_eq!(asked.confirm_label, "Rename");
+        assert_eq!(asked.prompt.unwrap().initial_value, "Lab");
+        answer(
+            &window,
+            NAME_DIALOG,
+            AskAnswer::Value("Laboratory".into()),
+            cx,
+        );
+        wait_for_active(&window, "Laboratory", cx);
+        assert_eq!(
+            toast(&window, cx).as_deref(),
+            Some("Renamed workspace to “Laboratory”.")
+        );
+        let (active, names) = workspaces_of(&window, cx);
+        assert_eq!(active.unwrap().id, lab.id);
+        assert_eq!(names, ["Laboratory"]);
+    }
+
+    /// `workspace-actions.test.ts`, "switching to a workspace": it opens at once when
+    /// nothing would end, the one the window shows is left alone, and sessions that would
+    /// end are asked about first: a no keeps them, a yes opens the workspace.
+    #[gpui::test]
+    fn switching_to_a_workspace_asks_first_when_sessions_would_end(cx: &mut TestAppContext) {
+        let fx = Fixture::start(|_| {});
+        let window = window_with_workspaces(&fx, cx);
+        save_as(&window, "Lab", cx);
+        let lab = workspaces_of(&window, cx).0.unwrap();
+        save_as(&window, "Night", cx);
+        let night = workspaces_of(&window, cx).0.unwrap();
+        let switch_to = |workspace: &WorkspaceSummary, cx: &mut TestAppContext| {
+            window
+                .update(cx, |shell, window, cx| {
+                    shell.switch_workspace(workspace, window, cx)
+                })
+                .unwrap();
+        };
+
+        // Nothing would end: no question.
+        switch_to(&lab, cx);
+        assert!(question(&window, OPEN_DIALOG, cx).is_none());
+        wait_for_active(&window, "Lab", cx);
+        assert_eq!(
+            toast(&window, cx).as_deref(),
+            Some("Opened workspace “Lab”.")
+        );
+
+        // A session that would end.
+        let tab_id = window
+            .update(cx, |shell, window, cx| {
+                let id = shell.tabs.open(muxus_app::model::local_profile(), "bash");
+                shell.tabs_changed(cx);
+                window.refresh();
+                id
+            })
+            .unwrap();
+        wait_connected(&window, &tab_id, cx);
+
+        // The one this window shows is left alone.
+        switch_to(&lab, cx);
+        assert!(question(&window, OPEN_DIALOG, cx).is_none());
+
+        switch_to(&night, cx);
+        let (_, asked) = question(&window, OPEN_DIALOG, cx).expect("it asks first");
+        assert_eq!(asked.title, "Open “Night”?");
+        assert_eq!(
+            asked.description.as_deref(),
+            Some("This ends 1 live or connecting session.")
+        );
+        assert_eq!(asked.confirm_label, "Open");
+        assert!(asked.prompt.is_none());
+        answer(&window, OPEN_DIALOG, AskAnswer::Cancelled, cx);
+        support::settle(cx, Duration::from_millis(200));
+        assert_eq!(workspaces_of(&window, cx).0.unwrap().name, "Lab");
+        let still_open = window
+            .update(cx, |shell, _, _| shell.tabs.tab(&tab_id).is_some())
+            .unwrap();
+        assert!(still_open, "a no keeps the session");
+
+        switch_to(&night, cx);
+        answer(&window, OPEN_DIALOG, AskAnswer::Confirmed, cx);
+        wait_for_active(&window, "Night", cx);
+        assert_eq!(
+            toast(&window, cx).as_deref(),
+            Some("Opened workspace “Night”.")
+        );
+    }
+
+    /// `TopBar.tsx`: entering focus mode closes the bar's open menu whichever way it is
+    /// entered, the bar draws in both modes, and a hint names the chord the user bound.
+    #[gpui::test]
+    fn focus_mode_closes_the_bars_menu_and_hints_follow_the_keymap(cx: &mut TestAppContext) {
+        let fx = Fixture::start(|_| {});
+        let window = window_with_workspaces(&fx, cx);
+        window
+            .update(cx, |shell, window, cx| {
+                shell.open_workspace_menu(point(px(120.), px(44.)), cx);
+                assert!(matches!(shell.menu, Some(ShellMenu::Workspaces { .. })));
+                window.refresh();
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |shell, window, cx| {
+                assert!(shell.run_command("app.focus-mode", window, cx));
+                assert!(shell.focus_mode && shell.menu.is_none());
+                window.refresh();
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |shell, window, cx| {
+                assert!(shell.run_command("app.focus-mode", window, cx));
+                assert!(!shell.focus_mode);
+
+                let usual = shell.chord_tooltip("Enter focus mode", "app.focus-mode");
+                assert_eq!(
+                    usual,
+                    crate::ui::top_bar::with_chord("Enter focus mode", "app.focus-mode")
+                );
+                shell
+                    .prefs
+                    .keybindings
+                    .insert("app.focus-mode".into(), vec!["Ctrl+Alt+KeyJ".into()]);
+                let bound = shell.chord_tooltip("Enter focus mode", "app.focus-mode");
+                assert!(bound.starts_with("Enter focus mode · ") && bound != usual);
+                assert!(bound.ends_with('J'), "{bound}");
+                window.refresh();
+            })
+            .unwrap();
+        cx.run_until_parked();
+    }
+}
+
+/// The pane canvas: `layout/PaneCanvas.tsx`, `layout/SplitDivider.tsx`, `PaneHeading` of
+/// `components/GroupControls.tsx` and `components/ToolPane.tsx`.
+mod canvas {
+    use gpui::{Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, VisualTestContext};
+    use muxus_app::state::pane_actions::{self, ToolSource};
+    use muxus_app::state::pane_canvas::{
+        CanvasPlan, PaneHeader, ToolPaneShows, plan_canvas, tool_pane_shows,
+    };
+    use muxus_app::state::tab_views::TabViewPlace;
+    use muxus_app::state::tabs::TabStatus;
+    use muxus_app::state::window_prefs;
+    use muxus_app::state::workspace_layout::{PaneDirection, PaneTool, ViewSide};
+    use muxus_core::protocol::AuthPromptResponse;
+    use muxus_ui::gpui_kit::{Pixels, Point, point, px, size};
+
+    use super::*;
+    use crate::ui::prompts::{PromptAnswer, SessionPrompt};
+
+    /// Two frames: one lays the canvas out, the next is drawn with the size it had.
+    fn frames(window: &WindowHandle<AppShell>, cx: &mut TestAppContext) {
+        for _ in 0..2 {
+            window.update(cx, |_, window, _| window.refresh()).unwrap();
+            cx.run_until_parked();
+        }
+    }
+
+    /// A window of 1200 by 800 with nothing open.
+    fn canvas_window(fx: &Fixture, cx: &mut TestAppContext) -> WindowHandle<AppShell> {
+        let window = main_window(fx, cx);
+        cx.simulate_window_resize(window.into(), size(px(1200.), px(800.)));
+        frames(&window, cx);
+        window
+    }
+
+    /// A tab of the host "box" that does not connect, so that no test waits for a session.
+    fn idle_tab(shell: &mut AppShell, title: &str) -> String {
+        let id = shell.tabs.open(muxus_app::model::ssh_profile("box"), title);
+        if let Some(tab) = shell.tabs.tabs.iter_mut().find(|tab| tab.id == id) {
+            tab.connect_on_mount = false;
+        }
+        id
+    }
+
+    /// Tabs "a", "b"... that do not connect, each alone on the canvas until it is shown
+    /// beside another.
+    fn idle_tabs<const N: usize>(
+        window: &WindowHandle<AppShell>,
+        cx: &mut TestAppContext,
+    ) -> [String; N] {
+        let ids = window
+            .update(cx, |shell, _, cx| {
+                let ids = std::array::from_fn(|index| {
+                    idle_tab(shell, &char::from(b'a' + index as u8).to_string())
+                });
+                shell.tabs_changed(cx);
+                ids
+            })
+            .unwrap();
+        frames(window, cx);
+        ids
+    }
+
+    /// Change the window's tabs and draw them.
+    fn change(
+        window: &WindowHandle<AppShell>,
+        cx: &mut TestAppContext,
+        change: impl FnOnce(&mut AppShell),
+    ) {
+        window
+            .update(cx, |shell, _, cx| {
+                change(shell);
+                shell.tabs_changed(cx);
+            })
+            .unwrap();
+        frames(window, cx);
+    }
+
+    /// Where the element named `selector` was painted in the last frame, if it was.
+    fn painted(
+        window: &WindowHandle<AppShell>,
+        selector: impl Into<String>,
+        cx: &mut TestAppContext,
+    ) -> Option<PxBounds> {
+        let selector: &'static str = Box::leak(selector.into().into_boxed_str());
+        VisualTestContext::from_window((*window).into(), cx).debug_bounds(selector)
+    }
+
+    fn plan(window: &WindowHandle<AppShell>, cx: &mut TestAppContext) -> CanvasPlan {
+        window
+            .update(cx, |shell, _, _| {
+                plan_canvas(&shell.tabs, None, shell.focus_mode)
+            })
+            .unwrap()
+    }
+
+    fn pane_of(window: &WindowHandle<AppShell>, tab: &str, cx: &mut TestAppContext) -> String {
+        window
+            .update(cx, |shell, _, _| {
+                shell.tabs.tab(tab).expect("the tab").pane_id.clone()
+            })
+            .unwrap()
+    }
+
+    fn press(window: &WindowHandle<AppShell>, at: Point<Pixels>, cx: &mut TestAppContext) {
+        VisualTestContext::from_window((*window).into(), cx).simulate_mouse_down(
+            at,
+            MouseButton::Left,
+            Modifiers::none(),
+        );
+        frames(window, cx);
+    }
+
+    fn drag_to(window: &WindowHandle<AppShell>, at: Point<Pixels>, cx: &mut TestAppContext) {
+        VisualTestContext::from_window((*window).into(), cx).simulate_mouse_move(
+            at,
+            MouseButton::Left,
+            Modifiers::none(),
+        );
+        frames(window, cx);
+    }
+
+    fn release(window: &WindowHandle<AppShell>, at: Point<Pixels>, cx: &mut TestAppContext) {
+        VisualTestContext::from_window((*window).into(), cx).simulate_mouse_up(
+            at,
+            MouseButton::Left,
+            Modifiers::none(),
+        );
+        frames(window, cx);
+    }
+
+    fn click(window: &WindowHandle<AppShell>, at: Point<Pixels>, cx: &mut TestAppContext) {
+        press(window, at, cx);
+        release(window, at, cx);
+    }
+
+    fn double_click(window: &WindowHandle<AppShell>, at: Point<Pixels>, cx: &mut TestAppContext) {
+        let mut visual = VisualTestContext::from_window((*window).into(), cx);
+        visual.simulate_event(MouseDownEvent {
+            button: MouseButton::Left,
+            position: at,
+            modifiers: Modifiers::none(),
+            click_count: 2,
+            first_mouse: false,
+        });
+        visual.simulate_event(MouseUpEvent {
+            button: MouseButton::Left,
+            position: at,
+            modifiers: Modifiers::none(),
+            click_count: 2,
+        });
+        frames(window, cx);
+    }
+
+    fn close_to(left: Pixels, right: Pixels) -> bool {
+        (left - right).abs() <= px(1.)
+    }
+
+    /// `useLayoutEffect(() => setGrouped(groupTabs))` of `AppShell.tsx`: a window has the
+    /// one shared strip unless the preference turns it off, and changing the preference
+    /// changes the window that is open, tabs and panes kept.
+    #[gpui::test]
+    fn the_one_shared_strip_follows_its_preference(cx: &mut TestAppContext) {
+        let fx = Fixture::start(|_| {});
+        let window = canvas_window(&fx, cx);
+        assert!(
+            window
+                .update(cx, |shell, _, _| shell.tabs.is_grouped())
+                .unwrap()
+        );
+        let [a, b] = idle_tabs(&window, cx);
+        change(&window, cx, |shell| {
+            shell
+                .tabs
+                .show_beside(&b, PaneDirection::Right, Some(&a), None);
+        });
+        // One row of tabs over the canvas, and a heading on each of the two panes.
+        let row = painted(&window, "tab-views", cx).expect("the row of tabs");
+        let canvas = painted(&window, "pane-canvas", cx).unwrap();
+        assert_eq!(row.size.height, px(38.));
+        assert_eq!(row.bottom(), canvas.top());
+        let headers = |cx: &mut TestAppContext| -> Vec<PaneHeader> {
+            plan(&window, cx)
+                .panes
+                .iter()
+                .filter(|pane| pane.in_view)
+                .map(|pane| pane.header)
+                .collect()
+        };
+        assert_eq!(headers(cx), [PaneHeader::Heading, PaneHeader::Heading]);
+
+        // Turned off: every pane has its own row of tabs, and the canvas has the row's room.
+        let set = |cx: &mut TestAppContext, on: bool| {
+            window
+                .update(cx, |shell, window, cx| {
+                    let mut prefs = shell.prefs.clone();
+                    window_prefs::set_group_tabs(&mut prefs, on);
+                    shell.apply_prefs(prefs, window, cx);
+                })
+                .unwrap();
+            frames(&window, cx);
+        };
+        set(cx, false);
+        assert!(
+            !window
+                .update(cx, |shell, _, _| shell.tabs.is_grouped())
+                .unwrap()
+        );
+        assert_eq!(painted(&window, "tab-views", cx), None);
+        assert_eq!(headers(cx), [PaneHeader::Strip, PaneHeader::Strip]);
+        assert_eq!(
+            painted(&window, "pane-canvas", cx).unwrap().top(),
+            row.top()
+        );
+        assert_eq!(painted(&window, format!("pane-heading-{a}"), cx), None);
+        // A split, a new tab and a closed one work on the panes' own rows.
+        change(&window, cx, |shell| {
+            assert!(shell.tabs.split_active_pane(PaneDirection::Down, false));
+            idle_tab(shell, "c");
+        });
+        assert_eq!(headers(cx).len(), 3);
+        change(&window, cx, |shell| {
+            let c = shell.tabs.active_id.clone().unwrap();
+            shell.tabs.close(&c);
+        });
+        assert_eq!(
+            window
+                .update(cx, |shell, _, _| shell.tabs.tabs.len())
+                .unwrap(),
+            2
+        );
+
+        // Turned on again: the tabs are in the one row, each pane still on screen.
+        set(cx, true);
+        assert!(
+            window
+                .update(cx, |shell, _, _| shell.tabs.is_grouped())
+                .unwrap()
+        );
+        assert!(painted(&window, "tab-views", cx).is_some());
+        assert_eq!(
+            window
+                .update(cx, |shell, _, _| shell.tabs.tabs.len())
+                .unwrap(),
+            2
+        );
+        assert!(
+            headers(cx)
+                .iter()
+                .all(|header| *header != PaneHeader::Strip)
+        );
+    }
+
+    /// `SplitDivider`: a press that does not move leaves the split as it is, a drag shows
+    /// the split as it would be and resizes it when the button is let go, within a tenth
+    /// and nine tenths, and a double click evens it out.
+    #[gpui::test]
+    fn a_divider_is_dragged_with_a_preview_and_let_go_to_resize(cx: &mut TestAppContext) {
+        let fx = Fixture::start(|_| {});
+        let window = canvas_window(&fx, cx);
+        let [a, b] = idle_tabs(&window, cx);
+        change(&window, cx, |shell| {
+            shell
+                .tabs
+                .show_beside(&b, PaneDirection::Right, Some(&a), None);
+        });
+        let divider = |cx: &mut TestAppContext| plan(&window, cx).dividers[0].clone();
+        let split = divider(cx).split_id;
+        let canvas = painted(&window, "pane-canvas", cx).unwrap();
+        let handle = painted(&window, format!("split-divider-{split}"), cx).expect("the handle");
+        // The gap between the two sheets is the handle.
+        assert_eq!(handle.size.width, px(6.));
+        assert!(close_to(handle.center().x, canvas.center().x));
+        let sheet = |cx: &mut TestAppContext, tab: &str| {
+            let pane = pane_of(&window, tab, cx);
+            painted(&window, format!("pane-sheet-{pane}"), cx).expect("the sheet")
+        };
+        assert!(close_to(sheet(cx, &a).right(), handle.left()));
+        assert!(close_to(sheet(cx, &b).left(), handle.right()));
+
+        // A click is no resize.
+        let root = window
+            .update(cx, |shell, _, _| shell.tabs.root.clone())
+            .unwrap();
+        click(&window, handle.center(), cx);
+        window
+            .update(cx, |shell, _, _| {
+                assert!(shell.canvas.drag.is_none());
+                assert_eq!(shell.tabs.root, root);
+            })
+            .unwrap();
+
+        // A drag shows the split where the pointer is, and the window's tabs do not change
+        // before it is let go.
+        let before = sheet(cx, &a);
+        let to = point(handle.center().x + px(120.), handle.center().y);
+        press(&window, handle.center(), cx);
+        drag_to(&window, to, cx);
+        window
+            .update(cx, |shell, _, _| {
+                assert!(
+                    shell
+                        .canvas
+                        .drag
+                        .as_ref()
+                        .is_some_and(|drag| drag.previewing)
+                );
+                assert_eq!(shell.tabs.root, root);
+            })
+            .unwrap();
+        assert!(close_to(
+            sheet(cx, &a).size.width,
+            before.size.width + px(120.)
+        ));
+        release(&window, to, cx);
+        let expected = f64::from((to.x - canvas.left()) / canvas.size.width);
+        assert!((divider(cx).ratio - expected).abs() < 0.002);
+        assert!(
+            window
+                .update(cx, |shell, _, _| shell.canvas.drag.is_none())
+                .unwrap()
+        );
+        assert!(close_to(
+            sheet(cx, &a).size.width,
+            before.size.width + px(120.)
+        ));
+
+        // No pane is squeezed below a tenth of the split.
+        let handle = painted(&window, format!("split-divider-{split}"), cx).unwrap();
+        let edge = point(canvas.left() + px(2.), handle.center().y);
+        press(&window, handle.center(), cx);
+        drag_to(&window, edge, cx);
+        release(&window, edge, cx);
+        assert!((divider(cx).ratio - 0.1).abs() < 1e-9);
+
+        // A double click gives both halves the same room.
+        let handle = painted(&window, format!("split-divider-{split}"), cx).unwrap();
+        double_click(&window, handle.center(), cx);
+        assert!((divider(cx).ratio - 0.5).abs() < 1e-9);
+        assert!(
+            window
+                .update(cx, |shell, _, _| shell.canvas.drag.is_none())
+                .unwrap()
+        );
+    }
+
+    /// The keys of `SplitDivider`: the arrows along the split move it by a twentieth, Home
+    /// evens it out, and the arrows across it are not the divider's.
+    #[gpui::test]
+    fn a_divider_moves_with_the_keys(cx: &mut TestAppContext) {
+        let fx = Fixture::start(|_| {});
+        let window = canvas_window(&fx, cx);
+        let [a, b] = idle_tabs(&window, cx);
+        change(&window, cx, |shell| {
+            shell
+                .tabs
+                .show_beside(&b, PaneDirection::Right, Some(&a), None);
+        });
+        let ratio = |cx: &mut TestAppContext| plan(&window, cx).dividers[0].ratio;
+        let split = plan(&window, cx).dividers[0].split_id.clone();
+        window
+            .update(cx, |shell, window, cx| {
+                shell
+                    .divider_focus(&split)
+                    .expect("the divider's stop")
+                    .focus(window, cx);
+            })
+            .unwrap();
+        let key = |cx: &mut TestAppContext, key: &str| {
+            cx.simulate_keystrokes(window.into(), key);
+            frames(&window, cx);
+        };
+        key(cx, "right");
+        assert!((ratio(cx) - 0.55).abs() < 1e-9);
+        key(cx, "left");
+        key(cx, "left");
+        assert!((ratio(cx) - 0.45).abs() < 1e-9);
+        key(cx, "down");
+        assert!((ratio(cx) - 0.45).abs() < 1e-9);
+        key(cx, "home");
+        assert!((ratio(cx) - 0.5).abs() < 1e-9);
+    }
+
+    /// The row of tabs of each tab view is as wide as the part of the canvas the view has,
+    /// and the gap between two tab views resizes the views.
+    #[gpui::test]
+    fn a_tab_view_has_its_row_of_tabs_over_its_part_of_the_canvas(cx: &mut TestAppContext) {
+        let fx = Fixture::start(|_| {});
+        let window = canvas_window(&fx, cx);
+        let [a, b] = idle_tabs(&window, cx);
+        change(&window, cx, |shell| {
+            assert!(shell.tabs.move_tab_to_new_view(
+                &a,
+                &TabViewPlace::Beside {
+                    side: ViewSide::Left,
+                    beside: None,
+                },
+            ));
+        });
+        let views: Vec<String> = window
+            .update(cx, |shell, _, _| {
+                shell
+                    .tabs
+                    .tab_views
+                    .iter()
+                    .map(|view| view.id.clone())
+                    .collect()
+            })
+            .unwrap();
+        assert_eq!(views.len(), 2);
+        let canvas = painted(&window, "pane-canvas", cx).unwrap();
+        let rows = |cx: &mut TestAppContext| -> Vec<PxBounds> {
+            views
+                .iter()
+                .map(|view| painted(&window, format!("tab-view-{view}"), cx).expect("a row"))
+                .collect()
+        };
+        let sheet = |cx: &mut TestAppContext, tab: &str| {
+            let pane = pane_of(&window, tab, cx);
+            painted(&window, format!("pane-sheet-{pane}"), cx).expect("the sheet")
+        };
+        let first = rows(cx);
+        assert_eq!(first[0].left(), canvas.left());
+        assert!(close_to(first[0].right(), canvas.center().x));
+        assert!(close_to(first[1].right(), canvas.right()));
+        assert_eq!(first[0].bottom(), canvas.top());
+        // Each row ends where the sheet under it ends: half the gap from the middle.
+        assert!(close_to(sheet(cx, &a).right(), first[0].right() - px(3.)));
+        assert!(close_to(sheet(cx, &b).left(), first[1].left() + px(3.)));
+        // Neither pane has a heading: each is alone in its tab view.
+        assert_eq!(painted(&window, format!("pane-heading-{a}"), cx), None);
+
+        let split = plan(&window, cx).dividers[0].split_id.clone();
+        let handle = painted(&window, format!("split-divider-{split}"), cx).expect("the handle");
+        let to = point(handle.center().x + px(100.), handle.center().y);
+        press(&window, handle.center(), cx);
+        drag_to(&window, to, cx);
+        release(&window, to, cx);
+        let second = rows(cx);
+        assert!(close_to(
+            second[0].size.width,
+            first[0].size.width + px(100.)
+        ));
+        assert!(close_to(
+            second[1].size.width,
+            first[1].size.width - px(100.)
+        ));
+        assert!(close_to(sheet(cx, &a).right(), second[0].right() - px(3.)));
+    }
+
+    /// `PaneHeading`: a pane that shares its tab view has a heading 30 high on its sheet. A
+    /// click on it brings its tab into focus, a double click and "Maximize pane" let the pane
+    /// fill the tab view, "Add pane beside this one" opens the pane that asks what to show,
+    /// the eye takes the pane out of the split with its tab kept, and the cross closes the
+    /// tab.
+    #[gpui::test]
+    fn a_pane_in_a_split_has_a_heading_with_its_buttons(cx: &mut TestAppContext) {
+        let fx = Fixture::start(|_| {});
+        let window = canvas_window(&fx, cx);
+        let [a, b] = idle_tabs(&window, cx);
+        change(&window, cx, |shell| {
+            shell
+                .tabs
+                .show_beside(&b, PaneDirection::Right, Some(&a), None);
+        });
+        let heading = |cx: &mut TestAppContext, tab: &str| {
+            painted(&window, format!("pane-heading-{tab}"), cx)
+        };
+        let button = |cx: &mut TestAppContext, name: &str, tab: &str| {
+            painted(&window, format!("pane-{name}-{tab}"), cx)
+                .unwrap_or_else(|| panic!("the {name} button"))
+                .center()
+        };
+        let active = |cx: &mut TestAppContext| {
+            window
+                .update(cx, |shell, _, _| shell.tabs.active_id.clone())
+                .unwrap()
+        };
+        let zoomed = |cx: &mut TestAppContext| {
+            window
+                .update(cx, |shell, _, _| shell.tabs.zoomed_pane_id.clone())
+                .unwrap()
+        };
+        let pane_a = pane_of(&window, &a, cx);
+        let sheet = painted(&window, format!("pane-sheet-{pane_a}"), cx).unwrap();
+        let of_a = heading(cx, &a).expect("the heading of a");
+        assert_eq!(of_a.size.height, px(30.));
+        // Inside the sheet's hairline.
+        assert_eq!(of_a.top(), sheet.top() + px(1.));
+        assert_eq!(of_a.left(), sheet.left() + px(1.));
+        assert_eq!(of_a.right(), sheet.right() - px(1.));
+
+        // A click on the name of a pane brings it into focus.
+        assert_eq!(active(cx), Some(b.clone()));
+        click(&window, point(of_a.left() + px(60.), of_a.center().y), cx);
+        assert_eq!(active(cx), Some(a.clone()));
+
+        // Maximize: the pane fills its tab view, without a heading, over the other.
+        let canvas = painted(&window, "pane-canvas", cx).unwrap();
+        let at = button(cx, "maximize", &a);
+        click(&window, at, cx);
+        assert_eq!(zoomed(cx), Some(pane_a.clone()));
+        assert_eq!(painted(&window, format!("pane-{pane_a}"), cx), Some(canvas));
+        assert_eq!(heading(cx, &a), None);
+        assert_eq!(heading(cx, &b), None);
+        assert!(plan(&window, cx).dividers.is_empty());
+        change(&window, cx, |shell| {
+            shell.tabs.toggle_zoom(None);
+        });
+        // A double click on the heading does the same.
+        let of_a = heading(cx, &a).expect("the heading is back");
+        double_click(&window, point(of_a.left() + px(60.), of_a.center().y), cx);
+        assert_eq!(zoomed(cx), Some(pane_a.clone()));
+        change(&window, cx, |shell| {
+            shell.tabs.toggle_zoom(None);
+        });
+
+        // Add: a pane beside this one that asks what it should show of the host.
+        let at = button(cx, "add", &a);
+        click(&window, at, cx);
+        let asking = window
+            .update(cx, |shell, _, _| {
+                shell
+                    .tabs
+                    .tabs
+                    .iter()
+                    .find(|tab| tab.tool == Some(PaneTool::New))
+                    .map(|tab| (tab.id.clone(), tab.new_pane.clone().map(|pane| pane.source)))
+            })
+            .unwrap()
+            .expect("the pane that asks");
+        assert_eq!(asking.1, Some(a.clone()));
+        assert!(heading(cx, &asking.0).is_some());
+        // It has no pane to add of its own, and it closes without a question.
+        assert_eq!(painted(&window, format!("pane-add-{}", asking.0), cx), None);
+        let at = button(cx, "close", &asking.0);
+        click(&window, at, cx);
+        assert!(
+            window
+                .update(cx, |shell, _, _| shell.tabs.tab(&asking.0).is_none())
+                .unwrap()
+        );
+
+        // The eye: out of the split, the tab stays open.
+        let at = button(cx, "hide", &b);
+        click(&window, at, cx);
+        assert_eq!(plan(&window, cx).panes_in_view(), 1);
+        assert!(
+            window
+                .update(cx, |shell, _, _| shell.tabs.tab(&b).is_some())
+                .unwrap()
+        );
+        // The one pane left has the canvas, and no heading.
+        assert_eq!(heading(cx, &a), None);
+    }
+
+    /// A zoomed pane fills the part of the canvas its tab view has: the other tab view and
+    /// the gap between the two stay, the pane's neighbour and their divider are covered.
+    #[gpui::test]
+    fn a_zoomed_pane_fills_its_tab_view(cx: &mut TestAppContext) {
+        let fx = Fixture::start(|_| {});
+        let window = canvas_window(&fx, cx);
+        let [a, b, c] = idle_tabs(&window, cx);
+        change(&window, cx, |shell| {
+            shell
+                .tabs
+                .show_beside(&b, PaneDirection::Down, Some(&a), None);
+            assert!(
+                shell
+                    .tabs
+                    .move_tab_to_new_view(&c, &TabViewPlace::Edge(ViewSide::Right))
+            );
+        });
+        let place = |cx: &mut TestAppContext, tab: &str| {
+            let pane = pane_of(&window, tab, cx);
+            painted(&window, format!("pane-{pane}"), cx)
+        };
+        let canvas = painted(&window, "pane-canvas", cx).unwrap();
+        let (of_a, of_b, of_c) = (
+            place(cx, &a).unwrap(),
+            place(cx, &b).unwrap(),
+            place(cx, &c).unwrap(),
+        );
+        assert_eq!(plan(&window, cx).dividers.len(), 2);
+        assert!(close_to(of_a.bottom(), of_b.top()));
+        let pane_a = pane_of(&window, &a, cx);
+        change(&window, cx, |shell| {
+            assert!(shell.tabs.toggle_zoom(Some(&pane_a)));
+        });
+        let zoomed = place(cx, &a).unwrap();
+        assert_eq!(zoomed.top(), canvas.top());
+        assert!(close_to(zoomed.bottom(), canvas.bottom()));
+        assert_eq!((zoomed.left(), zoomed.right()), (of_a.left(), of_a.right()));
+        assert_eq!(place(cx, &b), None);
+        assert_eq!(place(cx, &c), Some(of_c));
+        let dividers = plan(&window, cx).dividers;
+        assert_eq!(dividers.len(), 1);
+        assert!(
+            painted(
+                &window,
+                format!("split-divider-{}", dividers[0].split_id),
+                cx
+            )
+            .is_some()
+        );
+    }
+
+    /// `hideChrome`: in the focus mode the canvas has no rows of tabs and no headings, and
+    /// the panes stand edge to edge with a hairline between them.
+    #[gpui::test]
+    fn the_focus_mode_shows_the_panes_edge_to_edge(cx: &mut TestAppContext) {
+        let fx = Fixture::start(|_| {});
+        let window = canvas_window(&fx, cx);
+        let [a, b] = idle_tabs(&window, cx);
+        change(&window, cx, |shell| {
+            shell
+                .tabs
+                .show_beside(&b, PaneDirection::Right, Some(&a), None);
+            shell.focus_mode = true;
+        });
+        assert_eq!(painted(&window, "tab-views", cx), None);
+        assert_eq!(painted(&window, format!("pane-heading-{a}"), cx), None);
+        let canvas = painted(&window, "pane-canvas", cx).unwrap();
+        let sheet = |cx: &mut TestAppContext, tab: &str| {
+            let pane = pane_of(&window, tab, cx);
+            painted(&window, format!("pane-sheet-{pane}"), cx).expect("the sheet")
+        };
+        let (of_a, of_b) = (sheet(cx, &a), sheet(cx, &b));
+        assert_eq!((of_a.left(), of_a.top()), (canvas.left(), canvas.top()));
+        assert_eq!(
+            (of_b.right(), of_b.bottom()),
+            (canvas.right(), canvas.bottom())
+        );
+        assert!(close_to(of_a.right(), of_b.left()));
+        // The divider is still there to be dragged.
+        let split = plan(&window, cx).dividers[0].split_id.clone();
+        assert!(painted(&window, format!("split-divider-{split}"), cx).is_some());
+    }
+
+    /// Answer what a dial asks in the window, as its dialogs do, until `done` holds.
+    fn answer_until(
+        window: &WindowHandle<AppShell>,
+        what: &str,
+        cx: &mut TestAppContext,
+        mut done: impl FnMut(&AppShell) -> bool,
+    ) {
+        wait_until(cx, Duration::from_secs(30), what, |cx| {
+            cx.executor().advance_clock(Duration::from_millis(10));
+            cx.run_until_parked();
+            window
+                .update(cx, |shell, window, cx| {
+                    window.refresh();
+                    let answer = match shell.prompts.iter().next().map(|(_, prompt)| prompt) {
+                        Some(SessionPrompt::HostKey(_)) => Some(PromptAnswer::HostKey(true)),
+                        Some(SessionPrompt::Auth(_)) => {
+                            Some(PromptAnswer::Auth(Some(AuthPromptResponse {
+                                answers: vec!["pw".into()],
+                                ..AuthPromptResponse::default()
+                            })))
+                        }
+                        _ => None,
+                    };
+                    if let Some(answer) = answer {
+                        shell.sync_prompt_dialog(window, cx);
+                        if let Some((dialog, _)) = shell.prompt_dialog.as_ref() {
+                            dialog.clone().update(cx, |_, cx| cx.emit(answer));
+                        }
+                    }
+                    done(shell)
+                })
+                .unwrap()
+        });
+    }
+
+    /// A pane beside `source` with a tool of the SSH host `target`.
+    fn tool_pane(
+        window: &WindowHandle<AppShell>,
+        target: &str,
+        source: &str,
+        cx: &mut TestAppContext,
+    ) -> String {
+        let id = window
+            .update(cx, |shell, _, cx| {
+                let id = pane_actions::open_tool(
+                    &mut shell.tabs,
+                    &muxus_app::model::ssh_profile(target),
+                    PaneTool::Files,
+                    target,
+                    None,
+                    Some(&ToolSource {
+                        source: source.to_owned(),
+                        direction: Some(PaneDirection::Right),
+                    }),
+                    None,
+                )
+                .expect("the tool pane");
+                shell.tabs_changed(cx);
+                id
+            })
+            .unwrap();
+        frames(window, cx);
+        id
+    }
+
+    /// `useToolConnection`: a tool pane starts no shell. A tool of an SSH host dials a
+    /// connection of its own, asks what the dial asks in the window, tells its tab once it
+    /// has the connection, and lets go of it when the pane closes.
+    #[gpui::test]
+    fn a_tool_pane_holds_a_connection_of_its_own(cx: &mut TestAppContext) {
+        let fx = Fixture::start(|_| {});
+        let window = canvas_window(&fx, cx);
+        let [a] = idle_tabs(&window, cx);
+        let target = format!("tester@127.0.0.1:{}", fx.server.port());
+        let tool = tool_pane(&window, &target, &a, cx);
+        answer_until(&window, "the pane's connection", cx, |shell| {
+            shell.tabs.tab(&tool).unwrap().status == TabStatus::Connected
+        });
+        let connection = window
+            .update(cx, |shell, _, _| {
+                let tab = shell.tabs.tab(&tool).unwrap();
+                assert_eq!(tab.sftp_available, Some(true));
+                assert_eq!(tab.failure_reason, None);
+                assert!(!shell.terminals.contains_key(&tool));
+                assert!(shell.prompts.is_empty());
+                tab.conn_id.clone().expect("the connection")
+            })
+            .unwrap();
+        let held = || -> Vec<String> {
+            fx.runtime
+                .block_on(fx.backend.connections_list())
+                .unwrap()
+                .connections
+                .into_iter()
+                .map(|connection| connection.id)
+                .collect()
+        };
+        assert!(held().contains(&connection));
+        // The host's files are in the pane, under its heading.
+        frames(&window, cx);
+        assert!(painted(&window, format!("pane-heading-{tool}"), cx).is_some());
+        assert_eq!(
+            window
+                .update(cx, |shell, _, _| tool_pane_shows(
+                    shell.tabs.tab(&tool).unwrap()
+                ))
+                .unwrap(),
+            ToolPaneShows::Tool {
+                tool: PaneTool::Files,
+                conn_id: connection.clone(),
+            }
+        );
+
+        // The pane holds the connection by itself: it outlives the terminal it was shared
+        // with, and goes when the pane closes.
+        fx.session.close();
+        support::settle(cx, Duration::from_millis(600));
+        assert!(held().contains(&connection));
+        change(&window, cx, |shell| shell.tabs.close(&tool));
+        wait_until(cx, Duration::from_secs(20), "the connection to go", |cx| {
+            cx.executor().advance_clock(Duration::from_millis(10));
+            cx.run_until_parked();
+            !held().contains(&connection)
+        });
+    }
+
+    /// A tool pane whose dial fails says why and offers to connect, and dials again when it
+    /// is asked to (`reconnectRequest`).
+    #[gpui::test]
+    fn a_tool_pane_that_cannot_connect_says_why_and_dials_again_when_asked(
+        cx: &mut TestAppContext,
+    ) {
+        let fx = Fixture::start(|_| {});
+        let window = canvas_window(&fx, cx);
+        let [a] = idle_tabs(&window, cx);
+        // Nothing listens there.
+        let free = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let tool = tool_pane(&window, &format!("tester@127.0.0.1:{free}"), &a, cx);
+        let closed = |shell: &AppShell| {
+            let tab = shell.tabs.tab(&tool).unwrap();
+            tab.status == TabStatus::Closed && tab.conn_id.is_none()
+        };
+        answer_until(&window, "the dial to fail", cx, closed);
+        let attempts = window
+            .update(cx, |shell, _, _| {
+                let tab = shell.tabs.tab(&tool).unwrap();
+                let reason = tab.failure_reason.clone().expect("a reason");
+                assert_eq!(
+                    tool_pane_shows(tab),
+                    ToolPaneShows::Notice {
+                        message: reason,
+                        connect: true,
+                    }
+                );
+                tab.reconnect_request
+            })
+            .unwrap();
+        // "Connect".
+        window
+            .update(cx, |shell, _, cx| {
+                shell.tabs.reconnect(&[tool.as_str()], None);
+                shell.tabs_changed(cx);
+                let tab = shell.tabs.tab(&tool).unwrap();
+                assert_eq!(tab.status, TabStatus::Connecting);
+                assert_eq!(tab.reconnect_request, attempts + 1);
+            })
+            .unwrap();
+        answer_until(&window, "the second dial to fail", cx, closed);
+    }
+
+    /// A tool of this computer needs no connection: its tab is connected as it is.
+    #[gpui::test]
+    fn a_tool_of_this_computer_is_connected_as_it_is(cx: &mut TestAppContext) {
+        let fx = Fixture::start(|_| {});
+        let window = canvas_window(&fx, cx);
+        let tool = window
+            .update(cx, |shell, _, cx| {
+                let profile = muxus_app::model::local_profile();
+                let id = pane_actions::open_tool(
+                    &mut shell.tabs,
+                    &profile,
+                    PaneTool::Git,
+                    "This computer",
+                    None,
+                    None,
+                    None,
+                )
+                .expect("the tool pane");
+                shell.tabs_changed(cx);
+                id
+            })
+            .unwrap();
+        frames(&window, cx);
+        window
+            .update(cx, |shell, _, _| {
+                assert_eq!(shell.tabs.tab(&tool).unwrap().status, TabStatus::Connected);
+                assert!(!shell.terminals.contains_key(&tool));
+            })
+            .unwrap();
+    }
+}
+
+/// The questions before a tab or a pane closes and before a session is replaced
+/// (`client/src/session-actions.ts`, `ConfirmBody` of `components/DialogHost.tsx`): what the
+/// model asks is what the window shows, and "Don’t ask again" switches off the preference the
+/// question was asked under.
+mod closing {
+    use muxus_app::state::session_actions::DontAskAgain;
+    use muxus_app::state::tabs::{TabPatch, TabStatus};
+    use muxus_app::state::workspace_layout::PaneDirection;
+    use serde_json::json;
+
+    use super::*;
+    use crate::ui::confirm::{ConfirmEvent, ConfirmRequest};
+
+    /// A tab the model holds as connected. No session is started for it: the questions read
+    /// the model.
+    fn live_tab(shell: &mut AppShell, profile: serde_json::Value, title: &str) -> String {
+        let id = shell
+            .tabs
+            .open(serde_json::from_value(profile).unwrap(), title);
+        shell.tabs.update(
+            &id,
+            TabPatch {
+                status: Some(TabStatus::Connected),
+                ..TabPatch::default()
+            },
+        );
+        id
+    }
+
+    fn ssh() -> serde_json::Value {
+        json!({ "kind": "ssh", "target": "box" })
+    }
+
+    /// The question on screen: its words, whether it is the short one, and what its tick box
+    /// is bound to.
+    fn asked(
+        window: &WindowHandle<AppShell>,
+        cx: &mut TestAppContext,
+    ) -> Option<(ConfirmRequest, bool, Option<DontAskAgain>)> {
+        window
+            .update(cx, |shell, _, cx| {
+                shell.confirm.as_ref().map(|(dialog, _)| {
+                    let dialog = dialog.read(cx);
+                    (
+                        dialog.request.clone(),
+                        dialog.is_compact(),
+                        dialog.dont_ask_again(),
+                    )
+                })
+            })
+            .unwrap()
+    }
+
+    /// Answer the question on screen, as its buttons do.
+    fn answer(window: &WindowHandle<AppShell>, event: ConfirmEvent, cx: &mut TestAppContext) {
+        window
+            .update(cx, |shell, _, cx| {
+                let (dialog, _) = shell.confirm.as_ref().expect("a question on screen");
+                dialog.clone().update(cx, |_, cx| cx.emit(event));
+            })
+            .unwrap();
+        cx.run_until_parked();
+    }
+
+    const YES_AND_NEVER_AGAIN: ConfirmEvent = ConfirmEvent::Confirmed { checked: true };
+
+    #[gpui::test]
+    fn a_live_terminal_asks_before_it_closes_until_dont_ask_again_is_ticked(
+        cx: &mut TestAppContext,
+    ) {
+        let fx = Fixture::start(|_| {});
+        let window = main_window(&fx, cx);
+        let id = window
+            .update(cx, |shell, window, cx| {
+                let id = live_tab(shell, ssh(), "box");
+                shell.request_close_tabs(vec![id.clone()], window, cx);
+                id
+            })
+            .unwrap();
+        let (request, compact, bound) = asked(&window, cx).expect("a question");
+        assert_eq!(request.title, "Close this tab?");
+        assert_eq!(
+            request.description.as_deref(),
+            Some("This ends the terminal in “box”.")
+        );
+        assert_eq!(request.confirm_label, "Close");
+        assert!(request.destructive && compact);
+        assert_eq!(request.checkbox.as_deref(), Some("Don’t ask again"));
+        assert_eq!(bound, Some(DontAskAgain::CloseConnected));
+
+        // No keeps the tab, and the question for next time.
+        answer(&window, ConfirmEvent::Cancelled, cx);
+        assert!(asked(&window, cx).is_none());
+        window
+            .update(cx, |shell, window, cx| {
+                assert!(shell.tabs.tab(&id).is_some());
+                assert!(shell.prefs.confirm_close_connected);
+                shell.request_close_tabs(vec![id.clone()], window, cx);
+            })
+            .unwrap();
+
+        // Yes with the box ticked closes it and asks no more, about terminals only.
+        answer(&window, YES_AND_NEVER_AGAIN, cx);
+        window
+            .update(cx, |shell, window, cx| {
+                assert!(shell.tabs.tab(&id).is_none());
+                assert!(!shell.prefs.confirm_close_connected);
+                assert!(shell.prefs.confirm_disconnect_on_close);
+                let next = live_tab(shell, ssh(), "box");
+                shell.request_close_tabs(vec![next.clone()], window, cx);
+                assert!(shell.confirm.is_none());
+                assert!(shell.tabs.tab(&next).is_none());
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn a_connection_asks_to_disconnect_under_a_preference_of_its_own(cx: &mut TestAppContext) {
+        let fx = Fixture::start(|_| {});
+        let window = main_window(&fx, cx);
+        let telnet = || json!({ "kind": "telnet", "host": "lab", "port": 23 });
+        let id = window
+            .update(cx, |shell, window, cx| {
+                let id = live_tab(shell, telnet(), "lab");
+                shell.request_close_tabs(vec![id.clone()], window, cx);
+                id
+            })
+            .unwrap();
+        let (request, compact, bound) = asked(&window, cx).expect("a question");
+        assert_eq!(request.title, "Disconnect from “lab”?");
+        assert_eq!(request.description.as_deref(), Some("Telnet · lab:23"));
+        assert_eq!(request.confirm_label, "Disconnect");
+        assert!(!request.destructive && compact);
+        assert_eq!(bound, Some(DontAskAgain::DisconnectOnClose));
+
+        answer(&window, YES_AND_NEVER_AGAIN, cx);
+        window
+            .update(cx, |shell, window, cx| {
+                assert!(shell.tabs.tab(&id).is_none());
+                assert!(!shell.prefs.confirm_disconnect_on_close);
+                assert!(shell.prefs.confirm_close_connected);
+                let next = live_tab(shell, telnet(), "lab");
+                shell.request_close_tabs(vec![next.clone()], window, cx);
+                assert!(shell.confirm.is_none());
+                assert!(shell.tabs.tab(&next).is_none());
+            })
+            .unwrap();
+    }
+
+    /// A terminal and a connection together: one question names both, and it has no tick box,
+    /// as one box must not switch off two preferences.
+    #[gpui::test]
+    fn a_mixed_close_names_both_and_has_no_tick_box(cx: &mut TestAppContext) {
+        let fx = Fixture::start(|_| {});
+        let window = main_window(&fx, cx);
+        let ids = window
+            .update(cx, |shell, window, cx| {
+                let ids = vec![
+                    live_tab(shell, ssh(), "box"),
+                    live_tab(
+                        shell,
+                        json!({ "kind": "vnc", "host": "lab", "port": 5900 }),
+                        "lab",
+                    ),
+                ];
+                shell.request_close_tabs(ids.clone(), window, cx);
+                ids
+            })
+            .unwrap();
+        let (request, _, bound) = asked(&window, cx).expect("a question");
+        assert_eq!(request.title, "Close 2 tabs?");
+        assert_eq!(
+            request.description.as_deref(),
+            Some("This will end 1 terminal and disconnect 1 session.")
+        );
+        assert_eq!(request.confirm_label, "Close");
+        assert_eq!((request.checkbox, bound), (None, None));
+
+        answer(&window, ConfirmEvent::Confirmed { checked: false }, cx);
+        window
+            .update(cx, |shell, _, _| {
+                assert!(ids.iter().all(|id| shell.tabs.tab(id).is_none()));
+                assert!(shell.prefs.confirm_close_connected);
+                assert!(shell.prefs.confirm_disconnect_on_close);
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn a_pane_asks_once_for_what_is_live_in_it(cx: &mut TestAppContext) {
+        let fx = Fixture::start(|_| {});
+        let window = main_window(&fx, cx);
+        let (pane, kept, closing) = window
+            .update(cx, |shell, window, cx| {
+                // Panes with strips of their own: the window `requestClosePane` is for.
+                shell.tabs.set_grouped(false);
+                let kept = live_tab(shell, ssh(), "kept");
+                let first = shell.tabs.active_pane_id.clone();
+                // The only pane of a window does not close.
+                shell.request_close_pane(&first, window, cx);
+                assert!(shell.confirm.is_none());
+                let pane = shell
+                    .tabs
+                    .split(&first, PaneDirection::Right)
+                    .expect("a second pane");
+                shell.tabs.focus_pane(&pane);
+                let closing = live_tab(shell, ssh(), "router");
+                shell.request_close_pane(&pane, window, cx);
+                (pane, kept, closing)
+            })
+            .unwrap();
+        let (request, compact, bound) = asked(&window, cx).expect("a question");
+        assert_eq!(request.title, "Close this pane?");
+        assert_eq!(
+            request.description.as_deref(),
+            Some("This ends the terminal in “router”.")
+        );
+        assert_eq!(request.confirm_label, "Close");
+        assert!(compact);
+        assert_eq!(bound, Some(DontAskAgain::CloseConnected));
+
+        answer(&window, ConfirmEvent::Confirmed { checked: false }, cx);
+        window
+            .update(cx, |shell, _, _| {
+                assert!(shell.tabs.tab(&closing).is_none());
+                assert!(shell.tabs.tab(&kept).is_some());
+                assert!(shell.tabs.tabs.iter().all(|tab| tab.pane_id != pane));
+                assert!(shell.prefs.confirm_close_connected);
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn a_live_session_asks_before_it_is_replaced(cx: &mut TestAppContext) {
+        let fx = Fixture::start(|_| {});
+        let window = main_window(&fx, cx);
+        let id = window
+            .update(cx, |shell, window, cx| {
+                let id = live_tab(shell, ssh(), "box");
+                shell.request_force_reconnect(&id, window, cx);
+                id
+            })
+            .unwrap();
+        let (request, compact, bound) = asked(&window, cx).expect("a question");
+        assert_eq!(request.title, "Force reconnect box?");
+        assert_eq!(
+            request.description.as_deref(),
+            Some(
+                "This starts a fresh connection in the same tab. Programs in an ordinary SSH \
+                 shell may stop."
+            )
+        );
+        assert_eq!(request.confirm_label, "Force reconnect");
+        assert!(request.destructive && !compact);
+        assert_eq!((request.checkbox, bound), (None, None));
+        answer(&window, ConfirmEvent::Cancelled, cx);
+
+        // Every remote session of the window at once.
+        let asked_all = window
+            .update(cx, |shell, window, cx| {
+                assert_eq!(
+                    shell.tabs.tab(&id).map(|tab| tab.status),
+                    Some(TabStatus::Connected)
+                );
+                shell.request_force_reconnect_all(window, cx)
+            })
+            .unwrap();
+        assert!(asked_all);
+        let (request, compact, _) = asked(&window, cx).expect("a question");
+        assert_eq!(request.title, "Force reconnect 1 remote session?");
+        assert_eq!(
+            request.description.as_deref(),
+            Some(
+                "This replaces 1 live or connecting session in the same tabs. Programs in \
+                 ordinary SSH shells may stop."
+            )
+        );
+        assert_eq!(request.confirm_label, "Force reconnect all");
+        assert!(request.destructive && !compact);
+
+        answer(&window, ConfirmEvent::Confirmed { checked: false }, cx);
+        window
+            .update(cx, |shell, _, _| {
+                assert!(shell.confirm.is_none());
+                let said = shell.toast.as_ref().map(|toast| toast.message.to_string());
+                assert_eq!(said.as_deref(), Some("Reconnecting 1 remote session…"));
+            })
+            .unwrap();
+    }
+
+    /// Without a remote session there is nothing to replace, and nothing is asked.
+    #[gpui::test]
+    fn a_window_without_remote_sessions_asks_nothing(cx: &mut TestAppContext) {
+        let fx = Fixture::start(|_| {});
+        let window = main_window(&fx, cx);
+        let asked_all = window
+            .update(cx, |shell, window, cx| {
+                shell.request_force_reconnect_all(window, cx)
+            })
+            .unwrap();
+        assert!(!asked_all);
+        assert!(asked(&window, cx).is_none());
+    }
+}
+
+/// `useDialPrompts` of `components/WindowDialPrompts.tsx`: the questions a panel started
+/// share the window's queue and leave it when the panel closes.
+mod panel_prompts {
+    use async_channel::TryRecvError;
+    use muxus_app::features::forwarding::start::DialAnswer;
+
+    use super::*;
+    use crate::ui::prompts::{PromptReply, SessionPrompt};
+
+    fn key_of(host: &str) -> SessionPrompt {
+        let key = serde_json::json!({
+            "host": host,
+            "port": 22,
+            "fingerprint": "SHA256:test",
+            "keyType": "ed25519",
+            "state": "new",
+        });
+        SessionPrompt::HostKey(serde_json::from_value(key).unwrap())
+    }
+
+    #[gpui::test]
+    fn a_panel_that_closes_takes_its_questions_and_no_others(cx: &mut TestAppContext) {
+        let fx = Fixture::start(|_| {});
+        let window = main_window(&fx, cx);
+        let ask = |key: &str, host: &str, cx: &mut TestAppContext| {
+            let (reply, answer) = async_channel::bounded::<DialAnswer>(1);
+            window
+                .update(cx, |shell, _, cx| {
+                    let reply = Some(PromptReply::Tunnel(reply));
+                    shell.queue_prompt(key.into(), key_of(host), reply, cx);
+                })
+                .unwrap();
+            answer
+        };
+        let first = ask("tunnel-prompt:1", "a", cx);
+        let other = ask("environment-prompt:2", "b", cx);
+        let second = ask("tunnel-prompt:3", "c", cx);
+        // The first of them is on screen by now.
+        window
+            .update(cx, |shell, window, cx| {
+                shell.sync_prompt_dialog(window, cx);
+                assert!(shell.prompt_dialog.is_some());
+                shell.close_prompts_under("tunnel-prompt:", cx);
+                assert!(shell.prompt_dialog.is_none());
+                let waiting: Vec<&str> = shell.prompts.iter().map(|(key, _)| &**key).collect();
+                assert_eq!(waiting, ["environment-prompt:2"]);
+            })
+            .unwrap();
+        assert_eq!(first.try_recv(), Err(TryRecvError::Closed));
+        assert_eq!(second.try_recv(), Err(TryRecvError::Closed));
+        assert_eq!(other.try_recv(), Err(TryRecvError::Empty));
+    }
+}
+
+/// The sidebar: its rail and the one panel beside it (`layout/Sidebar.tsx`,
+/// `components/sidebar/RailItem.tsx`).
+mod rail {
+    use gpui::{KeyUpEvent, Keystroke, Modifiers, VisualTestContext};
+    use muxus_app::features::environments::hub::PanelScope;
+    use muxus_app::state::flow_geometry::{RAIL_PINNED_WIDTH, rail_height};
+    use muxus_app::state::sidebar_rail::{RailButton, RailItemId};
+    use muxus_app::state::ui::SidebarView;
+    use muxus_app::state::window_prefs;
+    use muxus_ui::gpui_kit::{px, size};
+    use muxus_ui::theme::{ActiveTheme, ThemeId};
+
+    use super::*;
+
+    /// Two frames: one lays the window out, the next is drawn with what the first measured.
+    fn frames(window: &WindowHandle<AppShell>, cx: &mut TestAppContext) {
+        for _ in 0..2 {
+            window.update(cx, |_, window, _| window.refresh()).unwrap();
+            cx.run_until_parked();
+        }
+    }
+
+    /// A window of 1200 by 800 with nothing open.
+    fn rail_window(fx: &Fixture, cx: &mut TestAppContext) -> WindowHandle<AppShell> {
+        let window = main_window(fx, cx);
+        cx.simulate_window_resize(window.into(), size(px(1200.), px(800.)));
+        frames(&window, cx);
+        window
+    }
+
+    /// Click the middle of an item of the rail.
+    fn click(window: &WindowHandle<AppShell>, cx: &mut TestAppContext, id: RailItemId) {
+        let at = window
+            .update(cx, |shell, _, _| {
+                shell
+                    .rail
+                    .item_bounds(id)
+                    .expect("the item is drawn")
+                    .center()
+            })
+            .unwrap();
+        VisualTestContext::from_window((*window).into(), cx).simulate_click(at, Modifiers::none());
+        frames(window, cx);
+    }
+
+    /// The view in front, and whether the panel is open on it.
+    fn sidebar(window: &WindowHandle<AppShell>, cx: &mut TestAppContext) -> (SidebarView, bool) {
+        window
+            .update(cx, |shell, _, _| {
+                (shell.sidebar_view(), shell.rail.sidebar.sidebar_panel_open)
+            })
+            .unwrap()
+    }
+
+    /// Whether an item of the rail has the keyboard.
+    fn focused(window: &WindowHandle<AppShell>, cx: &mut TestAppContext, id: RailItemId) -> bool {
+        window
+            .update(cx, |shell, window, cx| {
+                shell.rail_focus(id, cx).is_focused(window)
+            })
+            .unwrap()
+    }
+
+    #[gpui::test]
+    fn a_click_on_the_view_in_front_closes_the_panel_and_the_rail_remembers_the_view(
+        cx: &mut TestAppContext,
+    ) {
+        let fx = Fixture::start(|_| {});
+        let window = rail_window(&fx, cx);
+        assert_eq!(sidebar(&window, cx), (SidebarView::Hosts, true));
+        click(&window, cx, RailItemId::View(SidebarView::Hosts));
+        assert_eq!(sidebar(&window, cx), (SidebarView::Hosts, false));
+        // Another view opens the panel on it; the same click again closes it, and once more
+        // brings the same view back.
+        let files = RailItemId::View(SidebarView::Files);
+        click(&window, cx, files);
+        assert_eq!(sidebar(&window, cx), (SidebarView::Files, true));
+        click(&window, cx, files);
+        assert_eq!(sidebar(&window, cx), (SidebarView::Files, false));
+        click(&window, cx, files);
+        assert_eq!(sidebar(&window, cx), (SidebarView::Files, true));
+        // Straight to another view, without closing in between; its panel is made for it.
+        click(&window, cx, RailItemId::View(SidebarView::Forwarding));
+        assert_eq!(sidebar(&window, cx), (SidebarView::Forwarding, true));
+        let (made, open) = window
+            .update(cx, |shell, _, _| {
+                (
+                    shell.features.forwarding.is_some(),
+                    shell.rail.sidebar.forwarding_open,
+                )
+            })
+            .unwrap();
+        assert!(made && open);
+    }
+
+    #[gpui::test]
+    fn arrow_keys_walk_the_views_and_the_keyboard_stays_on_the_rail(cx: &mut TestAppContext) {
+        let fx = Fixture::start(|_| {});
+        let window = rail_window(&fx, cx);
+        let view = RailItemId::View;
+        window
+            .update(cx, |shell, window, cx| {
+                let focus = shell.rail_focus(view(SidebarView::Hosts), cx);
+                window.focus(&focus, cx);
+            })
+            .unwrap();
+        frames(&window, cx);
+        let press = |key: &str, cx: &mut TestAppContext| {
+            cx.simulate_keystrokes(window.into(), key);
+            frames(&window, cx);
+            sidebar(&window, cx)
+        };
+        // Each arrow brings the view it lands on to the front, and the keyboard goes with it.
+        assert_eq!(press("down", cx), (SidebarView::Files, true));
+        assert!(focused(&window, cx, view(SidebarView::Files)));
+        assert_eq!(press("up", cx), (SidebarView::Hosts, true));
+        // The walk wraps at its ends.
+        assert_eq!(press("up", cx), (SidebarView::Forwarding, true));
+        assert!(focused(&window, cx, view(SidebarView::Forwarding)));
+        assert_eq!(press("home", cx), (SidebarView::Hosts, true));
+        assert_eq!(press("end", cx), (SidebarView::Forwarding, true));
+        // Enter on the view in front closes the panel; the keyboard stays where it is. A key
+        // presses an item when it is let go.
+        let enter = |cx: &mut TestAppContext| {
+            cx.simulate_keystrokes(window.into(), "enter");
+            VisualTestContext::from_window((*window).into(), cx).simulate_event(KeyUpEvent {
+                keystroke: Keystroke::parse("enter").unwrap(),
+            });
+            frames(&window, cx);
+            sidebar(&window, cx)
+        };
+        assert_eq!(enter(cx), (SidebarView::Forwarding, false));
+        assert!(focused(&window, cx, view(SidebarView::Forwarding)));
+        assert_eq!(enter(cx), (SidebarView::Forwarding, true));
+        assert!(focused(&window, cx, view(SidebarView::Forwarding)));
+    }
+
+    #[gpui::test]
+    fn the_pin_shows_the_names_beside_the_icons_and_is_remembered(cx: &mut TestAppContext) {
+        let fx = Fixture::start(|_| {});
+        let window = rail_window(&fx, cx);
+        let pin = RailItemId::Button(RailButton::Pin);
+        let width = |cx: &mut TestAppContext| {
+            window
+                .update(cx, |shell, _, _| {
+                    let bounds = shell.rail.item_bounds(pin).expect("the pin is drawn");
+                    (
+                        f32::from(bounds.size.width),
+                        window_prefs::sidebar_rail_pinned(&shell.prefs),
+                    )
+                })
+                .unwrap()
+        };
+        // An icon's square less the pixel of the card's edge, then a row of the pinned rail
+        // (`mx: 6px` in a rail of 196px).
+        assert_eq!(width(cx), (35., false));
+        click(&window, cx, pin);
+        assert_eq!(width(cx), (RAIL_PINNED_WIDTH - 1. - 12., true));
+        click(&window, cx, pin);
+        assert_eq!(width(cx), (35., false));
+    }
+
+    #[gpui::test]
+    fn a_short_window_leaves_out_the_last_icons_of_the_rail_the_pin_first(cx: &mut TestAppContext) {
+        let fx = Fixture::start(|_| {});
+        let window = rail_window(&fx, cx);
+        let left_out = |height: f32, cx: &mut TestAppContext| {
+            cx.simulate_window_resize(window.into(), size(px(1200.), px(height)));
+            frames(&window, cx);
+            window
+                .update(cx, |shell, _, _| shell.rail_left_out().to_vec())
+                .unwrap()
+        };
+        assert!(left_out(800., cx).is_empty());
+        // Five views, the monitor and five buttons need 480px between the bars. What is
+        // around the rail is the top bar and the status bar.
+        let around = 800.
+            - window
+                .update(cx, |shell, _, _| {
+                    let top = shell
+                        .rail
+                        .item_bounds(RailItemId::View(SidebarView::Hosts))
+                        .unwrap();
+                    let bottom = shell
+                        .rail
+                        .item_bounds(RailItemId::Button(RailButton::Pin))
+                        .unwrap();
+                    f32::from(bottom.bottom() - top.top()) + 12.
+                })
+                .unwrap();
+        assert!(left_out(around + rail_height(11), cx).is_empty());
+        assert_eq!(
+            left_out(around + rail_height(11) - 1., cx),
+            [RailButton::Pin]
+        );
+        assert_eq!(
+            left_out(around + rail_height(9), cx),
+            [RailButton::Pin, RailButton::Shortcuts]
+        );
+        // The views and the settings always stay.
+        assert_eq!(
+            left_out(around + 100., cx),
+            [
+                RailButton::Pin,
+                RailButton::Shortcuts,
+                RailButton::Appearance,
+                RailButton::History,
+                RailButton::Monitor
+            ]
+        );
+    }
+
+    #[gpui::test]
+    fn asking_for_a_view_brings_a_hidden_sidebar_back(cx: &mut TestAppContext) {
+        let fx = Fixture::start(|_| {});
+        let window = rail_window(&fx, cx);
+        window
+            .update(cx, |shell, _, cx| {
+                shell.prefs.sidebar_collapsed = true;
+                shell.set_forwarding_open(true, cx);
+            })
+            .unwrap();
+        frames(&window, cx);
+        assert_eq!(sidebar(&window, cx), (SidebarView::Forwarding, true));
+        let collapsed = window
+            .update(cx, |shell, _, _| shell.prefs.sidebar_collapsed)
+            .unwrap();
+        assert!(!collapsed);
+        // Put away from its own control, the view leaves the hosts in its place.
+        window
+            .update(cx, |shell, _, cx| shell.set_forwarding_open(false, cx))
+            .unwrap();
+        frames(&window, cx);
+        assert_eq!(sidebar(&window, cx), (SidebarView::Hosts, true));
+    }
+
+    #[gpui::test]
+    fn the_workloads_view_and_what_reads_the_hosts_follow_each_other(cx: &mut TestAppContext) {
+        let fx = Fixture::start(|_| {});
+        let window = rail_window(&fx, cx);
+        let scope = |cx: &mut TestAppContext| {
+            window
+                .update(cx, |shell, _, cx| {
+                    let hub = shell.environments_hub(cx).expect("the window has a hub");
+                    hub.read(cx).panel().clone()
+                })
+                .unwrap()
+        };
+        assert_eq!(scope(cx), PanelScope::Closed);
+        // The rail opens the view: the hub starts reading every host.
+        click(&window, cx, RailItemId::View(SidebarView::Environments));
+        assert_eq!(sidebar(&window, cx), (SidebarView::Environments, true));
+        assert_eq!(scope(cx), PanelScope::All);
+        // Another view in front: the hub lets go.
+        click(&window, cx, RailItemId::View(SidebarView::Hosts));
+        assert_eq!(scope(cx), PanelScope::Closed);
+        // A host's row asks for its workloads: the view comes to the front, narrowed to it.
+        window
+            .update(cx, |shell, _, cx| {
+                let hub = shell.environments_hub(cx).unwrap();
+                hub.update(cx, |hub, cx| hub.toggle_host("ssh:box", cx));
+            })
+            .unwrap();
+        frames(&window, cx);
+        assert_eq!(sidebar(&window, cx), (SidebarView::Environments, true));
+        let narrowed = window
+            .update(cx, |shell, _, _| {
+                shell
+                    .rail
+                    .sidebar
+                    .environments_panel
+                    .clone()
+                    .and_then(|scope| scope.host_key)
+            })
+            .unwrap();
+        assert_eq!(narrowed.as_deref(), Some("ssh:box"));
+        // Closed from the panel's own control, the hosts come back.
+        window
+            .update(cx, |shell, _, cx| {
+                let hub = shell.environments_hub(cx).unwrap();
+                hub.update(cx, |hub, cx| hub.set_panel(PanelScope::Closed, cx));
+            })
+            .unwrap();
+        frames(&window, cx);
+        assert_eq!(sidebar(&window, cx), (SidebarView::Hosts, true));
+    }
+
+    #[gpui::test]
+    fn the_keyboard_leaves_the_sidebar_when_it_is_put_away(cx: &mut TestAppContext) {
+        let fx = Fixture::start(|_| {});
+        let window = rail_window(&fx, cx);
+        let settings = RailItemId::Button(RailButton::Settings);
+        window
+            .update(cx, |shell, window, cx| {
+                let focus = shell.rail_focus(settings, cx);
+                window.focus(&focus, cx);
+            })
+            .unwrap();
+        frames(&window, cx);
+        assert!(focused(&window, cx, settings));
+        window
+            .update(cx, |shell, _, cx| {
+                shell.prefs.sidebar_collapsed = true;
+                cx.notify();
+            })
+            .unwrap();
+        frames(&window, cx);
+        assert!(!focused(&window, cx, settings));
+        let on_body = window
+            .update(cx, |shell, window, _| shell.body_focus.is_focused(window))
+            .unwrap();
+        assert!(on_body);
+    }
+
+    #[gpui::test]
+    fn a_theme_of_the_appearance_menu_chooses_its_mode_and_leaves_the_other_modes_theme(
+        cx: &mut TestAppContext,
+    ) {
+        let fx = Fixture::start(|_| {});
+        let window = rail_window(&fx, cx);
+        click(&window, cx, RailItemId::Button(RailButton::Appearance));
+        let open = window
+            .update(cx, |shell, _, _| {
+                matches!(
+                    shell.menu,
+                    Some(super::super::shell::ShellMenu::RailAppearance)
+                )
+            })
+            .unwrap();
+        assert!(open);
+        let chosen = |cx: &mut TestAppContext| {
+            window
+                .update(cx, |shell, _, cx| {
+                    (
+                        cx.theme().app.id,
+                        window_prefs::light_theme(&shell.prefs),
+                        window_prefs::dark_theme(&shell.prefs),
+                        shell.menu.is_some(),
+                    )
+                })
+                .unwrap()
+        };
+        window
+            .update(cx, |shell, window, cx| {
+                shell.choose_theme(Some(ThemeId::Fjord.theme()), window, cx)
+            })
+            .unwrap();
+        frames(&window, cx);
+        assert_eq!(chosen(cx), (ThemeId::Fjord, "light", "fjord", false));
+        window
+            .update(cx, |shell, window, cx| {
+                shell.choose_theme(Some(ThemeId::Latte.theme()), window, cx)
+            })
+            .unwrap();
+        frames(&window, cx);
+        assert_eq!(chosen(cx), (ThemeId::Latte, "latte", "fjord", false));
     }
 }
