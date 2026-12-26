@@ -9,7 +9,7 @@
 //!
 //! `MUXUS_SCENE`: `host` (default, `environments.png`: the sidebar's sheet on web-01),
 //! `hosts` (every host), `tools` (grouped by tool, on the index of every tool), `tool`
-//! (grouped by tool, on Docker), `tool-wide` (the same, 900 px wide), `host-narrow` and `lab-narrow` (288 px wide), `pane` (dropped onto a
+//! (grouped by tool, on Docker), `tool-wide` (the same, 900 px wide), `tool-full` (filling the window), `host-narrow` and `lab-narrow` (288 px wide), `pane` (dropped onto a
 //! tab as a tool pane of web-01, 900 px wide), `lab` and `lab-pane` (an invented hypervisor with every other tool: stopped
 //! and failed containers, a Containerlab lab, Kubernetes contexts, Proxmox guests and libvirt
 //! VMs). `MUXUS_THEME=dark` for the dark variant.
@@ -393,12 +393,14 @@ pub fn main() {
                     match which.as_str() {
                         "hosts" => panel.pick_host(None, cx),
                         "tools" => panel.show_tool("all", cx),
-                        "tool" | "tool-wide" => panel.show_tool("docker", cx),
+                        "tool" | "tool-wide" | "tool-full" => panel.show_tool("docker", cx),
                         _ => {}
                     }
                 });
                 let frame = if pane || which.ends_with("wide") {
                     (260., 58., 900., 790.)
+                } else if which.ends_with("full") {
+                    (47., 58., 1326., 790.)
                 } else if which.ends_with("narrow") {
                     (47., 58., 290., 790.)
                 } else {

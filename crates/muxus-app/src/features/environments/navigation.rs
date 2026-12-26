@@ -336,12 +336,15 @@ impl EnvironmentsPanel {
         let mut row = div()
             .id("environments-tools")
             .flex()
-            .flex_none()
             .items_stretch()
             .overflow_x_scroll()
-            .px(px(6.))
-            .border_b_1()
-            .border_color(p.divider);
+            .px(px(6.));
+        // From 1050px the tabs stand beside the search, over one rule for both.
+        row = if width.tabs_beside_search() {
+            row.flex_1().min_w_0()
+        } else {
+            row.flex_none().border_b_1().border_color(p.divider)
+        };
         let views =
             std::iter::once(ToolView::All).chain(tools.iter().map(|tool| ToolView::Tool(*tool)));
         for tab in views {

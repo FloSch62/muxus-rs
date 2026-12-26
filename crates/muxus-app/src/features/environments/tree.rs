@@ -53,6 +53,11 @@ impl PanelWidth {
         matches!(self, PanelWidth::Roomy | PanelWidth::Wide(_))
     }
 
+    /// From 1050px the tool tabs and the search share a row.
+    pub fn tabs_beside_search(self) -> bool {
+        matches!(self, PanelWidth::Wide(width) if width >= 1050)
+    }
+
     pub fn compact(self) -> bool {
         matches!(self, PanelWidth::Narrow | PanelWidth::Compact)
     }

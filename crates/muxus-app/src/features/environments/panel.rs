@@ -1873,7 +1873,18 @@ impl EnvironmentsPanel {
             controls = controls.child(picker);
         }
         controls = controls.child(self.render_search(theme, cx));
-        let mut navigation = div().flex().flex_col().flex_none();
+        let beside = view.show_tools && width.tabs_beside_search();
+        let mut navigation = div().flex().flex_none();
+        navigation = if beside {
+            controls = controls.w(relative(0.28)).max_w(px(400.)).py(px(4.));
+            navigation
+                .items_center()
+                .mb(px(4.))
+                .border_b_1()
+                .border_color(theme.palette.divider)
+        } else {
+            navigation.flex_col()
+        };
         if view.show_tools {
             navigation = navigation.child(self.tool_tabs(
                 &view.tools,
