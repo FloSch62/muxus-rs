@@ -69,9 +69,10 @@ use muxus_ui::gpui_kit::{
 use muxus_ui::icon::icon;
 use muxus_ui::label::{Label, label, paragraph};
 use muxus_ui::text::TextStyleExt;
-use muxus_ui::theme::{ActiveTheme, Theme};
+use muxus_ui::theme::{ActiveTheme, Theme, layout};
+use muxus_ui::widgets::form_field::FormField;
 use muxus_ui::widgets::{
-    Alert, AnchorBounds, Button, IconButton, Placement, TextField, Tooltip, bounds_probe, scrollbar,
+    Alert, AnchorBounds, Button, IconButton, Placement, Tooltip, bounds_probe, scrollbar,
 };
 
 use crate::ui::sidebar_keys::TypeAhead;
@@ -891,7 +892,7 @@ impl SessionSidebar {
         }
     }
 
-    fn set_filter(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn set_filter(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.search.update(cx, |state, cx| {
             state.set_value(text.to_string(), window, cx)
         });
@@ -1113,14 +1114,33 @@ impl Render for SessionSidebar {
         let p = theme.palette;
         let search_focus = self.search.read(cx).focus_handle(cx);
 
+        // As tall as the other panels' title rows and the tab strip beside them, so search,
+        // titles and tabs share one line.
+        let mut search = FormField::input("sidebar-search", &self.search)
+            .compact(layout::TAB_STRIP_HEIGHT - 6., 13.)
+            .keep_placeholder()
+            .start(icon("Search", 17., p.action.active));
+        if !self.filter.is_empty() {
+            search = search.end_edge().end(
+                IconButton::new("sidebar-clear-search", "Clear")
+                    .icon_size(15.)
+                    .tooltip("Clear search")
+                    .edge_end()
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.set_filter("", window, cx);
+                        let focus = this.search.read(cx).focus_handle(cx);
+                        window.focus(&focus, cx);
+                    })),
+            );
+        }
         let header = div()
             .flex()
             .flex_none()
             .items_center()
-            .gap(px(8.))
-            .px(px(10.))
-            .pt(px(10.))
-            .pb(px(6.))
+            .h(px(layout::TAB_STRIP_HEIGHT))
+            .gap(px(6.))
+            .pl(px(10.))
+            .pr(px(6.))
             .child(
                 div()
                     .flex_1()
@@ -1139,11 +1159,7 @@ impl Render for SessionSidebar {
                             _ => {}
                         }
                     }))
-                    .child(
-                        TextField::new("sidebar-search", &self.search)
-                            .start_icon("Search")
-                            .full_width(),
-                    ),
+                    .child(search),
             )
             .child(
                 IconButton::new("add-host", "Add")

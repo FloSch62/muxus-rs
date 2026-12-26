@@ -1846,6 +1846,30 @@ mod layouts {
         );
     }
 
+    /// A search finds what runs on a host by the name of its tab, and shows it beneath a
+    /// host that is folded.
+    #[gpui::test]
+    fn a_search_finds_a_tab_by_its_title(cx: &mut TestAppContext) {
+        let mut h = harness(cx);
+        let gamma = h.key_of("gamma");
+        feed(&mut h, vec![tab("tab-1", &gamma, "htop on the build box")]);
+        h.sidebar
+            .update(h.cx, |sidebar, cx| sidebar.set_expanded(&gamma, false, cx));
+        h.sidebar.update_in(h.cx, |sidebar, window, cx| {
+            sidebar.set_filter("htop", window, cx)
+        });
+        h.redraw();
+        assert_eq!(labels(&mut h), ["Lab", "gamma", "htop on the build box"]);
+        h.sidebar.update_in(h.cx, |sidebar, window, cx| {
+            sidebar.set_filter("", window, cx)
+        });
+        h.redraw();
+        assert_eq!(
+            labels(&mut h),
+            ["Lab", "gamma", "Prod", "alpha", "beta", "delta"]
+        );
+    }
+
     /// Only the tree shows the hosts in their own order: a drop between two rows of the
     /// flat list says nothing.
     #[gpui::test]
