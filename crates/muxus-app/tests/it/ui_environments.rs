@@ -2,7 +2,7 @@
 //! headless window. The test server answers commands without a shell, so it is a host that
 //! "runs no commands": automatic discovery leaves it alone, an explicit reading does not.
 
-mod support;
+use crate::support;
 
 use std::time::Duration;
 

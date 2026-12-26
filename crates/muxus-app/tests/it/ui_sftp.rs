@@ -1,6 +1,6 @@
 //! The file browser against a live SFTP server, in a headless window.
 
-mod support;
+use crate::support;
 
 use std::time::Duration;
 

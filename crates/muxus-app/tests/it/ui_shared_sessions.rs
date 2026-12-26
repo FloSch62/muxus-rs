@@ -1,7 +1,7 @@
 //! The shared sessions views against a sandboxed backend: following a list from a file,
 //! writing a folder as a list another Muxus follows, and stopping to follow.
 
-mod support;
+use crate::support;
 
 use std::cell::RefCell;
 use std::path::Path;

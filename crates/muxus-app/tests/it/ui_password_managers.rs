@@ -2,7 +2,7 @@
 //! KeePassXC wrote: the entry picker unlocks it, lists and searches its entries and hands
 //! back a reference, never a password.
 
-mod support;
+use crate::support;
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};

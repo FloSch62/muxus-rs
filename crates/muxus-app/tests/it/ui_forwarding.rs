@@ -1,6 +1,6 @@
 //! The forwarding panel against a live SSH server, in a headless window.
 
-mod support;
+use crate::support;
 
 use std::time::Duration;
 

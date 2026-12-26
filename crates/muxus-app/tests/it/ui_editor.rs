@@ -1,6 +1,6 @@
 //! The remote editor workspace in a headless window, on a live SFTP connection.
 
-mod support;
+use crate::support;
 
 use std::time::Duration;
 
