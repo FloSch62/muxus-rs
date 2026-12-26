@@ -5,13 +5,6 @@
 //!   without changing its default", "offers only usable servers after discovery and honors
 //!   the preferred one"): needs the Rex host records (rex package).
 //!
-//! Ignored:
-//! - the tests that open a Rex or tmux session: the profile does not parse until muxus_core has
-//!   the `rex` and `tmux` environment targets.
-//! - "keeps a pane that is still asking out of the sidebar and of saved workspaces":
-//!   `tabHostKey` gives a pane that still asks (`tool: 'new'`) no host, and `tab_host_key` of
-//!   `features/launcher/sessions.rs` does not have that line yet.
-//!
 //! What upstream answers in a dialog is asserted on the question the model returns, and the
 //! answer is the store action the upstream code runs after it. The preferences the upstream
 //! tests set are the arguments the model takes them as.
@@ -207,7 +200,6 @@ fn splits_each_connection_into_a_fresh_connection_except_for_exclusive_serial_po
 }
 
 #[test]
-#[ignore = "needs the rex/tmux environment target in muxus_core"]
 fn still_asks_before_ending_a_terminal_in_a_mixed_selection_when_disconnects_are_silent() {
     let mut state = grouped();
     let prefs = ClosePrefs {
@@ -466,7 +458,6 @@ fn moves_a_tab_anywhere_in_a_flat_strip_leaving_its_host_names_and_panes_intact(
 }
 
 #[test]
-#[ignore = "needs the rex/tmux environment target in muxus_core"]
 fn reorders_rex_and_tmux_terminals_other_sessions_and_whole_groups_without_disturbing_splits() {
     for kind in ["rex", "tmux"] {
         let mut state = grouped();
@@ -527,7 +518,6 @@ fn preserves_unrelated_tab_positions_when_moving_a_group_and_when_dropping_it_ba
 }
 
 #[test]
-#[ignore = "needs the rex/tmux environment target in muxus_core"]
 fn keeps_pins_first_and_gives_equal_named_rex_and_tmux_sessions_different_marks() {
     let mut state = grouped();
     let open = |state: &mut TabsState, kind: &str, block: &str| {
@@ -651,7 +641,6 @@ fn folds_only_the_groups_whose_tabs_were_explicitly_hidden() {
 }
 
 #[test]
-#[ignore = "needs the rex/tmux environment target in muxus_core"]
 fn distinguishes_login_targets_and_kept_sessions_even_when_labels_and_session_ids_match() {
     let mut state = grouped();
     let mut open = |profile: SessionProfile| state.open(profile, "same");
@@ -734,7 +723,6 @@ fn takes_the_pane_of_a_closed_tab_away_and_gives_the_only_pane_on_screen_to_the_
 }
 
 #[test]
-#[ignore = "needs the rex/tmux environment target in muxus_core"]
 fn preserves_the_layout_when_the_server_assigns_a_permanent_session_id() {
     let mut state = grouped();
     let a = state.open_pane(host("a"), None, None, None);
@@ -1059,7 +1047,6 @@ fn opens_the_choice_in_a_tab_of_its_own_when_there_is_no_session_to_add_a_pane_t
 }
 
 #[test]
-#[ignore = "needs the rex/tmux environment target in muxus_core"]
 fn starts_a_new_remote_rex_or_tmux_session_in_its_own_tab_beside_an_existing_layout() {
     for kind in ["rex", "tmux"] {
         let mut state = grouped();

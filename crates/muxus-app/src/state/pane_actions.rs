@@ -12,19 +12,9 @@ use super::tabs::{can_reopen, is_empty_tab};
 use super::workspace_layout::{PaneDirection, PaneTool, ViewSide, panes_in_order};
 use crate::model::SessionProfile;
 
-/// Whether a profile is a page (`kind: 'web'`).
+/// Whether a profile is a page (`kind: 'web'`, `isWebProfile`).
 pub fn is_web_profile(profile: &SessionProfile) -> bool {
-    !matches!(
-        profile,
-        SessionProfile::Local(_)
-            | SessionProfile::Ssh(_)
-            | SessionProfile::Telnet(_)
-            | SessionProfile::Serial(_)
-            | SessionProfile::Rdp(_)
-            | SessionProfile::Vnc(_)
-            | SessionProfile::Gnmi(_)
-            | SessionProfile::Netconf(_)
-    )
+    profile.is_web()
 }
 
 /// What a tab that is not a shell speaks: RDP, Telnet, Web.
@@ -37,8 +27,7 @@ pub fn connection_protocol(profile: Option<&SessionProfile>) -> Option<&'static 
         SessionProfile::Vnc(_) => "VNC",
         SessionProfile::Gnmi(_) => "gNMI",
         SessionProfile::Netconf(_) => "NETCONF",
-        #[allow(unreachable_patterns)]
-        _ => "Web",
+        SessionProfile::Web(_) => "Web",
     })
 }
 
@@ -48,8 +37,7 @@ fn connection_view_name(profile: &SessionProfile) -> Option<&'static str> {
         SessionProfile::Rdp(_) | SessionProfile::Vnc(_) => "Desktop",
         SessionProfile::Gnmi(_) | SessionProfile::Netconf(_) => "Workbench",
         SessionProfile::Serial(_) | SessionProfile::Telnet(_) => "Console",
-        #[allow(unreachable_patterns)]
-        _ => "Page",
+        SessionProfile::Web(_) => "Page",
     })
 }
 

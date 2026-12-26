@@ -536,8 +536,8 @@ fn connection_address(profile: &SessionProfile) -> Option<String> {
         SessionProfile::Vnc(vnc) => format!("{}:{}", vnc.host, vnc.port),
         SessionProfile::Gnmi(gnmi) => format!("{}:{}", gnmi.host, gnmi.port),
         SessionProfile::Netconf(netconf) => format!("{}:{}", netconf.host, netconf.port),
-        #[allow(unreachable_patterns)]
-        _ => return None,
+        // A page closes like a browser tab: nothing asks before it.
+        SessionProfile::Web(_) => return None,
     })
 }
 

@@ -258,7 +258,6 @@ fn are_none_that_have_a_name() {
 }
 
 #[test]
-#[ignore = "needs the rex/tmux environment target in muxus_core"]
 fn are_none_of_a_rex_or_tmux_session_whose_server_tells_the_titles() {
     let hosts = hosts();
     assert!(!takes(
