@@ -176,6 +176,8 @@ struct Document {
     minimap_room: Rc<Cell<f32>>,
     /// A later look at a large text after typing pauses.
     analysis: Option<Task<()>>,
+    /// The file as its language server knows it, while it is a Nokia SR config.
+    sr: Option<Rc<crate::features::sr_language::providers::SrDocument>>,
     _events: Subscription,
 }
 
@@ -207,6 +209,8 @@ struct GotoLine {
     scroll_before: Point<Pixels>,
     _events: Subscription,
 }
+
+mod sr;
 
 /// The paddings the editor is given (Monaco's 12px above and below, the gutter's start).
 const EDITOR_PADDING_TOP: f32 = 11.;
@@ -347,6 +351,9 @@ pub struct RemoteEditorWorkspace {
     /// `Ctrl/Cmd+K` was pressed; the next key may finish the chord.
     chord_started: Option<Instant>,
     status_menu: Option<(StatusMenu, Point<Pixels>)>,
+    /// The Nokia SR item of the status bar: its menus, Go to path and the SR Tree.
+    sr_ui: sr::SrUi,
+    _sr_events: Subscription,
     select_widths: Option<SelectWidths>,
     focus: FocusHandle,
     loads: HashMap<String, Task<()>>,
@@ -524,6 +531,18 @@ impl RemoteEditorWorkspace {
             tab_id: options.tab_id.clone(),
             window: window_key,
         };
+        let sr_store = crate::features::sr_language::connection::SrLanguageStore::global(cx);
+        let sr_events = cx.subscribe(&sr_store, |this, _, event, cx| this.sr_event(event, cx));
+        if let Some(prefs) = crate::features::settings::SettingsPrefs::global(cx) {
+            cx.observe(&prefs, |this, _, cx| this.sr_setting_changed(cx))
+                .detach();
+        }
+        cx.on_release(|this, cx| {
+            for document in this.documents.values() {
+                Self::forget_sr(document, cx);
+            }
+        })
+        .detach();
         let mut workspace = Self {
             options,
             documents: HashMap::new(),
@@ -542,6 +561,8 @@ impl RemoteEditorWorkspace {
             center: None,
             chord_started: None,
             status_menu: None,
+            sr_ui: sr::SrUi::default(),
+            _sr_events: sr_events,
             select_widths: None,
             focus: cx.focus_handle(),
             loads: HashMap::new(),
@@ -983,7 +1004,7 @@ impl RemoteEditorWorkspace {
             state
         });
         let watched = path.to_string();
-        let events = cx.subscribe_in(&editor, window, move |this, editor, event, _, cx| {
+        let events = cx.subscribe_in(&editor, window, move |this, editor, event, window, cx| {
             if let InputEvent::Change = event
                 && let Some(document) = this.documents.get_mut(&watched)
             {
@@ -992,6 +1013,7 @@ impl RemoteEditorWorkspace {
                 document.conflict = false;
                 this.unsaved_changed(cx);
                 this.text_changed(&watched, cx);
+                this.sr_text_changed(&watched, window, cx);
                 cx.notify();
             }
         });
@@ -1100,6 +1122,7 @@ impl RemoteEditorWorkspace {
                     minimap: SharedMinimap::default(),
                     minimap_room: Rc::new(Cell::new(0.)),
                     analysis: None,
+                    sr: None,
                     _events: events,
                 },
             );
@@ -1316,7 +1339,9 @@ impl RemoteEditorWorkspace {
     }
 
     fn drop_file(&mut self, path: String, window: &mut Window, cx: &mut Context<Self>) {
-        self.documents.remove(&path);
+        if let Some(document) = self.documents.remove(&path) {
+            Self::forget_sr(&document, cx);
+        }
         self.language_overrides.remove(&path);
         self.loads.remove(&path);
         self.foreign.remove(&path);
@@ -1694,6 +1719,7 @@ impl RemoteEditorWorkspace {
         };
         let first_line = document.editor.read(cx).text().slice_line(0).to_string();
         let language = self.language(path, &first_line);
+        self.sync_sr(path, &language, cx);
         if let Some(document) = self.documents.get_mut(path) {
             document.analysis = None;
             let editor = document.editor.clone();
@@ -1716,6 +1742,12 @@ impl RemoteEditorWorkspace {
         if document.loading {
             return;
         }
+        if self.sr_format(window, cx) {
+            return;
+        }
+        let Some(document) = self.documents.get(&path) else {
+            return;
+        };
         let text = document.editor.read(cx).value().to_string();
         let first_line = text.lines().next().unwrap_or("");
         let language = self.language(&path, first_line);
@@ -2573,6 +2605,9 @@ impl RemoteEditorWorkspace {
             );
         }
         bar = bar.child(div().flex_1().min_w(px(8.)));
+        if let Some(sr) = self.render_sr_status(theme, cx) {
+            bar = bar.child(sr);
+        }
         let wrap = div()
             .id("editor-status-wrap")
             .flex()
@@ -2895,6 +2930,8 @@ impl Render for RemoteEditorWorkspace {
         }
         // Hidden rather than dropped behind the terminal: every open file keeps
         // its editor state, and with it the undo history.
+        self.sr_follow(cx);
+        let sr_tree = self.render_sr_tree(&theme, cx);
         let mut body = div().relative().flex_1().min_h_0().flex().flex_col();
         if terminal_shown {
             body = body.hidden();
@@ -2961,27 +2998,35 @@ impl Render for RemoteEditorWorkspace {
                 let problem_widget = self.render_problem_widget(frame, app, window, cx);
                 body.child(
                     div()
-                        .relative()
+                        .flex()
                         .flex_1()
                         .min_h_0()
-                        .bg(colors.background)
-                        .font_family(fonts::MONO)
-                        .text_size(px(13.))
-                        .line_height(px(18.))
-                        .text_color(colors.foreground)
-                        // Under the text: the current line's box and the overview ruler;
-                        // over the gutter: the line box's gutter part.
-                        .child(under_text_layer(
-                            document.editor.clone(),
-                            overlay.clone(),
-                            frame,
-                            app,
-                        ))
-                        .child(Editor::new(&document.editor))
-                        .child(minimap)
-                        .child(gutter_layer(document.editor.clone(), overlay, frame, app))
-                        .children(problem_widget)
-                        .children(self.render_goto_line(&theme)),
+                        .child(
+                            div()
+                                .relative()
+                                .flex_1()
+                                .min_w_0()
+                                .h_full()
+                                .bg(colors.background)
+                                .font_family(fonts::MONO)
+                                .text_size(px(13.))
+                                .line_height(px(18.))
+                                .text_color(colors.foreground)
+                                // Under the text: the current line's box and the overview ruler;
+                                // over the gutter: the line box's gutter part.
+                                .child(under_text_layer(
+                                    document.editor.clone(),
+                                    overlay.clone(),
+                                    frame,
+                                    app,
+                                ))
+                                .child(Editor::new(&document.editor))
+                                .child(minimap)
+                                .child(gutter_layer(document.editor.clone(), overlay, frame, app))
+                                .children(problem_widget)
+                                .children(self.render_goto_line(&theme)),
+                        )
+                        .children(sr_tree),
                 )
                 .child(self.render_status(&theme, window, cx))
             }
@@ -2997,6 +3042,12 @@ impl Render for RemoteEditorWorkspace {
         root = root.child(body);
         if let Some(menu) = self.render_status_menu(&theme, cx) {
             root = root.child(menu);
+        }
+        if let Some(menu) = self.render_sr_menu(&theme, cx) {
+            root = root.child(menu);
+        }
+        if let Some(dialog) = self.render_sr_goto(&theme, cx) {
+            root = root.child(dialog);
         }
         if let Some(dialog) = self.dialogs.render(QUEUE, window, cx) {
             root = root.child(dialog);

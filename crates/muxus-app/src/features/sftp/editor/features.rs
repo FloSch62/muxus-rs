@@ -79,6 +79,8 @@ pub struct DocumentFeatures {
     selection: Option<Range<usize>>,
     /// The problems, in the order F8 visits them.
     markers: Vec<Marker>,
+    /// The problems a language server found (srpls), kept until it says otherwise.
+    external: Vec<Marker>,
     /// F8's place among the markers, and its widget while open.
     navigation: MarkerNavigation,
     widget: Option<ProblemWidget>,
@@ -119,6 +121,7 @@ impl DocumentFeatures {
             occurrences: Occurrences::default(),
             selection: None,
             markers: Vec::new(),
+            external: Vec::new(),
             navigation: MarkerNavigation::default(),
             widget: None,
             probe,
@@ -196,6 +199,12 @@ impl DocumentFeatures {
             }
         };
         self.analyzed_version = self.probe.borrow().version();
+        markers.extend(
+            self.external
+                .iter()
+                .filter(|marker| marker.range.end <= text.len())
+                .cloned(),
+        );
         sort_markers(&mut markers);
         if markers != self.markers {
             self.navigation.reset();
@@ -299,6 +308,11 @@ impl DocumentFeatures {
             }
         }
         true
+    }
+
+    /// The problems a language server found; they show with the next look at the text.
+    pub fn set_external(&mut self, markers: Vec<Marker>) {
+        self.external = markers;
     }
 
     /// The problem count for the status bar: (errors, warnings).

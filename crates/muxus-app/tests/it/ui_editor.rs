@@ -17,6 +17,11 @@ use muxus_app::features::sftp::editor::tabs::EditorPosition;
 use muxus_app::features::sftp::editor::workspace::{
     EditorSource, RemoteEditorEvent, RemoteEditorOptions, RemoteEditorWorkspace,
 };
+use muxus_app::features::sr_language::connection::SrLanguageStore;
+use muxus_app::features::sr_language::connection::testing::FakeLine;
+use muxus_core::sr_language::{
+    SrLanguageCall, SrLanguageClientMessage, SrLanguageId, SrLanguageServerMessage,
+};
 use muxus_ui::gpui_kit::{
     AppContext, Context, Entity, FocusHandle, IntoElement, ParentElement, Render, Window, div,
 };
@@ -497,4 +502,142 @@ fn a_tab_of_another_feature_is_hosted_without_being_read_as_a_file(cx: &mut Test
         "the file beside it to load",
         |cx| front_text(window, cx).as_deref() == Some("keep me\n"),
     );
+}
+
+/// A Nokia SR OS config is mirrored to its language server: what srpls finds shows as
+/// problems, the status bar says what it is checked against, a conversion replaces the text
+/// and the SR Tree lists what the file configures. Another file is not sent anywhere.
+#[gpui::test]
+fn an_sr_config_is_checked_by_its_language_server(cx: &mut TestAppContext) {
+    const CONFIG: &str = "configure {\n    port 1/1/c1 {\n        admin-state enabel\n    }\n}\n";
+    const DOC: &str = "tab-1:/pe1.sros.cfg";
+    let fx = Fixture::start(|root| {
+        std::fs::write(root.join("pe1.sros.cfg"), CONFIG).unwrap();
+        std::fs::write(root.join("notes.txt"), "configure this\n").unwrap();
+    });
+    let line = FakeLine::default();
+    cx.update(|cx| {
+        let store = line.store(cx);
+        SrLanguageStore::set_global(store, cx);
+    });
+    let (window, _) = open_files(&fx, &["/pe1.sros.cfg", "/notes.txt"], |_| {}, cx);
+    let summary = |cx: &mut TestAppContext| {
+        window
+            .update(cx, |scene, _, cx| {
+                scene.editor.update(cx, |editor, cx| editor.sr_summary(cx))
+            })
+            .unwrap()
+    };
+    wait_until(
+        cx,
+        Duration::from_secs(20),
+        "the config to be sent to its language server",
+        |_| !line.sent.borrow().is_empty(),
+    );
+    // The file, and at once the question for the colors srpls knows.
+    assert_eq!(
+        line.take_sent(),
+        [
+            SrLanguageClientMessage::Open {
+                doc: DOC.into(),
+                language: SrLanguageId::Sros,
+                text: CONFIG.into(),
+            },
+            SrLanguageClientMessage::Call {
+                id: 1,
+                call: SrLanguageCall::SemanticTokens { doc: DOC.into() },
+            }
+        ]
+    );
+    assert_eq!(summary(cx).as_deref(), Some("SR OS"));
+
+    let tell = |value: serde_json::Value| {
+        line.tell(serde_json::from_value::<SrLanguageServerMessage>(value).unwrap())
+    };
+    tell(serde_json::json!({
+        "op": "server", "language": "sros",
+        "state": {"status": "running", "serverVersion": "0.1.8"}
+    }));
+    tell(serde_json::json!({
+        "op": "document", "doc": DOC,
+        "state": {"format": "brace", "version": "25.10", "loadedVersion": "25.10", "modelsLoaded": true}
+    }));
+    tell(serde_json::json!({
+        "op": "diagnostics", "doc": DOC,
+        "diagnostics": [{
+            "range": {"start": {"line": 2, "character": 20}, "end": {"line": 2, "character": 26}},
+            "severity": 1,
+            "message": "enabel is not one of: enable, disable"
+        }]
+    }));
+    wait_until(
+        cx,
+        Duration::from_secs(5),
+        "the problem srpls found to show",
+        |cx| {
+            window
+                .update(cx, |scene, _, cx| scene.editor.read(cx).problems())
+                .unwrap()
+                .is_some_and(|(counts, _)| counts == (1, 0))
+        },
+    );
+    assert_eq!(summary(cx).as_deref(), Some("SR OS 25.10"));
+
+    // Braces to flat paths: the answer replaces the text.
+    window
+        .update(cx, |scene, window, cx| {
+            scene
+                .editor
+                .update(cx, |editor, cx| editor.sr_convert(window, cx))
+        })
+        .unwrap();
+    cx.run_until_parked();
+    let (id, call) = line.last_call().expect("a conversion was asked for");
+    assert_eq!(
+        call,
+        SrLanguageCall::Convert {
+            doc: DOC.into(),
+            cursor_line: 0
+        }
+    );
+    const FLAT: &str = "/configure port 1/1/c1 admin-state enabel\n";
+    tell(serde_json::json!({
+        "op": "result", "id": id, "result": {"content": FLAT, "cursorLine": 0}
+    }));
+    wait_until(
+        cx,
+        Duration::from_secs(5),
+        "the flat paths to replace the braces",
+        |cx| front_text(window, cx).as_deref() == Some(FLAT),
+    );
+
+    // The SR Tree asks for what the file configures.
+    window
+        .update(cx, |scene, _, cx| {
+            scene
+                .editor
+                .update(cx, |editor, cx| editor.show_sr_tree(true, cx))
+        })
+        .unwrap();
+    cx.run_until_parked();
+    let (id, call) = line.last_call().expect("the tree was asked for");
+    assert_eq!(call, SrLanguageCall::Inventory { doc: DOC.into() });
+    tell(serde_json::json!({
+        "op": "result", "id": id,
+        "result": [{"label": "Hardware", "line": -1, "children": [
+            {"label": "1/1/c1", "kind": "port", "state": "up", "line": 0}
+        ]}]
+    }));
+    wait_until(cx, Duration::from_secs(5), "the SR Tree to be read", |cx| {
+        window
+            .update(cx, |scene, _, cx| scene.editor.read(cx).sr_tree_rows())
+            .unwrap()
+            == Some(vec![(0, "Hardware".to_string()), (1, "1/1/c1".to_string())])
+    });
+
+    // The other file was never a config of this kind.
+    assert!(line.sent.borrow().iter().all(|message| !matches!(
+        message,
+        SrLanguageClientMessage::Open { doc, .. } if doc != DOC
+    )));
 }
