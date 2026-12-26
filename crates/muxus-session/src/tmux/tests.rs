@@ -47,6 +47,44 @@ async fn data(channels: &muxus_core::stream::TransportChannels) -> String {
 }
 
 #[test]
+fn a_tab_s_profile_names_its_pane_as_the_typescript_build_writes_it() {
+    use muxus_core::environments::EnvironmentTarget;
+
+    let written = serde_json::json!({
+        "kind": "tmux", "session": "1796800000$3", "block": "1796800000%7", "name": "deploys",
+    });
+    let environment: EnvironmentTarget = serde_json::from_value(written.clone()).unwrap();
+    let target = TmuxTarget::of(Some(&environment)).expect("a pane of tmux");
+    assert_eq!(
+        target,
+        TmuxTarget {
+            name: Some("deploys".to_owned()),
+            ..pane_of("$3", "%7")
+        }
+    );
+    assert_eq!(serde_json::to_value(target.environment()).unwrap(), written);
+
+    // A new terminal that tmux keeps says so; nothing else does.
+    let new = TmuxTarget {
+        start_new: true,
+        ..TmuxTarget::default()
+    };
+    assert_eq!(
+        serde_json::to_value(new.environment()).unwrap(),
+        serde_json::json!({ "kind": "tmux", "startNew": true })
+    );
+    let asked: EnvironmentTarget =
+        serde_json::from_value(serde_json::json!({ "kind": "tmux", "startNew": true })).unwrap();
+    assert_eq!(TmuxTarget::of(Some(&asked)), Some(new));
+
+    // A shell, a container or a Rex terminal is not tmux's.
+    let rex: EnvironmentTarget =
+        serde_json::from_value(serde_json::json!({ "kind": "rex", "name": "deploys" })).unwrap();
+    assert_eq!(TmuxTarget::of(Some(&rex)), None);
+    assert_eq!(TmuxTarget::of(None), None);
+}
+
+#[test]
 fn a_tab_asks_for_what_its_connect_names() {
     let shown = TmuxTarget {
         session: Some("1796800000$1".to_owned()),

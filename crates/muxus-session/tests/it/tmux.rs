@@ -16,7 +16,9 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use muxus_core::protocol::{AuthPromptResponse, TerminalClientMessage, TerminalServerMessage};
+use muxus_core::protocol::{
+    AuthPromptResponse, ExitReason, TerminalClientMessage, TerminalServerMessage,
+};
 use muxus_core::tmux::{
     LayoutDirection, SessionLayout, SessionServer, SplitSide, TmuxAction, TmuxActionResponse,
     TmuxEnvironment, TmuxSession,
@@ -1312,4 +1314,186 @@ async fn needs_a_live_connection_and_ids_that_are_tmux_s() {
         .expect_err("not a name");
     assert_eq!(invalid.status, 400);
     sandbox.stop().await;
+}
+
+// --- a tab of a window ---------------------------------------------------------------------
+
+/// What a window's tab has been told and shown so far.
+#[derive(Default)]
+struct Window {
+    said: Vec<TerminalServerMessage>,
+    text: String,
+}
+
+impl Window {
+    /// Take what the session sends until `holds` does.
+    async fn until(&mut self, handle: &SessionHandle, what: &str, holds: impl Fn(&Window) -> bool) {
+        let waiting = async {
+            while !holds(self) {
+                match handle.next_event().await {
+                    Some(SessionEvent::Message(message)) => self.said.push(message),
+                    Some(SessionEvent::Data(data)) => {
+                        self.text.push_str(&String::from_utf8_lossy(&data));
+                    }
+                    Some(SessionEvent::Closed { .. }) | None => break,
+                }
+            }
+        };
+        let _ = tokio::time::timeout(Duration::from_secs(15), waiting).await;
+        assert!(
+            holds(self),
+            "{what} never happened: {:?} {:?}",
+            self.said,
+            self.text
+        );
+    }
+
+    fn told(&self, matches: impl Fn(&TerminalServerMessage) -> bool) -> bool {
+        self.said.iter().any(matches)
+    }
+}
+
+async fn a_window_s_tab_shows_a_pane(over_ssh: bool) {
+    let Some(lab) = Lab::new(over_ssh).await else {
+        return;
+    };
+    let connect = |environment: serde_json::Value, unattended: bool| -> TerminalClientMessage {
+        let profile = if over_ssh {
+            json!({ "kind": "ssh", "target": "lab", "environment": environment })
+        } else {
+            json!({ "kind": "local", "environment": environment })
+        };
+        body(json!({
+            "op": "connect", "profile": profile, "cols": 100, "rows": 30, "unattended": unattended,
+        }))
+    };
+    let backend = &lab.sandbox().backend;
+
+    // A new terminal that tmux keeps: a session of its own, and no shell beside it.
+    let tab = backend.open_session(connect(json!({ "kind": "tmux", "startNew": true }), false));
+    let mut window = Window::default();
+    window
+        .until(&tab, "ready", |window| {
+            window.told(|message| {
+                matches!(
+                    message,
+                    TerminalServerMessage::Ready { .. } | TerminalServerMessage::Exit { .. }
+                )
+            })
+        })
+        .await;
+    assert!(window.told(|message| matches!(
+        message,
+        TerminalServerMessage::Status { message, .. } if message == "Attaching to the tmux pane …"
+    )));
+    let kept = window
+        .said
+        .iter()
+        .find_map(|message| match message {
+            TerminalServerMessage::Ready { kept, host, .. } => {
+                assert_eq!(host.is_some(), over_ssh);
+                kept.clone()
+            }
+            _ => None,
+        })
+        .expect("the pane the tab is attached to");
+    assert!(muxus_core::tmux::is_tmux_id(&kept.session), "{kept:?}");
+    assert!(muxus_core::tmux::is_tmux_id(&kept.block), "{kept:?}");
+    let name = kept.name.clone().expect("the session's name");
+    assert_eq!(lab.labels().await, std::slice::from_ref(&name));
+
+    // What tmux has of the pane follows: its size and its folder, then what it shows.
+    tab.send_data(b"echo tab-$((40+2))\r".to_vec());
+    window
+        .until(&tab, "the pane's output, size and folder", |window| {
+            window.text.contains("tab-42")
+                && window.told(|message| {
+                    matches!(message, TerminalServerMessage::TerminalSize { .. })
+                })
+                && window.told(|message| {
+                    matches!(message, TerminalServerMessage::TerminalCwd { cwd } if !cwd.is_empty())
+                })
+        })
+        .await;
+    let ready = window
+        .said
+        .iter()
+        .position(|message| matches!(message, TerminalServerMessage::Ready { .. }));
+    let size = window
+        .said
+        .iter()
+        .position(|message| matches!(message, TerminalServerMessage::TerminalSize { .. }));
+    assert!(ready < size, "{:?}", window.said);
+
+    // A name given elsewhere reaches the tab, which asks for the session by it from then on.
+    lab.did(&format!("tmux rename-session -t '{name}' renamed"))
+        .await;
+    window
+        .until(&tab, "the new name", |window| {
+            window.told(|message| {
+                matches!(
+                    message,
+                    TerminalServerMessage::KeptSession { name: Some(name) } if name == "renamed"
+                )
+            })
+        })
+        .await;
+
+    // The session ends: so does the tab, and not as a connection that failed.
+    lab.did("tmux kill-session -t renamed").await;
+    window
+        .until(&tab, "the end", |window| {
+            window.told(|message| matches!(message, TerminalServerMessage::Exit { .. }))
+        })
+        .await;
+    assert!(window.told(|message| matches!(
+        message,
+        TerminalServerMessage::Exit {
+            reason: ExitReason::Completed,
+            ..
+        }
+    )));
+
+    // A tab that comes back by itself to a session that is gone starts nothing in its place.
+    let back = backend.open_session(connect(
+        json!({ "kind": "tmux", "session": kept.session, "block": kept.block, "name": "renamed" }),
+        true,
+    ));
+    let mut window = Window::default();
+    window
+        .until(&back, "the end", |window| {
+            window.told(|message| {
+                matches!(
+                    message,
+                    TerminalServerMessage::Ready { .. } | TerminalServerMessage::Exit { .. }
+                )
+            })
+        })
+        .await;
+    assert!(
+        window.told(|message| matches!(
+            message,
+            TerminalServerMessage::Exit {
+                reason: ExitReason::Completed,
+                message: Some(_),
+                ..
+            }
+        )),
+        "{:?}",
+        window.said
+    );
+    assert!(lab.labels().await.is_empty());
+    lab.stop().await;
+}
+
+#[tokio::test]
+#[ignore = "needs a tmux on this computer"]
+async fn a_window_s_tab_shows_a_pane_of_this_computer_s_tmux() {
+    a_window_s_tab_shows_a_pane(false).await;
+}
+
+#[tokio::test]
+#[ignore = "needs a tmux on this computer"]
+async fn a_window_s_tab_shows_a_pane_over_its_connection() {
+    a_window_s_tab_shows_a_pane(true).await;
 }

@@ -1,7 +1,8 @@
 //! A tmux pane as a tab's terminal: the tmux half of `server/src/ws/kept-terminal.ts`.
 //!
 //! [`TmuxSessions::attach`](super::TmuxSessions::attach) hands back a [`TmuxAttachment`].
-//! The session that shows it does what `attachKeptTerminal` does around it:
+//! The session that shows it (`terminal/run/tmux.rs`, for a `connect` whose profile has a
+//! tmux target) does what `attachKeptTerminal` does around it:
 //!
 //! - before attaching, the status line [`ATTACHING_STATUS`];
 //! - a [`TmuxAttachError::Gone`](muxus_tmux::TmuxAttachError::Gone) is no failed
@@ -18,6 +19,7 @@
 use std::any::Any;
 use std::sync::Arc;
 
+use muxus_core::environments::{EnvironmentTarget, KeptTerminal};
 use muxus_core::stream::{
     BreakOutcome, TransportChannels, TransportEnds, TransportEvent, TransportInput,
 };
@@ -45,7 +47,43 @@ pub struct TmuxTarget {
     pub start_new: bool,
 }
 
+impl From<&KeptTerminal> for TmuxTarget {
+    fn from(kept: &KeptTerminal) -> Self {
+        Self {
+            session: kept.session.clone(),
+            name: kept.name.clone(),
+            block: kept.block.clone(),
+            start_new: kept.start_new == Some(true),
+        }
+    }
+}
+
+impl From<&TmuxTarget> for KeptTerminal {
+    fn from(target: &TmuxTarget) -> Self {
+        Self {
+            session: target.session.clone(),
+            block: target.block.clone(),
+            name: target.name.clone(),
+            // Only said where it is so, as the TypeScript build writes it.
+            start_new: target.start_new.then_some(true),
+        }
+    }
+}
+
 impl TmuxTarget {
+    /// What a tab's profile carries to ask for this pane (`environment: { kind: 'tmux', … }`).
+    pub fn environment(&self) -> EnvironmentTarget {
+        EnvironmentTarget::Tmux(self.into())
+    }
+
+    /// The pane a profile's environment asks for, where it is one of tmux.
+    pub fn of(environment: Option<&EnvironmentTarget>) -> Option<Self> {
+        match environment {
+            Some(EnvironmentTarget::Tmux(kept)) => Some(kept.into()),
+            _ => None,
+        }
+    }
+
     /// What to attach to for a tab of `cols` by `rows`. A tab nobody asked for just now
     /// (`unattended`: it came back with the window) attaches to what is there and starts
     /// nothing. A tab that asked for a session of its own gets one key for every try, so
