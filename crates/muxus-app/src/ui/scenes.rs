@@ -5,6 +5,9 @@
 //! - `empty`: the demo sidebar, no tabs.
 //! - `emptytab`: web-01 connected and a blank tab beside it.
 //! - `overview`: web-01, after `status` and `ll conf/`.
+//! - `sidebar`: web-01 after `status`, the sidebar 300 wide (the Hosts panel's picture);
+//!   `sidebar-list`, `sidebar-names`, `sidebar-kinds`, `sidebar-scope` and
+//!   `sidebar-active` are its other layouts.
 //! - `panes`: web-01 split right (`tailaccess`) and down (`ll`).
 //! - `search`: web-01 after `tailaccess`, with Find open on "healthz" (`terminal-search`).
 //! - `graphics`: build-01 showing what the file `MUXUS_SCENE_FEED` names as its program's
@@ -60,6 +63,18 @@ pub fn open_scene(shell: &mut AppShell, scene: &str, cx: &mut Context<AppShell>)
             shell.forwards.total = 1;
             shell.forwards.active = 1;
             vec![Step::Run("status", 900), Step::Run("ll conf/", 900)]
+        }
+        // The documentation's picture of the Hosts panel: web-01 open, the pointer on a row;
+        // and the panel's other layouts on the same window (`ui::sidebar_scenes`).
+        "sidebar" | "sidebar-list" | "sidebar-names" | "sidebar-kinds" | "sidebar-scope"
+        | "sidebar-active" => {
+            crate::ui::sidebar_scenes::set_up(shell, scene, cx);
+            open_demo_host(shell, "web-01", cx);
+            shell.workspace_name = "Workspace 1".into();
+            shell.forwards.total = 1;
+            shell.forwards.active = 1;
+            shell.prefs.sidebar_width = 300.;
+            vec![Step::Run("status", 700)]
         }
         "emptytab" => {
             open_demo_host(shell, "web-01", cx);
