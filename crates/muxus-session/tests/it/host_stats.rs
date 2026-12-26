@@ -138,7 +138,7 @@ fn mac_output() -> String {
 
 #[test]
 fn feeds_the_same_script_as_the_typescript() {
-    let golden = include_str!("fixtures/host-stats-script.sh");
+    let golden = include_str!("../fixtures/host-stats-script.sh");
     assert_eq!(HOST_STATS_SCRIPT, golden);
 }
 

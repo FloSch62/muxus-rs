@@ -2,7 +2,7 @@
 //! `terminal-socket-dial`, `terminal-socket-paste` and `login-sequence-ssh`, plus end-to-end
 //! SSH (against the in-process test server of `muxus_ssh::testing`), local and Telnet sessions.
 
-mod support;
+use crate::support;
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;

@@ -2,7 +2,7 @@
 //! `local-files` and `app-routes`): every route is a `Backend` method; the HTTP status and code
 //! of a failure are on `ApiError`. Bearer-token checks have no in-process equivalent.
 
-mod support;
+use crate::support;
 
 use std::time::Duration;
 

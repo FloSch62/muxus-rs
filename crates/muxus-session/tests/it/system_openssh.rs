@@ -2,7 +2,7 @@
 //! OpenSSH case of `terminal-socket-dial.test.ts`): the terminal is the computer's `ssh` under
 //! a PTY, and the file browser and the status bar share its login.
 
-mod support;
+use crate::support;
 
 use std::time::Duration;
 

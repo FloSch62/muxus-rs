@@ -10,6 +10,11 @@ use muxus_session::{Backend, BackendOptions, RuntimeChoice, SessionEvent, Sessio
 use serde::de::DeserializeOwned;
 use tempfile::TempDir;
 
+/// The app log buffer and the log level exist once per process (`logging::app_log`,
+/// `logging::level`), and the test modules share one process: a test that reads or changes
+/// either holds this lock while it does, so that it sees only its own entries and level.
+pub static PROCESS_WIDE_LOG: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 pub struct Sandbox {
     pub dir: TempDir,
     pub backend: Backend,

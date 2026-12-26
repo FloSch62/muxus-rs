@@ -8,14 +8,14 @@
 //!   -p 127.0.0.1:28444:444 muxusrs-e2e-portal
 //! mkdir -p target/e2e-portal && curl -s -o target/e2e-portal/ca.pem http://127.0.0.1:28080/ca.pem
 //! SSL_CERT_FILE=$PWD/target/e2e-portal/ca.pem MUXUS_E2E_PORTAL=127.0.0.1 \
-//!   cargo test -p muxus-session --test shared_sessions_portal -- --ignored
+//!   cargo test -p muxus-session --test it shared_sessions_portal:: -- --ignored
 //! docker rm -f muxusrs-e2e-portal
 //! ```
 //!
 //! `SSL_CERT_FILE` stands in for the operating system's certificate store, where a company
 //! puts the authority its portals use.
 
-mod support;
+use crate::support;
 
 use muxus_core::api::{SavedHostProfile, SharedSessionFetchResponse, SharedSessionSource};
 use muxus_session::ApiError;

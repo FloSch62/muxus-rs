@@ -1,7 +1,7 @@
 //! Port of `tests/unit/server/logs-routes.test.ts`. The log level is process-wide, so the cases
 //! run in one test, in order.
 
-mod support;
+use crate::support;
 
 use muxus_core::api::AppLogLevel;
 use muxus_session::logging::app_log::{AppLogLayer, clear_app_log};
@@ -11,6 +11,7 @@ use tracing_subscriber::layer::SubscriberExt;
 
 #[tokio::test]
 async fn the_log_viewer_reads_the_buffer_and_switches_debug_logging() {
+    let _process_wide = support::PROCESS_WIDE_LOG.lock().await;
     let subscriber =
         tracing_subscriber::registry().with(AppLogLayer::new().with_filter(level_filter()));
     let _guard = tracing::subscriber::set_default(subscriber);

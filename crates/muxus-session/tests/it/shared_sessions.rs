@@ -2,7 +2,7 @@
 //! methods, against a web server on this machine that stands in for a lab portal. The
 //! checks of when a link is due are in the store's tests.
 
-mod support;
+use crate::support;
 
 use std::sync::{Arc, Mutex};
 

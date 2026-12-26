@@ -1,7 +1,7 @@
 //! The route half of `tests/unit/server/environments.test.ts` (`environment routes`): every
 //! route is a `Backend` method; the HTTP status of a failure is on `ApiError`.
 
-mod support;
+use crate::support;
 
 use muxus_core::environments::{
     ContainerAction, ContainerRuntime, EnvironmentAction, EnvironmentPortRequest,

@@ -51,6 +51,7 @@ fn clears_on_demand_including_the_process_wide_buffer() {
     buffer.clear();
     assert!(buffer.entries().is_empty());
 
+    let _process_wide = crate::support::PROCESS_WIDE_LOG.blocking_lock();
     clear_app_log();
     append_app_log(AppLogLevel::Warn, "process-wide", None);
     assert_eq!(app_log_entries().last().unwrap().msg, "process-wide");

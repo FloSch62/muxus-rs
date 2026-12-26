@@ -2,7 +2,7 @@
 //! password-manager-login.test.ts: the routes as `Backend` methods, and SSH logins that
 //! read a KeePass entry, against the in-process test server of `muxus_ssh::testing`.
 
-mod support;
+use crate::support;
 
 use std::path::{Path, PathBuf};
 
