@@ -396,7 +396,7 @@ impl ForwardRuleForm {
                 .placeholder(listener_placeholder(kind))
                 .shrink(true)
                 .notch(theme.palette.background_paper)
-                .mono(code_size::BODY)
+                .mono(theme.typography.body1.size)
                 .start(mono(
                     LISTENER_ADDRESS,
                     code_size::BODY,
@@ -432,7 +432,7 @@ impl ForwardRuleForm {
                         .placeholder("localhost")
                         .shrink(true)
                         .notch(paper)
-                        .mono(code_size::BODY)
+                        .mono(theme.typography.body1.size)
                         .disabled(socks)
                         .error(missing)
                         .helper_opt(missing.then_some(DESTINATION_HOST_ERROR)),
@@ -447,7 +447,7 @@ impl ForwardRuleForm {
                         .placeholder("3000")
                         .shrink(true)
                         .notch(paper)
-                        .mono(code_size::BODY)
+                        .mono(theme.typography.body1.size)
                         .disabled(socks)
                         .error(error.is_some())
                         .helper_opt(error),

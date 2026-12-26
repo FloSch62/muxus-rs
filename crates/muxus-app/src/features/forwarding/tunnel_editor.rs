@@ -25,7 +25,7 @@ use muxus_ui::widgets::focus::{TabStop, ripple};
 use muxus_ui::widgets::form_field::FormField;
 use muxus_ui::widgets::tooltip::Tooltip;
 use muxus_ui::widgets::typography::{
-    VariantExt, body2, caption, code_size, mono, para, subtitle2, text, weight,
+    VariantExt, body2, caption, mono, para, subtitle2, text, weight,
 };
 use muxus_ui::widgets::{Button, IconButton, Switch};
 
@@ -828,7 +828,7 @@ impl TunnelEditorDialog {
                                 .label(words::PORT_LABEL)
                                 .placeholder(words::PORT_PLACEHOLDER)
                                 .shrink(true)
-                                .mono(code_size::BODY)
+                                .mono(theme.typography.body1.size)
                                 .error(port_problem.is_some())
                                 .helper_opt(port_problem),
                         ),

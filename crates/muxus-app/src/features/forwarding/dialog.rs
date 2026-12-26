@@ -9,12 +9,12 @@ use muxus_core::api::ConfigForward;
 use muxus_ui::gpui_kit::prelude::*;
 use muxus_ui::gpui_kit::{
     AnyElement, App, ClickEvent, Context, ElementId, Entity, EventEmitter, FocusHandle, Focusable,
-    KeyDownEvent, SharedString, Subscription, Window, div, px,
+    Hsla, KeyDownEvent, SharedString, Subscription, Window, div, px,
 };
-use muxus_ui::theme::{ActiveTheme, Theme};
+use muxus_ui::theme::{ActiveTheme, TextVariant, Theme};
 use muxus_ui::widgets::button::ButtonTint;
 use muxus_ui::widgets::dialog::{CloseHandler, dialog_paper, modal};
-use muxus_ui::widgets::typography::{body2, h6, para};
+use muxus_ui::widgets::typography::{VariantExt, body2, h6, para, text};
 use muxus_ui::widgets::{Button, ButtonColor, IconButton};
 use muxus_ui::zoom::unzoom;
 
@@ -28,6 +28,10 @@ const DIALOG_MARGIN: f32 = 12.;
 const TITLE_GAP: f32 = 12.;
 const TITLE_PADDING_Y: f32 = 20.;
 const PADDING_X: f32 = 24.;
+/// The close button beside the title (`size="small"`: the icon and 5px around it).
+const CLOSE_BUTTON: f32 = 29.;
+/// What a character of the title block takes of its font size at most, on average.
+const TITLE_CHAR: f32 = 0.62;
 /// `DialogContent` under a title: no padding above but the 12px the theme takes back for
 /// the label of a field at the very top, and 20px below.
 const CONTENT_TOP: f32 = 12.;
@@ -68,6 +72,7 @@ pub fn forward_dialog(
     let width = DIALOG_WIDTH.min(unzoom(viewport.width) - 2. * DIALOG_MARGIN);
     let max_height = unzoom(viewport.height) - 2. * DIALOG_MARGIN;
     let (close, cancel, beside) = (on_close.clone(), on_close.clone(), on_close);
+    let room = width - 2. * PADDING_X - TITLE_GAP - CLOSE_BUTTON;
     let title = div()
         .flex()
         .flex_none()
@@ -81,8 +86,14 @@ pub fn forward_dialog(
                 .min_w_0()
                 .flex()
                 .flex_col()
-                .child(para(parts.title, h6(), p.text.primary))
-                .child(para(parts.description, body2(), p.text.secondary)),
+                .child(title_line(parts.title, h6(), p.text.primary, room))
+                // The description stands in the title's element and takes its tracking.
+                .child(title_line(
+                    parts.description,
+                    body2().tracking(h6().letter_spacing),
+                    p.text.secondary,
+                    room,
+                )),
         )
         .child(
             IconButton::new("forward-dialog-close", "CloseRounded")
@@ -136,6 +147,17 @@ pub fn forward_dialog(
             .child(actions),
         Some(beside),
     )
+}
+
+/// A line of the title block. The kit tracks single lines only: words that stand on one
+/// line of `room` pixels take the title's tracking, longer ones wrap without it.
+fn title_line(content: SharedString, variant: TextVariant, color: Hsla, room: f32) -> AnyElement {
+    let needed = content.chars().count() as f32 * variant.size * TITLE_CHAR;
+    if needed <= room {
+        text(content, variant, color).into_any_element()
+    } else {
+        para(content, variant, color).into_any_element()
+    }
 }
 
 /// The button that starts something (`variant="contained" disableElevation` with an icon

@@ -493,7 +493,9 @@ pub fn route_row(theme: &Theme, near: Hop, far: Hop) -> Div {
         .justify_center()
         .gap(px(SSH_LINK_GAP))
         .child(lock(accent))
-        .child(route_text("SSH tunnel", weight::MEDIUM, accent))
+        // Two items of the row: the gap stands between them, not a space.
+        .child(route_text("SSH", weight::MEDIUM, accent))
+        .child(route_text("tunnel", weight::MEDIUM, accent))
         .child(
             div()
                 .absolute()

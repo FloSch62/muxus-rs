@@ -41,7 +41,7 @@ use muxus_ui::widgets::progress::CircularProgress;
 use muxus_ui::widgets::tooltip::{AnchorBounds, Tooltip, bounds_probe};
 use muxus_ui::widgets::typography::{VariantExt, body2, caption, para, subtitle2, text};
 use muxus_ui::widgets::{Button, ButtonColor, Chip, IconButton};
-use muxus_ui::zoom::unzoom;
+use muxus_ui::zoom::{css, unzoom};
 
 use super::dialog::{SessionForwardDialog, SessionForwardEvent};
 use super::model::{
@@ -635,8 +635,14 @@ impl ForwardingPanel {
         cx.notify();
     }
 
-    /// Open the menu of a session forward under its button.
-    pub fn show_forward_menu(&mut self, forward_id: &str, cx: &mut Context<Self>) {
+    /// Open the menu of a session forward: under its button, or where a right-click on its
+    /// row was.
+    pub fn show_forward_menu(
+        &mut self,
+        forward_id: &str,
+        pointer: Option<Point<Pixels>>,
+        cx: &mut Context<Self>,
+    ) {
         self.forward_menu = self
             .forwards
             .iter()
@@ -644,7 +650,7 @@ impl ForwardingPanel {
             .cloned()
             .map(|forward| ForwardMenu {
                 forward,
-                at: MenuAt::Button,
+                at: pointer.map_or(MenuAt::Button, MenuAt::Pointer),
             });
         cx.notify();
     }
@@ -690,7 +696,8 @@ impl ForwardingPanel {
             .map(|open| open.dialog.clone())
     }
 
-    /// Test and scene access: the lists as the panel shows them.
+    /// Scene access: the lists as the panel shows them from now on; the backend is no longer
+    /// asked or listened to.
     pub fn set_lists(
         &mut self,
         tunnels: Vec<TunnelRecord>,
@@ -698,6 +705,7 @@ impl ForwardingPanel {
         connections: Vec<ConnectionInfo>,
         cx: &mut Context<Self>,
     ) {
+        self._tasks.clear();
         self.tunnels = tunnels;
         self.forwards = forwards;
         self.connections = connections;
@@ -758,6 +766,33 @@ fn dot(size: f32, color: Hsla) -> impl IntoElement {
 /// The caption's line at `fontSize: 11`.
 fn dense_line(theme: &Theme) -> f32 {
     RULE_SIZE * theme.typography.caption.line_height / theme.typography.caption.size
+}
+
+/// The line under a line of the dense caption. The engine rounds each measured line of text
+/// up to a device pixel, where the client adds its lines up before it places them: the
+/// second of two gets what is left of the pair on the window's pixel grid, so a row is as
+/// tall as the client's.
+fn dense_line_below(theme: &Theme, window: &Window) -> f32 {
+    let line = dense_line(theme);
+    let grid = window.scale_factor() * css(1.);
+    ((2. * line * grid).round() - (line * grid).ceil()) / grid
+}
+
+/// `ForwardTarget`: where a forward leads, the arrow held to it. The monospace face has no
+/// arrow; the system's draws it, as `"JetBrains Mono", monospace` has it in the client.
+fn target_line(target: &str, color: Hsla, theme: &Theme) -> Div {
+    let text = target_text(target);
+    let (arrow, rest) = text.split_at(text.chars().next().map_or(0, char::len_utf8));
+    div()
+        .flex()
+        .min_w_0()
+        .max_w_full()
+        .child(
+            rule_text(arrow.to_owned(), color, theme)
+                .family(fonts::SYSTEM_MONO)
+                .no_truncate(),
+        )
+        .child(rule_text(rest.to_owned(), color, theme))
 }
 
 /// `RULE_TEXT`: a caption at 11px in the monospace face.
@@ -1026,11 +1061,7 @@ impl ForwardingPanel {
                     .gap_x(px(RULE_SPACE))
                     .child(self.source(theme, &id, &rule, active, p.text.secondary, cx));
                 if let Some(target) = target {
-                    line = line.child(div().min_w_0().max_w_full().child(rule_text(
-                        target_text(&target),
-                        p.text.secondary,
-                        theme,
-                    )));
+                    line = line.child(target_line(&target, p.text.secondary, theme));
                 }
                 line
             }
@@ -1039,7 +1070,7 @@ impl ForwardingPanel {
             label(describe_tunnel_connection(tunnel))
                 .size(RULE_SIZE)
                 .weight(theme.typography.caption.weight)
-                .line_height(dense_line(theme))
+                .line_height(dense_line_below(theme, window))
                 .color(p.text.disabled),
         );
         match tunnel_status_line(running) {
@@ -1240,11 +1271,7 @@ impl ForwardingPanel {
                 (forward.kind != ForwardType::Dynamic || forward.error.is_some()).then(|| {
                     let mut line = div().flex().flex_wrap().items_center().min_w_0();
                     if let (_, Some(target)) = rule_halves(&rule) {
-                        line = line.child(div().min_w_0().max_w_full().child(rule_text(
-                            target_text(&target),
-                            p.text.primary,
-                            theme,
-                        )));
+                        line = line.child(target_line(&target, p.text.primary, theme));
                     }
                     if let Some(error) = &forward.error {
                         line = line.child(div().min_w_0().max_w_full().child(rule_text(
