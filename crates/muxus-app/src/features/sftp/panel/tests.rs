@@ -1,16 +1,18 @@
 //! One remote operation at a time. A rename, new folder or delete started while a transfer
 //! ran used to clear `busy` when it finished, under the transfer still going, so the next
-//! transfer replaced `work` and so cancelled the first one without a word.
+//! transfer took its place and so cancelled the first one without a word. And a transfer is
+//! the window's: it goes on without the pane it was started in.
 
 use std::cell::{Cell, RefCell};
 use std::future::Future;
 
 use gpui::{TestAppContext, WindowHandle};
 use muxus_session::{Backend, BackendOptions};
+use muxus_ssh::sftp::LOCAL_FILES_CONNECTION;
 
 use super::*;
 
-const WAIT: &str = "Wait for the current SFTP operation to finish.";
+const WAIT: &str = "Wait for the current file operation to finish.";
 
 struct Harness {
     window: WindowHandle<SftpPanel>,
@@ -23,6 +25,18 @@ impl Harness {
     /// A panel on a sandboxed backend. Its connection does not exist: nothing here reaches a
     /// server, the operations are stand-ins the test finishes when it wants.
     fn start(cx: &mut TestAppContext) -> Self {
+        Self::start_on("no-connection", cx)
+    }
+
+    /// One more panel on the files of `conn_id`.
+    fn open(conn_id: &str, cx: &mut TestAppContext) -> WindowHandle<SftpPanel> {
+        let options = SftpPanelOptions::new(conn_id);
+        let window = cx.add_window(|window, cx| SftpPanel::new(options, window, cx));
+        cx.run_until_parked();
+        window
+    }
+
+    fn start_on(conn_id: &str, cx: &mut TestAppContext) -> Self {
         let data = tempfile::tempdir().unwrap();
         let home = tempfile::tempdir().unwrap();
         let backend =
@@ -39,10 +53,7 @@ impl Harness {
                 cx,
             );
         });
-        let window = cx.add_window(|window, cx| {
-            SftpPanel::new(SftpPanelOptions::new("no-connection"), window, cx)
-        });
-        cx.run_until_parked();
+        let window = Self::open(conn_id, cx);
         Self {
             window,
             notes,
@@ -129,22 +140,26 @@ fn a_second_operation_waits_for_the_first(cx: &mut TestAppContext) {
     assert!(!panel.update(cx, |panel, _, _| panel.busy));
 }
 
+fn download(name: &str) -> TransferProgressState {
+    TransferProgressState::starting(TransferDirection::Download, name.to_string(), Some(1))
+}
+
+/// The id of the transfer in the pane's slot.
+fn in_flight(panel: &Harness, cx: &mut TestAppContext) -> Option<u64> {
+    panel.update(cx, |panel, _, cx| {
+        let transfers = services(cx).transfers.read(cx);
+        transfers.get(&panel.transfer_slot()).map(|shown| shown.id)
+    })
+}
+
 #[gpui::test]
 fn a_transfer_in_flight_outlives_a_rename_and_the_next_transfer(cx: &mut TestAppContext) {
     let panel = Harness::start(cx);
-    // A transfer in flight, as the transfers hold one: `busy`, and its task in `work`,
-    // which clears `busy` when it ends. Dropping the task cancels it.
-    let finished = Rc::new(Cell::new(false));
-    let (release, gate) = async_channel::bounded::<()>(1);
-    panel.update(cx, |panel, _, cx| {
-        panel.busy = true;
-        let finished = finished.clone();
-        panel.work = Some(cx.spawn(async move |this, cx| {
-            let _ = gate.recv().await;
-            finished.set(true);
-            let _ = this.update(cx, |this, _| this.busy = false);
-        }));
+    // A transfer in flight, as the window holds one in the pane's slot.
+    let run = panel.update(cx, |panel, _, cx| {
+        panel.start_transfer(download("a.txt"), cx)
     });
+    assert_eq!(in_flight(&panel, cx), Some(run.id()));
 
     // New folder, rename and delete do not even ask.
     panel.update(cx, |panel, window, cx| {
@@ -156,7 +171,7 @@ fn a_transfer_in_flight_outlives_a_rename_and_the_next_transfer(cx: &mut TestApp
     assert_eq!(panel.warnings(), 3);
 
     // An operation that gets here anyway (its dialog was answered after the transfer
-    // started) is refused, and does not end the transfer's `busy` when it would finish.
+    // started) is refused, and does not end the transfer when it would finish.
     let ran = Rc::new(Cell::new(false));
     let operation = {
         let ran = ran.clone();
@@ -168,17 +183,60 @@ fn a_transfer_in_flight_outlives_a_rename_and_the_next_transfer(cx: &mut TestApp
     panel.update(cx, |panel, _, cx| panel.run(operation, cx));
     cx.run_until_parked();
     assert!(!ran.get());
-    assert!(panel.update(cx, |panel, _, _| panel.busy));
+    assert!(panel.update(cx, |panel, _, cx| panel.is_busy(cx)));
 
-    // So the next transfer cannot take `work` from the one in flight.
-    panel.update(cx, |panel, window, cx| {
-        panel.fetch_file(file("b.txt"), "/b.txt".into(), |_, _, _, _| {}, window, cx);
-        assert!(panel.transfer.is_none());
+    // So the next transfer cannot take the slot from the one in flight.
+    panel.update(cx, |panel, _, cx| {
+        panel.fetch_file(file("b.txt"), "/b.txt".into(), |_, _, _| {}, cx);
     });
+    assert_eq!(in_flight(&panel, cx), Some(run.id()));
     assert_eq!(panel.warnings(), 5);
 
-    release.try_send(()).unwrap();
+    cx.update(|cx| run.end(false, cx));
+    assert_eq!(in_flight(&panel, cx), None);
+    assert!(!panel.update(cx, |panel, _, cx| panel.is_busy(cx)));
+}
+
+#[gpui::test]
+fn a_transfer_goes_on_when_its_pane_is_closed(cx: &mut TestAppContext) {
+    // This computer's files: there is no connection to hold on to, or to lose.
+    let panel = Harness::start_on(LOCAL_FILES_CONNECTION, cx);
+    let (slot, run) = panel.update(cx, |panel, _, cx| {
+        (
+            panel.transfer_slot(),
+            panel.start_transfer(download("a.txt"), cx),
+        )
+    });
+    // On screen, the pane reports it; the corner of the window has nothing to show.
+    let unseen =
+        |cx: &mut TestAppContext| cx.update(|cx| services(cx).transfers.read(cx).unseen().count());
+    assert_eq!(unseen(cx), 0);
+
+    panel
+        .window
+        .update(cx, |_, window, _| window.remove_window())
+        .unwrap();
     cx.run_until_parked();
-    assert!(finished.get(), "the transfer in flight was cancelled");
-    assert!(!panel.update(cx, |panel, _, _| panel.busy));
+    let (id, stopped) = cx.update(|cx| {
+        let transfers = services(cx).transfers.read(cx);
+        let shown = transfers
+            .get(&slot)
+            .expect("the transfer of the closed pane");
+        (shown.id, shown.stop().is_stopped())
+    });
+    assert_eq!(id, run.id());
+    assert!(!stopped, "closing the pane stopped its transfer");
+    assert_eq!(unseen(cx), 1);
+
+    // The next pane on these files finds it, and waits for it like the first one did.
+    let next = Harness::open(LOCAL_FILES_CONNECTION, cx);
+    assert_eq!(unseen(cx), 0);
+    assert!(
+        next.update(cx, |panel, _, cx| {
+            panel.is_busy(cx) && panel.transfer_state(cx).is_some()
+        })
+        .unwrap()
+    );
+    cx.update(|cx| run.end(false, cx));
+    assert!(!next.update(cx, |panel, _, cx| panel.is_busy(cx)).unwrap());
 }

@@ -4,6 +4,7 @@
 
 use std::collections::HashMap;
 
+use muxus_app::features::sftp::background_transfers::background_transfer_cards;
 use muxus_app::features::sftp::docked::{DockedEvent, DockedFileBrowser, DockedTab, sidebar_rail};
 use muxus_app::features::sftp::editor::workspace::{
     EditorSource, RemoteEditorEvent, RemoteEditorOptions, RemoteEditorWorkspace,
@@ -15,7 +16,6 @@ use muxus_app::features::sftp::placement::{
 };
 use muxus_app::features::sftp::terminal_drop::{
     TerminalDropTab, drop_intent, handle_terminal_drop, terminal_drop_overlay,
-    terminal_upload_corner,
 };
 use muxus_app::features::sftp::window::{SftpWindowLaunch, open_sftp_window};
 use muxus_app::keymap::bindings::KeybindingOverrides;
@@ -454,11 +454,9 @@ impl AppShell {
             .child(terminal)
             .children(paste_progress)
             .children(terminal_drop_overlay(group.clone(), &intent, cx))
-            .children(
-                tab.conn_id
-                    .as_deref()
-                    .and_then(|conn| terminal_upload_corner(conn, cx)),
-            )
+            // The transfers no file browser on screen shows. They belong to the window:
+            // once it draws `BackgroundTransferProgress` over its content, this goes.
+            .children(background_transfer_cards(cx))
             .on_drop(cx.listener(move |this, paths: &ExternalPaths, window, cx| {
                 // Typed paths go in like a paste; uploads run on their own. Without the
                 // backend (the documentation scenes) there is nothing to drop into.

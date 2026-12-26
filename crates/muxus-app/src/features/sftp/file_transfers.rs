@@ -5,6 +5,7 @@
 //! [`FileTransfers`] holds the rules; [`start_file_transfer`] runs them in the app, where a
 //! transfer also holds on to the connections it uses.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::time::Duration;
 
@@ -28,6 +29,23 @@ pub struct FileTransfer {
 }
 
 impl FileTransfer {
+    /// A transfer that brings its own id and stop, as files dropped onto a terminal do.
+    pub fn new(
+        id: u64,
+        slot: String,
+        host: Option<String>,
+        state: TransferProgressState,
+        stop: TransferStop,
+    ) -> Self {
+        Self {
+            id,
+            slot,
+            host,
+            state,
+            stop,
+        }
+    }
+
     /// Stopped by Cancel with [`StopReason::Cancelled`], by a lost connection with
     /// [`StopReason::ConnectionLost`].
     pub fn stop(&self) -> &TransferStop {
@@ -121,11 +139,20 @@ impl FileTransfers {
             state: first,
             stop: TransferStop::new(),
         };
-        match self.transfers.iter_mut().find(|shown| shown.slot == slot) {
-            Some(shown) => *shown = transfer.clone(),
-            None => self.transfers.push(transfer.clone()),
-        }
+        self.show(transfer.clone());
         transfer
+    }
+
+    /// Shows `transfer` in its slot, in place of what was there.
+    pub fn show(&mut self, transfer: FileTransfer) {
+        let shown = self
+            .transfers
+            .iter_mut()
+            .find(|shown| shown.slot == transfer.slot);
+        match shown {
+            Some(shown) => *shown = transfer,
+            None => self.transfers.push(transfer),
+        }
     }
 
     /// Shows how far the transfer `id` is. Once it is stopping, that stays on screen until it
@@ -200,7 +227,7 @@ pub struct FileTransferRun {
     stop: TransferStop,
     store: Entity<FileTransfers>,
     /// What holds its connections, and stops it when one of them is lost.
-    holds: Vec<Task<()>>,
+    holds: RefCell<Vec<Task<()>>>,
 }
 
 impl FileTransferRun {
@@ -229,15 +256,9 @@ impl FileTransferRun {
     }
 
     /// It is over. Finished, it stays on screen for a moment as complete.
-    pub fn end(self, finished: bool, cx: &mut App) {
-        let Self {
-            id,
-            slot,
-            store,
-            holds,
-            ..
-        } = self;
-        drop(holds);
+    pub fn end(&self, finished: bool, cx: &mut App) {
+        self.holds.borrow_mut().clear();
+        let (id, slot, store) = (self.id, self.slot.clone(), self.store.clone());
         let clear = move |cx: &mut App| {
             store.update(cx, |transfers, cx| {
                 if transfers.clear(&slot, id) {
@@ -293,7 +314,7 @@ pub fn start_file_transfer(
         slot: transfer.slot,
         stop,
         store,
-        holds,
+        holds: RefCell::new(holds),
     }
 }
 

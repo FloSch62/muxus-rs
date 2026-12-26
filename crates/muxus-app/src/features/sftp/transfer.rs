@@ -13,6 +13,7 @@ use muxus_ssh::sftp::upload::UploadProgress;
 pub use muxus_ssh::sftp::upload::TransferPhase;
 use muxus_ui::color::alpha;
 use muxus_ui::gpui_kit::gpui;
+use muxus_ui::gpui_kit::prelude::FluentBuilder;
 use muxus_ui::gpui_kit::{
     Animation, AnimationExt, App, ClickEvent, ElementId, InteractiveElement, IntoElement,
     MouseButton, ParentElement, RenderOnce, SharedString, StatefulInteractiveElement, Styled,
@@ -164,6 +165,14 @@ impl TransferStop {
         Self::default()
     }
 
+    /// The stop of a transfer that hands out its own signal.
+    pub fn over(signal: CancelSignal) -> Self {
+        Self {
+            signal,
+            reason: Rc::default(),
+        }
+    }
+
     pub fn stop(&self, reason: StopReason) {
         if self.reason.get().is_none() {
             self.reason.set(Some(reason));
@@ -275,6 +284,7 @@ pub struct TransferProgress {
     transfer: TransferProgressState,
     host: Option<SharedString>,
     on_cancel: Option<CancelHandler>,
+    border: bool,
 }
 
 impl TransferProgress {
@@ -284,7 +294,14 @@ impl TransferProgress {
             transfer,
             host: None,
             on_cancel: None,
+            border: true,
         }
+    }
+
+    /// Without its outline, for a card that has an edge of its own (`sx={{ border: 0 }}`).
+    pub fn borderless(mut self) -> Self {
+        self.border = false;
+        self
     }
 
     pub fn host(mut self, host: impl Into<SharedString>) -> Self {
@@ -453,7 +470,7 @@ impl RenderOnce for TransferProgress {
             .flex()
             .flex_col()
             .p(px(8.))
-            .border_1()
+            .when(self.border, |bar| bar.border_1())
             .rounded(px(8.))
             .border_color(if complete {
                 alpha(p.success.main, 0.45)

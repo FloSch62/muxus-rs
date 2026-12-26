@@ -13,22 +13,23 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
 
+use futures_lite::FutureExt;
 use muxus_core::api::{SftpEntry, SftpEntryType, SftpListResponse};
 use muxus_session::ApiError;
-use muxus_ssh::sftp::ByteProgress;
 use muxus_ssh::sftp::upload::{
     ConfirmRequest, DropPayload, UploadProgress, clean_relative_path, collect_drop,
     join_remote_path, upload_summary,
 };
+use muxus_ssh::sftp::{ByteProgress, SftpCopyRequest};
 use muxus_ui::color::alpha;
 use muxus_ui::gpui_kit::base::input::{InputEvent, InputState};
 use muxus_ui::gpui_kit::{
-    AnyElement, App, AppContext, Bounds, ClickEvent, Context, CursorStyle, ElementId, Entity,
-    EventEmitter, ExternalDragPayload, ExternalPaths, FileDragPaths, FocusHandle, Focusable,
-    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, ParentElement, PathPromptOptions, Pixels, Point, Render, SharedString,
-    StatefulInteractiveElement, Styled, Subscription, Task, Window, canvas, div, px, relative,
-    uniform_list,
+    AnyElement, App, AppContext, AsyncApp, AsyncWindowContext, Bounds, ClickEvent, ClipboardItem,
+    Context, CursorStyle, ElementId, Entity, EventEmitter, ExternalDragPayload, ExternalPaths,
+    FileDragPaths, FocusHandle, Focusable, InteractiveElement, IntoElement, KeyDownEvent,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, PathPromptOptions,
+    Pixels, Point, Render, SharedString, StatefulInteractiveElement, Styled, Subscription, Task,
+    WeakEntity, Window, canvas, div, px, relative, uniform_list,
 };
 use muxus_ui::icon::icon;
 use muxus_ui::label::label;
@@ -37,7 +38,10 @@ use muxus_ui::widgets::menu::{self, MenuItem};
 use muxus_ui::widgets::table::{SortDirection, TableSortLabel};
 use muxus_ui::widgets::{Checkbox, IconButton};
 
-use super::dialogs::{ConfirmOptions, DialogQueue, PromptOptions, QueueOf};
+use super::copy::{
+    CopyDeps, CopyOptions, CopySide, copy_between, copy_refusal, copy_summary, is_local_side,
+};
+use super::dialogs::{ConfirmAnswer, ConfirmOptions, DialogQueue, PromptOptions, QueueOf};
 use super::download::{
     DownloadDeps, DownloadEvents, DownloadOptions, DownloadQuestion, DownloadResume,
     DownloadTarget, FileProgress, create_folder_in, download_from_remote, download_summary,
@@ -45,6 +49,10 @@ use super::download::{
     new_file_in, remove_if_empty,
 };
 use super::download_file::{PickedDownload, PickedSink, SinkOutcome, SinkWork};
+use super::file_targets::copied_paths;
+use super::file_transfers::{
+    FileTransferRun, PaneSide, cancel_file_transfer, pane_slot, start_file_transfer, terminal_slot,
+};
 use super::format::{format_mtime, format_size, parent_path};
 use super::icons::file_type_icon;
 use super::placement::{
@@ -150,14 +158,6 @@ struct Listing {
     in_flight: Option<(String, u64)>,
 }
 
-struct Transfer {
-    id: u64,
-    state: TransferProgressState,
-    stop: TransferStop,
-    /// What to say when Cancel or a lost connection stops it.
-    messages: StopMessages,
-}
-
 /// Whether the file browser downloads this kind of entry: files, and folders with everything
 /// in them.
 fn downloadable(entry: &SftpEntry) -> bool {
@@ -205,9 +205,9 @@ pub struct SftpPanel {
     /// The selected rows (`sftp-selection.ts`).
     selection: SftpSelection,
     menu: Option<(Point<Pixels>, SftpEntry)>,
+    /// A file operation (new folder, rename, delete) is under way. Transfers are the
+    /// window's, by this pane's slot: see [`Self::is_busy`].
     busy: bool,
-    transfer: Option<Transfer>,
-    next_transfer_id: u64,
     listing: Listing,
     /// The column the listing is sorted by. It is kept across refreshes and folder changes,
     /// and starts at Name again when the browser is reopened or moved.
@@ -223,7 +223,6 @@ pub struct SftpPanel {
     entries: Vec<SftpEntry>,
     columns: Option<Columns>,
     fetch: Option<Task<()>>,
-    work: Option<Task<()>>,
     dialogs: DialogQueue,
     resize: Option<ResizeDrag>,
     /// The table area's painted width, for the narrow layout and column fitting.
@@ -280,7 +279,7 @@ impl SftpPanel {
                     }
                 }
             }),
-            cx.observe(&services(cx).uploads, |_, _, cx| cx.notify()),
+            cx.observe(&services(cx).transfers, |_, _, cx| cx.notify()),
             cx.observe(&listings, |this, listings, cx| {
                 let generation = listings.read(cx).generation(&this.options.conn_id);
                 if generation != this.listing.generation {
@@ -303,8 +302,6 @@ impl SftpPanel {
             selection: SftpSelection::default(),
             menu: None,
             busy: false,
-            transfer: None,
-            next_transfer_id: 1,
             listing: Listing::default(),
             sort: SftpSort::default(),
             filter_input,
@@ -314,7 +311,6 @@ impl SftpPanel {
             entries: Vec::new(),
             columns: None,
             fetch: None,
-            work: None,
             dialogs: DialogQueue::new(),
             resize: None,
             body_bounds: Rc::default(),
@@ -327,15 +323,15 @@ impl SftpPanel {
         };
         panel.sync_attachment(cx);
         cx.on_release(|this, cx| {
+            // A transfer goes on without the pane; a corner of the window shows it from now on.
             if this.attached {
-                let conn = this.options.conn_id.clone();
-                services(cx)
-                    .uploads
-                    .update(cx, |uploads, _| uploads.detach_browser(&conn));
-            }
-            // Closing the browser stops its transfer without a message.
-            if let Some(transfer) = &this.transfer {
-                transfer.stop.stop(StopReason::Closed);
+                let slots = this.shown_slots();
+                services(cx).transfers.update(cx, |transfers, cx| {
+                    for slot in &slots {
+                        transfers.detach(slot);
+                    }
+                    cx.notify();
+                });
             }
         })
         .detach();
@@ -472,14 +468,16 @@ impl SftpPanel {
             return;
         }
         self.attached = self.options.shown;
-        let conn = self.options.conn_id.clone();
+        let slots = self.shown_slots();
         let attach = self.attached;
-        let uploads = services(cx).uploads;
-        uploads.update(cx, |uploads, cx| {
-            if attach {
-                uploads.attach_browser(&conn);
-            } else {
-                uploads.detach_browser(&conn);
+        // On screen the pane shows its transfers; otherwise a corner of the window does.
+        services(cx).transfers.update(cx, |transfers, cx| {
+            for slot in &slots {
+                if attach {
+                    transfers.attach(slot);
+                } else {
+                    transfers.detach(slot);
+                }
             }
             cx.notify();
         });
@@ -719,74 +717,101 @@ impl SftpPanel {
     fn warn_busy(cx: &mut App) {
         notify(
             Status::Warning,
-            "Wait for the current SFTP operation to finish.",
+            "Wait for the current file operation to finish.",
             cx,
         );
     }
 
-    fn show_transfer(&mut self, id: u64, state: TransferProgressState, cx: &mut Context<Self>) {
-        if let Some(transfer) = &mut self.transfer
-            && transfer.id == id
-        {
-            if transfer.state.phase == TransferPhase::Cancelling
-                && state.phase != TransferPhase::Complete
-            {
-                return;
-            }
-            transfer.state = state;
-            cx.notify();
+    /// The slot of what this pane transfers.
+    pub fn transfer_slot(&self) -> String {
+        pane_slot(&self.options.conn_id, PaneSide::Session)
+    }
+
+    /// What this pane reports while it is on screen: its own transfers, and the files dropped
+    /// onto the session's terminal.
+    fn shown_slots(&self) -> [String; 2] {
+        [self.transfer_slot(), terminal_slot(&self.options.conn_id)]
+    }
+
+    /// Whether the files on show are this computer's.
+    pub fn is_local(&self) -> bool {
+        is_local_side(&self.options.conn_id)
+    }
+
+    /// How messages name this side.
+    fn place(&self) -> Option<String> {
+        if self.is_local() {
+            Some("this computer".into())
+        } else {
+            self.options.host_label.clone()
         }
     }
 
-    fn settle_transfer(&mut self, id: u64, cx: &mut Context<Self>) {
-        cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(1_200))
-                .await;
-            let _ = this.update(cx, |this, cx| {
-                if this
-                    .transfer
-                    .as_ref()
-                    .is_some_and(|transfer| transfer.id == id)
-                {
-                    this.transfer = None;
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
+    /// A file operation or a transfer is under way. A finished transfer only lingers on
+    /// screen.
+    pub fn is_busy(&self, cx: &App) -> bool {
+        self.busy || services(cx).transfers.read(cx).busy(&self.transfer_slot())
+    }
+
+    /// `runTransfer`: starts a transfer in this pane's slot. It goes on without the pane, as
+    /// when another tab's files take its place.
+    fn start_transfer(&self, first: TransferProgressState, cx: &mut App) -> Rc<FileTransferRun> {
+        self.start_transfer_with(first, None, cx)
+    }
+
+    /// A transfer that also needs the connection of the side its files come from.
+    fn start_transfer_with(
+        &self,
+        first: TransferProgressState,
+        other: Option<&str>,
+        cx: &mut App,
+    ) -> Rc<FileTransferRun> {
+        let mut conn_ids = vec![self.options.conn_id.as_str()];
+        conn_ids.extend(other);
+        Rc::new(start_file_transfer(
+            &self.transfer_slot(),
+            first,
+            self.place(),
+            &conn_ids,
+            cx,
+        ))
+    }
+
+    /// This side, as a copy names it.
+    pub fn side(&self) -> CopySide {
+        CopySide {
+            conn_id: self.options.conn_id.clone(),
+            label: self.place().unwrap_or_else(|| "remote".into()),
+        }
     }
 
     fn cancel_transfer(&mut self, cx: &mut Context<Self>) {
-        if let Some(transfer) = &mut self.transfer {
-            transfer.state.phase = TransferPhase::Cancelling;
-            transfer.state.bytes_per_second = 0.;
-            transfer.stop.stop(StopReason::Cancelled);
-            cx.notify();
+        let slot = self.transfer_slot();
+        let shown = services(cx)
+            .transfers
+            .read(cx)
+            .get(&slot)
+            .map(|shown| shown.id);
+        if let Some(id) = shown {
+            cancel_file_transfer(&slot, id, cx);
         }
     }
 
     /// The session this browser shows lost its connection. A transfer under way stops and
-    /// says so: the browser closes with its session, before the transfer's own error could
-    /// arrive.
+    /// says so.
     pub fn connection_lost(&mut self, cx: &mut Context<Self>) {
-        let Some(transfer) = self
-            .transfer
-            .take_if(|transfer| !transfer.stop.is_stopped())
-        else {
-            return;
-        };
-        transfer.stop.stop(StopReason::ConnectionLost);
-        // Dropped with what it received, which the next download of the file continues.
-        self.work = None;
-        self.busy = false;
-        notify(Status::Error, transfer.messages.connection_lost, cx);
-        cx.notify();
+        let slot = self.transfer_slot();
+        if let Some(transfer) = services(cx).transfers.read(cx).get(&slot) {
+            transfer.stop().stop(StopReason::ConnectionLost);
+        }
     }
 
     /// The transfer under way, as the progress bar shows it.
-    pub fn transfer_state(&self) -> Option<&TransferProgressState> {
-        self.transfer.as_ref().map(|transfer| &transfer.state)
+    pub fn transfer_state(&self, cx: &App) -> Option<TransferProgressState> {
+        let transfers = services(cx).transfers.read(cx);
+        transfers
+            .get(&self.transfer_slot())
+            .map(|transfer| transfer.state.clone())
     }
 
     /// The rows on show, in their order.
@@ -821,46 +846,40 @@ impl SftpPanel {
         }
     }
 
-    /// `fetchFile`: download `file` with progress, then hand the bytes and the
-    /// remote modification time to `deliver`. What an interrupted download of the file
-    /// received is continued.
+    /// `fetchFile`: download `file` with progress, then hand the bytes and the remote
+    /// modification time to `deliver`. What an interrupted download of the file received is
+    /// continued.
     fn fetch_file(
         &mut self,
         entry: SftpEntry,
         file: String,
-        deliver: impl FnOnce(Vec<u8>, Option<i64>, &mut Window, &mut Context<Self>) + 'static,
-        window: &mut Window,
+        deliver: impl FnOnce(Vec<u8>, Option<i64>, &mut App) + 'static,
         cx: &mut Context<Self>,
     ) {
-        if self.busy {
+        if self.is_busy(cx) {
             Self::warn_busy(cx);
             return;
         }
-        let id = self.next_transfer_id;
-        self.next_transfer_id += 1;
-        let stop = TransferStop::new();
         let messages = StopMessages {
             cancelled: format!("Cancelled download of {}", entry.name),
             connection_lost: format!("Download of {} stopped: connection lost", entry.name),
         };
-        self.busy = true;
-        self.transfer = Some(Transfer {
-            id,
-            state: TransferProgressState::starting(
+        let run = self.start_transfer(
+            TransferProgressState::starting(
                 TransferDirection::Download,
                 entry.name.clone(),
                 entry.size,
             ),
-            stop: stop.clone(),
-            messages: messages.clone(),
-        });
-        cx.notify();
+            cx,
+        );
+        let stop = run.stop().clone();
         let SftpServices {
             backend, downloads, ..
         } = services(cx);
         let conn = self.options.conn_id.clone();
         let name = entry.name.clone();
-        self.work = Some(cx.spawn_in(window, async move |this, cx| {
+        cx.spawn(async move |_, cx| {
+            let shown = single_file(TransferDirection::Download, name);
             let mut resume = DownloadResume::new(&file, &downloads, &stop);
             let mut mtime = None;
             let result = download_with_progress(
@@ -869,58 +888,38 @@ impl SftpPanel {
                 &stop,
                 |stream| mtime = stream.mtime_ms,
                 &mut |progress: ByteProgress| {
-                    let state = TransferProgressState {
-                        direction: TransferDirection::Download,
-                        name: name.clone(),
-                        loaded: progress.loaded,
-                        total: progress.total,
-                        bytes_per_second: progress.bytes_per_second,
-                        phase: TransferPhase::Transferring,
-                        file_index: Some(1),
-                        file_count: Some(1),
-                    };
-                    let _ = this.update(cx, |this, cx| this.show_transfer(id, state, cx));
+                    let state = shown(
+                        progress.loaded,
+                        progress.total,
+                        progress.bytes_per_second,
+                        TransferPhase::Transferring,
+                    );
+                    cx.update(|cx| run.show(state, cx));
                 },
             )
             .await;
             // Stopped early, it leaves what the file received for its next download.
             drop(resume);
-            let _ = this.update_in(cx, |this, window, cx| {
-                this.busy = false;
-                match result {
-                    Ok(bytes) => {
-                        let size = bytes.len() as u64;
-                        this.show_transfer(
-                            id,
-                            TransferProgressState {
-                                direction: TransferDirection::Download,
-                                name: entry.name.clone(),
-                                loaded: size,
-                                total: Some(size),
-                                bytes_per_second: 0.,
-                                phase: TransferPhase::Complete,
-                                file_index: Some(1),
-                                file_count: Some(1),
-                            },
-                            cx,
-                        );
-                        deliver(bytes, mtime, window, cx);
-                        this.settle_transfer(id, cx);
-                    }
-                    Err(error) => {
-                        this.transfer = None;
-                        Self::report_stopped(&error, &stop, messages, cx);
-                    }
+            cx.update(|cx| match result {
+                Ok(bytes) => {
+                    let size = bytes.len() as u64;
+                    run.show(shown(size, Some(size), 0., TransferPhase::Complete), cx);
+                    deliver(bytes, mtime, cx);
+                    run.end(true, cx);
                 }
-                cx.notify();
+                Err(error) => {
+                    run.end(false, cx);
+                    Self::report_stopped(&error, &stop, messages, cx);
+                }
             });
-        }));
+        })
+        .detach();
     }
 
     /// `download`: the file, saved where the user picks. The question comes before the first
     /// byte is asked for.
     fn download(&mut self, entry: SftpEntry, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy {
+        if self.is_busy(cx) {
             Self::warn_busy(cx);
             return;
         }
@@ -935,9 +934,7 @@ impl SftpPanel {
             let Some(target) = target.await.path().map(Path::to_path_buf) else {
                 return;
             };
-            let _ = this.update_in(cx, |this, window, cx| {
-                this.download_to(entry, file, target, window, cx)
-            });
+            let _ = this.update(cx, |this, cx| this.download_to(entry, file, target, cx));
         })
         .detach();
     }
@@ -950,52 +947,33 @@ impl SftpPanel {
         entry: SftpEntry,
         file: String,
         target: PathBuf,
-        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.busy {
+        if self.is_busy(cx) {
             Self::warn_busy(cx);
             return;
         }
-        let id = self.next_transfer_id;
-        self.next_transfer_id += 1;
-        let stop = TransferStop::new();
         let messages = StopMessages {
             cancelled: format!("Cancelled download of {}", entry.name),
             connection_lost: format!("Download of {} stopped: connection lost", entry.name),
         };
-        self.busy = true;
-        self.transfer = Some(Transfer {
-            id,
-            state: TransferProgressState::starting(
+        let run = self.start_transfer(
+            TransferProgressState::starting(
                 TransferDirection::Download,
                 entry.name.clone(),
                 entry.size,
             ),
-            stop: stop.clone(),
-            messages: messages.clone(),
-        });
-        cx.notify();
+            cx,
+        );
+        let stop = run.stop().clone();
         let SftpServices {
             backend, downloads, ..
         } = services(cx);
         let conn = self.options.conn_id.clone();
         let name = entry.name.clone();
-        self.work = Some(cx.spawn_in(window, async move |this, cx| {
-            let shown = |loaded: u64, total: Option<u64>, speed: f64, phase: TransferPhase| {
-                TransferProgressState {
-                    direction: TransferDirection::Download,
-                    name: name.clone(),
-                    loaded,
-                    total,
-                    bytes_per_second: speed,
-                    phase,
-                    file_index: Some(1),
-                    file_count: Some(1),
-                }
-            };
+        cx.spawn(async move |_, cx| {
+            let shown = single_file(TransferDirection::Download, name.clone());
             let loaded = Cell::new(0u64);
-            let (progress_cx, finalizing_cx) = (cx.clone(), cx.clone());
             let mut resume = DownloadResume::new(&file, &downloads, &stop);
             let mut sink =
                 PickedSink::new(PickedDownload::new(target), off_the_ui_thread(cx)).named(&name);
@@ -1014,16 +992,12 @@ impl SftpPanel {
                             progress.bytes_per_second,
                             TransferPhase::Transferring,
                         );
-                        let _ = this.update(&mut progress_cx.clone(), |this, cx| {
-                            this.show_transfer(id, state, cx)
-                        });
+                        cx.update(|cx| run.show(state, cx));
                     },
                     on_finalizing: &mut || {
                         let size = loaded.get();
                         let state = shown(size, Some(size), 0., TransferPhase::Finalizing);
-                        let _ = this.update(&mut finalizing_cx.clone(), |this, cx| {
-                            this.show_transfer(id, state, cx)
-                        });
+                        cx.update(|cx| run.show(state, cx));
                     },
                 },
             )
@@ -1032,23 +1006,19 @@ impl SftpPanel {
             // nothing where it was to be saved.
             drop(resume);
             drop(sink);
-            let _ = this.update(cx, |this, cx| {
-                this.busy = false;
-                match result {
-                    Ok(size) => {
-                        let state = shown(size, Some(size), 0., TransferPhase::Complete);
-                        this.show_transfer(id, state, cx);
-                        notify(Status::Success, format!("Downloaded {name}"), cx);
-                        this.settle_transfer(id, cx);
-                    }
-                    Err(error) => {
-                        this.transfer = None;
-                        Self::report_stopped(&error, &stop, messages, cx);
-                    }
+            cx.update(|cx| match result {
+                Ok(size) => {
+                    run.show(shown(size, Some(size), 0., TransferPhase::Complete), cx);
+                    notify(Status::Success, format!("Downloaded {name}"), cx);
+                    run.end(true, cx);
                 }
-                cx.notify();
+                Err(error) => {
+                    run.end(false, cx);
+                    Self::report_stopped(&error, &stop, messages, cx);
+                }
             });
-        }));
+        })
+        .detach();
     }
 
     /// `downloadFiles`: several files, or folders with everything in them, into one folder
@@ -1067,7 +1037,7 @@ impl SftpPanel {
             self.download(first, window, cx);
             return;
         }
-        if self.busy {
+        if self.is_busy(cx) {
             Self::warn_busy(cx);
             return;
         }
@@ -1111,21 +1081,16 @@ impl SftpPanel {
         let Some(first) = targets.first() else {
             return;
         };
-        if self.busy {
+        if self.is_busy(cx) {
             Self::warn_busy(cx);
             return;
         }
-        let id = self.next_transfer_id;
-        self.next_transfer_id += 1;
-        let stop = TransferStop::new();
         let messages = StopMessages {
             cancelled: "Download cancelled".into(),
             connection_lost: "Download stopped: connection lost".into(),
         };
-        self.busy = true;
-        self.transfer = Some(Transfer {
-            id,
-            state: TransferProgressState {
+        let run = self.start_transfer(
+            TransferProgressState {
                 file_index: Some(0),
                 file_count: Some(0),
                 ..TransferProgressState::starting(
@@ -1134,23 +1099,22 @@ impl SftpPanel {
                     None,
                 )
             },
-            stop: stop.clone(),
-            messages: messages.clone(),
-        });
-        cx.notify();
+            cx,
+        );
+        let stop = run.stop().clone();
         let SftpServices {
             backend, downloads, ..
         } = services(cx);
         let conn = self.options.conn_id.clone();
-        self.work = Some(cx.spawn_in(window, async move |this, cx| {
+        let (panel, window) = (cx.entity().downgrade(), window.to_async(cx));
+        cx.spawn(async move |_, cx| {
             let deps = PanelDownloads {
                 backend,
                 stop: stop.clone(),
-                panel: this.clone(),
+                panel,
+                window,
                 cx: cx.clone(),
             };
-            let progress_cx = cx.clone();
-            let progress_panel = this.clone();
             let result = download_from_remote(
                 &conn,
                 &targets,
@@ -1161,115 +1125,126 @@ impl SftpPanel {
                     places: muxus_ssh::sftp::transfer_queue::Places::shared(),
                     on_progress: &mut |state: &TransferProgressState| {
                         let state = state.clone();
-                        let _ = progress_panel.update(&mut progress_cx.clone(), |this, cx| {
-                            this.show_transfer(id, state, cx)
-                        });
+                        cx.update(|cx| run.show(state, cx));
                     },
                     deps: &deps,
                 },
             )
             .await;
             let place = folder_name(&folder);
-            let _ = this.update(cx, |this, cx| {
-                this.busy = false;
-                match result {
-                    // Declined, or cancelled: what was saved until then stays.
-                    Ok(None) => this.transfer = None,
-                    Ok(Some(result)) if result.cancelled => {
-                        this.transfer = None;
-                        notify(
-                            Status::Info,
-                            download_summary(&result, place.as_deref()),
-                            cx,
-                        );
-                    }
-                    Ok(Some(result)) => {
-                        let status = if result.skipped.is_empty() {
-                            Status::Success
-                        } else {
-                            Status::Warning
-                        };
-                        notify_with_details(
-                            status,
-                            download_summary(&result, place.as_deref()),
-                            (!result.skipped.is_empty()).then(|| result.skipped.join("\n")),
-                            cx,
-                        );
-                        this.settle_transfer(id, cx);
-                    }
-                    Err(error) => {
-                        this.transfer = None;
-                        Self::report_stopped(&error, &stop, messages, cx);
-                    }
+            cx.update(|cx| match result {
+                // Declined, or cancelled: what was saved until then stays.
+                Ok(None) => run.end(false, cx),
+                Ok(Some(result)) if result.cancelled => {
+                    run.end(false, cx);
+                    notify(
+                        Status::Info,
+                        download_summary(&result, place.as_deref()),
+                        cx,
+                    );
                 }
-                cx.notify();
+                Ok(Some(result)) => {
+                    let status = if result.skipped.is_empty() {
+                        Status::Success
+                    } else {
+                        Status::Warning
+                    };
+                    notify_with_details(
+                        status,
+                        download_summary(&result, place.as_deref()),
+                        (!result.skipped.is_empty()).then(|| result.skipped.join("\n")),
+                        cx,
+                    );
+                    run.end(true, cx);
+                }
+                Err(error) => {
+                    run.end(false, cx);
+                    Self::report_stopped(&error, &stop, messages, cx);
+                }
             });
-        }));
+        })
+        .detach();
     }
 
     /// `upload`: a drop or a pick of local files into the folder on screen.
     fn upload(&mut self, payload: DropPayload, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy || payload.is_empty() {
+        if self.is_busy(cx) || payload.is_empty() {
             return;
         }
-        let id = self.next_transfer_id;
-        self.next_transfer_id += 1;
-        let stop = TransferStop::new();
+        // Files brought into a folder of this computer are copied, not uploaded.
+        let local = self.is_local();
+        let direction = if local {
+            TransferDirection::Copy
+        } else {
+            TransferDirection::Upload
+        };
         let messages = StopMessages {
-            cancelled: "Upload cancelled".into(),
+            cancelled: if local {
+                "Copy cancelled".into()
+            } else {
+                "Upload cancelled".into()
+            },
             connection_lost: "Upload stopped: connection lost".into(),
         };
+        let first = payload
+            .files
+            .first()
+            .map(|file| file.relative_path.clone())
+            .or_else(|| payload.directories.first().cloned())
+            .unwrap_or_else(|| "Upload".into());
+        let run = self.start_transfer(
+            TransferProgressState {
+                file_index: None,
+                file_count: None,
+                ..TransferProgressState::starting(direction, first, None)
+            },
+            cx,
+        );
+        let stop = run.stop().clone();
         let cancel = stop.signal().clone();
-        self.busy = true;
-        self.transfer = Some(Transfer {
-            id,
-            state: TransferProgressState::starting(TransferDirection::Upload, "files", None),
-            stop: stop.clone(),
-            messages: messages.clone(),
-        });
-        cx.notify();
-        let SftpServices { backend, .. } = services(cx);
+        let SftpServices {
+            backend, listings, ..
+        } = services(cx);
         let conn = self.options.conn_id.clone();
         let directory = self.current_path();
+        let place = self.place();
+        let (panel, window) = (cx.entity().downgrade(), window.to_async(cx));
         let (progress_tx, progress_rx) = async_channel::unbounded::<UploadProgress>();
         let (ask_tx, ask_rx) =
             async_channel::unbounded::<(ConfirmRequest, async_channel::Sender<bool>)>();
-        // Progress and replace questions come from the backend's threads.
-        let progress_task = cx.spawn(async move |this, cx| {
-            while let Ok(progress) = progress_rx.recv().await {
-                let _ = this.update(cx, |this, cx| {
-                    this.show_transfer(id, TransferProgressState::from_upload(&progress), cx)
-                });
-            }
-        });
-        let ask_task = cx.spawn_in(window, async move |this, cx| {
-            while let Ok((request, reply)) = ask_rx.recv().await {
-                let answer = this.update_in(cx, |this, window, cx| {
-                    this.dialogs.confirm(
-                        ConfirmOptions {
-                            title: request.title,
-                            description: Some(request.description),
-                            confirm_label: request.confirm_label,
-                            destructive: request.destructive,
-                            ..ConfirmOptions::default()
-                        },
-                        window,
-                        cx,
-                    )
-                });
-                let confirmed = match answer {
-                    Ok(answer) => answer.await.confirmed,
-                    Err(_) => false,
-                };
-                let _ = reply.try_send(confirmed);
-            }
-        });
-        self.work = Some(cx.spawn(async move |this, cx| {
+        cx.spawn(async move |_, cx| {
+            // Progress and replace questions come from the backend's threads.
+            let progress_task = cx.spawn({
+                let run = run.clone();
+                async move |cx| {
+                    while let Ok(progress) = progress_rx.recv().await {
+                        let state = TransferProgressState {
+                            direction,
+                            ..TransferProgressState::from_upload(&progress)
+                        };
+                        cx.update(|cx| run.show(state, cx));
+                    }
+                }
+            });
+            let ask_task = cx.spawn(async move |cx| {
+                while let Ok((request, reply)) = ask_rx.recv().await {
+                    let question = ConfirmOptions {
+                        title: request.title,
+                        description: Some(request.description),
+                        confirm_label: request.confirm_label,
+                        destructive: request.destructive,
+                        ..ConfirmOptions::default()
+                    };
+                    let answer = ask_in_pane(&panel, &window, question, cx).await;
+                    let _ = reply.try_send(answer.confirmed);
+                }
+            });
             let result = backend
-                .sftp_upload_drop(
+                .sftp_upload_drop_to(
                     &conn,
                     &directory,
                     payload,
+                    place,
                     cancel,
                     move |progress| {
                         let _ = progress_tx.try_send(progress.clone());
@@ -1287,27 +1262,147 @@ impl SftpPanel {
                 )
                 .await;
             drop(ask_task);
-            let _ = progress_task.await;
-            let _ = this.update(cx, |this, cx| {
-                this.busy = false;
+            progress_task.await;
+            cx.update(|cx| match result {
+                Ok(result) => {
+                    let summary = upload_summary(result, None);
+                    let summary = if local {
+                        summary.replacen("Uploaded", "Copied", 1)
+                    } else {
+                        summary
+                    };
+                    notify(Status::Success, summary, cx);
+                    listings.update(cx, |listings, cx| listings.refresh(&conn, cx));
+                    run.end(true, cx);
+                }
+                Err(error) => {
+                    run.end(false, cx);
+                    Self::report_stopped(&error, &stop, messages, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// "Copy path": where the entries are, one to a line.
+    fn copy_paths(&mut self, entries: &[SftpEntry], cx: &mut Context<Self>) {
+        let paths: Vec<String> = entries
+            .iter()
+            .map(|entry| self.remote_path(entry))
+            .collect();
+        let text = copied_paths(
+            paths.iter().map(String::as_str),
+            self.is_local() && cfg!(windows),
+        );
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        let copied = if paths.len() > 1 {
+            format!("Copied {} paths.", paths.len())
+        } else {
+            "Copied the path.".into()
+        };
+        notify(Status::Success, copied, cx);
+    }
+
+    /// `receive`: what the other side sends over, into the folder on show or into the one
+    /// named. Between two servers the files pass through this computer.
+    pub fn receive(
+        &mut self,
+        from: CopySide,
+        targets: Vec<DownloadTarget>,
+        directory: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(first) = targets.first() else {
+            return;
+        };
+        if self.is_busy(cx) {
+            Self::warn_busy(cx);
+            return;
+        }
+        let to = self.side();
+        let directory = directory.unwrap_or_else(|| self.current_path());
+        if let Some(refusal) = copy_refusal(&from, &targets, &to, &directory) {
+            notify(Status::Warning, refusal, cx);
+            return;
+        }
+        let messages = StopMessages {
+            cancelled: "Copy cancelled".into(),
+            connection_lost: "Copy stopped: connection lost".into(),
+        };
+        let run = self.start_transfer_with(
+            TransferProgressState {
+                file_index: None,
+                file_count: None,
+                ..TransferProgressState::starting(
+                    TransferDirection::Copy,
+                    first.entry.name.clone(),
+                    None,
+                )
+            },
+            Some(&from.conn_id),
+            cx,
+        );
+        let stop = run.stop().clone();
+        let SftpServices {
+            backend, listings, ..
+        } = services(cx);
+        let (panel, window) = (cx.entity().downgrade(), window.to_async(cx));
+        cx.spawn(async move |_, cx| {
+            let deps = PanelCopies {
+                backend,
+                stop: stop.clone(),
+                panel,
+                window,
+                cx: cx.clone(),
+            };
+            let result = copy_between(
+                &from,
+                &targets,
+                &to,
+                &directory,
+                CopyOptions {
+                    stop: &stop,
+                    places: muxus_ssh::sftp::transfer_queue::Places::shared(),
+                    on_progress: &mut |state: &TransferProgressState| {
+                        let state = state.clone();
+                        cx.update(|cx| run.show(state, cx));
+                    },
+                    deps: &deps,
+                },
+            )
+            .await;
+            cx.update(|cx| {
+                listings.update(cx, |listings, cx| listings.refresh(&to.conn_id, cx));
                 match result {
                     Ok(result) => {
-                        notify(Status::Success, upload_summary(result, None), cx);
-                        this.refresh(cx);
-                        this.settle_transfer(id, cx);
+                        let status = if result.cancelled {
+                            Status::Info
+                        } else if result.skipped.is_empty() {
+                            Status::Success
+                        } else {
+                            Status::Warning
+                        };
+                        notify_with_details(
+                            status,
+                            copy_summary(&result, &to.label),
+                            (!result.skipped.is_empty()).then(|| result.skipped.join("\n")),
+                            cx,
+                        );
+                        run.end(!result.cancelled, cx);
                     }
                     Err(error) => {
-                        this.transfer = None;
+                        run.end(false, cx);
                         Self::report_stopped(&error, &stop, messages, cx);
                     }
                 }
-                cx.notify();
             });
-        }));
+        })
+        .detach();
     }
 
     fn upload_paths(&mut self, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy {
+        if self.is_busy(cx) {
             Self::warn_busy(cx);
             return;
         }
@@ -1352,7 +1447,7 @@ impl SftpPanel {
         operation: impl std::future::Future<Output = Result<(), ApiError>> + 'static,
         cx: &mut Context<Self>,
     ) {
-        if self.busy {
+        if self.is_busy(cx) {
             Self::warn_busy(cx);
             return;
         }
@@ -1381,7 +1476,7 @@ impl SftpPanel {
     }
 
     fn mkdir(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy {
+        if self.is_busy(cx) {
             Self::warn_busy(cx);
             return;
         }
@@ -1418,7 +1513,7 @@ impl SftpPanel {
     }
 
     fn rename(&mut self, entry: SftpEntry, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy {
+        if self.is_busy(cx) {
             Self::warn_busy(cx);
             return;
         }
@@ -1463,7 +1558,7 @@ impl SftpPanel {
         let Some(entry) = targets.first().cloned() else {
             return;
         };
-        if self.busy {
+        if self.is_busy(cx) {
             Self::warn_busy(cx);
             return;
         }
@@ -1474,10 +1569,15 @@ impl SftpPanel {
         let folders = targets
             .iter()
             .any(|target| target.kind == SftpEntryType::Dir);
+        let from = if self.is_local() {
+            "this computer, not moved to its trash"
+        } else {
+            "the remote host"
+        };
         let description = if targets.len() > 1 {
             let refs: Vec<&SftpEntry> = targets.iter().collect();
             format!(
-                "{} are removed from the remote host{}. This cannot be undone.",
+                "{} are removed from {from}{}. This cannot be undone.",
                 sftp_entry_count(&refs),
                 if folders {
                     ", with everything inside the folders"
@@ -1486,9 +1586,11 @@ impl SftpPanel {
                 }
             )
         } else if entry.kind == SftpEntryType::Dir {
-            "The folder and everything inside it is removed from the remote host. This cannot be undone.".into()
+            format!(
+                "The folder and everything inside it is removed from {from}. This cannot be undone."
+            )
         } else {
-            "The file is removed from the remote host. This cannot be undone.".into()
+            format!("The file is removed from {from}. This cannot be undone.")
         };
         let answer = self.dialogs.confirm(
             ConfirmOptions {
@@ -1512,7 +1614,7 @@ impl SftpPanel {
                 return;
             }
             let _ = this.update(cx, |this, cx| {
-                if !this.busy {
+                if !this.is_busy(cx) {
                     this.selection = SftpSelection::default();
                 }
                 this.run(
@@ -1559,7 +1661,6 @@ impl SftpPanel {
         &mut self,
         entry: SftpEntry,
         target: muxus_core::api::LocalOpenTarget,
-        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let file = self.remote_path(&entry);
@@ -1570,7 +1671,7 @@ impl SftpPanel {
         self.fetch_file(
             entry,
             file,
-            move |bytes, mtime, _, cx| {
+            move |bytes, mtime, cx| {
                 super::local_open::open_downloaded_file(
                     super::local_open::DownloadedFile {
                         conn_id: conn,
@@ -1584,7 +1685,6 @@ impl SftpPanel {
                     cx,
                 )
             },
-            window,
             cx,
         );
     }
@@ -1593,12 +1693,9 @@ impl SftpPanel {
     fn open_with(&mut self, entry: SftpEntry, window: &mut Window, cx: &mut Context<Self>) {
         use super::local_open::OpenWithChooser;
         match super::local_open::open_with_chooser() {
-            Some(OpenWithChooser::System) => self.open_locally(
-                entry,
-                muxus_core::api::LocalOpenTarget::SystemChooser,
-                window,
-                cx,
-            ),
+            Some(OpenWithChooser::System) => {
+                self.open_locally(entry, muxus_core::api::LocalOpenTarget::SystemChooser, cx)
+            }
             Some(OpenWithChooser::ApplicationList) => {
                 // The path is taken now: a followed terminal can change folders
                 // while a program is being picked.
@@ -1606,11 +1703,11 @@ impl SftpPanel {
                     super::open_with::OpenWithDialog::new(entry.name.clone(), window, cx)
                 });
                 let subscription =
-                    cx.subscribe_in(&dialog, window, move |this, _, event, window, cx| {
+                    cx.subscribe_in(&dialog, window, move |this, _, event, _, cx| {
                         let event = event.clone();
                         this.open_with = None;
                         if let super::open_with::OpenWithEvent::Open(target) = event {
-                            this.open_locally(entry.clone(), target, window, cx);
+                            this.open_locally(entry.clone(), target, cx);
                         }
                         cx.notify();
                     });
@@ -1634,7 +1731,7 @@ impl SftpPanel {
                     else {
                         return;
                     };
-                    let _ = this.update_in(cx, |this, window, cx| {
+                    let _ = this.update(cx, |this, cx| {
                         if let Err(message) = super::local_open::check_picked_program(&program) {
                             super::services::notify(Status::Error, message, cx);
                             return;
@@ -1644,7 +1741,6 @@ impl SftpPanel {
                         this.open_locally(
                             entry,
                             muxus_core::api::LocalOpenTarget::Application { id },
-                            window,
                             cx,
                         );
                     });
@@ -1733,7 +1829,7 @@ impl SftpPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.busy {
+        if self.is_busy(cx) {
             Self::warn_busy(cx);
             return;
         }
@@ -1901,7 +1997,7 @@ impl SftpPanel {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let p = theme.palette;
-        let busy = self.busy;
+        let busy = self.is_busy(cx);
         let single = self.single_entry();
         let selected = self.selected_entries();
         let downloads: Vec<SftpEntry> = selected
@@ -2364,12 +2460,11 @@ impl SftpPanel {
                 items.push(
                     MenuItem::new("sftp-menu-default", "Open with default program")
                         .icon("LaunchOutlined")
-                        .on_click(cx.listener(move |this, _, window, cx| {
+                        .on_click(cx.listener(move |this, _, _, cx| {
                             close(this, cx);
                             this.open_locally(
                                 e.clone(),
                                 muxus_core::api::LocalOpenTarget::Default,
-                                window,
                                 cx,
                             );
                         }))
@@ -2421,7 +2516,7 @@ impl SftpPanel {
         if targets.len() < 2 {
             let e = entry.clone();
             items.push(
-                MenuItem::new("sftp-menu-rename", "Rename")
+                MenuItem::new("sftp-menu-rename", "Rename…")
                     .icon("DriveFileRenameOutline")
                     .on_click(cx.listener(move |this, _, window, cx| {
                         close(this, cx);
@@ -2431,10 +2526,11 @@ impl SftpPanel {
             );
         }
         let delete = if targets.len() > 1 {
-            format!("Delete {} items", targets.len())
+            format!("Delete {} items…", targets.len())
         } else {
-            "Delete".into()
+            "Delete…".into()
         };
+        let copied = targets.clone();
         items.push(
             MenuItem::new("sftp-menu-delete", delete)
                 .icon("DeleteOutlined")
@@ -2442,6 +2538,16 @@ impl SftpPanel {
                 .on_click(cx.listener(move |this, _, window, cx| {
                     close(this, cx);
                     this.remove(targets.clone(), window, cx);
+                }))
+                .into_any_element(),
+        );
+        items.push(menu::menu_divider(&theme).into_any_element());
+        items.push(
+            MenuItem::new("sftp-menu-copy-path", "Copy path")
+                .icon("ContentCopyOutlined")
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    close(this, cx);
+                    this.copy_paths(&copied, cx);
                 }))
                 .into_any_element(),
         );
@@ -2608,8 +2714,111 @@ impl SftpPanel {
 struct PanelDownloads {
     backend: muxus_session::Backend,
     stop: TransferStop,
-    panel: muxus_ui::gpui_kit::WeakEntity<SftpPanel>,
-    cx: muxus_ui::gpui_kit::AsyncWindowContext,
+    panel: WeakEntity<SftpPanel>,
+    window: AsyncWindowContext,
+    cx: AsyncApp,
+}
+
+/// The progress of a transfer of the one file `name`, from its bytes, speed and phase.
+fn single_file(
+    direction: TransferDirection,
+    name: String,
+) -> impl Fn(u64, Option<u64>, f64, TransferPhase) -> TransferProgressState {
+    move |loaded, total, bytes_per_second, phase| TransferProgressState {
+        direction,
+        name: name.clone(),
+        loaded,
+        total,
+        bytes_per_second,
+        phase,
+        file_index: Some(1),
+        file_count: Some(1),
+    }
+}
+
+/// Asks in the pane while it is there. A transfer goes on without it, and then the window
+/// asks.
+async fn ask_in_pane(
+    panel: &WeakEntity<SftpPanel>,
+    window: &AsyncWindowContext,
+    question: ConfirmOptions,
+    cx: &AsyncApp,
+) -> ConfirmAnswer {
+    let asked = panel.update_in(&mut window.clone(), |this, window, cx| {
+        this.dialogs.confirm(question.clone(), window, cx)
+    });
+    match asked {
+        Ok(answer) => answer.await,
+        Err(_) => {
+            let answer = cx.update(|cx| super::local_open::ask(question, cx));
+            answer.await
+        }
+    }
+}
+
+/// What a copy between two sides needs from the app.
+struct PanelCopies {
+    backend: muxus_session::Backend,
+    stop: TransferStop,
+    panel: WeakEntity<SftpPanel>,
+    window: AsyncWindowContext,
+    cx: AsyncApp,
+}
+
+impl CopyDeps for PanelCopies {
+    async fn list(&self, conn_id: &str, path: &str) -> Result<SftpListResponse, ApiError> {
+        self.backend.sftp_list(conn_id, path).await
+    }
+
+    async fn mkdir(&self, conn_id: &str, path: &str) -> Result<(), ApiError> {
+        self.backend.sftp_mkdir(conn_id, path, true).await?;
+        Ok(())
+    }
+
+    async fn copy(
+        &self,
+        conn_id: &str,
+        request: SftpCopyRequest,
+        on_progress: &mut dyn FnMut(ByteProgress),
+    ) -> Result<(), ApiError> {
+        enum Step {
+            Progress(ByteProgress),
+            Done(Result<(), ApiError>),
+        }
+        // The backend reports from its own threads.
+        let (sent, arrived) = async_channel::unbounded::<ByteProgress>();
+        let copy = self.backend.sftp_copy(
+            conn_id,
+            request,
+            self.stop.signal().clone(),
+            move |progress| {
+                let _ = sent.try_send(progress);
+            },
+        );
+        let mut copy = std::pin::pin!(copy);
+        loop {
+            let done = async { Step::Done((&mut copy).await.map(|_| ())) };
+            let progress = async {
+                match arrived.recv().await {
+                    Ok(progress) => Step::Progress(progress),
+                    Err(_) => std::future::pending().await,
+                }
+            };
+            match done.or(progress).await {
+                Step::Progress(progress) => on_progress(progress),
+                Step::Done(result) => {
+                    while let Ok(progress) = arrived.try_recv() {
+                        on_progress(progress);
+                    }
+                    return result;
+                }
+            }
+        }
+    }
+
+    async fn confirm(&self, question: ConfirmOptions) -> ConfirmAnswer {
+        ask_in_pane(&self.panel, &self.window, question, &self.cx).await
+    }
 }
 
 impl DownloadDeps for PanelDownloads {
@@ -2642,24 +2851,15 @@ impl DownloadDeps for PanelDownloads {
     }
 
     async fn confirm(&self, question: DownloadQuestion) -> bool {
-        let asked = self
-            .panel
-            .update_in(&mut self.cx.clone(), |this, window, cx| {
-                this.dialogs.confirm(
-                    ConfirmOptions {
-                        title: question.title,
-                        description: Some(question.description),
-                        confirm_label: question.confirm_label,
-                        ..ConfirmOptions::default()
-                    },
-                    window,
-                    cx,
-                )
-            });
-        match asked {
-            Ok(answer) => answer.await.confirmed,
-            Err(_) => false,
-        }
+        let question = ConfirmOptions {
+            title: question.title,
+            description: Some(question.description),
+            confirm_label: question.confirm_label,
+            ..ConfirmOptions::default()
+        };
+        ask_in_pane(&self.panel, &self.window, question, &self.cx)
+            .await
+            .confirmed
     }
 
     async fn create_folder(&self, parent: &Path, name: &str) -> std::io::Result<PathBuf> {
@@ -2688,9 +2888,7 @@ impl DownloadDeps for PanelDownloads {
 }
 
 /// Where a download writes its file: off the UI thread.
-fn off_the_ui_thread(
-    cx: &muxus_ui::gpui_kit::AsyncWindowContext,
-) -> impl Fn(SinkWork) -> Task<SinkOutcome> + use<> {
+fn off_the_ui_thread(cx: &AsyncApp) -> impl Fn(SinkWork) -> Task<SinkOutcome> + use<> {
     let executor = cx.background_executor().clone();
     move |work| executor.spawn(async move { work() })
 }
@@ -2849,7 +3047,11 @@ impl Render for SftpPanel {
         let narrow = inline_size < NARROW_PANEL_WIDTH;
         let compact = inline_size < COMPACT_PANEL_WIDTH;
         let conn = self.options.conn_id.clone();
-        let terminal_upload = services(cx).uploads.read(cx).get(&conn).cloned();
+        let terminal_upload = services(cx)
+            .transfers
+            .read(cx)
+            .get(&terminal_slot(&conn))
+            .cloned();
 
         let mut root = div()
             .id("sftp-panel")
@@ -2884,27 +3086,23 @@ impl Render for SftpPanel {
             .child(self.render_header(&theme, cx))
             .child(self.render_toolbar(cx))
             .child(self.render_actions(&theme, narrow, compact, cx));
-        if let Some(transfer) = &self.transfer {
-            root = root.child(
-                div().mx(px(6.)).mb(px(6.)).child(
-                    TransferProgress::new("sftp-transfer", transfer.state.clone())
-                        .on_cancel(cx.listener(|this, _, _, cx| this.cancel_transfer(cx))),
-                ),
-            );
-        }
-        if let Some(upload) = terminal_upload {
-            let conn = conn.clone();
-            let mut bar = TransferProgress::new("sftp-terminal-upload", upload.transfer.clone())
-                .on_cancel(move |_, _, cx| {
-                    let conn = conn.clone();
-                    services(cx).uploads.update(cx, |uploads, cx| {
-                        uploads.cancel(&conn);
-                        cx.notify();
-                    });
-                });
-            if let Some(host) = &upload.host {
+        let transfer = services(cx)
+            .transfers
+            .read(cx)
+            .get(&self.transfer_slot())
+            .cloned();
+        if let Some(transfer) = &transfer {
+            let mut bar = TransferProgress::new("sftp-transfer", transfer.state.clone())
+                .on_cancel(cx.listener(|this, _, _, cx| this.cancel_transfer(cx)));
+            if let Some(host) = &transfer.host {
                 bar = bar.host(host.clone());
             }
+            root = root.child(div().mx(px(6.)).mb(px(6.)).child(bar));
+        }
+        if let Some(upload) = terminal_upload {
+            let (slot, id) = (upload.slot.clone(), upload.id);
+            let bar = TransferProgress::new("sftp-terminal-upload", upload.state.clone())
+                .on_cancel(move |_, _, cx| cancel_file_transfer(&slot, id, cx));
             root = root.child(div().mx(px(6.)).mb(px(6.)).child(bar));
         }
         let probe = self.body_bounds.clone();
@@ -2929,7 +3127,7 @@ impl Render for SftpPanel {
                     .absolute()
                     .size_full(),
             );
-        if (self.listing.fetching || self.busy) && self.transfer.is_none() {
+        if (self.listing.fetching || self.busy) && transfer.is_none() {
             body = body.child(
                 div()
                     .absolute()

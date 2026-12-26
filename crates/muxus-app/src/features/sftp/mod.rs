@@ -4,12 +4,14 @@
 //! modules they use. Every file operation goes through
 //! `muxus_session::Backend`.
 
+pub mod background_transfers;
 pub mod copy;
 pub mod dialogs;
 pub mod docked;
 pub mod download;
 pub mod download_file;
 pub mod editor;
+pub mod file_targets;
 pub mod file_transfers;
 pub mod format;
 pub mod icons;
