@@ -94,6 +94,7 @@ fn file(name: &str) -> SftpEntry {
         owner: None,
         group: None,
         download_ticket: None,
+        target: None,
     }
 }
 

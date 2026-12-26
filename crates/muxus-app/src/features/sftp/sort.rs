@@ -102,6 +102,7 @@ mod tests {
             owner: None,
             group: None,
             download_ticket: None,
+            target: None,
         }
     }
 
