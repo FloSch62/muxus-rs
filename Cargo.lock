@@ -6737,6 +6737,7 @@ dependencies = [
  "chrono",
  "dns-lookup",
  "fancy-regex",
+ "flate2",
  "futures-lite",
  "futures-util",
  "http-body-util",
