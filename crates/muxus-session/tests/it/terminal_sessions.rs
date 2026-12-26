@@ -567,6 +567,61 @@ async fn session_logging_records_the_session_into_history() {
     sandbox.stop().await;
 }
 
+/// `cancelled-dial` and "tells the login when the window closes the terminal": a terminal
+/// closed while it connects gives the attempt up, and a host that hangs is hung up on at once
+/// instead of when the handshake times out.
+#[tokio::test]
+async fn closing_a_connecting_terminal_hangs_up_on_a_host_that_does_not_answer() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let sandbox = start().await;
+    let handle = sandbox.backend.open_session(connect(json!({
+        "kind": "ssh",
+        "target": format!("root@127.0.0.1:{port}"),
+        "useConfig": false,
+    })));
+    let (mut socket, _) = tokio::time::timeout(Duration::from_secs(10), listener.accept())
+        .await
+        .expect("the host is dialed")
+        .unwrap();
+    handle.close();
+    let hung_up = tokio::time::timeout(Duration::from_secs(3), async {
+        let mut buffer = [0u8; 256];
+        // The client's own greeting may still be on its way.
+        while !matches!(socket.read(&mut buffer).await, Ok(0) | Err(_)) {}
+    })
+    .await;
+    assert!(
+        hung_up.is_ok(),
+        "the attempt went on after the terminal closed"
+    );
+
+    // The next attempt dials anew and waits for nothing that was given up.
+    let again = sandbox.backend.open_session(connect(json!({
+        "kind": "ssh",
+        "target": format!("root@127.0.0.1:{port}"),
+        "useConfig": false,
+    })));
+    tokio::time::timeout(Duration::from_secs(10), listener.accept())
+        .await
+        .expect("the host is dialed again")
+        .unwrap();
+    let mut statuses = Vec::new();
+    while let Some(event) = again.try_next_event() {
+        if let Some(TerminalServerMessage::Status { message, .. }) = message(&event) {
+            statuses.push(message.clone());
+        }
+    }
+    assert!(
+        statuses
+            .iter()
+            .all(|status| !status.starts_with("Waiting for the SSH connection")),
+        "{statuses:?}"
+    );
+    again.close();
+    sandbox.stop().await;
+}
+
 /// A tab redialed after a drop sends the logging its session had: the new session goes on
 /// paused, recording input and writing the same file, whatever the stored policy says.
 #[tokio::test]

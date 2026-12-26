@@ -114,8 +114,21 @@ pub(crate) fn start(backend: &Backend, first: TerminalClientMessage) -> SessionH
     facade.send_message(TerminalServerMessage::Session {
         terminal_id: terminal_id.clone(),
     });
+    // Whoever asked for the connection gives it up by closing the terminal (`abandoned` in
+    // handleSession).
+    let abandoned = Arc::new(tokio::sync::Notify::new());
+    {
+        let abandoned = abandoned.clone();
+        facade.on_close(move || abandoned.notify_one());
+    }
     shared.runtime.spawn(async move {
-        if let Err(message) = session.handle(first).await {
+        let outcome = tokio::select! {
+            outcome = session.handle(first) => outcome,
+            // The attempt ends with the terminal: a host that hangs is hung up on at once, and
+            // whatever the attempt held so far is let go with it.
+            () = abandoned.notified() => return,
+        };
+        if let Err(message) = outcome {
             tracing::warn!(error = %message, "terminal session failed");
             session.facade.send_message(TerminalServerMessage::Exit {
                 code: Some(1),
