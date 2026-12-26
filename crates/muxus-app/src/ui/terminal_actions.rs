@@ -23,8 +23,8 @@ use muxus_ui::gpui_kit::{
 };
 use muxus_ui::text::TextStyleExt;
 use muxus_ui::theme::{ActiveTheme, Status};
-use muxus_ui::widgets::MenuItem;
 use muxus_ui::widgets::menu::{self, menu_divider};
+use muxus_ui::widgets::{MenuItem, Submenu};
 
 use crate::ui::paste_dialog::{PasteDialog, PasteDialogEvent};
 use crate::ui::terminal::{line_session_facts, tab_environment};
@@ -238,6 +238,18 @@ impl AppShell {
         })
     }
 
+    /// The menus' **Send special key** row for a tab, with the list it opens beside it
+    /// (`SpecialKeyMenuItem`). `None` for a tab that takes no keys.
+    pub fn special_key_menu(&mut self, tab_id: &str, cx: &mut Context<Self>) -> Option<Submenu> {
+        let (enabled, rows) = self.special_key_rows(tab_id, cx)?;
+        Some(
+            Submenu::new("send-special-key", "Send special key")
+                .icon("KeyboardOutlined")
+                .disabled(!enabled)
+                .children(rows),
+        )
+    }
+
     /// The rows of the menus' **Send special key** list for a tab (`SpecialKeyMenuItem`): one
     /// per key, named by what it sends and what that does, then Send BREAK where the line
     /// carries one. `None` for a tab that takes no keys; the flag says whether the list is
@@ -326,7 +338,7 @@ impl AppShell {
         // The menu names the keys as they are bound now, like every other menu.
         let overrides = KeybindingOverrides::default();
         let chord = |id: &str| chord_label(id, &overrides);
-        let special_keys = self.special_key_rows(tab_id, cx);
+        let special_keys = self.special_key_menu(tab_id, cx);
         let mut paper = menu::paper(&theme)
             .child(
                 MenuItem::new("terminal-copy", "Copy")
@@ -356,10 +368,8 @@ impl AppShell {
                         }
                     })),
             );
-        // **Send special key**: the keys are listed in the menu itself until it has lists
-        // that open beside a row, which this one is in the client.
-        if let Some((_, rows)) = special_keys {
-            paper = paper.child(menu_divider(&theme)).children(rows);
+        if let Some(special_keys) = special_keys {
+            paper = paper.child(special_keys);
         }
         paper
             .child(menu_divider(&theme))
@@ -464,7 +474,7 @@ impl AppShell {
             .as_ref()
             .is_some_and(|tab| is_line_session(line_session_facts(tab).0));
         let can_send_text_file = self.can_send_text_file(&active);
-        let special_keys = self.special_key_rows(&active, cx);
+        let special_keys = self.special_key_menu(&active, cx);
         let mut paper = menu::paper(&theme)
             .child(
                 MenuItem::new("find", "Find")
@@ -540,9 +550,8 @@ impl AppShell {
         if special_keys.is_some() || line_session {
             paper = paper.child(menu_divider(&theme));
         }
-        // **Send special key**, listed in the menu itself (see the terminal's own menu).
-        if let Some((_, rows)) = special_keys {
-            paper = paper.children(rows);
+        if let Some(special_keys) = special_keys {
+            paper = paper.child(special_keys);
         }
         if line_session {
             paper = paper.child(
