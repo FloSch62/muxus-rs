@@ -862,11 +862,19 @@ fn follow_the_name_of_their_session_and_the_program_in_their_pane() {
     open_session(&mut state, &host, &session);
     // Nothing new: nothing changes.
     let before = state.tabs.clone();
-    assert!(!follow_tmux_reading(&mut state, &host, &[session.clone()]));
+    assert!(!follow_tmux_reading(
+        &mut state,
+        &host,
+        std::slice::from_ref(&session)
+    ));
     assert_eq!(state.tabs, before);
     let mut later = session.clone();
     later.windows[1].terminals[1] = pane("%2", "make");
-    assert!(follow_tmux_reading(&mut state, &host, &[later.clone()]));
+    assert!(follow_tmux_reading(
+        &mut state,
+        &host,
+        std::slice::from_ref(&later)
+    ));
     assert_eq!(
         titles(&state),
         [
