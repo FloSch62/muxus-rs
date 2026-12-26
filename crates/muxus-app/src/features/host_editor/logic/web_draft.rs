@@ -4,6 +4,7 @@ use muxus_core::api::{OpenSshMetadataPatch, SavedHostProfile, SavedHostProfileIn
 use muxus_core::js::js_trim;
 use muxus_core::protocol::{SavedHostSessionProfile, SshGateway, WebProfile};
 
+use super::desktop_draft::saved_gateway_fallbacks;
 use super::native_draft::{group_patch, optional_patch};
 
 /// Form state for a saved web page.
@@ -13,8 +14,15 @@ pub struct WebHostDraft {
     pub url: String,
     pub group: String,
     pub color: Option<String>,
+    pub icon: Option<String>,
     /// SSH host whose SOCKS5 proxy carries the page; `None` connects directly.
     pub ssh_gateway: Option<SshGateway>,
+    /// Gateways tried in order when the one before cannot be reached.
+    pub ssh_gateway_fallbacks: Vec<SshGateway>,
+    /// Try the address from this computer before any gateway.
+    pub direct_first: bool,
+    /// Opening the page starts a browser instead of a tab.
+    pub open_in_browser: bool,
 }
 
 /// `blankWebDraft(prefillTarget, group, sshGateway)`.
@@ -33,7 +41,11 @@ pub fn blank_web_draft(
         },
         group: group.to_owned(),
         color: None,
+        icon: None,
         ssh_gateway,
+        ssh_gateway_fallbacks: Vec::new(),
+        direct_first: false,
+        open_in_browser: false,
     }
 }
 
@@ -51,7 +63,11 @@ pub fn web_draft_from_profile(saved: &SavedHostProfile, duplicate: bool) -> Opti
         url: profile.url.clone(),
         group: saved.metadata.group.clone().unwrap_or_default(),
         color: saved.metadata.color.clone(),
+        icon: saved.metadata.icon.clone(),
         ssh_gateway: profile.ssh_gateway.clone(),
+        ssh_gateway_fallbacks: profile.ssh_gateway_fallbacks.clone().unwrap_or_default(),
+        direct_first: profile.direct_first == Some(true),
+        open_in_browser: profile.open_in_browser == Some(true),
     })
 }
 
@@ -97,6 +113,8 @@ pub fn web_draft_to_input(
     draft: &WebHostDraft,
     existing_id: Option<&str>,
 ) -> SavedHostProfileInput {
+    let fallbacks =
+        saved_gateway_fallbacks(draft.ssh_gateway.as_ref(), &draft.ssh_gateway_fallbacks);
     SavedHostProfileInput {
         id: existing_id.map(str::to_owned),
         name: js_trim(&draft.name).to_owned(),
@@ -104,9 +122,10 @@ pub fn web_draft_to_input(
             profile_id: None,
             url: normalize_web_url(&draft.url),
             ssh_gateway: draft.ssh_gateway.clone(),
-            direct_first: None,
-            open_in_browser: None,
-            ssh_gateway_fallbacks: None,
+            // Without a gateway every connection is direct; the choice means nothing.
+            direct_first: (draft.ssh_gateway.is_some() && draft.direct_first).then_some(true),
+            open_in_browser: draft.open_in_browser.then_some(true),
+            ssh_gateway_fallbacks: fallbacks,
         }),
     }
 }
@@ -116,6 +135,7 @@ pub fn web_draft_metadata_patch(draft: &WebHostDraft) -> OpenSshMetadataPatch {
     OpenSshMetadataPatch {
         group: group_patch(&draft.group),
         color: optional_patch(&draft.color),
+        icon: optional_patch(&draft.icon),
         ..OpenSshMetadataPatch::default()
     }
 }
@@ -233,6 +253,100 @@ mod tests {
         assert_eq!(draft.name, "Grafana copy");
         assert_eq!(draft.group, "Monitoring");
         assert_eq!(web_draft_to_input(&draft, Some("w1")).profile, profile);
+    }
+
+    fn page(profile: SavedHostSessionProfile) -> SavedHostProfile {
+        SavedHostProfile {
+            id: "w1".into(),
+            kind: SavedHostKind::Web,
+            name: "Grafana".into(),
+            profile,
+            metadata: OpenSshProfileMetadata::default(),
+            created_at: String::new(),
+            updated_at: String::new(),
+        }
+    }
+
+    fn gateway(target: &str) -> SshGateway {
+        SshGateway {
+            target: target.into(),
+            profile_id: None,
+        }
+    }
+
+    #[test]
+    fn saves_fallback_gateways_and_the_direct_first_choice() {
+        let draft = WebHostDraft {
+            name: "Grafana".into(),
+            url: "https://grafana.internal".into(),
+            ssh_gateway: Some(gateway("bastion-a")),
+            // A row left empty in the form is not a gateway.
+            ssh_gateway_fallbacks: vec![gateway("bastion-b"), gateway("")],
+            direct_first: true,
+            ..blank_web_draft("", "", None)
+        };
+        let profile = web_draft_to_input(&draft, None).profile;
+        assert_eq!(
+            serde_json::to_value(&profile).unwrap(),
+            serde_json::json!({
+                "kind": "web",
+                "url": "https://grafana.internal",
+                "sshGateway": { "target": "bastion-a" },
+                "sshGatewayFallbacks": [{ "target": "bastion-b" }],
+                "directFirst": true,
+            })
+        );
+        let draft = web_draft_from_profile(&page(profile), false).unwrap();
+        assert_eq!(draft.ssh_gateway_fallbacks, vec![gateway("bastion-b")]);
+        assert!(draft.direct_first);
+    }
+
+    #[test]
+    fn saves_the_choice_to_open_in_the_browser_and_leaves_it_out_when_it_is_off() {
+        let draft = WebHostDraft {
+            name: "Grafana".into(),
+            url: "https://grafana.internal".into(),
+            open_in_browser: true,
+            ..blank_web_draft("", "", None)
+        };
+        let profile = web_draft_to_input(&draft, None).profile;
+        assert_eq!(
+            serde_json::to_value(&profile).unwrap(),
+            serde_json::json!({ "kind": "web", "url": "https://grafana.internal", "openInBrowser": true })
+        );
+        assert!(
+            web_draft_from_profile(&page(profile), false)
+                .unwrap()
+                .open_in_browser
+        );
+        assert!(!blank_web_draft("", "", None).open_in_browser);
+        let off = WebHostDraft {
+            open_in_browser: false,
+            ..draft
+        };
+        assert_eq!(
+            serde_json::to_value(web_draft_to_input(&off, None).profile).unwrap(),
+            serde_json::json!({ "kind": "web", "url": "https://grafana.internal" })
+        );
+    }
+
+    #[test]
+    fn drops_fallbacks_and_direct_first_when_there_is_no_gateway_to_fall_back_to() {
+        let profile = web_draft_to_input(
+            &WebHostDraft {
+                name: "Grafana".into(),
+                url: "https://grafana.internal".into(),
+                ssh_gateway_fallbacks: vec![gateway("bastion-b")],
+                direct_first: true,
+                ..blank_web_draft("", "", None)
+            },
+            None,
+        )
+        .profile;
+        assert_eq!(
+            serde_json::to_value(&profile).unwrap(),
+            serde_json::json!({ "kind": "web", "url": "https://grafana.internal" })
+        );
     }
 
     #[test]

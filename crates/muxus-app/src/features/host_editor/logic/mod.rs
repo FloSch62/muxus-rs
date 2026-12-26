@@ -4,6 +4,7 @@ pub mod advanced_options;
 pub mod bulk_edit;
 pub mod desktop_draft;
 pub mod draft;
+pub mod draft_changes;
 pub mod folder;
 pub mod forwards;
 pub mod help;
