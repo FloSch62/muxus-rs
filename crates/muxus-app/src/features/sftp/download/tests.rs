@@ -6,20 +6,21 @@ use std::collections::VecDeque;
 
 use futures_lite::future::block_on;
 
+use super::super::download_file::{Partials, PickedDownload, PickedSink, SinkOutcome, SinkWork};
 use super::*;
 
 // --- saving downloads into a folder -----------------------------------------------------------
 
 #[test]
-fn writes_the_file_under_its_own_name() {
+fn creates_the_file_empty_under_its_own_name() {
     let folder = tempfile::tempdir().unwrap();
     assert_eq!(
-        save_into_folder(folder.path(), "report.txt", b"payload").unwrap(),
-        "report.txt"
+        new_file_in(folder.path(), "report.txt").unwrap(),
+        folder.path().join("report.txt")
     );
     assert_eq!(
         std::fs::read(folder.path().join("report.txt")).unwrap(),
-        b"payload"
+        b""
     );
 }
 
@@ -29,16 +30,12 @@ fn numbers_a_name_that_is_taken_instead_of_replacing_what_is_there() {
     std::fs::write(folder.path().join("report.txt"), "old").unwrap();
     std::fs::create_dir(folder.path().join("report (1).txt")).unwrap();
     assert_eq!(
-        save_into_folder(folder.path(), "report.txt", b"new").unwrap(),
-        "report (2).txt"
+        new_file_in(folder.path(), "report.txt").unwrap(),
+        folder.path().join("report (2).txt")
     );
     assert_eq!(
         std::fs::read_to_string(folder.path().join("report.txt")).unwrap(),
         "old"
-    );
-    assert_eq!(
-        std::fs::read_to_string(folder.path().join("report (2).txt")).unwrap(),
-        "new"
     );
 }
 
@@ -46,10 +43,29 @@ fn numbers_a_name_that_is_taken_instead_of_replacing_what_is_there() {
 fn cleans_remote_names_that_local_file_systems_refuse() {
     let folder = tempfile::tempdir().unwrap();
     assert_eq!(
-        save_into_folder(folder.path(), "show run: 10/24?.txt", b"x").unwrap(),
-        "show run_ 10_24_.txt"
+        new_file_in(folder.path(), "show run: 10/24?.txt").unwrap(),
+        folder.path().join("show run_ 10_24_.txt")
     );
     assert!(folder.path().join("show run_ 10_24_.txt").is_file());
+}
+
+#[test]
+fn removes_the_empty_file_of_a_failed_download_and_keeps_one_that_holds_data() {
+    let folder = tempfile::tempdir().unwrap();
+    let (empty, kept) = (
+        folder.path().join("empty.bin"),
+        folder.path().join("kept.bin"),
+    );
+    std::fs::write(&empty, "").unwrap();
+    std::fs::write(&kept, "kept").unwrap();
+
+    remove_if_empty(&empty);
+    remove_if_empty(&kept);
+    // Already gone.
+    remove_if_empty(&empty);
+
+    assert!(!empty.exists());
+    assert_eq!(std::fs::read_to_string(&kept).unwrap(), "kept");
 }
 
 #[test]
@@ -270,6 +286,10 @@ struct Answer {
     chunks: VecDeque<ApiResult<Vec<u8>>>,
     /// Once the chunks are out, run this and wait for ever, as a stalled connection does.
     stalls: Option<Box<dyn FnOnce()>>,
+    /// Runs whenever a chunk is asked for.
+    on_read: Option<Box<dyn Fn()>>,
+    /// Runs when the answer ends.
+    on_end: Option<Box<dyn FnOnce()>>,
 }
 
 impl Answer {
@@ -283,6 +303,8 @@ impl Answer {
                 .map(|chunk| Ok(chunk.as_bytes().to_vec()))
                 .collect(),
             stalls: None,
+            on_read: None,
+            on_end: None,
         }
     }
 }
@@ -305,6 +327,14 @@ impl DownloadStream for Answer {
     }
 
     async fn next_chunk(&mut self) -> Option<ApiResult<Vec<u8>>> {
+        if let Some(hook) = &self.on_read {
+            hook();
+        }
+        if self.chunks.is_empty()
+            && let Some(ended) = self.on_end.take()
+        {
+            ended();
+        }
         match (self.chunks.pop_front(), self.stalls.take()) {
             (Some(chunk), stalls) => {
                 self.stalls = stalls;
@@ -469,6 +499,446 @@ fn asks_nothing_of_the_server_once_stopped() {
     assert!(!asked.get());
 }
 
+// --- streaming a download to disk -------------------------------------------------------------
+
+/// The destination of a download: what reached it, and whether it was closed.
+#[derive(Default)]
+struct Written {
+    parts: Vec<String>,
+    finished: usize,
+    write_fails: Option<&'static str>,
+    finish_fails: Option<&'static str>,
+    on_write: Option<Box<dyn Fn()>>,
+    /// What had happened when the destination was closed.
+    events: Rc<RefCell<Vec<&'static str>>>,
+}
+
+impl DownloadSink for Written {
+    async fn write(&mut self, bytes: Vec<u8>) -> ApiResult<()> {
+        if let Some(hook) = &self.on_write {
+            hook();
+        }
+        if let Some(reason) = self.write_fails {
+            return Err(ApiError::internal(reason));
+        }
+        self.parts.push(String::from_utf8(bytes).unwrap());
+        Ok(())
+    }
+
+    async fn finish(&mut self) -> ApiResult<()> {
+        self.events.borrow_mut().push("close");
+        self.finished += 1;
+        match self.finish_fails {
+            Some(reason) => Err(ApiError::internal(reason)),
+            None => Ok(()),
+        }
+    }
+}
+
+/// One download of `/srv/a.iso` answered with `answer` and written to `sink`: the result and
+/// the progress reported.
+fn stream<K: DownloadSink>(
+    store: &SharedInterruptedDownloads,
+    stop: &TransferStop,
+    answer: Answer,
+    sink: &mut K,
+    events: &Rc<RefCell<Vec<&'static str>>>,
+) -> (ApiResult<u64>, Vec<(u64, Option<u64>)>) {
+    let mut progress = Vec::new();
+    let mut resume = DownloadResume::new("/srv/a.iso", store, stop);
+    let result = block_on(download_to_sink_with_progress(
+        async |_| Ok(answer),
+        sink,
+        &mut resume,
+        stop,
+        DownloadEvents {
+            on_head: &mut |_| {},
+            on_progress: &mut |update| progress.push((update.loaded, update.total)),
+            on_finalizing: &mut || events.borrow_mut().push("finalizing"),
+        },
+    ));
+    drop(resume);
+    (result, progress)
+}
+
+#[test]
+fn writes_a_download_as_it_arrives_and_reports_its_full_byte_count() {
+    let mut sink = Written::default();
+    let events = sink.events.clone();
+
+    let (size, progress) = stream(
+        &store(),
+        &TransferStop::new(),
+        Answer::new(0, 7, Some("\"v1\""), &["pay", "lo", "ad"]),
+        &mut sink,
+        &events,
+    );
+
+    assert_eq!(size, Ok(7));
+    assert_eq!(sink.parts, ["pay", "lo", "ad"]);
+    assert_eq!(*events.borrow(), ["finalizing", "close"]);
+    assert_eq!(progress.last(), Some(&(7, Some(7))));
+}
+
+#[test]
+fn keeps_nothing_in_memory_of_a_download_that_reached_its_destination() {
+    let store = store();
+    let mut sink = Written::default();
+    let events = sink.events.clone();
+
+    stream(
+        &store,
+        &TransferStop::new(),
+        Answer::new(0, 7, Some("\"v1\""), &["payload"]),
+        &mut sink,
+        &events,
+    )
+    .0
+    .unwrap();
+
+    assert_eq!(kept(&store, "/srv/a.iso"), None);
+}
+
+#[test]
+fn uses_the_saved_prefix_only_when_the_server_accepts_the_range() {
+    for (start, body, expected) in [(3, "load", "payload"), (0, "changed", "changed")] {
+        let store = store();
+        keep(&store, "/srv/a.iso", "pay");
+        let mut sink = Written::default();
+        let events = sink.events.clone();
+
+        let (size, _) = stream(
+            &store,
+            &TransferStop::new(),
+            Answer::new(start, 7, Some("\"v1\""), &[body]),
+            &mut sink,
+            &events,
+        );
+
+        assert_eq!(sink.parts.concat(), expected);
+        assert_eq!(size, Ok(expected.len() as u64));
+    }
+}
+
+#[test]
+fn leaves_the_output_open_if_a_short_answer_ends_cleanly_and_keeps_the_prefix_for_retry() {
+    let store = store();
+    let mut sink = Written::default();
+    let events = sink.events.clone();
+
+    let (result, _) = stream(
+        &store,
+        &TransferStop::new(),
+        Answer::new(0, 7, Some("\"v1\""), &["pay"]),
+        &mut sink,
+        &events,
+    );
+
+    assert_eq!(
+        result.unwrap_err().message,
+        "The download stopped before it finished"
+    );
+    assert_eq!(sink.finished, 0);
+    assert!(events.borrow().is_empty());
+    assert_eq!(kept(&store, "/srv/a.iso").as_deref(), Some("pay"));
+}
+
+#[test]
+fn does_not_keep_a_partial_file_above_the_resume_limit_even_with_no_size() {
+    let store = Rc::new(RefCell::new(InterruptedDownloads::with_limit(8)));
+    let mut answer = Answer::new(0, 0, Some("\"v1\""), &["abcd", "efgh", "ijkl"]);
+    answer.size = None;
+    answer
+        .chunks
+        .push_back(Err(ApiError::internal("interrupted")));
+    let mut sink = Written::default();
+    let events = sink.events.clone();
+
+    let (result, _) = stream(&store, &TransferStop::new(), answer, &mut sink, &events);
+
+    assert_eq!(result.unwrap_err().message, "interrupted");
+    // What arrived went to the destination, which is not closed.
+    assert_eq!(sink.parts, ["abcd", "efgh", "ijkl"]);
+    assert_eq!(sink.finished, 0);
+    assert_eq!(kept(&store, "/srv/a.iso"), None);
+}
+
+#[test]
+fn stops_reading_on_a_failed_write() {
+    let mut sink = Written {
+        write_fails: Some("Disk full"),
+        ..Written::default()
+    };
+    let events = sink.events.clone();
+    let reads = Rc::new(Cell::new(0));
+    let mut answer = Answer::new(0, 2, None, &["a", "b"]);
+    answer.on_read = Some(Box::new({
+        let reads = reads.clone();
+        move || reads.set(reads.get() + 1)
+    }));
+
+    let (result, _) = stream(&store(), &TransferStop::new(), answer, &mut sink, &events);
+
+    assert_eq!(result.unwrap_err().message, "Disk full");
+    assert_eq!(reads.get(), 1);
+    assert_eq!(sink.finished, 0);
+}
+
+#[test]
+fn reports_a_failure_to_commit_the_output_even_after_receiving_every_byte() {
+    let mut sink = Written {
+        finish_fails: Some("Cannot save"),
+        ..Written::default()
+    };
+    let events = sink.events.clone();
+
+    let (result, _) = stream(
+        &store(),
+        &TransferStop::new(),
+        Answer::new(0, 4, None, &["done"]),
+        &mut sink,
+        &events,
+    );
+
+    assert_eq!(result.unwrap_err().message, "Cannot save");
+    assert_eq!(*events.borrow(), ["finalizing", "close"]);
+}
+
+#[test]
+fn creates_an_empty_file_for_a_zero_byte_download() {
+    let mut sink = Written::default();
+    let events = sink.events.clone();
+
+    let (size, _) = stream(
+        &store(),
+        &TransferStop::new(),
+        Answer::new(0, 0, None, &[]),
+        &mut sink,
+        &events,
+    );
+
+    assert_eq!(size, Ok(0));
+    assert_eq!(sink.finished, 1);
+}
+
+#[test]
+fn stops_reading_and_leaves_the_destination_open_on_cancel() {
+    let stop = TransferStop::new();
+    let mut sink = Written {
+        on_write: Some(Box::new({
+            let stop = stop.clone();
+            move || stop.stop(StopReason::Cancelled)
+        })),
+        ..Written::default()
+    };
+    let events = sink.events.clone();
+    let mut answer = Answer::new(0, 2, None, &["a"]);
+    answer.stalls = Some(Box::new(|| {}));
+
+    let (result, _) = stream(&store(), &stop, answer, &mut sink, &events);
+
+    assert!(super::super::transfer::is_abort_error(&result.unwrap_err()));
+    assert_eq!(sink.finished, 0);
+}
+
+// --- saving a download where the user picked --------------------------------------------------
+
+/// A folder, and the download of `name` picked into it, written right where it is asked for.
+struct PickedFile {
+    folder: tempfile::TempDir,
+    target: PathBuf,
+    partials: Partials,
+}
+
+impl PickedFile {
+    fn new(name: &str) -> Self {
+        let folder = tempfile::tempdir().unwrap();
+        let target = folder.path().join(name);
+        Self {
+            folder,
+            target,
+            partials: Partials::default(),
+        }
+    }
+
+    fn names(&self) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(self.folder.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// `downloadSingleFile` once the file is picked: the download, then the sink let go.
+    fn save(
+        &self,
+        store: &SharedInterruptedDownloads,
+        stop: &TransferStop,
+        open: ApiResult<Answer>,
+    ) -> ApiResult<u64> {
+        let name = self.target.file_name().unwrap().to_string_lossy();
+        let mut sink = PickedSink::new(
+            PickedDownload::with(&self.target, self.partials.clone()),
+            |work: SinkWork| std::future::ready::<SinkOutcome>(work()),
+        )
+        .named(name);
+        let mut resume = DownloadResume::new("/srv/a.iso", store, stop);
+        let result = block_on(download_to_sink_with_progress(
+            async |_| open,
+            &mut sink,
+            &mut resume,
+            stop,
+            DownloadEvents {
+                on_head: &mut |_| {},
+                on_progress: &mut |_| {},
+                on_finalizing: &mut || {},
+            },
+        ));
+        if result.is_ok() {
+            assert_eq!(
+                sink.saved().map(Path::to_path_buf),
+                self.target.canonicalize().ok()
+            );
+        }
+        result
+    }
+}
+
+#[test]
+fn streams_the_answer_to_the_picked_file() {
+    let picked = PickedFile::new("router.cfg");
+
+    let size = picked.save(
+        &store(),
+        &TransferStop::new(),
+        Ok(Answer::new(0, 7, None, &["pay", "load"])),
+    );
+
+    assert_eq!(size, Ok(7));
+    assert_eq!(std::fs::read_to_string(&picked.target).unwrap(), "payload");
+    assert_eq!(picked.names(), ["router.cfg"]);
+    assert!(picked.partials.is_empty());
+}
+
+#[test]
+fn writes_nothing_and_drops_the_pick_when_the_host_refuses_the_file() {
+    let picked = PickedFile::new("router.cfg");
+
+    let error = picked
+        .save(
+            &store(),
+            &TransferStop::new(),
+            Err(ApiError::new(403, "Permission denied")),
+        )
+        .unwrap_err();
+
+    assert_eq!(error.message, "Permission denied");
+    assert!(picked.names().is_empty());
+}
+
+#[test]
+fn keeps_the_file_it_was_to_replace_and_drops_what_arrived_when_the_connection_is_lost_midway() {
+    let picked = PickedFile::new("router.cfg");
+    std::fs::write(&picked.target, "old").unwrap();
+    let mut answer = Answer::new(0, 8, None, &["half"]);
+    answer
+        .chunks
+        .push_back(Err(ApiError::internal("network error")));
+
+    let error = picked
+        .save(&store(), &TransferStop::new(), Ok(answer))
+        .unwrap_err();
+
+    assert_eq!(error.message, "network error");
+    assert_eq!(std::fs::read_to_string(&picked.target).unwrap(), "old");
+    assert_eq!(picked.names(), ["router.cfg"]);
+    assert!(picked.partials.is_empty());
+}
+
+#[test]
+fn drops_what_arrived_after_cancel() {
+    let picked = PickedFile::new("router.cfg");
+    let stop = TransferStop::new();
+    let mut answer = Answer::new(0, 8, None, &["half"]);
+    answer.stalls = Some(Box::new({
+        let stop = stop.clone();
+        move || stop.stop(StopReason::Cancelled)
+    }));
+
+    let error = picked.save(&store(), &stop, Ok(answer)).unwrap_err();
+
+    assert!(super::super::transfer::is_abort_error(&error));
+    assert!(picked.names().is_empty());
+}
+
+#[test]
+fn stops_with_the_reason_when_the_disk_refuses_a_chunk() {
+    let mut picked = PickedFile::new("big.iso");
+    // Nothing can be written there.
+    picked.target = picked.folder.path().join("missing").join("big.iso");
+
+    let error = picked
+        .save(
+            &store(),
+            &TransferStop::new(),
+            Ok(Answer::new(0, 7, None, &["payload"])),
+        )
+        .unwrap_err();
+
+    assert!(
+        error.message.starts_with("Could not save big.iso: "),
+        "{}",
+        error.message
+    );
+    assert!(picked.names().is_empty());
+}
+
+#[test]
+fn fails_when_the_file_cannot_take_its_name_at_the_end() {
+    let picked = PickedFile::new("open.xlsx");
+    let mut answer = Answer::new(0, 7, None, &["payload"]);
+    // A folder took the name while the file arrived, with something in it.
+    answer.on_end = Some(Box::new({
+        let target = picked.target.clone();
+        move || {
+            std::fs::create_dir(&target).unwrap();
+            std::fs::write(target.join("inside"), "x").unwrap();
+        }
+    }));
+
+    let error = picked
+        .save(&store(), &TransferStop::new(), Ok(answer))
+        .unwrap_err();
+
+    assert!(
+        error.message.starts_with("Could not save open.xlsx: "),
+        "{}",
+        error.message
+    );
+    assert_eq!(picked.names(), ["open.xlsx"]);
+}
+
+#[test]
+fn writes_what_an_interrupted_download_kept_before_the_rest() {
+    let picked = PickedFile::new("greeting.txt");
+    let store = store();
+    keep(&store, "/srv/a.iso", "hello ");
+
+    picked
+        .save(
+            &store,
+            &TransferStop::new(),
+            Ok(Answer::new(6, 11, Some("\"v1\""), &["world"])),
+        )
+        .unwrap();
+
+    assert_eq!(
+        std::fs::read_to_string(&picked.target).unwrap(),
+        "hello world"
+    );
+}
+
 // --- downloading folders ----------------------------------------------------------------------
 
 type RemoteEntry = (&'static str, SftpEntryType, Option<u64>);
@@ -486,6 +956,7 @@ fn entry(folder: &str, (name, kind, size): RemoteEntry) -> SftpEntry {
         mode: None,
         owner: None,
         group: None,
+        target: None,
         download_ticket: None,
         target: None,
     }
@@ -517,6 +988,13 @@ struct Remote {
     on_download: Option<DownloadHook>,
     on_confirm: Option<Box<dyn Fn()>>,
     on_create_folder: Option<Box<dyn Fn()>>,
+    /// A download takes a moment, so that others get under way beside it.
+    slow: bool,
+    under_way: Cell<usize>,
+    /// The most downloads that were under way at once.
+    most: Cell<usize>,
+    /// For each download, the most that were under way while it was.
+    beside: RefCell<Vec<(String, usize)>>,
 }
 
 impl Remote {
@@ -576,26 +1054,41 @@ impl DownloadDeps for Remote {
         &self,
         _conn_id: &str,
         path: &str,
+        output: &Path,
         resume: &mut DownloadResume,
-        on_progress: &mut dyn FnMut(ByteProgress),
-    ) -> ApiResult<Vec<u8>> {
+        progress: FileProgress<'_>,
+    ) -> ApiResult<u64> {
         // A continued download asks for the rest and ends with the whole file.
         let call = match resume.range() {
             Some(range) => format!("download {path} from byte {}", range.start),
             None => format!("download {path}"),
         };
         self.calls.borrow_mut().push(call);
+        if self.slow {
+            self.under_way.set(self.under_way.get() + 1);
+            let mut beside = 0;
+            for _ in 0..3 {
+                beside = beside.max(self.under_way.get());
+                futures_lite::future::yield_now().await;
+            }
+            beside = beside.max(self.under_way.get());
+            self.most.set(self.most.get().max(beside));
+            self.beside.borrow_mut().push((path.to_string(), beside));
+            self.under_way.set(self.under_way.get() - 1);
+        }
         if let Some(hook) = &self.on_download
             && let Some(error) = hook(path, resume)
         {
             return Err(error);
         }
-        on_progress(ByteProgress {
+        (progress.on_progress)(ByteProgress {
             loaded: path.len() as u64,
             total: Some(path.len() as u64),
             bytes_per_second: 10.,
         });
-        Ok(path.as_bytes().to_vec())
+        (progress.on_finalizing)();
+        std::fs::write(output, path).map_err(|error| ApiError::internal(error.to_string()))?;
+        Ok(path.len() as u64)
     }
 
     async fn confirm(&self, question: DownloadQuestion) -> bool {
@@ -614,9 +1107,9 @@ impl DownloadDeps for Remote {
         create_folder_in(parent, name)
     }
 
-    async fn save(&self, folder: &Path, name: &str, bytes: Vec<u8>) -> io::Result<String> {
+    async fn new_file(&self, folder: &Path, name: &str) -> io::Result<PathBuf> {
         self.refuses(name)?;
-        save_into_folder(folder, name, &bytes)
+        new_file_in(folder, name)
     }
 }
 
@@ -704,6 +1197,8 @@ fn download(
         DownloadOptions {
             stop,
             interrupted: store,
+            // Counted apart from the tests beside this one.
+            places: Places::own(),
             on_progress: &mut |update| progress.push(update.clone()),
             deps: remote,
         },
@@ -943,7 +1438,6 @@ fn skips_names_the_local_folder_refuses_with_what_is_inside_such_a_folder_and_go
         [
             "list /srv/linux",
             "list /srv/linux/con",
-            "download /srv/linux/aux.c",
             "download /srv/linux/main.c"
         ]
     );
@@ -1044,6 +1538,130 @@ fn stops_on_a_folder_that_cannot_be_listed_naming_it_before_saving_anything() {
         (404, "Could not list logs/private: No such file")
     );
     assert!(picked.folders().is_empty());
+}
+
+#[test]
+fn streams_files_into_the_picked_folder_cleaning_and_numbering_names_without_replacing_existing_files()
+ {
+    let picked = Picked::new();
+    std::fs::write(picked.folder.join("report.txt"), "old").unwrap();
+    std::fs::create_dir(picked.folder.join("report (1).txt")).unwrap();
+    let remote = Remote::new(vec![]);
+
+    quietly(
+        &remote,
+        &[target("report.txt", FILE), target("show:run?.txt", FILE)],
+        &picked,
+    )
+    .unwrap();
+
+    assert_eq!(
+        picked.files(),
+        pairs(&[
+            ("report (2).txt", "/srv/report.txt"),
+            ("report.txt", "old"),
+            ("show_run_.txt", "/srv/show:run?.txt"),
+        ])
+    );
+}
+
+#[test]
+fn gives_files_under_way_at_once_names_of_their_own() {
+    let picked = Picked::new();
+    // Every one of the last four is called a_b here.
+    let names = ["0", "1", "2", "a:b", "a?b", "a*b", "a|b"];
+    let remote = Remote {
+        slow: true,
+        ..Remote::new(vec![(
+            "/srv/logs",
+            names.iter().map(|name| (*name, FILE, None)).collect(),
+        )])
+    };
+
+    let result = quietly(&remote, &[target("logs", DIR)], &picked)
+        .unwrap()
+        .unwrap();
+
+    assert_eq!((result.downloaded, result.skipped.len()), (7, 0));
+    assert!(remote.most.get() > 1);
+    assert_eq!(
+        picked.files(),
+        pairs(&[
+            ("logs/0", "/srv/logs/0"),
+            ("logs/1", "/srv/logs/1"),
+            ("logs/2", "/srv/logs/2"),
+            ("logs/a_b", "/srv/logs/a:b"),
+            ("logs/a_b (1)", "/srv/logs/a?b"),
+            ("logs/a_b (2)", "/srv/logs/a*b"),
+            ("logs/a_b (3)", "/srv/logs/a|b"),
+        ])
+    );
+}
+
+#[test]
+fn downloads_a_large_file_alone() {
+    let picked = Picked::new();
+    let names = [
+        "0.log", "1.log", "2.log", "3.log", "big.iso", "4.log", "5.log", "6.log",
+    ];
+    let remote = Remote {
+        slow: true,
+        ..Remote::new(vec![(
+            "/srv/logs",
+            names
+                .iter()
+                .map(|name| (*name, FILE, (*name == "big.iso").then_some(8 * 1024 * 1024)))
+                .collect(),
+        )])
+    };
+
+    let result = quietly(&remote, &[target("logs", DIR)], &picked)
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(result.downloaded, 8);
+    assert!(remote.most.get() > 1);
+    let beside = remote.beside.borrow();
+    let (_, with_the_large_one) = beside
+        .iter()
+        .find(|(path, _)| path.ends_with("big.iso"))
+        .unwrap();
+    assert_eq!(*with_the_large_one, 1);
+}
+
+#[test]
+fn removes_the_empty_file_of_one_that_failed_beside_others_and_keeps_the_others() {
+    let picked = Picked::new();
+    let names = [
+        "0.log", "1.log", "2.log", "3.log", "4.log", "5.log", "6.log", "7.log", "8.log",
+    ];
+    let remote = Remote {
+        slow: true,
+        on_download: Some(Box::new(|path, _| {
+            path.contains("3.log")
+                .then(|| ApiError::internal("Permission denied"))
+        })),
+        ..Remote::new(vec![(
+            "/srv/logs",
+            names.iter().map(|name| (*name, FILE, None)).collect(),
+        )])
+    };
+
+    let error = quietly(&remote, &[target("logs", DIR)], &picked).unwrap_err();
+
+    assert_eq!(
+        error.message,
+        "Could not download logs/3.log: Permission denied"
+    );
+    let files = picked.files();
+    assert!(files.iter().all(|(name, _)| name != "logs/3.log"));
+    assert!(
+        files
+            .iter()
+            .any(|(name, text)| name == "logs/4.log" && text == "/srv/logs/4.log")
+    );
+    // Every file that was created holds its content.
+    assert!(files.iter().all(|(_, text)| !text.is_empty()));
 }
 
 #[test]
@@ -1242,7 +1860,8 @@ fn names_a_file_or_folder_the_picked_folder_does_not_take() {
         files.message,
         "Could not save a.txt: The request is not allowed."
     );
-    assert_eq!(remote.downloads(), 1);
+    // The file is created before anything is asked of the host.
+    assert_eq!(remote.downloads(), 0);
 
     let folders = quietly(&remote, &[target("logs", DIR)], &picked).unwrap_err();
     assert_eq!(

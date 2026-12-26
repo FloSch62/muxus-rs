@@ -13,6 +13,7 @@ use muxus_ssh::sftp::upload::UploadProgress;
 pub use muxus_ssh::sftp::upload::TransferPhase;
 use muxus_ui::color::alpha;
 use muxus_ui::gpui_kit::gpui;
+use muxus_ui::gpui_kit::prelude::FluentBuilder;
 use muxus_ui::gpui_kit::{
     Animation, AnimationExt, App, ClickEvent, ElementId, InteractiveElement, IntoElement,
     MouseButton, ParentElement, RenderOnce, SharedString, StatefulInteractiveElement, Styled,
@@ -28,6 +29,8 @@ use super::format::{format_size, format_speed, to_fixed};
 pub enum TransferDirection {
     Upload,
     Download,
+    /// A transfer that is neither: between two hosts, or two folders of one.
+    Copy,
 }
 
 /// `TransferProgressState`.
@@ -100,15 +103,18 @@ impl TransferProgressState {
         let name = &self.name;
         let on_host = host.map_or_else(|| " on remote".to_string(), |host| format!(" on {host}"));
         let to_host = host.map_or_else(String::new, |host| format!(" to {host}"));
-        let upload = self.direction == TransferDirection::Upload;
-        match self.phase {
-            TransferPhase::Complete if upload => format!("Uploaded {name}{to_host}"),
-            TransferPhase::Complete => format!("Downloaded {name}"),
-            TransferPhase::Cancelling => format!("Cancelling {name}…"),
-            TransferPhase::Finalizing => format!("Finishing {name}{on_host}…"),
-            TransferPhase::Preparing => format!("Preparing {name}…"),
-            TransferPhase::Transferring if upload => format!("Uploading {name}{to_host}"),
-            TransferPhase::Transferring => format!("Downloading {name}"),
+        use TransferDirection::{Copy, Download, Upload};
+        match (self.phase, self.direction) {
+            (TransferPhase::Complete, Copy) => format!("Copied {name}{to_host}"),
+            (TransferPhase::Complete, Upload) => format!("Uploaded {name}{to_host}"),
+            (TransferPhase::Complete, Download) => format!("Downloaded {name}"),
+            (TransferPhase::Cancelling, _) => format!("Cancelling {name}…"),
+            (TransferPhase::Finalizing, Download) => format!("Saving {name}…"),
+            (TransferPhase::Finalizing, _) => format!("Finishing {name}{on_host}…"),
+            (TransferPhase::Preparing, _) => format!("Preparing {name}…"),
+            (TransferPhase::Transferring, Copy) => format!("Copying {name}{to_host}"),
+            (TransferPhase::Transferring, Upload) => format!("Uploading {name}{to_host}"),
+            (TransferPhase::Transferring, Download) => format!("Downloading {name}"),
         }
     }
 
@@ -159,6 +165,14 @@ impl TransferStop {
         Self::default()
     }
 
+    /// The stop of a transfer that hands out its own signal.
+    pub fn over(signal: CancelSignal) -> Self {
+        Self {
+            signal,
+            reason: Rc::default(),
+        }
+    }
+
     pub fn stop(&self, reason: StopReason) {
         if self.reason.get().is_none() {
             self.reason.set(Some(reason));
@@ -207,7 +221,11 @@ pub fn is_abort_error(error: &ApiError) -> bool {
     error.status == 499
         && matches!(
             error.code.as_deref(),
-            Some(TRANSFER_ABORTED | super::terminal_upload::UPLOAD_CANCELLED)
+            Some(
+                TRANSFER_ABORTED
+                    | super::terminal_upload::UPLOAD_CANCELLED
+                    | muxus_ssh::sftp::transfer_queue::TRANSFER_CANCELLED
+            )
         )
 }
 
@@ -266,6 +284,7 @@ pub struct TransferProgress {
     transfer: TransferProgressState,
     host: Option<SharedString>,
     on_cancel: Option<CancelHandler>,
+    border: bool,
 }
 
 impl TransferProgress {
@@ -275,7 +294,14 @@ impl TransferProgress {
             transfer,
             host: None,
             on_cancel: None,
+            border: true,
         }
+    }
+
+    /// Without its outline, for a card that has an edge of its own (`sx={{ border: 0 }}`).
+    pub fn borderless(mut self) -> Self {
+        self.border = false;
+        self
     }
 
     pub fn host(mut self, host: impl Into<SharedString>) -> Self {
@@ -380,6 +406,7 @@ impl RenderOnce for TransferProgress {
         let icon_name = match transfer.direction {
             TransferDirection::Upload => "UploadFileOutlined",
             TransferDirection::Download => "DownloadOutlined",
+            TransferDirection::Copy => "FileCopyOutlined",
         };
         let caption_label = |text: String| {
             label(text)
@@ -443,7 +470,7 @@ impl RenderOnce for TransferProgress {
             .flex()
             .flex_col()
             .p(px(8.))
-            .border_1()
+            .when(self.border, |bar| bar.border_1())
             .rounded(px(8.))
             .border_color(if complete {
                 alpha(p.success.main, 0.45)
@@ -604,6 +631,16 @@ mod tests {
         assert_eq!(
             state(Finalizing, Upload).label(Some("db")),
             "Finishing a.txt on db…"
+        );
+        assert_eq!(state(Finalizing, Download).label(None), "Saving a.txt…");
+        assert_eq!(
+            state(Complete, Copy).label(Some("web-01")),
+            "Copied a.txt to web-01"
+        );
+        assert_eq!(state(Transferring, Copy).label(None), "Copying a.txt");
+        assert_eq!(
+            state(Finalizing, Copy).label(Some("web-01")),
+            "Finishing a.txt on web-01…"
         );
         assert_eq!(state(Preparing, Download).label(None), "Preparing a.txt…");
         assert_eq!(state(Transferring, Upload).label(None), "Uploading a.txt");

@@ -1695,13 +1695,36 @@ async fn local_files_read_and_save_utf8_text_atomically() {
 
     let binary = sandbox.dir.path().join("blob.bin");
     std::fs::write(&binary, [0u8, 1, 2]).unwrap();
+    let refused = backend
+        .read_local_file(binary.to_str().unwrap())
+        .await
+        .unwrap_err();
     assert_eq!(
-        backend
-            .read_local_file(binary.to_str().unwrap())
-            .await
-            .unwrap_err()
-            .status,
-        415
+        (refused.status, refused.code.as_deref()),
+        (415, Some("EDITOR_BINARY_FILE"))
+    );
+    let latin1 = sandbox.dir.path().join("latin1.txt");
+    std::fs::write(&latin1, [0x63, 0x61, 0x66, 0xe9]).unwrap();
+    let refused = backend
+        .read_local_file(latin1.to_str().unwrap())
+        .await
+        .unwrap_err();
+    assert_eq!(
+        (refused.status, refused.code.as_deref()),
+        (415, Some("EDITOR_NOT_UTF8"))
+    );
+    let big = sandbox.dir.path().join("big.log");
+    std::fs::File::create(&big)
+        .unwrap()
+        .set_len(8 * 1024 * 1024 + 1)
+        .unwrap();
+    let refused = backend
+        .read_local_file(big.to_str().unwrap())
+        .await
+        .unwrap_err();
+    assert_eq!(
+        (refused.status, refused.code.as_deref()),
+        (413, Some("EDITOR_FILE_TOO_LARGE"))
     );
     assert_eq!(
         backend

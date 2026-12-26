@@ -529,7 +529,21 @@ impl Parts {
         Shared {
             runtime,
             owned_runtime: Mutex::new(owned),
-            sftp: SftpService::new(self.connections.clone()),
+            sftp: SftpService::with_local_files(
+                self.connections.clone(),
+                // The connection `local`: this computer's files, from the home this backend
+                // was given, with the WSL distributions beside the drives.
+                muxus_ssh::sftp::LocalFiles::with(
+                    cfg!(windows),
+                    self.local_env.home.clone(),
+                    || {
+                        muxus_local::wsl::list_wsl_distributions()
+                            .into_iter()
+                            .map(|distribution| distribution.name)
+                            .collect()
+                    },
+                ),
+            ),
             script_runs: crate::scripts::runs::ScriptRuns::new(self.connections.clone()),
             config: self.config,
             local_env: self.local_env,

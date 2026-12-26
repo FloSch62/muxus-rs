@@ -1,10 +1,12 @@
-//! The column the file browser sorts by (port of `client/src/sftp-sort.ts`). Folders stay above
-//! everything else either way.
+//! The column the file browser sorts by (port of `client/src/sftp-sort.ts`). Folders, and
+//! links to them, stay above everything else either way.
 
 use std::cmp::Ordering;
 
 use muxus_core::api::{SftpEntry, SftpEntryType};
 use muxus_core::collate::locale_compare;
+
+use super::placement::is_folder_entry;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SftpSortKey {
@@ -65,7 +67,7 @@ pub fn sorted_sftp_entries(entries: &[SftpEntry], sort: SftpSort) -> Vec<SftpEnt
     };
     let mut sorted = entries.to_vec();
     sorted.sort_by(|a, b| {
-        let (a_dir, b_dir) = (a.kind == SftpEntryType::Dir, b.kind == SftpEntryType::Dir);
+        let (a_dir, b_dir) = (is_folder_entry(a), is_folder_entry(b));
         if a_dir != b_dir {
             return if a_dir {
                 Ordering::Less
@@ -101,6 +103,7 @@ mod tests {
             mode: None,
             owner: None,
             group: None,
+            target: None,
             download_ticket: None,
             target: None,
         }
@@ -265,6 +268,25 @@ mod tests {
                 key: SftpSortKey::Modified,
                 descending: true
             }
+        );
+    }
+
+    #[test]
+    fn sorts_a_link_to_a_folder_with_the_folders_and_any_other_link_with_the_files() {
+        let link = |name: &str, target: Option<SftpEntryType>| SftpEntry {
+            target,
+            ..entry(name, SftpEntryType::Link, None, None)
+        };
+        let listing = [
+            entry("zeta.txt", SftpEntryType::File, None, None),
+            link("current", Some(SftpEntryType::Dir)),
+            link("alias.txt", Some(SftpEntryType::File)),
+            entry("releases", SftpEntryType::Dir, None, None),
+            link("broken", None),
+        ];
+        assert_eq!(
+            names_of(&listing, SftpSortKey::Name, false),
+            ["current", "releases", "alias.txt", "broken", "zeta.txt"]
         );
     }
 }

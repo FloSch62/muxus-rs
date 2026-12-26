@@ -19,12 +19,13 @@ fn format_bytes(bytes: u64) -> String {
 }
 
 fn too_large_to_open() -> ApiError {
-    ApiError::new(
+    ApiError::with_code(
         413,
         format!(
             "files larger than {} cannot be opened in the editor",
             format_bytes(MAX_EDITOR_BYTES)
         ),
+        "EDITOR_FILE_TOO_LARGE",
     )
 }
 
@@ -154,13 +155,19 @@ pub fn read_local_text_file(file: &Path) -> ApiResult<EditorFileResponse> {
         ));
     }
     if bytes.contains(&0) {
-        return Err(ApiError::new(
+        return Err(ApiError::with_code(
             415,
             "this appears to be a binary file and cannot be opened as text",
+            "EDITOR_BINARY_FILE",
         ));
     }
-    let content = String::from_utf8(bytes)
-        .map_err(|_| ApiError::new(415, "the file editor currently supports UTF-8 text files"))?;
+    let content = String::from_utf8(bytes).map_err(|_| {
+        ApiError::with_code(
+            415,
+            "the file editor currently supports UTF-8 text files",
+            "EDITOR_NOT_UTF8",
+        )
+    })?;
     // TextDecoder drops a leading byte order mark.
     let content = content
         .strip_prefix('\u{feff}')
@@ -183,6 +190,17 @@ fn random_hex(bytes: usize) -> String {
 
 /// Write through a temporary file and rename it over the original, keeping its mode.
 fn atomic_local_text_save(file: &Path, bytes: &[u8], mode: Option<u32>) -> io::Result<()> {
+    if file
+        .to_str()
+        .is_some_and(|file| muxus_ssh::sftp::local::wsl_share_parts(file).is_some())
+    {
+        // Through the WSL share a new file gets the distribution's default owner and
+        // permissions, and chmod does nothing: replacing a script would leave it no longer
+        // executable. Written in place it keeps both.
+        let mut handle = OpenOptions::new().read(true).write(true).open(file)?;
+        handle.write_all(bytes)?;
+        return handle.set_len(bytes.len() as u64);
+    }
     let mut name = file.as_os_str().to_owned();
     name.push(format!(".muxus-{}.tmp", random_hex(6)));
     let temporary = PathBuf::from(name);

@@ -10,13 +10,14 @@ use muxus_core::api::{
     SftpUploadResponse,
 };
 use muxus_ssh::connection::BoxFuture;
+use muxus_ssh::sftp::transfer_queue::{Job, JobError, TRANSFER_CANCELLED};
 use muxus_ssh::sftp::upload::{
     ConfirmRequest, DropPayload, SftpUploadDeps, UploadError, UploadProgress, UploadResult,
     upload_to_remote,
 };
 use muxus_ssh::sftp::{
-    CancelSignal, DownloadRange, SftpClipboardImageResponse, SftpDownload, SftpHomeResponse,
-    SftpOkResponse, SftpWindowLease, UploadOptions, UploadStep,
+    ByteProgress, CancelSignal, DownloadRange, SftpClipboardImageResponse, SftpCopyRequest,
+    SftpDownload, SftpHomeResponse, SftpOkResponse, SftpWindowLease, UploadOptions, UploadStep,
 };
 
 use crate::backend::Backend;
@@ -111,6 +112,20 @@ fn logged<T>(op: &str, conn_id: &str, path: &str, result: ApiResult<T>) -> ApiRe
         }
     }
     result
+}
+
+impl JobError for ApiError {
+    fn cancelled() -> Self {
+        transfer_cancelled()
+    }
+
+    fn worth_another_try(&self) -> bool {
+        self.status != 0 && self.status != 400
+    }
+}
+
+fn transfer_cancelled() -> ApiError {
+    ApiError::with_code(499, "Transfer cancelled", TRANSFER_CANCELLED)
 }
 
 fn upload_error(error: UploadError) -> ApiError {
@@ -239,13 +254,38 @@ impl Backend {
     }
 
     /// Upload a drop of local files and folders into `directory` (`client/src/sftp-upload.ts`):
-    /// folders first, then each file; an existing file is replaced only when `confirm` says so.
-    /// A cancelled upload fails with code `upload-cancelled`.
+    /// folders first, then the files, small ones a few at a time; an existing file is replaced
+    /// only when `confirm` says so. A cancelled upload fails with code `upload-cancelled`.
     pub async fn sftp_upload_drop(
         &self,
         conn_id: &str,
         directory: &str,
         payload: DropPayload,
+        cancel: CancelSignal,
+        on_progress: impl FnMut(&UploadProgress) + Send + 'static,
+        confirm: impl Fn(ConfirmRequest) -> BoxFuture<'static, bool> + Send + Sync + 'static,
+    ) -> ApiResult<UploadResult> {
+        self.sftp_upload_drop_to(
+            conn_id,
+            directory,
+            payload,
+            None,
+            cancel,
+            on_progress,
+            confirm,
+        )
+        .await
+    }
+
+    /// [`sftp_upload_drop`](Self::sftp_upload_drop) where `place` says where the files arrive,
+    /// for the question before one is replaced ("the remote host" without it).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn sftp_upload_drop_to(
+        &self,
+        conn_id: &str,
+        directory: &str,
+        payload: DropPayload,
+        place: Option<String>,
         cancel: CancelSignal,
         on_progress: impl FnMut(&UploadProgress) + Send + 'static,
         confirm: impl Fn(ConfirmRequest) -> BoxFuture<'static, bool> + Send + Sync + 'static,
@@ -263,7 +303,8 @@ impl Backend {
                     &conn_id,
                     &directory,
                     &payload,
-                    &cancel,
+                    &Job::new(&cancel),
+                    place.as_deref(),
                     &mut on_progress,
                     &deps,
                 )
@@ -272,6 +313,35 @@ impl Backend {
             })
             .await;
         logged("upload", &log_target.0, &log_target.1, result)
+    }
+
+    /// `POST /api/sftp/:connId/copy`: bring one file to `request.path` on `conn_id` from
+    /// another connection, or from another folder of this one. Either may be
+    /// [`LOCAL_FILES_CONNECTION`](muxus_ssh::sftp::LOCAL_FILES_CONNECTION), this computer.
+    /// `on_progress` reports the bytes written; `cancel` stops the copy and removes its
+    /// temporary file, and the copy then fails with code `TRANSFER_CANCELLED`.
+    pub async fn sftp_copy(
+        &self,
+        conn_id: &str,
+        request: SftpCopyRequest,
+        cancel: CancelSignal,
+        on_progress: impl FnMut(ByteProgress) + Send + 'static,
+    ) -> ApiResult<SftpOkResponse> {
+        let log_target = (conn_id.to_string(), request.path.clone());
+        let conn_id = conn_id.to_string();
+        let result = self
+            .run(move |shared| async move {
+                let mut on_progress = on_progress;
+                tokio::select! {
+                    copied = shared.sftp.copy(&conn_id, &request, &mut on_progress) => {
+                        copied?;
+                        Ok(SftpOkResponse::OK)
+                    }
+                    () = cancel.cancelled() => Err(transfer_cancelled()),
+                }
+            })
+            .await;
+        logged("copy", &log_target.0, &log_target.1, result)
     }
 
     /// `POST /api/sftp/:connId/clipboard-image`: a pasted image in the remote `/tmp`, mode 600.
