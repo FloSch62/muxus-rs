@@ -72,6 +72,64 @@ pub trait TabStop: StatefulInteractiveElement + Sized {
 
 impl<T: StatefulInteractiveElement> TabStop for T {}
 
+/// Whether a press of `button` on a button of a bar leaves the keyboard
+/// where it is (`keepFocusOnPress` of `components/keep-focus.ts`). What is
+/// typed next still goes to the terminal, and a menu or dialog the press
+/// opens gives the focus back to it. A button that can be dragged needs the
+/// press of the main button. The middle one is never held back: on Linux a
+/// middle click pastes the selected text into whatever has the keyboard,
+/// wherever the click is.
+pub fn keeps_focus_on_press(button: gpui_kit::MouseButton, draggable: bool) -> bool {
+    match button {
+        gpui_kit::MouseButton::Middle => false,
+        gpui_kit::MouseButton::Right => true,
+        _ => !draggable,
+    }
+}
+
+/// Focus keeping for a bar of buttons and for single controls.
+///
+/// GPUI gives a pressed element that can have the focus the keyboard, and
+/// failing that the nearest such element around it; these hold that back. On
+/// a bar they cover everything in it that takes no focus by itself (the
+/// kit's buttons already leave the focus where it is when pressed).
+pub trait KeepFocus: gpui_kit::InteractiveElement + Sized {
+    /// `onMouseDown={keepFocusOnPress}`: a press of the main or the secondary
+    /// button leaves the keyboard where it is.
+    fn keep_focus_on_press(self) -> Self {
+        self.on_mouse_down(gpui_kit::MouseButton::Left, |_, window, _| {
+            window.prevent_default()
+        })
+        .on_mouse_down(gpui_kit::MouseButton::Right, |_, window, _| {
+            window.prevent_default()
+        })
+    }
+
+    /// [`keep_focus_on_press`](Self::keep_focus_on_press) for something that
+    /// can be dragged: only the secondary button is held back.
+    fn keep_focus_on_secondary_press(self) -> Self {
+        self.on_mouse_down(gpui_kit::MouseButton::Right, |_, window, _| {
+            window.prevent_default()
+        })
+    }
+
+    /// `claimMiddleClick`, for both the press and the release of something a
+    /// middle click acts on: neither goes on to what is around it, so that on
+    /// Linux the release pastes no selected text into the terminal that has
+    /// the keyboard.
+    fn claim_middle_click(self) -> Self {
+        self.on_mouse_down(gpui_kit::MouseButton::Middle, |_, window, cx| {
+            window.prevent_default();
+            cx.stop_propagation();
+        })
+        .on_mouse_up(gpui_kit::MouseButton::Middle, |_, _, cx| {
+            cx.stop_propagation()
+        })
+    }
+}
+
+impl<E: gpui_kit::InteractiveElement + Sized> KeepFocus for E {}
+
 /// The key context of a focus trap (an open modal): Tab and Shift+Tab walk its controls.
 pub const TRAP_KEY_CONTEXT: &str = "MuxusFocusTrap";
 
@@ -226,5 +284,23 @@ impl RenderOnce for FocusTrap {
             .track_focus(&container)
             .on_action(move |_: &FocusNext, window, cx| cycle(&next, true, window, cx))
             .on_action(move |_: &FocusPrevious, window, cx| cycle(&previous, false, window, cx))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui_kit::MouseButton;
+
+    #[test]
+    fn a_press_on_a_bars_button_leaves_the_keyboard_where_it_is() {
+        assert!(keeps_focus_on_press(MouseButton::Left, false));
+        assert!(keeps_focus_on_press(MouseButton::Right, false));
+        // A button that can be dragged needs the press of the main button.
+        assert!(!keeps_focus_on_press(MouseButton::Left, true));
+        assert!(keeps_focus_on_press(MouseButton::Right, true));
+        // The middle one is not held back.
+        assert!(!keeps_focus_on_press(MouseButton::Middle, false));
+        assert!(!keeps_focus_on_press(MouseButton::Middle, true));
     }
 }
