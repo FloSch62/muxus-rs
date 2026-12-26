@@ -13,12 +13,15 @@ use tokio::runtime::Handle;
 use super::{SessionEvent, SessionHandle, SessionInput};
 
 /// Control messages a newly attached window receives again (latest of each, in this order).
-pub const REPLAYED_CONTROL_OPS: [&str; 9] = [
+pub const REPLAYED_CONTROL_OPS: [&str; 10] = [
     "session",
     "status",
     "auth-prompt",
     "host-key",
     "ready",
+    // A window that returns asks for nothing, and tmux tells of a folder only when it changes.
+    // The message comes with tmux tabs; `server_op` names it then.
+    "terminal-cwd",
     "logging-state",
     "connection-health",
     "paste-progress",
