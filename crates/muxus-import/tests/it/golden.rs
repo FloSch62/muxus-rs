@@ -15,7 +15,7 @@ use muxus_import::{
 use serde_json::Value;
 
 fn golden() -> Value {
-    serde_json::from_str(include_str!("fixtures/golden.json")).expect("golden JSON")
+    serde_json::from_str(include_str!("../fixtures/golden.json")).expect("golden JSON")
 }
 
 fn text(value: &Value) -> &str {
