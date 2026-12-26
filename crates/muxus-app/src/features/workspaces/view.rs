@@ -33,6 +33,7 @@ use super::model::{Workspaces, WorkspacesState};
 use crate::features::launcher::kit::{
     AskAnswer, AskDialog, AskRequest, overline, show_error_toast, show_toast, text, text_weight,
 };
+use crate::features::settings::SettingsPrefs;
 use crate::state::tabs::{TabStatus, TerminalTab, is_remote_session_tab};
 
 /// What the dialog reads about its window.
@@ -258,6 +259,8 @@ impl WorkspaceDialog {
         self.name_input.update(cx, |state, cx| {
             state.set_value(value, window, cx);
             state.focus(window, cx);
+            // The name is there to be typed over.
+            state.select_all(window, cx);
         });
         cx.notify();
     }
@@ -377,6 +380,16 @@ impl WorkspaceDialog {
         .detach();
     }
 
+    /// Without automatic reconnecting the dialog stays: it lists the sessions to reconnect
+    /// (`closeAfterOpening`).
+    fn close_after_opening(&mut self, cx: &mut Context<Self>) {
+        let reconnects = SettingsPrefs::global(cx)
+            .is_none_or(|prefs| prefs.read(cx).prefs().auto_reconnect_remote);
+        if reconnects {
+            self.close(cx);
+        }
+    }
+
     fn perform_open(&mut self, id: &str, cx: &mut Context<Self>) {
         let task = self
             .workspaces
@@ -387,6 +400,7 @@ impl WorkspaceDialog {
                 Ok(workspace) => {
                     this.pending_open = None;
                     this.selected_tabs.clear();
+                    this.close_after_opening(cx);
                     show_toast(
                         Status::Success,
                         format!("Opened workspace “{}”.", workspace.name),
@@ -487,6 +501,7 @@ impl WorkspaceDialog {
                         Ok(restored) => {
                             this.pending_open = None;
                             this.selected_tabs.clear();
+                            this.close_after_opening(cx);
                             show_toast(
                                 Status::Success,
                                 format!("Restored workspace “{}”.", restored.name),
@@ -797,7 +812,7 @@ impl WorkspaceDialog {
         {
             let w = weak.clone();
             buttons = buttons.child(
-                Button::new("ws-new", "New workspace")
+                Button::new("ws-new", "New workspace…")
                     .contained()
                     .start_icon("Add")
                     .disabled(!state.ready || busy)
@@ -823,7 +838,7 @@ impl WorkspaceDialog {
             let w = weak.clone();
             buttons = buttons.child(header_button(
                 "ws-save-as",
-                "Save as",
+                "Save a copy as…",
                 "SaveAsOutlined",
                 !state.ready || busy,
                 None,
@@ -874,7 +889,7 @@ impl WorkspaceDialog {
             let workspace = active.clone();
             buttons = buttons.child(header_button(
                 "ws-rename",
-                "Rename",
+                "Rename…",
                 "DriveFileRenameOutline",
                 active.is_none() || busy,
                 None,
@@ -898,7 +913,7 @@ impl WorkspaceDialog {
                     .flex()
                     .flex_col()
                     .flex_1()
-                    .min_w_0()
+                    .min_w(px(120.))
                     // A caption span: its line is the body1 strut's.
                     .child(inline_caption("Current workspace", p.text.secondary))
                     .child(text(state.active_name.clone(), t.subtitle1, p.text.primary)),
@@ -1120,7 +1135,7 @@ impl WorkspaceDialog {
         {
             let (w, target) = (weak.clone(), workspace.clone());
             items = items.child(
-                MenuItem::new("ws-menu-rename", "Rename")
+                MenuItem::new("ws-menu-rename", "Rename…")
                     .icon("DriveFileRenameOutline")
                     .disabled(busy)
                     .on_click(move |_, window, cx| {
@@ -1172,7 +1187,7 @@ impl WorkspaceDialog {
         {
             let (w, target) = (weak.clone(), workspace.clone());
             items = items.child(
-                MenuItem::new("ws-menu-delete", "Delete")
+                MenuItem::new("ws-menu-delete", "Delete…")
                     .icon("DeleteOutlined")
                     .destructive()
                     .disabled(busy)
