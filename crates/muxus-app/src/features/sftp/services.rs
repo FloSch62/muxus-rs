@@ -31,6 +31,9 @@ pub struct SftpServices {
     /// Files dropped onto a terminal are among them.
     pub transfers: Entity<super::file_transfers::FileTransfers>,
     pub local_copies: Entity<super::local_copies::LocalCopies>,
+    /// Whose files the second side of the file browser shows: the window's, whatever tab
+    /// is in front.
+    pub side: Entity<super::file_side::FileSideStore>,
     /// What downloads that stopped early received, so that the next download of the file
     /// asks only for the rest.
     pub downloads: super::download::SharedInterruptedDownloads,
@@ -43,12 +46,14 @@ pub fn init(backend: Backend, notify: Notify, cx: &mut App) {
     let listings = cx.new(|_| SftpListings::default());
     let transfers = cx.new(|_| super::file_transfers::FileTransfers::default());
     let local_copies = cx.new(|_| super::local_copies::LocalCopies::default());
+    let side = cx.new(|_| super::file_side::FileSideStore::default());
     cx.set_global(SftpServices {
         backend,
         notify,
         listings,
         transfers,
         local_copies,
+        side,
         downloads: Default::default(),
     });
 }

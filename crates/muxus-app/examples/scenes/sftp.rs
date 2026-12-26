@@ -12,6 +12,12 @@
 //! SFTP window). `MUXUS_THEME=dark` for the dark variants. Everything lives in
 //! a scratch folder; nothing touches the real home directory.
 //!
+//! More of the file browser: `sides` (two sides filling the window, `sftp-sides.png`: web-02
+//! beside web-01) and `local` (this computer's files, in the sidebar).
+//! `MUXUS_SFTP_VIEW=details|tree|icons|large-icons` picks the view (the tree opens `conf` and
+//! `logs`), `MUXUS_SFTP_SELECT=a,b` selects entries, `MUXUS_SFTP_SECOND=local` shows this
+//! computer's files on the second side.
+//!
 //! `MUXUS_EDITOR_FILE=<local file>` copies that file into the remote home and
 //! opens it in the `remote-editor` scene instead of `docker-compose.yml`.
 
@@ -23,7 +29,11 @@ use muxus_app::features::sftp::dialogs::DialogHost;
 use muxus_app::features::sftp::editor::workspace::{
     EditorSource, RemoteEditorOptions, RemoteEditorWorkspace,
 };
+use muxus_app::features::sftp::file_side::FileSideSession;
 use muxus_app::features::sftp::panel::{SftpPanel, SftpPanelEvent, SftpPanelOptions};
+use muxus_app::features::sftp::placement::SftpPlace;
+use muxus_app::features::sftp::selection::SftpSelectGesture;
+use muxus_app::features::sftp::view::FileBrowserView;
 use muxus_app::features::sftp::window::{SftpWindow, SftpWindowLaunch};
 use muxus_app::features::sftp::{self, services};
 use muxus_core::protocol::{AuthPromptResponse, TerminalClientMessage, TerminalServerMessage};
@@ -111,16 +121,52 @@ fn seed_remote(root: &Path) -> PathBuf {
     home
 }
 
+/// web-02's home, for the second side: a few folders and two small files.
+fn seed_second(root: &Path) {
+    let home = root.join("home/deploy");
+    for dir in ["bin", "logs", "src"] {
+        std::fs::create_dir_all(home.join(dir)).unwrap();
+    }
+    std::fs::write(home.join("notes.txt"), "check the disk soon\n").unwrap();
+    std::fs::write(
+        home.join("README.md"),
+        "# web-02\n\nSecond front-end node behind the load balancer.\nMirror.",
+    )
+    .unwrap();
+}
+
+/// This computer's home in the scratch folder, with a few pictures for the icon views.
+fn seed_local(home: &Path) {
+    for dir in ["Documents", "Downloads", "Pictures", "projects"] {
+        std::fs::create_dir_all(home.join(dir)).unwrap();
+    }
+    std::fs::write(home.join("notes.txt"), "call the registrar\n").unwrap();
+    std::fs::write(home.join("todo.md"), "- [ ] renew the certificate\n").unwrap();
+    for (name, tint) in [
+        ("harbour.png", [40, 110, 190]),
+        ("meadow.png", [70, 150, 80]),
+    ] {
+        let picture = image::RgbImage::from_fn(320, 200, |x, y| {
+            let shade = |base: u8| base.saturating_add(((x + y) / 6) as u8);
+            image::Rgb([shade(tint[0]), shade(tint[1]), shade(tint[2])])
+        });
+        picture.save(home.join("Pictures").join(name)).unwrap();
+        picture.save(home.join(name)).unwrap();
+    }
+}
+
 struct Demo {
     backend: Backend,
     conn_id: String,
-    _server: TestServer,
-    _session: SessionHandle,
+    /// web-02's connection, in the scenes with a second server.
+    second: Option<String>,
+    _servers: Vec<TestServer>,
+    _sessions: Vec<SessionHandle>,
     _runtime: tokio::runtime::Runtime,
 }
 
 /// Start the server and the backend, sign in to web-01 and return its connection.
-fn start_demo(scratch: &Path) -> Demo {
+fn start_demo(scratch: &Path, with_second: bool) -> Demo {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -143,61 +189,98 @@ fn start_demo(scratch: &Path) -> Demo {
             .password("pw")
             .methods(&[russh::MethodKind::Password])
     }));
+    let mut servers = vec![server];
+    if with_second {
+        let remote = scratch.join("remote-02");
+        seed_second(&remote);
+        register(
+            &remote,
+            SftpServerOptions {
+                home: "/home/deploy".into(),
+                owner: "deploy".into(),
+                group: "deploy".into(),
+                ..SftpServerOptions::default()
+            },
+        );
+        servers.push(
+            runtime.block_on(start_sshd(ServerSpec {
+                sftp_root: Some(remote),
+                ..ServerSpec::new()
+                    .password("pw")
+                    .methods(&[russh::MethodKind::Password])
+            })),
+        );
+    }
     let home = scratch.join("home");
     std::fs::create_dir_all(home.join(".ssh")).unwrap();
-    std::fs::write(
-        home.join(".ssh/config"),
-        format!(
-            "Host web-01\n  HostName 127.0.0.1\n  User deploy\n  Port {}\n",
-            server.port()
-        ),
-    )
-    .unwrap();
+    seed_local(&home);
+    let config: String = servers
+        .iter()
+        .zip(["web-01", "web-02"])
+        .map(|(server, host)| {
+            format!(
+                "Host {host}\n  HostName 127.0.0.1\n  User deploy\n  Port {}\n",
+                server.port()
+            )
+        })
+        .collect();
+    std::fs::write(home.join(".ssh/config"), config).unwrap();
     let mut options = BackendOptions::sandbox(scratch.join("data"), &home);
     options.runtime = RuntimeChoice::Handle(runtime.handle().clone());
     let backend = runtime
         .block_on(Backend::start(options))
         .expect("the backend starts");
-    let connect: TerminalClientMessage = serde_json::from_value(serde_json::json!({
-        "op": "connect",
-        "profile": { "kind": "ssh", "target": "web-01" },
-        "cols": 80,
-        "rows": 24
-    }))
-    .unwrap();
-    let session = backend.open_session(connect);
-    let conn_id = runtime.block_on(async {
-        loop {
-            let event = tokio::time::timeout(Duration::from_secs(20), session.next_event())
-                .await
-                .expect("the session answers")
-                .expect("the session stays open");
-            if let SessionEvent::Message(message) = event {
-                match message {
-                    TerminalServerMessage::HostKey(_) => {
-                        session.send(TerminalClientMessage::HostKeyResponse { accept: true })
+    let sign_in = |target: &str| {
+        let connect: TerminalClientMessage = serde_json::from_value(serde_json::json!({
+            "op": "connect",
+            "profile": { "kind": "ssh", "target": target },
+            "cols": 80,
+            "rows": 24
+        }))
+        .unwrap();
+        let session = backend.open_session(connect);
+        let conn_id = runtime.block_on(async {
+            loop {
+                let event = tokio::time::timeout(Duration::from_secs(20), session.next_event())
+                    .await
+                    .expect("the session answers")
+                    .expect("the session stays open");
+                if let SessionEvent::Message(message) = event {
+                    match message {
+                        TerminalServerMessage::HostKey(_) => {
+                            session.send(TerminalClientMessage::HostKeyResponse { accept: true })
+                        }
+                        TerminalServerMessage::AuthPrompt(_) => {
+                            session.send(TerminalClientMessage::AuthResponse(AuthPromptResponse {
+                                answers: vec!["pw".into()],
+                                remember_password: None,
+                                skipped: None,
+                            }))
+                        }
+                        TerminalServerMessage::Ready { conn_id, .. } => break conn_id,
+                        TerminalServerMessage::Exit { message, .. } => {
+                            panic!("the demo session ended: {message:?}")
+                        }
+                        _ => {}
                     }
-                    TerminalServerMessage::AuthPrompt(_) => {
-                        session.send(TerminalClientMessage::AuthResponse(AuthPromptResponse {
-                            answers: vec!["pw".into()],
-                            remember_password: None,
-                            skipped: None,
-                        }))
-                    }
-                    TerminalServerMessage::Ready { conn_id, .. } => break conn_id,
-                    TerminalServerMessage::Exit { message, .. } => {
-                        panic!("the demo session ended: {message:?}")
-                    }
-                    _ => {}
                 }
             }
-        }
+        });
+        (session, conn_id)
+    };
+    let (session, conn_id) = sign_in("web-01");
+    let mut sessions = vec![session];
+    let second = with_second.then(|| {
+        let (session, conn_id) = sign_in("web-02");
+        sessions.push(session);
+        conn_id
     });
     Demo {
         backend,
         conn_id,
-        _server: server,
-        _session: session,
+        second,
+        _servers: servers,
+        _sessions: sessions,
         _runtime: runtime,
     }
 }
@@ -209,25 +292,48 @@ struct Scene {
     workspace: Option<Entity<RemoteEditorWorkspace>>,
     dialogs: Entity<DialogHost>,
     sidebar: bool,
+    /// The browser fills the window from the sidebar's rail on, as with "Fill the window".
+    filled: bool,
 }
 
 impl Render for Scene {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = cx.theme().palette;
         let chrome = div()
-            .h(px(93.))
+            .h(px(if self.filled || self.sidebar {
+                58.
+            } else {
+                93.
+            }))
             .flex_none()
             .bg(p.sidebar)
             .border_b_1()
             .border_color(p.divider);
-        let body = if self.sidebar {
+        let body = if self.filled {
             div()
                 .flex()
                 .flex_1()
                 .min_h_0()
+                .child(div().w(px(48.)).h_full().flex_none().bg(p.sidebar))
                 .child(
                     div()
-                        .w(px(250.))
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .flex()
+                        .flex_col()
+                        .child(self.panel.clone()),
+                )
+        } else if self.sidebar {
+            // The sidebar of the documentation shots: the rail, then the panel's card.
+            div()
+                .flex()
+                .flex_1()
+                .min_h_0()
+                .child(div().w(px(48.)).h_full().flex_none().bg(p.sidebar))
+                .child(
+                    div()
+                        .w(px(278.))
                         .h_full()
                         .flex_none()
                         .bg(p.sidebar)
@@ -289,8 +395,8 @@ impl Render for Wrapper {
 
 pub fn main() {
     let scratch = tempfile::tempdir().unwrap();
-    let demo = start_demo(scratch.path());
     let scene = std::env::var("MUXUS_SCENE").unwrap_or_else(|_| "sftp".into());
+    let demo = start_demo(scratch.path(), scene == "sides");
     let mode = match std::env::var("MUXUS_THEME").as_deref() {
         Ok("dark") => Mode::Dark,
         _ => Mode::Light,
@@ -298,6 +404,7 @@ pub fn main() {
     let fullscreen = std::env::var("MUXUS_WINDOW").as_deref() == Ok("fullscreen");
     let backend = demo.backend.clone();
     let conn_id = demo.conn_id.clone();
+    let second = demo.second.clone();
     muxus_ui::gpui_kit::application()
         .with_assets(muxus_ui::assets::Assets)
         .run(move |cx: &mut App| {
@@ -322,6 +429,7 @@ pub fn main() {
                 ..Default::default()
             };
             let conn_id = conn_id.clone();
+            let second = second.clone();
             let scene = scene.clone();
             let opening = muxus_ui::gpui_kit::open_window(options, cx, move |window, cx| {
                 if fullscreen {
@@ -336,17 +444,65 @@ pub fn main() {
                     let root = cx.new(|cx| SftpWindow::new(launch, window, cx));
                     return cx.new(|_| Wrapper::Window(root));
                 }
-                let sidebar = scene == "sidebar";
-                let mut panel_options = SftpPanelOptions::new(conn_id.clone());
-                panel_options.host_label = Some("web-01".into());
+                let filled = scene == "sides";
+                let local = scene == "local";
+                let sidebar = scene == "sidebar" || local;
+                let view = std::env::var("MUXUS_SFTP_VIEW")
+                    .ok()
+                    .and_then(|view| FileBrowserView::parse(&view));
+                let mut panel_options = SftpPanelOptions::new(if local {
+                    muxus_ssh::sftp::LOCAL_FILES_CONNECTION.to_string()
+                } else {
+                    conn_id.clone()
+                });
+                panel_options.host_label = Some(if local { "bash" } else { "web-01" }.into());
                 panel_options.opens_in_new_window = true;
-                if sidebar {
-                    panel_options.movable = true;
+                if sidebar || filled {
                     panel_options.in_sidebar = true;
                     panel_options.follow_toggle = true;
                     panel_options.follow_terminal_folder = true;
+                    panel_options.full_toggle = true;
+                    panel_options.full = filled;
+                }
+                if view == Some(FileBrowserView::Tree) && !local {
+                    panel_options.place = Some(SftpPlace {
+                        path: "/home/deploy".into(),
+                        expanded: vec!["conf".into(), "logs".into()],
+                        followed_path: None,
+                    });
                 }
                 let panel = cx.new(|cx| SftpPanel::new(panel_options, window, cx));
+                panel.update(cx, |panel, cx| {
+                    if let Some(view) = view {
+                        panel.set_view(view, cx);
+                    }
+                    if let Ok(names) = std::env::var("MUXUS_SFTP_SELECT") {
+                        for (index, name) in names.split(',').enumerate() {
+                            let gesture = if index == 0 {
+                                SftpSelectGesture::Only
+                            } else {
+                                SftpSelectGesture::Toggle
+                            };
+                            panel.select_with(name, gesture, cx);
+                        }
+                    }
+                });
+                if filled || std::env::var("MUXUS_SFTP_SECOND").is_ok() {
+                    if let Some(second) = second.clone() {
+                        services::services(cx).side.update(cx, |side, cx| {
+                            side.show_session(
+                                &FileSideSession {
+                                    conn_id: second,
+                                    label: "web-02".into(),
+                                    profile: None,
+                                    tab_id: None,
+                                },
+                                cx,
+                            )
+                        });
+                    }
+                    panel.update(cx, |panel, cx| panel.set_second_side(true, cx));
+                }
                 let dialogs = cx.new(|_| DialogHost::new());
                 sftp::local_open::install_dialog_host(dialogs.clone(), cx);
                 let workspace = (scene == "remote-editor").then(|| {
@@ -387,6 +543,7 @@ pub fn main() {
                     workspace,
                     dialogs,
                     sidebar,
+                    filled,
                 });
                 cx.new(|_| Wrapper::Scene(scene))
             });

@@ -13,6 +13,7 @@ pub mod download;
 pub mod download_file;
 pub mod editor;
 pub mod file_preview;
+pub mod file_side;
 pub mod file_targets;
 pub mod file_transfers;
 pub mod format;

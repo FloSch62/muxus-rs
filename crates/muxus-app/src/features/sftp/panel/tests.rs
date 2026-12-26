@@ -465,3 +465,155 @@ fn enter_and_backspace_go_into_a_folder_and_back_out(cx: &mut TestAppContext) {
     panel.press("backspace", cx);
     panel.wait_for_rows(&["logs", "notes.txt", "readme.txt"], cx);
 }
+
+/// What the pane's other side is called, as its copy button says it.
+fn peer_label(panel: &SftpPanel) -> Option<String> {
+    panel.peer.as_ref().map(|peer| peer.label.clone())
+}
+
+#[gpui::test]
+fn the_second_side_shows_this_computers_files_and_each_side_names_the_other(
+    cx: &mut TestAppContext,
+) {
+    let panel = Harness::start(cx);
+    panel.update(cx, |panel, window, cx| {
+        assert!(!panel.shows_second_side(cx));
+        panel.set_second_side(true, cx);
+        panel.sync_sides(window, cx);
+    });
+    let beside = panel
+        .update(cx, |panel, _, _| panel.second_side().cloned())
+        .expect("a second side");
+    panel.update(cx, |panel, _, cx| {
+        // The session's files stay where they are, and learn where copies go.
+        assert_eq!(peer_label(panel).as_deref(), Some("this computer"));
+        assert_eq!(
+            panel.peer.as_ref().map(|peer| peer.arrow),
+            Some("ArrowBack")
+        );
+        assert_eq!(
+            panel.transfer_slot(),
+            pane_slot("no-connection", PaneSide::Session)
+        );
+        let beside = beside.read(cx);
+        assert_eq!(beside.conn_id(), LOCAL_FILES_CONNECTION);
+        assert_eq!(peer_label(beside).as_deref(), Some("Remote host"));
+        assert_eq!(
+            beside.peer.as_ref().map(|peer| peer.arrow),
+            Some("ArrowForward")
+        );
+        // Its transfers are its own, and the editor in reach edits the session's files.
+        assert_eq!(
+            beside.transfer_slot(),
+            pane_slot(LOCAL_FILES_CONNECTION, PaneSide::Beside)
+        );
+        assert!(!beside.options.opens_files);
+        assert!(beside.options.terminal_uploads);
+        // The second side has no side of its own.
+        assert!(!beside.shows_second_side(cx));
+    });
+    // Hidden, the side is gone and nothing is copied anywhere.
+    panel.update(cx, |panel, window, cx| {
+        panel.set_second_side(false, cx);
+        panel.sync_sides(window, cx);
+        assert!(panel.second_side().is_none());
+        assert!(panel.peer.is_none());
+    });
+}
+
+#[gpui::test]
+fn two_sides_of_the_same_files_call_each_other_the_other_side(cx: &mut TestAppContext) {
+    let panel = local_panel(cx);
+    panel.update(cx, |panel, window, cx| {
+        panel.set_second_side(true, cx);
+        panel.sync_sides(window, cx);
+        assert_eq!(peer_label(panel).as_deref(), Some("the other side"));
+        let beside = panel.second_side().expect("a second side").read(cx);
+        assert_eq!(peer_label(beside).as_deref(), Some("the other side"));
+        // One connection's files: its editor is in reach from both sides, and the session's
+        // side reports the uploads of its terminals.
+        assert!(beside.options.opens_files);
+        assert!(!beside.options.terminal_uploads);
+    });
+}
+
+#[gpui::test]
+fn a_side_whose_connection_is_gone_shows_no_files(cx: &mut TestAppContext) {
+    use super::super::file_side::{FileSideSession, FileSideStatus};
+
+    let panel = local_panel(cx);
+    panel.update(cx, |panel, window, cx| {
+        services(cx).side.update(cx, |side, cx| {
+            side.show_session(
+                &FileSideSession {
+                    conn_id: "gone".into(),
+                    label: "web-02".into(),
+                    profile: None,
+                    tab_id: Some("tab-2".into()),
+                },
+                cx,
+            )
+        });
+        panel.set_second_side(true, cx);
+        panel.sync_sides(window, cx);
+        let side = services(cx).side.read(cx).side().clone();
+        assert_eq!(side.status, FileSideStatus::Lost);
+        assert_eq!(side.status_text(), "The connection was lost.");
+        assert!(panel.second_side().is_none());
+        assert!(panel.peer.is_none());
+        // Hiding the side lets go of what it showed: this computer's files are next.
+        panel.set_second_side(false, cx);
+        assert_eq!(
+            services(cx).side.read(cx).side().key,
+            LOCAL_FILES_CONNECTION
+        );
+    });
+}
+
+#[gpui::test]
+fn a_browser_opens_where_it_was_left_with_its_tree_as_it_was(cx: &mut TestAppContext) {
+    let panel = local_panel(cx);
+    panel.update(cx, |panel, _, cx| {
+        panel.set_view(FileBrowserView::Tree, cx);
+        panel.toggle_folder("logs", cx);
+    });
+    let opened = [
+        "logs",
+        "logs/nginx",
+        "logs/app.log",
+        "notes.txt",
+        "readme.txt",
+    ];
+    panel.wait_for_rows(&opened, cx);
+    let left = panel.update(cx, |panel, _, _| panel.place_now());
+    assert_eq!(left.expanded, ["logs"]);
+    assert_eq!(left.followed_path, None);
+
+    // Another browser of the same files starts there.
+    let mut options = SftpPanelOptions::new(LOCAL_FILES_CONNECTION);
+    options.place = Some(left.clone());
+    let window = cx.add_window(|window, cx| {
+        let mut panel = SftpPanel::new(options, window, cx);
+        panel.set_view(FileBrowserView::Tree, cx);
+        panel
+    });
+    let again = Harness {
+        window,
+        notes: Rc::default(),
+        _data: tempfile::tempdir().unwrap(),
+        _home: tempfile::tempdir().unwrap(),
+    };
+    again.wait_for_rows(&opened, cx);
+    assert_eq!(again.update(cx, |panel, _, _| panel.place_now()), left);
+
+    // And one that shows another tab's files of the connection goes where that tab left it.
+    let inside = SftpPlace::at(format!("{}/logs", left.path));
+    again.update(cx, |panel, window, cx| {
+        panel.go_to_place(Some("tab-2".into()), Some(&inside), window, cx)
+    });
+    again.wait_for_rows(&["nginx", "app.log"], cx);
+    again.update(cx, |panel, window, cx| {
+        panel.go_to_place(Some("tab-1".into()), Some(&left), window, cx)
+    });
+    again.wait_for_rows(&opened, cx);
+}

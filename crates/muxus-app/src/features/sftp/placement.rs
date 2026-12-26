@@ -1,19 +1,11 @@
-//! Where the file browser sits and how wide it is: `client/src/file-browser.ts`,
+//! Where the file browser is and what it shows: `client/src/file-browser.ts`,
 //! `sftp-panel-width.ts` and `sftp-panel-state.ts`.
 //!
-//! The file browser either opens beside an SSH terminal, one tab at a time, or
-//! sits behind a tab in the window sidebar and follows the active session.
-//! Every way of opening it goes through here, so each behaves the same
-//! wherever the browser is docked. The state these rules read and write
-//! (preferences, the sidebar view, each tab's `sftpOpen`) belongs to the app;
-//! it reaches them through [`FileBrowserStores`].
+//! The file browser is one of the sidebar's panels and shows the files of whichever session
+//! is active: an SSH session's over its connection, a local session's on this computer.
 
 use muxus_core::api::{SftpEntry, SftpEntryType};
 use muxus_core::js::js_trim;
-
-/// `fileBrowserPosition` preference: beside each tab's terminal (`Pane`) or docked in the
-/// window sidebar behind the rail's file tab (`Sidebar`).
-pub use muxus_store::prefs::state::FileBrowserPosition;
 
 /// `SidebarView` of `state/ui.ts`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -26,82 +18,19 @@ pub enum SidebarView {
 /// `FileBrowserPlacement`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FileBrowserPlacement {
-    pub position: FileBrowserPosition,
     pub sidebar_collapsed: bool,
     pub focus_mode: bool,
     pub sidebar_view: SidebarView,
+    pub sidebar_panel_open: bool,
 }
 
-/// Whether the browser for a tab is on screen. `tab_sftp_open` is the tab's
-/// `sftpOpen`, `None` without a tab.
-pub fn is_file_browser_shown(
-    placement: &FileBrowserPlacement,
-    tab_sftp_open: Option<bool>,
-) -> bool {
-    if placement.position == FileBrowserPosition::Pane {
-        return tab_sftp_open == Some(true);
-    }
+/// Whether the browser is on screen (`isFileBrowserShown`): while its panel is in front of
+/// the open sidebar.
+pub fn is_file_browser_shown(placement: &FileBrowserPlacement) -> bool {
     !placement.sidebar_collapsed
         && !placement.focus_mode
+        && placement.sidebar_panel_open
         && placement.sidebar_view == SidebarView::Files
-}
-
-/// The app state the placement rules read and change.
-pub trait FileBrowserStores {
-    fn placement(&self) -> FileBrowserPlacement;
-    fn tab_sftp_open(&self, tab_id: &str) -> Option<bool>;
-    fn set_tab_sftp_open(&mut self, tab_id: &str, open: bool);
-    fn set_position(&mut self, position: FileBrowserPosition);
-    fn set_sidebar_collapsed(&mut self, collapsed: bool);
-    fn set_sidebar_view(&mut self, view: SidebarView);
-}
-
-/// Bring the browser for a tab on screen. The caller activates the tab.
-pub fn show_file_browser(stores: &mut impl FileBrowserStores, tab_id: &str) {
-    let placement = stores.placement();
-    if placement.position == FileBrowserPosition::Pane {
-        stores.set_tab_sftp_open(tab_id, true);
-        return;
-    }
-    if placement.sidebar_collapsed {
-        stores.set_sidebar_collapsed(false);
-    }
-    stores.set_sidebar_view(SidebarView::Files);
-}
-
-/// Show the browser for a tab, or put it away. Docked, that brings the hosts back.
-pub fn toggle_file_browser(stores: &mut impl FileBrowserStores, tab_id: &str) {
-    let placement = stores.placement();
-    if !is_file_browser_shown(&placement, stores.tab_sftp_open(tab_id)) {
-        show_file_browser(stores, tab_id);
-    } else if placement.position == FileBrowserPosition::Pane {
-        stores.set_tab_sftp_open(tab_id, false);
-    } else {
-        stores.set_sidebar_view(SidebarView::Hosts);
-    }
-}
-
-/// Dock the browser elsewhere and keep the tab's browser in view there.
-pub fn move_file_browser(
-    stores: &mut impl FileBrowserStores,
-    position: FileBrowserPosition,
-    tab_id: Option<&str>,
-) {
-    stores.set_position(position);
-    if let Some(tab_id) = tab_id {
-        show_file_browser(stores, tab_id);
-    }
-}
-
-/// Whether the browser is on screen where it is one of the sidebar's panels, as from 0.18
-/// (`isFileBrowserShown`): while its panel is in front of the open sidebar.
-pub fn is_files_panel_shown(
-    sidebar_collapsed: bool,
-    focus_mode: bool,
-    sidebar_view: SidebarView,
-    sidebar_panel_open: bool,
-) -> bool {
-    !sidebar_collapsed && !focus_mode && sidebar_panel_open && sidebar_view == SidebarView::Files
 }
 
 /// What the docked browser knows about the active tab.
@@ -289,188 +218,8 @@ pub const COMPACT_PANEL_WIDTH: f32 = 480.;
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
 
     use super::*;
-
-    #[derive(Default)]
-    struct Stores {
-        position: FileBrowserPosition,
-        sidebar_collapsed: bool,
-        focus_mode: bool,
-        sidebar_view: SidebarView,
-        tabs: HashMap<String, bool>,
-    }
-
-    impl FileBrowserStores for Stores {
-        fn placement(&self) -> FileBrowserPlacement {
-            FileBrowserPlacement {
-                position: self.position,
-                sidebar_collapsed: self.sidebar_collapsed,
-                focus_mode: self.focus_mode,
-                sidebar_view: self.sidebar_view,
-            }
-        }
-        fn tab_sftp_open(&self, tab_id: &str) -> Option<bool> {
-            self.tabs.get(tab_id).copied()
-        }
-        fn set_tab_sftp_open(&mut self, tab_id: &str, open: bool) {
-            if let Some(tab) = self.tabs.get_mut(tab_id) {
-                *tab = open;
-            }
-        }
-        fn set_position(&mut self, position: FileBrowserPosition) {
-            self.position = position;
-        }
-        fn set_sidebar_collapsed(&mut self, collapsed: bool) {
-            self.sidebar_collapsed = collapsed;
-        }
-        fn set_sidebar_view(&mut self, view: SidebarView) {
-            self.sidebar_view = view;
-        }
-    }
-
-    fn with_ssh_tab(stores: &mut Stores) -> String {
-        stores.tabs.insert("tab-1".into(), false);
-        "tab-1".into()
-    }
-
-    const DOCKED: FileBrowserPlacement = FileBrowserPlacement {
-        position: FileBrowserPosition::Sidebar,
-        sidebar_collapsed: false,
-        focus_mode: false,
-        sidebar_view: SidebarView::Files,
-    };
-
-    #[test]
-    fn follows_the_tab_beside_the_terminal() {
-        let placement = FileBrowserPlacement {
-            position: FileBrowserPosition::Pane,
-            ..DOCKED
-        };
-        assert!(is_file_browser_shown(&placement, Some(true)));
-        assert!(!is_file_browser_shown(&placement, Some(false)));
-        assert!(!is_file_browser_shown(&placement, None));
-    }
-
-    #[test]
-    fn follows_the_sidebar_tab_when_docked_there_whatever_the_tab_says() {
-        assert!(is_file_browser_shown(&DOCKED, Some(false)));
-        let hosts = FileBrowserPlacement {
-            sidebar_view: SidebarView::Hosts,
-            ..DOCKED
-        };
-        assert!(!is_file_browser_shown(&hosts, Some(true)));
-    }
-
-    #[test]
-    fn is_hidden_with_the_sidebar() {
-        let collapsed = FileBrowserPlacement {
-            sidebar_collapsed: true,
-            ..DOCKED
-        };
-        assert!(!is_file_browser_shown(&collapsed, None));
-        let focus = FileBrowserPlacement {
-            focus_mode: true,
-            ..DOCKED
-        };
-        assert!(!is_file_browser_shown(&focus, None));
-    }
-
-    #[test]
-    fn opens_beside_the_terminal_of_that_tab() {
-        let mut stores = Stores::default();
-        let id = with_ssh_tab(&mut stores);
-        show_file_browser(&mut stores, &id);
-        assert_eq!(stores.tab_sftp_open(&id), Some(true));
-        assert_eq!(stores.sidebar_view, SidebarView::Hosts);
-    }
-
-    #[test]
-    fn brings_the_sidebar_and_its_file_browser_tab_forward_when_docked_there() {
-        let mut stores = Stores {
-            position: FileBrowserPosition::Sidebar,
-            sidebar_collapsed: true,
-            ..Stores::default()
-        };
-        let id = with_ssh_tab(&mut stores);
-        show_file_browser(&mut stores, &id);
-        assert!(!stores.sidebar_collapsed);
-        assert_eq!(stores.sidebar_view, SidebarView::Files);
-        assert_eq!(stores.tab_sftp_open(&id), Some(false));
-    }
-
-    #[test]
-    fn closes_the_browser_beside_the_terminal() {
-        let mut stores = Stores::default();
-        let id = with_ssh_tab(&mut stores);
-        toggle_file_browser(&mut stores, &id);
-        assert_eq!(stores.tab_sftp_open(&id), Some(true));
-        toggle_file_browser(&mut stores, &id);
-        assert_eq!(stores.tab_sftp_open(&id), Some(false));
-    }
-
-    #[test]
-    fn switches_the_docked_sidebar_back_to_the_hosts_and_keeps_it_open() {
-        let mut stores = Stores {
-            position: FileBrowserPosition::Sidebar,
-            ..Stores::default()
-        };
-        let id = with_ssh_tab(&mut stores);
-        toggle_file_browser(&mut stores, &id);
-        assert_eq!(stores.sidebar_view, SidebarView::Files);
-        toggle_file_browser(&mut stores, &id);
-        assert_eq!(stores.sidebar_view, SidebarView::Hosts);
-        assert!(!stores.sidebar_collapsed);
-    }
-
-    #[test]
-    fn opens_the_docked_browser_when_the_sidebar_is_hidden_on_its_file_tab() {
-        let mut stores = Stores {
-            position: FileBrowserPosition::Sidebar,
-            sidebar_collapsed: true,
-            sidebar_view: SidebarView::Files,
-            ..Stores::default()
-        };
-        let id = with_ssh_tab(&mut stores);
-        toggle_file_browser(&mut stores, &id);
-        assert!(!stores.sidebar_collapsed);
-        assert_eq!(stores.sidebar_view, SidebarView::Files);
-    }
-
-    #[test]
-    fn docks_it_in_the_sidebar_with_the_file_browser_tab_in_front() {
-        let mut stores = Stores::default();
-        let id = with_ssh_tab(&mut stores);
-        stores.set_tab_sftp_open(&id, true);
-        move_file_browser(&mut stores, FileBrowserPosition::Sidebar, Some(&id));
-        assert_eq!(stores.position, FileBrowserPosition::Sidebar);
-        assert_eq!(stores.sidebar_view, SidebarView::Files);
-    }
-
-    #[test]
-    fn opens_it_beside_the_terminal_of_the_tab_it_was_showing() {
-        let mut stores = Stores {
-            position: FileBrowserPosition::Sidebar,
-            sidebar_view: SidebarView::Files,
-            ..Stores::default()
-        };
-        let id = with_ssh_tab(&mut stores);
-        move_file_browser(&mut stores, FileBrowserPosition::Pane, Some(&id));
-        assert_eq!(stores.position, FileBrowserPosition::Pane);
-        assert_eq!(stores.tab_sftp_open(&id), Some(true));
-    }
-
-    #[test]
-    fn moving_without_a_session_only_changes_where_it_docks() {
-        let mut stores = Stores {
-            position: FileBrowserPosition::Sidebar,
-            ..Stores::default()
-        };
-        move_file_browser(&mut stores, FileBrowserPosition::Pane, None);
-        assert_eq!(stores.position, FileBrowserPosition::Pane);
-        assert!(stores.tabs.is_empty());
-    }
 
     #[test]
     fn says_why_for_each_kind_of_tab() {
@@ -554,24 +303,32 @@ mod tests {
     }
 
     #[test]
-    fn the_files_panel_is_on_screen_while_it_is_in_front_of_the_open_sidebar() {
-        assert!(is_files_panel_shown(false, false, SidebarView::Files, true));
-        assert!(!is_files_panel_shown(
-            false,
-            false,
-            SidebarView::Hosts,
-            true
-        ));
-        // Hidden with the sidebar.
-        assert!(!is_files_panel_shown(true, false, SidebarView::Files, true));
-        assert!(!is_files_panel_shown(false, true, SidebarView::Files, true));
-        // Hidden while the panel is closed and only the rail shows.
-        assert!(!is_files_panel_shown(
-            false,
-            false,
-            SidebarView::Files,
-            false
-        ));
+    fn the_browser_is_on_screen_while_its_panel_is_in_front_of_the_open_sidebar() {
+        let shown = FileBrowserPlacement {
+            sidebar_collapsed: false,
+            focus_mode: false,
+            sidebar_view: SidebarView::Files,
+            sidebar_panel_open: true,
+        };
+        assert!(is_file_browser_shown(&shown));
+        // Behind the hosts.
+        assert!(!is_file_browser_shown(&FileBrowserPlacement {
+            sidebar_view: SidebarView::Hosts,
+            ..shown
+        }));
+        // With the sidebar hidden, in focus mode, or with the panel closed.
+        assert!(!is_file_browser_shown(&FileBrowserPlacement {
+            sidebar_collapsed: true,
+            ..shown
+        }));
+        assert!(!is_file_browser_shown(&FileBrowserPlacement {
+            focus_mode: true,
+            ..shown
+        }));
+        assert!(!is_file_browser_shown(&FileBrowserPlacement {
+            sidebar_panel_open: false,
+            ..shown
+        }));
     }
 
     #[test]

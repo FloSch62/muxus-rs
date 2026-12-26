@@ -46,7 +46,7 @@ pub(super) struct ListingState {
     /// The rows of the view, in the order they are shown.
     pub rows: Vec<FileRow>,
     /// Keys of the folders opened in the tree.
-    expanded: HashSet<String>,
+    pub expanded: HashSet<String>,
     /// What an opened folder holds, by its key, once it is listed.
     opened: HashMap<String, Vec<SftpEntry>>,
     /// The opened folders being listed.
@@ -66,6 +66,8 @@ pub(super) struct ListingState {
     thumbnails: Thumbnails<ImageSource>,
     /// Where the view menu is open.
     view_menu: Option<Point<Pixels>>,
+    /// The folders to open in the tree once the folder the browser starts in is listed.
+    pub restoring: Option<HashSet<String>>,
 }
 
 impl Default for ListingState {
@@ -84,6 +86,7 @@ impl Default for ListingState {
             open_gesture: FileOpenGesture::default(),
             thumbnails: Thumbnails::default(),
             view_menu: None,
+            restoring: None,
         }
     }
 }
