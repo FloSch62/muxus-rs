@@ -11,6 +11,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 
+use muxus_app::features::sftp::editor::workspace::RemoteEditorWorkspace;
 use muxus_app::state::pane_canvas::{
     CanvasPlan, DividerKey, HALF_GAP, PaneBox, PaneHeader, SessionContent, StripBox, TabContent,
     highlighted_panes, key_ratio, plan_canvas, previewed_canvas, ratio_at, tab_content,
@@ -19,6 +20,7 @@ use muxus_app::state::pane_canvas::{
 use muxus_app::state::pane_surface::PaneSurfaces;
 use muxus_app::state::tab_focus::Arrival;
 use muxus_app::state::tab_groups::TabLabel;
+use muxus_app::state::tab_titles::tab_title;
 use muxus_app::state::tab_views::view_labels;
 use muxus_app::state::tabs::TerminalTab;
 use muxus_app::state::workspace_layout::{FlatDivider, LayoutRect, PaneTool, SplitDirection};
@@ -79,6 +81,9 @@ pub struct CanvasState {
     pub tools: crate::ui::tool_pane::ToolPanes,
     /// The host monitors of the monitor tabs (`ui::monitor_tab`).
     pub monitor: crate::ui::monitor_tab::MonitorTabs,
+    /// The tabs that close by themselves and are not gone yet, each with where its terminal
+    /// takes the keyboard: closing waits for the questions about unsaved files.
+    closing_by_itself: HashMap<String, Option<FocusHandle>>,
     /// How the tab in front came there, where that is no request for the keyboard
     /// (`arrival` of `tab-focus.ts`): asked by what shows the tab the next time the window is
     /// brought in line with its tabs, and spent with that.
@@ -120,37 +125,72 @@ impl AppShell {
         }
     }
 
-    /// `comeToFront('unattended', …)`: `tab_id` is about to close by itself, and the tab
-    /// that comes to the front for it leaves the keyboard with whoever types elsewhere. Call
-    /// it right before the tab is closed.
+    /// `comeToFront('unattended', …)`: `tab_id` closes by itself, and the tab that comes to
+    /// the front for it leaves the keyboard with whoever types elsewhere. Call it right
+    /// before the tab is asked to close: the tab goes once the questions about its unsaved
+    /// files are answered, and the arrival is counted from then.
     pub(crate) fn tab_closes_by_itself(
         &mut self,
         tab_id: &str,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.canvas.arrival = Some(Arrival::Unattended);
-        // The keyboard was in the tab that goes, so nobody types elsewhere: it is given up
-        // now, as a page's body has it once what had it is gone.
-        let typed_in = self
-            .terminal_of(tab_id)
-            .is_some_and(|view| view.read(cx).focus_handle().contains_focused(window, cx));
-        if typed_in {
-            window.blur(cx);
+        // A tab that is gone already brings nothing to the front.
+        if self.tabs.tab(tab_id).is_none() {
+            return;
         }
-        // The frame that follows spends the arrival, whether or not the tab closed.
-        cx.notify();
+        let keyboard = self
+            .terminal_of(tab_id)
+            .map(|view| view.read(cx).focus_handle().clone());
+        self.canvas
+            .closing_by_itself
+            .insert(tab_id.to_owned(), keyboard);
+    }
+
+    /// The tabs that closed by themselves since the last frame are an unattended arrival of
+    /// the tab now in front. Where the keyboard was in one of them nobody types elsewhere:
+    /// it is given up, as a page's body has it once what had it is gone.
+    fn settle_tab_arrival(&mut self, window: &mut Window, cx: &mut App) {
+        if self.canvas.closing_by_itself.is_empty() {
+            return;
+        }
+        let tabs = &self.tabs;
+        let gone: Vec<String> = self
+            .canvas
+            .closing_by_itself
+            .keys()
+            .filter(|id| tabs.tab(id).is_none())
+            .cloned()
+            .collect();
+        for id in gone {
+            let typed_in = self
+                .canvas
+                .closing_by_itself
+                .remove(&id)
+                .flatten()
+                .is_some_and(|keyboard| keyboard.contains_focused(window, cx));
+            if typed_in {
+                window.blur(cx);
+            }
+            self.canvas.arrival = Some(Arrival::Unattended);
+        }
     }
 
     /// `leavesKeyboard`: the tab in front came there by itself while someone types
     /// elsewhere, so what it shows does not take the keyboard.
-    pub(crate) fn leaves_keyboard(&self, window: &Window, cx: &App) -> bool {
+    pub(crate) fn leaves_keyboard(&mut self, window: &mut Window, cx: &mut App) -> bool {
+        self.settle_tab_arrival(window, cx);
         self.canvas.arrival == Some(Arrival::Unattended) && window.focused(cx).is_some()
     }
 
     /// `tabArrival`, for the views that are told once that their tab came to the front
     /// (`ui::session_views`, the last to ask in a frame): the arrival is spent with it.
-    pub(crate) fn take_tab_arrival(&mut self) -> Option<Arrival> {
+    pub(crate) fn take_tab_arrival(
+        &mut self,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<Arrival> {
+        self.settle_tab_arrival(window, cx);
         self.canvas.arrival.take()
     }
 
@@ -391,16 +431,20 @@ impl AppShell {
                 p.sidebar,
             ));
             // `tabLinksSx`: a pane of a layout wears the accent's hairline while the pointer
-            // is over its heading or over its tab in the row of tabs.
+            // is over its heading or over its tab in the row of tabs. Both tell the strip's
+            // state (`StripState::hover`): a hover group reaches no further than what the
+            // element that names it holds, and neither holds the sheet.
             if pane.header == PaneHeader::Heading
                 && let Some(tab) = &active_tab
                 && label
                     .and_then(|label| label.tile.as_ref())
                     .is_some_and(|tile| tile.visible)
+                && self.strip.is_hovered(&tab.id)
             {
-                for group in [tab_group(&tab.id), heading_group(&tab.id)] {
-                    sheet = sheet.child(linked_hairline(group, p.primary.main));
-                }
+                sheet = sheet.child(
+                    linked_hairline(p.primary.main)
+                        .debug_selector(|| format!("pane-linked-{pane_id}")),
+                );
             }
         }
 
@@ -792,6 +836,14 @@ impl AppShell {
         if session.editor
             && let Some(editor) = self.editor_workspace(&tab.id)
         {
+            // `paneLabel`: no terminal is behind the files here, so the entry that leads
+            // their strip is called what the pane shows.
+            if let Ok(workspace) = editor.clone().downcast::<RemoteEditorWorkspace>() {
+                let name = tab_title(tab).to_owned();
+                workspace.update(cx, |workspace, cx| {
+                    workspace.set_pane_label(Some(name), cx);
+                });
+            }
             let slot = div().min_h_0().child(editor);
             column = column.child(if session.editor_shown {
                 slot.flex_1()
@@ -898,25 +950,21 @@ fn view_fallback(theme: &Theme) -> AnyElement {
         .into_any_element()
 }
 
-/// The name of the hover group of a tab in a row of tabs, as `ui::strip` names it.
-fn tab_group(tab_id: &str) -> SharedString {
-    format!("tab-{tab_id}").into()
-}
-
-/// The name of the hover group of a pane's heading (`ui::pane_heading`).
+/// The name of the hover group of a pane's heading (`ui::pane_heading`): its buttons show
+/// while the pointer is over it.
 pub(crate) fn heading_group(tab_id: &str) -> SharedString {
     format!("pane-heading-{tab_id}").into()
 }
 
-/// The hairline of a sheet in the accent's color, shown while the pointer is over `group`.
-fn linked_hairline(group: SharedString, accent: Hsla) -> Div {
+/// The hairline of a sheet in the accent's color: the sheet of a pane whose tab or heading
+/// the pointer is on.
+fn linked_hairline(accent: Hsla) -> Div {
     div()
         .absolute()
         .inset_0()
         .rounded(px(sheet::RADIUS))
         .border_1()
-        .border_color(alpha(accent, 0.))
-        .group_hover(group, move |style| style.border_color(accent))
+        .border_color(accent)
 }
 
 /// The rounded corners and the hairline of a sheet (`border` and `borderRadius` of

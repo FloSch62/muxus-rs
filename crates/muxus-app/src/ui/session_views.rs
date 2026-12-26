@@ -73,7 +73,7 @@ impl AppShell {
     pub fn sync_session_views(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // A tab that came to the front because the one before it closed by itself leaves
         // the keyboard with whoever types elsewhere (`comeToFront('unattended', …)`).
-        let unattended = self.take_tab_arrival() == Some(Arrival::Unattended);
+        let unattended = self.take_tab_arrival(window, cx) == Some(Arrival::Unattended);
         let Some(backend) = self.data.backend() else {
             return;
         };

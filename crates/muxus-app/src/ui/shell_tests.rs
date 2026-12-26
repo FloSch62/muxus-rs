@@ -1840,6 +1840,59 @@ mod canvas {
         assert_eq!(heading(cx, &a), None);
     }
 
+    /// `tabLinksSx`: with the pointer on a pane's heading the pane's tab in the row of tabs
+    /// and the pane's sheet are outlined, and no longer once the pointer has left.
+    #[gpui::test]
+    fn the_pointer_on_a_heading_marks_the_panes_tab_and_its_sheet(cx: &mut TestAppContext) {
+        let fx = Fixture::start(|_| {});
+        let window = canvas_window(&fx, cx);
+        let [a, b] = idle_tabs(&window, cx);
+        change(&window, cx, |shell| {
+            shell
+                .tabs
+                .show_beside(&b, PaneDirection::Right, Some(&a), None);
+        });
+        let pane_a = pane_of(&window, &a, cx);
+        let pane_b = pane_of(&window, &b, cx);
+        let pointed = |cx: &mut TestAppContext, tab: &str| {
+            window
+                .update(cx, |shell, _, _| shell.strip.is_hovered(tab))
+                .unwrap()
+        };
+        let move_to = |cx: &mut TestAppContext, at: Point<Pixels>| {
+            VisualTestContext::from_window((*window).into(), cx).simulate_mouse_move(
+                at,
+                None::<MouseButton>,
+                Modifiers::none(),
+            );
+            frames(&window, cx);
+        };
+        let linked = |cx: &mut TestAppContext, pane: &str| {
+            painted(&window, format!("pane-linked-{pane}"), cx)
+        };
+        let of_a = painted(&window, format!("pane-heading-{a}"), cx).expect("the heading of a");
+        let of_b = painted(&window, format!("pane-heading-{b}"), cx).expect("the heading of b");
+        assert!(!pointed(cx, &a));
+        assert_eq!(linked(cx, &pane_a), None);
+
+        move_to(cx, point(of_a.left() + px(60.), of_a.center().y));
+        assert!(pointed(cx, &a));
+        let sheet = painted(&window, format!("pane-sheet-{pane_a}"), cx).unwrap();
+        assert_eq!(linked(cx, &pane_a), Some(sheet));
+        assert_eq!(linked(cx, &pane_b), None);
+
+        // On the other heading the other pane is the one.
+        move_to(cx, point(of_b.left() + px(60.), of_b.center().y));
+        assert!(pointed(cx, &b) && !pointed(cx, &a));
+        assert_eq!(linked(cx, &pane_a), None);
+        assert!(linked(cx, &pane_b).is_some());
+
+        // Off the headings nothing is marked.
+        move_to(cx, point(of_b.center().x, of_b.bottom() + px(120.)));
+        assert!(!pointed(cx, &a) && !pointed(cx, &b));
+        assert_eq!(linked(cx, &pane_b), None);
+    }
+
     /// A zoomed pane fills the part of the canvas its tab view has: the other tab view and
     /// the gap between the two stay, the pane's neighbour and their divider are covered.
     #[gpui::test]
