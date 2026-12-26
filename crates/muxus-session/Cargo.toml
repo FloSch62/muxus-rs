@@ -25,7 +25,7 @@ async-trait = "0.1"
 base64 = "0.23"
 chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
 dns-lookup = "4"
-fancy-regex = "0.20"
+fancy-regex = "0.22"
 # Shared futures for the updater's single in-flight check and download.
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 http-body-util = "0.1"
@@ -57,7 +57,7 @@ serialport = { version = "4.7", default-features = false }
 ironrdp-server = { git = "https://github.com/Devolutions/IronRDP", rev = "13ccce6e1f9daeec5eda129780bfa294afe9a362", default-features = false }
 bytes = "1"
 futures-lite = "2"
-rusqlite = { version = "0.43", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
 tempfile = "3"
 tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "sync", "test-util", "time"] }
 

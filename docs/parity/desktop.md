@@ -136,5 +136,6 @@ list follows Electron's `jump_list.cc` (MIT) without copying it (`ATTRIBUTION.md
 AppImage runtime appended by `build-appimage.sh` (AppImage/type2-runtime, MIT) is downloaded at
 build time and not stored in the repository. Dependencies added: `futures-util`, `sha2`
 (muxus-session, MIT/Apache-2.0); tokio `net` on Windows (muxus-app); `windows` 0.62 and
-`windows-sys` 0.61 on Windows, `libc` on macOS (muxus-os, MIT/Apache-2.0; versions the tree
-already built).
+`windows-sys` 0.101 on Windows, `libc` on macOS (muxus-os, MIT/Apache-2.0; versions the tree
+already builds: `windows` stays on the release of gpui, wry and tao so that crate is compiled
+once).

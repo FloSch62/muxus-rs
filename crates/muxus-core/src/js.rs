@@ -79,6 +79,28 @@ pub fn utf16_prefix(value: &str, units: usize) -> &str {
     value
 }
 
+/// What a regular expression with the `i` flag (and without `u` or `v`) compares instead
+/// of a character (ECMAScript `Canonicalize`): its `toUpperCase()`, unless that is longer
+/// than one UTF-16 code unit or turns a non-ASCII character into an ASCII one. So a Kelvin
+/// sign is not a `k`, a long s is not an `s` and `ß` is not `ẞ`, which Unicode case
+/// folding would all call equal. A character outside the BMP is two code units there, each
+/// its own canonical form.
+///
+/// Give it to `fancy_regex::RegexBuilder::backref_fold`, so a case-insensitive
+/// backreference accepts what it accepts in JavaScript.
+pub fn regexp_canonicalize(c: char) -> char {
+    if c.len_utf16() != 1 {
+        return c;
+    }
+    let mut upper = c.to_uppercase();
+    match (upper.next(), upper.next()) {
+        (Some(upper), None) if upper.len_utf16() == 1 && (c.is_ascii() || !upper.is_ascii()) => {
+            upper
+        }
+        _ => c,
+    }
+}
+
 /// A JavaScript number as `JSON.stringify` writes it: integral values without
 /// a fraction (`1`, not `1.0`). Use with `#[serde(with = "js::number")]`.
 pub mod number {
@@ -348,6 +370,25 @@ mod tests {
         assert_eq!(js_trim("\u{FEFF} a \u{00A0}"), "a");
         // NEL is White_Space for Rust but not for JavaScript.
         assert_eq!(js_trim("\u{0085}a"), "\u{0085}a");
+    }
+
+    #[test]
+    fn canonicalizes_like_a_case_insensitive_regexp() {
+        let same = |a: char, b: char| regexp_canonicalize(a) == regexp_canonicalize(b);
+        // Checked in V8 with /(.)\\1/i.
+        assert!(same('k', 'K'));
+        assert!(same('é', 'É'));
+        assert!(same('σ', 'ς'));
+        assert!(same('µ', 'μ'));
+        // A Kelvin sign, a long s and a dotless i have ASCII upper cases; `ß` has "SS".
+        assert!(!same('K', '\u{212A}'));
+        assert!(!same('s', '\u{017F}'));
+        assert!(!same('I', '\u{0131}'));
+        assert!(!same('ß', '\u{1E9E}'));
+        // `ϴ` is its own upper case, though it folds to `θ`.
+        assert!(!same('θ', '\u{03F4}'));
+        // Deseret letters have cases, but no `i` flag folds them without `u`.
+        assert!(!same('\u{10400}', '\u{10428}'));
     }
 
     #[test]

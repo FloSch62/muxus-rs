@@ -14,8 +14,10 @@ muxus-core.workspace = true
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
-# The versions the rest of the tree already builds on Windows (muxus-store, gpui).
-windows-sys = { version = "0.61", features = [
+# Both are in the Windows tree anyway: this windows-sys through rustix and polling, this
+# `windows` through gpui, wry and tao. `windows` stays on their release: a newer one would
+# compile that large crate a second time, for the jump list alone.
+windows-sys = { version = "0.101", features = [
     "Wdk_System_SystemInformation",
     "Wdk_System_SystemServices",
     "Win32_Foundation",

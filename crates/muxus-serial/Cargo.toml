@@ -19,8 +19,8 @@ libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 # Mark/space parity and 1.5 stop bits go into the port's DCB, and the port list comes from
-# SetupAPI (the version muxus-os, muxus-store and gpui build on).
-windows-sys = { version = "0.61", features = [
+# SetupAPI (the version muxus-os and muxus-store build on).
+windows-sys = { version = "0.101", features = [
     "Win32_Devices_Communication",
     "Win32_Devices_DeviceAndDriverInstallation",
     "Win32_Devices_Properties",
