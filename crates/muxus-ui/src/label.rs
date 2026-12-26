@@ -179,11 +179,27 @@ impl Label {
     /// width the layout gives the line, which rounds a measured size up to
     /// whole device pixels: a box of exactly this width never cuts it.
     pub fn natural_width(&self, window: &Window) -> f32 {
+        let scale = window.scale_factor();
+        crate::zoom::unzoom(layout_px(
+            (self.shaped_width(window) * scale).ceil() / scale,
+        ))
+    }
+
+    /// The width of the whole line in CSS px as the font gives it, fractions
+    /// of a pixel included. A browser adds the lines of a row up like this,
+    /// where the layout here rounds each line up to whole device pixels: a
+    /// row of boxes that are each given the sum of their lines keeps the
+    /// browser's places instead of drifting by a pixel a box. A line in a box
+    /// of this width has to be one that is never cut ([`Label::no_truncate`]).
+    pub fn exact_width(&self, window: &Window) -> f32 {
+        crate::zoom::unzoom(layout_px(self.shaped_width(window)))
+    }
+
+    /// The shaped line's width with its tracking, in layout space.
+    fn shaped_width(&self, window: &Window) -> f32 {
         let layout = shape(&self.text, &self.font(), self.size, self.color, window);
         let chars = self.text.chars().count() as f32;
-        let width = f32::from(layout.width) + css(self.tracking) * chars;
-        let scale = window.scale_factor();
-        crate::zoom::unzoom(layout_px((width * scale).ceil() / scale))
+        f32::from(layout.width) + css(self.tracking) * chars
     }
 
     fn font(&self) -> Font {
