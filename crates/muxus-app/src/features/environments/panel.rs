@@ -1667,6 +1667,20 @@ impl EnvironmentsPanel {
         )
     }
 
+    /// What the place that holds the view calls it: "Workloads", and as a pane of one host
+    /// "Workloads · web-01".
+    pub fn title(&self, cx: &App) -> String {
+        let host = self
+            .placement
+            .fixed_host_key()
+            .and_then(|key| self.hub.read(cx).entry(key))
+            .map(|entry| entry.host.label.clone());
+        match host {
+            Some(label) => format!("{ENVIRONMENTS_PANEL_LABEL} · {label}"),
+            None => ENVIRONMENTS_PANEL_LABEL.to_string(),
+        }
+    }
+
     /// The panel's actions: how it groups, read again, fill the window. A pane's heading
     /// shows them in the place of the title row the panel leaves out there.
     pub fn header_actions(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
