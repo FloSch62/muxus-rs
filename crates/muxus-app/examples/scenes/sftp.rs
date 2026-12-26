@@ -361,7 +361,9 @@ pub fn main() {
                     let target = workspace.clone();
                     window
                         .subscribe(&panel, cx, move |_, event: &SftpPanelEvent, window, cx| {
-                            if let SftpPanelEvent::OpenFile(path) = event {
+                            if let SftpPanelEvent::OpenFile(path)
+                            | SftpPanelEvent::PreviewFile(path) = event
+                            {
                                 target.update(cx, |workspace, cx| {
                                     workspace.open(path.clone(), window, cx)
                                 });

@@ -10,6 +10,7 @@ use gpui::{TestAppContext, WindowHandle};
 use muxus_session::{Backend, BackendOptions};
 use muxus_ssh::sftp::LOCAL_FILES_CONNECTION;
 
+use super::super::view::FileBrowserView;
 use super::*;
 
 const WAIT: &str = "Wait for the current file operation to finish.";
@@ -109,6 +110,18 @@ fn file(name: &str) -> SftpEntry {
     }
 }
 
+/// The row of a file of the folder on show.
+fn row(name: &str) -> FileRow {
+    FileRow {
+        key: name.into(),
+        entry: file(name),
+        path: format!("/srv/{name}"),
+        depth: 0,
+        expanded: false,
+        loading: false,
+    }
+}
+
 #[gpui::test]
 fn a_second_operation_waits_for_the_first(cx: &mut TestAppContext) {
     let panel = Harness::start(cx);
@@ -164,8 +177,8 @@ fn a_transfer_in_flight_outlives_a_rename_and_the_next_transfer(cx: &mut TestApp
     // New folder, rename and delete do not even ask.
     panel.update(cx, |panel, window, cx| {
         panel.mkdir(window, cx);
-        panel.rename(file("a.txt"), window, cx);
-        panel.remove(vec![file("a.txt")], window, cx);
+        panel.rename(row("a.txt"), window, cx);
+        panel.remove(vec![row("a.txt")], window, cx);
         assert!(!panel.dialogs.is_open());
     });
     assert_eq!(panel.warnings(), 3);
@@ -239,4 +252,216 @@ fn a_transfer_goes_on_when_its_pane_is_closed(cx: &mut TestAppContext) {
     );
     cx.update(|cx| run.end(false, cx));
     assert!(!next.update(cx, |panel, _, cx| panel.is_busy(cx)).unwrap());
+}
+
+// --- the listing's views -----------------------------------------------------------------
+
+/// A panel on this computer's files, which are the sandbox's home: `logs/nginx/access.log`,
+/// `logs/app.log`, `notes.txt` and `readme.txt`.
+fn local_panel(cx: &mut TestAppContext) -> Harness {
+    let data = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(home.path().join("logs/nginx")).unwrap();
+    for file in [
+        "logs/nginx/access.log",
+        "logs/app.log",
+        "notes.txt",
+        "readme.txt",
+    ] {
+        std::fs::write(home.path().join(file), b"x").unwrap();
+    }
+    let backend =
+        Backend::start_blocking(BackendOptions::sandbox(data.path(), home.path())).unwrap();
+    cx.executor().allow_parking();
+    let notes: Rc<RefCell<Vec<String>>> = Rc::default();
+    let sink = notes.clone();
+    cx.update(|cx| {
+        muxus_ui::init(muxus_ui::theme::Mode::Light, cx);
+        super::super::services::init(
+            backend,
+            Rc::new(move |_, message, _, _| sink.borrow_mut().push(message.to_string())),
+            cx,
+        );
+    });
+    let window = Harness::open(LOCAL_FILES_CONNECTION, cx);
+    let harness = Harness {
+        window,
+        notes,
+        _data: data,
+        _home: home,
+    };
+    harness.wait_for_rows(&["logs", "notes.txt", "readme.txt"], cx);
+    harness
+}
+
+impl Harness {
+    fn keys(&self, cx: &mut TestAppContext) -> Vec<String> {
+        self.update(cx, |panel, _, _| panel.entry_names())
+    }
+
+    /// The backend lists on its own threads: wait until the rows are these.
+    fn wait_for_rows(&self, keys: &[&str], cx: &mut TestAppContext) {
+        for _ in 0..500 {
+            cx.run_until_parked();
+            if self.keys(cx) == keys {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("the rows are {:?}, not {keys:?}", self.keys(cx));
+    }
+
+    fn press(&self, key: &'static str, cx: &mut TestAppContext) {
+        let event = KeyDownEvent {
+            keystroke: gpui::Keystroke::parse(key).unwrap(),
+            is_held: false,
+            prefer_character_input: false,
+        };
+        self.update(cx, |panel, window, cx| {
+            panel.on_listing_key(&event, window, cx)
+        });
+        cx.run_until_parked();
+    }
+
+    fn selected(&self, cx: &mut TestAppContext) -> Vec<String> {
+        self.update(cx, |panel, _, _| panel.selected_names())
+    }
+}
+
+#[gpui::test]
+fn the_tree_opens_folders_in_place_and_closes_what_they_showed(cx: &mut TestAppContext) {
+    let panel = local_panel(cx);
+    panel.update(cx, |panel, _, cx| {
+        panel.set_view(FileBrowserView::Tree, cx);
+        panel.toggle_folder("logs", cx);
+    });
+    panel.wait_for_rows(
+        &[
+            "logs",
+            "logs/nginx",
+            "logs/app.log",
+            "notes.txt",
+            "readme.txt",
+        ],
+        cx,
+    );
+    panel.update(cx, |panel, _, cx| panel.toggle_folder("logs/nginx", cx));
+    panel.wait_for_rows(
+        &[
+            "logs",
+            "logs/nginx",
+            "logs/nginx/access.log",
+            "logs/app.log",
+            "notes.txt",
+            "readme.txt",
+        ],
+        cx,
+    );
+    // A row of the tree is where it is, however deep: what is done to it is done there.
+    panel.update(cx, |panel, _, cx| {
+        panel.select("logs/nginx/access.log", cx);
+        let row = panel.single_row().expect("one row");
+        assert_eq!(row.depth, 2);
+        assert_eq!(row.entry.name, "access.log");
+        assert!(row.path.ends_with("/logs/nginx/access.log"), "{}", row.path);
+        assert_eq!(panel.expanded_folders(), ["logs", "logs/nginx"]);
+    });
+    // What a folder showed closes with it, so opening it again starts tidy.
+    panel.update(cx, |panel, _, cx| panel.toggle_folder("logs", cx));
+    assert_eq!(panel.keys(cx), ["logs", "notes.txt", "readme.txt"]);
+    panel.update(cx, |panel, _, _| {
+        assert!(panel.expanded_folders().is_empty());
+        assert!(panel.selected_names().is_empty());
+    });
+}
+
+#[gpui::test]
+fn the_other_views_show_the_folder_alone(cx: &mut TestAppContext) {
+    let panel = local_panel(cx);
+    panel.update(cx, |panel, _, cx| {
+        panel.set_view(FileBrowserView::Tree, cx);
+        panel.toggle_folder("logs", cx);
+    });
+    panel.wait_for_rows(
+        &[
+            "logs",
+            "logs/nginx",
+            "logs/app.log",
+            "notes.txt",
+            "readme.txt",
+        ],
+        cx,
+    );
+    for view in [
+        FileBrowserView::Icons,
+        FileBrowserView::LargeIcons,
+        FileBrowserView::Details,
+    ] {
+        panel.update(cx, |panel, _, cx| panel.set_view(view, cx));
+        assert_eq!(
+            panel.keys(cx),
+            ["logs", "notes.txt", "readme.txt"],
+            "{view:?}"
+        );
+    }
+}
+
+#[gpui::test]
+fn the_arrows_move_through_the_listing_and_typing_finds_a_name(cx: &mut TestAppContext) {
+    let panel = local_panel(cx);
+    panel.press("down", cx);
+    assert_eq!(panel.selected(cx), ["logs"]);
+    panel.press("down", cx);
+    assert_eq!(panel.selected(cx), ["notes.txt"]);
+    // Shift takes the rows between along.
+    panel.press("shift-down", cx);
+    assert_eq!(panel.selected(cx), ["notes.txt", "readme.txt"]);
+    panel.press("home", cx);
+    assert_eq!(panel.selected(cx), ["logs"]);
+    panel.press("end", cx);
+    assert_eq!(panel.selected(cx), ["readme.txt"]);
+    // A letter finds the next name that starts with it, and walks on when typed again.
+    panel.update(cx, |panel, _, _| panel.list.forget_typed());
+    panel.press("n", cx);
+    assert_eq!(panel.selected(cx), ["notes.txt"]);
+    panel.update(cx, |panel, _, _| panel.list.forget_typed());
+    panel.press("l", cx);
+    assert_eq!(panel.selected(cx), ["logs"]);
+}
+
+#[gpui::test]
+fn the_trees_arrows_open_close_and_step_out(cx: &mut TestAppContext) {
+    let panel = local_panel(cx);
+    panel.update(cx, |panel, _, cx| panel.set_view(FileBrowserView::Tree, cx));
+    panel.press("down", cx);
+    panel.press("right", cx);
+    panel.wait_for_rows(
+        &[
+            "logs",
+            "logs/nginx",
+            "logs/app.log",
+            "notes.txt",
+            "readme.txt",
+        ],
+        cx,
+    );
+    // Right again goes into the folder; left on what it holds steps out to it.
+    panel.press("right", cx);
+    assert_eq!(panel.selected(cx), ["logs/nginx"]);
+    panel.press("down", cx);
+    assert_eq!(panel.selected(cx), ["logs/app.log"]);
+    panel.press("left", cx);
+    assert_eq!(panel.selected(cx), ["logs"]);
+    panel.press("left", cx);
+    assert_eq!(panel.keys(cx), ["logs", "notes.txt", "readme.txt"]);
+}
+
+#[gpui::test]
+fn enter_and_backspace_go_into_a_folder_and_back_out(cx: &mut TestAppContext) {
+    let panel = local_panel(cx);
+    panel.press("down", cx);
+    panel.press("enter", cx);
+    panel.wait_for_rows(&["nginx", "app.log"], cx);
+    panel.press("backspace", cx);
+    panel.wait_for_rows(&["logs", "notes.txt", "readme.txt"], cx);
 }

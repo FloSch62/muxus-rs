@@ -49,6 +49,7 @@ use super::download::{
     new_file_in, remove_if_empty,
 };
 use super::download_file::{PickedDownload, PickedSink, SinkOutcome, SinkWork};
+use super::file_preview::file_preview_format;
 use super::file_targets::{copied_paths, delete_in_turn, deletion_roots};
 use super::file_transfers::{
     FileTransferRun, PaneSide, cancel_file_transfer, pane_slot, start_file_transfer, terminal_slot,
@@ -57,12 +58,11 @@ use super::format::{format_mtime, format_size, parent_path};
 use super::icons::file_type_icon;
 use super::placement::{
     COMPACT_PANEL_WIDTH, DEFAULT_SFTP_PANEL_WIDTH, NARROW_PANEL_WIDTH, clamp_sftp_panel_width,
-    empty_sftp_listing_label, initial_sftp_path, visible_sftp_entries,
+    empty_sftp_listing_label, initial_sftp_path, is_file_entry, is_folder_entry,
 };
 use super::selection::{
     SftpSelectGesture, SftpSelection, select_all_sftp_entries, select_sftp_entry,
-    selected_sftp_entries, sftp_context_selection, sftp_entry_count, sftp_select_gesture,
-    visible_sftp_selection,
+    sftp_context_selection, sftp_entry_count, sftp_select_gesture, visible_sftp_selection,
 };
 use super::services::{
     SftpListings, SftpServices, notify, notify_error, notify_with_details, services,
@@ -72,7 +72,7 @@ use super::transfer::{
     StopMessages, StopReason, StoppedTransfer, TransferDirection, TransferPhase, TransferProgress,
     TransferProgressState, TransferStop, stopped_transfer,
 };
-use super::view::FileRow;
+use super::view::{FileRow, row_parent_path};
 use crate::features::settings::SettingsPrefs;
 use muxus_ui::widgets::form_field::FormField;
 use muxus_ui::widgets::progress::CircularProgress;
@@ -135,6 +135,9 @@ impl SftpPanelOptions {
 pub enum SftpPanelEvent {
     /// Open the remote file in the editor (`onOpenFile`).
     OpenFile(String),
+    /// Show the file where the editor is, only looked at until a double-click or an edit
+    /// keeps it (`onOpenFile(path, true)`): the editor's temporary tab.
+    PreviewFile(String),
     /// Move the browser between the sidebar and its terminal (`onMove`).
     Move,
     /// Open a file browser window at this path (`onOpenInNewWindow`).
@@ -180,19 +183,6 @@ struct ResizeDrag {
     width: f32,
 }
 
-#[derive(Clone, Copy, Default)]
-struct Columns {
-    size: f32,
-    modified: f32,
-}
-
-// Chrome lays the 27.2px rows (20px icon, 3.6px padding) out on whole pixels.
-const ROW_HEIGHT: f32 = 27.;
-// 22.29px line, 3.6px padding and the border, painted as 31px.
-const HEAD_HEIGHT: f32 = 31.;
-const CELL_PX: f32 = 16.;
-const MIN_NAME_COLUMN: f32 = 64.;
-
 /// The file browser.
 pub struct SftpPanel {
     options: SftpPanelOptions,
@@ -205,7 +195,7 @@ pub struct SftpPanel {
     home_path: Option<String>,
     /// The selected rows (`sftp-selection.ts`).
     selection: SftpSelection,
-    menu: Option<(Point<Pixels>, SftpEntry)>,
+    menu: Option<(Point<Pixels>, FileRow)>,
     /// A file operation (new folder, rename, delete) is under way. Transfers are the
     /// window's, by this pane's slot: see [`Self::is_busy`].
     busy: bool,
@@ -220,9 +210,10 @@ pub struct SftpPanel {
     show_hidden: bool,
     /// The listing in `sort` order.
     listed: Vec<SftpEntry>,
-    /// The rows on show: `listed` without hidden files and the names the filter leaves out.
+    /// The entries on show, in the order of their rows.
     entries: Vec<SftpEntry>,
-    columns: Option<Columns>,
+    /// The rows of the view, the folders opened in the tree and where the keyboard is.
+    list: listing::ListingState,
     fetch: Option<Task<()>>,
     dialogs: DialogQueue,
     resize: Option<ResizeDrag>,
@@ -235,8 +226,24 @@ pub struct SftpPanel {
     focus: FocusHandle,
     /// The listing: a click on a row brings its keys along (select all, delete, clear).
     listing_focus: FocusHandle,
+    /// The other side of a browser with two, which this one copies to.
+    peer: Option<CopyPeer>,
     _subscriptions: Vec<Subscription>,
 }
+
+/// Where a pane sends what "Copy to …" is asked for: the other side of the browser.
+#[derive(Clone)]
+pub struct CopyPeer {
+    /// What the other side is called, as its title says it.
+    pub label: String,
+    /// The arrow that points at it.
+    pub arrow: &'static str,
+    /// Hands the files over; the other side takes them into the folder it shows.
+    pub send: SendToPeer,
+}
+
+/// Takes the files one side hands to the other, with whose files they are.
+pub type SendToPeer = Rc<dyn Fn(CopySide, Vec<DownloadTarget>, &mut Window, &mut App)>;
 
 impl EventEmitter<SftpPanelEvent> for SftpPanel {}
 
@@ -247,10 +254,6 @@ impl Focusable for SftpPanel {
 }
 
 const QUEUE: QueueOf<SftpPanel> = |panel| &mut panel.dialogs;
-
-fn parse_mtime_or_none(entry: &SftpEntry) -> Option<i64> {
-    entry.mtime_ms
-}
 
 impl SftpPanel {
     pub fn new(options: SftpPanelOptions, window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -310,7 +313,7 @@ impl SftpPanel {
             show_hidden: true,
             listed: Vec::new(),
             entries: Vec::new(),
-            columns: None,
+            list: listing::ListingState::default(),
             fetch: None,
             dialogs: DialogQueue::new(),
             resize: None,
@@ -320,6 +323,7 @@ impl SftpPanel {
             open_with: None,
             focus: cx.focus_handle(),
             listing_focus: cx.focus_handle(),
+            peer: None,
             _subscriptions: subscriptions,
         };
         panel.sync_attachment(cx);
@@ -346,10 +350,7 @@ impl SftpPanel {
 
     /// The names on screen, in their order.
     pub fn entry_names(&self) -> Vec<String> {
-        self.entries
-            .iter()
-            .map(|entry| entry.name.clone())
-            .collect()
+        self.list.rows.iter().map(|row| row.key.clone()).collect()
     }
 
     /// A listing request is running.
@@ -370,9 +371,9 @@ impl SftpPanel {
 
     /// The selected names, in listing order.
     pub fn selected_names(&self) -> Vec<String> {
-        self.selected_entries()
+        self.selected_rows()
             .into_iter()
-            .map(|entry| entry.name)
+            .map(|row| row.key)
             .collect()
     }
 
@@ -561,9 +562,7 @@ impl SftpPanel {
     /// button. Rows that are no longer shown drop out of the selection and close their menu,
     /// so a bulk action cannot reach files the user cannot see.
     fn refresh_visible(&mut self, cx: &mut Context<Self>) {
-        let show_hidden = self.shows_hidden_files(cx);
-        self.entries = visible_sftp_entries(&self.listed, show_hidden, &self.filter);
-        self.columns = None;
+        self.rebuild_rows(cx);
         let names = self.entry_names();
         if let Some(selection) = visible_sftp_selection(&self.selection, &names) {
             self.selection = selection;
@@ -571,7 +570,7 @@ impl SftpPanel {
         if self
             .menu
             .as_ref()
-            .is_some_and(|(_, entry)| !names.contains(&entry.name))
+            .is_some_and(|(_, row)| !names.contains(&row.key))
         {
             self.menu = None;
         }
@@ -607,6 +606,10 @@ impl SftpPanel {
                 listings.is_fresh(&conn, &path),
             )
         };
+        if self.listing.generation != generation {
+            // Listed again: so are the folders opened in the tree.
+            self.list.relist();
+        }
         self.listing.generation = generation;
         if self.listing.requested.as_deref() != Some(path.as_str()) {
             // Another folder: nothing of the last one stays on screen (the query of a new
@@ -615,7 +618,7 @@ impl SftpPanel {
             self.listing.error = None;
             self.listed.clear();
             self.entries.clear();
-            self.columns = None;
+            self.list.leave_folder();
         }
         self.listing.requested = Some(path.clone());
         if let Some(cached) = cached {
@@ -661,7 +664,7 @@ impl SftpPanel {
                         this.listing.data = None;
                         this.listed.clear();
                         this.entries.clear();
-                        this.columns = None;
+                        this.list.rows.clear();
                     }
                 }
                 cx.notify();
@@ -697,20 +700,32 @@ impl SftpPanel {
 
     /// The selected entries in listing order; names gone since the last listing drop out.
     fn selected_entries(&self) -> Vec<SftpEntry> {
-        selected_sftp_entries(&self.entries, &self.selection)
+        self.selected_rows()
             .into_iter()
+            .map(|row| row.entry)
+            .collect()
+    }
+
+    /// The selected rows in listing order, each with the path it is at.
+    fn selected_rows(&self) -> Vec<FileRow> {
+        self.list
+            .rows
+            .iter()
+            .filter(|row| self.selection.contains(&row.key))
             .cloned()
             .collect()
+    }
+
+    /// The one selected row, when exactly one is.
+    fn single_row(&self) -> Option<FileRow> {
+        let mut selected = self.selected_rows();
+        (selected.len() == 1).then(|| selected.remove(0))
     }
 
     /// The one selected entry, when exactly one is.
     fn single_entry(&self) -> Option<SftpEntry> {
         let mut selected = self.selected_entries();
         (selected.len() == 1).then(|| selected.remove(0))
-    }
-
-    fn remote_path(&self, entry: &SftpEntry) -> String {
-        join_remote_path(&self.current_path(), &entry.name)
     }
 
     // --- transfers --------------------------------------------------------------------------
@@ -919,13 +934,15 @@ impl SftpPanel {
 
     /// `download`: the file, saved where the user picks. The question comes before the first
     /// byte is asked for.
-    fn download(&mut self, entry: SftpEntry, window: &mut Window, cx: &mut Context<Self>) {
+    fn download(&mut self, row: FileRow, window: &mut Window, cx: &mut Context<Self>) {
         if self.is_busy(cx) {
             Self::warn_busy(cx);
             return;
         }
         // Taken now: a followed terminal can change folders while the file is picked.
-        let file = self.remote_path(&entry);
+        let FileRow {
+            entry, path: file, ..
+        } = row;
         let target = crate::util::file_dialog::ask_save_path(
             &downloads_dir(),
             &local_file_name(&entry.name),
@@ -1025,16 +1042,11 @@ impl SftpPanel {
     /// `downloadFiles`: several files, or folders with everything in them, into one folder
     /// picked up front, so the app does not ask where to save each file. One file asks where
     /// to save it, as before.
-    fn download_files(
-        &mut self,
-        items: Vec<SftpEntry>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn download_files(&mut self, items: Vec<FileRow>, window: &mut Window, cx: &mut Context<Self>) {
         let Some(first) = items.first().cloned() else {
             return;
         };
-        if items.len() == 1 && first.kind == SftpEntryType::File {
+        if items.len() == 1 && first.entry.kind == SftpEntryType::File {
             self.download(first, window, cx);
             return;
         }
@@ -1045,9 +1057,9 @@ impl SftpPanel {
         // Taken now: a followed terminal can change folders while the folder is picked.
         let targets: Vec<DownloadTarget> = items
             .into_iter()
-            .map(|entry| DownloadTarget {
-                path: self.remote_path(&entry),
-                entry,
+            .map(|row| DownloadTarget {
+                path: row.path,
+                entry: row.entry,
             })
             .collect();
         let folder = crate::util::file_dialog::pick_paths(
@@ -1285,12 +1297,33 @@ impl SftpPanel {
         .detach();
     }
 
-    /// "Copy path": where the entries are, one to a line.
-    fn copy_paths(&mut self, entries: &[SftpEntry], cx: &mut Context<Self>) {
-        let paths: Vec<String> = entries
-            .iter()
-            .map(|entry| self.remote_path(entry))
+    /// The other side of a browser with two; `None` where this one stands alone.
+    pub fn set_peer(&mut self, peer: Option<CopyPeer>, cx: &mut Context<Self>) {
+        self.peer = peer;
+        cx.notify();
+    }
+
+    /// "Copy to …": the files and folders among `rows` go to the other side.
+    fn send_to_peer(&mut self, rows: Vec<FileRow>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(peer) = self.peer.clone() else {
+            return;
+        };
+        let targets: Vec<DownloadTarget> = rows
+            .into_iter()
+            .filter(|row| is_file_entry(&row.entry) || is_folder_entry(&row.entry))
+            .map(|row| DownloadTarget {
+                path: row.path,
+                entry: row.entry,
+            })
             .collect();
+        if !targets.is_empty() {
+            (peer.send)(self.side(), targets, window, cx);
+        }
+    }
+
+    /// "Copy path": where the entries are, one to a line.
+    fn copy_paths(&mut self, rows: &[FileRow], cx: &mut Context<Self>) {
+        let paths: Vec<String> = rows.iter().map(|row| row.path.clone()).collect();
         let text = copied_paths(
             paths.iter().map(String::as_str),
             self.is_local() && cfg!(windows),
@@ -1513,13 +1546,16 @@ impl SftpPanel {
         .detach();
     }
 
-    fn rename(&mut self, entry: SftpEntry, window: &mut Window, cx: &mut Context<Self>) {
+    fn rename(&mut self, row: FileRow, window: &mut Window, cx: &mut Context<Self>) {
         if self.is_busy(cx) {
             Self::warn_busy(cx);
             return;
         }
-        let current = self.current_path();
-        let from = self.remote_path(&entry);
+        let FileRow {
+            entry, path: from, ..
+        } = row;
+        // Beside where it is: in the tree that is the folder it was opened in.
+        let current = row_parent_path(&from);
         let answer = self.dialogs.prompt(
             PromptOptions {
                 title: format!("Rename {}", entry.name),
@@ -1555,25 +1591,14 @@ impl SftpPanel {
     }
 
     /// Delete the entries, after asking once for all of them.
-    fn remove(&mut self, targets: Vec<SftpEntry>, window: &mut Window, cx: &mut Context<Self>) {
-        if targets.is_empty() {
+    fn remove(&mut self, rows: Vec<FileRow>, window: &mut Window, cx: &mut Context<Self>) {
+        if rows.is_empty() {
             return;
         }
         if self.is_busy(cx) {
             Self::warn_busy(cx);
             return;
         }
-        let rows: Vec<FileRow> = targets
-            .iter()
-            .map(|target| FileRow {
-                key: target.name.clone(),
-                path: self.remote_path(target),
-                entry: target.clone(),
-                depth: 0,
-                expanded: false,
-                loading: false,
-            })
-            .collect();
         // A folder takes what is in it along: nothing below it is deleted a second time.
         let tops = deletion_roots(&rows);
         let Some(first) = tops.first() else {
@@ -1651,8 +1676,8 @@ impl SftpPanel {
     }
 
     /// "Compare with…": the file, read over SFTP, as the compare dialog's first side.
-    fn compare_file(&mut self, entry: &SftpEntry, cx: &mut Context<Self>) {
-        let path = self.remote_path(entry);
+    fn compare_file(&mut self, row: &FileRow, cx: &mut Context<Self>) {
+        let path = row.path.clone();
         let conn = self.options.conn_id.clone();
         let host = self
             .options
@@ -1676,11 +1701,33 @@ impl SftpPanel {
 
     fn open_locally(
         &mut self,
-        entry: SftpEntry,
+        row: FileRow,
         target: muxus_core::api::LocalOpenTarget,
         cx: &mut Context<Self>,
     ) {
-        let file = self.remote_path(&entry);
+        let FileRow {
+            entry, path: file, ..
+        } = row;
+        if self.is_local() {
+            // This computer's files open where they are.
+            let Some(native) = muxus_ssh::sftp::local::local_native_path(&file, cfg!(windows))
+            else {
+                return;
+            };
+            cx.spawn(async move |_, cx| {
+                let opened = cx
+                    .background_executor()
+                    .spawn(async move {
+                        super::local_open::open_local_copy(Path::new(&native), &target)
+                    })
+                    .await;
+                if let Err(message) = opened {
+                    cx.update(|cx| notify(Status::Error, message, cx));
+                }
+            })
+            .detach();
+            return;
+        }
         let conn = self.options.conn_id.clone();
         let host = self.options.host_label.clone();
         let remote = file.clone();
@@ -1707,11 +1754,12 @@ impl SftpPanel {
     }
 
     /// "Open with…": the chooser this platform has.
-    fn open_with(&mut self, entry: SftpEntry, window: &mut Window, cx: &mut Context<Self>) {
+    fn open_with(&mut self, row: FileRow, window: &mut Window, cx: &mut Context<Self>) {
         use super::local_open::OpenWithChooser;
+        let entry = row.entry.clone();
         match super::local_open::open_with_chooser() {
             Some(OpenWithChooser::System) => {
-                self.open_locally(entry, muxus_core::api::LocalOpenTarget::SystemChooser, cx)
+                self.open_locally(row, muxus_core::api::LocalOpenTarget::SystemChooser, cx)
             }
             Some(OpenWithChooser::ApplicationList) => {
                 // The path is taken now: a followed terminal can change folders
@@ -1724,7 +1772,7 @@ impl SftpPanel {
                         let event = event.clone();
                         this.open_with = None;
                         if let super::open_with::OpenWithEvent::Open(target) = event {
-                            this.open_locally(entry.clone(), target, cx);
+                            this.open_locally(row.clone(), target, cx);
                         }
                         cx.notify();
                     });
@@ -1756,7 +1804,7 @@ impl SftpPanel {
                         let id =
                             format!("{}{}", super::open_with::PICKED_PREFIX, program.display());
                         this.open_locally(
-                            entry,
+                            row,
                             muxus_core::api::LocalOpenTarget::Application { id },
                             cx,
                         );
@@ -1769,76 +1817,6 @@ impl SftpPanel {
     }
 
     // --- events --------------------------------------------------------------------------
-
-    fn on_row_click(
-        &mut self,
-        entry: &SftpEntry,
-        event: &ClickEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        // The row's click is the listing's: empty space below the rows clears the selection.
-        cx.stop_propagation();
-        // A click on a row brings the listing's keys along.
-        window.focus(&self.listing_focus, cx);
-        let modifiers = event.modifiers();
-        let gesture = sftp_select_gesture(
-            modifiers.control,
-            modifiers.platform,
-            modifiers.shift,
-            cfg!(target_os = "macos"),
-        );
-        self.selection =
-            select_sftp_entry(&self.selection, &entry.name, gesture, &self.entry_names());
-        if event.click_count() >= 2 {
-            let path = self.remote_path(entry);
-            match entry.kind {
-                SftpEntryType::Dir => self.navigate(path, window, cx),
-                SftpEntryType::File => self.open_file(path, cx),
-                _ => {}
-            }
-        }
-        cx.notify();
-    }
-
-    fn on_row_menu(&mut self, entry: &SftpEntry, position: Point<Pixels>, cx: &mut Context<Self>) {
-        self.selection = sftp_context_selection(&self.selection, &entry.name);
-        self.menu = Some((position, entry.clone()));
-        cx.notify();
-    }
-
-    /// The listing's keys: Ctrl/Cmd+A selects everything, Esc clears, Delete (Cmd+Backspace on
-    /// macOS) deletes the selection.
-    fn on_listing_key(
-        &mut self,
-        event: &KeyDownEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let keystroke = &event.keystroke;
-        let modifiers = keystroke.modifiers;
-        let is_mac = cfg!(target_os = "macos");
-        let command = if is_mac {
-            modifiers.platform
-        } else {
-            modifiers.control
-        };
-        let key = keystroke.key.as_str();
-        if command && !modifiers.shift && !modifiers.alt && key == "a" {
-            self.selection = select_all_sftp_entries(&self.entry_names());
-        } else if key == "escape" && !self.selection.is_empty() {
-            self.selection = SftpSelection::default();
-        } else if (key == "delete" || (is_mac && modifiers.platform && key == "backspace"))
-            && !self.selected_entries().is_empty()
-        {
-            let targets = self.selected_entries();
-            self.remove(targets, window, cx);
-        } else {
-            return;
-        }
-        cx.stop_propagation();
-        cx.notify();
-    }
 
     fn on_drop_paths(
         &mut self,
@@ -1854,41 +1832,6 @@ impl SftpPanel {
     }
 
     // --- rendering ------------------------------------------------------------------------
-
-    fn columns(&mut self, window: &mut Window) -> Columns {
-        if let Some(columns) = self.columns {
-            return columns;
-        }
-        let head = |text: &str, window: &mut Window| {
-            muxus_ui::text::measure_text(window, text, fonts::UI, 12., 550.)
-        };
-        let mut size = head("Size", window);
-        let mut modified = head("Modified", window);
-        for entry in &self.entries {
-            if entry.kind == SftpEntryType::File {
-                size = size.max(muxus_ui::text::measure_text(
-                    window,
-                    &format_size(entry.size),
-                    fonts::UI,
-                    12.,
-                    400.,
-                ));
-            }
-            modified = modified.max(muxus_ui::text::measure_text(
-                window,
-                &format_mtime(parse_mtime_or_none(entry)),
-                fonts::UI,
-                12.,
-                400.,
-            ));
-        }
-        let columns = Columns {
-            size: (size + 2. * CELL_PX).max(72.),
-            modified: (modified + 2. * CELL_PX).max(112.),
-        };
-        self.columns = Some(columns);
-        columns
-    }
 
     fn render_header(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
         let p = theme.palette;
@@ -2062,10 +2005,10 @@ impl SftpPanel {
                     .tooltip(download_label)
                     .disabled(busy || downloads.is_empty())
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        let items: Vec<SftpEntry> = this
-                            .selected_entries()
+                        let items: Vec<FileRow> = this
+                            .selected_rows()
                             .into_iter()
-                            .filter(downloadable)
+                            .filter(|row| downloadable(&row.entry))
                             .collect();
                         this.download_files(items, window, cx);
                     })),
@@ -2075,9 +2018,8 @@ impl SftpPanel {
                     .tooltip("Open selected file in editor")
                     .disabled(busy || !file_selected)
                     .on_click(cx.listener(|this, _, _, cx| {
-                        if let Some(entry) = this.single_entry() {
-                            let path = this.remote_path(&entry);
-                            this.open_file(path, cx);
+                        if let Some(row) = this.single_row() {
+                            this.open_file(row.path, cx);
                         }
                     })),
             );
@@ -2094,10 +2036,14 @@ impl SftpPanel {
             // `flex: 1 1 0`: the hint gives way to the filter before the buttons do.
             buttons = buttons.flex_1().child(
                 div().ml(px(4.)).flex_1().min_w_0().child(
-                    label("Drag in to upload · drag out to download")
-                        .size(caption.size)
-                        .line_height(caption.line_height)
-                        .color(p.text.disabled),
+                    label(match &self.peer {
+                        Some(peer) => format!("Drag to {} to copy", peer.label),
+                        None if self.is_local() => String::new(),
+                        None => "Drag in to upload · drag out to download".into(),
+                    })
+                    .size(caption.size)
+                    .line_height(caption.line_height)
+                    .color(p.text.disabled),
                 ),
             );
         }
@@ -2121,6 +2067,7 @@ impl SftpPanel {
                     .start(icon("Search", 16., p.action.active))
                     .flexible(),
             )
+            .child(self.render_view_button(cx))
             .child(
                 IconButton::new(
                     "sftp-hidden",
@@ -2153,334 +2100,83 @@ impl SftpPanel {
                     .flex_grow(1.)
                     .flex_shrink(1.)
                     .flex_basis(px(140.))
-                    .max_w(px(232.)),
+                    .max_w(px(264.)),
             )
         }
-    }
-
-    fn render_table(
-        &mut self,
-        theme: &Theme,
-        narrow: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let p = theme.palette;
-        let columns = self.columns(window);
-        let available = self
-            .body_bounds
-            .get()
-            .map(|bounds| muxus_ui::zoom::unzoom(bounds.size.width))
-            .unwrap_or(self.options.width - 1.);
-        let fixed = columns.size + if narrow { 0. } else { columns.modified };
-        // Chrome gives the name column what the fixed columns leave, down to
-        // a sliver; names longer than that run into its padding.
-        let table_width = available.max(fixed + MIN_NAME_COLUMN);
-        let name_width = table_width - fixed;
-        let head_bg = if self.options.in_sidebar {
-            p.sidebar
-        } else {
-            p.background_default
-        };
-        let sort = self.sort;
-        // A click sorts by the column, a second one reverses it; on hover, an unsorted
-        // column's faint arrow shows where a click starts.
-        let sort_label = |id: &'static str, key: SftpSortKey, text: &'static str| {
-            let direction = |sort: SftpSort| {
-                if sort.descending {
-                    SortDirection::Desc
-                } else {
-                    SortDirection::Asc
-                }
-            };
-            TableSortLabel::new(id, text, (sort.key == key).then(|| direction(sort)))
-                .idle(direction(next_sftp_sort(sort, key)))
-                .arrow(14., 2.)
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    cx.stop_propagation();
-                    this.sort_by(key, cx)
-                }))
-        };
-        let mut header = div()
-            .flex()
-            .flex_none()
-            .w(px(table_width))
-            .h(px(HEAD_HEIGHT))
-            .bg(head_bg)
-            .border_b_1()
-            .border_color(p.divider)
-            .child(
-                div()
-                    .w(px(name_width))
-                    .px(px(CELL_PX))
-                    .flex()
-                    .items_center()
-                    .child(sort_label("sftp-sort-name", SftpSortKey::Name, "Name")),
-            )
-            .child(
-                // The arrow sits in the left padding, so the narrow column keeps its width.
-                div()
-                    .w(px(columns.size))
-                    .pl(px(4.))
-                    .pr(px(CELL_PX))
-                    .flex()
-                    .items_center()
-                    .justify_end()
-                    .child(sort_label("sftp-sort-size", SftpSortKey::Size, "Size").reversed()),
-            );
-        if !narrow {
-            header = header.child(
-                div()
-                    .w(px(columns.modified))
-                    .px(px(CELL_PX))
-                    .flex()
-                    .items_center()
-                    .child(sort_label(
-                        "sftp-sort-modified",
-                        SftpSortKey::Modified,
-                        "Modified",
-                    )),
-            );
-        }
-
-        let count = self.entries.len();
-        let body: AnyElement = if count == 0 && !self.listing.fetching {
-            let caption = theme.typography.caption;
-            div()
-                .flex()
-                .flex_col()
-                .items_center()
-                .gap(px(4.))
-                .py(px(24.))
-                .w(px(table_width))
-                .child(icon("FolderOffOutlined", 26., p.text.disabled))
-                .child(
-                    label(self.empty_label())
-                        .size(caption.size)
-                        .line_height(caption.line_height)
-                        .color(p.text.secondary)
-                        .no_truncate(),
-                )
-                .into_any_element()
-        } else {
-            let theme = *theme;
-            uniform_list(
-                "sftp-rows",
-                count,
-                cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
-                    range
-                        .map(|index| {
-                            this.render_row(index, &theme, narrow, name_width, columns, cx)
-                        })
-                        .collect::<Vec<_>>()
-                }),
-            )
-            .w(px(table_width))
-            .flex_1()
-            .into_any_element()
-        };
-        let table = div()
-            .flex()
-            .flex_col()
-            .size_full()
-            .w(px(table_width))
-            .child(header)
-            .child(body);
-        if table_width > available + 0.5 {
-            div()
-                .id("sftp-table-scroll")
-                .size_full()
-                .overflow_x_scroll()
-                .child(table)
-                .into_any_element()
-        } else {
-            table.into_any_element()
-        }
-    }
-
-    fn render_row(
-        &mut self,
-        index: usize,
-        theme: &Theme,
-        narrow: bool,
-        name_width: f32,
-        columns: Columns,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let p = theme.palette;
-        let Some(entry) = self.entries.get(index).cloned() else {
-            return div().into_any_element();
-        };
-        let selected = self.selection.contains(&entry.name);
-        let hover = if selected {
-            alpha(
-                p.primary.main,
-                p.action.selected_opacity + p.action.hover_opacity,
-            )
-        } else {
-            p.action.hover
-        };
-        let is_file = entry.kind == SftpEntryType::File;
-        let cell_text = |text: String| {
-            label(text)
-                .size(12.)
-                .line_height(17.16)
-                .color(p.text.secondary)
-                .no_truncate()
-        };
-        let click_entry = entry.clone();
-        let menu_entry = entry.clone();
-        let mut row = div()
-            .id(ElementId::Name(format!("sftp-row-{}", entry.name).into()))
-            .flex()
-            .h(px(ROW_HEIGHT))
-            .w(px(name_width
-                + columns.size
-                + if narrow { 0. } else { columns.modified }))
-            .cursor(if is_file {
-                CursorStyle::OpenHand
-            } else {
-                CursorStyle::PointingHand
-            })
-            .hover(move |s| s.bg(hover))
-            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
-                this.on_row_click(&click_entry, event, window, cx)
-            }))
-            .on_mouse_down(
-                MouseButton::Right,
-                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                    this.on_row_menu(&menu_entry, event.position, cx)
-                }),
-            )
-            .child(
-                div()
-                    .w(px(name_width))
-                    .min_w_0()
-                    .pl(px(CELL_PX))
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .child(file_type_icon(&entry.name, entry.kind))
-                    .child(
-                        label(entry.name.clone())
-                            .size(12.)
-                            .line_height(17.16)
-                            .color(p.text.primary)
-                            .grow(),
-                    ),
-            )
-            .child(
-                div()
-                    .w(px(columns.size))
-                    .h_full()
-                    .px(px(CELL_PX))
-                    .flex()
-                    .items_center()
-                    .justify_end()
-                    .border_b_1()
-                    .border_color(p.divider)
-                    .child(cell_text(if is_file {
-                        format_size(entry.size)
-                    } else {
-                        String::new()
-                    })),
-            );
-        if !narrow {
-            row = row.child(
-                div()
-                    .w(px(columns.modified))
-                    .h_full()
-                    .px(px(CELL_PX))
-                    .flex()
-                    .items_center()
-                    .border_b_1()
-                    .border_color(p.divider)
-                    .child(cell_text(format_mtime(entry.mtime_ms))),
-            );
-        }
-        if selected {
-            row = row.bg(alpha(p.primary.main, p.action.selected_opacity));
-        }
-        if is_file {
-            row = row.tooltip(muxus_ui::widgets::Tooltip::text(
-                "Double-click to edit · drag out to download",
-            ));
-        }
-        if is_file && let Some(ticket) = entry.download_ticket.clone() {
-            // Drag out to download: the file is fetched (by its drag ticket)
-            // as soon as the drag starts and handed to the desktop as a file
-            // once the pointer leaves the window, still downloading or not:
-            // it takes its name when it is complete, so a drop that comes
-            // first finds nothing rather than half a file.
-            row = row
-                .on_drag(
-                    DraggedFile {
-                        conn_id: self.options.conn_id.clone(),
-                        ticket,
-                        name: entry.name.clone(),
-                        local: Rc::default(),
-                    },
-                    |dragged, _, _, cx| {
-                        dragged.fetch(cx);
-                        let name = dragged.name.clone();
-                        cx.new(|_| DragPreview { name })
-                    },
-                )
-                .external_drag_payload(|dragged: &DraggedFile, _, _| {
-                    let file = dragged.local.borrow().clone()?;
-                    Some(ExternalDragPayload::Files(FileDragPaths::new([(
-                        file, false,
-                    )])))
-                });
-        }
-        row.into_any_element()
     }
 
     fn render_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let (position, entry) = self.menu.clone()?;
+        let (position, row) = self.menu.clone()?;
         let theme = *cx.theme();
         let entity = cx.entity().downgrade();
         // A right-click inside a selection of several acts on all of them.
-        let selected = self.selected_entries();
-        let targets = if selected.len() > 1 && self.selection.contains(&entry.name) {
+        let selected = self.selected_rows();
+        let targets = if selected.len() > 1 && self.selection.contains(&row.key) {
             selected
         } else {
-            vec![entry.clone()]
+            vec![row.clone()]
         };
-        let is_file = targets.len() == 1 && entry.kind == SftpEntryType::File;
-        let downloads: Vec<SftpEntry> = targets
+        let single = targets.len() == 1;
+        let is_file = single && row.entry.kind == SftpEntryType::File;
+        let downloads: Vec<FileRow> = targets
             .iter()
-            .filter(|target| downloadable(target))
+            .filter(|target| downloadable(&target.entry))
             .cloned()
             .collect();
-        let local = super::local_open::can_open_locally();
+        let copies: Vec<FileRow> = targets
+            .iter()
+            .filter(|target| is_file_entry(&target.entry) || is_folder_entry(&target.entry))
+            .cloned()
+            .collect();
+        let is_local = self.is_local();
+        // This computer's files open where they are; a host's through a copy.
+        let local = is_local || super::local_open::can_open_locally();
         let chooser = super::local_open::open_with_chooser().is_some();
         let mut items: Vec<AnyElement> = Vec::new();
         let close = |this: &mut Self, cx: &mut Context<Self>| {
             this.menu = None;
             cx.notify();
         };
-        if is_file {
-            let e = entry.clone();
+        if single && is_folder_entry(&row.entry) {
+            let path = row.path.clone();
             items.push(
-                MenuItem::new("sftp-menu-edit", "Open in editor")
-                    .icon("EditOutlined")
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        let path = this.remote_path(&e);
+                MenuItem::new("sftp-menu-open", "Open")
+                    .icon("FolderOpenOutlined")
+                    .on_click(cx.listener(move |this, _, window, cx| {
                         close(this, cx);
-                        this.open_file(path, cx);
+                        this.navigate(path.clone(), window, cx);
                     }))
                     .into_any_element(),
             );
+        }
+        if is_file {
+            let path = row.path.clone();
+            let preview = file_preview_format(&row.entry.name).is_some();
+            items.push(
+                MenuItem::new(
+                    "sftp-menu-edit",
+                    if preview { "Preview" } else { "Open in editor" },
+                )
+                .icon(if preview {
+                    "VisibilityOutlined"
+                } else {
+                    "EditOutlined"
+                })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    close(this, cx);
+                    this.open_file(path.clone(), cx);
+                }))
+                .into_any_element(),
+            );
             if local {
-                let e = entry.clone();
+                let r = row.clone();
                 items.push(
                     MenuItem::new("sftp-menu-default", "Open with default program")
                         .icon("LaunchOutlined")
                         .on_click(cx.listener(move |this, _, _, cx| {
                             close(this, cx);
                             this.open_locally(
-                                e.clone(),
+                                r.clone(),
                                 muxus_core::api::LocalOpenTarget::Default,
                                 cx,
                             );
@@ -2489,21 +2185,56 @@ impl SftpPanel {
                 );
             }
             if chooser {
-                let e = entry.clone();
+                let r = row.clone();
                 items.push(
                     MenuItem::new("sftp-menu-open-with", "Open with…")
                         .icon("AppsOutlined")
                         .on_click(cx.listener(move |this, _, window, cx| {
                             close(this, cx);
-                            this.open_with(e.clone(), window, cx);
+                            this.open_with(r.clone(), window, cx);
                         }))
                         .into_any_element(),
                 );
             }
         }
+        if single && is_local {
+            let path = row.path.clone();
+            items.push(
+                MenuItem::new("sftp-menu-reveal", "Show in file manager")
+                    .icon("LaunchOutlined")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        close(this, cx);
+                        if let Some(native) =
+                            muxus_ssh::sftp::local::local_native_path(&path, cfg!(windows))
+                        {
+                            cx.reveal_path(Path::new(&native));
+                        }
+                    }))
+                    .into_any_element(),
+            );
+        }
+        if !copies.is_empty()
+            && let Some(peer) = &self.peer
+        {
+            let text = if copies.len() > 1 {
+                format!("Copy {} items to {}", copies.len(), peer.label)
+            } else {
+                format!("Copy to {}", peer.label)
+            };
+            items.push(
+                MenuItem::new("sftp-menu-copy-to", text)
+                    .icon(peer.arrow)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        close(this, cx);
+                        this.send_to_peer(copies.clone(), window, cx);
+                    }))
+                    .into_any_element(),
+            );
+        }
         if !downloads.is_empty() {
+            let entries: Vec<SftpEntry> = downloads.iter().map(|row| row.entry.clone()).collect();
             let download = if downloads.len() > 1 {
-                format!("Download {} {}", downloads.len(), download_noun(&downloads))
+                format!("Download {} {}", downloads.len(), download_noun(&entries))
             } else {
                 "Download".into()
             };
@@ -2519,25 +2250,25 @@ impl SftpPanel {
         }
         // Compare takes one file, so a selection of several does not offer it.
         if is_file {
-            let e = entry.clone();
+            let r = row.clone();
             items.push(
                 MenuItem::new("sftp-menu-compare", "Compare with…")
                     .icon("CompareArrows")
                     .on_click(cx.listener(move |this, _, _, cx| {
                         close(this, cx);
-                        this.compare_file(&e, cx);
+                        this.compare_file(&r, cx);
                     }))
                     .into_any_element(),
             );
         }
         if targets.len() < 2 {
-            let e = entry.clone();
+            let r = row.clone();
             items.push(
                 MenuItem::new("sftp-menu-rename", "Rename…")
                     .icon("DriveFileRenameOutline")
                     .on_click(cx.listener(move |this, _, window, cx| {
                         close(this, cx);
-                        this.rename(e.clone(), window, cx);
+                        this.rename(r.clone(), window, cx);
                     }))
                     .into_any_element(),
             );
@@ -3136,6 +2867,8 @@ impl Render for SftpPanel {
                 }
             }))
             .relative()
+            .flex()
+            .flex_col()
             .flex_1()
             .min_h_0()
             .overflow_hidden()
@@ -3145,12 +2878,13 @@ impl Render for SftpPanel {
                     .size_full(),
             );
         if (self.listing.fetching || self.busy) && transfer.is_none() {
+            let grid = self.view(cx).is_grid();
             body = body.child(
                 div()
                     .absolute()
-                    .top(px(8.))
+                    .top(px(if grid { 8. } else { 6. }))
                     .right(px(12.))
-                    .child(CircularProgress::new("sftp-spinner", 18., p.primary.main)),
+                    .child(CircularProgress::new("sftp-spinner", 16., p.primary.main)),
             );
         }
         body = if let Some(error) = &self.listing.error {
@@ -3164,7 +2898,7 @@ impl Render for SftpPanel {
                 ),
             )
         } else {
-            body.child(self.render_table(&theme, narrow, window, cx))
+            body.child(self.render_listing(&theme, window, cx))
         };
         root = root.child(body);
         if self.options.follow_toggle {
@@ -3199,6 +2933,9 @@ impl Render for SftpPanel {
         if let Some(menu) = self.render_menu(cx) {
             root = root.child(menu);
         }
+        if let Some(menu) = self.render_view_menu(cx) {
+            root = root.child(menu);
+        }
         if let Some(tracker) = self.render_resize_tracker(cx) {
             root = root.child(tracker);
         }
@@ -3212,5 +2949,6 @@ impl Render for SftpPanel {
     }
 }
 
+mod listing;
 #[cfg(test)]
 mod tests;

@@ -204,7 +204,11 @@ impl AppShell {
 
     fn on_panel_event(&mut self, tab_id: &str, event: &SftpPanelEvent, cx: &mut Context<Self>) {
         match event {
-            SftpPanelEvent::OpenFile(path) => self.open_editor(tab_id, path, cx),
+            // The editor's temporary tab is the editor's to build: until then a file that is
+            // only looked at opens like any other.
+            SftpPanelEvent::OpenFile(path) | SftpPanelEvent::PreviewFile(path) => {
+                self.open_editor(tab_id, path, cx)
+            }
             SftpPanelEvent::Move => {
                 let target = match self.prefs.file_browser_position {
                     FileBrowserPosition::Pane => FileBrowserPosition::Sidebar,

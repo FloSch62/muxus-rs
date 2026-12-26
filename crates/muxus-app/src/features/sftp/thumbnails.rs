@@ -136,7 +136,7 @@ impl<P: Clone> Thumbnails<P> {
     }
 
     /// The next image to fetch, while fewer than [`CONCURRENT_LOADS`] are on their way.
-    pub fn next(&mut self) -> Option<ThumbnailJob> {
+    pub fn next_job(&mut self) -> Option<ThumbnailJob> {
         while self.running.len() < CONCURRENT_LOADS {
             let job = self.queue.pop_front()?;
             if job.wanted_in < self.pass {
@@ -177,7 +177,7 @@ pub fn scaled_picture(bytes: &[u8]) -> Option<Arc<RenderImage>> {
         .resize_exact(width, height, image::imageops::FilterType::Triangle)
         .into_rgba8();
     // GPUI draws BGRA.
-    for pixel in picture.chunks_exact_mut(4) {
+    for pixel in picture.as_chunks_mut::<4>().0 {
         pixel.swap(0, 2);
     }
     Some(Arc::new(RenderImage::new(vec![image::Frame::new(picture)])))
@@ -297,12 +297,15 @@ mod tests {
         for key in ["a", "b", "c", "d", "e"] {
             assert_eq!(ask(&mut thumbnails, key), None);
         }
-        let started: Vec<String> = std::iter::from_fn(|| thumbnails.next())
+        let started: Vec<String> = std::iter::from_fn(|| thumbnails.next_job())
             .map(|job| job.key)
             .collect();
         assert_eq!(started, ["e", "d", "c"]);
         thumbnails.done("d", Some(4));
-        assert_eq!(thumbnails.next().map(|job| job.key).as_deref(), Some("b"));
+        assert_eq!(
+            thumbnails.next_job().map(|job| job.key).as_deref(),
+            Some("b")
+        );
         assert_eq!(ask(&mut thumbnails, "d"), Some(4));
     }
 
@@ -312,12 +315,15 @@ mod tests {
         thumbnails.begin_pass();
         ask(&mut thumbnails, "a");
         ask(&mut thumbnails, "a");
-        assert_eq!(thumbnails.next().map(|job| job.key).as_deref(), Some("a"));
+        assert_eq!(
+            thumbnails.next_job().map(|job| job.key).as_deref(),
+            Some("a")
+        );
         ask(&mut thumbnails, "a");
-        assert_eq!(thumbnails.next(), None);
+        assert_eq!(thumbnails.next_job(), None);
         thumbnails.done("a", None);
         ask(&mut thumbnails, "a");
-        assert_eq!(thumbnails.next(), None);
+        assert_eq!(thumbnails.next_job(), None);
     }
 
     #[test]
@@ -331,7 +337,7 @@ mod tests {
         thumbnails.begin_pass();
         ask(&mut thumbnails, "b");
         ask(&mut thumbnails, "x");
-        let started: Vec<String> = std::iter::from_fn(|| thumbnails.next())
+        let started: Vec<String> = std::iter::from_fn(|| thumbnails.next_job())
             .map(|job| job.key)
             .collect();
         assert_eq!(started, ["x", "b"]);

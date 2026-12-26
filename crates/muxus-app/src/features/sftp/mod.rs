@@ -5,6 +5,7 @@
 //! `muxus_session::Backend`.
 
 pub mod background_transfers;
+pub mod browser_prefs;
 pub mod copy;
 pub mod dialogs;
 pub mod docked;

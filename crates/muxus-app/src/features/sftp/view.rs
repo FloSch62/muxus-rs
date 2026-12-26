@@ -126,6 +126,9 @@ pub fn row_parent_path(path: &str) -> String {
     }
 }
 
+/// What an opened folder of the tree holds, by its key; `None` until it is listed.
+pub type ChildrenOf<'a> = dyn Fn(&str) -> Option<&'a [SftpEntry]> + 'a;
+
 /// What [`file_rows`] goes by.
 #[derive(Clone, Copy)]
 pub struct FileRowOptions<'a> {
@@ -135,7 +138,7 @@ pub struct FileRowOptions<'a> {
     /// Keys of the folders opened in the tree.
     pub expanded: Option<&'a HashSet<String>>,
     /// What an opened folder holds, by its key; `None` until it is listed.
-    pub children: Option<&'a dyn Fn(&str) -> Option<&'a [SftpEntry]>>,
+    pub children: Option<&'a ChildrenOf<'a>>,
 }
 
 impl FileRowOptions<'_> {

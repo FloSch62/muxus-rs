@@ -541,86 +541,106 @@ fn color(value: Option<&str>, fallback: Hsla) -> Hsla {
 
 /// The short label over a badge: Inter at 7px (5.5px past two characters),
 /// heavy and tightly tracked, centred in `inset` of the badge.
-fn badge_label(text: &'static str, ink: Hsla, weight: f32, tracking: f32) -> impl IntoElement {
-    let size = if text.chars().count() > 2 { 5.5 } else { 7. };
+fn badge_label(
+    text: &'static str,
+    ink: Hsla,
+    weight: f32,
+    tracking: f32,
+    scale: f32,
+) -> impl IntoElement {
+    let size = if text.chars().count() > 2 { 5.5 } else { 7. } * scale;
     label(text)
         .size(size)
         .weight(weight)
-        .tracking(tracking)
+        .tracking(tracking * scale)
         .line_height(size)
         .color(ink)
         .no_truncate()
 }
 
-fn file_badge(visual: FileVisual) -> AnyElement {
+fn file_badge(visual: FileVisual, scale: f32) -> AnyElement {
     if let Some(glyph) = visual.glyph {
-        return icon(glyph, 19., hex(visual.color)).into_any_element();
+        return icon(glyph, 19. * scale, hex(visual.color)).into_any_element();
     }
     let ink = color(visual.label_color, hex(super::palette::LABEL_INK));
     div()
         .relative()
         .flex_none()
-        .size(px(20.))
-        .child(
-            div()
-                .absolute()
-                .inset_0()
-                .child(icon("DescriptionRounded", 20., hex(visual.color))),
-        )
+        .size(px(20. * scale))
+        .child(div().absolute().inset_0().child(icon(
+            "DescriptionRounded",
+            20. * scale,
+            hex(visual.color),
+        )))
         .children(visual.label.map(|text| {
             // `inset: 5px 2px 1px 1px`
             div()
                 .absolute()
-                .top(px(5.))
-                .right(px(2.))
-                .bottom(px(1.))
-                .left(px(1.))
+                .top(px(5. * scale))
+                .right(px(2. * scale))
+                .bottom(px(scale))
+                .left(px(scale))
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(badge_label(text, ink, 800., -0.35))
+                .child(badge_label(text, ink, 800., -0.35, scale))
         }))
         .into_any_element()
 }
 
-fn folder_badge(name: &str) -> AnyElement {
+fn folder_badge(name: &str, scale: f32) -> AnyElement {
     let visual = folder_icon_kind(name).visual();
     let ink = color(visual.label_color, hex(super::palette::LABEL_INK));
     div()
         .relative()
         .flex_none()
-        .w(px(21.))
-        .h(px(20.))
-        .child(
-            div()
-                .absolute()
-                .inset_0()
-                .child(icon("FolderRounded", 21., hex(visual.color))),
-        )
+        .w(px(21. * scale))
+        .h(px(20. * scale))
+        .child(div().absolute().inset_0().child(icon(
+            "FolderRounded",
+            21. * scale,
+            hex(visual.color),
+        )))
         .children(visual.label.map(|text| {
             // `inset: 7px 1px 1px`; the bundled Inter stops at 800.
             div()
                 .absolute()
-                .top(px(7.))
-                .right(px(1.))
-                .bottom(px(1.))
-                .left(px(1.))
+                .top(px(7. * scale))
+                .right(px(scale))
+                .bottom(px(scale))
+                .left(px(scale))
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(badge_label(text, ink, 800., -0.45))
+                .child(badge_label(text, ink, 800., -0.45, scale))
         }))
         .into_any_element()
 }
 
 /// `<FileTypeIcon name type />`: a compact icon for remote files, folders, and links.
 pub fn file_type_icon(name: &str, kind: SftpEntryType) -> AnyElement {
+    file_type_icon_scaled(name, kind, 1.)
+}
+
+/// The same icon drawn `scale` times as large, as the icon views show it.
+pub fn file_type_icon_scaled(name: &str, kind: SftpEntryType, scale: f32) -> AnyElement {
     match kind {
-        SftpEntryType::Dir => folder_badge(name),
+        SftpEntryType::Dir => folder_badge(name, scale),
         SftpEntryType::Link => {
-            icon("LinkRounded", 19., hex(super::palette::LINK_COLOR)).into_any_element()
+            icon("LinkRounded", 19. * scale, hex(super::palette::LINK_COLOR)).into_any_element()
         }
-        SftpEntryType::File | SftpEntryType::Other => file_badge(file_icon_kind(name).visual()),
+        SftpEntryType::File | SftpEntryType::Other => {
+            file_badge(file_icon_kind(name).visual(), scale)
+        }
+    }
+}
+
+/// What a listed entry is drawn as: a link shows what it leads to (`EntryIcon`).
+pub fn entry_icon_kind(entry: &muxus_core::api::SftpEntry) -> SftpEntryType {
+    match (entry.kind, entry.target) {
+        (SftpEntryType::Link, Some(SftpEntryType::Dir)) => SftpEntryType::Dir,
+        (SftpEntryType::Link, Some(SftpEntryType::File)) => SftpEntryType::File,
+        (kind, _) => kind,
     }
 }
 
