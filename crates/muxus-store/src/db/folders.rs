@@ -8,7 +8,7 @@ use muxus_core::folder_paths::{
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use super::hosts::login_sequence_from_json;
-use super::{Database, DbResult, assert_secret_free, require_non_empty};
+use super::{Database, DbResult, assert_secret_free, require_non_empty, utc_timestamp};
 use crate::ids::nanoid;
 
 /// One folder's shared SSH defaults, keyed by its case-folded path.
@@ -43,8 +43,8 @@ fn folder_from_row(row: &Row<'_>) -> rusqlite::Result<FolderSettingsRow> {
         path_key: row.get("path_key")?,
         auth: serde_json::from_str(&auth).unwrap_or_default(),
         login_sequence: login_sequence_from_json(login_sequence.as_deref()),
-        created_at: row.get("created_at")?,
-        updated_at: row.get("updated_at")?,
+        created_at: utc_timestamp(row.get("created_at")?),
+        updated_at: utc_timestamp(row.get("updated_at")?),
     })
 }
 

@@ -1,8 +1,13 @@
 // Writes the golden JSON fixtures for muxus-core: what the TypeScript's zod
 // schemas output (JSON.stringify of the parsed value) for a set of inputs,
 // and which inputs they reject. Expects the TypeScript checkout beside this
-// repository (../muxus); run from its server directory:
-//   ./node_modules/.bin/tsx --tsconfig <this dir>/tsconfig.json <this dir>/gen.ts
+// repository (../muxus); run from its server directory, with a scratch HOME:
+//   TSX_TSCONFIG_PATH=<this dir>/tsconfig.json node --import tsx <this dir>/gen.ts <out file>
+// From a worktree the relative imports lead nowhere: copy this directory to a
+// scratch directory six levels below one that has a link named `muxus` to the
+// checkout, and run the copy.
+// workspaces.ts, tunnels.ts and profiles.ts are the server's route files with
+// their imports pointed at the checkout and the one schema exported.
 import { writeFileSync } from 'node:fs';
 import {
   desktopClientMessageSchema,
@@ -471,6 +476,300 @@ server('managementServer', 'result', {
   bytes: 100,
 });
 server('managementServer', 'stream-end', { op: 'stream-end', id: 'r2', error: { message: 'cancelled', code: 'CANCELLED', cancelled: true } });
+
+// What v0.18.0 added to the schemas above.
+ok('sessionProfile', 'web-full', {
+  openInBrowser: true,
+  directFirst: false,
+  sshGatewayFallbacks: [{ target: 'relay' }, { profileId: 'p2', target: 'edge' }],
+  sshGateway: { profileId: 'p1', target: ' bastion ' },
+  url: ' https://portal.example.test/status ',
+  profileId: 'w1',
+  kind: 'web',
+});
+ok('sessionProfile', 'web-minimal', { kind: 'web', url: 'http://10.0.0.1' });
+reject('sessionProfile', 'web-other-scheme', { kind: 'web', url: 'ftp://files.example.test' });
+reject('sessionProfile', 'web-without-host', { kind: 'web', url: 'https://' });
+ok('sessionProfile', 'ssh-algorithms', {
+  macs: 'hmac-sha2-256,hmac-sha2-512',
+  ciphers: '^aes256-ctr',
+  hostKeyAlgorithms: '+ssh-rsa',
+  kexAlgorithms: '-diffie-hellman-group1-sha1,diffie-hellman-group14-*',
+  proxyJumpFallbacks: [['b1', 'b2'], ['c']],
+  useConfig: false,
+  target: 'route-server.example.test',
+  profileId: 'route-server',
+  kind: 'ssh',
+});
+reject('sessionProfile', 'ssh-algorithm-list-with-blank', { kind: 'ssh', target: 'a', kexAlgorithms: 'a b' });
+reject('sessionProfile', 'ssh-algorithm-list-empty', { kind: 'ssh', target: 'a', ciphers: '' });
+reject('sessionProfile', 'ssh-empty-fallback-route', { kind: 'ssh', target: 'a', proxyJumpFallbacks: [[]] });
+ok('sessionProfile', 'ssh-container', {
+  kind: 'ssh',
+  target: 'docker-01',
+  environment: { shell: 'bash', container: 'web_1', runtime: 'podman', kind: 'container' },
+});
+ok('sessionProfile', 'ssh-pod-logs', {
+  kind: 'ssh',
+  target: 'k8s-01',
+  environment: { previous: true, container: 'app', pod: 'web-0', namespace: 'default', context: 'lab', kind: 'pod-logs' },
+});
+ok('sessionProfile', 'ssh-libvirt-console', {
+  kind: 'ssh',
+  target: 'kvm-01',
+  environment: { uri: 'qemu:///system', domain: 'vm1', kind: 'libvirt-console' },
+});
+ok('sessionProfile', 'ssh-proxmox-serial', { kind: 'ssh', target: 'pve', environment: { kind: 'proxmox-serial', vmid: 101 } });
+ok('sessionProfile', 'ssh-rex-terminal', {
+  kind: 'ssh',
+  target: 'build-01',
+  environment: { name: 'Build', block: 'blk:b-2', session: 'ses:a-1', kind: 'rex' },
+});
+ok('sessionProfile', 'ssh-rex-new-session', { kind: 'ssh', target: 'build-01', environment: { startNew: true, kind: 'rex' } });
+ok('sessionProfile', 'ssh-tmux-pane', {
+  kind: 'ssh',
+  target: 'build-01',
+  environment: { name: 'logs', block: '1700000000%7', session: '1700000000$3', kind: 'tmux' },
+});
+ok('sessionProfile', 'local-pod', {
+  kind: 'local',
+  environment: { kind: 'pod', namespace: 'kube-system', pod: 'coredns-abc' },
+});
+reject('sessionProfile', 'ssh-rex-terminal-without-session', {
+  kind: 'ssh',
+  target: 'build-01',
+  environment: { kind: 'rex', block: 'blk:b-2' },
+});
+reject('sessionProfile', 'ssh-tmux-bad-id', { kind: 'ssh', target: 'a', environment: { kind: 'tmux', session: 'main' } });
+reject('sessionProfile', 'ssh-container-unknown-runtime', {
+  kind: 'ssh',
+  target: 'a',
+  environment: { kind: 'container', runtime: 'nerdctl', container: 'web' },
+});
+ok('sessionProfile', 'serial-break-duration', { kind: 'serial', path: '/dev/ttyUSB0', breakDurationMs: 500 });
+ok('sessionProfile', 'vnc-full', {
+  shareClipboard: false,
+  viewOnly: true,
+  resizeRemote: true,
+  sshGatewayFallbacks: [{ target: 'relay' }],
+  sshGateway: { target: 'bastion' },
+  username: ' ops ',
+  port: 5901,
+  host: 'desk',
+  kind: 'vnc',
+});
+ok('sessionProfile', 'gnmi-full', {
+  encoding: 'proto',
+  sshGateway: { target: 'bastion', profileId: 'p1' },
+  keyFile: ' /certs/client.key ',
+  certFile: '/certs/client.pem',
+  caFile: '/certs/ca.pem',
+  tlsServerName: 'leaf1.lab',
+  tls: 'skip-verify',
+  username: 'admin',
+  host: 'leaf1',
+  kind: 'gnmi',
+});
+
+ok('terminalClient', 'connect-unattended-with-logging', {
+  op: 'connect',
+  rows: 24,
+  cols: 80,
+  logging: { logFilePath: ' /logs/web.log ', captureInput: false, paused: true, enabled: true },
+  unattended: true,
+  cwd: '/srv/www',
+  title: ' web ',
+  freshTransport: 'group-1',
+  profile: { kind: 'ssh', target: 'web' },
+});
+ok('terminalClient', 'connect-kept-terminal', {
+  op: 'connect',
+  profile: { kind: 'ssh', target: 'build-01', environment: { kind: 'tmux', startNew: true, name: 'work' } },
+  cols: 120,
+  rows: 40,
+});
+ok('terminalClient', 'dial-quiet', { op: 'dial', quiet: true, profile: { kind: 'ssh', target: 'web' } });
+ok('terminalClient', 'prepare-transfer', { op: 'prepare-transfer' });
+ok('terminalClient', 'cancel-transfer', { op: 'cancel-transfer' });
+ok('terminalClient', 'paste-cancel', { op: 'paste-cancel' });
+ok('terminalClient', 'send-break', { op: 'send-break' });
+ok('terminalClient', 'cancel-login-sequence', { op: 'cancel-login-sequence' });
+// No case for `cancelled` on a terminal's auth-response: it is how a window says over
+// its socket that a prompt was dismissed. The Rust window closes the link instead,
+// and its message has no such field.
+ok('terminalClient', 'auth-response-skipped', { op: 'auth-response', skipped: true, rememberPassword: false, answers: ['a'] });
+ok('terminalClient', 'set-logging-to-file', { op: 'set-logging', logFilePath: ' /logs/a.log ', logToFile: true });
+ok('terminalClient', 'paste-waiting-for-the-prompt', {
+  op: 'paste',
+  enterKey: 'crlf',
+  prompt: { errorPattern: '^%', timeoutMs: 5000, promptPattern: '[#>] $' },
+  charDelayMs: 0,
+  lineDelayMs: 10,
+  bracketed: false,
+  text: 'show version\n',
+});
+ok('terminalClient', 'colors', {
+  op: 'colors',
+  palette: [{ color: '#000000', index: 0 }, { index: 255, color: '#FFFFFF' }],
+  cursor: '#ffcc00',
+  background: '#101418',
+  foreground: '#e6e6e6',
+});
+ok('terminalClient', 'colors-none', { op: 'colors' });
+reject('terminalClient', 'colors-named', { op: 'colors', background: 'black' });
+reject('terminalClient', 'colors-index-out-of-range', { op: 'colors', palette: [{ index: 256, color: '#000000' }] });
+ok('terminalClient', 'rex-open-result', { op: 'rex-open-result', message: 'Opened', ok: true, id: 'open-1' });
+reject('terminalClient', 'rex-open-result-long-id', { op: 'rex-open-result', id: 'x'.repeat(65), ok: false });
+reject('terminalClient', 'connect-logging-blank-file', {
+  op: 'connect',
+  profile: { kind: 'local' },
+  cols: 80,
+  rows: 24,
+  logging: { enabled: true, paused: false, captureInput: false, logFilePath: '   ' },
+});
+reject('terminalClient', 'connect-web-profile', {
+  op: 'connect',
+  profile: { kind: 'web', url: 'https://portal.example.test' },
+  cols: 80,
+  rows: 24,
+});
+// Only a terminal's prompt can be dismissed in so many words.
+ok('desktopClient', 'auth-response-drops-cancelled', { op: 'auth-response', answers: ['x'], cancelled: true });
+ok('managementClient', 'auth-response-drops-cancelled', { op: 'auth-response', answers: [], cancelled: true });
+
+ok('metadataPatch', 'icon-and-source-control', { sourceControl: false, icon: 'nokia' });
+ok('metadataPatch', 'clear-icon-and-source-control', { icon: null, sourceControl: null });
+ok('metadataPatch', 'password-entry', {
+  passwordRef: { username: 'admin', title: 'Edge router', entryId: '-kBqD3aa==', sourceId: 'kp' },
+});
+ok('metadataPatch', 'no-password-entry', { passwordRef: null });
+reject('metadataPatch', 'icon-too-long', { icon: 'x'.repeat(65) });
+// No case for an entry without a title: zod refuses it, the Rust type reads it with
+// an empty one, as it reads a stored row.
+reject('metadataPatch', 'password-entry-without-id', { passwordRef: { sourceId: 'kp', title: 'Edge router' } });
+
+const tab018 = (id: string, extra: object = {}) => ({
+  id,
+  kind: 'terminal',
+  title: id,
+  profile: { kind: 'local' },
+  offerReconnect: false,
+  ...extra,
+});
+ok('workspaceSave', 'tab-views-tiling-and-tools', {
+  id: 'ws-018',
+  name: ' Lab ',
+  layout: {
+    tabViews: [
+      { front: 't1', share: 0.5, tabIds: ['t1', 'm1'] },
+      { tabIds: ['h1', 'w1'], share: 0.5 },
+    ],
+    tiling: 'rows',
+    activePaneId: 'p1',
+    groupFocus: [
+      { order: 1, visible: false, tabsOnly: true, tabId: 't1' },
+      { tabId: 'w1', tabsOnly: false },
+    ],
+    root: {
+      id: 'p1',
+      type: 'pane',
+      activeTabId: 'm1',
+      tabs: [
+        tab018('t1', { pinned: true, color: '#4285f4', cwdHint: '/srv', autoTitle: 'web-01: ~', tool: 'files', profile: { kind: 'ssh', target: 'web-01' }, offerReconnect: true }),
+        { pinned: false, color: '#34a853', autoTitle: 'Monitor', title: 'Monitor', kind: 'monitor', id: 'm1', profile: { kind: 'local' } },
+        { id: 'h1', kind: 'hosts', title: 'Hosts' },
+        tab018('w1', { profile: { kind: 'web', url: 'https://portal.example.test', profileId: 'w1' } }),
+      ],
+    },
+    version: 1,
+  },
+});
+for (const tool of ['ports', 'git', 'workloads', 'stats']) {
+  ok('workspaceSave', 'tool-' + tool, {
+    name: 'Tools',
+    layout: { version: 1, root: { id: 'p1', type: 'pane', tabs: [tab018('t1', { tool })] }, tiling: 'columns' },
+  });
+}
+reject('workspaceSave', 'unknown-tool', {
+  name: 'Tools',
+  layout: { version: 1, root: { id: 'p1', type: 'pane', tabs: [tab018('t1', { tool: 'editor' })] } },
+});
+reject('workspaceSave', 'five-tab-views', {
+  name: 'Views',
+  layout: { version: 1, root: null, tabViews: [1, 2, 3, 4, 5].map((n) => ({ tabIds: ['t' + n], share: 0.2 })) },
+});
+reject('workspaceSave', 'tab-view-share-too-small', {
+  name: 'Views',
+  layout: { version: 1, root: null, tabViews: [{ tabIds: ['t1'], share: 0.01 }] },
+});
+reject('workspaceSave', 'unknown-tiling', { name: 'Tiled', layout: { version: 1, root: null, tiling: 'grid' } });
+reject('workspaceSave', 'group-focus-fractional-order', {
+  name: 'Groups',
+  layout: { version: 1, root: null, groupFocus: [{ tabId: 't1', tabsOnly: true, order: 1.5 }] },
+});
+reject('workspaceSave', 'auto-title-too-long', {
+  name: 'Titles',
+  layout: { version: 1, root: { id: 'p1', type: 'pane', tabs: [tab018('t1', { autoTitle: 'x'.repeat(501) })] } },
+});
+
+ok('savedProfile', 'web', {
+  id: 'w1',
+  name: ' Portal ',
+  profile: { kind: 'web', url: 'https://portal.example.test', sshGateway: { target: 'bastion' }, directFirst: true },
+  metadata: { icon: 'globe', group: 'Lab' },
+});
+ok('savedProfile', 'ssh-algorithms-without-link-fields', {
+  name: 'Route server',
+  profile: {
+    kind: 'ssh',
+    target: 'route-server.example.test',
+    useConfig: false,
+    hostKeyFingerprint: fingerprint,
+    keepaliveIntervalSeconds: 30,
+    kexAlgorithms: '+diffie-hellman-group14-sha1',
+    hostKeyAlgorithms: '+ssh-rsa',
+  },
+});
+reject('savedProfile', 'web-without-address', { name: 'Portal', profile: { kind: 'web' } });
+
+server('terminalServer', 'auth-prompt-on-a-jump-host', {
+  op: 'auth-prompt',
+  host: 'bastion',
+  destination: 'web-01',
+  prompts: [{ prompt: 'Password: ', echo: false }],
+  purpose: 'ssh-password',
+  rememberPassword: { label: 'ops@bastion', existing: true },
+  skipLabel: 'Skip',
+});
+server('terminalServer', 'host-key-on-a-jump-host', {
+  op: 'host-key',
+  host: 'bastion',
+  port: 22,
+  keyType: 'ssh-ed25519',
+  fingerprint,
+  state: 'new',
+  hop: 'bastion',
+  destination: 'web-01',
+});
+server('terminalServer', 'ready-kept-terminal', {
+  op: 'ready',
+  connId: 'c1',
+  host: 'build-01',
+  kept: { session: '1700000000$3', block: '1700000000%7', name: 'logs' },
+});
+server('terminalServer', 'ready-wsl', {
+  op: 'ready',
+  connId: 'local-1',
+  wsl: { distribution: 'Ubuntu', home: '/home/ops', cwd: '/home/ops/src' },
+});
+server('terminalServer', 'ready-system-ssh', { op: 'ready', connId: 'c2', host: 'web', sftpAvailable: false, systemOpenSsh: true });
+server('terminalServer', 'transfer-ready', { op: 'transfer-ready' });
+server('terminalServer', 'kept-session-renamed', { op: 'kept-session', name: 'deploy' });
+server('terminalServer', 'kept-session-changed', { op: 'kept-session' });
+server('terminalServer', 'terminal-size', { op: 'terminal-size', cols: 132, rows: 43 });
+server('terminalServer', 'terminal-cwd', { op: 'terminal-cwd', cwd: '/srv/www' });
+server('terminalServer', 'rex-open', { op: 'rex-open', id: 'open-1', url: 'https://example.test/docs' });
+server('terminalServer', 'exit-unanswered', { op: 'exit', message: 'login needs an answer', reason: 'failed', unanswered: true });
 
 writeFileSync(process.argv[2]!, `[\n${cases.map((c) => JSON.stringify(c)).join(',\n')}\n]\n`);
 console.log(`${cases.length} cases`);

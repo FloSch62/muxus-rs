@@ -215,6 +215,9 @@ pub fn list_wsl_distributions_with(
                 .and_then(|path| read_icon(Path::new(path))),
             name: registration.name,
             is_default: registration.is_default,
+            kept: None,
+            running: None,
+            sessions: None,
         })
         .collect()
 }

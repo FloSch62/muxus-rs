@@ -6,7 +6,7 @@
 use muxus_core::api::{SavedScript, SavedScriptInput};
 use rusqlite::{Row, params};
 
-use super::{Database, DbResult, require_non_empty};
+use super::{Database, DbResult, require_non_empty, utc_timestamp};
 use crate::ids::nanoid;
 
 fn script_from_row(row: &Row<'_>) -> rusqlite::Result<SavedScript> {
@@ -14,8 +14,8 @@ fn script_from_row(row: &Row<'_>) -> rusqlite::Result<SavedScript> {
         id: row.get("id")?,
         name: row.get("name")?,
         body: row.get("body")?,
-        created_at: row.get("created_at")?,
-        updated_at: row.get("updated_at")?,
+        created_at: utc_timestamp(row.get("created_at")?),
+        updated_at: utc_timestamp(row.get("updated_at")?),
     })
 }
 

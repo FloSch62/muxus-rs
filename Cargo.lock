@@ -6591,6 +6591,7 @@ version = "0.16.0"
 dependencies = [
  "base64 0.23.1",
  "muxus-core",
+ "muxus-store",
  "regex",
  "roxmltree",
  "serde",
@@ -6755,6 +6756,7 @@ dependencies = [
  "muxus-ssh",
  "muxus-store",
  "muxus-telnet",
+ "muxus-tmux",
  "muxus-vnc",
  "regex",
  "rusqlite",
@@ -6879,6 +6881,16 @@ dependencies = [
  "muxus-term",
  "muxus-ui",
  "portable-pty",
+]
+
+[[package]]
+name = "muxus-tmux"
+version = "0.16.0"
+dependencies = [
+ "muxus-core",
+ "serde_json",
+ "thiserror 2.0.24",
+ "tokio",
 ]
 
 [[package]]

@@ -404,11 +404,20 @@ impl SettingsWindow {
         let document = review.pending.document.clone();
         let (selection, conflicts) = (review.selection, review.conflicts);
         let backend = self.backend.clone();
+        // A workspace open in a window is left as it is: that window saves over it.
+        let open_workspaces = settings_hooks(cx)
+            .open_workspace_ids
+            .map(|open| open(cx))
+            .unwrap_or_default();
         self.fetch(
             cx,
             async move {
                 Ok(data_transfer::restore_transfer_document(
-                    &backend, &document, selection, conflicts,
+                    &backend,
+                    &document,
+                    selection,
+                    conflicts,
+                    &open_workspaces,
                 )
                 .await)
             },
@@ -422,6 +431,11 @@ impl SettingsWindow {
                         // What the restore wrote: preferences, policies, the summary.
                         if selection.preferences {
                             this.prefs.update(cx, |model, cx| model.reload(cx));
+                        }
+                        if selection.workspaces
+                            && let Some(changed) = settings_hooks(cx).workspaces_changed
+                        {
+                            changed(cx);
                         }
                         this.state.data.loaded = false;
                         this.data.logging_default = None;

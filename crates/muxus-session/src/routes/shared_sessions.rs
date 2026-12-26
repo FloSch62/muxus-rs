@@ -21,16 +21,22 @@ use crate::backend::{Backend, Shared};
 use crate::error::{ApiError, ApiResult};
 use crate::shared_sessions::{fetch_shared_sessions, stored_shared_sessions_location};
 
-const NOT_FOUND: &str = "shared sessions link not found";
+const NOT_FOUND: &str = "shared hosts link not found";
 
 /// A list read from a link changes without the user looking at it again, so it does not
-/// get to set what runs on this computer or weakens a check: ProxyCommand, agent
-/// forwarding, remote forwards and host key checking stay the user's to set.
+/// get to set what runs on this computer or weakens a check: ProxyCommand, agent and X11
+/// forwarding, remote forwards, host key checking and the algorithm lists stay the user's
+/// to set.
 fn without_local_effects(mut host: SharedSessionHost) -> SharedSessionHost {
     if let SavedHostSessionProfile::Ssh(profile) = &mut host.profile {
         profile.proxy_command = None;
         profile.forward_agent = None;
+        profile.forward_x11 = None;
         profile.strict_host_key_checking = None;
+        profile.kex_algorithms = None;
+        profile.host_key_algorithms = None;
+        profile.ciphers = None;
+        profile.macs = None;
         profile.forwards = profile
             .forwards
             .take()
@@ -128,9 +134,7 @@ fn apply(
     let applied = parse_hosts(hosts).and_then(|hosts| {
         // An empty list is far more often a broken export than a lab without hosts.
         if hosts.is_empty() {
-            return Err(ApiError::bad_request(
-                "The shared sessions list has no hosts.",
-            ));
+            return Err(ApiError::bad_request("The shared list has no hosts."));
         }
         database
             .apply_shared_sessions(id, &hosts, Utc::now())
@@ -176,7 +180,7 @@ impl Backend {
             let folder = normalize_folder_path(&input.folder);
             if folder.is_empty() {
                 return Err(ApiError::bad_request(
-                    "Choose a folder for the shared sessions.",
+                    "Choose a folder for the shared hosts.",
                 ));
             }
             let url = stored_shared_sessions_location(&input.url, &shared.local_env.home)?;

@@ -486,6 +486,15 @@ pub(super) const MIGRATION_39: &str = r#"
         CHECK(shared_entry_json IS NULL OR json_valid(shared_entry_json));
     "#;
 
+/// Migration 40, `host-source-control`: whether a host's folders are watched
+/// for source control. NULL follows the global setting; 0 and 1 override it
+/// for this host.
+pub(super) const MIGRATION_40: &str = r#"
+      ALTER TABLE connection_profiles
+        ADD COLUMN source_control INTEGER
+        CHECK(source_control IS NULL OR source_control IN (0, 1));
+    "#;
+
 /// Migration 22: the kinds connection_profiles admitted before.
 pub(super) const REMOTE_DESKTOP_PREVIOUS_KINDS: &str =
     r#"kind IN ('openssh', 'ssh', 'local', 'serial', 'telnet')"#;

@@ -6,7 +6,7 @@
 use muxus_core::api::PasswordVaultUnlockPolicy;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
-use super::{Database, DbError, DbResult, require_non_empty, trimmed_or_none};
+use super::{Database, DbError, DbResult, require_non_empty, trimmed_or_none, utc_timestamp};
 use crate::ids::nanoid;
 
 /// Where a secret lives: a logical provider, a service namespace and an account.
@@ -114,8 +114,8 @@ fn encrypted_from_row(row: &Row<'_>) -> rusqlite::Result<EncryptedCredentialReco
         nonce: row.get("nonce")?,
         ciphertext: row.get("ciphertext")?,
         auth_tag: row.get("auth_tag")?,
-        created_at: row.get("created_at")?,
-        updated_at: row.get("updated_at")?,
+        created_at: utc_timestamp(row.get("created_at")?),
+        updated_at: utc_timestamp(row.get("updated_at")?),
     })
 }
 
@@ -142,8 +142,8 @@ fn vault_config_from_row(row: &Row<'_>) -> rusqlite::Result<PasswordVaultConfigR
             master_key_tag: row.get("master_key_tag")?,
             key_check: row.get("key_check")?,
         },
-        created_at: row.get("created_at")?,
-        updated_at: row.get("updated_at")?,
+        created_at: utc_timestamp(row.get("created_at")?),
+        updated_at: utc_timestamp(row.get("updated_at")?),
     })
 }
 

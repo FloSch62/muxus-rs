@@ -4,7 +4,7 @@
 use muxus_core::api::PasswordManagerConfig;
 use rusqlite::{OptionalExtension, Row, params};
 
-use super::{Database, DbResult, assert_secret_free, require_non_empty};
+use super::{Database, DbResult, assert_secret_free, require_non_empty, utc_timestamp};
 use crate::ids::nanoid;
 
 /// One connected password manager, as stored.
@@ -27,8 +27,8 @@ fn source_from_row(row: &Row<'_>) -> rusqlite::Result<PasswordManagerSourceRow> 
         kind: row.get("kind")?,
         name: row.get("name")?,
         config: serde_json::from_str(&config).unwrap_or_default(),
-        created_at: row.get("created_at")?,
-        updated_at: row.get("updated_at")?,
+        created_at: utc_timestamp(row.get("created_at")?),
+        updated_at: utc_timestamp(row.get("updated_at")?),
     })
 }
 
@@ -60,15 +60,18 @@ impl Database {
             .optional()?)
     }
 
+    /// Connect a password manager. `id` is the one a restored backup gives it,
+    /// so the hosts and folders that point at it still do; a new one gets its own.
     pub fn create_password_manager_source(
         &self,
+        id: Option<&str>,
         kind: &str,
         name: &str,
         config: &PasswordManagerConfig,
     ) -> DbResult<PasswordManagerSourceRow> {
         require_non_empty(name, "name")?;
         let config = config_json(config)?;
-        let id = nanoid();
+        let id = id.map_or_else(nanoid, str::to_owned);
         let conn = self.lock();
         conn.execute(
             "INSERT INTO password_manager_sources(id, kind, name, config_json) VALUES (?, ?, ?, ?)",

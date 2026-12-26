@@ -53,6 +53,7 @@ impl SourceStore for MemoryStore {
 
     fn create(
         &self,
+        id: Option<&str>,
         kind: PasswordManagerKind,
         name: &str,
         config: &PasswordManagerConfig,
@@ -63,7 +64,7 @@ impl SourceStore for MemoryStore {
         let mut next = self.next.lock().unwrap();
         *next += 1;
         let row = StoredSource {
-            id: format!("source-{next}"),
+            id: id.map_or_else(|| format!("source-{next}"), str::to_owned),
             kind: kind.as_str().to_owned(),
             name: name.trim().to_owned(),
             config: config.clone(),
@@ -186,6 +187,7 @@ fn keepass(path: &Path) -> PasswordManagerInput {
             path: Some(path.to_string_lossy().into_owned()),
             ..Default::default()
         },
+        id: None,
     }
 }
 
@@ -407,6 +409,7 @@ async fn lists_the_connected_managers_with_where_each_stands() {
                 account: Some(String::new()),
                 ..Default::default()
             },
+            id: None,
         })
         .await
         .unwrap();
@@ -467,6 +470,7 @@ async fn lists_the_connected_managers_with_where_each_stands() {
             kind: PasswordManagerKind::Onepassword,
             name: Some("Team".into()),
             config: PasswordManagerConfig::default(),
+            id: None,
         })
         .await
         .unwrap();
@@ -599,5 +603,60 @@ async fn leaves_out_a_kind_a_newer_build_stored_and_says_so_when_it_is_used() {
             .unwrap_err()
             .to_string(),
         "Muxus does not know the password manager “enpass”."
+    );
+}
+
+#[tokio::test]
+async fn brings_a_manager_back_under_the_id_a_restore_gives_and_refuses_one_that_is_taken() {
+    let store = Arc::new(MemoryStore::default());
+    let managers = managers(store.clone());
+    let restored = managers
+        .create(&PasswordManagerInput {
+            id: Some("from-a-backup".into()),
+            name: Some("Work".into()),
+            ..keepass(&database())
+        })
+        .await
+        .unwrap();
+    assert_eq!(restored.id, "from-a-backup");
+    assert_eq!(restored.name, "Work");
+    assert_eq!(restored.state, PasswordManagerState::Locked);
+
+    let again = managers
+        .create(&PasswordManagerInput {
+            id: Some("from-a-backup".into()),
+            ..keepass(&database())
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(again, PasswordManagersError::SourceTaken);
+    assert_eq!(
+        again.to_string(),
+        "That password manager is already connected."
+    );
+
+    // An ID in the body of an update names nothing: the address does.
+    let updated = managers
+        .update(
+            "from-a-backup",
+            &PasswordManagerInput {
+                id: Some("another".into()),
+                name: Some("Renamed".into()),
+                ..keepass(&database())
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(updated.id, "from-a-backup");
+    assert_eq!(updated.name, "Renamed");
+    let listed = managers.list().await.unwrap();
+    assert_eq!(
+        listed
+            .sources
+            .iter()
+            .map(|source| source.id.as_str())
+            .collect::<Vec<_>>(),
+        ["from-a-backup"]
     );
 }

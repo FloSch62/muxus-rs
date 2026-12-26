@@ -138,7 +138,7 @@ async fn says_what_the_portal_answered_instead_of_a_list() {
     let error = check(&sandbox, &page).await.unwrap_err();
     assert_eq!(
         error.message,
-        "The link returned a web page instead of a session list. It may need a sign-in."
+        "The link returned a web page instead of a host list. It may need a sign-in."
     );
 
     // Each link keeps what went wrong, and none of it repeats the personal part.

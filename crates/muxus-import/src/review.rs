@@ -7,6 +7,9 @@
 use std::collections::HashSet;
 use std::path::Path;
 
+use muxus_core::js::js_trim;
+
+use crate::command_bars::{imported_command_bar_group, merge_imported_command_bars};
 use crate::mobaxterm::{
     MAX_MOBAXTERM_IMPORT_BYTES, mobaxterm_connections, parse_mobaxterm_sessions,
 };
@@ -16,8 +19,8 @@ use crate::securecrt::{
     MAX_SECURECRT_IMPORT_BYTES, parse_securecrt_sessions, securecrt_connections,
 };
 use crate::session::{
-    ImportError, ImportedAuthMode, ImportedSession, ImportedSessionParseResult, ImportedSshStorage,
-    SkippedImportedSession,
+    ImportError, ImportedAuthMode, ImportedCommandBar, ImportedSession, ImportedSessionParseResult,
+    ImportedSshStorage, SkippedImportedSession,
 };
 
 /// Skipped sessions are listed this many at a time.
@@ -59,7 +62,7 @@ impl ImportVendor {
                 "Bring your saved SSH, RDP and VNC sessions and folders into Muxus."
             }
             ImportVendor::SecureCrt => {
-                "Bring exported SSH and serial sessions and folders into Muxus."
+                "Bring exported SSH, Telnet, serial and local-shell sessions, folders and button bars into Muxus."
             }
         }
     }
@@ -70,7 +73,7 @@ impl ImportVendor {
                 "On Windows, Muxus can find bookmark data from the installed or portable edition. You can also choose an exported file on any platform."
             }
             ImportVendor::SecureCrt => {
-                "In SecureCRT, use Tools → Export Settings, include Sessions, then choose the resulting XML file here."
+                "In SecureCRT, use Tools → Export Settings, include Sessions and Button Bars, then choose the resulting XML file here."
             }
         }
     }
@@ -112,7 +115,7 @@ impl ImportVendor {
                 "Passwords are not copied, and private keys are referenced where they are, not copied. SSH gateways become jump hosts in a “MobaXterm jump hosts” folder. Muxus asks for credentials when you connect."
             }
             ImportVendor::SecureCrt => {
-                "Passwords, private keys, embedded files and global settings are not copied. Muxus will ask for SSH credentials when needed."
+                "Passwords, private keys, logon actions, embedded files and global settings are not copied. Muxus will ask for SSH credentials when needed. Each button bar becomes a command button group, and hosts keep the bar SecureCRT showed for them."
             }
         }
     }
@@ -124,7 +127,7 @@ impl ImportVendor {
                 "Muxus only reads connection metadata. It never imports MobaXterm passwords or writes secrets into your SSH config."
             }
             ImportVendor::SecureCrt => {
-                "Muxus reads SSH and serial connection metadata only. Local-shell sessions and unsupported or incomplete entries are skipped."
+                "Muxus reads SSH, Telnet, serial and local-shell connection metadata and Send String buttons only. Session templates and unsupported or incomplete entries are skipped."
             }
         }
     }
@@ -187,12 +190,29 @@ impl ImportVendor {
 
     /// The success toast.
     pub fn import_complete_message(self, result: &RestoreResult) -> String {
-        let summary = result.summary();
+        self.import_complete(&result.summary())
+    }
+
+    /// The success toast of a plan that was applied: the hosts and profiles
+    /// added, replaced and kept, then the button groups.
+    pub fn plan_complete_message(self, plan: &RestorePlan) -> String {
+        self.import_complete(&plan.summary())
+    }
+
+    fn import_complete(self, summary: &str) -> String {
         if summary.is_empty() {
             format!("{} import complete.", self.name())
         } else {
             format!("{} import complete — {summary}.", self.name())
         }
+    }
+
+    /// The label above the keep/replace choice.
+    pub fn conflict_label(self) -> String {
+        format!(
+            "When Muxus already has a matching host or button group from {}",
+            self.name()
+        )
     }
 }
 
@@ -216,6 +236,8 @@ pub struct ImportReview {
     source: String,
     parsed: ImportedSessionParseResult,
     selected: HashSet<String>,
+    /// The button bars to import, by ID; every bar of the file at first.
+    selected_bars: HashSet<String>,
     /// What to do with sessions that already exist; asked only when some do.
     pub conflicts: ConflictStrategy,
     /// Where SSH hosts go; the dialog starts with Muxus app data.
@@ -277,11 +299,17 @@ impl ImportReview {
             .iter()
             .map(|session| session.id().to_owned())
             .collect();
+        let selected_bars = parsed
+            .command_bars
+            .iter()
+            .map(|bar| bar.id.clone())
+            .collect();
         Self {
             vendor,
             source: source.into(),
             parsed,
             selected,
+            selected_bars,
             conflicts: ConflictStrategy::Keep,
             ssh_storage: ImportedSshStorage::Muxus,
             search: String::new(),
@@ -337,8 +365,62 @@ impl ImportReview {
             ImportedSession::Rdp(desktop) | ImportedSession::Vnc(desktop) => {
                 desktop.jump_host.is_some()
             }
-            ImportedSession::Serial(_) => false,
+            ImportedSession::Serial(_) | ImportedSession::Telnet(_) | ImportedSession::Local(_) => {
+                false
+            }
         })
+    }
+
+    /// The button bars found next to the sessions.
+    pub fn command_bars(&self) -> &[ImportedCommandBar] {
+        &self.parsed.command_bars
+    }
+
+    pub fn is_bar_selected(&self, id: &str) -> bool {
+        self.selected_bars.contains(id)
+    }
+
+    pub fn toggle_bar(&mut self, id: &str) {
+        if !self.selected_bars.remove(id) {
+            self.selected_bars.insert(id.to_owned());
+        }
+    }
+
+    pub fn selected_bar_count(&self) -> usize {
+        self.included_bars().len()
+    }
+
+    /// The selected bars, in file order.
+    pub fn included_bars(&self) -> Vec<&ImportedCommandBar> {
+        self.parsed
+            .command_bars
+            .iter()
+            .filter(|bar| self.selected_bars.contains(&bar.id))
+            .collect()
+    }
+
+    /// Whether an earlier import already brought this bar in, as a group of
+    /// its own or into the Default group.
+    pub fn is_bar_conflict(&self, bar: &ImportedCommandBar, existing: &ExistingHosts) -> bool {
+        imported_command_bar_group(
+            bar,
+            existing.command_button_groups(),
+            existing.command_buttons(),
+        )
+        .is_some()
+    }
+
+    pub fn conflicting_bar_count(&self, existing: &ExistingHosts) -> usize {
+        self.parsed
+            .command_bars
+            .iter()
+            .filter(|bar| self.is_bar_conflict(bar, existing))
+            .count()
+    }
+
+    /// Whether to ask what happens to what Muxus already has.
+    pub fn has_conflicts(&self, existing: &ExistingHosts) -> bool {
+        self.conflicting_count(existing) > 0 || self.conflicting_bar_count(existing) > 0
     }
 
     /// The caption under the storage choice.
@@ -412,17 +494,37 @@ impl ImportReview {
         }
     }
 
-    /// `Import <n> session(s)`; disabled at zero.
+    /// `Import <n> session(s)`, `Import <n> button bar(s)` or both joined
+    /// with "and"; disabled when neither is selected.
     pub fn import_label(&self) -> String {
-        let count = self.selected_count();
-        format!(
-            "Import {count} {}",
-            if count == 1 { "session" } else { "sessions" }
-        )
+        let sessions = self.selected_count();
+        let bars = self.selected_bar_count();
+        let mut parts = Vec::new();
+        if sessions > 0 || bars == 0 {
+            parts.push(format!(
+                "{sessions} {}",
+                if sessions == 1 { "session" } else { "sessions" }
+            ));
+        }
+        if bars > 0 {
+            parts.push(format!(
+                "{bars} button {}",
+                if bars == 1 { "bar" } else { "bars" }
+            ));
+        }
+        format!("Import {}", parts.join(" and "))
+    }
+
+    /// Whether there is anything to import.
+    pub fn can_import(&self) -> bool {
+        self.selected_count() + self.selected_bar_count() > 0
     }
 
     /// Whether importing `session` would meet a host Muxus already has.
     pub fn is_conflict(&self, session: &ImportedSession, existing: &ExistingHosts) -> bool {
+        if let ImportedSession::Local(local) = session {
+            return existing.has_local_shell_profile(&local.profile_id);
+        }
         let converted = self
             .vendor
             .connections(std::iter::once(session), self.ssh_storage);
@@ -444,9 +546,12 @@ impl ImportReview {
             .count()
     }
 
-    /// `Keep existing (<n>)`.
+    /// `Keep existing (<n>)`, counting sessions and button bars.
     pub fn keep_label(&self, existing: &ExistingHosts) -> String {
-        format!("Keep existing ({})", self.conflicting_count(existing))
+        format!(
+            "Keep existing ({})",
+            self.conflicting_count(existing) + self.conflicting_bar_count(existing)
+        )
     }
 
     /// The selected sessions, in file order.
@@ -465,17 +570,132 @@ impl ImportReview {
     }
 
     /// The writes the import performs; `None` when nothing is selected.
+    ///
+    /// The button groups are worked out first, but they are in the plan to be
+    /// stored only after the hosts were, so a failed host import leaves nothing
+    /// half-imported.
     pub fn plan(&self, existing: &ExistingHosts) -> Option<RestorePlan> {
-        if self.selected.is_empty() || self.included_sessions().is_empty() {
+        let included = self.included_sessions();
+        let bars = self.included_bars();
+        if included.is_empty() && bars.is_empty() {
             return None;
         }
-        Some(plan_restore(&self.connections(), existing, self.conflicts))
+        let merged = (!bars.is_empty()).then(|| {
+            merge_imported_command_bars(
+                existing.command_button_groups(),
+                existing.command_buttons(),
+                bars,
+                self.conflicts,
+                self.vendor.name(),
+            )
+        });
+        let mut plan = RestorePlan::default();
+        if !included.is_empty() {
+            // Point each host at wherever its bar ends up: its own group, the
+            // Default group, or nowhere when the bar is not imported.
+            let (groups, buttons) = match &merged {
+                Some(merged) => (
+                    merged.command_button_groups.as_slice(),
+                    merged.command_buttons.as_slice(),
+                ),
+                None => (existing.command_button_groups(), existing.command_buttons()),
+            };
+            let linked: Vec<ImportedSession> = included
+                .into_iter()
+                .map(|session| {
+                    let mut session = session.clone();
+                    if let Some(bar_id) = session.command_button_group().map(str::to_owned) {
+                        let group = self
+                            .parsed
+                            .command_bars
+                            .iter()
+                            .find(|bar| bar.id == bar_id)
+                            .and_then(|bar| imported_command_bar_group(bar, groups, buttons));
+                        session.set_command_button_group(group.map(str::to_owned));
+                    }
+                    session
+                })
+                .collect();
+            plan = plan_restore(
+                &self.vendor.connections(&linked, self.ssh_storage),
+                existing,
+                self.conflicts,
+            );
+        }
+        plan.command_bars = merged;
+        Some(plan)
     }
+}
+
+/// The line under a button bar's name: `3 commands · 1 skipped · 1 with notes`.
+pub fn command_bar_details(bar: &ImportedCommandBar) -> String {
+    let notes = bar
+        .buttons
+        .iter()
+        .filter(|button| !button.warnings.is_empty())
+        .count();
+    let mut parts = vec![format!(
+        "{} {}",
+        bar.buttons.len(),
+        if bar.buttons.len() == 1 {
+            "command"
+        } else {
+            "commands"
+        }
+    )];
+    if !bar.skipped.is_empty() {
+        parts.push(format!("{} skipped", bar.skipped.len()));
+    }
+    if notes > 0 {
+        parts.push(format!("{notes} with notes"));
+    }
+    parts.join(" · ")
+}
+
+/// What is listed under a button bar: its skipped buttons with the reason,
+/// then every conversion note, each as `<label>: <text>`.
+pub fn command_bar_notes(bar: &ImportedCommandBar) -> Vec<String> {
+    let named = |label: &str| {
+        if label.is_empty() {
+            "Button".to_owned()
+        } else {
+            label.to_owned()
+        }
+    };
+    let skipped = bar
+        .skipped
+        .iter()
+        .map(|skipped| format!("{}: {}", named(&skipped.label), skipped.reason));
+    let warnings = bar.buttons.iter().flat_map(|button| {
+        button
+            .warnings
+            .iter()
+            .map(|warning| format!("{}: {warning}", named(&button.label)))
+    });
+    skipped.chain(warnings).collect()
 }
 
 /// What the session filter matches against.
 pub fn searchable_session_values(session: &ImportedSession) -> Vec<Option<String>> {
     match session {
+        ImportedSession::Local(local) => {
+            let mut values = vec![
+                Some(local.name.clone()),
+                Some(local.shell.clone()),
+                Some(local.cwd.clone()),
+                local.folder.clone(),
+            ];
+            values.extend(local.args.iter().cloned().map(Some));
+            values
+        }
+        ImportedSession::Telnet(telnet) => vec![
+            Some(telnet.name.clone()),
+            Some(session.kind().as_str().to_uppercase()),
+            Some(telnet.host.clone()),
+            None,
+            telnet.folder.clone(),
+            None,
+        ],
         ImportedSession::Serial(serial) => vec![
             Some(serial.name.clone()),
             Some(serial.path.clone()),
@@ -508,6 +728,8 @@ pub fn session_kind_label(session: &ImportedSession) -> Option<&'static str> {
         ImportedSession::Serial(_) => Some("Serial"),
         ImportedSession::Rdp(_) => Some("RDP"),
         ImportedSession::Vnc(_) => Some("VNC"),
+        ImportedSession::Telnet(_) => Some("Telnet"),
+        ImportedSession::Local(_) => Some("Local shell"),
     }
 }
 
@@ -523,6 +745,23 @@ pub fn session_details(session: &ImportedSession) -> String {
         )
     };
     match session {
+        ImportedSession::Local(local) => {
+            let shell = match js_trim(&local.shell) {
+                "" => "Default shell",
+                shell => shell,
+            };
+            let mut parts = vec![if local.args.is_empty() {
+                shell.to_owned()
+            } else {
+                format!("{shell} {}", local.args.join(" "))
+            }];
+            let cwd = js_trim(&local.cwd);
+            if !cwd.is_empty() {
+                parts.push(format!("starts in {cwd}"));
+            }
+            parts.join(" · ")
+        }
+        ImportedSession::Telnet(telnet) => address(&None, &telnet.host, telnet.port),
         ImportedSession::Ssh(ssh) => {
             let mut parts = vec![address(&ssh.username, &ssh.host, ssh.port)];
             parts.push(match &ssh.identity_file {

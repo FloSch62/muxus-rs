@@ -1,34 +1,35 @@
 // Writes the golden fixture for muxus-import: what the TypeScript importers,
-// helpers and command-line parser return for a set of inputs. Expects the
-// TypeScript checkout beside this repository (../muxus); run from its client
-// directory:
-//   ./node_modules/.bin/tsx --tsconfig <this dir>/tsconfig.json <this dir>/gen.ts
+// helpers and command-line parser return for a set of inputs.
+//
+// The TypeScript checkout is MUXUS_TS_ROOT, or `muxus` beside this repository.
+// Run it with the checkout's own tsx, from its server directory, with a scratch
+// HOME and TMPDIR:
+//   MUXUS_TS_ROOT=<checkout> TSX_TSCONFIG_PATH=<this dir>/tsconfig.json \
+//     node --import tsx <this dir>/gen.mts
+// tsconfig.json maps `@muxus/shared` for a checkout beside this repository; for
+// one elsewhere (or from a worktree) point TSX_TSCONFIG_PATH at a copy that
+// names that checkout's shared/src.
 import { writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import {
-  mobaXtermConnections,
-  parseMobaXtermSessions,
-} from '../../../../../../muxus/client/src/mobaxterm-import.ts';
-import {
-  parseSecureCrtSessions,
-  secureCrtConnections,
-} from '../../../../../../muxus/client/src/securecrt-import.ts';
-import {
-  cleanImportName,
-  normalizeImportFolder,
-  stableImportId,
-  uniqueImportAlias,
-} from '../../../../../../muxus/client/src/session-import.ts';
-import {
-  parseCommandLineLaunch,
-  parseCommandLineLaunchData,
-  parseConnectTarget,
-} from '../../../../../../muxus/electron/src/command-line.ts';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
-const require = createRequire(path.resolve(here, '../../../../../../muxus/tests/package.json'));
+const root = process.env.MUXUS_TS_ROOT ?? path.resolve(here, '../../../../../../muxus');
+const source = (file: string) => import(path.join(root, file));
+const { mobaXtermConnections, parseMobaXtermSessions } = await source(
+  'client/src/mobaxterm-import.ts',
+);
+const { parseSecureCrtButton, parseSecureCrtSessions, secureCrtConnections, secureCrtSendString } =
+  await source('client/src/securecrt-import.ts');
+const { cleanImportName, normalizeImportFolder, stableImportId, uniqueImportAlias } = await source(
+  'client/src/session-import.ts',
+);
+const { parseCommandLineLaunch, parseCommandLineLaunchData, parseConnectTarget } = await source(
+  'electron/src/command-line.ts',
+);
+
+const require = createRequire(path.join(root, 'tests/package.json'));
 const { DOMParser: XmlDomParser } = require('@xmldom/xmldom');
 
 // The same strict parser the TypeScript unit tests install.
@@ -248,6 +249,126 @@ const secureCrt: Record<string, string> = {
       `,
   parserErrorElement:
     '<VanDyke><key name="Sessions"><parsererror/><key name="A"><dword name="Is Session">1</dword></key></key></VanDyke>',
+  onlyBroken:
+    '<VanDyke><key name="Sessions"><key name="Broken"><dword name="Is Session">1</dword><string name="Protocol Name">SSH2</string></key></key></VanDyke>',
+  barExport: String.raw`<?xml version="1.0" encoding="UTF-8"?>
+<VanDyke version="3.0">
+  <key name="Sessions">
+    <key name="Edge">
+      <key name="PE1">
+        <dword name="Is Session">1</dword>
+        <string name="Protocol Name">SSH2</string>
+        <string name="Hostname">pe1.example.test</string>
+        <dword name="[SSH2] Port">22</dword>
+        <string name="User Button Bar Name">Junos</string>
+      </key>
+      <key name="Looking glass">
+        <dword name="Is Session">1</dword>
+        <string name="Protocol Name">Telnet</string>
+        <string name="Hostname">lg.example.test</string>
+        <dword name="Port">2323</dword>
+        <string name="User Button Bar Name">Deleted bar</string>
+        <array name="Login Script V4"><string>03:encrypted-step</string></array>
+      </key>
+      <key name="Console">
+        <dword name="Is Session">1</dword>
+        <string name="Protocol Name">Serial</string>
+        <string name="Com Port">COM7</string>
+        <string name="User Button Bar Name"> Tools </string>
+      </key>
+      <key name="No host">
+        <dword name="Is Session">1</dword>
+        <string name="Protocol Name">TELNET</string>
+        <dword name="Port">70000</dword>
+      </key>
+      <key name="Default">
+        <dword name="Is Session">1</dword>
+        <string name="Protocol Name">Telnet</string>
+        <string name="Hostname">nested-default.example.test</string>
+        <dword name="Port">0</dword>
+      </key>
+    </key>
+    <key name="Default">
+      <dword name="Is Session">1</dword>
+      <string name="Protocol Name">SSH2</string>
+    </key>
+    <key name="Default_Serial">
+      <dword name="Is Session">1</dword>
+      <string name="Protocol Name">Serial</string>
+    </key>
+  </key>
+  <key name="ButtonBarV4">
+    <array name="Old"><string>SEND,old\r,old,,,0,1,</string></array>
+  </key>
+  <key name="ButtonBarV5">
+    <array name="Junos">
+      <string>SEND,show config | display set | match ,show config,,,0,1,</string>
+      <string>SEND,deactivate term A\\n\r\ndeactivate term B\\n,Disable,,,0,1,Turns both terms off,</string>
+      <string>SEND,ena\r\pSECRET\r,enable,,,0,5,</string>
+      <string>MENU_TOGGLE_KEYWORD_HIGHLIGHTING,,Highlight on/off,,,0,0,</string>
+    </array>
+    <array name="Tools">
+      <string>SEND,echo a,b\r,echo,,,0,2,</string>
+      <string>SEND,,blank,,,0,1,</string>
+      <string>RUN_SCRIPT,/x/y.py,run,,,0,1,</string>
+      <string>garbage</string>
+      <string></string>
+    </array>
+    <array name=""><string>SEND,x,x,,,0,1,</string></array>
+    <array name="Tools"><string>SEND,twice\r,twice,,,0,1,</string></array>
+  </key>
+</VanDyke>`,
+  templatesAndDefaultBar: String.raw`<VanDyke>
+      <key name="Sessions">
+        <key name="Default_gw">
+          <dword name="Is Session">1</dword>
+          <string name="Protocol Name">SSH2</string>
+          <string name="Hostname">gw.example.test</string>
+          <string name="User Button Bar Name">Default</string>
+        </key>
+        <key name="Default_Local Shell">
+          <dword name="Is Session">1</dword>
+          <string name="Protocol Name">LocalShell</string>
+        </key>
+      </key>
+      <key name="ButtonBarV5">
+        <array name="Default"><string>SEND,uptime\r\n,uptime,,,0,1,</string></array>
+      </key>
+    </VanDyke>`,
+  longBarName: `<VanDyke>
+      <key name="Sessions">
+        <key name="r1">
+          <dword name="Is Session">1</dword>
+          <string name="Protocol Name">Telnet</string>
+          <string name="Hostname">r1.example.test</string>
+          <string name="User Button Bar Name">${'B'.repeat(90)}</string>
+        </key>
+      </key>
+      <key name="ButtonBarV5"><array name="${'B'.repeat(90)}"><string>SEND,x,x,,,0,1,</string></array></key>
+    </VanDyke>`,
+  barsOnly:
+    '<VanDyke><key name="ButtonBarV5"><array name="Only"><string>SEND,uptime\\r,up,,,0,1,</string></array></key></VanDyke>',
+  localShells: `
+      <VanDyke><key name="Sessions"><key name="lab"><key name="Dev shell">
+        <dword name="Is Session">1</dword>
+        <string name="Protocol Name">Local Shell</string>
+        <string name="Shell Path">/bin/bash</string>
+        <string name="Shell Arguments">-l -i</string>
+        <string name="Local Shell Initial Folder">/home/deploy</string>
+      </key>
+      <key name="Quoted">
+        <dword name="Is Session">1</dword>
+        <string name="Protocol Name">local-shell</string>
+        <string name="Shell Path">C:\\Program Files\\PowerShell\\7\\pwsh.exe</string>
+        <string name="Shell Arguments">  -NoLogo  &quot;-Command Write-Host hi&quot; tail&quot;x y&quot; &quot;open</string>
+        <string name="Local Shell Initial Folder">C:\\Users\\dev &quot;x&quot;</string>
+      </key>
+      <key name="Quoted">
+        <dword name="Is Session">1</dword>
+        <string name="Protocol Name">LOCAL SHELL</string>
+        <string name="Shell Arguments">${Array.from({ length: 70 }, (_, index) => `a${index}`).join(' ')}</string>
+      </key></key></key></VanDyke>
+    `,
   prefixedRoot: '<x:VanDyke xmlns:x="urn:x"><key name="Sessions"/></x:VanDyke>',
   edgeCases: `<VanDyke>
   <key name="Ignored first"/>
@@ -466,6 +587,38 @@ const connectTargets: Array<[string, { user?: string; port?: string }]> = [
   ['edge', { user: 'root', port: '2200' }],
 ];
 
+const sendStrings = [
+  String.raw`a\tb\ec\bd\134e\\f\r\n`,
+  String.raw`one\rtwo\r`,
+  String.raw`\u@\c \v\q`,
+  String.raw`\a\i\l\m\p\p\p`,
+  String.raw`\101\1018\777\78\0`,
+  'trailing\\',
+  'plain\r\n\r\n',
+  'real\nline\rbreaks\r\n',
+  '',
+  String.raw`\n`,
+  String.raw`\é\\\\`,
+];
+
+const buttons = [
+  'SEND,only two',
+  'SEND,,blank,,,0,1,',
+  'RUN_SCRIPT,/x/y.py,run,,,0,1,',
+  'SEND,show version\\r,ver,,,0,1,',
+  'SEND,show version\\r,ver,,,0,1,A description,',
+  'SEND,a,b,c\\r,label,,,0,1,',
+  'SEND,x,,,,0,1,',
+  ' SEND ,x, label ,,,0,1,',
+  'MENU_FILE_PRINT,,Print,,,0,0,',
+  'SEND,x,l,,,a,1,',
+  'SEND,x,l,,,0,1,d1,d2,',
+  `SEND,${'x'.repeat(100_001)},long,,,0,1,`,
+  '',
+  ',',
+  'SEND,\\p,pause only,,,0,1,',
+];
+
 const golden = {
   mobaxterm: Object.entries(mobaxterm).map(([name, input]) => ({
     name,
@@ -477,6 +630,8 @@ const golden = {
     input,
     ...run(parseSecureCrtSessions as never, secureCrtConnections as never, input),
   })),
+  sendStrings: sendStrings.map((input) => ({ input, output: secureCrtSendString(input) })),
+  buttons: buttons.map((input) => ({ input, output: parseSecureCrtButton(input) })),
   ids: ids.map(([prefix, value]) => ({ prefix, value, id: stableImportId(prefix, value) })),
   folders: folders.map((input) => ({ input, output: normalizeImportFolder(input) ?? null })),
   names: names.map((input) => ({ input, output: cleanImportName(input) })),

@@ -65,12 +65,7 @@ impl FolderAuthSource for StoreFolderAuth {
     }
 
     fn shared_source_for_saved_host(&self, id: &str) -> Option<String> {
-        self.0
-            .saved_host_profile(id)
-            .ok()
-            .flatten()?
-            .metadata
-            .shared_source_id
+        self.0.shared_source_for_saved_host(id).ok().flatten()
     }
 }
 
@@ -107,12 +102,13 @@ impl SourceStore for StorePasswordSources {
 
     fn create(
         &self,
+        id: Option<&str>,
         kind: PasswordManagerKind,
         name: &str,
         config: &PasswordManagerConfig,
     ) -> Result<StoredSource, String> {
         self.0
-            .create_password_manager_source(kind.as_str(), name, config)
+            .create_password_manager_source(id, kind.as_str(), name, config)
             .map(stored_source)
             .map_err(|error| error.to_string())
     }
@@ -445,11 +441,7 @@ impl LoginSequenceSource for StoreLoginSequences {
     }
 
     fn shared_source_for_saved_host(&self, id: &str) -> Option<String> {
-        self.0
-            .saved_host_profile(id)
-            .ok()
-            .flatten()
-            .and_then(|host| host.metadata.shared_source_id)
+        self.0.shared_source_for_saved_host(id).ok().flatten()
     }
 }
 

@@ -354,11 +354,12 @@ impl AppShell {
         let prefs = &self.prefs;
         let metadata = self.host_metadata_for(profile);
         let custom = custom_schemes(prefs);
-        let application_scheme = if dark {
-            prefs.dark_terminal_scheme.as_str()
+        // An empty scheme follows the window theme of that appearance.
+        let application_scheme = prefs.terminal_scheme_id_for_mode(if dark {
+            muxus_store::prefs::state::EffectiveThemeMode::Dark
         } else {
-            prefs.light_terminal_scheme.as_str()
-        };
+            muxus_store::prefs::state::EffectiveThemeMode::Light
+        });
         let scheme_id = terminal_scheme_id_for_host(
             application_scheme,
             metadata.as_ref().and_then(|m| m.terminal_scheme.as_deref()),
@@ -1270,6 +1271,11 @@ impl AppShell {
                 true
             }
             TerminalServerMessage::TransferReady => false,
+            // What a kept terminal (Rex, tmux) reports; nothing here opens one yet.
+            TerminalServerMessage::KeptSession { .. }
+            | TerminalServerMessage::TerminalSize { .. }
+            | TerminalServerMessage::TerminalCwd { .. }
+            | TerminalServerMessage::RexOpen { .. } => false,
             TerminalServerMessage::Status { message, transient } => {
                 let (ready, suspect) = self
                     .terminals

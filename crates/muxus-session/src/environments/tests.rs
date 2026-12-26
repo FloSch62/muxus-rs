@@ -237,6 +237,8 @@ fn reads_docker_ps_lines_with_compose_and_containerlab_labels() {
             kind: "nokia_srlinux".into(),
             topology_file: Some("/labs/evpn.clab.yml".into()),
             owner: None,
+            internal: None,
+            root_container: None,
         })
     );
     // Containerlab's own helpers are not nodes.

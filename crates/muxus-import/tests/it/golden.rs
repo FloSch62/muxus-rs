@@ -10,7 +10,8 @@ use muxus_import::launch::{
 use muxus_import::{
     ImportedSessionParseResult, ImportedSshStorage, clean_import_name, locale_compare,
     mobaxterm_connections, normalize_import_folder, parse_mobaxterm_sessions,
-    parse_securecrt_sessions, securecrt_connections, stable_import_id, unique_import_alias,
+    parse_securecrt_button, parse_securecrt_sessions, securecrt_connections, securecrt_send_string,
+    stable_import_id, unique_import_alias,
 };
 use serde_json::Value;
 
@@ -82,7 +83,38 @@ fn securecrt_matches_the_typescript() {
         parse_securecrt_sessions,
         |parsed, storage| securecrt_connections(&parsed.sessions, storage),
     );
-    assert_eq!(checked, 11);
+    assert_eq!(checked, 17);
+}
+
+#[test]
+fn securecrt_buttons_match_the_typescript() {
+    let golden = golden();
+    let cases = golden["sendStrings"].as_array().expect("sendStrings");
+    assert_eq!(cases.len(), 11);
+    for case in cases {
+        let converted = securecrt_send_string(text(&case["input"]));
+        assert_eq!(
+            serde_json::json!({
+                "command": converted.command,
+                "sendEnter": converted.send_enter,
+                "warnings": converted.warnings,
+            }),
+            case["output"],
+            "{}",
+            case["input"]
+        );
+    }
+    let cases = golden["buttons"].as_array().expect("buttons");
+    assert_eq!(cases.len(), 15);
+    for case in cases {
+        let output = match parse_securecrt_button(text(&case["input"])) {
+            Ok(button) => serde_json::to_value(button),
+            Err(skipped) => serde_json::to_value(skipped),
+        }
+        .expect("JSON");
+        let shown: String = text(&case["input"]).chars().take(60).collect();
+        assert_eq!(output, case["output"], "{shown}");
+    }
 }
 
 #[test]

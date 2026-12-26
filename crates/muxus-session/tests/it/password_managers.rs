@@ -93,10 +93,19 @@ async fn connects_a_keepass_database_unlocks_it_and_lists_entries_without_passwo
         .unwrap();
     assert_eq!(unlocked.state, PasswordManagerState::Ready);
 
-    let entries = backend
+    let listed = backend
         .password_manager_entries(&source.id, false)
         .await
         .unwrap();
+    // A manager read whole names nothing it left out.
+    assert_eq!(listed.warnings, None);
+    assert!(
+        serde_json::to_value(&listed)
+            .unwrap()
+            .get("warnings")
+            .is_none()
+    );
+    let entries = listed.entries;
     assert_eq!(
         entries
             .iter()
@@ -112,7 +121,8 @@ async fn connects_a_keepass_database_unlocks_it_and_lists_entries_without_passwo
         backend
             .password_manager_entries(&source.id, true)
             .await
-            .unwrap(),
+            .unwrap()
+            .entries,
         entries
     );
 
@@ -138,6 +148,142 @@ async fn connects_a_keepass_database_unlocks_it_and_lists_entries_without_passwo
         .await
         .unwrap_err();
     assert_eq!(gone.code.as_deref(), Some("password-manager-missing"));
+    sandbox.stop().await;
+}
+
+/// Write a script another process is about to run. A shell writes it: a file this process
+/// held open for writing could still be open in a child another test forked at that
+/// moment, and running it would fail with "Text file busy".
+#[cfg(unix)]
+fn write_program(program: &Path, script: &str) {
+    use std::io::Write;
+    let mut writer = std::process::Command::new("sh")
+        .args(["-c", "cat > \"$0\" && chmod 755 \"$0\""])
+        .arg(program)
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    writer
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(script.as_bytes())
+        .unwrap();
+    assert!(writer.wait().unwrap().success());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn lists_what_could_be_read_and_names_what_could_not() {
+    let sandbox = start().await;
+    let backend = &sandbox.backend;
+    // A Proton Pass CLI with two vaults, one of which it cannot list.
+    let directory = tempfile::tempdir().unwrap();
+    let program = directory.path().join("pass-cli");
+    write_program(
+        &program,
+        r#"#!/bin/sh
+case "$1" in
+  info) printf '{}'; exit 0 ;;
+  vault) printf '%s' '{"vaults":[{"name":"Personal","share_id":"ok"},{"name":"Shared","share_id":"broken"}]}'; exit 0 ;;
+esac
+for arg in "$@"; do
+  if [ "$arg" = "--share-id=ok" ]; then
+    printf '%s' '{"items":[{"id":"item1","content":{"title":"jump host","content":{"Login":{"username":"ops"}}}}]}'
+    exit 0
+  fi
+done
+printf 'error: the vault key could not be opened\n' >&2
+exit 1
+"#,
+    );
+    let source = backend
+        .create_password_manager(body(json!({
+            "kind": "protonpass", "config": { "program": program.to_string_lossy() },
+        })))
+        .await
+        .unwrap();
+    assert_eq!(source.kind, PasswordManagerKind::Protonpass);
+    assert_eq!(source.state, PasswordManagerState::Ready);
+
+    let listed = backend
+        .password_manager_entries(&source.id, false)
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(&listed).unwrap(),
+        json!({
+            "entries": [{
+                "id": "share:ok/item1", "title": "jump host", "username": "ops",
+                "group": "Personal",
+            }],
+            "warnings": [
+                "The vault “Shared” could not be read: error: the vault key could not be opened",
+            ],
+        })
+    );
+    sandbox.stop().await;
+}
+
+#[tokio::test]
+async fn brings_a_manager_back_under_the_id_a_restore_gives_and_refuses_one_that_is_taken() {
+    let sandbox = start().await;
+    let backend = &sandbox.backend;
+    let mut restored = keepass(&database());
+    restored["id"] = json!("from-a-backup");
+    restored["name"] = json!("Work");
+    let source = backend
+        .create_password_manager(body(restored))
+        .await
+        .unwrap();
+    assert_eq!(source.id, "from-a-backup");
+    assert_eq!(source.name, "Work");
+    assert_eq!(source.state, PasswordManagerState::Locked);
+
+    let mut again = keepass(&database());
+    again["id"] = json!("from-a-backup");
+    let taken = backend
+        .create_password_manager(body(again))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        (taken.status, taken.code.as_deref()),
+        (409, Some("password-manager-exists"))
+    );
+    assert_eq!(taken.message, "That password manager is already connected.");
+    // An ID is 1 to 200 characters.
+    for id in [String::new(), "x".repeat(201)] {
+        let mut odd = keepass(&database());
+        odd["id"] = json!(id);
+        let refused = backend
+            .create_password_manager(body(odd))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (refused.status, refused.message.as_str()),
+            (400, "A valid password manager is required.")
+        );
+    }
+
+    // An ID in the body of an update names nothing: the address does.
+    let mut renamed = keepass(&database());
+    renamed["id"] = json!("another");
+    renamed["name"] = json!("Renamed");
+    let updated = backend
+        .update_password_manager("from-a-backup", body(renamed))
+        .await
+        .unwrap();
+    assert_eq!(updated.id, "from-a-backup");
+    assert_eq!(updated.name, "Renamed");
+    let listed = backend.password_managers_list().await.unwrap();
+    assert_eq!(
+        listed
+            .sources
+            .iter()
+            .map(|source| source.id.as_str())
+            .collect::<Vec<_>>(),
+        ["from-a-backup"]
+    );
     sandbox.stop().await;
 }
 
@@ -350,7 +496,8 @@ async fn lab() -> Lab {
     let entries = backend
         .password_manager_entries(&source.id, false)
         .await
-        .unwrap();
+        .unwrap()
+        .entries;
     let reference = |title: &str| {
         let entry = entries.iter().find(|entry| entry.title == title).unwrap();
         ExternalPasswordRef {

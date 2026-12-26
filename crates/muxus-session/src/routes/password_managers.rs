@@ -3,8 +3,8 @@
 //! password, which is read on the backend at the moment a login needs it.
 
 use muxus_core::api::{
-    PasswordManagerConfig, PasswordManagerEntry, PasswordManagerInput, PasswordManagerKind,
-    PasswordManagerSource, PasswordManagersResponse,
+    PasswordManagerConfig, PasswordManagerEntriesResponse, PasswordManagerInput,
+    PasswordManagerKind, PasswordManagerSource, PasswordManagersResponse,
 };
 use muxus_core::js::{js_trim, utf16_len};
 use muxus_passwords::{PasswordManagerProblem, PasswordManagersError};
@@ -36,6 +36,9 @@ fn api_error(error: PasswordManagersError) -> ApiError {
         ),
         PasswordManagersError::SourceMissing => {
             ApiError::with_code(404, error.to_string(), "password-manager-missing")
+        }
+        PasswordManagersError::SourceTaken => {
+            ApiError::with_code(409, error.to_string(), "password-manager-exists")
         }
         PasswordManagersError::Store(message) => ApiError::internal(message),
     }
@@ -83,10 +86,22 @@ impl Backend {
     }
 
     /// `POST /api/password-managers`.
+    ///
+    /// A restore brings a manager back under the ID its hosts and folders refer to
+    /// (`createSchema`); one that is taken answers 409 `password-manager-exists`.
     pub async fn create_password_manager(
         &self,
         input: PasswordManagerInput,
     ) -> ApiResult<PasswordManagerSource> {
+        let valid_id = input
+            .id
+            .as_deref()
+            .is_none_or(|id| (1..=200).contains(&utf16_len(id)));
+        if !valid_id {
+            return Err(ApiError::bad_request(
+                "A valid password manager is required.",
+            ));
+        }
         check(&input)?;
         self.run(|shared| async move {
             shared
@@ -99,6 +114,7 @@ impl Backend {
     }
 
     /// `PUT /api/password-managers/:id`: a new name, or another way to reach it.
+    /// An ID in the body names nothing: the address does.
     pub async fn update_password_manager(
         &self,
         id: &str,
@@ -155,17 +171,18 @@ impl Backend {
     }
 
     /// `GET /api/password-managers/:id/entries`; `sync` is its `?sync=1`, which pulls
-    /// changes from the manager's server first.
+    /// changes from the manager's server first. `warnings` names each part of the
+    /// manager that could not be read, such as one vault of several.
     pub async fn password_manager_entries(
         &self,
         id: &str,
         sync: bool,
-    ) -> ApiResult<Vec<PasswordManagerEntry>> {
+    ) -> ApiResult<PasswordManagerEntriesResponse> {
         let id = id.to_owned();
         self.run(|shared| async move {
             shared
                 .password_managers
-                .entries(&id, sync)
+                .entries_response(&id, sync)
                 .await
                 .map_err(api_error)
         })

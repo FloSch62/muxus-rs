@@ -1,15 +1,14 @@
-# Shared sessions parity
+# Shared hosts parity
 
-Port of the shared sessions of Muxus pull request #381 (`feat/shared-sessions`): a session
-list published at a web address or kept on a shared drive, whose hosts Muxus adds, changes
-and removes inside one sidebar folder, and the other direction, writing a folder as such a
-list.
+Port of the shared hosts of Muxus (in Muxus since 0.16.0, first ported from pull request
+#381): a host list published at a web address or kept on a shared drive, whose hosts Muxus
+adds, changes and removes inside one sidebar folder, and the other direction, writing a
+folder as such a list. The state ported is v0.18.0, with the rules 0.16.4 added for hosts
+a list brings.
 
-> **The pull request is still open.** It adds migration 39 (`shared-sessions`). A database
-> this build has opened is refused by a Muxus build without that migration, and the
-> migration may still change before it is merged. `docs/architecture.md` asks that Muxus-rs
-> never runs a schema migration Muxus does not know; this port is ahead of that rule until
-> #381 lands.
+Muxus calls the feature "shared hosts" and a list a "host list" since 0.16. Its tables,
+routes and source files kept `shared-sessions` in their names, and so do the modules here.
+Migration 39 (`shared-sessions`) is part of every Muxus database since 0.16.0.
 
 The work is spread over the layers the TypeScript spreads it over:
 
@@ -41,7 +40,7 @@ docker rm -f muxusrs-e2e-portal
 
 | Feature | TypeScript source | State | Notes |
 |---|---|---|---|
-| Migration 39: `shared_session_sources`, `shared_source_id` and `shared_entry_json` on hosts | `database.ts` | done | SQL verbatim; fixtures regenerated from the pull request's branch |
+| Migration 39: `shared_session_sources`, `shared_source_id` and `shared_entry_json` on hosts | `database.ts`, `migrations.ts` | done | SQL verbatim; fixtures written by the TypeScript of v0.18.0 |
 | Links: list by name with host counts, follow, change (another address is read at once, another folder takes the hosts along), remove with or without the hosts | `database.ts` | done | `db::shared_sessions` |
 | When a link is due: its interval, a quarter of an hour at most after a failure, never when it is only read on request; one read claimed per interval | `api-types.ts` `sharedSessionSourceDue`, `beginSharedSessionCheck` | done | `shared_session_source_due`, `begin_shared_session_check` |
 | Applying a list: new hosts added, missing ones deleted, an unchanged entry left alone, a changed one bringing over only the settings the list changed; a host of another link refused; a host restored from a backup taken over | `database.ts` `applySharedSessions`, `mergedSharedProfile`, `canonicalJson` | done | The stored entry is the same text in both builds (keys in JavaScript's order), so a list the Electron build applied reads as unchanged here: `tests/it/db_ts_fixture.rs` |
@@ -49,7 +48,11 @@ docker rm -f muxusrs-e2e-portal
 | Where a link points: http and https, no user name or password, `file://`, `~`, full paths, `\\server\share` | `fetch.ts` `sharedSessionsLocation` | done | The `url` crate parses addresses as Node's `URL` does |
 | Reading a link: redirects (five at most, never into a file), 10 MB, 20 seconds, Windows-1252 files, the operating system's certificate authorities, errors that name the host or the file and never the link | `fetch.ts` | done | hyper over rustls with the roots of `muxus-rdp` (bundled and the system's) |
 | Routes: list, follow or change, remove, fetch, apply | `routes/shared-sessions.ts` | done | `Backend::{shared_session_sources, save_shared_session_source, delete_shared_session_source, fetch_shared_sessions, apply_shared_sessions}` |
-| What a list cannot set: ProxyCommand, agent forwarding, remote forwards, host key checking, `useConfig` | `routes/shared-sessions.ts` `withoutLocalEffects` | done | |
+| What a list cannot set: ProxyCommand, agent and X11 forwarding, remote forwards, host key checking, the algorithm lists, `useConfig` | `routes/shared-sessions.ts` `withoutLocalEffects` | done | X11 forwarding and the algorithm lists since 0.16.4 |
+| What a list's hosts do not take from their folder (0.16.4): its password, its password-manager entry, agent forwarding and its login sequence; the user name, port and keys still apply | `server/src/ssh/folder-auth.ts`, `login-sequence/resolve.ts` | done | `Database::shared_source_for_saved_host` says which list keeps a host. `muxus-ssh` (`folder_auth.rs`, through `FolderAuthSource::shared_source_for_saved_host`), `muxus-session` (`login_sequence/resolve.rs`) and `Database::resolve_login_sequence` leave those out |
+| Names a list gives its hosts are never run by a shell (0.16.4) | `server/src/ssh/dial-plan.ts` | done | in `muxus-ssh`, see `ssh.md` |
+| Words: "shared hosts" and "host list" in what the routes and the store answer | `routes/shared-sessions.ts`, `database.ts`, `client/src/shared-sessions.ts` | done | |
+| Words in the window: "Shared hosts", "Add shared hosts", "host list" | `SharedSessions*.tsx`, `ShareFolderDialog.tsx`, `sidebar/*` | open | the dialogs, the sidebar menus, Settings and the quick launcher of `muxus-app` still say "shared sessions" |
 | A list with a bad entry, an entry listed twice or no entries is refused and the hosts stay | `routes/shared-sessions.ts` | done | The entry is named in the answer and kept with the link |
 | One whole check | `client/src/shared-sessions.ts` `syncSharedSessions` | done | `Backend::sync_shared_sessions`: the importers are a crate the backend can use, so the window asks for a check in one call |
 | MobaXterm session files (`[Bookmarks]`), gateways as jump hosts in "Jump hosts" | `shared-sessions.ts` | done | Through the MobaXterm import, as Muxus-owned hosts |
@@ -75,9 +78,9 @@ docker rm -f muxusrs-e2e-portal
   unchanged), unit tests of the stored entry text and the merge.
 - `muxus-import`: `tests/it/shared_sessions.rs`, every case of `shared-sessions.test.ts` and
   `shared-sessions-export.test.ts`.
-- `muxus-session`: `tests/it/shared_sessions.rs`, every route case of
-  `shared-session-routes.test.ts` against a web server on this machine, plus whole checks
-  through `sync_shared_sessions`; `tests/it/shared_sessions_portal.rs` (ignored unless asked
+- `muxus-session`: `tests/it/shared_sessions.rs` (37 tests), every route case of
+  `shared-session-routes.test.ts` at v0.18.0 against a web server on this machine, plus whole
+  checks through `sync_shared_sessions`; `tests/it/shared_sessions_portal.rs` (ignored unless asked
   for) against the nginx of `hack/e2e/containers/portal`.
 - `muxus-app`: the texts (`features/shared_sessions/logic.rs`), which links the app reads
   (`store.rs`), the backup cases of `data-transfer.test.ts`, and `tests/it/ui_shared_sessions.rs`

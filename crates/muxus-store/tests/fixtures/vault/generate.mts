@@ -1,6 +1,6 @@
 // Creates password-vault fixtures with the TypeScript PasswordVault.
 // Run from the TypeScript checkout's server directory, with a scratch HOME:
-//   [MUXUS_TS_ROOT=/path/to/muxus] HOME=/tmp/scratch ./node_modules/.bin/tsx generate.mts <outDir>
+//   [MUXUS_TS_ROOT=/path/to/muxus] HOME=/path/to/scratch node --import tsx generate.mts <outDir>
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';

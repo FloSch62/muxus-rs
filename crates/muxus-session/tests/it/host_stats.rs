@@ -175,6 +175,8 @@ fn reads_every_linux_source_ignoring_a_banner_before_the_first_marker() {
                 used_bytes: 18000000 * 1024,
                 available_bytes: 21036000 * 1024,
             }),
+            disk_io: None,
+            gpus: None,
         })
     );
 }
@@ -251,6 +253,8 @@ fn reads_macos_through_sw_vers_sysctl_vm_stat_route_and_netstat() {
                 used_bytes: 10340000 * 1024,
                 available_bytes: 600000000 * 1024,
             }),
+            disk_io: None,
+            gpus: None,
         }
     );
 }
