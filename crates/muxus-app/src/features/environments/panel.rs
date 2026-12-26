@@ -1838,7 +1838,7 @@ impl EnvironmentsPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let roomy = width == PanelWidth::Roomy;
+        let roomy = width.roomy();
         let mut controls = div()
             .flex()
             .flex_none()

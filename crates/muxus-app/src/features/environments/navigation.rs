@@ -332,7 +332,7 @@ impl EnvironmentsPanel {
     ) -> AnyElement {
         let p = theme.palette;
         // With room, a tab is its icon beside its name and as wide as both.
-        let roomy = width == PanelWidth::Roomy;
+        let roomy = width.roomy();
         let mut row = div()
             .id("environments-tools")
             .flex()

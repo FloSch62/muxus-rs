@@ -466,6 +466,7 @@ impl EnvironmentsPanel {
             )
             .hint("Ports", ports_hint);
         spec.detail_mono = true;
+        spec.port_columns = true;
         spec.dim = container_group(container).is_some();
         if up {
             spec = spec.action(self.line_action(

@@ -5,7 +5,7 @@
 
 use muxus_ui::gpui_kit::prelude::FluentBuilder;
 use muxus_ui::gpui_kit::{
-    AnyElement, App, ClickEvent, ElementId, InteractiveElement, IntoElement, MouseButton,
+    self, AnyElement, App, ClickEvent, ElementId, InteractiveElement, IntoElement, MouseButton,
     MouseDownEvent, ParentElement, SharedString, StatefulInteractiveElement, Styled, Window, div,
     px, relative,
 };
@@ -29,6 +29,9 @@ pub enum PanelWidth {
     Regular,
     /// From 700px: the host picker and the search share a row.
     Roomy,
+    /// From 800px, with the width in px: a line that can publish ports lays its name, its
+    /// detail, its status and its ports out in columns that line up down the list.
+    Wide(u32),
 }
 
 impl PanelWidth {
@@ -39,9 +42,15 @@ impl PanelWidth {
             PanelWidth::Compact
         } else if width < 700. {
             PanelWidth::Regular
-        } else {
+        } else if width < 800. {
             PanelWidth::Roomy
+        } else {
+            PanelWidth::Wide(width.round() as u32)
         }
+    }
+
+    pub fn roomy(self) -> bool {
+        matches!(self, PanelWidth::Roomy | PanelWidth::Wide(_))
     }
 
     pub fn compact(self) -> bool {
@@ -108,6 +117,9 @@ pub struct LineSpec {
     pub emphasis: bool,
     /// A host's own line: a tinted bar instead of a ruled heading.
     pub host_heading: bool,
+    /// It can publish ports, as a container can: in a wide panel its name, detail, status
+    /// and ports stand in columns.
+    pub port_columns: bool,
     pub dim: bool,
     /// Label and value pairs shown when the pointer rests on the line; empty values are left out.
     pub hint: Vec<(&'static str, String)>,
@@ -132,6 +144,7 @@ impl LineSpec {
             actions: Vec::new(),
             emphasis: false,
             host_heading: false,
+            port_columns: false,
             dim: false,
             hint: Vec::new(),
             context: None,
@@ -272,6 +285,18 @@ pub fn tree_line(
         }
         title.into_any_element()
     };
+    // In a wide panel the lines that can publish ports share their columns.
+    let columns = match width {
+        PanelWidth::Wide(width) if spec.port_columns => Some(width as f32),
+        _ => None,
+    };
+    let half = |el: gpui_kit::Div| {
+        if columns.is_some() {
+            el.w(relative(0.5)).flex_none()
+        } else {
+            el
+        }
+    };
     let mut text = div()
         .id(ElementId::Name(format!("env-text-{}", spec.id).into()))
         .flex()
@@ -279,7 +304,7 @@ pub fn tree_line(
         .min_w_0()
         .items_baseline()
         .gap(px(6.))
-        .child(div().flex_shrink(1.).min_w_0().child(title));
+        .child(half(div().flex_shrink(1.).min_w_0()).child(title));
     if let Some(count) = spec.count {
         text = text.child(
             div().flex_none().child(
@@ -301,7 +326,7 @@ pub fn tree_line(
         if spec.detail_mono {
             detail = detail.family(fonts::MONO);
         }
-        text = text.child(div().flex_shrink(100.).min_w_0().child(detail));
+        text = text.child(half(div().flex_shrink(100.).min_w_0()).child(detail));
     }
     if !spec.hint.is_empty() {
         let lines: Vec<SharedString> = spec
@@ -351,8 +376,15 @@ pub fn tree_line(
             .gap(px(6.))
             .flex_none()
             .max_w(relative(if stacks { 1. } else { 0.46 }));
+        if let Some(width) = columns {
+            end = end.w(px(width * 0.34));
+        }
         if let Some(status) = status {
-            end = end.child(div().max_w_full().overflow_hidden().child(status));
+            let mut status = div().max_w_full().overflow_hidden().child(status);
+            if let Some(width) = columns {
+                status = status.min_w(px(width * 0.11));
+            }
+            end = end.child(status);
         }
         body = body.child(end.children(spec.ports));
     }
