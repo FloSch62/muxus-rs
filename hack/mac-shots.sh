@@ -4,9 +4,9 @@
 #
 #   hack/mac-shots.sh [--bin DIR] [--out DIR]
 #
-# --bin is where the programs are, the examples in its examples/ (default target/debug:
-# `cargo build -p muxus-app --bin muxus --example settings --example sftp …`, see the list
-# at the bottom). Each shot starts the program from a minimal app bundle (through
+# --bin is where the programs are, the scenes example in its examples/ (default target/debug:
+# `cargo build -p muxus-app --bin muxus --example scenes`; the list of shots is at the
+# bottom). Each shot starts the program from a minimal app bundle (through
 # LaunchServices, as an installed app starts) with a scratch data folder, waits for its
 # window, lets it settle, brings it forward again so it draws a current frame, captures
 # the window alone (screencapture -l) and quits it.
@@ -67,6 +67,7 @@ swiftc -O -o "$scratch/window-id" "$scratch/window-id.swift" || exit 2
 failed=()
 
 # shot <name> <program> <settle seconds> [VAR=value...]: one light and one dark capture.
+# <program> is `muxus`, or `scenes:<feature>` for a feature of the scenes example.
 shot() {
   local name="$1" program="$2" settle="$3"
   shift 3
@@ -80,6 +81,11 @@ shot_one() {
   local name="$1" program="$2" settle="$3"
   shift 3
   local data="$scratch/$name" png="$out/$name.png" log="$out/$name.log"
+  local program_args=()
+  if [[ "$program" == *:* ]]; then
+    program_args=(--args "${program#*:}")
+    program="${program%%:*}"
+  fi
   local path="$bin/$program"
   [[ -x "$path" ]] || path="$bin/examples/$program"
   mkdir -p "$data"
@@ -91,7 +97,9 @@ shot_one() {
     env_args+=(--env "$var")
   done
   : >"$log"
-  open -n -a "$app" "${env_args[@]}" --stdout "$log" --stderr "$log"
+  # --args comes last: open hands everything after it to the program.
+  open -n -a "$app" "${env_args[@]}" --stdout "$log" --stderr "$log" \
+    ${program_args[@]+"${program_args[@]}"}
   local pid="" id="" waited=0
   while [[ -z "$id" && $waited -lt 60 ]]; do
     sleep 1
@@ -161,15 +169,15 @@ shot app-overview muxus 7 MUXUS_SCENE=overview
 shot app-panes muxus 11 MUXUS_SCENE=panes
 shot app-local muxus 6 MUXUS_SCENE=local
 shot app-localsplit muxus 7 MUXUS_SCENE=localsplit
-# The examples, each a part of the app on a sandboxed backend.
-shot settings settings 4
-shot settings-terminal settings 4 MUXUS_SETTINGS_SECTION=terminal
-shot host-editor host_editor 4
-shot launcher launcher 8 TZ=UTC
-shot workspaces workspaces 4 TZ=UTC
-shot sftp sftp 8 MUXUS_SCENE=sftp
-shot remote-editor sftp 8 MUXUS_SCENE=remote-editor
-shot remote-desktop remote_desktop 8
+# Features of the scenes example, each a part of the app on a sandboxed backend.
+shot settings scenes:settings 4
+shot settings-terminal scenes:settings 4 MUXUS_SETTINGS_SECTION=terminal
+shot host-editor scenes:host_editor 4
+shot launcher scenes:launcher 8 TZ=UTC
+shot workspaces scenes:workspaces 4 TZ=UTC
+shot sftp scenes:sftp 8 MUXUS_SCENE=sftp
+shot remote-editor scenes:sftp 8 MUXUS_SCENE=remote-editor
+shot remote-desktop scenes:remote_desktop 8
 
 echo "shots in $out"
 if [[ ${#failed[@]} -gt 0 ]]; then

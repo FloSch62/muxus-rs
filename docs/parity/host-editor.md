@@ -6,11 +6,11 @@ organize, the folder dialog and the launch-group dialog.
 
 ```bash
 CARGO_TARGET_DIR=target-ui-a cargo test -p muxus-app --lib host_editor
-# screens (see the doc comment at the top of each example for the scenes)
+# screens (each feature's module in examples/scenes lists its scenes at the top)
 hack/shot.sh --env MUXUS_WINDOW=fullscreen --env MUXUS_EDITOR_SCENE=route out.png \
-  -- target-ui-a/debug/examples/host_editor
+  -- target-ui-a/debug/examples/scenes host_editor
 hack/shot.sh --env MUXUS_WINDOW=fullscreen --env MUXUS_DIALOG_SCENE=launch out.png \
-  -- target-ui-a/debug/examples/host_dialogs
+  -- target-ui-a/debug/examples/scenes host_dialogs
 ```
 
 Both examples build the documentation's demo sandbox (`demo::DemoSandbox`: the
@@ -86,7 +86,7 @@ content (`palette.rs`) and test data.
 | Prompt waiting, anti-idle, keyboard and echo controls | `PastePromptFields.tsx`, `AntiIdleFields.tsx`, `TerminalAppearanceSection.tsx` | done | `view/session_input.rs`, shared by the host editor (SSH, Telnet, serial) and the bulk editor; counted in the Terminal appearance badge |
 | HostOrganizationDialog | `HostOrganizationDialog.tsx`, `host-organization.ts` | done | helpers already in `hosts::organization` (shell) |
 | FolderDialog (new, edit with rename/re-parent/merge note, move hosts, style, shared credentials, folder password with master password, inherited login sequence) | `sidebar/FolderDialog.tsx` | done | |
-| Password-manager entry of a host or folder: the field (linked entry, Change, unlink, "no longer connected"), and the picker (manager list, unlock in place, search, suggestion, read again, connect another) | `password-managers/PasswordEntryField.tsx`, `PasswordEntryPicker.tsx` | done | `features::password_managers::{field, picker}`; in SSH Authentication (saved hosts only, with the system OpenSSH note), RDP/VNC Logon and the folder dialog's shared credentials. The picker opens over the active window through `store::request_password_entry` (`AppShell::open_password_entry_picker`). `password-entry-picker.test.ts` ported (`logic`), and `tests/ui_password_managers.rs` drives the picker headless against the KeePassXC database |
+| Password-manager entry of a host or folder: the field (linked entry, Change, unlink, "no longer connected"), and the picker (manager list, unlock in place, search, suggestion, read again, connect another) | `password-managers/PasswordEntryField.tsx`, `PasswordEntryPicker.tsx` | done | `features::password_managers::{field, picker}`; in SSH Authentication (saved hosts only, with the system OpenSSH note), RDP/VNC Logon and the folder dialog's shared credentials. The picker opens over the active window through `store::request_password_entry` (`AppShell::open_password_entry_picker`). `password-entry-picker.test.ts` ported (`logic`), and `tests/it/ui_password_managers.rs` drives the picker headless against the KeePassXC database |
 | LaunchGroupDialog (layout cards, live-session warning, launch toast) | `sidebar/LaunchGroupDialog.tsx` | done | |
 | Saved hosts helpers | `saved-hosts.ts` | done | already in `hosts::saved` (shell) |
 | v0.15 host settings in the drafts and bulk edit: prompt waiting, anti-idle, keys/echo, system OpenSSH, environment discovery, fallback jump routes and gateways | `draft.ts`, `native-draft.ts`, `desktop-draft.ts`, `management-draft.ts`, `host-bulk-edit.ts`, `SshGatewayRouteField.tsx` (`savedGatewayFallbacks`) | done | Loaded from the host, checked, saved (edit and duplicate keep them). System OpenSSH, fallback routes/gateways, prompt waiting, anti-idle and keys/echo have their controls (rows above); environment discovery has its Advanced select (see `environments.md`; the TS bulk editor has none). `name-range.ts` and `range-save.ts` are ported (next row); `web-draft.ts` is ported with the web host editor (see [web-hosts.md](web-hosts.md)) |

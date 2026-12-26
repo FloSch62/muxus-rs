@@ -19,11 +19,11 @@ them, add them to the sidebar) and `693ee67` (one logo mark in the sidebar). Use
 
 ```bash
 cargo test -p muxus-session --lib environments        # parsers, probe script, discovery, actions
-cargo test -p muxus-session --test environments       # route validation, missing connection
+cargo test -p muxus-session --test it environments::  # route validation, missing connection
 cargo test -p muxus-ssh --lib environment             # environment sessions over SSH
-cargo test -p muxus-local --test pty_manager          # local environment sessions
+cargo test -p muxus-local --test it pty_manager::     # local environment sessions
 cargo test -p muxus-app --lib environments            # client logic (environments, sessions, hosts, launcher)
-cargo test -p muxus-app --test ui_environments        # hub + panel against a live SSH connection
+cargo test -p muxus-app --test it ui_environments::   # hub + panel against a live SSH connection
 cargo test -p muxus-webview --features webview topology   # the topology window (protocol, serving, nodes)
 # The topology window alone, the way the app opens it (needs libwebkit2gtk-4.1-dev on Linux):
 cargo run -p muxus-webview --features webview --example topology_window -- lab.clab.yml [light|dark] [seconds]

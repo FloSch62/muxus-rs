@@ -57,11 +57,11 @@ development build. A release build *without* `MUXUS_DEV=1` uses the
 installed folder itself, shared with the Electron build. `MUXUS_DATA_DIR=<dir>`
 puts the data anywhere and never seeds (tests and sandboxes).
 
-Checked with `examples/installed_fixture.rs` (an installed folder with the
+Checked with `examples/scenes/installed_fixture.rs` (an installed folder with the
 documentation's demo hosts, a vault and preferences under a scratch HOME,
 written by the backend) and the app started headless on it: the sidebar lists
 the hosts with their folders and colors, the vault asks for its password.
-`muxus-session/tests/development_seed.rs` seeds while the installed backend
+`muxus-session/tests/it/development_seed.rs` seeds while the installed backend
 keeps running (WAL included, automatic vault key copied, preferences copied).
 
 ## Startup (`ui::run`, `electron/src/main.ts`)

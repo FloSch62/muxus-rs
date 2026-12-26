@@ -72,7 +72,7 @@ is built on this system; an AppImage for older distributions needs an older buil
 
 ## Screenshots
 
-Settings → Behavior scrolled to the Links group, from `examples/settings.rs` in the capture
+Settings → Behavior scrolled to the Links group, from `examples/scenes/settings.rs` in the capture
 harness (1000×720 at 2×, `MUXUS_SETTINGS_SECTION=behavior MUXUS_SETTINGS_SCROLL=2000`), light
 and dark. The sandboxed backend asks the real xdg-mime with the sandbox's HOME, which reads
 the system defaults (here KTelnetService for both schemes). There is no reference: the docs

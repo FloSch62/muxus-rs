@@ -8,10 +8,10 @@ script routes); the dialog, the window's job and the openers in
 `crates/muxus-app/src/features/scripts/`, wired into the window by `src/ui/scripts.rs`.
 
 ```bash
-cargo test -p muxus-session --test scripts       # runs and jobs against the test sshd
+cargo test -p muxus-session --test it scripts::  # runs and jobs against the test sshd
 cargo test -p muxus-session --lib scripts        # run plan, wrapper
 cargo test -p muxus-app --lib scripts            # targets, job model, form checks
-cargo test -p muxus-app --test ui_scripts        # the dialog, end to end
+cargo test -p muxus-app --test it ui_scripts::   # the dialog, end to end
 ```
 
 The tests run each exec with the local `sh` through the test sshd's `exec_shell` mode

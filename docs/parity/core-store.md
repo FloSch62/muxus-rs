@@ -11,7 +11,7 @@ the end of this file. Run their tests with:
 
 ```bash
 CARGO_TARGET_DIR=target-core cargo test -p muxus-core -p muxus-store
-CARGO_TARGET_DIR=target-core cargo test -p muxus-store --test vault -- --ignored   # default-KDF vault (8 s unoptimized)
+CARGO_TARGET_DIR=target-core cargo test -p muxus-store --test it vault:: -- --ignored   # default-KDF vault (8 s unoptimized)
 ```
 
 ## Status
@@ -25,7 +25,7 @@ CARGO_TARGET_DIR=target-core cargo test -p muxus-store --test vault -- --ignored
 | Web page hosts | shared/src/ws-protocol.ts (`webProfileSchema`) | done | `protocol::WebProfile`, `SavedHostSessionProfile::Web`, `ProfileKind::Web`; no `SessionProfile` (`TryFrom` returns the web profile as the error) |
 | Fallback jump routes and gateways | shared/src/ws-protocol.ts, routes/metadata-schema.ts | done | `SshProfile::proxy_jump_fallbacks`, `ssh_gateway_fallbacks` on RDP/VNC/gNMI/NETCONF, `MAX_JUMP_FALLBACKS`/`MAX_JUMP_HOPS` |
 | Environment targets on local/SSH sessions | shared/src/ws-protocol.ts | done | `LocalProfile::environment`, `SshProfile::environment` |
-| Environments (containers, pods, labs, VMs) | shared/src/environments.ts, routes/environments.ts (`actionSchema`, `portSchema`) | done | `environments`: name checks, argv, quoting, titles, discovery/response types, `EnvironmentAction`, `EnvironmentPortRequest`; tests `tests/environments.rs` |
+| Environments (containers, pods, labs, VMs) | shared/src/environments.ts, routes/environments.ts (`actionSchema`, `portSchema`) | done | `environments`: name checks, argv, quoting, titles, discovery/response types, `EnvironmentAction`, `EnvironmentPortRequest`; tests `tests/it/environments.rs` |
 | Script library and runs | shared/src/api-types.ts, routes/scripts.ts | done | `api::{SavedScript, SavedScriptInput, ScriptRunRequest, ScriptRunStatus, ScriptRunState}` with the route limits |
 | External password managers: kinds, how each is reached, states, picker entries, the entry reference on hosts and folders | shared/src/api-types.ts (`PasswordManager*`, `ExternalPasswordRef`), routes/metadata-schema.ts (`passwordRefSchema`) | done | `api::passwords`; `password_ref` on `OpenSshProfileMetadata`, `OpenSshMetadataPatch` (absent keeps, `null` unlinks) and `FolderAuthSettings`, with the route's limits. `collate::base_numeric_compare` orders picker entries as `Intl.Collator(undefined, { sensitivity: 'base', numeric: true })` does |
 | Anti-idle, terminal keys and echo, system OpenSSH, environment discovery override | shared/src/api-types.ts, routes/metadata-schema.ts | done | `OpenSshProfileMetadata`/`OpenSshMetadataPatch` fields with the route's validation; `TERMINAL_BACKSPACE_KEYS`/`TERMINAL_ENTER_KEYS` |
@@ -37,7 +37,7 @@ CARGO_TARGET_DIR=target-core cargo test -p muxus-store --test vault -- --ignored
 | Terminal / desktop / management messages | shared/src/ws-protocol.ts | done | client and server enums tagged by `op`; desktop certificate challenge flattened |
 | zod validation and limits | shared/src/ws-protocol.ts | done | `validate::Validate` + `parse_value`; zod 4 messages; UTF-16 lengths, JS `trim` |
 | Route schemas (metadata patch, login sequence, keyword rules, tunnel, saved host, workspace save) | server/src/routes/{metadata-schema,tunnels,profiles,workspaces}.ts | done | `Validate` impls in `api`; JS regex validity uses an Annex B checker, not V8 |
-| Golden JSON vs zod output | ws-protocol.ts + route schemas | done | 118 TypeScript-generated cases, byte-identical (`tests/golden.rs`) |
+| Golden JSON vs zod output | ws-protocol.ts + route schemas | done | 118 TypeScript-generated cases, byte-identical (`tests/it/golden.rs`) |
 | ssh:// and telnet:// links | shared/src/connection-links.ts | done | identical error messages |
 | gNMI path strings | shared/src/gnmi-path.ts | done | key order kept, UTF-16 error positions |
 | Management types | shared/src/management.ts | done | |
@@ -53,11 +53,11 @@ CARGO_TARGET_DIR=target-core cargo test -p muxus-store --test vault -- --ignored
 | Feature | TypeScript source | Status | Note |
 |---|---|---|---|
 | Data folder rules | electron/src/main.ts, server/src/config.ts, session-logging/history-store.ts | done | `paths`: Electron `userData` (`$XDG_CONFIG_HOME/Muxus`, macOS/Windows equivalents), `-development`, server default `$XDG_DATA_HOME/muxus`, `MUXUS_HISTORY_PATH`, history root precedence; macOS/Windows rules unit-tested, not run there |
-| Schema + migrations 1–39 | server/src/persistence/database.ts | done | SQL copied verbatim; a fresh file has the TypeScript schema byte for byte (`tests/db_schema.rs`); table rebuilds of v22/v29/v36 (`addWebHosts`, skipped when the table already admits `web`) ported |
+| Schema + migrations 1–39 | server/src/persistence/database.ts | done | SQL copied verbatim; a fresh file has the TypeScript schema byte for byte (`tests/it/db_schema.rs`); table rebuilds of v22/v29/v36 (`addWebHosts`, skipped when the table already admits `web`) ported |
 | Newer database refused | database.ts `migrate()` | done | same error text, file untouched |
 | Connected password managers and linked entries (migration 38) | server/src/persistence/database.ts (`password_manager_sources`, `password_ref_json`) | done | `db::passwords` (list by name, create, update, delete; only how a manager is reached is stored) and `password_ref_for_alias`/`password_ref_for_saved_host`; a stored reference is read as far as it is one (`passwordRefFromJson`). A kind this build does not know is kept as stored |
 | Shared sessions links and the hosts they keep (migration 39, from the open pull request #381) | server/src/persistence/database.ts (`shared_session_sources`, `shared_source_id`, `shared_entry_json`) | done | `db::shared_sessions`; see `shared-sessions.md`. A Muxus build without the migration refuses a database this build has opened |
-| Current TypeScript database opens unchanged | — | done | populated TypeScript fixture (the branch of #381, schema 39): schema unchanged, all 50 recorded reads equal the TypeScript return values, and the list the TypeScript applied reads as unchanged (`tests/db_ts_fixture.rs`) |
+| Current TypeScript database opens unchanged | — | done | populated TypeScript fixture (the branch of #381, schema 39): schema unchanged, all 50 recorded reads equal the TypeScript return values, and the list the TypeScript applied reads as unchanged (`tests/it/db_ts_fixture.rs`) |
 | OpenSSH metadata, groups, host order, alias rename | database.ts | done | includes prompt waiting, anti-idle, keys/echo, system OpenSSH, discovery override and (aliases only) fallback jump routes; `system_open_ssh_for_alias`/`_for_saved_host`, `jump_fallbacks_for_alias`, `host_anti_idle`, `host_input_keys` |
 | Saved hosts (all 8 kinds, web included), native connections | database.ts | done | stored config and metadata JSON round-trip byte for byte |
 | Scripts | database.ts (`listScripts`, `saveScript`, `deleteScript`) | done | `list_scripts`, `save_script`, `delete_script` |

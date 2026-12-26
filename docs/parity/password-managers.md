@@ -13,7 +13,7 @@ cargo test -p muxus-passwords
 # What KeePassXC, pass and gopass write themselves (needs gpg here):
 docker build -t muxusrs-e2e-passwords hack/e2e/containers/passwords
 docker run --rm --user "$(id -u):$(id -g)" -v "$PWD/target/e2e-passwords:/out" muxusrs-e2e-passwords
-MUXUS_E2E_PASSWORDS=$PWD/target/e2e-passwords cargo test -p muxus-passwords --test tools -- --ignored
+MUXUS_E2E_PASSWORDS=$PWD/target/e2e-passwords cargo test -p muxus-passwords --test it tools:: -- --ignored
 ```
 
 | Feature | TypeScript source | State | Notes |
@@ -31,19 +31,19 @@ MUXUS_E2E_PASSWORDS=$PWD/target/e2e-passwords cargo test -p muxus-passwords --te
 
 ## Tests
 
-- `tests/keepass.rs`: `password-managers-keepass.test.ts`, plus the entry IDs the TypeScript
+- `tests/it/keepass.rs`: `password-managers-keepass.test.ts`, plus the entry IDs the TypeScript
   build stored and `~` in the database and key file paths.
-- `tests/cli.rs`: `password-managers-cli.test.ts`. The stand-in programs are shell scripts
+- `tests/it/cli.rs`: `password-managers-cli.test.ts`. The stand-in programs are shell scripts
   (the TypeScript ones are Node scripts); the `pass` cases run `gpg` with a key ring of
   their own and are skipped without it.
-- `tests/managers.rs`: the registry and `password_for` against the KeePassXC database, with
+- `tests/it/managers.rs`: the registry and `password_for` against the KeePassXC database, with
   sources kept in memory.
-- `tests/tools.rs` (ignored unless asked for): a KeePassXC 2.7.10 database opened with a
+- `tests/it/tools.rs` (ignored unless asked for): a KeePassXC 2.7.10 database opened with a
   password and a key file, one opened with a key file alone, and stores made by `pass`
   1.7.4 and `gopass` 1.15.16, all written in the `hack/e2e/containers/passwords` container.
 - The login itself is tested where the layers meet: `muxus-ssh`
-  (`connection/tests/linked_passwords.rs`), `muxus-session` (`tests/password_managers.rs`,
-  the VNC cases of `desktop/tests.rs`) and `muxus-mgmt` (`tests/management_session.rs`).
+  (`connection/tests/linked_passwords.rs`), `muxus-session` (`tests/it/password_managers.rs`,
+  the VNC cases of `desktop/tests.rs`) and `muxus-mgmt` (`tests/it/management_session.rs`).
 
 ## Known differences
 

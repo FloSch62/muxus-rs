@@ -1,7 +1,7 @@
 //! The main window's shell in a headless window against a live SSH server: what only the
 //! assembled window does (its top bar, its terminals' stored output, its dialogs).
 
-#[path = "../../tests/support/mod.rs"]
+#[path = "../../tests/it/support/mod.rs"]
 mod support;
 
 use std::sync::Arc;
