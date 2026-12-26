@@ -33,6 +33,7 @@ use muxus_ui::widgets::{IconButton, Tooltip};
 use crate::ui::paste_progress::tab_paste_progress;
 use crate::ui::prefs::TabNumberVisibility;
 use crate::ui::shell::{AppShell, ShellMenu};
+use crate::ui::sidebar_dnd::DraggedTreeRow;
 use crate::ui::tab_drag::{tab_width, viewport_width};
 use crate::ui::top_bar::with_chord;
 use muxus_app::features::notices::tab_strip::{
@@ -627,6 +628,11 @@ impl AppShell {
                 .on_drop(cx.listener(move |this, dragged: &DraggedTab, _, cx| {
                     this.drop_tab(&dragged.tab_id, &drop_pane, None, Edge::After, cx);
                 }));
+            // Hosts dragged out of the Hosts panel open in this pane.
+            let hosts_pane = pane_id.to_string();
+            strip = strip.on_drop(cx.listener(move |this, _: &DraggedTreeRow, _, cx| {
+                this.drop_sidebar_hosts(&hosts_pane, None, cx);
+            }));
         }
         let drop = self
             .tab_motion
@@ -967,6 +973,8 @@ impl AppShell {
         let middle_id = tab.id.clone();
         let drop_target = tab.id.clone();
         let drop_pane = tab.pane_id.clone();
+        let hosts_target = tab.id.clone();
+        let hosts_pane = tab.pane_id.clone();
         let bounds_id = tab.id.clone();
         let geometry = self.geometry.clone();
         let dragged = DraggedTab {
@@ -1207,6 +1215,10 @@ impl AppShell {
             .on_drop(cx.listener(move |this, dragged: &DraggedTab, window, cx| {
                 let edge = geometry_edge(&this.geometry, &drop_target, window);
                 this.drop_tab(&dragged.tab_id, &drop_pane, Some(&drop_target), edge, cx);
+            }))
+            // Hosts dragged out of the Hosts panel are shown beside the tab they land on.
+            .on_drop(cx.listener(move |this, _: &DraggedTreeRow, _, cx| {
+                this.drop_sidebar_hosts(&hosts_pane, Some(&hosts_target), cx);
             }))
             .into_any_element()
     }

@@ -8,6 +8,7 @@ use std::time::Instant;
 use muxus_app::features::settings::section::{SettingsSection, SettingsTarget};
 use muxus_app::features::tmux::records::ListedHost;
 use muxus_app::hosts::ManagedHost;
+use muxus_app::hosts::drop::open_dragged_hosts;
 use muxus_app::hosts::kept_hosts::{KeptHosts, listed_host_for_managed};
 use muxus_app::hosts::session_row_actions::{
     SessionRowOpening, close_session_row, open_session_row,
@@ -18,8 +19,9 @@ use muxus_app::hosts::sidebar_sessions::{
 use muxus_app::model::SessionProfile;
 use muxus_app::sidebar::kind_icon::{environment_tab_icon, host_kind_icon_name};
 use muxus_app::sidebar::open_host::{HostOpening, OpenGesture, open_host, typed_host};
+use muxus_app::sidebar::tree_dnd::DragSource;
 use muxus_app::state::pane_actions::shows_kept_terminal;
-use muxus_app::state::session_actions::connect_target;
+use muxus_app::state::session_actions::{connect_managed_host, connect_target};
 use muxus_app::state::tab_canvas::tabs_in_order;
 use muxus_app::state::tab_focus::go_to_tab;
 use muxus_app::state::tab_state::TerminalTab;
@@ -157,6 +159,40 @@ impl AppShell {
             }
             HostOpening::Nothing => {}
         }
+    }
+
+    /// Hosts dragged out of the panel and dropped on a tab strip (`useTabDrop.ts`,
+    /// `openDraggedHosts`): each opens in the strip's pane, and dropped on a tab the first
+    /// is shown beside that tab and each of the others beside the one before it.
+    pub(crate) fn drop_sidebar_hosts(
+        &mut self,
+        pane_id: &str,
+        beside: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        let mut drag = self.sidebar.update(cx, |sidebar, cx| sidebar.take_drag(cx));
+        let Some(DragSource::Host { hosts: dragged }) = &drag.source else {
+            return;
+        };
+        let all = self.all_managed_hosts();
+        let dragged: Vec<ManagedHost> = dragged
+            .iter()
+            .filter_map(|dragged| all.iter().find(|host| host.key() == dragged.host_key))
+            .cloned()
+            .collect();
+        // A page opens in a window of its own next to the tabs: it has no tab to place.
+        let hosts = self.open_web_hosts_of(&dragged, cx);
+        let guard = &mut self.launch_guard;
+        let now = Instant::now();
+        open_dragged_hosts(
+            &mut self.tabs,
+            &mut drag,
+            pane_id,
+            &hosts,
+            beside,
+            |tabs, host| connect_managed_host(tabs, guard, host, None, now),
+        );
+        self.tabs_changed(cx);
     }
 
     /// What the bar above the hosts and the rows beneath them ask of the window.

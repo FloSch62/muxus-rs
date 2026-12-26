@@ -17,6 +17,7 @@ use muxus_app::hosts::tree::{
     ContainerRef, TREE_ROOT_KEY, folder_key, root_folder_keys, sibling_folder_keys,
     sibling_host_keys,
 };
+use muxus_app::sidebar::host_drag::HostDragState;
 use muxus_app::sidebar::row_style::{
     TREE_BASE_INSET, TREE_ROW_GAP, TREE_ROW_HEIGHT, TREE_ROW_PITCH, indent_px,
 };
@@ -509,6 +510,18 @@ impl SessionSidebar {
                     order,
                 }))
             }
+        }
+    }
+
+    /// The drag ended on something outside the panel that opens what was dragged
+    /// (`useHostDragStore`): the drag is handed over, and nothing of it is left here.
+    pub(crate) fn take_drag(&mut self, cx: &mut Context<Self>) -> HostDragState {
+        let source = self.drag.source.take();
+        self.reset_drag();
+        cx.notify();
+        HostDragState {
+            source,
+            over_canvas: true,
         }
     }
 
