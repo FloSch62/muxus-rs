@@ -7,8 +7,8 @@
 //!
 //! Feeds each stream in 16 KiB pieces (what the app's output pump hands the emulator) into a
 //! 200×50 terminal with 10 000 lines of scrollback, twice: straight into the engine
-//! (`par-term-emu-core-rust`), and through [`Emulator::write`] (the Muxus stream filter and its
-//! bookkeeping, what a tab runs). Streams: `seq` (`seq 1 2000000`), `log` (the 50 MB of plain log
+//! (`par-term-emu-core-rust`, or `rio-vt` with the feature `engine-rio`), and through
+//! [`Emulator::write`] (the Muxus stream filter and its bookkeeping, what a tab runs). Streams: `seq` (`seq 1 2000000`), `log` (the 50 MB of plain log
 //! lines `hack/perf.sh` cats), `ansi-log` (50 MB of colored log lines), `ls` (a colored
 //! `ls -la`), `htop` and `vim` (full-screen redraws on the alternate screen). The best of
 //! `--runs` runs is reported.
@@ -16,7 +16,9 @@
 //! `--resize` instead fills an emulator with each stream and reports what it holds and what a
 //! settled window resize costs it: the resident memory the filled emulator added (run one
 //! stream per process for a clean number), and the time to resize it to three quarters of the
-//! width and back (the screen and the scrollback reflow as one buffer, as xterm.js does).
+//! width and back (the screen and the scrollback reflow as one buffer, as xterm.js does). Then
+//! it packs the scrollback as the view does once a terminal has rested, and reports the
+//! memory and the resize again.
 
 mod streams;
 
@@ -103,6 +105,7 @@ fn stream(name: &str, cols: usize, rows: usize) -> Vec<u8> {
 
 /// Seconds to feed `data` straight into the engine, set up for scrollback as the emulator sets
 /// it up (compact lines).
+#[cfg(not(feature = "engine-rio"))]
 fn engine(options: &Options, data: &[u8]) -> f64 {
     let mut core = par_term_emu_core_rust::terminal::Terminal::with_scrollback(
         options.cols,
@@ -117,6 +120,50 @@ fn engine(options: &Options, data: &[u8]) -> f64 {
     }
     let took = started.elapsed().as_secs_f64();
     std::hint::black_box(core.active_grid().scrollback_len());
+    took
+}
+
+/// Seconds to feed `data` straight into the engine (`rio-vt`), set up as the emulator sets it
+/// up (every character its own width), with nobody listening to what it reports.
+#[cfg(feature = "engine-rio")]
+fn engine(options: &Options, data: &[u8]) -> f64 {
+    use rio_vt::ansi::CursorShape;
+    use rio_vt::crosswords::{Crosswords, CrosswordsSize};
+    use rio_vt::event::{EventListener, RioEvent, WindowId};
+    use rio_vt::performer::handler::Processor;
+
+    #[derive(Clone)]
+    struct Nobody;
+    impl EventListener for Nobody {
+        fn send_event(&self, _event: RioEvent, _id: WindowId) {}
+    }
+
+    let (cell_width, cell_height) = (8, 18);
+    let size = CrosswordsSize::new_with_dimensions(
+        options.cols,
+        options.rows,
+        cell_width * options.cols as u32,
+        cell_height * options.rows as u32,
+        cell_width,
+        cell_height,
+    );
+    let mut term = Crosswords::new(
+        size,
+        CursorShape::Block,
+        Nobody,
+        WindowId::from(0),
+        0,
+        options.scrollback,
+    );
+    term.set_grapheme_clustering(false);
+    let mut parser = Processor::default();
+    let started = Instant::now();
+    for chunk in data.chunks(options.chunk) {
+        parser.advance(&mut term, chunk);
+        term.reset_damage();
+    }
+    let took = started.elapsed().as_secs_f64();
+    std::hint::black_box(term.history_size());
     took
 }
 
@@ -149,9 +196,21 @@ fn resident_bytes() -> Option<u64> {
     Some(kb * 1024)
 }
 
-/// An emulator filled with `data`: the resident MB it added, then the milliseconds to resize
-/// it to three quarters of the width and back.
-fn resize(options: &Options, data: &[u8]) -> (Option<f64>, f64, f64) {
+/// What an emulator filled with a stream holds and what a resize costs it.
+struct Filled {
+    /// Resident MB the filled emulator added.
+    held: Option<f64>,
+    /// Milliseconds to resize it to three quarters of the width, and back.
+    resize: (f64, f64),
+    /// Milliseconds to pack its scrollback, as the view does once a terminal has rested.
+    pack: f64,
+    /// Resident MB with the scrollback packed.
+    packed: Option<f64>,
+    /// The resize again, from the packed scrollback.
+    packed_resize: (f64, f64),
+}
+
+fn fill_and_resize(options: &Options, data: &[u8]) -> Filled {
     let before = resident_bytes();
     let theme = terminal_scheme(None, &[]).theme.clone();
     let mut emulator = Emulator::new(
@@ -166,18 +225,35 @@ fn resize(options: &Options, data: &[u8]) -> (Option<f64>, f64, f64) {
         emulator.write(chunk);
         let _ = emulator.take_events();
     }
-    let held = before
-        .zip(resident_bytes())
-        .map(|(before, after)| after.saturating_sub(before) as f64 / 1e6);
+    let added = |before: Option<u64>| {
+        before
+            .zip(resident_bytes())
+            .map(|(before, after)| after.saturating_sub(before) as f64 / 1e6)
+    };
     let (cols, rows) = (options.cols as u16, options.rows as u16);
+    let there_and_back = |emulator: &mut Emulator| {
+        let started = Instant::now();
+        emulator.resize(cols * 3 / 4, rows);
+        let narrower = started.elapsed().as_secs_f64() * 1e3;
+        let started = Instant::now();
+        emulator.resize(cols, rows);
+        (narrower, started.elapsed().as_secs_f64() * 1e3)
+    };
+    let held = added(before);
+    let resize = there_and_back(&mut emulator);
     let started = Instant::now();
-    emulator.resize(cols * 3 / 4, rows);
-    let narrower = started.elapsed().as_secs_f64() * 1e3;
-    let started = Instant::now();
-    emulator.resize(cols, rows);
-    let wider = started.elapsed().as_secs_f64() * 1e3;
+    while emulator.compact_scrollback(1) {}
+    let pack = started.elapsed().as_secs_f64() * 1e3;
+    let packed = added(before);
+    let packed_resize = there_and_back(&mut emulator);
     std::hint::black_box(emulator.content_generation());
-    (held, narrower, wider)
+    Filled {
+        held,
+        resize,
+        pack,
+        packed,
+        packed_resize,
+    }
 }
 
 fn best(runs: usize, mut run: impl FnMut() -> f64) -> f64 {
@@ -194,14 +270,30 @@ fn main() {
             options.cols, options.rows, options.scrollback
         );
         println!(
-            "{:<10} {:>12} {:>14} {:>12}",
-            "stream", "resident MB", "narrower ms", "wider ms"
+            "{:<10} {:>12} {:>12} {:>9} {:>10} {:>8} {:>12} {:>9}",
+            "stream",
+            "resident MB",
+            "narrower ms",
+            "wider ms",
+            "packed MB",
+            "pack ms",
+            "narrower ms",
+            "wider ms"
         );
         for name in &options.streams {
             let data = stream(name, options.cols, options.rows);
-            let (held, narrower, wider) = resize(&options, &data);
-            let held = held.map_or("-".to_string(), |mb| format!("{mb:.1}"));
-            println!("{name:<10} {held:>12} {narrower:>14.1} {wider:>12.1}");
+            let filled = fill_and_resize(&options, &data);
+            let mb = |mb: Option<f64>| mb.map_or("-".to_string(), |mb| format!("{mb:.1}"));
+            println!(
+                "{name:<10} {:>12} {:>12.1} {:>9.1} {:>10} {:>8.1} {:>12.1} {:>9.1}",
+                mb(filled.held),
+                filled.resize.0,
+                filled.resize.1,
+                mb(filled.packed),
+                filled.pack,
+                filled.packed_resize.0,
+                filled.packed_resize.1,
+            );
         }
         return;
     }

@@ -1011,6 +1011,12 @@ impl Emulator {
 
     // ---- lines and scrolling -------------------------------------------------------------
 
+    /// Pack rows of the scrollback into less memory; returns whether more is left to do.
+    /// Nothing here: this engine keeps scrollback lines one way only.
+    pub fn compact_scrollback(&mut self, _blocks: usize) -> bool {
+        false
+    }
+
     pub fn scrollback_len(&self) -> usize {
         self.core.active_grid().scrollback_len()
     }

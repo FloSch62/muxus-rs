@@ -850,6 +850,15 @@ impl Emulator {
         self.core.scrollback_len()
     }
 
+    /// Pack rows of the scrollback into less memory, at most `blocks` blocks of 256 rows (a
+    /// block takes well under a millisecond). Output leaves the rows it scrolled away as they
+    /// were written, and reading a packed row (drawing it, searching, copying) unpacks its
+    /// block; whoever owns the terminal calls this once it has rested, until it returns
+    /// `false` (nothing left to pack). What can be read stays the same.
+    pub fn compact_scrollback(&mut self, blocks: usize) -> bool {
+        self.core.compact_scrollback(blocks)
+    }
+
     /// Lines dropped from the top of the scrollback since the terminal started.
     /// A number that grows whenever the screen's or the scrollback's cells
     /// change (and when the cursor moves): a renderer that remembers it
@@ -2301,5 +2310,51 @@ mod tests {
         assert_eq!(term.scrollback_len(), 2);
         term.write(b"c\x1b[2J");
         assert_eq!(term.scrollback_len(), 2 + 5);
+    }
+
+    #[test]
+    fn a_packed_scrollback_reads_as_before_and_takes_what_comes_next() {
+        let config = EmulatorConfig {
+            cols: 40,
+            rows: 5,
+            scrollback: 2000,
+        };
+        let mut term = Emulator::new(config, &terminal_scheme(None, &[]).theme);
+        for line in 0..1000 {
+            term.write(format!("\x1b[3{}mline {line}\x1b[0m of the log\r\n", line % 8).as_bytes());
+        }
+        let before = (
+            term.buffer_text(),
+            term.styled_line(300),
+            term.content_generation(),
+        );
+        // A thousand lines are three blocks of 256 rows and a rest that stays as it is.
+        assert!(term.compact_scrollback(1), "more than one block to pack");
+        let mut blocks = 1;
+        while term.compact_scrollback(1) {
+            blocks += 1;
+        }
+        assert!((2..=4).contains(&blocks), "{blocks} blocks");
+        assert!(
+            !term.compact_scrollback(usize::MAX),
+            "nothing is left to pack"
+        );
+        let after = (
+            term.buffer_text(),
+            term.styled_line(300),
+            term.content_generation(),
+        );
+        assert_eq!(before, after);
+
+        // Output, a rewrap and a search go on over packed rows.
+        term.write(b"one more\r\n");
+        assert_eq!(term.scrollback_len(), 997);
+        term.resize(20, 5);
+        term.resize(40, 5);
+        assert_eq!(line_text(&term, 300).unwrap(), "line 300 of the log");
+        assert!(
+            term.buffer_text()
+                .ends_with("line 999 of the log\none more\n")
+        );
     }
 }

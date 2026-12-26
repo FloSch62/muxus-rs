@@ -341,6 +341,15 @@ impl Core {
         self.term.lines_evicted()
     }
 
+    /// Pack the scrollback's rows, which the engine holds as they were written until it is
+    /// told to: at most `blocks` blocks of 256 rows, each done in well under a millisecond.
+    /// A packed block takes a fraction of its rows' memory (the engine names 25 to 30 times
+    /// less for logs and listings) and is unpacked again by whoever reads one of its rows,
+    /// until the next call here. Returns whether more is left to do.
+    pub fn compact_scrollback(&mut self, blocks: usize) -> bool {
+        self.term.compress_history(Some(blocks))
+    }
+
     /// Change how many lines of scrollback are kept; the oldest go first.
     pub fn set_scrollback_limit(&mut self, lines: usize) {
         if self.is_alt_screen() {

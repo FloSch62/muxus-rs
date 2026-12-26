@@ -114,6 +114,13 @@ struct HeldKey {
     settings: u64,
 }
 
+/// How long a terminal rests before its scrollback is packed: after the app has stored its
+/// snapshot of the quiet tab, which reads the newest thousand lines.
+const COMPACT_AFTER: Duration =
+    Duration::from_millis(muxus_term::scrollback::TERMINAL_SNAPSHOT_QUIET_MS + 1000);
+/// The pause after each packed block.
+const COMPACT_PAUSE: Duration = Duration::from_millis(1);
+
 /// How long a synchronized update may hold the frame back: xterm.js's and the engine's second,
 /// and a moment for the engine's clock to pass it.
 const UPDATE_TIMEOUT: Duration = Duration::from_millis(1020);
@@ -221,6 +228,11 @@ pub struct TerminalView {
     held_frame: Option<(HeldKey, Frame)>,
     /// Draws again once a synchronized update has been open for too long.
     update_wake: Option<Task<()>>,
+    /// Counts what leaves rows of the scrollback unpacked: output, and looks into it.
+    scrollback_use: u64,
+    /// Packs the scrollback once the terminal has rested, see
+    /// [`TerminalView::compact_after_rest`].
+    compact_task: Option<Task<()>>,
     /// Runs while the cursor blinks or the scrollbar fades, and only then: an
     /// idle, unfocused terminal wakes nothing.
     tick_task: Option<Task<()>>,
@@ -393,6 +405,8 @@ impl TerminalView {
             rows_cache: None,
             held_frame: None,
             update_wake: None,
+            scrollback_use: 0,
+            compact_task: None,
             tick_task: None,
             _tasks: tasks,
             _subscriptions: subscriptions,
@@ -870,7 +884,48 @@ impl TerminalView {
         }
         self.sync_trimmed_lines();
         self.find_after_output(cx);
+        self.compact_after_rest(cx);
         self.restart_blink();
+    }
+
+    /// Output, or a look into the scrollback, left rows of it unpacked: pack them once the
+    /// terminal has rested, a block at a time with a pause after each, so a frame or new
+    /// output never waits for more than one. A terminal that rests wakes for this once.
+    fn compact_after_rest(&mut self, cx: &mut Context<Self>) {
+        self.scrollback_use += 1;
+        if self.compact_task.is_some() {
+            return;
+        }
+        self.compact_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                let Ok(seen) = this.update(cx, |view, _| view.scrollback_use) else {
+                    return;
+                };
+                cx.background_executor().timer(COMPACT_AFTER).await;
+                let rested = loop {
+                    let step = this.update(cx, |view, _| {
+                        (view.scrollback_use == seen).then(|| view.emulator.compact_scrollback(1))
+                    });
+                    match step {
+                        Ok(Some(true)) => cx.background_executor().timer(COMPACT_PAUSE).await,
+                        Ok(Some(false)) => break true,
+                        Ok(None) => break false,
+                        Err(_) => return,
+                    }
+                };
+                // Whatever came while the last block was packed starts the rest over.
+                let done = this.update(cx, |view, _| {
+                    let done = rested && view.scrollback_use == seen;
+                    if done {
+                        view.compact_task = None;
+                    }
+                    done
+                });
+                if !matches!(done, Ok(false)) {
+                    return;
+                }
+            }
+        }));
     }
 
     /// Keep the selection on its lines while the scrollback trims.
@@ -991,6 +1046,8 @@ impl TerminalView {
 
     fn apply_resize(&mut self, cols: u16, rows: u16, cx: &mut Context<Self>) {
         self.emulator.resize(cols, rows);
+        // Another width rewraps the scrollback, which leaves it unpacked.
+        self.compact_after_rest(cx);
         let size = TerminalSize {
             cols,
             rows,
@@ -2753,6 +2810,10 @@ impl Render for TerminalView {
         let frame = self.frame(cx);
         // The frame may have brought a blinking cursor or blinking text into view.
         self.schedule_tick(cx);
+        // A frame of the scrollback, or with Find's marks, read rows that were packed.
+        if self.find.is_open() || self.emulator.viewport_top() < self.emulator.scrollback_len() {
+            self.compact_after_rest(cx);
+        }
         let link_hint = self.link_hint.clone();
         let colors = self.emulator.colors();
         let background = hsla(colors.background);
@@ -3839,6 +3900,46 @@ mod tests {
         view.read_with(cx, |view, _| {
             assert_eq!(view.emulator.image_storage_limit(), ACTIVE_IMAGE_STORAGE_MB);
         });
+    }
+
+    /// Output leaves the scrollback's rows as they were written; once the terminal has rested
+    /// they are packed, and the task that does it is gone until there is output again.
+    #[gpui::test]
+    fn the_scrollback_is_packed_once_the_terminal_has_rested(cx: &mut TestAppContext) {
+        let (view, _ends, cx) = terminal(cx, TerminalSettings::default(), 40, 5);
+        let rest = |cx: &mut VisualTestContext| {
+            cx.executor().advance_clock(COMPACT_AFTER);
+            cx.run_until_parked();
+            // A pause follows every packed block.
+            for _ in 0..64 {
+                cx.executor().advance_clock(COMPACT_PAUSE);
+                cx.run_until_parked();
+            }
+        };
+        let lines: String = (0..1000).map(|line| format!("line {line}\r\n")).collect();
+        write(&view, cx, &lines);
+        view.read_with(cx, |view, _| assert!(view.compact_task.is_some()));
+        // Output before the rest is over starts it again.
+        cx.executor().advance_clock(COMPACT_AFTER / 2);
+        cx.run_until_parked();
+        write(&view, cx, "more\r\n");
+        cx.executor()
+            .advance_clock(COMPACT_AFTER / 2 + COMPACT_PAUSE);
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| assert!(view.compact_task.is_some()));
+        rest(cx);
+        view.update(cx, |view, _| {
+            assert!(view.compact_task.is_none());
+            assert!(
+                !view.emulator.compact_scrollback(1),
+                "nothing was left to pack"
+            );
+            assert!(view.emulator.scrollback_len() > 900);
+        });
+        write(&view, cx, "again\r\n");
+        view.read_with(cx, |view, _| assert!(view.compact_task.is_some()));
+        rest(cx);
+        view.read_with(cx, |view, _| assert!(view.compact_task.is_none()));
     }
 
     /// A program that opens a synchronized update is still putting the screen together: the
