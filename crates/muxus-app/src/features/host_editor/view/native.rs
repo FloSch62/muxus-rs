@@ -13,11 +13,11 @@ use muxus_ui::widgets::{Alert, IconButton, Tooltip};
 
 use super::HostEditor;
 use super::form::{self, AutocompleteHandlers, Choice, Suggestion};
+use super::profile_fields::ProfileDraft;
 use super::ssh::{row, stack};
 use crate::features::host_editor::logic::js::digits_only;
 use crate::features::host_editor::logic::native_draft::{COMMON_BAUD_RATES, platform_path_example};
 use crate::features::host_editor::widgets::section::intro;
-use crate::features::host_editor::widgets::visuals::host_color_picker;
 use muxus_ui::theme::Theme;
 use muxus_ui::widgets::form_field::FormField;
 use muxus_ui::widgets::typography::{body1, text};
@@ -28,7 +28,6 @@ impl HostEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let theme = *cx.theme();
         let telnet = self.kind == SavedHostKind::Telnet;
         let name = form::text_input(
             self,
@@ -42,6 +41,7 @@ impl HostEditor {
                 None
             },
         );
+        self.focus_new_name(&name, window, cx);
         let mut col = stack(2.).child(
             FormField::input("native-name-field", &name)
                 .label("Name")
@@ -96,38 +96,13 @@ impl HostEditor {
         } else {
             col = col.child(self.serial_port_fields(window, cx));
         }
-        let known = self.data.known_folders();
-        let group = self.native.group.clone();
-        col = col.child(form::folder_field(
-            self,
-            "native-group",
-            "Folder",
-            &group,
-            known,
-            Some("Optional — use / to nest, e.g. Lab/Bench 3.".into()),
-            None,
-            false,
+        let kind = self.kind;
+        col = col.children(self.profile_metadata_fields(
+            ProfileDraft::Native,
+            kind,
+            "Lab/Bench 3",
             window,
             cx,
-            |this, group, cx| {
-                this.native.group = group;
-                this.changed(cx);
-            },
-        ));
-        let entity = cx.entity().downgrade();
-        col = col.child(host_color_picker(
-            &theme,
-            "native-color",
-            "Color",
-            self.native.color.as_deref(),
-            false,
-            30.,
-            Rc::new(move |color, _, cx| {
-                let _ = entity.update(cx, |this, cx| {
-                    this.native.color = color;
-                    this.changed(cx);
-                });
-            }),
         ));
         if telnet {
             col = col.child(Alert::new(

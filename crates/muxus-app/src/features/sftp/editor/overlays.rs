@@ -12,6 +12,7 @@ use muxus_ui::gpui_kit::{
     App, Bounds, Entity, Hsla, IntoElement, Pixels, Styled, Window, canvas, fill, point, size,
 };
 use muxus_ui::syntax::MonacoColors;
+use muxus_ui::theme::AppTheme;
 
 use super::minimap::{MinimapInput, minimap_geometry};
 use crate::util::code_editor::SharedProbe;
@@ -303,12 +304,12 @@ pub fn under_text_layer(
     editor: Entity<EditorState>,
     data: OverlayData,
     frame: EditorFrame,
-    dark: bool,
+    app: &'static AppTheme,
 ) -> impl IntoElement {
     canvas(
         |_, _, _| {},
         move |bounds, (), window, cx| {
-            let colors = MonacoColors::new(dark);
+            let colors = MonacoColors::for_theme(app);
             let width = f32::from(bounds.size.width);
             let height = f32::from(bounds.size.height);
             let scale = window.scale_factor();
@@ -418,12 +419,12 @@ pub fn gutter_layer(
     editor: Entity<EditorState>,
     data: OverlayData,
     frame: EditorFrame,
-    dark: bool,
+    app: &'static AppTheme,
 ) -> impl IntoElement {
     canvas(
         |_, _, _| {},
         move |bounds, (), window, cx| {
-            let colors = MonacoColors::new(dark);
+            let colors = MonacoColors::for_theme(app);
             let left = content_left(&frame, data.line_count, window);
             if let Some((top, line_height)) = cursor_line_top(&editor, bounds, cx) {
                 let (margin, _) = line_boxes(top, line_height, left, left, data.selection_empty);

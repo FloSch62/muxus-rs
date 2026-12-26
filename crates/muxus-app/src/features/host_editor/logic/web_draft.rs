@@ -4,6 +4,7 @@ use muxus_core::api::{OpenSshMetadataPatch, SavedHostProfile, SavedHostProfileIn
 use muxus_core::js::js_trim;
 use muxus_core::protocol::{SavedHostSessionProfile, SshGateway, WebProfile};
 
+use super::desktop_draft::saved_gateway_fallbacks;
 use super::native_draft::{group_patch, optional_patch};
 
 /// Form state for a saved web page.
@@ -13,8 +14,15 @@ pub struct WebHostDraft {
     pub url: String,
     pub group: String,
     pub color: Option<String>,
+    pub icon: Option<String>,
     /// SSH host whose SOCKS5 proxy carries the page; `None` connects directly.
     pub ssh_gateway: Option<SshGateway>,
+    /// Gateways tried in order when the one before cannot be reached.
+    pub ssh_gateway_fallbacks: Vec<SshGateway>,
+    /// Try the address from this computer before any gateway.
+    pub direct_first: bool,
+    /// Opening the page starts a browser instead of a tab.
+    pub open_in_browser: bool,
 }
 
 /// `blankWebDraft(prefillTarget, group, sshGateway)`.
@@ -33,7 +41,11 @@ pub fn blank_web_draft(
         },
         group: group.to_owned(),
         color: None,
+        icon: None,
         ssh_gateway,
+        ssh_gateway_fallbacks: Vec::new(),
+        direct_first: false,
+        open_in_browser: false,
     }
 }
 
@@ -51,8 +63,65 @@ pub fn web_draft_from_profile(saved: &SavedHostProfile, duplicate: bool) -> Opti
         url: profile.url.clone(),
         group: saved.metadata.group.clone().unwrap_or_default(),
         color: saved.metadata.color.clone(),
+        icon: saved.metadata.icon.clone(),
         ssh_gateway: profile.ssh_gateway.clone(),
+        ssh_gateway_fallbacks: profile.ssh_gateway_fallbacks.clone().unwrap_or_default(),
+        direct_first: profile.direct_first == Some(true),
+        open_in_browser: profile.open_in_browser == Some(true),
     })
+}
+
+/// The browsers of this computer a page can open in (`WebPageBrowsers` of `web-pages.ts`),
+/// as the web pages feature finds them.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct WebBrowsers {
+    /// Short name of the default browser when it is a known one: "Chrome", "Firefox".
+    pub default_name: Option<String>,
+    /// The browser a page behind an SSH gateway opens in; `None` when no installed browser
+    /// can be given a proxy.
+    pub gateway_name: Option<String>,
+}
+
+/// `webBrowserOffer` in the desktop app: the label of the offer to open the page in a
+/// browser, `None` when no browser of this computer can take it (or none was looked up yet
+/// for a page behind a gateway).
+pub fn web_browser_offer(draft: &WebHostDraft, browsers: Option<&WebBrowsers>) -> Option<String> {
+    let named = |name: Option<&String>| match name {
+        Some(name) if !name.is_empty() => format!("Open in {name}"),
+        _ => "Open in browser".to_owned(),
+    };
+    if draft.ssh_gateway.is_none() {
+        return Some(named(browsers.and_then(|b| b.default_name.as_ref())));
+    }
+    let browsers = browsers?;
+    let has = |name: &Option<String>| name.as_ref().is_some_and(|name| !name.is_empty());
+    if draft.direct_first {
+        // Which browser it will be depends on the route that answers.
+        return (has(&browsers.gateway_name) || has(&browsers.default_name))
+            .then(|| "Open in browser".to_owned());
+    }
+    has(&browsers.gateway_name).then(|| named(browsers.gateway_name.as_ref()))
+}
+
+/// `browserName`: "Open in Chrome" → "Chrome"; a browser that is not a known one is
+/// "your browser".
+pub fn browser_name(label: Option<&str>) -> String {
+    match label.map(|label| label.strip_prefix("Open in ").unwrap_or(label)) {
+        Some(name) if !name.is_empty() && name != "browser" => name.to_owned(),
+        _ => "your browser".to_owned(),
+    }
+}
+
+/// The caption of "Open in the browser instead of a tab".
+pub fn open_in_browser_help(draft: &WebHostDraft, browsers: Option<&WebBrowsers>) -> String {
+    let offer = web_browser_offer(draft, browsers);
+    if draft.open_in_browser && browsers.is_some() && offer.is_none() {
+        return "No browser on this computer can open a page through a gateway, so it opens in a tab here.".to_owned();
+    }
+    format!(
+        "Opening the page starts {}. It still opens in Muxus when you drag it into a pane or choose Open in tab in its menu.",
+        browser_name(offer.as_deref())
+    )
 }
 
 /// `intranet:8080/app` → `http://intranet:8080/app`; an explicit scheme
@@ -97,6 +166,8 @@ pub fn web_draft_to_input(
     draft: &WebHostDraft,
     existing_id: Option<&str>,
 ) -> SavedHostProfileInput {
+    let fallbacks =
+        saved_gateway_fallbacks(draft.ssh_gateway.as_ref(), &draft.ssh_gateway_fallbacks);
     SavedHostProfileInput {
         id: existing_id.map(str::to_owned),
         name: js_trim(&draft.name).to_owned(),
@@ -104,9 +175,10 @@ pub fn web_draft_to_input(
             profile_id: None,
             url: normalize_web_url(&draft.url),
             ssh_gateway: draft.ssh_gateway.clone(),
-            direct_first: None,
-            open_in_browser: None,
-            ssh_gateway_fallbacks: None,
+            // Without a gateway every connection is direct; the choice means nothing.
+            direct_first: (draft.ssh_gateway.is_some() && draft.direct_first).then_some(true),
+            open_in_browser: draft.open_in_browser.then_some(true),
+            ssh_gateway_fallbacks: fallbacks,
         }),
     }
 }
@@ -116,6 +188,7 @@ pub fn web_draft_metadata_patch(draft: &WebHostDraft) -> OpenSshMetadataPatch {
     OpenSshMetadataPatch {
         group: group_patch(&draft.group),
         color: optional_patch(&draft.color),
+        icon: optional_patch(&draft.icon),
         ..OpenSshMetadataPatch::default()
     }
 }
@@ -235,6 +308,100 @@ mod tests {
         assert_eq!(web_draft_to_input(&draft, Some("w1")).profile, profile);
     }
 
+    fn page(profile: SavedHostSessionProfile) -> SavedHostProfile {
+        SavedHostProfile {
+            id: "w1".into(),
+            kind: SavedHostKind::Web,
+            name: "Grafana".into(),
+            profile,
+            metadata: OpenSshProfileMetadata::default(),
+            created_at: String::new(),
+            updated_at: String::new(),
+        }
+    }
+
+    fn gateway(target: &str) -> SshGateway {
+        SshGateway {
+            target: target.into(),
+            profile_id: None,
+        }
+    }
+
+    #[test]
+    fn saves_fallback_gateways_and_the_direct_first_choice() {
+        let draft = WebHostDraft {
+            name: "Grafana".into(),
+            url: "https://grafana.internal".into(),
+            ssh_gateway: Some(gateway("bastion-a")),
+            // A row left empty in the form is not a gateway.
+            ssh_gateway_fallbacks: vec![gateway("bastion-b"), gateway("")],
+            direct_first: true,
+            ..blank_web_draft("", "", None)
+        };
+        let profile = web_draft_to_input(&draft, None).profile;
+        assert_eq!(
+            serde_json::to_value(&profile).unwrap(),
+            serde_json::json!({
+                "kind": "web",
+                "url": "https://grafana.internal",
+                "sshGateway": { "target": "bastion-a" },
+                "sshGatewayFallbacks": [{ "target": "bastion-b" }],
+                "directFirst": true,
+            })
+        );
+        let draft = web_draft_from_profile(&page(profile), false).unwrap();
+        assert_eq!(draft.ssh_gateway_fallbacks, vec![gateway("bastion-b")]);
+        assert!(draft.direct_first);
+    }
+
+    #[test]
+    fn saves_the_choice_to_open_in_the_browser_and_leaves_it_out_when_it_is_off() {
+        let draft = WebHostDraft {
+            name: "Grafana".into(),
+            url: "https://grafana.internal".into(),
+            open_in_browser: true,
+            ..blank_web_draft("", "", None)
+        };
+        let profile = web_draft_to_input(&draft, None).profile;
+        assert_eq!(
+            serde_json::to_value(&profile).unwrap(),
+            serde_json::json!({ "kind": "web", "url": "https://grafana.internal", "openInBrowser": true })
+        );
+        assert!(
+            web_draft_from_profile(&page(profile), false)
+                .unwrap()
+                .open_in_browser
+        );
+        assert!(!blank_web_draft("", "", None).open_in_browser);
+        let off = WebHostDraft {
+            open_in_browser: false,
+            ..draft
+        };
+        assert_eq!(
+            serde_json::to_value(web_draft_to_input(&off, None).profile).unwrap(),
+            serde_json::json!({ "kind": "web", "url": "https://grafana.internal" })
+        );
+    }
+
+    #[test]
+    fn drops_fallbacks_and_direct_first_when_there_is_no_gateway_to_fall_back_to() {
+        let profile = web_draft_to_input(
+            &WebHostDraft {
+                name: "Grafana".into(),
+                url: "https://grafana.internal".into(),
+                ssh_gateway_fallbacks: vec![gateway("bastion-b")],
+                direct_first: true,
+                ..blank_web_draft("", "", None)
+            },
+            None,
+        )
+        .profile;
+        assert_eq!(
+            serde_json::to_value(&profile).unwrap(),
+            serde_json::json!({ "kind": "web", "url": "https://grafana.internal" })
+        );
+    }
+
     #[test]
     fn starts_from_a_typed_address_and_a_gateway() {
         let gateway = SshGateway {
@@ -245,5 +412,78 @@ mod tests {
         assert_eq!(draft.url, "http://intranet:8080");
         assert_eq!(draft.group, "Lab");
         assert_eq!(draft.ssh_gateway, Some(gateway));
+    }
+
+    fn bastion() -> Option<SshGateway> {
+        Some(SshGateway {
+            target: "bastion".into(),
+            profile_id: None,
+        })
+    }
+
+    #[test]
+    fn names_the_browser_a_page_opens_in() {
+        let direct = WebHostDraft::default();
+        assert_eq!(
+            web_browser_offer(&direct, None).as_deref(),
+            Some("Open in browser")
+        );
+        let found = WebBrowsers {
+            default_name: Some("Firefox".into()),
+            gateway_name: Some("Chrome".into()),
+        };
+        assert_eq!(
+            web_browser_offer(&direct, Some(&found)).as_deref(),
+            Some("Open in Firefox")
+        );
+        let behind = WebHostDraft {
+            ssh_gateway: bastion(),
+            ..WebHostDraft::default()
+        };
+        // Not looked up yet: nothing is promised for a page behind a gateway.
+        assert_eq!(web_browser_offer(&behind, None), None);
+        assert_eq!(
+            web_browser_offer(&behind, Some(&found)).as_deref(),
+            Some("Open in Chrome")
+        );
+        let either = WebHostDraft {
+            direct_first: true,
+            ..behind.clone()
+        };
+        assert_eq!(
+            web_browser_offer(&either, Some(&found)).as_deref(),
+            Some("Open in browser")
+        );
+        let none = WebBrowsers::default();
+        assert_eq!(web_browser_offer(&behind, Some(&none)), None);
+        assert_eq!(web_browser_offer(&either, Some(&none)), None);
+    }
+
+    #[test]
+    fn says_what_opening_in_the_browser_starts() {
+        assert_eq!(browser_name(Some("Open in Chrome")), "Chrome");
+        assert_eq!(browser_name(Some("Open in browser")), "your browser");
+        assert_eq!(browser_name(None), "your browser");
+        let behind = WebHostDraft {
+            ssh_gateway: bastion(),
+            open_in_browser: true,
+            ..WebHostDraft::default()
+        };
+        assert_eq!(
+            open_in_browser_help(&behind, None),
+            "Opening the page starts your browser. It still opens in Muxus when you drag it into a pane or choose Open in tab in its menu."
+        );
+        assert_eq!(
+            open_in_browser_help(&behind, Some(&WebBrowsers::default())),
+            "No browser on this computer can open a page through a gateway, so it opens in a tab here."
+        );
+        let found = WebBrowsers {
+            default_name: None,
+            gateway_name: Some("Chrome".into()),
+        };
+        assert_eq!(
+            open_in_browser_help(&behind, Some(&found)),
+            "Opening the page starts Chrome. It still opens in Muxus when you drag it into a pane or choose Open in tab in its menu."
+        );
     }
 }

@@ -61,6 +61,44 @@ pub fn sftp_select_gesture(ctrl: bool, meta: bool, shift: bool, is_mac: bool) ->
     SftpSelectGesture::Only
 }
 
+/// What a click does to an entry: open it, only select it, or nothing at all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileClickOutcome {
+    Open,
+    Select,
+    Ignore,
+}
+
+/// What a click does where a single click opens. `clicks` is the click's count: 1 and 2 for
+/// the two clicks of a double-click. `opens` is whether a click opens this entry at all: a
+/// folder, or a file the editor in reach takes.
+///
+/// Ctrl/Cmd-click and Shift-click select, as they do where a double-click opens. The rest of a
+/// double-click does nothing: the entry is open already, and once a folder has opened, the
+/// pointer is over an entry of that folder.
+pub fn file_click_outcome(
+    clicks: usize,
+    gesture: SftpSelectGesture,
+    opens: bool,
+) -> FileClickOutcome {
+    if gesture != SftpSelectGesture::Only || !opens {
+        return FileClickOutcome::Select;
+    }
+    if clicks > 1 {
+        FileClickOutcome::Ignore
+    } else {
+        FileClickOutcome::Open
+    }
+}
+
+/// Whether a double-click opens an entry where a single click opens. A folder was opened by
+/// the first of the two clicks. A file is opened for good, which keeps the one the first click
+/// only showed, but only when both clicks were on it: the first may have opened the folder it
+/// is in.
+pub fn double_click_opens_file(folder: bool, both_clicks_on_it: bool) -> bool {
+    !folder && both_clicks_on_it
+}
+
 /// Apply a click on `name`; `order` is the listing as shown.
 pub fn select_sftp_entry(
     selection: &SftpSelection,
@@ -351,8 +389,8 @@ mod tests {
             mode: None,
             owner: None,
             group: None,
-            download_ticket: None,
             target: None,
+            download_ticket: None,
         }
     }
 
@@ -396,5 +434,56 @@ mod tests {
         let logs = entry("logs", SftpEntryType::Dir);
         let tmp = entry("tmp", SftpEntryType::Dir);
         assert_eq!(sftp_entry_count(&[&logs, &tmp]), "2 folders");
+    }
+
+    #[test]
+    fn opens_a_folder_or_a_file_the_editor_takes_on_a_plain_click() {
+        assert_eq!(file_click_outcome(1, Only, true), FileClickOutcome::Open);
+    }
+
+    #[test]
+    fn only_selects_what_a_click_does_not_open() {
+        assert_eq!(file_click_outcome(1, Only, false), FileClickOutcome::Select);
+        assert_eq!(file_click_outcome(2, Only, false), FileClickOutcome::Select);
+    }
+
+    #[test]
+    fn selects_with_ctrl_or_cmd_and_shift_as_where_a_double_click_opens() {
+        assert_eq!(
+            file_click_outcome(1, Toggle, true),
+            FileClickOutcome::Select
+        );
+        assert_eq!(
+            file_click_outcome(1, Extend, true),
+            FileClickOutcome::Select
+        );
+        assert_eq!(
+            file_click_outcome(2, Toggle, true),
+            FileClickOutcome::Select
+        );
+    }
+
+    #[test]
+    fn does_nothing_on_the_rest_of_a_double_click() {
+        // The pointer may be over another entry by then.
+        assert_eq!(file_click_outcome(2, Only, true), FileClickOutcome::Ignore);
+        assert_eq!(file_click_outcome(3, Only, true), FileClickOutcome::Ignore);
+    }
+
+    #[test]
+    fn opens_a_file_for_good_on_a_double_click_which_keeps_the_one_the_first_click_showed() {
+        assert!(double_click_opens_file(false, true));
+    }
+
+    #[test]
+    fn opens_nothing_more_on_a_double_click_on_a_folder_its_first_click_opened_it() {
+        assert!(!double_click_opens_file(true, true));
+    }
+
+    #[test]
+    fn leaves_alone_a_file_that_only_the_second_click_landed_on() {
+        // The first click opened a folder, and this file is where the pointer then was.
+        assert!(!double_click_opens_file(false, false));
+        assert!(!double_click_opens_file(true, false));
     }
 }

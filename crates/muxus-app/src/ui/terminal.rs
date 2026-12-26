@@ -48,6 +48,8 @@ use muxus_term_view::muxus_term::keywords::resolve_keyword_highlights;
 use muxus_term_view::muxus_term::links::{
     ActionWords, EditorPosition, LinkActivation, PathSource, resolve_terminal_file_path,
 };
+use muxus_term_view::muxus_term::mac_option_key::MacOptionAsMeta as TermOptionAsMeta;
+use muxus_term_view::muxus_term::middle_click::MiddleClickAction as TermMiddleClick;
 use muxus_term_view::muxus_term::palette::{
     terminal_color_for_host, terminal_scheme, terminal_scheme_id_for_host,
     theme_with_color_overrides,
@@ -255,18 +257,22 @@ fn right_click(action: RightClickAction) -> TermRightClick {
     }
 }
 
-/// A preference the store does not name yet, as the client stored it: `middleClickAction` and
-/// `macOptionAsMeta` of 0.18. Anything else than one of its values is the default, as in the
-/// client's own check of the stored state.
-fn stored_pref<T: serde::de::DeserializeOwned + Default>(
-    prefs: &crate::ui::prefs::Prefs,
-    key: &str,
-) -> T {
-    prefs
-        .extra
-        .get(key)
-        .and_then(|value| serde_json::from_value(value.clone()).ok())
-        .unwrap_or_default()
+fn middle_click(action: muxus_store::prefs::state::MiddleClickAction) -> TermMiddleClick {
+    use muxus_store::prefs::state::MiddleClickAction;
+    match action {
+        MiddleClickAction::Paste => TermMiddleClick::Paste,
+        MiddleClickAction::None => TermMiddleClick::None,
+    }
+}
+
+fn mac_option_as_meta(choice: muxus_store::prefs::state::MacOptionAsMeta) -> TermOptionAsMeta {
+    use muxus_store::prefs::state::MacOptionAsMeta;
+    match choice {
+        MacOptionAsMeta::Off => TermOptionAsMeta::Off,
+        MacOptionAsMeta::Left => TermOptionAsMeta::Left,
+        MacOptionAsMeta::Right => TermOptionAsMeta::Right,
+        MacOptionAsMeta::Both => TermOptionAsMeta::Both,
+    }
 }
 
 /// What the checks of a line session read of a tab (`send-break.ts`): the kind of its profile,
@@ -405,8 +411,8 @@ impl AppShell {
             app_dark: dark,
             copy_on_select: prefs.copy_on_select,
             right_click: right_click(prefs.right_click_action),
-            middle_click: stored_pref(prefs, "middleClickAction"),
-            mac_option_as_meta: stored_pref(prefs, "macOptionAsMeta"),
+            middle_click: middle_click(prefs.middle_click_action),
+            mac_option_as_meta: mac_option_as_meta(prefs.mac_option_as_meta),
             link_activation: link_activation(prefs.terminal_file_link_activation),
             file_links: match profile {
                 SessionProfile::Local(_) => true,
@@ -2335,8 +2341,8 @@ impl AppShell {
         .detach();
     }
 
-    /// `openEditor(tabId, path, false, position)`. The tab's editor opens a file at its start
-    /// until it takes a place in it; the line and column a link names arrive here.
+    /// `openEditor(tabId, path, false, position)`: the file opens at the line and column the
+    /// link names.
     fn open_editor_at(
         &mut self,
         tab_id: &str,
@@ -2344,8 +2350,11 @@ impl AppShell {
         position: Option<EditorPosition>,
         cx: &mut Context<Self>,
     ) {
-        let _ = position;
-        self.open_editor(tab_id, path, cx);
+        let position = position.map(|position| muxus_app::state::tab_state::EditorPosition {
+            line_number: u32::try_from(position.line_number).unwrap_or(u32::MAX),
+            column: u32::try_from(position.column).unwrap_or(u32::MAX),
+        });
+        self.open_editor_file(tab_id, path, false, position, cx);
     }
 
     /// An image on the clipboard pasted into a local terminal: saved as a

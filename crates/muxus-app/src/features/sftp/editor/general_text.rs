@@ -222,12 +222,28 @@ fn line_text(text: &Rope, starts: &[usize], line: usize) -> String {
     content
 }
 
-/// The General Text highlighter: tokens cached per line, retokenized for the lines an edit
-/// touched (General Text keeps no state from one line to the next).
+/// What a tokenizer carries from one line to the next (Monarch's state stack); 0 at the start.
+pub type LineState = u32;
+
+/// A Monarch grammar as a function: the tokens of one line read in a state, and the state
+/// the next line is read in.
+pub type LineTokenizer = fn(&str, LineState) -> (Vec<LineToken>, LineState);
+
+fn general_text_line(line: &str, _: LineState) -> (Vec<LineToken>, LineState) {
+    (tokenize_line(line), 0)
+}
+
+/// The highlighter of a Monarch grammar: tokens cached per line, retokenized for the lines an
+/// edit touched and for those after them whose state it changed (General Text keeps no state
+/// from one line to the next; the Nokia SR grammars carry open strings and quiet blocks).
 pub struct GeneralTextHighlighter {
+    language: &'static str,
+    tokenizer: LineTokenizer,
     text: Rope,
     starts: Vec<usize>,
     lines: Vec<Vec<LineToken>>,
+    /// The state after each line.
+    states: Vec<LineState>,
     /// Document brackets with their color.
     brackets: Vec<(usize, BracketColor)>,
 }
@@ -240,40 +256,79 @@ impl Default for GeneralTextHighlighter {
 
 impl GeneralTextHighlighter {
     pub fn new() -> Self {
+        Self::of(GENERAL_TEXT_LANGUAGE_ID, general_text_line)
+    }
+
+    /// The highlighter of another Monarch grammar, under its language's name.
+    pub fn of(language: &'static str, tokenizer: LineTokenizer) -> Self {
         Self {
+            language,
+            tokenizer,
             text: Rope::new(),
             starts: vec![0],
             lines: vec![Vec::new()],
+            states: vec![0],
             brackets: Vec::new(),
+        }
+    }
+
+    /// Read every line again, from the first.
+    fn tokenize_all(&mut self, text: &Rope, starts: &[usize]) {
+        let mut state = 0;
+        self.lines.clear();
+        self.states.clear();
+        for line in 0..starts.len() {
+            let (tokens, next) = (self.tokenizer)(&line_text(text, starts, line), state);
+            self.lines.push(tokens);
+            self.states.push(next);
+            state = next;
         }
     }
 
     /// Take the new text, retokenizing what `edit` changed (everything without one).
     pub fn sync(&mut self, edit: Option<&InputEdit>, text: &Rope) {
         let starts = line_starts(text);
+        let cached = self.lines.len() == self.starts.len() && self.states.len() == self.lines.len();
         match edit {
-            Some(edit) if self.lines.len() == self.starts.len() => {
+            Some(edit) if cached => {
                 let old_first = line_of(&self.starts, edit.start_byte);
-                let old_last = line_of(&self.starts, edit.old_end_byte);
+                let old_last = line_of(&self.starts, edit.old_end_byte)
+                    .min(self.lines.len().saturating_sub(1));
                 let new_first = line_of(&starts, edit.start_byte);
                 let new_last = line_of(&starts, edit.new_end_byte);
-                let fresh: Vec<Vec<LineToken>> = (new_first..=new_last)
-                    .map(|line| tokenize_line(&line_text(text, &starts, line)))
-                    .collect();
-                let old_last = old_last.min(self.lines.len().saturating_sub(1));
+                // The state the lines after the edit were read in.
+                let mut before = self.states[old_last];
+                let mut state = match old_first.min(new_first) {
+                    0 => 0,
+                    line => self.states[line - 1],
+                };
+                let mut fresh = Vec::new();
+                let mut fresh_states = Vec::new();
+                for line in new_first..=new_last {
+                    let (tokens, next) = (self.tokenizer)(&line_text(text, &starts, line), state);
+                    fresh.push(tokens);
+                    fresh_states.push(next);
+                    state = next;
+                }
                 self.lines.splice(old_first..=old_last, fresh);
+                self.states.splice(old_first..=old_last, fresh_states);
+                // A string or a block the edit opened or closed: the lines after it are read
+                // again, until one ends in the state it ended in before.
+                let mut line = new_last + 1;
+                while state != before && self.lines.len() == starts.len() && line < starts.len() {
+                    before = self.states[line];
+                    let (tokens, next) = (self.tokenizer)(&line_text(text, &starts, line), state);
+                    self.lines[line] = tokens;
+                    self.states[line] = next;
+                    state = next;
+                    line += 1;
+                }
             }
-            _ => {
-                self.lines = (0..starts.len())
-                    .map(|line| tokenize_line(&line_text(text, &starts, line)))
-                    .collect();
-            }
+            _ => self.tokenize_all(text, &starts),
         }
         if self.lines.len() != starts.len() {
             // The edit did not line up with the cache; start over.
-            self.lines = (0..starts.len())
-                .map(|line| tokenize_line(&line_text(text, &starts, line)))
-                .collect();
+            self.tokenize_all(text, &starts);
         }
         self.starts = starts;
         self.text = text.clone();
@@ -351,6 +406,8 @@ pub fn remote_editor_highlighters(probe: SharedProbe) -> InputHighlighterFactory
                 Box::new(GeneralTextHighlighter::new()),
                 &probe,
             ))
+        } else if let Some(sr) = crate::features::sr_language::grammar::highlighter(language) {
+            Some(probe_highlighter(Box::new(sr), &probe))
         } else {
             grammars(language)
         }
@@ -359,7 +416,7 @@ pub fn remote_editor_highlighters(probe: SharedProbe) -> InputHighlighterFactory
 
 impl InputHighlighter for GeneralTextHighlighter {
     fn language(&self) -> SharedString {
-        GENERAL_TEXT_LANGUAGE_ID.into()
+        self.language.into()
     }
 
     fn update(

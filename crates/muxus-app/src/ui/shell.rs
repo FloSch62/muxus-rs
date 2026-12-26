@@ -97,7 +97,8 @@ pub struct AppShell {
     pub toast: Option<crate::ui::toast::Toast>,
     pub anchors: Anchors,
     pub toast_seq: u64,
-    /// The tab-switch modifier (Alt) is held: tab numbers show in place of icons.
+    /// The tab-switch modifier (Alt, or Command on macOS) is held: tab numbers show in place
+    /// of icons.
     pub alt_held: bool,
     pub split_drag: Option<crate::ui::panes::SplitDrag>,
     pub geometry: std::rc::Rc<crate::ui::panes::PaneGeometry>,
@@ -655,8 +656,12 @@ impl Render for AppShell {
             .capture_key_down(cx.listener(Self::on_key_down))
             .on_modifiers_changed(cx.listener(
                 |this, event: &muxus_ui::gpui_kit::ModifiersChangedEvent, _, cx| {
-                    if this.alt_held != event.modifiers.alt {
-                        this.alt_held = event.modifiers.alt;
+                    let held = muxus_app::keymap::dispatch::tab_number_modifier_held(
+                        event.modifiers.alt,
+                        event.modifiers.platform,
+                    );
+                    if this.alt_held != held {
+                        this.alt_held = held;
                         cx.notify();
                     }
                 },

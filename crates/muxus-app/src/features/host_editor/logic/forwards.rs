@@ -57,6 +57,13 @@ impl Default for ForwardRuleDraft {
     }
 }
 
+/// `forwardTyped`: only ports count as typed. A destination host is always filled in, also
+/// right after a rule was added.
+pub fn forward_typed(draft: &ForwardRuleDraft) -> bool {
+    !draft.bind_port.is_empty()
+        || (draft.kind != ForwardType::Dynamic && !draft.target_port.is_empty())
+}
+
 impl ForwardRuleDraft {
     /// Whether "Add" may submit the rule.
     pub fn valid(&self) -> bool {

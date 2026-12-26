@@ -68,7 +68,7 @@ impl SftpWindow {
         options.fill = true;
         let panel = cx.new(|cx| SftpPanel::new(options, window, cx));
         let subscription = cx.subscribe_in(&panel, window, |this, _, event, window, cx| {
-            if let SftpPanelEvent::OpenFile(path) = event {
+            if let SftpPanelEvent::OpenFile(path) | SftpPanelEvent::PreviewFile(path) = event {
                 this.open_file(path.clone(), window, cx);
             }
         });
@@ -115,7 +115,11 @@ impl SftpWindow {
                                 this.active_path = Some(path.clone())
                             }
                             RemoteEditorEvent::Close(path) => this.close_file(path, window, cx),
-                            RemoteEditorEvent::ShowTerminal => {}
+                            RemoteEditorEvent::Open(path) => {
+                                this.open_file(path.clone(), window, cx)
+                            }
+                            // Nothing here opens a file to look at only.
+                            RemoteEditorEvent::Keep(_) | RemoteEditorEvent::ShowTerminal => {}
                         }
                         cx.notify();
                     });

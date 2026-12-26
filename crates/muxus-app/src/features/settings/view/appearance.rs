@@ -1,44 +1,27 @@
-//! `AppearanceSection` and `LayoutSettings` of `SettingsDialog.tsx`, with
-//! `CustomTerminalSchemeSettings` from its own file.
+//! `components/AppearanceSection.tsx`: the window's themes (with `ThemePicker` from
+//! its own file), the interface scale, where the sidebar and the command bar dock,
+//! and the status bar.
 
-use crate::features::settings::palette::INVALID_COLOR_SWATCH;
-use std::rc::Rc;
-
-use muxus_store::prefs::layout::{
-    MAX_INACTIVE_PANE_DIM_STRENGTH, MIN_INACTIVE_PANE_DIM_STRENGTH, STATUS_BAR_ITEMS,
-    clamp_inactive_pane_dim_strength, clamp_interface_zoom, js_round, with_status_bar_item,
-};
-use muxus_store::prefs::state::{
-    CommandBarPosition, FileBrowserPosition, SidebarPosition, ThemeMode,
-};
-use muxus_term::palette::terminal_scheme;
-use muxus_ui::color::{hex, try_hex};
+use muxus_store::prefs::PrefsState;
+use muxus_store::prefs::layout::{STATUS_BAR_ITEMS, clamp_interface_zoom, with_status_bar_item};
+use muxus_store::prefs::state::{CommandBarPosition, SidebarPosition, ThemeMode};
 use muxus_ui::gpui_kit::{
-    AnyElement, Context, Focusable, IntoElement, ParentElement, SharedString, Styled, Window, div,
-    px,
+    AnyElement, Context, IntoElement, ParentElement, SharedString, Styled, Window, div, px,
 };
 use muxus_ui::label::label;
 use muxus_ui::theme::{ActiveTheme, Theme};
-use muxus_ui::widgets::form_field::FormField;
-use muxus_ui::widgets::{Autocomplete, AutocompleteOption, Button, Checkbox, Slider, SliderRange};
+use muxus_ui::widgets::Checkbox;
 
-use super::super::js::{number_to_string, to_fixed};
+use super::super::js::number_to_string;
 use super::super::texts;
 use super::kit::{
-    BODY2, BODY2_LINE, ToggleItem, ToggleStyle, caption, color_well, group, page, row,
-    secondary_text, slider_value, snap, toggle_group,
+    BODY2, BODY2_LINE, ToggleItem, ToggleStyle, caption, group, page, row, secondary_text, snap,
+    toggle_group,
 };
 use super::layout_preview::layout_preview;
-use super::scheme::{SchemeMode, custom_terminal_schemes, scheme_menu_entries, scheme_value};
 use super::window::SettingsWindow;
 
 impl SettingsWindow {
-    /// A chord label for a command under the current bindings.
-    pub fn chord(&self, command: &str, cx: &muxus_ui::gpui_kit::App) -> Option<String> {
-        let overrides = keybinding_overrides(self.prefs(cx));
-        crate::keymap::hints::chord_label(command, &overrides)
-    }
-
     pub fn appearance(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let theme = *cx.theme();
         let prefs = self.prefs(cx).clone();
@@ -77,14 +60,17 @@ impl SettingsWindow {
                 }
             },
         );
+        // The picker spans the row: the page's column less the card's edge and padding.
+        let picker = self.theme_picker(&theme, &prefs, self.content_width(window) - 34., cx);
         let window_group = group("Window")
             .row(
                 row(&theme, "Theme")
                     .description_text(
                         &theme,
-                        "System follows your operating system's light or dark setting.",
+                        texts::theme_description(prefs.theme_mode == ThemeMode::Os),
                     )
                     .control(theme_mode)
+                    .child(picker)
                     .render(),
             )
             .row(
@@ -100,41 +86,21 @@ impl SettingsWindow {
 
         let layout = self.layout_settings(&theme, &prefs);
         let status_bar = self.status_bar_group(&theme, &prefs);
-        let colors = self.terminal_colors(&theme, &prefs, cx);
-        let custom = self.custom_schemes_group(&theme, window, cx);
-        let font = self.terminal_font(&theme, &prefs, window, cx);
-        let panes = self.split_panes(&theme, &prefs);
 
         page(
             &theme,
             "Appearance",
             Some(secondary_text(
                 &theme,
-                "How Muxus and its terminals look on this machine. Changes apply to open terminals right away.",
+                "Choose your themes, interface scale and window layout.",
             )),
-            vec![window_group, layout, status_bar, colors, custom, font, panes],
+            vec![window_group, layout, status_bar],
         )
         .into_any_element()
     }
 
-    /// A toggle group's choice written into the preferences.
-    pub fn pref_toggle(
-        &self,
-        set: fn(&mut muxus_store::prefs::PrefsState, usize),
-    ) -> super::kit::IndexHandler {
-        let prefs = self.prefs.clone();
-        Rc::new(move |index, _, cx| {
-            prefs.update(cx, |model, cx| model.update(cx, |p| set(p, index)));
-        })
-    }
-
-    /// Where the hosts sidebar, the file browser and the command bar dock,
-    /// beside a live miniature.
-    fn layout_settings(
-        &mut self,
-        theme: &Theme,
-        prefs: &muxus_store::prefs::PrefsState,
-    ) -> AnyElement {
+    /// Where the sidebar and the command bar dock, beside a live miniature.
+    fn layout_settings(&mut self, theme: &Theme, prefs: &PrefsState) -> AnyElement {
         let has_command_buttons =
             !prefs.command_buttons.is_empty() || prefs.command_button_groups.len() > 1;
         let note = texts::command_bar_note(prefs.show_command_bar, has_command_buttons);
@@ -151,23 +117,6 @@ impl SettingsWindow {
             ToggleStyle::LAYOUT,
             self.pref_toggle(|p, index| {
                 p.sidebar_position = [SidebarPosition::Left, SidebarPosition::Right][index];
-            }),
-        );
-        let files = toggle_group(
-            "layout-files",
-            theme,
-            vec![
-                ToggleItem::icon("Terminal", "VerticalSplitOutlined", false),
-                ToggleItem::icon("Sidebar", "ViewSidebarOutlined", sidebar_left),
-            ],
-            Some(match prefs.file_browser_position {
-                FileBrowserPosition::Pane => 0,
-                FileBrowserPosition::Sidebar => 1,
-            }),
-            ToggleStyle::LAYOUT,
-            self.pref_toggle(|p, index| {
-                p.file_browser_position =
-                    [FileBrowserPosition::Pane, FileBrowserPosition::Sidebar][index];
             }),
         );
         let bar = toggle_group(
@@ -195,18 +144,12 @@ impl SettingsWindow {
             .flex_basis(px(300.))
             .min_w_0()
             .child(
-                row(theme, "Hosts sidebar")
-                    .description_text(theme, "The saved hosts and folders.")
-                    .control(sidebar)
-                    .render(),
-            )
-            .child(
-                row(theme, "File browser")
+                row(theme, "Sidebar")
                     .description_text(
                         theme,
-                        "Beside each SSH terminal, or as a tab in the sidebar that follows the active session.",
+                        "The rail and its panels: hosts, files, containers and tunnels.",
                     )
-                    .control(files)
+                    .control(sidebar)
                     .render(),
             )
             .child(
@@ -222,7 +165,6 @@ impl SettingsWindow {
             .child(div().p(px(16.)).pr(px(4.)).child(layout_preview(
                 theme,
                 prefs.sidebar_position,
-                prefs.file_browser_position,
                 prefs.command_bar_position,
             )))
             .child(rows);
@@ -232,17 +174,13 @@ impl SettingsWindow {
             .child(group("Layout").flush().row(body).render(theme))
             .child(div().mt(px(8.)).child(caption(
                 theme,
-                "Right-click empty space in the sidebar, or the command bar itself, to move either one without opening Settings. The file browser moves with the button in its header.",
+                "Right-click empty space in the sidebar, or the command bar itself, to move either one without opening Settings.",
                 1.66,
             )))
             .into_any_element()
     }
 
-    fn status_bar_group(
-        &mut self,
-        theme: &Theme,
-        prefs: &muxus_store::prefs::PrefsState,
-    ) -> AnyElement {
+    fn status_bar_group(&mut self, theme: &Theme, prefs: &PrefsState) -> AnyElement {
         let shown = prefs.show_status_bar;
         let mut items = div().flex().flex_wrap().gap_x(px(16.)).mt(px(8.));
         for item in STATUS_BAR_ITEMS {
@@ -304,376 +242,10 @@ impl SettingsWindow {
             )
             .render(theme)
     }
-
-    fn terminal_colors(
-        &mut self,
-        theme: &Theme,
-        prefs: &muxus_store::prefs::PrefsState,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let custom = custom_terminal_schemes(prefs);
-        let effective = if theme.mode.is_dark() {
-            muxus_store::prefs::state::EffectiveThemeMode::Dark
-        } else {
-            muxus_store::prefs::state::EffectiveThemeMode::Light
-        };
-        let scheme = terminal_scheme(Some(prefs.terminal_scheme_id_for_mode(effective)), &custom);
-        let scheme_foreground = scheme.theme.foreground.clone();
-        let scheme_background = scheme.theme.background.clone();
-        let light = self.scheme_select(
-            theme,
-            "light-terminal-theme",
-            &prefs.light_terminal_scheme,
-            SchemeMode::Light,
-            cx,
-            |p, id| {
-                p.light_terminal_scheme = id;
-            },
-        );
-        let dark = self.scheme_select(
-            theme,
-            "dark-terminal-theme",
-            &prefs.dark_terminal_scheme,
-            SchemeMode::Dark,
-            cx,
-            |p, id| {
-                p.dark_terminal_scheme = id;
-            },
-        );
-        let text_color = self.color_override_row(
-            theme,
-            "Text color",
-            texts::text_color_description(!prefs.font_color.is_empty()),
-            &prefs.font_color,
-            &scheme_foreground,
-            "font-color",
-            cx,
-            |p, value| p.font_color = value,
-        );
-        let background = self.color_override_row(
-            theme,
-            "Background color",
-            texts::background_color_description(!prefs.background_color.is_empty()),
-            &prefs.background_color,
-            &scheme_background,
-            "background-color",
-            cx,
-            |p, value| p.background_color = value,
-        );
-        group("Terminal colors")
-            .row(
-                row(theme, "Light terminal theme")
-                    .description_text(theme, "Used while the application theme is light.")
-                    .control(div().w(px(280.)).child(light))
-                    .render(),
-            )
-            .row(
-                row(theme, "Dark terminal theme")
-                    .description_text(theme, "Used while the application theme is dark.")
-                    .control(div().w(px(280.)).child(dark))
-                    .render(),
-            )
-            .row(text_color)
-            .row(background)
-            .render(theme)
-    }
-
-    /// `TerminalSchemeSelect` (medium outlined select, no floating label).
-    pub fn scheme_select(
-        &mut self,
-        theme: &Theme,
-        key: &'static str,
-        value: &str,
-        first: SchemeMode,
-        cx: &mut Context<Self>,
-        set: fn(&mut muxus_store::prefs::PrefsState, String),
-    ) -> AnyElement {
-        let prefs = self.prefs(cx).clone();
-        let custom = custom_terminal_schemes(&prefs);
-        let scheme = terminal_scheme(Some(value), &custom).clone();
-        let anchor = self.anchor(key);
-        let open = self.menu_open(key);
-        let entries = scheme_menu_entries(&custom, "", first);
-        let selected = value.to_string();
-        let this = cx.entity().downgrade();
-        super::kit::row_select(
-            SharedString::from(format!("select-{key}")),
-            280.,
-            scheme_value(theme, &scheme),
-            open,
-            false,
-            &anchor,
-            theme,
-            Rc::new(move |_, cx| {
-                let entries = entries.clone();
-                let selected = selected.clone();
-                let _ = this.update(cx, |this, cx| {
-                    this.open_menu(
-                        key,
-                        280.,
-                        Some(390.),
-                        entries,
-                        Some(selected),
-                        Rc::new(move |this, id, _, cx| this.set_prefs(cx, |p| set(p, id))),
-                        cx,
-                    );
-                });
-            }),
-        )
-        .h(px(30. + 33.))
-        .into_any_element()
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn color_override_row(
-        &mut self,
-        theme: &Theme,
-        title: &str,
-        description: &str,
-        value: &str,
-        scheme_color: &str,
-        key: &'static str,
-        cx: &mut Context<Self>,
-        set: fn(&mut muxus_store::prefs::PrefsState, String),
-    ) -> AnyElement {
-        let shown = if value.is_empty() {
-            scheme_color
-        } else {
-            value
-        };
-        let color = try_hex(shown).unwrap_or_else(|| hex(INVALID_COLOR_SWATCH));
-        let mut setting =
-            row(theme, title.to_string()).description_text(theme, description.to_string());
-        if !value.is_empty() {
-            let prefs = self.prefs.clone();
-            setting = setting.control(
-                Button::new(
-                    SharedString::from(format!("{key}-reset")),
-                    "Use scheme color",
-                )
-                .on_click(move |_, _, cx| {
-                    prefs.update(cx, |model, cx| model.update(cx, |p| set(p, String::new())));
-                }),
-            );
-        }
-        let initial = shown.to_string();
-        let this = cx.entity().downgrade();
-        let anchor = self.anchor(key);
-        setting
-            .control(
-                color_well(
-                    SharedString::from(format!("{key}-well")),
-                    theme,
-                    color,
-                    34.,
-                    28.,
-                    Rc::new(move |_, cx| {
-                        let initial = initial.clone();
-                        let _ = this.update(cx, |this, cx| {
-                            this.open_color_picker(
-                                key,
-                                &initial,
-                                Rc::new(move |this, value, cx| {
-                                    this.set_prefs(cx, |p| set(p, value));
-                                }),
-                                cx,
-                            );
-                        });
-                    }),
-                )
-                .child(muxus_ui::widgets::bounds_probe(&anchor)),
-            )
-            .render()
-    }
-
-    fn terminal_font(
-        &mut self,
-        theme: &Theme,
-        prefs: &muxus_store::prefs::PrefsState,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let installed = self.state.installed_fonts(cx);
-        let installed_refs: Option<Vec<&str>> = installed
-            .as_ref()
-            .map(|fonts| fonts.iter().map(String::as_str).collect());
-        let available = muxus_term::font_catalog::terminal_font_is_available(
-            &prefs.font_family,
-            installed_refs.as_deref(),
-        );
-        let (description, error) = texts::font_family_description(
-            false,
-            available,
-            &prefs.font_family,
-            installed.is_some(),
-        );
-        let family = prefs.font_family.clone();
-        let input = self.input(
-            "font-family",
-            || family.clone(),
-            None,
-            false,
-            window,
-            cx,
-            |this, value, _, cx| this.set_prefs(cx, |p| p.font_family = value),
-        );
-        self.sync_input("font-family", &prefs.font_family, window, cx);
-        self.state.font_input_focused = input.read(cx).focus_handle(cx).is_focused(window);
-        // `<Autocomplete freeSolo options={terminalFontFamilies(installed)}>`: any name
-        // can be typed; the list offers the bundled, installed and generic families.
-        let options: Vec<AutocompleteOption> = muxus_term::font_catalog::terminal_font_families(
-            installed_refs.as_deref().unwrap_or(&[]),
-        )
-        .into_iter()
-        .map(AutocompleteOption::new)
-        .collect();
-        let (picked, cleared) = (self.prefs.clone(), self.prefs.clone());
-        let font_field = div().w(px(280.)).child(
-            Autocomplete::new(
-                "settings-font-family-autocomplete",
-                &input,
-                FormField::input("settings-font-family", &input)
-                    .keep_placeholder()
-                    .error(error)
-                    .width(280.),
-                options,
-            )
-            .free_solo()
-            .loading(installed.is_none())
-            .on_pick(move |option, _, cx| {
-                let family = option.label.to_string();
-                picked.update(cx, |model, cx| model.update(cx, |p| p.font_family = family));
-            })
-            .on_clear(move |_, cx| {
-                cleared.update(cx, |model, cx| model.update(cx, |p| p.font_family.clear()));
-            }),
-        );
-        let description = if error {
-            muxus_ui::label::paragraph(description)
-                .size(super::kit::CAPTION)
-                .line_height(snap(super::kit::CAPTION * 1.5))
-                .color(theme.palette.error.main)
-                .into_any_element()
-        } else {
-            muxus_ui::label::paragraph(description)
-                .size(super::kit::CAPTION)
-                .line_height(snap(super::kit::CAPTION * 1.5))
-                .color(theme.palette.text.secondary)
-                .into_any_element()
-        };
-        let font_size = prefs.mono_font_size;
-        let line_height = prefs.line_height;
-        let size_slider = self.pref_slider(
-            "font-size",
-            font_size,
-            SliderRange::new(8., 24.),
-            false,
-            |p, value| p.mono_font_size = value,
-        );
-        let height_slider = self.pref_slider(
-            "line-height",
-            line_height,
-            SliderRange::new(1., 1.6).step(0.05),
-            false,
-            |p, value| p.line_height = value,
-        );
-        group("Terminal font")
-            .row(
-                row(theme, "Font family")
-                    .description(description)
-                    .control(font_field)
-                    .render(),
-            )
-            .row(
-                row(theme, "Font size")
-                    .control(size_slider)
-                    .control(slider_value(
-                        theme,
-                        format!("{}px", number_to_string(font_size)),
-                        false,
-                    ))
-                    .render(),
-            )
-            .row(
-                row(theme, "Line height")
-                    .control(height_slider)
-                    .control(slider_value(theme, to_fixed(line_height, 2), false))
-                    .render(),
-            )
-            .render(theme)
-    }
-
-    /// `RowSlider`: a small 180px slider bound to a preference.
-    pub fn pref_slider(
-        &mut self,
-        key: &'static str,
-        value: f64,
-        range: SliderRange,
-        disabled: bool,
-        set: fn(&mut muxus_store::prefs::PrefsState, f64),
-    ) -> AnyElement {
-        let prefs = self.prefs.clone();
-        Slider::new(SharedString::from(format!("slider-{key}")), value, range)
-            .small()
-            .width(180.)
-            .disabled(disabled)
-            .on_change(move |value, _, cx| {
-                prefs.update(cx, |model, cx| model.update(cx, |p| set(p, value)));
-            })
-            .into_any_element()
-    }
-
-    fn split_panes(&mut self, theme: &Theme, prefs: &muxus_store::prefs::PrefsState) -> AnyElement {
-        let dim = prefs.dim_inactive_panes;
-        let strength = clamp_inactive_pane_dim_strength(prefs.inactive_pane_dim_strength);
-        // Percent in steps of 5 between the bounds.
-        let strength_slider = self.pref_slider(
-            "dim-strength",
-            strength * 100.,
-            SliderRange::new(
-                MIN_INACTIVE_PANE_DIM_STRENGTH * 100.,
-                MAX_INACTIVE_PANE_DIM_STRENGTH * 100.,
-            )
-            .step(5.),
-            !dim,
-            |p, value| p.inactive_pane_dim_strength = value / 100.,
-        );
-        group("Split panes")
-            .row(self.switch_row(
-                theme,
-                "settings-dim-inactive",
-                "Dim inactive panes",
-                Some("Fades every pane except the focused one. Multi-exec panes stay emphasized."),
-                dim,
-                |p, value| p.dim_inactive_panes = value,
-            ))
-            .row(
-                row(theme, "Dimming strength")
-                    .disabled(theme, "Dimming strength", !dim)
-                    .control(strength_slider)
-                    .control(slider_value(
-                        theme,
-                        format!("{}%", js_round(strength * 100.)),
-                        !dim,
-                    ))
-                    .render(),
-            )
-            .row(self.switch_row(
-                theme,
-                "settings-active-pane-border",
-                "Outline the focused pane",
-                Some("A thin accent outline around the pane that has focus."),
-                prefs.active_pane_border,
-                |p, value| p.active_pane_border = value,
-            ))
-            .render(theme)
-    }
 }
 
 /// The keybinding overrides in the keymap's shape.
-pub fn keybinding_overrides(
-    prefs: &muxus_store::prefs::PrefsState,
-) -> crate::keymap::bindings::KeybindingOverrides {
+pub fn keybinding_overrides(prefs: &PrefsState) -> crate::keymap::bindings::KeybindingOverrides {
     prefs
         .keybindings
         .iter()

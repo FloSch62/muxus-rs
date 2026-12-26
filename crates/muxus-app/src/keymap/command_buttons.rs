@@ -10,7 +10,7 @@ use std::collections::HashSet;
 
 use muxus_store::prefs::command_buttons::{CommandButton, command_button_label};
 
-use super::bindings::{KeybindingOverrides, commands_for_chord};
+use super::bindings::{KeybindingOverrides, commands_for_chord_with, conflicting_command_ids_with};
 use super::chords::{
     ChordEvent, chord_signature, event_signature, format_chord_string, is_bindable_chord,
     parse_chord, sends_control_character,
@@ -92,26 +92,21 @@ pub fn command_button_shortcut_conflict(
             format_chord_string(chord)
         ));
     }
-    if let Some(command) = commands_for_chord(chord, keybindings).first() {
-        return Some(format!(
-            "{} already runs “{}”.",
-            format_chord_string(chord),
-            command.title
-        ));
-    }
-    let signature = parse_chord(chord).map(|chord| chord_signature(&chord))?;
-    let taken = buttons
+    let others: Vec<CommandButton> = buttons
         .iter()
         .filter(|button| button.id != button_id)
-        .find(|button| {
-            command_button_shortcut(button)
-                .and_then(parse_chord)
-                .is_some_and(|chord| chord_signature(&chord) == signature)
-        })?;
+        .cloned()
+        .collect();
+    let extra = command_button_commands(&others);
+    let taken = *commands_for_chord_with(chord, keybindings, &extra).first()?;
+    let name = if taken.category == CommandCategory::Buttons {
+        format!("the command button “{}”", taken.title)
+    } else {
+        format!("“{}”", taken.title)
+    };
     Some(format!(
-        "{} already runs the command button “{}”.",
-        format_chord_string(chord),
-        command_button_label(taken)
+        "{} already runs {name}.",
+        format_chord_string(chord)
     ))
 }
 
@@ -121,36 +116,7 @@ pub fn conflicting_ids_with_buttons(
     keybindings: &KeybindingOverrides,
     buttons: &[CommandButton],
 ) -> HashSet<String> {
-    let mut conflicts = super::bindings::conflicting_command_ids(keybindings);
-    let index = super::bindings::BindingIndex::new(keybindings);
-    let extra = command_button_commands(buttons);
-    for command in &extra {
-        let Some(signature) = command
-            .default_chords
-            .first()
-            .and_then(|chord| parse_chord(chord))
-            .map(|chord| chord_signature(&chord))
-        else {
-            continue;
-        };
-        let commands = index.get(&signature);
-        let buttons_sharing: Vec<&KeyCommand> = extra
-            .iter()
-            .filter(|other| {
-                other
-                    .default_chords
-                    .first()
-                    .and_then(|chord| parse_chord(chord))
-                    .is_some_and(|chord| chord_signature(&chord) == signature)
-            })
-            .collect();
-        if commands.len() + buttons_sharing.len() < 2 {
-            continue;
-        }
-        conflicts.extend(commands.iter().map(|command| command.id.clone()));
-        conflicts.extend(buttons_sharing.iter().map(|command| command.id.clone()));
-    }
-    conflicts
+    conflicting_command_ids_with(keybindings, &command_button_commands(buttons))
 }
 
 /// The shortcut half of `normalizeCommandButtons`: a shortcut that is not a bindable chord,

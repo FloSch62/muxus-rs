@@ -1,38 +1,89 @@
 //! The settings sections and where settings are opened to
 //! (`SettingsSection` / `SettingsTarget` in `client/src/state/ui.ts`).
 
-/// One page of the settings, in the order the section list shows them.
+/// One page of the settings, in the order the section list shows them
+/// (`SETTINGS_SECTIONS`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum SettingsSection {
     #[default]
     Appearance,
-    Terminal,
-    LocalShells,
-    Logging,
-    Highlighting,
-    Behavior,
-    X11,
+    Tabs,
+    Sidebar,
     Keyboard,
+    Terminal,
+    Input,
+    Highlighting,
+    LocalShells,
+    Ssh,
+    Rex,
     Passwords,
+    Logging,
     Data,
-    Debug,
     About,
 }
 
+/// The sections under one heading of the list (`SectionGroup`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SectionGroup {
+    /// None for the group at the end, which has no heading.
+    pub heading: Option<&'static str>,
+    pub sections: &'static [SettingsSection],
+}
+
+/// `SECTION_GROUPS`: what each section is about.
+pub const SECTION_GROUPS: [SectionGroup; 5] = [
+    SectionGroup {
+        heading: Some("Interface"),
+        sections: &[
+            SettingsSection::Appearance,
+            SettingsSection::Tabs,
+            SettingsSection::Sidebar,
+            SettingsSection::Keyboard,
+        ],
+    },
+    SectionGroup {
+        heading: Some("Terminal"),
+        sections: &[
+            SettingsSection::Terminal,
+            SettingsSection::Input,
+            SettingsSection::Highlighting,
+            SettingsSection::LocalShells,
+        ],
+    },
+    SectionGroup {
+        heading: Some("Connections"),
+        sections: &[
+            SettingsSection::Ssh,
+            SettingsSection::Rex,
+            SettingsSection::Passwords,
+        ],
+    },
+    SectionGroup {
+        heading: Some("Data"),
+        sections: &[SettingsSection::Logging, SettingsSection::Data],
+    },
+    SectionGroup {
+        heading: None,
+        sections: &[SettingsSection::About],
+    },
+];
+
 impl SettingsSection {
     /// `SECTIONS`, in list order.
-    pub const ALL: [SettingsSection; 12] = [
+    pub const ALL: [SettingsSection; 14] = [
         SettingsSection::Appearance,
-        SettingsSection::Terminal,
-        SettingsSection::LocalShells,
-        SettingsSection::Logging,
-        SettingsSection::Highlighting,
-        SettingsSection::Behavior,
-        SettingsSection::X11,
+        SettingsSection::Tabs,
+        SettingsSection::Sidebar,
         SettingsSection::Keyboard,
+        SettingsSection::Terminal,
+        SettingsSection::Input,
+        SettingsSection::Highlighting,
+        SettingsSection::LocalShells,
+        SettingsSection::Ssh,
+        SettingsSection::Rex,
         SettingsSection::Passwords,
+        SettingsSection::Logging,
         SettingsSection::Data,
-        SettingsSection::Debug,
         SettingsSection::About,
     ];
 
@@ -40,16 +91,18 @@ impl SettingsSection {
     pub fn id(self) -> &'static str {
         match self {
             SettingsSection::Appearance => "appearance",
-            SettingsSection::Terminal => "terminal",
-            SettingsSection::LocalShells => "local-shells",
-            SettingsSection::Logging => "logging",
-            SettingsSection::Highlighting => "highlighting",
-            SettingsSection::Behavior => "behavior",
-            SettingsSection::X11 => "x11",
+            SettingsSection::Tabs => "tabs",
+            SettingsSection::Sidebar => "sidebar",
             SettingsSection::Keyboard => "keyboard",
+            SettingsSection::Terminal => "terminal",
+            SettingsSection::Input => "input",
+            SettingsSection::Highlighting => "highlighting",
+            SettingsSection::LocalShells => "local-shells",
+            SettingsSection::Ssh => "ssh",
+            SettingsSection::Rex => "rex",
             SettingsSection::Passwords => "passwords",
+            SettingsSection::Logging => "logging",
             SettingsSection::Data => "data",
-            SettingsSection::Debug => "debug",
             SettingsSection::About => "about",
         }
     }
@@ -62,16 +115,18 @@ impl SettingsSection {
     pub fn label(self) -> &'static str {
         match self {
             SettingsSection::Appearance => "Appearance",
-            SettingsSection::Terminal => "Terminal",
-            SettingsSection::LocalShells => "Local shells",
-            SettingsSection::Logging => "Session logging",
-            SettingsSection::Highlighting => "Highlighting",
-            SettingsSection::Behavior => "Behavior",
-            SettingsSection::X11 => "X11 forwarding",
+            SettingsSection::Tabs => "Tabs & panes",
+            SettingsSection::Sidebar => "Sidebar & files",
             SettingsSection::Keyboard => "Keyboard",
+            SettingsSection::Terminal => "Display",
+            SettingsSection::Input => "Input & clipboard",
+            SettingsSection::Highlighting => "Highlighting",
+            SettingsSection::LocalShells => "Local shells",
+            SettingsSection::Ssh => "SSH",
+            SettingsSection::Rex => "Rex & tmux",
             SettingsSection::Passwords => "Passwords",
-            SettingsSection::Data => "Backup & data",
-            SettingsSection::Debug => "Debug",
+            SettingsSection::Logging => "History & logging",
+            SettingsSection::Data => "Backup & import",
             SettingsSection::About => "About",
         }
     }
@@ -80,18 +135,28 @@ impl SettingsSection {
     pub fn icon(self) -> &'static str {
         match self {
             SettingsSection::Appearance => "PaletteOutlined",
-            SettingsSection::Terminal => "Terminal",
-            SettingsSection::LocalShells => "CodeOutlined",
-            SettingsSection::Logging => "HistoryOutlined",
-            SettingsSection::Highlighting => "HighlightOutlined",
-            SettingsSection::Behavior => "TuneOutlined",
-            SettingsSection::X11 => "DesktopWindowsOutlined",
+            SettingsSection::Tabs => "TabOutlined",
+            SettingsSection::Sidebar => "ViewSidebarOutlined",
             SettingsSection::Keyboard => "KeyboardOutlined",
+            SettingsSection::Terminal => "Terminal",
+            SettingsSection::Input => "ContentPasteOutlined",
+            SettingsSection::Highlighting => "HighlightOutlined",
+            SettingsSection::LocalShells => "CodeOutlined",
+            SettingsSection::Ssh => "LanOutlined",
+            SettingsSection::Rex => "LayersOutlined",
             SettingsSection::Passwords => "PasswordOutlined",
+            SettingsSection::Logging => "HistoryOutlined",
             SettingsSection::Data => "BackupOutlined",
-            SettingsSection::Debug => "BugReportOutlined",
             SettingsSection::About => "InfoOutlined",
         }
+    }
+
+    /// The heading the section list shows this section under.
+    pub fn group_heading(self) -> Option<&'static str> {
+        SECTION_GROUPS
+            .iter()
+            .find(|group| group.sections.contains(&self))
+            .and_then(|group| group.heading)
     }
 }
 
@@ -198,6 +263,10 @@ mod tests {
             assert_eq!(SettingsSection::parse(section.id()), Some(section));
         }
         assert_eq!(SettingsSection::parse("nope"), None);
+        // The sections of before the regrouping are no sections any more.
+        for old in ["behavior", "x11", "debug"] {
+            assert_eq!(SettingsSection::parse(old), None, "{old}");
+        }
         assert_eq!(
             SettingsTarget::from_launch(Some("local-shells"), Some("local-1")),
             Some(SettingsTarget {
@@ -206,6 +275,31 @@ mod tests {
             })
         );
         assert_eq!(SettingsTarget::from_launch(None, Some("x")), None);
+    }
+
+    #[test]
+    fn the_groups_hold_every_section_once_in_list_order() {
+        let grouped: Vec<SettingsSection> = SECTION_GROUPS
+            .iter()
+            .flat_map(|group| group.sections.iter().copied())
+            .collect();
+        assert_eq!(grouped, SettingsSection::ALL);
+        let headings: Vec<Option<&str>> =
+            SECTION_GROUPS.iter().map(|group| group.heading).collect();
+        assert_eq!(
+            headings,
+            [
+                Some("Interface"),
+                Some("Terminal"),
+                Some("Connections"),
+                Some("Data"),
+                None
+            ]
+        );
+        assert_eq!(SettingsSection::Rex.group_heading(), Some("Connections"));
+        assert_eq!(SettingsSection::About.group_heading(), None);
+        assert_eq!(SettingsSection::Terminal.label(), "Display");
+        assert_eq!(SettingsSection::Data.label(), "Backup & import");
     }
 
     #[test]

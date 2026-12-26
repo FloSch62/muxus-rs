@@ -10,6 +10,7 @@ use muxus_app::features::compare::sources::CompareText;
 use muxus_app::features::compare::view::{
     CompareEnv, CompareEvent, CompareRemote, CompareTerminal, open_compare_dialog,
 };
+use muxus_app::state::tab_titles::tab_title;
 use muxus_session::Backend;
 use muxus_ui::gpui_kit::{App, Context, WeakEntity, Window};
 
@@ -47,7 +48,7 @@ impl CompareEnv for ShellCompareEnv {
                 let view = shell.terminal_of(&tab.id)?;
                 Some(CompareTerminal {
                     id: tab.id.clone(),
-                    title: tab.title.clone(),
+                    title: tab_title(tab).to_owned(),
                     has_selection: view.read(cx).has_selection(),
                 })
             })
@@ -77,12 +78,10 @@ impl CompareEnv for ShellCompareEnv {
             if tab.sftp_available == Some(false) {
                 continue;
             }
+            let host = tab_title(tab).to_owned();
             match remotes.iter_mut().find(|remote| remote.conn_id == conn_id) {
-                Some(known) => known.host = tab.title.clone(),
-                None => remotes.push(CompareRemote {
-                    conn_id,
-                    host: tab.title.clone(),
-                }),
+                Some(known) => known.host = host,
+                None => remotes.push(CompareRemote { conn_id, host }),
             }
         }
         remotes
@@ -122,7 +121,7 @@ impl AppShell {
         let title = self
             .tabs
             .tab(tab_id)
-            .map(|tab| tab.title.clone())
+            .map(|tab| tab_title(tab).to_owned())
             .unwrap_or_default();
         let (text, selected) = if selection.is_empty() {
             (view.read(cx).emulator().buffer_text(), false)
