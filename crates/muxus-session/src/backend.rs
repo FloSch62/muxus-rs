@@ -274,6 +274,8 @@ pub(crate) struct Shared {
     pub rex: Arc<crate::rex::RexService>,
     /// The tmux of this computer and of the connected hosts (`ctx.tmux`).
     pub tmux: crate::tmux::TmuxSessions,
+    /// The git readings under way and the queue of actions of each repository.
+    pub source_control: Arc<crate::source_control::State>,
     /// The srpls language servers for Nokia SR config files.
     pub sr_language: crate::sr_language::SrLanguageService,
     pub diagnostic_probes: Arc<dyn DiagnosticProbes>,
@@ -601,6 +603,7 @@ impl Parts {
             host_stats,
             environments: Default::default(),
             tmux: crate::tmux::TmuxSessions::new(),
+            source_control: Arc::default(),
             diagnostic_probes: self.diagnostic_probes,
             update_check: Mutex::new(Arc::new(tokio::sync::OnceCell::new())),
             closed: AtomicBool::new(false),

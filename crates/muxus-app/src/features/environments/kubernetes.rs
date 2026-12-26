@@ -14,14 +14,16 @@ use muxus_ui::gpui_kit::{
 };
 use muxus_ui::icon::icon;
 use muxus_ui::label::label;
-use muxus_ui::theme::{Status, Theme};
+use muxus_ui::theme::Status;
 use muxus_ui::widgets::progress::CircularProgress;
 use regex::Regex;
 
-use super::model::{EnvironmentHost, EnvironmentKind, HostEnvironmentsEntry, pod_workload};
+use super::model::{EnvironmentKind, HostEnvironmentsEntry};
 use super::panel::{EnvironmentsPanel, MenuEntry, PanelAction, PodsState};
+use super::sections::Section;
 use super::sessions::kubus_pod_route;
-use super::tree::{Health, LEVEL, LineSpec, note_line, status_dot, tree_line};
+use super::tree::{Health, LEVEL, LineSpec, LineStatus, note_line, status_dot, tree_line};
+use super::workload_groups::{PodGroup, pod_groups};
 
 const ALL_NAMESPACES: &str = "";
 
@@ -47,42 +49,94 @@ fn pod_health(pod: &KubernetesPod) -> Health {
 impl EnvironmentsPanel {
     pub(super) fn kubernetes_section(
         &mut self,
-        entry: &HostEnvironmentsEntry,
+        section: &Section,
         environment: &KubernetesEnvironment,
-        theme: &Theme,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
+        let entry = section.entry;
         let host = &entry.host;
-        // Kubus reads this computer's kubeconfig: a remote host's contexts are not there.
-        let kubus = host.profile.is_none() && self.hub.read(cx).kubus();
+        // Kubus reads this computer's kubeconfig: the contexts of a remote host or of a WSL
+        // distribution are not there.
+        let kubus = host.profile.is_none() && host.wsl.is_none() && self.hub.read(cx).kubus();
         let key = format!("{}/kubernetes", host.key);
-        let open = self.is_open(&key, true);
-        let count = environment.contexts.len();
-        let mut spec = LineSpec::new(key.clone(), 1, EnvironmentKind::Kubernetes.label())
-            .icon(self.logo(EnvironmentKind::Kubernetes, window, cx))
-            .maybe_detail(environment.version.as_ref().map(|v| format!("kubectl {v}")))
-            .status_text(
-                format!("{count} context{}", if count == 1 { "" } else { "s" }),
-                theme,
-            )
-            .open(open);
-        if kubus {
-            spec = spec.action(self.line_action(
-                format!("env-kubus-{key}"),
-                "Open Kubus",
-                "OpenInNewOutlined",
-                PanelAction::Kubus("/".into()),
-                false,
+        let open = self.is_open(&key, section.by_tool);
+        let filter = self.filter.clone();
+        // The loaded lists decide here whether a search hides the entire heading.
+        let contexts: Vec<(String, bool, Vec<KubernetesPod>, bool)> = environment
+            .contexts
+            .iter()
+            .map(|context| {
+                let current = environment.current_context.as_deref() == Some(context.as_str());
+                let context_key = format!("{key}/{context}");
+                let matches = filter.is_empty() || context.to_lowercase().contains(&filter);
+                let loaded: &[KubernetesPod] = match self.pods.get(&context_key) {
+                    Some(pods) => match &pods.state {
+                        PodsState::Ready(list) => list,
+                        _ => &[],
+                    },
+                    None => &[],
+                };
+                let visible: Vec<KubernetesPod> = loaded
+                    .iter()
+                    .filter(|pod| {
+                        matches
+                            || pod.name.contains(&filter)
+                            || pod.namespace.contains(&filter)
+                            || pod
+                                .owner
+                                .as_ref()
+                                .is_some_and(|owner| owner.name.contains(&filter))
+                    })
+                    .cloned()
+                    .collect();
+                let show = matches || (!visible.is_empty() && self.stored(&context_key, current));
+                (context.clone(), current, visible, show)
+            })
+            .collect();
+        let mut lines = Vec::new();
+        if filter.is_empty() || contexts.iter().any(|(_, _, _, show)| *show) {
+            let count = environment.contexts.len();
+            let mut actions = Vec::new();
+            if kubus {
+                actions.push(self.line_action(
+                    format!("env-kubus-{key}"),
+                    "Open Kubus",
+                    "OpenInNewOutlined",
+                    PanelAction::Kubus("/".into()),
+                    false,
+                    cx,
+                ));
+            }
+            let click = self.line_click(Some((key.clone(), section.by_tool)), None, cx);
+            lines.push(self.tool_heading(
+                section,
+                EnvironmentKind::Kubernetes.into(),
+                key,
+                open,
+                environment.version.as_ref().map(|v| format!("kubectl {v}")),
+                Some(LineStatus::Text(
+                    format!("{count} context{}", if count == 1 { "" } else { "s" }).into(),
+                )),
+                actions,
+                click,
+                window,
                 cx,
             ));
         }
-        let click = self.line_click(Some((key, true)), None, cx);
-        let mut lines = vec![tree_line(spec, theme, click)];
         if open {
-            for context in &environment.contexts {
-                let current = environment.current_context.as_deref() == Some(context.as_str());
-                lines.extend(self.context_lines(entry, context, current, kubus, theme, cx));
+            let none = contexts.is_empty();
+            for (context, current, visible, show) in contexts {
+                lines.extend(
+                    self.context_lines(section, &context, current, kubus, visible, show, cx),
+                );
+            }
+            if filter.is_empty() && none {
+                lines.push(note_line(
+                    section.depth + 1,
+                    "No contexts.",
+                    section.theme.palette.text.secondary,
+                ));
             }
         }
         lines
@@ -176,22 +230,30 @@ impl EnvironmentsPanel {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn context_lines(
         &mut self,
-        entry: &HostEnvironmentsEntry,
+        section: &Section,
         context: &str,
         current: bool,
         kubus: bool,
-        theme: &Theme,
+        visible: Vec<KubernetesPod>,
+        show: bool,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
+        let theme = section.theme;
         let p = theme.palette;
+        let entry = section.entry;
         let host = &entry.host;
+        let depth = section.depth + 1;
         let key = format!("{}/kubernetes/{context}", host.key);
         // Only the current context opens by itself; the others may be far-away clusters.
-        let open = self.is_open(&key, current);
+        let open = self.lazy_open(&key, current);
         if open {
             self.ensure_pods(entry, context, cx);
+        }
+        if !show {
+            return Vec::new();
         }
         let (namespace, choices) = {
             let pods = self.pods.entry(key.clone()).or_default();
@@ -214,7 +276,7 @@ impl EnvironmentsPanel {
                 value.to_string()
             }
         };
-        let mut spec = LineSpec::new(key.clone(), 2, context.to_string())
+        let mut spec = LineSpec::new(key.clone(), depth, context.to_string())
             .icon(status_dot(
                 if current { Health::Up } else { Health::Off },
                 theme,
@@ -271,19 +333,17 @@ impl EnvironmentsPanel {
                 cx,
             ));
         }
-        let click = self.line_click(Some((key.clone(), current)), None, cx);
-        let mut lines = vec![tree_line(spec, theme, click)];
+        let click = self.lazy_click(key.clone(), current, None, cx);
+        let mut lines = vec![tree_line(spec, section.width, theme, click)];
         if !open {
             return lines;
         }
-        let filter = self.filter.clone();
-        let show_stopped = self.show_stopped;
-        let pods = self.pods.get(&key);
-        match pods.map(|pods| &pods.state) {
+        let searching = self.searching();
+        match self.pods.get(&key).map(|pods| &pods.state) {
             Some(PodsState::Loading) | None => {
                 lines.push(
                     div()
-                        .pl(px(8. + 3. * LEVEL + 22.))
+                        .pl(px(8. + (depth + 1) as f32 * LEVEL + 22.))
                         .py(px(6.))
                         .child(CircularProgress::new(
                             SharedString::from(format!("env-pods-loading-{key}")),
@@ -295,27 +355,22 @@ impl EnvironmentsPanel {
             }
             Some(PodsState::Error(message)) => {
                 lines.push(note_line(
-                    3,
+                    depth + 1,
                     message.clone(),
                     theme.status_text_color(Status::Error),
                 ));
             }
-            Some(PodsState::Ready(list)) => {
-                let visible: Vec<KubernetesPod> = list
-                    .iter()
-                    .filter(|pod| {
-                        (filter.is_empty()
-                            || pod.name.contains(&filter)
-                            || pod.namespace.contains(&filter))
-                            && (show_stopped || pod.phase != "Succeeded")
-                    })
-                    .cloned()
-                    .collect();
+            Some(PodsState::Ready(_)) => {
                 if visible.is_empty() {
                     lines.push(note_line(
-                        3,
+                        depth + 1,
                         format!(
-                            "No pods{}.",
+                            "{}{}.",
+                            if searching {
+                                "No matching pods"
+                            } else {
+                                "No pods"
+                            },
                             if namespace.is_empty() {
                                 String::new()
                             } else {
@@ -325,31 +380,14 @@ impl EnvironmentsPanel {
                         p.text.secondary,
                     ));
                 }
-                let mut groups: Vec<(String, String, Vec<KubernetesPod>)> = Vec::new();
-                for pod in visible {
-                    let workload = pod_workload(&pod);
-                    let id = match &workload {
-                        Some((kind, name)) => format!("{}/{kind}/{name}", pod.namespace),
-                        None => format!("{}//", pod.namespace),
-                    };
-                    let group_label = workload
-                        .map(|(_, name)| name)
-                        .unwrap_or_else(|| "Standalone pods".into());
-                    match groups.iter_mut().find(|(known, _, _)| *known == id) {
-                        Some((_, _, pods)) => pods.push(pod),
-                        None => groups.push((id, group_label, vec![pod])),
-                    }
-                }
-                for (id, group_label, pods) in groups {
+                for group in pod_groups(&visible) {
                     lines.extend(self.workload_lines(
-                        host,
-                        &format!("{key}/{id}"),
-                        &group_label,
-                        &pods,
+                        section,
+                        &format!("{key}/{}", group.id),
+                        &group,
                         context,
                         kubus,
                         namespace.is_empty(),
-                        theme,
                         cx,
                     ));
                 }
@@ -361,39 +399,43 @@ impl EnvironmentsPanel {
     #[allow(clippy::too_many_arguments)]
     fn workload_lines(
         &mut self,
-        host: &EnvironmentHost,
+        section: &Section,
         id: &str,
-        group_label: &str,
-        pods: &[KubernetesPod],
+        group: &PodGroup,
         context: &str,
         kubus: bool,
         show_namespace: bool,
-        theme: &Theme,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
-        let open = self.is_open(id, true);
-        let ready = pods
+        let depth = section.depth + 2;
+        let open = self.is_open(id, !group.completed);
+        let ready = group
+            .pods
             .iter()
             .filter(|pod| pod_health(pod) == Health::Up)
             .count();
-        let workload = pods.first().and_then(pod_workload);
-        let detail = format!(
-            "{}{}",
-            workload.map(|(kind, _)| kind).unwrap_or_default(),
-            match (show_namespace, pods.first()) {
-                (true, Some(pod)) => format!(" · {}", pod.namespace),
-                _ => String::new(),
-            }
-        );
-        let spec = LineSpec::new(id.to_string(), 3, group_label.to_string())
+        let detail = [
+            group.kind.clone(),
+            show_namespace.then(|| group.namespace.clone()),
+        ]
+        .into_iter()
+        .flatten()
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" · ");
+        let mut spec = LineSpec::new(id.to_string(), depth, group.label.clone())
             .maybe_detail((!detail.is_empty()).then_some(detail))
-            .status_text(format!("{ready} / {} ready", pods.len()), theme)
             .open(open);
-        let click = self.line_click(Some((id.to_string(), true)), None, cx);
-        let mut lines = vec![tree_line(spec, theme, click)];
+        spec = if group.completed {
+            spec.count(group.pods.len())
+        } else {
+            spec.status_text(format!("{ready} / {} ready", group.pods.len()))
+        };
+        let click = self.line_click(Some((id.to_string(), !group.completed)), None, cx);
+        let mut lines = vec![tree_line(spec, section.width, section.theme, click)];
         if open {
-            for pod in pods {
-                lines.extend(self.pod_line(host, pod, context, kubus, theme, cx));
+            for pod in &group.pods {
+                lines.extend(self.pod_line(section, pod, context, kubus, depth + 1, cx));
             }
         }
         lines
@@ -401,13 +443,15 @@ impl EnvironmentsPanel {
 
     fn pod_line(
         &mut self,
-        host: &EnvironmentHost,
+        section: &Section,
         pod: &KubernetesPod,
         context: &str,
         kubus: bool,
-        theme: &Theme,
+        depth: usize,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
+        let host = &section.entry.host;
+        let theme = section.theme;
         let health = pod_health(pod);
         let running = pod.phase == "Running";
         let shell = |container: Option<&String>| {
@@ -478,7 +522,7 @@ impl EnvironmentsPanel {
             "{}/kubernetes/{context}/{}/{}",
             host.key, pod.namespace, pod.name
         );
-        let mut spec = LineSpec::new(id.clone(), 4, pod.name.clone())
+        let mut spec = LineSpec::new(id.clone(), depth, pod.name.clone())
             .icon(status_dot(health, theme))
             .maybe_detail((pod.restarts > 0).then(|| {
                 format!(
@@ -487,7 +531,13 @@ impl EnvironmentsPanel {
                     if pod.restarts == 1 { "" } else { "s" }
                 )
             }))
-            .status_text(pod.ready.clone(), theme)
+            .status_text(if pod.phase == "Succeeded" {
+                "Completed".to_string()
+            } else if running {
+                pod.ready.clone()
+            } else {
+                pod.phase.clone()
+            })
             .hint("Namespace", pod.namespace.clone())
             .hint(
                 "Phase",
@@ -527,28 +577,27 @@ impl EnvironmentsPanel {
             false,
             cx,
         ));
-        if let Some(menu) = self.line_menu(
+        spec = self.with_menu(
+            spec,
             format!("env-pod-menu-{id}"),
             format!("More actions for {}", pod.name),
             menu,
             cx,
-        ) {
-            spec = spec.action(menu);
-        }
+        );
         let open = if running {
             shell(None)
         } else {
             logs(false, None)
         };
         let click = self.line_click(None, Some(open), cx);
-        let mut lines = vec![tree_line(spec, theme, click)];
+        let mut lines = vec![tree_line(spec, section.width, theme, click)];
         if let Some(reason) = &pod.reason {
             let color = theme.status_text_color(if health == Health::Down {
                 Status::Error
             } else {
                 Status::Warning
             });
-            lines.push(note_line(4, reason.clone(), color));
+            lines.push(note_line(depth, reason.clone(), color));
         }
         lines
     }

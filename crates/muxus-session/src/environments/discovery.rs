@@ -1,5 +1,6 @@
 //! What a host runs, read with its own tools (`server/src/environments/discovery.ts`).
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::LazyLock;
@@ -82,16 +83,64 @@ fn discovery_probes() -> Vec<Probe> {
             ],
         ),
         Probe::new("virsh-version", &["virsh", "--version"]),
-        Probe::new(
-            "virsh-system",
-            &["virsh", "-c", "qemu:///system", "list", "--all"],
-        ),
-        Probe::new(
-            "virsh-session",
-            &["virsh", "-c", "qemu:///session", "list", "--all"],
-        ),
+        virsh_list_probe("virsh-system", LibvirtUri::System),
+        virsh_list_probe("virsh-session", LibvirtUri::Session),
         Probe::new(REX_STATUS_COMMAND.id, REX_STATUS_COMMAND.argv),
     ]
+    .into_iter()
+    .chain(crate::tmux::discovery_probes())
+    .collect()
+}
+
+fn virsh_list_probe(id: &str, uri: LibvirtUri) -> Probe {
+    let mut argv = virsh_read_args(Some(uri));
+    argv.extend(["list".into(), "--all".into()]);
+    Probe {
+        id: id.into(),
+        argv,
+    }
+}
+
+/// Inspect one container per node. A namespace holder owns its node's management addresses.
+/// The result names, for each container to inspect, the node it answers for, in the order
+/// the containers are listed.
+fn lab_inspect_targets(containers: &[ContainerInfo]) -> Vec<(String, String)> {
+    let mut holders: HashMap<&str, &ContainerInfo> = HashMap::new();
+    for container in containers {
+        if let Some(root) = container
+            .containerlab
+            .as_ref()
+            .and_then(|labels| labels.root_container.as_deref())
+        {
+            holders.insert(root, container);
+        }
+    }
+    let mut targets: Vec<(String, String)> = Vec::new();
+    for container in containers {
+        let Some(labels) = &container.containerlab else {
+            continue;
+        };
+        if labels.internal == Some(true) {
+            continue;
+        }
+        let holder = holders.get(container.name.as_str()).filter(|holder| {
+            holder
+                .containerlab
+                .as_ref()
+                .is_some_and(|held| held.lab == labels.lab)
+        });
+        let target = holder.map_or(&container.name, |holder| &holder.name);
+        // A `Map` in the TypeScript: a container named twice keeps its first place and
+        // answers for the node named last.
+        match targets.iter_mut().find(|(known, _)| known == target) {
+            Some(known) => known.1 = container.name.clone(),
+            None => targets.push((target.clone(), container.name.clone())),
+        }
+        if targets.len() == MAX_INSPECTED {
+            break;
+        }
+    }
+    targets
 }
 
 /// podman-docker installs a `docker` that is podman underneath; its containers
@@ -170,27 +219,22 @@ pub async fn discover_environments_with(
     }
 
     // Containerlab labels its nodes; their management addresses need one inspect.
-    let lab_runtimes: Vec<&(ContainerRuntime, Vec<ContainerInfo>)> = runtimes
+    let lab_runtimes: Vec<_> = runtimes
         .iter()
-        .filter(|(_, containers)| containers.iter().any(|c| c.containerlab.is_some()))
+        .map(|(runtime, containers)| (*runtime, containers, lab_inspect_targets(containers)))
+        .filter(|(_, _, targets)| !targets.is_empty())
         .collect();
     if !lab_runtimes.is_empty() {
         let probes = lab_runtimes
             .iter()
-            .map(|(runtime, containers)| {
+            .map(|(runtime, _, targets)| {
                 let mut argv: Vec<String> = vec![
                     runtime.as_str().into(),
                     "inspect".into(),
                     "--format".into(),
                     INSPECT_NETWORKS_FORMAT.into(),
                 ];
-                argv.extend(
-                    containers
-                        .iter()
-                        .filter(|c| c.containerlab.is_some())
-                        .take(MAX_INSPECTED)
-                        .map(|c| c.name.clone()),
-                );
+                argv.extend(targets.iter().map(|(container, _)| container.clone()));
                 Probe {
                     id: format!("{}-inspect", runtime.as_str()),
                     argv,
@@ -199,17 +243,17 @@ pub async fn discover_environments_with(
             .collect();
         let inspected = run(runner, probes).await?;
         let mut labs = Vec::new();
-        for (runtime, containers) in lab_runtimes {
-            // inspect fails as a whole when one container vanished meanwhile;
-            // whatever it printed for the rest still counts.
+        for (runtime, containers, targets) in lab_runtimes {
+            // If one container vanished, inspect still prints the others before failing.
             let output = match inspected.get(&format!("{}-inspect", runtime.as_str())) {
                 Some(ProbeResult::Ran { stdout, .. }) => stdout.as_str(),
                 _ => "",
             };
+            let nodes: HashMap<String, String> = targets.into_iter().collect();
             labs.extend(containerlab_labs(
-                *runtime,
+                runtime,
                 containers,
-                &parse_inspect_addresses(output),
+                &parse_inspect_addresses(output, Some(&nodes)),
             ));
         }
         if !labs.is_empty() {
@@ -265,6 +309,13 @@ pub async fn discover_environments_with(
             message,
         }));
     }
+    // tmux answers on its command line: what it keeps running is in the batch already.
+    let tmux = crate::tmux::discovered(&results);
+    environments.extend(tmux.environment.map(HostEnvironment::Tmux));
+    problems.extend(tmux.problem.map(|message| EnvironmentProblem {
+        provider: EnvironmentProvider::Tmux,
+        message,
+    }));
     Ok(DiscoveryResult {
         environments,
         problems,
@@ -521,14 +572,24 @@ fn virsh_args(uri: Option<LibvirtUri>) -> Vec<String> {
     argv
 }
 
-/// A domain's addresses: from the guest's DHCP lease, the guest agent, else the ARP table.
+/// For questions that change nothing. A full connection to the system daemon
+/// manages VMs, so polkit asks anyone outside the `libvirt` group for a
+/// password, which popped up as soon as Muxus started. Reading asks nobody.
+fn virsh_read_args(uri: Option<LibvirtUri>) -> Vec<String> {
+    let mut argv = virsh_args(uri);
+    argv.push("--readonly".into());
+    argv
+}
+
+/// A domain's addresses: from the guest's DHCP lease, else its agent, else the
+/// ARP table. libvirt lets only a full connection ask the agent, which may take
+/// a password, so that waits until the lease has no answer.
 pub async fn libvirt_addresses(
     runner: &ProbeRunner,
     uri: Option<LibvirtUri>,
     domain: &str,
 ) -> Result<Vec<String>, ApiError> {
-    let probe = |id: &str, extra: &[&str]| {
-        let mut argv = virsh_args(uri);
+    let probe = |id: &str, mut argv: Vec<String>, extra: &[&str]| {
         argv.extend(["domifaddr".into(), domain.to_string()]);
         argv.extend(extra.iter().map(|arg| arg.to_string()));
         Probe {
@@ -536,21 +597,25 @@ pub async fn libvirt_addresses(
             argv,
         }
     };
+    let lease = run_one(runner, probe("lease", virsh_read_args(uri), &[])).await?;
+    if matches!(lease, None | Some(ProbeResult::Missing)) {
+        return Err(ApiError::new(502, "virsh is not installed on this host"));
+    }
+    let leased = parse_virsh_addresses(probe_output(lease.as_ref()).unwrap_or(""));
+    if !leased.is_empty() {
+        return Ok(leased);
+    }
     let results = runner(vec![
-        probe("lease", &[]),
-        probe("agent", &["--source", "agent"]),
-        probe("arp", &["--source", "arp"]),
+        probe("agent", virsh_args(uri), &["--source", "agent"]),
+        probe("arp", virsh_read_args(uri), &["--source", "arp"]),
     ])
     .await
     .map_err(ApiError::internal)?;
-    for id in ["lease", "agent", "arp"] {
+    for id in ["agent", "arp"] {
         let addresses = parse_virsh_addresses(probe_output(results.get(id)).unwrap_or(""));
         if !addresses.is_empty() {
             return Ok(addresses);
         }
-    }
-    if matches!(results.get("lease"), None | Some(ProbeResult::Missing)) {
-        return Err(ApiError::new(502, "virsh is not installed on this host"));
     }
     Ok(Vec::new())
 }
@@ -560,7 +625,7 @@ pub async fn libvirt_display(
     uri: Option<LibvirtUri>,
     domain: &str,
 ) -> Result<Option<VncEndpoint>, ApiError> {
-    let mut argv = virsh_args(uri);
+    let mut argv = virsh_read_args(uri);
     argv.extend(["domdisplay".into(), domain.to_string()]);
     let result = run_one(
         runner,

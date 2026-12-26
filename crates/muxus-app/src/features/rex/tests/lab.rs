@@ -108,6 +108,7 @@ fn source_key(source: &EnvironmentSource) -> String {
     match source {
         EnvironmentSource::Local => "local".into(),
         EnvironmentSource::Ssh { conn_id } => conn_id.clone(),
+        EnvironmentSource::Wsl { distribution } => format!("wsl:{distribution}"),
     }
 }
 

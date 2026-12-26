@@ -34,6 +34,8 @@ fn source(kind: EnvironmentKind, dark: bool) -> &'static str {
         EnvironmentKind::Libvirt => logo!("libvirt"),
         EnvironmentKind::Rex if dark => logo!("rex-dark"),
         EnvironmentKind::Rex => logo!("rex"),
+        EnvironmentKind::Tmux if dark => logo!("tmux-dark"),
+        EnvironmentKind::Tmux => logo!("tmux"),
     }
 }
 
@@ -48,6 +50,8 @@ fn asset_path(kind: EnvironmentKind, dark: bool) -> &'static str {
         EnvironmentKind::Libvirt => "icons/env-libvirt.svg",
         EnvironmentKind::Rex if dark => "icons/env-rex-dark.svg",
         EnvironmentKind::Rex => "icons/env-rex.svg",
+        EnvironmentKind::Tmux if dark => "icons/env-tmux-dark.svg",
+        EnvironmentKind::Tmux => "icons/env-tmux.svg",
     }
 }
 
@@ -76,6 +80,17 @@ pub fn sized_svg(svg: &str, size: f32) -> String {
         &svg[..start],
         &svg[end..]
     )
+}
+
+/// How large a mark is at the end of a sidebar row. The marks of Rex and tmux are tiles
+/// drawn for Muxus, told apart by their colour and by what is on them, where a logo is known
+/// by its outline: they get a little more room (`rowMarkSize`).
+pub fn row_mark_size(kind: EnvironmentKind) -> f32 {
+    if matches!(kind, EnvironmentKind::Rex | EnvironmentKind::Tmux) {
+        14.
+    } else {
+        12.
+    }
 }
 
 /// A tool's logo loaded through the asset source, for lists drawn without a window at hand

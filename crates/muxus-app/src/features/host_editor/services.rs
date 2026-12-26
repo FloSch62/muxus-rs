@@ -7,7 +7,6 @@ use std::collections::HashMap;
 use muxus_core::api::{
     FolderSettingsRecord, HostBulkUpdateRequest, OpenSshMetadataPatch, PasswordVaultStatus,
     SavedHostProfile, SessionLoggingPolicy, SessionLoggingPolicyInput, SshConfigResponse,
-    TunnelRecord,
 };
 use muxus_core::js::Patch;
 use muxus_session::Backend;
@@ -30,7 +29,6 @@ use super::logic::native_draft::{
     NativeHostDraft, NativeKind, native_draft_metadata_patch, native_draft_to_input,
 };
 use super::logic::session_logging::{HostSessionLoggingDraft, policy_to_save};
-use super::logic::tunnel::TunnelDraft;
 use crate::hosts::managed::{ManagedHost, managed_host_key};
 use crate::sidebar::folder_mutations::FolderMove;
 
@@ -660,14 +658,6 @@ pub async fn apply_folder_submit(backend: &Backend, submit: &FolderSubmit) -> Re
     save_folder_settings(backend, write).await
 }
 
-/// Save a persistent tunnel.
-pub async fn save_tunnel(backend: &Backend, draft: &TunnelDraft) -> Result<TunnelRecord, String> {
-    backend
-        .save_tunnel(draft.to_input())
-        .await
-        .map_err(|e| e.message)
-}
-
 /// Whether a session logging draft already matches a loaded policy (used by
 /// the editors to know when the policy arrived).
 pub fn logging_loaded(draft: &HostSessionLoggingDraft) -> bool {
@@ -684,7 +674,6 @@ mod tests {
         FolderDialogState, FolderDraft, VaultState, plan_submit,
     };
     use crate::features::host_editor::logic::native_draft::blank_native_draft;
-    use crate::features::host_editor::logic::tunnel::TunnelEditorState;
     use crate::sidebar::folder_prefs::FolderPrefs;
     use futures_lite::future::block_on;
     use muxus_core::api::{ConfigForward, ForwardType};
@@ -941,26 +930,6 @@ mod tests {
             .find(|f| f.path == "Production/Frontend")
             .expect("folder settings");
         assert_eq!(record.auth.user.as_deref(), Some("deploy"));
-    }
-
-    #[test]
-    fn saves_a_tunnel() {
-        let (_dir, _sandbox, backend) = sandbox();
-        let mut draft = TunnelDraft::new(&TunnelEditorState {
-            tunnel: None,
-            prefill_target: Some("web-01".into()),
-        });
-        draft.name = "Web".into();
-        draft.bind_port = "18080".into();
-        draft.target_port = "80".into();
-        let record = block_on(save_tunnel(&backend, &draft)).expect("save");
-        assert_eq!(record.target, "web-01");
-        assert_eq!(record.bind_port, 18080);
-        let edited = TunnelDraft::new(&TunnelEditorState {
-            tunnel: Some(record.clone()),
-            prefill_target: None,
-        });
-        assert_eq!(edited.to_input().id, Some(record.id));
     }
 
     #[test]

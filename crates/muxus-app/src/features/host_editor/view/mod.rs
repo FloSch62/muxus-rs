@@ -33,7 +33,7 @@ use muxus_store::prefs::state::NewSshHostStorage;
 use muxus_ui::gpui_kit::{
     AnyElement, App, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable,
     InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render, ScrollHandle,
-    SharedString, Styled, Task, Window, div,
+    SharedString, Styled, Subscription, Task, Window, div,
 };
 use muxus_ui::theme::{ActiveTheme, Status};
 use muxus_ui::widgets::dialog::modal;
@@ -62,6 +62,7 @@ use super::logic::web_draft::{
 use super::services::{self, ConnectTarget, EditorData};
 use super::widgets::inputs::{InputCache, Menus};
 use super::widgets::shell::{ConnectionKind, SectionTab, ShellProps, confirm_paper, editor_shell};
+use crate::features::forwarding::rule_form::ForwardRuleForm;
 use crate::features::shared_sessions::{self, logic::shared_host_caption};
 use crate::hosts::managed::ManagedHost;
 use form::Form;
@@ -221,8 +222,9 @@ pub struct HostEditor {
     pub(super) menus: Menus,
     pub(super) pending: ssh_access::SshPending,
     pub(super) new_file_name: String,
-    /// "Add rule" was pressed on a port forward that is not one yet: its fields say so.
-    pub(super) forward_errors: bool,
+    /// The form the pending port forward is written in, the one every forward is written in,
+    /// once the Forwarding section showed it; and what it tells the editor.
+    pub(super) forward_form: Option<(Entity<ForwardRuleForm>, Subscription)>,
     /// Stable ids of the Advanced option rows, for their inputs.
     pub(super) extra_ids: Vec<u64>,
     pub(super) next_row_id: u64,
@@ -388,7 +390,7 @@ impl HostEditor {
             menus: Menus::default(),
             pending: ssh_access::SshPending::default(),
             new_file_name: String::new(),
-            forward_errors: false,
+            forward_form: None,
             extra_ids: Vec::new(),
             next_row_id: 0,
             color_open: None,

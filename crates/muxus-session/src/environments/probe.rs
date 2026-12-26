@@ -267,20 +267,53 @@ fn local_command(program: &str, env: Option<&HashMap<String, String>>) -> tokio:
     command
 }
 
+/// Probes fed to an `sh` that a program of this computer starts: its own, or one inside
+/// something the program reaches into, as `wsl.exe` does (`shellProbeRunner`). `env` is the
+/// environment the program starts in; `None` keeps this process's.
+pub fn shell_probe_runner(
+    file: impl Into<String>,
+    args: Vec<String>,
+    env: Option<HashMap<String, String>>,
+) -> ProbeRunner {
+    let program = Arc::new((file.into(), args, env));
+    Arc::new(move |probes| {
+        let program = program.clone();
+        Box::pin(async move {
+            let (file, args, env) = program.as_ref();
+            Ok(run_shell(file, args, probes, env.as_ref()).await)
+        })
+    })
+}
+
 #[cfg(unix)]
 async fn run_local(probes: Vec<Probe>, env: Option<&HashMap<String, String>>) -> ProbeResults {
+    run_shell("sh", &["-s".to_string()], probes, env).await
+}
+
+async fn run_shell(
+    file: &str,
+    args: &[String],
+    probes: Vec<Probe>,
+    env: Option<&HashMap<String, String>>,
+) -> ProbeResults {
     use std::process::Stdio;
     use tokio::io::AsyncWriteExt;
     if probes.is_empty() {
         return ProbeResults::new();
     }
-    let child = local_command("sh", env)
-        .arg("-s")
+    let mut command = local_command(file, env);
+    command
+        .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .spawn();
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    let child = command.spawn();
     let Ok(mut child) = child else {
         return ProbeResults::new();
     };

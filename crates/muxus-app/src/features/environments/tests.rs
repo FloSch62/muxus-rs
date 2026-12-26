@@ -235,6 +235,15 @@ fn counts_what_runs_leaving_lab_nodes_to_their_lab() {
                 container("1", "web", "running", None),
                 container("2", "old", "exited", None),
                 container("3", "clab-x-n1", "running", Some("x")),
+                // Containerlab's own helper for that node: counted nowhere.
+                {
+                    let mut helper = container("4", "clab-x-n1-netns", "running", Some("x"));
+                    if let Some(labels) = helper.containerlab.as_mut() {
+                        labels.node = "n1-netns".into();
+                        labels.internal = Some(true);
+                    }
+                    helper
+                },
             ],
         }),
         HostEnvironment::Containerlab(ContainerlabEnvironment {
@@ -244,7 +253,7 @@ fn counts_what_runs_leaving_lab_nodes_to_their_lab() {
                 topology_file: None,
                 owner: None,
                 nodes: Vec::new(),
-                helpers: None,
+                helpers: Some(1),
             }],
         }),
         HostEnvironment::Kubernetes(KubernetesEnvironment {
@@ -759,19 +768,50 @@ fn jumps_through_the_host_to_an_address_only_it_reaches() {
 
 #[test]
 fn keeps_a_container_on_this_computer_as_a_local_terminal_profile() {
-    let profile = local_enter_profile(
-        "web",
-        &EnvironmentTarget::Container {
-            runtime: ContainerRuntime::Docker,
-            container: "web".into(),
-            shell: None,
-        },
-    );
+    let target = EnvironmentTarget::Container {
+        runtime: ContainerRuntime::Docker,
+        container: "web".into(),
+        shell: None,
+    };
+    let profile = local_enter_profile("web", &target, None);
     assert_eq!(profile.name, "web");
     assert_eq!(profile.shell, "docker");
     for arg in ["exec", "-it", "web"] {
         assert!(profile.args.iter().any(|candidate| candidate == arg));
     }
+
+    // From inside a WSL distribution, with the distribution's own tool.
+    let inside = local_enter_profile("web", &target, Some("Ubuntu"));
+    assert_eq!(inside.shell, "wsl.exe");
+    assert_eq!(
+        inside.args[..6],
+        ["-d", "Ubuntu", "--cd", "~", "--exec", "docker"]
+    );
+    assert_eq!(inside.args[6..], profile.args[..]);
+}
+
+#[test]
+fn a_wsl_distribution_is_a_place_of_its_own() {
+    let host = EnvironmentHost::wsl("Ubuntu");
+    assert_eq!(host.key, "wsl:ubuntu");
+    assert_eq!(host.label, "Ubuntu");
+    assert!(host.profile.is_none());
+    let target = EnvironmentTarget::Container {
+        runtime: ContainerRuntime::Docker,
+        container: "web".into(),
+        shell: None,
+    };
+    let entry = environment_entry(&host, target.clone());
+    assert!(entry.title.ends_with(" · Ubuntu"));
+    assert_eq!(
+        entry.profile,
+        SessionProfile::Local(LocalProfile {
+            shell: Some("wsl.exe".into()),
+            args: Some(vec!["-d".into(), "Ubuntu".into()]),
+            environment: Some(target),
+            ..LocalProfile::default()
+        })
+    );
 }
 
 #[test]
@@ -905,4 +945,45 @@ fn offers_the_refresh_intervals_of_settings() {
             "Every 5 minutes",
         ]
     );
+}
+
+#[test]
+fn reads_a_press_on_a_line_as_its_main_action_or_as_opening_it() {
+    use muxus_ui::gpui_kit::{
+        ClickEvent, KeyboardButton, KeyboardClickEvent, MouseClickEvent, MouseUpEvent,
+    };
+
+    use super::panel::{LinePress, line_press};
+
+    let key = |button| {
+        ClickEvent::Keyboard(KeyboardClickEvent {
+            button,
+            bounds: Default::default(),
+        })
+    };
+    let clicks = |click_count| {
+        ClickEvent::Mouse(MouseClickEvent {
+            down: Default::default(),
+            up: MouseUpEvent {
+                click_count,
+                ..Default::default()
+            },
+        })
+    };
+    // Enter is the main action of a line that has one, and opens or closes any other.
+    assert_eq!(
+        line_press(&key(KeyboardButton::Enter), true),
+        LinePress::Open
+    );
+    assert_eq!(
+        line_press(&key(KeyboardButton::Enter), false),
+        LinePress::Toggle
+    );
+    // Space and the arrows, which arrive as Space, never run the main action.
+    assert_eq!(
+        line_press(&key(KeyboardButton::Space), true),
+        LinePress::Toggle
+    );
+    assert_eq!(line_press(&clicks(1), true), LinePress::Toggle);
+    assert_eq!(line_press(&clicks(2), true), LinePress::Open);
 }

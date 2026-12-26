@@ -803,6 +803,8 @@ pub enum HostEnvironment {
     Libvirt(LibvirtEnvironment),
     /// A Rex server and the sessions it keeps running.
     Rex(crate::rex::RexEnvironment),
+    /// A host's tmux and the sessions its server keeps running.
+    Tmux(crate::tmux::TmuxEnvironment),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1012,8 +1014,7 @@ pub struct EnvironmentPortRequest {
     /// As seen from the SSH host: 127.0.0.1 for a published port, or a guest's address.
     pub host: String,
     pub port: u16,
-    /// Asks for the same number on this computer when nothing listens on it yet: a sign-in
-    /// that calls back to `localhost:<port>` finds its program there.
+    /// Listen on the same port number here when it is free, as `ssh -L 8080:…:8080` would.
     pub same_port: Option<bool>,
 }
 
@@ -1171,6 +1172,28 @@ mod tests {
         assert!(port(&"a".repeat(254), 80).is_err());
         assert!(port("host", 0).is_err());
         assert!(port("host", 65_536).is_err());
+        // The same number here is asked for by name, and left out otherwise.
+        let same: EnvironmentPortRequest =
+            parse_value(serde_json::json!({ "host": "127.0.0.1", "port": 8080, "samePort": true }))
+                .unwrap();
+        assert_eq!(same.same_port, Some(true));
+        assert_eq!(
+            serde_json::to_string(&port("127.0.0.1", 8080).unwrap()).unwrap(),
+            r#"{"host":"127.0.0.1","port":8080}"#
+        );
+    }
+
+    #[test]
+    fn a_tmux_server_is_one_of_the_things_a_host_runs() {
+        let listed = serde_json::json!({
+            "kind": "tmux",
+            "version": "3.4",
+            "sessions": [],
+            "unsupported": "too old",
+        });
+        let environment: HostEnvironment = serde_json::from_value(listed.clone()).unwrap();
+        assert!(matches!(environment, HostEnvironment::Tmux(_)));
+        assert_eq!(serde_json::to_value(&environment).unwrap(), listed);
     }
 
     #[test]

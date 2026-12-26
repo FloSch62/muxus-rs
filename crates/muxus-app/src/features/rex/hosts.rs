@@ -794,6 +794,8 @@ pub fn rex_record_host(record: &RexHostRecord) -> EnvironmentHost {
         color: said(&record.color),
         discover: None,
         system_open_ssh: (record.system_open_ssh == Some(true)).then_some(true),
+        // A record keeps no icon: the row of a host the sidebar knows shows that host's.
+        icon: None,
     }
 }
 

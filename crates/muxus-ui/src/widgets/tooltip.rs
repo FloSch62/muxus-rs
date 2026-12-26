@@ -164,6 +164,17 @@ impl Tooltip {
         Self::build(title.into(), lines, anchor, placement, None)
     }
 
+    /// A card that speaks only while the label that writes to `cut` does not show all of
+    /// its text (a line that explains itself only when it is cut off).
+    pub fn card_when_cut(
+        title: impl Into<SharedString>,
+        lines: Vec<SharedString>,
+        cut: &crate::label::Truncation,
+        placement: Placement,
+    ) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+        Self::build(title.into(), lines, None, placement, Some(cut.clone()))
+    }
+
     /// A card that says where the thing is filed above its bold title, what it is
     /// beneath it, and then the rest a little apart (the hover card of a host).
     pub fn filed_card(

@@ -2203,6 +2203,8 @@ impl AppShell {
             return;
         };
         cx.spawn(async move |this, cx| {
+            // The same number here where that is free, so the address in the browser is the
+            // one the server printed.
             let request = muxus_core::environments::EnvironmentPortRequest {
                 host: target.to_owned(),
                 port,
