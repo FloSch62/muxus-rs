@@ -31,20 +31,25 @@ impl MemorySession {
 }
 
 type Listener = Arc<dyn Fn(String) + Send + Sync>;
+type CaughtUpListener = Arc<dyn Fn() + Send + Sync>;
 
 #[derive(Default)]
 struct Store {
     sessions: HashMap<String, MemorySession>,
     order: Vec<String>,
     listeners: HashMap<String, Vec<(u64, Listener)>>,
+    caught_up: Vec<(u64, CaughtUpListener)>,
 }
 
-/// Keeps every session in memory. `refuse_appends` simulates a full write queue.
+/// Keeps every session in memory. `refuse_appends` simulates a full write queue, `fall_behind`
+/// one that is half full and `stall` a writer that has stopped finishing writes.
 #[derive(Default, Clone)]
 pub struct MemoryHistory {
     store: Arc<Mutex<Store>>,
     next_id: Arc<AtomicU64>,
     refuse: Arc<AtomicBool>,
+    behind: Arc<AtomicBool>,
+    stalled: Arc<AtomicBool>,
 }
 
 impl MemoryHistory {
@@ -75,6 +80,34 @@ impl MemoryHistory {
     /// Make further appends report a full queue.
     pub fn refuse_appends(&self, refuse: bool) {
         self.refuse.store(refuse, Ordering::SeqCst);
+    }
+
+    /// Make the write queue look more than half full, or short again; a queue that got short
+    /// tells the terminals waiting for it.
+    pub fn fall_behind(&self, behind: bool) {
+        self.behind.store(behind, Ordering::SeqCst);
+        if behind {
+            return;
+        }
+        let listeners: Vec<CaughtUpListener> = self
+            .lock()
+            .caught_up
+            .iter()
+            .map(|(_, listener)| listener.clone())
+            .collect();
+        for listener in listeners {
+            listener();
+        }
+    }
+
+    /// Make the writer look as if it had stopped finishing writes.
+    pub fn stall(&self, stalled: bool) {
+        self.stalled.store(stalled, Ordering::SeqCst);
+    }
+
+    /// How many terminals wait to hear that the queue is short again.
+    pub fn waiting(&self) -> usize {
+        self.lock().caught_up.len()
     }
 
     /// Report a storage failure for a session to its listeners.
@@ -171,6 +204,28 @@ impl HistorySink for MemoryHistory {
                     store.listeners.remove(&session_id);
                 }
             }
+        })
+    }
+
+    fn behind(&self) -> bool {
+        self.behind.load(Ordering::SeqCst)
+    }
+
+    fn stalled_for(&self, _limit: std::time::Duration) -> bool {
+        self.stalled.load(Ordering::SeqCst)
+    }
+
+    fn on_caught_up(&self, listener: Box<dyn Fn() + Send + Sync>) -> FailureSubscription {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let token = NEXT.fetch_add(1, Ordering::SeqCst);
+        self.lock().caught_up.push((token, Arc::from(listener)));
+        let store = self.store.clone();
+        FailureSubscription::new(move || {
+            store
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .caught_up
+                .retain(|(id, _)| *id != token);
         })
     }
 }

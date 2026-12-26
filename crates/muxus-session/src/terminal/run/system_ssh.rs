@@ -123,6 +123,7 @@ impl Session {
                             }
                             facade.send_data(data);
                             facade.wait_for_room().await;
+                            recorder.history_caught_up().await;
                         }
                         TransportEvent::Exit { code, .. } => {
                             session.terminal_ended();

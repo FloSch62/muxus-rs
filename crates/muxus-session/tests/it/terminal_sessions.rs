@@ -238,6 +238,89 @@ async fn a_local_shell_runs_commands_and_reports_its_exit() {
     sandbox.stop().await;
 }
 
+/// `terminal-socket-flood`: session history under a flood. The shell is read no faster than
+/// history writes, so the whole flood is recorded and logging is not suspended.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_flooding_local_shell_is_recorded_in_full_instead_of_suspending_logging() {
+    const FLOOD_BYTES: u64 = 48 * 1024 * 1024;
+    let sandbox = start().await;
+    sandbox
+        .backend
+        .put_session_logging_policy(
+            "*",
+            body(json!({
+                "enabled": true,
+                "captureInput": false,
+                "maxPartBytes": 64 * 1024 * 1024,
+                "maxParts": 10,
+            })),
+        )
+        .await
+        .unwrap();
+    let handle = sandbox
+        .backend
+        .open_session(connect(json!({ "kind": "local", "shell": "/bin/sh" })));
+    let setup = events_until(&handle, is_ready).await;
+    let session_id = setup
+        .iter()
+        .find_map(|event| match message(event) {
+            Some(TerminalServerMessage::LoggingState { session_id, .. }) => session_id.clone(),
+            _ => None,
+        })
+        .expect("the session is recorded from its start");
+    handle.send_data(
+        format!("stty -echo; yes 0123456789abcdef0123456789abcdef | head -c {FLOOD_BYTES}; exit\r")
+            .into_bytes(),
+    );
+    let mut received = 0u64;
+    let mut warnings = Vec::new();
+    let flood = async {
+        loop {
+            match handle
+                .next_event()
+                .await
+                .expect("the session is still open")
+            {
+                SessionEvent::Data(data) => received += data.len() as u64,
+                SessionEvent::Message(TerminalServerMessage::LoggingState {
+                    warning: Some(warning),
+                    ..
+                }) => warnings.push(warning),
+                SessionEvent::Message(_) => {}
+                SessionEvent::Closed { .. } => return,
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(120), flood)
+        .await
+        .expect("the flood ends");
+    assert_eq!(warnings, Vec::<String>::new());
+    // Every line gains a carriage return on its way through the terminal.
+    assert!(received >= FLOOD_BYTES, "{received}");
+
+    let recorded = tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            let page = sandbox
+                .backend
+                .session_history(SessionHistoryQuery::default())
+                .await
+                .unwrap();
+            if let Some(summary) = page.sessions.into_iter().find(|s| s.id == session_id)
+                && summary.status != muxus_core::api::SessionLogStatus::Active
+            {
+                return summary;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the record finishes");
+    assert_eq!(recorded.status, SessionEndStatus::Completed.into());
+    assert!(recorded.raw_bytes >= FLOOD_BYTES, "{}", recorded.raw_bytes);
+    sandbox.stop().await;
+}
+
 #[tokio::test]
 async fn a_first_message_other_than_connect_dial_or_attach_ends_the_handle() {
     let sandbox = start().await;
@@ -481,6 +564,64 @@ async fn session_logging_records_the_session_into_history() {
     .unwrap();
     assert_eq!(found.title, "Core switch");
     assert_eq!(found.status, SessionEndStatus::Disconnected.into());
+    sandbox.stop().await;
+}
+
+/// A tab redialed after a drop sends the logging its session had: the new session goes on
+/// paused, recording input and writing the same file, whatever the stored policy says.
+#[tokio::test]
+async fn a_redial_goes_on_with_the_logging_of_the_dropped_session() {
+    let sandbox = start().await;
+    let console = Console::start().await;
+    let file = sandbox.dir.path().join("carried.log");
+    std::fs::write(&file, "earlier session").unwrap();
+    let handle = sandbox.backend.open_session(body(json!({
+        "op": "connect",
+        "profile": console.profile(),
+        "logging": {
+            "enabled": true,
+            "paused": true,
+            "captureInput": true,
+            "logFilePath": file.to_string_lossy(),
+        },
+        "cols": 80,
+        "rows": 24,
+    })));
+    let setup = events_until(&handle, is_ready).await;
+    let state = setup
+        .iter()
+        .find_map(|event| match message(event) {
+            Some(TerminalServerMessage::LoggingState {
+                enabled,
+                paused,
+                capture_input,
+                file_path,
+                ..
+            }) => Some((*enabled, *paused, *capture_input, file_path.clone())),
+            _ => None,
+        })
+        .expect("the logging state");
+    assert_eq!(
+        state,
+        (true, true, true, Some(file.to_string_lossy().into_owned()))
+    );
+    handle.close();
+    let text = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let text = std::fs::read_to_string(&file).unwrap();
+            if text.contains("Logging to file ended") {
+                return text;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        text.starts_with("earlier session\nLogging to file started: "),
+        "{text}"
+    );
+    assert!(text.contains("Session logging paused.\n"), "{text}");
     sandbox.stop().await;
 }
 

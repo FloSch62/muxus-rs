@@ -3,6 +3,7 @@
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use muxus_core::api::{
     SessionEndStatus, SessionLineTimestamp, SessionLogDirection, SessionLogFileSettings,
@@ -51,6 +52,7 @@ fn recorder(
         identity: session_profile_identity(profile),
         title: title.map(str::to_string),
         clock,
+        carried: None,
     })
 }
 
@@ -671,4 +673,107 @@ async fn flushes_coalesced_output_after_a_quarter_second_inside_a_runtime() {
     // One coalesced batch, written without any further call.
     assert_eq!(output_events(), 1);
     recorder.end(SessionEndStatus::Completed);
+}
+
+/// A flood is recorded in full: the terminal waits while the history writer is behind, and
+/// reads on when the writer says it has caught up.
+#[tokio::test]
+async fn holds_the_terminal_while_history_is_behind_and_lets_it_go_when_the_writer_caught_up() {
+    let history = MemoryHistory::new();
+    let recorder = recorder(
+        &history,
+        policy(true, false),
+        &ssh("flood"),
+        None,
+        Arc::new(SystemClock),
+    );
+    // History keeps up: nothing to wait for.
+    assert!(!recorder.history_behind());
+    recorder.history_caught_up().await;
+
+    history.fall_behind(true);
+    assert!(recorder.history_behind());
+    let waiting = tokio::spawn({
+        let recorder = recorder.clone();
+        async move { recorder.history_caught_up().await }
+    });
+    while history.waiting() == 0 {
+        tokio::task::yield_now().await;
+    }
+    assert!(!waiting.is_finished());
+    history.fall_behind(false);
+    tokio::time::timeout(Duration::from_secs(5), waiting)
+        .await
+        .expect("the terminal reads on")
+        .unwrap();
+    assert_eq!(history.waiting(), 0);
+    assert!(recorder.state().enabled);
+
+    // Paused or stopped logging writes nothing, and holds nothing up.
+    history.fall_behind(true);
+    recorder.set_state(&SessionLoggingPatch {
+        paused: Some(true),
+        ..SessionLoggingPatch::default()
+    });
+    assert!(!recorder.history_behind());
+    recorder.set_state(&disable());
+    assert!(!recorder.history_behind());
+    recorder.history_caught_up().await;
+}
+
+/// A writer that has stopped finishing writes must not hold the terminal for good: logging is
+/// suspended and the terminal goes on.
+#[tokio::test]
+async fn suspends_logging_instead_of_holding_the_terminal_when_the_writer_stopped_responding() {
+    let history = MemoryHistory::new();
+    let recorder = recorder(
+        &history,
+        policy(true, false),
+        &ssh("stalled"),
+        None,
+        Arc::new(SystemClock),
+    );
+    history.fall_behind(true);
+    let waiting = tokio::spawn({
+        let recorder = recorder.clone();
+        async move { recorder.history_caught_up().await }
+    });
+    while history.waiting() == 0 {
+        tokio::task::yield_now().await;
+    }
+    history.stall(true);
+    tokio::time::timeout(Duration::from_secs(5), waiting)
+        .await
+        .expect("the terminal is given back")
+        .unwrap();
+    let state = recorder.state();
+    assert!(!state.enabled);
+    assert_eq!(
+        state.warning.as_deref(),
+        Some("Session logging suspended: the history writer stopped responding.")
+    );
+    assert_eq!(history.sessions()[0].status, SessionLogStatus::Failed);
+}
+
+/// Batches are bounded over all their pieces, so the writer's queue sees a flood as it comes.
+#[test]
+fn hands_a_flood_to_history_in_bounded_batches() {
+    let history = MemoryHistory::new();
+    let recorder = recorder(
+        &history,
+        policy(true, false),
+        &ssh("batches"),
+        None,
+        Arc::new(SystemClock),
+    );
+    let chunk = [b'x'; 16 * 1024];
+    for _ in 0..15 {
+        recorder.output(&chunk);
+    }
+    // 240 KiB of output is still held for the quarter second; only the start marker is out.
+    assert_eq!(history.sessions()[0].events.len(), 1);
+    recorder.output(&chunk);
+    let events = history.sessions()[0].events.clone();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[1].raw.len(), 256 * 1024);
 }

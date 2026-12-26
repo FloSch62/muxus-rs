@@ -339,6 +339,7 @@ async fn connect(
         identity: session_profile_identity(&profile),
         title: Some("core-sw1".into()),
         clock: Arc::new(SystemClock),
+        carried: None,
     });
     let messages: Arc<Mutex<Vec<TerminalServerMessage>>> = Arc::default();
     let sink = messages.clone();

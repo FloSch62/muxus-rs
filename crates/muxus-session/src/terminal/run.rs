@@ -11,9 +11,9 @@ use muxus_core::api::{
     TerminalBackspaceKey, TerminalEnterKey,
 };
 use muxus_core::protocol::{
-    ConnectionHealth, DEFAULT_BREAK_DURATION_MS, ExitReason, LocalProfile, PasteProgressState,
-    SerialProfile, SshProfile, TelnetProfile, TerminalClientMessage, TerminalProfile,
-    TerminalServerMessage,
+    CarriedLogging, ConnectionHealth, DEFAULT_BREAK_DURATION_MS, ExitReason, LocalProfile,
+    PasteProgressState, SerialProfile, SshProfile, TelnetProfile, TerminalClientMessage,
+    TerminalProfile, TerminalServerMessage,
 };
 use muxus_core::stream::{TerminalSize, TransportChannels, TransportEvent};
 use muxus_ssh::connection::health::TransportHealth;
@@ -392,11 +392,12 @@ impl Session {
                 fresh_transport,
                 title,
                 cwd,
+                logging,
                 cols,
                 rows,
                 ..
             } => {
-                self.connect(profile, fresh_transport, title, cwd, cols, rows)
+                self.connect(profile, fresh_transport, title, cwd, logging, cols, rows)
                     .await
             }
             other => Err(format!(
@@ -498,6 +499,7 @@ impl Session {
         &self,
         profile: &TerminalProfile,
         title: Option<String>,
+        carried: Option<CarriedLogging>,
     ) -> Result<SessionRecorder, String> {
         let identity = session_profile_identity(profile);
         let key = identity.profile_key.clone();
@@ -519,6 +521,7 @@ impl Session {
             identity,
             title,
             clock: Arc::new(SystemClock),
+            carried,
         }))
     }
 
@@ -528,6 +531,7 @@ impl Session {
         fresh_transport: Option<String>,
         title: Option<String>,
         cwd: Option<String>,
+        logging: Option<CarriedLogging>,
         cols: u32,
         rows: u32,
     ) -> Result<(), String> {
@@ -588,7 +592,7 @@ impl Session {
             self.enter_key_reader(),
         );
         self.facade.on_close(move || drop(registration));
-        let recorder = self.start_recorder(&profile, title).await?;
+        let recorder = self.start_recorder(&profile, title, logging).await?;
         lock(&self.io).recorder = Some(recorder.clone());
         {
             let facade = self.facade.clone();
@@ -818,6 +822,7 @@ impl Session {
                             recorder.output(&data);
                             facade.send_data(data);
                             facade.wait_for_room().await;
+                            recorder.history_caught_up().await;
                         }
                         TransportEvent::Exit { code, .. } => {
                             *lock(&finisher.exit_code) = code;
@@ -1011,6 +1016,7 @@ impl Session {
                             }
                             facade.send_data(data);
                             facade.wait_for_room().await;
+                            recorder.history_caught_up().await;
                         }
                         TransportEvent::Exit { .. } => {
                             finisher.finish(ExitReason::Completed, None);
@@ -1246,6 +1252,7 @@ impl Session {
                             }
                             facade.send_data(data);
                             facade.wait_for_room().await;
+                            recorder.history_caught_up().await;
                         }
                         TransportEvent::Exit { code, signal } => {
                             if code.is_some() || signal.is_some() {
