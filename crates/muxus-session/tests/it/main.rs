@@ -21,6 +21,7 @@ mod login_sequence_session;
 mod logs_route;
 mod password_managers;
 mod paste_pacer;
+mod rex_hosts;
 mod routes;
 mod scripts;
 mod session_log_file;
