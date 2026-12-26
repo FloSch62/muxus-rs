@@ -1233,6 +1233,17 @@ mod tests {
         );
         assert_eq!(cells[3].style.fg, CellColor::Default);
         assert!(cells[3].text.is_empty());
+        // The 256-color spellings are the same two colors, and no color stands in for them.
+        term.write(b"\r\n\x1b[38;5;7;48:5:0mA\x1b[38;2;1;2;7;48;2;1;2;0mB");
+        let cells = term.styled_line(term.scrollback_len() + 1).unwrap();
+        assert_eq!(
+            (cells[0].style.fg, cells[0].style.bg),
+            (CellColor::Palette(7), CellColor::Palette(0))
+        );
+        assert_eq!(
+            (cells[1].style.fg, cells[1].style.bg),
+            (CellColor::Rgb(1, 2, 7), CellColor::Rgb(1, 2, 0))
+        );
     }
 
     #[test]

@@ -22,7 +22,6 @@ use rio_vt::event::{EventListener, RioEvent, WindowId};
 use rio_vt::performer::handler::Processor;
 
 use crate::buffer::CellText;
-use crate::filter::{ANSI_BLACK_BG_SENTINEL, ANSI_WHITE_FG_SENTINEL};
 use crate::style::{CellColor, CellStyle, StyledCell, UnderlineStyle};
 
 pub(crate) use images::ImageData;
@@ -900,9 +899,8 @@ fn cell_text(marks: &Marks, col: usize, square: Square) -> CellText {
 fn cell_style(style: &Style) -> CellStyle {
     let flags = style.flags;
     CellStyle {
-        fg: fg_color(style.fg),
-        bg: bg_color(style.bg),
-        // Only SGR 58 sets it, so ANSI white is palette 7, never the stand-in for it.
+        fg: plain_color(style.fg),
+        bg: plain_color(style.bg),
         underline_color: style.underline_color.map(plain_color),
         underline: match flags.underline_kind() {
             None => UnderlineStyle::None,
@@ -925,24 +923,6 @@ fn cell_style(style: &Style) -> CellStyle {
 }
 
 /// The cell color a stored color stands for.
-fn fg_color(color: AnsiColor) -> CellColor {
-    match color {
-        AnsiColor::Spec(ColorRgb { r, g, b }) if (r, g, b) == ANSI_WHITE_FG_SENTINEL => {
-            CellColor::Palette(7)
-        }
-        other => plain_color(other),
-    }
-}
-
-fn bg_color(color: AnsiColor) -> CellColor {
-    match color {
-        AnsiColor::Spec(ColorRgb { r, g, b }) if (r, g, b) == ANSI_BLACK_BG_SENTINEL => {
-            CellColor::Palette(0)
-        }
-        other => plain_color(other),
-    }
-}
-
 fn plain_color(color: AnsiColor) -> CellColor {
     match color {
         AnsiColor::Named(named) => match named as usize {

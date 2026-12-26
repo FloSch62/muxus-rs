@@ -666,8 +666,74 @@ fn parse_first_param(body: &[u8]) -> Option<u32> {
     std::str::from_utf8(first).ok()?.parse().ok()
 }
 
+/// Whether `rewrite_sgr` would change an SGR body: nearly every SGR passes through unchanged.
+/// rio-vt keeps ANSI white and black apart from the default colors itself; what it reads
+/// differently from xterm.js is SGR 21.
+#[cfg(feature = "engine-rio")]
+fn sgr_needs_rewrite(body: &[u8]) -> bool {
+    if !body.windows(2).any(|pair| pair == b"21") {
+        return false;
+    }
+    let mut groups = body.split(|b| *b == b';');
+    while let Some(group) = groups.next() {
+        match group {
+            b"21" => return true,
+            b"38" | b"48" | b"58" => {
+                // `5;n` and `2;r;g;b` are arguments, not codes.
+                let arguments = match groups.clone().next() {
+                    Some(b"5") => 2,
+                    Some(b"2") => 4,
+                    _ => 0,
+                };
+                for _ in 0..arguments {
+                    groups.next();
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Rewrite SGR 21 to `4:2`: a double underline in xterm.js, "not bold" to the engine.
+/// Everything else is kept byte for byte.
+#[cfg(feature = "engine-rio")]
+fn rewrite_sgr(body: &[u8]) -> Vec<u8> {
+    let mut sequence = b"\x1b[".to_vec();
+    let mut groups = body.split(|b| *b == b';');
+    let mut first = true;
+    let mut put = |sequence: &mut Vec<u8>, group: &[u8]| {
+        if !std::mem::take(&mut first) {
+            sequence.push(b';');
+        }
+        sequence.extend_from_slice(group);
+    };
+    while let Some(group) = groups.next() {
+        match group {
+            b"21" => put(&mut sequence, b"4:2"),
+            b"38" | b"48" | b"58" => {
+                put(&mut sequence, group);
+                let arguments = match groups.clone().next() {
+                    Some(b"5") => 2,
+                    Some(b"2") => 4,
+                    _ => 0,
+                };
+                for _ in 0..arguments {
+                    if let Some(argument) = groups.next() {
+                        put(&mut sequence, argument);
+                    }
+                }
+            }
+            _ => put(&mut sequence, group),
+        }
+    }
+    sequence.push(b'm');
+    sequence
+}
+
 /// Whether `rewrite_sgr` would change an SGR body: the same walk over its parameters, without
 /// allocating, since nearly every SGR passes through unchanged.
+#[cfg(not(feature = "engine-rio"))]
 fn sgr_needs_rewrite(body: &[u8]) -> bool {
     let mut groups = body.split(|b| *b == b';');
     while let Some(group) = groups.next() {
@@ -688,8 +754,6 @@ fn sgr_needs_rewrite(body: &[u8]) -> bool {
         }
         match group {
             b"37" | b"40" => return true,
-            #[cfg(feature = "engine-rio")]
-            b"21" => return true,
             b"38" | b"48" | b"58" => {
                 let mut ahead = groups.clone();
                 let (mode, value) = (ahead.next(), ahead.next());
@@ -717,6 +781,7 @@ fn sgr_needs_rewrite(body: &[u8]) -> bool {
 
 /// Rewrite SGR 37, 40, 38;5;7 and 48;5;0 (in either the `;` or `:` form) to their truecolor
 /// stand-ins; everything else is kept byte for byte.
+#[cfg(not(feature = "engine-rio"))]
 fn rewrite_sgr(body: &[u8]) -> Vec<u8> {
     let text = String::from_utf8_lossy(body);
     let groups: Vec<&str> = text.split(';').collect();
@@ -758,13 +823,6 @@ fn rewrite_sgr(body: &[u8]) -> Vec<u8> {
             }
             "40" => {
                 out.push(black.clone());
-                changed = true;
-                index += 1;
-            }
-            // SGR 21 is a double underline in xterm.js; the engine reads it as "not bold".
-            #[cfg(feature = "engine-rio")]
-            "21" => {
-                out.push("4:2".to_string());
                 changed = true;
                 index += 1;
             }
@@ -813,6 +871,12 @@ fn rewrite_sgr(body: &[u8]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An SGR code the filter spells differently for the engine, and what it becomes.
+    #[cfg(feature = "engine-rio")]
+    const REWRITTEN: (&str, &str) = ("21", "4:2");
+    #[cfg(not(feature = "engine-rio"))]
+    const REWRITTEN: (&str, &str) = ("37", "38;2;1;2;7");
 
     fn run(chunks: &[&[u8]]) -> Vec<Segment> {
         let mut filter = StreamFilter::new();
@@ -920,6 +984,26 @@ mod tests {
         assert_eq!(run(&[hyperlink.as_bytes()]), [bytes(hyperlink)]);
     }
 
+    #[cfg(feature = "engine-rio")]
+    #[test]
+    fn spells_the_double_underline_for_the_engine_and_keeps_the_colors() {
+        assert_eq!(run(&[b"\x1b[21m"]), [bytes("\x1b[4:2m")]);
+        assert_eq!(
+            run(&[b"\x1b[1;21;38;5;21;48;2;21;21;21;58;5;21;21m"]),
+            [bytes("\x1b[1;4:2;38;5;21;48;2;21;21;21;58;5;21;4:2m")]
+        );
+        // ANSI white and black are the engine's own colors 7 and 0.
+        for kept in [
+            "\x1b[1;37;40m",
+            "\x1b[38;5;7m\x1b[48:5:0m",
+            "\x1b[38:5:21m",
+            "\x1b[>4;1m",
+        ] {
+            assert_eq!(run(&[kept.as_bytes()]), [bytes(kept)]);
+        }
+    }
+
+    #[cfg(not(feature = "engine-rio"))]
     #[test]
     fn rewrites_explicit_white_and_black() {
         assert_eq!(
@@ -1016,6 +1100,12 @@ mod tests {
             "2;38;2;255;95;95;4;24",
             "0;38;5;244;48;5;0",
             "x;37",
+            "21",
+            "1;21;4",
+            "38;5;21",
+            "38;2;21;21;21;21",
+            "21:1",
+            "121;210",
         ] {
             let unchanged = [b"\x1b[", body.as_bytes(), b"m"].concat();
             assert_eq!(
@@ -1025,8 +1115,8 @@ mod tests {
             );
         }
         // And on random parameter lists made of the codes that matter.
-        const TOKENS: [&str; 12] = [
-            "0", "1", "2", "5", "7", "37", "38", "40", "48", "58", "255", "",
+        const TOKENS: [&str; 14] = [
+            "0", "1", "2", "5", "7", "37", "38", "40", "48", "58", "255", "", "21", "4",
         ];
         let mut seed = 0x9e37_79b9_7f4a_7c15u64;
         let mut next = |bound: usize| {
@@ -1126,12 +1216,12 @@ mod tests {
             let (head, tail) = long.as_bytes().split_at(cut);
             assert_eq!(run(&[head, tail]), [bytes(&long)], "cut at {cut}");
         }
-        let sgr = "\x1b[1;37;4mx";
+        let sgr = format!("\x1b[1;{};4mx", REWRITTEN.0);
         for cut in 1..sgr.len() {
             let (head, tail) = sgr.as_bytes().split_at(cut);
             assert_eq!(
                 run(&[head, tail]),
-                [bytes("\x1b[1;38;2;1;2;7;4mx")],
+                [bytes(&format!("\x1b[1;{};4mx", REWRITTEN.1))],
                 "cut at {cut}"
             );
         }
@@ -1154,7 +1244,14 @@ mod tests {
 
     #[test]
     fn keeps_a_split_csi_until_it_completes() {
-        assert_eq!(run(&[b"\x1b[3", b"7mA"]), [bytes("\x1b[38;2;1;2;7mA")]);
+        let (head, tail) = REWRITTEN.0.split_at(1);
+        assert_eq!(
+            run(&[
+                format!("\x1b[{head}").as_bytes(),
+                format!("{tail}mA").as_bytes()
+            ]),
+            [bytes(&format!("\x1b[{}mA", REWRITTEN.1))]
+        );
     }
 
     #[cfg(feature = "engine-rio")]

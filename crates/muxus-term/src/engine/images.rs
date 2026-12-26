@@ -17,14 +17,12 @@ use rio_vt::ansi::graphics::{UpdateQueues, VirtualPlacement, resolve_source_rect
 use rio_vt::ansi::kitty_virtual::{
     IncompletePlacement, PlaceholderRun, compute_run_geometry, resolve_virtual_placement,
 };
-use rio_vt::config::colors::{AnsiColor, ColorRgb};
 use rio_vt::crosswords::pos::Line;
 use rio_vt::crosswords::{Crosswords, Mode};
 use rio_vt::event::EventListener;
 use rio_vt::time::Instant;
 
 use super::IMAGE_PLACEHOLDER;
-use crate::filter::ANSI_WHITE_FG_SENTINEL;
 
 /// The engine's keys for Sixel and iTerm2 images start here, above every kitty image id.
 const ATLAS_KEYS: u64 = 1 << 32;
@@ -539,11 +537,8 @@ fn placeholder_blocks<L: EventListener>(term: &Crosswords<L>) -> Vec<Block> {
                     continue;
                 }
                 let style = grid.style_of(square);
-                let cell = IncompletePlacement::from_cell(
-                    image_id(style.fg),
-                    style.underline_color,
-                    marks.get(col),
-                );
+                let cell =
+                    IncompletePlacement::from_cell(style.fg, style.underline_color, marks.get(col));
                 match runs.last_mut() {
                     Some((start, run))
                         if *start + run.width as usize == col && run.can_append(&cell) =>
@@ -585,15 +580,4 @@ fn placeholder_blocks<L: EventListener>(term: &Crosswords<L>) -> Vec<Block> {
     }
     done.append(&mut open);
     done
-}
-
-/// The color a placeholder's image id is read from. The stream filter writes ANSI white as a
-/// color of its own; here it is color 7 again.
-fn image_id(color: AnsiColor) -> AnsiColor {
-    match color {
-        AnsiColor::Spec(ColorRgb { r, g, b }) if (r, g, b) == ANSI_WHITE_FG_SENTINEL => {
-            AnsiColor::Indexed(7)
-        }
-        other => other,
-    }
 }
