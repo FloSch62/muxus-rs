@@ -67,18 +67,42 @@ muxus-rs can be compared with Electron pixel for pixel in one compositor.
 | Row clicks, tree window, navigation, selection, drag and drop rules | components/sidebar/{row-clicks,tree-window,tree-navigation,tree-selection,tree-dnd}.ts | done | |
 | Folder mutations, host details, folder icons, kind icons, folder prefs, live counts, row geometry | components/sidebar/* | done | |
 | `localeCompare` | ICU root collation | done | `muxus_core::collate::locale_compare`: ICU4X `icu_collator` with the root collation (what Chromium's ICU uses for English) at `Intl.Collator`'s defaults; only the root's data is linked (+0.32 MB stripped release, against +1.24 MB with every locale's tailoring). Golden test (67 strings sorted by the renderer) plus accents, `ß`, Greek, Cyrillic, kana and other digits, checked against Node's ICU 78 |
-| Pane layout | state/workspace-layout.ts | done | |
-| Tabs store | state/tabs.ts | done | |
-| Session actions (connect host/target, local terminal, launch guard, quick-connect test) | session-actions.ts | done | `state::session_actions` (connect host or target, the repeat-launch guard, `is_quick_connect_target`) and `features::launcher::sessions` (local shells, saved shell profiles); `session-launch-guard.test.ts` ported there. The tab, pane, window, logging and reconnect actions of the same file live with the tab menu and window code (`app.md`); the session itself is the backend's |
+| Pane layout and the stored window layout | state/workspace-layout.ts | done | `state::workspace_layout`: panes, splits, drop zones (`drop_zone_at` with pane sides, the centre, the window's edges and a new tab view's side), `serialize_workspace` / `restore_workspace`. `WorkspaceLayout` writes the JSON of v0.18.0 key for key (`version`, `root`, `groupFocus`, `activePaneId`, `tiling`, `tabViews`; pane tools, the hosts and monitor views, `autoTitle`); `workspace-layout.test.ts` ported (20). `features::workspaces::layout` carries it to the stored type through JSON: until `muxus_core::api::WorkspaceLayoutV1` has the 0.18 fields, `groupFocus`, `tiling`, `tabViews` and tabs of a kind it does not know are left out of what is saved |
+| Tabs store | state/tabs.ts, tab-state.ts, tab-groups.ts, tab-views.ts, tab-canvas.ts, tab-session-actions.ts | done | `state::{tab_state, tabs, tab_groups, tab_views, tab_canvas}`: `TabsState` with both modes of v0.18.0, independent strips (`groups: None`) and the one shared strip (`set_grouped(true)`) with its groups, their layouts and the stage, up to four tab views, tiling (`arrange_tabs`), pane tools, the hosts and monitor views, preview editors, `restore`, `launch_set`, `reconnect` and `adopt_tab`. Every structural action goes through one `apply`, as upstream's `set` wrapper. Sessions a server keeps (Rex, tmux) are read from the profile's JSON until `muxus_core` has those targets; the tests that need them are ported and ignored (7). The window still runs on independent strips, through a few compatibility methods (`open_empty()`, `split_active_pane`, `duplicate_tab`, `toggle_editor`) |
+| Stored layout of a window | state/tab-groups.ts (`workspaceRoot`, `workspaceGroupFocus`), tab-views.ts (`workspaceTabViews`) | done | `state::workspace_snapshot::window_layout` (the whole window or one split of it, with upstream's two refusals) and `persistable_tab` |
+| Pane actions | pane-actions.ts | partial | `state::pane_actions`: protocol and close words, the kept-tab predicates, names (`target_name`, `group_name`, `member_name`), `choose_pane`, `tools_of`, `open_pane_targets`, `split_session`, `split_session_to_tab_view`, `open_tool`. `paneSessionOptions` waits for the Rex host records |
+| Canvas drops | canvas-drop.ts | done | `state::canvas_drop`: what a dragged tab, session, host set or rail item aims at (`canvas_zone_at`, `aim_canvas_drop` with its label and move/copy effect), the new tab view held open while a tab hovers (`hold_new_view`, `settle_new_view`), `rail_tab_action`, `drop_on_canvas`. What upstream awaits (a tab from another window, a kept session resumed) comes back as a `DropOutcome` for the window to carry out |
+| Tab transfer, drag and focus | tab-transfer.ts, tab-drag.ts, tab-focus.ts | done | `state::tab_transfer` (`incoming_tab`, `adopt_transferred_tab` with every placement), `state::tab_drag` (`in_tile_zone`, the drag's source), `state::tab_focus::go_to_tab`. The `DataTransfer` token and the DOM focus are the window's |
+| Tab titles | tab-titles.ts | partial | `state::tab_titles`: the tool names, `tab_title`, its hint, the automatic title and the rename patch, as far as the model needs them |
+| Pane surfaces, sidebar state | state/pane-surface.ts, state/ui.ts | done | `state::pane_surface::PaneSurfaces`, `state::ui::SidebarState` (the sidebar's view, the environments scope and panel, forwarding); each action says whether the collapsed sidebar must open. The settings sections of `ui.ts` are the settings window's |
+| Session actions (connect host/target, local terminal, launch guard, quick-connect test, several hosts, splits, closing) | session-actions.ts | done | `state::session_actions` (connect host or target, the repeat-launch guard, `is_quick_connect_target`, `open_managed_hosts` with its question above ten hosts, `duplicate_tab`, `split_beside` / `split_tab_view` / `split_tab_pane` / `split_active_pane`, `close_active_target`, the questions before closing or reconnecting as `Question` values with their "Don’t ask again" preference) and `features::launcher::sessions` (local shells, saved shell profiles); `session-launch-guard.test.ts` ported there, `open-several-hosts.test.ts` in `state/tests`. The dialogs themselves, logging and the window actions of the same file live with the tab menu and window code (`app.md`); the session itself is the backend's |
+| Sign-in prompts of a dial | dial-prompts.ts, components/auth-prompt-text.ts | done | `ui/prompts.rs` (`asking_host_text`) and the shell's prompt replies; `dial-prompts.test.ts` ported as window tests. The prompt does not carry a jump host's destination yet, so "jump host for …" never shows |
+| Startup selection, window launches | startup.ts, window-management.ts | partial | the startup selection is mapped in `ui/mod.rs`; preloading is the browser's. A launch carries no `autoTitle` and no web profile yet (`AppWindowLaunch` is `muxus_core`'s) |
+| Tab tints | components/tab-style.ts | open | the look is `muxus_ui::theme::tab_style`; the strip uses it when it is rebuilt |
 | Keymap: chords, bindings, command catalog, hints | keymap/*.ts | done | `runKeyCommand` side effects live in the UI |
 | Sidebar width | sidebar-width.ts | done | |
 
 Ported test files: host-tree, host-tree-window, tree-dnd, tree-navigation,
 tree-selection, row-clicks, host-search, managed-hosts, host-organization,
-folder-mutations, tabs, workspace-layout, keymap, sidebar-width, saved-hosts,
-session-launch-guard. Skipped cases (they test modules outside this area):
-tabs.test.ts host SFTP actions (4) and confirm dialogs (8); keymap.test.ts
-command-menu, send-secret and focus-mode `run()` side effects.
+folder-mutations, keymap, sidebar-width, saved-hosts, session-launch-guard,
+and the window model of v0.18.0 in `state/tests/`, one module for each file:
+tab-views (49), tab-groups (33 of 35, 6 of them ignored), tab-group-splits
+(20, 1 ignored), tab-panes (34), tab-arrangement (24), tab-restoration (16),
+tabs (26 of 30), tab-transfer (5 of 6), open-several-hosts (5),
+web-open-in-browser (1 of 6), zz-layout-walk (1), workspace-layout (20),
+tab-drag (2), dial-prompts (3) and the asking host of auth-prompt-text.
+Ignored cases need the Rex and tmux targets in `muxus_core`. Skipped cases
+(they test modules outside this area or the browser): tabs.test.ts host SFTP
+actions (4); tab-groups.test.ts new tab session choices (2, Rex host
+records); tab-transfer.test.ts the `DataTransfer` token (1);
+web-open-in-browser.test.ts the web view (5); tab-focus.test.ts (9, DOM
+focus: with the views); tab-style.test.ts (with the strip);
+titlebar-overlay.test.ts (7, Electron's title bar overlay and MUI backdrops);
+keymap.test.ts command-menu, send-secret and focus-mode `run()` side effects.
+connection-recovery.test.ts is ported in `muxus-session` (`session.md`); of
+recovery-links.test.ts the three cases about a program that was cut off wait
+for the terminal view to use `ended_session_line`, the four link cases for
+its link provider.
 
 ## muxus-app: window chrome (binary)
 
