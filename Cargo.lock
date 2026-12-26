@@ -6777,8 +6777,11 @@ dependencies = [
 name = "muxus-ssh"
 version = "0.16.0"
 dependencies = [
+ "aes",
  "async-channel",
  "base64 0.23.1",
+ "cbc",
+ "des",
  "futures",
  "hex",
  "hmac 0.13.0",
