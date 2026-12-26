@@ -121,6 +121,7 @@ pub(crate) fn start(backend: &Backend, first: TerminalClientMessage) -> SessionH
                 code: Some(1),
                 message: Some(message),
                 reason: ExitReason::Failed,
+                unanswered: None,
             });
             session.facade.close();
         }
@@ -186,6 +187,7 @@ impl Finisher {
             code: *lock(&self.exit_code),
             message,
             reason,
+            unanswered: None,
         });
         self.facade.close();
     }
@@ -376,7 +378,7 @@ impl Session {
 
     async fn handle(self: &Arc<Self>, first: TerminalClientMessage) -> Result<(), String> {
         match first {
-            TerminalClientMessage::Dial { profile } => self.dial(profile).await,
+            TerminalClientMessage::Dial { profile, .. } => self.dial(profile).await,
             TerminalClientMessage::Connect {
                 profile,
                 fresh_transport,
@@ -384,6 +386,7 @@ impl Session {
                 cwd,
                 cols,
                 rows,
+                ..
             } => {
                 self.connect(profile, fresh_transport, title, cwd, cols, rows)
                     .await
@@ -450,6 +453,7 @@ impl Session {
                         reason.unwrap_or_else(|| "The SSH transport closed unexpectedly.".into()),
                     ),
                     reason: ExitReason::Disconnected,
+                    unanswered: None,
                 });
                 facade.close();
             })
@@ -478,6 +482,8 @@ impl Session {
             sftp_available: Some(conn.sftp_available),
             system_open_ssh: None,
             summary: None,
+            kept: None,
+            wsl: None,
         });
         Ok(())
     }
@@ -831,6 +837,8 @@ impl Session {
             sftp_available: None,
             system_open_ssh: None,
             summary: None,
+            kept: None,
+            wsl: None,
         });
         // Output flows once `ready` is out, as the socket's listeners fired only afterwards.
         tokio::spawn(pump);
@@ -1026,6 +1034,8 @@ impl Session {
             sftp_available: None,
             system_open_ssh: None,
             summary: None,
+            kept: None,
+            wsl: None,
         });
         tokio::spawn(pump);
     }
@@ -1292,6 +1302,8 @@ impl Session {
             sftp_available: Some(conn.sftp_available),
             system_open_ssh: None,
             summary: Some(summary),
+            kept: None,
+            wsl: None,
         });
         tokio::spawn(pump);
         Ok(())
