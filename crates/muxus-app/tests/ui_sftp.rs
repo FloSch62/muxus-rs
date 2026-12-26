@@ -504,8 +504,11 @@ fn says_why_a_download_stopped(cx: &mut TestAppContext) {
                 panel.download_into(targets, picked, window, cx);
             })
             .unwrap();
+        // Read requests overtake each other on their way, and the server stops answering at
+        // the first one past the cut. The reader asks for one chunk, then two, then four: the
+        // first three (96 KiB) are answered before it can ask for one past the cut.
         wait_until(cx, Duration::from_secs(20), "the stall", |_| {
-            served(&fx) >= CUT / 2
+            served(&fx) >= CUT / 4
         });
         // What the server sent is on its way to the window.
         settle(cx, Duration::from_millis(300));
