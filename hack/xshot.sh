@@ -95,5 +95,7 @@ for step in "${steps[@]}"; do
   esac
   sleep 0.2
 done
-python3 "$here/xwd2png.py" "$work/fb/Xvfb_screen0" "$out"
+# The picture says that its window has no desktop around it: hack/window_edge.py has no
+# window edge to look at then.
+python3 "$here/xwd2png.py" "$work/fb/Xvfb_screen0" "$out" "Window=fills the screen"
 echo "$out"
