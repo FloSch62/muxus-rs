@@ -12,9 +12,9 @@ use muxus_core::api::{
 use muxus_core::input_modes::{TerminalInputModes, apply_terminal_input_modes_patch};
 use muxus_core::js::Patch;
 use muxus_core::paste_pacing::{PastePromptWaitSetting, is_paste_prompt_wait};
+use muxus_core::preferences::LocalShellProfileConfig;
 use muxus_core::protocol::SavedHostSessionProfile;
 use muxus_core::validate::Validate;
-use muxus_store::prefs::state::LocalShellProfileConfig;
 use serde::{Deserialize, Serialize};
 use serde_with::skip_serializing_none;
 

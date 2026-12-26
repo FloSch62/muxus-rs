@@ -25,6 +25,7 @@ pub mod management;
 pub mod paste_pacing;
 pub mod paste_prompt;
 pub mod platform;
+pub mod preferences;
 pub mod protocol;
 pub mod session_log_file;
 pub mod session_transcript;

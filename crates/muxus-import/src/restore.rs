@@ -12,8 +12,8 @@ use muxus_core::api::{
     HostOrderRequest, HostUpsertRequest, OpenSshMetadataPatch, SavedHostProfile,
     SavedHostProfileInput, SshHostEntry,
 };
-use muxus_store::prefs::command_buttons::{CommandButton, CommandButtonGroup};
-use muxus_store::prefs::state::LocalShellProfileConfig;
+use muxus_core::preferences::LocalShellProfileConfig;
+use muxus_core::preferences::{CommandButton, CommandButtonGroup};
 use serde::{Deserialize, Serialize};
 
 use crate::command_bars::CommandBarMerge;

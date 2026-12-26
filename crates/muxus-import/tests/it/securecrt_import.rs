@@ -1,6 +1,7 @@
 //! Port of `tests/unit/client/securecrt-import.test.ts`.
 
 use muxus_core::api::HostBlockOptions;
+use muxus_core::preferences::LocalShellProfileConfig;
 use muxus_core::protocol::{
     SavedHostSessionProfile, SerialFlowControl, SerialParity, SerialProfile, StopBits,
     TelnetProfile,
@@ -11,7 +12,6 @@ use muxus_import::{
     SecureCrtSendString, SkippedImportedCommand, parse_securecrt_button, parse_securecrt_sessions,
     securecrt_connections, securecrt_send_string,
 };
-use muxus_store::prefs::state::LocalShellProfileConfig;
 
 const EXPORT: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 <VanDyke version="3.0">

@@ -4,7 +4,7 @@
 use std::collections::HashSet;
 
 use muxus_core::js;
-use muxus_store::prefs::command_buttons::{
+use muxus_core::preferences::{
     CommandButton, CommandButtonGroup, DEFAULT_COMMAND_GROUP_ID, MAX_COMMAND_BUTTON_GROUPS,
     MAX_COMMAND_BUTTONS, command_button_group_of,
 };

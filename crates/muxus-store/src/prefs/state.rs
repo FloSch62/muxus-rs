@@ -329,18 +329,7 @@ pub fn sanitize_wsl_host_placement(value: &Value) -> Option<Map<String, Value>> 
     Some(placement)
 }
 
-/// A reusable local terminal launch configuration. Arguments stay structured
-/// so paths and values containing spaces are never reparsed as a command line.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct LocalShellProfileConfig {
-    pub id: String,
-    pub name: String,
-    pub shell: String,
-    pub args: Vec<String>,
-    pub cwd: String,
-    pub startup_command: String,
-}
+pub use muxus_core::preferences::LocalShellProfileConfig;
 
 macro_rules! prefs_state {
     ($( $(#[$meta:meta])* $field:ident : $ty:ty = $key:literal => $default:expr; )*) => {

@@ -2,6 +2,10 @@
 //! file with button bars and local-shell sessions (`SessionImportDialog.tsx`).
 
 use muxus_core::api::OpenSshMetadataPatch;
+use muxus_core::preferences::{
+    CommandButton, CommandButtonGroup, LocalShellProfileConfig, MAX_COMMAND_BUTTON_GROUPS,
+    MAX_COMMAND_BUTTONS, default_command_group,
+};
 use muxus_import::review::{ImportVendor, command_bar_details, command_bar_notes};
 use muxus_import::{
     CommandBarMerge, ConflictStrategy, ExistingHosts, ImportReview, ImportedCommandBar,
@@ -9,11 +13,8 @@ use muxus_import::{
     imported_command_bar_group, imported_command_button_id, merge_imported_command_bars,
     merge_imported_local_shell_profiles,
 };
-use muxus_store::prefs::command_buttons::{
-    CommandButton, CommandButtonGroup, MAX_COMMAND_BUTTON_GROUPS, MAX_COMMAND_BUTTONS,
-    default_command_group, normalize_command_buttons,
-};
-use muxus_store::prefs::state::LocalShellProfileConfig;
+// The store reads what a merge wrote, as the app does on its next start.
+use muxus_store::prefs::command_buttons::normalize_command_buttons;
 
 fn bar(id: &str, name: &str, commands: &[&str], is_default: bool) -> ImportedCommandBar {
     ImportedCommandBar {

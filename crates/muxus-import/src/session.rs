@@ -5,11 +5,11 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use muxus_core::api::{HostBlockOptions, saved_host_hop};
+use muxus_core::preferences::LocalShellProfileConfig;
 use muxus_core::protocol::{
     RdpProfile, RequestTty, SavedHostSessionProfile, SerialFlowControl, SerialParity,
     SerialProfile, SshGateway, SshProfile, StopBits, TelnetProfile, VncProfile,
 };
-use muxus_store::prefs::state::LocalShellProfileConfig;
 use serde::{Deserialize, Serialize};
 use serde_with::skip_serializing_none;
 
