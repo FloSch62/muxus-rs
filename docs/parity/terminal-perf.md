@@ -565,3 +565,35 @@ only while the session is paused (every 50 ms), history only while it is behind,
 recorder's 250 ms timer runs once per batch, and anti-idle only where a host asks for it. One
 timer was left and is gone: the writer thread of a session log file woke every 250 ms whether
 or not anything was to be written.
+
+## The terminal's port of 0.16 to 0.18 (before and after)
+
+`hack/perf.sh` with the release binary of the base commit (97eeb59) and of the terminal
+branch with the port branch merged (the session's gathering of output included), run by
+turns on the shared machine while other builds ran, so single runs scatter:
+
+| | Before (5 runs) | After (3 runs) |
+|---|---|---|
+| `seq 1 2000000`, wall | 3.44 / 3.53 / 3.63 / 3.78 / 5.16 s | 3.23 / 3.27 / 4.33 s |
+| 50 MB `cat`, wall | 4.81 / 5.04 / 5.52 / 5.59 / 5.86 s | 2.76 / 5.45 / 6.03 s |
+| Frames during `seq` | 25.5 to 28.0 /s | 25.2 to 27.0 /s |
+| Frames during `cat` | 27.6 to 31.5 /s | 25.4 to 31.5 /s |
+| Worst frame gap during `cat` | 49 to 81 ms | 34 to 72 ms |
+| Idle, focused, cursor blinking | 2.0 frames/s, gaps of 496 ms | the same from the second second on |
+| CPU while idle (one core) | 1.4 to 2.9 % | 1.8 to 2.9 % |
+| RSS, one tab / ten tabs | 301 to 304 / 304 to 306 MiB | 304 to 305 / 306 to 308 MiB |
+| Opening 9 tabs, longest UI block | 29 to 39 ms (once 100) | 20 to 66 ms |
+
+Nothing moved beyond what the runs scatter by themselves. What the port changed on this path:
+
+- A cell is 8 px wide at 14 px JetBrains Mono, not 8.4 (see `terminal.md`, cell metrics), so
+  the same pane holds about 5% more columns and a frame that many more cells.
+- Output on the alternate screen no longer marks a tab's stored output as changed, so a
+  full-screen program that redraws starts no snapshot.
+- An idle terminal draws only the blink of its cursor (two frames a second, the painted rows
+  reused), and nothing while the cursor is hidden, scrolled out of view or the session has
+  ended. In the first half second of the idle window this branch draws three frames more than
+  the base (five against two), about half a second after the first prompt; the cause was not
+  looked for (the port branch is merged into the binary that was measured).
+- Typed keys showing sooner and floods costing less are the session's doing in 0.18 (what
+  arrives together is handed on together): see "The session's side of a flood".
