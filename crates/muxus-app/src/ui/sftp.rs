@@ -18,7 +18,6 @@ use muxus_app::features::sftp::terminal_drop::{
     TerminalDropTab, drop_intent, handle_terminal_drop, terminal_drop_overlay,
 };
 use muxus_app::features::sftp::window::{SftpWindowLaunch, open_sftp_window};
-use muxus_app::keymap::bindings::KeybindingOverrides;
 use muxus_app::keymap::hints::chord_label;
 use muxus_app::model::SessionProfile;
 use muxus_app::state::tab_state::EditorPosition;
@@ -223,7 +222,7 @@ impl AppShell {
             return;
         }
         // Editors: every tab with open files keeps its workspace.
-        let chord = chord_label("terminal.toggle-editor", &KeybindingOverrides::default());
+        let chord = chord_label("terminal.toggle-editor", &self.keybinding_overrides());
         let active_pane = self.tabs.active_pane_id.clone();
         let with_files: HashMap<String, TerminalTab> = self
             .tabs

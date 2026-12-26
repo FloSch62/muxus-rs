@@ -4,7 +4,6 @@
 //! (`keymap/commands.ts`), clipboard paste with its preview, and exports.
 
 use muxus_app::export::export_filename;
-use muxus_app::keymap::bindings::KeybindingOverrides;
 use muxus_app::keymap::hints::chord_label;
 use muxus_app::model::SessionProfile;
 use muxus_app::session::LinkInput;
@@ -341,7 +340,7 @@ impl AppShell {
         let compare_selection = selection.clone();
         let has_selection = !selection.is_empty();
         // The menu names the keys as they are bound now, like every other menu.
-        let overrides = KeybindingOverrides::default();
+        let overrides = self.keybinding_overrides();
         let chord = |id: &str| chord_label(id, &overrides);
         let special_keys = self.special_key_menu(tab_id, cx);
         let mut paper = menu::paper(&theme)
@@ -468,7 +467,7 @@ impl AppShell {
     /// The top bar's "Terminal actions" menu, for the active tab.
     pub fn terminal_actions_menu(&mut self, cx: &mut Context<Self>) -> Div {
         let theme = *cx.theme();
-        let overrides = KeybindingOverrides::default();
+        let overrides = self.keybinding_overrides();
         let chord = |id: &str| chord_label(id, &overrides);
         let active = self.tabs.active_id.clone().unwrap_or_default();
         let tab = self.tabs.tab(&active).cloned();
