@@ -105,6 +105,21 @@ fn asking_host_text(host: &str, destination: Option<&str>) -> String {
     }
 }
 
+/// What the host key dialog says above the key of a jump host: which host this is, and
+/// which host the connection is for (`HostKeyDialog.tsx`). `None` for the target itself.
+fn jump_host_text(challenge: &HostKeyChallenge) -> Option<String> {
+    let set = |text: &Option<String>| text.clone().filter(|text| !text.is_empty());
+    let (hop, destination) = (set(&challenge.hop), set(&challenge.destination));
+    if hop.is_none() && destination.is_none() {
+        return None;
+    }
+    Some(format!(
+        "This is the jump host “{}” on the way to {}.",
+        hop.as_deref().unwrap_or(&challenge.host),
+        destination.as_deref().unwrap_or("your target"),
+    ))
+}
+
 /// Checks before a new vault's master password is sent.
 fn vault_create_problem(answers: &[String]) -> Option<&'static str> {
     let first = answers.first().map(String::as_str).unwrap_or("");
@@ -253,8 +268,7 @@ impl PromptDialog {
                 }
             });
         if let Some(host) = info.host.clone().filter(|host| !host.is_empty()) {
-            // The prompt does not say yet which host a jump host's sign-in leads to.
-            dialog = dialog.subtitle(asking_host_text(&host, None));
+            dialog = dialog.subtitle(asking_host_text(&host, info.destination.as_deref()));
         }
         let mut stack = div().mt(px(4.)).flex().flex_col().gap(px(12.));
         if let Some(instructions) = info.instructions.clone().filter(|text| !text.is_empty()) {
@@ -375,11 +389,8 @@ impl PromptDialog {
                 .child(text)
         };
         let mut stack = div().mt(px(4.)).flex().flex_col().gap(px(12.));
-        if let Some(hop) = &challenge.hop {
-            stack = stack.child(Alert::new(
-                Status::Info,
-                format!("This is the jump host “{hop}” on the way to your target."),
-            ));
+        if let Some(text) = jump_host_text(challenge) {
+            stack = stack.child(Alert::new(Status::Info, text).compact());
         }
         let target = format!("{}:{}", challenge.host, challenge.port);
         stack = if mismatch {
@@ -674,6 +685,21 @@ impl AppShell {
         }
     }
 
+    /// `useDialPrompts`: a panel that closes takes the questions it started with it, shown
+    /// or still waiting. They are the ones queued under keys that begin with `prefix`; each
+    /// asker reads its dropped reply as a cancel.
+    pub fn close_prompts_under(&mut self, prefix: &str, cx: &mut Context<Self>) {
+        let keys: Vec<String> = self
+            .prompts
+            .iter()
+            .map(|(key, _)| key.clone())
+            .filter(|key| key.starts_with(prefix))
+            .collect();
+        for key in keys {
+            self.close_prompts_of(&key, cx);
+        }
+    }
+
     /// Show the oldest question when none is on screen.
     pub fn sync_prompt_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.prompt_dialog.is_some() || self.confirm.is_some() || self.paste_dialog.is_some() {
@@ -836,6 +862,38 @@ mod tests {
         assert_eq!(
             asking_host_text("bastion", Some("db-01")),
             "bastion, jump host for db-01"
+        );
+    }
+
+    fn challenge(hop: Option<&str>, destination: Option<&str>) -> HostKeyChallenge {
+        HostKeyChallenge {
+            host: "bastion.example.net".into(),
+            port: 22,
+            key_type: "ssh-ed25519".into(),
+            fingerprint: "SHA256:abc".into(),
+            state: TrustState::New,
+            previous: None,
+            hop: hop.map(Into::into),
+            destination: destination.map(Into::into),
+        }
+    }
+
+    /// The line above a jump host's key (`HostKeyDialog.tsx`): the hop by its name, or by
+    /// the host that is asked about, and where the connection is going when that is known.
+    #[test]
+    fn names_a_jump_host_and_where_the_connection_is_going() {
+        assert_eq!(jump_host_text(&challenge(None, None)), None);
+        assert_eq!(
+            jump_host_text(&challenge(Some("bastion"), None)).as_deref(),
+            Some("This is the jump host “bastion” on the way to your target.")
+        );
+        assert_eq!(
+            jump_host_text(&challenge(Some("bastion"), Some("db-01"))).as_deref(),
+            Some("This is the jump host “bastion” on the way to db-01.")
+        );
+        assert_eq!(
+            jump_host_text(&challenge(None, Some("db-01"))).as_deref(),
+            Some("This is the jump host “bastion.example.net” on the way to db-01.")
         );
     }
 
