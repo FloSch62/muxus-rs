@@ -330,6 +330,7 @@ pub enum EnvironmentKind {
     Kubernetes,
     Proxmox,
     Libvirt,
+    Rex,
 }
 
 impl EnvironmentKind {
@@ -349,6 +350,7 @@ impl EnvironmentKind {
             EnvironmentKind::Kubernetes => "Kubernetes",
             EnvironmentKind::Proxmox => "Proxmox VE",
             EnvironmentKind::Libvirt => "libvirt",
+            EnvironmentKind::Rex => "Rex",
         }
     }
 
@@ -361,6 +363,7 @@ impl EnvironmentKind {
             EnvironmentKind::Kubernetes => "KUBERNETES",
             EnvironmentKind::Proxmox => "PROXMOX VE",
             EnvironmentKind::Libvirt => "LIBVIRT",
+            EnvironmentKind::Rex => "REX",
         }
     }
 
@@ -372,6 +375,7 @@ impl EnvironmentKind {
             HostEnvironment::Kubernetes(_) => EnvironmentKind::Kubernetes,
             HostEnvironment::Proxmox(_) => EnvironmentKind::Proxmox,
             HostEnvironment::Libvirt(_) => EnvironmentKind::Libvirt,
+            HostEnvironment::Rex(_) => EnvironmentKind::Rex,
         }
     }
 }
@@ -466,6 +470,41 @@ pub fn environment_badges(environments: &[HostEnvironment]) -> Vec<EnvironmentCo
                     kind: EnvironmentKind::Libvirt,
                     count: running,
                     label: format!("libvirt: {}", plural(running, "running VM", "running VMs")),
+                });
+            }
+            // A server without sessions, or one that is not running, is nothing to point at.
+            HostEnvironment::Rex(rex) => {
+                let terminals: Vec<_> = rex
+                    .sessions
+                    .iter()
+                    .flat_map(|session| &session.windows)
+                    .flat_map(|window| &window.terminals)
+                    .collect();
+                if terminals.is_empty() {
+                    continue;
+                }
+                let waiting = terminals
+                    .iter()
+                    .filter(|terminal| {
+                        terminal
+                            .status
+                            .as_ref()
+                            .is_some_and(|status| status.state == "blocked")
+                    })
+                    .count();
+                badges.push(EnvironmentCount {
+                    kind: EnvironmentKind::Rex,
+                    count: terminals.len(),
+                    label: format!(
+                        "Rex: {} in {}{}",
+                        plural(terminals.len(), "terminal", "terminals"),
+                        plural(rex.sessions.len(), "session", "sessions"),
+                        if waiting > 0 {
+                            format!(", {waiting} waiting for you")
+                        } else {
+                            String::new()
+                        }
+                    ),
                 });
             }
         }

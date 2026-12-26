@@ -294,6 +294,77 @@ fn counts_what_runs_leaving_lab_nodes_to_their_lab() {
     );
 }
 
+/// `environmentBadges`, the `rex` case: its count and its words.
+#[test]
+fn counts_the_terminals_a_rex_server_keeps_and_those_waiting() {
+    use muxus_core::rex::{
+        RexEnvironment, RexProgramStatus, RexSession, RexTerminalInfo, RexWindow,
+    };
+    let terminal = |id: &str, state: Option<&str>| RexTerminalInfo {
+        id: id.into(),
+        label: "shell".into(),
+        status: state.map(|state| RexProgramStatus {
+            state: state.into(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let session = |id: &str, terminals: Vec<RexTerminalInfo>| RexSession {
+        id: id.into(),
+        label: id.into(),
+        windows: vec![RexWindow {
+            id: format!("window:{id}"),
+            label: "Window".into(),
+            terminals,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let rex = |sessions: Vec<RexSession>| {
+        HostEnvironment::Rex(RexEnvironment {
+            version: Some("1.0.2".into()),
+            running: true,
+            sessions,
+        })
+    };
+    let one = rex(vec![session("work", vec![terminal("block:a", None)])]);
+    assert_eq!(EnvironmentKind::of(&one), EnvironmentKind::Rex);
+    assert_eq!(EnvironmentKind::Rex.label(), "Rex");
+    assert_eq!(EnvironmentKind::Rex.tag(), "REX");
+    assert_eq!(
+        environment_badges(&[one]),
+        [EnvironmentCount {
+            kind: EnvironmentKind::Rex,
+            count: 1,
+            label: "Rex: 1 terminal in 1 session".into(),
+        }]
+    );
+    let waiting = rex(vec![
+        session(
+            "work",
+            vec![
+                terminal("block:a", Some("blocked")),
+                terminal("block:b", Some("working")),
+            ],
+        ),
+        session("deploys", vec![terminal("block:c", Some("blocked"))]),
+    ]);
+    assert_eq!(
+        environment_badges(&[waiting]),
+        [EnvironmentCount {
+            kind: EnvironmentKind::Rex,
+            count: 3,
+            label: "Rex: 3 terminals in 2 sessions, 2 waiting for you".into(),
+        }]
+    );
+    // A server without sessions, or one that is not running, is nothing to point at.
+    assert_eq!(environment_badges(&[rex(Vec::new())]), []);
+    assert_eq!(
+        environment_badges(&[HostEnvironment::Rex(RexEnvironment::default())]),
+        []
+    );
+}
+
 fn remote() -> EnvironmentHost {
     environment_host_for_managed(&ManagedHost::profile(saved_pve())).unwrap()
 }

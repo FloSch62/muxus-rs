@@ -32,6 +32,8 @@ fn source(kind: EnvironmentKind, dark: bool) -> &'static str {
         EnvironmentKind::Kubernetes => logo!("kubernetes"),
         EnvironmentKind::Proxmox => logo!("proxmox"),
         EnvironmentKind::Libvirt => logo!("libvirt"),
+        EnvironmentKind::Rex if dark => logo!("rex-dark"),
+        EnvironmentKind::Rex => logo!("rex"),
     }
 }
 
@@ -44,6 +46,8 @@ fn asset_path(kind: EnvironmentKind, dark: bool) -> &'static str {
         EnvironmentKind::Kubernetes => "icons/env-kubernetes.svg",
         EnvironmentKind::Proxmox => "icons/env-proxmox.svg",
         EnvironmentKind::Libvirt => "icons/env-libvirt.svg",
+        EnvironmentKind::Rex if dark => "icons/env-rex-dark.svg",
+        EnvironmentKind::Rex => "icons/env-rex.svg",
     }
 }
 

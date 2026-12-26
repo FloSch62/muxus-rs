@@ -233,6 +233,8 @@ pub fn environment_launch_items(entries: &[HostEnvironmentsEntry]) -> Vec<Enviro
                         });
                     }
                 }
+                // The Rex section offers a server's terminals.
+                HostEnvironment::Rex(_) => {}
             }
         }
     }

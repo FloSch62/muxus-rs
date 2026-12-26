@@ -202,6 +202,16 @@ pub(crate) fn ssh_rex_host(connection: &Arc<ManagedConnection>) -> RexHost {
     }
 }
 
+/// A host whose commands run over the user's own ssh (system OpenSSH): its `rex` answers,
+/// but a Rex socket needs a channel of Muxus's own.
+pub(crate) fn command_rex_host(key: &str, run: ProbeRunner) -> RexHost {
+    RexHost {
+        key: key.to_string(),
+        run: rex_runner(run),
+        dial: None,
+    }
+}
+
 /// A host for `source`, with whatever keeps its connection while it is used.
 struct Reached {
     host: RexHost,
@@ -227,14 +237,13 @@ fn reach(shared: &Arc<Shared>, source: &EnvironmentSource) -> ApiResult<Reached>
                 // Commands run over the user's ssh; a Rex socket needs a channel of Muxus's own.
                 let session = lease.connection().clone();
                 return Ok(Reached {
-                    host: RexHost {
-                        key: conn_id.clone(),
-                        run: rex_runner(script_probe_runner(move |script| {
+                    host: command_rex_host(
+                        conn_id,
+                        script_probe_runner(move |script| {
                             let session = session.clone();
                             async move { session.run_script(&script).await }
-                        })),
-                        dial: None,
-                    },
+                        }),
+                    ),
                     release: Some(Box::new(move || lease.release())),
                 });
             }

@@ -1392,6 +1392,8 @@ impl EnvironmentsPanel {
                 HostEnvironment::Libvirt(libvirt) => {
                     self.libvirt_section(entry, libvirt, theme, window, cx)
                 }
+                // The Rex section draws a server's sessions.
+                HostEnvironment::Rex(_) => Vec::new(),
             };
             card = card.children(section);
         }

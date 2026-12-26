@@ -38,6 +38,7 @@ cargo run -p muxus-webview --features webview --example topology_window -- lab.c
 | Remote runner over the live connection | probe-runner.ts `remoteProbeRunner` | done | `ConnectionCommand` exec channel, the path the status bar statistics use |
 | Local runner | probe-runner.ts `localProbeRunner` | done | runs in the backend's local terminal environment (login shell PATH; sandbox HOME in tests); Windows runs each probe on its own |
 | Discovery (podman-docker once, lab addresses, libvirt system + session, problems) | server/src/environments/discovery.ts | done | tests ported |
+| A Rex server among what a host runs (the status command in the batch, the sessions read over the server's socket, a problem under provider `rex`) | discovery.ts `discoverEnvironments(run, readRex)`, routes/environments.ts `ctx.rex.read(rex, status)` | done | `HostEnvironment::Rex`; `discover_environments_with` takes the reader, `discover_environments` reads no Rex; the route reads through `RexHosts` (`Runner::rex_host`); tests in `src/rex/tests.rs` and `tests/it/rex_hosts.rs` |
 | Lookups: namespaces, pods, lab topology, libvirt/Proxmox addresses, VNC display | discovery.ts | done | |
 | Lifecycle actions (container, compose, Proxmox, libvirt) | discovery.ts `actionArgv` | done | tests ported |
 | Routes, validation, shared in-flight reading | server/src/routes/environments.ts | done | `Backend` methods; route tests ported |
@@ -55,7 +56,8 @@ cargo run -p muxus-webview --features webview --example topology_window -- lab.c
 | Feature | TypeScript source | Status | Note |
 |---|---|---|---|
 | Hosts, entries, store, live transports, forgetting disconnected hosts; system OpenSSH tabs without a shared login are skipped | client/src/environments.ts (`tabRunsCommands`), state/environments.ts | done | `model.rs`; tests ported |
-| Badges (counts) | environments.ts `environmentBadges` | done | `EnvironmentCount` (a `…Badge` type name reads as a widget to `xtask style`) |
+| Badges (counts) | environments.ts `environmentBadges` | done | `EnvironmentCount` (a `…Badge` type name reads as a widget to `xtask style`); the `rex` case counts terminals, sessions and those waiting |
+| Rex in the panel and the launcher | EnvironmentSections.tsx, environment-launcher.ts (`rex` case), workload-groups.ts | partial | `EnvironmentKind::Rex` (label, tag, logo and dark logo) and the badge are there; the panel's section and the launcher's entries for a server's sessions are the Rex feature's (`features/rex`), and both matches draw nothing for it until then |
 | Discovery on window open, on connect, on the refresh interval; host override | components/environments/useEnvironmentDiscovery.ts | done | `hub.rs`, one per window; the shell feeds it tabs and prefs every frame (cheap when unchanged) and the catalog when loaded |
 | Panel dials a host without a terminal, prompts through the window, lets go on close | environments.ts `environmentSource`, EnvironmentsPanel.tsx | done | prompts reuse the window's auth/host key dialogs |
 | Session profiles (container, pod, logs, consoles, SSH through the host, VNC through the host, lab nodes) | client/src/environment-sessions.ts | done | `sessions.rs`; tests ported |

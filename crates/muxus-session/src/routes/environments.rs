@@ -20,6 +20,7 @@ use muxus_core::environments::{
     is_libvirt_domain,
 };
 use muxus_core::validate::Validate;
+use muxus_rex::RexHost;
 use muxus_ssh::connection::ConnectionLeaseOwner;
 use muxus_ssh::connection::manager::ConnectionLease;
 use muxus_ssh::system_openssh::SystemOpenSshLease;
@@ -27,8 +28,8 @@ use muxus_ssh::system_openssh::SystemOpenSshLease;
 use crate::adapters::ConnectionCommand;
 use crate::backend::{Backend, Shared};
 use crate::environments::discovery::{
-    containerlab_topology, discover_environments, kubernetes_namespaces, kubernetes_pods,
-    libvirt_addresses, libvirt_display, proxmox_addresses, run_environment_action,
+    RexReader, containerlab_topology, discover_environments_with, kubernetes_namespaces,
+    kubernetes_pods, libvirt_addresses, libvirt_display, proxmox_addresses, run_environment_action,
 };
 use crate::environments::probe::{ProbeRunner, remote_probe_runner, script_probe_runner};
 use crate::environments::{EnvironmentSource, kubus_available};
@@ -56,6 +57,22 @@ impl Runner {
             Some(RunnerLease::System(lease)) => {
                 lease.connection().runs_commands().await.unwrap_or(false)
             }
+        }
+    }
+
+    /// The host's Rex server, reached the way its commands are run: its socket is opened on
+    /// this computer, or through a channel of Muxus's own SSH connection, which a system
+    /// OpenSSH session does not have.
+    fn rex_host(&self, shared: &Shared, source: &EnvironmentSource) -> RexHost {
+        match (&self.lease, source) {
+            (Some(RunnerLease::Ssh(lease)), _) => {
+                shared.rex.watch(lease.connection());
+                crate::rex::ssh_rex_host(lease.connection())
+            }
+            (Some(RunnerLease::System(_)), EnvironmentSource::Ssh { conn_id }) => {
+                crate::rex::command_rex_host(conn_id, self.run.clone())
+            }
+            _ => crate::rex::local_rex_host(shared),
         }
     }
 
@@ -169,7 +186,20 @@ impl Backend {
                             message: "The host does not run commands.".into(),
                         });
                     }
-                    let result = discover_environments(&runner.run).await;
+                    // Rex is read with the rest: the batch has asked the host's `rex` where
+                    // its server listens, and the sessions come over that socket.
+                    let rex = runner.rex_host(&shared, &source);
+                    let hosts = shared.rex.hosts.clone();
+                    let read_rex: RexReader = Box::new(move |status| {
+                        Box::pin(async move {
+                            let status = crate::rex::command_result(status);
+                            hosts
+                                .read(&rex, Some(&status))
+                                .await
+                                .map_err(|error| error.message)
+                        })
+                    });
+                    let result = discover_environments_with(&runner.run, Some(read_rex)).await;
                     runner.release();
                     let found = result.map_err(ApiError::internal)?;
                     Ok(EnvironmentsResponse::Ok {

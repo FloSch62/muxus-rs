@@ -793,6 +793,8 @@ pub enum HostEnvironment {
     Kubernetes(KubernetesEnvironment),
     Proxmox(ProxmoxEnvironment),
     Libvirt(LibvirtEnvironment),
+    /// A Rex server and the sessions it keeps running.
+    Rex(crate::rex::RexEnvironment),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1102,5 +1104,39 @@ mod tests {
             panic!("ok response");
         };
         assert_eq!(environments.len(), 2);
+    }
+
+    #[test]
+    fn a_rex_server_is_one_of_the_things_a_host_runs() {
+        let listed = serde_json::json!({
+            "kind": "rex",
+            "version": "1.0.2",
+            "running": true,
+            "sessions": [{
+                "id": "session:a",
+                "label": "work",
+                "activeWindow": "window:a",
+                "windows": [{
+                    "id": "window:a",
+                    "label": "Window a",
+                    "terminals": [{ "id": "block:a", "label": "shell", "status": { "state": "working", "progress": 60 } }],
+                    "layout": { "terminal": "block:a" },
+                }],
+            }],
+        });
+        let environment: HostEnvironment = serde_json::from_value(listed.clone()).unwrap();
+        let HostEnvironment::Rex(rex) = &environment else {
+            panic!("{environment:?}");
+        };
+        assert_eq!(rex.sessions[0].windows[0].terminals[0].id, "block:a");
+        assert_eq!(serde_json::to_value(&environment).unwrap(), listed);
+        // Installed, and no server running: no version, and nothing kept.
+        let stopped = serde_json::json!({ "kind": "rex", "running": false, "sessions": [] });
+        let environment: HostEnvironment = serde_json::from_value(stopped.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&environment).unwrap(), stopped);
+        let problem: EnvironmentProblem =
+            serde_json::from_value(serde_json::json!({ "provider": "rex", "message": "no" }))
+                .unwrap();
+        assert_eq!(problem.provider, EnvironmentProvider::Rex);
     }
 }
