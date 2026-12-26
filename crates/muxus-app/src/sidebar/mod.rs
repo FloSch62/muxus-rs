@@ -8,6 +8,7 @@ pub mod folder_icons;
 pub mod folder_mutations;
 pub mod folder_prefs;
 pub mod host_details;
+pub mod host_drag;
 pub mod kind_icon;
 pub mod live_counts;
 pub mod row_clicks;
