@@ -361,6 +361,7 @@ fn excludes_sftp_only_and_settings_windows_from_launch_request_delivery() {
             profile: SessionProfile::Local(LocalProfile::default()),
             title: "Local".to_owned(),
             color: None,
+            auto_title: None,
         }
     )));
     assert!(!can_handle_command_line_launch(Some(
