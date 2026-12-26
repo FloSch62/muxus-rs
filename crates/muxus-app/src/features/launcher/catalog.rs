@@ -726,9 +726,10 @@ pub fn build_action_results(
         ),
         action_result(
             LauncherAction::SharedSessions,
-            "Follow shared sessions",
+            "Follow shared hosts…",
             "Keep a folder of hosts up to date from a link or a shared file",
             &[
+                "shared sessions",
                 "link",
                 "url",
                 "subscribe",
@@ -1296,5 +1297,24 @@ mod tests {
             sftp.disabled_reason.as_deref(),
             Some("Select a connected SSH session first")
         );
+    }
+
+    #[test]
+    fn finds_shared_hosts_by_their_old_name_too() {
+        let actions = build_action_results(false, false, BreakState::None, &HashMap::new());
+        let entry = actions
+            .iter()
+            .find(|result| result.item.id == "action:shared-sessions")
+            .expect("shared hosts listed");
+        assert_eq!(entry.item.label, "Follow shared hosts…");
+        for query in ["shared hosts", "shared sessions", "mxtsessions"] {
+            let found = select_quick_launcher_items(&actions, query, RESULT_LIMIT);
+            assert!(
+                found
+                    .iter()
+                    .any(|result| result.item.id == "action:shared-sessions"),
+                "{query}"
+            );
+        }
     }
 }

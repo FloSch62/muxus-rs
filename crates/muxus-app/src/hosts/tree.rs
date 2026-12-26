@@ -10,8 +10,11 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use crate::hosts::managed::{ManagedHost, ManagedHostGroup, known_host_groups, managed_host_key};
+use crate::hosts::managed::{
+    ManagedHost, ManagedHostGroup, known_host_groups, managed_host_key, sort_managed_hosts,
+};
 use crate::hosts::organization::GroupKind;
+use crate::hosts::sidebar_sessions::SessionNode;
 use crate::model::{SavedHostProfile, SshHostEntry};
 use crate::util::locale_compare;
 use muxus_core::folder_paths;
@@ -29,6 +32,20 @@ pub const MAX_INDENT_DEPTH: usize = 5;
 
 /// Stands in for "no parent" when keying the top level's manual order.
 pub const TREE_ROOT_KEY: &str = "root";
+
+/// The hosts that are in no folder, where they are listed as one run without a heading.
+pub const UNFILED_KEY: &str = "file:unfiled";
+
+/// The WSL distributions nobody has placed yet: found on this computer, and
+/// listed first, above the folders, until one is moved somewhere.
+pub const UNPLACED_KEY: &str = "file:unplaced";
+
+/// A distribution that was neither filed in a folder nor given a place among the hosts.
+/// A WSL distribution is not a kind of `ManagedHost` in this tree yet (the WSL hosts add
+/// it), so nothing is unplaced until then.
+fn is_unplaced(_host: &ManagedHost) -> bool {
+    false
+}
 
 /// Index of a folder in `HostTree::folders`.
 pub type FolderId = usize;
@@ -67,6 +84,9 @@ pub struct FileGroupNode {
     pub tooltip: Option<String>,
     pub children: Vec<HostNode>,
     pub descendant_host_count: usize,
+    /// Listed without a row of its own: its hosts follow what is above them
+    /// directly, at the top level. Only a folder somebody made is a heading.
+    pub headless: bool,
 }
 
 /// A folder's child: a nested folder or a host.
@@ -86,7 +106,7 @@ pub enum ContainerRef {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct HostTree {
-    /// Custom folders first, ssh_config file groups pinned last.
+    /// The distributions not placed yet, the custom folders, then the hosts that are in none.
     pub roots: Vec<ContainerRef>,
     pub folders: Vec<FolderNode>,
     pub file_groups: Vec<FileGroupNode>,
@@ -226,6 +246,20 @@ pub struct BuildOptions<'a> {
     pub known_folders: &'a [String],
     /// Manual sibling order for a parent, innermost-first by folder key.
     pub folder_order: Option<FolderOrderLookup<'a>>,
+    /// How the hosts that are in no folder are listed.
+    pub file_groups: FileGroups,
+}
+
+/// How the hosts that are in no folder are listed (`fileGroups`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FileGroups {
+    /// One group per ssh_config file, for whatever has to tell the files apart.
+    #[default]
+    Separate,
+    /// What the lists show: one run in the hosts' own order, with no heading,
+    /// whichever ssh_config file a host comes from, and before the folders the
+    /// WSL distributions nobody has placed yet.
+    Merged,
 }
 
 /// Manual sibling order stored under a parent key (`FolderPrefs::folder_order`).
@@ -316,26 +350,59 @@ pub fn build_host_tree(groups: &[ManagedHostGroup], options: &BuildOptions<'_>) 
         }
     }
 
-    tree.file_groups = groups
-        .iter()
-        .filter(|group| group.kind == GroupKind::File)
-        .map(|group| FileGroupNode {
-            key: group.key.clone(),
-            label: group.label.clone(),
-            tooltip: group.tooltip.clone(),
-            descendant_host_count: group.hosts.len(),
-            children: group
-                .hosts
-                .iter()
+    let headless = |key: &str, label: &str, hosts: Vec<ManagedHost>| -> Option<FileGroupNode> {
+        (!hosts.is_empty()).then(|| FileGroupNode {
+            key: key.into(),
+            label: label.into(),
+            tooltip: None,
+            headless: true,
+            descendant_host_count: hosts.len(),
+            children: sort_managed_hosts(&hosts)
+                .into_iter()
                 .map(|host| HostNode {
-                    key: managed_host_key(host),
-                    host: host.clone(),
-                    depth: 1,
-                    parent_key: group.key.clone(),
+                    key: managed_host_key(&host),
+                    host,
+                    depth: 0,
+                    parent_key: key.into(),
                 })
                 .collect(),
         })
-        .collect();
+    };
+    let mut unplaced_groups = 0;
+    if options.file_groups == FileGroups::Merged {
+        let (unplaced, unfiled): (Vec<ManagedHost>, Vec<ManagedHost>) = groups
+            .iter()
+            .filter(|group| group.kind == GroupKind::File)
+            .flat_map(|group| group.hosts.iter().cloned())
+            .partition(is_unplaced);
+        tree.file_groups
+            .extend(headless(UNPLACED_KEY, "WSL", unplaced));
+        unplaced_groups = tree.file_groups.len();
+        tree.file_groups
+            .extend(headless(UNFILED_KEY, "Hosts", unfiled));
+    } else {
+        tree.file_groups = groups
+            .iter()
+            .filter(|group| group.kind == GroupKind::File)
+            .map(|group| FileGroupNode {
+                key: group.key.clone(),
+                label: group.label.clone(),
+                tooltip: group.tooltip.clone(),
+                headless: false,
+                descendant_host_count: group.hosts.len(),
+                children: group
+                    .hosts
+                    .iter()
+                    .map(|host| HostNode {
+                        key: managed_host_key(host),
+                        host: host.clone(),
+                        depth: 1,
+                        parent_key: group.key.clone(),
+                    })
+                    .collect(),
+            })
+            .collect();
+    }
 
     let rank_in = |parent_key: &str| -> Option<HashMap<String, usize>> {
         let order = options.folder_order.and_then(|lookup| lookup(parent_key))?;
@@ -355,10 +422,10 @@ pub fn build_host_tree(groups: &[ManagedHostGroup], options: &BuildOptions<'_>) 
     }
     sort_folders(&tree, &mut root_folders, rank_in(TREE_ROOT_KEY).as_ref());
 
-    tree.roots = root_folders
-        .into_iter()
-        .map(ContainerRef::Folder)
-        .chain((0..tree.file_groups.len()).map(ContainerRef::File))
+    tree.roots = (0..unplaced_groups)
+        .map(ContainerRef::File)
+        .chain(root_folders.into_iter().map(ContainerRef::Folder))
+        .chain((unplaced_groups..tree.file_groups.len()).map(ContainerRef::File))
         .collect();
     let mut hosts = Vec::new();
     for &root in &tree.roots {
@@ -389,11 +456,44 @@ fn collect_container_hosts(tree: &HostTree, container: ContainerRef, out: &mut V
     }
 }
 
-/// Every host below a container, in render order (`collectHosts` in SessionSidebar).
-pub fn collect_hosts(tree: &HostTree, container: ContainerRef) -> Vec<ManagedHost> {
+/// Every host of a container, those of the folders inside it included, in render
+/// order (`folderHosts`).
+pub fn folder_hosts(tree: &HostTree, container: ContainerRef) -> Vec<ManagedHost> {
     let mut out = Vec::new();
     collect_container_hosts(tree, container, &mut out);
     out
+}
+
+/// `folder_hosts` by its older name.
+pub fn collect_hosts(tree: &HostTree, container: ContainerRef) -> Vec<ManagedHost> {
+    folder_hosts(tree, container)
+}
+
+/// A folder with everything inside it, as keys (`subtreeFolderKeys`).
+pub fn subtree_folder_keys(tree: &HostTree, folder: FolderId) -> Vec<String> {
+    let node = &tree.folders[folder];
+    let mut keys = vec![node.key.clone()];
+    for child in &node.children {
+        if let TreeChild::Folder(id) = child {
+            keys.extend(subtree_folder_keys(tree, *id));
+        }
+    }
+    keys
+}
+
+/// A folder with only the hosts `keep` takes, as a filtered list shows it
+/// (`narrowFolder`). The tree keeps its folders in one arena, so the narrowed folder is
+/// what a menu needs of it: its hosts in render order, whose number is its count. The
+/// folder in the tree stays whole.
+pub fn narrow_folder(
+    tree: &HostTree,
+    folder: FolderId,
+    keep: &dyn Fn(&ManagedHost) -> bool,
+) -> Vec<ManagedHost> {
+    folder_hosts(tree, ContainerRef::Folder(folder))
+        .into_iter()
+        .filter(|host| keep(host))
+        .collect()
 }
 
 type RankLookup<'a> = dyn Fn(&str) -> Option<HashMap<String, usize>> + 'a;
@@ -467,6 +567,8 @@ pub enum RowNode {
         tooltip: Option<String>,
         descendant_host_count: usize,
     },
+    /// A row beneath a host: something that runs there.
+    Session(Arc<SessionNode>),
 }
 
 impl RowNode {
@@ -478,18 +580,23 @@ impl RowNode {
         matches!(self, RowNode::Folder { .. })
     }
 
+    pub fn is_session(&self) -> bool {
+        matches!(self, RowNode::Session(_))
+    }
+
     /// The label a row shows: a host's display name, a folder's last segment.
     pub fn label(&self) -> &str {
         match self {
             RowNode::Host { host, .. } => host.display_name(),
             RowNode::Folder { label, .. } | RowNode::File { label, .. } => label,
+            RowNode::Session(node) => &node.label,
         }
     }
 
     /// The container this row stands for, when it is one.
     pub fn container(&self) -> Option<ContainerRef> {
         match self {
-            RowNode::Host { .. } => None,
+            RowNode::Host { .. } | RowNode::Session(_) => None,
             RowNode::Folder { id, .. } => Some(ContainerRef::Folder(*id)),
             RowNode::File { index, .. } => Some(ContainerRef::File(*index)),
         }
@@ -505,12 +612,21 @@ pub struct VisibleNode {
     pub level: usize,
     pub pos_in_set: usize,
     pub set_size: usize,
-    /// `None` for hosts: a leaf must not carry aria-expanded at all.
+    /// `None` for a row with nothing beneath it: a leaf must not carry aria-expanded at all.
     pub expanded: Option<bool>,
     /// Colour of the nearest coloured ancestor folder, for the indent rail.
     pub rail_color: Option<String>,
     /// Ancestor folder keys, outermost first; one indent guide per entry.
     pub ancestors: Arc<[String]>,
+    /// For a row beneath a host: that host.
+    pub host: Option<Arc<HostNode>>,
+}
+
+/// What a host lists beneath itself, and which of it is unfolded (`SessionRows`).
+pub struct SessionRows<'a> {
+    /// The rows beneath a host, by the key of its row; none for a host nothing runs on.
+    pub of: &'a dyn Fn(&str) -> Option<&'a [Arc<SessionNode>]>,
+    pub is_expanded: &'a dyn Fn(&str) -> bool,
 }
 
 /// The whole visible list, flattened once. Rendering, arrow-key navigation,
@@ -521,17 +637,29 @@ pub fn flatten_visible_tree(
     is_expanded: &dyn Fn(&str) -> bool,
     folder_color: &dyn Fn(&str) -> Option<String>,
 ) -> Vec<VisibleNode> {
+    flatten_visible_tree_with(tree, is_expanded, folder_color, None)
+}
+
+/// `flatten_visible_tree` with what each host lists beneath itself (`flattenVisibleTree`
+/// with its fourth argument).
+pub fn flatten_visible_tree_with(
+    tree: &HostTree,
+    is_expanded: &dyn Fn(&str) -> bool,
+    folder_color: &dyn Fn(&str) -> Option<String>,
+    sessions: Option<&SessionRows<'_>>,
+) -> Vec<VisibleNode> {
     enum Item<'t> {
         Container(ContainerRef),
         Host(&'t HostNode),
     }
-    struct Walk<'t, 'f> {
+    struct Walk<'t, 'f, 's> {
         tree: &'t HostTree,
         is_expanded: &'f dyn Fn(&str) -> bool,
         folder_color: &'f dyn Fn(&str) -> Option<String>,
+        sessions: Option<&'f SessionRows<'s>>,
         out: Vec<VisibleNode>,
     }
-    impl<'t> Walk<'t, '_> {
+    impl<'t> Walk<'t, '_, '_> {
         fn walk(
             &mut self,
             items: &[Item<'t>],
@@ -547,15 +675,46 @@ pub fn flatten_visible_tree(
                     Option<String>,
                     Vec<Item<'t>>,
                 ) = match item {
-                    Item::Host(host) => (
-                        host.key.clone(),
-                        RowNode::Host {
-                            host: host.host.clone(),
-                            parent_key: host.parent_key.clone(),
-                        },
-                        None,
-                        Vec::new(),
-                    ),
+                    Item::Host(host) => {
+                        let below = self
+                            .sessions
+                            .and_then(|sessions| (sessions.of)(&host.key))
+                            .filter(|rows| !rows.is_empty());
+                        let expanded = match (below, self.sessions) {
+                            (Some(_), Some(sessions)) => Some((sessions.is_expanded)(&host.key)),
+                            _ => None,
+                        };
+                        self.out.push(VisibleNode {
+                            node: RowNode::Host {
+                                host: host.host.clone(),
+                                parent_key: host.parent_key.clone(),
+                            },
+                            key: host.key.clone(),
+                            depth,
+                            level: depth + 1,
+                            pos_in_set: index + 1,
+                            set_size,
+                            expanded,
+                            rail_color: inherited.clone(),
+                            ancestors: ancestors.clone(),
+                            host: None,
+                        });
+                        if let (Some(rows), Some(sessions), Some(true)) =
+                            (below, self.sessions, expanded)
+                        {
+                            self.out.extend(flatten_session_rows(
+                                rows,
+                                sessions.is_expanded,
+                                SessionRowsAt {
+                                    depth: depth + 1,
+                                    rail_color: inherited.clone(),
+                                    ancestors: ancestors.clone(),
+                                    host: Some(Arc::new((*host).clone())),
+                                },
+                            ));
+                        }
+                        continue;
+                    }
                     Item::Container(ContainerRef::Folder(id)) => {
                         let folder = &self.tree.folders[*id];
                         (
@@ -582,6 +741,12 @@ pub fn flatten_visible_tree(
                     }
                     Item::Container(ContainerRef::File(group)) => {
                         let file = &self.tree.file_groups[*group];
+                        let hosts: Vec<Item<'t>> = file.children.iter().map(Item::Host).collect();
+                        // No row of its own: its hosts are listed where it stands, as rows of this level.
+                        if file.headless {
+                            self.walk(&hosts, depth, ancestors.clone(), inherited.clone());
+                            continue;
+                        }
                         (
                             file.key.clone(),
                             RowNode::File {
@@ -591,12 +756,12 @@ pub fn flatten_visible_tree(
                                 descendant_host_count: file.descendant_host_count,
                             },
                             None,
-                            file.children.iter().map(Item::Host).collect(),
+                            hosts,
                         )
                     }
                 };
                 let rail_color = own_color.or_else(|| inherited.clone());
-                let expanded = (!node.is_host()).then(|| (self.is_expanded)(&key));
+                let expanded = (self.is_expanded)(&key);
                 self.out.push(VisibleNode {
                     node,
                     key: key.clone(),
@@ -604,11 +769,12 @@ pub fn flatten_visible_tree(
                     level: depth + 1,
                     pos_in_set: index + 1,
                     set_size,
-                    expanded,
+                    expanded: Some(expanded),
                     rail_color: rail_color.clone(),
                     ancestors: ancestors.clone(),
+                    host: None,
                 });
-                if expanded == Some(true) && !children.is_empty() {
+                if expanded && !children.is_empty() {
                     let mut nested: Vec<String> = ancestors.to_vec();
                     nested.push(key);
                     self.walk(&children, depth + 1, nested.into(), rail_color);
@@ -621,6 +787,7 @@ pub fn flatten_visible_tree(
         tree,
         is_expanded,
         folder_color,
+        sessions,
         out: Vec::new(),
     };
     let roots: Vec<Item<'_>> = tree
@@ -630,6 +797,66 @@ pub fn flatten_visible_tree(
         .collect();
     walk.walk(&roots, 0, Arc::from(Vec::<String>::new()), None);
     walk.out
+}
+
+/// Where the rows beneath one host are laid out (`at` of `flattenSessionRows`).
+#[derive(Clone, Debug, Default)]
+pub struct SessionRowsAt {
+    pub depth: usize,
+    pub rail_color: Option<String>,
+    pub ancestors: Arc<[String]>,
+    pub host: Option<Arc<HostNode>>,
+}
+
+impl SessionRowsAt {
+    /// Rows of a host that is no part of the tree, such as this computer's.
+    pub fn depth(depth: usize) -> Self {
+        Self {
+            depth,
+            rail_color: None,
+            ancestors: Arc::from(Vec::<String>::new()),
+            host: None,
+        }
+    }
+}
+
+/// The rows beneath one host as they show: each of them, and the terminals of
+/// a session that is unfolded. The tree uses it for its hosts, and so do the
+/// rows above the tree that are no part of it, such as this computer's.
+pub fn flatten_session_rows(
+    nodes: &[Arc<SessionNode>],
+    is_expanded: &dyn Fn(&str) -> bool,
+    at: SessionRowsAt,
+) -> Vec<VisibleNode> {
+    fn walk(
+        list: &[Arc<SessionNode>],
+        depth: usize,
+        is_expanded: &dyn Fn(&str) -> bool,
+        at: &SessionRowsAt,
+        out: &mut Vec<VisibleNode>,
+    ) {
+        for (index, node) in list.iter().enumerate() {
+            let expanded = (!node.children.is_empty()).then(|| is_expanded(&node.key));
+            out.push(VisibleNode {
+                node: RowNode::Session(node.clone()),
+                key: node.key.clone(),
+                depth,
+                level: depth + 1,
+                pos_in_set: index + 1,
+                set_size: list.len(),
+                expanded,
+                rail_color: at.rail_color.clone(),
+                ancestors: at.ancestors.clone(),
+                host: at.host.clone(),
+            });
+            if expanded == Some(true) {
+                walk(&node.children, depth + 1, is_expanded, at, out);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(nodes, at.depth, is_expanded, &at, &mut out);
+    out
 }
 
 /// Sibling host keys of a container, in render order: what reordering acts on.
@@ -721,13 +948,6 @@ pub fn folder_siblings(tree: &HostTree, key: &str) -> Option<FolderSiblings> {
     })
 }
 
-/// The order key a folder's children are stored under.
-pub fn order_key_for_parent(parent: Option<&FolderNode>) -> String {
-    parent
-        .map(|parent| parent.key.clone())
-        .unwrap_or_else(|| TREE_ROOT_KEY.into())
-}
-
 /// Every folder path in use plus each of its ancestors, for pickers.
 ///
 /// Deeper paths are rebuilt from the casing their ancestors already settled on,
@@ -789,7 +1009,7 @@ mod tests {
             &group_managed_hosts(hosts, &[], &[ROOT.into()], Some(ROOT), ""),
             &BuildOptions {
                 known_folders: &known,
-                folder_order: None,
+                ..Default::default()
             },
         )
     }
@@ -803,8 +1023,8 @@ mod tests {
         build_host_tree(
             &group_managed_hosts(hosts, &[], &[ROOT.into()], Some(ROOT), ""),
             &BuildOptions {
-                known_folders: &[],
                 folder_order: Some(&lookup),
+                ..Default::default()
             },
         )
     }
@@ -1274,5 +1494,302 @@ mod tests {
     #[test]
     fn offers_nothing_when_no_host_is_grouped() {
         assert!(known_folder_paths(&[ssh_host("a", None)], &[], &[]).is_empty());
+    }
+
+    // --- what a host lists beneath itself ------------------------------------------------
+
+    use crate::hosts::managed::managed_host_display_name;
+    use crate::hosts::sidebar_sessions::HostSessionRow;
+    use crate::state::tab_state::TabStatus;
+
+    fn tab_row(id: &str, host_key: &str) -> SessionNode {
+        SessionNode {
+            key: format!("tab:{id}"),
+            host_key: host_key.into(),
+            label: id.into(),
+            row: HostSessionRow::Tab {
+                tab_id: id.into(),
+                title: id.into(),
+                status: TabStatus::Connected,
+                cwd: None,
+                failure: None,
+                detaches: false,
+                current: false,
+            },
+            children: Vec::new(),
+        }
+    }
+
+    fn several(host_key: &str) -> SessionNode {
+        SessionNode {
+            key: format!("rex:{host_key}:logs"),
+            children: vec![
+                Arc::new(tab_row("tail", host_key)),
+                Arc::new(tab_row("less", host_key)),
+            ],
+            ..tab_row("logs", host_key)
+        }
+    }
+
+    fn built() -> HostTree {
+        tree_of(&[
+            ssh_host("edge", Some("P/EU")),
+            ssh_host("us", Some("P/US")),
+            ssh_host("loose", None),
+        ])
+    }
+
+    /// Rows with what `ssh:edge` lists: a session of two terminals and a tab. `ssh:us` is
+    /// known and lists nothing; nothing is known of the others.
+    fn rows_with_sessions(
+        tree: &HostTree,
+        is_expanded: &dyn Fn(&str) -> bool,
+        folder_color: &dyn Fn(&str) -> Option<String>,
+        folded: &[&str],
+        unfolded: &[&str],
+    ) -> Vec<VisibleNode> {
+        let edge = vec![
+            Arc::new(several("ssh:edge")),
+            Arc::new(tab_row("shell", "ssh:edge")),
+        ];
+        let none: Vec<Arc<SessionNode>> = Vec::new();
+        let of = |key: &str| match key {
+            "ssh:edge" => Some(edge.as_slice()),
+            "ssh:us" => Some(none.as_slice()),
+            _ => None,
+        };
+        let expanded = |key: &str| {
+            if key.starts_with("rex:") {
+                unfolded.contains(&key)
+            } else {
+                !folded.contains(&key)
+            }
+        };
+        flatten_visible_tree_with(
+            tree,
+            is_expanded,
+            folder_color,
+            Some(&SessionRows {
+                of: &of,
+                is_expanded: &expanded,
+            }),
+        )
+    }
+
+    fn row_of<'r>(rows: &'r [VisibleNode], key: &str) -> &'r VisibleNode {
+        rows.iter()
+            .find(|row| row.key == key)
+            .unwrap_or_else(|| panic!("no row {key}"))
+    }
+
+    #[test]
+    fn rows_beneath_a_host_follow_it_one_level_in_and_count_among_their_own() {
+        let coloured = folder_key("P");
+        let color = |key: &str| (key == coloured).then(|| "#ef5350".to_string());
+        let tree = built();
+        let rows = rows_with_sessions(&tree, &all_expanded, &color, &[], &[]);
+        let at = rows.iter().position(|row| row.key == "ssh:edge").unwrap();
+        let host = &rows[at];
+
+        let keys: Vec<&str> = rows[at..at + 4]
+            .iter()
+            .map(|row| row.key.as_str())
+            .collect();
+        assert_eq!(
+            keys,
+            [
+                "ssh:edge",
+                "rex:ssh:edge:logs",
+                "tab:shell",
+                folder_key("P/US").as_str()
+            ]
+        );
+        assert_eq!(host.expanded, Some(true));
+        let first = &rows[at + 1];
+        assert_eq!(first.depth, host.depth + 1);
+        assert_eq!(first.level, host.level + 1);
+        assert_eq!((first.pos_in_set, first.set_size), (1, 2));
+        // Several terminals, folded until asked for.
+        assert_eq!(first.expanded, Some(false));
+        assert_eq!(first.rail_color.as_deref(), Some("#ef5350"));
+        assert_eq!(first.ancestors, host.ancestors);
+        assert_eq!(
+            first.host.as_ref().map(|h| h.key.as_str()),
+            Some("ssh:edge")
+        );
+        let second = &rows[at + 2];
+        assert_eq!((second.pos_in_set, second.set_size), (2, 2));
+        assert_eq!(second.expanded, None);
+    }
+
+    #[test]
+    fn gives_a_host_a_fold_only_while_something_is_listed_beneath_it() {
+        let tree = built();
+        let rows = rows_with_sessions(&tree, &all_expanded, &no_color, &[], &[]);
+        // A server is known there but nothing runs, and nothing is known of the third.
+        assert_eq!(row_of(&rows, "ssh:us").expanded, None);
+        assert_eq!(row_of(&rows, "ssh:loose").expanded, None);
+        // Without sessions at all, hosts are the leaves they were.
+        let plain = flatten_visible_tree(&tree, &all_expanded, &no_color);
+        assert_eq!(row_of(&plain, "ssh:edge").expanded, None);
+    }
+
+    #[test]
+    fn folds_with_the_host_and_unfolds_a_session_into_its_terminals() {
+        let tree = built();
+        let folded = rows_with_sessions(&tree, &all_expanded, &no_color, &["ssh:edge"], &[]);
+        assert_eq!(row_of(&folded, "ssh:edge").expanded, Some(false));
+        assert!(!folded.iter().any(|row| row.node.is_session()));
+
+        let unfolded =
+            rows_with_sessions(&tree, &all_expanded, &no_color, &[], &["rex:ssh:edge:logs"]);
+        let at = unfolded
+            .iter()
+            .position(|row| row.key == "rex:ssh:edge:logs")
+            .unwrap();
+        assert_eq!(unfolded[at].expanded, Some(true));
+        let below: Vec<(&str, usize)> = unfolded[at + 1..at + 4]
+            .iter()
+            .map(|row| (row.key.as_str(), row.depth - unfolded[at].depth))
+            .collect();
+        assert_eq!(below, [("tab:tail", 1), ("tab:less", 1), ("tab:shell", 0)]);
+        assert_eq!(
+            unfolded[at + 1].host.as_ref().map(|h| h.key.as_str()),
+            Some("ssh:edge")
+        );
+
+        // A folder that is shut hides its hosts and what they list.
+        let shut = folder_key("P/EU");
+        let hidden = rows_with_sessions(&tree, &|key| key != shut, &no_color, &[], &[]);
+        assert!(!hidden.iter().any(|row| row.node.is_session()));
+    }
+
+    #[test]
+    fn lays_out_the_rows_of_a_host_that_is_no_part_of_the_tree() {
+        let nodes = vec![
+            Arc::new(several("local")),
+            Arc::new(tab_row("zsh", "local")),
+        ];
+        let rows = flatten_session_rows(
+            &nodes,
+            &|key| key == "rex:local:logs",
+            SessionRowsAt::depth(1),
+        );
+        let laid: Vec<(&str, usize, usize)> = rows
+            .iter()
+            .map(|row| (row.key.as_str(), row.depth, row.level))
+            .collect();
+        assert_eq!(
+            laid,
+            [
+                ("rex:local:logs", 1, 2),
+                ("tab:tail", 2, 3),
+                ("tab:less", 2, 3),
+                ("tab:zsh", 1, 2)
+            ]
+        );
+        assert!(
+            rows.iter().all(|row| row.host.is_none()
+                && row.ancestors.is_empty()
+                && row.rail_color.is_none())
+        );
+    }
+
+    // --- what a folder holds -----------------------------------------------------------------
+
+    fn production() -> HostTree {
+        tree_of(&[
+            ssh_host("bastion", Some("Production")),
+            ssh_host("web-01", Some("Production/Web")),
+            ssh_host("web-02", Some("Production/Web")),
+            ssh_host("edge", Some("Production/Web/Edge")),
+            ssh_host("ci", Some("Lab")),
+        ])
+    }
+
+    fn sorted_names(hosts: &[ManagedHost]) -> Vec<String> {
+        let mut names: Vec<String> = hosts
+            .iter()
+            .map(|host| managed_host_display_name(host).to_string())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn a_folder_takes_in_the_folders_inside_it() {
+        let tree = production();
+        let id = tree.folders_by_key[&folder_key("Production")];
+        assert_eq!(
+            sorted_names(&folder_hosts(&tree, ContainerRef::Folder(id))),
+            ["bastion", "edge", "web-01", "web-02"]
+        );
+        let mut keys = subtree_folder_keys(&tree, id);
+        keys.sort();
+        let mut expected: Vec<String> = ["Production", "Production/Web", "Production/Web/Edge"]
+            .iter()
+            .map(|path| folder_key(path))
+            .collect();
+        expected.sort();
+        assert_eq!(keys, expected);
+    }
+
+    #[test]
+    fn narrows_to_the_hosts_a_search_shows_and_counts_only_those() {
+        let tree = production();
+        let id = tree.folders_by_key[&folder_key("Production")];
+        let narrowed = narrow_folder(&tree, id, &|host| {
+            managed_host_display_name(host).starts_with("web")
+        });
+        assert_eq!(sorted_names(&narrowed), ["web-01", "web-02"]);
+        assert_eq!(narrowed.len(), 2);
+        // The folder in the tree stays whole.
+        assert_eq!(tree.folders[id].descendant_host_count, 4);
+    }
+
+    // --- the hosts that are in no folder -----------------------------------------------------
+
+    fn merged(hosts: &[SshHostEntry]) -> HostTree {
+        build_host_tree(
+            &group_managed_hosts(hosts, &[], &[ROOT.into()], Some(ROOT), ""),
+            &BuildOptions {
+                file_groups: FileGroups::Merged,
+                ..Default::default()
+            },
+        )
+    }
+
+    #[test]
+    fn lists_the_hosts_in_no_folder_after_the_folders_without_a_heading() {
+        let tree = merged(&[
+            ssh_host("zulu", None),
+            ssh_host("web", Some("Prod")),
+            ssh_host("alpha", None),
+        ]);
+        assert_eq!(root_labels(&tree), ["Prod", "Hosts"]);
+        let unfiled = tree.find_container(UNFILED_KEY).expect("the unfiled hosts");
+        let ContainerRef::File(index) = unfiled else {
+            panic!("the unfiled hosts are a file group");
+        };
+        assert!(tree.file_groups[index].headless);
+        // No row of its own: its hosts are rows of the top level, in their own order.
+        let rows = flatten_visible_tree(&tree, &all_expanded, &no_color);
+        let laid: Vec<(&str, usize, usize, usize)> = rows
+            .iter()
+            .map(|row| (row.key.as_str(), row.depth, row.pos_in_set, row.set_size))
+            .collect();
+        assert_eq!(
+            laid,
+            [
+                (folder_key("Prod").as_str(), 0, 1, 2),
+                ("ssh:web", 1, 1, 1),
+                ("ssh:alpha", 0, 1, 2),
+                ("ssh:zulu", 0, 2, 2),
+            ]
+        );
+        assert_eq!(
+            sibling_host_keys(&tree, unfiled),
+            ["ssh:alpha".to_string(), "ssh:zulu".to_string()]
+        );
     }
 }

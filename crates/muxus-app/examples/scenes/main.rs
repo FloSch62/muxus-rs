@@ -19,6 +19,7 @@ mod history;
 mod host_dialogs;
 mod host_editor;
 mod host_monitor;
+mod hosts_tab;
 mod import;
 mod installed_fixture;
 mod launcher;
@@ -43,6 +44,7 @@ const FEATURES: &[(&str, fn())] = &[
     ("host_dialogs", host_dialogs::main),
     ("host_editor", host_editor::main),
     ("host_monitor", host_monitor::main),
+    ("hosts_tab", hosts_tab::main),
     ("import", import::main),
     ("installed_fixture", installed_fixture::main),
     ("launcher", launcher::main),
