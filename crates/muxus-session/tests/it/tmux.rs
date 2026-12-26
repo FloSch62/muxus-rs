@@ -154,6 +154,7 @@ impl Lab {
                 vars: local,
                 integration_root: None,
                 platform: muxus_core::platform::Platform::current(),
+                system_locale: None,
             });
         })
         .await;
