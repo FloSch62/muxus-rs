@@ -87,14 +87,6 @@ pub fn format_timestamp(value: &str) -> String {
     label
 }
 
-/// The history dialog's `formatDate`: short date and medium time; a value
-/// that does not parse is shown as it is.
-pub fn format_history_date(value: &str) -> String {
-    parse(value)
-        .map(|at| short_date_medium_time(&at))
-        .unwrap_or_else(|| value.to_owned())
-}
-
 /// When the host was last connected, in epoch milliseconds (`lastConnectedTime` of
 /// `hosts-table.ts`).
 pub fn last_connected_time(host: &ManagedHost) -> Option<i64> {
@@ -215,7 +207,6 @@ mod tests {
 
     #[test]
     fn keeps_values_that_do_not_parse() {
-        assert_eq!(format_history_date("yesterday"), "yesterday");
         assert_eq!(format_timestamp("yesterday"), "Invalid Date");
     }
 }

@@ -3,6 +3,8 @@
 
 use muxus_core::api::{SNIPPET_MATCH_END, SNIPPET_MATCH_START, SessionLogSummary};
 
+use crate::features::launcher::time_format::format_timestamp;
+
 /// `formatBytes`: `512 B`, `1.5 KiB`, `3.2 MiB`.
 pub fn format_bytes(value: u64) -> String {
     if value < 1024 {
@@ -93,31 +95,27 @@ pub fn match_caption(matches: usize, active: usize) -> String {
     format!("Match {} of {total} in this preview", active + 1)
 }
 
+/// What the chip beside the dialog's title says: how many sessions are listed, with a plus
+/// while older ones are still to be loaded.
+pub fn loaded_caption(sessions: usize, more: bool) -> String {
+    format!(
+        "{sessions}{} {}",
+        if more { "+" } else { "" },
+        if sessions == 1 { "session" } else { "sessions" }
+    )
+}
+
 /// The secondary line of a history row, before the snippet: the recorded
-/// title when the session was renamed, when it started, its size and how
-/// many chunks matched.
+/// title when the session was renamed, when it started and its size.
 pub fn list_secondary(session: &SessionLogSummary) -> String {
     let mut out = String::new();
     if session.label.is_some() {
         out.push_str(&session.title);
         out.push_str(" · ");
     }
-    out.push_str(&super::super::launcher::time_format::format_history_date(
-        &session.started_at,
-    ));
+    out.push_str(&format_timestamp(&session.started_at));
     out.push_str(" · ");
     out.push_str(&format_bytes(session.raw_bytes));
-    if let Some(count) = session.match_count.filter(|count| *count > 0) {
-        out.push_str(&format!(
-            " · {} {}",
-            group_digits(count as usize),
-            if count == 1 {
-                "matching chunk"
-            } else {
-                "matching chunks"
-            }
-        ));
-    }
     out
 }
 
@@ -131,7 +129,7 @@ pub fn detail_subtitle(session: &SessionLogSummary) -> String {
     out.push_str(&format!(
         "{} · {} · {} raw",
         session.host,
-        super::super::launcher::time_format::format_history_date(&session.started_at),
+        format_timestamp(&session.started_at),
         format_bytes(session.raw_bytes)
     ));
     out
@@ -184,5 +182,12 @@ mod tests {
         assert_eq!(match_caption(3, 1), "Match 2 of 3 in this preview");
         assert_eq!(match_caption(1_000, 0), "Match 1 of 1,000+ in this preview");
         assert_eq!(group_digits(1234567), "1,234,567");
+    }
+
+    #[test]
+    fn counts_the_sessions_listed_and_not_the_chunks_that_matched() {
+        assert_eq!(loaded_caption(0, false), "0 sessions");
+        assert_eq!(loaded_caption(1, false), "1 session");
+        assert_eq!(loaded_caption(50, true), "50+ sessions");
     }
 }
