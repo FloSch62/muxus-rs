@@ -73,6 +73,22 @@ pub fn window_snapshot(tabs: &TabsState, multi_exec: &MultiExecState) -> Workspa
     WorkspaceSnapshot::new(layout, multi_exec.persistable_groups(&ids))
 }
 
+/// `currentSnapshot(onlySplitOf)`: the split a tab is tiled in, as a workspace of its own,
+/// with the multi-exec groups that still name two of its sessions. The error is what to say:
+/// the split is gone, or a pane of it still asks what to show.
+pub fn split_snapshot(
+    tabs: &TabsState,
+    multi_exec: &MultiExecState,
+    tab_id: &str,
+) -> Result<WorkspaceSnapshot, &'static str> {
+    let split = window_layout(tabs, Some(tab_id))?;
+    let ids = split.session_tab_ids.iter().map(String::as_str).collect();
+    Ok(WorkspaceSnapshot::new(
+        split.layout,
+        multi_exec.persistable_groups(&ids),
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use muxus_core::api::{WorkspaceNode, WorkspaceSaveRequest, WorkspaceTabLayout};
@@ -282,6 +298,37 @@ mod tests {
 
         let app = layout_from_core(&snapshot.layout);
         assert_eq!(layout_to_core(&app), snapshot.layout);
+    }
+
+    /// `saveSplitAs`: a split saved alone holds its own panes, and a tab that is in no split
+    /// has none to save.
+    #[test]
+    fn a_split_is_stored_alone_with_the_tabs_of_its_panes() {
+        use crate::state::tab_groups::SplitRequest;
+        use crate::state::tabs::SessionSetEntry;
+        let mut tabs = TabsState::new(IdGen::sequential());
+        tabs.set_grouped(true);
+        let host = |name: &str| SessionSetEntry {
+            profile: SessionProfile::Ssh(SshProfile::new(name)),
+            title: name.to_owned(),
+            color: None,
+        };
+        let web = tabs.open_pane(host("web-01"), None, None, None);
+        let beside = SplitRequest {
+            source: web.clone(),
+            direction: PaneDirection::Right,
+        };
+        let db = tabs.open_pane(host("db-01"), None, Some(beside), None);
+        let alone = tabs.open_pane(host("cache-01"), None, None, None);
+
+        let split = split_snapshot(&tabs, &MultiExecState::default(), &db).expect("the split");
+        assert_eq!(split.layout.tab_ids(), [web.as_str(), db.as_str()]);
+        let whole = window_snapshot(&tabs, &MultiExecState::default());
+        assert_eq!(whole.layout.tab_ids().len(), 3);
+        assert_eq!(
+            split_snapshot(&tabs, &MultiExecState::default(), &alone).map(|split| split.layout),
+            Err("This split is no longer available.")
+        );
     }
 
     #[test]

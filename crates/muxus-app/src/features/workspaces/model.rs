@@ -769,6 +769,34 @@ impl Workspaces {
         })
     }
 
+    /// Save a split of the window as a workspace of its own (`saveSplitAs`). A split is a
+    /// copy: the autosave stays on the whole window, and the window on its workspace.
+    pub fn save_split_as(
+        &mut self,
+        name: &str,
+        split: WorkspaceSnapshot,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<WorkspaceRecord, String>> {
+        let name = js_trim(name).to_owned();
+        let backend = self.backend.clone();
+        self.with_busy(cx, async move |this, cx| {
+            let saved = backend
+                .save_workspace(WorkspaceSaveRequest {
+                    id: None,
+                    name,
+                    layout: split.layout,
+                    overwrite_locked: false,
+                    create_if_missing: false,
+                    allocate_default_name: false,
+                    multi_exec_groups: split.multi_exec_groups,
+                })
+                .await
+                .map_err(|e| message(&e))?;
+            let _ = this.update(cx, |this, cx| this.record_workspace(&saved, cx));
+            Ok(saved)
+        })
+    }
+
     /// Save the window's layout over the active workspace, locked or not (`save`).
     pub fn save(&mut self, cx: &mut Context<Self>) -> Task<Result<WorkspaceRecord, String>> {
         let backend = self.backend.clone();
