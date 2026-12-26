@@ -18,7 +18,7 @@ struct Case {
 }
 
 fn cases() -> Vec<Case> {
-    serde_json::from_str(include_str!("fixtures/prefs/rehydrate-cases.json")).unwrap()
+    serde_json::from_str(include_str!("../fixtures/prefs/rehydrate-cases.json")).unwrap()
 }
 
 /// What the Rust store would write after rehydrating `stored`: the migrated

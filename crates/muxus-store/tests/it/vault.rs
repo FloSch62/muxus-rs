@@ -919,7 +919,7 @@ fn opens_a_typescript_startup_vault_with_its_master_password() {
 }
 
 /// The default KDF (N = 2^17, r = 8) takes a few seconds unoptimized, so this
-/// runs on request: `cargo test -p muxus-store --test vault -- --ignored`.
+/// runs on request: `cargo test -p muxus-store --test it vault:: -- --ignored`.
 #[test]
 #[ignore = "slow: derives a key with the default scrypt cost"]
 fn opens_a_typescript_never_vault_through_its_os_key_and_its_master_password() {
