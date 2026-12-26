@@ -889,16 +889,7 @@ impl EnvironmentsPanel {
             PanelAction::Toggle(key, fallback) => self.toggle(&key, fallback, cx),
             PanelAction::ToggleLazy(key, fallback) => self.toggle_lazy(&key, fallback, cx),
             PanelAction::GroupBy(grouping) => self.group_by(grouping, cx),
-            PanelAction::PickHost(key) => {
-                self.picked_host = match &key {
-                    Some(key) => PickedHost::Host(key.clone()),
-                    None => PickedHost::All,
-                };
-                if self.placement.fixed_host_key().is_none() {
-                    let scope = key.map(PanelScope::Host).unwrap_or(PanelScope::All);
-                    self.hub.update(cx, |hub, cx| hub.set_panel(scope, cx));
-                }
-            }
+            PanelAction::PickHost(key) => self.pick_host(key, cx),
             PanelAction::PickTool(view) => self.picked_tool = Some(view),
             PanelAction::ReloadPorts(key) => {
                 if let Some(ports) = self.ports.get_mut(&key) {
@@ -973,11 +964,32 @@ impl EnvironmentsPanel {
         cx.notify();
     }
 
+    /// Show one host by its key, or every host, as the host picker does.
+    pub fn pick_host(&mut self, key: Option<String>, cx: &mut Context<Self>) {
+        self.picked_host = match &key {
+            Some(key) => PickedHost::Host(key.clone()),
+            None => PickedHost::All,
+        };
+        if self.placement.fixed_host_key().is_none() {
+            let scope = key.map(PanelScope::Host).unwrap_or(PanelScope::All);
+            self.hub.update(cx, |hub, cx| hub.set_panel(scope, cx));
+        }
+        cx.notify();
+    }
+
     /// Go to one tool's tab of the tool view, by the tool's id, as a click on it does.
     pub fn show_tool(&mut self, id: &str, cx: &mut Context<Self>) {
         let tools = workload_tools(&self.view(cx).hosts);
-        if let Some(tool) = tools.into_iter().find(|tool| tool.id() == id) {
-            self.picked_tool = Some(ToolView::Tool(tool));
+        let view = if id == "all" {
+            Some(ToolView::All)
+        } else {
+            tools
+                .into_iter()
+                .find(|tool| tool.id() == id)
+                .map(ToolView::Tool)
+        };
+        if let Some(view) = view {
+            self.picked_tool = Some(view);
             cx.notify();
         }
     }
@@ -1768,7 +1780,7 @@ impl EnvironmentsPanel {
             .items_center()
             .gap(px(8.))
             .h(px(30.))
-            .pl(px(14.))
+            .pl(px(13.))
             .pr(px(8.))
             .border_1()
             .border_color(p.divider)
@@ -2213,10 +2225,10 @@ impl Render for EnvironmentsPanel {
         let show_host = view.show_host();
         let nested = show_host || view.all_tools;
         let depth = usize::from(nested);
+        // A block, not a column: its lines keep their height when the list is longer than
+        // the panel, and the list scrolls.
         let mut tree = div()
             .id("environments-tree")
-            .flex()
-            .flex_col()
             .flex_1()
             .min_w_0()
             .min_h_0()
