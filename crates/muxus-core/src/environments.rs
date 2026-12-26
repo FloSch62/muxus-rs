@@ -252,7 +252,6 @@ pub struct KeptTerminal {
     /// coming back returns to the session it made.
     pub start_new: Option<bool>,
 }
-
 /// Something inside a host that a terminal session can enter or watch.
 #[skip_serializing_none]
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -330,7 +329,6 @@ impl EnvironmentTarget {
 pub fn is_kept_target(target: Option<&EnvironmentTarget>) -> bool {
     target.is_some_and(|target| target.session_server().is_some())
 }
-
 /// How many log lines a log session starts with before following.
 pub const LOG_TAIL_LINES: u32 = 1000;
 

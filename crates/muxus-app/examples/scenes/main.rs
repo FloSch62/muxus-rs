@@ -28,6 +28,7 @@ mod remote_desktop;
 mod settings;
 mod sftp;
 mod support;
+mod tmux;
 mod vault;
 mod workspaces;
 
@@ -48,6 +49,7 @@ const FEATURES: &[(&str, fn())] = &[
     ("remote_desktop", remote_desktop::main),
     ("settings", settings::main),
     ("sftp", sftp::main),
+    ("tmux", tmux::main),
     ("vault", vault::main),
     ("workspaces", workspaces::main),
 ];

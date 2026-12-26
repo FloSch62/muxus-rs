@@ -42,6 +42,7 @@ use crate::login_sequence::{
 };
 
 mod system_ssh;
+mod tmux;
 
 type Writer = Arc<dyn Fn(Vec<u8>) + Send + Sync>;
 type PasteWriter =
@@ -89,6 +90,9 @@ struct Io {
     /// The host's anti-idle text, typed here rather than by the tab so multi-exec never
     /// mirrors it.
     anti_idle: Option<AntiIdleTimer>,
+    /// The connect came by itself, with a restored workspace or after a drop: a terminal a
+    /// server keeps is attached to as it is, and nothing is started for it.
+    unattended: bool,
 }
 
 struct Session {
@@ -422,6 +426,9 @@ impl Session {
     }
 
     async fn handle(self: &Arc<Self>, first: TerminalClientMessage) -> Result<(), String> {
+        if let TerminalClientMessage::Connect { unattended, .. } = &first {
+            lock(&self.io).unattended = *unattended == Some(true);
+        }
         match first {
             TerminalClientMessage::Dial { profile, quiet } => {
                 self.dial(profile, quiet == Some(true)).await
@@ -806,6 +813,22 @@ impl Session {
                 .on_close(move || recorder.end(SessionEndStatus::Disconnected));
         }
 
+        // A pane a host's tmux keeps is attached to, on this computer or over SSH.
+        if let Some((ssh, target)) = tmux::tmux_target(&profile) {
+            let unattended = lock(&self.io).unattended;
+            return self
+                .tmux(
+                    ssh,
+                    target,
+                    fresh_transport,
+                    unattended,
+                    cols,
+                    rows,
+                    recorder,
+                    handle_logging,
+                )
+                .await;
+        }
         match profile {
             TerminalProfile::Local(local) => {
                 // A login shell that is still being read: the terminal waits for it, nothing
