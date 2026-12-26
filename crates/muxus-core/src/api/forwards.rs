@@ -188,6 +188,10 @@ pub struct ConnectionInfo {
     pub user: String,
     /// Config alias when the target matches a Host block in ~/.ssh/config.
     pub metadata_alias: Option<String>,
+    /// The saved host this transport was dialed for.
+    pub profile_id: Option<String>,
+    /// False when the dial ignored ~/.ssh/config.
+    pub use_config: Option<bool>,
     /// False when this transport belongs to a host with SFTP disabled.
     pub sftp_available: bool,
 }

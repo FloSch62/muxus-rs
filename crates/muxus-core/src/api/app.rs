@@ -429,8 +429,21 @@ pub struct WslDistribution {
     pub name: String,
     /// The distribution plain `wsl.exe` starts.
     pub is_default: bool,
+    /// Whether it is running now; absent when WSL did not say.
+    pub running: Option<bool>,
+    /// Muxus keeps it running, with or without a terminal open in it.
+    pub kept: Option<bool>,
+    /// How many Rex and tmux sessions Muxus last found in it. While there are
+    /// any it is kept running for them, also after Muxus is closed.
+    pub sessions: Option<u32>,
     /// The distribution's own icon as a `data:` URL, when it ships one.
     pub icon: Option<String>,
+}
+
+/// Start a distribution and keep it running, or stop it with everything in it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WslDistributionRequest {
+    pub name: String,
 }
 
 /// Installed WSL distributions, default first; empty off Windows or without WSL.
@@ -482,9 +495,12 @@ pub enum AppWindowLaunch {
         workspace_id: Option<String>,
         title: String,
     },
+    #[serde(rename_all = "camelCase")]
     Session {
         profile: SessionProfile,
         title: String,
+        /// The name Muxus gives the tab, where `title` is one the person gave it.
+        auto_title: Option<String>,
         color: Option<String>,
     },
     /// One live tab claimed from another window through an opaque token.

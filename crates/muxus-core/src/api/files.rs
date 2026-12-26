@@ -27,6 +27,8 @@ pub struct SftpEntry {
     pub mode: Option<u32>,
     pub owner: Option<String>,
     pub group: Option<String>,
+    /// What a symbolic link leads to; absent for anything else, and for a link that leads nowhere.
+    pub target: Option<SftpEntryType>,
     /// Single-file capability for native drag-out downloads, valid while the connection lasts.
     pub download_ticket: Option<String>,
 }
@@ -70,6 +72,24 @@ pub struct EditorFileSaveResponse {
     pub ok: bool,
     pub size: u64,
     pub mtime_ms: Option<i64>,
+}
+
+/// Where a copy between two connections reads its file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SftpCopySource {
+    pub conn_id: String,
+    pub path: String,
+}
+
+/// Body of POST /api/sftp/:connId/copy: bring one file to `path` on that
+/// connection from another.
+#[skip_serializing_none]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SftpCopyRequest {
+    pub from: SftpCopySource,
+    pub path: String,
+    pub overwrite: Option<bool>,
 }
 
 pub type SftpFileResponse = EditorFileResponse;
