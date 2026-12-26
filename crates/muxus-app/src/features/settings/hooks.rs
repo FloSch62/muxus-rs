@@ -4,6 +4,7 @@
 //! app registers them here with [`set_settings_hooks`]. A row whose hook is
 //! missing says so in a toast instead of doing nothing.
 
+use std::collections::HashSet;
 use std::rc::Rc;
 
 use muxus_core::api::DesktopUpdateState;
@@ -19,6 +20,8 @@ pub enum SessionImportSource {
 pub type Hook = Rc<dyn Fn(&mut Window, &mut App)>;
 pub type ImportHook = Rc<dyn Fn(SessionImportSource, &mut Window, &mut App)>;
 pub type UpdateStateHook = Rc<dyn Fn(&App) -> Option<DesktopUpdateState>>;
+pub type OpenWorkspacesHook = Rc<dyn Fn(&mut App) -> HashSet<String>>;
+pub type AppHook = Rc<dyn Fn(&mut App)>;
 
 /// The app's side of the settings (see the module docs).
 #[derive(Clone, Default)]
@@ -30,6 +33,12 @@ pub struct SettingsHooks {
     /// The in-app updater (`DesktopUpdateControls.tsx`); without it About
     /// shows the plain update check.
     pub desktop_update: Option<DesktopUpdateHooks>,
+    /// Backup & import → Restore: the workspaces open in a window right now, which a
+    /// restore leaves as they are (`openWorkspaceIds`). Without it none counts as open.
+    pub open_workspace_ids: Option<OpenWorkspacesHook>,
+    /// After a restore wrote workspaces: every window reads their list again
+    /// (`announceWorkspaceCatalogChange`).
+    pub workspaces_changed: Option<AppHook>,
 }
 
 /// The desktop shell's updater: its state and the actions the About page offers.
