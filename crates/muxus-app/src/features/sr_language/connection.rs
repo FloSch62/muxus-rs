@@ -51,7 +51,8 @@ struct OpenDoc {
     _timer: Option<Task<()>>,
 }
 
-type Answer = Result<Value, String>;
+/// srpls's own JSON, or why there is none.
+pub type Answer = Result<Value, String>;
 
 pub struct SrLanguageStore {
     connect: SrConnect,
@@ -335,6 +336,17 @@ impl SrLanguageStore {
                 }
             }
         })
+    }
+
+    /// Ask about a file after its newest text was sent; the answer says what went wrong.
+    pub fn call_about(
+        &mut self,
+        doc: &str,
+        call: SrLanguageCall,
+        cx: &mut Context<Self>,
+    ) -> Task<Answer> {
+        self.flush(doc);
+        self.call(call, cx)
     }
 
     /// A question about an open file, asked of its newest text; none when the file is not
