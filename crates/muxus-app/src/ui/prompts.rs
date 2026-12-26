@@ -295,13 +295,11 @@ impl PromptDialog {
                     },
                 )));
             }
+            // The label on the field's top edge takes no room of its own, as in MUI.
             stack = stack.child(
-                // The notched label sits above the field's top edge.
-                div().pt(px(6.)).child(
-                    TextField::new(SharedString::from(format!("auth-prompt-{index}")), input)
-                        .label(label)
-                        .full_width(),
-                ),
+                TextField::new(SharedString::from(format!("auth-prompt-{index}")), input)
+                    .label(label)
+                    .full_width(),
             );
         }
         if let Some(offer) = &info.remember_password {
@@ -380,13 +378,14 @@ impl PromptDialog {
         let body2 = theme.typography.body2;
         let mismatch = challenge.state == TrustState::Mismatch;
         let entity = cx.entity().downgrade();
+        // `mono` of the dialog: 12px in the body's line of 1.5, set on the line model the
+        // other lines are set on.
         let mono = |text: String| {
-            div()
-                .font_family(fonts::MONO)
-                .text_size(px(12.))
-                .line_height(px(12. * 1.5))
-                .text_color(p.text.primary)
-                .child(text)
+            paragraph(text)
+                .family(fonts::MONO)
+                .size(12.)
+                .line_height(12. * 1.5)
+                .color(p.text.primary)
         };
         let mut stack = div().mt(px(4.)).flex().flex_col().gap(px(12.));
         if let Some(text) = jump_host_text(challenge) {
