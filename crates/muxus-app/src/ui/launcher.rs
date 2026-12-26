@@ -3,7 +3,8 @@
 
 use std::time::Instant;
 
-use muxus_app::features::forwarding::start::{DialAnswer, DialPrompt, start_tunnel};
+use muxus_app::features::desktop::always_on_top;
+use muxus_app::features::forwarding::start::{DialAnswer, DialPrompt, start};
 use muxus_app::features::launcher::catalog::LauncherAction;
 use muxus_app::features::launcher::sessions::{
     open_default_local_terminal, open_local_shell_profile,
@@ -22,7 +23,7 @@ use crate::ui::shell::AppShell;
 
 impl AppShell {
     /// What the launcher needs to know about this window.
-    fn launcher_context(&mut self, cx: &mut Context<Self>) -> LauncherContext {
+    fn launcher_context(&mut self, window: &Window, cx: &mut Context<Self>) -> LauncherContext {
         LauncherContext {
             environments: self.environment_launch_items(cx),
             tabs: self.tabs.tabs.clone(),
@@ -32,7 +33,7 @@ impl AppShell {
                 .overlays
                 .iter()
                 .any(|overlay| overlay.key == "host-editor"),
-            always_on_top: false,
+            always_on_top: always_on_top::is_on_top(window, cx).unwrap_or(false),
             shown_command_group: self.shown_command_group(cx),
             wsl_shell_profiles: self.sidebar.read(cx).wsl_shell_profiles(),
             workspaces: self.workspaces.clone(),
@@ -44,7 +45,7 @@ impl AppShell {
         let Some(backend) = self.data.backend() else {
             return;
         };
-        let context = self.launcher_context(cx);
+        let context = self.launcher_context(window, cx);
         let launcher = open_quick_launcher(backend, context, window, cx);
         self.mount_overlay(
             "launcher",
@@ -173,7 +174,7 @@ impl AppShell {
         cx.spawn(async move |weak, cx| {
             let name = tunnel.name.clone().unwrap_or_else(|| tunnel.target.clone());
             let key = format!("tunnel:{}", tunnel.id);
-            let result = start_tunnel(
+            let result = start(
                 &backend,
                 &tunnel,
                 keepalive,
@@ -202,7 +203,9 @@ impl AppShell {
                     Ok(_) => {
                         this.show_toast(Status::Success, format!("Started tunnel “{name}”."), cx)
                     }
-                    Err(message) => this.show_toast(Status::Error, message, cx),
+                    // A sign-in the person cancelled is no failure to tell them about.
+                    Err(error) if error.cancelled => {}
+                    Err(error) => this.show_toast(Status::Error, error.message, cx),
                 }
             });
         })
