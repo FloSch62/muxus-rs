@@ -2,8 +2,9 @@
 //! from its GitHub release on first use and checked against the digests below, so a changed or
 //! swapped file is never run.
 //!
-//! The pin follows the TypeScript's: `hack/srpls-pin.py` copies the version and the digests from
-//! a Muxus checkout's `release.ts` into this file.
+//! `python3 hack/srpls-pin.py <version>` pins another release (`hack/srpls-pin.mjs` in the
+//! TypeScript): it reads the digests from the release, checks them against the ones GitHub
+//! keeps, and rewrites the version and the table below.
 
 use muxus_core::platform::Platform;
 
