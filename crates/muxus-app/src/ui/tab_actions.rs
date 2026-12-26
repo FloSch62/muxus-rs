@@ -43,29 +43,30 @@ impl AppShell {
         let Some(tab) = self.tabs.tab(tab_id).cloned() else {
             return;
         };
-        let dialog = open_rename_tab_dialog(&tab.id, &tab.title, window, cx);
+        let dialog = open_rename_tab_dialog(&tab, window, cx);
         self.mount_overlay(
             "rename-tab",
             dialog,
             window,
             cx,
             |this, _, event: &RenameTabEvent, window, cx| {
-                if let RenameTabEvent::Rename { tab_id, title } = event {
-                    this.tabs.update(
-                        tab_id,
-                        TabPatch {
-                            title: Some(title.clone()),
-                            ..Default::default()
-                        },
-                    );
+                // `commitRename`: its name may have changed while the dialog was open.
+                if let RenameTabEvent::Rename { tab_id, title } = event
+                    && let Some(patch) = this
+                        .tabs
+                        .tab(tab_id)
+                        .and_then(|tab| muxus_app::state::tab_titles::rename_patch(tab, title))
+                {
+                    let named = patch.title.clone();
+                    this.tabs.update(tab_id, patch);
                     // The active history record follows the tab's name.
-                    this.send_to_session(
-                        tab_id,
-                        LinkInput::message(TerminalClientMessage::SetTitle {
-                            title: title.clone(),
-                        }),
-                        cx,
-                    );
+                    if let Some(title) = named {
+                        this.send_to_session(
+                            tab_id,
+                            LinkInput::message(TerminalClientMessage::SetTitle { title }),
+                            cx,
+                        );
+                    }
                     this.tabs_changed(cx);
                 }
                 this.close_overlay("rename-tab", window, cx);
@@ -279,41 +280,6 @@ impl AppShell {
             );
         }
         items
-    }
-
-    /// `requestForceReconnect`: replace one remote session's connection, asking when live.
-    pub fn request_force_reconnect(
-        &mut self,
-        tab_id: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(tab) = self.tabs.tab(tab_id).cloned() else {
-            return;
-        };
-        if !is_remote_session_tab(&tab) {
-            return;
-        }
-        if tab.status == TabStatus::Connected || tab.status == TabStatus::Connecting {
-            self.open_confirm(
-                crate::ui::confirm::ConfirmRequest {
-                    title: "Force reconnect?".into(),
-                    description: Some(format!(
-                        "“{}” is live. This ends its session and starts a fresh connection in the same tab. Remote programs survive only when they run in tmux or screen.",
-                        tab.title
-                    )),
-                    confirm_label: "Force reconnect".into(),
-                    destructive: true,
-                    checkbox: None,
-                    action: crate::ui::confirm::ConfirmAction::ForceReconnect(tab.id),
-                },
-                window,
-                cx,
-            );
-        } else {
-            self.tabs.force_reconnect(&tab.id);
-            self.tabs_changed(cx);
-        }
     }
 
     /// The tab's context menu (`TabStrip.tsx`).
@@ -818,7 +784,15 @@ impl AppShell {
         moving: bool,
         cx: &mut Context<Self>,
     ) {
-        let Some(profile) = tab.profile.clone() else {
+        // What the tab is called goes along, with the name Muxus gave it under a name of
+        // the person's.
+        let Some(muxus_core::api::AppWindowLaunch::Session {
+            profile,
+            title,
+            auto_title,
+            color,
+        }) = muxus_app::state::session_actions::session_launch(tab)
+        else {
             return;
         };
         // A move takes the live session along (the new window attaches to it); without one
@@ -831,8 +805,9 @@ impl AppShell {
         crate::ui::open_main_window(
             crate::ui::MainWindowLaunch::Session {
                 profile: Box::new(profile),
-                title: tab.title.clone(),
-                color: tab.color.clone(),
+                title,
+                auto_title,
+                color,
                 transfer,
             },
             cx,

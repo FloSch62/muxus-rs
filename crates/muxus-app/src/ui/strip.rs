@@ -281,24 +281,46 @@ impl AppShell {
         row = row.child(div().flex_1().min_w(px(4.)));
 
         let mut tabs_area = div().relative().flex().flex_1().min_w_0().child(row);
+        // For the two arrows: a right click lists every tab of the row.
+        let list_all = {
+            let (pane, shell) = (pane_id.to_string(), cx.entity().downgrade());
+            move |position, _: &mut Window, cx: &mut muxus_ui::gpui_kit::App| {
+                let _ = shell.update(cx, |this, cx| {
+                    this.menu = Some(ShellMenu::AllTabs {
+                        pane_id: pane.clone(),
+                        position,
+                    });
+                    cx.notify();
+                });
+            }
+        };
+        let row_height = layout::TAB_STRIP_HEIGHT - 1.;
         if scroll_state.can_scroll_left {
             let scroll = scroll.clone();
-            tabs_area = tabs_area.child(earlier_tabs_button(&theme, move |window, cx| {
-                let width = muxus_ui::zoom::unzoom(scroll.bounds().size.width);
-                scroll_row_by(&scroll, -scroll_step(width));
-                window.refresh();
-                let _ = cx;
-            }));
+            tabs_area = tabs_area.child(earlier_tabs_button(
+                &theme,
+                pane_id,
+                row_height,
+                move |window, _| {
+                    let width = muxus_ui::zoom::unzoom(scroll.bounds().size.width);
+                    scroll_row_by(&scroll, -scroll_step(width));
+                    window.refresh();
+                },
+                list_all.clone(),
+            ));
         }
         if scroll_state.can_scroll_right {
             let scroll = scroll.clone();
-            tabs_area = tabs_area.child(div().absolute().top(px(5.)).right(px(2.)).child(
-                later_tabs_button(&theme, move |window, cx| {
+            tabs_area = tabs_area.child(later_tabs_button(
+                &theme,
+                pane_id,
+                row_height,
+                move |window, _| {
                     let width = muxus_ui::zoom::unzoom(scroll.bounds().size.width);
                     scroll_row_by(&scroll, scroll_step(width));
                     window.refresh();
-                    let _ = cx;
-                }),
+                },
+                list_all,
             ));
         }
         strip = strip.child(tabs_area);
