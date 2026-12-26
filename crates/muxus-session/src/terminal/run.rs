@@ -573,6 +573,7 @@ impl Session {
             sftp_available: Some(conn.sftp_available),
             system_open_ssh: None,
             summary: None,
+            kept: None,
         });
         Ok(())
     }
@@ -937,6 +938,7 @@ impl Session {
             sftp_available: None,
             system_open_ssh: None,
             summary: None,
+            kept: None,
         });
         // Output flows once `ready` is out, as the socket's listeners fired only afterwards.
         tokio::spawn(pump);
@@ -1134,6 +1136,7 @@ impl Session {
             sftp_available: None,
             system_open_ssh: None,
             summary: None,
+            kept: None,
         });
         tokio::spawn(pump);
     }
@@ -1408,6 +1411,7 @@ impl Session {
             sftp_available: Some(conn.sftp_available),
             system_open_ssh: None,
             summary: Some(summary),
+            kept: None,
         });
         tokio::spawn(pump);
         Ok(())

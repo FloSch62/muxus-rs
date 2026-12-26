@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_with::skip_serializing_none;
 
 use crate::js;
+use crate::rex::KeptTerminal;
 use crate::validate::{self, Validate, ValidationError, join};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -190,6 +191,15 @@ pub enum EnvironmentTarget {
         domain: String,
         uri: Option<LibvirtUri>,
     },
+    /// A terminal a Rex server keeps running on the host.
+    Rex(KeptTerminal),
+}
+
+/// Whether a target is a terminal a server keeps running. A tab attaches to it and closing
+/// the tab leaves it running, where every other target is a command that ends with its tab
+/// (`isKeptTarget`).
+pub fn is_kept_target(target: Option<&EnvironmentTarget>) -> bool {
+    matches!(target, Some(EnvironmentTarget::Rex(_)))
 }
 
 /// How many log lines a log session starts with before following.
@@ -246,6 +256,7 @@ pub fn is_valid_environment_target(target: &EnvironmentTarget) -> bool {
         }
         // The URI is one of the two known ones by type.
         EnvironmentTarget::LibvirtConsole { domain, .. } => is_libvirt_domain(domain),
+        EnvironmentTarget::Rex(target) => target.is_valid_rex(),
     }
 }
 
@@ -338,6 +349,8 @@ pub fn environment_argv(
             argv.extend(["console".into(), "--force".into(), domain.clone()]);
             argv
         }
+        // A Rex terminal is attached over the server's protocol, not entered with a command.
+        EnvironmentTarget::Rex(_) => return Err(InvalidEnvironmentTarget),
     };
     Ok(argv)
 }
@@ -391,6 +404,7 @@ pub fn environment_title(target: &EnvironmentTarget) -> String {
         EnvironmentTarget::ProxmoxLxc { vmid } => format!("CT {vmid}"),
         EnvironmentTarget::ProxmoxSerial { vmid } => format!("VM {vmid} · serial"),
         EnvironmentTarget::LibvirtConsole { domain, .. } => format!("{domain} · console"),
+        EnvironmentTarget::Rex(target) => target.name.clone().unwrap_or_else(|| "Rex".into()),
     }
 }
 
@@ -449,6 +463,7 @@ impl Validate for EnvironmentTarget {
             EnvironmentTarget::LibvirtConsole { domain, .. } => {
                 check("domain", domain, is_libvirt_domain, LIBVIRT_DOMAIN_PATTERN)
             }
+            EnvironmentTarget::Rex(target) => target.validate_rex_at(path),
         }
     }
 }

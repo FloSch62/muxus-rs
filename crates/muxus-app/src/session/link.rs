@@ -206,6 +206,7 @@ impl TransportReader {
                 sftp_available: None,
                 summary: None,
                 system_open_ssh: None,
+                kept: None,
             })));
         }
         if self.closing {
