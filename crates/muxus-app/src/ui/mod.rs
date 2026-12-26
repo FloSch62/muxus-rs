@@ -54,6 +54,8 @@ mod strip_actions;
 mod strip_scenes;
 mod tab_actions;
 mod tab_drag;
+mod tab_menu;
+mod tab_placement;
 mod terminal;
 mod terminal_actions;
 mod toast;
