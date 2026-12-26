@@ -48,6 +48,7 @@ pub mod recovery;
 pub mod routes;
 pub mod scripts;
 pub mod shared_sessions;
+pub mod source_control;
 pub mod sr_language;
 pub mod stats;
 pub mod terminal;

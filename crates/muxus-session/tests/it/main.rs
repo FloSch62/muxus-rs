@@ -30,6 +30,7 @@ mod session_log_file;
 mod session_recorder;
 mod shared_sessions;
 mod shared_sessions_portal;
+mod source_control;
 mod sr_language_models;
 mod sr_language_os;
 mod sr_language_process_memory;
