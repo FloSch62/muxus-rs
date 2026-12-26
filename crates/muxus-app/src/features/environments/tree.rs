@@ -21,6 +21,9 @@ pub const LEVEL: f32 = 12.;
 /// (the `workloads` container queries).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PanelWidth {
+    /// At most 300px, a narrow pane: every line puts what it ends in under its name, with
+    /// less indent, and a leaf's actions take a line of their own.
+    Narrow,
     /// At most 560px, as in the sidebar: a leaf's status goes under its name.
     Compact,
     Regular,
@@ -30,7 +33,9 @@ pub enum PanelWidth {
 
 impl PanelWidth {
     pub fn of(width: f32) -> Self {
-        if width <= 560. {
+        if width <= 300. {
+            PanelWidth::Narrow
+        } else if width <= 560. {
             PanelWidth::Compact
         } else if width < 700. {
             PanelWidth::Regular
@@ -40,7 +45,11 @@ impl PanelWidth {
     }
 
     pub fn compact(self) -> bool {
-        self == PanelWidth::Compact
+        matches!(self, PanelWidth::Narrow | PanelWidth::Compact)
+    }
+
+    pub fn narrow(self) -> bool {
+        self == PanelWidth::Narrow
     }
 }
 
@@ -217,30 +226,34 @@ pub fn tree_line(
     let top = spec.depth == 0;
     // A leaf that ends in plain words puts them under its name where the panel is narrow.
     let stacked = !expandable && matches!(spec.status, Some(LineStatus::Text(_)));
-    let stacks = stacked && width.compact();
+    let narrow = width.narrow();
+    let stacks = narrow || (stacked && width.compact());
     let ink = if spec.dim {
         p.text.secondary
     } else {
         p.text.primary
     };
-    let chevron = div()
-        .w(px(16.))
-        .flex()
-        .flex_none()
-        .when_some(spec.open, |el, open| {
-            el.child(icon(
-                if open { "ExpandMore" } else { "ChevronRight" },
-                16.,
-                p.text.secondary,
-            ))
-        });
+    // A leaf of a narrow pane gives the chevron's place to its name.
+    let chevron = (expandable || !narrow).then(|| {
+        div()
+            .w(px(16.))
+            .flex()
+            .flex_none()
+            .when_some(spec.open, |el, open| {
+                el.child(icon(
+                    if open { "ExpandMore" } else { "ChevronRight" },
+                    16.,
+                    p.text.secondary,
+                ))
+            })
+    });
     let size = if top { 13.5 } else { 13. };
     let title_weight = if spec.emphasis {
         weight::SEMIBOLD
     } else {
         weight::MEDIUM
     };
-    let title: AnyElement = if stacks && !spec.title_mono {
+    let title: AnyElement = if !expandable && width.compact() && !spec.title_mono {
         // A leaf's name wraps there instead of being cut off.
         paragraph(spec.title.clone())
             .size(size)
@@ -278,7 +291,8 @@ pub fn tree_line(
             ),
         );
     }
-    let hide_detail = width.compact() && (top || (stacked && spec.detail_mono));
+    let hide_detail =
+        (width.compact() && (top || (stacked && spec.detail_mono))) || (narrow && expandable);
     if let Some(detail) = spec.detail.clone().filter(|_| !hide_detail) {
         let mut detail = label(detail)
             .size(11.)
@@ -312,7 +326,9 @@ pub fn tree_line(
     }
     let mut body = div().flex().flex_1().min_w_0().gap_x(px(8.));
     body = if stacks {
-        body.flex_col().items_stretch().py(px(5.))
+        body.flex_col()
+            .items_stretch()
+            .py(px(if narrow { 3. } else { 5. }))
     } else {
         body.items_center()
     };
@@ -353,9 +369,15 @@ pub fn tree_line(
         } else {
             32.
         }))
-        .pl(px(3. + spec.depth as f32 * LEVEL))
         .pr(px(if spec.host_heading { 10. } else { 4. }))
         .when(expandable, |el| el.cursor_pointer());
+    row = if narrow {
+        row.pl(px(2. + spec.depth as f32 * 5.))
+            .gap(px(4.))
+            .flex_wrap()
+    } else {
+        row.pl(px(3. + spec.depth as f32 * LEVEL))
+    };
     row = if spec.host_heading {
         row.mt(px(6.))
             .rounded(px(6.))
@@ -371,15 +393,16 @@ pub fn tree_line(
         row.rounded(px(6.)).hover(|style| style.bg(p.action.hover))
     };
     row = row
-        .child(chevron)
+        .children(chevron)
         .children(spec.icon.map(|icon| div().flex().flex_none().child(icon)))
         .child(body);
     if !spec.actions.is_empty() {
+        let mut actions = div().flex().flex_none().items_center();
+        if narrow && !expandable {
+            actions = actions.w_full().justify_end();
+        }
         row = row.child(
-            div()
-                .flex()
-                .flex_none()
-                .items_center()
+            actions
                 .opacity(0.55)
                 .group_hover(group, |style| style.opacity(1.))
                 // A press on an action is the action's, not the line's (no toggle, no open).
