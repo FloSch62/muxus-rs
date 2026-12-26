@@ -4,6 +4,50 @@
 //! kept tab holds back.
 //!
 //! Nothing here draws: these are the rules the sidebar, the menus and the terminal view ask.
+//!
+//! # What the sidebar, the tabs and the settings use
+//!
+//! One [`hub::RexHub`] per window holds what is known and does what is asked. Both servers
+//! are served: a session says which one keeps it (`RexSession::server`).
+//!
+//! The model:
+//! - [`hub::RexHub::hosts`] is the remembered hosts ([`hosts::RexHosts`]): each
+//!   [`hosts::RexHostRecord`] with its sessions, what the host runs, and whether it is hidden,
+//!   monitored or collapsed.
+//! - [`hub::RexHub::link`] is how current a host's list is ([`hosts::RexLink`]);
+//!   [`hub::RexHub::is_reading`] and [`hub::RexHub::host_connected`] say the rest.
+//! - A change is the entity's own notice: observe the hub. What it asks of the window comes
+//!   as a [`hub::RexHubEvent`]: subscribe to it.
+//!
+//! The actions, each a method of [`hub::RexHub`] unless it says otherwise:
+//! - open a session, or one terminal of it: [`hub::RexHub::open_listed_rex_session`].
+//! - open a window: [`hub::RexHub::open_rex_window`].
+//! - new session: [`actions::ask_new_rex_session`] asks its name;
+//!   [`hub::RexHub::new_rex_session`] makes it.
+//! - new terminal: [`hub::RexHub::new_rex_terminal`].
+//! - split: [`hub::RexHub::split_rex_terminal`] from the list;
+//!   [`hub::RexHub::rex_sibling_profile`] for the pane or the copy of a tab.
+//! - detach: [`hub::RexHub::close_rex_tabs`] closes the tabs of a session or of a host and
+//!   leaves the session running; [`hub::RexHub::close_rex_session_tabs`] those of the session
+//!   a tab shows; [`hub::RexHub::disconnect_rex_host`] gives up the login kept for a host.
+//! - close a tab of a kept terminal: [`actions::close_kept_tab`] says whether it is detached,
+//!   ended, or asked about.
+//! - end: [`actions::ask_end_rex_session`], [`actions::ask_close_rex_window`],
+//!   [`actions::ask_close_rex_terminal`] and, from a tab, [`actions::ask_end_group_session`].
+//! - rename: [`actions::ask_rename_rex_session`], [`actions::ask_rename_rex_window`],
+//!   [`actions::ask_rename_rex_terminal`] where [`actions::can_rename_rex_terminal`].
+//! - what an [`actions::Asked`] comes to once it is answered: [`hub::RexHub::rex_do`].
+//! - look for sessions now: [`hub::RexHub::refresh_rex`] reads a connected host,
+//!   [`hub::RexHub::connect_rex_host`] logs in first, and [`hub::RexHub::watch`] names the
+//!   hosts on screen, which are then looked at every few seconds.
+//! - monitoring for a host: [`hub::RexHub::set_rex_monitoring`]; for all of them it is the
+//!   preference `rex_stay_connected`, handed over with [`hub::RexHub::set_prefs`].
+//! - hide a host: [`hub::RexHub::set_hidden`]; forget it: [`hub::RexHub::forget_host`].
+//! - add a host: [`sessions::typed_rex_host`] reads what was typed;
+//!   [`hub::RexHub::add_rex_host`] logs in and lists it.
+//! - start the server on a host that has none running: [`hub::RexHub::start_rex_server`].
+//! - fold a host's sessions, or move one in the list: [`hub::RexHub::set_collapsed`],
+//!   [`hub::RexHub::place_session`].
 
 use muxus_store::prefs::PrefsState;
 use muxus_store::prefs::state::{KeptTabCloseAction, NewTerminalKind, RexOpenLinks};
