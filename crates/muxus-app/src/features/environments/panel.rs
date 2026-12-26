@@ -414,14 +414,7 @@ impl EnvironmentsPanel {
             cx.subscribe(&filter_input, |this, input, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
                     let filter = input.read(cx).value().trim().to_lowercase();
-                    if filter != this.filter {
-                        // Every search starts with its matches revealed.
-                        this.search_closed.clear();
-                        if filter.is_empty() {
-                            this.lazy_touched.clear();
-                        }
-                        this.filter = filter;
-                    }
+                    this.set_filter(filter);
                     cx.notify();
                 }
             }),
@@ -921,7 +914,7 @@ impl EnvironmentsPanel {
 
     /// Group by host or by tool, and remember it. A host opened from the sidebar stays the
     /// picked one when the view leaves it for the tools (`groupBy`).
-    fn group_by(&mut self, grouping: WorkloadGrouping, cx: &mut Context<Self>) {
+    pub fn group_by(&mut self, grouping: WorkloadGrouping, cx: &mut Context<Self>) {
         if grouping == WorkloadGrouping::Tool
             && let Some(key) = self.scope_key(cx)
         {
@@ -962,6 +955,26 @@ impl EnvironmentsPanel {
         self.shown_forwards = true;
         self.expansion.insert(format!("{host_key}/ports"), true);
         cx.notify();
+    }
+
+    /// Look for `text`, as typing it into the search does.
+    pub fn search(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.filter_input.update(cx, |state, cx| {
+            state.set_value(text.to_string(), window, cx)
+        });
+        self.set_filter(text.trim().to_lowercase());
+        cx.notify();
+    }
+
+    fn set_filter(&mut self, filter: String) {
+        if filter != self.filter {
+            // Every search starts with its matches revealed.
+            self.search_closed.clear();
+            if filter.is_empty() {
+                self.lazy_touched.clear();
+            }
+            self.filter = filter;
+        }
     }
 
     /// Show one host by its key, or every host, as the host picker does.
