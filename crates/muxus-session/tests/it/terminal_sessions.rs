@@ -1097,6 +1097,45 @@ async fn a_dial_announces_readiness_and_hands_the_transport_to_a_forward() {
     sandbox.stop().await;
 }
 
+/// `terminal-socket-dial`: a shell-less login is let go with its window, where a terminal
+/// waits for a window to come back.
+#[tokio::test]
+async fn a_background_login_is_released_at_once_when_its_window_goes_away() {
+    let (sandbox, _server) = ssh_lab(&["  StrictHostKeyChecking accept-new"]).await;
+    let dial = sandbox.backend.open_session(body(json!({
+        "op": "dial", "profile": { "kind": "ssh", "target": "lab" },
+    })));
+    sign_in(&dial).await;
+    assert_eq!(
+        sandbox
+            .backend
+            .connections_list()
+            .await
+            .unwrap()
+            .connections
+            .len(),
+        1
+    );
+    dial.detach();
+    // Far inside the fifteen seconds a terminal is kept for.
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !sandbox.backend.terminal_ids().is_empty()
+            || !sandbox
+                .backend
+                .connections_list()
+                .await
+                .unwrap()
+                .connections
+                .is_empty()
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the login and its connection are let go");
+    sandbox.stop().await;
+}
+
 #[tokio::test]
 async fn a_folder_login_sequence_runs_over_the_ssh_shell() {
     let (sandbox, _server) = ssh_lab(&["  StrictHostKeyChecking accept-new"]).await;

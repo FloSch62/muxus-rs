@@ -93,9 +93,16 @@ struct Session {
 pub(crate) fn start(backend: &Backend, first: TerminalClientMessage) -> SessionHandle {
     let shared = backend.shared.clone();
     let terminal_id = format!("terminal-{}", short_id(16));
+    // Only terminal tabs come back after their window went away. A shell-less login belongs to
+    // its window, and a new window opens its own.
+    let reattach_grace = if matches!(first, TerminalClientMessage::Dial { .. }) {
+        std::time::Duration::ZERO
+    } else {
+        shared.config.reattach_grace
+    };
     let (facade, handle) = Facade::new(
         terminal_id.clone(),
-        shared.config.reattach_grace,
+        reattach_grace,
         shared.runtime.clone(),
         &shared.sessions,
     );
