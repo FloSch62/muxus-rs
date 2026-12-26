@@ -46,8 +46,8 @@ use super::formatting::format_document;
 use super::general_text::remote_editor_highlighters;
 use super::goto_line::{GotoTarget, parse_position};
 use super::language::{
-    GENERAL_TEXT_LANGUAGE_ID, header_language_label, highlighter_language, language_for_path,
-    language_label, language_options,
+    GENERAL_TEXT_LANGUAGE_ID, header_language_label, highlighter_language, is_sr_language,
+    language_for_path, language_label, language_options,
 };
 use super::minimap::{MinimapFrame, SharedMinimap, minimap_layer};
 use super::overlays::{
@@ -167,8 +167,8 @@ struct Document {
     hard_tabs: bool,
     crlf: bool,
     wrap: bool,
-    /// The theme mode and grammar the editor was last styled for.
-    styled: Option<(bool, &'static str)>,
+    /// The window theme and grammar the editor was last styled for.
+    styled: Option<(muxus_ui::theme::ThemeId, &'static str)>,
     /// Links, highlights and problems (Monaco's language features).
     features: DocumentFeatures,
     /// The minimap's hover, drag and drawn lines, and its width as the last frame laid it out.
@@ -997,9 +997,9 @@ impl RemoteEditorWorkspace {
         });
         let observed = path.to_string();
         cx.observe(&editor, move |this, editor, cx| {
-            let dark = cx.theme().mode.is_dark();
+            let app = cx.theme().app;
             if let Some(document) = this.documents.get_mut(&observed) {
-                document.features.cursor_moved(&editor, dark, cx);
+                document.features.cursor_moved(&editor, app, cx);
             }
             cx.notify();
         })
@@ -1013,7 +1013,7 @@ impl RemoteEditorWorkspace {
     /// not on every render (that, and detecting the language on the whole text each time,
     /// made typing lag and fast keystrokes go missing).
     fn style_editor(&mut self, path: &str, editor: &Entity<EditorState>, cx: &mut App) {
-        let dark = cx.theme().mode.is_dark();
+        let app = cx.theme().app;
         let grammar = {
             // Only the first line (a shebang) says anything the path does not.
             let first_line = {
@@ -1026,14 +1026,24 @@ impl RemoteEditorWorkspace {
         let Some(document) = self.documents.get_mut(path) else {
             return;
         };
-        if document.styled == Some((dark, grammar)) {
+        if document.styled == Some((app.id, grammar)) {
             return;
         }
-        document.styled = Some((dark, grammar));
-        let base = muxus_ui::syntax::code_editor_style(dark, grammar);
-        let colors = MonacoColors::new(dark);
+        document.styled = Some((app.id, grammar));
+        // The Nokia grammars name their tokens as Monarch does, like General Text.
+        let tokens = if is_sr_language(grammar) {
+            muxus_ui::syntax::MONARCH_GENERAL_TEXT
+        } else {
+            grammar
+        };
+        // Monaco's own colors in Light and Dark, the window theme's in the others
+        // (`defineTheme` in `editor/monaco-setup.ts`).
+        let base = muxus_ui::syntax::code_editor_style_for(app, tokens);
+        let colors = MonacoColors::for_theme(app);
         let style = InputEditorStyle {
-            fold_icon_renderer: Some(crate::util::code_editor::mouseover_fold_icons(dark)),
+            fold_icon_renderer: Some(crate::util::code_editor::mouseover_fold_icons_in(
+                colors.line_number,
+            )),
             // Monaco's squiggles.
             diagnostics: DiagnosticColors {
                 error: colors.error,
@@ -1678,7 +1688,7 @@ impl RemoteEditorWorkspace {
     }
 
     fn analyze(&mut self, path: &str, cx: &mut Context<Self>) {
-        let dark = cx.theme().mode.is_dark();
+        let app = cx.theme().app;
         let Some(document) = self.documents.get(path) else {
             return;
         };
@@ -1687,7 +1697,7 @@ impl RemoteEditorWorkspace {
         if let Some(document) = self.documents.get_mut(path) {
             document.analysis = None;
             let editor = document.editor.clone();
-            document.features.text_changed(&editor, &language, dark, cx);
+            document.features.text_changed(&editor, &language, app, cx);
         }
     }
 
@@ -1802,7 +1812,7 @@ impl RemoteEditorWorkspace {
     fn render_problem_widget(
         &self,
         frame: EditorFrame,
-        dark: bool,
+        app: &'static muxus_ui::theme::AppTheme,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
@@ -1847,7 +1857,7 @@ impl RemoteEditorWorkspace {
             widget,
             base_name(path).to_string().into(),
             place,
-            dark,
+            app,
             actions,
         ))
     }
@@ -1970,7 +1980,7 @@ impl RemoteEditorWorkspace {
 
     fn render_goto_line(&self, theme: &Theme) -> Option<AnyElement> {
         let goto = self.goto.as_ref()?;
-        let colors = MonacoColors::new(theme.mode.is_dark());
+        let colors = MonacoColors::for_theme(theme.app);
         let widget = div()
             .w(relative(0.62))
             .max_w(px(600.))
@@ -2474,7 +2484,7 @@ impl RemoteEditorWorkspace {
             }
         });
         let dark = theme.mode.is_dark();
-        let colors = MonacoColors::new(dark);
+        let colors = MonacoColors::for_theme(theme.app);
         let (bg, fg) = (colors.footer_background, colors.footer_ink);
         let (border, hover) = if dark {
             (
@@ -2927,9 +2937,9 @@ impl Render for RemoteEditorWorkspace {
                     )
             }
             Some(document) if !document.loading => {
-                let dark = theme.mode.is_dark();
-                let colors = MonacoColors::new(dark);
-                let mut overlay = document.features.overlay_data(&document.editor, dark, cx);
+                let app = theme.app;
+                let colors = MonacoColors::for_theme(app);
+                let mut overlay = document.features.overlay_data(&document.editor, app, cx);
                 overlay.minimap_room = Some(document.minimap_room.clone());
                 overlay.previewed_line = self
                     .goto
@@ -2955,9 +2965,9 @@ impl Render for RemoteEditorWorkspace {
                     document.minimap.clone(),
                     Rc::new(document.features.minimap_data(document.tab_size)),
                     minimap_frame,
-                    dark,
+                    app,
                 );
-                let problem_widget = self.render_problem_widget(frame, dark, window, cx);
+                let problem_widget = self.render_problem_widget(frame, app, window, cx);
                 body.child(
                     div()
                         .relative()
@@ -2974,11 +2984,11 @@ impl Render for RemoteEditorWorkspace {
                             document.editor.clone(),
                             overlay.clone(),
                             frame,
-                            dark,
+                            app,
                         ))
                         .child(Editor::new(&document.editor))
                         .child(minimap)
-                        .child(gutter_layer(document.editor.clone(), overlay, frame, dark))
+                        .child(gutter_layer(document.editor.clone(), overlay, frame, app))
                         .children(problem_widget)
                         .children(self.render_goto_line(&theme)),
                 )
