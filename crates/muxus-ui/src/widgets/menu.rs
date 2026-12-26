@@ -422,6 +422,8 @@ pub struct MenuItem {
     destructive: bool,
     on_click: Option<Handler>,
     detail: Option<SharedString>,
+    /// The detail is a list's second line and not an option's caption.
+    list_text: bool,
     highlighted: bool,
     prefix: Option<AnyElement>,
     prefix_gap: f32,
@@ -455,6 +457,7 @@ impl MenuItem {
             destructive: false,
             on_click: None,
             detail: None,
+            list_text: false,
             highlighted: false,
             prefix: None,
             body: None,
@@ -506,6 +509,16 @@ impl MenuItem {
     /// details): the label drops to body2 and the detail is a caption.
     pub fn detail(mut self, detail: impl Into<SharedString>) -> Self {
         self.detail = Some(detail.into());
+        self
+    }
+
+    /// A second line under the label as MUI's `ListItemText` writes its `secondary`: the
+    /// label keeps the item's type, the line under it is body2 in the secondary text color,
+    /// and the item is exactly as tall as the two (a list of things with what tells them
+    /// apart under each).
+    pub fn secondary(mut self, secondary: impl Into<SharedString>) -> Self {
+        self.detail = Some(secondary.into());
+        self.list_text = true;
         self
     }
 
@@ -686,6 +699,11 @@ impl MenuItem {
         }
         item = if self.body.is_some() {
             item.items_start().py(px(6.))
+        } else if self.detail.is_some() && self.list_text {
+            // Two lines of known heights, as an exact height for the reason given below.
+            item.h(px(2. * pad_y
+                + line_height
+                + theme.typography.body2.line_height))
         } else if self.detail.is_some() {
             // Two lines: padding around their natural height.
             item.py(px(pad_y))
@@ -750,6 +768,26 @@ impl MenuItem {
         }
         item = match (self.body, self.detail) {
             (Some(body), _) => item.child(div().flex_1().min_w_0().child(body)),
+            (None, Some(detail)) if self.list_text => item.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .child(
+                        label(self.label)
+                            .size(size)
+                            .weight(weight)
+                            .line_height(line_height)
+                            .tracking(tracking)
+                            .color(ink),
+                    )
+                    .child(
+                        label(detail)
+                            .variant(theme.typography.body2)
+                            .color(p.text.secondary),
+                    ),
+            ),
             (None, Some(detail)) => {
                 let (body2, caption) = (theme.typography.body2, theme.typography.caption);
                 item.child(
