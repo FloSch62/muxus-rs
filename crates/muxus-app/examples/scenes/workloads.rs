@@ -10,7 +10,9 @@
 //! `MUXUS_SCENE`: `host` (default, `environments.png`: the sidebar's sheet on web-01),
 //! `hosts` (every host), `tools` (grouped by tool, on the index of every tool), `tool`
 //! (grouped by tool, on Docker), `pane` (dropped onto a tab as a tool pane of web-01,
-//! 900 px wide). `MUXUS_THEME=dark` for the dark variant.
+//! 900 px wide), `lab` and `lab-pane` (an invented hypervisor with every other tool: stopped
+//! and failed containers, a Containerlab lab, Kubernetes contexts, Proxmox guests and libvirt
+//! VMs). `MUXUS_THEME=dark` for the dark variant.
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -23,8 +25,10 @@ use muxus_app::features::settings::SettingsPrefs;
 use muxus_app::model::SshProfile;
 use muxus_core::api::{ForwardInfo, ForwardLifecycle, ForwardOrigin, ForwardStatus, ForwardType};
 use muxus_core::environments::{
-    ContainerInfo, ContainerPort, ContainerRuntime, ContainerRuntimeEnvironment, HostEnvironment,
-    ListeningPort,
+    ContainerInfo, ContainerPort, ContainerRuntime, ContainerRuntimeEnvironment,
+    ContainerlabEnvironment, ContainerlabLab, ContainerlabLabels, ContainerlabNode,
+    HostEnvironment, KubernetesEnvironment, LibvirtDomain, LibvirtEnvironment, LibvirtUri,
+    ListeningPort, ProxmoxEnvironment, ProxmoxGuest, ProxmoxGuestType,
 };
 use muxus_store::prefs::state::{ThemeMode, WorkloadGrouping};
 use muxus_ui::gpui_kit::{
@@ -83,6 +87,152 @@ fn web_containers(host: &str) -> Vec<HostEnvironment> {
             ),
         ],
     })]
+}
+
+fn standalone(id: &str, name: &str, image: &str, state: &str, status: &str) -> ContainerInfo {
+    ContainerInfo {
+        state: state.into(),
+        status: status.into(),
+        compose_project: None,
+        ..container(id, name, image, Vec::new())
+    }
+}
+
+fn lab_node(name: &str, kind: &str, state: &str, ipv4: Option<&str>) -> ContainerlabNode {
+    ContainerlabNode {
+        name: name.into(),
+        container: format!("clab-fabric-{name}"),
+        kind: kind.into(),
+        image: "ghcr.io/nokia/srlinux:24.10".into(),
+        state: state.into(),
+        ipv4: ipv4.map(String::from),
+        ipv6: None,
+    }
+}
+
+fn guest(
+    vmid: u32,
+    name: &str,
+    guest_type: ProxmoxGuestType,
+    status: &str,
+    template: bool,
+) -> ProxmoxGuest {
+    let running = status == "running";
+    ProxmoxGuest {
+        vmid,
+        name: name.into(),
+        guest_type,
+        status: status.into(),
+        node: Some("hv-01".into()),
+        cpu: running.then_some(0.07),
+        maxcpu: running.then_some(4.),
+        mem: running.then_some(3.2 * 1024. * 1024. * 1024.),
+        maxmem: running.then_some(8. * 1024. * 1024. * 1024.),
+        uptime: None,
+        template: template.then_some(true),
+    }
+}
+
+fn domain(name: &str, state: &str, id: Option<i64>) -> LibvirtDomain {
+    LibvirtDomain {
+        name: name.into(),
+        state: state.into(),
+        id,
+        uri: Some(LibvirtUri::System),
+    }
+}
+
+/// An invented hypervisor that has every tool but the ones the web servers show.
+fn lab_environments() -> Vec<HostEnvironment> {
+    let mut spine = container("f1", "clab-fabric-spine1", "srlinux", Vec::new());
+    spine.compose_project = None;
+    spine.ports = vec![ContainerPort {
+        host_ip: Some("0.0.0.0".into()),
+        host_port: Some(57400),
+        container_port: 57400,
+        protocol: "tcp".into(),
+    }];
+    spine.containerlab = Some(ContainerlabLabels {
+        lab: "fabric".into(),
+        node: "spine1".into(),
+        kind: "nokia_srlinux".into(),
+        topology_file: Some("/home/ops/fabric/fabric.clab.yml".into()),
+        owner: Some("ops".into()),
+        internal: None,
+        root_container: None,
+    });
+    vec![
+        HostEnvironment::Containers(ContainerRuntimeEnvironment {
+            runtime: ContainerRuntime::Podman,
+            version: Some("5.2.3".into()),
+            containers: vec![
+                standalone("p1", "registry", "registry:2", "running", "Up 3 weeks"),
+                standalone(
+                    "p2",
+                    "backup",
+                    "restic:0.17",
+                    "exited",
+                    "Exited (1) 2 hours ago",
+                ),
+                standalone(
+                    "p3",
+                    "migrate",
+                    "edge-migrate:2.14",
+                    "exited",
+                    "Exited (0) 5 days ago",
+                ),
+                standalone("p4", "seed", "edge-seed:2.14", "created", "Created"),
+                standalone(
+                    "p5",
+                    "old-proxy",
+                    "haproxy:2.8",
+                    "exited",
+                    "Exited (0) 3 weeks ago",
+                ),
+            ],
+        }),
+        HostEnvironment::Containers(ContainerRuntimeEnvironment {
+            runtime: ContainerRuntime::Docker,
+            version: Some("27.3.1".into()),
+            containers: vec![spine],
+        }),
+        HostEnvironment::Containerlab(ContainerlabEnvironment {
+            labs: vec![ContainerlabLab {
+                name: "fabric".into(),
+                runtime: ContainerRuntime::Docker,
+                topology_file: Some("/home/ops/fabric/fabric.clab.yml".into()),
+                owner: Some("ops".into()),
+                nodes: vec![
+                    lab_node("spine1", "nokia_srlinux", "running", Some("172.20.20.11")),
+                    lab_node("leaf1", "nokia_srlinux", "running", Some("172.20.20.21")),
+                    lab_node("leaf2", "nokia_srlinux", "exited", None),
+                ],
+                helpers: Some(2),
+            }],
+        }),
+        HostEnvironment::Kubernetes(KubernetesEnvironment {
+            version: Some("1.31.2".into()),
+            contexts: vec!["prod".into(), "staging".into()],
+            current_context: None,
+        }),
+        HostEnvironment::Proxmox(ProxmoxEnvironment {
+            version: Some("8.2.7".into()),
+            guests: vec![
+                guest(101, "db-01", ProxmoxGuestType::Qemu, "running", false),
+                guest(204, "runner", ProxmoxGuestType::Lxc, "running", false),
+                guest(310, "scratch", ProxmoxGuestType::Qemu, "stopped", false),
+                guest(900, "debian-12", ProxmoxGuestType::Qemu, "stopped", true),
+            ],
+        }),
+        HostEnvironment::Libvirt(LibvirtEnvironment {
+            version: Some("10.0.0".into()),
+            domains: vec![
+                domain("design-vm", "running", Some(3)),
+                domain("win-build", "shut off", None),
+                domain("fuzz", "crashed", None),
+            ],
+        }),
+    ]
 }
 
 fn listening(port: u16, addresses: &[&str], process: &str) -> ListeningPort {
@@ -191,21 +341,35 @@ pub fn main() {
                     .duration_since(UNIX_EPOCH)
                     .map(|elapsed| elapsed.as_millis() as u64)
                     .unwrap_or_default();
-                let web = web_host("web-01");
+                let lab = which.starts_with("lab");
+                let web = if lab {
+                    EnvironmentHost {
+                        color: Some("#8b5cf6".into()),
+                        icon: None,
+                        ..web_host("hv-01")
+                    }
+                } else {
+                    web_host("web-01")
+                };
                 let hub = cx.new(|_| EnvironmentsHub::new(backend));
                 hub.update(cx, |hub, cx| {
-                    hub.show_reading(web.clone(), web_containers("web-01"), now, cx);
-                    if which != "host" && which != "pane" {
+                    let environments = if lab {
+                        lab_environments()
+                    } else {
+                        web_containers("web-01")
+                    };
+                    hub.show_reading(web.clone(), environments, now, cx);
+                    if matches!(which.as_str(), "hosts" | "tools" | "tool") {
                         hub.show_reading(web_host("web-02"), web_containers("web-02"), now, cx);
                         hub.show_reading(EnvironmentHost::local(), Vec::new(), now, cx);
                     }
                     let scope = match which.as_str() {
-                        "host" => PanelScope::Host(web.key.clone()),
+                        "host" | "lab" => PanelScope::Host(web.key.clone()),
                         _ => PanelScope::All,
                     };
                     hub.set_panel(scope, cx);
                 });
-                let pane = which == "pane";
+                let pane = which.ends_with("pane");
                 let placement = if pane {
                     PanelPlacement::Pane {
                         host_key: web.key.clone(),
@@ -215,13 +379,15 @@ pub fn main() {
                 };
                 let panel = workloads_view(hub, placement, window, cx);
                 panel.update(cx, |panel, cx| {
-                    panel.show_ports(
-                        &web.key,
-                        web_ports(),
-                        Some(CONNECTION.into()),
-                        vec![web_forward()],
-                        cx,
-                    );
+                    if !lab {
+                        panel.show_ports(
+                            &web.key,
+                            web_ports(),
+                            Some(CONNECTION.into()),
+                            vec![web_forward()],
+                            cx,
+                        );
+                    }
                     match which.as_str() {
                         "hosts" => panel.pick_host(None, cx),
                         "tools" => panel.show_tool("all", cx),

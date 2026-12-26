@@ -138,5 +138,8 @@ they are a few pixels wider; lines of 46.75 px, which Chromium places on half pi
 
 Without a reference picture, checked by eye in both themes: `hosts` (every host, each under its
 own heading), `tools` (the index of tools), `tool` (the Docker tab, a heading per host),
-`pane` (a tool pane 900 px wide: one line per item, no title row), and the menus of the
+`pane` (a tool pane 900 px wide: one line per item, no title row), `lab` and `lab-pane` (an
+invented hypervisor: a failed and a created container in view over "Stopped containers (2)", a
+lab with its nodes' addresses and a published port, Kubernetes closed, Proxmox with "Stopped
+guests" and "Templates", libvirt with a crashed VM over "Shut off VMs"), and the menus of the
 grouping, the host picker and a container.
