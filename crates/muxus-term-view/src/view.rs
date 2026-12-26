@@ -1815,9 +1815,7 @@ impl TerminalView {
         for pixel in sprite.pixels_mut() {
             pixel.0.swap(0, 2);
         }
-        let image = Arc::new(RenderImage::new(smallvec::smallvec![image::Frame::new(
-            sprite
-        )]));
+        let image = Arc::new(RenderImage::new(vec![image::Frame::new(sprite)]));
         let cached = CachedImage {
             pixels: pixels.clone(),
             size,

@@ -264,9 +264,6 @@ fn main() {
                     };
                     cx.new(|_| Scene { dialog })
                 });
-            if opened.is_err() {
-                eprintln!("the window did not open");
-                cx.quit();
-            }
+            muxus_ui::widgets::window_frame::open_or_quit(opened, cx);
         });
 }

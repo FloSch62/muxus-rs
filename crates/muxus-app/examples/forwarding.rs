@@ -169,7 +169,7 @@ fn main() {
             };
             let backend = backend.clone();
             let scene = scene.clone();
-            muxus_ui::gpui_kit::open_window(options, cx, move |window, cx| {
+            let opening = muxus_ui::gpui_kit::open_window(options, cx, move |window, cx| {
                 if fullscreen {
                     window.toggle_fullscreen();
                 }
@@ -213,8 +213,8 @@ fn main() {
                         .detach();
                 }
                 cx.new(|_| Scene { panel })
-            })
-            .expect("open the window");
+            });
+            muxus_ui::widgets::window_frame::open_or_quit(opening, cx);
         });
     drop(demo);
 }

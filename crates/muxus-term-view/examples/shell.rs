@@ -195,7 +195,7 @@ fn main() {
                 ..Default::default()
             };
             let program = program.clone();
-            gpui_kit::open_window(options, cx, move |window, cx| {
+            let opening = gpui_kit::open_window(options, cx, move |window, cx| {
                 let channels = spawn_pty(program);
                 let terminal = new_terminal_view(channels, settings, window, cx);
                 let subscription = cx.subscribe(
@@ -234,7 +234,7 @@ fn main() {
                     terminal,
                     _subscription: subscription,
                 })
-            })
-            .expect("open window");
+            });
+            muxus_ui::widgets::window_frame::open_or_quit(opening, cx);
         });
 }

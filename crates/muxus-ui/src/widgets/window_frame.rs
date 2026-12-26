@@ -24,10 +24,26 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     AnyElement, App, BoxShadow, CursorStyle, Decorations, Div, ElementId, Hsla, InteractiveElement,
     IntoElement, MouseButton, MouseDownEvent, ParentElement, ResizeEdge, SharedString, Size,
-    Stateful, StatefulInteractiveElement, Styled, TitlebarOptions, Window, WindowBounds,
+    Stateful, StatefulInteractiveElement, Styled, Task, TitlebarOptions, Window, WindowBounds,
     WindowDecorations, WindowOptions, div, point,
 };
 use gpui_kit::{Global, WindowId};
+
+/// For a window the program has nothing to do without (an example's only window): quit,
+/// with the reason on standard error, when it does not open.
+///
+/// GPUI opens a window on a later turn of the event loop and hands back a task
+/// (`gpui_kit::open_window`, `App::open_window`); dropping that task would cancel the
+/// window, so every caller has to keep it somewhere. This keeps it.
+pub fn open_or_quit<T: 'static>(opening: Task<gpui_kit::Result<T>>, cx: &App) {
+    cx.spawn(async move |cx| {
+        if let Err(error) = opening.await {
+            eprintln!("the window did not open: {error:#}");
+            cx.update(|cx| cx.quit());
+        }
+    })
+    .detach();
+}
 
 /// The options of every Muxus window (`appWindowOptions` in `electron/src/main.ts`):
 /// frameless, with the app's own title bar, frame and controls, the traffic lights where the

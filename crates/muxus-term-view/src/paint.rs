@@ -304,13 +304,13 @@ pub(crate) fn paint_frame(
     // primitive outside a layer finds its place among everything it overlaps; a screen of
     // colored cells has thousands.
     paint_images(ImageLayer::UnderBackgrounds, window);
-    window.paint_layer(bounds, |window| {
+    window.paint_layer(|window| {
         for (row_index, row) in frame.rows.iter().enumerate() {
             paint_backgrounds(row, origin_x, row_y(row_index), cell, window);
         }
     });
     paint_images(ImageLayer::UnderText, window);
-    window.paint_layer(bounds, |window| {
+    window.paint_layer(|window| {
         for (row_index, row) in frame.rows.iter().enumerate() {
             let y = row_y(row_index);
             paint_text(
@@ -640,9 +640,9 @@ fn paint_box_glyph(
                 builder
             }
             Shape::Fill { subpaths } => {
-                let mut builder = PathBuilder::fill().with_style(PathStyle::Fill(
-                    FillOptions::default().with_fill_rule(FillRule::NonZero),
-                ));
+                let mut builder = PathBuilder::fill().with_style(PathStyle::Fill(FillOptions {
+                    fill_rule: FillRule::NonZero,
+                }));
                 for segments in subpaths {
                     trace(&mut builder, segments);
                 }

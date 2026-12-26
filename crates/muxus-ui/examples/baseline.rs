@@ -70,10 +70,10 @@ fn main() {
         .run(move |cx| {
             muxus_ui::init(muxus_ui::theme::Mode::Light, cx);
             let configs = configs.clone();
-            gpui_kit::open_window(WindowOptions::default(), cx, move |window, cx| {
+            let opening = gpui_kit::open_window(WindowOptions::default(), cx, move |window, cx| {
                 window.toggle_fullscreen();
                 cx.new(|_| Probe(configs))
-            })
-            .expect("open window");
+            });
+            muxus_ui::widgets::window_frame::open_or_quit(opening, cx);
         });
 }

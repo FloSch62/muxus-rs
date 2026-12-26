@@ -270,9 +270,6 @@ fn main() {
                     }
                     cx.new(|_| Scene { editor, picker })
                 });
-            if handle.is_err() {
-                eprintln!("the window did not open");
-                cx.quit();
-            }
+            muxus_ui::widgets::window_frame::open_or_quit(handle, cx);
         });
 }

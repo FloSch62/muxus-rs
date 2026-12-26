@@ -8,9 +8,9 @@ use std::sync::Arc;
 use muxus_ssh::sftp::SftpWindowLease;
 use muxus_ui::gpui_kit::prelude::FluentBuilder;
 use muxus_ui::gpui_kit::{
-    AnyWindowHandle, App, AppContext, Bounds, Context, Entity, FocusHandle, Focusable, FontWeight,
+    App, AppContext, Bounds, Context, Entity, FocusHandle, Focusable, FontWeight,
     InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Pixels, Render, Styled,
-    Subscription, Window, WindowBounds, WindowOptions, div, px, size,
+    Subscription, TaskExt, Window, WindowBounds, WindowOptions, div, px, size,
 };
 use muxus_ui::label::label;
 use muxus_ui::theme::{ActiveTheme, layout};
@@ -242,10 +242,7 @@ pub fn sftp_window_options(title: &str, bounds: Bounds<Pixels>) -> WindowOptions
 }
 
 /// Open the file browser in a window of its own (`openAppWindow({ kind: 'sftp' })`).
-pub fn open_sftp_window(
-    launch: SftpWindowLaunch,
-    cx: &mut App,
-) -> Option<(AnyWindowHandle, Entity<SftpWindow>)> {
+pub fn open_sftp_window(launch: SftpWindowLaunch, cx: &mut App) {
     // `createWindow` for an SFTP launch: the main window's size held to 960–1280 by
     // 640–900, the same frameless look (the app draws the frame and the controls).
     let bounds = Bounds::centered(
@@ -257,10 +254,11 @@ pub fn open_sftp_window(
         cx,
     );
     let options = sftp_window_options(&launch.title, bounds);
+    // The window opens on a later turn of the event loop; nothing here waits for it.
     muxus_ui::gpui_kit::open_window(options, cx, move |window, cx| {
         cx.new(|cx| SftpWindow::new(launch, window, cx))
     })
-    .ok()
+    .detach_and_log_err(cx);
 }
 
 #[cfg(test)]

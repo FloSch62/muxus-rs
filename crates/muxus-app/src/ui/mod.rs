@@ -281,11 +281,11 @@ pub fn run() {
             if launch_menu == Some(launch_menu_os::LaunchMenuKind::JumpList) {
                 launch_menu_os::set_app_user_model_id(&app_user_model_id, cx);
             }
-            if let Some(instance) = primary {
+            let later_launches = primary.map(|instance| {
                 let events = instance.events();
                 cx.set_global(InstanceGuard(instance));
-                desktop::listen(events, cx);
-            }
+                events
+            });
             if let Some(backend) = backend.clone() {
                 // Every window reads the one preferences entity and applies its changes live.
                 SettingsPrefs::init(backend.clone(), base_prefs.clone(), cx);
@@ -335,7 +335,7 @@ pub fn run() {
             // The window's root is the app shell itself, without the component
             // library's window wrapper, which would draw its own border around
             // a floating window (the frame is `muxus_ui::widgets::window_frame`).
-            cx.open_window(options, move |window, cx| {
+            let opening = cx.open_window(options, move |window, cx| {
                 if fullscreen {
                     window.toggle_fullscreen();
                 }
@@ -403,8 +403,20 @@ pub fn run() {
                     }
                     shell
                 })
+            });
+            // GPUI opens the window on the next turn of the event loop. Without its first
+            // window the app has nothing to run, so it stops as it did when opening was
+            // immediate.
+            cx.spawn(async move |cx| {
+                opening.await.expect("open the main window");
+                // What later processes hand over goes to a window, so listening starts with
+                // the first one: a launch that came in while this process was starting waits
+                // in the queue until then.
+                if let Some(events) = later_launches {
+                    cx.update(|cx| desktop::listen(events, cx));
+                }
             })
-            .expect("open the main window");
+            .detach();
             // Started from a terminal (`cargo run`, a script) rather than from the app bundle,
             // macOS leaves the app in the background: its window opens behind the terminal
             // without focus, and a background app's timers and frames are held back.
@@ -491,9 +503,12 @@ pub fn open_main_window(launch: MainWindowLaunch, cx: &mut muxus_ui::gpui_kit::A
             shell
         })
     });
-    if let Err(error) = opened {
-        main_log(MainLogLevel::Error, "could not open a window", Some(&error));
-    }
+    cx.spawn(async move |_| {
+        if let Err(error) = opened.await {
+            main_log(MainLogLevel::Error, "could not open a window", Some(&error));
+        }
+    })
+    .detach();
 }
 
 /// The main window's options: the Electron app's first-run size, its own frame, the app id

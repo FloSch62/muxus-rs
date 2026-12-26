@@ -89,12 +89,12 @@ pub fn open(cx: &mut App, build: impl FnOnce(&mut Window, &mut App) -> AnyView +
         app_id: Some("muxus".into()),
         ..Default::default()
     };
-    muxus_ui::gpui_kit::open_window(options, cx, move |window, cx| {
+    let opening = muxus_ui::gpui_kit::open_window(options, cx, move |window, cx| {
         if fullscreen {
             window.toggle_fullscreen();
         }
         let view = build(window, cx);
         cx.new(|_| Frame { view })
-    })
-    .expect("open the window");
+    });
+    muxus_ui::widgets::window_frame::open_or_quit(opening, cx);
 }
