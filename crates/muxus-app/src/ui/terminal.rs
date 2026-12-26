@@ -2326,8 +2326,8 @@ impl AppShell {
         .detach();
     }
 
-    /// `openEditor(tabId, path, false, position)`. The tab's editor opens a file at its start
-    /// until it takes a place in it; the line and column a link names arrive here.
+    /// `openEditor(tabId, path, false, position)`: the file opens at the line and column the
+    /// link names.
     fn open_editor_at(
         &mut self,
         tab_id: &str,
@@ -2335,8 +2335,11 @@ impl AppShell {
         position: Option<EditorPosition>,
         cx: &mut Context<Self>,
     ) {
-        let _ = position;
-        self.open_editor(tab_id, path, cx);
+        let position = position.map(|position| muxus_app::state::tab_state::EditorPosition {
+            line_number: u32::try_from(position.line_number).unwrap_or(u32::MAX),
+            column: u32::try_from(position.column).unwrap_or(u32::MAX),
+        });
+        self.open_editor_file(tab_id, path, false, position, cx);
     }
 
     /// An image on the clipboard pasted into a local terminal: saved as a

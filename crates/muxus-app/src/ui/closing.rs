@@ -2,6 +2,12 @@
 //! preference-gated "this ends a live session" question of
 //! `client/src/session-actions.ts`.
 
+use std::rc::Rc;
+
+use muxus_app::features::sftp::editor::registry::{
+    ClosingContext, HostQuestions, confirm_discard_remote_editors,
+};
+use muxus_app::state::tab_titles::tab_title;
 use muxus_app::state::tabs::TabStatus;
 use muxus_app::state::workspace_layout::PaneNode;
 use muxus_ui::gpui_kit::{AppContext, Context, Entity, Window};
@@ -65,8 +71,34 @@ impl AppShell {
         }
     }
 
+    /// What the questions about unsaved files need of this window (`state/dialogs.ts`, the
+    /// tab store): where they are asked, what a tab is called, how one comes to the front.
+    /// `None` before the window has its question host.
+    pub fn closing_context(&self, cx: &mut Context<Self>) -> Option<ClosingContext> {
+        let host = self.features.dialog_host.clone()?;
+        let (titles, activate) = (cx.weak_entity(), cx.weak_entity());
+        let (titles_cx, activate_cx) = (cx.to_async(), cx.to_async());
+        Some(ClosingContext {
+            questions: HostQuestions::new(host, cx.to_async()),
+            tab_title: Rc::new(move |tab_id| {
+                titles
+                    .read_with(&titles_cx, |shell, _| {
+                        shell.tabs.tab(tab_id).map(|tab| tab_title(tab).to_owned())
+                    })
+                    .ok()
+                    .flatten()
+            }),
+            activate_tab: Rc::new(move |tab_id| {
+                let _ = activate.update(&mut activate_cx.clone(), |shell, cx| {
+                    shell.tabs.activate(tab_id);
+                    shell.tabs_changed(cx);
+                });
+            }),
+        })
+    }
+
     /// `confirmDiscardRemoteEditors`: one question covers every unsaved file in the tabs
-    /// about to close (or the pane), then they close.
+    /// about to close (or the pane), then they close. A single file is offered to be saved.
     pub fn close_tabs_after_editors(
         &mut self,
         targets: Vec<String>,
@@ -74,30 +106,32 @@ impl AppShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let ids: Vec<&str> = targets.iter().map(String::as_str).collect();
-        match muxus_app::features::sftp::editor::registry::confirm_discard_remote_editors(&ids) {
-            Some(options) => self.open_confirm(
-                ConfirmRequest {
-                    title: options.title,
-                    description: options.description,
-                    confirm_label: options.confirm_label,
-                    destructive: options.destructive,
-                    checkbox: None,
-                    action: match pane {
-                        Some(pane) => ConfirmAction::DiscardAndClosePane(pane),
-                        None => ConfirmAction::DiscardAndCloseTabs(targets),
-                    },
-                },
-                window,
-                cx,
-            ),
-            None => match pane {
-                Some(pane) => {
-                    self.tabs.close_pane(&pane);
-                    self.tabs_changed(cx);
-                }
-                None => self.close_tabs_now(&targets, cx),
-            },
+        let Some(context) = self.closing_context(cx) else {
+            self.close_after_editors(&targets, pane.as_deref(), cx);
+            return;
+        };
+        cx.spawn_in(window, async move |this, cx| {
+            if confirm_discard_remote_editors(targets.clone(), context).await {
+                let _ = this.update(cx, |this, cx| {
+                    this.close_after_editors(&targets, pane.as_deref(), cx)
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn close_after_editors(
+        &mut self,
+        targets: &[String],
+        pane: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        match pane {
+            Some(pane) => {
+                self.tabs.close_pane(pane);
+                self.tabs_changed(cx);
+            }
+            None => self.close_tabs_now(targets, cx),
         }
     }
 
@@ -176,11 +210,6 @@ impl AppShell {
                         .map(|tab| tab.id.clone())
                         .collect();
                     self.close_tabs_after_editors(ids, Some(pane), window, cx)
-                }
-                ConfirmAction::DiscardAndCloseTabs(ids) => self.close_tabs_now(&ids, cx),
-                ConfirmAction::DiscardAndClosePane(pane) => {
-                    self.tabs.close_pane(&pane);
-                    self.tabs_changed(cx);
                 }
                 ConfirmAction::DeleteHosts(keys) => self.delete_hosts_now(&keys, cx),
                 ConfirmAction::ForceReconnect(id) => {

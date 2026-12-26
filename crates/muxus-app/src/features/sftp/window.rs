@@ -115,7 +115,11 @@ impl SftpWindow {
                                 this.active_path = Some(path.clone())
                             }
                             RemoteEditorEvent::Close(path) => this.close_file(path, window, cx),
-                            RemoteEditorEvent::ShowTerminal => {}
+                            RemoteEditorEvent::Open(path) => {
+                                this.open_file(path.clone(), window, cx)
+                            }
+                            // Nothing here opens a file to look at only.
+                            RemoteEditorEvent::Keep(_) | RemoteEditorEvent::ShowTerminal => {}
                         }
                         cx.notify();
                     });
