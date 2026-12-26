@@ -371,4 +371,20 @@ mod rex_data_stream {
         control.close();
         rex.stop().await;
     }
+
+    /// Not upstream's case: a stream that ends without a closing word has no reason to give.
+    #[tokio::test]
+    async fn reports_a_stream_that_just_broke_by_its_code_alone() {
+        let rex = FakeRex::start().await;
+        let (_block, control, ticket) = ticket_for(&rex).await;
+        let mut seen = Seen::default();
+        let stream = RexDataStream::open(&rex.dial(), &ticket).await.unwrap();
+        stream.live().await;
+        // The server goes away with its sockets, none of which says goodbye.
+        rex.stop().await;
+        seen.until(&stream, "the end is told", |seen| !seen.closed.is_empty())
+            .await;
+        assert_eq!(seen.closed, vec![(1006, String::new())]);
+        control.close();
+    }
 }

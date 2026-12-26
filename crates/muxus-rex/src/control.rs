@@ -42,6 +42,19 @@ pub(crate) fn close_parts(frame: Option<&CloseFrame>) -> (u16, String) {
     }
 }
 
+/// The other side went away without a closing word, which is the socket closing with 1006
+/// and not an error of its own.
+pub(crate) fn just_ended(error: &tungstenite::Error) -> bool {
+    matches!(
+        error,
+        tungstenite::Error::ConnectionClosed
+            | tungstenite::Error::AlreadyClosed
+            | tungstenite::Error::Protocol(
+                tungstenite::error::ProtocolError::ResetWithoutClosingHandshake,
+            )
+    )
+}
+
 /// Open a WebSocket to a Rex server over a stream that already reaches it. Any host name
 /// does: the address is the socket, not the URL.
 pub(crate) async fn open_rex_socket(
@@ -468,8 +481,8 @@ impl RexControl {
                         ));
                     }
                     Some(Ok(_)) => continue,
-                    Some(Err(error)) => return Err(failed(error)),
-                    None => {
+                    Some(Err(error)) if !just_ended(&error) => return Err(failed(error)),
+                    Some(Err(_)) | None => {
                         return Err(RexError::connection(
                             "The Rex server closed the connection (1006).",
                         ));

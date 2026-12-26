@@ -8,7 +8,7 @@ use futures_util::{SinkExt, StreamExt};
 use tokio::sync::watch;
 use tokio_tungstenite::tungstenite::Message;
 
-use crate::control::{RexSocket, close_parts, open_rex_socket};
+use crate::control::{RexSocket, close_parts, just_ended, open_rex_socket};
 use crate::protocol::{
     DATA_HELLO, DATA_REJECT, DATA_TOKEN_BYTES, DATA_WELCOME, DATA_WELCOME_BYTES, REX_DATA_PATH,
     REX_DATA_PROTOCOL, RexDial, RexError, RexStreamMessage, data_reject_reason,
@@ -80,10 +80,10 @@ impl RexDataStream {
                         )));
                     }
                     Some(Ok(_)) => continue,
-                    Some(Err(error)) => {
+                    Some(Err(error)) if !just_ended(&error) => {
                         return Err(failed(format!("The terminal stream failed: {error}")));
                     }
-                    None => {
+                    Some(Err(_)) | None => {
                         return Err(failed(
                             "The Rex server closed the terminal stream (1006).".into(),
                         ));
@@ -162,8 +162,11 @@ async fn read(
             Some(Ok(Message::Binary(data))) => data,
             Some(Ok(Message::Close(frame))) => break close_parts(frame.as_ref()),
             Some(Ok(_)) => continue,
-            Some(Err(_)) => break (1006, "the connection failed".to_string()),
-            None => break (1006, String::new()),
+            // A stream that just ends has no reason to give; one that fails says so.
+            Some(Err(error)) if !just_ended(&error) => {
+                break (1006, "the connection failed".to_string());
+            }
+            Some(Err(_)) | None => break (1006, String::new()),
         };
         let mut rest: &[u8] = &data;
         if !snapshot.done() {
