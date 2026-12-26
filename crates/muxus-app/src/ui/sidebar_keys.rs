@@ -229,7 +229,7 @@ impl SessionSidebar {
                 true
             }
             // ssh_config file groups have no order of their own.
-            RowNode::File { .. } => false,
+            RowNode::File { .. } | RowNode::Session(_) => false,
         }
     }
 }

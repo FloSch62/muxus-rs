@@ -307,6 +307,23 @@ pub fn alphabetize_managed_hosts(hosts: &[ManagedHost]) -> Vec<ManagedHost> {
     out
 }
 
+/// Hosts in the order a list shows them, followed by those it does not show.
+pub fn in_list_order(hosts: &[ManagedHost], listed: &[ManagedHost]) -> Vec<ManagedHost> {
+    let place: std::collections::HashMap<String, usize> = listed
+        .iter()
+        .enumerate()
+        .map(|(index, host)| (managed_host_key(host), index))
+        .collect();
+    let mut out = hosts.to_vec();
+    out.sort_by_key(|host| {
+        place
+            .get(&managed_host_key(host))
+            .copied()
+            .unwrap_or(listed.len())
+    });
+    out
+}
+
 pub fn managed_host_address(host: &ManagedHost) -> String {
     match host {
         ManagedHost::Ssh(entry) => host_address(entry),
@@ -600,6 +617,13 @@ pub fn gnmic_command(profile: &GnmiProfile) -> String {
     }
     args.push("capabilities".into());
     args.join(" ")
+}
+
+/// Hosts in their own order: where each was last put, then by name.
+pub fn sort_managed_hosts(hosts: &[ManagedHost]) -> Vec<ManagedHost> {
+    let mut out = hosts.to_vec();
+    out.sort_by(compare_managed_hosts);
+    out
 }
 
 fn compare_managed_hosts(a: &ManagedHost, b: &ManagedHost) -> Ordering {

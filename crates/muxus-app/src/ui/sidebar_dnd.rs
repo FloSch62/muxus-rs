@@ -184,7 +184,7 @@ impl SessionSidebar {
         }
         let row = &self.rows[index];
         // ssh_config file groups are defined by the config, not by drags.
-        if matches!(row.node, RowNode::File { .. }) {
+        if matches!(row.node, RowNode::File { .. } | RowNode::Session(_)) {
             return element;
         }
         let key = row.key.clone();
@@ -321,15 +321,15 @@ impl SessionSidebar {
         };
         let next = match row_at(y, self.rows.len()) {
             Some((index, ratio)) => drop_target_for_row(&self.rows[index], f64::from(ratio)),
-            None => DropTarget::Root,
+            None => Some(DropTarget::Root),
         };
-        if !can_drop(&source, &next, &self.tree) {
+        let Some(next) = next.filter(|next| can_drop(&source, next, &self.tree)) else {
             self.drag.expand_timer = None;
             if self.drag.target.take().is_some() {
                 cx.notify();
             }
             return;
-        }
+        };
         if !same_target(self.drag.target.as_ref(), &next) {
             self.drag.target = Some(next.clone());
             cx.notify();

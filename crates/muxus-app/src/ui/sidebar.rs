@@ -13,7 +13,7 @@ use std::rc::Rc;
 
 use muxus_app::features::shared_sessions::logic::folder_link_tooltip;
 use muxus_app::features::shared_sessions::store::{SharedSessions, link_for_folder};
-use muxus_app::hosts::tree::{BuildOptions, build_host_tree, flatten_visible_tree};
+use muxus_app::hosts::tree::{BuildOptions, FileGroups, build_host_tree, flatten_visible_tree};
 use muxus_app::hosts::{
     HostTree, ManagedHost, RowNode, VisibleNode, best_managed_host_match, group_managed_hosts,
     managed_host_address,
@@ -396,6 +396,7 @@ impl SessionSidebar {
             &BuildOptions {
                 known_folders: &known,
                 folder_order: Some(&order),
+                file_groups: FileGroups::Merged,
             },
         );
         let filtering = !needle.is_empty();
@@ -1415,6 +1416,8 @@ impl SessionSidebar {
                 }
                 el.into_any_element()
             }
+            // Drawn by the rows beneath a host; a placeholder until they are.
+            RowNode::Session(_) => shell.into_any_element(),
         }
     }
 }
