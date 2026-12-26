@@ -265,6 +265,8 @@ pub struct Emulator {
     allow_osc52_write: bool,
     /// Program status (OSC 7501) is shown: reports are passed on and the query is answered.
     program_status: bool,
+    /// Whether what programs ask of the terminal goes unanswered (see `set_replies_muted`).
+    replies_muted: bool,
     /// Lines the viewport is scrolled up from the bottom.
     display_offset: usize,
     /// Cell size in logical pixels, for the pixel-size reports.
@@ -331,6 +333,7 @@ impl Emulator {
             theme: theme.clone(),
             allow_osc52_write: true,
             program_status: true,
+            replies_muted: false,
             display_offset: 0,
             cell_size: (8.0, 17.0),
             title: String::new(),
@@ -419,6 +422,19 @@ impl Emulator {
     /// terminal does not claim the protocol at all.
     pub fn set_program_status(&mut self, enabled: bool) {
         self.program_status = enabled;
+    }
+
+    /// Keep this terminal from answering a program's questions to it (`muteTerminalReplies`
+    /// of `client/src/terminal/rex-replies.ts`).
+    ///
+    /// A server that keeps a terminal holds the one the program really talks to, and answers
+    /// what the program asks: which terminal it is, where the cursor stands, which colors and
+    /// modes are set, whether a picture arrived. The questions still pass through the output
+    /// this window draws, and would be answered a second time, as input the program never
+    /// expected. Muted, they are read and nothing is answered; what only sets something
+    /// works as ever, and so does what the person types and clicks, which is no reply.
+    pub fn set_replies_muted(&mut self, muted: bool) {
+        self.replies_muted = muted;
     }
 
     /// The cell size in logical pixels, for CSI 14/16 t reports and images.
@@ -645,7 +661,7 @@ impl Emulator {
 
     fn collect_core_events(&mut self) {
         let responses = self.core.drain_responses();
-        if !responses.is_empty() {
+        if !responses.is_empty() && !self.replies_muted {
             self.events.push(EmulatorEvent::Reply(responses));
         }
         if self.core.title() != self.title {
@@ -672,6 +688,9 @@ impl Emulator {
         // Answers the engine queued for earlier sequences go first, so a program that fences
         // a query with DA1 reads the replies in the order it asked.
         let earlier = self.core.drain_responses();
+        if self.replies_muted {
+            return;
+        }
         if !earlier.is_empty() {
             self.events.push(EmulatorEvent::Reply(earlier));
         }
@@ -2112,6 +2131,96 @@ mod tests {
             .flatten()
             .collect();
         String::from_utf8(bytes).unwrap()
+    }
+
+    /// What a program can ask of a terminal, by the list of `muteTerminalReplies`.
+    const QUESTIONS: [&str; 16] = [
+        // Device attributes: primary, secondary, tertiary.
+        "\x1b[c",
+        "\x1b[>c",
+        "\x1b[=c",
+        // Status and cursor position reports.
+        "\x1b[5n",
+        "\x1b[6n",
+        "\x1b[?6n",
+        // Mode requests.
+        "\x1b[4$p",
+        "\x1b[?2026$p",
+        // The terminal's name and version, the keyboard protocol's flags.
+        "\x1b[>q",
+        "\x1b[?u",
+        // Window reports.
+        "\x1b[18t",
+        "\x1b[14t",
+        // Settings and terminfo capabilities.
+        "\x1bP$qm\x1b\\",
+        // Colors, the clipboard and the program states the terminal shows.
+        "\x1b]11;?\x1b\\",
+        "\x1b]52;c;?\x1b\\",
+        "\x1b]7501;?\x1b\\",
+    ];
+
+    // Port of tests/unit/client/rex-replies.test.ts onto the emulator: the engine answers by
+    // itself, so the answers are held back in place of the questions.
+    #[test]
+    fn a_muted_terminal_takes_every_question_it_would_answer() {
+        let mut asked = emulator(20, 3);
+        let mut answered = 0;
+        for question in QUESTIONS {
+            asked.write(question.as_bytes());
+            answered += usize::from(!replies(&mut asked).is_empty());
+        }
+        // Without it, most of them are answered (the engine knows no `DECRQSS`).
+        assert!(answered >= 12, "{answered}");
+
+        let mut muted = emulator(20, 3);
+        muted.set_replies_muted(true);
+        for question in QUESTIONS {
+            muted.write(question.as_bytes());
+            assert_eq!(replies(&mut muted), "", "{question:?}");
+        }
+        // The answer to a picture as well, which the server has given already.
+        muted.write(b"\x1b_Gi=31,a=q,s=1,v=1,f=24;AAAA\x1b\\");
+        assert_eq!(replies(&mut muted), "");
+    }
+
+    #[test]
+    fn a_muted_terminal_lets_through_what_only_sets_something() {
+        let mut term = emulator(20, 3);
+        term.set_replies_muted(true);
+        term.write(
+            b"\x1b]0;a title?\x1b\\\x1b]52;c;aGk=\x1b\\\x1b]7501;state=working:app=make\x1b\\",
+        );
+        let events = term.take_events();
+        assert!(events.contains(&EmulatorEvent::TitleChanged("a title?".into())));
+        assert!(events.contains(&EmulatorEvent::ClipboardWrite("hi".into())));
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, EmulatorEvent::ProgramStatus(_)))
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, EmulatorEvent::Reply(_)))
+        );
+        // Colors that are set are set, and text is drawn.
+        term.write(b"\x1b]11;rgb:00/00/ff\x1b\\\x1b[1mbold");
+        assert_eq!(screen(&term)[0], "bold");
+    }
+
+    #[test]
+    fn a_terminal_answers_again_once_it_is_no_longer_muted() {
+        let mut term = emulator(20, 3);
+        term.set_replies_muted(true);
+        term.write(b"\x1b[c\x1b]7501;?\x1b\\");
+        assert_eq!(replies(&mut term), "");
+        term.set_replies_muted(false);
+        // What was asked meanwhile stays unanswered.
+        term.write(b"\x1b[6n");
+        assert_eq!(replies(&mut term), "\x1b[1;1R");
+        term.write(b"\x1b]7501;?\x1b\\");
+        assert_ne!(replies(&mut term), "");
     }
 
     #[test]
