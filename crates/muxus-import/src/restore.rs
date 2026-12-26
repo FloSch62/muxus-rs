@@ -12,8 +12,11 @@ use muxus_core::api::{
     HostOrderRequest, HostUpsertRequest, OpenSshMetadataPatch, SavedHostProfile,
     SavedHostProfileInput, SshHostEntry,
 };
+use muxus_store::prefs::command_buttons::{CommandButton, CommandButtonGroup};
+use muxus_store::prefs::state::LocalShellProfileConfig;
 use serde::{Deserialize, Serialize};
 
+use crate::command_bars::CommandBarMerge;
 use crate::portable::PortableConnections;
 
 /// What happens to an imported host that already exists.
@@ -50,12 +53,17 @@ impl RestoreResult {
 }
 
 /// The hosts Muxus already has, keyed the way imports are matched: ssh_config
-/// hosts by every alias, saved hosts by ID.
+/// hosts by every alias, saved hosts by ID. With [`ExistingHosts::with_prefs`]
+/// also the saved local shell profiles and the command buttons, which an
+/// import of local-shell sessions and button bars is matched against.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ExistingHosts {
     /// Alias → (the block's primary alias, its config file).
     ssh_by_alias: HashMap<String, (String, String)>,
     profile_ids: HashSet<String>,
+    local_shell_profiles: Vec<LocalShellProfileConfig>,
+    command_button_groups: Vec<CommandButtonGroup>,
+    command_buttons: Vec<CommandButton>,
 }
 
 impl ExistingHosts {
@@ -72,7 +80,40 @@ impl ExistingHosts {
                 .iter()
                 .map(|profile| profile.id.clone())
                 .collect(),
+            ..Self::default()
         }
+    }
+
+    /// Add what the preferences hold now: `localShellProfiles`,
+    /// `commandButtonGroups` and `commandButtons`.
+    pub fn with_prefs(
+        mut self,
+        local_shell_profiles: &[LocalShellProfileConfig],
+        command_button_groups: &[CommandButtonGroup],
+        command_buttons: &[CommandButton],
+    ) -> Self {
+        self.local_shell_profiles = local_shell_profiles.to_vec();
+        self.command_button_groups = command_button_groups.to_vec();
+        self.command_buttons = command_buttons.to_vec();
+        self
+    }
+
+    pub fn has_local_shell_profile(&self, id: &str) -> bool {
+        self.local_shell_profiles
+            .iter()
+            .any(|profile| profile.id == id)
+    }
+
+    pub fn local_shell_profiles(&self) -> &[LocalShellProfileConfig] {
+        &self.local_shell_profiles
+    }
+
+    pub fn command_button_groups(&self) -> &[CommandButtonGroup] {
+        &self.command_button_groups
+    }
+
+    pub fn command_buttons(&self) -> &[CommandButton] {
+        &self.command_buttons
     }
 
     pub fn has_alias(&self, alias: &str) -> bool {
@@ -109,6 +150,73 @@ pub struct RestorePlan {
     pub steps: Vec<RestoreStep>,
     /// The counts the user is told once every step succeeded.
     pub result: RestoreResult,
+    /// The `localShellProfiles` preference to store once the steps succeeded;
+    /// `None` when the import changes none.
+    pub local_shell_profiles: Option<Vec<LocalShellProfileConfig>>,
+    /// The `commandButtonGroups` and `commandButtons` preferences to store once
+    /// the steps succeeded, when button bars are imported.
+    pub command_bars: Option<CommandBarMerge>,
+}
+
+impl RestorePlan {
+    /// `2 added · 1 kept · 3 button groups`, leaving out zero counts.
+    pub fn summary(&self) -> String {
+        let mut parts = Vec::new();
+        let hosts = self.result.summary();
+        if !hosts.is_empty() {
+            parts.push(hosts);
+        }
+        parts.extend(
+            self.command_bars
+                .as_ref()
+                .and_then(CommandBarMerge::summary),
+        );
+        parts.join(" · ")
+    }
+}
+
+/// Saved local shell profiles after an import (`mergeImportedLocalShellProfiles`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct LocalShellProfileMerge {
+    pub profiles: Vec<LocalShellProfileConfig>,
+    pub added: usize,
+    pub replaced: usize,
+    pub kept: usize,
+}
+
+/// Imported local-shell sessions become reusable saved profiles: a profile
+/// with a new ID is appended, one that exists is kept or replaced in place.
+pub fn merge_imported_local_shell_profiles(
+    current: &[LocalShellProfileConfig],
+    imported: &[LocalShellProfileConfig],
+    conflicts: ConflictStrategy,
+) -> LocalShellProfileMerge {
+    let mut result = LocalShellProfileMerge {
+        profiles: current.to_vec(),
+        ..LocalShellProfileMerge::default()
+    };
+    // The last profile of an ID is the one an import meets, as in a Map.
+    let mut index_by_id: HashMap<String, usize> = result
+        .profiles
+        .iter()
+        .enumerate()
+        .map(|(index, profile)| (profile.id.clone(), index))
+        .collect();
+    for profile in imported {
+        match index_by_id.get(&profile.id) {
+            None => {
+                index_by_id.insert(profile.id.clone(), result.profiles.len());
+                result.profiles.push(profile.clone());
+                result.added += 1;
+            }
+            Some(_) if conflicts == ConflictStrategy::Keep => result.kept += 1,
+            Some(&index) => {
+                result.profiles[index] = profile.clone();
+                result.replaced += 1;
+            }
+        }
+    }
+    result
 }
 
 /// Plan restoring `data`: existing hosts are kept or replaced per `conflicts`.
@@ -172,6 +280,20 @@ pub fn plan_restore(
         plan.steps.push(RestoreStep::SetHostOrder(HostOrderRequest {
             hosts: data.host_order.clone(),
         }));
+    }
+
+    if !data.local_shell_profiles.is_empty() {
+        let merged = merge_imported_local_shell_profiles(
+            &existing.local_shell_profiles,
+            &data.local_shell_profiles,
+            conflicts,
+        );
+        plan.result.added += merged.added;
+        plan.result.updated += merged.replaced;
+        plan.result.skipped += merged.kept;
+        if merged.added > 0 || merged.replaced > 0 {
+            plan.local_shell_profiles = Some(merged.profiles);
+        }
     }
     plan
 }

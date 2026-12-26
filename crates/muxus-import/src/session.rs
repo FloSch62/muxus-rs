@@ -7,15 +7,16 @@ use std::sync::Arc;
 use muxus_core::api::{HostBlockOptions, saved_host_hop};
 use muxus_core::protocol::{
     RdpProfile, RequestTty, SavedHostSessionProfile, SerialFlowControl, SerialParity,
-    SerialProfile, SshGateway, SshProfile, StopBits, VncProfile,
+    SerialProfile, SshGateway, SshProfile, StopBits, TelnetProfile, VncProfile,
 };
+use muxus_store::prefs::state::LocalShellProfileConfig;
 use serde::{Deserialize, Serialize};
 use serde_with::skip_serializing_none;
 
 use crate::portable::{
     PortableConnections, PortableHostMetadata, PortableSavedHost, PortableSshHost,
 };
-use crate::text::stable_import_id;
+use crate::text::{clean_import_name, stable_import_id};
 
 /// SSH host a session is reached through. Sessions sharing the same hop (and
 /// the same hops before it) share one value, so it is imported once.
@@ -61,6 +62,9 @@ pub struct ImportedSshSession {
     pub remote_command: Option<String>,
     /// Last jump host before the target.
     pub jump_host: Option<Arc<ImportedJumpHost>>,
+    /// Id of the imported command button group the bar switches to for this host.
+    /// Only set when the source file also carries that group.
+    pub command_button_group: Option<String>,
 }
 
 /// An RDP or VNC session; the enum variant carries which.
@@ -76,6 +80,9 @@ pub struct ImportedDesktopSession {
     pub folder: Option<String>,
     /// SSH host the desktop is tunnelled through.
     pub jump_host: Option<Arc<ImportedJumpHost>>,
+    /// Id of the imported command button group the bar switches to for this host.
+    /// Only set when the source file also carries that group.
+    pub command_button_group: Option<String>,
 }
 
 #[skip_serializing_none]
@@ -93,6 +100,42 @@ pub struct ImportedSerialSession {
     pub parity: SerialParity,
     pub flow_control: SerialFlowControl,
     pub folder: Option<String>,
+    /// Id of the imported command button group the bar switches to for this host.
+    /// Only set when the source file also carries that group.
+    pub command_button_group: Option<String>,
+}
+
+/// A Telnet session. Telnet hosts have no user or gateway in Muxus.
+#[skip_serializing_none]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportedTelnetSession {
+    pub id: String,
+    pub name: String,
+    pub host: String,
+    pub port: u16,
+    pub folder: Option<String>,
+    /// Id of the imported command button group the bar switches to for this host.
+    /// Only set when the source file also carries that group.
+    pub command_button_group: Option<String>,
+}
+
+/// Local terminal launch settings imported as a reusable saved profile.
+#[skip_serializing_none]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportedLocalShellSession {
+    pub id: String,
+    pub name: String,
+    /// Deterministic across imports so keep/replace can identify this profile.
+    pub profile_id: String,
+    pub shell: String,
+    pub args: Vec<String>,
+    pub cwd: String,
+    pub folder: Option<String>,
+    /// Id of the imported command button group the bar switches to for this host.
+    /// Only set when the source file also carries that group.
+    pub command_button_group: Option<String>,
 }
 
 /// One importable session, tagged by `kind` as in the TypeScript.
@@ -103,6 +146,8 @@ pub enum ImportedSession {
     Rdp(ImportedDesktopSession),
     Vnc(ImportedDesktopSession),
     Serial(ImportedSerialSession),
+    Telnet(ImportedTelnetSession),
+    Local(ImportedLocalShellSession),
 }
 
 /// `kind` of an [`ImportedSession`].
@@ -113,6 +158,8 @@ pub enum ImportedSessionKind {
     Rdp,
     Vnc,
     Serial,
+    Telnet,
+    Local,
 }
 
 impl ImportedSessionKind {
@@ -122,6 +169,8 @@ impl ImportedSessionKind {
             ImportedSessionKind::Rdp => "rdp",
             ImportedSessionKind::Vnc => "vnc",
             ImportedSessionKind::Serial => "serial",
+            ImportedSessionKind::Telnet => "telnet",
+            ImportedSessionKind::Local => "local",
         }
     }
 }
@@ -133,6 +182,8 @@ impl ImportedSession {
             ImportedSession::Rdp(_) => ImportedSessionKind::Rdp,
             ImportedSession::Vnc(_) => ImportedSessionKind::Vnc,
             ImportedSession::Serial(_) => ImportedSessionKind::Serial,
+            ImportedSession::Telnet(_) => ImportedSessionKind::Telnet,
+            ImportedSession::Local(_) => ImportedSessionKind::Local,
         }
     }
 
@@ -141,6 +192,8 @@ impl ImportedSession {
             ImportedSession::Ssh(session) => &session.id,
             ImportedSession::Rdp(session) | ImportedSession::Vnc(session) => &session.id,
             ImportedSession::Serial(session) => &session.id,
+            ImportedSession::Telnet(session) => &session.id,
+            ImportedSession::Local(session) => &session.id,
         }
     }
 
@@ -149,6 +202,8 @@ impl ImportedSession {
             ImportedSession::Ssh(session) => &session.name,
             ImportedSession::Rdp(session) | ImportedSession::Vnc(session) => &session.name,
             ImportedSession::Serial(session) => &session.name,
+            ImportedSession::Telnet(session) => &session.name,
+            ImportedSession::Local(session) => &session.name,
         }
     }
 
@@ -159,6 +214,8 @@ impl ImportedSession {
                 session.folder.as_deref()
             }
             ImportedSession::Serial(session) => session.folder.as_deref(),
+            ImportedSession::Telnet(session) => session.folder.as_deref(),
+            ImportedSession::Local(session) => session.folder.as_deref(),
         }
     }
 
@@ -169,7 +226,35 @@ impl ImportedSession {
             ImportedSession::Rdp(session) | ImportedSession::Vnc(session) => {
                 session.jump_host.as_ref()
             }
-            ImportedSession::Serial(_) => None,
+            ImportedSession::Serial(_) | ImportedSession::Telnet(_) | ImportedSession::Local(_) => {
+                None
+            }
+        }
+    }
+
+    /// The imported button bar this session's host shows, if the file carries it.
+    pub fn command_button_group(&self) -> Option<&str> {
+        match self {
+            ImportedSession::Ssh(session) => session.command_button_group.as_deref(),
+            ImportedSession::Rdp(session) | ImportedSession::Vnc(session) => {
+                session.command_button_group.as_deref()
+            }
+            ImportedSession::Serial(session) => session.command_button_group.as_deref(),
+            ImportedSession::Telnet(session) => session.command_button_group.as_deref(),
+            ImportedSession::Local(session) => session.command_button_group.as_deref(),
+        }
+    }
+
+    /// Point the session at a command button group, or at none.
+    pub fn set_command_button_group(&mut self, group: Option<String>) {
+        match self {
+            ImportedSession::Ssh(session) => session.command_button_group = group,
+            ImportedSession::Rdp(session) | ImportedSession::Vnc(session) => {
+                session.command_button_group = group;
+            }
+            ImportedSession::Serial(session) => session.command_button_group = group,
+            ImportedSession::Telnet(session) => session.command_button_group = group,
+            ImportedSession::Local(session) => session.command_button_group = group,
         }
     }
 }
@@ -197,6 +282,46 @@ pub struct SkippedImportedSession {
     pub reason: String,
 }
 
+/// A saved command converted from another client's button bar or command list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportedCommandButton {
+    pub label: String,
+    /// Literal text to type; line breaks become Enter when sent.
+    pub command: String,
+    pub send_enter: bool,
+    /// Source features that could not be carried over, shown in the review.
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkippedImportedCommand {
+    pub label: String,
+    pub reason: String,
+}
+
+/// One source button bar, imported as one command button group.
+#[skip_serializing_none]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportedCommandBar {
+    /// Deterministic group id, so a second import can keep or replace it.
+    pub id: String,
+    pub name: String,
+    /// The source app's own default bar (`Some(true)`, never `Some(false)`). It
+    /// fills Muxus's Default group when that group has no buttons of the
+    /// user's, instead of becoming a group.
+    pub is_default: Option<bool>,
+    pub buttons: Vec<ImportedCommandButton>,
+    pub skipped: Vec<SkippedImportedCommand>,
+}
+
+impl ImportedCommandBar {
+    pub fn is_default(&self) -> bool {
+        self.is_default == Some(true)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ImportedSessionParseResult {
@@ -205,6 +330,9 @@ pub struct ImportedSessionParseResult {
     pub ignored_count: usize,
     /// Every ignored session together with the reason it cannot be imported.
     pub skipped_sessions: Vec<SkippedImportedSession>,
+    /// Button bars found next to the sessions; not written when the source has none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub command_bars: Vec<ImportedCommandBar>,
 }
 
 /// Why a file could not be imported. The message is shown to the user as is.
@@ -230,6 +358,7 @@ pub fn imported_connections<'a>(
 ) -> PortableConnections {
     let mut ssh_hosts = Vec::new();
     let mut saved_hosts = Vec::new();
+    let mut local_shell_profiles = Vec::new();
     let id_prefix = id_prefix(source_name);
     let mut jumps = JumpHosts::default();
     let muxus = ssh_storage == ImportedSshStorage::Muxus;
@@ -246,7 +375,28 @@ pub fn imported_connections<'a>(
     };
 
     for session in sessions {
+        // The folder and the button bar; an OpenSSH host block also gets its name.
+        let metadata = PortableHostMetadata {
+            group: session.folder().map(str::to_owned),
+            command_button_group: session.command_button_group().map(str::to_owned),
+            ..PortableHostMetadata::default()
+        };
         match session {
+            ImportedSession::Local(local) => {
+                local_shell_profiles.push(imported_local_shell_profile(local));
+            }
+            ImportedSession::Telnet(telnet) => {
+                saved_hosts.push(PortableSavedHost {
+                    id: stable_import_id(&format!("{id_prefix}-telnet"), &telnet.id),
+                    name: telnet.name.clone(),
+                    profile: SavedHostSessionProfile::Telnet(TelnetProfile {
+                        profile_id: None,
+                        host: telnet.host.clone(),
+                        port: telnet.port,
+                    }),
+                    metadata,
+                });
+            }
             ImportedSession::Ssh(session) => {
                 let proxy_jump = session
                     .jump_host
@@ -268,7 +418,7 @@ pub fn imported_connections<'a>(
                         id: stable_import_id(&format!("{id_prefix}-ssh"), &session.id),
                         name: session.name.clone(),
                         profile: SavedHostSessionProfile::Ssh(route.saved_profile(&session.host)),
-                        metadata: PortableHostMetadata::in_group(session.folder.as_deref()),
+                        metadata,
                     });
                     continue;
                 }
@@ -279,8 +429,7 @@ pub fn imported_connections<'a>(
                     options: route.host_block(&session.host),
                     metadata: Some(PortableHostMetadata {
                         display_name: Some(session.name.clone()),
-                        group: session.folder.clone(),
-                        ..PortableHostMetadata::default()
+                        ..metadata
                     }),
                 });
             }
@@ -332,7 +481,7 @@ pub fn imported_connections<'a>(
                     id: stable_import_id(&format!("{id_prefix}-{kind}"), &desktop.id),
                     name: desktop.name.clone(),
                     profile,
-                    metadata: PortableHostMetadata::in_group(desktop.folder.as_deref()),
+                    metadata,
                 });
             }
             ImportedSession::Serial(serial) => {
@@ -349,7 +498,7 @@ pub fn imported_connections<'a>(
                         flow_control: serial.flow_control,
                         break_duration_ms: None,
                     }),
-                    metadata: PortableHostMetadata::in_group(serial.folder.as_deref()),
+                    metadata,
                 });
             }
         }
@@ -396,6 +545,28 @@ pub fn imported_connections<'a>(
         ssh_hosts,
         saved_hosts,
         host_order: Vec::new(),
+        local_shell_profiles,
+    }
+}
+
+/// The saved local shell profile of an imported session, named with its folder.
+fn imported_local_shell_profile(session: &ImportedLocalShellSession) -> LocalShellProfileConfig {
+    let label = match &session.folder {
+        Some(folder) => format!("{folder}/{}", session.name),
+        None => session.name.clone(),
+    };
+    let name = clean_import_name(&label);
+    LocalShellProfileConfig {
+        id: session.profile_id.clone(),
+        name: if name.is_empty() {
+            session.name.clone()
+        } else {
+            name
+        },
+        shell: session.shell.clone(),
+        args: session.args.clone(),
+        cwd: session.cwd.clone(),
+        startup_command: String::new(),
     }
 }
 

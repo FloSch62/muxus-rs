@@ -9,6 +9,7 @@ rust-version.workspace = true
 
 [dependencies]
 muxus-core.workspace = true
+muxus-store.workspace = true
 base64 = "0.23"
 regex = "1"
 roxmltree = "0.21"

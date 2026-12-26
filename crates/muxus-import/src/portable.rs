@@ -14,6 +14,7 @@ use muxus_core::js::Patch;
 use muxus_core::paste_pacing::{PastePromptWaitSetting, is_paste_prompt_wait};
 use muxus_core::protocol::SavedHostSessionProfile;
 use muxus_core::validate::Validate;
+use muxus_store::prefs::state::LocalShellProfileConfig;
 use serde::{Deserialize, Serialize};
 use serde_with::skip_serializing_none;
 
@@ -148,4 +149,8 @@ pub struct PortableConnections {
     pub ssh_hosts: Vec<PortableSshHost>,
     pub saved_hosts: Vec<PortableSavedHost>,
     pub host_order: Vec<ManagedHostRef>,
+    /// Imported local-shell sessions, as saved local shell profiles; not
+    /// written when there are none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub local_shell_profiles: Vec<LocalShellProfileConfig>,
 }
