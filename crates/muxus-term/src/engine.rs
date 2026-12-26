@@ -94,6 +94,10 @@ pub(crate) struct Core {
     cell: (u32, u32),
     /// Grows whenever cells changed, see [`Core::generation`].
     generation: u64,
+    /// The rows of the screen that changed since [`Core::take_changed_rows`], and whether
+    /// more than rows of the screen changed.
+    changed: Vec<bool>,
+    changed_all: bool,
     /// The scrollback's length and what left it when the generation was last looked at.
     history: (usize, u64),
     /// How many lines the scrollback keeps.
@@ -145,6 +149,8 @@ impl Core {
             listener,
             cell,
             generation: 0,
+            changed: Vec::new(),
+            changed_all: true,
             history: (0, 0),
             scrollback_limit: scrollback,
             pending_scrollback: None,
@@ -172,9 +178,26 @@ impl Core {
 
     /// Take in what the engine noted while it worked: which rows changed, and image data.
     pub fn settle(&mut self) {
+        if self.changed.len() != self.term.screen_lines() {
+            self.changed = vec![false; self.term.screen_lines()];
+            self.changed_all = true;
+        }
         let mut changed = match self.term.damage() {
-            TermDamage::Full => true,
-            TermDamage::Partial(mut lines) => lines.next().is_some(),
+            TermDamage::Full => {
+                self.changed_all = true;
+                true
+            }
+            TermDamage::Partial(lines) => {
+                let mut any = false;
+                for line in lines {
+                    any = true;
+                    match self.changed.get_mut(line.line) {
+                        Some(row) => *row = true,
+                        None => self.changed_all = true,
+                    }
+                }
+                any
+            }
         };
         self.term.reset_damage();
         // Image data: what the engine sent its frontend while it worked, and what it holds.
@@ -187,6 +210,7 @@ impl Core {
             }
             self.images.sync(&mut self.term);
             changed = true;
+            self.changed_all = true;
         }
         if !self.is_alt_screen()
             && let Some(lines) = self.pending_scrollback.take()
@@ -196,10 +220,29 @@ impl Core {
         }
         // The scrollback has no damage of its own: it changed when lines came or went.
         let history = (self.term.history_size(), self.term.lines_evicted());
+        if history != self.history {
+            // Every line has another place in the buffer now.
+            self.changed_all = true;
+        }
         if changed || history != self.history {
             self.history = history;
             self.generation += 1;
         }
+    }
+
+    /// The rows of the screen whose cells changed since this was last asked, first row 0;
+    /// `None` when more than single rows did (a scroll, a resize, another screen, a picture).
+    /// The engine notes them as it writes, and a row the cursor left or came to counts as
+    /// changed. Whoever keeps what it built from the rows builds those again and no others.
+    pub fn take_changed_rows(&mut self) -> Option<Vec<usize>> {
+        let all = std::mem::take(&mut self.changed_all);
+        let rows: Vec<usize> = self
+            .changed
+            .iter_mut()
+            .enumerate()
+            .filter_map(|(row, changed)| std::mem::take(changed).then_some(row))
+            .collect();
+        (!all).then_some(rows)
     }
 
     /// A number that grows whenever the cells of the screen or the scrollback changed, or
@@ -512,6 +555,7 @@ impl Core {
         }
         let saved = self.term.grid.saved_cursor.clone();
         self.term.swap_alt();
+        self.term.mark_fully_damaged();
         self.saved_before_alt = Some(saved);
     }
 
@@ -524,6 +568,7 @@ impl Core {
         }
         let cursor = self.term.grid.cursor.clone();
         self.term.swap_alt();
+        self.term.mark_fully_damaged();
         let grid = &mut self.term.grid;
         grid.cursor.pos = cursor.pos;
         grid.cursor.should_wrap = cursor.should_wrap;

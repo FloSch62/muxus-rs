@@ -96,6 +96,15 @@ fn image_pixel_limit(megabytes: f64) -> usize {
     (megabytes.clamp(0.5, 1000.0) / 4.0 * 1_000_000.0) as usize
 }
 
+/// The rows of the screen whose cells changed, see [`Emulator::take_changed_rows`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChangedRows {
+    /// More than single rows: a scroll, a resize, the other screen, a picture.
+    All,
+    /// These rows of the screen, the first one 0; none of them when nothing changed.
+    Rows(Vec<usize>),
+}
+
 /// Settings a terminal is created with.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct EmulatorConfig {
@@ -865,6 +874,18 @@ impl Emulator {
     /// can tell that nothing it drew from the buffer changed.
     pub fn content_generation(&self) -> u64 {
         self.core.generation()
+    }
+
+    /// The rows of the screen whose cells changed since this was last asked; a row the
+    /// cursor left or came to counts as changed. A program that redraws a full screen in
+    /// place changes a few rows a write: whoever keeps what it built from the rows (the
+    /// view, its painted cells) builds those again and keeps the others. One reader only:
+    /// asking takes the answer away.
+    pub fn take_changed_rows(&mut self) -> ChangedRows {
+        match self.core.take_changed_rows() {
+            Some(rows) => ChangedRows::Rows(rows),
+            None => ChangedRows::All,
+        }
     }
 
     pub fn lines_trimmed(&self) -> u64 {

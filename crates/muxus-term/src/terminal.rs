@@ -114,6 +114,15 @@ fn stored_image_pixels(core: &Core) -> usize {
         .sum()
 }
 
+/// The rows of the screen whose cells changed, see [`Emulator::take_changed_rows`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChangedRows {
+    /// More than single rows.
+    All,
+    /// These rows of the screen, the first one 0; none of them when nothing changed.
+    Rows(Vec<usize>),
+}
+
 /// Settings a terminal is created with.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct EmulatorConfig {
@@ -288,6 +297,8 @@ pub struct Emulator {
     next_marker: u64,
     /// When the program opened the synchronized update it has not ended yet.
     update_opened: Option<std::time::Instant>,
+    /// The content generation [`Emulator::take_changed_rows`] last saw.
+    rows_seen: u64,
 }
 
 impl std::fmt::Debug for Emulator {
@@ -349,6 +360,7 @@ impl Emulator {
             markers: HashMap::new(),
             next_marker: 0,
             update_opened: None,
+            rows_seen: u64::MAX,
         };
         emulator.init_pen();
         emulator.apply_palette();
@@ -1027,6 +1039,17 @@ impl Emulator {
     /// can tell that nothing it drew from the buffer changed.
     pub fn content_generation(&self) -> u64 {
         self.core.damage_generation()
+    }
+
+    /// The rows of the screen whose cells changed since this was last asked. This engine
+    /// does not say which: all of them whenever anything changed.
+    pub fn take_changed_rows(&mut self) -> ChangedRows {
+        let now = self.content_generation();
+        if std::mem::replace(&mut self.rows_seen, now) == now {
+            ChangedRows::Rows(Vec::new())
+        } else {
+            ChangedRows::All
+        }
     }
 
     pub fn lines_trimmed(&self) -> u64 {

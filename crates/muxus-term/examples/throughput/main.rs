@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! cargo run --release -p muxus-term --example throughput [-- [STREAM…] [--engine|--emulator]
-//!     [--chunk BYTES] [--size COLSxROWS] [--scrollback LINES] [--runs N] [--resize]]
+//!     [--chunk BYTES] [--size COLSxROWS] [--scrollback LINES] [--runs N] [--resize|--frames]]
 //! ```
 //!
 //! Feeds each stream in 16 KiB pieces (what the app's output pump hands the emulator) into a
@@ -19,13 +19,17 @@
 //! width and back (the screen and the scrollback reflow as one buffer, as xterm.js does). Then
 //! it packs the scrollback as the view does once a terminal has rested, and reports the
 //! memory and the resize again.
+//!
+//! `--frames` reports what a view that draws after every write builds again: the rows of the
+//! screen the emulator names as changed ([`Emulator::take_changed_rows`]) and the time to read
+//! their cells, beside the time to read every row of the screen.
 
 mod streams;
 
 use std::time::Instant;
 
 use muxus_term::palette::terminal_scheme;
-use muxus_term::terminal::{Emulator, EmulatorConfig};
+use muxus_term::terminal::{ChangedRows, Emulator, EmulatorConfig};
 
 struct Options {
     streams: Vec<String>,
@@ -37,6 +41,7 @@ struct Options {
     scrollback: usize,
     runs: usize,
     resize: bool,
+    frames: bool,
 }
 
 fn options() -> Options {
@@ -50,6 +55,7 @@ fn options() -> Options {
         scrollback: 10_000,
         runs: 1,
         resize: false,
+        frames: false,
     };
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -66,6 +72,7 @@ fn options() -> Options {
             }
             "--runs" => options.runs = value("--runs").parse().expect("--runs N"),
             "--resize" => options.resize = true,
+            "--frames" => options.frames = true,
             "--size" => {
                 let size = value("--size");
                 let (cols, rows) = size.split_once('x').expect("--size COLSxROWS");
@@ -76,7 +83,7 @@ fn options() -> Options {
                 println!(
                     "throughput [seq|log|ansi-log|ls|htop|vim …] [--engine|--emulator] \
                      [--chunk BYTES] [--size COLSxROWS] [--scrollback LINES] [--runs N] \
-                     [--resize]"
+                     [--resize|--frames]"
                 );
                 std::process::exit(0);
             }
@@ -256,6 +263,60 @@ fn fill_and_resize(options: &Options, data: &[u8]) -> Filled {
     }
 }
 
+/// What a view that draws after every write reads from the emulator.
+struct Frames {
+    writes: usize,
+    /// Rows of the screen read in all, the changed ones of every write.
+    rows: usize,
+    /// Seconds reading them.
+    read: f64,
+    /// Seconds to read every row of the screen once, at the end of the stream.
+    screen: f64,
+}
+
+fn frames(options: &Options, data: &[u8]) -> Frames {
+    let theme = terminal_scheme(None, &[]).theme.clone();
+    let mut emulator = Emulator::new(
+        EmulatorConfig {
+            cols: options.cols as u16,
+            rows: options.rows as u16,
+            scrollback: options.scrollback,
+        },
+        &theme,
+    );
+    let mut frames = Frames {
+        writes: 0,
+        rows: 0,
+        read: 0.0,
+        screen: 0.0,
+    };
+    for chunk in data.chunks(options.chunk) {
+        emulator.write(chunk);
+        let _ = emulator.take_events();
+        let started = Instant::now();
+        let first = emulator.scrollback_len();
+        let rows = match emulator.take_changed_rows() {
+            ChangedRows::All => (0..emulator.rows()).collect(),
+            ChangedRows::Rows(rows) => rows,
+        };
+        for row in &rows {
+            std::hint::black_box(emulator.styled_line(first + row));
+        }
+        frames.read += started.elapsed().as_secs_f64();
+        frames.rows += rows.len();
+        frames.writes += 1;
+    }
+    let first = emulator.scrollback_len();
+    let started = Instant::now();
+    for _ in 0..200 {
+        for row in 0..emulator.rows() {
+            std::hint::black_box(emulator.styled_line(first + row));
+        }
+    }
+    frames.screen = started.elapsed().as_secs_f64() / 200.0;
+    frames
+}
+
 fn best(runs: usize, mut run: impl FnMut() -> f64) -> f64 {
     (0..runs.max(1))
         .map(|_| run())
@@ -264,6 +325,28 @@ fn best(runs: usize, mut run: impl FnMut() -> f64) -> f64 {
 
 fn main() {
     let options = options();
+    if options.frames {
+        println!(
+            "{}x{}, {} lines of scrollback, a frame after every {} bytes",
+            options.cols, options.rows, options.scrollback, options.chunk
+        );
+        println!(
+            "{:<10} {:>8} {:>13} {:>16} {:>14}",
+            "stream", "writes", "rows a write", "read us a write", "the screen us"
+        );
+        for name in &options.streams {
+            let data = stream(name, options.cols, options.rows);
+            let frames = frames(&options, &data);
+            println!(
+                "{name:<10} {:>8} {:>13.1} {:>16.1} {:>14.1}",
+                frames.writes,
+                frames.rows as f64 / frames.writes as f64,
+                frames.read * 1e6 / frames.writes as f64,
+                frames.screen * 1e6,
+            );
+        }
+        return;
+    }
     if options.resize {
         println!(
             "{}x{}, {} lines of scrollback",

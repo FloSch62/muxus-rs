@@ -126,6 +126,9 @@ impl FontSet {
     }
 }
 
+/// The rows of a frame, each shared with the frame before it when it did not change.
+pub(crate) type FrameRows = std::rc::Rc<Vec<std::rc::Rc<Vec<PaintCell>>>>;
+
 /// One cell ready to paint.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct PaintCell {
@@ -246,7 +249,7 @@ pub(crate) struct FramePreedit {
 #[derive(Clone)]
 pub(crate) struct Frame {
     /// Shared with the view's cache: unchanged rows are not rebuilt.
-    pub rows: std::rc::Rc<Vec<Vec<PaintCell>>>,
+    pub rows: FrameRows,
     pub cell: CellSize,
     pub fonts: FontSet,
     pub cursor: Option<FrameCursor>,

@@ -48,7 +48,8 @@ use muxus_term::selection::{BufferPoint, Selection, SelectionMode};
 use muxus_term::shell_integration::ERROR_MARK_COLOR;
 use muxus_term::style::{CellContext, EffectiveColors, resolve_cell};
 use muxus_term::terminal::{
-    ACTIVE_IMAGE_STORAGE_MB, BACKGROUND_IMAGE_STORAGE_MB, Emulator, EmulatorConfig, EmulatorEvent,
+    ACTIVE_IMAGE_STORAGE_MB, BACKGROUND_IMAGE_STORAGE_MB, ChangedRows, Emulator, EmulatorConfig,
+    EmulatorEvent,
 };
 use muxus_ui::zoom::{css, layout_px, px};
 
@@ -66,8 +67,8 @@ const TOGGLE_WEIGHT: f32 = 550.0;
 
 use crate::keys::keyboard_event;
 use crate::paint::{
-    CellSize, FontSet, Frame, FrameCursor, FrameImage, FramePreedit, ImageLayer, PaintCell,
-    RulerLane, RulerMark, Scrollbar, hsla, padding, paint_frame, scrollbar_width,
+    CellSize, FontSet, Frame, FrameCursor, FrameImage, FramePreedit, FrameRows, ImageLayer,
+    PaintCell, RulerLane, RulerMark, Scrollbar, hsla, padding, paint_frame, scrollbar_width,
 };
 use crate::scrollbar::{
     MINIMUM_SLIDER_SIZE, POINTER_DRAG_RESET_DISTANCE, ScrollbarState, line_for_position,
@@ -146,8 +147,27 @@ struct RowsKey {
 
 struct RowsCache {
     key: RowsKey,
-    rows: Rc<Vec<Vec<PaintCell>>>,
-    has_blink: bool,
+    rows: FrameRows,
+    /// The rows that hold a blinking cell.
+    blinks: Vec<bool>,
+}
+
+impl RowsCache {
+    fn has_blink(&self) -> bool {
+        self.blinks.contains(&true)
+    }
+}
+
+/// What the cells of a row are resolved with.
+struct RowPaint {
+    colors: EffectiveColors,
+    cols: usize,
+    top: usize,
+    decorations: Vec<KeywordDecoration>,
+    /// Find's marks in the viewport.
+    marks: Vec<find::FindMark>,
+    match_bg: Rgba,
+    current_bg: Rgba,
 }
 
 /// Where the terminal was laid out last, for mapping the pointer to cells.
@@ -233,6 +253,9 @@ pub struct TerminalView {
     /// Packs the scrollback once the terminal has rested, see
     /// [`TerminalView::compact_after_rest`].
     compact_task: Option<Task<()>>,
+    /// Counts the rows resolved for painting.
+    #[cfg(test)]
+    rows_built: Cell<usize>,
     /// Runs while the cursor blinks or the scrollbar fades, and only then: an
     /// idle, unfocused terminal wakes nothing.
     tick_task: Option<Task<()>>,
@@ -407,6 +430,8 @@ impl TerminalView {
             update_wake: None,
             scrollback_use: 0,
             compact_task: None,
+            #[cfg(test)]
+            rows_built: Cell::new(0),
             tick_task: None,
             _tasks: tasks,
             _subscriptions: subscriptions,
@@ -1152,11 +1177,7 @@ impl TerminalView {
             && !self.closed
             && cursor.line >= top
             && cursor.line < top + self.emulator.rows();
-        shown
-            || self
-                .rows_cache
-                .as_ref()
-                .is_some_and(|cache| cache.has_blink)
+        shown || self.rows_cache.as_ref().is_some_and(RowsCache::has_blink)
     }
 
     fn cursor_blink(&self) -> bool {
@@ -2473,39 +2494,76 @@ impl TerminalView {
     }
 
     /// The visible rows, resolved for painting; from the cache when nothing
-    /// they depend on changed.
-    fn frame_rows(&mut self) -> Rc<Vec<Vec<PaintCell>>> {
+    /// they depend on changed. When the cells alone changed, the rows the emulator names
+    /// are built again and the others kept: a full-screen program that redraws in place
+    /// changes a few rows a write.
+    fn frame_rows(&mut self) -> FrameRows {
         let mut key = self.rows_key();
         if let Some(cached) = &self.rows_cache {
-            if cached.has_blink {
+            if cached.has_blink() {
                 key.blink = Some(self.blink_visible);
             }
             if cached.key == key {
                 return cached.rows.clone();
             }
-            key.blink = None;
         }
-        let (rows, has_blink) = self.build_rows();
-        if has_blink {
-            key.blink = Some(self.blink_visible);
-        }
+        // Asked with every build: the answer is what changed since the kept rows were built.
+        let changed = self.emulator.take_changed_rows();
+        let stand_alone = self.rows_stand_alone();
+        let kept = self.rows_cache.take().filter(|cached| {
+            let content = std::mem::replace(&mut key.content, cached.key.content);
+            let same = stand_alone && cached.key == key;
+            key.content = content;
+            same
+        });
+        let paint = self.row_paint();
+        let (rows, blinks) = match (kept, changed) {
+            (Some(cached), ChangedRows::Rows(changed)) => {
+                let mut rows = (*cached.rows).clone();
+                let mut blinks = cached.blinks;
+                let first = self.emulator.scrollback_len();
+                for row in changed {
+                    // A row of the screen, which the viewport shows unless it is scrolled away.
+                    if let Some(row) = (first + row).checked_sub(paint.top)
+                        && row < rows.len()
+                    {
+                        let (cells, blink) = self.build_row(&paint, row);
+                        rows[row] = Rc::new(cells);
+                        blinks[row] = blink;
+                    }
+                }
+                (rows, blinks)
+            }
+            _ => (0..self.emulator.rows())
+                .map(|row| {
+                    let (cells, blink) = self.build_row(&paint, row);
+                    (Rc::new(cells), blink)
+                })
+                .unzip(),
+        };
+        key.blink = blinks.contains(&true).then_some(self.blink_visible);
         let rows = Rc::new(rows);
         self.rows_cache = Some(RowsCache {
             key,
             rows: rows.clone(),
-            has_blink,
+            blinks,
         });
         rows
     }
 
-    /// Resolve every visible cell: colors, selection, search matches, keyword
-    /// highlights, hovered link. Also says whether any cell blinks.
-    fn build_rows(&self) -> (Vec<Vec<PaintCell>>, bool) {
-        let colors = self.emulator.colors();
+    /// Whether every row is painted from its own cells alone. A selection, Find's marks and
+    /// the keyword highlights are laid over the rows together, and a change to one row can
+    /// move them on another.
+    fn rows_stand_alone(&self) -> bool {
+        self.selection.is_none()
+            && !self.find.is_open()
+            && (self.emulator.is_alt_screen() || self.settings.keyword_rules.is_empty())
+    }
+
+    /// What the visible cells are resolved with: colors, search matches, keyword highlights.
+    fn row_paint(&self) -> RowPaint {
         let rows = self.emulator.rows();
-        let cols = self.emulator.cols();
         let top = self.emulator.viewport_top();
-        let focused = self.focused;
         let decorations: Vec<KeywordDecoration> =
             if self.emulator.is_alt_screen() || self.settings.keyword_rules.is_empty() {
                 Vec::new()
@@ -2519,88 +2577,99 @@ impl TerminalView {
             .into_iter()
             .filter(|mark| mark.row >= top && mark.row < top + rows)
             .collect();
-        let match_bg = parse_color(MATCH_BACKGROUND);
-        let current_bg = parse_color(CURRENT_MATCH_BACKGROUND);
-        let mut frame_rows = Vec::with_capacity(rows);
-        let mut has_blink = false;
-        for row in 0..rows {
-            let line = top + row;
-            let cells = self.emulator.styled_line(line).unwrap_or_default();
-            let mut painted = Vec::with_capacity(cols);
-            for (col, cell) in cells.iter().enumerate().take(cols) {
-                let point = BufferPoint::new(line, col);
-                let selected = self
-                    .selection
-                    .as_ref()
-                    .is_some_and(|s| s.contains(&self.emulator, point));
-                let keyword = decorations
-                    .iter()
-                    .rev()
-                    .find(|d| d.line == line && col >= d.col && col < d.col + d.width);
-                let mut context = CellContext {
-                    selected,
-                    focused,
-                    decoration_fg: keyword.map(|d| parse_color(&d.foreground)),
-                    decoration_bg: keyword.and_then(|d| d.background.as_deref().map(parse_color)),
-                    decoration_top: false,
-                    minimum_contrast_ratio: self.settings.minimum_contrast_ratio,
-                };
-                let mut marked = marks.iter().filter(|mark| {
-                    mark.row == line && col >= mark.column && col < mark.column + mark.width
-                });
-                // The current match is drawn over the others.
-                match marked.clone().find(|mark| mark.current).or(marked.next()) {
-                    Some(mark) if mark.current => {
-                        context.decoration_bg = Some(current_bg);
-                        context.decoration_top = true;
-                    }
-                    Some(_) => context.decoration_bg = Some(match_bg),
-                    None => {}
-                }
-                let resolved = resolve_cell(cell, &colors, &context);
-                let link = self
-                    .hovered_link
-                    .as_ref()
-                    .is_some_and(|l| l.contains(point));
-                has_blink |= cell.style.blink;
-                let blink_hidden = cell.style.blink && !self.blink_visible;
-                let text = if cell.text.is_empty() || cell.style.invisible || blink_hidden {
-                    " ".to_string()
-                } else {
-                    cell.text.clone()
-                };
-                painted.push(PaintCell {
-                    text,
-                    width: cell.width,
-                    fg: hsla(resolved.fg),
-                    bg: resolved.bg.map(hsla),
-                    underline: cell.style.underline,
-                    underline_color: hsla(resolved.underline),
-                    bold: cell.style.bold,
-                    italic: cell.style.italic,
-                    strikethrough: cell.style.strikethrough,
-                    overline: cell.style.overline,
-                    link,
-                });
-            }
-            while painted.len() < cols {
-                painted.push(PaintCell {
-                    text: " ".into(),
-                    width: 1,
-                    fg: hsla(colors.foreground),
-                    bg: None,
-                    underline: muxus_term::style::UnderlineStyle::None,
-                    underline_color: hsla(colors.foreground),
-                    bold: false,
-                    italic: false,
-                    strikethrough: false,
-                    overline: false,
-                    link: false,
-                });
-            }
-            frame_rows.push(painted);
+        RowPaint {
+            colors: self.emulator.colors(),
+            cols: self.emulator.cols(),
+            top,
+            decorations,
+            marks,
+            match_bg: parse_color(MATCH_BACKGROUND),
+            current_bg: parse_color(CURRENT_MATCH_BACKGROUND),
         }
-        (frame_rows, has_blink)
+    }
+
+    /// Resolve the cells of one visible row: colors, selection, search matches, keyword
+    /// highlights, hovered link. Also says whether any cell blinks.
+    fn build_row(&self, paint: &RowPaint, row: usize) -> (Vec<PaintCell>, bool) {
+        #[cfg(test)]
+        self.rows_built.set(self.rows_built.get() + 1);
+        let line = paint.top + row;
+        let cells = self.emulator.styled_line(line).unwrap_or_default();
+        let mut painted = Vec::with_capacity(paint.cols);
+        let mut has_blink = false;
+        for (col, cell) in cells.iter().enumerate().take(paint.cols) {
+            let point = BufferPoint::new(line, col);
+            let selected = self
+                .selection
+                .as_ref()
+                .is_some_and(|s| s.contains(&self.emulator, point));
+            let keyword = paint
+                .decorations
+                .iter()
+                .rev()
+                .find(|d| d.line == line && col >= d.col && col < d.col + d.width);
+            let mut context = CellContext {
+                selected,
+                focused: self.focused,
+                decoration_fg: keyword.map(|d| parse_color(&d.foreground)),
+                decoration_bg: keyword.and_then(|d| d.background.as_deref().map(parse_color)),
+                decoration_top: false,
+                minimum_contrast_ratio: self.settings.minimum_contrast_ratio,
+            };
+            let mut marked = paint.marks.iter().filter(|mark| {
+                mark.row == line && col >= mark.column && col < mark.column + mark.width
+            });
+            // The current match is drawn over the others.
+            match marked.clone().find(|mark| mark.current).or(marked.next()) {
+                Some(mark) if mark.current => {
+                    context.decoration_bg = Some(paint.current_bg);
+                    context.decoration_top = true;
+                }
+                Some(_) => context.decoration_bg = Some(paint.match_bg),
+                None => {}
+            }
+            let resolved = resolve_cell(cell, &paint.colors, &context);
+            let link = self
+                .hovered_link
+                .as_ref()
+                .is_some_and(|l| l.contains(point));
+            has_blink |= cell.style.blink;
+            let blink_hidden = cell.style.blink && !self.blink_visible;
+            let text = if cell.text.is_empty() || cell.style.invisible || blink_hidden {
+                " ".to_string()
+            } else {
+                cell.text.clone()
+            };
+            painted.push(PaintCell {
+                text,
+                width: cell.width,
+                fg: hsla(resolved.fg),
+                bg: resolved.bg.map(hsla),
+                underline: cell.style.underline,
+                underline_color: hsla(resolved.underline),
+                bold: cell.style.bold,
+                italic: cell.style.italic,
+                strikethrough: cell.style.strikethrough,
+                overline: cell.style.overline,
+                link,
+            });
+        }
+        while painted.len() < paint.cols {
+            painted.push(PaintCell {
+                text: " ".into(),
+                width: 1,
+                fg: hsla(paint.colors.foreground),
+                bg: None,
+                underline: muxus_term::style::UnderlineStyle::None,
+                underline_color: hsla(paint.colors.foreground),
+                bold: false,
+                italic: false,
+                strikethrough: false,
+                overline: false,
+                link: false,
+            });
+        }
+        (painted, has_blink)
     }
 
     fn build_frame(&mut self) -> Frame {
@@ -3940,6 +4009,69 @@ mod tests {
         view.read_with(cx, |view, _| assert!(view.compact_task.is_some()));
         rest(cx);
         view.read_with(cx, |view, _| assert!(view.compact_task.is_none()));
+    }
+
+    /// A full-screen program that redraws in place changes a few rows a write: those are
+    /// resolved again and the others kept, and the frame is the one that building every row
+    /// gives.
+    #[gpui::test]
+    fn the_rows_a_write_did_not_change_are_kept(cx: &mut TestAppContext) {
+        let (view, _ends, cx) = terminal(cx, TerminalSettings::default(), 40, 10);
+        let screen: String = (1..=10)
+            .map(|row| format!("\x1b[{row};1H\x1b[3{}mrow {row}\x1b[0m", row % 8))
+            .collect();
+        write(
+            &view,
+            cx,
+            &format!("\x1b[?1049h{screen}\x1b[5;20H\x1b[5mblinks\x1b[0m"),
+        );
+        // The rows resolved since this was last asked, whether a frame of the window or the
+        // one taken here resolved them; and each row of the frame is held against one built
+        // now.
+        let built = |view: &mut TerminalView, cx: &mut Context<TerminalView>| {
+            let frame = view.frame(cx);
+            let built = view.rows_built.get();
+            let paint = view.row_paint();
+            for (row, cells) in frame.rows.iter().enumerate() {
+                assert_eq!(**cells, view.build_row(&paint, row).0, "row {row}");
+            }
+            view.rows_built.set(0);
+            built
+        };
+        view.update(cx, |view, _| {
+            view.rows_cache = None;
+            view.rows_built.set(0);
+        });
+        assert_eq!(view.update(cx, built), 10);
+        assert_eq!(view.update(cx, built), 0, "nothing changed");
+
+        // The row that was written and the row the cursor left.
+        write(&view, cx, "\x1b[3;1Hchanged");
+        let mut probe = Emulator::new(
+            EmulatorConfig::default(),
+            &muxus_term::palette::terminal_scheme(None, &[]).theme,
+        );
+        probe.write(b"a");
+        probe.take_changed_rows();
+        probe.write(b"b");
+        let names_rows = probe.take_changed_rows() != ChangedRows::All;
+        assert_eq!(view.update(cx, built), if names_rows { 2 } else { 10 });
+        write(&view, cx, "\x1b[3;9H, twice\x1b[9;1H\x1b[2Kand this one");
+        assert_eq!(view.update(cx, built), if names_rows { 2 } else { 10 });
+
+        // What every row is drawn with changed: the blink phase, the focus.
+        view.update(cx, |view, _| view.blink_visible = !view.blink_visible);
+        assert_eq!(view.update(cx, built), 10);
+        view.update(cx, |view, _| view.focused = !view.focused);
+        assert_eq!(view.update(cx, built), 10);
+        // A scroll moves every row, and so does the other screen.
+        write(&view, cx, "\x1b[10;1H\r\nscrolled");
+        assert_eq!(view.update(cx, built), 10);
+        write(&view, cx, "\x1b[?1049l");
+        assert_eq!(view.update(cx, built), 10);
+        // On the primary screen too, with nothing laid over the rows.
+        write(&view, cx, "prompt");
+        assert_eq!(view.update(cx, built), if names_rows { 1 } else { 10 });
     }
 
     /// A program that opens a synchronized update is still putting the screen together: the
