@@ -15,5 +15,6 @@ mod ui_environments;
 mod ui_forwarding;
 mod ui_password_managers;
 mod ui_scripts;
+mod ui_settings_window;
 mod ui_sftp;
 mod ui_shared_sessions;
