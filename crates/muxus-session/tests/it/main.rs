@@ -22,6 +22,7 @@ mod logs_route;
 mod password_managers;
 mod paste_pacer;
 mod rex_hosts;
+mod rex_real;
 mod rex_ssh;
 mod routes;
 mod scripts;

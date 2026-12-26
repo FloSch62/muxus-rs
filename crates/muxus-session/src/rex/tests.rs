@@ -328,3 +328,123 @@ mod ssh_rex_dial_cases {
         shut.backend.shutdown().await;
     }
 }
+
+/// The scratch folders of a real Rex server, shared with the integration tests.
+#[cfg(target_os = "linux")]
+#[allow(dead_code)]
+#[path = "../../tests/it/support/real_rex.rs"]
+mod real_rex;
+
+/// What of `tests/rex/sessions.test.ts` a tab cannot show. The rest of that file, and what
+/// a tab can show of this case, is in `tests/it/rex_real.rs`:
+///
+///   hack/cargo-gate.sh test -p muxus-rex -p muxus-session --lib --tests -- --ignored rex
+#[cfg(target_os = "linux")]
+mod a_users_rex_server {
+    use muxus_core::rex::RexAction;
+    use muxus_rex::{RexDialOptions, RexTerminal, RexTerminalOptions};
+
+    use super::real_rex::{REX, ScratchRex};
+    use super::*;
+    use crate::rex::local_rex_host;
+
+    /// A tab keeps one key for the session it starts through every try of its attach, and
+    /// makes the key itself when it connects. Two tries with one key are therefore made
+    /// here, with the client a tab attaches by, on this computer's Rex as the backend
+    /// reaches it. A terminal's input and output are the tab's, in the other file.
+    #[tokio::test]
+    #[ignore = "needs the rex binary"]
+    async fn starts_a_session_of_its_own_for_a_tab_that_asks_for_one_and_one_only_when_its_attach_is_tried_twice()
+     {
+        // Stopped last, also when the test fails: after the backend that asks it.
+        let mut scratch = ScratchRex::new();
+        let dir = tempfile::tempdir().unwrap();
+        let mut options = BackendOptions::sandbox(dir.path().join("data"), dir.path().join("home"));
+        options.runtime = RuntimeChoice::Own { worker_threads: 2 };
+        options.rex_program = Some(REX.into());
+        options
+            .local_environment
+            .as_mut()
+            .expect("the environment of a sandbox")
+            .vars = scratch.env();
+        let backend = Backend::start(options).await.expect("the backend starts");
+        let hosts = backend.shared.rex.hosts.clone();
+        let host = local_rex_host(&backend.shared);
+
+        let started = hosts.act(&host, &RexAction::StartServer).await;
+        assert_eq!(started.map(|started| started.ok), Ok(true));
+        let sessions = async || {
+            let reading = hosts.read(&host, None).await.expect("a reading");
+            assert_eq!(reading.problem, None);
+            reading.environment.expect("a server").sessions
+        };
+        let ids = async || -> Vec<String> {
+            let sessions = sessions().await;
+            sessions.into_iter().map(|session| session.id).collect()
+        };
+        let before = ids().await;
+        let attach = async |start_key: &str| {
+            let dial = hosts
+                .dial(&host, RexDialOptions::default())
+                .await
+                .expect("a way to the server");
+            RexTerminal::attach(RexTerminalOptions {
+                dial,
+                client: hosts.client().clone(),
+                session_id: None,
+                session_name: None,
+                start_key: Some(start_key.into()),
+                block_id: None,
+                create: true,
+                cols: 80,
+                rows: 24,
+                exclusive: None,
+            })
+            .await
+            .expect("a terminal")
+        };
+
+        let terminal = attach("tab-1").await;
+        assert!(!before.contains(&terminal.session_id().to_string()));
+        // The server named it, and the tab is told the name.
+        let name = terminal.session_name().unwrap_or_default();
+        assert!(!name.is_empty());
+
+        let again = attach("tab-1").await;
+        assert_eq!(again.session_id(), terminal.session_id());
+        let other = attach("tab-1-other").await;
+        assert_ne!(other.session_id(), terminal.session_id());
+
+        let after = sessions().await;
+        let mut new: Vec<&str> = after
+            .iter()
+            .map(|session| session.id.as_str())
+            .filter(|id| !before.iter().any(|known| known == id))
+            .collect();
+        new.sort_unstable();
+        let mut expected = [terminal.session_id(), other.session_id()];
+        expected.sort_unstable();
+        assert_eq!(new, expected);
+        let listed = after
+            .iter()
+            .find(|session| session.id == terminal.session_id());
+        assert_eq!(listed.map(|session| session.label.clone()), Some(name));
+        for session in [terminal.session_id(), other.session_id()] {
+            let ended = hosts
+                .act(
+                    &host,
+                    &RexAction::EndSession {
+                        session: session.to_string(),
+                    },
+                )
+                .await;
+            assert_eq!(ended.map(|ended| ended.ok), Ok(true));
+        }
+        for attached in [&terminal, &again, &other] {
+            attached.close();
+        }
+
+        backend.shutdown().await;
+        assert_eq!(scratch.stop(), Vec::<u32>::new(), "processes left behind");
+    }
+}
