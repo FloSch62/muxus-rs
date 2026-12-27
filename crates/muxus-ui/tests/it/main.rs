@@ -11,6 +11,11 @@
 
 mod focus_order;
 mod fonts;
+mod keys_return;
+mod less_motion;
 mod menu_keyboard;
+mod meter;
 mod popup_layers;
+mod reveal;
 mod submenu;
+mod tab_regions;

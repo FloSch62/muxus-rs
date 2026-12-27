@@ -546,6 +546,8 @@ struct Waiting {
 /// A page's tab in a window.
 struct PageTab {
     view: Entity<WebPageView>,
+    /// The restore of a layout it was started under (`TabsState::restore_count`).
+    restore: u32,
     seen_reconnect_request: u32,
     title: String,
     active: bool,
@@ -593,12 +595,17 @@ impl AppShell {
                 _ => None,
             })
             .collect();
+        // A restored tab may have the id of one that is open: its page starts over with it
+        // (`key={`${restoreCount}:${tab.id}`}` of `PaneCanvas.tsx`).
+        let restore = self.tabs.restore_count;
         let gone: Vec<String> = self
             .web_pages
             .tabs
-            .keys()
-            .filter(|id| !wanted.iter().any(|(wanted, ..)| wanted == *id))
-            .cloned()
+            .iter()
+            .filter(|(id, page)| {
+                page.restore != restore || !wanted.iter().any(|(wanted, ..)| wanted == *id)
+            })
+            .map(|(id, _)| id.clone())
             .collect();
         for id in gone {
             if let Some(tab) = self.web_pages.tabs.remove(&id) {
@@ -658,6 +665,7 @@ impl AppShell {
                 id,
                 PageTab {
                     view: view.clone(),
+                    restore,
                     seen_reconnect_request: reconnect_request,
                     title,
                     active: is_active,

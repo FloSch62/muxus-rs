@@ -11,12 +11,13 @@ use muxus_core::environments::SessionServer;
 use muxus_store::prefs::state::{HostsTabView, NewTerminalKind};
 
 use crate::features::tmux::names::server_name;
-use crate::features::tmux::records::{session_servers_of, startable_servers_of};
+use crate::features::tmux::records::{TmuxHostRecord, session_servers_of, startable_servers_of};
 use crate::hosts::managed::{ManagedHost, best_managed_host_match};
 use crate::hosts::navigation::{CardBounds, neighbour_key, range_of};
 use crate::hosts::sections::{HostSection, SectionKind};
 use crate::hosts::sidebar_sessions::{
-    KeptLinkState, KeptListing, SidebarSessions, is_session_row_key, local_row_matches,
+    KeptLinkState, KeptListing, SessionStep, SidebarSessions, UnlistedKept, is_session_row_key,
+    local_row_matches,
 };
 use crate::hosts::table::{
     HOST_KIND_LABELS, HostKind, HostsTableRow, HostsTableSort, format_last_used, hosts_table_row,
@@ -426,6 +427,12 @@ pub struct KeyPress<'a> {
     pub command: bool,
     pub alt: bool,
     pub shift: bool,
+    /// Pressed on what a host lists beneath it (`[data-running-rows]`), which has keys of
+    /// its own, or on a button of the line of what is no saved host (`[data-run-head]`).
+    pub in_rows: bool,
+    /// Pressed on a button of a saved host's line, which was given the keys by a press: the
+    /// list goes on from its host, and Enter and Space are the button's.
+    pub on_button: bool,
 }
 
 /// What a key pressed in the list does (`onListKeyDown`).
@@ -467,6 +474,10 @@ pub fn list_key(
             ListKey::ClearSelection
         };
     }
+    // What a host lists has keys of its own, and is no part of the walk through the hosts.
+    if press.in_rows {
+        return ListKey::Pass;
+    }
     let stop = tab_stop(focused, ordered);
     if press.key == "delete" && !press.command {
         let targets: Vec<String> = if selection.keys.is_empty() {
@@ -483,7 +494,12 @@ pub fn list_key(
     let Some(stop) = stop else {
         return ListKey::Pass;
     };
-    if let Some(gesture) = key_activation(press) {
+    // The click Enter and Space make is the click of what has the keys: the host's own
+    // line makes it only of what is pressed on itself (`event.target === event.currentTarget`
+    // of `ButtonBase`).
+    if !press.on_button
+        && let Some(gesture) = key_activation(press)
+    {
         return ListKey::Activate {
             key: stop.to_string(),
             gesture,
@@ -507,6 +523,20 @@ pub fn list_key(
             extend: press.shift,
         },
         None => ListKey::Pass,
+    }
+}
+
+/// What a key does on the row of a session a server keeps (`onKeyDown` of
+/// `SessionRow.tsx`): Alt+Up and Alt+Down move the session one place among the sessions of
+/// its host.
+pub fn session_row_key(press: KeyPress<'_>) -> Option<SessionStep> {
+    if !press.alt {
+        return None;
+    }
+    match press.key {
+        "up" => Some(SessionStep::Up),
+        "down" => Some(SessionStep::Down),
+        _ => None,
     }
 }
 
@@ -633,14 +663,34 @@ pub enum NewOnHost {
 }
 
 /// `plain_label` is what an ordinary tab to the host is called: a session, or a terminal
-/// on this computer. `kept` is what was found on the host that keeps sessions.
+/// on this computer. `kept` is what the tab lists of the host that keeps sessions, and
+/// `unlisted` what was found on a host it lists nothing of: one that keeps nothing yet
+/// still has its tabs beneath it, and their + offers a first session.
 pub fn new_on_host(
     plain_label: &str,
     kind: NewTerminalKind,
     kept: Option<&KeptListing>,
+    unlisted: Option<&UnlistedKept>,
 ) -> NewOnHost {
-    let record = kept.map(|kept| &kept.record);
-    let live = kept.is_some_and(|kept| kept.link.state == KeptLinkState::Live);
+    let record = kept
+        .map(|kept| &kept.record)
+        .or(unlisted.map(|found| &found.record));
+    let link = kept
+        .map(|kept| &kept.link)
+        .or(unlisted.and_then(|found| found.link.as_ref()));
+    let live = link.is_some_and(|link| link.state == KeptLinkState::Live);
+    new_on_host_found(plain_label, kind, record, live)
+}
+
+/// The same from what was found on the host, listed or not, and whether it is read as it is
+/// now. A host that keeps nothing yet is listed nowhere, and its + still offers a first
+/// session of what was found on it (`NewOnHost` reads the record under the host's key).
+pub fn new_on_host_found(
+    plain_label: &str,
+    kind: NewTerminalKind,
+    record: Option<&TmuxHostRecord>,
+    live: bool,
+) -> NewOnHost {
     let startable = startable_servers_of(record, live);
     match plus_outcome(kind, &session_servers_of(record), &startable) {
         PlusOutcome::Ask if record.is_some() => {
@@ -1426,8 +1476,106 @@ mod tests {
         );
     }
 
+    /// `onListKeyDown` leaves what is pressed on the rows beneath a host alone, but for the
+    /// selection; the row of a session has Alt+Up and Alt+Down of its own.
+    #[test]
+    fn the_rows_beneath_a_host_have_keys_of_their_own() {
+        let ordered = keys(&["a", "b", "c"]);
+        let mut some = HostSelection::default();
+        some.toggle("c");
+        let on_row = |key: &'static str| KeyPress {
+            key,
+            in_rows: true,
+            ..Default::default()
+        };
+        let key = |press: KeyPress<'_>| {
+            list_key(
+                press,
+                &ordered,
+                &some,
+                Some("b"),
+                &|_| None,
+                HostsTabView::Table,
+            )
+        };
+        for pressed in ["down", "up", "home", "delete", "enter", "space"] {
+            assert_eq!(key(on_row(pressed)), ListKey::Pass, "{pressed}");
+        }
+        let all = KeyPress {
+            command: true,
+            ..on_row("a")
+        };
+        assert_eq!(key(all), ListKey::SelectAll);
+        assert_eq!(key(on_row("escape")), ListKey::ClearSelection);
+
+        let alt = |key: &'static str| KeyPress {
+            alt: true,
+            ..on_row(key)
+        };
+        assert_eq!(session_row_key(alt("up")), Some(SessionStep::Up));
+        assert_eq!(session_row_key(alt("down")), Some(SessionStep::Down));
+        assert_eq!(session_row_key(alt("left")), None);
+        assert_eq!(session_row_key(on_row("down")), None);
+    }
+
+    /// Checked in the client with the keys on the menu button of a host's card: the arrows,
+    /// Home and End went on from that card, Delete asked for that host, Ctrl+A and Escape
+    /// were the selection's, and Enter and Space opened the button's menu again.
+    #[test]
+    fn a_button_of_a_hosts_line_keeps_enter_and_space_and_leaves_the_rest_to_the_list() {
+        let ordered = keys(&["a", "b", "c"]);
+        let none = HostSelection::default();
+        let on_button = |key: &'static str| KeyPress {
+            key,
+            on_button: true,
+            ..Default::default()
+        };
+        let key = |press: KeyPress<'_>, selection: &HostSelection| {
+            list_key(
+                press,
+                &ordered,
+                selection,
+                Some("b"),
+                &|_| None,
+                HostsTabView::Table,
+            )
+        };
+        for pressed in ["enter", "space"] {
+            assert_eq!(key(on_button(pressed), &none), ListKey::Pass, "{pressed}");
+            // On the line itself they are the host's.
+            assert!(matches!(
+                key(press(pressed), &none),
+                ListKey::Activate { key, .. } if key == "b"
+            ));
+        }
+        let shifted = KeyPress {
+            shift: true,
+            ..on_button("enter")
+        };
+        assert_eq!(key(shifted, &none), ListKey::Pass);
+        let moved = |to: &str| ListKey::Move {
+            to: to.into(),
+            extend: false,
+        };
+        assert_eq!(key(on_button("down"), &none), moved("c"));
+        assert_eq!(key(on_button("home"), &none), moved("a"));
+        assert_eq!(
+            key(on_button("delete"), &none),
+            ListKey::Delete(vec!["b".into()])
+        );
+        let all = KeyPress {
+            command: true,
+            ..on_button("a")
+        };
+        assert_eq!(key(all, &none), ListKey::SelectAll);
+        let mut some = HostSelection::default();
+        some.toggle("c");
+        assert_eq!(key(on_button("escape"), &some), ListKey::ClearSelection);
+    }
+
     #[test]
     fn the_plus_opens_what_new_terminals_are_set_to_be_and_asks_only_where_it_is_set_to() {
+        use crate::hosts::sidebar_sessions::KeptLink;
         use crate::hosts::sidebar_sessions::fixtures::{build, listing, session};
         let open = |label: &str| NewOnHost::Open {
             label: label.into(),
@@ -1436,40 +1584,91 @@ mod tests {
         let rex = listing(&build(), &[session("main")]);
         // Nothing keeps sessions there: one kind, and nothing to ask.
         assert_eq!(
-            new_on_host("New session", NewTerminalKind::Ask, None),
+            new_on_host("New session", NewTerminalKind::Ask, None, None),
             open("New session")
         );
         assert_eq!(
-            new_on_host("New session", NewTerminalKind::Ask, Some(&rex)),
+            new_on_host("New session", NewTerminalKind::Ask, Some(&rex), None),
             NewOnHost::Ask {
                 label: "New session or Rex session".into(),
                 servers: vec![SessionServer::Rex],
             }
         );
         assert_eq!(
-            new_on_host("New terminal", NewTerminalKind::Rex, Some(&rex)),
+            new_on_host("New terminal", NewTerminalKind::Rex, Some(&rex), None),
             open("New Rex session")
         );
         assert_eq!(
-            new_on_host("New session", NewTerminalKind::Normal, Some(&rex)),
+            new_on_host("New session", NewTerminalKind::Normal, Some(&rex), None),
             open("New session")
         );
         // Set to tmux where only Rex was found: an ordinary one.
         assert_eq!(
-            new_on_host("New session", NewTerminalKind::Tmux, Some(&rex)),
+            new_on_host("New session", NewTerminalKind::Tmux, Some(&rex), None),
             open("New session")
         );
         // A Rex server that is known not to run takes no session: nothing to ask.
         let mut stopped = rex.clone();
         stopped.record.running = false;
         assert_eq!(
-            new_on_host("New session", NewTerminalKind::Ask, Some(&stopped)),
+            new_on_host("New session", NewTerminalKind::Ask, Some(&stopped), None),
             open("New session")
+        );
+        // A host that keeps nothing yet is listed nowhere: what was found on it is offered.
+        let mut found = rex.record.clone();
+        found.sessions.clear();
+        assert_eq!(
+            new_on_host_found("New terminal", NewTerminalKind::Ask, Some(&found), true),
+            NewOnHost::Ask {
+                label: "New terminal or Rex session".into(),
+                servers: vec![SessionServer::Rex],
+            }
+        );
+        // The tab lists nothing of such a host, and is told what was found on it. Read as it
+        // is now, tmux takes a first session and a Rex server that does not run takes none.
+        let mut first = UnlistedKept {
+            record: found.clone(),
+            link: Some(KeptLink::of(KeptLinkState::Live)),
+        };
+        first.record.servers = Some(vec![SessionServer::Rex, SessionServer::Tmux]);
+        first.record.running = false;
+        assert_eq!(
+            new_on_host("New session", NewTerminalKind::Ask, None, Some(&first)),
+            NewOnHost::Ask {
+                label: "New session or tmux session".into(),
+                servers: vec![SessionServer::Tmux],
+            }
+        );
+        assert_eq!(
+            new_on_host("New session", NewTerminalKind::Tmux, None, Some(&first)),
+            open("New tmux session")
+        );
+        // Nothing was tried yet: its Rex server may run.
+        first.link = None;
+        assert_eq!(
+            new_on_host("New session", NewTerminalKind::Ask, None, Some(&first)),
+            NewOnHost::Ask {
+                label: "New session or Rex or tmux session".into(),
+                servers: vec![SessionServer::Rex, SessionServer::Tmux],
+            }
+        );
+        // What the tab lists of a host is what counts where it lists something.
+        assert_eq!(
+            new_on_host(
+                "New session",
+                NewTerminalKind::Ask,
+                Some(&rex),
+                Some(&first)
+            ),
+            NewOnHost::Ask {
+                label: "New session or Rex session".into(),
+                servers: vec![SessionServer::Rex],
+            }
         );
         let mut both = rex.clone();
         both.record.servers = Some(vec![SessionServer::Rex, SessionServer::Tmux]);
         assert_eq!(
-            new_on_host("New terminal", NewTerminalKind::Ask, Some(&both)),
+            new_on_host("New terminal", NewTerminalKind::Ask, Some(&both), None),
             NewOnHost::Ask {
                 label: "New terminal or Rex or tmux session".into(),
                 servers: vec![SessionServer::Rex, SessionServer::Tmux],

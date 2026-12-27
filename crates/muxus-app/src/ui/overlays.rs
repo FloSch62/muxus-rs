@@ -48,7 +48,10 @@ impl AppShell {
         V: Render + EventEmitter<E>,
         E: 'static,
     {
-        self.overlays.retain(|overlay| overlay.key != key);
+        if self.overlays.iter().any(|overlay| overlay.key == key) {
+            self.overlays.retain(|overlay| overlay.key != key);
+            self.overlay_gone(key, cx);
+        }
         let subscription = cx.subscribe_in(&entity, window, on_event);
         self.menu = None;
         self.overlays.push(Overlay {
@@ -85,10 +88,18 @@ impl AppShell {
     }
 
     fn remove_overlay(&mut self, view: EntityId, window: &mut Window, cx: &mut Context<Self>) {
-        let before = self.overlays.len();
+        let gone: Vec<&'static str> = self
+            .overlays
+            .iter()
+            .filter(|overlay| overlay.view.entity_id() == view)
+            .map(|overlay| overlay.key)
+            .collect();
         self.overlays
             .retain(|overlay| overlay.view.entity_id() != view);
-        if self.overlays.len() != before {
+        for key in &gone {
+            self.overlay_gone(key, cx);
+        }
+        if !gone.is_empty() {
             // Another dialog underneath keeps the keyboard.
             if let Some(id) = self
                 .tabs
@@ -99,6 +110,15 @@ impl AppShell {
                 self.focus_terminal(&id, window, cx);
             }
             cx.notify();
+        }
+    }
+
+    /// What a dialog of kind `key` takes with it when it leaves the window. The quick
+    /// launcher takes the sign-in questions of the tunnels it started and that still wait:
+    /// each is answered as cancelled (`useDialPrompts`: the unmounted dialog's signal).
+    fn overlay_gone(&mut self, key: &'static str, cx: &mut Context<Self>) {
+        if key == "launcher" {
+            self.close_prompts_under(crate::ui::launcher::LAUNCHER_TUNNEL_PROMPTS, cx);
         }
     }
 

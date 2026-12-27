@@ -95,6 +95,16 @@ pub struct KeptListing {
     pub link: KeptLink,
 }
 
+/// What was found on a host whose kept sessions no list shows, and how current it is where
+/// something was tried: a host taken out of the lists by hand, or one that keeps nothing
+/// yet. Its menu puts the sessions back, and its + starts a first one (`NewOnHost` reads
+/// `hosts[hostKey]` and `links[hostKey]`, listed or not).
+#[derive(Clone, Debug, PartialEq)]
+pub struct UnlistedKept {
+    pub record: TmuxHostRecord,
+    pub link: Option<KeptLink>,
+}
+
 /// What a row beneath a host stands for (`HostSessionRow`).
 // A session's row carries its host and its terminals and a tab's only a few words; the rows
 // are built once and handed around behind an `Arc`, so the room a tab's row leaves empty

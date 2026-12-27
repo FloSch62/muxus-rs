@@ -19,6 +19,7 @@
 //! the computed sizes, measured in the Electron app's DOM.
 
 pub mod appearance;
+pub mod sheet_scope;
 pub mod tab_style;
 
 pub use appearance::{
@@ -64,10 +65,6 @@ pub mod layout {
     /// Default SFTP panel width. Deprecated: theme.ts no longer has it (0.18 keeps the
     /// file browser's width with the panel); kept for the code that still reads it here.
     pub const SFTP_PANEL_WIDTH: f32 = 380.;
-    /// Forwarding side panel width. Deprecated: theme.ts no longer has it (the port
-    /// forwarding panel is a panel of the sidebar now); kept for the code that still
-    /// reads it here.
-    pub const FORWARDING_PANEL_WIDTH: f32 = 380.;
 }
 
 /// A sheet's geometry (`sheet` in theme.ts), shared by the sidebar's panel and the panes:
@@ -415,6 +412,12 @@ pub struct Theme {
 
 impl Global for Theme {}
 
+/// The installed theme as a sheet of the sidebar reads it ([`Theme::sheet`]), kept beside it
+/// so [`Theme::global`] can hand it out inside a [`sheet_scope::sheet_scope`].
+struct SheetTheme(Theme);
+
+impl Global for SheetTheme {}
+
 /// Font families. Chrome text uses the bundled Inter (static faces per
 /// weight, see assets/fonts); terminals use JetBrains Mono.
 pub mod fonts {
@@ -737,7 +740,9 @@ impl Theme {
     /// Install (or replace) the global theme and refresh every window.
     pub fn install_theme(app: &'static AppTheme, cx: &mut App) {
         let mode = app.mode;
-        cx.set_global(Theme::build(app));
+        let theme = Theme::build(app);
+        cx.set_global(SheetTheme(theme.sheet()));
+        cx.set_global(theme);
         // The component layer's own widgets (the code editor's gutter and
         // current-line band, scrollbars) follow the same mode.
         gpui_kit::component::Theme::change(
@@ -752,7 +757,13 @@ impl Theme {
         cx.refresh_windows();
     }
 
+    /// The installed theme; inside a sheet of the sidebar, the sheet's.
     pub fn global(cx: &App) -> &Theme {
+        if sheet_scope::inside()
+            && let Some(sheet) = cx.try_global::<SheetTheme>()
+        {
+            return &sheet.0;
+        }
         cx.global::<Theme>()
     }
 }

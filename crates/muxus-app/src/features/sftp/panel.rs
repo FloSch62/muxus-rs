@@ -34,6 +34,7 @@ use muxus_ui::gpui_kit::{
 use muxus_ui::icon::icon;
 use muxus_ui::label::label;
 use muxus_ui::theme::{ActiveTheme, Status, Theme, fonts};
+use muxus_ui::widgets::focus::KeptStops;
 use muxus_ui::widgets::menu::{self, MenuItem};
 use muxus_ui::widgets::table::{SortDirection, TableSortLabel};
 use muxus_ui::widgets::{Checkbox, IconButton};
@@ -252,6 +253,12 @@ pub struct SftpPanel {
     focus: FocusHandle,
     /// The listing: a click on a row brings its keys along (select all, delete, clear).
     listing_focus: FocusHandle,
+    /// Where the keyboard is on each button, box and heading of the browser: kept here, so
+    /// that one of them is the same place when its tab comes to the front again.
+    stops: KeptStops,
+    /// The button the keyboard was given back to, until the next frame shows whether it is
+    /// still there.
+    given_back: Cell<Option<FocusHandle>>,
     /// The other side of a browser with two, which this one copies to.
     peer: Option<CopyPeer>,
     /// The terminal folder the browser last went to; none while it does not follow one.
@@ -276,6 +283,17 @@ pub struct CopyPeer {
 
 /// Takes the files one side hands to the other, with whose files they are.
 pub type SendToPeer = Rc<dyn Fn(CopySide, Vec<DownloadTarget>, &mut Window, &mut App)>;
+
+/// What can hold the keyboard in a file browser for as long as it shows its files.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyboardStop {
+    /// The list of the files (`[data-file-listing]`).
+    Listing,
+    /// The field that filters them by name.
+    Filter,
+    /// The field of the folder's path.
+    Path,
+}
 
 impl EventEmitter<SftpPanelEvent> for SftpPanel {}
 
@@ -369,6 +387,8 @@ impl SftpPanel {
             open_with: None,
             focus: cx.focus_handle(),
             listing_focus: cx.focus_handle(),
+            stops: KeptStops::default(),
+            given_back: Cell::new(None),
             peer: None,
             followed: opening.followed_path,
             sides: sides::Sides::new(window, cx),
@@ -396,6 +416,67 @@ impl SftpPanel {
 
     pub fn conn_id(&self) -> &str {
         &self.options.conn_id
+    }
+
+    /// Give the keyboard to the list of files (`[data-file-listing]`, which `focusTab` looks
+    /// for in a tab that has no terminal): its arrows and its shortcuts work from then on.
+    pub fn focus_listing(&self, window: &mut Window, cx: &mut App) {
+        window.focus(&self.listing_focus, cx);
+    }
+
+    /// Whether the list of files has the keyboard.
+    pub fn listing_focused(&self, window: &Window) -> bool {
+        self.listing_focus.is_focused(window)
+    }
+
+    /// Where the keyboard is while it is at `stop`.
+    pub fn keyboard_stop(&self, stop: KeyboardStop, cx: &App) -> FocusHandle {
+        match stop {
+            KeyboardStop::Listing => self.listing_focus.clone(),
+            KeyboardStop::Filter => self.filter_input.focus_handle(cx),
+            KeyboardStop::Path => self.path_input.focus_handle(cx),
+        }
+    }
+
+    /// Give the keyboard back to what had it last in the browser (`lastFocused` of
+    /// `tab-focus.ts`); `last` is what lost it when it left the browser. The list of files
+    /// takes it where nothing had it, and where that was the field of the path: in a plain
+    /// text field no shortcut works, not even the one to the next tab
+    /// (`typingTarget(last) !== 'text'`). The filter lets the shortcuts through
+    /// (`data-app-shortcuts`) and takes the keyboard again, and so does a button, a box or
+    /// a heading of the list that had it and is still there. Whatever else can have it in a
+    /// browser, the field of a question or of a name being changed, is gone by then.
+    pub fn focus_again(&self, last: Option<&FocusHandle>, window: &mut Window, cx: &mut App) {
+        let filter = self.keyboard_stop(KeyboardStop::Filter, cx);
+        match last {
+            Some(last) if *last == filter => window.focus(last, cx),
+            Some(last) if self.stops.drawn(last) => {
+                // Drawn when the browser was last on screen: the frame to come says
+                // whether it still is (`Render`).
+                self.given_back.set(Some(last.clone()));
+                window.focus(last, cx);
+            }
+            _ => self.focus_listing(window, cx),
+        }
+    }
+
+    /// Where the keyboard is while it is on the button, box or heading `id` of the browser.
+    pub fn control_stop(&self, id: &'static str, cx: &mut App) -> FocusHandle {
+        self.stops.stop(id, false, cx)
+    }
+
+    /// A button of the browser's bars, which keeps its place for the keyboard while the
+    /// browser is not on screen ([`Self::focus_again`]).
+    fn bar_button(
+        &self,
+        id: &'static str,
+        icon: impl Into<SharedString>,
+        disabled: bool,
+        cx: &mut App,
+    ) -> IconButton {
+        IconButton::new(id, icon)
+            .focus_handle(&self.stops.stop(id, !disabled, cx))
+            .disabled(disabled)
     }
 
     /// The names on screen, in their order.
@@ -539,6 +620,15 @@ impl SftpPanel {
     pub fn set_fill(&mut self, fill: bool, cx: &mut Context<Self>) {
         self.options.fill = fill;
         cx.notify();
+    }
+
+    /// Whether a heading above the browser takes its title row's place (`headless`). A tool
+    /// pane without a heading, alone under its tab, leaves the row to the browser.
+    pub fn set_headless(&mut self, headless: bool, cx: &mut Context<Self>) {
+        if self.options.headless != headless {
+            self.options.headless = headless;
+            cx.notify();
+        }
     }
 
     pub fn set_width(&mut self, width: f32, cx: &mut Context<Self>) {
@@ -2063,8 +2153,11 @@ impl SftpPanel {
     /// the window, and a window of its own.
     pub fn header_actions(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let beside = self.shows_second_side(cx);
-        let mut sides = IconButton::new("sftp-sides", "VerticalSplitOutlined")
-            .icon_size(18.)
+        // In a pane's heading the buttons are as small as the heading's own (`PaneHeading`).
+        let size = if self.options.headless { 15. } else { 18. };
+        let mut sides = self
+            .bar_button("sftp-sides", "VerticalSplitOutlined", false, cx)
+            .icon_size(size)
             .tooltip(if beside {
                 "Hide the second side"
             } else {
@@ -2083,31 +2176,29 @@ impl SftpPanel {
         let mut actions = vec![sides.into_any_element()];
         if self.options.full_toggle {
             let full = self.options.full;
+            let icon = if full {
+                "CloseFullscreen"
+            } else {
+                "OpenInFull"
+            };
             actions.push(
-                IconButton::new(
-                    "sftp-fill",
-                    if full {
-                        "CloseFullscreen"
+                self.bar_button("sftp-fill", icon, false, cx)
+                    .icon_size(size)
+                    .tooltip(if full {
+                        "Back to the sidebar (Esc)"
                     } else {
-                        "OpenInFull"
-                    },
-                )
-                .icon_size(18.)
-                .tooltip(if full {
-                    "Back to the sidebar (Esc)"
-                } else {
-                    "Fill the window"
-                })
-                .on_click(
-                    cx.listener(move |_, _, _, cx| cx.emit(SftpPanelEvent::FullChanged(!full))),
-                )
-                .into_any_element(),
+                        "Fill the window"
+                    })
+                    .on_click(
+                        cx.listener(move |_, _, _, cx| cx.emit(SftpPanelEvent::FullChanged(!full))),
+                    )
+                    .into_any_element(),
             );
         }
         if self.options.opens_in_new_window {
             actions.push(
-                IconButton::new("sftp-new-window", "OpenInNewOutlined")
-                    .icon_size(18.)
+                self.bar_button("sftp-new-window", "OpenInNewOutlined", false, cx)
+                    .icon_size(size)
                     .tooltip("Open file browser in new window")
                     .on_click(cx.listener(|this, _, _, cx| {
                         let path = this.current_path();
@@ -2127,16 +2218,15 @@ impl SftpPanel {
             .gap(px(2.))
             .p(px(6.))
             .child(
-                IconButton::new("sftp-parent", "ArrowUpward")
+                self.bar_button("sftp-parent", "ArrowUpward", current == "/", cx)
                     .tooltip("Parent directory")
-                    .disabled(current == "/")
                     .on_click(cx.listener(|this, _, window, cx| {
                         let parent = parent_path(&this.current_path());
                         this.navigate(parent, window, cx);
                     })),
             )
             .child(
-                IconButton::new("sftp-home", "HomeOutlined")
+                self.bar_button("sftp-home", "HomeOutlined", false, cx)
                     .tooltip("Home")
                     .on_click(cx.listener(|this, _, window, cx| {
                         let home = this.home();
@@ -2170,7 +2260,7 @@ impl SftpPanel {
                     ),
             )
             .child(
-                IconButton::new("sftp-refresh", "Refresh")
+                self.bar_button("sftp-refresh", "Refresh", false, cx)
                     .tooltip("Refresh")
                     .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
             )
@@ -2219,34 +2309,35 @@ impl SftpPanel {
             .gap(px(2.))
             .min_w_0()
             .child(
-                IconButton::new("sftp-mkdir", "CreateNewFolderOutlined")
+                self.bar_button("sftp-mkdir", "CreateNewFolderOutlined", busy, cx)
                     .tooltip("New folder")
-                    .disabled(busy)
                     .on_click(cx.listener(|this, _, window, cx| this.mkdir(window, cx))),
             )
             .child(
-                IconButton::new("sftp-upload", "UploadFileOutlined")
+                self.bar_button("sftp-upload", "UploadFileOutlined", busy, cx)
                     .tooltip("Upload files")
-                    .disabled(busy)
                     .on_click(cx.listener(|this, _, window, cx| this.pick_upload(window, cx))),
             )
             .child(
-                IconButton::new("sftp-download", "DownloadOutlined")
-                    .tooltip(download_label)
-                    .disabled(busy || downloads.is_empty())
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        let items: Vec<FileRow> = this
-                            .selected_rows()
-                            .into_iter()
-                            .filter(|row| downloadable(&row.entry))
-                            .collect();
-                        this.download_files(items, window, cx);
-                    })),
+                self.bar_button(
+                    "sftp-download",
+                    "DownloadOutlined",
+                    busy || downloads.is_empty(),
+                    cx,
+                )
+                .tooltip(download_label)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    let items: Vec<FileRow> = this
+                        .selected_rows()
+                        .into_iter()
+                        .filter(|row| downloadable(&row.entry))
+                        .collect();
+                    this.download_files(items, window, cx);
+                })),
             )
             .children(self.options.opens_files.then(|| {
-                IconButton::new("sftp-edit", "EditOutlined")
+                self.bar_button("sftp-edit", "EditOutlined", busy || !file_selected, cx)
                     .tooltip("Open selected file in editor")
-                    .disabled(busy || !file_selected)
                     .on_click(cx.listener(|this, _, _, cx| {
                         if let Some(row) = this.single_row() {
                             this.open_file(row.path, cx);
@@ -2300,13 +2391,15 @@ impl SftpPanel {
             )
             .child(self.render_view_button(cx))
             .child(
-                IconButton::new(
+                self.bar_button(
                     "sftp-hidden",
                     if show_hidden {
                         "VisibilityOutlined"
                     } else {
                         "VisibilityOffOutlined"
                     },
+                    false,
+                    cx,
                 )
                 .tooltip(if show_hidden {
                     "Hide hidden files"
@@ -3056,6 +3149,7 @@ pub fn downloads_dir() -> PathBuf {
 
 impl Render for SftpPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.stops.start_frame();
         if let Some(value) = self.pending_input.take() {
             self.path_input
                 .update(cx, |input, cx| input.set_value(value, window, cx));
@@ -3227,6 +3321,11 @@ impl Render for SftpPanel {
                     .child(
                         Checkbox::new("sftp-follow", follow)
                             .small()
+                            .focus_handle(&self.stops.stop(
+                                "sftp-follow",
+                                !self.options.follow_terminal_folder_unavailable,
+                                cx,
+                            ))
                             .disabled(self.options.follow_terminal_folder_unavailable)
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.set_follow_terminal_folder(!follow, window, cx);
@@ -3265,6 +3364,14 @@ impl Render for SftpPanel {
         }
         if let Some(dialog) = self.dialogs.render(QUEUE, window, cx) {
             root = root.child(dialog);
+        }
+        // A button that got the keyboard back and is not there any more leaves it to the
+        // list (`focus_again`).
+        if let Some(given) = self.given_back.take()
+            && given.is_focused(window)
+            && !self.stops.drawn(&given)
+        {
+            self.focus_listing(window, cx);
         }
         root
     }

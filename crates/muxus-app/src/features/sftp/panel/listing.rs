@@ -571,7 +571,7 @@ impl SftpPanel {
     /// The button of the view menu, beside the filter.
     pub(super) fn render_view_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let view = self.view(cx);
-        IconButton::new("sftp-view", view_icon(view))
+        self.bar_button("sftp-view", view_icon(view), false, cx)
             .tooltip(format!("View: {}", view.label()))
             .on_click(cx.listener(|this, event: &ClickEvent, _, cx| {
                 this.list.view_menu = Some(event.position());
@@ -760,7 +760,7 @@ impl SftpPanel {
         let p = theme.palette;
         let sort = self.sort;
         // On hover, an unsorted column's faint arrow shows where a click starts.
-        let sort_label = |id: &'static str, key: SftpSortKey, text: &'static str| {
+        let mut sort_label = |id: &'static str, key: SftpSortKey, text: &'static str| {
             let direction = |sort: SftpSort| {
                 if sort.descending {
                     SortDirection::Desc
@@ -769,6 +769,7 @@ impl SftpPanel {
                 }
             };
             TableSortLabel::new(id, text, (sort.key == key).then(|| direction(sort)))
+                .focus_handle(&self.stops.stop(id, true, cx))
                 .idle(direction(next_sftp_sort(sort, key)))
                 .arrow(13., 2.)
                 .on_click(cx.listener(move |this, _, _, cx| {

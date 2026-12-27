@@ -4,7 +4,6 @@
 //! (`keymap/commands.ts`), clipboard paste with its preview, and exports.
 
 use muxus_app::export::export_filename;
-use muxus_app::keymap::bindings::KeybindingOverrides;
 use muxus_app::keymap::hints::chord_label;
 use muxus_app::model::SessionProfile;
 use muxus_app::session::LinkInput;
@@ -188,8 +187,8 @@ impl AppShell {
     fn special_key_tab(tab: &TerminalTab) -> SpecialKeyTab {
         SpecialKeyTab {
             profile_kind: tab.profile.as_ref().map(SessionProfile::kind),
-            // Tabs of this window are sessions; none is a tool beside one.
-            tool: false,
+            // A pane that shows a tool of its session is not the session's terminal.
+            tool: tab.tool.is_some(),
             editor_active: tab.active_editor_path.is_some(),
             terminal_shown: tab.terminal_shown == Some(true),
         }
@@ -241,11 +240,11 @@ impl AppShell {
     /// The menus' **Send special key** row for a tab, with the list it opens beside it
     /// (`SpecialKeyMenuItem`). `None` for a tab that takes no keys.
     pub fn special_key_menu(&mut self, tab_id: &str, cx: &mut Context<Self>) -> Option<Submenu> {
-        let (enabled, rows) = self.special_key_rows(tab_id, cx)?;
+        let (greyed, rows) = self.special_key_rows(tab_id, cx)?;
         Some(
             Submenu::new("send-special-key", "Send special key")
                 .icon("KeyboardOutlined")
-                .disabled(!enabled)
+                .disabled(greyed)
                 .children(rows),
         )
     }
@@ -269,24 +268,28 @@ impl AppShell {
         let focused = self.tabs.active_id.as_deref() == Some(tab_id);
         let libvirt = self.is_libvirt_console(tab_id);
         let enabled = self.can_send_special_key(tab_id);
-        let overrides = KeybindingOverrides::default();
+        // The chords as they are bound now (`usePrefsStore((state) => state.keybindings)`).
+        let overrides = self.keybinding_overrides();
+        // `keycapSx(11.5)` in a box 58px wide on a 20px line, and 12px from it what the key
+        // does (`gap: 1.5`).
         let keycap = |label: &'static str| {
-            div()
+            menu::keycap(label, 11.5, &theme)
                 .w(muxus_ui::gpui_kit::px(58.))
-                .flex()
-                .justify_center()
-                .child(menu::chord_hint(label, &theme))
+                .line_height(muxus_ui::gpui_kit::px(20.))
         };
         let mut rows: Vec<AnyElement> = SPECIAL_KEYS
             .iter()
             .map(|key| {
                 let (id, key_id) = (tab_id.to_string(), key.id);
                 MenuItem::new(key.id, special_key_description(key, libvirt))
-                    .leading(keycap(if key.label == "Escape" {
-                        "Esc"
-                    } else {
-                        key.label
-                    }))
+                    .prefix(
+                        keycap(if key.label == "Escape" {
+                            "Esc"
+                        } else {
+                            key.label
+                        }),
+                        12.,
+                    )
                     .chord(focused.then(|| chord_label(key.id, &overrides)).flatten())
                     .disabled(!enabled)
                     .on_click(cx.listener(move |this, _, window, cx| {
@@ -301,16 +304,17 @@ impl AppShell {
             rows.push(menu_divider(&theme).into_any_element());
             rows.push(
                 MenuItem::new("terminal-send-break", "Send BREAK")
-                    .leading(
+                    .prefix(
                         div()
                             .w(muxus_ui::gpui_kit::px(58.))
                             .flex()
                             .justify_center()
                             .child(muxus_ui::icon::icon(
                                 "PowerInputOutlined",
-                                20.,
+                                menu::ICON_SIZE,
                                 theme.palette.action.active,
                             )),
+                        12.,
                     )
                     .chord(
                         focused
@@ -336,7 +340,7 @@ impl AppShell {
         let compare_selection = selection.clone();
         let has_selection = !selection.is_empty();
         // The menu names the keys as they are bound now, like every other menu.
-        let overrides = KeybindingOverrides::default();
+        let overrides = self.keybinding_overrides();
         let chord = |id: &str| chord_label(id, &overrides);
         let special_keys = self.special_key_menu(tab_id, cx);
         let mut paper = menu::paper(&theme)
@@ -403,6 +407,8 @@ impl AppShell {
                     })),
             )
             .child(menu_divider(&theme))
+            // `SplitMenuItems`: the pane splits from the menu of what it shows.
+            .children(self.split_menu_items(tab_id, cx))
             .child(
                 MenuItem::new("terminal-save-output", "Save output as text…")
                     .icon("DescriptionOutlined")
@@ -461,7 +467,7 @@ impl AppShell {
     /// The top bar's "Terminal actions" menu, for the active tab.
     pub fn terminal_actions_menu(&mut self, cx: &mut Context<Self>) -> Div {
         let theme = *cx.theme();
-        let overrides = KeybindingOverrides::default();
+        let overrides = self.keybinding_overrides();
         let chord = |id: &str| chord_label(id, &overrides);
         let active = self.tabs.active_id.clone().unwrap_or_default();
         let tab = self.tabs.tab(&active).cloned();
@@ -787,49 +793,6 @@ impl AppShell {
             return false;
         }
         self.mirror_input(&id, data, cx);
-        true
-    }
-
-    /// `requestForceReconnectAll`: replace every remote connection, after asking.
-    pub fn request_force_reconnect_all(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        let remote: Vec<_> = self
-            .tabs
-            .tabs
-            .iter()
-            .filter(|tab| muxus_app::state::tabs::is_remote_session_tab(tab))
-            .collect();
-        if remote.is_empty() {
-            return false;
-        }
-        let count = remote.len();
-        let live = remote
-            .iter()
-            .filter(|tab| tab.status != muxus_app::state::tabs::TabStatus::Closed)
-            .count();
-        let plural = |n: usize| if n == 1 { "" } else { "s" };
-        self.open_confirm(
-            crate::ui::confirm::ConfirmRequest {
-                title: format!("Force reconnect {count} remote session{}?", plural(count)),
-                description: Some(if live > 0 {
-                    format!(
-                        "This ends {live} live or connecting session{} and starts fresh connections in the same tabs. Remote programs survive only when they run in tmux or screen.",
-                        plural(live)
-                    )
-                } else {
-                    "This starts fresh connections for every remote tab.".into()
-                }),
-                confirm_label: "Force reconnect all".into(),
-                destructive: live > 0,
-                checkbox: None,
-                action: crate::ui::confirm::ConfirmAction::ForceReconnectAll,
-            },
-            window,
-            cx,
-        );
         true
     }
 }

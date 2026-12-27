@@ -1,13 +1,10 @@
 //! The file browser and remote editors in the window (`AppShell.tsx`, `Sidebar.tsx`,
-//! `file-browser.ts`): the SFTP panel beside an SSH terminal, the browser docked in the
-//! sidebar, open files above their terminal, the SFTP window, and files dropped on terminals.
+//! `file-browser.ts`): the browser of the sidebar's File browser view, open files above
+//! their terminal, the SFTP window, and files dropped on terminals.
 
-use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
-use std::rc::Rc;
 
-use muxus_app::features::sftp::background_transfers::background_transfer_cards;
-use muxus_app::features::sftp::docked::{DockedEvent, DockedFileBrowser, DockedTab, sidebar_rail};
+use muxus_app::features::sftp::docked::{DockedEvent, DockedFileBrowser, DockedTab};
 use muxus_app::features::sftp::editor::workspace::{
     EditorSource, RemoteEditorEvent, RemoteEditorOptions, RemoteEditorWorkspace,
 };
@@ -21,7 +18,6 @@ use muxus_app::features::sftp::terminal_drop::{
     TerminalDropTab, drop_intent, handle_terminal_drop, terminal_drop_overlay,
 };
 use muxus_app::features::sftp::window::{SftpWindowLaunch, open_sftp_window};
-use muxus_app::keymap::bindings::KeybindingOverrides;
 use muxus_app::keymap::hints::chord_label;
 use muxus_app::model::SessionProfile;
 use muxus_app::state::tab_state::EditorPosition;
@@ -30,14 +26,12 @@ use muxus_ssh::sftp::local::local_native_path;
 use muxus_term::drop_paths::{DroppedPathStyle, ShellQuoting};
 use muxus_term::file_drop::DropSessionStatus;
 use muxus_ui::gpui_kit::{
-    AnyElement, AppContext, Bounds, Context, Entity, ExternalPaths, FocusHandle,
-    InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Pixels, Styled, Subscription,
-    Window, canvas, deferred, div,
+    AnyElement, AppContext, Context, Entity, ExternalPaths, InteractiveElement, IntoElement,
+    ParentElement, Styled, Subscription, Window, div,
 };
 use muxus_ui::theme::ActiveTheme;
 
 use crate::ui::paste_progress::paste_progress_overlay;
-use crate::ui::prefs::Side;
 use crate::ui::shell::AppShell;
 
 /// The window's file browsers and editors.
@@ -45,19 +39,22 @@ use crate::ui::shell::AppShell;
 pub struct SftpState {
     /// Each tab's open files.
     editors: HashMap<String, (Entity<RemoteEditorWorkspace>, Subscription)>,
-    /// The file browser, one of the sidebar's panels.
+    /// The browser of the sidebar's File browser view.
     docked: Option<(Entity<DockedFileBrowser>, Subscription)>,
-    /// The sidebar's view: the hosts, or the active session's files.
-    pub sidebar_view: SidebarView,
-    rail_focus: Option<FocusHandle>,
-    /// The sidebar's file browser is spread over the panes ("Fill the window").
-    pub full: bool,
-    /// Where the sidebar's panel is in the window, to spread the browser from there.
-    full_room: Rc<Cell<Option<FullRoom>>>,
+    /// The sessions this window handed last to the second side of the file browsers. That
+    /// list is one for the whole program (`SftpServices::side`), so a window hands its own
+    /// over when they change or when it comes into focus, and not whenever another window's
+    /// are there: two windows with different tabs took the list from each other with every
+    /// frame, and neither came to rest.
+    side_tabs: Option<Vec<SideTab>>,
 }
 
-/// Where the sidebar's panel is, and how wide the window.
-type FullRoom = (Bounds<Pixels>, Pixels);
+impl SftpState {
+    /// The window came into focus: its sessions are the ones the second side offers.
+    pub(crate) fn window_in_focus(&mut self) {
+        self.side_tabs = None;
+    }
+}
 
 fn status_name(status: TabStatus) -> &'static str {
     match status {
@@ -83,14 +80,29 @@ fn facts(tab: &TerminalTab) -> BrowserTabFacts {
 }
 
 impl AppShell {
+    /// The sidebar as `file-browser.ts` reads it (`sidebarView` and `sidebarPanelOpen` of the
+    /// sidebar's one model): to it every view but the file browser is as good as the hosts.
     fn placement(&self) -> FileBrowserPlacement {
         FileBrowserPlacement {
             sidebar_collapsed: self.prefs.sidebar_collapsed,
             focus_mode: self.focus_mode,
-            sidebar_view: self.sftp.sidebar_view,
-            // The sidebar's panel is open whenever the sidebar is.
-            sidebar_panel_open: true,
+            sidebar_view: if self.sidebar_view() == muxus_app::state::ui::SidebarView::Files {
+                SidebarView::Files
+            } else {
+                SidebarView::Hosts
+            },
+            sidebar_panel_open: self.rail.sidebar.sidebar_panel_open,
         }
+    }
+
+    /// The browser of the sidebar's File browser view, once there is one.
+    pub fn docked_file_browser(&self) -> Option<Entity<DockedFileBrowser>> {
+        self.sftp.docked.as_ref().map(|(docked, _)| docked.clone())
+    }
+
+    /// Whether the file browser is the view that fills the window ("Fill the window").
+    fn file_browser_full(&self) -> bool {
+        self.sidebar_full() && self.sidebar_view() == muxus_app::state::ui::SidebarView::Files
     }
 
     /// `showFileBrowser`: bring the browser on screen. Showing a view also brings back a
@@ -103,12 +115,18 @@ impl AppShell {
         self.place_file_browser(placement, cx);
     }
 
-    /// Where the browser is now, written back to what the placement was read from.
+    /// Where the browser is now, written back to the sidebar's model. The rules only ever ask
+    /// for a view (`setSidebarView`), which opens the panel on it and brings a hidden sidebar
+    /// back.
     fn place_file_browser(&mut self, placement: FileBrowserPlacement, cx: &mut Context<Self>) {
-        self.sftp.sidebar_view = placement.sidebar_view;
-        if self.prefs.sidebar_collapsed != placement.sidebar_collapsed {
-            self.prefs.sidebar_collapsed = placement.sidebar_collapsed;
-            self.prefs_changed(cx);
+        if placement != self.placement() {
+            self.set_sidebar_view(
+                match placement.sidebar_view {
+                    SidebarView::Files => muxus_app::state::ui::SidebarView::Files,
+                    SidebarView::Hosts => muxus_app::state::ui::SidebarView::Hosts,
+                },
+                cx,
+            );
         }
         self.tabs_changed(cx);
     }
@@ -123,19 +141,9 @@ impl AppShell {
         self.place_file_browser(placement, cx);
     }
 
-    /// Whether the browser is on screen (the top bar's button).
-    pub fn file_browser_shown(&self, _tab_id: &str) -> bool {
-        placement::is_file_browser_shown(&self.placement())
-    }
-
-    /// `openEditor`: a remote (or local) file above the tab's terminal.
-    pub fn open_editor(&mut self, tab_id: &str, path: &str, cx: &mut Context<Self>) {
-        self.open_editor_file(tab_id, path, false, None, cx);
-    }
-
-    /// `openEditor(tabId, path, preview, position)`: as a `preview`, the file takes the tab of
-    /// the one that was only being looked at; with a `position`, the cursor goes to that line
-    /// and column once the file is loaded.
+    /// `openEditor(tabId, path, preview, position)`: a remote (or local) file above the tab's
+    /// terminal. As a `preview`, the file takes the tab of the one that was only being looked
+    /// at; with a `position`, the cursor goes to that line and column once the file is loaded.
     pub fn open_editor_file(
         &mut self,
         tab_id: &str,
@@ -174,11 +182,14 @@ impl AppShell {
 
     fn on_panel_event(&mut self, tab_id: &str, event: &SftpPanelEvent, cx: &mut Context<Self>) {
         match event {
-            // The editor's temporary tab is the editor's to build: until then a file that is
-            // only looked at opens like any other.
+            // A file that is only looked at (one click) opens in the temporary tab, which the
+            // next one looked at takes over (`openEditor(tab.id, path, preview)`).
             SftpPanelEvent::OpenFile(path) | SftpPanelEvent::PreviewFile(path) => {
+                let preview = matches!(event, SftpPanelEvent::PreviewFile(_));
                 // The file opens in the session's tab, which the files would cover.
-                self.sftp.full = false;
+                if self.file_browser_full() {
+                    self.set_sidebar_full(false, cx);
+                }
                 // A local session's files are this computer's, named as it names them.
                 let local = self
                     .tabs
@@ -189,12 +200,11 @@ impl AppShell {
                 } else {
                     path.clone()
                 };
-                self.open_editor(tab_id, &path, cx)
+                self.open_editor_file(tab_id, &path, preview, None, cx)
             }
-            SftpPanelEvent::FullChanged(full) => {
-                self.sftp.full = *full;
-                cx.notify();
-            }
+            // The sidebar's view in front fills the window beside the rail (`fullView` of
+            // `Sidebar.tsx`).
+            SftpPanelEvent::FullChanged(full) => self.set_sidebar_full(*full, cx),
             SftpPanelEvent::OpenInNewWindow(path) => {
                 self.open_sftp_window_for(tab_id, path.clone(), cx)
             }
@@ -217,11 +227,15 @@ impl AppShell {
 
     /// Bring the file browsers and editors in line with the tabs.
     pub fn sync_sftp(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.data.backend().is_none() {
+        // Without a backend there are no files, but for a scene that brought their services
+        // along (`panel_scenes`).
+        if self.data.backend().is_none()
+            && !cx.has_global::<muxus_app::features::sftp::services::SftpServices>()
+        {
             return;
         }
         // Editors: every tab with open files keeps its workspace.
-        let chord = chord_label("terminal.toggle-editor", &KeybindingOverrides::default());
+        let chord = chord_label("terminal.toggle-editor", &self.keybinding_overrides());
         let active_pane = self.tabs.active_pane_id.clone();
         let with_files: HashMap<String, TerminalTab> = self
             .tabs
@@ -291,11 +305,9 @@ impl AppShell {
             self.sftp.editors.insert(tab_id, (editor, subscription));
         }
 
-        // The file browser follows the active tab.
+        // The sidebar's browser follows the active tab.
         {
-            let shown = self.sftp.sidebar_view == SidebarView::Files
-                && !self.prefs.sidebar_collapsed
-                && !self.focus_mode;
+            let shown = placement::is_file_browser_shown(&self.placement());
             let active = self.tabs.active_tab().map(|tab| DockedTab {
                 tab_id: tab.id.clone(),
                 conn_id: tab.conn_id.clone(),
@@ -321,11 +333,8 @@ impl AppShell {
                     docked
                 }
             };
-            // Changing views or closing the sidebar always ends the overlay.
-            if !shown {
-                self.sftp.full = false;
-            }
-            let full = self.sftp.full;
+            // Changing views or closing the sidebar gives the room back (the rail does that).
+            let full = shown && self.file_browser_full();
             let open: HashSet<String> = self.tabs.tabs.iter().map(|tab| tab.id.clone()).collect();
             let has_files = docked.update(cx, |docked, cx| {
                 docked.set_shown(shown, window, cx);
@@ -334,8 +343,9 @@ impl AppShell {
                 docked.set_full(full && docked.has_files(), cx);
                 docked.has_files()
             });
-            if !has_files {
-                self.sftp.full = false;
+            // Without files to show there is nothing to fill the window with.
+            if full && !has_files {
+                self.rail.full_view = None;
             }
         }
         // The second side of a file browser can show the files of any open session.
@@ -350,14 +360,25 @@ impl AppShell {
                 profile: tab.profile.clone(),
             })
             .collect();
+        if self.sftp.side_tabs.as_deref() == Some(side_tabs.as_slice()) {
+            return;
+        }
+        self.sftp.side_tabs = Some(side_tabs.clone());
         let side = services(cx).side;
         if side.read(cx).tabs() != side_tabs.as_slice() {
             side.update(cx, |side, cx| side.set_tabs(side_tabs, cx));
         }
     }
 
+    /// The open files of a tab, for a pane that shows them above something other than a
+    /// terminal (a tool pane).
+    pub(crate) fn editor_workspace(&self, tab_id: &str) -> Option<muxus_ui::gpui_kit::AnyView> {
+        let (editor, _) = self.sftp.editors.get(tab_id)?;
+        Some(editor.clone().into())
+    }
+
     /// A terminal tab's body: its open files above the terminal (the editors' strip stays
-    /// while the terminal is in front), with the file browser beside them.
+    /// while the terminal is in front).
     pub fn render_session_body(
         &mut self,
         tab: &TerminalTab,
@@ -392,9 +413,6 @@ impl AppShell {
             .child(terminal)
             .children(paste_progress)
             .children(terminal_drop_overlay(group.clone(), &intent, cx))
-            // The transfers no file browser on screen shows. They belong to the window:
-            // once it draws `BackgroundTransferProgress` over its content, this goes.
-            .children(background_transfer_cards(cx))
             .on_drop(cx.listener(move |this, paths: &ExternalPaths, window, cx| {
                 // Typed paths go in like a paste; uploads run on their own. Without the
                 // backend (the documentation scenes) there is nothing to drop into.
@@ -415,99 +433,6 @@ impl AppShell {
             }));
         column = column.child(terminal_box);
         div().size_full().flex().child(column).into_any_element()
-    }
-
-    /// The sidebar's rail and its views: the hosts tree and the file browser.
-    pub fn render_sidebar_views(
-        &mut self,
-        cx: &mut Context<Self>,
-    ) -> (Option<AnyElement>, AnyElement) {
-        let view = self.sftp.sidebar_view;
-        let hosts = div()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h_0()
-            .when_hidden(view != SidebarView::Hosts)
-            .child(self.sidebar.clone());
-        let mut content = div().flex().flex_col().flex_1().min_h_0().child(hosts);
-        if let Some((browser, _)) = &self.sftp.docked {
-            let room = self.sftp.full_room.clone();
-            let probe = canvas(
-                move |bounds, window, _| room.set(Some((bounds, window.viewport_size().width))),
-                |_, _, _, _| {},
-            )
-            .absolute()
-            .size_full();
-            let spread = self.sftp.full.then(|| self.sftp.full_room.get()).flatten();
-            let files = div()
-                .relative()
-                .flex()
-                .flex_col()
-                .flex_1()
-                .min_h_0()
-                .when_hidden(view != SidebarView::Files)
-                .child(probe);
-            content = content.child(match spread {
-                // Over the panes rather than beside them, from the sidebar to the far edge
-                // of the window: the panes are never resized. Esc brings it back.
-                Some((bounds, window_width)) => {
-                    let on_right = self.prefs.sidebar_position == Side::Right;
-                    let width = if on_right {
-                        bounds.origin.x + bounds.size.width
-                    } else {
-                        window_width - bounds.origin.x
-                    };
-                    let mut sheet = div()
-                        .id("file-browser-full")
-                        .absolute()
-                        .top_0()
-                        .bottom_0()
-                        .w(width)
-                        .flex()
-                        .flex_col()
-                        .occlude()
-                        .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                            if event.keystroke.key == "escape" {
-                                this.sftp.full = false;
-                                cx.stop_propagation();
-                                cx.notify();
-                            }
-                        }))
-                        .child(browser.clone());
-                    sheet = if on_right {
-                        sheet.right_0()
-                    } else {
-                        sheet.left_0()
-                    };
-                    files.child(deferred(sheet))
-                }
-                None => files.child(browser.clone()),
-            });
-        }
-        let rail = Some({
-            let focus = self
-                .sftp
-                .rail_focus
-                .get_or_insert_with(|| cx.focus_handle())
-                .clone();
-            let on_right = self.prefs.sidebar_position == Side::Right;
-            let shell = cx.entity().downgrade();
-            sidebar_rail(
-                view,
-                on_right,
-                &focus,
-                move |view, _, cx| {
-                    let _ = shell.update(cx, |this, cx| {
-                        this.sftp.sidebar_view = view;
-                        cx.notify();
-                    });
-                },
-                cx,
-            )
-            .into_any_element()
-        });
-        (rail, content.into_any_element())
     }
 }
 

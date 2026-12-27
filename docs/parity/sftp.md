@@ -173,17 +173,17 @@ inset (the scene draws a plain panel), and the dates of the seeded files. Tree, 
 icons, this computer's files, the dark two sides and the four preview pages were checked by
 eye; they have no reference picture.
 
-### What the window still has to do
+### In the window, and what it still has to do
 
-- Mount `background_transfers::background_transfer_progress(cx)` at the bottom left of the
-  window; `ui/sftp.rs` draws it inside the terminal box until then.
-- Replace the sheet `ui/sftp.rs` draws for *Fill the window* (`AppShell.sftp.full`) by the
-  0.18 sidebar's `fullView`, and its `sidebar_panel_open: true` by the sidebar's own state.
-- Open a tool tab for files with `tool_pane::files_tool_pane` and keep its `place_now()`.
+Done: `background_transfers::background_transfer_progress(cx)` is one of the window's layers
+(`ui/window_features.rs::feature_layers`); *Fill the window* is the sidebar's full view
+(`ui/sftp.rs::file_browser_full`, `AppShell::set_sidebar_full`) and the panel follows the
+sidebar's own state; a tool tab for files is made with `tool_pane::files_tool_pane` and keeps
+its `place_now()` (`ui/tool_pane.rs::sync_file_panes`); `SftpPanelEvent::PreviewFile` opens the
+temporary tab; `download_file::Partials::shared().remove_all()` runs at quit (`ui/mod.rs`).
+
 - Register `preview_page::FilePreviewPage` with the editor's tab strip (`shows_file`,
-  `also_text`, `stands_in_for` say which files it takes) and open a temporary tab on
-  `SftpPanelEvent::PreviewFile`.
-- Call `download_file::Partials::shared().remove_all()` at quit.
+  `also_text`, `stands_in_for` say which files it takes): only the scenes show the page.
 - Settings: the row for the opening click; remove 0.15's *file browser position* row. When the
   store has typed fields for the three keys above, `browser_prefs.rs` switches to them (its
   test says when).

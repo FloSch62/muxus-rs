@@ -6,6 +6,7 @@
 //! lines up with the Electron app at the pixel level.
 
 pub mod assets;
+pub mod clock;
 pub mod color;
 pub mod composition;
 pub mod fonts;
@@ -59,6 +60,18 @@ pub fn init_with_theme(theme: &'static theme::AppTheme, cx: &mut App) {
     keep_terminal_chords(cx);
     theme::Theme::install_theme(theme, cx);
     widgets::init(cx);
+}
+
+/// Ask the system again whether it wants less motion (`prefers-reduced-motion` of a page;
+/// here `cx.reduce_motion()` answers it). [`init`] asks once, through the component layers:
+/// `NSWorkspace.accessibilityDisplayShouldReduceMotion` on macOS,
+/// `SPI_GETCLIENTAREAANIMATION` on Windows, and on Linux the `reduced-motion` setting of the
+/// desktop portal, which is followed from then on. The first two are read only when asked,
+/// so they stay what they were at start-up unless someone asks again: a window does when it
+/// comes to the front. A choice the application made itself is left alone, where the
+/// system cannot say the flag stays as it is, and a test is never answered by the system.
+pub fn follow_system_motion(cx: &mut App) {
+    ::gpui_kit::base::apply_system_reduce_motion(cx);
 }
 
 /// Start the component layer with the bundled families named on its theme.

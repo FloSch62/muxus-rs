@@ -486,6 +486,21 @@ impl EnvironmentsHub {
         );
     }
 
+    /// Read a host over a transport it has already, without dialing and without asking
+    /// (`discoverHost(host, { automatic: false, interactive: false })`): what a tool pane of
+    /// the host does when it opens and when its tab connects again.
+    pub fn read_connected_host(&mut self, host: EnvironmentHost, cx: &mut Context<Self>) {
+        self.discover(
+            host,
+            ReadOptions {
+                automatic: false,
+                interactive: false,
+                quiet: false,
+            },
+            cx,
+        );
+    }
+
     /// Remove a host from the list (the panel's "Remove from this list").
     pub fn forget(&mut self, key: &str, cx: &mut Context<Self>) {
         self.store.remove(key);

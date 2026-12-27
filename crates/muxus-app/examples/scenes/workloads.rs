@@ -295,6 +295,15 @@ impl Render for Sheet {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = cx.theme().palette;
         let (left, top, width, height) = self.frame;
+        // The sidebar draws the title row of its panels; a pane's heading is not drawn here.
+        let header = (*self.panel.read(cx).placement() == PanelPlacement::Sidebar).then(|| {
+            let title = self.panel.read(cx).title(cx);
+            let actions = self.panel.update(cx, |panel, cx| panel.header_actions(cx));
+            actions.into_iter().fold(
+                muxus_ui::widgets::PanelHeader::new("ViewInArOutlined", title),
+                |header, action| header.action(action),
+            )
+        });
         // Tab walks the panel's stops, as in the window.
         muxus_ui::widgets::focus::tab_order(div())
             .absolute()
@@ -309,6 +318,7 @@ impl Render for Sheet {
             .border_1()
             .border_color(p.sidebar_edge)
             .bg(p.sidebar_sheet)
+            .children(header)
             .child(self.panel.clone())
     }
 }

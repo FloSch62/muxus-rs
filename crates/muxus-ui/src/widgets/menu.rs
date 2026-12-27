@@ -17,9 +17,10 @@ use std::rc::Rc;
 
 use crate::zoom::px;
 use gpui_kit::{
-    Anchor, AnyElement, App, BoxShadow, ClickEvent, Decorations, Div, Edges, ElementId, FontWeight,
-    InteractiveElement, IntoElement, MouseButton, ParentElement, Pixels, Point, RenderOnce,
-    SharedString, StatefulInteractiveElement, Styled, Window, anchored, deferred, div, point,
+    Anchor, Animation, AnimationExt, AnyElement, App, BoxShadow, ClickEvent, Decorations, Div,
+    Edges, ElementId, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement,
+    Pixels, Point, RenderOnce, SharedString, StatefulInteractiveElement, Styled, Window, anchored,
+    deferred, div, point,
 };
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -28,7 +29,9 @@ use crate::color::alpha;
 use crate::icon::{SMALL, icon};
 use crate::label::label;
 use crate::theme::{ActiveTheme, Theme, fonts, menu_text};
-use crate::widgets::menu_keyboard::{MENU_KEY_CONTEXT, MenuFocus, MenuScope, register_item};
+use crate::widgets::menu_keyboard::{
+    MENU_KEY_CONTEXT, MenuFocus, MenuScope, register_choice, register_item,
+};
 use crate::widgets::typography::{VariantExt, body2, text};
 
 /// The padding around the rows of a menu (`MuiList`, role `menu`).
@@ -153,7 +156,20 @@ pub fn popup_at(
         on_dismiss: Rc::new(on_dismiss),
         content: content.into_any_element(),
         modal: true,
+        fade: None,
+        leaving: None,
     }
+}
+
+/// How much of a menu still shows that closed `gone` ago and takes `lasts` to fade out, or
+/// `None` once it is gone (`Fade` on its way out: the opacity goes over the whole of
+/// `transitionDuration`, eased as on the way in).
+pub fn fade_left(gone: std::time::Duration, lasts: std::time::Duration) -> Option<f32> {
+    if gone >= lasts {
+        return None;
+    }
+    let share = gone.as_secs_f32() / lasts.as_secs_f32();
+    Some(1. - crate::widgets::dialog::ease_in_out(share))
 }
 
 /// See [`popup`].
@@ -164,12 +180,37 @@ pub struct Popup {
     on_dismiss: crate::widgets::dialog::CloseHandler,
     content: AnyElement,
     modal: bool,
+    fade: Option<std::time::Duration>,
+    leaving: Option<f32>,
 }
 
 impl Popup {
     /// No backdrop: presses outside dismiss the popup and reach their target.
     pub fn non_modal(mut self) -> Self {
         self.modal = false;
+        self
+    }
+
+    /// The menu fades in over `ms` (`slots={{ transition: Fade }}` with a
+    /// `transitionDuration`, as a menu with lists off its rows has it). A menu is there at
+    /// once otherwise.
+    pub fn fade_in(mut self, ms: u64) -> Self {
+        self.fade = Some(std::time::Duration::from_millis(ms));
+        self
+    }
+
+    /// The menu has closed and is on its way out, `left` of it still showing (see
+    /// [`fade_left`]; MUI keeps a closed menu mounted until its `Fade` is through, and its
+    /// backdrop with it). What is drawn is the picture of the menu where it was, over the
+    /// backdrop that still covers the window: a press anywhere lands on that and goes no
+    /// further, whatever is under it keeps no hover, nothing is dismissed any more, and the
+    /// keyboard is not in the menu. Measured in the client: for the 120 ms a menu fades,
+    /// every point of the window answers with the backdrop, and a press on a button under
+    /// it does nothing. A list that stood open off a row is not in the picture, there as
+    /// here: it closes with the menu, in the first frame of the fade. Whoever shows the
+    /// menu draws it again for every frame until nothing is left.
+    pub fn leaving(mut self, left: f32) -> Self {
+        self.leaving = Some(left.clamp(0., 1.));
         self
     }
 }
@@ -191,6 +232,18 @@ pub(crate) fn unused_frame_inset(window: &Window) -> Pixels {
 
 impl RenderOnce for Popup {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let content = match self.fade.filter(|_| self.leaving.is_none()) {
+            Some(lasts) => div()
+                .id("menu-fade")
+                .child(self.content)
+                .with_animation(
+                    "menu-fade-in",
+                    Animation::new(lasts).with_easing(crate::widgets::dialog::ease_in_out),
+                    |menu, shown| menu.opacity(shown),
+                )
+                .into_any_element(),
+            None => self.content,
+        };
         let size = window.viewport_size();
         short_window(window);
         let inset = unused_frame_inset(window);
@@ -206,6 +259,14 @@ impl RenderOnce for Popup {
         ) {
             position.y = position.y.max(px(16.));
         }
+        // And one that opens upward from a point near the bottom edge (the status
+        // bar's menu at the pointer) ends 16px above that edge.
+        if matches!(
+            self.corner,
+            Anchor::BottomLeft | Anchor::BottomRight | Anchor::BottomCenter
+        ) {
+            position.y = position.y.min(size.height - px(16.));
+        }
         let placed = anchored().anchor(self.corner).position(position);
         let placed = if inset > px(0.) {
             placed.snap_to_window_with_margin(Edges::all(-inset))
@@ -216,11 +277,56 @@ impl RenderOnce for Popup {
         // only snaps an element back once it leaves the window, so the menu
         // carries 16px of transparent room on the sides that face away from
         // its anchor point: the room is what gets snapped to the edge.
-        let mut surface = div().id("menu-surface").pr(px(16.));
+        let mut surface = div()
+            .id(if self.leaving.is_some() {
+                "menu-leaving-surface"
+            } else {
+                "menu-surface"
+            })
+            .pr(px(16.));
         surface = match self.corner {
             Anchor::BottomLeft | Anchor::BottomRight | Anchor::BottomCenter => surface.pt(px(16.)),
             _ => surface.pb(px(16.)),
         };
+        if let Some(left) = self.leaving {
+            // Laid out under a name of its own, the rows have none of the state they had as
+            // the open menu's: no list stands open off a row. The backdrop takes every press
+            // of the window, and the sheet over the rows those that would reach them.
+            let swallow =
+                |_: &gpui_kit::MouseDownEvent, _: &mut Window, cx: &mut App| cx.stop_propagation();
+            return deferred(
+                anchored().position(point(px(0.), px(0.))).child(
+                    div()
+                        .id("menu-leaving-backdrop")
+                        .w(size.width)
+                        .h(size.height)
+                        .occlude()
+                        .on_mouse_down(MouseButton::Left, swallow)
+                        .on_mouse_down(MouseButton::Right, swallow)
+                        .on_mouse_down(MouseButton::Middle, swallow)
+                        .child(
+                            placed.child(
+                                surface.child(
+                                    div()
+                                        .id("menu-leaving")
+                                        .relative()
+                                        .child(crate::widgets::occlusion::occluder())
+                                        .child(div().opacity(left).child(content))
+                                        .child(
+                                            div()
+                                                .id("menu-leaving-cover")
+                                                .absolute()
+                                                .inset_0()
+                                                .occlude(),
+                                        ),
+                                ),
+                            ),
+                        ),
+                ),
+            )
+            .with_priority(MENU_LAYER)
+            .into_any_element();
+        }
         if !self.modal {
             let outside = self.on_dismiss;
             return deferred(
@@ -233,9 +339,7 @@ impl RenderOnce for Popup {
                                 outside.clone(),
                             ))
                             .on_mouse_down_out(move |_, window, cx| outside(window, cx))
-                            .child(OptionScope {
-                                child: self.content,
-                            }),
+                            .child(OptionScope { child: content }),
                     ),
                 ),
             )
@@ -284,7 +388,7 @@ impl RenderOnce for Popup {
                                     .on_mouse_down(MouseButton::Right, |_, _, cx| {
                                         cx.stop_propagation()
                                     })
-                                    .child(MenuScope::new(registry, self.content)),
+                                    .child(MenuScope::new(registry, content)),
                             ),
                         ),
                     ),
@@ -419,6 +523,8 @@ pub struct MenuItem {
     destructive: bool,
     on_click: Option<Handler>,
     detail: Option<SharedString>,
+    /// The detail is a list's second line and not an option's caption.
+    list_text: bool,
     highlighted: bool,
     prefix: Option<AnyElement>,
     prefix_gap: f32,
@@ -454,6 +560,7 @@ impl MenuItem {
             destructive: false,
             on_click: None,
             detail: None,
+            list_text: false,
             highlighted: false,
             prefix: None,
             body: None,
@@ -522,6 +629,16 @@ impl MenuItem {
     /// details): the label drops to body2 and the detail is a caption.
     pub fn detail(mut self, detail: impl Into<SharedString>) -> Self {
         self.detail = Some(detail.into());
+        self
+    }
+
+    /// A second line under the label as MUI's `ListItemText` writes its `secondary`: the
+    /// label keeps the item's type, the line under it is body2 in the secondary text color,
+    /// and the item is exactly as tall as the two (a list of things with what tells them
+    /// apart under each).
+    pub fn secondary(mut self, secondary: impl Into<SharedString>) -> Self {
+        self.detail = Some(secondary.into());
+        self.list_text = true;
         self
     }
 
@@ -662,6 +779,10 @@ impl MenuItem {
                 p.primary.main,
                 p.action.selected_opacity + p.action.hover_opacity,
             )
+        } else if self.expanded || (focus_ring && !self.option) {
+            // `&.Mui-focusVisible, &[aria-expanded="true"]` of the theme comes after
+            // Material's `:hover`: the row keeps its tint under the pointer.
+            p.action.selected
         } else {
             p.action.hover
         };
@@ -705,6 +826,11 @@ impl MenuItem {
         }
         item = if self.body.is_some() {
             item.items_start().py(px(6.))
+        } else if self.detail.is_some() && self.list_text {
+            // Two lines of known heights, as an exact height for the reason given below.
+            item.h(px(2. * pad_y
+                + line_height
+                + theme.typography.body2.line_height))
         } else if self.detail.is_some() {
             // Two lines: padding around their natural height.
             item.py(px(pad_y))
@@ -769,6 +895,26 @@ impl MenuItem {
         }
         item = match (self.body, self.detail) {
             (Some(body), _) => item.child(div().flex_1().min_w_0().child(body)),
+            (None, Some(detail)) if self.list_text => item.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .child(
+                        label(self.label)
+                            .size(size)
+                            .weight(weight)
+                            .line_height(line_height)
+                            .tracking(tracking)
+                            .color(ink),
+                    )
+                    .child(
+                        label(detail)
+                            .variant(theme.typography.body2)
+                            .color(p.text.secondary),
+                    ),
+            ),
             (None, Some(detail)) => {
                 let (body2, caption) = (theme.typography.body2, theme.typography.caption);
                 let lines = div().flex().flex_col().flex_1().min_w_0();
@@ -832,6 +978,92 @@ impl MenuItem {
         BuiltItem {
             item,
             focus: keyboard,
+        }
+    }
+}
+
+/// A choice of a menu that is not a row of its own: one of several that stand side by side
+/// (the color flags in the menu of a tab, each a `MenuItem` in one `li`), or a drawing with
+/// its name (a pane layout). It is an item of its menu all the same: the arrows reach it,
+/// Enter and Space choose it. Its look is its owner's: [`MenuChoice::content`] fills the box
+/// that takes the pointer and the keyboard, and is told whether the keyboard is on it.
+#[derive(IntoElement)]
+pub struct MenuChoice {
+    id: ElementId,
+    label: SharedString,
+    row: Option<ElementId>,
+    on_click: Option<Handler>,
+    content: Option<ChoiceContent>,
+}
+
+type ChoiceContent = Box<dyn FnOnce(gpui_kit::Stateful<Div>, bool) -> AnyElement>;
+
+impl MenuChoice {
+    pub fn new(id: impl Into<ElementId>) -> Self {
+        Self {
+            id: id.into(),
+            label: SharedString::default(),
+            row: None,
+            on_click: None,
+            content: None,
+        }
+    }
+
+    /// The text typing finds the choice by (`MenuList` reads an item's own text: a choice
+    /// that shows a picture alone has none and is never found).
+    pub fn label(mut self, label: impl Into<SharedString>) -> Self {
+        self.label = label.into();
+        self
+    }
+
+    /// The choice stands in a row with the others of `row`: Up and Down take the row as one
+    /// stop of the list, Left and Right walk it.
+    pub fn in_row(mut self, row: impl Into<ElementId>) -> Self {
+        self.row = Some(row.into());
+        self
+    }
+
+    pub fn on_click(
+        mut self,
+        handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_click = Some(Rc::new(handler));
+        self
+    }
+
+    /// What the choice shows: the box that takes the pointer and the keyboard, to be given
+    /// its size and its children, and whether the keyboard is on it for all to see
+    /// (`.Mui-focusVisible`).
+    pub fn content<E: IntoElement>(
+        mut self,
+        content: impl FnOnce(gpui_kit::Stateful<Div>, bool) -> E + 'static,
+    ) -> Self {
+        self.content = Some(Box::new(move |choice, shown| {
+            content(choice, shown).into_any_element()
+        }));
+        self
+    }
+}
+
+impl RenderOnce for MenuChoice {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        // An item of the menu being laid out, in its place among the others.
+        let keyboard = register_choice(&self.id, &self.label, self.row.as_ref(), cx);
+        let shown = keyboard
+            .as_ref()
+            .is_some_and(|focus| crate::widgets::focus::focus_visible(focus, window));
+        let mut choice = div().id(self.id).cursor_pointer();
+        if let Some(focus) = &keyboard {
+            choice = choice.track_focus(focus);
+        }
+        if let Some(handler) = self.on_click {
+            choice = choice
+                .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+                .on_click(move |event, window, cx| handler(event, window, cx));
+        }
+        match self.content {
+            Some(content) => content(choice, shown),
+            None => choice.into_any_element(),
         }
     }
 }

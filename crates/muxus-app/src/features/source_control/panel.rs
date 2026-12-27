@@ -20,7 +20,7 @@ use muxus_ui::gpui_kit::{
 };
 use muxus_ui::icon::icon;
 use muxus_ui::label::{label, paragraph};
-use muxus_ui::theme::{ActiveTheme, Status, Theme, fonts, layout, weight};
+use muxus_ui::theme::{ActiveTheme, Status, Theme, fonts, weight};
 use muxus_ui::widgets::menu::{self, MenuItem, menu_divider};
 use muxus_ui::widgets::progress::CircularProgress;
 use muxus_ui::widgets::{AnchorBounds, IconButton, Placement, Tooltip, bounds_probe};
@@ -46,7 +46,8 @@ pub const TITLE: &str = "Source control";
 /// Where a view shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PanelPlacement {
-    /// The sidebar's panel: it starts with its own header.
+    /// The sidebar's panel, which draws the title row every panel opens with ([`TITLE`],
+    /// [`SourceControlPanel::header_actions`]).
     Sidebar,
     /// A tool pane: the pane's heading names it and takes its buttons
     /// ([`SourceControlPanel::header_actions`]).
@@ -81,6 +82,8 @@ pub struct SourceControlPanel {
     hub: Entity<SourceControlHub>,
     tab: PanelTab,
     placement: PanelPlacement,
+    /// The buttons stand in a pane's heading, where they are smaller than in a title row.
+    actions_in_heading: bool,
     shown: bool,
     /// The session and the folders of the list last shown: a `cd` keeps it on screen until
     /// the new one is read; another session never shows the one before's.
@@ -120,6 +123,8 @@ impl SourceControlPanel {
             hub,
             tab,
             placement,
+            // A pane's buttons go to its heading unless the pane is told it has none.
+            actions_in_heading: placement == PanelPlacement::Pane,
             shown: false,
             last: None,
             menu: None,
@@ -147,6 +152,21 @@ impl SourceControlPanel {
         self.hub
             .update(cx, |hub, cx| hub.set_viewer(id, tab, shown, cx));
         cx.notify();
+    }
+
+    /// Where the view shows.
+    pub fn placement(&self) -> PanelPlacement {
+        self.placement
+    }
+
+    /// Where the place that holds a pane's view shows [`Self::header_actions`]: in the
+    /// pane's heading, or, for a pane without one, in a title row above the view
+    /// (`PanelActionsSlotContext`). The heading's buttons are smaller.
+    pub fn set_actions_in_heading(&mut self, in_heading: bool, cx: &mut Context<Self>) {
+        if self.actions_in_heading != in_heading {
+            self.actions_in_heading = in_heading;
+            cx.notify();
+        }
     }
 
     /// The ages of commits are told from this moment instead of the clock's.
@@ -557,7 +577,7 @@ impl SourceControlPanel {
     }
 
     /// The buttons of the view's header: "Refresh", a spinner while git is read. A tool
-    /// pane's heading mounts them; the sidebar's panel has them on its own header.
+    /// pane's heading mounts them; the sidebar's panel has them at the end of its title row.
     pub fn header_actions(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let theme = *cx.theme();
         let (readable, fetching) = {
@@ -578,6 +598,13 @@ impl SourceControlPanel {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let id = ("source-control-refresh", cx.entity_id());
+        // A title row's icons are 18 px and its spinner 16; a pane's heading has both at 15
+        // (`PanelHeader`, `PaneHeading`). Either way the button has 5 px around its icon.
+        let (glyph, spinner) = if self.actions_in_heading {
+            (15., 15.)
+        } else {
+            (18., 16.)
+        };
         if fetching {
             // The button's room, with the spinner where its icon is.
             let anchor = AnchorBounds::default();
@@ -588,10 +615,10 @@ impl SourceControlPanel {
                 .flex_none()
                 .items_center()
                 .justify_center()
-                .size(px(28.))
+                .size(px(glyph + 10.))
                 .child(CircularProgress::new(
                     ("source-control-refreshing", cx.entity_id()),
-                    16.,
+                    spinner,
                     theme.palette.primary.main,
                 ))
                 .child(bounds_probe(&anchor))
@@ -600,45 +627,11 @@ impl SourceControlPanel {
                 .into_any_element();
         }
         IconButton::new(id, "Refresh")
-            .icon_size(18.)
+            .icon_size(glyph)
             .padding(5.)
             .tooltip("Refresh")
             .disabled(!readable)
             .on_click(cx.listener(|this, _, window, cx| this.run(Command::Refresh, window, cx)))
-            .into_any_element()
-    }
-
-    /// `PanelHeader`: as tall as a pane's tab strip, the icon and the name of the panel, then
-    /// its buttons.
-    fn render_header(
-        &self,
-        snapshot: &Snapshot,
-        theme: &Theme,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let p = theme.palette;
-        div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .h(px(layout::TAB_STRIP_HEIGHT))
-            .pl(px(12.))
-            .pr(px(6.))
-            .gap(px(2.))
-            .border_b_1()
-            .border_color(p.divider)
-            .child(div().flex().flex_none().mr(px(6.)).child(icon(
-                "SourceControl",
-                18.,
-                p.primary.main,
-            )))
-            .child(
-                label(TITLE)
-                    .variant(theme.typography.subtitle2)
-                    .color(p.text.primary)
-                    .grow(),
-            )
-            .child(self.refresh_button(snapshot.view.readable, snapshot.fetching, theme, cx))
             .into_any_element()
     }
 
@@ -986,8 +979,6 @@ impl Render for SourceControlPanel {
             Some(scope) => self.render_scope(scope, &snapshot, &fields, &ctx, cx),
         };
         let listed = snapshot.view.scope.is_some();
-        let header = (self.placement == PanelPlacement::Sidebar)
-            .then(|| self.render_header(&snapshot, &theme, cx));
         let menu = self.render_menu(&theme, cx);
         let dialogs = self
             .dialogs
@@ -1001,7 +992,6 @@ impl Render for SourceControlPanel {
             .min_w_0()
             .min_h_0()
             .font_family(fonts::UI)
-            .children(header)
             .child(
                 div()
                     .relative()

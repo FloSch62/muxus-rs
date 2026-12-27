@@ -24,7 +24,7 @@ use crate::state::pane_actions::{is_kept_tab, shows_kept_terminal};
 use crate::state::session_actions::{duplicate_tab, split_active_pane};
 use crate::state::tab_titles::rename_patch;
 use crate::state::tabs::{IdGen, TabPatch, TabsState, TerminalTab};
-use crate::state::workspace_layout::{PaneDirection, PaneNode};
+use crate::state::workspace_layout::{PaneDirection, PaneNode, SplitDirection};
 
 pub(super) fn store() -> TabsState {
     TabsState::with_pane("pane-test", IdGen::sequential())
@@ -72,10 +72,11 @@ pub(super) fn shape(tabs: &TabsState) -> Value {
             }
             PaneNode::Split(split) => {
                 let mut said = serde_json::Map::new();
-                said.insert(
-                    split.direction.as_str().into(),
-                    json!((split.ratio * 100.).round() / 100.),
-                );
+                let direction = match split.direction {
+                    SplitDirection::Horizontal => "horizontal",
+                    SplitDirection::Vertical => "vertical",
+                };
+                said.insert(direction.into(), json!((split.ratio * 100.).round() / 100.));
                 let panes: Vec<Value> =
                     split.children.iter().map(|child| of(tabs, child)).collect();
                 said.insert("panes".into(), json!(panes));

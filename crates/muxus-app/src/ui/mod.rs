@@ -8,23 +8,36 @@
 //!   `hack/capture.mjs` and [`scenes`]), on the demo catalog with the demo
 //!   hosts' shells run locally.
 
+#[cfg(test)]
+mod arrangement_tests;
+mod canvas;
+mod canvas_drop;
 mod closing;
 mod compare;
 mod confirm;
 mod desktop;
 mod environments;
 mod features;
+mod group_controls;
 mod host_actions;
 mod hosts_tab;
 mod launcher;
+mod monitor_tab;
+mod new_tab;
 mod overlays;
-mod panes;
+mod pane_heading;
+mod panel_scenes;
+mod panels;
 mod paste_dialog;
 mod paste_progress;
 mod perf;
+#[cfg(test)]
+mod polish_tests;
 mod prefs;
 mod program_status;
+mod program_titles;
 mod prompts;
+mod rail;
 mod rex;
 mod rex_scenes;
 mod scenes;
@@ -50,12 +63,19 @@ mod sidebar_shells;
 #[cfg(test)]
 mod sidebar_tests;
 mod sidebar_view_bar;
+mod source_control;
 mod status_bar;
+mod strip;
+mod strip_actions;
+mod strip_scenes;
 mod tab_actions;
 mod tab_drag;
+mod tab_menu;
+mod tab_placement;
 mod terminal;
 mod terminal_actions;
 mod toast;
+mod tool_pane;
 mod top_bar;
 mod web_hosts;
 mod web_pages;
@@ -332,6 +352,13 @@ pub fn run() {
                 })
                 .detach();
             }
+            // A download cut short by quitting leaves no temporary file behind
+            // (`removePartialsSync`); there is no time left to wait for the files to close.
+            cx.on_app_quit(|_| {
+                muxus_app::features::sftp::download_file::Partials::shared().remove_all();
+                async {}
+            })
+            .detach();
             cx.on_window_closed(|cx, _| {
                 if cx.windows().is_empty() {
                     cx.quit();
@@ -356,33 +383,35 @@ pub fn run() {
                 }
                 cx.new(|cx| {
                     let mut prefs = base_prefs.clone();
-                    let (data, catalog): (Arc<dyn DataSource>, _) = if let Some(backend) =
-                        backend.clone()
-                    {
-                        (
-                            Arc::new(BackendSource::new(backend)),
-                            muxus_app::model::Catalog::default(),
-                        )
-                    } else if scene.is_empty() {
-                        (
-                            Arc::new(LocalSource::new(login.clone())),
-                            muxus_app::model::Catalog::default(),
-                        )
-                    } else {
-                        screenshot_prefs(&mut prefs);
-                        let mut catalog = demo_catalog();
-                        if scene == "many" {
-                            scenes::add_many_hosts(&mut catalog, 800);
-                        }
-                        let base =
-                            std::env::temp_dir().join(format!("muxus-demo-{}", std::process::id()));
-                        (
-                            Arc::new(
-                                DemoSource::new(base, login.clone()).with_catalog(catalog.clone()),
-                            ),
-                            catalog,
-                        )
-                    };
+                    let (data, catalog): (Arc<dyn DataSource>, _) =
+                        if let Some(backend) = backend.clone() {
+                            (
+                                Arc::new(BackendSource::new(backend)),
+                                muxus_app::model::Catalog::default(),
+                            )
+                        } else if scene.is_empty() {
+                            (
+                                Arc::new(LocalSource::new(login.clone())),
+                                muxus_app::model::Catalog::default(),
+                            )
+                        } else {
+                            screenshot_prefs(&mut prefs);
+                            scenes::scene_prefs(&scene, &mut prefs);
+                            let mut catalog = demo_catalog();
+                            if scene == "many" {
+                                scenes::add_many_hosts(&mut catalog, 800);
+                            }
+                            let base = std::env::temp_dir()
+                                .join(format!("muxus-demo-{}", std::process::id()));
+                            (
+                                Arc::new(
+                                    DemoSource::new(base, login.clone())
+                                        .with_catalog(catalog.clone())
+                                        .for_scene(&scene),
+                                ),
+                                catalog,
+                            )
+                        };
                     let folders = FolderPrefs {
                         collapsed: prefs.sidebar_collapsed_folders.clone(),
                         styles: prefs.sidebar_folder_styles.clone(),
@@ -444,20 +473,25 @@ pub fn run() {
 /// What a further main window opens with (`openHostInNewWindow`, a workspace in a new
 /// window).
 pub enum MainWindowLaunch {
-    /// A session of a tab opened (or moved) into a window of its own. A move carries the
-    /// live session (`transfer`: its terminal id and buffer).
+    /// A session of a tab opened once more in a window of its own, or the session of a listed
+    /// host: the `session` launch of `AppWindowLaunch`
+    /// (`muxus_app::state::session_actions::session_launch`, `managed_host_window_launch`).
     Session {
         profile: Box<muxus_app::model::SessionProfile>,
         title: String,
+        /// The name Muxus gave the tab, where `title` is one the person gave it.
+        auto_title: Option<String>,
         color: Option<String>,
+    },
+    /// A tab moved to a window of its own, as it is (the `tab-transfer` launch of
+    /// `moveTabToNewWindow`): a terminal, a remote desktop, a tool, the hosts, the host
+    /// monitor. `transfer` is its live session: the terminal to attach to and what it showed.
+    Tab {
+        tab: Box<muxus_app::state::tabs::TerminalTab>,
         transfer: Option<(String, String)>,
     },
-    Host(Box<muxus_app::hosts::ManagedHost>),
     /// A saved workspace (`id`), or a new empty one named `name`.
-    Workspace {
-        id: Option<String>,
-        name: String,
-    },
+    Workspace { id: Option<String>, name: String },
     /// Another, empty window (`--new-window`, the launcher's New Window action).
     Blank,
 }
@@ -507,8 +541,8 @@ pub fn open_main_window(launch: MainWindowLaunch, cx: &mut muxus_ui::gpui_kit::A
                         name: name.clone(),
                     }
                 }
-                MainWindowLaunch::Host(_)
-                | MainWindowLaunch::Session { .. }
+                MainWindowLaunch::Session { .. }
+                | MainWindowLaunch::Tab { .. }
                 | MainWindowLaunch::Blank => {
                     muxus_app::features::workspaces::WorkspaceInitialSelection::Blank
                 }

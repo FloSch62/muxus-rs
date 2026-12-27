@@ -502,7 +502,6 @@ fn refuses_a_tab_on_its_own_pane() {
 }
 
 #[test]
-#[ignore = "needs the rex/tmux environment target in muxus_core"]
 fn uses_the_heading_centre_side_and_outer_edge_for_a_tmux_or_rex_tab() {
     for kind in ["tmux", "rex"] {
         let mut state = grouped();

@@ -507,4 +507,21 @@ mod tests {
         assert_eq!(grouped.margin_right, 0.);
         assert_eq!(grouped.accent, hex("#365cce"));
     }
+
+    // Port of tests/unit/client/tab-style.test.ts.
+    #[test]
+    fn uses_the_tab_tint_when_the_shared_strip_hides_group_headers() {
+        for app in &crate::theme::appearance::ALL_APP_THEMES {
+            let theme = Theme::build(app);
+            let color = Some(hex("#ef5350"));
+            for active in [false, true] {
+                let of = |color, mode| tab_surface(&theme, active, color, mode, None).bg;
+                let flat = of(color, TabStripMode::Flat);
+                let neutral = of(None, TabStripMode::Flat);
+                assert_eq!(flat, of(color, TabStripMode::Independent), "{}", app.name);
+                assert_ne!(flat, neutral, "{}", app.name);
+                assert_eq!(of(color, TabStripMode::Grouped), neutral, "{}", app.name);
+            }
+        }
+    }
 }

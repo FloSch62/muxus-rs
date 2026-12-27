@@ -94,10 +94,13 @@ pub enum PanelPlacement {
     /// width and grip: where the window shows it until its sidebar does.
     #[default]
     Column,
-    /// In the sidebar's panel, which gives it its size. It follows the hub's scope.
+    /// In the sidebar's panel, which gives it its size and the title row every panel
+    /// opens with ([`EnvironmentsPanel::title`], [`EnvironmentsPanel::header_actions`]).
+    /// It follows the hub's scope.
     Sidebar,
     /// A tool pane, bound to its own host independently of the sidebar's
-    /// selection. The pane's heading names it, so it draws no title row.
+    /// selection. The pane's heading names it and takes its actions, so it draws no
+    /// title row.
     Pane { host_key: String },
 }
 
@@ -360,6 +363,8 @@ pub struct EnvironmentsPanel {
     placement: PanelPlacement,
     /// It fills the window (`full`). The column widens instead.
     full: bool,
+    /// The actions stand in a pane's heading, whose buttons are smaller than a title row's.
+    actions_in_heading: bool,
     filter_input: Entity<InputState>,
     placeholder: &'static str,
     /// Lower-cased search text; empty shows everything.
@@ -482,10 +487,13 @@ impl EnvironmentsPanel {
                 }
             }
         });
+        // A pane's actions go to its heading unless the pane is told it has none.
+        let actions_in_heading = matches!(placement, PanelPlacement::Pane { .. });
         Self {
             hub,
             placement,
             full: false,
+            actions_in_heading,
             filter_input,
             placeholder: PLACEHOLDER,
             filter: String::new(),
@@ -533,6 +541,16 @@ impl EnvironmentsPanel {
     pub fn set_full(&mut self, full: bool, cx: &mut Context<Self>) {
         if self.full != full {
             self.full = full;
+            cx.notify();
+        }
+    }
+
+    /// Where the place that holds a pane's view shows [`Self::header_actions`]: in the
+    /// pane's heading, or, for a pane without one, in a title row above the view
+    /// (`PanelActionsSlotContext`). The heading's buttons are smaller.
+    pub fn set_actions_in_heading(&mut self, in_heading: bool, cx: &mut Context<Self>) {
+        if self.actions_in_heading != in_heading {
+            self.actions_in_heading = in_heading;
             cx.notify();
         }
     }
@@ -1768,9 +1786,12 @@ impl EnvironmentsPanel {
             .map(|entry| entry.host.clone())
             .collect();
         let hub = self.hub.clone();
+        // A pane's heading has icons of 15 px, a title row of 18 (`PaneHeading`,
+        // `PanelHeader`).
+        let size = if self.actions_in_heading { 15. } else { 18. };
         actions.push(
             IconButton::new("environments-refresh", "RefreshOutlined")
-                .icon_size(18.)
+                .icon_size(size)
                 .padding(5.)
                 .tooltip(match (&view.selected_host, view.selected_tool) {
                     (Some(key), _) => format!(
@@ -2313,8 +2334,8 @@ impl Render for EnvironmentsPanel {
             });
         }
 
-        let header = (!matches!(self.placement, PanelPlacement::Pane { .. }))
-            .then(|| self.render_header(&view, &theme, cx));
+        // Only the column draws its title row: the sidebar and a pane draw it for the view.
+        let header = column.then(|| self.render_header(&view, &theme, cx));
         let navigation = self.render_navigation(&view, width, &theme, window, cx);
         let show_host = view.show_host();
         let nested = show_host || view.all_tools;

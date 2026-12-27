@@ -7,18 +7,20 @@
 //! row pitch stand in for the rest (`tree_window`), so a catalog of
 //! thousands of hosts renders like a screenful.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
 use muxus_app::features::environments::model::LOCAL_ENVIRONMENT_KEY;
+use muxus_app::features::hosts_tab::HostsTab;
 use muxus_app::features::rex::host_mark::listing_stale;
 use muxus_app::features::shared_sessions::logic::folder_link_tooltip;
 use muxus_app::features::shared_sessions::store::{SharedSessions, link_for_folder};
-use muxus_app::features::tmux::records::{TmuxHostRecord, kept_servers_label};
+use muxus_app::features::tmux::records::kept_servers_label;
+pub use muxus_app::hosts::sidebar_sessions::UnlistedKept;
 use muxus_app::hosts::sidebar_sessions::{
-    HostSessions, KeptLink, KeptListing, SessionNode, SidebarSessions, SidebarSessionsInput,
+    HostSessionRow, HostSessions, KeptListing, SessionNode, SidebarSessions, SidebarSessionsInput,
     SidebarTab, build_sidebar_sessions, is_session_row_key, narrow_host_groups,
     share_sidebar_sessions,
 };
@@ -65,8 +67,8 @@ use muxus_ui::gpui_kit::{
     AnyElement, App, AppContext, Context, CursorStyle, ElementId, Entity, EventEmitter,
     FocusHandle, Focusable, Hsla, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
     MouseDownEvent, ParentElement, Pixels, Point, Render, ScrollHandle, SharedString,
-    StatefulInteractiveElement, Styled, Subscription, Transformation, Window, canvas, div, img, px,
-    radians,
+    StatefulInteractiveElement, Styled, Subscription, Transformation, WeakEntity, Window, canvas,
+    div, img, px, radians,
 };
 use muxus_ui::icon::icon;
 use muxus_ui::label::{Label, label, paragraph};
@@ -89,6 +91,9 @@ use crate::ui::sidebar_shells::LocalShells;
 pub(crate) const UNSAVED_KEPT_KEY: &str = "rex-unsaved";
 /// How far the button or mark at a host row's end reaches past the padding of other rows.
 const ROW_END_REACH: f32 = 3.;
+/// `'& .MuiOutlinedInput-root.MuiInputBase-sizeSmall:not(.MuiInputBase-multiline)': { height: 30 }`
+/// of `layout/Sidebar.tsx`: fields in a panel are as dense as the rows under them.
+const PANEL_FIELD_HEIGHT: f32 = 30.;
 
 /// Now, in milliseconds since the epoch.
 pub(crate) fn now_ms() -> i64 {
@@ -120,14 +125,6 @@ pub struct SidebarFeed {
     /// out of the sidebar by hand, and those that keep nothing yet. Their menus put the
     /// sessions back, or start a first one.
     pub unlisted: BTreeMap<String, UnlistedKept>,
-}
-
-/// The record of a host whose kept sessions the panel does not list, and how current it is
-/// where something was tried.
-#[derive(Clone, Debug, PartialEq)]
-pub struct UnlistedKept {
-    pub record: TmuxHostRecord,
-    pub link: Option<KeptLink>,
 }
 
 /// A right-click handler on a fixed row.
@@ -350,6 +347,9 @@ pub struct SessionSidebar {
     saved_match: bool,
     /// What runs on this computer, as it shows beneath its row.
     local_rows: Vec<VisibleNode>,
+    /// The tab stops of the rows listed above the tree beneath their host (`SessionRows`),
+    /// by the key of the row.
+    pub(crate) pinned_focus: RefCell<HashMap<String, FocusHandle>>,
     /// What has been typed at the tree (`useTreeKeyboard`).
     pub(crate) type_ahead: TypeAhead,
     /// The local shell profiles and WSL distributions under "Local terminal".
@@ -365,6 +365,9 @@ pub struct SessionSidebar {
     pub(crate) menu_outside: bool,
     /// The hosts such a menu acts on where several are selected there.
     pub(crate) outside_selection: Option<Vec<ManagedHost>>,
+    /// The hosts tab such a menu was asked for in: a session moves among the rows that
+    /// tab lists, which its own search may have narrowed.
+    pub(crate) outside_tab: Option<WeakEntity<HostsTab>>,
     /// The host whose open-sessions menu the window shows (`sessionsMenuKey`).
     sessions_menu_key: Option<String>,
     /// How the hosts are laid out, and what the flat list is grouped by.
@@ -443,12 +446,14 @@ impl SessionSidebar {
             match_key: None,
             saved_match: false,
             local_rows: Vec::new(),
+            pinned_focus: RefCell::default(),
             type_ahead: TypeAhead::default(),
             local_shells: LocalShells::default(),
             writes: 0,
             catalog_rev: 0,
             menu_outside: false,
             outside_selection: None,
+            outside_tab: None,
             sessions_menu_key: None,
             host_view: SidebarHostView::Tree,
             host_grouping: SidebarHostGrouping::Recent,
@@ -945,6 +950,11 @@ impl SessionSidebar {
         if let Some(current) = self.focused_key.clone() {
             self.focused_key = focus_after_change(&self.rows, Some(&current), self.last_index);
         }
+        // A row that is listed no longer is no tab stop any more.
+        let by_key = &self.sessions.by_key;
+        self.pinned_focus
+            .get_mut()
+            .retain(|key, _| by_key.values().any(|entry| lists_row(&entry.rows, key)));
     }
 
     pub(crate) fn all_hosts(&self) -> Vec<ManagedHost> {
@@ -1188,23 +1198,26 @@ impl SessionSidebar {
     pub(crate) fn close_menu(&mut self, cx: &mut Context<Self>) {
         self.menu_outside = false;
         self.outside_selection = None;
+        self.outside_tab = None;
         if self.menu.take().is_some() {
             cx.notify();
         }
     }
 
     /// A menu of this panel for something listed elsewhere in the window: a host, a folder
-    /// or a row of the hosts tab. `selection` is what is selected there, which a host's
+    /// or a row of the hosts tab `tab`. `selection` is what is selected there, which a host's
     /// menu acts on when the host is one of several.
     pub(crate) fn open_menu_outside(
         &mut self,
         menu: SidebarMenu,
         selection: Vec<ManagedHost>,
+        tab: WeakEntity<HostsTab>,
         cx: &mut Context<Self>,
     ) {
         self.menu = Some(menu);
         self.menu_outside = true;
         self.outside_selection = Some(selection);
+        self.outside_tab = Some(tab);
         cx.notify();
     }
 
@@ -1250,11 +1263,19 @@ impl Render for SessionSidebar {
         let search_focus = self.search.read(cx).focus_handle(cx);
 
         // As tall as the other panels' title rows and the tab strip beside them, so search,
-        // titles and tabs share one line.
+        // titles and tabs share one line. The field itself is as dense as every field of a
+        // panel: `Sidebar.tsx` sets its small inputs to 30px, which outweighs the
+        // `tabStripHeight - 6` of the input's own `sx`; that `sx` starts it 10px in (`pl: 1.25`).
         let mut search = FormField::input("sidebar-search", &self.search)
-            .compact(layout::TAB_STRIP_HEIGHT - 6., 13.)
+            .compact(PANEL_FIELD_HEIGHT, 13.)
+            .padding_left(10.)
             .keep_placeholder()
-            .start(icon("Search", 17., p.action.active));
+            .start(
+                div()
+                    .flex()
+                    .debug_selector(|| "sidebar-search-glass".into())
+                    .child(icon("Search", 17., p.action.active)),
+            );
         if !self.filter.is_empty() {
             search = search.end_edge().end(
                 IconButton::new("sidebar-clear-search", "Clear")
@@ -1280,6 +1301,7 @@ impl Render for SessionSidebar {
                 div()
                     .flex_1()
                     .min_w_0()
+                    .debug_selector(|| "sidebar-search".into())
                     .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
                         match event.keystroke.key.as_str() {
                             "escape" => {
@@ -1793,6 +1815,11 @@ impl SessionSidebar {
         flatten_session_rows(&entry.rows, &is_expanded, SessionRowsAt::depth(1))
     }
 
+    /// The rows beneath a host that is listed above the tree (`SessionRows`): no part of the
+    /// tree and its one tab stop, each is a tab stop of its own. A press or Tab puts the
+    /// keys on a row, which shows them as a list's button does (`.Mui-focusVisible`); there
+    /// Enter and Space open it, and Alt+Up and Alt+Down move a session among the sessions
+    /// of its host (`onKeyDown` of `SessionRow.tsx`).
     pub(crate) fn pinned_session_rows(
         &self,
         rows: &[VisibleNode],
@@ -1800,17 +1827,47 @@ impl SessionSidebar {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
+        let focused = theme.palette.action.focus;
         rows.iter()
             .filter_map(|row| {
                 let RowNode::Session(node) = &row.node else {
                     return None;
                 };
+                let focus = self
+                    .pinned_focus
+                    .borrow_mut()
+                    .entry(row.key.clone())
+                    .or_insert_with(|| cx.focus_handle().tab_stop(true))
+                    .clone();
+                // Only a session moves among its neighbours (`movable`).
+                let moved =
+                    matches!(node.row, HostSessionRow::KeptSession { .. }).then(|| node.clone());
+                let named = format!("pinned-row-{}", row.key);
                 let shell = row_shell(
                     ElementId::Name(format!("pinned-{}", row.key).into()),
                     row.depth,
                     None,
                     theme,
-                );
+                )
+                .debug_selector(move || named)
+                .track_focus(&focus)
+                .focus_visible(move |s| s.bg(focused))
+                .on_key_down(cx.listener(move |_, event: &KeyDownEvent, _, cx| {
+                    let keystroke = &event.keystroke;
+                    let up = match keystroke.key.as_str() {
+                        "up" => true,
+                        "down" => false,
+                        _ => return,
+                    };
+                    let Some(node) = moved.as_ref().filter(|_| keystroke.modifiers.alt) else {
+                        return;
+                    };
+                    cx.stop_propagation();
+                    cx.emit(SidebarEvent::Action(SidebarAction::MoveSession {
+                        node: node.clone(),
+                        up,
+                    }));
+                }));
                 let place = SessionRowPlace::Pinned(row.depth);
                 Some(self.session_row(row, node, place, shell, window, cx))
             })
@@ -2408,6 +2465,12 @@ impl SessionSidebar {
             }
         }
     }
+}
+
+/// Whether `key` is the key of one of these rows, or of a terminal beneath one of them.
+fn lists_row(rows: &[Arc<SessionNode>], key: &str) -> bool {
+    rows.iter()
+        .any(|row| row.key == key || lists_row(&row.children, key))
 }
 
 /// `treeRowSx`: the shared geometry of every tree row (26px, 1px gaps, 6px

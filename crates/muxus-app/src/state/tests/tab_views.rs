@@ -169,7 +169,7 @@ fn saved(state: &TabsState) -> WorkspaceLayout {
 /// `restore({ version: 1, root: null })`: the window without a tab.
 fn clear(state: &mut TabsState) {
     state.restore(
-        &WorkspaceLayout::default(),
+        &WorkspaceLayout::empty(),
         RestoreWorkspaceOptions::default(),
     );
 }

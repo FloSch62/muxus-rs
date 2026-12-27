@@ -147,6 +147,14 @@ struct LiveSession {
     ready_at: Option<Instant>,
     saw_auth_prompt: bool,
     received_output: bool,
+    /// The session was running in another window and this one attached to it
+    /// (`pendingTransferId`): it is ready without a word more from the far end, and what it
+    /// was told at its start is on screen already.
+    attached: bool,
+    /// What the far end called the tab is this session's own word (`programTitleCurrent`):
+    /// so from the start for a session that is attached to, and from its first output for
+    /// a new one.
+    program_title_current: bool,
     waiting_for_output: bool,
     transport_suspect: bool,
     transient_status: bool,
@@ -169,6 +177,8 @@ pub struct TabTerminal {
     profile: SessionProfile,
     /// Distinguishes this view and session from the ones a reconnect replaced.
     pub generation: u64,
+    /// The restore of a layout it was started under (`TabsState::restore_count`).
+    restore: u32,
     seen_reconnect_request: u32,
     seen_search_request: u32,
     awaiting_size: bool,
@@ -232,6 +242,10 @@ struct TerminalTabInfo {
 
 impl TerminalTabInfo {
     fn of(tab: &TerminalTab) -> Option<Self> {
+        // A pane that shows a tool of its session, or waits to be filled, has no shell.
+        if tab.tool.is_some() {
+            return None;
+        }
         let profile = tab.profile.clone().filter(SessionProfile::is_terminal)?;
         Some(Self {
             id: tab.id.clone(),
@@ -520,21 +534,37 @@ impl AppShell {
             .filter_map(TerminalTabInfo::of)
             .collect();
         let live: HashSet<&str> = infos.iter().map(|info| info.id.as_str()).collect();
+        // A restored tab may have the id of one that is open: its terminal starts over with
+        // it, from the output that was stored (`key={`${restoreCount}:${tab.id}`}` of
+        // `PaneCanvas.tsx`, which mounts the tab's pane anew).
+        let restore = self.tabs.restore_count;
         let gone: Vec<String> = self
             .terminals
-            .keys()
-            .filter(|id| !live.contains(id.as_str()))
-            .cloned()
+            .iter()
+            .filter(|(id, terminal)| !live.contains(id.as_str()) || terminal.restore != restore)
+            .map(|(id, _)| id.clone())
             .collect();
         for id in gone {
             if let Some(mut terminal) = self.terminals.remove(&id) {
                 terminal.shutdown(cx);
+                if terminal.restore != restore {
+                    self.snapshots_fetched.remove(&id);
+                    if self.focused_tab.as_deref() == Some(id.as_str()) {
+                        self.focused_tab = None;
+                    }
+                }
             }
         }
         for info in &infos {
             match self.terminals.get(&info.id) {
                 None => {
                     self.start_terminal(info, None, window, cx);
+                    // A tab in front that had no terminal until now (a pane that asked what
+                    // to show) hands its terminal the keyboard: `term.focus()` of a terminal
+                    // that mounts in the active tab.
+                    if self.focused_tab.as_deref() == Some(info.id.as_str()) {
+                        self.focused_tab = None;
+                    }
                     // A tab moved here from another window: its buffer, then its session.
                     if let Some((terminal_id, buffer)) = self.transfers.remove(&info.id)
                         && let Some(terminal) = self.terminals.get_mut(&info.id)
@@ -589,11 +619,26 @@ impl AppShell {
             match active.filter(|id| self.terminals.contains_key(id)) {
                 Some(id) => {
                     self.focused_tab = Some(id.clone());
-                    cx.defer_in(window, move |this, window, cx| {
-                        this.focus_terminal(&id, window, cx);
-                    });
+                    // A tab that came to the front by itself leaves the keyboard with
+                    // whoever types elsewhere (`leavesKeyboard`).
+                    if !self.leaves_keyboard(window, cx) {
+                        cx.defer_in(window, move |this, window, cx| {
+                            this.focus_terminal(&id, window, cx);
+                        });
+                    }
                 }
-                None => self.focused_tab = self.tabs.active_id.clone(),
+                None => {
+                    self.focused_tab = self.tabs.active_id.clone();
+                    // A tab without a terminal has the keyboard in the list of its files,
+                    // where it shows files (`focusTab`).
+                    if let Some(id) = self.focused_tab.clone()
+                        && !self.leaves_keyboard(window, cx)
+                    {
+                        cx.defer_in(window, move |this, window, cx| {
+                            this.focus_files_pane(&id, window, cx);
+                        });
+                    }
+                }
             }
         }
     }
@@ -611,6 +656,10 @@ impl AppShell {
         let settings = self.terminal_settings(&info.id, &info.profile, dark);
         let (channels, ends) = TransportChannels::pair(256);
         let view = new_terminal_view(channels, settings, window, cx);
+        // Tab walks into a terminal as it does into xterm's text area, a tab stop of the
+        // client's page, and stays: there the key is the shell's. The mark is the handle's,
+        // kept wherever the view tracks it.
+        let _ = view.read(cx).focus_handle().clone().tab_stop(true);
         // A terminal a server keeps leaves what programs ask of it unanswered: the server
         // has answered already.
         let muted = mutes_replies(Some(&info.profile));
@@ -674,6 +723,7 @@ impl AppShell {
             ends,
             profile: info.profile.clone(),
             generation,
+            restore: self.tabs.restore_count,
             seen_reconnect_request: info.reconnect_request,
             seen_search_request: info.search_request,
             awaiting_size: should_connect,
@@ -1113,6 +1163,8 @@ impl AppShell {
             ready_at: None,
             saw_auth_prompt: false,
             received_output: false,
+            attached: attaching,
+            program_title_current: attaching,
             waiting_for_output: false,
             transport_suspect: false,
             transient_status: false,
@@ -1223,9 +1275,11 @@ impl AppShell {
         let view = terminal.view.clone();
         let mut changed = false;
         let mut clear_transient = false;
+        let mut new_session_speaks = false;
         if let Some(session) = terminal.session.as_mut() {
             clear_transient = std::mem::take(&mut session.transient_status);
             session.received_output = true;
+            new_session_speaks = !std::mem::replace(&mut session.program_title_current, true);
             if session.waiting_for_output {
                 session.waiting_for_output = false;
                 if !session.transport_suspect {
@@ -1241,6 +1295,9 @@ impl AppShell {
                     changed = true;
                 }
             }
+        }
+        if new_session_speaks {
+            changed |= self.session_output_began(tab_id);
         }
         changed |= self.tabs.notify_output(tab_id);
         let alternate = view.update(cx, |view, cx| {
@@ -1637,7 +1694,7 @@ impl AppShell {
     ) -> bool {
         self.clear_transient_status(tab_id, cx);
         let show_summary = self.prefs.ssh_session_summary;
-        let (pending, waiting, suspect) = {
+        let (pending, waiting, suspect, attached) = {
             let Some(session) = self
                 .terminals
                 .get_mut(tab_id)
@@ -1647,8 +1704,9 @@ impl AppShell {
             };
             session.ready = true;
             session.ready_at = Some(Instant::now());
+            // A session that came from another window has said what it had to say there.
             session.waiting_for_output =
-                should_wait_for_terminal_output(kind, session.received_output);
+                !session.attached && should_wait_for_terminal_output(kind, session.received_output);
             let pending = {
                 let mut gate = session.gate.lock().unwrap_or_else(|p| p.into_inner());
                 gate.ready = true;
@@ -1659,6 +1717,7 @@ impl AppShell {
                 pending,
                 session.waiting_for_output,
                 session.transport_suspect,
+                session.attached,
             )
         };
         if let Some(interruption) = self
@@ -1668,7 +1727,11 @@ impl AppShell {
         {
             drop(interruption);
         }
-        if show_summary && let Some(summary) = summary {
+        // A session that is attached to replays its `ready`; its summary is on screen.
+        if show_summary
+            && !attached
+            && let Some(summary) = summary
+        {
             self.write_to(
                 tab_id,
                 &muxus_term_view::muxus_term::ssh_summary::format_ssh_session_summary(&summary),
@@ -1936,6 +1999,8 @@ impl AppShell {
             cx.defer(move |cx| {
                 let _ = handle.update(cx, |_, window, cx| {
                     shell.update(cx, |shell, cx| {
+                        // Whoever types elsewhere goes on typing there (`unattended`).
+                        shell.tab_closes_by_itself(&tab, window, cx);
                         shell.request_close_tabs(vec![tab], window, cx)
                     });
                 });
@@ -2229,9 +2294,13 @@ impl AppShell {
                 let text = text.clone();
                 self.mirror_paste(tab_id, &text, cx);
             }
-            // The client keeps the tab title the host gave it and has no bell.
-            TerminalViewEvent::TitleChanged(_)
-            | TerminalViewEvent::Bell
+            // A session opened by its address is called what its far end says it is.
+            TerminalViewEvent::TitleChanged(title) => {
+                let title = title.clone();
+                self.on_program_title(tab_id, &title, cx);
+            }
+            // The client has no bell.
+            TerminalViewEvent::Bell
             | TerminalViewEvent::SearchOpened
             | TerminalViewEvent::Exited { .. }
             | TerminalViewEvent::Failed(_) => {}

@@ -140,7 +140,7 @@ fn keeps_every_tab_placeable_through_any_sequence_of_actions() {
     let mut zoomed_drops = 0;
     for seed in 1..=400 {
         state.restore(
-            &WorkspaceLayout::default(),
+            &WorkspaceLayout::empty(),
             RestoreWorkspaceOptions::default(),
         );
         state.set_grouped(true);

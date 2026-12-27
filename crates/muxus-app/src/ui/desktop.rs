@@ -137,30 +137,29 @@ impl AppShell {
         cx: &mut Context<Self>,
     ) {
         match launch {
-            crate::ui::MainWindowLaunch::Host(host) => {
-                self.connect_host(&host, None, cx);
-                self.tabs_changed(cx);
-            }
             crate::ui::MainWindowLaunch::Session {
                 profile,
                 title,
+                auto_title,
                 color,
-                transfer,
             } => {
-                let id = self.tabs.open(*profile, title);
-                if let Some(transfer) = transfer {
-                    self.transfers.insert(id.clone(), transfer);
-                }
-                if color.is_some() {
-                    self.tabs.update(
-                        &id,
-                        TabPatch {
-                            color: Some(color),
-                            ..Default::default()
-                        },
-                    );
-                }
+                let launch = muxus_core::api::AppWindowLaunch::Session {
+                    profile: *profile,
+                    title,
+                    auto_title,
+                    color,
+                };
+                muxus_app::state::session_actions::open_session_launch(&mut self.tabs, launch);
                 self.tabs_changed(cx);
+            }
+            // `receiveTabTransfer(transferId, activePaneId)` of `main.tsx`: the tab joins the
+            // pane in focus, which is where a place outside of all the window has leads.
+            crate::ui::MainWindowLaunch::Tab { tab, transfer } => {
+                let nowhere = muxus_ui::gpui_kit::point(
+                    muxus_ui::gpui_kit::px(-1.),
+                    muxus_ui::gpui_kit::px(-1.),
+                );
+                self.adopt_tab(*tab, transfer, nowhere, cx);
             }
             // The workspace runtime restores or creates it (its initial selection).
             crate::ui::MainWindowLaunch::Workspace { name, .. } => self.workspace_name = name,

@@ -507,10 +507,9 @@ impl SftpPanel {
             format!("Copy to {}", peer.label)
         };
         Some(
-            IconButton::new("sftp-copy-to-peer", peer.arrow)
+            self.bar_button("sftp-copy-to-peer", peer.arrow, copies.is_empty(), cx)
                 .color(muxus_ui::widgets::button::ButtonColor::Primary)
                 .tooltip(tip)
-                .disabled(copies.is_empty())
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.send_to_peer(copies.clone(), window, cx)
                 }))
