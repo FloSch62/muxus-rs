@@ -3,8 +3,9 @@
 //! (`useTabsStore.subscribe` in `workspace-persistence.ts`). And what a walk through the
 //! window beside the client's showed to be different: the temporary tab of a file, the
 //! shortcuts of a window in which what had the keyboard is no longer shown, the question
-//! about unsaved files before the workspace dialog opens a workspace, and the terminals of a
-//! workspace that is opened over tabs of its own ids.
+//! about unsaved files before the workspace dialog opens a workspace, the terminals of a
+//! workspace that is opened over tabs of its own ids, and the keyboard of a terminal chosen
+//! on a New tab page.
 
 // The fixture of the window's tests (`ui/shell_tests.rs` brings it in the same way): a
 // second module of one file, which the tests of a file of their own cannot avoid.
@@ -30,7 +31,7 @@ use muxus_app::sidebar::folder_prefs::FolderPrefs;
 use muxus_app::state::pane_actions;
 use muxus_app::state::tab_state::Edge;
 use muxus_app::state::tabs::TabPatch;
-use muxus_app::state::workspace_layout::PaneTool;
+use muxus_app::state::workspace_layout::{PaneDirection, PaneTool};
 use muxus_core::api::WorkspaceLayoutV1;
 use support::{Fixture, allow_backend_threads, wait_until};
 
@@ -678,4 +679,55 @@ fn a_workspace_opened_over_tabs_of_its_ids_starts_their_terminals_over(cx: &mut 
         after, before,
         "the terminal of the tab before is not the restored tab's"
     );
+}
+
+/// `term.focus()` of a terminal that mounts in the active tab: a pane that asks what to show
+/// (New tab, a new tab view) becomes the terminal that is chosen on its page, under the id it
+/// has. The window had noted that tab as the one with the keyboard while it had no terminal,
+/// so the terminal that came was given none, and what was typed went nowhere.
+#[gpui::test]
+fn a_terminal_chosen_on_a_new_tab_page_has_the_keyboard(cx: &mut TestAppContext) {
+    let fx = Fixture::start(|_| {});
+    let window = window(&fx, cx);
+    cx.simulate_window_resize(window.into(), size(px(1200.), px(800.)));
+    let [_a] = idle_tabs(&window, cx);
+    frames(&window, cx);
+    // "New tab": the tab that asks what to show, in front.
+    let asks = window
+        .update(cx, |shell, _, cx| {
+            pane_actions::choose_pane(&mut shell.tabs, None, PaneDirection::Right);
+            shell.tabs_changed(cx);
+            shell.tabs.active_id.clone().expect("the tab that asks")
+        })
+        .unwrap();
+    frames(&window, cx);
+    window
+        .update(cx, |shell, window, cx| {
+            let shown = shell.new_pane_shown(&asks, window, cx).expect("the page");
+            let cards = shown
+                .page
+                .sections
+                .iter()
+                .flat_map(|section| &section.cards);
+            let terminal = cards
+                .clone()
+                .find(|card| card.label == "Terminal")
+                .expect("the card of a terminal");
+            shell.run_new_pane_pick(&shown.place, terminal.pick.clone(), window, cx);
+            // No shell is started in a test.
+            for tab in &mut shell.tabs.tabs {
+                tab.connect_on_mount = false;
+            }
+        })
+        .unwrap();
+    frames(&window, cx);
+    assert_eq!(tab_in_front(&window, cx), Some(asks.clone()));
+    let on_terminal = window
+        .update(cx, |shell, window, cx| {
+            shell
+                .terminal_of(&asks)
+                .is_some_and(|view| view.read(cx).focus_handle().is_focused(window))
+        })
+        .unwrap();
+    assert!(on_terminal, "the terminal that was chosen has the keyboard");
 }

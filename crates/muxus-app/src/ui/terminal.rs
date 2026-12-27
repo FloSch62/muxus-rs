@@ -547,6 +547,12 @@ impl AppShell {
             match self.terminals.get(&info.id) {
                 None => {
                     self.start_terminal(info, None, window, cx);
+                    // A tab in front that had no terminal until now (a pane that asked what
+                    // to show) hands its terminal the keyboard: `term.focus()` of a terminal
+                    // that mounts in the active tab.
+                    if self.focused_tab.as_deref() == Some(info.id.as_str()) {
+                        self.focused_tab = None;
+                    }
                     // A tab moved here from another window: its buffer, then its session.
                     if let Some((terminal_id, buffer)) = self.transfers.remove(&info.id)
                         && let Some(terminal) = self.terminals.get_mut(&info.id)
