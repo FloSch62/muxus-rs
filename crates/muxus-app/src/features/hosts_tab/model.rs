@@ -428,8 +428,11 @@ pub struct KeyPress<'a> {
     pub alt: bool,
     pub shift: bool,
     /// Pressed on what a host lists beneath it (`[data-running-rows]`), which has keys of
-    /// its own.
+    /// its own, or on a button of the line of what is no saved host (`[data-run-head]`).
     pub in_rows: bool,
+    /// Pressed on a button of a saved host's line, which was given the keys by a press: the
+    /// list goes on from its host, and Enter and Space are the button's.
+    pub on_button: bool,
 }
 
 /// What a key pressed in the list does (`onListKeyDown`).
@@ -491,7 +494,12 @@ pub fn list_key(
     let Some(stop) = stop else {
         return ListKey::Pass;
     };
-    if let Some(gesture) = key_activation(press) {
+    // The click Enter and Space make is the click of what has the keys: the host's own
+    // line makes it only of what is pressed on itself (`event.target === event.currentTarget`
+    // of `ButtonBase`).
+    if !press.on_button
+        && let Some(gesture) = key_activation(press)
+    {
         return ListKey::Activate {
             key: stop.to_string(),
             gesture,
@@ -1508,6 +1516,61 @@ mod tests {
         assert_eq!(session_row_key(alt("down")), Some(SessionStep::Down));
         assert_eq!(session_row_key(alt("left")), None);
         assert_eq!(session_row_key(on_row("down")), None);
+    }
+
+    /// Checked in the client with the keys on the menu button of a host's card: the arrows,
+    /// Home and End went on from that card, Delete asked for that host, Ctrl+A and Escape
+    /// were the selection's, and Enter and Space opened the button's menu again.
+    #[test]
+    fn a_button_of_a_hosts_line_keeps_enter_and_space_and_leaves_the_rest_to_the_list() {
+        let ordered = keys(&["a", "b", "c"]);
+        let none = HostSelection::default();
+        let on_button = |key: &'static str| KeyPress {
+            key,
+            on_button: true,
+            ..Default::default()
+        };
+        let key = |press: KeyPress<'_>, selection: &HostSelection| {
+            list_key(
+                press,
+                &ordered,
+                selection,
+                Some("b"),
+                &|_| None,
+                HostsTabView::Table,
+            )
+        };
+        for pressed in ["enter", "space"] {
+            assert_eq!(key(on_button(pressed), &none), ListKey::Pass, "{pressed}");
+            // On the line itself they are the host's.
+            assert!(matches!(
+                key(press(pressed), &none),
+                ListKey::Activate { key, .. } if key == "b"
+            ));
+        }
+        let shifted = KeyPress {
+            shift: true,
+            ..on_button("enter")
+        };
+        assert_eq!(key(shifted, &none), ListKey::Pass);
+        let moved = |to: &str| ListKey::Move {
+            to: to.into(),
+            extend: false,
+        };
+        assert_eq!(key(on_button("down"), &none), moved("c"));
+        assert_eq!(key(on_button("home"), &none), moved("a"));
+        assert_eq!(
+            key(on_button("delete"), &none),
+            ListKey::Delete(vec!["b".into()])
+        );
+        let all = KeyPress {
+            command: true,
+            ..on_button("a")
+        };
+        assert_eq!(key(all, &none), ListKey::SelectAll);
+        let mut some = HostSelection::default();
+        some.toggle("c");
+        assert_eq!(key(on_button("escape"), &some), ListKey::ClearSelection);
     }
 
     #[test]

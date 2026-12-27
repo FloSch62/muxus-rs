@@ -29,7 +29,7 @@ use muxus_ui::widgets::button::{ButtonColor, ButtonTint};
 use muxus_ui::widgets::{AnchorBounds, Button, IconButton, TextField, bounds_probe, scrollbar};
 use muxus_ui::zoom::unzoom;
 
-use super::card::RunItem;
+use super::card::{HeldButton, RunItem};
 use super::controls::{
     HeadingLook, drop_here, empty_folder_add, heading, kind_filter, layout_toggle,
 };
@@ -85,6 +85,7 @@ pub(super) fn key_press(event: &KeyDownEvent) -> KeyPress<'_> {
         alt: modifiers.alt,
         shift: modifiers.shift,
         in_rows: false,
+        on_button: false,
     }
 }
 
@@ -297,6 +298,9 @@ pub struct HostsTab {
     pub(super) focused_key: Option<String>,
     folds: SessionFolds,
     pub(super) list_focus: FocusHandle,
+    /// The button of a host's line that was pressed last, which has the keys until they go
+    /// elsewhere (`card.rs`).
+    pub(super) held_button: Option<HeldButton>,
     pub(super) scroll: ScrollHandle,
     /// The control of the bar or the column of the table the pointer is over.
     pub(super) hot: Option<SharedString>,
@@ -368,6 +372,7 @@ impl HostsTab {
             focused_key: None,
             folds: SessionFolds::default(),
             list_focus: cx.focus_handle(),
+            held_button: None,
             scroll: ScrollHandle::new(),
             hot: None,
             drop_target: None,
@@ -1036,8 +1041,12 @@ impl HostsTab {
 
     /// The keys of the list (`onListKeyDown`).
     fn on_list_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // A button of a line that was pressed has the keys: of a saved host, or of what is
+        // listed like one, which the list leaves alone as it does the rows beneath a host.
+        let on_button = self.keys_on_button(window);
         let press = KeyPress {
-            in_rows: self.keys_in_session_rows(window, cx),
+            in_rows: self.keys_in_session_rows(window, cx) || on_button == Some(false),
+            on_button: on_button == Some(true),
             ..key_press(event)
         };
         let layout = &self.layout;

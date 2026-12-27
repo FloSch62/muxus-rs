@@ -12,7 +12,7 @@ use muxus_ui::gpui_kit::prelude::FluentBuilder;
 use muxus_ui::gpui_kit::{
     AnyElement, App, ClickEvent, Context, Div, ElementId, Hsla, InteractiveElement, IntoElement,
     KeyDownEvent, MouseButton, MouseDownEvent, ParentElement, SharedString, Stateful,
-    StatefulInteractiveElement, Styled, Transformation, Window, div, px, radians,
+    StatefulInteractiveElement, StyleRefinement, Styled, Transformation, Window, div, px, radians,
 };
 use muxus_ui::icon::icon;
 use muxus_ui::label::{Label, label};
@@ -147,7 +147,7 @@ pub(super) fn row_action(
         .w(px(0.))
         .ml(px(-ROW_GAP))
         .overflow_hidden()
-        .group_hover(group.clone(), |s| s.w_auto().ml(px(0.)))
+        .group_hover(group.clone(), unfolded)
         // Neither the line beneath nor a drag of it starts from the button.
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .child(
@@ -161,6 +161,11 @@ pub(super) fn row_action(
                     on_click(event, window, cx);
                 }),
         )
+}
+
+/// A `RowAction` as it shows (`width: 'auto', ml: 0` of `revealRowActionsSx`).
+pub(super) fn unfolded(style: StyleRefinement) -> StyleRefinement {
+    style.w_auto().ml(px(0.))
 }
 
 fn plural(count: usize, noun: &str) -> String {

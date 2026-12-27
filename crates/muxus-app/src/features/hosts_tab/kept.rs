@@ -1114,6 +1114,121 @@ mod tests {
         }
     }
 
+    /// A button of a host's line is no tab stop, but a press gives it the keys. Checked in
+    /// the client with the menu button of a card: the arrows, Home and End went on from that
+    /// card and Delete asked for that host, Enter and Space opened the button's menu again
+    /// and not the host, and on the card of this computer only the selection's keys were
+    /// the list's.
+    #[gpui::test]
+    fn a_pressed_button_of_a_hosts_line_keeps_the_keys(cx: &mut TestAppContext) {
+        use crate::features::environments::model::LOCAL_ENVIRONMENT_KEY;
+        use gpui::{KeyUpEvent, Keystroke};
+
+        /// Enter or Space, pressed and let go: the click a button makes of them.
+        fn tap(h: &mut Harness<'_>, key: &'static str) {
+            h.cx.simulate_keystrokes(key);
+            h.cx.simulate_event(KeyUpEvent {
+                keystroke: Keystroke::parse(key).expect("a key"),
+            });
+            h.redraw();
+        }
+        /// The host the keys go on from, and whether a button has them: of a saved host
+        /// or not.
+        fn keys_at(h: &mut Harness<'_>) -> (Option<String>, Option<bool>) {
+            h.tab.update_in(h.cx, |tab, window, _| {
+                (tab.focused_key.clone(), tab.keys_on_button(window))
+            })
+        }
+        /// The hosts whose menu was asked for, and nothing else.
+        fn menus(h: &mut Harness<'_>) -> Vec<String> {
+            let menu = |event| match event {
+                HostsTabEvent::HostMenu { host, .. } => host.key(),
+                HostsTabEvent::LocalMenu { .. } => LOCAL_ENVIRONMENT_KEY.to_string(),
+                other => panic!("unexpected {other:?}"),
+            };
+            h.asked().into_iter().map(menu).collect()
+        }
+
+        for view in [HostsTabView::Cards, HostsTabView::Table] {
+            let mut h = harness(view, cx);
+            let hosts = ["ant", "box", "cat"].map(|alias| ssh_host(alias, None));
+            let [ant, middle, cat] = hosts.clone().map(|host| ManagedHost::ssh(host).key());
+            h.tab.update(h.cx, |tab, cx| {
+                let catalog = Catalog {
+                    ssh: SshConfig {
+                        path: ROOT.into(),
+                        files: vec![ROOT.into()],
+                        hosts: hosts.to_vec(),
+                        error: None,
+                    },
+                    profiles: Vec::new(),
+                };
+                tab.set_catalog(catalog, cx)
+            });
+            h.redraw();
+            let menu_of = |key: &str| format!("hosts-tab-menu-of-{key}");
+
+            // A press on the button of a host's menu: the keys are the button's, and the
+            // list goes on from its host.
+            h.click(&menu_of(&middle));
+            assert_eq!(menus(&mut h), [middle.as_str()]);
+            assert_eq!(
+                keys_at(&mut h),
+                (Some(middle.clone()), Some(true)),
+                "{view:?}"
+            );
+            // Enter and Space are the button's click, and open nothing of the host.
+            for key in ["enter", "space"] {
+                tap(&mut h, key);
+                assert_eq!(menus(&mut h), [middle.as_str()], "{key} in {view:?}");
+            }
+            // The walk through the hosts goes on from there, and takes the keys with it.
+            h.cx.simulate_keystrokes("home");
+            assert_eq!(keys_at(&mut h), (Some(ant.clone()), None));
+            h.click(&menu_of(&middle));
+            h.cx.simulate_keystrokes("end");
+            assert_eq!(keys_at(&mut h), (Some(cat.clone()), None));
+            // Delete asks for the button's host.
+            h.click(&menu_of(&middle));
+            h.asked();
+            h.cx.simulate_keystrokes("delete");
+            match h.asked().as_slice() {
+                [HostsTabEvent::DeleteHosts(hosts)] => {
+                    assert_eq!(hosts.len(), 1);
+                    assert_eq!(hosts[0].key(), middle);
+                }
+                other => panic!("unexpected {other:?}"),
+            }
+            // The selection's keys are the list's there too.
+            h.cx.simulate_keystrokes("ctrl-a");
+            h.tab
+                .read_with(h.cx, |tab, _| assert_eq!(tab.selection.keys.len(), 3));
+            h.cx.simulate_keystrokes("escape");
+            h.tab
+                .read_with(h.cx, |tab, _| assert!(tab.selection.keys.is_empty()));
+            assert_eq!(keys_at(&mut h), (Some(middle.clone()), Some(true)));
+
+            // The line of this computer is no part of the walk: with one of its buttons
+            // pressed the list keeps only the selection's keys.
+            h.click(&menu_of(LOCAL_ENVIRONMENT_KEY));
+            assert_eq!(menus(&mut h), [LOCAL_ENVIRONMENT_KEY]);
+            assert_eq!(keys_at(&mut h), (Some(middle.clone()), Some(false)));
+            h.cx.simulate_keystrokes("down home delete");
+            assert!(h.asked().is_empty());
+            assert_eq!(keys_at(&mut h), (Some(middle.clone()), Some(false)));
+            for key in ["enter", "space"] {
+                tap(&mut h, key);
+                assert_eq!(menus(&mut h), [LOCAL_ENVIRONMENT_KEY], "{key} in {view:?}");
+            }
+            h.cx.simulate_keystrokes("ctrl-a");
+            h.tab
+                .read_with(h.cx, |tab, _| assert_eq!(tab.selection.keys.len(), 3));
+            h.cx.simulate_keystrokes("escape");
+            h.tab
+                .read_with(h.cx, |tab, _| assert!(tab.selection.keys.is_empty()));
+        }
+    }
+
     /// Each row beneath a host is a tab stop of its own. Alt+Up and Alt+Down move the row of
     /// a session among the sessions of its host; of the list's keys only the selection's are
     /// heard there.

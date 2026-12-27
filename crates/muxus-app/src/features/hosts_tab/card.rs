@@ -6,12 +6,14 @@
 //! This computer has a card too (`RunCard`): it opens and lists like a host's, and is
 //! not selected, dragged or filed.
 
+use std::rc::Rc;
+
 use muxus_ui::color::{alpha, try_hex};
 use muxus_ui::gpui_kit::prelude::FluentBuilder;
 use muxus_ui::gpui_kit::{
-    AnyElement, ClickEvent, Context, Div, ElementId, Hsla, InteractiveElement, IntoElement,
-    MouseButton, MouseDownEvent, ParentElement, SharedString, Stateful, StatefulInteractiveElement,
-    Styled, Window, div, px,
+    AnyElement, App, ClickEvent, Context, Div, ElementId, FocusHandle, Hsla, InteractiveElement,
+    IntoElement, MouseButton, MouseDownEvent, ParentElement, SharedString, Stateful,
+    StatefulInteractiveElement, StyleRefinement, Styled, Window, div, px,
 };
 use muxus_ui::host_name::host_name;
 use muxus_ui::icon::icon;
@@ -24,7 +26,7 @@ use super::controls::place;
 use super::kept::UnsavedAsk;
 use super::layout::{HOST_CARD_HEIGHT, Rect, card_spare};
 use super::model::{LiveDot, NewOnHost, close_tabs_label, live_dot, new_on_host};
-use super::rows::{ROW_GAP, row_action, row_note};
+use super::rows::{ROW_GAP, row_action, row_note, unfolded};
 use super::view::{HostsTab, HostsTabEvent};
 use crate::features::environments::model::LOCAL_ENVIRONMENT_KEY;
 use crate::features::tmux::records::kept_servers_label;
@@ -35,6 +37,11 @@ use crate::sidebar::row_clicks::{HostActivation, click_opens_row};
 /// The line of a card that is its host: the frame's border takes two pixels of the card's
 /// height.
 const CARD_HEAD: f32 = HOST_CARD_HEIGHT - 2.;
+
+/// The button of a line's menu as it shows (`opacity: 1`).
+fn shown(style: StyleRefinement) -> StyleRefinement {
+    style.opacity(1.)
+}
 
 /// `CardShell`: the frame of a card: one host, and beneath its line what runs on it. A
 /// card that lists nothing is as tall as its line, so the grid stays even where nothing
@@ -182,7 +189,97 @@ fn card_text(title: SharedString, line: Div, count: u32, theme: &Theme) -> Div {
         .child(line.h(px(18.)).overflow_hidden())
 }
 
+/// The button of a host's line that was pressed last. It is no tab stop
+/// (`tabIndex={-1}`), but a press gives it the keys, as a press gives them to any button.
+pub(super) struct HeldButton {
+    /// The name of the button's element.
+    name: SharedString,
+    focus: FocusHandle,
+    /// On the line of a saved host, which the keys of the list go on from. The line of
+    /// this computer and of a host that is not saved is no part of that walk
+    /// (`[data-run-head]`).
+    of_host: bool,
+}
+
+/// What a button of a host's line does, for the pointer's click and for the click Enter and
+/// Space make.
+type ButtonAction = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
+
 impl HostsTab {
+    /// A button of a host's line takes the keys when it is pressed and keeps them while
+    /// its menu is open and after. The list goes on from the button's host (`onFocus` of the
+    /// list makes the host of whatever took the keys the one they go on from), and Enter
+    /// and Space are the button's click again, not the host's. With the keys it shows where
+    /// the line is not hovered (`.row-action:focus-visible`, `.host-card-menu:focus-visible`),
+    /// which is what `shown` styles.
+    fn holding_keys(
+        &self,
+        button: Stateful<Div>,
+        name: SharedString,
+        key: &str,
+        shown: fn(StyleRefinement) -> StyleRefinement,
+        action: ButtonAction,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let held = self
+            .held_button
+            .as_ref()
+            .filter(|held| held.name == name)
+            .map(|held| held.focus.clone());
+        let host = self.host_by_key.contains_key(key).then(|| key.to_string());
+        let button = button.on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, _, window, cx| {
+                // Neither the line beneath nor a drag of it starts from the button.
+                cx.stop_propagation();
+                this.hold_button(&name, host.as_deref(), window, cx);
+            }),
+        );
+        let Some(focus) = held else {
+            return button;
+        };
+        button
+            .track_focus(&focus)
+            .focus_visible(shown)
+            .on_click(move |event, window, cx| {
+                if event.is_keyboard() {
+                    cx.stop_propagation();
+                    action(event, window, cx);
+                }
+            })
+    }
+
+    /// A press on a button of a host's line.
+    fn hold_button(
+        &mut self,
+        name: &SharedString,
+        host: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let focus = match &self.held_button {
+            Some(held) if held.name == *name => held.focus.clone(),
+            _ => cx.focus_handle(),
+        };
+        window.focus(&focus, cx);
+        if let Some(host) = host {
+            self.focused_key = Some(host.to_string());
+        }
+        self.held_button = Some(HeldButton {
+            name: name.clone(),
+            focus,
+            of_host: host.is_some(),
+        });
+        cx.notify();
+    }
+
+    /// Whether a button of a host's line has the keys, and whether that host is a saved
+    /// one.
+    pub(super) fn keys_on_button(&self, window: &Window) -> Option<bool> {
+        let held = self.held_button.as_ref()?;
+        held.focus.is_focused(window).then_some(held.of_host)
+    }
+
     /// What a host's line offers of what runs on it, ahead of the line's own menu
     /// (`RunningActions`): one more session, and closing the tabs open to it. Only where
     /// something runs, and only while the line is hovered.
@@ -208,60 +305,68 @@ impl HostsTab {
         };
         let button = AnchorBounds::default();
         let at = button.clone();
-        actions.push(
-            row_action(
-                group,
-                ElementId::Name(format!("hosts-tab-new-{key}").into()),
-                "Add",
-                new_label,
-                move |event, _, cx| {
-                    let key = new_key.clone();
-                    let servers = servers.clone();
-                    // The button folds away when the pointer leaves the line: the menu
-                    // keeps the spot, under the button's left corner
-                    // (`setAt({ top: box.bottom, left: box.left })`).
-                    let position = at
-                        .get()
-                        .map_or_else(|| event.position(), |button| button.bottom_left());
-                    let _ = tab.update(cx, |this, cx| match servers {
-                        Some(servers) if this.is_unsaved(&key) => {
-                            cx.emit(HostsTabEvent::UnsavedHost {
-                                key,
-                                ask: UnsavedAsk::NewSessionMenu { position, servers },
-                            });
-                        }
-                        Some(servers) => cx.emit(HostsTabEvent::NewSessionMenu {
-                            host: this.host_by_key.get(&key).cloned(),
-                            position,
-                            servers,
-                        }),
-                        None => this.new_session(&key, cx),
+        let new: ButtonAction = Rc::new(move |event, _, cx| {
+            let key = new_key.clone();
+            let servers = servers.clone();
+            // The button folds away when the pointer leaves the line: the menu keeps the
+            // spot, under the button's left corner
+            // (`setAt({ top: box.bottom, left: box.left })`).
+            let position = at
+                .get()
+                .map_or_else(|| event.position(), |button| button.bottom_left());
+            let _ = tab.update(cx, |this, cx| match servers {
+                Some(servers) if this.is_unsaved(&key) => {
+                    cx.emit(HostsTabEvent::UnsavedHost {
+                        key,
+                        ask: UnsavedAsk::NewSessionMenu { position, servers },
                     });
-                },
-            )
-            .child(bounds_probe(&button))
-            .into_any_element(),
+                }
+                Some(servers) => cx.emit(HostsTabEvent::NewSessionMenu {
+                    host: this.host_by_key.get(&key).cloned(),
+                    position,
+                    servers,
+                }),
+                None => this.new_session(&key, cx),
+            });
+        });
+        let name: SharedString = format!("hosts-tab-new-{key}").into();
+        let clicked = new.clone();
+        let add = row_action(
+            group,
+            ElementId::Name(name.clone()),
+            "Add",
+            new_label,
+            move |event, window, cx| clicked(event, window, cx),
+        )
+        .child(bounds_probe(&button));
+        actions.push(
+            self.holding_keys(add, name, key, unfolded, new, cx)
+                .into_any_element(),
         );
         if open_tabs > 0 {
             let ids = sessions
                 .map(|sessions| sessions.tab_ids.clone())
                 .unwrap_or_default();
             let tab = cx.entity().downgrade();
+            let close: ButtonAction = Rc::new(move |_, _, cx| {
+                let ids = ids.clone();
+                let _ = tab.update(cx, |_, cx| cx.emit(HostsTabEvent::CloseTabs(ids)));
+            });
+            let name: SharedString = format!("hosts-tab-close-{key}").into();
+            let clicked = close.clone();
+            let closing = row_action(
+                group,
+                ElementId::Name(name.clone()),
+                "Close",
+                close_tabs_label(
+                    open_tabs,
+                    kept.map(|kept| kept_servers_label(Some(&kept.record))),
+                ),
+                move |event, window, cx| clicked(event, window, cx),
+            );
             actions.push(
-                row_action(
-                    group,
-                    ElementId::Name(format!("hosts-tab-close-{key}").into()),
-                    "Close",
-                    close_tabs_label(
-                        open_tabs,
-                        kept.map(|kept| kept_servers_label(Some(&kept.record))),
-                    ),
-                    move |_, _, cx| {
-                        let ids = ids.clone();
-                        let _ = tab.update(cx, |_, cx| cx.emit(HostsTabEvent::CloseTabs(ids)));
-                    },
-                )
-                .into_any_element(),
+                self.holding_keys(closing, name, key, unfolded, close, cx)
+                    .into_any_element(),
             );
         }
         actions
@@ -304,19 +409,35 @@ impl HostsTab {
         icon_size: f32,
         margin_right: f32,
         cx: &mut Context<Self>,
-    ) -> Div {
+    ) -> Stateful<Div> {
         let tab = cx.entity().downgrade();
         let menu_key = key.to_string();
         // The menu opens under its button, wherever in it the click was.
         let button = AnchorBounds::default();
         let pressed = button.clone();
-        div()
+        let open: ButtonAction = Rc::new(move |event, _, cx| {
+            let key = menu_key.clone();
+            let position = pressed
+                .get()
+                .map_or_else(|| event.position(), |button| button.bottom_left());
+            let _ = tab.update(cx, |this, cx| {
+                if this.host_by_key.contains_key(&key) {
+                    this.open_host_menu(&key, position, cx);
+                } else {
+                    this.run_item_menu(&key, position, cx);
+                }
+            });
+        });
+        let name: SharedString = format!("hosts-tab-menu-of-{key}").into();
+        let named = name.clone();
+        let clicked = open.clone();
+        let handle = div()
+            .id(ElementId::Name(name.clone()))
+            .debug_selector(move || named.to_string())
             .flex_none()
             .mr(px(margin_right))
             .opacity(0.)
-            .group_hover(group.clone(), |s| s.opacity(1.))
-            // Neither the line beneath nor a drag of it starts from the button.
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .group_hover(group.clone(), shown)
             .child(
                 IconButton::new(
                     ElementId::Name(format!("hosts-tab-menu-{key}").into()),
@@ -327,21 +448,12 @@ impl HostsTab {
                 .skip_tab()
                 .track_bounds(&button)
                 .tooltip(format!("Options for {title}"))
-                .on_click(move |event, _, cx| {
+                .on_click(move |event, window, cx| {
                     cx.stop_propagation();
-                    let key = menu_key.clone();
-                    let position = pressed
-                        .get()
-                        .map_or_else(|| event.position(), |button| button.bottom_left());
-                    let _ = tab.update(cx, |this, cx| {
-                        if this.host_by_key.contains_key(&key) {
-                            this.open_host_menu(&key, position, cx);
-                        } else {
-                            this.run_item_menu(&key, position, cx);
-                        }
-                    });
+                    clicked(event, window, cx);
                 }),
-            )
+            );
+        self.holding_keys(handle, name, key, shown, open, cx)
     }
 
     /// The clicks of a host's line, as a card and as a row of the table: a click, a middle
