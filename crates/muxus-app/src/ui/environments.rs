@@ -291,6 +291,9 @@ impl AppShell {
             ),
             // The panel's own width follows; the sidebar it is mounted in may make room too.
             EnvironmentsPanelEvent::Fill(_) => cx.notify(),
+            // What a line of Rex or tmux sessions asks for is the Rex hub's to carry out
+            // (`RexHub::request`): the window has none yet.
+            EnvironmentsPanelEvent::Kept(_) => {}
         }
     }
 

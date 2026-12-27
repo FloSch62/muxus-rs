@@ -45,6 +45,7 @@ use super::hosts::{
     HostDirectory, JumpHostOptions, enter_host_draft, jump_host_draft, local_enter_profile,
 };
 use super::hub::{EnvironmentsHub, PanelScope};
+use super::kept::KeptSessions;
 use super::logos::environment_logo;
 use super::model::{
     EnvironmentHost, EnvironmentKind, EnvironmentStatus, HostEnvironmentsEntry,
@@ -65,6 +66,7 @@ use super::workload_groups::{
 };
 use crate::features::host_editor::logic::draft::HostDraft;
 use crate::features::launcher::kit::{show_error_toast, show_toast};
+use crate::features::rex::section::RexRequest;
 use crate::features::settings::SettingsPrefs;
 use crate::features::sftp::dialogs::{ConfirmOptions, DialogQueue, PromptOptions};
 use crate::state::tabs::SessionSetEntry;
@@ -80,6 +82,9 @@ pub enum EnvironmentsPanelEvent {
     EditHost(Box<HostDraft>),
     /// Fill the window with the panel, or shrink it back to the sidebar.
     Fill(bool),
+    /// A line of a Rex server's or tmux's sessions asks for something: the window hands it
+    /// to its `RexHub` (`RexHub::request`).
+    Kept(Box<RexRequest>),
 }
 
 /// Where the view is shown.
@@ -201,6 +206,8 @@ pub enum PanelAction {
         scheme: &'static str,
     },
     StopForward(String),
+    /// What a line of kept sessions asks for.
+    Kept(Box<RexRequest>),
 }
 
 /// One entry of a line's "…" menu (`MenuEntry`).
@@ -385,6 +392,8 @@ pub struct EnvironmentsPanel {
     /// Remembered per host: the user each SSH to a guest last logged in as.
     last_users: HashMap<String, String>,
     drag: Option<WidthDrag>,
+    /// The sections of Rex and tmux sessions: what the sidebar hides, what is read again.
+    pub(super) kept: KeptSessions,
     now: u64,
     _subscriptions: Vec<Subscription>,
     _clock: Task<()>,
@@ -497,6 +506,7 @@ impl EnvironmentsPanel {
             topology: None,
             last_users: HashMap::new(),
             drag: None,
+            kept: KeptSessions::new(cx),
             now: now_ms(),
             _subscriptions: subscriptions,
             _clock: clock,
@@ -921,6 +931,13 @@ impl EnvironmentsPanel {
             }
             PanelAction::OpenListeningPort { host, port, scheme } => {
                 self.open_listening_port(host, port, scheme, cx)
+            }
+            PanelAction::Kept(request) => {
+                // A terminal attached from the filled panel must be visible immediately.
+                if self.full && request.opens() {
+                    self.fill(false, cx);
+                }
+                cx.emit(EnvironmentsPanelEvent::Kept(request));
             }
             PanelAction::StopForward(id) => {
                 let backend = self.hub.read(cx).backend().clone();
