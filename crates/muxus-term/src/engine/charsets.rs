@@ -111,8 +111,9 @@ impl Sets {
 
     /// DECRC: the sets that were saved, and the shift.
     pub fn restore(&mut self, saved: &Self) {
-        for slot in 0..usize::from(saved.length) {
-            self.designate(slot, saved.sets[slot]);
+        let kept = usize::from(saved.length);
+        for (slot, set) in saved.sets.iter().enumerate().take(kept) {
+            self.designate(slot, *set);
         }
         self.level = saved.level;
     }
