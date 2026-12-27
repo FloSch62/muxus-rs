@@ -12,7 +12,7 @@ Crates:
 - `muxus-term-view` (L5, GPUI): `TerminalView`, which paints an emulator on the cell grid and
   drives it from any `muxus_core::stream::TransportChannels`.
 
-Tests: `hack/cargo-gate.sh test -p muxus-term -p muxus-term-view --lib --tests` (479 in muxus-term, 7 in its `tests/it`, 44 in the view; the view's pointer, IME and settings tests run in GPUI's headless windows). Example:
+Tests: `hack/cargo-gate.sh test -p muxus-term -p muxus-term-view --lib --tests` (481 in muxus-term, 7 in its `tests/it`, 44 in the view; the view's pointer, IME and settings tests run in GPUI's headless windows). Example:
 `MUXUS_TERM_FONTS=<dir with ttf> cargo run -p muxus-term-view --example shell`.
 
 ## Emulator decisions

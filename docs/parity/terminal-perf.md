@@ -17,6 +17,8 @@ longer in the tree.
 CARGO_TARGET_DIR=target-release cargo run --release -p muxus-term --example throughput -- --runs 3
 # What a filled emulator holds, and what a settled resize costs it (one stream per process):
 CARGO_TARGET_DIR=target-release cargo run --release -p muxus-term --example throughput -- log --resize
+# What the first rows of a scrollback cost (page faults, memory, the longest single write):
+CARGO_TARGET_DIR=target-release cargo run --release -p muxus-term --example throughput -- --fill --size 137x50
 # The app end to end (headless GNOME Shell, lavapipe):
 hack/perf.sh --binary target-release/release/muxus
 ```
@@ -38,12 +40,12 @@ bookkeeping, what a tab runs).
 |---|---|---|---|
 | `seq 1 2000000` within 2× of xterm.js | xterm.js `WriteBuffer`, `InputHandler.print` | done | 1.03–1.08 s in the app (xterm.js: 1.04 s), was 22.4 s |
 | 50 MB `cat` within 3 s | same | done | 1.06–1.65 s in the app, was 9.8 s |
-| Frames during a flood | xterm.js render debouncer | done | frame gaps while output flows: p95 22 ms (`seq`), 34 ms (`cat`); the longest output batch on the UI thread is under 1 ms (8 ms once) |
+| Frames during a flood | xterm.js render debouncer | done | frame gaps while output flows: p95 22 ms (`seq`), 34 ms (`cat`); the longest output batch on the UI thread is 0.3–0.8 ms, also while a scrollback first fills ("The first rows of a scrollback") |
 | Idle CPU after a flood | xterm.js | done | below what `hack/perf.sh` can resolve (under 0.3% of a core over 3 s), one tab and ten tabs |
-| Memory | xterm.js `CircularList` of `BufferLine`s | done | A cell is 8 bytes in the engine (xterm.js: 12). Rows are held at full width as they were written and packed once the terminal has rested (`Emulator::compact_scrollback`, called by the view). Measured with `throughput <stream> --resize` (an emulator filled at 200×50 with 10 000 lines of scrollback, release, the resident memory it added), as written and packed: plain log 17.7–17.9 and 2.6 MB, colored log 39.7–39.8 and 3.0–3.2 MB, `ls -la` 17.0–17.2 and 2.3–2.4 MB, `seq` 17.2–17.3 and 2.1–2.2 MB. See "Engine rio-vt" |
+| Memory | xterm.js `CircularList` of `BufferLine`s | done | A cell is 8 bytes in the engine (xterm.js: 12). Rows are held at full width as they were written and packed once the terminal has rested (`Emulator::compact_scrollback`, called by the view). Measured with `throughput <stream> --resize` (an emulator filled at 200×50 with 10 000 lines of scrollback, release, the memory it asked the system for), as written and packed: plain log 17.0 and 1.5 MB, colored log 38.5 and 1.5 MB, `ls -la` 16.3 and 1.3 MB, `seq` 16.3 and 1.0 MB. See "Engine rio-vt" |
 | Engine benchmark | none | done | `crates/muxus-term/examples/throughput` |
 | Benchmark of the app | none | done | `hack/perf.sh`, now with the process's CPU per step |
-| Same behaviour as xterm.js | all of the above | done | `hack/term-oracle.mjs` over the corpus of `tests/it/engine_states.rs`: 90 of 103 cases read as in xterm.js, 88 of the 92 without a picture (the engine before: 56 of 102). 479 + 7 tests in `muxus-term`, 44 in the view. See "Engine rio-vt" |
+| Same behaviour as xterm.js | all of the above | done | `hack/term-oracle.mjs` over the corpus of `tests/it/engine_states.rs`: 90 of 103 cases read as in xterm.js, 88 of the 92 without a picture (the engine before: 56 of 102). 481 + 7 tests in `muxus-term`, 44 in the view. See "Engine rio-vt" |
 
 ## Results
 
@@ -370,10 +372,10 @@ and `engine/images.rs` is the only code that names its types; what the engine la
 differently from xterm.js is built there, in the stream filter and in the emulator
 (`terminal.md`, "Emulator decisions" and "What still differs from xterm.js").
 
-Everything below was measured with both engines built from one tree (the new one behind a
-cargo feature, since removed with the old engine), release, through `Emulator` with the stream
-filter in front unless a column says "engine", on a 24-core machine that other builds kept
-busy (load 7 to 12), so times scatter and instruction counts do not.
+The three sections that follow were measured with both engines built from one tree (the new one
+behind a cargo feature, since removed with the old engine), release, through `Emulator` with
+the stream filter in front unless a column says "engine", on a 24-core machine that other
+builds kept busy (load 7 to 12), so times scatter and instruction counts do not.
 
 ### The six streams
 
@@ -468,34 +470,202 @@ corpus and the six streams, fed in pieces of several sizes, that no row outside 
 ones differs from what it was. During a synchronized update (`CSI ? 2026 h`) the view keeps
 showing the frame from before it, as xterm.js holds its renderer back, for a second at most.
 
+### The first rows of a scrollback
+
+A row of the engine is its columns times 8 bytes whatever is written on it, kept in pages of
+256 rows that the engine maps from the system one at a time. A row that scrolls into a
+scrollback that is not full yet is new memory, and the system hands every 4 KiB of it over at
+the first touch (a page fault): twice while a scrollback fills for the first time (the row is
+read, then written, both in the engine's `Performer::print_str`), once after the scrollback
+was packed, when its rows are written again. In a full scrollback the row that leaves at the
+top is the row that comes in at the bottom, and the system is asked for nothing.
+
+The first lines of `seq` are six bytes each, so a 16 KiB piece of them carried some 2 700 rows
+into one update of the UI thread: at 137 columns 3 MiB of rows and 1 640 page faults. The
+release app under Xvfb while `seq 1 2000000` floods a new tab (137×50, 10 000 lines of
+scrollback), with `perf record` on the UI thread (`-e page-faults:u -c 1` and `-e cycles:u`,
+both with call graphs) and, in a build made for the profile, a line for every batch with its
+bytes, its line feeds, the page faults of the thread and its time:
+
+| Batch | Bytes | Line feeds | Page faults | Time |
+|---|---|---|---|---|
+| the scrollback grows to 1 530 lines | 7 141 | 1 314 | 793 | 5.3 ms |
+| to 4 250 | 16 316 | 2 720 | 1 642 | 8.5 ms |
+| to 6 517 | 13 602 | 2 267 | 1 363 | 5.8 ms |
+| to 7 199 | 4 095 | 682 | 410 | 2.1 ms |
+| to 9 908 | 16 251 | 2 709 | 1 653 | 7.9 ms |
+| to 10 000, full | 16 311 | 2 338 | 56 | 0.47 ms |
+| every batch after | 16 KiB | 1 820–2 340 | 0 | 0.31–0.39 ms |
+
+In the 8.5 ms batch the thread's own code ran for about a millisecond (five samples of
+`cycles:u` at 5 kHz); the rest is the kernel answering the faults. 99.3 % of the faults
+sampled in that batch, and 94.8 % of those of the whole fill, are in
+`rio_vt::performer::handler::Performer::print_str`, under `Processor::advance` in
+`Emulator::write` (`TerminalView::feed`, `AppShell::on_output`). The engine maps a page of rows
+when the first of them is needed and touches a row when it is written; the memory is the
+engine's, nothing outside it can touch a row earlier, and touching it earlier would cost the
+same fault. So the rows cannot be had without their faults and a fill costs what it costs.
+What the app decides is how much of it one update of the UI thread takes.
+
+`Emulator::new_rows_per_write` names the line feeds a write should carry while a row that
+scrolls off takes new memory: as many as make 128 KiB of rows (119 at 137 columns, never fewer
+than 16). It names them while the scrollback is below its limit or still holds rows from
+before it was packed (`compact_scrollback` notes how far those reach), and none on the
+alternate screen, without a scrollback, or once the scrollback is full of rows written since.
+The output pump (`take_piece` in `muxus-app`'s `ui/terminal.rs`) ends a piece after that many
+line feeds, as it ends one after 16 KiB, and takes the rest with its next piece; the 12 ms
+after which it hands the thread back are as they were. A flood is in that state for its first
+10 000 lines; after them its pieces are the 16 KiB of before.
+
+The emulator alone, `throughput --fill --size 137x50` (10 000 lines of `seq` a step, release,
+three runs; a first-touched page costs 1.8 to 2.0 µs there and 2.3 to 5.6 µs in the app):
+
+| 10 000 lines into | Page faults | Memory added | Time for all of them | Longest write, 16 KiB pieces | Longest write, pieces ended as above |
+|---|---|---|---|---|---|
+| an empty scrollback | 5 440–5 465 | 10.7 MiB | 9.1–10.3 ms | 2.6–2.9 ms (4 writes) | 0.15–0.24 ms (85 writes) |
+| the full scrollback | 0 | none | 0.7–0.9 ms | 0.25–0.32 ms (5 writes) | 0.20–0.23 ms (5 writes) |
+| the scrollback after it was packed | 2 622 | 10.2 MiB | 6.0–7.3 ms | 1.6–1.7 ms | 0.11–0.13 ms (85 writes) |
+| the scrollback, full again | 0 | none | 0.6–1.4 ms | 0.14–0.35 ms | 0.14–0.28 ms |
+| the scrollback after a clear | 5 254 | 10.3 MiB | 7.9–8.8 ms | 1.9–2.2 ms | 0.17–0.30 ms (85 writes) |
+
+The faults and the time of a fill are the same either way: the pump divides them and adds
+nothing. At 80×24 the fill is 3 182 faults and 6.3 MiB (longest write 1.4 ms, 0.15 ms in 50
+writes); at 200×50, 7 899 faults and 15.5 MiB (3.8 ms, 0.15 ms in 125 writes). In the app the
+fill of a tab is now 85 pieces of 119 line feeds with 73 faults at most, 0.14 to 0.52 ms each
+(the build with the line for every batch, four runs), in place of five of up to 8.5 ms.
+
+The tests: `a_write_is_told_how_many_new_rows_it_may_bring` (`muxus-term`) and
+`a_piece_of_output_ends_after_the_line_feeds_the_terminal_names` (`muxus-app`). Not changed:
+the stored history of a restored tab is replayed as one write beside the pump, as it was with
+the engine before, so its rows take their faults in that one update, once for a tab.
+
 ### The app
 
-`hack/perf.sh --binary <release app>` on Xvfb with software rendering, the two binaries by
-turns, nine runs of the old engine and eight of the new one (a ninth lost its X display to
-another build's):
+`hack/perf.sh --binary <release app>` on Xvfb with software rendering (a tab of 137×50 with
+10 000 lines of scrollback), three binaries by turns, seven runs each, at a load of 4 to 6 on
+the 24 cores: the engine before (the app as it was built to compare the engines, before the
+rest of 0.18 was merged; no later tree has that engine), rio-vt on the tree with 0.18 merged
+and pieces of 16 KiB, and that tree with the pieces of the section before.
 
-| | 0.98.0 | rio-vt |
-|---|---|---|
-| `seq 1 2000000`, wall | 2.94–4.98 s, median 4.37 | 3.28–5.44 s, median 4.50 |
-| 50 MB `cat`, wall | 4.54–7.25 s, median 5.41 | 1.59–2.43 s, median 1.90 |
-| Frames during `seq` / `cat` (three runs) | 25.0–28.0 / 29.0–32.0 a second | 25.8–28.0 / 24.5–32.0 a second |
-| Longest output batch on the UI thread, `seq` | 0.7–1.3 ms | 3.8–9.2 ms |
-| Longest output batch on the UI thread, `cat` | 0.4–1.9 ms | 0.1–0.9 ms |
-| Opening nine tabs, longest UI block | 26.5–117.3 ms, median 45.2 | 20.7–62.3 ms, median 31.7 |
-| Peak RSS during `seq` (three runs) | 251.4–258.9 MiB | 266.6–267.7 MiB |
-| RSS, one tab after `seq` and `cat` | 297.1–304.1 MiB | 267.8–271.3 MiB |
-| RSS, ten tabs | 280.8–306.7 MiB | 237.1–261.7 MiB |
-| CPU while idle, one tab (one core) | 1.8–2.9 % | 1.8–3.2 % |
-| CPU, ten idle tabs | 1.8–3.6 %, mean 2.6 | 2.1–3.2 %, mean 2.8 |
+| | 0.98.0 | rio-vt, pieces of 16 KiB | rio-vt, now |
+|---|---|---|---|
+| `seq 1 2000000`, wall | 3.29–4.98 s, median 3.52 | 3.47–4.34 s, median 3.60 | 3.46–4.89 s, median 3.82 |
+| 50 MB `cat`, wall | 4.79–5.87 s, median 5.35 | 1.37–1.92 s, median 1.62 | 1.46–2.99 s, median 1.53 |
+| Frames during `seq` / `cat`, a second | 26.2–28.2 / 27.0–31.8 | 26.0–28.2 / 27.0–31.0 | 25.2–28.0 / 20.0–31.0 |
+| Longest output batch on the UI thread, `seq` | 0.6–1.7 ms | 3.5–5.0 ms | 0.3–0.8 ms |
+| Longest output batch on the UI thread, `cat` | 0.6–2.5 ms | 0.2–0.3 ms | 0.3–0.5 ms |
+| Opening nine tabs, longest UI block | 25.8–58.6 ms, median 35.4 | 26.6–66.5 ms, median 37.2 | 18.8–59.5 ms, median 31.1 |
+| Peak RSS during `seq` | 255.8–260.0 MiB | 269.9–272.1 MiB | 273.8–275.5 MiB |
+| … above the idle app | 4.0–4.6 MiB | 13.0–13.8 MiB | 12.9–13.5 MiB |
+| … and the `cat` above that | 44.5–45.9 MiB | 3.6–4.3 MiB | 3.5–3.7 MiB |
+| RSS, one tab after `seq` and `cat` | 301.1–305.9 MiB | 274.0–275.7 MiB | 277.4–279.3 MiB |
+| RSS, ten tabs | 303.9–308.1 MiB | 249.1–267.3 MiB | 269.1–271.2 MiB |
+| CPU while idle, one tab (one core) | 1.8–2.5 % | 1.8–2.1 % | 1.4–2.9 % |
+| CPU, ten idle tabs | 1.8–2.5 % | 2.1–2.9 % | 2.1–3.2 % |
 
 `seq` is bound by `seq` itself and the pty, as before, so it does not move; the `cat` takes a
-third of the time. Two rows go the other way. The longest batch during `seq`: while the
-scrollback of a tab fills for the first time the engine grows its storage, and one batch
-takes 4 to 9 ms there (under a frame; frames a second are the same); once it is full, batches
-are 0.3–0.6 ms against 0.8–1.3 ms. And the peak during `seq` is 8 to 16 MiB higher, the
-full-width rows of the table above, until the terminal rests and they are packed; from then on
-the process holds some 30 MiB less with one tab and some 40 MiB less with ten. The CPU of
-ten idle tabs does not differ beyond what the sampling resolves (0.36 % a step).
+third of the time. Ten more runs of the last binary alone: `seq` 3.25–4.19 s, `cat`
+1.38–2.02 s, the longest batch 0.3–0.5 ms during `seq` and 0.2–0.7 ms during `cat`.
+
+The longest batch during `seq` was the first rows of the scrollback: 3.5 to 5.0 ms in these
+runs and up to 12.8 ms in the busier series before them (28 runs, none under 3.5 ms). It is
+0.3 to 0.8 ms now, against 0.6 to 1.7 ms with the engine before.
+
+A batch is timed by the clock on the wall, so on a machine that runs other programs a batch
+now and then takes milliseconds in which the thread does not run: of 26 runs with the new
+pieces one has a batch of 5.0 ms in which the thread ran for 0.2 ms, and of 26 runs with the
+engine before five have one of 3.6 to 6.0 ms. `hack/perf.sh` therefore prints, beside the
+longest batch, the CPU time of the thread in it and how often the thread lost its core in it,
+taken away by the system or given up to wait (`longest batch 0.4 ms (0.3 ms on the CPU,
+preempted 1, waited 0)`). It also looks for that batch in every tick that touches a step: it
+used to leave out a tick that lay mostly before the step, and in two of seven runs that was
+the tick with the fill.
+
+The peak during `seq` is 13 MiB above the idle app where it was 4 MiB, and the 9 MiB between
+them are the rows: 10 050 rows of 137 columns at 8 bytes are 10.5 MiB whatever is written on
+them (the emulator alone adds 10.7 MiB for them, the first row of the table before), where the
+engine before kept the cells a line had written, a few hundred bytes for a line of `seq`. The
+same layout is why the `cat`, whose lines are a hundred characters long, adds 4 MiB with
+rio-vt and 45 MiB with the engine before. The memory is the engine's, and nothing of ours
+lowers it while output flows: rows get smaller only by being packed, under `seq` the 10 000
+rows are written anew some 50 times a second, packing them takes 6 to 10 ms, and the rows
+written next take their pages again (the third row of that table). The view packs them once the tab
+has rested for 2.5 s; from then on the process holds 25 to 30 MiB less with one tab and 35 to
+40 MiB less with ten.
+
+What the resident memory is made of (`/proc/<pid>/status`, in runs of their own): the memory
+the app asked the system for is 78.1 MiB idle and 82.2 MiB after `seq` with the engine
+before, and 78.4–79.1 MiB and 91.2–92.2 MiB with rio-vt, the same in its two binaries; 19.1 MiB
+are shared with the X server; the rest, 157 to 163 MiB, are pages of files, the program and
+its libraries. Those differ by 3 MiB from one build to the next and by as much between two
+runs of one build (159.5 and 161.9 MiB), which is what lies between the last two columns. The
+CPU of idle tabs does not differ beyond what the sampling resolves (0.36 % a step).
+
+### On the tree of 0.18
+
+The numbers of "The six streams", "Memory of a full scrollback, and a resize" and "What a
+frame costs the view" are of the engine's branch before the rest of 0.18 was merged into it.
+Measured again the same way on the tree with all of it (tmux, the data layer, files, the
+editor, settings, hosts, workloads, source control, the launcher, web pages, WSL), at a load
+of 4 to 7, first number as given above, second number now:
+
+Instructions of one feed are the same to the last digit printed, through the engine and
+through the emulator, for all six streams. Wall time, best of five, MB/s (the machine was
+less busy; the binary of the earlier measurement, run again in the same hour, reads
+238, 802, 175, 386, 414 and 297 MB/s through the emulator):
+
+| Stream | Engine | Emulator |
+|---|---|---|
+| `seq` | 198.7 → 244.0 | 228.9 → 257.0 |
+| `log` | 702.1 → 919.0 | 618.0 → 892.6 |
+| `ansi-log` | 247.2 → 247.1 | 160.8 → 170.1 |
+| `ls` | 258.4 → 492.0 | 192.8 → 381.5 |
+| `htop` | 416.4 → 752.6 | 229.1 → 386.7 |
+| `vim` | 345.6 → 618.8 | 195.6 → 278.9 |
+
+Memory of a full scrollback, as written and packed:
+
+| Stream | As given above | The same count on this tree | The memory asked for (time to pack) |
+|---|---|---|---|
+| `seq` | 17.2–17.3 / 2.1–2.2 MB | 17.4 / 2.3–2.4 MB | 16.3 / 1.0 MB (7.3–7.6 ms) |
+| `log` | 17.7–17.9 / 2.6 MB | 18.2 / 3.0–3.1 MB | 17.0 / 1.5 MB (7.9–8.4 ms) |
+| `ansi-log` | 39.7–39.8 / 3.0–3.2 MB | 40.0–40.1 / 3.3–3.5 MB | 38.5 / 1.5 MB (9.5–9.6 ms) |
+| `ls` | 17.0–17.2 / 2.3–2.4 MB | 17.4 / 2.7–2.9 MB | 16.3 / 1.3 MB (8.4–8.7 ms) |
+| `htop` | 1.1–1.4 MB | 1.5 MB | 0.2 MB |
+| `vim` | 2.5–2.7 MB | 2.8–2.9 MB | 1.6 MB |
+
+The count used above is all the resident memory the process gained while the emulator was
+filled, and about 1 MB of that is the example's own code, read from its file as it first
+runs. That part moves by a few hundred kB with every build (`seq`: 17.1–17.2 MB on the tree
+one merge earlier, 17.4 MB on this one, the code of the emulator being the same in both), so
+the example now counts the memory the process asked the system for (`RssAnon`), which is the
+emulator's and repeats to the last digit. The figures of the engine before were taken with
+the first count and are left as they were.
+
+| Stream | Resize to 150 columns / back, as written | From packed |
+|---|---|---|
+| `seq` | 0.7–0.9 / 0.6–1.1 → 0.5 / 0.5–0.6 ms | 8.2–9.9 / 0.5–0.8 → 5.0–5.7 / 0.3–0.6 ms |
+| `log` | 0.5–0.7 / 0.4–0.5 → 0.4 / 0.3 ms | 6.8–8.8 / 0.5–0.9 → 5.1–5.6 / 0.3–0.4 ms |
+| `ansi-log` | 4.1–5.3 / 2.2–2.7 → 4.4–4.7 / 1.4–1.7 ms | 12.6–16.0 / 2.2–2.9 → 10.2–11.7 / 0.8–1.6 ms |
+| `ls` | 0.5–1.0 / 0.7–1.0 → 0.5 / 0.5 ms | 8.1–9.5 / 0.5–0.8 → 6.3–7.1 / 0.4–0.5 ms |
+| `htop`, `vim` | 0.2 ms or less → the same | the same |
+
+| Stream, write size | Rows named | Reading them, µs | Reading the whole screen, µs |
+|---|---|---|---|
+| `seq`, 4096 | 50 | 63.0 → 56.8 | 60.6 → 56.0 |
+| `log`, 4096 | 50 | 146.0 → 140.4 | 142.6 → 141.2 |
+| `ansi-log`, 4096 | 50 | 147.2 → 135.2 | 146.1 → 136.0 |
+| `ls`, 4096 | 50 | 113.5 → 105.7 | 109.3 → 108.2 |
+| `htop`, 4096 | 21.6 | 85.0 → 79.6 | 53.6 → 52.5 |
+| `vim`, 4096 | 49.8 | 100.0 → 93.9 | 54.1 → 54.1 |
+| `htop`, 64 | 1.3 | 5.0 → 4.9 | 55.7 → 55.5 |
+| `vim`, 64 | 8.9 | 19.8 → 18.9 | 54.8 → 56.0 |
+
+The tests: 481 in `muxus-term` and 7 in its `tests/it` (479 and 7), 44 in the view (44),
+2 185 in the library of `muxus-app` and 176 in its other test binaries (1 339 and 67 before the
+rest of 0.18 was merged). The corpus reads as it did: 90 of the 103 cases as in xterm.js with
+the same 13 differing, 9 of the 28 answers, 332 of 403 with 300 random resizes, and the states
+the engine writes for it are byte for byte those of the engine's branch.
 
 ### Pictures
 
