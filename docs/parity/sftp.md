@@ -149,7 +149,7 @@ piece is built and tested here and still has to be mounted by the window (see
 | Fonts: the letters and the line at five sizes | components/FilePreview.tsx (`FontViewer`) | done | TTF and OTF in the file's own family, weight and slant. A WOFF or WOFF2 file is unpacked into the font it wraps (`wuff` 0.2.10, pure Rust) and shown the same way; one that does not unpack gets the page below, as a font Chromium cannot load does upstream |
 | PDF | components/FilePreview.tsx (`PdfViewer`: a frame with Chromium's own reader) | done | The reader is rebuilt as Electron 45.8.2 shows it. `pdf.rs`: the document through `hayro` 0.10.0 (pure Rust), Chromium's page layout (single and two-up, insets, the 4px between pages), fitting, the zoom steps, the device pixels a page and its shadow land on, the words of *Document properties*; tested. `pdf_view/`: the toolbar (sidebar, title, page number, zoom, fit, rotate, download, the menu), the thumbnails, the pages in a room that scrolls, the keys and Ctrl+wheel, *Two page view*, *Show annotations*, *Document properties*, the password dialog and the dialog for a file that is no PDF (`tests/it/ui_pdf_reader.rs`, `ui_previews.rs`). Sizes, colors, the icons and the Roboto font are the reader's own. What differs is under [The PDF reader](#the-pdf-reader) |
 | Sound | components/FilePreview.tsx (`AudioViewer`) | done | The file's icon, its name and Chromium's media controls as Electron 45.8.2 draws them, light and dark: play and pause, the time, the timeline, mute with the volume that opens beside it, the menu with *Download* and *Playback speed* and its list, the keys and the focus rings (`sound/controls.rs`, `sound_view/`; `tests/it/ui_audio_player.rs`). It plays: `symphonia` 0.6.1 reads MP3, WAV, FLAC, Ogg Vorbis, AAC-LC in M4A and ADTS, and WebM, `symphonia-opus` 0.1.3 Opus (`sound/decode.rs`); the speed keeps the pitch (`sound/stretch.rs`); the sound goes to the PulseAudio or PipeWire server on Linux (`pulseaudio` 0.3.2, `sound/pulse.rs`) and to the system's device on Windows and macOS (`cpal` 0.18.2, `sound/device.rs`); with no server or device it plays silently against a clock, as Chromium does. What differs is under [The sound player](#the-sound-player) |
-| Video | components/FilePreview.tsx (`VideoViewer`) | partial | no player in this app yet: the page below with the same actions, saying *Video is left to your own programs.* |
+| Video | components/FilePreview.tsx (`VideoViewer`) | done | The picture at its own size, or as large as fits, in the middle of a black room under Chromium's video controls as Electron 45.8.2 draws them (`video.rs`, `video_view.rs`, the film's look of `sound_view`): the row of buttons over the timeline on the shade at the picture's foot, in the engine's two sizes (the large one from a width of 1441), gone two and a half seconds after the pointer last moved while the film plays and back with it; the menu with *Download*, *Playback speed* and *Picture in picture*; the whole screen by its button, a double click and Esc; a small window of the film's own (`video_pip.rs`). MP4, M4V and MOV with H.264 or AV1 and WebM with VP8, VP9 or AV1 are decoded in Rust; a film in HEVC plays its sound alone, as it does in the client. The header says the size of the pictures. See "The video player" |
 | The page for a binary, non-UTF-8 or too large file: *Open with default program*, *Open with…*, *Show in file manager*, *Download*, *Open as text* | components/FilePreview.tsx (`FileFallback`), RemoteEditorWorkspace.tsx | done | `preview_page.rs` with the header of 0.18 (reload, open, download, save, close) and the bar while a file loads. window: a view for the editor's tab strip, not registered there yet |
 | This computer's files open in your programs where they are | client/src/local-open.ts (`openLocalFile`) | done | no copy is made |
 | The temporary editor tab of a single click | state/tabs.ts (`previewPath`) | other package | the browser sends `SftpPanelEvent::PreviewFile`; the tab is the editor package's |
@@ -272,6 +272,48 @@ the pointer over a button, the volume open, the menu, the list of speeds, light 
   `unsafe-libopus` (hundreds of unsafe lines or a mechanical translation of the C library),
   `opus`, `audiopus`, `symphonia-adapter-libopus` (the C library).
 
+### The video player
+
+Compared with captures of the client at device scale 2 (a film of 640 by 360: at rest, the
+pointer over play, over the volume, over the timeline, the menu, the list of speeds, the
+picture after a jump, a film in HEVC): 0.03% to 0.24% of the pixels differ by more than
+24/255. The measures were read from the running client over the DevTools protocol (the boxes
+and computed styles of the engine's shadow tree), the times by watching the panel's opacity,
+the small window from captures of the screen.
+
+- **Decoders**: `re_mp4` 0.6.0 and `matroska-demuxer` 0.8.3 read the containers,
+  `rust_h264` 0.6.1, `vp8-decoder` 0.1.3, `rusty_vp9` 0.4.0 and `rusty_av1d` 1.3.0 (without
+  its assembly) decode, `yuv` 0.8.23 turns the planes into pixels; all of them Rust with no
+  build step. Pictures of standard definition are shown in the colours the engine gives
+  them (the BT.601 matrix, SMPTE 170M primaries brought to sRGB), those from 720 lines in
+  BT.709. Ruled out: `openh264` (C++), `rusty_h264-decoder` (no licence text for its own
+  code), `kodecs-h264`, `h264r-decoder`, `z264` (no interlaced pictures), `rav1d` (assembly
+  by default, a C interface only), `rav1d-safe` and `zenav1-aom-decode` (AGPL), `av1oxide`
+  (needs a newer compiler), `vp9dec` (few users, much unsafe code), `sk-vpx-sys` and
+  `vp9-sys` (libvpx in C), and the `oxideav`, `filmcraft`, `nanocodec`, `fabric` and
+  `zvidlib` families (scaffolds, no licence text, or a build script).
+- **The pictures of a film in HEVC are not shown, as in the client**: Electron 45.8.2 plays
+  the sound of such a film in a player of 300 by 150 with the controls of a sound, and so
+  does this app. Symphonia turns an MP4 down whose picture setup is longer than a kilobyte
+  (as x265 writes it); the sound is read from a copy without that setup.
+- **A film the decoder turns down plays its sound alone** where Chromium shows its pictures:
+  H.264 in 4:4:4, lossless or with flexible macroblock order.
+- **Everything is decoded on the processor**, the pictures a few ahead of the sound's clock;
+  a film too large for the machine drops pictures and keeps its time. How fast each decoder
+  is on large films was not measured.
+- **The whole screen is the window's**: the window takes the screen and the film fills the
+  window, since GPUI has no element that does; the engine's "Press Esc to exit full screen"
+  is not shown.
+- **The small window** ("Picture in picture") has the engine's size and place (a fifth of
+  the screen, brought to the film's shape, 2% from the corner), its shade and its controls
+  as measured. It names the app where Chromium names the page's address beside its icon;
+  the sign for "back" is Material's picture-in-picture sign and the text is in the system's
+  sans, where Chromium draws its own sign and the desktop's font. On X11 it lies above every
+  window and the window manager neither moves nor resizes it (GPUI's `WindowKind::PopUp` is
+  the only kind that stays on top); on Wayland the compositor places it and nothing keeps
+  it on top, as no protocol lets an app ask for that.
+- **The menu appears at once**, as the sound player's does.
+
 ## Needs from other crates
 
 - `muxus-session`: `Backend::sftp_upload` cannot be cancelled (it spawns the
@@ -294,6 +336,10 @@ The PDF reader's icons are Chromium's (`assets/icons/PdfReader*.svg`, BSD-3-Clau
 client's Electron), its font is Roboto (`assets/fonts/Roboto-400.woff2`, `Roboto-500.woff2`,
 Apache-2.0, `assets/fonts/Roboto-LICENSE.txt`). `hayro` and `wuff` are MIT OR Apache-2.0; their
 texts are in `packaging/licenses`.
+
+The sound and video players draw Material's icons where Chromium has the same signs;
+`assets/icons/PictureInPictureExit.svg` is drawn for this app after the sign of the engine's
+menu. The decoders' licence texts are in `packaging/licenses` (`third_party_licenses.py`).
 
 ## Integration pass
 
