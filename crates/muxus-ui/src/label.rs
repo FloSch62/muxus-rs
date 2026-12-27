@@ -598,6 +598,12 @@ impl Paragraph {
         self
     }
 
+    /// Another family than the interface's.
+    pub fn family(mut self, family: impl Into<SharedString>) -> Self {
+        self.family = family.into();
+        self
+    }
+
     /// `text-align: center`.
     pub fn center(mut self) -> Self {
         self.center = true;
