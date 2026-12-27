@@ -10,6 +10,7 @@ use muxus_app::features::sftp::editor::registry::{
     ClosingContext, HostQuestions, confirm_discard_all_remote_editors,
     confirm_discard_remote_editors, has_unsaved_files, unsaved_files,
 };
+use muxus_app::features::workspaces::view::UnsavedFilesQuestion;
 use muxus_app::state::session_actions::{
     CLOSE_PANE_TITLE, DontAskAgain, Question, close_tabs_title, ending_live_sessions,
     force_reconnect_all_question, force_reconnect_question, pane_close_targets,
@@ -159,7 +160,7 @@ impl AppShell {
         &self,
         window: &Window,
         cx: &Context<Self>,
-    ) -> Rc<dyn Fn(&mut App) -> Task<bool>> {
+    ) -> UnsavedFilesQuestion {
         let shell = cx.weak_entity();
         let handle = window.window_handle();
         Rc::new(move |cx: &mut App| {
