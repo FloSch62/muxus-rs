@@ -46,7 +46,7 @@ use muxus_app::model::SessionProfile;
 use muxus_app::session::link::LinkInput;
 use muxus_app::state::pane_actions::member_name;
 use muxus_app::state::session_actions::{
-    connect_managed_host_as, connect_target_as, open_like, open_local_terminal,
+    OpenOptions, connect_managed_host_as, connect_target_as, open_like, open_local_terminal,
 };
 use muxus_app::state::tab_state::Edge;
 use muxus_app::state::tab_titles::tab_title;
@@ -818,6 +818,7 @@ impl AppShell {
         &mut self,
         host: &ManagedHost,
         replace: Option<&str>,
+        options: OpenOptions,
         plain: bool,
         cx: &mut Context<Self>,
     ) -> String {
@@ -827,6 +828,7 @@ impl AppShell {
             &mut self.launch_guard,
             host,
             replace,
+            options,
             Instant::now(),
             &|profile, saved| new.profile(profile, saved),
         )

@@ -13,10 +13,12 @@ TypeScript disagree, the TypeScript wins.
   code editors' `tree-sitter` follows gpui-component's, 0.27). GPUI opens a window on a later
   turn of the event loop: `open_window` hands back a task, and dropping the task cancels the
   window, so a caller awaits it or detaches it
-  (`muxus_ui::widgets::window_frame::open_or_quit`). No webview in the app's windows. Saved web
-  pages, and lab topologies in the containerlab viewer, open in windows of their own:
-  `muxus --web-window` processes running wry (WebKitGTK 4.1 on Linux) behind the `webview`
-  feature (`muxus-webview`).
+  (`muxus_ui::widgets::window_frame::open_or_quit`). GPUI has no webview of its own. Saved web
+  pages, and lab topologies in the containerlab viewer, are drawn by `muxus --web-window`
+  processes running wry (WebKitGTK 4.1 on Linux) behind the `webview` feature
+  (`muxus-webview`): a topology in a window of its own, and a page inside its tab on X11 (a
+  child window of the app's window, placed after every frame) or in a window of its own that
+  follows the tab elsewhere (see `docs/parity/web-hosts.md`).
 - **Async backend:** tokio, owned by `muxus-session`. The UI never blocks on I/O. It talks to the
   backend through executor-agnostic channels (`async-channel`), so GPUI's executor and tokio never need
   to share a runtime.
@@ -41,7 +43,7 @@ A crate may depend only on crates in lower layers. `cargo xtask layering` enforc
 | L2 | `muxus-ssh`, `muxus-local`, `muxus-telnet`, `muxus-serial`, `muxus-rex`, `muxus-tmux`, `muxus-rdp`, `muxus-vnc`, `muxus-mgmt`, `muxus-import`, `muxus-passwords`, `muxus-term`, `muxus-os` | `server/src/{ssh,forwards,x11,local,telnet,serial,rex,tmux,remote-desktop,management,password-managers}`, client import modules, `client/src/terminal`; `muxus-os`: the Windows/macOS calls Node and Electron made (`os.cpus()`, `app.setJumpList`) |
 | L3 | `muxus-session` | `server/src/{ws,routes,session-logging,login-sequence,diagnostics,stats}` |
 | L4 | `muxus-ui` | `client/src/theme.ts`, the shared MUI look |
-| L5 | `muxus-term-view`, `muxus-webview` | `client/src/components/TerminalViewImpl.tsx` and its addons; `electron/src/web-windows.ts` |
+| L5 | `muxus-term-view`, `muxus-webview` | `client/src/components/TerminalViewImpl.tsx` and its addons; `electron/src/web-pages.ts`, `electron/src/web-browser.ts` |
 | L6 | `muxus-app` | `client/src` components and state, `electron/src` |
 
 L2 crates depend on `muxus-core` only. Terminal transports speak the byte-stream contract in
@@ -102,7 +104,7 @@ active tab is not bolded.
 
 ```bash
 cargo run                       # the app (default member: muxus-app)
-cargo run -p muxus-app --features webview  # with web page windows (needs libwebkit2gtk-4.1-dev)
+cargo run -p muxus-app --features webview  # with web pages in tabs (needs libwebkit2gtk-4.1-dev)
 cargo test -p muxus-ssh --lib --tests          # one crate: its unit tests and tests/it
 cargo test -p muxus-store --test it vault::    # one module of a crate's integration tests
 cargo run -p muxus-app --example scenes -- settings   # a feature on demo data (screenshots)

@@ -187,7 +187,12 @@ impl AppShell {
             .bottom(px(24.))
             .flex()
             .justify_center()
-            .child(alert);
+            .child(
+                div()
+                    .relative()
+                    .child(alert)
+                    .child(muxus_ui::widgets::occlusion::occluder()),
+            );
         // Above dialogs and menus, as MUI stacks its snackbar.
         Some(
             deferred(snackbar)

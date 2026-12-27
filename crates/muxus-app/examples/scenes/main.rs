@@ -35,6 +35,7 @@ mod source_control;
 mod support;
 mod tmux;
 mod vault;
+mod web_page;
 mod workloads;
 mod workspaces;
 
@@ -62,6 +63,7 @@ const FEATURES: &[(&str, fn())] = &[
     ("source_control", source_control::main),
     ("tmux", tmux::main),
     ("vault", vault::main),
+    ("web_page", web_page::main),
     ("workloads", workloads::main),
     ("workspaces", workspaces::main),
 ];

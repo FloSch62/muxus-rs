@@ -495,6 +495,11 @@ impl AppShell {
 
     /// Give a tab's terminal the keyboard.
     pub fn focus_terminal(&mut self, tab_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        // A tab that shows a web page has no terminal: its page takes the keyboard.
+        if self.focus_web_page(tab_id, window, cx) {
+            self.focused_tab = Some(tab_id.to_string());
+            return;
+        }
         if let Some(view) = self.terminal_of(tab_id) {
             let handle = view.read(cx).focus_handle().clone();
             window.focus(&handle, cx);

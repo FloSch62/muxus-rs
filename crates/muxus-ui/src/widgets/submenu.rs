@@ -346,6 +346,7 @@ impl RenderOnce for Submenu {
                         div()
                             .id(child_id("submenu-flyout"))
                             .occlude()
+                            .child(crate::widgets::occlusion::occluder())
                             .on_hover(move |hovered, window, cx| {
                                 hover.update(cx, |state, cx| {
                                     if *hovered {
