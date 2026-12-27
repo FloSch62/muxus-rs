@@ -489,7 +489,12 @@ impl AppShell {
             overflow: scroll_state.overflow,
             tab_count: listed.len(),
             multi_exec: self.multi_exec.read(cx).state().selected_ids.clone(),
-            hovered_layout: self.strip.hovered_layout(&labels),
+            // A tab in the air keeps the pointer for its split as well (`TabMotion::holds`).
+            hovered_layout: self.strip.hovered_layout(&labels).or_else(|| {
+                let motion = &self.tab_motion;
+                let held = motion.dragging.as_deref().filter(|id| motion.holds(id))?;
+                Some(labels.get(held)?.tile.as_ref()?.index)
+            }),
             labels,
         };
 
