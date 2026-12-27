@@ -14,6 +14,128 @@ pub const PICTURE_SQUARES_DARK: (&str, &str) = ("#2b2f36", "#23262c");
 /// How wide one square is.
 pub const PICTURE_SQUARE: f32 = 8.;
 
+/// Chromium's controls of a media element, as Electron draws them for a sound file: of each
+/// pair the first is for the light app theme and the second for the dark one (the engine's
+/// `light-dark()`).
+pub mod media_controls {
+    /// The panel, and what is drawn on it: icons, the time, the sliders.
+    pub const PANEL: [(&str, f32); 2] = [("#f1f3f4", 1.), ("#3b3b3b", 0.9)];
+    pub const INK: [&str; 2] = ["#000000", "#ffffff"];
+    /// The time, the played part of the timeline and a slider's thumb; what is loaded of
+    /// the sound and the volume set; the rest of a slider; a button that does nothing now.
+    pub const STRONG: f32 = 0.87;
+    pub const LOADED: f32 = 0.54;
+    pub const TRACK: f32 = 0.2;
+    pub const DISABLED: f32 = 0.3;
+    /// Behind a button under the pointer or with the keyboard, and behind the open volume.
+    pub const POINTED: (&str, f32) = ("#202124", 0.06);
+    /// The glow around a slider's thumb.
+    pub const THUMB_GLOW: [&str; 2] = ["#ffffff", "#000000"];
+    /// The ring of what has the keyboard, and the line outside it.
+    pub const RING: [&str; 2] = ["#e59700", "#eeeeee"];
+    pub const RING_EDGE: [&str; 2] = ["#ffffff", "#101010"];
+    /// The menu behind the three dots and the list of speeds, the row that has the focus,
+    /// and the mark of the speed set.
+    pub const MENU: [&str; 2] = ["#ffffff", "#3b3b3b"];
+    pub const MENU_FOCUSED: [&str; 2] = ["#e0e0e0", "#545454"];
+    pub const MENU_SHADOW: (&str, f32) = ("#000000", 0.4);
+    pub const CHECK: &str = "#4285f4";
+    pub const SCROLL_THUMB: [&str; 2] = ["#d1d1d1", "#5e5e5e"];
+    /// A film's controls are white; the circle behind a button the pointer is on.
+    pub const FILM_POINTED: (&str, f32) = ("#202124", 0.71);
+    pub const FILM_TRACK: f32 = 0.3;
+    /// The room around a film, and the shade at the foot of its picture: how far down the
+    /// shade (of 1) it is how dark.
+    pub const FILM_ROOM: &str = "#000000";
+    /// What a film that plays in its small window says where it was, and that window: the
+    /// shade under its controls and what more of it lies at the window's head and foot,
+    /// the disc of a film that waits with its sign and that of one that plays, what is
+    /// played of the timeline with its thumb, and the rest of it and all of it while the
+    /// film waits, the time.
+    pub const PIP_MESSAGE: (&str, f32) = ("#ffffff", 0.8);
+    pub const PIP_INK: &str = "#ffffff";
+    pub const PIP_SCRIM: f32 = 0.758;
+    pub const PIP_EDGE: f32 = 0.5;
+    pub const PIP_DISC: &str = "#004a77";
+    pub const PIP_DISC_SIGN: &str = "#c2e7ff";
+    pub const PIP_DISC_PLAYING: f32 = 0.2;
+    pub const PIP_PLAYED: &str = "#a8c7fa";
+    pub const PIP_TRACK: f32 = 0.32;
+    pub const PIP_TIME: f32 = 0.8;
+    pub const FILM_SHADE: [(f32, f32); 16] = [
+        (0., 0.),
+        (0.081, 0.01),
+        (0.155, 0.047),
+        (0.225, 0.106),
+        (0.29, 0.176),
+        (0.353, 0.26),
+        (0.412, 0.353),
+        (0.471, 0.45),
+        (0.529, 0.55),
+        (0.588, 0.647),
+        (0.647, 0.74),
+        (0.71, 0.824),
+        (0.775, 0.894),
+        (0.845, 0.953),
+        (0.919, 0.99),
+        (1., 1.),
+    ];
+}
+
+/// Chromium's PDF reader, which the client leaves a PDF to (`PdfViewer` of
+/// `FilePreview.tsx`): its own colors, the same in a light window and in a dark one.
+pub mod pdf_reader {
+    /// The toolbar, its text and its icons.
+    pub const TOOLBAR: &str = "#3c3c3c";
+    pub const TEXT: &str = "#ffffff";
+    pub const ICON: &str = "#f1f1f1";
+    /// An icon that does nothing now.
+    pub const DISABLED: f32 = 0.38;
+    /// Behind a button under the pointer, and behind the one whose menu is open.
+    pub const HOVER: (&str, f32) = ("#ffffff", 0.08);
+    pub const PRESSED: (&str, f32) = ("#ffffff", 0.24);
+    /// The page number and the zoom, and what is selected in a field.
+    pub const FIELD: (&str, f32) = ("#000000", 0.5);
+    pub const SELECTED: &str = "#2a5ec8";
+    pub const SELECTED_TEXT: &str = "#ffffff";
+    pub const SEPARATOR: (&str, f32) = ("#ffffff", 0.3);
+    /// Behind the pages and the thumbnails, and the line between them.
+    pub const ROOM: &str = "#28292a";
+    /// What is behind the pages (the plugin's own background).
+    pub const PAGES: &str = "#282828";
+    pub const BORDER: &str = "#5e5e5e";
+    pub const PAPER: &str = "#ffffff";
+    /// Around the thumbnail of the page in view.
+    pub const CURRENT: &str = "#8ab4f8";
+    /// The menu behind the three dots.
+    pub const MENU: &str = "#202124";
+    pub const MENU_TEXT: &str = "#e8eaed";
+    pub const MENU_POINTED: &str = "#5f6368";
+    pub const MENU_LINE: (&str, f32) = ("#ffffff", 0.1);
+    pub const MENU_SHADOWS: [(&str, f32); 2] = [("#000000", 0.3), ("#000000", 0.15)];
+    /// A dialog of the reader (what the document says of itself, its password, that it
+    /// could not be read), light whatever the window: its paper over the darkened reader,
+    /// its title, its text, the lines of its table and its two shadows.
+    pub const BACKDROP: (&str, f32) = ("#000000", 0.6);
+    pub const DIALOG: &str = "#ffffff";
+    pub const DIALOG_TITLE: &str = "#1f1f1f";
+    pub const DIALOG_TEXT: &str = "#444746";
+    pub const DIALOG_LINE: &str = "#dadce0";
+    pub const DIALOG_SHADOWS: [(&str, f32); 2] = [("#000000", 0.12), ("#000000", 0.24)];
+    /// The dialog's button, and the same under the pointer (a veil of `#fdfcfb` at 8%).
+    pub const ACTION: &str = "#0b57d0";
+    pub const ACTION_TEXT: &str = "#ffffff";
+    pub const ACTION_POINTED: &str = "#1e64d3";
+    /// Where the password is typed, the same under the pointer, and a password that was
+    /// turned down.
+    pub const ENTRY: &str = "#e1e3e1";
+    pub const ENTRY_POINTED: &str = "#d1d3d1";
+    pub const WRONG: &str = "#b3261e";
+    /// Chromium's own scrollbars.
+    pub const SCROLL_TRACK: &str = "#fcfcfc";
+    pub const SCROLL_THUMB: &str = "#8b8b8b";
+}
+
 impl FileIconKind {
     /// Badge color, glyph or label (`FILE_VISUALS`).
     pub fn visual(self) -> FileVisual {
