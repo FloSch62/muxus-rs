@@ -9,7 +9,7 @@
 //! asks to exec. A system OpenSSH session is read over the login its terminal shares, once the
 //! host has shown it runs commands.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use muxus_core::api::{ForwardRequest, ForwardStatus, ForwardType};
 use muxus_core::environments::{
@@ -21,6 +21,7 @@ use muxus_core::environments::{
     PROXMOX_MAX_VMID, PROXMOX_MIN_VMID, ProxmoxGuestType, is_kube_context, is_kube_name,
     is_libvirt_domain,
 };
+use muxus_core::rex::RexReadingResponse;
 use muxus_core::validate::Validate;
 use muxus_rex::RexHost;
 use muxus_ssh::connection::ConnectionLeaseOwner;
@@ -168,9 +169,42 @@ fn tmux_sessions_found(
 /// What a WSL distribution runs, and word to its keeper of the sessions found in it.
 async fn discover_in_wsl(shared: &Shared, reached: WslReached) -> ApiResult<EnvironmentsResponse> {
     let run = shared.wsl.probe_runner(&reached.target);
-    let found = discover_environments_with(&run, None)
+    // Rex is read with the rest, as on any host: over a relay to its socket.
+    let rex = crate::rex::wsl_rex_host(&shared.wsl, &reached.target);
+    let hosts = shared.rex.hosts.clone();
+    let rex_read: Arc<Mutex<Option<RexReadingResponse>>> = Arc::default();
+    let read_rex: RexReader = {
+        let rex_read = rex_read.clone();
+        Box::new(move |status| {
+            Box::pin(async move {
+                let status = crate::rex::command_result(status);
+                let reading = hosts
+                    .read(&rex, Some(&status))
+                    .await
+                    .map_err(|error| error.message)?;
+                *rex_read.lock().unwrap_or_else(|held| held.into_inner()) = Some(reading.clone());
+                Ok(reading)
+            })
+        })
+    };
+    let found = discover_environments_with(&run, Some(read_rex))
         .await
         .map_err(ApiError::internal)?;
+    let rex_read = rex_read
+        .lock()
+        .unwrap_or_else(|held| held.into_inner())
+        .take();
+    shared
+        .wsl
+        .note_kept(
+            &reached,
+            WslKept::Rex,
+            // A distribution without Rex keeps no session of it.
+            rex_read
+                .as_ref()
+                .map_or(Some(0), crate::rex::rex_sessions_found),
+        )
+        .await;
     shared
         .wsl
         .note_kept(

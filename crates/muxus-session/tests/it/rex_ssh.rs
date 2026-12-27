@@ -151,7 +151,7 @@ async fn reads_a_hosts_sessions_and_says_why_when_the_ssh_server_forbids_the_way
     let read = async |sandbox: &Sandbox, conn_id: &str| -> Value {
         let reading = sandbox
             .backend
-            .rex_sessions(EnvironmentSource::ssh(conn_id))
+            .rex_sessions(EnvironmentSource::ssh(conn_id), false)
             .await
             .expect("a reading");
         serde_json::to_value(reading).unwrap()
@@ -230,7 +230,7 @@ async fn lists_a_connected_hosts_rex_among_what_the_host_runs() {
     let execs = open_sshd.log.lock().unwrap().execs.len();
     let alone = open
         .backend
-        .rex_sessions(EnvironmentSource::ssh(&open_id))
+        .rex_sessions(EnvironmentSource::ssh(&open_id), false)
         .await
         .expect("a reading");
     assert_eq!(alone.environment.map(|rex| rex.sessions.len()), Some(1));

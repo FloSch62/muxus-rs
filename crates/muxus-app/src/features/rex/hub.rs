@@ -281,7 +281,7 @@ impl RexApi for Backend {
         let backend = self.clone();
         Box::pin(async move {
             let (rex, tmux) = zip(
-                backend.rex_sessions(source.clone()),
+                backend.rex_sessions(source.clone(), fresh),
                 backend.tmux_sessions(source, fresh),
             )
             .await;

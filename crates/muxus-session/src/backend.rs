@@ -584,6 +584,15 @@ impl Parts {
             .map_or_else(muxus_core::platform::Platform::current, |environment| {
                 environment.platform
             });
+        let rex = Arc::new(crate::rex::RexService::new(&self.config.app_version));
+        let wsl = Arc::new(crate::wsl::WslHosts::new(self.wsl));
+        {
+            // The connection a distribution's Rex sessions are read over would keep it
+            // running by itself: it goes when the distribution stopped, or when nothing of
+            // Muxus keeps it running.
+            let rex = rex.clone();
+            wsl.on_let_go(move |key| rex.hosts.forget(key));
+        }
         Shared {
             sr_language: crate::sr_language::SrLanguageService::new(
                 self.sr_language,
@@ -606,7 +615,7 @@ impl Parts {
                     },
                 ),
             ),
-            rex: Arc::new(crate::rex::RexService::new(&self.config.app_version)),
+            rex,
             script_runs: crate::scripts::runs::ScriptRuns::new(self.connections.clone()),
             config: self.config,
             local_env: self.local_env,
@@ -626,7 +635,7 @@ impl Parts {
             host_stats,
             environments: Default::default(),
             tmux: crate::tmux::TmuxSessions::new(),
-            wsl: Arc::new(crate::wsl::WslHosts::new(self.wsl)),
+            wsl,
             platform,
             source_control: Arc::default(),
             diagnostic_probes: self.diagnostic_probes,

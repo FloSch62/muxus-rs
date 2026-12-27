@@ -94,7 +94,7 @@ impl Computer {
         let reading = self
             .sandbox
             .backend
-            .rex_sessions(EnvironmentSource::Local)
+            .rex_sessions(EnvironmentSource::Local, false)
             .await
             .expect("a reading");
         serde_json::to_value(reading).unwrap()

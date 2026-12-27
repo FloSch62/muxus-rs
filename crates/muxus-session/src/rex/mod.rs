@@ -6,13 +6,14 @@
 //! Workloads panel. The server itself is a Unix socket: opened directly on this computer, and
 //! through a `direct-streamlocal` channel of Muxus's own SSH connection on a remote host. A
 //! host set to system OpenSSH runs the command but has no such channel, so its sessions are
-//! not reached.
+//! not reached. In a WSL distribution the command runs through `wsl.exe`, and so does a relay
+//! to the socket, with whatever tool the distribution has for one.
 
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
-use muxus_core::protocol::LocalProfile;
 use muxus_core::rex::{KeptActionResponse, RexAction, RexReadingResponse};
+use muxus_local::wsl::hosts::{WslTarget, wsl_host_key};
 use muxus_rex::{
     RexClientInfo, RexCommand, RexCommandResult, RexDial, RexError, RexHost, RexHosts, RexRunner,
     RexStream, local_rex_dial,
@@ -27,6 +28,7 @@ use crate::environments::probe::{
     script_probe_runner,
 };
 use crate::error::{ApiError, ApiResult};
+use crate::wsl::{WslHosts, WslKept};
 
 /// The key of this computer's own server among the hosts.
 pub(crate) const LOCAL_HOST_KEY: &str = "local";
@@ -179,13 +181,46 @@ pub(crate) fn local_rex_host(shared: &Shared) -> RexHost {
     }
 }
 
-/// Where sessions inside a WSL distribution come in (`wslTargetOf` and `wslRexHost` in
-/// `server/src/local/wsl-hosts.ts`). On Windows a local profile that launches `wsl.exe`
-/// names a distribution, whose Rex server is a host of its own, reached through `wsl.exe`
-/// running a relay to the socket. Nothing reaches into a distribution yet, so no profile
-/// names one and every local profile is this computer's own server.
-pub(crate) fn wsl_rex_host(_profile: &LocalProfile) -> Option<RexHost> {
-    None
+/// Streams to a Rex socket in a distribution (`wslRexDial`): each is a relay `wsl.exe` runs
+/// there, which ends with the stream.
+fn wsl_rex_dial(wsl: Arc<WslHosts>, target: WslTarget, socket: &str) -> RexDial {
+    let socket = socket.to_string();
+    Arc::new(move || {
+        let (wsl, target, socket) = (wsl.clone(), target.clone(), socket.clone());
+        Box::pin(async move {
+            match wsl.socket_stream(&target, &socket) {
+                Ok(stream) => Ok(Box::new(stream) as RexStream),
+                Err(error) => Err(RexError::connection(format!(
+                    "Could not reach the Rex socket {socket} in {}: {error}",
+                    target.distribution
+                ))),
+            }
+        })
+    })
+}
+
+/// How Muxus reaches a distribution's Rex server (`wslRexHost` in
+/// `server/src/local/wsl-hosts.ts`): a host of its own, whose `rex` is asked through
+/// `wsl.exe` and whose socket a relay in the distribution reaches.
+pub(crate) fn wsl_rex_host(wsl: &Arc<WslHosts>, target: &WslTarget) -> RexHost {
+    let (dialed, entered) = (wsl.clone(), target.clone());
+    RexHost {
+        key: wsl_host_key(target),
+        run: rex_runner(wsl.probe_runner(target)),
+        dial: Some(Arc::new(move |socket: &str| {
+            wsl_rex_dial(dialed.clone(), entered.clone(), socket)
+        })),
+    }
+}
+
+/// What a reading found of Rex in a WSL distribution, for the distribution's keeper: how
+/// many sessions, or `None` for a server that is there and could not be read.
+pub(crate) fn rex_sessions_found(reading: &RexReadingResponse) -> Option<usize> {
+    let sessions = reading
+        .environment
+        .as_ref()
+        .map_or(0, |rex| rex.sessions.len());
+    (sessions > 0 || reading.problem.is_none()).then_some(sessions)
 }
 
 /// The server on the far end of one of Muxus's own SSH connections.
@@ -265,12 +300,42 @@ fn reach(shared: &Arc<Shared>, source: &EnvironmentSource) -> ApiResult<Reached>
 }
 
 impl Backend {
-    /// The Rex half of `GET /api/environments/{local,ssh/:connId}/sessions`: what the host's
-    /// Rex server keeps running, for a list that keeps its sessions current. It is read over
-    /// a connection that stays open between requests, without running a command once the
-    /// server's address is known.
-    pub async fn rex_sessions(&self, source: EnvironmentSource) -> ApiResult<RexReadingResponse> {
+    /// The Rex half of `GET /api/environments/{local,ssh/:connId,wsl/:distribution}/sessions`:
+    /// what the host's Rex server keeps running, for a list that keeps its sessions current.
+    /// It is read over a connection that stays open between requests, without running a
+    /// command once the server's address is known. A WSL distribution nothing of Muxus keeps
+    /// running is read seldom, and no connection stays open to it, unless `fresh` asks for a
+    /// reading now.
+    pub async fn rex_sessions(
+        &self,
+        source: EnvironmentSource,
+        fresh: bool,
+    ) -> ApiResult<RexReadingResponse> {
         self.run(move |shared| async move {
+            if let EnvironmentSource::Wsl { distribution } = &source {
+                // What is found is word to the distribution's keeper: it runs for as long
+                // as it keeps a session.
+                return shared
+                    .wsl
+                    .polled(&shared, distribution, "sessions/rex", fresh, |reached| {
+                        let shared = shared.clone();
+                        async move {
+                            let host = wsl_rex_host(&shared.wsl, &reached.target);
+                            let reading = shared
+                                .rex
+                                .hosts
+                                .read(&host, None)
+                                .await
+                                .map_err(|error| ApiError::internal(error.message))?;
+                            shared
+                                .wsl
+                                .note_kept(&reached, WslKept::Rex, rex_sessions_found(&reading))
+                                .await;
+                            Ok(reading)
+                        }
+                    })
+                    .await;
+            }
             let reached = reach(&shared, &source)?;
             let reading = shared.rex.hosts.read(&reached.host, None).await;
             reached.release();
@@ -291,14 +356,32 @@ impl Backend {
             .validate_at("")
             .map_err(|error| ApiError::bad_request(error.to_string()))?;
         self.run(move |shared| async move {
-            let reached = reach(&shared, &source)?;
-            let done = shared.rex.hosts.act(&reached.host, &action).await;
-            reached.release();
-            Ok(done.unwrap_or_else(|error| KeptActionResponse {
+            let refused = |error: RexError| KeptActionResponse {
                 ok: false,
                 output: error.message,
                 made: None,
-            }))
+            };
+            if let EnvironmentSource::Wsl { distribution } = &source {
+                // A person asked: a distribution that is stopped is started for it.
+                return shared
+                    .wsl
+                    .within(&shared, distribution, true, |reached| {
+                        let shared = shared.clone();
+                        async move {
+                            let host = wsl_rex_host(&shared.wsl, &reached.target);
+                            let done = shared.rex.hosts.act(&host, &action).await;
+                            if done.as_ref().is_ok_and(|done| done.ok) && action.starts_session() {
+                                shared.wsl.session_started(&reached.distribution).await;
+                            }
+                            Ok(done.unwrap_or_else(refused))
+                        }
+                    })
+                    .await;
+            }
+            let reached = reach(&shared, &source)?;
+            let done = shared.rex.hosts.act(&reached.host, &action).await;
+            reached.release();
+            Ok(done.unwrap_or_else(refused))
         })
         .await
     }

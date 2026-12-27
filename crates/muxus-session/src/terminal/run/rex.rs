@@ -1,16 +1,21 @@
-//! A terminal that outlives its tab: one a Rex server keeps running, on this computer or on
-//! the far end of an SSH connection (the Rex half of `server/src/ws/kept-terminal.ts`).
+//! A terminal that outlives its tab: one a Rex server keeps running, on this computer, in one
+//! of its WSL distributions or on the far end of an SSH connection (the Rex half of
+//! `server/src/ws/kept-terminal.ts`).
 
 use std::sync::{Arc, Mutex};
 
 use muxus_core::api::SessionEndStatus;
 use muxus_core::environments::EnvironmentTarget;
+use muxus_core::platform::Platform;
 use muxus_core::protocol::{
     ConnectionHealth, ExitReason, KeptAttachment, LocalProfile, SshProfile, TerminalClientMessage,
     TerminalProfile, TerminalServerMessage,
 };
 use muxus_core::rex::KeptTerminal;
 use muxus_core::stream::TransportEvent;
+use muxus_core::wsl::WslLaunch;
+use muxus_local::wsl::distributions::WslSession;
+use muxus_local::wsl::hosts::{WslTarget, wsl_host_key, wsl_target_of};
 use muxus_rex::{
     RexAttachError, RexColors, RexDialOptions, RexTerminal, RexTerminalNotice, RexTerminalOptions,
     TerminalEndReason,
@@ -18,13 +23,15 @@ use muxus_rex::{
 use muxus_ssh::connection::health::TransportHealth;
 use muxus_ssh::connection::{ConnectOptions, ConnectionLeaseOwner, MuxedConnectionLease};
 
+use super::wsl::wsl_info;
 use super::{Finisher, LoggingControl, Session, lock, short_id};
 use crate::logging::SessionRecorder;
 use crate::rex::{local_rex_host, ssh_rex_host, wsl_rex_host};
 use crate::terminal::connect_io::SessionConnectIo;
 use crate::terminal::link::TransportLink;
 
-/// The host a kept terminal is on.
+/// The host a kept terminal is on: over SSH, or on this computer, where the profile's shell
+/// says whether that is a WSL distribution.
 pub(super) enum KeptProfile {
     Local(Box<LocalProfile>),
     Ssh(Box<SshProfile>),
@@ -50,7 +57,7 @@ pub(super) fn rex_target(profile: &TerminalProfile) -> Option<(KeptProfile, Kept
 }
 
 impl Session {
-    /// Attach a terminal a Rex server keeps, locally or over SSH.
+    /// Attach a terminal a Rex server keeps, locally, in WSL or over SSH.
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn rex(
         self: &Arc<Self>,
@@ -115,18 +122,58 @@ impl Session {
         }
         self.facade.on_close(release);
 
+        // A session a WSL distribution keeps: reached through wsl.exe, in a distribution that
+        // runs. A stopped one is started for the tab, also for one that comes back with the
+        // window, as a host is dialed again for its tab. Only the lists of sessions start
+        // nothing.
+        let asked = match &profile {
+            KeptProfile::Local(local) if shared.platform() == Platform::Windows => wsl_target_of(
+                local.shell.as_deref(),
+                local.args.as_deref().unwrap_or_default(),
+            ),
+            _ => None,
+        };
+        let mut in_wsl: Option<(WslTarget, Option<WslSession>)> = None;
+        if let Some(asked) = asked {
+            let distribution = shared.wsl.resolve(asked.distribution.as_deref()).await?;
+            if self.facade.is_closed() {
+                return Ok(());
+            }
+            let wsl_target = WslTarget {
+                distribution: distribution.clone(),
+                user: asked.user,
+            };
+            let mut options = vec!["-d".to_string(), distribution.clone()];
+            if let Some(user) = &wsl_target.user {
+                options.extend(["-u".to_string(), user.clone()]);
+            }
+            let launch = WslLaunch {
+                distribution: Some(distribution.clone()),
+                options,
+                command: true,
+            };
+            let session = self
+                .start_wsl(&recorder, &distribution, launch, None)
+                .await?;
+            if self.facade.is_closed() {
+                return Ok(());
+            }
+            // While the tab is attached the distribution runs anyway, and its lists are
+            // read live.
+            self.use_wsl(&distribution);
+            in_wsl = Some((wsl_target, session));
+        }
+
         // A tab that asked for a session of its own: one key for every try, so they make one.
         let start_key =
             (target.start_new == Some(true) && target.session.is_none()).then(|| short_id(21));
-        let host = match (&conn, &profile) {
+        let host = match (&conn, &in_wsl) {
             (Some(conn), _) => {
                 shared.rex.watch(conn);
                 ssh_rex_host(conn)
             }
-            (None, KeptProfile::Local(local)) => {
-                wsl_rex_host(local).unwrap_or_else(|| local_rex_host(&shared))
-            }
-            (None, KeptProfile::Ssh(_)) => local_rex_host(&shared),
+            (None, Some((wsl_target, _))) => wsl_rex_host(&shared.wsl, wsl_target),
+            (None, None) => local_rex_host(&shared),
         };
         self.status(&recorder, "Attaching to the Rex terminal …");
         let hosts = shared.rex.hosts.clone();
@@ -178,6 +225,11 @@ impl Session {
         if self.facade.is_closed() {
             terminal.close();
             return Ok(());
+        }
+        // The session is to outlive this tab, and Muxus: its distribution is kept running
+        // for it.
+        if let Some((wsl_target, _)) = &in_wsl {
+            shared.wsl.session_started(&wsl_target.distribution).await;
         }
 
         if let Some(conn) = &conn {
@@ -285,9 +337,10 @@ impl Session {
             });
         }
         self.answer_breaks(&link);
-        let label = match &conn {
-            Some(conn) => format!("rex {}", conn.host),
-            None => "rex local".to_string(),
+        let label = match (&conn, &in_wsl) {
+            (Some(conn), _) => format!("rex {}", conn.host),
+            (None, Some((wsl_target, _))) => format!("rex {}", wsl_host_key(wsl_target)),
+            (None, None) => "rex local".to_string(),
         };
         let finisher = Finisher::new(self.facade.clone(), recorder.clone(), label);
         let pacer = lock(&self.io).pacer.clone();
@@ -349,7 +402,11 @@ impl Session {
                 block: terminal.block_id().to_string(),
                 name: terminal.session_name(),
             }),
-            wsl: None,
+            // A kept session starts in the home folder of its distribution.
+            wsl: in_wsl
+                .as_ref()
+                .and_then(|(_, session)| session.as_ref())
+                .map(|session| wsl_info(session, &session.home)),
         });
         tokio::spawn(pump);
         tracing::info!(

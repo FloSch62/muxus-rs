@@ -27,6 +27,7 @@ mod paste_pacer;
 mod rex_hosts;
 mod rex_real;
 mod rex_ssh;
+mod rex_wsl;
 mod routes;
 mod scripts;
 mod session_log_file;

@@ -199,7 +199,7 @@ async fn act(sandbox: &Sandbox, source: EnvironmentSource, payload: Value) -> Va
 async fn read(sandbox: &Sandbox, source: EnvironmentSource) -> Value {
     let reading = sandbox
         .backend
-        .rex_sessions(source)
+        .rex_sessions(source, false)
         .await
         .expect("a reading");
     serde_json::to_value(reading).unwrap()
