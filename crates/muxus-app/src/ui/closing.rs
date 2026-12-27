@@ -146,8 +146,11 @@ impl AppShell {
             return;
         };
         cx.spawn_in(window, async move |this, cx| {
-            if confirm_discard_remote_editors(tab_ids, context).await {
+            if confirm_discard_remote_editors(tab_ids.clone(), context).await {
                 let _ = this.update_in(cx, |this, window, cx| then(this, window, cx));
+            } else {
+                // The tabs stay: none of them closes by itself any more.
+                let _ = this.update(cx, |this, _| this.close_called_off(&tab_ids));
             }
         })
         .detach();
@@ -370,7 +373,11 @@ impl AppShell {
     ) {
         self.menu = None;
         let subscription = cx.subscribe_in(&dialog, window, Self::on_confirm_event);
-        self.confirm = Some((dialog, subscription));
+        // A question that another takes the place of is a question not answered with yes.
+        if let Some((replaced, _)) = self.confirm.replace((dialog, subscription)) {
+            let action = replaced.read(cx).request.action.clone();
+            self.question_declined(&action);
+        }
         cx.notify();
     }
 
@@ -418,7 +425,17 @@ impl AppShell {
                     self.delete_folder_now(&key, &path, &label, cx)
                 }
             }
+        } else {
+            self.question_declined(&request.action);
         }
         cx.notify();
+    }
+
+    /// A question was answered with no, or put away: tabs it would have closed stay, and
+    /// none of them closes by itself any more (`ui::canvas::tab_closes_by_itself`).
+    fn question_declined(&mut self, action: &ConfirmAction) {
+        if let ConfirmAction::CloseTabs(ids) = action {
+            self.close_called_off(ids);
+        }
     }
 }

@@ -192,6 +192,21 @@ impl AppShell {
             .insert(tab_id.to_owned(), keyboard);
     }
 
+    /// The close of `ids` was called off at a question: they stay, and one of them that is
+    /// closed by hand later goes like any other tab (`requestCloseTabs` returns at a
+    /// question answered with no, before it gets to `comeToFront('unattended', …)`).
+    pub(crate) fn close_called_off(&mut self, ids: &[String]) {
+        self.canvas
+            .closing_by_itself
+            .retain(|id, _| !ids.contains(id));
+    }
+
+    /// Whether `tab_id` is still expected to close by itself, for a test.
+    #[cfg(test)]
+    pub(crate) fn closes_by_itself(&self, tab_id: &str) -> bool {
+        self.canvas.closing_by_itself.contains_key(tab_id)
+    }
+
     /// The tabs that closed by themselves since the last frame are an unattended arrival of
     /// the tab now in front. Where the keyboard was in one of them nobody types elsewhere:
     /// it is given up, as a page's body has it once what had it is gone.

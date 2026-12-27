@@ -1660,3 +1660,84 @@ fn the_window_asks_again_for_less_motion_when_it_comes_to_the_front(cx: &mut Tes
     assert_eq!(asked(cx), before + 2);
     assert!(cx.update(|cx| cx.reduce_motion()));
 }
+
+/// `requestCloseTabs(…, { unattended: true })` gets to `comeToFront('unattended', …)` only
+/// after its questions are answered with yes: a tab that would have closed by itself and
+/// was kept at the question is, from then on, a tab like any other. Here the mark stayed,
+/// and when that tab was closed by hand later, the tab that came to the front for it left
+/// the keyboard where it was, as if nobody had asked for it.
+#[gpui::test]
+fn a_tab_kept_at_the_question_no_longer_closes_by_itself(cx: &mut TestAppContext) {
+    use crate::ui::confirm::ConfirmEvent;
+    use muxus_app::state::tabs::{TabPatch, TabStatus};
+
+    let fx = Fixture::start(|_| {});
+    let (window, ids) = window_with(&fx, &["a", "b"], cx);
+    let live = ids[1].clone();
+    let marked = |cx: &mut TestAppContext| {
+        window
+            .update(cx, |shell, _, _| shell.closes_by_itself(&live))
+            .unwrap()
+    };
+    let closes_by_itself = |cx: &mut TestAppContext| {
+        window
+            .update(cx, |shell, window, cx| {
+                // The model holds it as connected, so its close is asked about.
+                let connected = TabPatch {
+                    status: Some(TabStatus::Connected),
+                    ..TabPatch::default()
+                };
+                shell.tabs.update(&live, connected);
+                shell.prefs.confirm_close_connected = true;
+                shell.tab_closes_by_itself(&live, window, cx);
+                shell.request_close_tabs(vec![live.clone()], window, cx);
+            })
+            .unwrap();
+        frames(&window, cx);
+    };
+    let answer = |event: ConfirmEvent, cx: &mut TestAppContext| {
+        window
+            .update(cx, |shell, _, cx| {
+                let (dialog, _) = shell.confirm.as_ref().expect("a question on screen");
+                dialog.clone().update(cx, |_, cx| cx.emit(event));
+            })
+            .unwrap();
+        frames(&window, cx);
+    };
+
+    // Its session ended and it would close: the question is on screen, the tab still
+    // marked. No keeps the tab and takes the mark off it.
+    closes_by_itself(cx);
+    assert!(marked(cx));
+    answer(ConfirmEvent::Cancelled, cx);
+    window
+        .update(cx, |shell, _, _| {
+            assert!(shell.tabs.tab(&live).is_some());
+            assert!(shell.confirm.is_none());
+        })
+        .unwrap();
+    assert!(
+        !marked(cx),
+        "kept at the question, it closes like any other tab"
+    );
+
+    // A question that another takes the place of was not answered with yes either.
+    closes_by_itself(cx);
+    assert!(marked(cx));
+    window
+        .update(cx, |shell, window, cx| {
+            shell.request_force_reconnect(&live, window, cx)
+        })
+        .unwrap();
+    frames(&window, cx);
+    assert!(!marked(cx));
+    answer(ConfirmEvent::Cancelled, cx);
+
+    // Yes closes it, and that is the tab closing by itself.
+    closes_by_itself(cx);
+    answer(ConfirmEvent::Confirmed { checked: false }, cx);
+    window
+        .update(cx, |shell, _, _| assert!(shell.tabs.tab(&live).is_none()))
+        .unwrap();
+    assert!(!marked(cx));
+}
