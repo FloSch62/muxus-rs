@@ -9,19 +9,19 @@
 //! the pane is. In a "New tab" ([`Place::replace`]) and in a pane without tabs, the cards are
 //! this computer's.
 //!
-//! Three lists come from other parts of Muxus and plug in here: what the hosts keep running
-//! ([`PageInput::records`], of which [`resumable`] says what can be come back to), the
-//! servers a new terminal can be a session of ([`servers_on_offer`]) and the WSL
-//! distributions of this computer ([`PageInput::wsl`]).
+//! Two lists come from other parts of Muxus and plug in here: what the hosts keep running,
+//! in Rex and in tmux ([`PageInput::records`], the records of the window's Rex hub), and the
+//! WSL distributions of this computer ([`PageInput::wsl`]). A session that is still running
+//! opens as the hub opens it (`features::rex::tabs::open_rex_session`).
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 
-use muxus_core::environments::{EnvironmentTarget, KeptTerminal, SessionServer};
+use muxus_core::environments::SessionServer;
 use muxus_core::js::js_trim;
 use muxus_core::protocol::LocalProfile;
-use muxus_core::tmux::TmuxSession;
+use muxus_core::rex::RexSession;
 use muxus_store::prefs::PrefsState;
 use muxus_store::prefs::state::{LocalShellProfileConfig, NewTerminalKind};
 
@@ -39,13 +39,13 @@ use super::tab_titles::tool_name;
 use super::tabs::can_reopen;
 use super::workspace_layout::{PaneDirection, PaneTool};
 use crate::features::environments::model::{
-    EnvironmentStatus, LOCAL_ENVIRONMENT_KEY, environment_host_for_managed,
+    EnvironmentHost, EnvironmentStatus, LOCAL_ENVIRONMENT_KEY, environment_host_for_managed,
     environment_host_for_profile,
 };
 use crate::features::launcher::sessions::{open_default_local_terminal, open_local_shell_profile};
-use crate::features::tmux::names::server_name;
-use crate::features::tmux::plan::{self, TmuxCanvas};
-use crate::features::tmux::records::{ListedHost, TmuxHostRecord};
+use crate::features::rex::hosts::{RexHostRecord, rex_record_host};
+use crate::features::rex::info::server_name;
+use crate::features::rex::tabs::{new_kept_session, open_rex_session, rex_tabs};
 use crate::features::web_hosts::web_tabs_available;
 use crate::hosts::managed::{
     ManagedHost, group_managed_hosts, managed_host_display_name, managed_host_key,
@@ -82,8 +82,8 @@ impl Place {
 /// `openRexSession` is given.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Resume {
-    pub host: ListedHost,
-    pub session: TmuxSession,
+    pub host: EnvironmentHost,
+    pub session: RexSession,
 }
 
 /// Somewhere a session can be started or resumed (`Destination`).
@@ -271,7 +271,7 @@ pub struct PageInput<'a> {
     pub profiles: &'a [SavedHostProfile],
     /// The hosts on which something keeps sessions running, with their sessions as they were
     /// last read (`useRexHostsStore`), in the order they were found.
-    pub records: &'a [TmuxHostRecord],
+    pub records: &'a [RexHostRecord],
     /// What is known of each host's environments, by the host's key
     /// (`useEnvironmentsStore`).
     pub statuses: &'a HashMap<String, EnvironmentStatus>,
@@ -317,36 +317,6 @@ pub fn host_kind_label(kind: ProfileKind) -> &'static str {
         ProfileKind::Gnmi => "gNMI",
         ProfileKind::Netconf => "NETCONF",
         ProfileKind::Web => "Web",
-    }
-}
-
-/// The servers whose sessions the page offers to start, of those a host can have. Rex's
-/// sessions are not attached to yet: until they are, a new session is one of tmux, and this
-/// is where Rex comes back in.
-pub fn servers_on_offer(options: PaneSessionOptions) -> PaneSessionOptions {
-    let offered = |server: &SessionServer| *server == SessionServer::Tmux;
-    PaneSessionOptions {
-        servers: options.servers.into_iter().filter(offered).collect(),
-        default_server: options.default_server.filter(offered),
-    }
-}
-
-/// Whether the sessions a server keeps are listed to come back to. tmux's are opened by
-/// `features::tmux::plan::open_session`; Rex's rows come in here once its tabs can be
-/// opened (`openRexSession`).
-pub fn resumable(server: SessionServer) -> bool {
-    server == SessionServer::Tmux
-}
-
-/// What a new terminal that a server keeps asks for (`newKeptSession`).
-fn new_kept_session(server: SessionServer) -> EnvironmentTarget {
-    let kept = KeptTerminal {
-        start_new: Some(true),
-        ..KeptTerminal::default()
-    };
-    match server {
-        SessionServer::Rex => EnvironmentTarget::Rex(kept),
-        SessionServer::Tmux => EnvironmentTarget::Tmux(kept),
     }
 }
 
@@ -418,14 +388,6 @@ fn terminal_card(key: &str, pick: Pick) -> Card {
         icon: TabGlyph::Icon("Terminal"),
         pick,
     }
-}
-
-/// The sessions a host's record lists, each of the shape every server's sessions have.
-fn kept_sessions(record: &TmuxHostRecord) -> impl Iterator<Item = TmuxSession> + '_ {
-    record
-        .sessions
-        .iter()
-        .filter_map(|session| serde_json::from_value::<TmuxSession>(session.clone()).ok())
 }
 
 /// The page of a pane that is still to be filled (the lists of `NewPane`).
@@ -545,12 +507,12 @@ pub fn page(input: &PageInput<'_>) -> Page {
             let PaneSessionOptions {
                 servers,
                 default_server: first,
-            } = servers_on_offer(pane_session_options(
+            } = pane_session_options(
                 Some(own),
                 record_of(LOCAL_ENVIRONMENT_KEY),
                 statuses.get(LOCAL_ENVIRONMENT_KEY).copied(),
                 preferred,
-            ));
+            );
             let kept = |kind: SessionServer| Card {
                 key: format!("session:{}", kind.as_str()),
                 label: format!("{} session", server_name(kind)),
@@ -609,23 +571,15 @@ pub fn page(input: &PageInput<'_>) -> Page {
         if record.hidden == Some(true) {
             continue;
         }
-        let host = record.host();
-        let attached = tabs.tmux_tabs(&host);
-        for kept in kept_sessions(record) {
+        let host = rex_record_host(record);
+        for kept in &record.sessions {
             let server = kept.server();
-            if !resumable(server) || !matches(&[&kept.label, &record.label, server.as_str()]) {
+            if !matches(&[&kept.label, &record.label, server.as_str()]) {
                 continue;
             }
-            let shown: Vec<&str> = attached
-                .iter()
-                .filter(|tab| tab.target.session.as_deref() == Some(kept.id.as_str()))
-                .map(|tab| tab.id.as_str())
-                .collect();
+            let shown = rex_tabs(&tabs.tabs, &host, Some(kept));
             // The session this pane was added to is the first section.
-            if shown
-                .iter()
-                .any(|id| beside.members.iter().any(|member| member == id))
-            {
+            if shown.iter().any(|tab| beside.members.contains(&tab.id)) {
                 continue;
             }
             let count = kept.terminals().count();
@@ -644,7 +598,7 @@ pub fn page(input: &PageInput<'_>) -> Page {
                 label: label.clone(),
                 resume: Some(Resume {
                     host: host.clone(),
-                    session: kept,
+                    session: kept.clone(),
                 }),
                 ..Destination::default()
             });
@@ -809,12 +763,12 @@ pub fn page(input: &PageInput<'_>) -> Page {
         let PaneSessionOptions {
             servers,
             default_server,
-        } = servers_on_offer(pane_session_options(
+        } = pane_session_options(
             if system_ssh || console { None } else { profile },
             record,
             statuses.get(key).copied(),
             preferred,
-        ));
+        );
         let is_ssh = matches!(profile, Some(SessionProfile::Ssh(_)));
         let no_files = host.is_some_and(|host| is_ssh && !managed_host_supports_sftp(host));
         let icon = match (host, profile) {
@@ -968,7 +922,7 @@ fn open(
         .and_then(|host| host.metadata())
         .and_then(|metadata| metadata.color.clone());
     if let Some(resume) = &target.resume {
-        plan::open_session(tabs, &resume.host, &resume.session);
+        open_rex_session(tabs, &resume.host, &resume.session);
         let opened = tabs.active_id.clone();
         if let (Some(pending), Some(opened)) = (place.pending.as_deref(), opened.as_deref())
             && opened != pending

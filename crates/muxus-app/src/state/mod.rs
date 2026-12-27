@@ -2,7 +2,6 @@
 
 pub mod canvas_drop;
 pub mod flow_geometry;
-pub mod kept_tabs;
 pub mod new_pane;
 pub mod pane_actions;
 pub mod pane_canvas;

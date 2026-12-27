@@ -17,7 +17,7 @@ use super::fixtures::*;
 use super::{BLUE, RED};
 use crate::features::environments::model::EnvironmentStatus;
 use crate::features::launcher::sessions::{host_session_tabs, open_default_local_terminal};
-use crate::features::tmux::records::TmuxHostRecord;
+use crate::features::rex::hosts::RexHostRecord;
 use crate::model::SessionProfile;
 use crate::state::pane_actions::{
     KeptTabCloseAction, PaneSessionOptions, ToolSource, can_end_tab_terminal, choose_pane,
@@ -162,7 +162,7 @@ fn allows_an_explicit_rex_or_tmux_session_on_a_new_ssh_address_without_changing_
 fn offers_only_usable_servers_after_discovery_and_honors_the_preferred_one() {
     use SessionServer::{Rex, Tmux};
     let profile = ssh("build");
-    let record = |extra: serde_json::Value| -> TmuxHostRecord {
+    let record = |extra: serde_json::Value| -> RexHostRecord {
         let mut both = json!({
             "key": "ssh:build", "label": "build", "profile": { "kind": "ssh", "target": "build" },
             "running": false, "sessions": [], "seenAt": 1, "servers": ["rex", "tmux"],

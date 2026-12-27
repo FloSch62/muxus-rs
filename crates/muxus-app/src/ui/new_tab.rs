@@ -13,13 +13,14 @@ use std::collections::HashMap;
 use std::time::Instant;
 
 use muxus_app::features::environments::model::EnvironmentStatus;
-use muxus_app::features::tmux::records::TmuxHostRecord;
+use muxus_app::features::rex::hosts::RexHostRecord;
 use muxus_app::features::wsl::{local_shell_picture, picture_icon};
 use muxus_app::keymap::dispatch::SEARCH_SHORTCUTS_KEY_CONTEXT;
 use muxus_app::state::new_pane::{
     self, ADD_HOST_KEY, Card, Page, PageInput, Pick, Place, Rest, Row, RowAction, WslLauncher,
 };
 use muxus_app::state::pane_canvas::{TabContent, tab_content};
+use muxus_app::state::session_actions::OpenOptions;
 use muxus_app::state::tab_strip::TabGlyph;
 use muxus_app::state::tabs::TerminalTab;
 use muxus_app::state::workspace_layout::PaneDirection;
@@ -260,12 +261,15 @@ impl AppShell {
     /// last read, in the order they were found (`useRexHostsStore((s) => s.hosts)`): the
     /// store the Hosts panel lists from, which holds what the window's Rex hub holds
     /// (`AppShell::set_kept_hosts`).
-    pub(crate) fn kept_host_records(&self, cx: &mut Context<Self>) -> Vec<TmuxHostRecord> {
+    pub(crate) fn kept_host_records(&self, cx: &mut Context<Self>) -> Vec<RexHostRecord> {
         let window = cx.entity_id();
         let kept = kept_hosts(cx, window);
         let found = kept.order.iter();
+        // The store keeps each record as it is written, which is how the hub's own reads.
         found
-            .filter_map(|key| kept.hosts.get(key).cloned())
+            .filter_map(|key| kept.hosts.get(key))
+            .filter_map(|record| serde_json::to_value(record).ok())
+            .filter_map(|record| serde_json::from_value(record).ok())
             .collect()
     }
 
@@ -1013,8 +1017,12 @@ impl AppShell {
         match rest {
             Rest::Done => {}
             Rest::AddHost => return self.add_host(None, window, cx),
+            // An ordinary session, whatever new terminals are set to be: a session a
+            // server keeps is what the row's own choice of a server opens
+            // (`connectManagedHost(host, replaceId, { plain: true })`).
             Rest::Connect { host, replace } => {
-                self.connect_host(&host, replace.as_deref(), cx);
+                let options = OpenOptions::default();
+                self.connect_host_with(&host, replace.as_deref(), options, true, cx);
             }
             Rest::Sibling {
                 tab,

@@ -11,7 +11,8 @@ use super::tab_views::{NewViewPlace, TabView, can_add_tab_view};
 use super::tabs::{can_reopen, is_empty_tab};
 use super::workspace_layout::{PaneDirection, PaneTool, ViewSide, panes_in_order};
 use crate::features::environments::model::EnvironmentStatus;
-use crate::features::tmux::records::{TmuxHostRecord, session_servers_of};
+use crate::features::rex::hosts::RexHostRecord;
+use crate::features::rex::tabs::session_servers_of;
 use crate::model::SessionProfile;
 use muxus_core::environments::{SESSION_SERVERS, SessionServer};
 use muxus_store::prefs::state::NewTerminalKind;
@@ -60,7 +61,7 @@ pub struct PaneSessionOptions {
 /// default. `status` is what is known of the host's environments.
 pub fn pane_session_options(
     profile: Option<&SessionProfile>,
-    record: Option<&TmuxHostRecord>,
+    record: Option<&RexHostRecord>,
     status: Option<EnvironmentStatus>,
     preferred: NewTerminalKind,
 ) -> PaneSessionOptions {

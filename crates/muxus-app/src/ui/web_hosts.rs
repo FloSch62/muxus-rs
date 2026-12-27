@@ -165,7 +165,7 @@ impl AppShell {
         self.connect_host_with(host, replace, OpenOptions::in_tab(), false, cx)
     }
 
-    fn connect_host_with(
+    pub(crate) fn connect_host_with(
         &mut self,
         host: &ManagedHost,
         replace: Option<&str>,

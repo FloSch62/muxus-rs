@@ -6,6 +6,8 @@ use std::collections::HashMap;
 use std::time::Instant;
 
 use muxus_core::tmux::{SessionLayout, TmuxPane, TmuxSession, TmuxWindow};
+
+use crate::features::rex::hosts::RexHostRecord;
 use serde_json::json;
 
 use super::*;
@@ -17,7 +19,7 @@ use crate::state::tab_state::IdGen;
 /// What the page reads besides the tabs.
 struct World {
     catalog: Catalog,
-    records: Vec<TmuxHostRecord>,
+    records: Vec<RexHostRecord>,
     statuses: HashMap<String, EnvironmentStatus>,
     preferred: NewTerminalKind,
     wsl: Vec<WslLauncher>,
@@ -179,7 +181,7 @@ fn session(id: &str, label: &str, panes: &[&str]) -> TmuxSession {
 }
 
 /// What was read of build-01: tmux, with these sessions.
-fn build_record(sessions: &[TmuxSession]) -> TmuxHostRecord {
+fn build_record(sessions: &[TmuxSession]) -> RexHostRecord {
     serde_json::from_value(json!({
         "key": "ssh:build-01",
         "label": "build-01",
@@ -192,7 +194,7 @@ fn build_record(sessions: &[TmuxSession]) -> TmuxHostRecord {
     .expect("a record")
 }
 
-fn local_record(servers: &[&str]) -> TmuxHostRecord {
+fn local_record(servers: &[&str]) -> RexHostRecord {
     serde_json::from_value(json!({
         "key": "local",
         "label": "This computer",
@@ -328,6 +330,7 @@ fn a_host_that_is_open_leads_the_list_and_is_shown_instead_of_opened() {
             "New terminal",
             "File browser",
             "Port forwarding",
+            "New Rex session",
             "New tmux session"
         ]
     );
@@ -383,7 +386,12 @@ fn an_address_that_was_typed_connects_in_the_tabs_place() {
     assert_eq!(labels(&page.hosts), ["ops@staging-07:2222"]);
     assert_eq!(
         actions(&page.hosts[0]),
-        ["File browser", "Port forwarding", "New tmux session"]
+        [
+            "File browser",
+            "Port forwarding",
+            "New Rex session",
+            "New tmux session"
+        ]
     );
     assert!(
         page.hosts[0]
@@ -697,7 +705,7 @@ fn a_host_reached_with_the_systems_ssh_or_in_console_mode_offers_less() {
     assert_eq!(actions(row(&page.hosts, "cache-01")), ["Port forwarding"]);
     assert_eq!(
         actions(row(&page.hosts, "db-01")),
-        ["Port forwarding", "New tmux session"]
+        ["Port forwarding", "New Rex session", "New tmux session"]
     );
 }
 
@@ -729,12 +737,19 @@ fn a_new_session_of_tmux_is_a_terminal_its_server_keeps() {
     let place = new_tab(&mut state);
     let page = world.page(&state, &place, "");
     let build = row(&page.hosts, "build-01");
-    // Before the host was read either server may be there: tmux is offered, Rex not yet.
+    // Before the host was read either server may be there, and either can be asked for.
     assert_eq!(
         actions(build),
-        ["File browser", "Port forwarding", "New tmux session"]
+        [
+            "File browser",
+            "Port forwarding",
+            "New Rex session",
+            "New tmux session"
+        ]
     );
-    let tmux = &build.actions[2];
+    let rex = &build.actions[2];
+    assert_eq!(rex.icon, TabGlyph::Kept(SessionServer::Rex));
+    let tmux = &build.actions[3];
     assert_eq!(tmux.icon, TabGlyph::Kept(SessionServer::Tmux));
     assert!(!tmux.always_visible);
     assert_eq!(run(&mut state, &place, &tmux.pick), Rest::Done);
@@ -798,18 +813,22 @@ fn this_computers_tmux_is_a_card_and_comes_first_where_new_terminals_are_its_ses
     let place = new_tab(&mut state);
     let page = world.page(&state, &place, "");
     assert_eq!(
-        card_labels(&page)[0][..3],
-        ["Terminal", "tmux session", "File browser"]
+        card_labels(&page)[0][..4],
+        ["Terminal", "Rex session", "tmux session", "File browser"]
     );
-    assert_eq!(page.key_at(1), "session:tmux");
+    assert_eq!(page.key_at(1), "session:rex");
+    assert_eq!(page.key_at(2), "session:tmux");
     assert_eq!(
-        page.sections[0].cards[1].icon,
+        page.sections[0].cards[2].icon,
         TabGlyph::Kept(SessionServer::Tmux)
     );
 
     world.preferred = NewTerminalKind::Tmux;
     let page = world.page(&state, &place, "");
-    assert_eq!(card_labels(&page)[0][..2], ["tmux session", "Terminal"]);
+    assert_eq!(
+        card_labels(&page)[0][..3],
+        ["tmux session", "Terminal", "Rex session"]
+    );
     assert_eq!(run(&mut state, &place, &page.pick_at(0)), Rest::Done);
     let kept = kept_session(state.tabs[0].profile.as_ref()).expect("a kept session");
     assert_eq!(kept.kind, SessionServer::Tmux);
@@ -818,12 +837,24 @@ fn this_computers_tmux_is_a_card_and_comes_first_where_new_terminals_are_its_ses
         Some(SessionProfile::Local(_))
     ));
 
-    // Rex's sessions come back in at `servers_on_offer`.
+    // And Rex's where they are its: Enter starts a session of this computer's Rex.
     world.preferred = NewTerminalKind::Rex;
     let mut state = grouped();
     let place = new_tab(&mut state);
     let page = world.page(&state, &place, "");
-    assert_eq!(card_labels(&page)[0][..2], ["Terminal", "tmux session"]);
+    assert_eq!(
+        card_labels(&page)[0][..3],
+        ["Rex session", "Terminal", "tmux session"]
+    );
+    assert_eq!(run(&mut state, &place, &page.pick_at(0)), Rest::Done);
+    let kept = kept_session(state.tabs[0].profile.as_ref()).expect("a kept session");
+    assert_eq!(kept.kind, SessionServer::Rex);
+    assert!(kept.start_new);
+    // The plain terminal beside it stays an ordinary one.
+    let mut state = grouped();
+    let place = new_tab(&mut state);
+    assert_eq!(run(&mut state, &place, &page.pick_at(1)), Rest::Done);
+    assert_eq!(kept_session(state.tabs[0].profile.as_ref()), None);
 }
 
 #[test]
@@ -869,6 +900,69 @@ fn the_sessions_a_host_keeps_are_listed_and_come_back_in_the_tabs_place() {
     assert_eq!(page.sessions[1].hint.as_deref(), Some("open"));
 }
 
+/// A session of Rex with one terminal, as its server lists it.
+fn rex_session(name: &str) -> TmuxSession {
+    serde_json::from_value(json!({
+        "id": format!("session:{name}"),
+        "label": name,
+        "windows": [{
+            "id": format!("window:{name}"),
+            "label": "w",
+            "terminals": [{ "id": format!("block:{name}"), "label": "shell" }],
+            "layout": { "terminal": format!("block:{name}") },
+        }],
+    }))
+    .expect("a session")
+}
+
+#[test]
+fn the_sessions_of_both_servers_are_listed_and_open_as_the_hub_opens_them() {
+    let mut world = World::demo();
+    let mut record = build_record(&[session("$0", "deploy", &["%0"])]);
+    record.servers = Some(vec![SessionServer::Rex, SessionServer::Tmux]);
+    record.running = true;
+    record.sessions.insert(0, rex_session("work"));
+    world.records = vec![record];
+    let mut state = grouped();
+    let place = new_tab(&mut state);
+    let page = world.page(&state, &place, "");
+
+    assert_eq!(labels(&page.sessions), ["work", "deploy"]);
+    let work = &page.sessions[0];
+    assert_eq!(work.key, r#"["ssh:build-01","rex","session:work"]"#);
+    assert_eq!(work.detail.as_deref(), Some("Rex · build-01"));
+    assert_eq!(work.hint.as_deref(), Some("1 terminal"));
+    assert_eq!(work.icon, TabGlyph::Kept(SessionServer::Rex));
+    assert_eq!(page.sessions[1].detail.as_deref(), Some("tmux · build-01"));
+    // The server finds its sessions.
+    assert_eq!(
+        labels(&world.page(&state, &place, "rex").sessions),
+        ["work"]
+    );
+    // The host's row offers a new session of either.
+    assert_eq!(
+        actions(row(&page.hosts, "build-01")),
+        [
+            "File browser",
+            "Port forwarding",
+            "New Rex session",
+            "New tmux session"
+        ]
+    );
+
+    assert_eq!(run(&mut state, &place, &work.pick), Rest::Done);
+    assert!(state.tab(place.replace.as_deref().unwrap()).is_none());
+    assert_eq!(state.tabs.len(), 1);
+    let kept = kept_session(state.tabs[0].profile.as_ref()).expect("a kept session");
+    assert_eq!(kept.kind, SessionServer::Rex);
+    assert_eq!(kept.session.as_deref(), Some("session:work"));
+    assert_eq!(kept.block.as_deref(), Some("block:work"));
+    let place = new_tab(&mut state);
+    let page = world.page(&state, &place, "");
+    assert_eq!(page.sessions[0].hint.as_deref(), Some("open"));
+    assert_eq!(page.sessions[1].hint.as_deref(), Some("1 terminal"));
+}
+
 #[test]
 fn a_host_taken_out_of_the_lists_shows_no_sessions() {
     let mut world = World::demo();
@@ -886,7 +980,7 @@ fn a_pane_added_to_a_kept_session_offers_the_session_and_its_host() {
     let deploy = session("$0", "deploy", &["%0"]);
     world.records = vec![build_record(std::slice::from_ref(&deploy))];
     let mut state = grouped();
-    plan::open_session(&mut state, &world.records[0].host(), &deploy);
+    open_rex_session(&mut state, &rex_record_host(&world.records[0]), &deploy);
     let attached = state.active_id.clone().expect("the session's tab");
     let place = pane_beside(&mut state, &attached);
     let page = world.page(&state, &place, "");
@@ -970,6 +1064,48 @@ fn a_wsl_distribution_is_a_host_of_its_own() {
         panic!("a local shell");
     };
     assert_eq!(local.shell.as_deref(), Some("wsl.exe"));
+    assert_eq!(local.environment, None);
+
+    // What was found in the distribution is offered on its row, and where new terminals are
+    // sessions of that server the row starts one in the distribution, with an ordinary
+    // terminal beside it.
+    world.records = vec![
+        serde_json::from_value(json!({
+            "key": "wsl:ubuntu",
+            "label": "Ubuntu",
+            "wsl": "Ubuntu",
+            "running": false,
+            "servers": ["tmux"],
+            "sessions": [],
+            "seenAt": 0,
+        }))
+        .expect("a record"),
+    ];
+    let mut state = grouped();
+    let place = new_tab(&mut state);
+    let page = world.page(&state, &place, "");
+    assert_eq!(actions(&page.hosts[0]), ["New tmux session"]);
+    assert!(page.hosts[0].actions[0].always_visible);
+    world.preferred = NewTerminalKind::Tmux;
+    let page = world.page(&state, &place, "");
+    let ubuntu = &page.hosts[0];
+    assert_eq!(actions(ubuntu), ["New terminal", "New tmux session"]);
+    assert_eq!(run(&mut state, &place, &ubuntu.pick), Rest::Done);
+    let Some(SessionProfile::Local(local)) = &state.tabs[0].profile else {
+        panic!("a local shell");
+    };
+    assert_eq!(local.shell.as_deref(), Some("wsl.exe"));
+    assert_eq!(
+        local.args.as_deref(),
+        Some(&["-d".to_owned(), "Ubuntu".to_owned()][..])
+    );
+    let kept = kept_session(state.tabs[0].profile.as_ref()).expect("a kept session");
+    assert_eq!(kept.kind, SessionServer::Tmux);
+    assert!(kept.start_new);
+    let mut state = grouped();
+    let place = new_tab(&mut state);
+    assert_eq!(run(&mut state, &place, &ubuntu.actions[0].pick), Rest::Done);
+    assert_eq!(kept_session(state.tabs[0].profile.as_ref()), None);
 }
 
 #[test]

@@ -4553,6 +4553,96 @@ mod new_tab_page {
         assert_eq!(tabs_of(&window, cx).len(), 1);
     }
 
+    /// `open` of `NewPane`: the page lists what the window's Rex hub holds, of Rex as of
+    /// tmux. The row of a host starts a session of the server new terminals are set to be
+    /// where that server was found on the host, "New terminal" beside it opens an ordinary
+    /// session whatever the setting, and a session that is still running comes back.
+    #[gpui::test]
+    fn a_host_opens_what_its_row_chose_and_an_ordinary_session_otherwise(cx: &mut TestAppContext) {
+        use muxus_app::features::rex::hosts::{Found, KeptFound, RexHosts};
+        use muxus_app::state::tab_groups::kept_session;
+        use muxus_core::rex::SessionServer;
+        use muxus_store::prefs::state::NewTerminalKind;
+        let fx = Fixture::start(|_| {});
+        let window = page_window(&fx, cx);
+        let hub = window
+            .update(cx, |shell, _, cx| shell.rex_hub(cx))
+            .unwrap()
+            .expect("a window on a backend has a hub");
+        wait_until(cx, Duration::from_secs(10), "the stored hosts", |cx| {
+            cx.run_until_parked();
+            hub.read_with(cx, |hub, _| hub.loaded())
+        });
+        // build-01 was read, and its Rex server keeps the session "work".
+        let stored = window
+            .update(cx, |shell, _, cx| {
+                let host = shell.rex_host("ssh:build-01", cx).expect("the host");
+                let mut hosts = RexHosts::default();
+                let found = KeptFound {
+                    rex: Found::Read(super::rex::rex_with(&["work"])),
+                    ..KeptFound::default()
+                };
+                hosts.remember(&host, &found, 1_796_724_000_000);
+                shell.prefs.new_terminals = NewTerminalKind::Rex;
+                hosts.stored()
+            })
+            .unwrap();
+        hub.update(cx, |hub, cx| hub.stored_changed(Some(&stored), cx));
+        let tab = ask(&window, None, cx);
+        let page = shown(&window, &tab, cx);
+        let sessions = page.page.sessions.iter();
+        let listed: Vec<(&str, Option<&str>)> = sessions
+            .map(|row| (row.label.as_str(), row.detail.as_deref()))
+            .collect();
+        assert_eq!(listed, [("work", Some("Rex · build-01"))]);
+        let row = page.page.hosts.iter().find(|row| row.label == "build-01");
+        let row = row.expect("the host's row").clone();
+        let offered: Vec<&str> = row
+            .actions
+            .iter()
+            .map(|action| action.label.as_str())
+            .collect();
+        assert_eq!(
+            offered,
+            [
+                "New terminal",
+                "File browser",
+                "Port forwarding",
+                "New Rex session"
+            ]
+        );
+        // What a pick opens in a new tab: the server that keeps its terminal, if one does.
+        let opens = |pick: muxus_app::state::new_pane::Pick, cx: &mut TestAppContext| {
+            let asking = ask(&window, None, cx);
+            let place = shown(&window, &asking, cx).place;
+            window
+                .update(cx, |shell, window, cx| {
+                    shell.run_new_pane_pick(&place, pick, window, cx);
+                    // Nothing dials in a test.
+                    for tab in &mut shell.tabs.tabs {
+                        tab.connect_on_mount = false;
+                    }
+                    let opened = shell.tabs.active_id.clone().expect("a tab in front");
+                    let profile = shell.tabs.tab(&opened).and_then(|tab| tab.profile.clone());
+                    let kept = kept_session(profile.as_ref());
+                    kept.map(|kept| (kept.kind, kept.start_new, kept.session))
+                })
+                .unwrap()
+        };
+        // The row itself: a session of the host's Rex, started for the tab.
+        assert_eq!(
+            opens(row.pick.clone(), cx),
+            Some((SessionServer::Rex, true, None))
+        );
+        // "New terminal": an ordinary session, though new terminals are Rex sessions.
+        assert_eq!(opens(row.actions[0].pick.clone(), cx), None);
+        // The session that is still running: attached to as its server lists it.
+        assert_eq!(
+            opens(page.page.sessions[0].pick.clone(), cx),
+            Some((SessionServer::Rex, false, Some("session:work".into())))
+        );
+    }
+
     /// The window's shortcuts go on working while the search field has the keyboard
     /// (`data-app-shortcuts`), and the keyboard stays in the field.
     #[gpui::test]
