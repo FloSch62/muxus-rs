@@ -18,6 +18,7 @@ mod ui_editor;
 mod ui_environments;
 mod ui_forwarding;
 mod ui_host_monitor;
+mod ui_host_monitor_controls;
 mod ui_password_managers;
 mod ui_rex;
 mod ui_scripts;
