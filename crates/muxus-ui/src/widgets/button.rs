@@ -86,6 +86,7 @@ pub struct IconButton {
     turned: bool,
     tab_stop: bool,
     radius: Option<f32>,
+    focus: Option<gpui_kit::FocusHandle>,
 }
 
 impl IconButton {
@@ -109,7 +110,16 @@ impl IconButton {
             turned: false,
             tab_stop: true,
             radius: None,
+            focus: None,
         }
+    }
+
+    /// Where the keyboard is while it is on this button, kept by whoever draws it
+    /// ([`focus::KeptStops`]): the button is the same place for the keyboard after a while
+    /// in which it was not drawn.
+    pub fn focus_handle(mut self, focus: &gpui_kit::FocusHandle) -> Self {
+        self.focus = Some(focus.clone());
+        self
     }
 
     /// `sx={{ borderRadius }}` in px: a button in a toolbar is a rounded square, not the
@@ -269,6 +279,10 @@ impl RenderOnce for IconButton {
         let anchor = self.anchor.unwrap_or_default();
         button = button.child(bounds_probe(&anchor));
         if !self.disabled {
+            // A handle of the owner is not made a stop by the element: say it here.
+            if let Some(kept) = self.focus.filter(|_| self.tab_stop) {
+                button = button.track_focus(&kept.tab_stop(true));
+            }
             if self.tab_stop {
                 button = button.tab_stop_with_ripple(
                     focus::ripple(ink, self.wash.map(|(background, _)| background)),

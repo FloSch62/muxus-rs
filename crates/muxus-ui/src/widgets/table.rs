@@ -405,6 +405,7 @@ pub struct TableSortLabel {
     /// The arrow before the label, as in a right-aligned cell.
     reversed: bool,
     on_click: Option<ClickHandler>,
+    focus: Option<gpui_kit::FocusHandle>,
 }
 
 impl TableSortLabel {
@@ -421,7 +422,15 @@ impl TableSortLabel {
             arrow: (18., 4.),
             reversed: false,
             on_click: None,
+            focus: None,
         }
+    }
+
+    /// Where the keyboard is while it is on this label, kept by whoever draws it
+    /// ([`crate::widgets::focus::KeptStops`]).
+    pub fn focus_handle(mut self, focus: &gpui_kit::FocusHandle) -> Self {
+        self.focus = Some(focus.clone());
+        self
     }
 
     /// The direction the arrow of an unsorted column shows on hover: where a click starts.
@@ -487,6 +496,9 @@ impl RenderOnce for TableSortLabel {
             .cursor_pointer()
             .tab_stop(true)
             .focusable();
+        if let Some(kept) = self.focus {
+            root = root.track_focus(&kept.tab_stop(true));
+        }
         if self.reversed {
             root = root.flex_row_reverse();
         }

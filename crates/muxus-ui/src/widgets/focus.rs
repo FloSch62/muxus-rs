@@ -15,10 +15,14 @@
 //! pointer (they did before keyboard focus existed); form controls take it,
 //! as Chrome gives a clicked checkbox the focus.
 
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+
 use gpui_kit::{
     AnyElement, App, Bounds, Div, Element, ElementId, FocusHandle, GlobalElementId, Hsla,
     InspectorElementId, InteractiveElement, IntoElement, KeyBinding, LayoutId, MouseButton,
-    NoAction, Pixels, RenderOnce, Stateful, StatefulInteractiveElement, Styled, Window,
+    NoAction, Pixels, RenderOnce, SharedString, Stateful, StatefulInteractiveElement, Styled,
+    Window,
 };
 
 use crate::color::{alpha, over};
@@ -47,6 +51,56 @@ pub fn keyed_focus(id: &ElementId, window: &mut Window, cx: &mut App) -> FocusHa
         )
         .read(cx)
         .clone()
+}
+
+/// The places of the keyboard on controls that are not drawn all the time, kept by whoever
+/// draws them.
+///
+/// A control keeps where the keyboard is on it only from one frame to the next: once it is
+/// not drawn for a frame (its tab went behind another) it comes back as a new place, and
+/// what had the keyboard on it cannot be given it back. A page keeps its elements while they
+/// are hidden (`lastFocused` of the client's `tab-focus.ts` gives the keyboard back to
+/// a button). With a place from here, handed to the control (`focus_handle` of an icon
+/// button, a checkbox, a sort label), the control is the same place whenever it is drawn.
+///
+/// The owner says when it starts a frame ([`KeptStops::start_frame`]) and asks for the
+/// place of each control it draws ([`KeptStops::stop`]); [`KeptStops::drawn`] then tells
+/// whether a place was drawn in the owner's last frame, as something that can be pressed.
+#[derive(Default)]
+pub struct KeptStops {
+    stops: RefCell<HashMap<SharedString, FocusHandle>>,
+    drawn: RefCell<HashSet<SharedString>>,
+}
+
+impl KeptStops {
+    /// The owner draws anew: nothing is drawn yet.
+    pub fn start_frame(&self) {
+        self.drawn.borrow_mut().clear();
+    }
+
+    /// The place of the control `id`, which is drawn in this frame; `enabled` says whether
+    /// it can be pressed (a disabled control is no place for the keyboard).
+    pub fn stop(&self, id: impl Into<SharedString>, enabled: bool, cx: &mut App) -> FocusHandle {
+        let id = id.into();
+        if enabled {
+            self.drawn.borrow_mut().insert(id.clone());
+        }
+        self.stops
+            .borrow_mut()
+            .entry(id)
+            .or_insert_with(|| cx.focus_handle().tab_stop(true))
+            .clone()
+    }
+
+    /// Whether `focus` is the place of a control the owner's last frame drew and that can
+    /// be pressed.
+    pub fn drawn(&self, focus: &FocusHandle) -> bool {
+        let drawn = self.drawn.borrow();
+        self.stops
+            .borrow()
+            .iter()
+            .any(|(id, stop)| stop == focus && drawn.contains(id))
+    }
 }
 
 /// The control has the keyboard focus and got it from the keyboard (`:focus-visible`).

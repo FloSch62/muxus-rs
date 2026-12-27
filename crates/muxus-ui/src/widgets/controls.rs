@@ -29,6 +29,7 @@ pub struct Checkbox {
     padding: f32,
     on_click: Option<Handler>,
     checked_color: Option<gpui_kit::Hsla>,
+    focus: Option<gpui_kit::FocusHandle>,
 }
 
 impl Checkbox {
@@ -43,7 +44,15 @@ impl Checkbox {
             padding: 9.,
             on_click: None,
             checked_color: None,
+            focus: None,
         }
+    }
+
+    /// Where the keyboard is while it is on this box, kept by whoever draws it
+    /// ([`focus::KeptStops`]).
+    pub fn focus_handle(mut self, focus: &gpui_kit::FocusHandle) -> Self {
+        self.focus = Some(focus.clone());
+        self
     }
 
     /// `color="warning"` etc.: the checked ink (primary by default).
@@ -127,6 +136,9 @@ impl RenderOnce for Checkbox {
             .rounded(px(total / 2.))
             .child(icon(name, size, ink));
         if !self.disabled {
+            if let Some(kept) = self.focus {
+                root = root.track_focus(&kept.tab_stop(true));
+            }
             root = root
                 .tab_stop_with_ripple(focus::ripple(ink, None), false)
                 .cursor_pointer()
