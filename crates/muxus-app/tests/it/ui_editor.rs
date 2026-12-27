@@ -1414,3 +1414,120 @@ fn go_to_symbol_is_for_files_with_an_outline(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert_eq!(quick_input(window, cx), Some(("line", "@".to_string())));
 }
+
+fn goto_state(
+    window: WindowHandle<Scene>,
+    cx: &mut TestAppContext,
+) -> Option<(Vec<String>, Option<String>)> {
+    window
+        .update(cx, |scene, _, cx| scene.editor.read(cx).sr_goto_state(cx))
+        .unwrap()
+}
+
+/// Go to path lists the paths of the config under its field as soon as it opens: what is
+/// typed narrows them, Enter goes to the one that is highlighted, and text the list has
+/// nothing for is asked of srpls once.
+#[gpui::test]
+fn go_to_path_offers_the_paths_of_the_config_under_its_field(cx: &mut TestAppContext) {
+    const CONFIG: &str = "configure {\n    port 1/1/c1 {\n        admin-state enable\n    }\n    router \"Base\" {\n        autonomous-system 65001\n    }\n}\n";
+    let fx = Fixture::start(|root| {
+        std::fs::write(root.join("pe1.sros.cfg"), CONFIG).unwrap();
+    });
+    let line = FakeLine::default();
+    let window = open_sr_config(&fx, &line, cx);
+    let open = |cx: &mut TestAppContext| {
+        window
+            .update(cx, |scene, window, cx| {
+                scene
+                    .editor
+                    .update(cx, |editor, cx| editor.open_sr_goto_path(window, cx))
+            })
+            .unwrap();
+        cx.run_until_parked();
+    };
+    let paths = serde_json::json!([
+        {"line": 0, "path": "/configure"},
+        {"line": 1, "path": "/configure port 1/1/c1"},
+        {"line": 2, "path": "/configure port 1/1/c1 admin-state"},
+        {"line": 4, "path": "/configure router \"Base\""},
+        {"line": 5, "path": "/configure router \"Base\" autonomous-system"},
+        // A path is listed once, at its first line.
+        {"line": 7, "path": "/configure"},
+    ]);
+    let is_paths = |call: &SrLanguageCall| matches!(call, SrLanguageCall::DocumentPaths { .. });
+    let is_goto = |call: &SrLanguageCall| matches!(call, SrLanguageCall::GotoPath { .. });
+    let named = |names: &[&str]| {
+        names
+            .iter()
+            .map(|name| name.to_string())
+            .collect::<Vec<_>>()
+    };
+
+    open(cx);
+    assert_eq!(goto_state(window, cx), Some((Vec::new(), None)));
+    answer(&line, is_paths, paths.clone());
+    cx.run_until_parked();
+    assert_eq!(
+        goto_state(window, cx).map(|(paths, _)| paths.len()),
+        Some(5)
+    );
+    // What is typed narrows the list, whatever its case; Enter goes to its first path.
+    cx.simulate_input(window.into(), "ROUT");
+    cx.run_until_parked();
+    assert_eq!(
+        goto_state(window, cx),
+        Some((
+            named(&[
+                "/configure router \"Base\"",
+                "/configure router \"Base\" autonomous-system"
+            ]),
+            None
+        ))
+    );
+    cx.simulate_keystrokes(window.into(), "down enter");
+    cx.run_until_parked();
+    assert_eq!(goto_state(window, cx), None);
+    assert_eq!(
+        cursor(window, cx),
+        Some(CONFIG.find("autonomous-system").unwrap())
+    );
+
+    // Text the list has nothing for goes to srpls, which finds the nearest part or none.
+    open(cx);
+    answer(&line, is_paths, paths.clone());
+    cx.simulate_input(window.into(), "/configure system");
+    cx.run_until_parked();
+    assert_eq!(goto_state(window, cx), Some((Vec::new(), None)));
+    line.sent.borrow_mut().clear();
+    cx.simulate_keystrokes(window.into(), "enter");
+    cx.run_until_parked();
+    answer(
+        &line,
+        is_goto,
+        serde_json::json!({"line": -1, "exact": false}),
+    );
+    cx.run_until_parked();
+    assert_eq!(
+        goto_state(window, cx),
+        Some((Vec::new(), Some("No such path in this file.".to_string())))
+    );
+    // Enter takes the same text once.
+    let asked = line.sent.borrow().len();
+    cx.simulate_keystrokes(window.into(), "enter");
+    cx.run_until_parked();
+    assert_eq!(line.sent.borrow().len(), asked);
+    // Typing takes the complaint away, and other text is asked again.
+    cx.simulate_input(window.into(), " name");
+    cx.run_until_parked();
+    assert_eq!(goto_state(window, cx), Some((Vec::new(), None)));
+    cx.simulate_keystrokes(window.into(), "enter");
+    cx.run_until_parked();
+    answer(
+        &line,
+        is_goto,
+        serde_json::json!({"line": 1, "exact": false}),
+    );
+    cx.run_until_parked();
+    assert_eq!(goto_state(window, cx), None);
+    assert_eq!(cursor(window, cx), Some(CONFIG.find("port").unwrap()));
+}
