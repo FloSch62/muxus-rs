@@ -71,11 +71,13 @@ use muxus_store::prefs::state::{KeptTabCloseAction, NewTerminalKind, RexOpenLink
 
 pub mod actions;
 pub mod dialogs;
+pub mod host_mark;
 pub mod hosts;
 pub mod hub;
 pub mod info;
 pub mod open;
 pub mod replies;
+pub mod save_host;
 pub mod section;
 pub mod sessions;
 pub mod state_icon;
