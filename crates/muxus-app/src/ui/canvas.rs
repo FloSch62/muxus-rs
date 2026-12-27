@@ -175,10 +175,14 @@ impl AppShell {
     }
 
     /// `leavesKeyboard`: the tab in front came there by itself while someone types
-    /// elsewhere, so what it shows does not take the keyboard.
+    /// elsewhere, so what it shows does not take the keyboard. Nobody types while the body
+    /// has it (`document.activeElement !== document.body`).
     pub(crate) fn leaves_keyboard(&mut self, window: &mut Window, cx: &mut App) -> bool {
         self.settle_tab_arrival(window, cx);
-        self.canvas.arrival == Some(Arrival::Unattended) && window.focused(cx).is_some()
+        self.canvas.arrival == Some(Arrival::Unattended)
+            && window
+                .focused(cx)
+                .is_some_and(|focused| focused != self.body_focus)
     }
 
     /// `tabArrival`, for the views that are told once that their tab came to the front

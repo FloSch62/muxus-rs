@@ -448,3 +448,43 @@ fn an_empty_window_hears_its_shortcuts(cx: &mut TestAppContext) {
     frames(&window, cx);
     assert!(hears_its_shortcuts(&window, cx), "in front again");
 }
+
+/// `leavesKeyboard`: a tab that comes to the front by itself leaves the keyboard with whoever
+/// types elsewhere, and nobody does while the document's body has it. Here the body's stand-in
+/// counted as a place someone types in, so the tab that came to the front took no keyboard.
+#[gpui::test]
+fn a_tab_that_comes_to_the_front_by_itself_takes_the_keyboard_from_the_body(
+    cx: &mut TestAppContext,
+) {
+    let fx = Fixture::start(|_| {});
+    let window = window(&fx, cx);
+    cx.simulate_window_resize(window.into(), size(px(1200.), px(800.)));
+    let [a, b] = idle_tabs(&window, cx);
+    frames(&window, cx);
+    window
+        .update(cx, |shell, window, cx| {
+            let body = shell.body_focus.clone();
+            window.focus(&body, cx);
+        })
+        .unwrap();
+    frames(&window, cx);
+    window
+        .update(cx, |shell, window, cx| {
+            shell.tab_closes_by_itself(&b, window, cx);
+            shell.request_close_tabs(vec![b.clone()], window, cx);
+        })
+        .unwrap();
+    frames(&window, cx);
+    assert_eq!(tab_in_front(&window, cx), Some(a.clone()));
+    let on_terminal = window
+        .update(cx, |shell, window, cx| {
+            shell
+                .terminal_of(&a)
+                .is_some_and(|view| view.read(cx).focus_handle().is_focused(window))
+        })
+        .unwrap();
+    assert!(
+        on_terminal,
+        "the tab that came to the front has the keyboard"
+    );
+}
