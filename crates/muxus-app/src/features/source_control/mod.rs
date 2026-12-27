@@ -8,7 +8,6 @@ pub mod hosts;
 pub mod hub;
 pub mod menus;
 pub mod model;
-pub mod palette;
 pub mod panel;
 pub mod repository;
 pub mod rows;

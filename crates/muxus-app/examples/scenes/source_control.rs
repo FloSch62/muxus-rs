@@ -339,7 +339,7 @@ pub fn main() {
         .run(move |cx| {
             muxus_ui::init(scene::mode(), cx);
             let (backend, which) = (backend.clone(), which.clone());
-            scene::open(cx, move |_, cx| {
+            scene::open(cx, move |window, cx| {
                 let hub = cx.new(|_| {
                     let mut hub = SourceControlHub::new(backend.clone());
                     hub.freeze();
@@ -459,6 +459,9 @@ pub fn main() {
                             cx,
                         );
                     });
+                    // The tab in front has the keyboard, which goes to the changed file's editor.
+                    let focus = muxus_ui::gpui_kit::Focusable::focus_handle(tab.read(cx), cx);
+                    window.focus(&focus, cx);
                     tab
                 });
                 cx.new(|_| Scene { panel, diff, pane }).into()
