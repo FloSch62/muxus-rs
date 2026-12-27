@@ -4413,6 +4413,27 @@ mod tests {
         });
     }
 
+    /// xterm.js answers for the cursor with its options, the cursor the user chose, and tells
+    /// a program that asked (`CSI ? 2031 h`) of a theme that turns the colors light or dark.
+    #[gpui::test]
+    fn programs_are_answered_with_the_cursor_and_the_theme_the_user_chose(cx: &mut TestAppContext) {
+        let settings = TerminalSettings {
+            cursor_style: muxus_term::terminal::CursorShape::Bar,
+            cursor_blink: false,
+            ..TerminalSettings::default()
+        };
+        let (view, ends, cx) = terminal(cx, settings.clone(), 40, 10);
+        sent(&ends, cx);
+        write(&view, cx, "\x1b[?12$p\x1bP$q q\x1b\\\x1b[?2031h");
+        assert_eq!(sent(&ends, cx), "\x1b[?12;2$y\x1bP1$r6 q\x1b\\");
+        let mut light = settings;
+        light.cursor_blink = true;
+        (light.theme.background, light.theme.foreground) = ("#ffffff".into(), "#000000".into());
+        view.update(cx, |view, cx| view.set_settings(light, cx));
+        write(&view, cx, "\x1b[?12$p");
+        assert_eq!(sent(&ends, cx), "\x1b[?997;2n\x1b[?12;1$y");
+    }
+
     #[test]
     fn the_edge_border_repeats_the_edge_pixels() {
         // 2×1: pixels a and b become a 4×3 sprite of rows "a a b b".

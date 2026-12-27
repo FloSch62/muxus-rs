@@ -1740,6 +1740,42 @@ impl Core {
 mod tests {
     use super::*;
 
+    /// xterm.js cuts no line of its alternate screen: what is right of a narrower screen is
+    /// still in its cells when the screen gets wider again, a picture's tiles too, and the
+    /// addon's `viewportResize` writes over them. `_writeToCell` takes a tile off the picture
+    /// it writes over, so the picture counts as many tiles as before. Into cells that hold
+    /// none, as on the primary screen, whose lines are cut, the tiles are counted anew.
+    #[test]
+    fn tiles_a_wider_screen_finds_in_their_cells_are_not_counted_again() {
+        let mut core = Core::new(12, 3, 10, (8.0, 18.0));
+        let palette = |_: u8| [0; 3];
+        let colors = Colors {
+            foreground: [255; 3],
+            background: [0; 3],
+            palette: &palette,
+        };
+        core.process(b"\x1b[?1049h");
+        // 48 by 12 pixels: six cells of one row.
+        core.picture_bytes(b"\x1bPq#0;2;100;0;0#0!48~-#0!48~\x1b\\", &colors);
+        let counted = |core: &Core| core.picture(1).map(|picture| picture.tiles);
+        assert_eq!(counted(&core), Some(6));
+        let mut wider = |core: &mut Core| {
+            // The screen was four columns wide, as the pictures knew it.
+            core.pictures.fitted_columns = 4;
+            let before = core.hooks().pictures_resize(3);
+            core.hooks().pictures_resized(before, None);
+            core.picture_tiles(0).len()
+        };
+        assert_eq!(wider(&mut core), 6);
+        assert_eq!(counted(&core), Some(6));
+        // The cells right of the fourth column are erased: nothing takes the tiles off the
+        // picture, and the two that are written again count.
+        core.process(b"\x1b[1;5H\x1b[K");
+        assert_eq!(core.picture_tiles(0).len(), 4);
+        assert_eq!(wider(&mut core), 6);
+        assert_eq!(counted(&core), Some(8));
+    }
+
     #[test]
     fn a_tile_is_four_marks_and_reads_back() {
         for (id, tile) in [
