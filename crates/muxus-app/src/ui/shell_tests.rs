@@ -4221,8 +4221,16 @@ mod new_tab_page {
         }
     }
 
-    /// A window of 1200 by 800 over the demo's hosts, with nothing open.
-    fn page_window(fx: &Fixture, cx: &mut TestAppContext) -> WindowHandle<AppShell> {
+    /// A window of 1200 by 800 over the demo's hosts, with nothing open. This computer keeps
+    /// nothing for as long as the test holds what comes with the window: a server found on
+    /// the machine the tests run on would put a card of its own on the page some time after
+    /// it opened, and the entries a test counts would move.
+    fn page_window(
+        fx: &Fixture,
+        cx: &mut TestAppContext,
+    ) -> (WindowHandle<AppShell>, crate::ui::rex::stand_in::StoodIn) {
+        let kept = crate::ui::rex::stand_in::start();
+        crate::ui::rex::stand_in::with(|servers| servers.keeps = Some(Default::default()));
         let window = main_window(fx, cx);
         cx.simulate_window_resize(window.into(), size(px(1200.), px(800.)));
         // The hosts the backend lists arrive first; the demo's take their place.
@@ -4235,7 +4243,7 @@ mod new_tab_page {
             .update(cx, |shell, _, cx| shell.set_catalog(demo_catalog(), cx))
             .unwrap();
         frames(&window, cx);
-        window
+        (window, kept)
     }
 
     /// A tab of the host "box" that does not connect.
@@ -4330,7 +4338,7 @@ mod new_tab_page {
     #[gpui::test]
     fn typing_filters_the_page_and_escape_gives_the_tab_back(cx: &mut TestAppContext) {
         let fx = Fixture::start(|_| {});
-        let window = page_window(&fx, cx);
+        let (window, _kept) = page_window(&fx, cx);
         let kept = idle_tab(&window, cx);
         let tab = ask(&window, None, cx);
         let page = shown(&window, &tab, cx);
@@ -4376,7 +4384,7 @@ mod new_tab_page {
     #[gpui::test]
     fn the_arrows_choose_and_enter_opens_in_the_tabs_place(cx: &mut TestAppContext) {
         let fx = Fixture::start(|_| {});
-        let window = page_window(&fx, cx);
+        let (window, _kept) = page_window(&fx, cx);
         let tab = ask(&window, None, cx);
         let chosen = |cx: &mut TestAppContext| shown(&window, &tab, cx).chosen;
         assert_eq!(chosen(cx), "session");
@@ -4412,7 +4420,7 @@ mod new_tab_page {
     #[gpui::test]
     fn add_host_opens_the_host_editor(cx: &mut TestAppContext) {
         let fx = Fixture::start(|_| {});
-        let window = page_window(&fx, cx);
+        let (window, _kept) = page_window(&fx, cx);
         let tab = ask(&window, None, cx);
         press(&window, "up", cx);
         assert_eq!(shown(&window, &tab, cx).chosen, ADD_HOST_KEY);
@@ -4432,7 +4440,7 @@ mod new_tab_page {
     #[gpui::test]
     fn a_pane_beside_a_session_offers_its_host_first(cx: &mut TestAppContext) {
         let fx = Fixture::start(|_| {});
-        let window = page_window(&fx, cx);
+        let (window, _kept) = page_window(&fx, cx);
         let session = idle_tab(&window, cx);
         let pending = ask(&window, Some(&session), cx);
         assert_ne!(pending, session);
@@ -4469,7 +4477,7 @@ mod new_tab_page {
     #[gpui::test]
     fn the_pointer_shows_what_else_a_host_offers_and_a_press_opens(cx: &mut TestAppContext) {
         let fx = Fixture::start(|_| {});
-        let window = page_window(&fx, cx);
+        let (window, _kept) = page_window(&fx, cx);
         let tab = ask(&window, None, cx);
         let files = "File browser on build-01";
         assert!(painted(&window, files, cx).is_none());
@@ -4512,7 +4520,7 @@ mod new_tab_page {
     #[gpui::test]
     fn the_sessions_a_host_keeps_are_listed_and_come_back(cx: &mut TestAppContext) {
         let fx = Fixture::start(|_| {});
-        let window = page_window(&fx, cx);
+        let (window, _kept) = page_window(&fx, cx);
         let tab = ask(&window, None, cx);
         assert!(shown(&window, &tab, cx).page.sessions.is_empty());
         window
@@ -4564,7 +4572,7 @@ mod new_tab_page {
         use muxus_core::rex::SessionServer;
         use muxus_store::prefs::state::NewTerminalKind;
         let fx = Fixture::start(|_| {});
-        let window = page_window(&fx, cx);
+        let (window, _kept) = page_window(&fx, cx);
         let hub = window
             .update(cx, |shell, _, cx| shell.rex_hub(cx))
             .unwrap()
@@ -4648,7 +4656,7 @@ mod new_tab_page {
     #[gpui::test]
     fn the_windows_shortcuts_work_while_the_field_has_the_keyboard(cx: &mut TestAppContext) {
         let fx = Fixture::start(|_| {});
-        let window = page_window(&fx, cx);
+        let (window, _kept) = page_window(&fx, cx);
         let tab = ask(&window, None, cx);
         assert!(shown(&window, &tab, cx).focused);
         let sidebar = |cx: &mut TestAppContext| {
@@ -4675,7 +4683,7 @@ mod new_tab_page {
     #[gpui::test]
     fn a_host_takes_the_tabs_place_and_the_field_gets_the_keyboard_back(cx: &mut TestAppContext) {
         let fx = Fixture::start(|_| {});
-        let window = page_window(&fx, cx);
+        let (window, _kept) = page_window(&fx, cx);
         idle_tab(&window, cx);
         let first = ask(&window, None, cx);
         assert!(shown(&window, &first, cx).focused);
