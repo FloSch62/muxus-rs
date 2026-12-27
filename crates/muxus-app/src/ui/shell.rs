@@ -210,6 +210,12 @@ impl AppShell {
                 this.window_active = window.is_window_active() || this.web_page_has_keyboard(cx);
                 cx.notify();
             }),
+            // What had the keyboard is no longer in the window (its tab went behind one with
+            // nothing to take it, its pane or its panel was put away): the body takes it, as
+            // the document's body does, so that the window goes on hearing its shortcuts.
+            cx.on_focus_lost(window, |this, window, cx| {
+                window.focus(&this.body_focus, cx);
+            }),
             // Folder collapse, order and styles live in the preferences.
             cx.observe(&sidebar, |this, sidebar, cx| {
                 let folders = sidebar.read(cx).folders.clone();

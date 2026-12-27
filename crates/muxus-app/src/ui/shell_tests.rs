@@ -2532,9 +2532,13 @@ mod canvas {
         let fx = Fixture::start(|_| {});
         let window = canvas_window(&fx, cx);
         let [a, b, c] = idle_tabs(&window, cx);
+        // Someone types in a place of the window (what is not in it cannot keep the keyboard).
         let elsewhere = window
-            .update(cx, |_, window, cx| {
-                let handle = cx.focus_handle();
+            .update(cx, |shell, window, cx| {
+                let settings = muxus_app::state::sidebar_rail::RailItemId::Button(
+                    muxus_app::state::sidebar_rail::RailAction::Settings,
+                );
+                let handle = shell.rail_focus(settings, cx);
                 window.focus(&handle, cx);
                 handle
             })

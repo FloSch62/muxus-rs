@@ -1,7 +1,8 @@
 //! What the window's workspace saves of its arrangement, with the window on a backend: the
 //! runtime hears of every change to the tabs, as upstream's does of every change to its store
 //! (`useTabsStore.subscribe` in `workspace-persistence.ts`). And what a walk through the
-//! window beside the client's showed to be different: the temporary tab of a file.
+//! window beside the client's showed to be different: the temporary tab of a file, and the
+//! shortcuts of a window in which what had the keyboard is no longer shown.
 
 // The fixture of the window's tests (`ui/shell_tests.rs` brings it in the same way): a
 // second module of one file, which the tests of a file of their own cannot avoid.
@@ -12,7 +13,7 @@ mod support;
 use std::sync::Arc;
 use std::time::Duration;
 
-use gpui::{TestAppContext, WindowHandle};
+use gpui::{TestAppContext, VisualTestContext, WindowHandle, px, size};
 use muxus_app::data_source::BackendSource;
 use muxus_app::features::settings::SettingsPrefs;
 use muxus_app::features::sftp::docked::DockedEvent;
@@ -291,4 +292,159 @@ fn a_file_looked_at_in_the_sidebar_has_the_temporary_tab(cx: &mut TestAppContext
             Some("/srv/two.txt".to_owned())
         )
     );
+}
+
+/// Whether the window hears its shortcuts: "Toggle sidebar" is pressed, and pressed once more
+/// where it was heard, so that the window is as before.
+fn hears_its_shortcuts(window: &WindowHandle<AppShell>, cx: &mut TestAppContext) -> bool {
+    let chord = if cfg!(target_os = "macos") {
+        "cmd-b"
+    } else {
+        "ctrl-alt-b"
+    };
+    let put_away = |cx: &mut TestAppContext| {
+        window
+            .update(cx, |shell, _, _| shell.prefs.sidebar_collapsed)
+            .unwrap()
+    };
+    let before = put_away(cx);
+    cx.simulate_keystrokes((*window).into(), chord);
+    frames(window, cx);
+    let heard = put_away(cx) != before;
+    if heard {
+        cx.simulate_keystrokes((*window).into(), chord);
+        frames(window, cx);
+    }
+    heard
+}
+
+fn launcher_open(window: &WindowHandle<AppShell>, cx: &mut TestAppContext) -> bool {
+    window
+        .update(cx, |shell, _, _| {
+            shell
+                .overlays
+                .iter()
+                .any(|overlay| overlay.key == "launcher")
+        })
+        .unwrap()
+}
+
+fn tab_in_front(window: &WindowHandle<AppShell>, cx: &mut TestAppContext) -> Option<String> {
+    window
+        .update(cx, |shell, _, _| shell.tabs.active_id.clone())
+        .unwrap()
+}
+
+/// `App.tsx` listens for the shortcuts on the document, so no state of the window is deaf to
+/// them. Here they are heard by what has the keyboard and the window around it: a terminal
+/// that had the keyboard and went behind a tab with nothing to take it (a files pane) kept
+/// it, and the window heard no shortcut until something was clicked.
+#[gpui::test]
+fn the_window_hears_its_shortcuts_when_what_had_the_keyboard_is_no_longer_shown(
+    cx: &mut TestAppContext,
+) {
+    let fx = Fixture::start(|_| {});
+    let window = window(&fx, cx);
+    cx.simulate_window_resize(window.into(), size(px(1200.), px(800.)));
+    let [a] = idle_tabs(&window, cx);
+    frames(&window, cx);
+    window
+        .update(cx, |shell, window, cx| shell.focus_terminal(&a, window, cx))
+        .unwrap();
+    frames(&window, cx);
+    let on_terminal = window
+        .update(cx, |shell, window, cx| {
+            shell
+                .terminal_of(&a)
+                .is_some_and(|view| view.read(cx).focus_handle().is_focused(window))
+        })
+        .unwrap();
+    assert!(on_terminal, "the terminal has the keyboard");
+    assert!(hears_its_shortcuts(&window, cx));
+
+    // A files pane as the next tab of the row comes to the front.
+    let tool = window
+        .update(cx, |shell, _, cx| {
+            let id = pane_actions::open_tool(
+                &mut shell.tabs,
+                &muxus_app::model::local_profile(),
+                PaneTool::Files,
+                "This computer",
+                None,
+                None,
+                None,
+            )
+            .expect("the files pane");
+            shell.tabs_changed(cx);
+            id
+        })
+        .unwrap();
+    frames(&window, cx);
+    assert_eq!(tab_in_front(&window, cx), Some(tool));
+    assert!(
+        hears_its_shortcuts(&window, cx),
+        "with a files pane in front"
+    );
+    // "Next tab" goes on to the terminal, which takes the keyboard again.
+    cx.simulate_keystrokes(window.into(), "ctrl-pagedown");
+    frames(&window, cx);
+    assert_eq!(tab_in_front(&window, cx), Some(a.clone()));
+    assert!(hears_its_shortcuts(&window, cx));
+}
+
+/// An empty window hears its shortcuts from its first frame, and after each thing that takes
+/// the keyboard away: a dialog that closed, the last tab that closed, the window coming to
+/// the front again.
+#[gpui::test]
+fn an_empty_window_hears_its_shortcuts(cx: &mut TestAppContext) {
+    let fx = Fixture::start(|_| {});
+    let window = window(&fx, cx);
+    // No frame but the first: nothing was clicked, nothing asked for the keyboard.
+    cx.run_until_parked();
+    assert_eq!(tab_in_front(&window, cx), None);
+    assert!(hears_its_shortcuts(&window, cx), "as it opened");
+
+    // The quick launcher by its shortcut, and closed again.
+    let launcher = if cfg!(target_os = "macos") {
+        "cmd-k"
+    } else {
+        "ctrl-k"
+    };
+    for round in ["first", "second"] {
+        cx.simulate_keystrokes(window.into(), launcher);
+        frames(&window, cx);
+        assert!(launcher_open(&window, cx), "the launcher, {round}");
+        cx.simulate_keystrokes(window.into(), "escape");
+        frames(&window, cx);
+        assert!(!launcher_open(&window, cx));
+        assert!(hears_its_shortcuts(&window, cx), "after the launcher");
+    }
+
+    // The last tab closes while its terminal has the keyboard.
+    let [a] = idle_tabs(&window, cx);
+    frames(&window, cx);
+    window
+        .update(cx, |shell, window, cx| shell.focus_terminal(&a, window, cx))
+        .unwrap();
+    frames(&window, cx);
+    window
+        .update(cx, |shell, _, cx| shell.close_tabs_now(&[a], cx))
+        .unwrap();
+    frames(&window, cx);
+    assert_eq!(tab_in_front(&window, cx), None);
+    assert!(hears_its_shortcuts(&window, cx), "after the last tab");
+    cx.simulate_keystrokes(window.into(), launcher);
+    frames(&window, cx);
+    assert!(launcher_open(&window, cx), "the launcher, with no tab left");
+    cx.simulate_keystrokes(window.into(), "escape");
+    frames(&window, cx);
+
+    // Another window was in front, and this one is again.
+    VisualTestContext::from_window(window.into(), cx).deactivate_window();
+    frames(&window, cx);
+    window
+        .update(cx, |_, window, _| window.activate_window())
+        .unwrap();
+    frames(&window, cx);
+    assert!(hears_its_shortcuts(&window, cx), "in front again");
 }
