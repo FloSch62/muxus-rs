@@ -2061,11 +2061,39 @@ fn the_launcher_waits_for_its_tunnel_and_takes_its_question_with_it(cx: &mut Tes
     window
         .update(cx, |shell, _, _| assert!(shell.prompt_dialog.is_none()))
         .unwrap();
-    support::settle(cx, Duration::from_millis(500));
+    let starts = |cx: &mut TestAppContext| window.update(cx, |shell, _, _| shell.tunnel_starts);
+    wait_until(cx, Duration::from_secs(30), "the start to end", |cx| {
+        cx.executor().advance_clock(Duration::from_millis(10));
+        frames(&window, cx);
+        starts(cx).unwrap() == 0
+    });
+    assert_eq!(toast(cx), None);
+
+    // A launcher opened while a start it did not ask for is still on its way hears nothing
+    // of that one's outcome: the question of the first start goes with its launcher, the
+    // next launcher is at work on the same tunnel at once, and still is when the first
+    // start has ended.
+    start(cx);
+    window
+        .update(cx, |shell, window, cx| {
+            shell.close_overlay("launcher", window, cx)
+        })
+        .unwrap();
+    start(cx);
+    wait_until(
+        cx,
+        Duration::from_secs(30),
+        "the first start to end",
+        |cx| {
+            cx.executor().advance_clock(Duration::from_millis(10));
+            frames(&window, cx);
+            starts(cx).unwrap() == 1
+        },
+    );
+    assert!(open(cx) && busy(cx), "the launcher waits for its own start");
     assert_eq!(toast(cx), None);
 
     // A tunnel that started takes the launcher with it.
-    start(cx);
     window
         .update(cx, |shell, _, cx| {
             shell.launcher_tunnel_settled(&tunnel.id, true, cx)

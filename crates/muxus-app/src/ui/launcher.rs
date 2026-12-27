@@ -152,11 +152,18 @@ impl AppShell {
     /// `toggleTunnel` of the quick launcher: `startTunnel` with its sign-in questions going
     /// through this window's prompt dialogs. A sign-in the person cancelled says nothing.
     /// The launcher waits for the outcome, and a launcher that goes meanwhile takes the
-    /// questions still waiting with it (`AppShell::overlay_gone`).
+    /// questions still waiting with it (`AppShell::overlay_gone`). Only the launcher that
+    /// started the tunnel hears how it went (`setBusyResultId` of the dialog that asked):
+    /// one opened since, at work on the same tunnel again, waits for its own start.
     pub fn start_tunnel(&mut self, tunnel: TunnelRecord, cx: &mut Context<Self>) {
         let Some(backend) = self.data.backend() else {
             return;
         };
+        let asked = self.launcher().map(|launcher| launcher.downgrade());
+        #[cfg(test)]
+        {
+            self.tunnel_starts += 1;
+        }
         let keepalive = Some(self.prefs.ssh_keepalive_interval_seconds);
         let this = cx.entity().downgrade();
         let async_cx = cx.to_async();
@@ -187,8 +194,14 @@ impl AppShell {
             )
             .await;
             let _ = weak.update(cx, |this, cx| {
+                #[cfg(test)]
+                {
+                    this.tunnel_starts -= 1;
+                }
                 this.refresh_forwards(cx);
-                this.launcher_tunnel_settled(&tunnel.id, result.is_ok(), cx);
+                if this.launcher().map(|launcher| launcher.downgrade()) == asked {
+                    this.launcher_tunnel_settled(&tunnel.id, result.is_ok(), cx);
+                }
                 match result {
                     Ok(_) => {
                         this.show_toast(Status::Success, format!("Started tunnel “{name}”."), cx)

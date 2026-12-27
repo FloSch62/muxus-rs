@@ -91,6 +91,9 @@ pub struct AppShell {
     /// How often the window asked the system again whether it wants less motion.
     #[cfg(test)]
     pub(crate) motion_asked: usize,
+    /// How many tunnels the launcher started are still on their way to an outcome.
+    #[cfg(test)]
+    pub(crate) tunnel_starts: usize,
     pub focus_mode: bool,
     pub workspace_name: String,
     /// Forwards the backend reports (the top bar badge). The backend is not
@@ -268,6 +271,8 @@ impl AppShell {
             menu_shown: None,
             #[cfg(test)]
             motion_asked: 0,
+            #[cfg(test)]
+            tunnel_starts: 0,
             focus_mode: false,
             workspace_name: "Unsaved workspace".into(),
             alt_held: false,
