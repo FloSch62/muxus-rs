@@ -213,8 +213,7 @@ impl KeptReading {
 
     /// What the panel's entry for the host shows after this reading (the end of
     /// `refreshRex`): what the host's other tools said stays, and what its Rex and its tmux
-    /// said takes the place of their last reading. A host's tmux has no entry of its own in
-    /// the panel of this build, so only its trouble is told there.
+    /// said takes the place of their last reading.
     pub fn panel_after(
         &self,
         environments: &[HostEnvironment],
@@ -228,10 +227,16 @@ impl KeptReading {
         };
         let mut shown: Vec<HostEnvironment> = environments
             .iter()
-            .filter(|environment| !matches!(environment, HostEnvironment::Rex(_)))
+            .filter(|environment| {
+                !matches!(
+                    environment,
+                    HostEnvironment::Rex(_) | HostEnvironment::Tmux(_)
+                )
+            })
             .cloned()
             .collect();
         shown.extend(self.rex.environment.clone().map(HostEnvironment::Rex));
+        shown.extend(self.tmux.environment.clone().map(HostEnvironment::Tmux));
         let mut told: Vec<EnvironmentProblem> = problems
             .iter()
             .filter(|problem| !kept(problem.provider))
