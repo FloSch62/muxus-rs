@@ -16,7 +16,7 @@ use muxus_core::rex::{
     RexTerminalInfo, RexWindow, SessionServer,
 };
 use muxus_core::tmux::TmuxAction;
-use muxus_core::wsl::wsl_launch;
+use muxus_core::wsl::{wsl_distribution_of, wsl_launch};
 use muxus_session::environments::EnvironmentSource;
 use muxus_store::prefs::state::NewTerminalKind;
 
@@ -788,6 +788,24 @@ impl<'a> NewTerminals<'a> {
             environment: Some(new_kept_session(server)),
             ..LocalProfile::default()
         }))
+    }
+
+    /// What a shell that stands for a WSL distribution opens where new terminals there are
+    /// sessions a server keeps: a session of its own on the server that is in it. Nothing for
+    /// any other shell, which opens as itself (the distribution of `localShellSession`).
+    pub fn wsl_shell_profile(&self, shell: &LocalProfile) -> Option<SessionProfile> {
+        if shell.environment.is_some() {
+            return None;
+        }
+        let distribution = wsl_distribution_of(
+            shell.shell.as_deref(),
+            shell.args.as_deref().unwrap_or_default(),
+        )?;
+        let server = self.server(&EnvironmentHost::wsl(&distribution).key)?;
+        Some(SessionProfile::Local(wsl_profile(
+            &distribution,
+            new_kept_session(server),
+        )))
     }
 
     /// The server a new terminal on an SSH destination is a session of. A config host is

@@ -6,9 +6,7 @@ use std::time::Instant;
 use muxus_app::features::desktop::always_on_top;
 use muxus_app::features::forwarding::start::{DialAnswer, DialPrompt, start};
 use muxus_app::features::launcher::catalog::LauncherAction;
-use muxus_app::features::launcher::sessions::{
-    open_default_local_terminal, open_local_shell_profile,
-};
+use muxus_app::features::launcher::sessions::open_default_local_terminal;
 use muxus_app::features::launcher::{
     HostPickerEvent, LauncherContext, LauncherEvent, open_host_picker, open_quick_launcher,
 };
@@ -61,7 +59,6 @@ impl AppShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let now = Instant::now();
         match event.clone() {
             LauncherEvent::Close => {
                 self.close_overlay("launcher", window, cx);
@@ -84,13 +81,7 @@ impl AppShell {
                 self.connect_to_target(&target, &target, None, cx);
             }
             LauncherEvent::OpenLocalShell(profile) => {
-                open_local_shell_profile(
-                    &mut self.tabs,
-                    &mut self.launch_guard,
-                    &profile,
-                    None,
-                    now,
-                );
+                self.open_shell_profile(&profile, None, false, cx);
             }
             LauncherEvent::OpenHistory { query, selected_id } => {
                 self.open_history(&query, Some(selected_id), window, cx);

@@ -3,7 +3,7 @@
 
 use std::time::Instant;
 
-use muxus_core::protocol::SessionProfile;
+use muxus_core::protocol::{LocalProfile, SessionProfile};
 use muxus_core::rex::{RexEnvironment, SessionServer};
 use muxus_store::prefs::PrefsState;
 use muxus_store::prefs::state::NewTerminalKind;
@@ -223,6 +223,65 @@ fn does_not_take_a_normal_terminal_asked_for_right_after_a_rex_one_for_a_repeate
     let second = window.local(NewTerminals::plain(&rex).local_profile());
     assert_ne!(second, first);
     assert_eq!(window.tabs.tabs.len(), 2);
+}
+
+// opening a shell that stands for a WSL distribution
+
+fn wsl_shell(args: &[&str]) -> LocalProfile {
+    LocalProfile {
+        shell: Some("wsl.exe".into()),
+        args: Some(args.iter().map(|argument| argument.to_string()).collect()),
+        ..LocalProfile::default()
+    }
+}
+
+#[test]
+fn starts_a_rex_session_of_its_own_in_a_wsl_distribution_that_has_rex() {
+    let rex = remembered(&[EnvironmentHost::wsl("Ubuntu")]);
+    let opened = in_rex(&rex)
+        .wsl_shell_profile(&wsl_shell(&["-d", "ubuntu"]))
+        .expect("a session");
+    assert_eq!(
+        written(&opened),
+        json!({
+            "kind": "local", "shell": "wsl.exe", "args": ["-d", "ubuntu"],
+            "environment": { "kind": "rex", "startNew": true },
+        })
+    );
+}
+
+#[test]
+fn leaves_a_shell_alone_that_is_no_distribution_or_whose_distribution_has_no_rex() {
+    let rex = remembered(&[EnvironmentHost::wsl("Ubuntu"), EnvironmentHost::local()]);
+    let new = in_rex(&rex);
+    // Another distribution, where no Rex was found.
+    assert_eq!(new.wsl_shell_profile(&wsl_shell(&["-d", "Debian"])), None);
+    // Something in the distribution, not the distribution: another user, a command.
+    assert_eq!(
+        new.wsl_shell_profile(&wsl_shell(&["-d", "Ubuntu", "-u", "root"])),
+        None
+    );
+    assert_eq!(
+        new.wsl_shell_profile(&wsl_shell(&["-d", "Ubuntu", "--", "htop"])),
+        None
+    );
+    // The default distribution is not named, so nothing is known of it.
+    assert_eq!(new.wsl_shell_profile(&wsl_shell(&[])), None);
+    // A shell of this computer, though Rex runs here.
+    let bash = LocalProfile {
+        shell: Some("bash".into()),
+        ..LocalProfile::default()
+    };
+    assert_eq!(new.wsl_shell_profile(&bash), None);
+    // An ordinary terminal was asked for, or new terminals are no sessions of a server.
+    let ubuntu = wsl_shell(&["-d", "Ubuntu"]);
+    assert_eq!(NewTerminals::plain(&rex).wsl_shell_profile(&ubuntu), None);
+    for wanted in [NewTerminalKind::Normal, NewTerminalKind::Ask] {
+        assert_eq!(
+            NewTerminals::new(&rex, wanted).wsl_shell_profile(&ubuntu),
+            None
+        );
+    }
 }
 
 // connecting to a host

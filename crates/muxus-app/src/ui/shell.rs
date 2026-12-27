@@ -3,7 +3,6 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Instant;
 
 use muxus_app::data_source::DataSource;
 use muxus_app::features::settings::{PrefsChanged, SettingsPrefs};
@@ -447,7 +446,6 @@ impl AppShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let now = Instant::now();
         match event {
             SidebarEvent::OpenHost {
                 host,
@@ -457,13 +455,7 @@ impl AppShell {
             } => self.open_sidebar_host(host, *new_session, *repeat, *anchor, window, cx),
             SidebarEvent::OpenLocalTerminal => self.open_local(None, cx),
             SidebarEvent::OpenLocalShell(profile) => {
-                muxus_app::features::launcher::sessions::open_local_shell_profile(
-                    &mut self.tabs,
-                    &mut self.launch_guard,
-                    profile,
-                    None,
-                    now,
-                );
+                self.open_shell_profile(profile, None, false, cx);
             }
             SidebarEvent::QuickConnect(target) => {
                 self.connect_to_target(target, target, None, cx);

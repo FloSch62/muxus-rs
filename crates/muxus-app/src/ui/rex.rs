@@ -20,7 +20,9 @@ use muxus_app::features::forwarding::start::DialPrompt;
 use muxus_app::features::host_editor::view::rex::{
     RexAdded, RexHostChoice, RexHosts as EditorRexHosts, rex_form_offered, set_rex_hosts,
 };
-use muxus_app::features::launcher::sessions::open_default_local_terminal;
+use muxus_app::features::launcher::sessions::{
+    open_default_local_terminal, open_local_shell_profile_as,
+};
 use muxus_app::features::rex::RexPrefs;
 use muxus_app::features::rex::actions::{Asked, RexAnswer, RexAsk, close_kept_tab};
 use muxus_app::features::rex::dialogs::{RexDialog, RexDialogEvent};
@@ -61,7 +63,7 @@ use muxus_core::protocol::{
 use muxus_core::rex::{KeptActionResponse, RexSession, RexTerminalInfo};
 use muxus_session::environments::EnvironmentSource;
 use muxus_session::{ApiResult, Backend};
-use muxus_store::prefs::state::{KeptTabCloseAction, NewTerminalKind};
+use muxus_store::prefs::state::{KeptTabCloseAction, LocalShellProfileConfig, NewTerminalKind};
 use muxus_term::palette::TerminalTheme;
 use muxus_term::terminal_colors::theme_colors;
 use muxus_ui::gpui_kit::{
@@ -195,6 +197,11 @@ impl NewTerminalRule {
             (Some(id), _) => self.rule().saved_host_profile(id, profile),
             (None, SessionProfile::Ssh(ssh)) if ssh.environment.is_none() => {
                 self.rule().target_profile(&ssh.target)
+            }
+            // A shell that stands for a WSL distribution.
+            (None, SessionProfile::Local(shell)) => {
+                let kept = self.rule().wsl_shell_profile(shell);
+                kept.unwrap_or(profile)
             }
             _ => profile,
         }
@@ -902,6 +909,27 @@ impl AppShell {
             }
         }
         self.tabs_changed(cx);
+    }
+
+    /// `openLocalShellProfile`: a saved shell that was picked. One that enters a WSL
+    /// distribution opens a session Rex or tmux keeps there, where new terminals are such
+    /// sessions and that server is in it; `plain` asks for the shell itself.
+    pub(crate) fn open_shell_profile(
+        &mut self,
+        saved: &LocalShellProfileConfig,
+        replace: Option<&str>,
+        plain: bool,
+        cx: &mut Context<Self>,
+    ) -> String {
+        let new = self.new_terminals(plain, cx);
+        open_local_shell_profile_as(
+            &mut self.tabs,
+            &mut self.launch_guard,
+            saved,
+            replace,
+            Instant::now(),
+            &|profile, saved| new.profile(profile, saved),
+        )
     }
 
     /// A new terminal on this computer where it is a session of a server here, in the shell

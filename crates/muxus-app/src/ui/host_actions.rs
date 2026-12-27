@@ -26,7 +26,7 @@ use muxus_app::hosts::managed::alphabetize_managed_hosts;
 use muxus_app::hosts::tree::{all_containers, is_descendant_path, is_same_path, sibling_host_keys};
 use muxus_app::sidebar::folder_mutations::{delete_folder_plan, move_hosts_plan};
 use muxus_app::state::session_actions::{
-    connect_managed_host, open_hosts_question, open_managed_hosts, session_set_entry,
+    connect_managed_host, open_hosts_question, open_managed_hosts, session_set_entry_as,
 };
 use muxus_app::state::tabs::{TabStatus, TerminalTab};
 use muxus_core::api::HostOrderRequest;
@@ -259,7 +259,17 @@ impl AppShell {
                     // the rest replaces the tabs, so a group of such pages alone leaves them
                     // untouched.
                     let rest = this.open_browser_pages_of(hosts, cx);
-                    let entries: Vec<_> = rest.iter().filter_map(session_set_entry).collect();
+                    // Host by host as a click on it would open it: a session a server
+                    // keeps, where new terminals are those.
+                    let new = this.new_terminals(false, cx);
+                    let entries: Vec<_> = rest
+                        .iter()
+                        .filter_map(|host| {
+                            session_set_entry_as(host, &|profile, saved| {
+                                new.profile(profile, saved)
+                            })
+                        })
+                        .collect();
                     let started = if entries.is_empty() {
                         Vec::new()
                     } else {

@@ -263,7 +263,7 @@ pub fn connect_managed_host_as(
         // A distribution is entered by the shell that stands for it.
         ManagedHost::Wsl(entry) => {
             let (profile, title) =
-                crate::features::launcher::sessions::local_shell_launch(&entry.launcher);
+                crate::features::launcher::sessions::local_shell_session(&entry.launcher, as_new);
             open_local_terminal(tabs, guard, profile, &title, replace, now)
         }
         ManagedHost::Profile(entry) => {
@@ -333,12 +333,20 @@ pub fn close_picked_empty_tab(tabs: &mut TabsState, picked: Option<&str>) -> boo
 
 /// One host of `launchManagedHostGroup`: its profile, title and color for
 /// [`TabsState::launch_set`]. A saved page is one of them where it opens in a tab; the
-/// pages a browser shows are taken out by the window before.
+/// pages a browser shows are taken out by the window before. Ordinary sessions.
 pub fn session_set_entry(host: &ManagedHost) -> Option<crate::state::tabs::SessionSetEntry> {
+    session_set_entry_as(host, &|profile, _| profile)
+}
+
+/// [`session_set_entry`] where new terminals may be sessions a server keeps.
+pub fn session_set_entry_as(
+    host: &ManagedHost,
+    as_new: AsNewTerminal<'_>,
+) -> Option<crate::state::tabs::SessionSetEntry> {
     let color = host.metadata().and_then(|metadata| metadata.color.clone());
     Some(match host {
         ManagedHost::Ssh(entry) => crate::state::tabs::SessionSetEntry {
-            profile: crate::model::ssh_profile(entry.alias.clone()),
+            profile: as_new(crate::model::ssh_profile(entry.alias.clone()), None),
             title: entry
                 .metadata
                 .as_ref()
@@ -347,13 +355,16 @@ pub fn session_set_entry(host: &ManagedHost) -> Option<crate::state::tabs::Sessi
             color,
         },
         ManagedHost::Profile(entry) => crate::state::tabs::SessionSetEntry {
-            profile: with_profile_id(entry.profile.to_session_profile(), &entry.id),
+            profile: as_new(
+                with_profile_id(entry.profile.to_session_profile(), &entry.id),
+                Some(&entry.id),
+            ),
             title: host.display_name().to_string(),
             color,
         },
         ManagedHost::Wsl(entry) => {
             let (profile, title) =
-                crate::features::launcher::sessions::local_shell_launch(&entry.launcher);
+                crate::features::launcher::sessions::local_shell_session(&entry.launcher, as_new);
             crate::state::tabs::SessionSetEntry {
                 profile,
                 title,
