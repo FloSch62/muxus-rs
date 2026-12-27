@@ -427,6 +427,8 @@ pub struct MenuItem {
     option: bool,
     expanded: bool,
     submenu: bool,
+    font_size: Option<f32>,
+    detail_size: Option<f32>,
 }
 
 /// A [`MenuItem`] as the element it draws, with the focus it takes as an item
@@ -460,7 +462,24 @@ impl MenuItem {
             option: false,
             expanded: false,
             submenu: false,
+            font_size: None,
+            detail_size: None,
         }
+    }
+
+    /// `sx={{ fontSize }}` on an [`option`](Self::option): its type at `size` px, on a
+    /// line as many times it as the type it stands in for has.
+    pub fn font_size(mut self, size: f32) -> Self {
+        self.font_size = Some(size);
+        self
+    }
+
+    /// The [`detail`](Self::detail) of a menu's row at `size` px (`ListItemText` with
+    /// `slotProps={{ secondary: { sx: { fontSize } } }}`): the label keeps the type of a
+    /// menu's rows and the detail is body2 at that size, in the row's tracking.
+    pub fn detail_size(mut self, size: f32) -> Self {
+        self.detail_size = Some(size);
+        self
     }
 
     /// An option of a select field's or an autocomplete's list (role
@@ -622,7 +641,10 @@ impl MenuItem {
             } else {
                 theme.typography.body1
             };
-            (typo.size, typo.weight, typo.line_height, 0.)
+            match self.font_size {
+                Some(size) => (size, typo.weight, size * typo.line_height / typo.size, 0.),
+                None => (typo.size, typo.weight, typo.line_height, 0.),
+            }
         };
         let ink = if self.destructive {
             p.error.main
@@ -749,15 +771,39 @@ impl MenuItem {
             (Some(body), _) => item.child(div().flex_1().min_w_0().child(body)),
             (None, Some(detail)) => {
                 let (body2, caption) = (theme.typography.body2, theme.typography.caption);
-                item.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .flex_1()
-                        .min_w_0()
+                let lines = div().flex().flex_col().flex_1().min_w_0();
+                item.child(match self.detail_size.filter(|_| !self.option) {
+                    Some(detail_size) => {
+                        // Both lines at their fractional heights: GPUI would round each
+                        // up to whole device pixels, and a long menu would grow by it.
+                        let detail_line = detail_size * body2.line_height / body2.size;
+                        lines
+                            .h(px(line_height + detail_line))
+                            .child(
+                                div().h(px(line_height)).child(
+                                    label(self.label)
+                                        .size(size)
+                                        .weight(weight)
+                                        .line_height(line_height)
+                                        .tracking(tracking)
+                                        .color(ink),
+                                ),
+                            )
+                            .child(
+                                div().h(px(detail_line)).child(
+                                    label(detail)
+                                        .size(detail_size)
+                                        .weight(body2.weight)
+                                        .line_height(detail_line)
+                                        .tracking(tracking)
+                                        .color(p.text.secondary),
+                                ),
+                            )
+                    }
+                    None => lines
                         .child(label(self.label).variant(body2).color(ink))
                         .child(label(detail).variant(caption).color(p.text.secondary)),
-                )
+                })
             }
             (None, None) => item.child(
                 label(self.label)
