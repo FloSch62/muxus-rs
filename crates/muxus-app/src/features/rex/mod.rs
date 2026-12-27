@@ -3,7 +3,8 @@
 //! tabs, which links a program may ask to open, and which of the terminal's own answers a
 //! kept tab holds back.
 //!
-//! Nothing here draws: these are the rules the sidebar, the menus and the terminal view ask.
+//! Most of it draws nothing: these are the rules the sidebar, the menus and the terminal view
+//! ask. What is drawn here is the questions ([`dialogs::RexDialog`]).
 //!
 //! # What the sidebar, the tabs and the settings use
 //!
@@ -48,11 +49,19 @@
 //! - start the server on a host that has none running: [`hub::RexHub::start_rex_server`].
 //! - fold a host's sessions, or move one in the list: [`hub::RexHub::set_collapsed`],
 //!   [`hub::RexHub::place_session`].
+//!
+//! # The questions
+//!
+//! [`dialogs::RexDialog`] puts an [`actions::RexQuestion`] or the question of a link
+//! ([`open::RexOpenQuestion`]) before the person, over the whole window, and emits how it
+//! ended as a [`dialogs::RexDialogEvent`]: the answer goes to [`actions::RexAsk::answer`], the
+//! one about a link to [`hub::RexHub::rex_open_answered`].
 
 use muxus_store::prefs::PrefsState;
 use muxus_store::prefs::state::{KeptTabCloseAction, NewTerminalKind, RexOpenLinks};
 
 pub mod actions;
+pub mod dialogs;
 pub mod hosts;
 pub mod hub;
 pub mod info;
