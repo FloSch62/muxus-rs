@@ -36,6 +36,7 @@ pub fn managed_host_uses_system_open_ssh(host: &ManagedHost) -> bool {
             .as_ref()
             .is_some_and(|m| m.system_open_ssh == Some(true)),
         ManagedHost::Profile(entry) => entry.metadata.system_open_ssh == Some(true),
+        ManagedHost::Wsl(_) => false,
     }
 }
 

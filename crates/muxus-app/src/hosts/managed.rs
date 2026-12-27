@@ -5,10 +5,14 @@ use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
+use indexmap::IndexMap;
 use muxus_core::folder_paths::folder_path_segments;
+use muxus_store::prefs::state::{LocalShellProfileConfig, WslHostPlacement};
 
+use crate::features::environments::model::EnvironmentHost;
+use crate::hosts::host_sessions::wsl_host_key;
 use crate::hosts::organization::{
-    GroupKind, compare_sort_order, group_hosts, host_address, host_display_name, host_search_text,
+    GroupKind, group_hosts, host_address, host_display_name, host_search_text,
 };
 use crate::hosts::saved::{
     filter_saved_hosts, open_ssh_jump_hops, saved_host_address, saved_host_display_name,
@@ -22,11 +26,29 @@ use crate::model::{
 };
 use crate::util::locale_compare;
 
-/// A sidebar host from either source. Cheap to clone: entries are shared.
+/// A WSL distribution of this computer, listed as a host: there is no login,
+/// and what stands for it is the shell that enters it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WslHostEntry {
+    /// The distribution's name, as WSL registered it.
+    pub name: String,
+    /// The shell that enters it: its automatic entry, or the saved profile that stands for it.
+    pub launcher: LocalShellProfileConfig,
+    /// No saved profile stands for it: the launcher is the automatic one.
+    pub automatic: bool,
+    /// Of a saved host's metadata a distribution has its folder and nothing else.
+    pub metadata: HostMetadata,
+    /// Its place among the hosts: a number between those of its saved neighbours, which
+    /// the server numbers 0 upwards.
+    pub sort_order: Option<f64>,
+}
+
+/// A sidebar host from any source. Cheap to clone: entries are shared.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ManagedHost {
     Ssh(Arc<SshHostEntry>),
     Profile(Arc<SavedHostProfile>),
+    Wsl(Arc<WslHostEntry>),
 }
 
 impl ManagedHost {
@@ -38,11 +60,41 @@ impl ManagedHost {
         ManagedHost::Profile(Arc::new(entry))
     }
 
+    pub fn wsl(entry: WslHostEntry) -> Self {
+        ManagedHost::Wsl(Arc::new(entry))
+    }
+
+    /// A host Muxus keeps a record of: one of the two kinds that can be edited, deleted
+    /// and connected to (`isSavedManagedHost`).
+    pub fn is_saved(&self) -> bool {
+        !matches!(self, ManagedHost::Wsl(_))
+    }
+
+    /// The distribution a WSL host stands for.
+    pub fn wsl_entry(&self) -> Option<&WslHostEntry> {
+        match self {
+            ManagedHost::Wsl(entry) => Some(entry),
+            _ => None,
+        }
+    }
+
     /// Muxus metadata; ssh_config hosts may have none yet.
     pub fn metadata(&self) -> Option<&HostMetadata> {
         match self {
             ManagedHost::Ssh(entry) => entry.metadata.as_ref(),
             ManagedHost::Profile(entry) => Some(&entry.metadata),
+            ManagedHost::Wsl(entry) => Some(&entry.metadata),
+        }
+    }
+
+    /// Where the host was last put among its siblings.
+    pub fn sort_order(&self) -> Option<f64> {
+        match self {
+            ManagedHost::Wsl(entry) => entry.sort_order,
+            _ => self
+                .metadata()
+                .and_then(|metadata| metadata.sort_order)
+                .map(|order| order as f64),
         }
     }
 
@@ -57,6 +109,8 @@ impl ManagedHost {
         match self {
             ManagedHost::Ssh(_) => ProfileKind::Ssh,
             ManagedHost::Profile(entry) => entry.profile_kind(),
+            // What stands for a distribution is the shell that enters it.
+            ManagedHost::Wsl(_) => ProfileKind::Local,
         }
     }
 
@@ -106,6 +160,51 @@ pub fn editable_managed_host_for_profile(
         .map(|entry| ManagedHost::ssh(entry.clone()))
 }
 
+/// The distributions as hosts, each filed where it was last put (`wslManagedHosts`).
+/// `hosts` are the launchers that stand for a distribution, by their id; `automatic` the
+/// launchers no saved profile was made of.
+pub fn wsl_managed_hosts(
+    launchers: &[LocalShellProfileConfig],
+    hosts: &IndexMap<String, EnvironmentHost>,
+    placement: &IndexMap<String, WslHostPlacement>,
+    automatic: &[LocalShellProfileConfig],
+) -> Vec<ManagedHost> {
+    launchers
+        .iter()
+        .filter_map(|launcher| {
+            let host = hosts.get(&launcher.id)?;
+            let name = host.wsl.as_deref().filter(|name| !name.is_empty())?;
+            let placed = placement.get(&host.key);
+            Some(ManagedHost::wsl(WslHostEntry {
+                name: name.to_string(),
+                launcher: launcher.clone(),
+                automatic: automatic.iter().any(|listed| listed.id == launcher.id),
+                metadata: HostMetadata {
+                    group: placed
+                        .and_then(|placed| placed.group.clone())
+                        .filter(|group| !group.is_empty()),
+                    ..Default::default()
+                },
+                sort_order: placed.and_then(|placed| placed.sort_order),
+            }))
+        })
+        .collect()
+}
+
+fn wsl_host_search_text(entry: &WslHostEntry) -> String {
+    [
+        entry.name.as_str(),
+        entry.launcher.name.as_str(),
+        "wsl",
+        entry.launcher.shell.as_str(),
+    ]
+    .into_iter()
+    .chain(entry.launcher.args.iter().map(String::as_str))
+    .collect::<Vec<_>>()
+    .join(" ")
+    .to_lowercase()
+}
+
 /// A group of the sidebar: a Muxus folder path or an ssh_config file's ungrouped hosts.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ManagedHostGroup {
@@ -123,6 +222,19 @@ pub fn group_managed_hosts(
     files: &[String],
     root_file: Option<&str>,
     filter: &str,
+) -> Vec<ManagedHostGroup> {
+    group_listed_hosts(ssh_hosts, saved_profiles, files, root_file, filter, &[])
+}
+
+/// The same, with the WSL distributions to file among them, where they are listed as
+/// hosts (`groupManagedHosts` with its `wslHosts`).
+pub fn group_listed_hosts(
+    ssh_hosts: &[SshHostEntry],
+    saved_profiles: &[SavedHostProfile],
+    files: &[String],
+    root_file: Option<&str>,
+    filter: &str,
+    wsl_hosts: &[ManagedHost],
 ) -> Vec<ManagedHostGroup> {
     let profiles = filter_saved_hosts(saved_profiles, filter);
     let has_saved_custom_groups = profiles.iter().any(|profile| {
@@ -153,18 +265,26 @@ pub fn group_managed_hosts(
         .filter(|(_, group)| group.kind == GroupKind::Custom)
         .map(|(index, group)| (group.key.clone(), index))
         .collect();
-    let mut ungrouped: Vec<&SavedHostProfile> = Vec::new();
+    let mut ungrouped: Vec<ManagedHost> = Vec::new();
+    let needle = filter.trim().to_lowercase();
+    let tokens = search_tokens(&needle);
+    let distributions = wsl_hosts.iter().filter(|host| {
+        host.wsl_entry().is_some_and(|entry| {
+            let searchable = wsl_host_search_text(entry);
+            tokens.iter().all(|token| searchable.contains(&**token))
+        })
+    });
 
-    for profile in profiles {
-        let label = profile
-            .metadata
-            .group
-            .as_deref()
-            .map(str::trim)
-            .unwrap_or("");
+    for host in profiles
+        .into_iter()
+        .map(|entry| ManagedHost::profile(entry.clone()))
+        .chain(distributions.cloned())
+    {
+        let label = host.group().map(str::trim).unwrap_or("").to_string();
+        let label = label.as_str();
         // A group of only separators (`/`) names no folder: the host is ungrouped.
         if folder_path_segments(label).is_empty() {
-            ungrouped.push(profile);
+            ungrouped.push(host);
             continue;
         }
         let key = format!("custom:{}", label.to_lowercase());
@@ -182,9 +302,7 @@ pub fn group_managed_hosts(
                 groups.len() - 1
             }
         };
-        groups[index]
-            .hosts
-            .push(ManagedHost::profile(profile.clone()));
+        groups[index].hosts.push(host);
     }
 
     if !ungrouped.is_empty() {
@@ -217,11 +335,7 @@ pub fn group_managed_hosts(
         };
         // A mixed group is no longer sourced solely from one ssh_config file.
         groups[index].tooltip = None;
-        groups[index].hosts.extend(
-            ungrouped
-                .into_iter()
-                .map(|entry| ManagedHost::profile(entry.clone())),
-        );
+        groups[index].hosts.extend(ungrouped);
     }
 
     for group in &mut groups {
@@ -255,6 +369,7 @@ pub fn best_managed_host_match<'a>(
         let searchable = match host {
             ManagedHost::Ssh(entry) => host_search_text(entry),
             ManagedHost::Profile(entry) => saved_host_search_text(entry),
+            ManagedHost::Wsl(entry) => wsl_host_search_text(entry),
         };
         let label = managed_host_display_name(host).to_lowercase();
         let Some(score) = match_score(&label, &searchable, normalized_query, &tokens) else {
@@ -292,6 +407,10 @@ pub fn managed_host_display_name(host: &ManagedHost) -> &str {
     match host {
         ManagedHost::Ssh(entry) => host_display_name(entry),
         ManagedHost::Profile(entry) => saved_host_display_name(entry),
+        ManagedHost::Wsl(entry) => match entry.launcher.name.trim() {
+            "" => &entry.name,
+            name => name,
+        },
     }
 }
 
@@ -328,17 +447,21 @@ pub fn managed_host_address(host: &ManagedHost) -> String {
     match host {
         ManagedHost::Ssh(entry) => host_address(entry),
         ManagedHost::Profile(entry) => saved_host_address(entry),
+        ManagedHost::Wsl(entry) => format!("WSL \u{b7} {}", entry.name),
     }
 }
 
-pub fn managed_host_ref(host: &ManagedHost) -> ManagedHostRef {
+/// How the server names a saved host; a distribution is installed, not saved, and has
+/// no such name.
+pub fn managed_host_ref(host: &ManagedHost) -> Option<ManagedHostRef> {
     match host {
-        ManagedHost::Ssh(entry) => ManagedHostRef::Ssh {
+        ManagedHost::Ssh(entry) => Some(ManagedHostRef::Ssh {
             alias: entry.alias.clone(),
-        },
-        ManagedHost::Profile(entry) => ManagedHostRef::Profile {
+        }),
+        ManagedHost::Profile(entry) => Some(ManagedHostRef::Profile {
             id: entry.id.clone(),
-        },
+        }),
+        ManagedHost::Wsl(_) => None,
     }
 }
 
@@ -349,11 +472,13 @@ pub fn managed_host_ref_key(reference: &ManagedHostRef) -> String {
     }
 }
 
-/// Stable identity used for list keys, drag state, and reorder payloads.
+/// Stable identity used for list keys, drag state, and reorder payloads. A
+/// distribution's is the key its sessions and workloads are kept under.
 pub fn managed_host_key(host: &ManagedHost) -> String {
     match host {
         ManagedHost::Ssh(entry) => format!("ssh:{}", entry.alias),
         ManagedHost::Profile(entry) => format!("profile:{}", entry.id),
+        ManagedHost::Wsl(entry) => wsl_host_key(&entry.name),
     }
 }
 
@@ -371,6 +496,8 @@ pub fn managed_host_supports_sftp(host: &ManagedHost) -> bool {
         ManagedHost::Profile(entry) => {
             entry.profile_kind() == ProfileKind::Ssh && allowed(Some(&entry.metadata))
         }
+        // A distribution's files are this computer's: there is no SSH to browse them over.
+        ManagedHost::Wsl(_) => false,
     }
 }
 
@@ -392,6 +519,12 @@ pub fn managed_host_copy_command(
             return CopyCommand {
                 label: "Copy ssh command",
                 text: format!("ssh {}", entry.alias),
+            };
+        }
+        ManagedHost::Wsl(entry) => {
+            return CopyCommand {
+                label: "Copy wsl command",
+                text: format!("wsl.exe -d {}", shell_argument(&entry.name)),
             };
         }
         ManagedHost::Profile(entry) => entry,
@@ -630,11 +763,12 @@ pub fn sort_managed_hosts(hosts: &[ManagedHost]) -> Vec<ManagedHost> {
 }
 
 fn compare_managed_hosts(a: &ManagedHost, b: &ManagedHost) -> Ordering {
-    compare_sort_order(
-        a.metadata().and_then(|m| m.sort_order),
-        b.metadata().and_then(|m| m.sort_order),
-    )
-    .then_with(|| locale_compare(managed_host_display_name(a), managed_host_display_name(b)))
+    // `Number.MAX_SAFE_INTEGER` stands in for "never placed".
+    const NEVER_PLACED: f64 = 9_007_199_254_740_991.0;
+    a.sort_order()
+        .unwrap_or(NEVER_PLACED)
+        .total_cmp(&b.sort_order().unwrap_or(NEVER_PLACED))
+        .then_with(|| locale_compare(managed_host_display_name(a), managed_host_display_name(b)))
 }
 
 #[cfg(test)]
@@ -728,6 +862,7 @@ pub(crate) mod tests {
             .map(|host| match host {
                 ManagedHost::Profile(entry) => format!("profile:{}", entry.kind.as_str()),
                 ManagedHost::Ssh(_) => "ssh:ssh".into(),
+                ManagedHost::Wsl(_) => "wsl:wsl".into(),
             })
             .collect()
     }
@@ -853,18 +988,18 @@ pub(crate) mod tests {
         assert_eq!(managed_host_key(&telnet), "profile:telnet-console");
         assert_eq!(
             managed_host_ref(&ssh),
-            ManagedHostRef::Ssh {
+            Some(ManagedHostRef::Ssh {
                 alias: "router".into()
-            }
+            })
         );
         assert_eq!(
             managed_host_ref(&serial),
-            ManagedHostRef::Profile {
+            Some(ManagedHostRef::Profile {
                 id: "serial-rack".into()
-            }
+            })
         );
         assert_eq!(
-            managed_host_ref_key(&managed_host_ref(&serial)),
+            managed_host_ref_key(&managed_host_ref(&serial).expect("a saved host")),
             "profile:serial-rack"
         );
     }

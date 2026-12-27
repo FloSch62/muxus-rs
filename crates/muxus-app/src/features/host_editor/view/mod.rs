@@ -327,7 +327,8 @@ fn editor_kind(target: &HostEditorTarget) -> SavedHostKind {
     match target {
         HostEditorTarget::New(new) => new.kind.unwrap_or(SavedHostKind::Ssh),
         HostEditorTarget::Edit(host) | HostEditorTarget::Duplicate(host) => match host {
-            ManagedHost::Ssh(_) => SavedHostKind::Ssh,
+            // A distribution has no record: the editor is never opened for one.
+            ManagedHost::Ssh(_) | ManagedHost::Wsl(_) => SavedHostKind::Ssh,
             ManagedHost::Profile(entry) => entry.kind,
         },
     }
@@ -455,6 +456,7 @@ impl HostEditor {
                             self.web = draft;
                         }
                     }
+                    ManagedHost::Wsl(_) => {}
                 }
             }
         }
@@ -698,6 +700,7 @@ impl HostEditor {
         let name = |host: &ManagedHost| match host {
             ManagedHost::Ssh(entry) => entry.alias.clone(),
             ManagedHost::Profile(entry) => entry.name.clone(),
+            ManagedHost::Wsl(entry) => entry.name.clone(),
         };
         match &self.target {
             HostEditorTarget::New(_) => "Add host".into(),

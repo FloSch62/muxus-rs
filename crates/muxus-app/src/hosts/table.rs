@@ -32,8 +32,7 @@ pub enum HostKind {
     Gnmi,
     Netconf,
     Web,
-    /// A WSL distribution listed as a host. No `ManagedHost` is one yet, so nothing is of
-    /// this kind until the WSL hosts add theirs; the name is here for the lists that show it.
+    /// A WSL distribution listed as a host.
     Wsl,
 }
 
@@ -92,6 +91,7 @@ pub fn managed_host_kind(host: &ManagedHost) -> HostKind {
     match host {
         ManagedHost::Ssh(_) => HostKind::Ssh,
         ManagedHost::Profile(entry) => entry.kind.into(),
+        ManagedHost::Wsl(_) => HostKind::Wsl,
     }
 }
 
@@ -115,6 +115,7 @@ pub fn host_folder_label(host: &ManagedHost, below_depth: usize) -> String {
 pub fn host_jump_route(host: &ManagedHost, saved_profiles: Option<&[SavedHostProfile]>) -> String {
     let entry = match host {
         ManagedHost::Ssh(entry) => return entry.resolved.proxy_jump.join(" → "),
+        ManagedHost::Wsl(_) => return String::new(),
         ManagedHost::Profile(entry) => entry,
     };
     let gateway = match &entry.profile {

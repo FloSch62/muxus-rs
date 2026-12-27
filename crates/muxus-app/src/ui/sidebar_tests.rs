@@ -1432,11 +1432,289 @@ mod menus {
         LocalShellMenuInput {
             profile: None,
             wsl: false,
+            key: muxus_app::features::environments::model::LOCAL_ENVIRONMENT_KEY,
             open_tabs: &[],
             kept: KeptFacts::default(),
             distribution: None,
+            wsl_host: None,
+            wsl_pending: false,
             stay_connected: false,
         }
+    }
+
+    fn wsl_launcher(name: &str) -> LocalShellProfileConfig {
+        LocalShellProfileConfig {
+            id: format!("wsl:{name}"),
+            name: name.into(),
+            shell: "wsl.exe".into(),
+            args: vec!["-d".into(), name.into()],
+            ..Default::default()
+        }
+    }
+
+    fn wsl_distribution(name: &str, running: Option<bool>) -> WslDistribution {
+        WslDistribution {
+            name: name.into(),
+            is_default: false,
+            running,
+            kept: None,
+            sessions: None,
+            icon: None,
+        }
+    }
+
+    /// The row that stands for a distribution among the hosts: what the distribution keeps
+    /// is listed beneath it, it takes a first session, and it is filed in a folder like a
+    /// host (`wslHost` of `LocalShellContextMenu.tsx`).
+    #[test]
+    fn the_menu_of_a_wsl_distribution_listed_with_the_hosts() {
+        let ubuntu = wsl_launcher("Ubuntu");
+        let listing = muxus_app::hosts::wsl::WslListing::new(
+            &[],
+            true,
+            &[wsl_distribution("Ubuntu", Some(true))],
+            &Default::default(),
+            &Default::default(),
+        );
+        let host = &listing.hosts[0];
+        let distribution = &listing.distributions[0];
+        // tmux was found in it, and keeps nothing yet.
+        let found = tmux_record("wsl:ubuntu", 0);
+        let tabs = ["tab-1".to_owned()];
+        let menu = |pending: bool| {
+            local_shell_menu_rows(&LocalShellMenuInput {
+                profile: Some(&ubuntu),
+                wsl: true,
+                key: "wsl:ubuntu",
+                open_tabs: &tabs,
+                kept: KeptFacts {
+                    record: Some(&found),
+                    link: None,
+                },
+                distribution: Some(distribution),
+                wsl_host: Some(host),
+                wsl_pending: pending,
+                stay_connected: false,
+            })
+        };
+        let rows = menu(false);
+        assert_eq!(
+            labels(&rows),
+            [
+                "Open",
+                "New tmux session…",
+                "Close its tab",
+                "Keep running in background",
+                "Stop…",
+                "Move to folder…",
+                "Save as profile",
+                "---",
+                "WSL settings…",
+            ]
+        );
+        assert!(disabled(&rows).is_empty());
+        assert!(matches!(
+            action(row(&rows, "New tmux session…")),
+            SidebarAction::KeptSessions {
+                key,
+                ask: KeptAsk::NewSession(SessionServer::Tmux),
+            } if key == "wsl:ubuntu"
+        ));
+        assert!(matches!(
+            action(row(&rows, "Move to folder…")),
+            SidebarAction::MoveHosts(hosts) if keys(hosts) == ["wsl:ubuntu"]
+        ));
+        // While it is being started or stopped, neither is asked again.
+        assert_eq!(
+            disabled(&menu(true)),
+            ["Keep running in background", "Stop…"]
+        );
+
+        // With sessions, the rows of what keeps them carry the distribution's key.
+        let kept = tmux_record("wsl:ubuntu", 2);
+        let rows = local_shell_menu_rows(&LocalShellMenuInput {
+            profile: Some(&ubuntu),
+            wsl: true,
+            key: "wsl:ubuntu",
+            kept: KeptFacts {
+                record: Some(&kept),
+                link: None,
+            },
+            distribution: Some(distribution),
+            wsl_host: Some(host),
+            ..local_row()
+        });
+        assert!(matches!(
+            action(row(&rows, "New tmux session…")),
+            SidebarAction::KeptSessions { key, .. } if key == "wsl:ubuntu"
+        ));
+
+        // A stopped one takes no session: it would have to be started for it.
+        let stopped = wsl_distribution("Ubuntu", Some(false));
+        let rows = local_shell_menu_rows(&LocalShellMenuInput {
+            profile: Some(&ubuntu),
+            wsl: true,
+            key: "wsl:ubuntu",
+            kept: KeptFacts {
+                record: Some(&found),
+                link: None,
+            },
+            distribution: Some(&stopped),
+            wsl_host: Some(host),
+            ..local_row()
+        });
+        assert_eq!(
+            labels(&rows),
+            [
+                "Open",
+                "Start in background",
+                "Move to folder…",
+                "Save as profile",
+                "---",
+                "WSL settings…",
+            ]
+        );
+    }
+
+    /// The distributions are hosts of the panel: listed with the saved ones, not beneath
+    /// "Local terminal", and their menu is that of the shell that enters them.
+    #[gpui::test]
+    fn wsl_distributions_are_hosts_of_the_panel(cx: &mut TestAppContext) {
+        let saved = |id: &str, name: &str, args: &[&str]| LocalShellProfileConfig {
+            id: id.into(),
+            name: name.into(),
+            shell: "wsl.exe".into(),
+            args: args.iter().map(|argument| argument.to_string()).collect(),
+            ..Default::default()
+        };
+        let root = saved("root", "Ubuntu as root", &["-d", "Ubuntu", "-u", "root"]);
+        let mut h = harness(cx);
+        h.sidebar.update(h.cx, |sidebar, cx| {
+            sidebar.set_local_shell_prefs(
+                vec![saved("mine", "Ubuntu dev", &["-d", "Ubuntu"]), root.clone()],
+                true,
+                [(
+                    "wsl:debian".to_string(),
+                    muxus_store::prefs::state::WslHostPlacement {
+                        group: Some("Lab".into()),
+                        sort_order: None,
+                    },
+                )]
+                .into_iter()
+                .collect(),
+                cx,
+            );
+            sidebar.set_wsl_distributions(
+                vec![
+                    wsl_distribution("Ubuntu", Some(true)),
+                    wsl_distribution("Debian", Some(false)),
+                ],
+                cx,
+            );
+        });
+        h.redraw();
+        let (rows, beneath_local, total) = h.sidebar.read_with(h.cx, |sidebar, _| {
+            (
+                sidebar
+                    .rows
+                    .iter()
+                    .map(|row| format!("{}{}", "  ".repeat(row.depth), row.node.label()))
+                    .collect::<Vec<_>>(),
+                sidebar
+                    .visible_local_shells()
+                    .into_iter()
+                    .map(|entry| entry.profile.name)
+                    .collect::<Vec<_>>(),
+                sidebar.host_total,
+            )
+        });
+        // One nobody has placed yet is listed first; one filed in a folder is in it.
+        assert_eq!(
+            rows,
+            [
+                "Ubuntu dev",
+                "Lab",
+                "  Debian",
+                "  gamma",
+                "Prod",
+                "  alpha",
+                "  beta",
+                "delta"
+            ]
+        );
+        // The launcher that enters it as another user starts it, and is no row of it.
+        assert_eq!(beneath_local, ["Ubuntu as root"]);
+        assert_eq!(total, 6);
+
+        // A saved profile stands for its distribution: the menu is that profile's.
+        let ubuntu = host_named(&mut h, "Ubuntu dev");
+        assert_eq!(ubuntu.key(), "wsl:ubuntu");
+        let menu = |h: &mut Harness<'_>, host: ManagedHost| {
+            menu_rows(
+                h,
+                &SidebarMenu::Host {
+                    host,
+                    position: at(),
+                },
+            )
+        };
+        let rows = menu(&mut h, ubuntu.clone());
+        assert_eq!(
+            labels(&rows),
+            [
+                "Open",
+                "Keep running in background",
+                "Stop…",
+                "Move to folder…",
+                "---",
+                "Local shell settings…",
+            ]
+        );
+        assert!(matches!(
+            &row(&rows, "Open").command,
+            MenuCommand::Emit(SidebarEvent::OpenLocalShell(profile)) if profile.id == "mine"
+        ));
+        // One listed automatically can be saved as a profile; stopped, there is nothing
+        // of it to stop.
+        let debian = host_named(&mut h, "Debian");
+        assert_eq!(
+            labels(&menu(&mut h, debian)),
+            [
+                "Open",
+                "Start in background",
+                "Move to folder…",
+                "Save as profile",
+                "---",
+                "WSL settings…",
+            ]
+        );
+        let rows = menu_rows(
+            &mut h,
+            &SidebarMenu::LocalShell {
+                position: at(),
+                profile: Some(root),
+                wsl: false,
+            },
+        );
+        assert_eq!(
+            labels(&rows),
+            [
+                "Open",
+                "Keep running in background",
+                "Stop…",
+                "---",
+                "Local shell settings…",
+            ]
+        );
+
+        // While one is being started or stopped, neither is asked of it again.
+        h.sidebar.update(h.cx, |sidebar, cx| {
+            sidebar.set_wsl_pending("ubuntu", true, cx)
+        });
+        assert_eq!(
+            disabled(&menu(&mut h, ubuntu)),
+            ["Keep running in background", "Stop…"]
+        );
     }
 
     /// `LocalShellContextMenu.tsx`: Local terminal, and a saved shell profile.

@@ -6,10 +6,9 @@ use muxus_ui::color::{alpha, try_hex};
 use muxus_ui::gpui_kit::prelude::FluentBuilder;
 use muxus_ui::gpui_kit::{
     AnyElement, ClickEvent, Context, Div, ElementId, Hsla, InteractiveElement, IntoElement,
-    MouseButton, ParentElement, SharedString, Stateful, StatefulInteractiveElement, Styled, Svg,
-    Window, div, px,
+    MouseButton, ParentElement, SharedString, Stateful, StatefulInteractiveElement, Styled, Window,
+    div, px,
 };
-use muxus_ui::host_icon::host_icon;
 use muxus_ui::host_name::host_name;
 use muxus_ui::icon::icon;
 use muxus_ui::label::{Label, label};
@@ -23,7 +22,6 @@ use super::view::{HostsTab, HostsTabEvent};
 use crate::features::environments::model::LOCAL_ENVIRONMENT_KEY;
 use crate::hosts::managed::ManagedHost;
 use crate::hosts::table::{HOST_KIND_LABELS, HostsTableColumn, HostsTableRow};
-use crate::sidebar::kind_icon::host_kind_icon_name;
 use muxus_store::prefs::hosts_table_sort::next_hosts_table_sort;
 
 /// Where a table lists what runs on a host: a step in from the host's icon, as the
@@ -78,7 +76,7 @@ fn cell(text: impl Into<SharedString>, width: f32, theme: &Theme) -> Div {
 }
 
 /// `TableIcon`: the icon of a row, with the dot of a host that tabs are open to.
-fn table_icon(glyph: Svg, live: Option<LiveDot>, theme: &Theme) -> Div {
+fn table_icon(glyph: impl IntoElement, live: Option<LiveDot>, theme: &Theme) -> Div {
     let p = theme.palette;
     let mut mark = div().relative().flex().flex_none().child(glyph);
     if let Some(live) = live {
@@ -304,13 +302,7 @@ impl HostsTab {
                     .w(px(columns[1]))
                     .pr(px(12.))
                     .child(table_icon(
-                        host_icon(
-                            host.metadata()
-                                .and_then(|metadata| metadata.icon.as_deref()),
-                            host_kind_icon_name(host.kind()),
-                            16.,
-                            color.unwrap_or(p.text.secondary),
-                        ),
+                        self.host_glyph(host, 16., color.unwrap_or(p.text.secondary)),
                         live_dot(live),
                         theme,
                     ))

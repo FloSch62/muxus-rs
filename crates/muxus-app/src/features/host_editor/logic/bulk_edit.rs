@@ -282,6 +282,7 @@ pub fn is_ssh_host(host: &ManagedHost) -> bool {
     match host {
         ManagedHost::Ssh(_) => true,
         ManagedHost::Profile(entry) => matches!(entry.profile, SavedHostSessionProfile::Ssh(_)),
+        ManagedHost::Wsl(_) => false,
     }
 }
 
@@ -351,6 +352,7 @@ fn ssh_options(host: &ManagedHost) -> Option<SshOptions> {
             }),
             _ => None,
         },
+        ManagedHost::Wsl(_) => None,
     }
 }
 
@@ -555,6 +557,8 @@ pub fn bulk_edit_plan(
                         });
                     }
                 }
+                // A distribution has no record to edit.
+                ManagedHost::Wsl(_) => {}
             }
         }
 

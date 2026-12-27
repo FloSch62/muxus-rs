@@ -44,7 +44,7 @@ pub fn managed_off_hosts(ssh_hosts: &[SshHostEntry], saved: &[SavedHostProfile])
         .map(|host| OffHost {
             key: managed_host_key(&host),
             label: managed_host_display_name(&host).to_string(),
-            host: Some(managed_host_ref(&host)),
+            host: managed_host_ref(&host),
         })
         .collect()
 }
