@@ -10,6 +10,7 @@
 //! One module's tests: `cargo test -p muxus-ui --test it focus_order::`.
 
 mod focus_order;
+mod keys_return;
 mod less_motion;
 mod menu_keyboard;
 mod meter;

@@ -458,13 +458,9 @@ impl MenuFocus {
             let container = this.container.clone();
             cx.defer(move |cx| {
                 let _ = handle.update(cx, |_, window, cx| {
-                    let stranded = match window.focused(cx) {
-                        None => true,
-                        Some(focused) => focused == container || items.contains(&focused),
-                    };
-                    if stranded {
-                        window.focus(&previous, cx);
-                    }
+                    let own =
+                        |focused: &FocusHandle| *focused == container || items.contains(focused);
+                    crate::widgets::focus::return_keys(&previous, own, window, cx);
                 });
             });
         })
