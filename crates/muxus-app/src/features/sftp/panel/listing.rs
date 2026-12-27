@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use muxus_ui::gpui_kit::{
-    Image, ImageFormat, ImageSource, ObjectFit, ScrollStrategy, StyledImage, Transformation,
+    Hsla, Image, ImageFormat, ImageSource, ObjectFit, ScrollStrategy, StyledImage, Transformation,
     UniformListScrollHandle, img, percentage,
 };
 use muxus_ui::widgets::Tooltip;
@@ -38,6 +38,20 @@ const CHEVRON_SLOT: f32 = 18.;
 /// A listing narrower than this has no room for the modification times, such as the browser
 /// docked in the sidebar.
 const NARROW_LISTING: f32 = 360.;
+/// How strongly the folder a drop goes into is tinted (`[data-drop]`).
+const DROP_TINT: f32 = 0.16;
+
+/// The line around the folder a drop goes into: `outline: 1px solid`, drawn inside the row
+/// (`outlineOffset: -1`) and over what the row holds, so nothing in it moves.
+fn drop_outline(color: Hsla, radius: f32) -> impl IntoElement {
+    div()
+        .absolute()
+        .inset_0()
+        .rounded(px(radius))
+        .border_1()
+        .border_color(color)
+}
+
 /// A pause this long, and typing starts a new word.
 const TYPE_AHEAD_RESET: Duration = Duration::from_millis(700);
 
@@ -66,6 +80,8 @@ pub(super) struct ListingState {
     thumbnails: Thumbnails<ImageSource>,
     /// Where the view menu is open.
     view_menu: Option<Point<Pixels>>,
+    /// The key of the folder row a drag is over, which a drop goes into (`dropKey`).
+    pub drop_key: Option<String>,
     /// The folders to open in the tree once the folder the browser starts in is listed.
     pub restoring: Option<HashSet<String>>,
 }
@@ -86,6 +102,7 @@ impl Default for ListingState {
             open_gesture: FileOpenGesture::default(),
             thumbnails: Thumbnails::default(),
             view_menu: None,
+            drop_key: None,
             restoring: None,
         }
     }
@@ -571,7 +588,7 @@ impl SftpPanel {
     /// The button of the view menu, beside the filter.
     pub(super) fn render_view_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let view = self.view(cx);
-        IconButton::new("sftp-view", view_icon(view))
+        self.bar_button("sftp-view", view_icon(view), false, cx)
             .tooltip(format!("View: {}", view.label()))
             .on_click(cx.listener(|this, event: &ClickEvent, _, cx| {
                 this.list.view_menu = Some(event.position());
@@ -760,7 +777,7 @@ impl SftpPanel {
         let p = theme.palette;
         let sort = self.sort;
         // On hover, an unsorted column's faint arrow shows where a click starts.
-        let sort_label = |id: &'static str, key: SftpSortKey, text: &'static str| {
+        let mut sort_label = |id: &'static str, key: SftpSortKey, text: &'static str| {
             let direction = |sort: SftpSort| {
                 if sort.descending {
                     SortDirection::Desc
@@ -769,6 +786,7 @@ impl SftpPanel {
                 }
             };
             TableSortLabel::new(id, text, (sort.key == key).then(|| direction(sort)))
+                .focus_handle(&self.stops.stop(id, true, cx))
                 .idle(direction(next_sftp_sort(sort, key)))
                 .arrow(13., 2.)
                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -859,7 +877,9 @@ impl SftpPanel {
         cx: &mut Context<Self>,
     ) -> muxus_ui::gpui_kit::Stateful<muxus_ui::gpui_kit::Div> {
         let (clicked, asked) = (row.clone(), row.clone());
+        let selector = format!("sftp-row-{}", row.key);
         let element = element
+            .debug_selector(move || selector)
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                 this.on_row_click(&clicked, event, window, cx)
             }))
@@ -869,15 +889,36 @@ impl SftpPanel {
                     this.on_row_menu(&asked, event.position, cx)
                 }),
             );
-        // A folder takes what is dropped on it from the other side.
+        // A folder takes what is dropped on it: entries of the other side, and files of
+        // this computer dragged in from the desktop.
         let element = if is_folder_entry(&row.entry) {
-            let into = row.path.clone();
-            let over = alpha(cx.theme().palette.primary.main, 0.16);
+            let (into, files_into) = (row.path.clone(), row.path.clone());
+            let (rows_key, files_key) = (row.key.clone(), row.key.clone());
+            let me = cx.entity_id();
             element
                 .can_drop(self.takes_drop(cx))
-                .drag_over::<DraggedRows>(move |style, _, _, _| style.bg(over))
+                .on_drag_move(cx.listener(
+                    move |this, event: &DragMoveEvent<DraggedRows>, _, cx| {
+                        // A pane does not take its own entries back.
+                        if event.bounds.contains(&event.event.position)
+                            && event.drag(cx).source.entity_id() != me
+                        {
+                            this.drag_over_folder(&rows_key);
+                        }
+                    },
+                ))
+                .on_drag_move(cx.listener(
+                    move |this, event: &DragMoveEvent<ExternalPaths>, _, _| {
+                        if event.bounds.contains(&event.event.position) {
+                            this.drag_over_folder(&files_key);
+                        }
+                    },
+                ))
                 .on_drop(cx.listener(move |this, dragged: &DraggedRows, window, cx| {
                     this.on_drop_rows(dragged, Some(into.clone()), window, cx)
+                }))
+                .on_drop(cx.listener(move |this, paths: &ExternalPaths, window, cx| {
+                    this.on_drop_paths(paths, Some(files_into.clone()), window, cx)
                 }))
         } else {
             element
@@ -968,7 +1009,10 @@ impl SftpPanel {
             .pr(px(6.))
             .rounded(px(6.))
             .cursor(CursorStyle::Arrow);
-        line = if selected {
+        let drop_target = self.list.drop_key.as_deref() == Some(row.key.as_str());
+        line = if drop_target {
+            line.bg(alpha(p.primary.main, DROP_TINT))
+        } else if selected {
             line.bg(p.action.selected)
         } else {
             line.hover(move |style| style.bg(p.action.hover))
@@ -976,6 +1020,9 @@ impl SftpPanel {
         if cursor {
             // The keyboard's place, shown only while the listing has the keyboard.
             line = line.border(px(1.5)).border_color(p.primary.main);
+        }
+        if drop_target {
+            line = line.relative().child(drop_outline(p.primary.main, 6.));
         }
         if tree {
             let mut chevron = div()
@@ -1101,13 +1148,19 @@ impl SftpPanel {
                 } else {
                     entry.name.clone()
                 }));
-            cell = if selected {
+            let drop_target = self.list.drop_key.as_deref() == Some(row.key.as_str());
+            cell = if drop_target {
+                cell.bg(alpha(p.primary.main, DROP_TINT))
+            } else if selected {
                 cell.bg(p.action.selected)
             } else {
                 cell.hover(move |style| style.bg(p.action.hover))
             };
             if cursor {
                 cell = cell.border(px(1.5)).border_color(p.primary.main);
+            }
+            if drop_target {
+                cell = cell.relative().child(drop_outline(p.primary.main, 8.));
             }
             cell = cell
                 .child(match picture {

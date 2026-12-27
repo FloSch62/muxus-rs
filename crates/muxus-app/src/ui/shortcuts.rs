@@ -234,7 +234,14 @@ impl AppShell {
                         CommandOutcome::Ran(true)
                     );
                     if ran && let Some((source, direction)) = sibling {
-                        self.open_rex_sibling(&source, direction, cx);
+                        if id == "tab-view.split" {
+                            // The row of tabs was not split yet: its new part opens with
+                            // the terminal.
+                            let then = crate::ui::rex::SiblingUse::TabView;
+                            self.open_rex_sibling_as(&source, None, then, cx);
+                        } else {
+                            self.open_rex_sibling(&source, direction, cx);
+                        }
                     }
                     ran
                 }

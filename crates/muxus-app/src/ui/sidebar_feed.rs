@@ -25,6 +25,7 @@ use muxus_app::state::session_actions::{OpenOptions, connect_managed_host_as};
 use muxus_app::state::tab_canvas::tabs_in_order;
 use muxus_app::state::tab_focus::go_to_tab;
 use muxus_app::state::tab_state::TerminalTab;
+use muxus_app::state::tab_strip::tool_icon;
 use muxus_ui::gpui_kit::{App, Context, EntityId, Global, Pixels, Point, Window};
 
 use crate::ui::shell::{AppShell, ShellMenu};
@@ -41,11 +42,14 @@ struct KeptHostsStore(HashMap<EntityId, KeptHosts>);
 
 impl Global for KeptHostsStore {}
 
-/// What a tab shows where that is not a terminal (`paneIcon`): a remote desktop, a
-/// device or a page by its kind, and a container, a pod or a VM by what was entered. A
-/// terminal of a session a server keeps is a terminal like any other.
+/// What a tab shows where that is not a terminal (`paneIcon`): a tool by the tool, a remote
+/// desktop, a device or a page by its kind, and a container, a pod or a VM by what was
+/// entered. A terminal of a session a server keeps is a terminal like any other.
 fn shown_icon(tab: &TerminalTab) -> Option<&'static str> {
     let profile = tab.profile.as_ref()?;
+    if let Some(tool) = tab.tool {
+        return Some(tool_icon(tool));
+    }
     if !matches!(profile, SessionProfile::Local(_) | SessionProfile::Ssh(_)) {
         return Some(host_kind_icon_name(profile.kind()));
     }
@@ -55,7 +59,7 @@ fn shown_icon(tab: &TerminalTab) -> Option<&'static str> {
     environment_tab_icon(profile)
 }
 
-fn kept_hosts(cx: &mut App, window: EntityId) -> &mut KeptHosts {
+pub(crate) fn kept_hosts(cx: &mut App, window: EntityId) -> &mut KeptHosts {
     cx.default_global::<KeptHostsStore>()
         .0
         .entry(window)
@@ -84,6 +88,9 @@ impl AppShell {
             .filter_map(listed_host_for_managed)
             .map(|host| (host.key.clone(), host))
             .collect();
+        // A host missing from the sidebar's hosts is gone once those were read, and not while
+        // a window that has just opened still waits for them (`configReady`, `savedReady`).
+        let read = self.panels.catalog_loaded;
         let kept = kept_hosts(cx, window);
         let listings = list_kept_hosts(KeptHostsInput {
             order: &kept.order,
@@ -91,9 +98,8 @@ impl AppShell {
             links: &kept.links,
             hosts: &hosts,
             local: &ListedHost::local(),
-            // The panel is built from hosts that were read: one missing from them is gone.
-            config_ready: true,
-            saved_ready: true,
+            config_ready: read,
+            saved_ready: read,
         });
         (listings, folded)
     }
@@ -319,13 +325,15 @@ impl AppShell {
                 // A session a server keeps, or one terminal of it: the window's Rex hub
                 // attaches to it, or brings the tabs that show it to the front.
                 SessionRowOpening::KeptSession { host, session } => {
-                    self.open_kept_session(&host.key, session, None, cx)
+                    self.open_kept_session(&host.key, session, None, cx);
                 }
                 SessionRowOpening::KeptTerminal {
                     host,
                     session,
                     terminal,
-                } => self.open_kept_session(&host.key, session, Some(terminal), cx),
+                } => {
+                    self.open_kept_session(&host.key, session, Some(terminal), cx);
+                }
             },
             SidebarAction::CloseSession(node) => {
                 self.request_close_tabs(close_session_row(&node), window, cx);
@@ -366,8 +374,8 @@ impl AppShell {
                 };
                 match open_host(self.tabs.tabs.iter(), &host.key(), gesture) {
                     HostOpening::GoToTab(tab) => go_to_tab(&mut self.tabs, &tab),
-                    HostOpening::Connect { .. } => {
-                        self.connect_to_target(&target, &target, None, cx);
+                    HostOpening::Connect { plain } => {
+                        self.connect_to_target_as(&target, &target, None, plain, cx);
                     }
                     // Its tabs are listed beneath its row: there is no second list to open.
                     HostOpening::ListSessions | HostOpening::Nothing => {}

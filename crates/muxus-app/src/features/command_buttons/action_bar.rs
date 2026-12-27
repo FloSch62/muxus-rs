@@ -19,6 +19,7 @@ use muxus_ui::icon::icon;
 use muxus_ui::theme::{ActiveTheme, Status, Theme};
 use muxus_ui::widgets::button::ButtonTint;
 use muxus_ui::widgets::display::vertical_divider;
+use muxus_ui::widgets::focus::KeepFocus;
 use muxus_ui::widgets::menu::{self, MenuItem, menu_divider};
 use muxus_ui::widgets::tooltip::{AnchorBounds, Placement, bounds_probe};
 use muxus_ui::widgets::{Button, IconButton};
@@ -169,8 +170,10 @@ impl Render for ActionBar {
             .items_center()
             .gap(Theme::spacing(0.75))
             .px(Theme::spacing(1.))
+            // Part of the window's canvas: no line parts it from the sheets beside it.
             .bg(p.sidebar)
-            .border_color(p.divider)
+            // A press on the bar leaves the keyboard with the terminal (`keepFocusOnPress`).
+            .keep_focus_on_press()
             .on_mouse_down(MouseButton::Right, {
                 let weak = weak.clone();
                 move |event, _, cx| {
@@ -180,12 +183,6 @@ impl Render for ActionBar {
                     });
                 }
             });
-        bar = if at_bottom {
-            bar.border_t_1()
-        } else {
-            bar.border_b_1()
-        };
-
         if active.grouped() {
             let shown = active
                 .shown_group()

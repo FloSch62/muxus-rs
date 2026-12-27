@@ -23,7 +23,7 @@ use muxus_app::features::source_control::diff_view::{GitDiffTab, git_diff_tab};
 use muxus_app::features::source_control::hub::{HubInput, SourceControlHub};
 use muxus_app::features::source_control::model::{DiffTab, ScopeTab, diff_tab_path, working_diff};
 use muxus_app::features::source_control::panel::{
-    SourceControlPanel, source_control_pane, source_control_panel,
+    SourceControlPanel, TITLE, source_control_pane, source_control_panel,
 };
 use muxus_app::model::ssh_profile;
 use muxus_app::state::tabs::TabStatus;
@@ -284,6 +284,14 @@ impl Render for Scene {
             .pt(px(6.))
             .pr(px(6.))
             .child(div().w(px(47.)).flex_none());
+        // The sidebar draws the title row of its panels; a pane's heading is not drawn here.
+        let header = (!self.pane).then(|| {
+            let actions = self.panel.update(cx, |panel, cx| panel.header_actions(cx));
+            actions.into_iter().fold(
+                muxus_ui::widgets::PanelHeader::new("SourceControl", TITLE),
+                |header, action| header.action(action),
+            )
+        });
         let content = if self.pane {
             canvas.child(sheet(
                 div()
@@ -303,6 +311,7 @@ impl Render for Scene {
                         .w(px(444.))
                         .flex_none()
                         .rounded_tr(px(10.))
+                        .children(header)
                         .child(self.panel.clone()),
                 ))
                 .child(div().w(px(6.)).flex_none())

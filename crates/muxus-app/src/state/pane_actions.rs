@@ -10,21 +10,16 @@ use super::tab_titles::{automatic_title, tab_title};
 use super::tab_views::{NewViewPlace, TabView, can_add_tab_view};
 use super::tabs::{can_reopen, is_empty_tab};
 use super::workspace_layout::{PaneDirection, PaneTool, ViewSide, panes_in_order};
+use crate::features::environments::model::EnvironmentStatus;
+use crate::features::rex::hosts::RexHostRecord;
+use crate::features::rex::tabs::session_servers_of;
 use crate::model::SessionProfile;
+use muxus_core::environments::{SESSION_SERVERS, SessionServer};
+use muxus_store::prefs::state::NewTerminalKind;
 
-/// Whether a profile is a page (`kind: 'web'`).
+/// Whether a profile is a page (`kind: 'web'`, `isWebProfile`).
 pub fn is_web_profile(profile: &SessionProfile) -> bool {
-    !matches!(
-        profile,
-        SessionProfile::Local(_)
-            | SessionProfile::Ssh(_)
-            | SessionProfile::Telnet(_)
-            | SessionProfile::Serial(_)
-            | SessionProfile::Rdp(_)
-            | SessionProfile::Vnc(_)
-            | SessionProfile::Gnmi(_)
-            | SessionProfile::Netconf(_)
-    )
+    profile.is_web()
 }
 
 /// What a tab that is not a shell speaks: RDP, Telnet, Web.
@@ -37,8 +32,7 @@ pub fn connection_protocol(profile: Option<&SessionProfile>) -> Option<&'static 
         SessionProfile::Vnc(_) => "VNC",
         SessionProfile::Gnmi(_) => "gNMI",
         SessionProfile::Netconf(_) => "NETCONF",
-        #[allow(unreachable_patterns)]
-        _ => "Web",
+        SessionProfile::Web(_) => "Web",
     })
 }
 
@@ -48,9 +42,56 @@ fn connection_view_name(profile: &SessionProfile) -> Option<&'static str> {
         SessionProfile::Rdp(_) | SessionProfile::Vnc(_) => "Desktop",
         SessionProfile::Gnmi(_) | SessionProfile::Netconf(_) => "Workbench",
         SessionProfile::Serial(_) | SessionProfile::Telnet(_) => "Console",
-        #[allow(unreachable_patterns)]
-        _ => "Page",
+        SessionProfile::Web(_) => "Page",
     })
+}
+
+/// The servers a new terminal can be a session of, and the one it is unless another is
+/// asked for (what `paneSessionOptions` answers).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PaneSessionOptions {
+    pub servers: Vec<SessionServer>,
+    pub default_server: Option<SessionServer>,
+}
+
+/// What a "New tab" offers for a host's new terminal (`paneSessionOptions`): the servers
+/// found on the host that tabs can attach to (`record`, as the host's sessions were last
+/// read), and of those the one new terminals are set to be in. Before the first SSH
+/// connection either server can be requested explicitly. Only a detected server can be the
+/// default. `status` is what is known of the host's environments.
+pub fn pane_session_options(
+    profile: Option<&SessionProfile>,
+    record: Option<&RexHostRecord>,
+    status: Option<EnvironmentStatus>,
+    preferred: NewTerminalKind,
+) -> PaneSessionOptions {
+    let (ssh, plain) = match profile {
+        Some(SessionProfile::Ssh(ssh)) => (true, ssh.environment.is_none()),
+        Some(SessionProfile::Local(local)) => (false, local.environment.is_none()),
+        _ => (false, false),
+    };
+    let eligible = plain && status != Some(EnvironmentStatus::Unsupported);
+    let detected = if eligible {
+        session_servers_of(record)
+    } else {
+        Vec::new()
+    };
+    let unprobed = eligible && ssh && record.is_none() && status != Some(EnvironmentStatus::Ready);
+    let default_server = detected.iter().copied().find(|server| {
+        preferred
+            == match server {
+                SessionServer::Rex => NewTerminalKind::Rex,
+                SessionServer::Tmux => NewTerminalKind::Tmux,
+            }
+    });
+    PaneSessionOptions {
+        servers: if unprobed {
+            SESSION_SERVERS.to_vec()
+        } else {
+            detected
+        },
+        default_server,
+    }
 }
 
 /// Desktops, management sessions and device consoles disconnect when their tab closes. A web
@@ -63,13 +104,7 @@ pub fn disconnects_on_close(tab: &TerminalTab) -> bool {
 }
 
 /// What the × of a terminal a server keeps does (`KeptTabCloseAction` of the preferences).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum KeptTabCloseAction {
-    #[default]
-    Ask,
-    Detach,
-    End,
-}
+pub use muxus_store::prefs::state::KeptTabCloseAction;
 
 /// Whether a tab shows a terminal a server keeps, which closing the tab leaves running
 /// (`isRexTab`).
@@ -101,6 +136,27 @@ pub fn can_end_tab_terminal(tab: &TerminalTab) -> bool {
         && kept_session(tab.profile.as_ref())
             .and_then(|kept| kept.block)
             .is_some_and(|block| !block.is_empty())
+}
+
+/// The row of a group's menu that ends the session its tabs show, and what it says where no
+/// tab of the group can ask the server (`GroupControls.tsx`).
+pub const END_SESSION_ROW: &str = "End session…";
+pub const RECONNECT_TO_END: &str = "Reconnect to end this session";
+
+/// The tab of a group that can end the group's session: the tab itself, else the first of
+/// its mates that can (`sessionTab` of `GroupControls.tsx`).
+pub fn session_tab<'a>(
+    tab: &'a TerminalTab,
+    members: &[&'a TerminalTab],
+) -> Option<&'a TerminalTab> {
+    kept_session(tab.profile.as_ref())?;
+    if can_end_tab_session(tab) {
+        return Some(tab);
+    }
+    members
+        .iter()
+        .copied()
+        .find(|member| can_end_tab_session(member))
 }
 
 pub fn close_button_label(

@@ -12,6 +12,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
+use muxus_core::api::HostStatsResponse;
 use muxus_core::protocol::{LocalProfile, TerminalClientMessage, TerminalProfile};
 use muxus_core::stream::TerminalSize;
 use muxus_local::{LocalEnvironment, spawn_local_pty};
@@ -48,6 +49,13 @@ pub trait DataSource: Send + Sync + 'static {
     /// The backend behind this source, for the routes the window calls
     /// directly (workspaces, host statistics, diagnostics, metadata).
     fn backend(&self) -> Option<Backend> {
+        None
+    }
+
+    /// A reading of a host's statistics from a source that has readings of its own: the
+    /// demo's invented ones. `conn_id` names the SSH session's connection, `None` this
+    /// computer. `None` from every other source, whose readings are the backend's.
+    fn host_stats(&self, _conn_id: Option<&str>) -> Option<HostStatsResponse> {
         None
     }
 }

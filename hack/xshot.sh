@@ -49,7 +49,9 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 n=90; while ss -xl 2>/dev/null | grep -q "X11-unix/X$n\b" || [[ -e /tmp/.X11-unix/X$n ]]; do n=$((n+1)); done
-Xvfb ":$n" -screen 0 "${pw}x${ph}x24" -dpi $((96*scale)) -fbdir "$work/fb" -nolisten tcp >"$out.log.shell" 2>&1 &
+# -nocursor: the frame buffer would hold the pointer's picture too, which a screenshot of a
+# browser's page never does (the pictures that hover something would show an arrow on it).
+Xvfb ":$n" -screen 0 "${pw}x${ph}x24" -dpi $((96*scale)) -fbdir "$work/fb" -nolisten tcp -nocursor >"$out.log.shell" 2>&1 &
 xpid=$!
 ready=0
 for _ in $(seq 100); do DISPLAY=":$n" xrdb -query >/dev/null 2>&1 && { ready=1; break; }; sleep 0.1; done
@@ -95,5 +97,7 @@ for step in "${steps[@]}"; do
   esac
   sleep 0.2
 done
-python3 "$here/xwd2png.py" "$work/fb/Xvfb_screen0" "$out"
+# The picture says that its window has no desktop around it: hack/window_edge.py has no
+# window edge to look at then.
+python3 "$here/xwd2png.py" "$work/fb/Xvfb_screen0" "$out" "Window=fills the screen"
 echo "$out"

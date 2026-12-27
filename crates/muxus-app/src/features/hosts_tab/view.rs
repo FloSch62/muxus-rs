@@ -29,7 +29,7 @@ use muxus_ui::widgets::button::{ButtonColor, ButtonTint};
 use muxus_ui::widgets::{AnchorBounds, Button, IconButton, TextField, bounds_probe, scrollbar};
 use muxus_ui::zoom::unzoom;
 
-use super::card::RunItem;
+use super::card::{HeldButton, RunItem};
 use super::controls::{
     HeadingLook, drop_here, empty_folder_add, heading, kind_filter, layout_toggle,
 };
@@ -52,7 +52,7 @@ use crate::hosts::sections::{
     HostSection, SectionDropPlan, SectionDropTarget, SectionKind, host_sections,
 };
 use crate::hosts::sidebar_sessions::{
-    KeptListing, SessionNode, SidebarSessions, SidebarSessionsInput, SidebarTab,
+    KeptListing, SessionNode, SidebarSessions, SidebarSessionsInput, SidebarTab, UnlistedKept,
     build_sidebar_sessions,
 };
 use crate::hosts::table::{
@@ -74,6 +74,20 @@ use crate::sidebar::row_clicks::HostActivation;
 use crate::sidebar::session_row_status::TabReports;
 use crate::sidebar::tree_dnd::DragSource;
 use crate::state::tab_state::Edge;
+
+/// A key as the list and the rows beneath a host read it.
+pub(super) fn key_press(event: &KeyDownEvent) -> KeyPress<'_> {
+    let keystroke = &event.keystroke;
+    let modifiers = keystroke.modifiers;
+    KeyPress {
+        key: keystroke.key.as_str(),
+        command: modifiers.control || modifiers.platform,
+        alt: modifiers.alt,
+        shift: modifiers.shift,
+        in_rows: false,
+        on_button: false,
+    }
+}
 
 /// The list's padding at its sides and beneath it (`px: 2.5, pb: 2.5`).
 pub(super) const LIST_PAD: f32 = 20.;
@@ -121,6 +135,9 @@ pub struct HostsTabFeed {
     pub listings: Vec<KeptListing>,
     /// The rows whose sessions are folded away, kept for every window and every run.
     pub folded: BTreeSet<String>,
+    /// What was found on the hosts whose kept sessions are not listed, by key: the + of
+    /// such a host offers a first session of it.
+    pub unlisted: BTreeMap<String, UnlistedKept>,
 }
 
 /// What the tab asks of the window.
@@ -231,6 +248,10 @@ pub enum HostsTabEvent {
         key: String,
         ask: UnsavedAsk,
     },
+    /// The row of a session was picked up (`onDragStart` of `SessionRow.tsx`): the window
+    /// hears of it for where else than among its neighbours it may land, a pane or a row
+    /// of tabs, and for the other lists of sessions it shows.
+    SessionDragStarted(Arc<SessionNode>),
     /// A session was dragged to another place among the sessions of its host
     /// (`placeSession`): before or after `target`.
     PlaceSession {
@@ -277,6 +298,9 @@ pub struct HostsTab {
     pub(super) focused_key: Option<String>,
     folds: SessionFolds,
     pub(super) list_focus: FocusHandle,
+    /// The button of a host's line that was pressed last, which has the keys until they go
+    /// elsewhere (`card.rs`).
+    pub(super) held_button: Option<HeldButton>,
     pub(super) scroll: ScrollHandle,
     /// The control of the bar or the column of the table the pointer is over.
     pub(super) hot: Option<SharedString>,
@@ -348,6 +372,7 @@ impl HostsTab {
             focused_key: None,
             folds: SessionFolds::default(),
             list_focus: cx.focus_handle(),
+            held_button: None,
             scroll: ScrollHandle::new(),
             hot: None,
             drop_target: None,
@@ -726,6 +751,7 @@ impl HostsTab {
                 )
             })
             .collect();
+        self.forget_session_rows_gone();
         self.search_match = search_match(&self.all_hosts, self.kind, &self.query);
         self.laid_out = None;
     }
@@ -1015,13 +1041,13 @@ impl HostsTab {
 
     /// The keys of the list (`onListKeyDown`).
     fn on_list_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let keystroke = &event.keystroke;
-        let modifiers = keystroke.modifiers;
+        // A button of a line that was pressed has the keys: of a saved host, or of what is
+        // listed like one, which the list leaves alone as it does the rows beneath a host.
+        let on_button = self.keys_on_button(window);
         let press = KeyPress {
-            key: keystroke.key.as_str(),
-            command: modifiers.control || modifiers.platform,
-            alt: modifiers.alt,
-            shift: modifiers.shift,
+            in_rows: self.keys_in_session_rows(window, cx) || on_button == Some(false),
+            on_button: on_button == Some(true),
+            ..key_press(event)
         };
         let layout = &self.layout;
         let pressed = list_key(

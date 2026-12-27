@@ -12,7 +12,8 @@ use muxus_app::features::environments::model::{
 };
 use muxus_app::features::host_editor::logic::management_prefill::management_host_prefill;
 use muxus_app::features::host_editor::view::NewHost;
-use muxus_app::features::hosts_tab::model::{NewOnHost, new_on_host};
+use muxus_app::features::hosts_tab::HostsTab;
+use muxus_app::features::hosts_tab::model::{NewOnHost, new_on_host_found};
 use muxus_app::features::rex::actions::can_rename_rex_terminal;
 use muxus_app::features::rex::save_host::typed_target;
 use muxus_app::features::settings::SettingsPrefs;
@@ -26,9 +27,10 @@ use muxus_app::hosts::ManagedHost;
 use muxus_app::hosts::managed::{
     in_list_order, managed_host_copy_command, managed_host_display_name, managed_host_supports_sftp,
 };
-use muxus_app::hosts::session_row_actions::can_move_session_row;
+use muxus_app::hosts::session_row_actions::{can_move_session_row, move_session_row};
 use muxus_app::hosts::sidebar_sessions::{
     HostSessionRow, KeptLink, KeptLinkReason, KeptLinkState, KeptListing, SessionNode, SessionStep,
+    SidebarSessions,
 };
 use muxus_app::hosts::system_openssh::{
     SYSTEM_OPENSSH_UNAVAILABLE, SYSTEM_OPENSSH_WINDOWS_UNAVAILABLE,
@@ -44,13 +46,14 @@ use muxus_core::tmux::SessionServer;
 use muxus_core::web_pages::WebPageBrowsers;
 use muxus_store::prefs::state::{LocalShellProfileConfig, NewTerminalKind};
 use muxus_ui::gpui_kit::{
-    AnyElement, App, ClickEvent, ClipboardItem, Context, Div, ElementId, IntoElement,
-    ParentElement, Pixels, Point, SharedString, Stateful, Styled, Transformation, Window, px, size,
+    AnyElement, App, ClickEvent, ClipboardItem, Context, Div, ElementId, Entity, IntoElement,
+    ParentElement, Pixels, Point, SharedString, Stateful, Styled, Transformation, WeakEntity,
+    Window, px, size,
 };
 use muxus_ui::icon::icon;
 use muxus_ui::theme::Theme;
-use muxus_ui::widgets::Submenu;
 use muxus_ui::widgets::menu::{self, MenuItem, menu_divider};
+use muxus_ui::widgets::{AnchorBounds, Submenu, bounds_probe};
 
 use crate::ui::environments::EnvironmentsRequest;
 use crate::ui::sidebar::{SessionSidebar, SidebarAction, SidebarEvent};
@@ -211,6 +214,9 @@ pub(crate) enum MenuCommand {
     MoveFolder { key: String, delta: isize },
     /// Fold a folder and everything inside it.
     CollapseSubtree(String),
+    /// Trade a kept session's place with the session listed above it or below it, where the
+    /// menu was asked for.
+    MoveSession { node: Arc<SessionNode>, up: bool },
 }
 
 /// A row that does something.
@@ -1658,18 +1664,11 @@ pub(crate) fn session_menu_rows(node: &Arc<SessionNode>, can_move: (bool, bool))
                     ("Move up", "session-up", true, up),
                     ("Move down", "session-down", false, down),
                 ] {
-                    rows.push(
-                        plain_entry(
-                            id,
-                            label,
-                            act(SidebarAction::MoveSession {
-                                node: node.clone(),
-                                up: step_up,
-                            }),
-                        )
-                        .disabled(!possible)
-                        .into(),
-                    );
+                    let moved = MenuCommand::MoveSession {
+                        node: node.clone(),
+                        up: step_up,
+                    };
+                    rows.push(plain_entry(id, label, moved).disabled(!possible).into());
                 }
             }
             rows.push(MenuRow::Divider);
@@ -1816,6 +1815,23 @@ impl SessionSidebar {
             .map_or(&[], |sessions| sessions.tab_ids.as_slice())
     }
 
+    /// What the + of a row does where new terminals are of `kind`. `kept` is what the panel
+    /// lists of the host. A host that keeps nothing yet is not listed, and what was found on
+    /// it still says what its + offers: `NewOnHost` reads the record under the host's key.
+    pub(crate) fn new_on_host_of(
+        &self,
+        on: &NewOn,
+        kept: Option<&KeptListing>,
+        kind: NewTerminalKind,
+    ) -> NewOnHost {
+        let key = on.key();
+        let facts = self.kept_facts(&key);
+        let record = kept.map(|kept| &kept.record).or(facts.record);
+        let link = kept.map(|kept| &kept.link).or(facts.link);
+        let live = link.is_some_and(|link| link.state == KeptLinkState::Live);
+        new_on_host_found(on.plain_label(), kind, record, live)
+    }
+
     /// The + of a row that something runs on (`NewOnHost.tsx`): one more terminal there, of
     /// the kind new terminals are set to be. Only where they are set to be asked for does
     /// it ask, and only where a server can take a session; `open` is what it does else.
@@ -1831,15 +1847,20 @@ impl SessionSidebar {
         let kind = SettingsPrefs::global(cx)
             .map(|prefs| prefs.read(cx).prefs().new_terminals)
             .unwrap_or_default();
-        let (label, servers) = match new_on_host(on.plain_label(), kind, kept) {
+        let (label, servers) = match self.new_on_host_of(&on, kept, kind) {
             NewOnHost::Open { label } => (label, None),
             NewOnHost::Ask { label, servers } => (label, Some(servers)),
         };
         let entity = cx.entity().downgrade();
+        let button = AnchorBounds::default();
+        let at = button.clone();
         row_action(group, id, "Add", label, move |event, _, cx| {
             let (on, servers, open) = (on.clone(), servers.clone(), open.clone());
-            // The button folds away when the pointer leaves the row: the menu keeps the spot.
-            let position = event.position();
+            // The button folds away when the pointer leaves the row: the menu keeps the spot,
+            // under the button's left corner (`setAt({ top: box.bottom, left: box.left })`).
+            let position = at
+                .get()
+                .map_or_else(|| event.position(), |button| button.bottom_left());
             let _ = entity.update(cx, |this, cx| match servers {
                 Some(servers) => {
                     this.menu = Some(SidebarMenu::NewOnHost {
@@ -1852,6 +1873,7 @@ impl SessionSidebar {
                 None => cx.emit(open),
             });
         })
+        .child(bounds_probe(&button))
     }
 
     /// The rows of a menu as it would open now.
@@ -2007,19 +2029,42 @@ impl SessionSidebar {
                     stay_connected,
                 })
             }
-            SidebarMenu::Session { node, .. } => session_menu_rows(
-                node,
-                (
-                    can_move_session_row(&self.sessions, node, SessionStep::Up),
-                    can_move_session_row(&self.sessions, node, SessionStep::Down),
-                ),
-            ),
+            SidebarMenu::Session { node, .. } => {
+                let tab = self.outside_tab.as_ref().and_then(WeakEntity::upgrade);
+                let sessions = self.sessions_of_menu(tab.as_ref(), cx);
+                session_menu_rows(
+                    node,
+                    (
+                        can_move_session_row(sessions, node, SessionStep::Up),
+                        can_move_session_row(sessions, node, SessionStep::Down),
+                    ),
+                )
+            }
+        }
+    }
+
+    /// The rows a session's menu moves it among: those listed where the menu was asked for.
+    /// The hosts tab lists its own, which its search narrows apart from the panel's
+    /// (`canMove` and `onMove` of its `SessionRowMenu` are settled against its `sessions`).
+    fn sessions_of_menu<'a>(
+        &'a self,
+        tab: Option<&'a Entity<HostsTab>>,
+        cx: &'a App,
+    ) -> &'a SidebarSessions {
+        match tab {
+            Some(tab) => tab.read(cx).sessions(),
+            None => &self.sessions,
         }
     }
 
     /// Every row closes the menu, then does what it says.
     pub(crate) fn run_menu_command(&mut self, command: MenuCommand, cx: &mut Context<Self>) {
+        // What the menu was told of where it was asked for goes with it: the next menu of
+        // the panel is the panel's to draw again.
+        let tab = self.outside_tab.take().and_then(|tab| tab.upgrade());
         self.menu = None;
+        self.menu_outside = false;
+        self.outside_selection = None;
         match command {
             MenuCommand::Emit(event) => cx.emit(event),
             MenuCommand::Copy(text) => {
@@ -2028,6 +2073,22 @@ impl SessionSidebar {
             }
             MenuCommand::MoveFolder { key, delta } => self.move_folder(&key, delta, cx),
             MenuCommand::CollapseSubtree(key) => self.collapse_subtree(&key, cx),
+            MenuCommand::MoveSession { node, up } => {
+                let step = if up {
+                    SessionStep::Up
+                } else {
+                    SessionStep::Down
+                };
+                let sessions = self.sessions_of_menu(tab.as_ref(), cx);
+                if let Some(place) = move_session_row(sessions, &node, step) {
+                    cx.emit(SidebarEvent::Action(SidebarAction::PlaceSession {
+                        host: place.host_key,
+                        session: place.session,
+                        target: place.target,
+                        edge: place.edge,
+                    }));
+                }
+            }
         }
         cx.notify();
     }
@@ -2082,8 +2143,7 @@ impl SessionSidebar {
     ) -> AnyElement {
         let rows = self.menu_rows(&menu, cx);
         let mut paper = menu::paper(theme);
-        if matches!(&menu, SidebarMenu::Host { host, .. } if host.is_saved() && self.menu_selection(host).is_some())
-        {
+        if self.of_selection(&menu) {
             paper = paper.max_w(px(SELECTION_MENU_MAX_WIDTH));
         }
         let paper = paper.children(Self::row_elements(rows, theme, cx));
@@ -2091,6 +2151,23 @@ impl SessionSidebar {
         let dismiss = move |_: &mut Window, cx: &mut App| {
             let _ = sidebar.update(cx, |this, cx| this.close_menu(cx));
         };
-        menu::popup(menu.position(), dismiss, paper).into_any_element()
+        let popup = menu::popup(menu.position(), dismiss, paper);
+        match self.menu_fade(&menu) {
+            Some(ms) => popup.fade_in(ms).into_any_element(),
+            None => popup.into_any_element(),
+        }
+    }
+
+    /// Whether `menu` is the one of several selected hosts (`SelectedHostsMenu`).
+    fn of_selection(&self, menu: &SidebarMenu) -> bool {
+        matches!(menu, SidebarMenu::Host { host, .. } if host.is_saved() && self.menu_selection(host).is_some())
+    }
+
+    /// `NestedMenu`: the menu of one host has lists off its rows and fades in over 120 ms
+    /// (`HostMenu` of `HostContextMenu.tsx`). It is taken off the page as it closes
+    /// (`if (!menu) return null`), so nothing of it fades out. The menu of several selected
+    /// hosts is a plain `Menu`, like the sidebar's other menus: there at once.
+    pub(crate) fn menu_fade(&self, menu: &SidebarMenu) -> Option<u64> {
+        (matches!(menu, SidebarMenu::Host { .. }) && !self.of_selection(menu)).then_some(120)
     }
 }

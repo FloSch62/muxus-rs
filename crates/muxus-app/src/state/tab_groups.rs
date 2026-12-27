@@ -11,6 +11,7 @@ use super::workspace_layout::{
     first_pane, panes_in_order, places_pane_first, split_axis, update_pane,
 };
 use crate::model::SessionProfile;
+use muxus_core::environments::{EnvironmentTarget, SessionServer, is_kept_target};
 
 /// One tab of the shared strip and the pane that shows it. The list holds every
 /// open tab in the strip's order, and the stage holds the slots of the tabs on
@@ -35,12 +36,6 @@ pub enum GroupLayout {
     Right,
 }
 
-/// The profile as the Electron app holds it, for the parts of it this build has no type for
-/// yet.
-fn profile_json(profile: &SessionProfile) -> serde_json::Value {
-    serde_json::to_value(profile).unwrap_or(serde_json::Value::Null)
-}
-
 /// A saved profile is its own destination even if its display name or address changes.
 pub fn target_key(profile: &SessionProfile) -> String {
     use serde_json::json;
@@ -50,7 +45,11 @@ pub fn target_key(profile: &SessionProfile) -> String {
     if let Some(profile_id) = profile.profile_id().filter(|id| !id.is_empty()) {
         return format!("profile:{profile_id}");
     }
+    // `JSON.stringify([profile.kind, profile.host, profile.port])`.
+    let address = |host: &str, port: u16| json!([profile.kind().as_str(), host, port]).to_string();
     match profile {
+        // Answered above: every local shell is this computer.
+        SessionProfile::Local(_) => "local".into(),
         SessionProfile::Ssh(ssh) => json!([
             "ssh",
             ssh.target,
@@ -61,59 +60,49 @@ pub fn target_key(profile: &SessionProfile) -> String {
         ])
         .to_string(),
         SessionProfile::Serial(serial) => format!("serial:{}", serial.path),
-        other => {
-            let value = profile_json(other);
-            if value["kind"] == "web" {
-                return format!("web:{}", value["url"].as_str().unwrap_or_default());
-            }
-            json!([value["kind"], value["host"], value["port"]]).to_string()
-        }
+        SessionProfile::Web(web) => format!("web:{}", web.url),
+        SessionProfile::Telnet(telnet) => address(&telnet.host, telnet.port),
+        SessionProfile::Rdp(rdp) => address(&rdp.host, rdp.port),
+        SessionProfile::Vnc(vnc) => address(&vnc.host, vnc.port),
+        SessionProfile::Gnmi(gnmi) => address(&gnmi.host, gnmi.port),
+        SessionProfile::Netconf(netconf) => address(&netconf.host, netconf.port),
     }
 }
 
-/// The terminal of a Rex server or of tmux a session is kept in (`KeptTerminal` of the
-/// `rex` and `tmux` environment targets).
+/// The terminal a Rex server or tmux keeps, which a profile attaches to: the `rex` or `tmux`
+/// environment target (`KeptTarget`), with the server that keeps it beside the fields of its
+/// [`muxus_core::environments::KeptTerminal`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KeptSession {
-    /// `rex` or `tmux`.
-    pub kind: String,
+    /// The server that keeps the terminal (`kind` of the target).
+    pub kind: SessionServer,
     pub session: Option<String>,
     pub block: Option<String>,
     pub name: Option<String>,
     pub start_new: bool,
 }
 
-/// The servers that keep sessions (`SESSION_SERVERS`).
-const SESSION_SERVERS: [&str; 2] = ["rex", "tmux"];
-
-/// The environment of a local or SSH profile, as the Electron app holds it, when it is a
-/// session kept by a Rex server or by tmux.
-pub(super) fn kept_environment(profile: &SessionProfile) -> Option<serde_json::Value> {
+/// The environment of a local or SSH profile when it is a terminal kept by a Rex server or by
+/// tmux (`isKeptTarget`).
+pub(super) fn kept_target(profile: &SessionProfile) -> Option<&EnvironmentTarget> {
     let environment = match profile {
         SessionProfile::Local(local) => local.environment.as_ref(),
         SessionProfile::Ssh(ssh) => ssh.environment.as_ref(),
         _ => None,
-    }?;
-    let value = serde_json::to_value(environment).ok()?;
-    let kind = value.get("kind")?.as_str()?;
-    SESSION_SERVERS.contains(&kind).then_some(value)
+    };
+    environment.filter(|target| is_kept_target(Some(target)))
 }
 
-/// The Rex or tmux session a profile attaches to, if it does.
+/// The Rex or tmux session a profile attaches to, if it does (`keptSession`).
 pub fn kept_session(profile: Option<&SessionProfile>) -> Option<KeptSession> {
-    let value = kept_environment(profile?)?;
-    let text = |key: &str| {
-        value
-            .get(key)
-            .and_then(|field| field.as_str())
-            .map(str::to_owned)
-    };
+    let target = kept_target(profile?)?;
+    let kept = target.kept_terminal()?;
     Some(KeptSession {
-        kind: text("kind")?,
-        session: text("session"),
-        block: text("block"),
-        name: text("name"),
-        start_new: value.get("startNew").and_then(|field| field.as_bool()) == Some(true),
+        kind: target.session_server()?,
+        session: kept.session.clone(),
+        block: kept.block.clone(),
+        name: kept.name.clone(),
+        start_new: kept.start_new == Some(true),
     })
 }
 
@@ -137,7 +126,7 @@ pub fn group_key(tab: &TerminalTab) -> String {
             kept.name.unwrap_or_else(|| tab.id.clone())
         }
     });
-    serde_json::json!([host, kept.kind, session]).to_string()
+    serde_json::json!([host, kept.kind.as_str(), session]).to_string()
 }
 
 /// The entry of the tab a pane shows.
@@ -791,13 +780,13 @@ pub fn group_canvas(
             .find(|item| keys.get(item.tab_id.as_str()) == Some(key))
     };
     if let Some(focus) = focus {
-        let at: HashMap<&str, usize> = focus
+        let at: HashMap<&str, u64> = focus
             .iter()
             .enumerate()
-            .map(|(index, item)| (item.tab_id.as_str(), item.order.unwrap_or(index)))
+            .map(|(index, item)| (item.tab_id.as_str(), item.order.unwrap_or(index as u64)))
             .collect();
-        let unranked = order.len();
-        let rank = |tab: &TerminalTab| -> usize {
+        let unranked = order.len() as u64;
+        let rank = |tab: &TerminalTab| -> u64 {
             if let Some(own) = at.get(tab.id.as_str()) {
                 return *own;
             }
@@ -977,7 +966,7 @@ pub fn workspace_group_focus(
         .map(|tab_id| GroupFocus {
             tab_id: tab_id.to_owned(),
             tabs_only: false,
-            order: positions.get(tab_id).copied(),
+            order: positions.get(tab_id).map(|index| *index as u64),
             visible: Some(stage.is_some_and(|stage| find_pane(stage, tab_id).is_some())),
         })
         .collect()

@@ -16,7 +16,7 @@ use super::tab_canvas::{
 };
 use super::tab_groups::{
     GroupLayout, GroupOptions, SplitRequest, TabGroup, arrange_panes, edge_split, edit_layouts,
-    gather_tabs, group_canvas, group_key, group_of, keep_panes, kept_environment, layout_of,
+    gather_tabs, group_canvas, group_key, group_of, keep_panes, kept_target, layout_of,
     preview_split, reorder_strip, slot, tabs_in_strip, to_slots,
 };
 use super::tab_views::{
@@ -31,6 +31,7 @@ use super::workspace_layout::{
     set_active_tab, update_pane, update_split_ratio,
 };
 use crate::model::{ProfileKind, SessionProfile};
+use muxus_core::environments::EnvironmentTarget;
 
 pub use super::tab_canvas::{
     can_hide_pane, can_place_tab_beside, closable_tab_ids_to_right, insert_into_pane, is_on_screen,
@@ -2380,40 +2381,31 @@ impl TabsState {
         let Some(profile) = &self.tabs[index].profile else {
             return;
         };
-        let Some(mut target) = kept_environment(profile) else {
+        let Some(kept) = kept_target(profile).and_then(EnvironmentTarget::kept_terminal) else {
             return;
         };
-        let text = |key: &str| {
-            target
-                .get(key)
-                .and_then(|field| field.as_str())
-                .map(str::to_owned)
-        };
-        let name = name.map(str::to_owned).or_else(|| text("name"));
-        if text("session").as_deref() == Some(session)
-            && text("block").as_deref() == Some(block)
-            && text("name") == name
+        let name = name.map(str::to_owned).or_else(|| kept.name.clone());
+        if kept.session.as_deref() == Some(session)
+            && kept.block.as_deref() == Some(block)
+            && kept.name == name
         {
             return;
         }
-        // A tab that asked for a session of its own has it now, and comes back to it.
-        let Some(fields) = target.as_object_mut() else {
-            return;
-        };
-        fields.remove("startNew");
-        fields.insert("session".into(), session.into());
-        fields.insert("block".into(), block.into());
-        if let Some(name) = name.filter(|name| !name.is_empty()) {
-            fields.insert("name".into(), name.into());
-        }
-        let Ok(environment) = serde_json::from_value(target) else {
-            return;
-        };
         let mut next = profile.clone();
-        match &mut next {
-            SessionProfile::Local(local) => local.environment = Some(environment),
-            SessionProfile::Ssh(ssh) => ssh.environment = Some(environment),
-            _ => return,
+        let environment = match &mut next {
+            SessionProfile::Local(local) => local.environment.as_mut(),
+            SessionProfile::Ssh(ssh) => ssh.environment.as_mut(),
+            _ => None,
+        };
+        let Some(target) = environment.and_then(EnvironmentTarget::kept_terminal_mut) else {
+            return;
+        };
+        // A tab that asked for a session of its own has it now, and comes back to it.
+        target.start_new = None;
+        target.session = Some(session.to_owned());
+        target.block = Some(block.to_owned());
+        if let Some(name) = name.filter(|name| !name.is_empty()) {
+            target.name = Some(name);
         }
         let mut tabs = self.tabs.clone();
         tabs[index].profile = Some(next);

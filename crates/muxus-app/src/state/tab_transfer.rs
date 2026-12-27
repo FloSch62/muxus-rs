@@ -4,7 +4,6 @@ use super::tab_canvas::{insert_into_pane, tab_view_of};
 use super::tab_state::{Edge, TabStatus, TabsState, TerminalTab};
 use super::tab_views::{Home, NewViewPlace};
 use super::workspace_layout::{PaneDirection, ViewSide, find_pane};
-use crate::model::SessionProfile;
 
 /// Where a tab from another window is put (`TransferPlacement`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -17,18 +16,6 @@ pub enum TransferPlacement {
     Edge(PaneDirection),
     /// In a new tab view at a side of the window.
     View(ViewSide),
-}
-
-/// Whether a session is a terminal (`isTerminalProfile`): a shell or a console, which can be
-/// handed over live.
-fn is_terminal_profile(profile: &SessionProfile) -> bool {
-    matches!(
-        profile,
-        SessionProfile::Local(_)
-            | SessionProfile::Ssh(_)
-            | SessionProfile::Telnet(_)
-            | SessionProfile::Serial(_)
-    )
 }
 
 /// The tab as it arrives (`receiveTabTransfer`), and whether its session comes along live. A
@@ -44,7 +31,8 @@ pub fn incoming_tab(mut offered: TerminalTab, transfer_id: &str) -> (TerminalTab
         .as_deref()
         .is_some_and(|id| !id.is_empty());
     let running = offered.status != TabStatus::Closed;
-    let reconnect_desktop = !is_terminal_profile(profile) && running;
+    // `isTerminalProfile`: a shell or a console can be handed over live.
+    let reconnect_desktop = !profile.is_terminal() && running;
     let reconnect_tool = offered.tool.is_some() && running;
     offered.restored = true;
     offered.connect_on_mount = live || reconnect_desktop || reconnect_tool;

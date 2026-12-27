@@ -39,12 +39,76 @@ pub fn vertical_divider(theme: &Theme, my: f32, mx: f32) -> Div {
         .bg(theme.palette.divider)
 }
 
-/// `Badge` content as the TopBar draws it: 9px digits on a 14px pill whose
-/// centre sits on the top-right corner of the icon (MUI translates it
-/// 50% / -50%). `icon_origin` is the icon's offset inside the parent (the
-/// IconButton's padding) and `icon_size` its size.
+/// How the pill of a [`badge`] is made.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BadgeShape {
+    /// The pill's height, which is also the least it is wide.
+    pub height: f32,
+    /// The room beside its digits.
+    pub pad: f32,
+    /// The size of its digits.
+    pub font: f32,
+    /// How far under the icon's top its centre is.
+    pub top: f32,
+}
+
+impl BadgeShape {
+    /// `Badge` as MUI makes it: 20px tall, 6px beside digits of 0.75rem.
+    pub fn standard() -> Self {
+        Self {
+            height: 20.,
+            pad: 6.,
+            font: crate::widgets::typography::rem(12.),
+            top: 0.,
+        }
+    }
+
+    /// The badge of a low bar (`'& .MuiBadge-badge'` of `TopBar.tsx` in focus mode): 16px
+    /// tall, 4px beside digits of 10px, 3px lower.
+    pub fn compact() -> Self {
+        Self {
+            height: 16.,
+            pad: 4.,
+            font: 10.,
+            top: 3.,
+        }
+    }
+
+    /// Where a pill `width` wide goes in the parent of an icon at `icon_origin` that is
+    /// `icon_size` big: its centre on the icon's top right corner (MUI translates it 50%
+    /// and -50%), `top` lower.
+    pub fn origin(&self, icon_origin: f32, icon_size: f32, width: f32) -> (f32, f32) {
+        (
+            icon_origin + icon_size - width / 2.,
+            icon_origin + self.top - self.height / 2.,
+        )
+    }
+}
+
+/// `Badge` content: a count on a pill whose centre sits on the top-right corner of the
+/// icon. `icon_origin` is the icon's offset inside the parent (the IconButton's padding) and
+/// `icon_size` its size.
 pub fn badge(count: usize, color: Hsla, ink: Hsla, icon_origin: f32, icon_size: f32) -> Div {
-    let label = if count > 99 {
+    badge_shaped(
+        count,
+        BadgeShape::standard(),
+        color,
+        ink,
+        icon_origin,
+        icon_size,
+    )
+}
+
+/// A [`badge`] of another make.
+pub fn badge_shaped(
+    count: usize,
+    shape: BadgeShape,
+    color: Hsla,
+    ink: Hsla,
+    icon_origin: f32,
+    icon_size: f32,
+) -> Div {
+    let text = if count > 99 {
         "99+".to_string()
     } else {
         count.to_string()
@@ -52,30 +116,33 @@ pub fn badge(count: usize, color: Hsla, ink: Hsla, icon_origin: f32, icon_size: 
     // A fixed-width box centred on the corner, so the pill centres itself
     // whatever the width of its digits.
     let slot = 48.;
+    let (left, top) = shape.origin(icon_origin, icon_size, slot);
     div()
         .absolute()
-        .top(px(icon_origin - 7.))
-        .left(px(icon_origin + icon_size - slot / 2.))
+        .top(px(top))
+        .left(px(left))
         .w(px(slot))
-        .h(px(14.))
+        .h(px(shape.height))
         .flex()
         .justify_center()
         .child(
             div()
-                .h(px(14.))
-                .min_w(px(14.))
-                .px(px(6.))
+                .h(px(shape.height))
+                .min_w(px(shape.height))
+                .px(px(shape.pad))
                 .rounded(px(10.))
                 .bg(color)
-                .text_color(ink)
-                .font_family(fonts::UI)
-                .text_size(px(9.))
-                .font_weight(FontWeight(500.))
-                .line_height(px(9.))
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(label),
+                .child(
+                    crate::label::label(text)
+                        .size(shape.font)
+                        .weight(500.)
+                        .line_height(shape.font)
+                        .color(ink)
+                        .no_truncate(),
+                ),
         )
 }
 
@@ -621,5 +688,29 @@ impl RenderOnce for Alert {
             );
         }
         alert
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The client's badge of the terminals that are typed into together, measured: over an
+    /// icon of 18.5625px that stands 5px inside its button at 1253.75, 11.71875, the pill of
+    /// 20 by 20 is at 1267.3125, 6.71875. In focus mode, with the button at 1334.875,
+    /// 1.71875, it is 16 by 16 at 1350.4375, 1.71875.
+    #[test]
+    fn a_badge_is_centred_on_the_top_right_corner_of_its_icon() {
+        let icon = 18.5625;
+        let standard = BadgeShape::standard();
+        assert_eq!((standard.height, standard.pad), (20., 6.));
+        assert!((standard.font - 11.1429).abs() < 0.001);
+        let (left, top) = standard.origin(5., icon, 20.);
+        assert_eq!((1253.75 + left, 11.71875 + top), (1267.3125, 6.71875));
+
+        let compact = BadgeShape::compact();
+        assert_eq!((compact.height, compact.pad, compact.font), (16., 4., 10.));
+        let (left, top) = compact.origin(5., icon, 16.);
+        assert_eq!((1334.875 + left, 1.71875 + top), (1350.4375, 1.71875));
     }
 }

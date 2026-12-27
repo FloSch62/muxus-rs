@@ -54,12 +54,6 @@ pub struct DragPreview {
     text: String,
 }
 
-impl DragPreview {
-    pub(crate) fn new(text: String) -> Self {
-        Self { text }
-    }
-}
-
 impl Render for DragPreview {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
@@ -188,6 +182,8 @@ impl SessionSidebar {
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> Stateful<muxus_ui::gpui_kit::Div> {
+        // The row of a session starts its own drag, whatever the order of the hosts
+        // (`with_session_drag`).
         if !self.reorder_enabled() {
             return element;
         }

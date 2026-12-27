@@ -39,6 +39,7 @@ pub fn label(text: impl Into<SharedString>) -> Label {
         middle: None,
         narrow: crate::host_name::NARROW,
         truncation: None,
+        hide_below: None,
     }
 }
 
@@ -65,6 +66,8 @@ pub struct Label {
     /// Up to this width only the start is kept.
     narrow: f32,
     truncation: Option<Truncation>,
+    /// Up to this width nothing is drawn.
+    hide_below: Option<f32>,
 }
 
 impl Label {
@@ -169,6 +172,43 @@ impl Label {
     pub fn tabular_nums(mut self) -> Self {
         self.tabular = true;
         self
+    }
+
+    /// Draw nothing while the line is given `width` px or less, rather than a
+    /// lone letter and the dots (`max-width: calc((100% - width) * 999)` on
+    /// the text of a box that shrinks to nothing).
+    pub fn hide_below(mut self, width: f32) -> Self {
+        self.hide_below = Some(width);
+        self
+    }
+
+    /// The width of the whole line in CSS px (its `max-content`), for a
+    /// layout that has to know it before the line is laid out: a flex item
+    /// that grows up to its own text (`max-width: max-content`). It is the
+    /// width the layout gives the line, which rounds a measured size up to
+    /// whole device pixels: a box of exactly this width never cuts it.
+    pub fn natural_width(&self, window: &Window) -> f32 {
+        let scale = window.scale_factor();
+        crate::zoom::unzoom(layout_px(
+            (self.shaped_width(window) * scale).ceil() / scale,
+        ))
+    }
+
+    /// The width of the whole line in CSS px as the font gives it, fractions
+    /// of a pixel included. A browser adds the lines of a row up like this,
+    /// where the layout here rounds each line up to whole device pixels: a
+    /// row of boxes that are each given the sum of their lines keeps the
+    /// browser's places instead of drifting by a pixel a box. A line in a box
+    /// of this width has to be one that is never cut ([`Label::no_truncate`]).
+    pub fn exact_width(&self, window: &Window) -> f32 {
+        crate::zoom::unzoom(layout_px(self.shaped_width(window)))
+    }
+
+    /// The shaped line's width with its tracking, in layout space.
+    fn shaped_width(&self, window: &Window) -> f32 {
+        let layout = shape(&self.text, &self.font(), self.size, self.color, window);
+        let chars = self.text.chars().count() as f32;
+        f32::from(layout.width) + css(self.tracking) * chars
     }
 
     fn font(&self) -> Font {
@@ -341,11 +381,13 @@ fn cut_at(
             };
         }
     }
-    // Keep as many characters as fit in front of the dots.
-    let keep = (0..total)
+    // Keep as many characters as fit in front of the dots, and the first one whatever the
+    // room: a browser never puts the dots in the place of the first character. Where the two
+    // do not fit, they are cut at the end of the box.
+    let keep = (1..total)
         .rev()
         .find(|chars| width_of(*chars) + dots <= available)
-        .unwrap_or(0);
+        .unwrap_or(1);
     CutAt::End(keep)
 }
 
@@ -422,6 +464,15 @@ impl Element for Label {
         window: &mut Window,
         _: &mut App,
     ) -> Self::PrepaintState {
+        if self
+            .hide_below
+            .is_some_and(|width| f32::from(bounds.size.width) <= css(width))
+        {
+            if let Some(flag) = &self.truncation {
+                flag.set(true);
+            }
+            return None;
+        }
         let font = self.font();
         let layout = shape(&self.text, &font, self.size, self.color, window);
         let mut boundaries: Vec<usize> = self.text.char_indices().map(|(i, _)| i).collect();
@@ -596,6 +647,12 @@ impl Paragraph {
 
     pub fn color(mut self, color: Hsla) -> Self {
         self.color = color;
+        self
+    }
+
+    /// Another family than the interface's.
+    pub fn family(mut self, family: impl Into<SharedString>) -> Self {
+        self.family = family.into();
         self
     }
 
@@ -872,5 +929,22 @@ mod tests {
     fn a_line_with_no_room_for_its_end_is_cut_at_its_end() {
         // The dots and an end of 20 characters are wider than the line.
         assert_eq!(cut(140., Some(5)), CutAt::End(19));
+    }
+
+    /// `text-overflow: ellipsis` in Chromium, measured on the heading of a pane that gets
+    /// narrower: "Terminal web-01" ends as "w…", then as that cut at the end of its box, and
+    /// never as the dots alone. Here the dots took the place of the first character.
+    #[test]
+    fn the_first_character_stays_in_front_of_the_dots_whatever_the_room() {
+        // Two characters and the dots fit in 21px, one and the dots in 14px.
+        assert_eq!(cut(21., None), CutAt::End(2));
+        assert_eq!(cut(20., None), CutAt::End(1));
+        assert_eq!(cut(14., None), CutAt::End(1));
+        // Narrower than that the two are still there, and the box cuts them.
+        assert_eq!(cut(13., None), CutAt::End(1));
+        assert_eq!(cut(3., None), CutAt::End(1));
+        assert_eq!(cut(0., None), CutAt::End(1));
+        // An end to keep changes nothing of it.
+        assert_eq!(cut(10., Some(18)), CutAt::End(1));
     }
 }

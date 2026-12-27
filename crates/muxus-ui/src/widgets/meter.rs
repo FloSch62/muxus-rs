@@ -5,10 +5,13 @@
 use std::time::Duration;
 
 use crate::zoom::px;
-use gpui_kit::{Div, Hsla, ParentElement, Styled, div, relative};
+use gpui_kit::{
+    App, Div, ElementId, Hsla, InteractiveElement, IntoElement, ParentElement, Refineable,
+    RenderOnce, StyleRefinement, Styled, Window, div, relative,
+};
 
 use crate::color::alpha;
-use crate::theme::{Status, Theme};
+use crate::theme::{ActiveTheme, Status, Theme};
 use crate::widgets::transition::{Eased, ease_out};
 
 /// The width and height of a meter.
@@ -76,10 +79,59 @@ pub fn usage_meter(theme: &Theme, fraction: f32, level: UsageLevel) -> Div {
         .bg(meter_track(theme))
         .child(
             div()
+                .debug_selector(|| "usage-meter-fill".into())
                 .h_full()
                 .w(relative(fraction))
                 .bg(meter_color(theme, level)),
         )
+}
+
+/// `<UsageMeter fraction=… />` as it is in a window that keeps no fill of its own: the
+/// fill follows a value that changes over 300 ms ([`meter_fill`]), and the color changes at
+/// once (only the `transform` has a transition). `id` names the meter among its siblings,
+/// from one frame to the next. It is told the time ([`crate::clock::now`]). Sized like any
+/// element: `.w(…)`, `.w_full()`, a margin.
+#[derive(IntoElement)]
+pub struct UsageMeter {
+    id: ElementId,
+    fraction: f32,
+    level: UsageLevel,
+    style: StyleRefinement,
+}
+
+impl UsageMeter {
+    pub fn new(id: impl Into<ElementId>, fraction: f32, level: UsageLevel) -> Self {
+        Self {
+            id: id.into(),
+            fraction,
+            level,
+            style: StyleRefinement::default(),
+        }
+    }
+}
+
+impl Styled for UsageMeter {
+    fn style(&mut self) -> &mut StyleRefinement {
+        &mut self.style
+    }
+}
+
+impl RenderOnce for UsageMeter {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let now = crate::clock::now(cx);
+        let fraction = self.fraction;
+        let fill = window.use_keyed_state(self.id, cx, |_, _| meter_fill(fraction));
+        let (shown, moving) = fill.update(cx, |fill, _| {
+            fill.aim(clamped(fraction), now);
+            (fill.value_at(now), !fill.settled_at(now))
+        });
+        if moving {
+            window.request_animation_frame();
+        }
+        let mut meter = usage_meter(cx.theme(), shown, self.level);
+        meter.style().refine(&self.style);
+        meter
+    }
 }
 
 #[cfg(test)]

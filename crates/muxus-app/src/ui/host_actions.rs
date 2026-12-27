@@ -26,14 +26,15 @@ use muxus_app::hosts::managed::alphabetize_managed_hosts;
 use muxus_app::hosts::tree::{all_containers, is_descendant_path, is_same_path, sibling_host_keys};
 use muxus_app::sidebar::folder_mutations::{delete_folder_plan, move_hosts_plan};
 use muxus_app::state::session_actions::{
-    connect_managed_host, open_hosts_question, open_managed_hosts, session_set_entry_as,
+    connect_managed_host, managed_host_window_launch, open_hosts_question, open_managed_hosts,
+    session_set_entry_as,
 };
 use muxus_app::state::tabs::{TabStatus, TerminalTab};
-use muxus_core::api::HostOrderRequest;
-use muxus_ui::gpui_kit::{App, AppContext, Context, Window};
+use muxus_core::api::{AppWindowLaunch, HostOrderRequest};
+use muxus_ui::gpui_kit::{App, Context, Window};
 use muxus_ui::theme::Status;
 
-use crate::ui::confirm::{ConfirmAction, ConfirmDialog, ConfirmEvent, ConfirmRequest};
+use crate::ui::confirm::{ConfirmAction, ConfirmRequest};
 use crate::ui::shell::AppShell;
 use crate::ui::sidebar::SidebarAction;
 
@@ -552,35 +553,20 @@ impl AppShell {
             self.open_hosts_now(&hosts, window, cx);
             return;
         };
-        // The window's own confirmations (`ConfirmAction`) have no answer for this question,
-        // so its dialog is mounted like a feature's and answers here; nothing reads the
-        // `action` it is given.
-        let dialog = cx.new(|cx| {
-            ConfirmDialog::new(
-                ConfirmRequest {
-                    title: question.title,
-                    description: Some(question.description),
-                    confirm_label: question.confirm_label,
-                    destructive: question.destructive,
-                    checkbox: None,
-                    action: ConfirmAction::CloseTabs(Vec::new()),
-                },
-                window,
-                cx,
-            )
-        });
-        self.mount_overlay(
-            "open-hosts",
-            dialog,
-            window,
-            cx,
-            move |this, _, event: &ConfirmEvent, window, cx| {
-                this.close_overlay("open-hosts", window, cx);
-                if matches!(event, ConfirmEvent::Confirmed { .. }) {
-                    this.open_hosts_now(&hosts, window, cx);
-                }
-            },
-        );
+        let keys = hosts.iter().map(ManagedHost::key).collect();
+        self.ask(&question, ConfirmAction::OpenHosts(keys), window, cx);
+    }
+
+    /// The yes to "Open n hosts?": the hosts are looked up again, so one deleted while the
+    /// question stood is left out.
+    pub(crate) fn open_hosts_confirmed(
+        &mut self,
+        keys: &[String],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let hosts = self.hosts_by_keys(keys, cx);
+        self.open_hosts_now(&hosts, window, cx);
     }
 
     /// `openManagedHosts`, once it was confirmed. A host with a tab keeps to it, and one
@@ -627,6 +613,39 @@ impl AppShell {
         }
     }
 
+    /// What a window of its own for a listed host starts with, by what was found on the
+    /// hosts this window read: the new window knows of no server yet.
+    pub(crate) fn host_window_launch(
+        &mut self,
+        host: &ManagedHost,
+        cx: &mut Context<Self>,
+    ) -> AppWindowLaunch {
+        let new = self.new_terminals(false, cx);
+        managed_host_window_launch(host, &|profile, saved| new.profile(profile, saved))
+    }
+
+    /// `openManagedHostInNewWindow`: a window of its own for a listed host.
+    fn open_host_in_new_window(&mut self, host: &ManagedHost, cx: &mut Context<Self>) {
+        let AppWindowLaunch::Session {
+            profile,
+            title,
+            auto_title,
+            color,
+        } = self.host_window_launch(host, cx)
+        else {
+            return;
+        };
+        crate::ui::open_main_window(
+            crate::ui::MainWindowLaunch::Session {
+                profile: Box::new(profile),
+                title,
+                auto_title,
+                color,
+            },
+            cx,
+        );
+    }
+
     /// Carry out a sidebar menu action.
     pub fn on_sidebar_action(
         &mut self,
@@ -639,10 +658,7 @@ impl AppShell {
             // browser where this build shows no pages in tabs.
             SidebarAction::OpenInNewWindow(host) => {
                 if self.open_page_in_new_window(&host, cx).is_none() {
-                    crate::ui::open_main_window(
-                        crate::ui::MainWindowLaunch::Host(Box::new(host)),
-                        cx,
-                    )
+                    self.open_host_in_new_window(&host, cx);
                 }
             }
             SidebarAction::OpenSftp(host) => self.open_host_sftp(&host, cx),

@@ -165,7 +165,7 @@ impl AppShell {
         self.connect_host_with(host, replace, OpenOptions::in_tab(), false, cx)
     }
 
-    fn connect_host_with(
+    pub(crate) fn connect_host_with(
         &mut self,
         host: &ManagedHost,
         replace: Option<&str>,
@@ -326,12 +326,12 @@ impl AppShell {
             crate::ui::MainWindowLaunch::Session {
                 profile: Box::new(SessionProfile::Web(profile)),
                 title: saved_host_display_name(page).to_owned(),
+                auto_title: None,
                 color: page
                     .metadata
                     .color
                     .clone()
                     .filter(|color| !color.is_empty()),
-                transfer: None,
             },
             cx,
         );

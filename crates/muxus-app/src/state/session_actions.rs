@@ -16,6 +16,7 @@ use crate::state::tabs::{
     is_remote_session_tab,
 };
 use crate::state::workspace_layout::{PaneDirection, PaneTool, find_pane};
+use muxus_core::api::AppWindowLaunch;
 
 /// How long a launch swallows an identical repeat. A tab appears instantly but
 /// spends its first second connecting, so a double-click on a host reads as "the
@@ -85,7 +86,7 @@ fn replace_active_empty(
         .then_some(id)
 }
 
-fn open_or_replace(
+pub fn open_or_replace(
     tabs: &mut TabsState,
     profile: SessionProfile,
     title: &str,
@@ -454,6 +455,8 @@ pub enum DontAskAgain {
     CloseConnected,
     /// `confirmDisconnectOnClose`
     DisconnectOnClose,
+    /// `confirmRexEnd`: the question before a terminal or a session is ended on its server.
+    EndOnServer,
 }
 
 /// The tab opening a host leads to: one of its sessions that has not ended, else its first.
@@ -550,6 +553,88 @@ pub fn open_like(tabs: &mut TabsState, tab: &TerminalTab, profile: SessionProfil
         );
     }
     id
+}
+
+/// What a window opened for a tab's session starts with (`openTabInNewWindow`): the `session`
+/// launch of [`AppWindowLaunch`], with what the tab is called, the name Muxus gave it where a
+/// person gave it another, and its colour. None for a tab without a session.
+pub fn session_launch(tab: &TerminalTab) -> Option<AppWindowLaunch> {
+    Some(AppWindowLaunch::Session {
+        profile: tab.profile.clone()?,
+        title: tab.title.clone(),
+        auto_title: tab.auto_title.clone(),
+        color: tab.color.clone().filter(|color| !color.is_empty()),
+    })
+}
+
+/// What a window opened for a listed host starts with (`openManagedHostInNewWindow`), as
+/// the window the host was picked in works it out. A WSL distribution is entered by the
+/// shell that stands for it, and where new terminals are sessions of a server found in it
+/// that is what `as_new` makes of it. A host of ssh_config and a saved host open an
+/// ordinary session whatever new terminals are set to be. A saved page that a browser
+/// shows is the window's own to hand over before.
+pub fn managed_host_window_launch(
+    host: &ManagedHost,
+    as_new: AsNewTerminal<'_>,
+) -> AppWindowLaunch {
+    let color = || {
+        let metadata = host.metadata();
+        metadata
+            .and_then(|metadata| metadata.color.clone())
+            .filter(|color| !color.is_empty())
+    };
+    match host {
+        ManagedHost::Wsl(entry) => {
+            let (profile, title) =
+                crate::features::launcher::sessions::local_shell_session(&entry.launcher, as_new);
+            AppWindowLaunch::Session {
+                profile,
+                title,
+                auto_title: None,
+                color: None,
+            }
+        }
+        ManagedHost::Ssh(entry) => AppWindowLaunch::Session {
+            profile: crate::model::ssh_profile(&entry.alias),
+            title: host.display_name().to_string(),
+            auto_title: None,
+            color: color(),
+        },
+        ManagedHost::Profile(entry) => AppWindowLaunch::Session {
+            profile: with_profile_id(entry.profile.to_session_profile(), &entry.id),
+            title: host.display_name().to_string(),
+            auto_title: None,
+            color: color(),
+        },
+    }
+}
+
+/// The tab a window opens for the `session` launch it was started with (`main.tsx`): called
+/// and coloured as the tab it comes from, so that the name Muxus gave that tab is still the
+/// one it goes back to when the person's name is taken away. None for another kind of launch.
+pub fn open_session_launch(tabs: &mut TabsState, launch: AppWindowLaunch) -> Option<String> {
+    let AppWindowLaunch::Session {
+        profile,
+        title,
+        auto_title,
+        color,
+    } = launch
+    else {
+        return None;
+    };
+    let id = tabs.open(profile, title);
+    let color = color.filter(|color| !color.is_empty());
+    if color.is_some() || auto_title.is_some() {
+        tabs.update(
+            &id,
+            TabPatch {
+                color: Some(color),
+                auto_title: Some(auto_title),
+                ..Default::default()
+            },
+        );
+    }
+    Some(id)
 }
 
 /// `duplicateTab`: the same profile in a fresh session. A terminal a server keeps would only
@@ -742,8 +827,8 @@ fn connection_address(profile: &SessionProfile) -> Option<String> {
         SessionProfile::Vnc(vnc) => format!("{}:{}", vnc.host, vnc.port),
         SessionProfile::Gnmi(gnmi) => format!("{}:{}", gnmi.host, gnmi.port),
         SessionProfile::Netconf(netconf) => format!("{}:{}", netconf.host, netconf.port),
-        #[allow(unreachable_patterns)]
-        _ => return None,
+        // A page closes like a browser tab: nothing asks before it.
+        SessionProfile::Web(_) => return None,
     })
 }
 
@@ -968,7 +1053,174 @@ pub fn is_quick_connect_target(input: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state::tab_titles::{automatic_title, rename_patch};
     use crate::state::tabs::IdGen;
+
+    /// `openTabInNewWindow` and the `session` launch `main.tsx` reads: the tab of the new
+    /// window is called and coloured as the one it comes from, and goes back to the name
+    /// Muxus gave that one.
+    #[test]
+    fn a_tab_opened_in_a_new_window_carries_the_name_muxus_gave_it() {
+        let mut tabs = TabsState::with_pane("pane-1", IdGen::sequential());
+        let id = tabs.open(crate::model::ssh_profile("web-01"), "web-01");
+        let patch = rename_patch(tabs.tab(&id).unwrap(), "Billing").expect("a new name");
+        tabs.update(&id, patch);
+        tabs.update(
+            &id,
+            TabPatch {
+                color: Some(Some("#42a5f5".into())),
+                ..Default::default()
+            },
+        );
+        let launch = session_launch(tabs.tab(&id).unwrap()).expect("a session");
+        assert_eq!(
+            serde_json::to_string(&launch).unwrap(),
+            r##"{"kind":"session","profile":{"kind":"ssh","target":"web-01"},"title":"Billing","autoTitle":"web-01","color":"#42a5f5"}"##
+        );
+
+        let mut window = TabsState::with_pane("pane-2", IdGen::sequential());
+        let opened = open_session_launch(&mut window, launch).expect("a tab");
+        let tab = window.tab(&opened).unwrap();
+        assert_eq!(tab_title(tab), "Billing");
+        assert_eq!(automatic_title(tab), "web-01");
+        assert_eq!(tab.color.as_deref(), Some("#42a5f5"));
+        // Taking the person's name away gives it the one of the host again.
+        let patch = rename_patch(tab, "").expect("the name Muxus gave it");
+        window.update(&opened, patch);
+        let tab = window.tab(&opened).unwrap();
+        assert_eq!(
+            (tab.title.as_str(), tab.auto_title.as_deref()),
+            ("web-01", None)
+        );
+    }
+
+    /// `openManagedHostInNewWindow`: a distribution opens in the new window as a click on
+    /// its row opens it here, a session of the server new terminals are kept by where that
+    /// server was found in it. A host of ssh_config and a saved host start an ordinary
+    /// session there.
+    #[test]
+    fn a_host_opened_in_a_new_window_is_plain_but_for_a_distribution() {
+        use muxus_core::preferences::LocalShellProfileConfig;
+        use muxus_core::tmux::TmuxEnvironment;
+        use muxus_store::prefs::state::NewTerminalKind;
+
+        use crate::features::environments::model::EnvironmentHost;
+        use crate::features::rex::hosts::{Found, KeptFound, RexHosts};
+        use crate::features::rex::tabs::NewTerminals;
+        use crate::hosts::managed::WslHostEntry;
+        use crate::hosts::test_support::ssh_host;
+
+        // tmux was found in Ubuntu and on build-01.
+        let mut hosts = RexHosts::default();
+        let found = KeptFound {
+            tmux: Found::Read(TmuxEnvironment {
+                version: None,
+                sessions: Vec::new(),
+                unsupported: None,
+            }),
+            ..KeptFound::default()
+        };
+        let build = EnvironmentHost {
+            key: "ssh:build-01".into(),
+            label: "build-01".into(),
+            ..EnvironmentHost::default()
+        };
+        hosts.remember(&EnvironmentHost::wsl("Ubuntu"), &found, 1);
+        hosts.remember(&build, &found, 1);
+        let rule = NewTerminals::new(&hosts, NewTerminalKind::Tmux);
+        let as_new = |profile: SessionProfile, saved: Option<&str>| match (&profile, saved) {
+            (SessionProfile::Local(shell), None) => {
+                let kept = rule.wsl_shell_profile(shell);
+                kept.unwrap_or(profile)
+            }
+            (SessionProfile::Ssh(ssh), None) => rule.target_profile(&ssh.target),
+            _ => profile,
+        };
+        let written = |host: &ManagedHost| {
+            serde_json::to_value(managed_host_window_launch(host, &as_new)).unwrap()
+        };
+
+        let distribution = |name: &str| {
+            ManagedHost::wsl(WslHostEntry {
+                name: name.into(),
+                launcher: LocalShellProfileConfig {
+                    id: format!("wsl:{name}"),
+                    shell: "wsl.exe".into(),
+                    args: vec!["-d".into(), name.into()],
+                    ..Default::default()
+                },
+                automatic: true,
+                metadata: Default::default(),
+                sort_order: None,
+            })
+        };
+        assert_eq!(
+            written(&distribution("Ubuntu")),
+            serde_json::json!({
+                "kind": "session",
+                "profile": {
+                    "kind": "local", "shell": "wsl.exe", "args": ["-d", "Ubuntu"],
+                    "environment": { "kind": "tmux", "startNew": true },
+                },
+                "title": "Ubuntu",
+            })
+        );
+        // Nothing keeps sessions in Debian: the shell that enters it.
+        assert_eq!(
+            written(&distribution("Debian")),
+            serde_json::json!({
+                "kind": "session",
+                "profile": { "kind": "local", "shell": "wsl.exe", "args": ["-d", "Debian"] },
+                "title": "Local",
+            })
+        );
+        // build-01 would be a session of tmux from its row; its new window is not.
+        let mut entry = ssh_host("build-01", None);
+        entry.metadata = Some(crate::model::HostMetadata {
+            display_name: Some("Build".into()),
+            color: Some("#16a34a".into()),
+            ..Default::default()
+        });
+        assert_eq!(
+            written(&ManagedHost::ssh(entry)),
+            serde_json::json!({
+                "kind": "session",
+                "profile": { "kind": "ssh", "target": "build-01" },
+                "title": "Build",
+                "color": "#16a34a",
+            })
+        );
+    }
+
+    #[test]
+    fn a_tab_nobody_renamed_opens_in_a_new_window_under_its_title_alone() {
+        let mut tabs = TabsState::with_pane("pane-1", IdGen::sequential());
+        let id = tabs.open(crate::model::ssh_profile("web-01"), "web-01");
+        let launch = session_launch(tabs.tab(&id).unwrap()).expect("a session");
+        assert_eq!(
+            serde_json::to_string(&launch).unwrap(),
+            r#"{"kind":"session","profile":{"kind":"ssh","target":"web-01"},"title":"web-01"}"#
+        );
+        let mut window = TabsState::with_pane("pane-2", IdGen::sequential());
+        let opened = open_session_launch(&mut window, launch).expect("a tab");
+        let tab = window.tab(&opened).unwrap();
+        assert_eq!(
+            (tab.title.as_str(), tab.auto_title.as_deref()),
+            ("web-01", None)
+        );
+        assert_eq!(tab.color, None);
+
+        // A tab that still asks what to open has no session to open elsewhere, and a window
+        // started for something else opens no tab.
+        let empty = tabs.open_empty();
+        assert_eq!(session_launch(tabs.tab(&empty).unwrap()), None);
+        let settings = AppWindowLaunch::Settings {
+            section: None,
+            item: None,
+        };
+        assert_eq!(open_session_launch(&mut window, settings), None);
+        assert_eq!(window.tabs.len(), 1);
+    }
 
     #[test]
     fn quick_connect_targets() {

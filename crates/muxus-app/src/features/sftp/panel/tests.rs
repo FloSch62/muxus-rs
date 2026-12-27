@@ -548,7 +548,8 @@ fn a_side_whose_connection_is_gone_shows_no_files(cx: &mut TestAppContext) {
 
     let panel = local_panel(cx);
     panel.update(cx, |panel, window, cx| {
-        services(cx).side.update(cx, |side, cx| {
+        let store = panel.side_store().clone();
+        store.update(cx, |side, cx| {
             side.show_session(
                 &FileSideSession {
                     conn_id: "gone".into(),
@@ -561,17 +562,14 @@ fn a_side_whose_connection_is_gone_shows_no_files(cx: &mut TestAppContext) {
         });
         panel.set_second_side(true, cx);
         panel.sync_sides(window, cx);
-        let side = services(cx).side.read(cx).side().clone();
+        let side = store.read(cx).side().clone();
         assert_eq!(side.status, FileSideStatus::Lost);
         assert_eq!(side.status_text(), "The connection was lost.");
         assert!(panel.second_side().is_none());
         assert!(panel.peer.is_none());
         // Hiding the side lets go of what it showed: this computer's files are next.
         panel.set_second_side(false, cx);
-        assert_eq!(
-            services(cx).side.read(cx).side().key,
-            LOCAL_FILES_CONNECTION
-        );
+        assert_eq!(store.read(cx).side().key, LOCAL_FILES_CONNECTION);
     });
 }
 
@@ -677,4 +675,252 @@ fn what_is_dragged_from_one_side_is_copied_into_the_folder_of_the_other(cx: &mut
         panel.on_drop_rows(&dragged, None, window, cx);
     });
     panel.wait_for_rows(&["logs", "app.log", "notes.txt", "readme.txt"], cx);
+}
+
+/// `initialSelection: renamedPart(entry).length`: a file's extension is left out of what is
+/// selected, so typing replaces the name and keeps the kind; a folder's name is selected whole.
+#[gpui::test]
+fn rename_selects_the_name_without_the_extension(cx: &mut TestAppContext) {
+    let panel = local_panel(cx);
+    let asked = |name: &str, cx: &mut TestAppContext| {
+        panel.update(cx, |panel, window, cx| {
+            panel.select(name, cx);
+            panel.rename_selected(window, cx);
+        });
+        cx.run_until_parked();
+        panel.update(cx, |panel, window, cx| {
+            assert_eq!(
+                panel.dialogs.title(),
+                Some(format!("Rename {name}").as_str())
+            );
+            let selection = panel.prompt_selection(cx).expect("the question");
+            panel.dialogs.dismiss(window, cx);
+            selection
+        })
+    };
+    assert_eq!(asked("notes.txt", cx), ("notes.txt".to_string(), 0..5));
+    assert_eq!(asked("logs", cx), ("logs".to_string(), 0..4));
+}
+
+/// The part that is selected is counted as the field counts it, also where a name is not
+/// ASCII.
+#[test]
+fn a_prompt_selects_all_of_its_value_or_the_part_asked_for() {
+    let options = |initial_selection| PromptOptions {
+        initial_value: "übung.txt".into(),
+        initial_selection,
+        ..PromptOptions::default()
+    };
+    assert_eq!(options(None).selected(), 0.."übung.txt".len());
+    assert_eq!(options(Some("übung".len())).selected(), 0..6);
+    assert_eq!(options(Some(99)).selected(), 0.."übung.txt".len());
+}
+
+/// `directory = folderUnder(event)?.path ?? currentPath`, for files dragged in from the
+/// desktop as for the entries of the other side.
+#[gpui::test]
+fn files_dropped_on_a_folder_row_go_into_that_folder(cx: &mut TestAppContext) {
+    use gpui::{FileDropEvent, VisualTestContext};
+
+    let panel = local_panel(cx);
+    let home = panel.update(cx, |panel, _, _| panel.current_path());
+    let outside = tempfile::tempdir().unwrap();
+    for name in ["dropped.txt", "beside.txt"] {
+        std::fs::write(outside.path().join(name), name).unwrap();
+    }
+    let dragged = |name: &str| ExternalPaths([outside.path().join(name)].into_iter().collect());
+    let mut visual = VisualTestContext::from_window(panel.window.into(), cx);
+    visual.run_until_parked();
+    let bounds = |selector: &'static str, visual: &mut VisualTestContext| {
+        visual
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("{selector} is drawn"))
+    };
+    let (logs, notes) = (
+        bounds("sftp-row-logs", &mut visual),
+        bounds("sftp-row-notes.txt", &mut visual),
+    );
+    let captions = |visual: &mut VisualTestContext| {
+        visual.run_until_parked();
+        panel
+            .window
+            .update(visual, |panel, _, _| panel.drop_captions())
+            .unwrap()
+    };
+
+    // Over a file the drop would go into the folder on show.
+    visual.simulate_event(FileDropEvent::Entered {
+        position: notes.center(),
+        paths: dragged("dropped.txt"),
+    });
+    assert_eq!(captions(&mut visual).0, format!("Copy into {home}"));
+    // Over a folder it would go into that one, and the pane says so.
+    visual.simulate_event(FileDropEvent::Pending {
+        position: logs.center(),
+    });
+    assert_eq!(
+        captions(&mut visual),
+        (
+            format!("Copy into {home}/logs"),
+            format!("Copy from the other side into {home}/logs")
+        )
+    );
+    visual.simulate_event(FileDropEvent::Pending {
+        position: notes.center(),
+    });
+    assert_eq!(captions(&mut visual).0, format!("Copy into {home}"));
+    visual.simulate_event(FileDropEvent::Pending {
+        position: logs.center(),
+    });
+    visual.simulate_event(FileDropEvent::Submit {
+        position: logs.center(),
+    });
+    let arrived = |path: String| {
+        let path = std::path::PathBuf::from(path);
+        for _ in 0..500 {
+            if path.exists() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("{} did not arrive", path.display());
+    };
+    arrived(format!("{home}/logs/dropped.txt"));
+    assert!(!std::path::Path::new(&format!("{home}/dropped.txt")).exists());
+    assert_eq!(captions(&mut visual).0, format!("Copy into {home}"));
+    for _ in 0..500 {
+        visual.run_until_parked();
+        if !panel
+            .window
+            .update(&mut visual, |panel, _, cx| panel.is_busy(cx))
+            .unwrap()
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // Dropped beside the folders, a file goes into the folder on show.
+    visual.simulate_event(FileDropEvent::Entered {
+        position: notes.center(),
+        paths: dragged("beside.txt"),
+    });
+    visual.simulate_event(FileDropEvent::Submit {
+        position: notes.center(),
+    });
+    arrived(format!("{home}/beside.txt"));
+    assert!(!std::path::Path::new(&format!("{home}/logs/beside.txt")).exists());
+}
+
+/// A drag that leaves the window without a drop leaves no folder marked.
+#[gpui::test]
+fn a_drag_that_leaves_marks_no_folder(cx: &mut TestAppContext) {
+    use gpui::{FileDropEvent, VisualTestContext};
+
+    let panel = local_panel(cx);
+    let mut visual = VisualTestContext::from_window(panel.window.into(), cx);
+    visual.run_until_parked();
+    let logs = visual
+        .debug_bounds("sftp-row-logs")
+        .expect("the row of logs");
+    visual.simulate_event(FileDropEvent::Entered {
+        position: logs.center(),
+        paths: ExternalPaths(
+            [std::path::PathBuf::from("/nowhere/a.txt")]
+                .into_iter()
+                .collect(),
+        ),
+    });
+    visual.run_until_parked();
+    let marked = |visual: &mut VisualTestContext| {
+        panel
+            .window
+            .update(visual, |panel, _, _| {
+                panel.drop_folder().map(str::to_string)
+            })
+            .unwrap()
+    };
+    assert!(marked(&mut visual).is_some_and(|folder| folder.ends_with("/logs")));
+    visual.simulate_event(FileDropEvent::Exited);
+    visual.run_until_parked();
+    panel
+        .window
+        .update(&mut visual, |_, _, cx| cx.notify())
+        .unwrap();
+    visual.run_until_parked();
+    assert_eq!(marked(&mut visual), None);
+}
+
+/// A saved host is picked in "Show beside": the window connects to it by itself, says why
+/// it could not, and tries again on "Reconnect".
+#[gpui::test]
+fn a_saved_host_is_connected_beside_and_again_when_asked(cx: &mut TestAppContext) {
+    use gpui::{Modifiers, VisualTestContext};
+    use muxus_core::api::SshConfigResponse;
+
+    use super::super::file_side::tests::Fake;
+    use super::super::file_side::{FileSideStatus, SideChoice, file_side_host};
+
+    let panel = local_panel(cx);
+    let links = Rc::new(Fake::default());
+    let store = panel.update(cx, |panel, _, cx| {
+        let store = panel.side_store().clone();
+        store.update(cx, |store, _| store.use_links(links.clone()));
+        let config = SshConfigResponse {
+            path: "/c".into(),
+            files: vec!["/c".into()],
+            hosts: vec![crate::hosts::test_support::ssh_host("web", None)],
+            error: None,
+        };
+        panel.set_side_hosts(Some(config), Vec::new(), cx);
+        store
+    });
+    // The picker offers the host; taking it shows the second side, which connects.
+    let host = panel.update(cx, |panel, window, cx| {
+        let choices = panel.side_choices(cx);
+        let host = choices
+            .hosts
+            .iter()
+            .flat_map(|group| &group.hosts)
+            .find_map(file_side_host)
+            .expect("a host to pick");
+        assert_eq!(host.label, "web");
+        panel.pick_side(SideChoice::Host(Box::new(host.clone())), window, cx);
+        assert!(panel.shows_second_side(cx));
+        host
+    });
+    let mut visual = VisualTestContext::from_window(panel.window.into(), cx);
+    visual.run_until_parked();
+    let side = |visual: &mut VisualTestContext| {
+        visual.run_until_parked();
+        store.read_with(visual, |store, _| store.side().clone())
+    };
+    let now = side(&mut visual);
+    assert_eq!(now.status, FileSideStatus::Connecting);
+    assert_eq!(now.status_text(), "Connecting to web…");
+    assert_eq!(links.dials.borrow()[0].profile, host.profile);
+    // Nothing to press while it connects.
+    assert!(visual.debug_bounds("sftp-side-reconnect").is_none());
+
+    links.dials.borrow()[0]
+        .answer
+        .try_send(Err("no route to host"))
+        .unwrap();
+    let now = side(&mut visual);
+    assert_eq!(now.status, FileSideStatus::Lost);
+    assert_eq!(now.status_text(), "no route to host");
+    let reconnect = visual
+        .debug_bounds("sftp-side-reconnect")
+        .expect("Reconnect under the reason");
+    visual.simulate_click(reconnect.center(), Modifiers::none());
+    assert_eq!(side(&mut visual).status, FileSideStatus::Connecting);
+    assert_eq!(links.dials.borrow().len(), 2);
+    assert_eq!(links.dials.borrow()[1].profile, host.profile);
+    // Hiding the side gives the connection up.
+    panel
+        .window
+        .update(&mut visual, |panel, _, cx| panel.set_second_side(false, cx))
+        .unwrap();
+    visual.run_until_parked();
+    assert!(links.dials.borrow()[1].aborted.get());
 }

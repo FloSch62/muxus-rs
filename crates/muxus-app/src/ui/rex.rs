@@ -31,7 +31,7 @@ use muxus_app::features::rex::hosts::{
     rex_record_host,
 };
 use muxus_app::features::rex::hub::{
-    DialError, DialRequest, Dialed, Later, RexApi, RexHub, RexHubEvent, ToastKind,
+    DialError, DialRequest, Dialed, Later, Outcome, RexApi, RexHub, RexHubEvent, ToastKind,
 };
 use muxus_app::features::rex::open::{LinkForward, RexOpenContext, RexOpenQuestion};
 use muxus_app::features::rex::save_host::{SavingHost, SavingStep};
@@ -40,7 +40,7 @@ use muxus_app::features::rex::sessions::{
     KeptAction, KeptReading, RexHostAdded, can_end_tab_terminal, typed_rex_host,
 };
 use muxus_app::features::rex::tabs::{
-    NewTerminals, connect_in_rex, rex_tab_attached, shows_rex_terminal,
+    NewTerminals, connect_in_rex, is_rex_tab, rex_tab_attached, shows_rex_terminal,
 };
 use muxus_app::features::settings::section::{SettingsSection, SettingsTarget};
 use muxus_app::features::sftp::editor::registry::confirm_discard_remote_editors;
@@ -50,13 +50,15 @@ use muxus_app::hosts::sidebar_sessions::{
 };
 use muxus_app::model::SessionProfile;
 use muxus_app::session::link::LinkInput;
-use muxus_app::state::pane_actions::member_name;
+use muxus_app::state::pane_actions::{member_name, split_session, split_session_to_tab_view};
 use muxus_app::state::session_actions::{
     OpenOptions, connect_managed_host_as, connect_target_as, open_like, open_local_terminal,
+    split_active_pane, split_beside, split_copies_session, split_tab_view,
 };
 use muxus_app::state::tab_state::Edge;
 use muxus_app::state::tab_titles::tab_title;
 use muxus_app::state::tabs::{TabStatus, TerminalTab};
+use muxus_app::state::window_prefs;
 use muxus_app::state::workspace_layout::{PaneDirection, find_pane};
 use muxus_core::protocol::{
     KeptAttachment, TerminalClientMessage, TerminalColors, TerminalPaletteColor,
@@ -75,6 +77,7 @@ use muxus_ui::theme::Status;
 use crate::ui::prompts::{PromptReply, SessionPrompt};
 use crate::ui::shell::AppShell;
 use crate::ui::sidebar_menus::{KeptAsk, KeptRowAsk, NewOn};
+use crate::ui::sidebar_shells::running_distributions;
 
 /// The dialog a question of the hub is shown in.
 const QUESTION: &str = "rex-question";
@@ -147,6 +150,10 @@ struct WindowApi {
 
 impl RexApi for WindowApi {
     fn sessions(&self, source: EnvironmentSource, fresh: bool) -> Later<ApiResult<KeptReading>> {
+        #[cfg(test)]
+        if let Some(reading) = stand_in::read(&source) {
+            return Box::pin(async move { reading });
+        }
         RexApi::sessions(&self.backend, source, fresh)
     }
 
@@ -155,6 +162,10 @@ impl RexApi for WindowApi {
         source: EnvironmentSource,
         action: KeptAction,
     ) -> Later<ApiResult<KeptActionResponse>> {
+        #[cfg(test)]
+        if let Some(answer) = stand_in::act(&source, &action) {
+            return Box::pin(async move { answer });
+        }
         RexApi::act(&self.backend, source, action)
     }
 
@@ -179,6 +190,19 @@ impl RexApi for WindowApi {
             result
         })
     }
+}
+
+/// What opens with the terminal a server made beside a tab's own.
+pub(crate) enum SiblingUse {
+    /// A pane on that side of the tab, or in the place of the pane `replace` that asked.
+    Beside {
+        direction: PaneDirection,
+        replace: Option<String>,
+    },
+    /// A new tab view on the right of the tab's own.
+    TabView,
+    /// The pane that was split off for it, if it is still there.
+    InPane(String),
 }
 
 /// How new terminals open in a window: as sessions of a server where the preference says so
@@ -462,16 +486,7 @@ impl AppShell {
             keepalive: self.prefs.ssh_keepalive_interval_seconds,
             visible: self.window_visible,
             active: self.window_active,
-            // An installed distribution runs unless WSL said that it does not.
-            wsl: self
-                .sidebar
-                .read(cx)
-                .wsl_listing()
-                .distributions
-                .iter()
-                .filter(|distribution| distribution.running != Some(false))
-                .map(|distribution| distribution.name.clone())
-                .collect(),
+            wsl: running_distributions(self.sidebar.read(cx).wsl_listing()),
         };
         let before = slot(cx, id)
             .map(|slot| slot.told.clone())
@@ -701,6 +716,9 @@ impl AppShell {
         if let Some(slot) = slot_mut(cx, id) {
             slot.watched = None;
         }
+        // The lists say which remembered hosts are gone only from here on, also where the
+        // hosts read are the ones the window started with.
+        cx.notify();
     }
 
     fn on_rex_event(&mut self, event: &RexHubEvent, cx: &mut Context<Self>) {
@@ -818,6 +836,18 @@ impl AppShell {
         };
         if let Some(ask) = hub.update(cx, |hub, cx| hub.request(request, cx)) {
             self.ask_rex(Question::Rex(ask), cx);
+        }
+    }
+
+    /// The question of the hub that is on screen.
+    #[cfg(test)]
+    pub(crate) fn rex_question_shown(
+        &self,
+        cx: &Context<Self>,
+    ) -> Option<muxus_app::features::rex::actions::RexQuestion> {
+        match slot(cx, cx.entity_id())?.asking.as_ref()? {
+            Question::Rex(ask) => Some(ask.question.clone()),
+            Question::Link { .. } => None,
         }
     }
 
@@ -1180,7 +1210,7 @@ impl AppShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let action = self.prefs.kept_tab_close_action;
+        let action = window_prefs::kept_tab_close_action(&self.prefs);
         if !self.close_kept_tab_as(tab_id, action, cx) {
             self.request_close_tabs(vec![tab_id.to_owned()], window, cx);
         }
@@ -1188,12 +1218,7 @@ impl AppShell {
 
     /// What the × of a tab says it does (`closeButtonLabel`).
     pub(crate) fn tab_close_label(&self, tab: &TerminalTab) -> String {
-        use muxus_app::state::pane_actions::KeptTabCloseAction as Close;
-        let action = match self.prefs.kept_tab_close_action {
-            KeptTabCloseAction::Ask => Close::Ask,
-            KeptTabCloseAction::Detach => Close::Detach,
-            KeptTabCloseAction::End => Close::End,
-        };
+        let action = window_prefs::kept_tab_close_action(&self.prefs);
         muxus_app::state::pane_actions::close_button_label(tab, action, &self.tabs.tabs)
     }
 
@@ -1244,11 +1269,31 @@ impl AppShell {
     /// After a pane was split, or a tab duplicated, with a tab that shows a kept terminal:
     /// its server is asked for a new terminal beside it, split the way the pane was, and
     /// the new one opens in the pane that has the focus now (`rexSiblingProfile` in
-    /// `splitActivePane` and `duplicateTab`).
+    /// `splitActivePane` and `duplicateTab`). Where the tabs are grouped a split made no
+    /// pane yet: it is made with the terminal that shows in it (`splitBeside`).
     pub(crate) fn open_rex_sibling(
         &mut self,
         source: &TerminalTab,
         direction: Option<PaneDirection>,
+        cx: &mut Context<Self>,
+    ) {
+        let then = match direction {
+            Some(direction) if self.tabs.groups.is_some() => SiblingUse::Beside {
+                direction,
+                replace: None,
+            },
+            _ => SiblingUse::InPane(self.tabs.active_pane_id.clone()),
+        };
+        self.open_rex_sibling_as(source, direction, then, cx);
+    }
+
+    /// The same, opened as `then` says once the server has answered. A refusal is said by
+    /// the hub and opens nothing.
+    pub(crate) fn open_rex_sibling_as(
+        &mut self,
+        source: &TerminalTab,
+        direction: Option<PaneDirection>,
+        then: SiblingUse,
         cx: &mut Context<Self>,
     ) {
         if source.tool.is_some() || !shows_rex_terminal(source) {
@@ -1257,7 +1302,6 @@ impl AppShell {
         let Some(hub) = self.rex_hub(cx) else {
             return;
         };
-        let pane = self.tabs.active_pane_id.clone();
         let sibling = hub.update(cx, |hub, cx| hub.rex_sibling_profile(source, direction, cx));
         let source = source.clone();
         cx.spawn(async move |this, cx| {
@@ -1265,16 +1309,109 @@ impl AppShell {
                 return;
             };
             let _ = this.update(cx, |this, cx| {
-                // The pane it was asked for may have closed meanwhile.
-                if find_pane(&this.tabs.root, &pane).is_none() {
-                    return;
+                match then {
+                    SiblingUse::Beside { direction, replace } => {
+                        split_session(
+                            &mut this.tabs,
+                            &source.id,
+                            Some(profile),
+                            direction,
+                            replace.as_deref(),
+                        );
+                        this.drop_filled_pages();
+                    }
+                    SiblingUse::TabView => {
+                        split_session_to_tab_view(&mut this.tabs, &source.id, Some(profile));
+                    }
+                    SiblingUse::InPane(pane) => {
+                        // The pane it was asked for may have closed meanwhile.
+                        if find_pane(&this.tabs.root, &pane).is_none() {
+                            return;
+                        }
+                        this.tabs.focus_pane(&pane);
+                        open_like(&mut this.tabs, &source, profile);
+                    }
                 }
-                this.tabs.focus_pane(&pane);
-                open_like(&mut this.tabs, &source, profile);
                 this.tabs_changed(cx);
             });
         })
         .detach();
+    }
+
+    /// `splitBeside`: a pane beside a tab of the single strip. The session of a kept
+    /// terminal is copied by its server, which splits the terminal the way the pane is.
+    pub(crate) fn split_beside_here(
+        &mut self,
+        source: Option<&str>,
+        direction: PaneDirection,
+        cx: &mut Context<Self>,
+    ) {
+        let inherits = self.prefs.split_inherits_session;
+        let kept = source
+            .and_then(|id| self.tabs.tab(id))
+            .filter(|tab| split_copies_session(Some(tab), inherits) && is_rex_tab(tab))
+            .cloned();
+        match kept {
+            Some(tab) => {
+                let then = SiblingUse::Beside {
+                    direction,
+                    replace: None,
+                };
+                self.open_rex_sibling_as(&tab, Some(direction), then, cx);
+            }
+            None => split_beside(&mut self.tabs, source, direction, inherits, None),
+        }
+    }
+
+    /// `splitTabView`: the row of tabs split beside a tab.
+    pub(crate) fn split_tab_view_here(&mut self, source: Option<&str>, cx: &mut Context<Self>) {
+        let inherits = self.prefs.split_inherits_session;
+        let kept = source
+            .and_then(|id| self.tabs.tab(id))
+            .filter(|tab| split_copies_session(Some(tab), inherits) && is_rex_tab(tab))
+            .cloned();
+        match kept {
+            Some(tab) => self.open_rex_sibling_as(&tab, None, SiblingUse::TabView, cx),
+            None => split_tab_view(&mut self.tabs, source, inherits, None),
+        }
+    }
+
+    /// `splitTabPane`: the pane a tab is shown in, from a menu of the tab or of what it
+    /// shows.
+    pub(crate) fn split_tab_pane_here(
+        &mut self,
+        tab_id: &str,
+        direction: PaneDirection,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.tabs.tab(tab_id).is_none() {
+            return false;
+        }
+        if self.tabs.groups.is_some() {
+            self.split_beside_here(Some(tab_id), direction, cx);
+            return true;
+        }
+        // A pane with a strip of its own splits around the tab it shows.
+        self.tabs.activate(tab_id);
+        self.split_active_pane_here(direction, cx)
+    }
+
+    /// `splitActivePane`: the focused pane is split at once, and the terminal the server
+    /// split off for it opens there when the server has answered.
+    pub(crate) fn split_active_pane_here(
+        &mut self,
+        direction: PaneDirection,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let inherits = self.prefs.split_inherits_session;
+        let source = self.tabs.active_tab().cloned();
+        if !split_active_pane(&mut self.tabs, direction, inherits, None) {
+            return false;
+        }
+        if let Some(source) = source.filter(|tab| split_copies_session(Some(tab), inherits)) {
+            self.open_rex_sibling(&source, Some(direction), cx);
+        }
+        true
     }
 
     // -----------------------------------------------------------------------
@@ -1383,20 +1520,21 @@ impl AppShell {
     }
 
     /// A click on a session a server keeps, or on one terminal of it: attach to it, or go to
-    /// the tabs that show it (`openListedRexSession`).
+    /// the tabs that show it (`openListedRexSession`). The hub may read the host first, so
+    /// what opened is there once what this hands back has settled; `None` without a host of
+    /// that key.
     pub(crate) fn open_kept_session(
         &mut self,
         host_key: &str,
         session: &RexSession,
         terminal: Option<&RexTerminalInfo>,
         cx: &mut Context<Self>,
-    ) {
-        let (Some(hub), Some(host)) = (self.rex_hub(cx), self.rex_host(host_key, cx)) else {
-            return;
-        };
-        hub.update(cx, |hub, cx| {
+    ) -> Option<(EnvironmentHost, Outcome<()>)> {
+        let (hub, host) = (self.rex_hub(cx)?, self.rex_host(host_key, cx)?);
+        let opened = hub.update(cx, |hub, cx| {
             hub.open_listed_rex_session(&host, session, terminal, cx)
         });
+        Some((host, opened))
     }
 
     /// "Move up" and "Move down" of a kept session's row.
@@ -1424,5 +1562,77 @@ impl AppShell {
         if let Some(hub) = self.rex_hub(cx) {
             hub.update(cx, |hub, cx| hub.set_collapsed(key, folded, cx));
         }
+    }
+}
+
+/// In a test of the window: what the servers answer in place of the backend's, and what they
+/// were asked. Nothing is stood in until a test starts it, on its own thread, and no longer
+/// than that test holds on to what [`stand_in::start`] gave it.
+#[cfg(test)]
+pub(crate) mod stand_in {
+    use std::cell::RefCell;
+    use std::collections::VecDeque;
+
+    use muxus_app::features::rex::sessions::{KeptAction, KeptReading};
+    use muxus_core::rex::KeptActionResponse;
+    use muxus_session::ApiResult;
+    use muxus_session::environments::EnvironmentSource;
+
+    #[derive(Default)]
+    pub(crate) struct Servers {
+        /// What was asked, and over which login.
+        pub asked: Vec<(EnvironmentSource, KeptAction)>,
+        /// What the next requests are answered, in order. One more is refused.
+        pub answers: VecDeque<KeptActionResponse>,
+        /// What a reading of any host finds from now on. Until a test says, the hosts are
+        /// read as the backend reads them.
+        pub keeps: Option<KeptReading>,
+        /// Over which logins the hosts were read since a test said what they keep.
+        pub read: Vec<EnvironmentSource>,
+    }
+
+    thread_local! {
+        static SERVERS: RefCell<Option<Servers>> = const { RefCell::new(None) };
+    }
+
+    /// Ends the stand-in with the test that started it.
+    pub(crate) struct StoodIn;
+
+    impl Drop for StoodIn {
+        fn drop(&mut self) {
+            SERVERS.with_borrow_mut(|servers| *servers = None);
+        }
+    }
+
+    /// From here on the windows of this thread ask the stand-in, not a server.
+    pub(crate) fn start() -> StoodIn {
+        SERVERS.with_borrow_mut(|servers| *servers = Some(Servers::default()));
+        StoodIn
+    }
+
+    pub(crate) fn with<R>(read: impl FnOnce(&mut Servers) -> R) -> R {
+        SERVERS.with_borrow_mut(|servers| read(servers.as_mut().expect("a stand-in")))
+    }
+
+    /// What a reading of a host finds, which is noted; none where no test said what.
+    pub(super) fn read(source: &EnvironmentSource) -> Option<ApiResult<KeptReading>> {
+        SERVERS.with_borrow_mut(|servers| {
+            let servers = servers.as_mut()?;
+            let keeps = servers.keeps.clone()?;
+            servers.read.push(source.clone());
+            Some(Ok(keeps))
+        })
+    }
+
+    /// The answer to a request, which is noted; none where nothing is stood in.
+    pub(super) fn act(
+        source: &EnvironmentSource,
+        action: &KeptAction,
+    ) -> Option<ApiResult<KeptActionResponse>> {
+        SERVERS.with_borrow_mut(|servers| {
+            let servers = servers.as_mut()?;
+            servers.asked.push((source.clone(), action.clone()));
+            Some(Ok(servers.answers.pop_front().unwrap_or_default()))
+        })
     }
 }

@@ -107,6 +107,9 @@ pub(crate) struct SubmenuState {
     row: AnchorBounds,
     /// The keyboard moves into the list once it is laid out.
     enter_list: bool,
+    /// The pointer is on the list. One move can take it there from the row, and the row
+    /// hears that it was left after the list heard that it was entered.
+    over_list: bool,
 }
 
 impl SubmenuState {
@@ -118,6 +121,7 @@ impl SubmenuState {
             type_ahead: TypeAhead::new(),
             row: AnchorBounds::default(),
             enter_list: false,
+            over_list: false,
         }
     }
 
@@ -132,6 +136,7 @@ impl SubmenuState {
         self.timer = None;
         self.open = None;
         self.enter_list = false;
+        self.over_list = false;
     }
 
     /// Close the list and put the keyboard back on its row.
@@ -163,6 +168,19 @@ impl SubmenuState {
                 cx.notify();
             });
         }));
+    }
+
+    /// The pointer left the row: for the list, unless that is where it went.
+    fn pointer_left_row(
+        &mut self,
+        row: Option<FocusHandle>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.over_list {
+            return;
+        }
+        self.pointer_left(row, window, cx);
     }
 
     fn pointer_left(
@@ -252,10 +270,21 @@ impl RenderOnce for Submenu {
         };
 
         let show = state.clone();
+        // A press leaves the keyboard where it was, as on every row of a menu, and a list
+        // whose row has not got the keyboard closes at once: the click gives it to the row,
+        // as the pointer resting there would have.
+        let show_focus = (!self.disabled)
+            .then(|| crate::widgets::menu_keyboard::item_focus(&self.id, cx))
+            .flatten();
         let mut row = MenuItem::new(self.id.clone(), self.label.clone())
             .disabled(self.disabled)
             .submenu()
-            .on_click(move |_, _, cx| show.update(cx, |state, cx| state.show(cx)));
+            .on_click(move |_, window, cx| {
+                if let Some(row) = &show_focus {
+                    window.focus(row, cx);
+                }
+                show.update(cx, |state, cx| state.show(cx))
+            });
         if let Some(icon) = self.icon {
             row = row.icon(icon);
         }
@@ -286,7 +315,7 @@ impl RenderOnce for Submenu {
                         if *hovered {
                             state.pointer_on_row(hover_focus.clone(), window, cx);
                         } else {
-                            state.pointer_left(hover_focus.clone(), window, cx);
+                            state.pointer_left_row(hover_focus.clone(), window, cx);
                         }
                     });
                 })
@@ -349,6 +378,7 @@ impl RenderOnce for Submenu {
                             .child(crate::widgets::occlusion::occluder())
                             .on_hover(move |hovered, window, cx| {
                                 hover.update(cx, |state, cx| {
+                                    state.over_list = *hovered;
                                     if *hovered {
                                         state.timer = None;
                                     } else {

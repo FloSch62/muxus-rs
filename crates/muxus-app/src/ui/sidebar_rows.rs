@@ -121,8 +121,13 @@ pub(crate) fn row_action(
     // width follows what the last frame found, which only an element with an id remembers,
     // and only one that is painted hears of the pointer: it is clipped to no width instead
     // of being hidden.
+    let name = match &id {
+        ElementId::Name(name) => name.clone(),
+        _ => SharedString::default(),
+    };
     div()
         .id(id.clone())
+        .debug_selector(move || format!("row-action-{name}"))
         .flex_none()
         .w(px(0.))
         .ml(px(-ROW_GAP))
@@ -408,7 +413,14 @@ impl SessionSidebar {
             .child(text)
             .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
                 cx.stop_propagation();
-                if click_opens_row(event.click_count() as u32, this.open_gesture) {
+                // The click a row that has the keys makes of Enter and of Space counts
+                // none, and opens under either gesture.
+                let clicks = if event.is_keyboard() {
+                    0
+                } else {
+                    event.click_count() as u32
+                };
+                if click_opens_row(clicks, this.open_gesture) {
                     cx.emit(SidebarEvent::Action(SidebarAction::OpenSession(
                         open_node.clone(),
                     )));

@@ -70,6 +70,7 @@ pub struct FormField {
     anchor: Option<AnchorBounds>,
     on_click: Option<ClickHandler>,
     padding_right: Option<f32>,
+    padding_left: Option<f32>,
     no_shrink: bool,
     medium: bool,
     compact: Option<(f32, f32)>,
@@ -114,6 +115,7 @@ impl FormField {
             anchor: None,
             on_click: None,
             padding_right: None,
+            padding_left: None,
             no_shrink: false,
             medium: false,
             compact: None,
@@ -323,6 +325,12 @@ impl FormField {
         self
     }
 
+    /// The left padding where it is not an outlined input's 14px (`pl` in the input's `sx`).
+    pub fn padding_left(mut self, padding: f32) -> Self {
+        self.padding_left = Some(padding);
+        self
+    }
+
     /// Chips in the field before an input (`Autocomplete multiple`, whose values are the
     /// input's start adornment): 3px around each, wrapping onto more rows with the input,
     /// which keeps at least 30px. Like any start adornment they keep the label on the
@@ -495,7 +503,8 @@ impl RenderOnce for FormField {
         } else {
             content.h_full().items_center()
         };
-        let mut content = content.pl(px(if tagged { 6. } else { 14. })).pr(px(
+        let pad_left = self.padding_left.unwrap_or(14.);
+        let mut content = content.pl(px(if tagged { 6. } else { pad_left })).pr(px(
             match (self.end.is_some(), self.end_edge) {
                 (true, true) => 2.,
                 (true, false) => 14.,

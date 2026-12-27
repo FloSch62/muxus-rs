@@ -6,15 +6,25 @@
 //! other connection, without a header. Each hands what it copies to the other, which is the
 //! one that takes it in.
 //!
-//! Not ported: the saved hosts of the picker, which the side would connect to by itself, and
-//! with them "Reconnect" on a side whose connection was lost.
+//! The second side is the window's ([`side_store`]): whichever browser of the window shows
+//! it, it shows the same files.
+
+use muxus_core::api::{SavedHostProfile, SshConfigResponse};
+use muxus_ui::color::try_hex;
+use muxus_ui::theme::{TextVariant, sizes, weight};
+use muxus_ui::widgets::Button;
+use muxus_ui::widgets::list::{ListItemButton, ListSubheader, list_item_icon, list_item_text};
 
 use super::super::browser_prefs;
 use super::super::file_side::{
     FileSide, FileSideSession, FileSideStatus, FileSideStore, SideChoice, SideChoices,
-    file_side_session_key, file_side_sessions, side_choices,
+    file_side_host, file_side_host_groups, file_side_session_key, file_side_sessions, side_choices,
+    side_store,
 };
 use super::*;
+use crate::features::launcher::kit::snap;
+use crate::hosts::managed::{ManagedHost, managed_host_address, managed_host_display_name};
+use crate::sidebar::kind_icon::host_kind_icon_name;
 
 /// Below this width the two sides are one above the other (`STACKED_SIDES`).
 const STACKED_SIDES: f32 = 640.;
@@ -34,11 +44,22 @@ pub(super) struct Sides {
     /// Where the picker opens, while it is open.
     picker: Option<Point<Pixels>>,
     search: Entity<InputState>,
+    /// The window's second side.
+    store: Entity<FileSideStore>,
+    /// The saved hosts the picker offers, as they were read when it last opened.
+    hosts: Option<SavedHosts>,
+    reading_hosts: Option<Task<()>>,
     /// The room the two sides share.
     bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     /// On the second side: shows other files in its place.
     pub change_source: Option<ChangeSource>,
     _subscriptions: Vec<Subscription>,
+}
+
+/// The hosts of the SSH configuration and the saved ones.
+struct SavedHosts {
+    config: Option<SshConfigResponse>,
+    saved: Vec<SavedHostProfile>,
 }
 
 struct SidePane {
@@ -62,6 +83,7 @@ struct Told {
 impl Sides {
     pub fn new(window: &mut Window, cx: &mut Context<SftpPanel>) -> Self {
         let search = cx.new(|cx| InputState::new(window, cx));
+        let store = side_store(window, cx);
         let subscriptions = vec![
             cx.subscribe_in(&search, window, |this, _, event, window, cx| match event {
                 InputEvent::Change => cx.notify(),
@@ -73,7 +95,7 @@ impl Sides {
                 }
                 _ => {}
             }),
-            cx.observe(&services(cx).side, |_, _, cx| cx.notify()),
+            cx.observe(&store, |_, _, cx| cx.notify()),
         ];
         Self {
             pane: None,
@@ -81,6 +103,9 @@ impl Sides {
             shown: false,
             picker: None,
             search,
+            store,
+            hosts: None,
+            reading_hosts: None,
             bounds: Rc::new(Cell::new(None)),
             change_source: None,
             _subscriptions: subscriptions,
@@ -107,7 +132,7 @@ impl SftpPanel {
             });
         }
         if !shown {
-            services(cx).side.update(cx, FileSideStore::show_local);
+            self.sides.store.update(cx, FileSideStore::show_local);
         }
         cx.notify();
     }
@@ -150,13 +175,18 @@ impl SftpPanel {
         })
     }
 
-    fn side_choices(&self, cx: &App) -> SideChoices {
+    /// What the picker offers for what is typed into it.
+    pub fn side_choices(&self, cx: &App) -> SideChoices {
         let own = self.own_session();
-        let sessions = file_side_sessions(services(cx).side.read(cx).tabs(), own.as_ref());
+        let sessions = file_side_sessions(self.sides.store.read(cx).tabs(), own.as_ref());
         let typed = self.sides.search.read(cx).value().to_string();
+        let hosts = self.sides.hosts.as_ref().map_or_else(Vec::new, |hosts| {
+            file_side_host_groups(hosts.config.as_ref(), &hosts.saved, &typed)
+        });
         side_choices(
             &sessions,
             own.as_ref().map(|own| own.conn_id.as_str()),
+            hosts,
             &typed,
         )
     }
@@ -173,7 +203,37 @@ impl SftpPanel {
             input.set_value("", window, cx);
             input.focus(window, cx);
         });
+        // The saved hosts as they are now; the ones read before stay on show meanwhile.
+        let backend = services(cx).backend;
+        self.sides.reading_hosts = Some(cx.spawn(async move |this, cx| {
+            let config = backend.ssh_config().await.ok();
+            let saved = backend
+                .saved_hosts()
+                .await
+                .map(|saved| saved.profiles)
+                .unwrap_or_default();
+            let _ = this.update(cx, |this, cx| {
+                this.sides.hosts = Some(SavedHosts { config, saved });
+                cx.notify();
+            });
+        }));
         cx.notify();
+    }
+
+    /// The saved hosts the picker offers: a scene's, or a test's.
+    pub fn set_side_hosts(
+        &mut self,
+        config: Option<SshConfigResponse>,
+        saved: Vec<SavedHostProfile>,
+        cx: &mut Context<Self>,
+    ) {
+        self.sides.hosts = Some(SavedHosts { config, saved });
+        cx.notify();
+    }
+
+    /// The window's second side.
+    pub fn side_store(&self) -> &Entity<FileSideStore> {
+        &self.sides.store
     }
 
     fn close_side_picker(&mut self, cx: &mut Context<Self>) {
@@ -181,9 +241,13 @@ impl SftpPanel {
         cx.notify();
     }
 
-    fn pick_side(&mut self, choice: SideChoice, window: &mut Window, cx: &mut Context<Self>) {
-        let store = services(cx).side;
+    /// A row of the picker was taken: the second side shows its files.
+    pub fn pick_side(&mut self, choice: SideChoice, window: &mut Window, cx: &mut Context<Self>) {
+        let store = self.sides.store.clone();
         match choice {
+            SideChoice::Host(host) => {
+                store.update(cx, |store, cx| store.show_host(*host, None, cx))
+            }
             SideChoice::Local => store.update(cx, FileSideStore::show_local),
             SideChoice::Session(session) => {
                 let key = file_side_session_key(&session);
@@ -217,7 +281,7 @@ impl SftpPanel {
             }
             return;
         }
-        let side = services(cx).side.read(cx).side().clone();
+        let side = self.sides.store.read(cx).side().clone();
         let conn_id = side.shown_connection().map(str::to_string);
         let stacked = self.sides_stacked();
         let told = Told {
@@ -322,7 +386,7 @@ impl SftpPanel {
         options.in_sidebar = self.options.in_sidebar;
         options.shown = self.options.shown;
         options.host_label = Some(side.label.clone());
-        options.place = services(cx).side.read(cx).place(&side.key).cloned();
+        options.place = self.sides.store.read(cx).place(&side.key).cloned();
         // The editor in reach edits the session's files.
         options.opens_files = same_files;
         // The session's side reports them already.
@@ -340,10 +404,10 @@ impl SftpPanel {
         let key = side.key.clone();
         let subscriptions = [
             // Where the side is left is kept for the window, whichever session it is beside.
-            cx.observe(&panel, move |_, panel, cx| {
+            cx.observe(&panel, move |this, panel, cx| {
                 let place = panel.read(cx).place_now();
-                services(cx)
-                    .side
+                this.sides
+                    .store
                     .update(cx, |store, _| store.keep_place(&key, place));
             }),
             cx.subscribe(&panel, |_, _, event: &SftpPanelEvent, cx| {
@@ -441,14 +505,24 @@ impl SftpPanel {
     fn render_side_status(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let p = theme.palette;
         let body2 = theme.typography.body2;
-        let side = services(cx).side.read(cx).side().clone();
+        let side = self.sides.store.read(cx).side().clone();
         let session = cx.entity().downgrade();
         let change_source: ChangeSource = Rc::new(move |position, window, cx| {
             let _ = session.update(cx, |session, cx| {
                 session.open_side_picker(position, window, cx)
             });
         });
-        let mark = if side.status == FileSideStatus::Connecting {
+        let connecting = side.status == FileSideStatus::Connecting;
+        // Where only its tab can connect it again, there is nothing to press.
+        let reconnect = side.offers_reconnect().then(|| {
+            let store = self.sides.store.clone();
+            div().debug_selector(|| "sftp-side-reconnect".into()).child(
+                Button::new("sftp-side-reconnect", "Reconnect")
+                    .outlined()
+                    .on_click(move |_, _, cx| store.update(cx, FileSideStore::reconnect)),
+            )
+        });
+        let mark = if connecting {
             CircularProgress::new("sftp-side-connecting", 28., p.primary.main).into_any_element()
         } else {
             icon("FolderOffOutlined", 36., p.text.disabled).into_any_element()
@@ -488,7 +562,8 @@ impl SftpPanel {
                             .line_height(body2.line_height)
                             .color(p.text.secondary)
                             .center(),
-                    ),
+                    )
+                    .children(reconnect),
             )
             .into_any_element()
     }
@@ -507,10 +582,9 @@ impl SftpPanel {
             format!("Copy to {}", peer.label)
         };
         Some(
-            IconButton::new("sftp-copy-to-peer", peer.arrow)
+            self.bar_button("sftp-copy-to-peer", peer.arrow, copies.is_empty(), cx)
                 .color(muxus_ui::widgets::button::ButtonColor::Primary)
                 .tooltip(tip)
-                .disabled(copies.is_empty())
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.send_to_peer(copies.clone(), window, cx)
                 }))
@@ -518,8 +592,66 @@ impl SftpPanel {
         )
     }
 
-    /// "Show beside": this computer, the same server a second time, or another open
-    /// session (`FileSidePicker`).
+    /// The address under a host's name: `secondary` at `fontSize: 11` on body2's line.
+    fn host_address_variant(theme: &Theme) -> TextVariant {
+        let body2 = theme.typography.body2;
+        TextVariant {
+            size: sizes::TEXT_DENSE,
+            line_height: sizes::TEXT_DENSE * body2.line_height / body2.size,
+            ..body2
+        }
+    }
+
+    /// A saved host of the picker (`HostPickerRow`): its kind's icon in the host's colour,
+    /// its name and its address.
+    fn render_side_host(
+        &self,
+        index: usize,
+        host: &ManagedHost,
+        extra_bottom: f32,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let p = &theme.palette;
+        let body2 = theme.typography.body2;
+        let address = Self::host_address_variant(theme);
+        let ink = host
+            .metadata()
+            .and_then(|metadata| metadata.color.as_deref())
+            .and_then(try_hex)
+            .unwrap_or(p.text.secondary);
+        let target = file_side_host(host);
+        ListItemButton::new(("sftp-side-host", index))
+            .padding(16., 4.)
+            .extra_bottom(extra_bottom)
+            .on_click(cx.listener(move |this, _, window, cx| {
+                if let Some(target) = target.clone() {
+                    this.pick_side(SideChoice::Host(Box::new(target)), window, cx);
+                }
+            }))
+            .child(list_item_icon(
+                34.,
+                icon(host_kind_icon_name(host.kind()), 19., ink),
+            ))
+            .child(list_item_text(
+                label(managed_host_display_name(host).to_owned())
+                    .size(body2.size)
+                    .weight(weight::EMPHASIS)
+                    .line_height(snap(body2.line_height))
+                    .color(p.text.primary),
+                Some(
+                    label(managed_host_address(host))
+                        .size(address.size)
+                        .line_height(snap(address.line_height))
+                        .color(p.text.secondary)
+                        .into_any_element(),
+                ),
+            ))
+            .into_any_element()
+    }
+
+    /// "Show beside": this computer, the same server a second time, another open session,
+    /// or a saved host (`FileSidePicker`).
     pub(super) fn render_side_picker(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let position = self.sides.picker?;
         let theme = *cx.theme();
@@ -529,7 +661,32 @@ impl SftpPanel {
         let choices = self.side_choices(cx);
         let current = self
             .shows_second_side(cx)
-            .then(|| services(cx).side.read(cx).side().key.clone());
+            .then(|| self.sides.store.read(cx).side().key.clone());
+        let address = Self::host_address_variant(&theme);
+        // What Chrome and GPUI give a row: the 1px collapsed margin, the dense 4px padding,
+        // the text's margins (4px, 6px with two lines) and its lines.
+        let one = (17. + body2.line_height, 17. + snap(body2.line_height));
+        let two = (
+            21. + body2.line_height + address.line_height,
+            21. + snap(body2.line_height) + snap(address.line_height),
+        );
+        // Chrome stacks the rows at fractional positions; a row here gets the half pixel it
+        // needs to start where Chrome puts it.
+        let at = Cell::new(0f32);
+        let extra = |(chrome, gpui): (f32, f32)| {
+            let here = snap(at.get());
+            at.set(at.get() + chrome);
+            (snap(at.get()) - here - gpui).max(0.)
+        };
+        // The last row of a list keeps its bottom margin.
+        let gap = |rows: &mut Vec<AnyElement>| {
+            at.set(at.get() + 1.);
+            rows.push(div().h(px(1.)).flex_none().into_any_element());
+        };
+        let header = |text: String, rows: &mut Vec<AnyElement>| {
+            at.set(at.get() + 26.);
+            rows.push(ListSubheader::new(text).caps().into_any_element());
+        };
         let row = |id: usize,
                    glyph: &'static str,
                    text: String,
@@ -538,48 +695,40 @@ impl SftpPanel {
                    choice: SideChoice,
                    cx: &mut Context<Self>| {
             let selected = current.as_deref() == Some(key.as_str());
-            let hover = alpha(p.text.primary, p.action.hover_opacity);
-            let mut texts = div().flex().flex_col().flex_1().min_w_0().child(
-                label(text)
-                    .size(body2.size)
-                    .weight(550.)
-                    .line_height(body2.line_height)
-                    .color(p.text.primary),
-            );
-            if let Some(hint) = hint {
-                texts = texts.child(
-                    label(hint)
-                        .size(11.)
-                        .line_height(11. * 1.43)
-                        .color(p.text.secondary),
-                );
-            }
-            let mut item =
-                div()
-                    .id(("sftp-side-choice", id))
-                    .flex()
-                    .items_center()
-                    .px(px(16.))
-                    .py(px(if hint.is_some() { 10. } else { 8. }))
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(hover))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.pick_side(choice.clone(), window, cx)
-                    }))
-                    .child(div().flex().flex_none().w(px(34.)).child(icon(
-                        glyph,
-                        19.,
-                        p.action.active,
-                    )))
-                    .child(texts);
+            // The theme's selected row: its text at 600, its icon in the text's colour.
+            let (ink, heavy) = if selected {
+                (p.text.primary, 600.)
+            } else {
+                (p.action.active, weight::EMPHASIS)
+            };
+            let mut item = ListItemButton::new(("sftp-side-choice", id))
+                .padding(16., 4.)
+                .selected(selected)
+                .extra_bottom(extra(if hint.is_some() { two } else { one }))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.pick_side(choice.clone(), window, cx)
+                }))
+                .child(list_item_icon(34., icon(glyph, 19., ink)))
+                .child(list_item_text(
+                    label(text)
+                        .size(body2.size)
+                        .weight(heavy)
+                        .line_height(snap(body2.line_height))
+                        .color(p.text.primary),
+                    hint.map(|hint| {
+                        label(hint)
+                            .size(address.size)
+                            .line_height(snap(address.line_height))
+                            .color(p.text.secondary)
+                            .into_any_element()
+                    }),
+                ));
             if selected {
-                item = item
-                    .bg(alpha(p.primary.main, p.action.selected_opacity))
-                    .child(
-                        div()
-                            .ml(px(8.))
-                            .child(icon("CheckRounded", 16., p.primary.main)),
-                    );
+                item = item.child(div().flex_none().ml(px(8.)).child(icon(
+                    "CheckRounded",
+                    16.,
+                    p.primary.main,
+                )));
             }
             item.into_any_element()
         };
@@ -606,20 +755,11 @@ impl SftpPanel {
                 cx,
             ));
         }
+        if !rows.is_empty() {
+            gap(&mut rows);
+        }
         if !choices.others.is_empty() {
-            rows.push(
-                div()
-                    .px(px(16.))
-                    .child(
-                        label("OPEN SESSIONS")
-                            .size(10.5)
-                            .weight(500.)
-                            .line_height(26.)
-                            .tracking(0.65)
-                            .color(p.text.secondary),
-                    )
-                    .into_any_element(),
-            );
+            header("Open sessions".into(), &mut rows);
             for (index, other) in choices.others.iter().enumerate() {
                 rows.push(row(
                     index + 2,
@@ -631,6 +771,20 @@ impl SftpPanel {
                     cx,
                 ));
             }
+            gap(&mut rows);
+        }
+        let mut host_index = 0;
+        for group in &choices.hosts {
+            // A compact popover rather than a tree, but a nested group still reads as a path.
+            header(
+                group.label.split('/').collect::<Vec<_>>().join(" / "),
+                &mut rows,
+            );
+            for host in &group.hosts {
+                rows.push(self.render_side_host(host_index, host, extra(two), &theme, cx));
+                host_index += 1;
+            }
+            gap(&mut rows);
         }
         if choices.first().is_none() {
             rows.push(

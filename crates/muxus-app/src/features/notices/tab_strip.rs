@@ -1,16 +1,16 @@
-//! The rules behind the window's tab strip (`components/TabStrip.tsx`,
-//! `tab-drag.ts`, `electron/src/tab-detach.ts`): the "Rename tab" dialog, the
-//! scroll arrows that appear when a pane holds more tabs than fit ("Earlier
-//! tabs" / "Later tabs") and how the active tab is kept in view, the slide
-//! that moves tabs to their new places when the order changes (FLIP), and
-//! when a dragged tab leaves for a window of its own.
+//! The rules behind the window's rows of tabs (`components/TabStrip.tsx`,
+//! `useTabViewport.ts`, `tab-drag.ts`, `electron/src/tab-detach.ts`): the "Rename tab"
+//! dialog, the scroll arrows that appear when a row holds more tabs than fit ("Earlier
+//! tabs" / "Later tabs", whose right click lists all tabs), the slide that moves tabs to
+//! their new places when the order changes (FLIP), and when a dragged tab leaves for a
+//! window of its own.
 //!
-//! The strip itself belongs to the window (`ui/panes.rs`). It keeps a
-//! [`ScrollHandle`] on its tab row, asks [`TabScrollState::of`] each frame,
-//! mounts [`earlier_tabs_button`] / [`later_tabs_button`] when the state says
-//! so, calls [`reveal_offset`] after the active tab changes, starts
-//! [`TabSlides`] when the order changes and opens a [`RenameTabDialog`] on a
-//! tab's double-click or its "Rename tab" item.
+//! The row itself belongs to the window (`ui/strip.rs`). It keeps a [`ScrollHandle`] on
+//! its tabs, asks [`TabScrollState::of`] each frame, mounts [`earlier_tabs_button`] /
+//! [`later_tabs_button`] when the state says so, starts [`TabSlides`] when the order
+//! changes and opens a [`RenameTabDialog`] on a tab's double-click or its "Rename tab"
+//! item. What a row shows, how wide its parts are and where it scrolls to keep the active
+//! tab in view is in `state::tab_strip`.
 
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -19,17 +19,22 @@ use std::time::{Duration, Instant};
 use muxus_ui::color::alpha;
 use muxus_ui::gpui_kit::base::input::{InputEvent, InputState};
 use muxus_ui::gpui_kit::{
-    AnyElement, App, AppContext, BoxShadow, Context, Entity, EventEmitter, FocusHandle, Focusable,
-    InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Pixels, Point, Render,
-    ScrollHandle, Styled, Subscription, Window, div, point, px,
+    AnyElement, App, AppContext, Bounds, BoxShadow, Context, ElementId, Entity, EventEmitter,
+    FocusHandle, Focusable, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
+    ParentElement, Pixels, Point, Render, ScrollHandle, SharedString, Styled, Subscription, Window,
+    div, point, px,
 };
 use muxus_ui::label::label;
 use muxus_ui::theme::{ActiveTheme, Theme};
 use muxus_ui::widgets::dialog::{
     CloseHandler, DialogWidth, dialog_actions, dialog_content, dialog_paper, dialog_title,
 };
+use muxus_ui::widgets::form_field::helper_text;
 use muxus_ui::widgets::layer::modal_layer;
-use muxus_ui::widgets::{Button, IconButton, TextField};
+use muxus_ui::widgets::{AnchorBounds, Button, IconButton, TextField};
+
+use crate::state::tab_state::TerminalTab;
+use crate::state::tab_titles::{automatic_title, tab_title};
 
 /// How close to an edge (CSS px) the active tab may sit before the strip
 /// scrolls it further in.
@@ -114,30 +119,42 @@ pub fn scroll_row_by(handle: &ScrollHandle, delta: f32) {
     handle.set_offset(point(px(-next), offset.y));
 }
 
-/// The arrows' fade shadow (`8px 0 14px`) and the earlier arrow's place in
-/// the row (`top: 5, left: 2`), as `TabStrip.tsx` sets them.
+/// The arrows' fade shadow (`8px 0 14px`) and the earlier arrow's place in the row
+/// (`left: 2`), as `TabStrip.tsx` sets them.
 const ARROW_SHADOW_X: f32 = 8.;
 const ARROW_SHADOW_BLUR: f32 = 14.;
-const EARLIER_ARROW_TOP: f32 = 5.;
 const EARLIER_ARROW_LEFT: f32 = 2.;
 /// The disc's opacity over the sidebar color and its shadow's.
 const ARROW_DISC_ALPHA: f32 = 0.94;
 const ARROW_SHADOW_ALPHA: f32 = 0.9;
+/// A small icon button: its icon and 5px around it.
+const ARROW_SIZE: f32 = muxus_ui::icon::SMALL + 10.;
 
-/// One arrow's chrome: a small IconButton on a frosted sidebar-colored disc
-/// whose shadow fades the tabs beneath it.
+/// Where a list opened from a control goes (`listAllTabs`): under the control, at its start.
+pub fn list_position(control: Bounds<Pixels>) -> Point<Pixels> {
+    point(control.left(), control.bottom() + px(3.))
+}
+
+/// One arrow: a small button on a disc in the row's color whose shadow fades the tabs
+/// beneath it. A right click lists every tab of the row, under the arrow.
 fn arrow_button(
     theme: &Theme,
-    id: &'static str,
+    id: String,
     glyph: &'static str,
     tooltip: &'static str,
     shadow_x: f32,
     on_click: impl Fn(&mut Window, &mut App) + 'static,
+    on_list: impl Fn(Point<Pixels>, &mut Window, &mut App) + 'static,
 ) -> muxus_ui::gpui_kit::Div {
     let sidebar = theme.palette.sidebar;
+    let anchor = AnchorBounds::default();
+    let listed = anchor.clone();
+    let selector = id.clone();
     div()
+        .debug_selector(move || selector)
         .rounded_full()
-        .bg(alpha(sidebar, ARROW_DISC_ALPHA))
+        // Over the tabs: a click on the arrow is not one on the tab beneath it.
+        .occlude()
         .shadow(vec![BoxShadow {
             color: alpha(sidebar, ARROW_SHADOW_ALPHA),
             offset: point(px(shadow_x), px(0.)),
@@ -145,48 +162,71 @@ fn arrow_button(
             spread_radius: px(0.),
             inset: false,
         }])
+        .on_mouse_down(MouseButton::Right, move |_, window, cx| {
+            // The list gives the keyboard back to where it was.
+            window.prevent_default();
+            cx.stop_propagation();
+            if let Some(bounds) = listed.get() {
+                on_list(list_position(bounds), window, cx);
+            }
+        })
         .child(
-            IconButton::new(id, glyph)
+            IconButton::new(ElementId::Name(id.into()), glyph)
+                .background(alpha(sidebar, ARROW_DISC_ALPHA), theme.palette.action.hover)
+                .track_bounds(&anchor)
                 .tooltip(tooltip)
                 .on_click(move |_, window, cx| on_click(window, cx)),
         )
 }
 
-/// "Show earlier tabs": pinned to the row's left edge (5px down, 2px in).
+/// "Show earlier tabs": at the left end of the row `row`, `height` px high, in its middle.
+/// `on_list` takes where the list of all tabs opens.
 pub fn earlier_tabs_button(
     theme: &Theme,
+    row: &str,
+    height: f32,
     on_click: impl Fn(&mut Window, &mut App) + 'static,
+    on_list: impl Fn(Point<Pixels>, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
     div()
         .absolute()
-        .top(px(EARLIER_ARROW_TOP))
+        .top(px((height - ARROW_SIZE) / 2.))
         .left(px(EARLIER_ARROW_LEFT))
         .child(arrow_button(
             theme,
-            "tabs-scroll-earlier",
+            format!("tabs-scroll-earlier-{row}"),
             "KeyboardArrowLeft",
-            "Earlier tabs",
+            "Earlier tabs. Right-click lists all tabs.",
             ARROW_SHADOW_X,
             on_click,
+            on_list,
         ))
         .into_any_element()
 }
 
-/// "Show later tabs": placed by the strip just left of the pane actions
-/// (`right: 100%` of the actions box), vertically centred.
+/// "Show later tabs": at the right end of the tabs, against the row's buttons
+/// (`right: 100%` of the actions box), in the middle of the row.
 pub fn later_tabs_button(
     theme: &Theme,
+    row: &str,
+    height: f32,
     on_click: impl Fn(&mut Window, &mut App) + 'static,
+    on_list: impl Fn(Point<Pixels>, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
-    arrow_button(
-        theme,
-        "tabs-scroll-later",
-        "KeyboardArrowRight",
-        "Later tabs",
-        -ARROW_SHADOW_X,
-        on_click,
-    )
-    .into_any_element()
+    div()
+        .absolute()
+        .top(px((height - ARROW_SIZE) / 2.))
+        .right_0()
+        .child(arrow_button(
+            theme,
+            format!("tabs-scroll-later-{row}"),
+            "KeyboardArrowRight",
+            "Later tabs. Right-click lists all tabs.",
+            -ARROW_SHADOW_X,
+            on_click,
+            on_list,
+        ))
+        .into_any_element()
 }
 
 /// The title a rename commits: the trimmed value, or nothing when it is blank.
@@ -198,20 +238,27 @@ pub fn renamed_title(value: &str) -> Option<String> {
 /// What the rename dialog decided.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RenameTabEvent {
-    /// Set this title on the tab (already trimmed).
+    /// The person named the tab: `title` is what they wrote, without the blanks around it.
+    /// It is empty only for a tab that wears a name of theirs, which goes back to the name
+    /// Muxus gives it (`state::tab_titles::rename_patch` decides what changes).
     Rename { tab_id: String, title: String },
     /// Closed without a change (Cancel, Escape, the backdrop, or Enter on a
     /// blank value).
     Close,
 }
 
-/// `Dialog maxWidth="xs"` "Rename tab": one field holding the current title,
-/// selected; Enter commits, Rename is disabled while the value is blank.
+/// `Dialog maxWidth="xs"` "Rename tab": one field holding what the tab is called, selected,
+/// over the name Muxus gives it; Enter commits. Rename is disabled while the value is blank,
+/// unless the tab wears a name of the person's own: an empty value takes that away again.
 pub struct RenameTabDialog {
     tab_id: String,
     input: Entity<InputState>,
     focus: FocusHandle,
     _events: Subscription,
+    /// `autoTitle !== undefined`: the tab wears a name the person gave it.
+    renamed: bool,
+    /// `automaticTitle`: the name Muxus gives the tab, shown in the empty field.
+    automatic: Option<SharedString>,
 }
 
 impl EventEmitter<RenameTabEvent> for RenameTabDialog {}
@@ -248,26 +295,44 @@ impl RenameTabDialog {
             input,
             focus: cx.focus_handle(),
             _events: events,
+            renamed: false,
+            automatic: None,
         }
+    }
+
+    /// `startRename`: the dialog for a tab, holding what it is called on screen.
+    pub fn for_tab(tab: &TerminalTab, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let mut dialog = Self::new(&tab.id, tab_title(tab), window, cx);
+        dialog.renamed = tab.auto_title.is_some();
+        dialog.automatic = Some(automatic_title(tab).to_owned().into());
+        dialog
     }
 
     pub fn tab_id(&self) -> &str {
         &self.tab_id
     }
 
+    /// Whether Rename has nothing to do: a blank value, for a tab without a name of the
+    /// person's own to take away.
+    fn idle(&self, cx: &App) -> bool {
+        renamed_title(&self.value(cx)).is_none() && !self.renamed
+    }
+
     fn value(&self, cx: &App) -> String {
         self.input.read(cx).value().to_string()
     }
 
-    /// `commitRename`: a blank value closes without renaming.
+    /// `commitRename`: a blank value closes without renaming, unless there is a name of
+    /// the person's own to take away.
     fn commit(&mut self, cx: &mut Context<Self>) {
-        match renamed_title(&self.value(cx)) {
-            Some(title) => cx.emit(RenameTabEvent::Rename {
-                tab_id: self.tab_id.clone(),
-                title,
-            }),
-            None => cx.emit(RenameTabEvent::Close),
+        if self.idle(cx) {
+            cx.emit(RenameTabEvent::Close);
+            return;
         }
+        cx.emit(RenameTabEvent::Rename {
+            tab_id: self.tab_id.clone(),
+            title: renamed_title(&self.value(cx)).unwrap_or_default(),
+        });
     }
 
     fn on_key(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
@@ -281,7 +346,17 @@ impl RenameTabDialog {
 impl Render for RenameTabDialog {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = *cx.theme();
-        let blank = renamed_title(&self.value(cx)).is_none();
+        let blank = self.idle(cx);
+        let mut field = TextField::new("rename-tab-field", &self.input).full_width();
+        if let Some(automatic) = &self.automatic {
+            field = field.placeholder(automatic.clone());
+        }
+        let helper = self.renamed.then(|| {
+            helper_text(
+                "Leave empty to go back to the name Muxus gives the tab.",
+                theme.palette.text.secondary,
+            )
+        });
         let entity = cx.entity().downgrade();
         let (close, cancel, rename) = (entity.clone(), entity.clone(), entity);
         let width = DialogWidth::Xs.px().min(
@@ -297,11 +372,8 @@ impl Render for RenameTabDialog {
                 ),
             )
             .child(
-                dialog_content(&theme, true, false).child(
-                    div()
-                        .mt(Theme::spacing(0.5))
-                        .child(TextField::new("rename-tab-field", &self.input).full_width()),
-                ),
+                dialog_content(&theme, true, false)
+                    .child(div().mt(Theme::spacing(0.5)).child(field).children(helper)),
             )
             .child(
                 dialog_actions()
@@ -502,12 +574,11 @@ pub fn should_detach_tab_drag(dropped: bool, x: f32, y: f32, window: ScreenRect)
 /// [`RenameTabEvent`]s, applies a rename to its tabs store, drops the entity
 /// and gives the terminal its focus back.
 pub fn open_rename_tab_dialog(
-    tab_id: &str,
-    title: &str,
+    tab: &TerminalTab,
     window: &mut Window,
     cx: &mut App,
 ) -> Entity<RenameTabDialog> {
-    cx.new(|cx| RenameTabDialog::new(tab_id, title, window, cx))
+    cx.new(|cx| RenameTabDialog::for_tab(tab, window, cx))
 }
 
 /// Where a context menu opened by keyboard goes when it has no pointer

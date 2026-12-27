@@ -17,7 +17,7 @@
 #    others build more: muxus-ui (gpui's shaders on Windows, tree-sitter on macOS), and
 #    through it muxus-term-view and muxus-app.
 # 2. hack/cross-check: platform modules compiled on their own, the same way: those of
-#    muxus-app (single instance), and those of muxus-store, muxus-ssh and muxus-session it
+#    muxus-app (single instance, the sound device), and those of muxus-store, muxus-ssh and muxus-session it
 #    held before their crates were in the list (OS credential store, history disk space,
 #    agent pipe, local host stats, connection diagnostics, installer hand-off).
 #

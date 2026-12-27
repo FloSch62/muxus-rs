@@ -8,15 +8,17 @@
 //! What a mark says is `features::rex::host_mark`'s, as in the Hosts panel; here it is put
 //! on the tab's cards and rows, and what it asks goes to the window.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
 use muxus_core::environments::SessionServer;
 use muxus_ui::color::try_hex;
 use muxus_ui::gpui_kit::{
-    AnyElement, App, AppContext, Context, Div, DragMoveEvent, InteractiveElement, IntoElement,
-    ParentElement, Pixels, Point, SharedString, Stateful, StatefulInteractiveElement, Styled, Task,
-    div, px,
+    AnyElement, App, AppContext, Context, Div, DragMoveEvent, FocusHandle, InteractiveElement,
+    IntoElement, ParentElement, Pixels, Point, SharedString, Stateful, StatefulInteractiveElement,
+    Styled, Task, Window, div, px,
 };
 use muxus_ui::label::Label;
 use muxus_ui::theme::Theme;
@@ -33,7 +35,8 @@ use crate::features::rex::host_mark::{
 };
 use crate::features::rex::save_host::typed_target;
 use crate::hosts::VisibleNode;
-use crate::hosts::sidebar_sessions::{HostSessionRow, KeptListing, SessionNode};
+use crate::hosts::session_row_actions::move_session_row;
+use crate::hosts::sidebar_sessions::{HostSessionRow, KeptListing, SessionNode, SessionStep};
 use crate::sidebar::row_style::{TREE_BASE_INSET, indent_px};
 use crate::sidebar::session_drag::{SessionDrag, SessionDragSource, SessionDropTarget};
 use crate::state::tab_state::Edge;
@@ -56,14 +59,16 @@ pub enum UnsavedAsk {
     Save,
 }
 
-/// What travels with a session dragged among the sessions of its host; the drag itself is
-/// kept by the tab from the moment it starts.
-#[derive(Clone, Debug)]
+/// The row of a session out of a list of the window, the Hosts panel's or a hosts tab's, on
+/// its way to another place among the sessions of its host, to a pane or to a row of tabs.
+/// It is the row's one drag (`draggable` of `sidebar/SessionRow.tsx`), and what it is let go
+/// on says what it was. A row that has a tab in the window acts as that tab once it leaves
+/// the list (`tabDragHandlers(tab)`); one that has none is a listed session
+/// (`beginSessionDrag` and `draggedSession` of `canvas-drop.ts`): where it is let go it
+/// opens as a press on its row opens it, and what opened is put there.
+#[derive(Clone, Debug, PartialEq)]
 pub struct DraggedSession {
-    /// The key of the host's record.
-    pub host: String,
-    pub session: String,
-    label: String,
+    pub node: Arc<SessionNode>,
 }
 
 /// What the tab keeps for the hosts that keep sessions.
@@ -74,6 +79,12 @@ pub(super) struct KeptTab {
     pub(super) drag: SessionDrag,
     /// The row the pointer was last over while it aimed.
     aimed_row: Option<String>,
+    /// The canvas aims at a place for the session in the air: it takes what is let go
+    /// there, ahead of every row.
+    canvas_aims: bool,
+    /// The keyboard focus of the rows beneath the hosts, by row: each is a tab stop of its
+    /// own (`SessionRows`).
+    row_focus: RefCell<HashMap<String, FocusHandle>>,
     /// Writes "read 5 min ago" again while a line says it.
     ago_tick: Option<Task<()>>,
 }
@@ -343,6 +354,19 @@ impl HostsTab {
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
+        // The one drag of the row (`draggable` of `SessionRow.tsx`): where it is let go says
+        // what it was. On a row of the same host the session goes there among its
+        // neighbours; on a pane or a row of tabs it leaves the list, which is the window's
+        // to do.
+        let tab = cx.entity().downgrade();
+        let dragged = DraggedSession { node: node.clone() };
+        shell = shell.on_drag(dragged, move |dragged, _, _, cx: &mut App| {
+            let _ = tab.update(cx, |this, cx| {
+                this.session_drag_begun(&dragged.node, cx);
+                cx.emit(HostsTabEvent::SessionDragStarted(dragged.node.clone()));
+            });
+            cx.new(|_| HostsDragPreview::new(dragged.node.label.clone()))
+        });
         let (host, session, is_session) = match &node.row {
             HostSessionRow::KeptSession { host, session, .. } => {
                 (host.key.clone(), session.id.clone(), true)
@@ -352,27 +376,6 @@ impl HostsTab {
             }
             HostSessionRow::Tab { .. } => return shell,
         };
-        if is_session {
-            let tab = cx.entity().downgrade();
-            let dragged = DraggedSession {
-                host: host.clone(),
-                session: session.clone(),
-                label: node.label.clone(),
-            };
-            shell = shell.on_drag(dragged, move |dragged, _, _, cx: &mut App| {
-                let source = SessionDragSource {
-                    host: dragged.host.clone(),
-                    session: dragged.session.clone(),
-                };
-                let _ = tab.update(cx, |this, cx| {
-                    this.kept.aimed_row = None;
-                    if this.kept.drag.start(source) {
-                        cx.notify();
-                    }
-                });
-                cx.new(|_| HostsDragPreview::new(dragged.label.clone()))
-            });
-        }
         let drag = &self.kept.drag;
         if drag.drags(&host, &session) {
             shell = shell.opacity(0.4);
@@ -427,6 +430,48 @@ impl HostsTab {
             }))
     }
 
+    /// The row of a session was picked up, in this tab or in another list of the window
+    /// (`onDragStart` of `SessionRow.tsx`; `useSessionDragStore` is one for all of them): a
+    /// session a server keeps can go to another place among the sessions of its host from
+    /// now on (`movable`), and nothing else is dragged among them.
+    pub fn session_drag_begun(&mut self, node: &SessionNode, cx: &mut Context<Self>) {
+        self.kept.aimed_row = None;
+        self.kept.canvas_aims = false;
+        let changed = match &node.row {
+            HostSessionRow::KeptSession { host, session, .. } => {
+                self.kept.drag.start(SessionDragSource {
+                    host: host.key.clone(),
+                    session: session.id.clone(),
+                })
+            }
+            _ => self.kept.drag.end(),
+        };
+        if changed {
+            cx.notify();
+        }
+    }
+
+    /// Whether the canvas aims at a place for the session in the air. It takes what is let
+    /// go there ahead of every row (`onDragOverCapture` of `PaneCanvas`, which a hosts tab
+    /// is a part of), so no row says where the session would go among its neighbours.
+    pub fn set_session_drag_over_canvas(&mut self, aims: bool, cx: &mut Context<Self>) {
+        if self.kept.canvas_aims == aims {
+            return;
+        }
+        self.kept.canvas_aims = aims;
+        if aims {
+            self.kept.aimed_row = None;
+            if self.kept.drag.aim(None) {
+                cx.notify();
+            }
+        }
+    }
+
+    /// The session in the air and where it would land among the sessions of its host.
+    pub fn session_drag(&self) -> &SessionDrag {
+        &self.kept.drag
+    }
+
     /// The pointer moved during the drag of a session: over the upper or the lower half of
     /// a row of the same host, or (`None`) not over that row.
     fn session_drag_over(
@@ -435,6 +480,9 @@ impl HostsTab {
         upper: Option<bool>,
         cx: &mut Context<Self>,
     ) {
+        if self.kept.canvas_aims {
+            return;
+        }
         let Some(source) = self.kept.drag.source.clone() else {
             return;
         };
@@ -483,6 +531,52 @@ impl HostsTab {
             session: source.session,
             target: target.session,
             edge: target.edge,
+        });
+    }
+
+    /// The tab stop of a row beneath a host.
+    pub(super) fn session_row_focus(&self, row: &str, cx: &mut Context<Self>) -> FocusHandle {
+        self.kept
+            .row_focus
+            .borrow_mut()
+            .entry(row.to_owned())
+            .or_insert_with(|| cx.focus_handle().tab_stop(true))
+            .clone()
+    }
+
+    /// Whether the keys are with what a host lists beneath it (`[data-running-rows]`): a row
+    /// or a button of one.
+    pub(super) fn keys_in_session_rows(&self, window: &Window, cx: &App) -> bool {
+        let rows = self.kept.row_focus.borrow();
+        rows.values().any(|row| row.contains_focused(window, cx))
+    }
+
+    /// The rows that are listed no longer are no tab stops any more.
+    pub(super) fn forget_session_rows_gone(&mut self) {
+        let running = &self.running;
+        self.kept.row_focus.get_mut().retain(|key, _| {
+            running
+                .values()
+                .any(|rows| rows.iter().any(|row| row.key == *key))
+        });
+    }
+
+    /// Alt+Up and Alt+Down on the row of a session (`onMove`): it trades places with its
+    /// neighbour among the sessions the tab lists of its host (`moveSessionRow`).
+    pub(super) fn move_session(
+        &mut self,
+        node: &SessionNode,
+        step: SessionStep,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(place) = move_session_row(&self.sessions, node, step) else {
+            return;
+        };
+        cx.emit(HostsTabEvent::PlaceSession {
+            host: place.host_key,
+            session: place.session,
+            target: place.target,
+            edge: place.edge,
         });
     }
 
@@ -831,15 +925,20 @@ mod tests {
                 &["main", "logs", "notes"],
                 KeptLink::of(KeptLinkState::Live),
             )]);
+            // The window hears of the row that was picked up, and then of where it went.
             let placed = |h: &mut Harness<'_>| match h.asked().as_slice() {
                 [
+                    HostsTabEvent::SessionDragStarted(picked),
                     HostsTabEvent::PlaceSession {
                         host,
                         session,
                         target,
                         edge,
                     },
-                ] => (host.clone(), session.clone(), target.clone(), *edge),
+                ] => {
+                    assert_eq!(picked.host_key, *host);
+                    (host.clone(), session.clone(), target.clone(), *edge)
+                }
                 other => panic!("unexpected {other:?}"),
             };
             // Onto the lower half of another session: after it.
@@ -878,10 +977,321 @@ mod tests {
                 h.row_point(&key, "logs", 0.7),
             );
             h.drag(from, to);
-            assert!(h.asked().is_empty());
+            assert!(matches!(
+                h.asked().as_slice(),
+                [HostsTabEvent::SessionDragStarted(_)]
+            ));
             h.tab.read_with(h.cx, |tab, _| {
                 assert!(tab.kept.drag.source.is_none() && tab.kept.drag.target.is_none());
             });
+            // Where the canvas aims it takes the session: no row says where it would go.
+            let (from, to) = (
+                h.row_point(&key, "main", 0.5),
+                h.row_point(&key, "notes", 0.8),
+            );
+            let none = Modifiers::none();
+            h.cx.simulate_mouse_down(from, MouseButton::Left, none);
+            h.cx.simulate_mouse_move(from + point(px(0.), px(6.)), MouseButton::Left, none);
+            h.redraw();
+            h.tab
+                .update(h.cx, |tab, cx| tab.set_session_drag_over_canvas(true, cx));
+            h.cx.simulate_mouse_move(to, MouseButton::Left, none);
+            h.redraw();
+            h.tab.read_with(h.cx, |tab, _| {
+                assert!(tab.kept.drag.source.is_some() && tab.kept.drag.target.is_none());
+            });
+            // Away from its aim the rows have it again.
+            h.tab
+                .update(h.cx, |tab, cx| tab.set_session_drag_over_canvas(false, cx));
+            h.cx.simulate_mouse_move(to, MouseButton::Left, none);
+            h.cx.simulate_mouse_up(to, MouseButton::Left, none);
+            h.redraw();
+            assert_eq!(
+                placed(&mut h),
+                (
+                    key.clone(),
+                    "session:main".into(),
+                    "session:notes".into(),
+                    Edge::After
+                )
+            );
+        }
+    }
+
+    /// A host that keeps nothing yet lists only its tabs, and the + of its line offers a
+    /// first session of what was found on it.
+    #[gpui::test]
+    fn the_plus_of_a_host_that_keeps_nothing_yet_offers_a_first_session(cx: &mut TestAppContext) {
+        use muxus_store::prefs::state::NewTerminalKind;
+
+        use crate::features::hosts_tab::model::NewOnHost;
+        use crate::hosts::sidebar_sessions::UnlistedKept;
+        use crate::hosts::sidebar_sessions::fixtures::tab;
+
+        let mut h = harness(HostsTabView::Cards, cx);
+        let key = saved().key;
+        let mut found = listing(saved(), &[], KeptLink::of(KeptLinkState::Live)).record;
+        found.servers = Some(vec![SessionServer::Tmux]);
+        let feed = |found: Option<&TmuxHostRecord>| HostsTabFeed {
+            tabs: vec![tab("tab-1", &key)],
+            unlisted: found
+                .map(|record| {
+                    let unlisted = UnlistedKept {
+                        record: record.clone(),
+                        link: Some(KeptLink::of(KeptLinkState::Live)),
+                    };
+                    (key.clone(), unlisted)
+                })
+                .into_iter()
+                .collect(),
+            ..HostsTabFeed::default()
+        };
+        let offer = |h: &mut Harness<'_>, feed: HostsTabFeed, kind: NewTerminalKind| {
+            h.tab.update(h.cx, |tab, cx| {
+                tab.set_new_terminals(kind, cx);
+                tab.set_feed(feed, cx);
+            });
+            h.redraw();
+            h.tab.read_with(h.cx, |tab, _| {
+                // Its tab is all the host lists.
+                assert!(tab.kept_of(&key).is_none());
+                assert_eq!(tab.running[&key].len(), 1);
+                tab.new_on_host_of(&key, "New session")
+            })
+        };
+        // Nothing was found on the host: one kind, and nothing to ask.
+        assert_eq!(
+            offer(&mut h, feed(None), NewTerminalKind::Ask),
+            NewOnHost::Open {
+                label: "New session".into()
+            }
+        );
+        // tmux was found there, and keeps nothing yet.
+        assert_eq!(
+            offer(&mut h, feed(Some(&found)), NewTerminalKind::Ask),
+            NewOnHost::Ask {
+                label: "New session or tmux session".into(),
+                servers: vec![SessionServer::Tmux],
+            }
+        );
+        assert_eq!(
+            offer(&mut h, feed(Some(&found)), NewTerminalKind::Tmux),
+            NewOnHost::Open {
+                label: "New tmux session".into()
+            }
+        );
+
+        // Where it asks, its menu opens under the button's left corner, wherever on the
+        // button the press was.
+        offer(&mut h, feed(Some(&found)), NewTerminalKind::Ask);
+        let plus: &'static str =
+            Box::leak(format!("row-action-hosts-tab-new-{key}").into_boxed_str());
+        // Folded away it has no width, and its place is in the line that unfolds it.
+        let folded = h.cx.debug_bounds(plus).expect("the + of the line");
+        h.cx.simulate_mouse_move(
+            folded.origin + point(px(-4.), px(4.)),
+            None,
+            Modifiers::none(),
+        );
+        h.redraw();
+        let button = h.cx.debug_bounds(plus).expect("the + of the line");
+        assert!(button.size.width > px(0.), "{button:?}");
+        h.asked();
+        h.cx.simulate_click(button.center() + point(px(3.), px(2.)), Modifiers::none());
+        match h.asked().as_slice() {
+            [
+                HostsTabEvent::NewSessionMenu {
+                    host: Some(host),
+                    position,
+                    servers,
+                },
+            ] => {
+                assert_eq!(host.key(), key);
+                assert_eq!(*position, button.bottom_left());
+                assert_eq!(servers, &[SessionServer::Tmux]);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    /// A button of a host's line is no tab stop, but a press gives it the keys. Checked in
+    /// the client with the menu button of a card: the arrows, Home and End went on from that
+    /// card and Delete asked for that host, Enter and Space opened the button's menu again
+    /// and not the host, and on the card of this computer only the selection's keys were
+    /// the list's.
+    #[gpui::test]
+    fn a_pressed_button_of_a_hosts_line_keeps_the_keys(cx: &mut TestAppContext) {
+        use crate::features::environments::model::LOCAL_ENVIRONMENT_KEY;
+        use gpui::{KeyUpEvent, Keystroke};
+
+        /// Enter or Space, pressed and let go: the click a button makes of them.
+        fn tap(h: &mut Harness<'_>, key: &'static str) {
+            h.cx.simulate_keystrokes(key);
+            h.cx.simulate_event(KeyUpEvent {
+                keystroke: Keystroke::parse(key).expect("a key"),
+            });
+            h.redraw();
+        }
+        /// The host the keys go on from, and whether a button has them: of a saved host
+        /// or not.
+        fn keys_at(h: &mut Harness<'_>) -> (Option<String>, Option<bool>) {
+            h.tab.update_in(h.cx, |tab, window, _| {
+                (tab.focused_key.clone(), tab.keys_on_button(window))
+            })
+        }
+        /// The hosts whose menu was asked for, and nothing else.
+        fn menus(h: &mut Harness<'_>) -> Vec<String> {
+            let menu = |event| match event {
+                HostsTabEvent::HostMenu { host, .. } => host.key(),
+                HostsTabEvent::LocalMenu { .. } => LOCAL_ENVIRONMENT_KEY.to_string(),
+                other => panic!("unexpected {other:?}"),
+            };
+            h.asked().into_iter().map(menu).collect()
+        }
+
+        for view in [HostsTabView::Cards, HostsTabView::Table] {
+            let mut h = harness(view, cx);
+            let hosts = ["ant", "box", "cat"].map(|alias| ssh_host(alias, None));
+            let [ant, middle, cat] = hosts.clone().map(|host| ManagedHost::ssh(host).key());
+            h.tab.update(h.cx, |tab, cx| {
+                let catalog = Catalog {
+                    ssh: SshConfig {
+                        path: ROOT.into(),
+                        files: vec![ROOT.into()],
+                        hosts: hosts.to_vec(),
+                        error: None,
+                    },
+                    profiles: Vec::new(),
+                };
+                tab.set_catalog(catalog, cx)
+            });
+            h.redraw();
+            let menu_of = |key: &str| format!("hosts-tab-menu-of-{key}");
+
+            // A press on the button of a host's menu: the keys are the button's, and the
+            // list goes on from its host.
+            h.click(&menu_of(&middle));
+            assert_eq!(menus(&mut h), [middle.as_str()]);
+            assert_eq!(
+                keys_at(&mut h),
+                (Some(middle.clone()), Some(true)),
+                "{view:?}"
+            );
+            // Enter and Space are the button's click, and open nothing of the host.
+            for key in ["enter", "space"] {
+                tap(&mut h, key);
+                assert_eq!(menus(&mut h), [middle.as_str()], "{key} in {view:?}");
+            }
+            // The walk through the hosts goes on from there, and takes the keys with it.
+            h.cx.simulate_keystrokes("home");
+            assert_eq!(keys_at(&mut h), (Some(ant.clone()), None));
+            h.click(&menu_of(&middle));
+            h.cx.simulate_keystrokes("end");
+            assert_eq!(keys_at(&mut h), (Some(cat.clone()), None));
+            // Delete asks for the button's host.
+            h.click(&menu_of(&middle));
+            h.asked();
+            h.cx.simulate_keystrokes("delete");
+            match h.asked().as_slice() {
+                [HostsTabEvent::DeleteHosts(hosts)] => {
+                    assert_eq!(hosts.len(), 1);
+                    assert_eq!(hosts[0].key(), middle);
+                }
+                other => panic!("unexpected {other:?}"),
+            }
+            // The selection's keys are the list's there too.
+            h.cx.simulate_keystrokes("ctrl-a");
+            h.tab
+                .read_with(h.cx, |tab, _| assert_eq!(tab.selection.keys.len(), 3));
+            h.cx.simulate_keystrokes("escape");
+            h.tab
+                .read_with(h.cx, |tab, _| assert!(tab.selection.keys.is_empty()));
+            assert_eq!(keys_at(&mut h), (Some(middle.clone()), Some(true)));
+
+            // The line of this computer is no part of the walk: with one of its buttons
+            // pressed the list keeps only the selection's keys.
+            h.click(&menu_of(LOCAL_ENVIRONMENT_KEY));
+            assert_eq!(menus(&mut h), [LOCAL_ENVIRONMENT_KEY]);
+            assert_eq!(keys_at(&mut h), (Some(middle.clone()), Some(false)));
+            h.cx.simulate_keystrokes("down home delete");
+            assert!(h.asked().is_empty());
+            assert_eq!(keys_at(&mut h), (Some(middle.clone()), Some(false)));
+            for key in ["enter", "space"] {
+                tap(&mut h, key);
+                assert_eq!(menus(&mut h), [LOCAL_ENVIRONMENT_KEY], "{key} in {view:?}");
+            }
+            h.cx.simulate_keystrokes("ctrl-a");
+            h.tab
+                .read_with(h.cx, |tab, _| assert_eq!(tab.selection.keys.len(), 3));
+            h.cx.simulate_keystrokes("escape");
+            h.tab
+                .read_with(h.cx, |tab, _| assert!(tab.selection.keys.is_empty()));
+        }
+    }
+
+    /// Each row beneath a host is a tab stop of its own. Alt+Up and Alt+Down move the row of
+    /// a session among the sessions of its host; of the list's keys only the selection's are
+    /// heard there.
+    #[gpui::test]
+    fn alt_and_an_arrow_move_the_row_of_a_session(cx: &mut TestAppContext) {
+        for view in [HostsTabView::Cards, HostsTabView::Table] {
+            let mut h = harness(view, cx);
+            let key = saved().key;
+            h.feed(vec![listing(
+                saved(),
+                &["main", "logs", "notes"],
+                KeptLink::of(KeptLinkState::Live),
+            )]);
+            let placed = |h: &mut Harness<'_>| -> Vec<(String, String, Edge)> {
+                let moved = |event| match event {
+                    HostsTabEvent::PlaceSession {
+                        host,
+                        session,
+                        target,
+                        edge,
+                    } => {
+                        assert_eq!(host, key);
+                        Some((session, target, edge))
+                    }
+                    // The press that gave the row the keys opened it too.
+                    HostsTabEvent::OpenSession(_) => None,
+                    other => panic!("unexpected {other:?}"),
+                };
+                h.asked().into_iter().filter_map(moved).collect()
+            };
+            // A press gives the row the keys, as it gives them to a button.
+            let logs = h.row_point(&key, "logs", 0.5);
+            h.cx.simulate_click(logs, Modifiers::none());
+            h.redraw();
+            h.cx.simulate_keystrokes("alt-down");
+            h.cx.simulate_keystrokes("alt-up");
+            assert_eq!(
+                placed(&mut h),
+                [
+                    ("session:logs".into(), "session:notes".into(), Edge::After),
+                    ("session:logs".into(), "session:main".into(), Edge::Before),
+                ]
+            );
+            // The first has no neighbour above it: the key is still the row's.
+            let main = h.row_point(&key, "main", 0.5);
+            h.cx.simulate_click(main, Modifiers::none());
+            h.redraw();
+            h.cx.simulate_keystrokes("alt-up");
+            assert!(placed(&mut h).is_empty());
+            // The walk through the hosts, Delete and Enter are the hosts', not a row's.
+            h.cx.simulate_keystrokes("down delete enter space");
+            assert!(placed(&mut h).is_empty());
+            h.tab.read_with(h.cx, |tab, _| {
+                assert!(tab.selection.keys.is_empty());
+                assert_eq!(tab.focused_key, None);
+            });
+            // The selection's keys are the list's there too.
+            h.cx.simulate_keystrokes("ctrl-a");
+            h.tab
+                .read_with(h.cx, |tab, _| assert!(tab.selection.keys.contains(&key)));
+            h.cx.simulate_keystrokes("escape");
+            h.tab
+                .read_with(h.cx, |tab, _| assert!(tab.selection.keys.is_empty()));
         }
     }
 }

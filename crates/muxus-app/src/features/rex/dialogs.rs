@@ -704,19 +704,23 @@ fn named(name: &'static str, control: impl IntoElement) -> Div {
 
 /// `'& button': { minHeight: 32 }` of `closeActions`.
 const TALL_BUTTON: f32 = 32.;
+/// The line of a short question's heading: `17px * 1.6` in whole pixels.
+const COMPACT_TITLE_LINE: f32 = 27.;
 
 /// `closePaper`: 360px wide with 20px around what it holds.
 fn compact_paper(theme: &Theme) -> Div {
     dialog_paper(theme).w(px(COMPACT_WIDTH)).p(px(20.))
 }
 
-/// The heading of a short question: the h6 at 17px, wrapped where it has to be.
+/// The heading of a short question: the h6 at 17px, wrapped where it has to be. Its line is
+/// 27.2px in the client; a measured line is laid out in whole pixels, rounded up, so it is
+/// asked for at 27 and not taken for 28.
 fn compact_title(title: &str, theme: &Theme) -> impl IntoElement + use<> {
     let h6 = theme.typography.h6;
     paragraph(title.to_owned())
         .size(17.)
         .weight(h6.weight)
-        .line_height(17. * 1.6)
+        .line_height(COMPACT_TITLE_LINE)
         .color(theme.palette.text.primary)
 }
 

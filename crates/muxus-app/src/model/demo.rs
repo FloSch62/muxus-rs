@@ -108,11 +108,28 @@ fn local_forward(bind_port: u16, target_host: &str, target_port: u16) -> ConfigF
     }
 }
 
-fn metadata(profile_id: &str, group: &str, color: Option<&str>) -> HostMetadata {
+/// `DEMO_ICONS` of demo-hosts.mjs: host icons, so the sidebar shows a few besides the
+/// connection kind's own. By alias, or by a saved host's name.
+fn demo_icon(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "web-01" | "web-02" => "debian",
+        "cache-01" | "build-01" => "ubuntu",
+        "bastion" => "bastion",
+        "db-01" | "db-primary" => "database",
+        "core-switch (console)" => "switch",
+        "win-build" => "windows",
+        _ => return None,
+    })
+}
+
+/// What `seed()` patches onto a host: its folder, colour and icon. `name` is what
+/// [`demo_icon`] knows the host by.
+fn metadata(profile_id: &str, name: &str, group: &str, color: Option<&str>) -> HostMetadata {
     HostMetadata {
         profile_id: profile_id.into(),
         group: Some(group.into()),
         color: color.map(Into::into),
+        icon: demo_icon(name).map(Into::into),
         ..Default::default()
     }
 }
@@ -164,6 +181,7 @@ fn demo_ssh_hosts() -> Vec<SshHostEntry> {
                 },
                 metadata: Some(metadata(
                     &format!("demo-ssh-{}", host.alias),
+                    host.alias,
                     host.folder,
                     host.color,
                 )),
@@ -199,7 +217,7 @@ fn demo_ssh_hosts() -> Vec<SshHostEntry> {
         },
         metadata: Some(HostMetadata {
             display_name: Some("db-primary (eu-central)".into()),
-            ..metadata("demo-ssh-db-primary", "Production/Data", None)
+            ..metadata("demo-ssh-db-primary", "db-primary", "Production/Data", None)
         }),
     });
     hosts
@@ -217,7 +235,7 @@ fn saved(
         kind: profile.kind(),
         name: name.into(),
         profile,
-        metadata: metadata(id, group, color),
+        metadata: metadata(id, name, group, color),
         created_at: "2026-07-25T09:00:00.000Z".into(),
         updated_at: "2026-07-25T09:00:00.000Z".into(),
     }
@@ -330,8 +348,7 @@ mod tests {
     use crate::hosts::tree::{BuildOptions, build_host_tree, flatten_visible_tree};
     use crate::hosts::{RowNode, group_managed_hosts};
 
-    /// The sidebar the documentation screenshots show, row by row (the current
-    /// demo also seeds `win-build` and `design-vm`, which postdate the July shots).
+    /// The sidebar the documentation screenshots show, row by row.
     #[test]
     fn lays_out_the_documented_sidebar() {
         let catalog = demo_catalog();
@@ -376,6 +393,37 @@ mod tests {
                 "    web-02",
                 "  bastion",
                 "  cache-01",
+            ]
+        );
+    }
+
+    /// The icons the documentation's sidebar shows; the other hosts keep their kind's own.
+    #[test]
+    fn gives_the_documented_hosts_their_icons() {
+        let catalog = demo_catalog();
+        let ssh = catalog.ssh.hosts.iter().map(|host| {
+            let icon = host.metadata.as_ref().and_then(|meta| meta.icon.as_deref());
+            (host.alias.as_str(), icon)
+        });
+        let saved = catalog
+            .profiles
+            .iter()
+            .map(|profile| (profile.name.as_str(), profile.metadata.icon.as_deref()));
+        let icons: Vec<(&str, Option<&str>)> = ssh.chain(saved).collect();
+        assert_eq!(
+            icons,
+            [
+                ("web-01", Some("debian")),
+                ("web-02", Some("debian")),
+                ("cache-01", Some("ubuntu")),
+                ("bastion", Some("bastion")),
+                ("db-01", Some("database")),
+                ("build-01", Some("ubuntu")),
+                ("db-primary", Some("database")),
+                ("core-switch (console)", Some("switch")),
+                ("lab-console", None),
+                ("win-build", Some("windows")),
+                ("design-vm", None),
             ]
         );
     }

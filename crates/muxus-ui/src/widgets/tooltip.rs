@@ -246,6 +246,11 @@ impl Tooltip {
     /// The width of the bubble, as far as its text decides it: the widest
     /// line at the bubble's type, up to MUI's 300px, with the 10px beside it.
     fn bubble_width(&self, window: &Window) -> f32 {
+        self.widest_line(window).min(css(300. - 20.)) + css(20.)
+    }
+
+    /// The widest of the bubble's lines at the bubble's type, however long.
+    fn widest_line(&self, window: &Window) -> f32 {
         let font = gpui_kit::Font {
             family: fonts::UI.into(),
             features: gpui_kit::FontFeatures::default(),
@@ -253,7 +258,7 @@ impl Tooltip {
             weight: FontWeight(500.),
             style: gpui_kit::FontStyle::Normal,
         };
-        let widest = std::iter::once(&self.text)
+        std::iter::once(&self.text)
             .chain(&self.lines)
             .chain(&self.overline)
             .chain(&self.details)
@@ -271,8 +276,7 @@ impl Tooltip {
                     .layout_line(line, px(12.), &[run], None);
                 f32::from(shaped.width)
             })
-            .fold(0., f32::max);
-        widest.min(css(300. - 20.)) + css(20.)
+            .fold(0., f32::max)
     }
 }
 
@@ -311,6 +315,8 @@ impl Render for Tooltip {
             .text_size(px(12.))
             .font_weight(FontWeight(500.))
             .line_height(px(18.));
+        // A line longer than MUI's 300px wraps, and the bubble is that wide.
+        let wraps = self.lines.is_empty() && self.widest_line(window) > css(300. - 20.);
         let filed = self.overline.is_some() || !self.details.is_empty();
         bubble = if filed {
             // `Stack spacing={0.25} sx={{ py: 0.25 }}`: the line above the title is smaller
@@ -346,6 +352,8 @@ impl Render for Tooltip {
                         )
                     }),
             )
+        } else if wraps {
+            bubble.w(px(300.)).child(self.text.clone())
         } else if self.lines.is_empty() {
             bubble.child(
                 label(self.text.clone())

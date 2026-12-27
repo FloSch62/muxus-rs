@@ -25,31 +25,21 @@ use muxus_app::state::tab_state::Edge;
 use muxus_ui::color::try_hex;
 use muxus_ui::gpui_kit::prelude::FluentBuilder;
 use muxus_ui::gpui_kit::{
-    AnyElement, App, AppContext, ClickEvent, Context, Div, DragMoveEvent, ElementId,
-    InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ParentElement, SharedString,
-    Stateful, StatefulInteractiveElement, Styled, Task, Transformation, Window, div, px, radians,
+    AnyElement, App, ClickEvent, Context, Div, DragMoveEvent, ElementId, InteractiveElement,
+    IntoElement, MouseButton, MouseDownEvent, ParentElement, SharedString, Stateful,
+    StatefulInteractiveElement, Styled, Task, Transformation, Window, div, px, radians,
 };
 use muxus_ui::icon::icon;
 use muxus_ui::label::label;
 use muxus_ui::theme::Theme;
 
+use crate::ui::canvas_drop::{DraggedSession, session_row_drag};
 use crate::ui::sidebar::{
     SessionSidebar, SidebarAction, SidebarEvent, UNSAVED_KEPT_KEY, close_tabs_label, host_label,
     label_text, now_ms, row_shell,
 };
-use crate::ui::sidebar_dnd::DragPreview;
 use crate::ui::sidebar_menus::{KeptAsk, NewOn, SidebarMenu};
 use crate::ui::sidebar_rows::{ROW_GAP, row_action, row_chevron, row_note};
-
-/// What travels with a dragged session; the drag itself is kept by the panel from the
-/// moment it starts.
-#[derive(Clone, Debug)]
-pub struct DraggedSession {
-    /// The key of the host's record.
-    pub host: String,
-    pub session: String,
-    label: String,
-}
 
 /// What the panel keeps for the rows of the hosts that keep sessions.
 #[derive(Default)]
@@ -406,13 +396,18 @@ impl SessionSidebar {
     /// would land after the whole of it. `depth` is where the row is drawn.
     pub(crate) fn with_session_drag(
         &self,
-        mut shell: Stateful<Div>,
+        shell: Stateful<Div>,
         row: &VisibleNode,
         node: &Arc<SessionNode>,
         depth: usize,
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
+        // The one drag of the row (`draggable` of `SessionRow.tsx`): where it is let go says
+        // what it was. On a row of the same host the session goes there among its
+        // neighbours; on a pane or a row of tabs it leaves the list and opens there
+        // (`ui::canvas_drop`).
+        let mut shell = session_row_drag(shell, node, cx);
         let (host, session, is_session) = match &node.row {
             HostSessionRow::KeptSession { host, session, .. } => {
                 (host.key.clone(), session.id.clone(), true)
@@ -422,27 +417,6 @@ impl SessionSidebar {
             }
             HostSessionRow::Tab { .. } => return shell,
         };
-        if is_session {
-            let sidebar = cx.entity().downgrade();
-            let dragged = DraggedSession {
-                host: host.clone(),
-                session: session.clone(),
-                label: node.label.clone(),
-            };
-            shell = shell.on_drag(dragged, move |dragged, _, _, cx: &mut App| {
-                let source = SessionDragSource {
-                    host: dragged.host.clone(),
-                    session: dragged.session.clone(),
-                };
-                let _ = sidebar.update(cx, |this, cx| {
-                    this.kept.aimed_row = None;
-                    if this.kept.drag.start(source) {
-                        cx.notify();
-                    }
-                });
-                cx.new(|_| DragPreview::new(dragged.label.clone()))
-            });
-        }
         let drag = &self.kept.drag;
         if drag.drags(&host, &session) {
             shell = shell.opacity(0.4);
@@ -554,6 +528,25 @@ impl SessionSidebar {
             target: target.session,
             edge: target.edge,
         }));
+    }
+
+    /// The row of a session was picked up (`onDragStart` of `SessionRow.tsx`): a session a
+    /// server keeps can go to another place among the sessions of its host from now on
+    /// (`movable`), and nothing else is dragged among them.
+    pub(crate) fn session_row_picked_up(&mut self, node: &SessionNode, cx: &mut Context<Self>) {
+        self.kept.aimed_row = None;
+        let changed = match &node.row {
+            HostSessionRow::KeptSession { host, session, .. } => {
+                self.kept.drag.start(SessionDragSource {
+                    host: host.key.clone(),
+                    session: session.id.clone(),
+                })
+            }
+            _ => self.kept.drag.end(),
+        };
+        if changed {
+            cx.notify();
+        }
     }
 
     /// A drag of a session that ended somewhere else leaves no line behind.
