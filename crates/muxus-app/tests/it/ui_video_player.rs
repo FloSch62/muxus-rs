@@ -23,8 +23,9 @@ use muxus_ui::gpui_kit::{
 /// yuv420p -g 5 -bf 0 -c:a aac -b:a 16k -ac 1 -fflags +bitexact -flags:v +bitexact -flags:a
 /// +bitexact -map_metadata -1 film.mp4`.
 const FILM: &[u8] = include_bytes!("../fixtures/previews/film.mp4");
-/// A tone and no pictures.
-const TONE: &[u8] = include_bytes!("../fixtures/previews/tone.m4a");
+/// A second of pictures in HEVC, which nothing here decodes as the engine does not, with a
+/// tone.
+const HEVC: &[u8] = include_bytes!("../fixtures/previews/bars-hevc.mp4");
 
 const WAIT: Duration = Duration::from_secs(20);
 /// The room the holder gives the player.
@@ -425,7 +426,7 @@ fn the_large_controls_are_where_the_engine_has_them(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn a_film_whose_pictures_nothing_decodes_plays_its_sound(cx: &mut TestAppContext) {
-    let (video, mut cx, _clock, seen) = open(TONE, "clip.mp4", cx);
+    let (video, mut cx, _clock, seen) = open(HEVC, "clip.mp4", cx);
     let cx = &mut cx;
     until(&video, cx, "the sound", |cx| {
         video.read_with(cx, |video, cx| {

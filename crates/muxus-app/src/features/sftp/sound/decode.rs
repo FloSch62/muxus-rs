@@ -94,10 +94,20 @@ impl Silence {
     }
 }
 
-/// What a player plays: the sound of a file, or silence.
+/// What a player plays: the sound of a file, silence, or the sound of a film whose pictures
+/// go on after it, with silence to their end.
 pub enum Sound {
     File(Box<SoundReader>),
     Silence(Silence),
+    Padded {
+        reader: Box<SoundReader>,
+        /// How many frames the sound and the silence after it have together.
+        frames: u64,
+        /// The frame the next read starts at.
+        at: u64,
+        /// The file's sound is over: silence from here.
+        over: bool,
+    },
 }
 
 impl From<SoundReader> for Sound {
@@ -113,10 +123,31 @@ impl From<Silence> for Sound {
 }
 
 impl Sound {
+    /// The sound of a film that lasts `seconds`: silence follows a sound that ends before
+    /// the pictures do, so that the film's clock and its end are the pictures' too.
+    pub fn of_film(reader: SoundReader, seconds: f64) -> Self {
+        let info = reader.info();
+        let frames = (seconds.max(0.) * f64::from(info.rate)).round() as u64;
+        match info.frames {
+            // A hundredth of a second is no silence to add.
+            Some(has) if frames > has + u64::from(info.rate / 100) => Self::Padded {
+                reader: Box::new(reader),
+                frames,
+                at: 0,
+                over: false,
+            },
+            _ => reader.into(),
+        }
+    }
+
     pub fn info(&self) -> SoundInfo {
         match self {
             Self::File(reader) => reader.info(),
             Self::Silence(silence) => silence.info,
+            Self::Padded { reader, frames, .. } => SoundInfo {
+                frames: Some(*frames),
+                ..reader.info()
+            },
         }
     }
 
@@ -135,6 +166,31 @@ impl Sound {
                 silence.at = start + count;
                 Some(start)
             }
+            Self::Padded {
+                reader,
+                frames,
+                at,
+                over,
+            } => {
+                let info = reader.info();
+                if !*over {
+                    let had = out.len();
+                    if let Some(start) = reader.read(out) {
+                        *at = start + ((out.len() - had) / info.channels.max(1)) as u64;
+                        return Some(start);
+                    }
+                    *over = true;
+                    *at = (*at).max(info.frames.unwrap_or_default());
+                }
+                let start = (*at).min(*frames);
+                let count = (*frames - start).min(u64::from(info.rate / 10));
+                if count == 0 {
+                    return None;
+                }
+                out.resize(out.len() + count as usize * info.channels, 0.);
+                *at = start + count;
+                Some(start)
+            }
         }
     }
 
@@ -145,6 +201,21 @@ impl Sound {
             Self::Silence(silence) => {
                 let frame = (seconds.max(0.) * f64::from(Silence::RATE)).round() as u64;
                 silence.at = frame.min(silence.info.frames.unwrap_or_default());
+            }
+            Self::Padded {
+                reader,
+                frames,
+                at,
+                over,
+            } => {
+                let info = reader.info();
+                let frame = (seconds.max(0.) * f64::from(info.rate)).round() as u64;
+                *at = frame.min(*frames);
+                // In the silence nothing of the file is read.
+                *over = info.frames.is_some_and(|has| *at >= has);
+                if !*over {
+                    reader.seek(seconds);
+                }
             }
         }
     }
@@ -182,6 +253,17 @@ pub struct SoundReader {
 impl SoundReader {
     /// Opens a sound file; `extension` is the file name's, a hint for telling the container.
     pub fn open(bytes: Arc<Vec<u8>>, extension: &str) -> Result<Self, Unplayable> {
+        match Self::open_as_it_is(bytes.clone(), extension) {
+            // The sound of a film is read whatever its pictures are.
+            Err(why) => match without_picture_setup(&bytes) {
+                Some(copy) => Self::open_as_it_is(Arc::new(copy), extension).map_err(|_| why),
+                None => Err(why),
+            },
+            opened => opened,
+        }
+    }
+
+    fn open_as_it_is(bytes: Arc<Vec<u8>>, extension: &str) -> Result<Self, Unplayable> {
         let (format, decoder, track, params) = open_stream(&bytes, extension)?;
         let rate = params.sample_rate.filter(|rate| *rate > 0);
         let channels = params
@@ -428,6 +510,91 @@ type Stream = (
     u32,
     AudioCodecParameters,
 );
+
+/// The atoms of an MP4 file between `from` and `to`: the kind of each, where it starts,
+/// where what it holds starts, and where it ends.
+fn atoms(bytes: &[u8], mut from: usize, to: usize) -> Vec<([u8; 4], usize, usize, usize)> {
+    let number = |at: usize, long: usize| -> Option<u64> {
+        let digits = bytes.get(at..at + long)?;
+        Some(
+            digits
+                .iter()
+                .fold(0, |sum, digit| sum << 8 | u64::from(*digit)),
+        )
+    };
+    let to = to.min(bytes.len());
+    let mut found = Vec::new();
+    while from + 8 <= to {
+        let (Some(size), Some(kind)) = (number(from, 4), bytes.get(from + 4..from + 8)) else {
+            break;
+        };
+        let (header, size) = match size {
+            0 => (8, (to - from) as u64),
+            1 => match number(from + 8, 8) {
+                Some(size) => (16, size),
+                None => break,
+            },
+            size => (8, size),
+        };
+        let end = from.saturating_add(usize::try_from(size).unwrap_or(usize::MAX));
+        if size < header as u64 || end > to {
+            break;
+        }
+        found.push((
+            [kind[0], kind[1], kind[2], kind[3]],
+            from,
+            from + header,
+            end,
+        ));
+        from = end;
+    }
+    found
+}
+
+/// A copy of an MP4 file in which the setup of its picture tracks is not to be found, where
+/// the file has any. Symphonia reads that setup, which is of no use to the sound, and turns
+/// the whole file down where it is longer than a kilobyte, as the one x265 writes is.
+fn without_picture_setup(bytes: &[u8]) -> Option<Vec<u8>> {
+    /// The entries of pictures whose setup symphonia reads, and what such an entry holds
+    /// before its own atoms.
+    const PICTURES: [&[u8; 4]; 8] = [
+        b"avc1", b"avc3", b"hvc1", b"hev1", b"dvh1", b"dvhe", b"dvav", b"dva1",
+    ];
+    const ENTRY: usize = 78;
+    if bytes.get(4..8) != Some(b"ftyp") {
+        return None;
+    }
+    let inside = |kind: &[u8; 4], (from, to): (usize, usize)| -> Vec<(usize, usize)> {
+        atoms(bytes, from, to)
+            .into_iter()
+            .filter(|atom| atom.0 == *kind)
+            .map(|atom| (atom.2, atom.3))
+            .collect()
+    };
+    let mut tables = inside(b"moov", (0, bytes.len()));
+    for kind in [b"trak", b"mdia", b"minf", b"stbl", b"stsd"] {
+        tables = tables
+            .into_iter()
+            .flat_map(|within| inside(kind, within))
+            .collect();
+    }
+    let mut copy = None;
+    for (from, to) in tables {
+        // Behind the table's version, flags and count come its entries.
+        for (kind, _, entry, end) in atoms(bytes, from + 8, to) {
+            if !PICTURES.contains(&&kind) {
+                continue;
+            }
+            for (kind, start, ..) in atoms(bytes, entry + ENTRY, end) {
+                if kind == *b"avcC" || kind == *b"hvcC" {
+                    copy.get_or_insert_with(|| bytes.to_vec())[start + 4..start + 8]
+                        .copy_from_slice(b"free");
+                }
+            }
+        }
+    }
+    copy
+}
 
 /// The container opened and a decoder made for its sound track.
 fn open_stream(bytes: &Arc<Vec<u8>>, extension: &str) -> Result<Stream, Unplayable> {
@@ -811,6 +978,51 @@ mod tests {
                 "{name}: ends at {}",
                 last as usize + count
             );
+        }
+    }
+
+    /// No test of the client's: a film's sound that ends before its pictures is followed by
+    /// silence to their end, so that the film is as long as the engine says it is.
+    #[test]
+    fn the_sound_of_a_longer_film_goes_on_as_silence() {
+        let reader = SoundReader::open(fixture("tone.wav"), "wav").expect("the tone");
+        let rate = reader.info().rate;
+        let has = reader.info().frames.expect("its length");
+        let mut sound = Sound::of_film(reader, 2.5);
+        let frames = (2.5 * f64::from(rate)) as u64;
+        assert_eq!(sound.info().frames, Some(frames));
+        let mut all = Vec::new();
+        let mut next = 0;
+        while let Some(start) = sound.read(&mut all) {
+            assert_eq!(start, next, "each chunk starts where the last one ended");
+            next = all.len() as u64;
+        }
+        assert_eq!(all.len() as u64, frames);
+        assert!(all[..has as usize].iter().any(|sample| *sample != 0.));
+        assert!(all[has as usize..].iter().all(|sample| *sample == 0.));
+        // A jump into the silence, and one back into the sound.
+        sound.seek(2.);
+        let mut tail = Vec::new();
+        assert_eq!(sound.read(&mut tail), Some(2 * u64::from(rate)));
+        assert!(tail.iter().all(|sample| *sample == 0.));
+        sound.seek(0.5);
+        let mut middle = Vec::new();
+        let start = sound.read(&mut middle).expect("the sound again");
+        assert!(start <= u64::from(rate) / 2 && middle.iter().any(|sample| *sample != 0.));
+        // A film no longer than its sound has the sound alone.
+        let reader = SoundReader::open(fixture("tone.wav"), "wav").expect("the tone");
+        assert!(matches!(Sound::of_film(reader, 1.), Sound::File(_)));
+    }
+
+    /// The sound of a film is read whatever its pictures are: the engine plays the sound of
+    /// a film in HEVC, whose pictures it does not show.
+    #[test]
+    fn the_sound_of_a_film_is_read_whatever_its_pictures_are() {
+        for name in ["bars-hevc.mp4", "bars.mp4", "bars-vp9.webm"] {
+            let reader = SoundReader::open(fixture(name), extension(name));
+            let reader = reader.unwrap_or_else(|why| panic!("{name}: {why:?}"));
+            let seconds = reader.info().duration().expect("its length");
+            assert!((seconds - 1.).abs() < 0.2, "{name} lasts {seconds}");
         }
     }
 }

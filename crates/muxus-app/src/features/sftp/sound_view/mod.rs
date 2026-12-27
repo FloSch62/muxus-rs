@@ -295,7 +295,10 @@ impl SoundView {
                 .spawn(async move { SoundReader::open(bytes, &extension) })
                 .await;
             let _ = this.update(cx, |this, cx| match opened {
-                Ok(reader) => this.ready(reader, output, cx),
+                Ok(reader) => match film {
+                    Some(seconds) => this.ready(Sound::of_film(reader, seconds), output, cx),
+                    None => this.ready(reader, output, cx),
+                },
                 Err(_) => match film {
                     Some(seconds) => this.ready(Silence::of(seconds), clock, cx),
                     None => {
