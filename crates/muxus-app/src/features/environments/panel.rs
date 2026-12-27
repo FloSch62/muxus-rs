@@ -2105,7 +2105,7 @@ impl EnvironmentsPanel {
             return (Vec::new(), false);
         }
         let mut spec = LineSpec::new(key.clone(), 0, host.label.clone())
-            .icon(self.host_icon(Some(host), theme))
+            .icon(self.host_icon(Some(host), theme, cx))
             .open(open)
             .maybe_status(Some(self.host_status(entry, theme)))
             .action(self.line_action(

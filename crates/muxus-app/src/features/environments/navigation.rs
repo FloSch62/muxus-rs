@@ -4,8 +4,8 @@
 
 use muxus_store::prefs::state::WorkloadGrouping;
 use muxus_ui::gpui_kit::{
-    AnyElement, ClickEvent, Context, ElementId, InteractiveElement, IntoElement, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, Window, div, px,
+    AnyElement, App, ClickEvent, Context, ElementId, InteractiveElement, IntoElement,
+    ParentElement, SharedString, StatefulInteractiveElement, Styled, Window, div, px,
 };
 use muxus_ui::host_icon::host_icon_asset;
 use muxus_ui::icon::icon;
@@ -21,6 +21,7 @@ use super::panel::{EnvironmentsPanel, MenuEntry, PanelAction};
 use super::sections::Section;
 use super::tree::{Click, LineSpec, LineStatus, PanelWidth, tree_line};
 use super::workload_groups::{ToolView, WorkloadTool};
+use crate::features::wsl::{picture_icon, wsl_host_picture};
 
 /// What the search looks through in one tool's tab (`TOOL_SEARCH`).
 pub(super) fn tool_search(tool: WorkloadTool) -> &'static str {
@@ -67,8 +68,20 @@ fn host_status_text(entry: &HostEnvironmentsEntry, now: u64) -> Option<String> {
 }
 
 impl EnvironmentsPanel {
-    /// A host's own icon in its own color (`WorkloadHostIcon`).
-    pub(super) fn host_icon(&self, host: Option<&EnvironmentHost>, theme: &Theme) -> AnyElement {
+    /// A host's own icon in its own color (`WorkloadHostIcon`); a WSL distribution's own
+    /// picture where it ships one.
+    pub(super) fn host_icon(
+        &self,
+        host: Option<&EnvironmentHost>,
+        theme: &Theme,
+        cx: &App,
+    ) -> AnyElement {
+        if let Some(picture) = host
+            .and_then(|host| host.wsl.as_deref())
+            .and_then(|distribution| wsl_host_picture(distribution, cx))
+        {
+            return picture_icon(picture, 17.).into_any_element();
+        }
         let color = host
             .and_then(|host| host.color.as_deref())
             .and_then(muxus_ui::color::try_hex)
@@ -135,7 +148,7 @@ impl EnvironmentsPanel {
             },
         )
         .icon(if section.by_tool {
-            self.host_icon(Some(host), section.theme)
+            self.host_icon(Some(host), section.theme, cx)
         } else {
             self.tool_icon(tool, section.theme, window, cx)
         })
@@ -278,7 +291,7 @@ impl EnvironmentsPanel {
             .border_color(p.sidebar_edge)
             .cursor_pointer()
             .hover(|style| style.bg(p.action.hover))
-            .child(self.host_icon(selected.map(|entry| &entry.host), theme))
+            .child(self.host_icon(selected.map(|entry| &entry.host), theme, cx))
             .child(
                 div().flex_1().min_w_0().child(
                     label(
