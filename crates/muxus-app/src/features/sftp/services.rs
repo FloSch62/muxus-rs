@@ -41,8 +41,10 @@ pub struct SftpServices {
 
 impl Global for SftpServices {}
 
-/// Install the services for the whole app. Call once, after `muxus_ui::init`.
+/// Install the services for the whole app. Call once, after `muxus_ui::init`. The editors
+/// learn to show a file as itself with it.
 pub fn init(backend: Backend, notify: Notify, cx: &mut App) {
+    super::preview_tab::register_preview_tabs(cx);
     let listings = cx.new(|_| SftpListings::default());
     let transfers = cx.new(|_| super::file_transfers::FileTransfers::default());
     let local_copies = cx.new(|_| super::local_copies::LocalCopies::default());

@@ -497,8 +497,8 @@ pub fn main() {
                         refused,
                         hooks: PreviewHooks {
                             show_as_text: None,
-                            save_all: None,
                             close: Some(std::rc::Rc::new(|_, _| {})),
+                            ..PreviewHooks::default()
                         },
                     };
                     let page = cx.new(|cx| FilePreviewPage::new(request, cx));

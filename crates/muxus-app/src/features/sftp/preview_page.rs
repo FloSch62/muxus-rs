@@ -55,8 +55,14 @@ pub type Hook = Rc<dyn Fn(&mut Window, &mut App)>;
 pub struct PreviewHooks {
     /// Show the file as text instead (**Edit as text**, **Open as text**).
     pub show_as_text: Option<Hook>,
-    /// Save the unsaved files of the other tabs; none while there are none.
+    /// Save the unsaved files of the other tabs.
     pub save_all: Option<Hook>,
+    /// Whether another tab has an unsaved file now; where nothing says, one has as long as
+    /// `save_all` is there.
+    pub unsaved: Option<Rc<dyn Fn(&App) -> bool>>,
+    /// Ask the file's server for its text again, where the page stands in for a file the
+    /// editor turned down (**Reload**).
+    pub reload: Option<Hook>,
     /// Close the tab.
     pub close: Option<Hook>,
 }
@@ -106,6 +112,16 @@ enum ImageZoom {
     Fit,
     Actual,
     Fill,
+}
+
+/// What a page shows, for whoever looks at it from outside.
+#[derive(Clone, Debug, PartialEq)]
+pub enum PreviewState {
+    Loading,
+    Picture,
+    Typeface,
+    Fallback(FileFallbackReason),
+    Failed(String),
 }
 
 enum Shown {
@@ -328,6 +344,22 @@ impl FilePreviewPage {
             .filter(|kind| matches!(kind, FilePreviewKind::Image | FilePreviewKind::Font))
     }
 
+    /// What the page shows now.
+    pub fn state(&self) -> PreviewState {
+        match &self.shown {
+            Shown::Loading { .. } => PreviewState::Loading,
+            Shown::Picture(_) => PreviewState::Picture,
+            Shown::Typeface(_) => PreviewState::Typeface,
+            Shown::Fallback(reason) => PreviewState::Fallback(*reason),
+            Shown::Failed(message) => PreviewState::Failed(message.clone()),
+        }
+    }
+
+    /// What the tab around the page offers it.
+    pub fn hooks(&self) -> &PreviewHooks {
+        &self.hooks
+    }
+
     /// Something worth saying beside the file's kind, such as a picture's size.
     pub fn detail(&self) -> Option<String> {
         match &self.shown {
@@ -339,7 +371,16 @@ impl FilePreviewPage {
         }
     }
 
-    /// Fetch the file and show it: again after **Reload**.
+    /// **Reload**: the file is fetched anew; a file the editor turned down is asked of its
+    /// server again, where the tab around the page does that.
+    pub fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.hooks.reload.clone().filter(|_| self.refused.is_some()) {
+            Some(reload) => reload(window, cx),
+            None => self.load(cx),
+        }
+    }
+
+    /// Fetch the file and show it.
     pub fn load(&mut self, cx: &mut Context<Self>) {
         self.fetched = None;
         self.zoom = ImageZoom::Fit;
@@ -717,7 +758,7 @@ impl FilePreviewPage {
                 IconButton::new("preview-reload", "Refresh")
                     .tooltip(reload)
                     .disabled(matches!(self.shown, Shown::Loading { .. }))
-                    .on_click(cx.listener(|this, _, _, cx| this.load(cx))),
+                    .on_click(cx.listener(|this, _, window, cx| this.reload(window, cx))),
             );
         if self.format.is_some_and(|format| format.text)
             && let Some(show_as_text) = self.hooks.show_as_text.clone()
@@ -752,15 +793,21 @@ impl FilePreviewPage {
                 .tooltip("Save (Ctrl/Cmd+S)")
                 .disabled(true),
         );
-        let mut save_all = IconButton::new("preview-save-all", "SaveAsOutlined")
+        let unsaved = self
+            .hooks
+            .unsaved
+            .as_ref()
+            .is_none_or(|unsaved| unsaved(cx));
+        let save_all = self.hooks.save_all.clone().filter(|_| unsaved);
+        let mut save_all_button = IconButton::new("preview-save-all", "SaveAsOutlined")
             .tooltip("Save all (Ctrl/Cmd+K, S)")
-            .disabled(self.hooks.save_all.is_none());
-        if let Some(hook) = self.hooks.save_all.clone() {
-            save_all = save_all
+            .disabled(save_all.is_none());
+        if let Some(hook) = save_all {
+            save_all_button = save_all_button
                 .color(ButtonColor::Primary)
                 .on_click(move |_, window, cx| hook(window, cx));
         }
-        row = row.child(save_all);
+        row = row.child(save_all_button);
         if let Some(close) = self.hooks.close.clone() {
             row = row.child(
                 IconButton::new("preview-close", "Close")

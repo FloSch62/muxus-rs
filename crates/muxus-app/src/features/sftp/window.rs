@@ -72,8 +72,13 @@ impl SftpWindow {
                 this.open_file(path.clone(), window, cx);
             }
         });
+        let editor_id = format!("sftp-window-{}", launch.conn_id);
+        // `hostLabel={launch.title}`: whose files a preview hands to another program.
+        super::preview_tab::name_editor_host(&editor_id, Some(launch.title.clone()), cx);
+        cx.on_release(|this, cx| super::preview_tab::name_editor_host(&this.editor_id, None, cx))
+            .detach();
         Self {
-            editor_id: format!("sftp-window-{}", launch.conn_id),
+            editor_id,
             launch,
             panel,
             workspace: None,
