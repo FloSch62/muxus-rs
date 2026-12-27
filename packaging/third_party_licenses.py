@@ -24,9 +24,11 @@ LICENSE_PREFIXES = ("license", "licence", "copying", "notice", "copyright", "unl
 # the repository they come from, and the simdutf crate ships its own license but not that of
 # the C++ library it builds. The wuff and alloc-stdlib crates are published without the
 # license file of their repositories, and so are dasp_sample and the bindings to Apple's
-# sound frameworks, which the sound player's device on Windows and macOS brings.
+# sound frameworks, which the sound player's device on Windows and macOS brings, and the
+# macros of atomig, which the AV1 decoder of the video player brings.
 SUPPLEMENTS = {
     "alloc-stdlib": ["alloc-stdlib-LICENSE.txt"],
+    "atomig-macro": ["atomig-LICENSE-MIT.txt"],
     "dasp_sample": ["dasp-LICENSE-MIT.txt"],
     "objc2-audio-toolbox": ["objc2-LICENSE-MIT.txt"],
     "objc2-core-audio": ["objc2-LICENSE-MIT.txt"],

@@ -39,5 +39,6 @@ pub mod terminal_upload;
 pub mod thumbnails;
 pub mod tool_pane;
 pub mod transfer;
+pub mod video;
 pub mod view;
 pub mod window;

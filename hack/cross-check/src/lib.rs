@@ -48,6 +48,11 @@ pub mod sink;
 #[path = "../../../crates/muxus-app/src/features/sftp/sound/device.rs"]
 pub mod device;
 
+/// `muxus_app::features::sftp::video`: the containers and decoders of video, which must build
+/// without a C toolchain on all three systems.
+#[path = "../../../crates/muxus-app/src/features/sftp/video.rs"]
+pub mod video;
+
 /// `muxus_app::features::desktop::launch`, named in `events`' documentation.
 pub mod launch {
     pub fn plan_launch() {}
