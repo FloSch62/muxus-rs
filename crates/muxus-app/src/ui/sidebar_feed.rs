@@ -27,7 +27,6 @@ use muxus_app::state::tab_focus::go_to_tab;
 use muxus_app::state::tab_state::TerminalTab;
 use muxus_app::state::tab_strip::tool_icon;
 use muxus_ui::gpui_kit::{App, Context, Global, Pixels, Point, Window};
-use muxus_ui::theme::Status;
 
 use crate::ui::shell::{AppShell, ShellMenu};
 use crate::ui::sidebar::{SidebarAction, SidebarFeed};
@@ -240,18 +239,17 @@ impl AppShell {
             }
             SidebarAction::OpenSession(node) => match open_session_row(&node) {
                 SessionRowOpening::GoToTab(tab) => go_to_tab(&mut self.tabs, tab),
-                // A session a server keeps: the tab that shows it comes to the front.
-                // Attaching to one that has no tab here is the server's package's.
-                SessionRowOpening::KeptSession { .. } | SessionRowOpening::KeptTerminal { .. } => {
-                    match close_session_row(&node).first() {
-                        Some(tab) => go_to_tab(&mut self.tabs, tab),
-                        None => self.show_toast(
-                            Status::Info,
-                            "This session has no tab in this window.",
-                            cx,
-                        ),
-                    }
+                // A session a server keeps, or one terminal of it: its tabs come to the
+                // front, and one that has none here is attached to, read first where the
+                // list may be stale (`openListedRexSession`, in `ui::kept_sessions`).
+                SessionRowOpening::KeptSession { host, session } => {
+                    self.open_listed_kept(host, session, None, cx)
                 }
+                SessionRowOpening::KeptTerminal {
+                    host,
+                    session,
+                    terminal,
+                } => self.open_listed_kept(host, session, Some(terminal), cx),
             },
             SidebarAction::CloseSession(node) => {
                 self.request_close_tabs(close_session_row(&node), window, cx);

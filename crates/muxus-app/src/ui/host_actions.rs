@@ -19,7 +19,6 @@ use muxus_app::features::host_editor::view::{
     HostEditorEvent, HostEditorTarget, NewHost, open_host_editor,
 };
 use muxus_app::features::settings::{SettingsSection, SettingsTarget};
-use muxus_app::features::tmux::names::server_name;
 use muxus_app::features::web_hosts::web_page;
 use muxus_app::hosts::ManagedHost;
 use muxus_app::hosts::host_sessions::tab_host_key;
@@ -38,7 +37,6 @@ use muxus_ui::theme::Status;
 use crate::ui::confirm::{ConfirmAction, ConfirmRequest};
 use crate::ui::shell::AppShell;
 use crate::ui::sidebar::SidebarAction;
-use crate::ui::sidebar_menus::KeptAsk;
 
 /// The tab a host's file browser opens on, when one can be reused: a tab whose SSH
 /// transport is already ready first, then one still connecting, the tab in front before
@@ -73,33 +71,6 @@ fn reusable_sftp_tab(
         .or_else(|| matching.iter().find(|tab| in_front(tab)))
         .or_else(|| matching.first())
         .map(|tab| tab.id.clone())
-}
-
-/// What the window says to what a host's menu asks of the server that keeps its sessions:
-/// reading those sessions and attaching to them has not reached the window yet. `host` is
-/// the name of the host the row stands for; this computer's row has none.
-fn kept_ask_unavailable(ask: KeptAsk, host: Option<&str>) -> String {
-    let host = host.unwrap_or("this computer");
-    match ask {
-        KeptAsk::Connect(server) => format!(
-            "Connecting to {host} in a {} session is not available yet.",
-            server_name(server)
-        ),
-        KeptAsk::NewSession(server) => format!(
-            "Starting a {} session on {host} is not available yet.",
-            server_name(server)
-        ),
-        KeptAsk::Look => format!("Looking for tmux sessions on {host} is not available yet."),
-        KeptAsk::StopConnecting | KeptAsk::Read | KeptAsk::Refresh => {
-            format!("Reading the tmux sessions of {host} is not available yet.")
-        }
-        KeptAsk::Monitor(_) => {
-            format!("Monitoring tmux on {host} in the background is not available yet.")
-        }
-        KeptAsk::Hide(_) => {
-            format!("Hiding and showing the tmux sessions of {host} is not available yet.")
-        }
-    }
 }
 
 impl AppShell {
@@ -641,14 +612,9 @@ impl AppShell {
                 self.connect_host(&host, None, cx);
             }
             SidebarAction::OpenPage { host, in_browser } => self.open_page(&host, in_browser, cx),
-            SidebarAction::KeptSessions { key, ask } => {
-                let hosts = self.all_managed_hosts();
-                let host = hosts
-                    .iter()
-                    .find(|host| host.key() == key)
-                    .map(ManagedHost::display_name);
-                self.show_toast(Status::Info, kept_ask_unavailable(ask, host), cx)
-            }
+            // What keeps sessions on the host is asked where they are read
+            // (`ui::kept_sessions`).
+            SidebarAction::KeptSessions { key, ask } => self.on_kept_ask(&key, ask, window, cx),
             // The backend lists the distributions and does not start or stop one yet
             // (`/api/local-shells/wsl/start`, `/api/local-shells/wsl/stop`).
             SidebarAction::Wsl { name, start } => self.show_toast(
