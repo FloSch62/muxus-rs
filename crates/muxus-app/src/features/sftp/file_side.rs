@@ -879,11 +879,14 @@ pub(crate) mod tests {
         }
     }
 
+    /// The questions a side asked its window, each with where its answer goes.
+    type Asked = Rc<RefCell<Vec<(String, async_channel::Sender<DialAnswer>)>>>;
+
     /// A second side on connections of the test's, and the questions it asked its window.
     struct Lab {
         store: Entity<FileSideStore>,
         links: Rc<Fake>,
-        asked: Rc<RefCell<Vec<(String, async_channel::Sender<DialAnswer>)>>>,
+        asked: Asked,
         withdrawn: Rc<RefCell<Vec<String>>>,
         _events: Subscription,
     }
