@@ -1,8 +1,8 @@
 //! The remote screen as a shared pixel buffer plus the regions changed since the view last
 //! looked.
 //!
-//! The session task writes decoded updates into it and sends [`crate::RdpEvent::Frame`]
-//! whenever damage appears while none is pending (the first change after a
+//! Both remote desktops keep one (`muxus-rdp`, `muxus-vnc`). The session task writes decoded
+//! updates into it and sends its frame event (`RdpEvent::Frame`, `VncEvent::Frame`) whenever damage appears while none is pending (the first change after a
 //! [`Framebuffer::take_dirty`], a resize included); the view then takes the dirty rectangles and
 //! copies just those regions out. Several updates between two frames of the view coalesce into
 //! one notification.
@@ -134,7 +134,7 @@ impl FrameState {
     /// Resize, keeping the overlapping picture and filling new area with black; the whole
     /// desktop is dirty. Returns whether the view had taken all earlier damage (so it needs a
     /// new notification).
-    pub(crate) fn resize(&mut self, width: u32, height: u32) -> bool {
+    pub fn resize(&mut self, width: u32, height: u32) -> bool {
         let first = self.dirty.is_empty();
         // Keep what overlaps, like a canvas resize that saves its image data first.
         let mut pixels = vec![0u8; width as usize * height as usize * 4];
@@ -158,7 +158,7 @@ impl FrameState {
     }
 
     /// Record damage; returns whether this is the first since the view last took it.
-    pub(crate) fn mark_dirty(&mut self, rect: Rect) -> bool {
+    pub fn mark_dirty(&mut self, rect: Rect) -> bool {
         let Some(rect) = rect.clipped(self.width, self.height) else {
             return false;
         };
@@ -176,9 +176,83 @@ impl FrameState {
         first
     }
 
+    fn put(&mut self, at: usize, rgb: [u8; 3]) {
+        let pixel = &mut self.pixels[at..at + 4];
+        match self.order {
+            PixelOrder::Rgba => pixel.copy_from_slice(&[rgb[0], rgb[1], rgb[2], 255]),
+            PixelOrder::Bgra => pixel.copy_from_slice(&[rgb[2], rgb[1], rgb[0], 255]),
+        }
+    }
+
+    /// Draw a `width`×`height` image at (x, y). `data` holds rows of R, G, B pixels with
+    /// `bytes_per_pixel` bytes each (3, or 4 with a padding byte); what falls outside the
+    /// desktop is dropped.
+    pub fn blit(
+        &mut self,
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+        data: &[u8],
+        bytes_per_pixel: usize,
+    ) {
+        let Some(rect) = Rect::new(x, y, width, height).clipped(self.width, self.height) else {
+            return;
+        };
+        let stride = self.stride();
+        let src_stride = width as usize * bytes_per_pixel;
+        for row in 0..rect.height as usize {
+            let src_row = (rect.y - y) as usize + row;
+            for column in 0..rect.width as usize {
+                let src_column = (rect.x - x) as usize + column;
+                let from = src_row * src_stride + src_column * bytes_per_pixel;
+                let Some(pixel) = data.get(from..from + 3) else {
+                    return;
+                };
+                let at = (rect.y as usize + row) * stride + (rect.x as usize + column) * 4;
+                self.put(at, [pixel[0], pixel[1], pixel[2]]);
+            }
+        }
+    }
+
+    /// Fill a rectangle with one colour.
+    pub fn fill(&mut self, rect: Rect, rgb: [u8; 3]) {
+        let Some(rect) = rect.clipped(self.width, self.height) else {
+            return;
+        };
+        let stride = self.stride();
+        for row in rect.y..rect.bottom() {
+            for column in rect.x..rect.right() {
+                self.put(row as usize * stride + column as usize * 4, rgb);
+            }
+        }
+    }
+
+    /// Copy the `rect`-sized region at (src_x, src_y) to `rect` (CopyRect), overlap included.
+    pub fn copy_within(&mut self, src_x: u32, src_y: u32, rect: Rect) {
+        let source = self.region(Rect::new(src_x, src_y, rect.width, rect.height));
+        let Some(source_rect) =
+            Rect::new(src_x, src_y, rect.width, rect.height).clipped(self.width, self.height)
+        else {
+            return;
+        };
+        let target = Rect::new(rect.x, rect.y, source_rect.width, source_rect.height);
+        let Some(target) = target.clipped(self.width, self.height) else {
+            return;
+        };
+        let stride = self.stride();
+        let src_row_bytes = source_rect.width as usize * 4;
+        let row_bytes = target.width as usize * 4;
+        for row in 0..target.height as usize {
+            let from = row * src_row_bytes;
+            let to = (target.y as usize + row) * stride + target.x as usize * 4;
+            self.pixels[to..to + row_bytes].copy_from_slice(&source[from..from + row_bytes]);
+        }
+    }
+
     /// Copy `rect` from a source image laid out like this buffer (same order, `src_stride`
     /// bytes per row, `rect` in the same coordinates), forcing alpha to opaque.
-    pub(crate) fn copy_from_image(&mut self, rect: Rect, src: &[u8], src_stride: usize) {
+    pub fn copy_from_image(&mut self, rect: Rect, src: &[u8], src_stride: usize) {
         let Some(rect) = rect.clipped(self.width, self.height) else {
             return;
         };
@@ -276,6 +350,26 @@ mod tests {
         }
         drop(state);
         assert_eq!(framebuffer.take_dirty(), [Rect::new(0, 0, 65, 1)]);
+    }
+
+    #[test]
+    fn draws_in_the_requested_order() {
+        let framebuffer = Framebuffer::new(PixelOrder::Bgra);
+        let mut state = framebuffer.lock();
+        state.resize(4, 3);
+        // A 2×2 RGBX image hanging off the right edge.
+        let data = [1, 2, 3, 0, 4, 5, 6, 0, 7, 8, 9, 0, 10, 11, 12, 0];
+        state.blit(3, 1, 2, 2, &data, 4);
+        assert_eq!(state.rgba_at(3, 1), Some([1, 2, 3, 255]));
+        assert_eq!(state.rgba_at(3, 2), Some([7, 8, 9, 255]));
+        assert_eq!(state.region(Rect::new(3, 1, 1, 1)), [3, 2, 1, 255]);
+        state.fill(Rect::new(0, 0, 2, 1), [9, 9, 9]);
+        assert_eq!(state.rgba_at(1, 0), Some([9, 9, 9, 255]));
+        // Overlapping copy: shift the first row right by one.
+        state.copy_within(0, 0, Rect::new(1, 0, 3, 1));
+        assert_eq!(state.rgba_at(1, 0), Some([9, 9, 9, 255]));
+        assert_eq!(state.rgba_at(2, 0), Some([9, 9, 9, 255]));
+        assert_eq!(state.rgba_at(3, 0), Some([0, 0, 0, 255]));
     }
 
     #[test]

@@ -71,7 +71,7 @@ use muxus_ui::gpui_kit::{
     div, img, px, radians,
 };
 use muxus_ui::icon::icon;
-use muxus_ui::label::{Label, label, paragraph};
+use muxus_ui::label::{Label, paragraph};
 use muxus_ui::text::TextStyleExt;
 use muxus_ui::theme::{ActiveTheme, Theme, layout};
 use muxus_ui::widgets::form_field::FormField;
@@ -2535,15 +2535,7 @@ pub(crate) fn row_shell_at(
 
 /// `treeLabelSx`: 13px, weight 450 (folders 550), -0.1px tracking, sidebar ink, one line.
 pub(crate) fn label_text(text: SharedString, ink: Hsla, weight: f32) -> Label {
-    // Electron draws these rows' text one device pixel below the line
-    // model's baseline; the nudge follows it.
-    label(text)
-        .size(13.)
-        .weight(weight)
-        .line_height(19.5)
-        .tracking(-0.1)
-        .color(ink)
-        .nudge(0.5)
+    muxus_app::sidebar::row_parts::label_text(text, ink, weight)
 }
 
 /// A host's name on its row: cut in its middle where it does not fit (`HostName` with
