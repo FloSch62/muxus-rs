@@ -22,6 +22,7 @@ pub mod pane_notice;
 pub mod panel_header;
 pub mod progress;
 pub mod resize_handle;
+pub mod reveal;
 pub mod scrollbar;
 pub mod search_field;
 pub mod select;
