@@ -95,7 +95,27 @@ fn open_or_replace(
         .unwrap_or_else(|| tabs.open(profile, title))
 }
 
-/// `connectTarget`: an ssh_config alias or an ad-hoc `[user@]host[:port]`.
+/// What a launcher opens where new terminals are sessions a Rex server or tmux keeps: given
+/// the profile of an ordinary tab, and the id of the saved host it is of (nothing for an SSH
+/// destination), the profile to open (`newTerminalsServer` in `connectTarget`,
+/// `savedHostSessionProfile`). The caller's, which knows the hosts servers were found on.
+pub type AsNewTerminal<'a> = &'a dyn Fn(SessionProfile, Option<&str>) -> SessionProfile;
+
+/// The server a profile asks for a session of its own, as the launchers tell one launch from
+/// another by it: a click that starts a kept session is not a repeat of one that did not.
+fn kept_server(profile: &SessionProfile) -> &'static str {
+    let environment = match profile {
+        SessionProfile::Ssh(profile) => profile.environment.as_ref(),
+        SessionProfile::Local(profile) => profile.environment.as_ref(),
+        _ => None,
+    };
+    environment
+        .and_then(|environment| environment.session_server())
+        .map_or("", |server| server.as_str())
+}
+
+/// `connectTarget`: an ssh_config alias or an ad-hoc `[user@]host[:port]`, as an ordinary
+/// session (`plain`).
 pub fn connect_target(
     tabs: &mut TabsState,
     guard: &mut LaunchGuard,
@@ -104,21 +124,53 @@ pub fn connect_target(
     replace: Option<&str>,
     now: Instant,
 ) -> String {
-    let profile = crate::model::ssh_profile(target);
-    let key = format!("ssh:{target}:{}", replace.unwrap_or(""));
+    connect_target_as(tabs, guard, target, title, replace, now, &|profile, _| {
+        profile
+    })
+}
+
+/// `connectTarget` where new terminals may be sessions a server keeps.
+pub fn connect_target_as(
+    tabs: &mut TabsState,
+    guard: &mut LaunchGuard,
+    target: &str,
+    title: &str,
+    replace: Option<&str>,
+    now: Instant,
+    as_new: AsNewTerminal<'_>,
+) -> String {
+    let profile = as_new(crate::model::ssh_profile(target), None);
+    let key = format!(
+        "ssh:{target}:{}:{}",
+        kept_server(&profile),
+        replace.unwrap_or("")
+    );
     guard.launch_once(tabs, key, now, |tabs| {
         open_or_replace(tabs, profile, title, replace)
     })
 }
 
 /// `connectManagedHost`: connect a listed host with its display name and color
-/// carried into the tab, preserving the visual cue after the sidebar is hidden.
+/// carried into the tab, preserving the visual cue after the sidebar is hidden. An ordinary
+/// session (`plain`).
 pub fn connect_managed_host(
     tabs: &mut TabsState,
     guard: &mut LaunchGuard,
     host: &ManagedHost,
     replace: Option<&str>,
     now: Instant,
+) -> String {
+    connect_managed_host_as(tabs, guard, host, replace, now, &|profile, _| profile)
+}
+
+/// `connectManagedHost` where new terminals may be sessions a server keeps.
+pub fn connect_managed_host_as(
+    tabs: &mut TabsState,
+    guard: &mut LaunchGuard,
+    host: &ManagedHost,
+    replace: Option<&str>,
+    now: Instant,
+    as_new: AsNewTerminal<'_>,
 ) -> String {
     let color = host.metadata().and_then(|metadata| metadata.color.clone());
     let id = match host {
@@ -128,16 +180,21 @@ pub fn connect_managed_host(
                 .as_ref()
                 .and_then(|metadata| metadata.display_name.clone())
                 .unwrap_or_else(|| entry.alias.clone());
-            connect_target(tabs, guard, &entry.alias, &title, replace, now)
+            connect_target_as(tabs, guard, &entry.alias, &title, replace, now, as_new)
         }
         ManagedHost::Profile(entry) => {
             // A web page opens in its own browser window, never in a tab.
             let Some(profile) = entry.profile.session_profile() else {
                 return String::new();
             };
-            let profile = with_profile_id(profile, &entry.id);
+            let profile = as_new(with_profile_id(profile, &entry.id), Some(&entry.id));
             let title = host.display_name().to_string();
-            let key = format!("saved:{}:{}", entry.id, replace.unwrap_or(""));
+            let key = format!(
+                "saved:{}:{}:{}",
+                entry.id,
+                kept_server(&profile),
+                replace.unwrap_or("")
+            );
             guard.launch_once(tabs, key, now, |tabs| {
                 open_or_replace(tabs, profile, &title, replace)
             })
