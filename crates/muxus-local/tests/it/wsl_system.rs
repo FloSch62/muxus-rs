@@ -4,7 +4,6 @@
 #![cfg(unix)]
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -93,11 +92,30 @@ fn has_no_code_for_a_program_that_is_not_there() {
     assert_eq!(result.stdout, "");
 }
 
+/// Write a script another process is about to run. A shell writes it: a file this process
+/// held open for writing could still be open in a child another test forked at that
+/// moment, and running it would fail with "Text file busy".
+fn write_program(program: &Path, script: &str) {
+    use std::io::Write;
+    let mut writer = std::process::Command::new("sh")
+        .args(["-c", "cat > \"$0\" && chmod 755 \"$0\""])
+        .arg(program)
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .expect("sh");
+    writer
+        .stdin
+        .take()
+        .expect("its input")
+        .write_all(script.as_bytes())
+        .expect("written");
+    assert!(writer.wait().expect("sh ends").success());
+}
+
 /// A program in a folder of its own that stands for `wsl.exe`.
 fn program(folder: &Path, script: &str) -> String {
     let path = folder.join("wsl.exe");
-    fs::write(&path, format!("#!/bin/sh\n{script}\n")).expect("write");
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod");
+    write_program(&path, &format!("#!/bin/sh\n{script}\n"));
     path.to_string_lossy().into_owned()
 }
 

@@ -244,8 +244,8 @@ static WSL_ERROR: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?-u:\bWsl/[\w/]+)").expect("valid regex"));
 
 /// Runs of white space as one space, without those at the ends, and no longer than 500
-/// UTF-16 units: what `wsl.exe` said, as one line of a message.
-fn one_line(text: &str) -> String {
+/// UTF-16 units: what `wsl.exe` or a program in a distribution said, as one line of a message.
+pub fn one_line(text: &str) -> String {
     let mut line = String::with_capacity(text.len());
     let mut spaced = false;
     for ch in text.chars() {

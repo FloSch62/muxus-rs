@@ -22,6 +22,11 @@ fn process_environment() -> HashMap<String, String> {
         .collect()
 }
 
+/// The `wsl.exe` of this computer, by its full path.
+pub fn system_wsl_executable() -> String {
+    wsl_executable(&process_environment())
+}
+
 /// No window for a program that has none to show (`windowsHide`). Its console is there all
 /// the same, hidden, and the programs it starts share it.
 fn hide(command: &mut Command) {
@@ -301,11 +306,11 @@ pub struct SystemWslTools;
 
 impl WslTools for SystemWslTools {
     fn run(&self, args: &[String], options: WslCommandOptions) -> WslCommandResult {
-        run_command(&wsl_executable(&process_environment()), args, options)
+        run_command(&system_wsl_executable(), args, options)
     }
 
     fn hold(&self, distribution: &str) -> Arc<dyn WslKeeper> {
-        hold_with(&wsl_executable(&process_environment()), distribution)
+        hold_with(&system_wsl_executable(), distribution)
     }
 
     fn watch(&self, distribution: &str, script: &str) -> Arc<dyn WslKeeper> {
