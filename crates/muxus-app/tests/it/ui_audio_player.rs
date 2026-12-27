@@ -586,6 +586,37 @@ fn the_menu_downloads_and_sets_the_speed(cx: &mut TestAppContext) {
     near(rect(cx, "sound-menu"), at(246., -53., 200., 92.));
     near(rect(cx, "sound-download"), at(246., -53., 200., 46.));
     near(rect(cx, "sound-speed"), at(246., -7., 200., 46.));
+    // A row the pointer moves on has the keyboard, but for its words, which pass no move
+    // on (measured on "Playback speed": its words from 45 on, 14 high); a press on the
+    // words gives it the keyboard too.
+    let menu_row = |cx: &mut VisualTestContext| match menu(cx) {
+        Some(SoundMenu::Menu { row, lined: false }) => row,
+        other => panic!("the menu is {other:?}"),
+    };
+    pointer(cx, AT.0 + 246. + 60., AT.1 + 16.);
+    assert_eq!(menu_row(cx), 0);
+    pointer(cx, AT.0 + 246. + 60., AT.1 + 27.);
+    assert_eq!(menu_row(cx), 1);
+    pointer(cx, AT.0 + 246. + 150., AT.1 - 30.);
+    assert_eq!(menu_row(cx), 0);
+    pointer(cx, AT.0 + 246. + 60., AT.1 + 16.);
+    assert_eq!(menu_row(cx), 0);
+    cx.simulate_mouse_down(
+        point(px(AT.0 + 246. + 60.), px(AT.1 + 16.)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    cx.run_until_parked();
+    assert_eq!(menu_row(cx), 1);
+    // Let go beside the menu, the press does nothing more and the menu stays.
+    pointer(cx, AT.0 + 246. + 3., AT.1 - 30.);
+    cx.simulate_mouse_up(
+        point(px(AT.0 + 246. + 3.), px(AT.1 - 30.)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    cx.run_until_parked();
+    assert_eq!(menu_row(cx), 0);
     // "Download" asks the page for it.
     press(cx, "sound-download");
     assert_eq!(*seen.borrow(), [SoundViewEvent::Download]);
@@ -622,6 +653,15 @@ fn the_menu_downloads_and_sets_the_speed(cx: &mut TestAppContext) {
     near(
         rect(cx, "sound-rate-6"),
         at(246., -211. + 288. - 91., 185., 48.),
+    );
+    // The pointer on a speed, its words too, gives it the keyboard.
+    pointer(cx, AT.0 + 246. + 65., AT.1 - 38.);
+    assert_eq!(
+        menu(cx),
+        Some(SoundMenu::Speeds {
+            row: 5,
+            lined: false
+        })
     );
     press(cx, "sound-rate-6");
     assert_eq!(menu(cx), None);

@@ -435,6 +435,31 @@ impl SoundView {
         cx.notify();
     }
 
+    /// The pointer on a row of the menu. The engine gives a row the pointer moves on the
+    /// keyboard, with the line if the keyboard was last used, and a press takes the line
+    /// away; the list of speeds brings a row that is partly outside into view, as for a key.
+    fn point_row(&mut self, at: usize, pressed: bool, cx: &mut Context<Self>) {
+        let next = match self.menu {
+            Some(SoundMenu::Menu { lined, .. }) => SoundMenu::Menu {
+                row: at,
+                lined: lined && !pressed,
+            },
+            Some(SoundMenu::Speeds { lined, .. }) => SoundMenu::Speeds {
+                row: at,
+                lined: lined && !pressed,
+            },
+            None => return,
+        };
+        if self.menu == Some(next) {
+            return;
+        }
+        self.menu = Some(next);
+        if matches!(next, SoundMenu::Speeds { .. }) {
+            self.scroll_speeds(controls::speed_scroll_showing(at, self.speeds_scrolled()));
+        }
+        cx.notify();
+    }
+
     fn scroll_speeds(&self, to: f32) {
         self.speeds.set_offset(point(px(0.), -px(to)));
     }
@@ -890,13 +915,30 @@ impl SoundView {
             }
             row
         };
+        // A row has the keyboard once the pointer moves on it or presses it. In the menu the
+        // words of a row do not pass a move on (they are no part of the row that could
+        // take the keyboard), in the list of speeds they do.
+        let pointed = |row: Stateful<Div>, at: usize, words: Option<Rc<Cell<bool>>>| {
+            row.on_mouse_move(cx.listener(move |this, _: &MouseMoveEvent, _, cx| {
+                let on_words = words.as_ref().is_some_and(|words| words.replace(false));
+                if !on_words {
+                    this.point_row(at, false, cx);
+                }
+            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| this.point_row(at, true, cx)),
+            )
+        };
         let menu = match open {
             SoundMenu::Menu { row: on, lined } => {
                 let entry = |at: usize,
                              id: &'static str,
                              glyph: &'static str,
                              name: &'static str| {
-                    row(id, MENU_ROW, None, on == at, lined)
+                    let on_words = Rc::new(Cell::new(false));
+                    let words = on_words.clone();
+                    pointed(row(id, MENU_ROW, None, on == at, lined), at, Some(on_words))
                         .pl(px(controls::MENU_ICON_AT))
                         .child(
                             div()
@@ -910,7 +952,11 @@ impl SoundView {
                         .child(
                             div()
                                 .pl(px(controls::MENU_TEXT_AT - controls::MENU_ICON_AT - BUTTON))
-                                .child(self.words(name, MENU_TEXT, MENU_LINE, text)),
+                                .child(
+                                    div()
+                                        .on_mouse_move(move |_, _, _| words.set(true))
+                                        .child(self.words(name, MENU_TEXT, MENU_LINE, text)),
+                                ),
                         )
                 };
                 sheet("sound-menu")
@@ -939,23 +985,27 @@ impl SoundView {
                     .overflow_y_scroll()
                     .track_scroll(&self.speeds)
                     .child(
-                        row("sound-speeds-back", SPEED_ROW, Some(wide), on == 0, lined)
-                            .pl(px(controls::SPEED_BACK_AT))
-                            .child(icon("ArrowBack", controls::SPEED_MARK, ink))
-                            .child(
-                                div()
-                                    .pl(px(controls::SPEED_TEXT_AT
-                                        - controls::SPEED_BACK_AT
-                                        - controls::SPEED_MARK))
-                                    .child(self.words("Options", MENU_TEXT, MENU_LINE, text)),
-                            )
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.menu = Some(SoundMenu::Menu {
-                                    row: 0,
-                                    lined: false,
-                                });
-                                cx.notify();
-                            })),
+                        pointed(
+                            row("sound-speeds-back", SPEED_ROW, Some(wide), on == 0, lined),
+                            0,
+                            None,
+                        )
+                        .pl(px(controls::SPEED_BACK_AT))
+                        .child(icon("ArrowBack", controls::SPEED_MARK, ink))
+                        .child(
+                            div()
+                                .pl(px(controls::SPEED_TEXT_AT
+                                    - controls::SPEED_BACK_AT
+                                    - controls::SPEED_MARK))
+                                .child(self.words("Options", MENU_TEXT, MENU_LINE, text)),
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.menu = Some(SoundMenu::Menu {
+                                row: 0,
+                                lined: false,
+                            });
+                            cx.notify();
+                        })),
                     );
                 let set = controls::rate_row(self.shown.rate);
                 for (at, (_, name)) in RATES.iter().enumerate() {
@@ -971,7 +1021,7 @@ impl SoundView {
                         "sound-rate-8",
                     ][at - 1];
                     rows = rows.child(
-                        row(id, SPEED_ROW, Some(wide), on == at, lined)
+                        pointed(row(id, SPEED_ROW, Some(wide), on == at, lined), at, None)
                             .relative()
                             .pl(px(controls::SPEED_TEXT_AT))
                             .child(self.words(*name, MENU_TEXT, MENU_LINE, text))
