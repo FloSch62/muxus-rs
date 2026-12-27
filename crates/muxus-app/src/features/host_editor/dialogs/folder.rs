@@ -36,6 +36,7 @@ use crate::hosts::managed::ManagedHost;
 use crate::hosts::tree::{
     folder_parent_path, is_descendant_path, is_same_path, sanitize_folder_name,
 };
+use crate::hosts::wsl::{WslHostPlacementChange, wsl_folder_changes};
 use crate::sidebar::folder_icons::{FOLDER_ICONS, folder_icon_name};
 use crate::sidebar::folder_prefs::FolderPrefs;
 use muxus_ui::theme::Theme;
@@ -54,6 +55,9 @@ pub enum FolderDialogEvent {
     Submitted {
         prefs: Vec<FolderPrefsChange>,
         toast: Option<String>,
+        /// Where the WSL distributions among the moved hosts are filed now: they have no
+        /// record to write, so this too is a change of the preferences.
+        wsl: Vec<(String, WslHostPlacementChange)>,
     },
     Toast {
         status: Status,
@@ -67,6 +71,9 @@ pub struct FolderDialog {
     prefs: FolderPrefs,
     draft: FolderDraft,
     data: EditorData,
+    /// The WSL distributions the lists show as hosts (`useListedHosts`): the window knows
+    /// them, the backend's catalogs do not.
+    wsl_hosts: Vec<ManagedHost>,
     record: Option<FolderSettingsRecord>,
     vault: Option<PasswordVaultStatus>,
     keys: Option<SshKeysResponse>,
@@ -125,6 +132,7 @@ pub fn open_folder_dialog(
             prefs,
             draft,
             data: EditorData::default(),
+            wsl_hosts: Vec::new(),
             record: None,
             vault: None,
             keys: None,
@@ -166,6 +174,12 @@ pub fn open_folder_dialog(
 }
 
 impl FolderDialog {
+    /// The WSL distributions listed as hosts: a folder holds them like saved hosts.
+    pub fn set_wsl_hosts(&mut self, hosts: Vec<ManagedHost>, cx: &mut Context<Self>) {
+        self.wsl_hosts = hosts;
+        cx.notify();
+    }
+
     fn hosts(&self) -> Vec<ManagedHost> {
         let mut hosts: Vec<ManagedHost> = self
             .data
@@ -180,6 +194,7 @@ impl FolderDialog {
                 .cloned()
                 .map(ManagedHost::profile),
         );
+        hosts.extend(self.wsl_hosts.iter().cloned());
         hosts
     }
 
@@ -214,6 +229,7 @@ impl FolderDialog {
         cx.emit(FolderDialogEvent::Submitted {
             prefs: submit.prefs.clone(),
             toast: submit.toast.clone(),
+            wsl: wsl_folder_changes(&submit.moves),
         });
         let backend = self.backend.clone();
         let task = cx.spawn(async move |this, cx| {

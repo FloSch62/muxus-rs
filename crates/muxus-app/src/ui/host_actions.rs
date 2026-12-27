@@ -22,7 +22,7 @@ use muxus_app::features::settings::{SettingsSection, SettingsTarget};
 use muxus_app::features::web_hosts::web_page;
 use muxus_app::hosts::ManagedHost;
 use muxus_app::hosts::host_sessions::tab_host_key;
-use muxus_app::hosts::managed::{alphabetize_managed_hosts, managed_host_ref};
+use muxus_app::hosts::managed::alphabetize_managed_hosts;
 use muxus_app::hosts::tree::{all_containers, is_descendant_path, is_same_path, sibling_host_keys};
 use muxus_app::sidebar::folder_mutations::{delete_folder_plan, move_hosts_plan};
 use muxus_app::state::session_actions::{
@@ -31,7 +31,7 @@ use muxus_app::state::session_actions::{
 };
 use muxus_app::state::tabs::{TabStatus, TerminalTab};
 use muxus_core::api::HostOrderRequest;
-use muxus_ui::gpui_kit::{Context, Window};
+use muxus_ui::gpui_kit::{App, Context, Window};
 use muxus_ui::theme::Status;
 
 use crate::ui::confirm::{ConfirmAction, ConfirmRequest};
@@ -92,8 +92,10 @@ impl AppShell {
             .collect()
     }
 
-    fn hosts_by_keys(&self, keys: &[String]) -> Vec<ManagedHost> {
-        let all = self.all_managed_hosts();
+    /// The hosts of the lists with these keys, in their order: saved ones and WSL
+    /// distributions (`hostsByKeys`).
+    fn hosts_by_keys(&self, keys: &[String], cx: &App) -> Vec<ManagedHost> {
+        let all = self.listed_hosts(cx);
         keys.iter()
             .filter_map(|key| all.iter().find(|host| &host.key() == key).cloned())
             .collect()
@@ -153,8 +155,15 @@ impl AppShell {
         );
     }
 
-    /// `editHosts`: one host opens its own editor; several open the bulk editor.
+    /// `editHosts`: one host opens its own editor; several open the bulk editor. A WSL
+    /// distribution has no record to edit.
     fn edit_hosts(&mut self, hosts: Vec<ManagedHost>, window: &mut Window, cx: &mut Context<Self>) {
+        let chosen = hosts.len();
+        let hosts: Vec<ManagedHost> = hosts.into_iter().filter(ManagedHost::is_saved).collect();
+        if hosts.is_empty() && chosen > 0 {
+            self.show_toast(Status::Info, services::WSL_NO_SETTINGS, cx);
+            return;
+        }
         match hosts.as_slice() {
             [] => {}
             [host] => self.open_host_editor(HostEditorTarget::Edit(host.clone()), window, cx),
@@ -194,7 +203,10 @@ impl AppShell {
             return;
         };
         let prefs = self.sidebar.read(cx).folders.clone();
+        let wsl_hosts = self.sidebar.read(cx).wsl_listing().hosts.clone();
         let dialog = open_folder_dialog(window, cx, backend, state, prefs);
+        // A folder holds the WSL distributions like the saved hosts.
+        dialog.update(cx, |dialog, cx| dialog.set_wsl_hosts(wsl_hosts, cx));
         self.mount_overlay(
             "folder-dialog",
             dialog,
@@ -202,7 +214,9 @@ impl AppShell {
             cx,
             |this, _, event: &FolderDialogEvent, window, cx| match event {
                 FolderDialogEvent::Close => this.close_overlay("folder-dialog", window, cx),
-                FolderDialogEvent::Submitted { prefs, toast } => {
+                FolderDialogEvent::Submitted { prefs, toast, wsl } => {
+                    // Where a distribution is filed is a preference of this computer.
+                    this.place_wsl_hosts(wsl, cx);
                     let changes = prefs.clone();
                     this.sidebar.update(cx, |sidebar, cx| {
                         for change in &changes {
@@ -281,20 +295,14 @@ impl AppShell {
         let Some(backend) = self.data.backend() else {
             return;
         };
-        let hosts = self.hosts_by_keys(&keys);
-        let request = HostOrderRequest {
-            hosts: hosts
-                .iter()
-                .map(|host| match managed_host_ref(host) {
-                    muxus_app::hosts::managed::ManagedHostRef::Ssh { alias } => {
-                        muxus_core::api::ManagedHostRef::Ssh { alias }
-                    }
-                    muxus_app::hosts::managed::ManagedHostRef::Profile { id } => {
-                        muxus_core::api::ManagedHostRef::Profile { id }
-                    }
-                })
-                .collect(),
-        };
+        let hosts = self.hosts_by_keys(&keys, cx);
+        // The distributions among them take their places with the preferences; the server
+        // numbers the saved ones, and is asked only when there are any.
+        let saved = self.order_wsl_hosts(&hosts, cx);
+        if saved.is_empty() {
+            return;
+        }
+        let request = HostOrderRequest { hosts: saved };
         self.sidebar_writing(true, cx);
         cx.spawn(async move |this, cx| {
             let result = backend.put_host_order(request).await;
@@ -349,6 +357,13 @@ impl AppShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // A WSL distribution is installed, not saved.
+        let chosen = hosts.len();
+        let hosts: Vec<ManagedHost> = hosts.into_iter().filter(ManagedHost::is_saved).collect();
+        if hosts.is_empty() && chosen > 0 {
+            self.show_toast(Status::Info, services::WSL_NOT_SAVED, cx);
+            return;
+        }
         let (title, description, confirm_label) = match hosts.as_slice() {
             [] => return,
             [host] => {
@@ -376,7 +391,7 @@ impl AppShell {
         let Some(backend) = self.data.backend() else {
             return;
         };
-        let hosts = self.hosts_by_keys(keys);
+        let hosts = self.hosts_by_keys(keys, cx);
         let several = hosts.len() > 1;
         cx.spawn(async move |this, cx| {
             let mut failed = Vec::new();
@@ -412,7 +427,7 @@ impl AppShell {
         let Some(backend) = self.data.backend() else {
             return;
         };
-        let moves = delete_folder_plan(&self.all_managed_hosts(), &path).len();
+        let moves = delete_folder_plan(&self.listed_hosts(cx), &path).len();
         let window_handle = window.window_handle();
         cx.spawn(async move |this, cx| {
             let has_credentials = backend.folder_settings().await.ok().map(|settings| {
@@ -453,7 +468,8 @@ impl AppShell {
         let Some(backend) = self.data.backend() else {
             return;
         };
-        let moves = delete_folder_plan(&self.all_managed_hosts(), path);
+        let moves = delete_folder_plan(&self.listed_hosts(cx), path);
+        let moves = self.file_wsl_hosts(moves, cx);
         self.sidebar.update(cx, |sidebar, cx| {
             sidebar.folders.remove_empty_folder(path);
             sidebar.folders.set_folder_style(key, None);
@@ -547,7 +563,7 @@ impl AppShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let hosts = self.hosts_by_keys(keys);
+        let hosts = self.hosts_by_keys(keys, cx);
         self.open_hosts_now(&hosts, window, cx);
     }
 
@@ -622,17 +638,10 @@ impl AppShell {
             // (`ui::kept_sessions`).
             SidebarAction::KeptSessions { key, ask } => self.on_kept_ask(&key, ask, window, cx),
             SidebarAction::NewOnHost { host, plain } => self.new_on_host(host.as_ref(), plain, cx),
-            // The backend lists the distributions and does not start or stop one yet
-            // (`/api/local-shells/wsl/start`, `/api/local-shells/wsl/stop`).
-            SidebarAction::Wsl { name, start } => self.show_toast(
-                Status::Info,
-                if start {
-                    format!("Keeping “{name}” running is not available yet.")
-                } else {
-                    format!("Stopping “{name}” is not available yet.")
-                },
-                cx,
-            ),
+            // Start a distribution and keep it running, or stop it after asking
+            // (`ui::sidebar_shells`).
+            SidebarAction::Wsl { name, start } => self.wsl_action(&name, start, window, cx),
+            SidebarAction::ReadWsl => self.read_wsl_distributions(cx),
             // The bar above the hosts and the rows beneath them (`ui::sidebar_feed`).
             action @ (SidebarAction::SetHostView(_)
             | SidebarAction::SetHostGrouping(_)
@@ -742,9 +751,10 @@ impl AppShell {
         cx: &mut Context<Self>,
     ) {
         let moves = match &path {
-            Some(path) => move_hosts_plan(&self.hosts_by_keys(&host_keys), path),
+            Some(path) => move_hosts_plan(&self.hosts_by_keys(&host_keys, cx), path),
             None => Vec::new(),
         };
+        let moves = self.file_wsl_hosts(moves, cx);
         if moves.is_empty() {
             self.commit_order(order, cx);
             return;
@@ -780,18 +790,22 @@ impl AppShell {
         };
         let moves = if drop.from != drop.to {
             muxus_app::sidebar::folder_mutations::folder_rewrite_plan(
-                &self.all_managed_hosts(),
+                &self.listed_hosts(cx),
                 &drop.from,
                 &drop.to,
             )
         } else {
             Vec::new()
         };
+        // Whether the folder stays one is settled with every host in it; then the
+        // distributions among them are filed with the preferences.
+        let emptied = moves.is_empty();
+        let moves = self.file_wsl_hosts(moves, cx);
         let (from, to) = (drop.from.clone(), drop.to.clone());
         self.sidebar.update(cx, |sidebar, cx| {
             if from != to {
                 sidebar.folders.rename_folder_prefs(&from, &to);
-                if moves.is_empty() {
+                if emptied {
                     sidebar.folders.add_empty_folder(&to);
                 }
                 sidebar.folders.remove_empty_folder(&from);

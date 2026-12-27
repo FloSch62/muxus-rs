@@ -26,8 +26,8 @@ use super::git_script::{
 };
 use super::{
     RemoteHost, RunError, ScriptRunner, SourceControl, SourceControlSources, WslScriptRunner,
-    decode_wsl_output, local_script_runner, minutes, parse_running_distributions, run_local_script,
-    run_remote_script, win32_join, windows_git_shell,
+    local_script_runner, minutes, run_local_script, run_remote_script, win32_join,
+    windows_git_shell,
 };
 use crate::stats::RemoteCommand;
 
@@ -2630,20 +2630,6 @@ async fn reads_a_drive_and_a_distribution_side_by_side_and_acts_in_the_distribut
     assert!(wsl_scripts[0].contains("cd /home/me/lab 2>/dev/null && ["));
     assert!(wsl_scripts[0].ends_with("mxg_folder /home/me/lab\nmxg end\n"));
     assert!(!wsl_scripts[0].contains("C:/work/app"));
-}
-
-#[test]
-fn reads_what_wsl_says_is_running() {
-    let utf16: Vec<u8> = "\u{feff}Ubuntu\r\nDebian\r\n"
-        .encode_utf16()
-        .flat_map(u16::to_le_bytes)
-        .collect();
-    assert_eq!(decode_wsl_output(&utf16), "Ubuntu\r\nDebian\r\n");
-    assert_eq!(decode_wsl_output(b"Ubuntu\n"), "Ubuntu\n");
-    assert_eq!(
-        parse_running_distributions("Ubuntu\r\n\r\n Debian-12 \r\n"),
-        ["ubuntu", "debian-12"]
-    );
 }
 
 #[test]

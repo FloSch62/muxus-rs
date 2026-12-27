@@ -12,7 +12,8 @@
 //! (grouped by tool, on Docker), `tool-wide` (the same, 900 px wide), `tool-full` (filling the window), `host-narrow` and `lab-narrow` (288 px wide), `pane` (dropped onto a
 //! tab as a tool pane of web-01, 900 px wide), `lab` and `lab-pane` (an invented hypervisor with every other tool: stopped
 //! and failed containers, a Containerlab lab, Kubernetes contexts, Proxmox guests and libvirt
-//! VMs). `MUXUS_THEME=dark` for the dark variant.
+//! VMs), `wsl` (every host of a computer with WSL: the distribution Ubuntu beside web-01,
+//! with the picture `MUXUS_SCENE_WSL_ICON` names). `MUXUS_THEME=dark` for the dark variant.
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -362,6 +363,12 @@ pub fn main() {
                 } else {
                     web_host("web-01")
                 };
+                if which == "wsl" {
+                    // The list every view reads the distributions' pictures from.
+                    muxus_app::features::wsl::WslFeed::of(&backend, cx).update(cx, |feed, cx| {
+                        feed.publish(crate::support::wsl::listed(), cx)
+                    });
+                }
                 let hub = cx.new(|_| EnvironmentsHub::new(backend));
                 hub.update(cx, |hub, cx| {
                     let environments = if lab {
@@ -373,6 +380,10 @@ pub fn main() {
                     if which == "hosts" || which.starts_with("tool") {
                         hub.show_reading(web_host("web-02"), web_containers("web-02"), now, cx);
                         hub.show_reading(EnvironmentHost::local(), Vec::new(), now, cx);
+                    }
+                    if which == "wsl" {
+                        let ubuntu = EnvironmentHost::wsl("Ubuntu");
+                        hub.show_reading(ubuntu, web_containers("ubuntu"), now, cx);
                     }
                     let scope = match which.as_str() {
                         "host" | "host-narrow" | "lab" | "lab-narrow" => {
@@ -402,7 +413,7 @@ pub fn main() {
                         );
                     }
                     match which.as_str() {
-                        "hosts" => panel.pick_host(None, cx),
+                        "hosts" | "wsl" => panel.pick_host(None, cx),
                         "tools" => panel.show_tool("all", cx),
                         "tool" | "tool-wide" | "tool-full" => panel.show_tool("docker", cx),
                         _ => {}

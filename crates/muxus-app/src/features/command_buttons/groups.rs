@@ -28,6 +28,8 @@ pub fn is_terminal_host(host: &ManagedHost) -> bool {
             entry.kind,
             SavedHostKind::Ssh | SavedHostKind::Telnet | SavedHostKind::Serial
         ),
+        // A distribution is no saved host: it has no command group of its own.
+        ManagedHost::Wsl(_) => false,
     }
 }
 

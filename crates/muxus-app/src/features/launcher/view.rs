@@ -54,6 +54,7 @@ use crate::features::command_buttons::run::run_command_button;
 use crate::features::settings::SettingsPrefs;
 use crate::features::settings::vault_secrets::find_vault_secret;
 use crate::features::workspaces::model::Workspaces;
+use crate::features::wsl::{local_shell_picture, picture_icon};
 use crate::hosts::managed::ManagedHost;
 use crate::keymap::bindings::KeybindingOverrides;
 use crate::keymap::chords::IS_MAC;
@@ -931,6 +932,14 @@ fn result_row(
                     20.,
                 ),
             ),
+            // A shell that enters a WSL distribution shows the distribution's own picture
+            // where it ships one (`LocalShellIcon`).
+            LauncherPayload::LocalShell { profile, .. } => {
+                match local_shell_picture(Some(&profile.shell), Some(&profile.args), cx) {
+                    Some(picture) => list_item_icon(38., picture_icon(picture, 20.)),
+                    None => list_item_icon(38., icon(name, SMALL, ink)),
+                }
+            }
             _ => list_item_icon(38., icon(name, SMALL, ink)),
         })
         .child(list_item_text(

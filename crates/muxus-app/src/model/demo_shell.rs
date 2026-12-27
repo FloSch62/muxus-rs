@@ -414,7 +414,7 @@ fn open_demo_shell(
     size: TerminalSize,
     environment: &LocalEnvironment,
 ) -> SessionLink {
-    match spawn_local_pty(profile, size, environment) {
+    match spawn_local_pty(profile, size, environment, None) {
         Ok(pty) => {
             let process = pty.process_id.unwrap_or_else(std::process::id);
             SessionLink::from_transport(pty.channels, demo_conn_id(alias, process))

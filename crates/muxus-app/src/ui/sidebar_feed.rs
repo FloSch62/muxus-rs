@@ -197,7 +197,7 @@ impl AppShell {
         let Some(DragSource::Host { hosts: dragged }) = &drag.source else {
             return;
         };
-        let all = self.all_managed_hosts();
+        let all = self.listed_hosts(cx);
         let dragged: Vec<ManagedHost> = dragged
             .iter()
             .filter_map(|dragged| all.iter().find(|host| host.key() == dragged.host_key))

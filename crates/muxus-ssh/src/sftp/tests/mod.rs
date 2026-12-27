@@ -50,7 +50,8 @@ pub(crate) struct Fixture {
     pub terminal: Option<MuxedConnectionLease>,
     pub conn_id: String,
     /// The home folder of the connection `local`: this computer's files, kept to a scratch
-    /// folder.
+    /// folder. The tests that read it make links, so they are Unix's.
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub here: tempfile::TempDir,
     _sandbox: Sandbox,
     pub server: TestServer,

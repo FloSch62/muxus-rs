@@ -88,8 +88,10 @@ python3 hack/compare.py out.png ../muxus/docs/assets/screenshots/source-control.
 2. `redact_remote_url` cuts through the last `@` of the authority, so a password with an `@`
    does not leak its tail.
 3. A numstat line `4\t-\tpath` gives `deletions: None`, not `NaN`.
-4. The check that a WSL distribution runs, and Windows paths, compile only on Windows and were
-   not run here.
+4. The runner inside a WSL distribution and Windows paths compile only on Windows:
+   `hack/cross-check.sh` compiles and lints them for `x86_64-pc-windows-gnu`, and they were not
+   run. Whether a distribution runs is asked of the backend's WSL (`WslHosts::is_running`), and
+   its `git` runs through the `wsl.exe` the backend was given.
 5. `parse_diff_tab_path` refuses a path whose JSON is not a comparison; the TypeScript casts.
 6. `commit_age` writes English only (the TypeScript uses the browser's locale).
 7. A hub per window replaces the query cache: the views tell it when they show; a commit whose

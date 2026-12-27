@@ -17,10 +17,11 @@ use muxus_ui::gpui_kit::base::input::{InputEvent, InputState};
 use muxus_ui::gpui_kit::prelude::FluentBuilder;
 use muxus_ui::gpui_kit::{
     AnyElement, App, AppContext, Bounds, ClickEvent, Context, ElementId, Entity, EventEmitter,
-    FocusHandle, Focusable, InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Pixels,
-    Point, Render, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Subscription,
-    Window, canvas, div, point, px, size,
+    FocusHandle, Focusable, Hsla, Image, InteractiveElement, IntoElement, KeyDownEvent,
+    ParentElement, Pixels, Point, Render, ScrollHandle, SharedString, StatefulInteractiveElement,
+    Styled, Subscription, Window, canvas, div, img, point, px, size,
 };
+use muxus_ui::host_icon::host_icon;
 use muxus_ui::icon::icon;
 use muxus_ui::label::label;
 use muxus_ui::theme::{ActiveTheme, Theme};
@@ -43,7 +44,7 @@ use super::model::{
     tab_stop,
 };
 use crate::features::environments::model::{EnvironmentCount, LOCAL_ENVIRONMENT_KEY};
-use crate::hosts::managed::{ManagedHost, group_managed_hosts, in_list_order};
+use crate::hosts::managed::{ManagedHost, group_listed_hosts, in_list_order};
 use crate::hosts::sections::{
     HostSection, SectionDropPlan, SectionDropTarget, SectionKind, host_sections,
 };
@@ -58,10 +59,12 @@ use crate::hosts::tree::{
     BuildOptions, FileGroups, HostTree, SessionRowsAt, VisibleNode, build_host_tree,
     flatten_session_rows, narrow_folder,
 };
+use crate::hosts::wsl::WslListing;
 use crate::model::Catalog;
 use crate::sidebar::folder_icons::folder_icon_name;
 use crate::sidebar::folder_prefs::FolderPrefs;
 use crate::sidebar::host_drag::HostDragState;
+use crate::sidebar::kind_icon::host_kind_icon_name;
 use crate::sidebar::live_counts::LiveCounts;
 use crate::sidebar::open_host::{ListPosition, OpenGesture};
 use crate::sidebar::row_clicks::HostActivation;
@@ -217,6 +220,11 @@ pub enum HostsTabEvent {
 /// The hosts tab.
 pub struct HostsTab {
     pub(super) catalog: Catalog,
+    /// What is known of the WSL distributions: they are hosts of the list like the saved
+    /// ones.
+    pub(super) wsl: WslListing,
+    /// The picture each distribution ships, by its name.
+    wsl_icons: HashMap<String, Arc<Image>>,
     pub(super) folders: FolderPrefs,
     pub(super) feed: HostsTabFeed,
     pub(super) live: BTreeMap<String, LiveCounts>,
@@ -287,6 +295,8 @@ impl HostsTab {
         let subscription = cx.subscribe_in(&search, window, Self::on_search_event);
         let mut tab = Self {
             catalog: input.catalog,
+            wsl: WslListing::default(),
+            wsl_icons: HashMap::new(),
             folders: input.folders,
             feed: HostsTabFeed::default(),
             live: BTreeMap::new(),
@@ -345,6 +355,49 @@ impl HostsTab {
             self.catalog = catalog;
             self.rebuild();
             cx.notify();
+        }
+    }
+
+    /// The WSL distributions as they were last read, the rows that stand for them and
+    /// their pictures.
+    pub fn set_wsl(
+        &mut self,
+        listing: &WslListing,
+        icons: &HashMap<String, Arc<Image>>,
+        cx: &mut Context<Self>,
+    ) {
+        if &self.wsl != listing {
+            self.wsl = listing.clone();
+            self.wsl_icons = icons.clone();
+            self.rebuild();
+            cx.notify();
+        }
+    }
+
+    /// What a host shows as its icon at `size`: the one chosen for it, that of its kind,
+    /// or for a WSL distribution the picture it ships, else a terminal (`managedHostIcon`).
+    pub(super) fn host_glyph(&self, host: &ManagedHost, size: f32, color: Hsla) -> AnyElement {
+        let Some(entry) = host.wsl_entry() else {
+            return host_icon(
+                host.metadata()
+                    .and_then(|metadata| metadata.icon.as_deref()),
+                host_kind_icon_name(host.kind()),
+                size,
+                color,
+            )
+            .into_any_element();
+        };
+        let wanted = entry.name.to_lowercase();
+        match self
+            .wsl_icons
+            .iter()
+            .find(|(name, _)| name.to_lowercase() == wanted)
+        {
+            Some((_, image)) => img(image.clone())
+                .size(px(size))
+                .flex_none()
+                .into_any_element(),
+            None => icon("TerminalOutlined", size, color).into_any_element(),
         }
     }
 
@@ -549,7 +602,8 @@ impl HostsTab {
         let ssh = &self.catalog.ssh;
         let profiles = &self.catalog.profiles;
         let needle = self.needle();
-        let groups = group_managed_hosts(&ssh.hosts, profiles, &ssh.files, Some(&ssh.path), "");
+        let wsl = &self.wsl.hosts;
+        let groups = group_listed_hosts(&ssh.hosts, profiles, &ssh.files, Some(&ssh.path), "", wsl);
         let folders = &self.folders;
         let order = |key: &str| folders.folder_order(key);
         self.tree = build_host_tree(
@@ -569,19 +623,33 @@ impl HostsTab {
             .collect();
 
         let matching: Option<HashSet<String>> = (!needle.is_empty()).then(|| {
-            group_managed_hosts(&ssh.hosts, profiles, &ssh.files, Some(&ssh.path), &needle)
-                .into_iter()
-                .flat_map(|group| group.hosts)
-                .map(|host| host.key())
-                .collect()
+            group_listed_hosts(
+                &ssh.hosts,
+                profiles,
+                &ssh.files,
+                Some(&ssh.path),
+                &needle,
+                wsl,
+            )
+            .into_iter()
+            .flat_map(|group| group.hosts)
+            .map(|host| host.key())
+            .collect()
         });
         // What runs on the hosts. Behind another tab the list keeps what it had.
         if self.visible {
-            let host_keys: HashSet<String> = self.host_by_key.keys().cloned().collect();
+            let host_keys: HashSet<String> = self
+                .all_hosts
+                .iter()
+                .filter(|host| host.is_saved())
+                .map(ManagedHost::key)
+                .collect();
+            // What runs in a distribution that has a row is listed beneath that row.
+            let wsl_keys = self.wsl.keys();
             self.sessions = build_sidebar_sessions(SidebarSessionsInput {
                 listings: &self.feed.listings,
                 host_keys: &host_keys,
-                wsl_keys: None,
+                wsl_keys: Some(&wsl_keys),
                 tabs: &self.feed.tabs,
                 active_id: self.feed.active_id.as_deref(),
                 needle: &needle,

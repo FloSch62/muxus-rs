@@ -58,6 +58,7 @@ impl AppShell {
         let sidebar = self.sidebar.read(cx);
         let rev = sidebar.catalog_rev;
         let (folders, live, marks, writing) = sidebar.shared_state();
+        let (wsl, wsl_icons) = (sidebar.wsl_listing().clone(), sidebar.wsl_icons().clone());
         let feed = HostsTabFeed {
             tabs: feed.tabs.clone(),
             active_id: feed.active_id.clone(),
@@ -100,6 +101,7 @@ impl AppShell {
                 if let Some(catalog) = catalog {
                     tab.set_catalog(catalog, cx);
                 }
+                tab.set_wsl(&wsl, &wsl_icons, cx);
                 tab.set_folders(folders.clone(), cx);
                 tab.set_feed(feed.clone(), cx);
                 tab.set_live(live.clone(), cx);
