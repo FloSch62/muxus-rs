@@ -265,10 +265,27 @@ impl RowLayout {
     }
 }
 
+/// The row without its buttons as `revealTab` reads it: the page gives it whole pixels, the
+/// row's `clientWidth` less the buttons' `offsetWidth`.
+pub fn reveal_room(client_width: f32, actions_width: f32) -> f32 {
+    (client_width.round() - actions_width.round()).max(0.)
+}
+
+/// What a group's name that stays in sight covers of its row on the left, as `revealTab`
+/// reads it: the name's `offsetWidth` and the 4px after it.
+pub fn reveal_inset(header: f32) -> f32 {
+    header.round() + 4.
+}
+
 /// `revealTab`: where a row has to be scrolled to for a tab (or the name of its group) at
 /// `left`, `width` px wide, to show with room to spare, or `None` when it shows already.
-/// `available` is the row without its buttons, `inset` what a group's name that stays in sight
-/// covers of it on the left.
+/// `available` is the row without its buttons ([`reveal_room`]), `inset` what a group's name
+/// that stays in sight covers of it on the left ([`reveal_inset`]).
+///
+/// The tab is read as the page gives it, in whole pixels (`offsetLeft`, and `offsetWidth`
+/// from the pixel its left edge is at to the one its right edge is at), whatever fraction it
+/// is laid out at: so the row comes to rest where the client's does, and not a fraction of a
+/// pixel beside it.
 pub fn reveal_scroll(
     scroll_left: f32,
     available: f32,
@@ -276,6 +293,7 @@ pub fn reveal_scroll(
     width: f32,
     inset: f32,
 ) -> Option<f32> {
+    let (left, width) = (left.round(), (left + width).round() - left.round());
     let edge = TAB_SCROLL_EDGE.min(((available - width) / 2.).max(0.));
     let visible_left = scroll_left + edge + inset;
     let visible_right = scroll_left + available - edge;
@@ -878,6 +896,45 @@ mod tests {
         assert_eq!(
             reveal_scroll(600., 900., 700., 176., 120.),
             Some(700. - 36. - 120.)
+        );
+    }
+
+    /// `revealTab` in the client, measured in a row 661 wide whose buttons take 149.56: a tab
+    /// of 128 at 396 brings a row at its start to 49; under the name of its group, which is
+    /// 116.34 wide and stays in sight, a tab of 120.36 at 463.8 brings the row from 329 to
+    /// 308; and in a row of 421 a tab of 120 at 353 brings it to 238. Read in fractions the
+    /// first two come to 48.56 and 307.46.
+    #[test]
+    fn a_tab_is_brought_into_view_by_whole_pixels() {
+        assert_eq!(reveal_room(661., 149.56), 511.);
+        assert_eq!(reveal_inset(116.34), 120.);
+        assert_eq!(
+            reveal_scroll(0., reveal_room(661., 149.56), 396., 128., 0.),
+            Some(49.)
+        );
+        assert_eq!(
+            reveal_scroll(
+                329.,
+                reveal_room(661., 149.56),
+                463.8,
+                120.36,
+                reveal_inset(116.34)
+            ),
+            Some(308.)
+        );
+        assert_eq!(
+            reveal_scroll(0., reveal_room(421., 149.56), 353., 120., 0.),
+            Some(238.)
+        );
+        // The same tab from the row's start: its right edge comes 36px in.
+        assert_eq!(
+            reveal_scroll(0., reveal_room(661., 149.56), 463.8, 120.36, 0.),
+            Some(109.)
+        );
+        // A width is counted from the pixel its left edge is at to that of its right edge.
+        assert_eq!(
+            reveal_scroll(0., 500., 600.3, 120.4, 0.),
+            Some(721. - 500. + 36.)
         );
     }
 

@@ -21,8 +21,8 @@ use muxus_app::state::tab_groups::{
 };
 use muxus_app::state::tab_strip::{
     RowItem, RowLayout, StripMode, TAB_MARGIN, TabGlyph, Trouble, color_in_group, compact_actions,
-    flat_tab_width, group_inset, grouped_tab_width, independent_tab_width, strip_mode, strip_title,
-    tab_hint, tab_room, tab_status_label, trouble,
+    flat_tab_width, group_inset, grouped_tab_width, independent_tab_width, reveal_room, strip_mode,
+    strip_title, tab_hint, tab_room, tab_status_label, trouble,
 };
 use muxus_app::state::tab_views::view_labels;
 use muxus_app::state::tabs::{Edge, TabStatus, TerminalTab, tabs_in_order};
@@ -648,7 +648,7 @@ impl AppShell {
             &ctx,
             &row_layout,
             current_group.as_deref(),
-            available,
+            reveal_room(width, actions_width),
             &scroll,
         );
         let scroll_left = -muxus_ui::zoom::unzoom(scroll.offset().x);

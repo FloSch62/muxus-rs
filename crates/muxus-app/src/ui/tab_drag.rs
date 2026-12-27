@@ -25,7 +25,9 @@ use muxus_app::state::canvas_drop::{
 };
 use muxus_app::state::tab_drag::in_tile_zone;
 use muxus_app::state::tab_groups::group_key;
-use muxus_app::state::tab_strip::{GROUP_PADDING, RowLayout, TAB_SCROLL_EDGE, reveal_scroll};
+use muxus_app::state::tab_strip::{
+    GROUP_PADDING, RowLayout, TAB_SCROLL_EDGE, reveal_inset, reveal_scroll,
+};
 use muxus_app::state::tab_transfer::{TransferPlacement, adopt_transferred_tab, incoming_tab};
 use muxus_app::state::tab_views::{view_labels, view_of_pane, view_of_tab};
 use muxus_app::state::tabs::{Edge, TerminalTab};
@@ -206,7 +208,7 @@ impl AppShell {
     /// `revealTab`: when a row's active tab, its order or its room changed, scroll the row so
     /// the active tab shows with room to spare. While that tab's group has its tabs folded away
     /// the name of the group is what is kept in view (`groupHeaderRef`). `available` is the
-    /// row without its buttons.
+    /// row without its buttons, as the page reads it (`reveal_room`).
     pub(crate) fn reveal_active_tab(
         &mut self,
         ctx: &RowContext,
@@ -224,7 +226,7 @@ impl AppShell {
                 let inset = row
                     .group_of(active)
                     .filter(|group| group.sticky)
-                    .map_or(0., |group| group.header + 4.);
+                    .map_or(0., |group| reveal_inset(group.header));
                 (slot.left, slot.width, inset)
             }
             None => {
