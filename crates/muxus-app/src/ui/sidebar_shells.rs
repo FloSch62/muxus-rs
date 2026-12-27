@@ -210,6 +210,11 @@ impl SessionSidebar {
         cx.notify();
     }
 
+    /// The installed WSL distributions as last listed; none off Windows.
+    pub fn wsl_distributions(&self) -> &[WslDistribution] {
+        &self.local_shells.distributions
+    }
+
     /// The distributions the quick launcher offers too.
     pub fn wsl_shell_profiles(&self) -> Vec<LocalShellProfileConfig> {
         self.local_shells.wsl_profiles()

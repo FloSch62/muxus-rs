@@ -156,11 +156,11 @@ pub enum KeptSource {
 }
 
 impl KeptSource {
-    /// The source as the backend takes it. It reads nothing in a WSL distribution yet.
+    /// The source as the backend takes it.
     pub fn environment_source(&self) -> Option<EnvironmentSource> {
         match self {
             KeptSource::Local => Some(EnvironmentSource::Local),
-            KeptSource::Wsl { .. } => None,
+            KeptSource::Wsl { distribution } => Some(EnvironmentSource::wsl(distribution.clone())),
             KeptSource::Ssh { conn_id } => Some(EnvironmentSource::ssh(conn_id.clone())),
         }
     }

@@ -658,6 +658,10 @@ pub enum RexHubEvent {
     OpenLink(String),
     /// Set the `rexOpenLinks` preference: the box of the question was ticked.
     SetOpenLinks(RexOpenLinks),
+    /// Ask which WSL distributions run now (`refreshWslDistributions`): something was just
+    /// started in one, or one turned out to have stopped. The answer comes back with
+    /// [`RexHub::set_wsl_running`].
+    ReadWsl,
 }
 
 // ---------------------------------------------------------------------------
@@ -771,6 +775,8 @@ pub struct RexHub {
     /// until they ask for the host, by connecting or by opening one of its sessions. Kept
     /// for this run only.
     released: HashSet<String>,
+    /// The WSL distributions that run now, by name in lower case (`wslRunning`).
+    wsl_running: HashSet<String>,
     asking: HashMap<String, Asking>,
     /// The tab connection last tried to hold on to, by host key, so one that cannot be
     /// shared is tried once.
@@ -825,6 +831,7 @@ impl RexHub {
             quiet_tries: HashMap::new(),
             quiet_running: 0,
             released: HashSet::new(),
+            wsl_running: HashSet::new(),
             asking: HashMap::new(),
             adoption_tried: HashMap::new(),
             active_requests: HashMap::new(),
@@ -895,12 +902,31 @@ impl RexHub {
         self.kept.get(key).map(|kept| kept.conn_id.as_str())
     }
 
-    /// Whether Muxus can read the host now without connecting: this computer, a connected
-    /// tab, or a connection of its own (`hostConnected`). A WSL distribution is not read
-    /// yet.
+    /// The WSL distributions that run now (`wslRunning`): the installed ones that were not
+    /// said to be stopped. One that runs is read as this computer is; one that does not is
+    /// started only by what a person asks of it.
+    pub fn set_wsl_running(
+        &mut self,
+        names: impl IntoIterator<Item = String>,
+        cx: &mut Context<Self>,
+    ) {
+        let running: HashSet<String> = names.into_iter().map(|name| name.to_lowercase()).collect();
+        if self.wsl_running != running {
+            self.wsl_running = running;
+            cx.notify();
+        }
+    }
+
+    fn wsl_runs(&self, distribution: &str) -> bool {
+        self.wsl_running.contains(&distribution.to_lowercase())
+    }
+
+    /// Whether Muxus can read the host now without connecting: this computer, a WSL
+    /// distribution that runs, a connected tab, or a connection of its own
+    /// (`hostConnected`).
     pub fn host_connected(&self, host: &EnvironmentHost) -> bool {
-        if said(&host.wsl).is_some() {
-            return false;
+        if let Some(distribution) = said(&host.wsl) {
+            return self.wsl_runs(distribution);
         }
         host.profile.is_none()
             || self.panel.contains_key(&host.key)
@@ -932,8 +958,11 @@ impl RexHub {
     /// Where to run a host's tools over what is connected already (`environmentSource`
     /// without dialing).
     fn source_of(&self, host: &EnvironmentHost) -> Option<EnvironmentSource> {
-        if said(&host.wsl).is_some() {
-            return None;
+        // A stopped distribution is started only for something a person asked for.
+        if let Some(distribution) = said(&host.wsl) {
+            return self
+                .wsl_runs(distribution)
+                .then(|| EnvironmentSource::wsl(distribution));
         }
         if host.profile.is_none() {
             return Some(EnvironmentSource::Local);
@@ -1285,6 +1314,15 @@ impl RexHub {
         let reading = match result {
             Ok(reading) => reading,
             Err(error) => {
+                if error.status == 409 && matches!(source, EnvironmentSource::Wsl { .. }) {
+                    // The distribution stopped since it was last listed, and what it kept
+                    // with it.
+                    let now = self.now();
+                    self.change_hosts(cx, |hosts| hosts.stopped(key, now));
+                    self.set_link(key, RexLink::new(RexLinkState::Offline), cx);
+                    cx.emit(RexHubEvent::ReadWsl);
+                    return;
+                }
                 match read_failure(&error) {
                     ReadFailure::Gone => self.drop_connection(key, source),
                     ReadFailure::Unread => {
@@ -2253,8 +2291,9 @@ impl RexHub {
         host: &EnvironmentHost,
         cx: &mut Context<Self>,
     ) -> Outcome<Option<EnvironmentSource>> {
-        if said(&host.wsl).is_some() {
-            return Outcome::ready(None);
+        // A distribution that is stopped is started by what is asked of it.
+        if let Some(distribution) = said(&host.wsl) {
+            return Outcome::ready(Some(EnvironmentSource::wsl(distribution)));
         }
         if let Some(ready) = self.source_of(host) {
             return Outcome::ready(Some(ready));
@@ -2303,12 +2342,18 @@ impl RexHub {
         let performed = self.perform(Some(host.clone()), action, source, cx);
         let acted = Outcome::pending();
         let settled = acted.clone();
+        let stopped = said(&host.wsl).is_some_and(|distribution| !self.wsl_runs(distribution));
         cx.spawn(async move |this, cx| {
             let Some(result) = performed.wait().await else {
                 return;
             };
             if let (Some(result), Some(then)) = (&result, then) {
                 let _ = this.update(cx, |hub, cx| then(hub, result, cx));
+            }
+            // What was asked may have started the distribution: it is read as running from
+            // here on.
+            if stopped {
+                let _ = this.update(cx, |_, cx| cx.emit(RexHubEvent::ReadWsl));
             }
             settled.settle(result);
         })

@@ -6,11 +6,13 @@
 use gpui::TestAppContext;
 use muxus_core::protocol::TerminalClientMessage;
 use muxus_core::rex::{RexSplitSide, SessionServer};
+use muxus_session::ApiError;
 use muxus_store::prefs::state::RexOpenLinks;
 
 use super::fixtures::{build, single};
-use super::lab::{Lab, Said, host, made, reading, refused, session};
+use super::lab::{Lab, Said, host, made, offline, reading, refused, session};
 use super::session_tabs::{kept, rex};
+use crate::features::environments::model::EnvironmentHost;
 use crate::features::rex::hosts::RexHosts;
 use crate::features::rex::hub::ToastKind;
 use crate::features::rex::open::{RexOpenContext, RexOpenResult};
@@ -271,4 +273,58 @@ fn keeps_what_it_reads_for_the_next_run_and_starts_from_what_was_kept(cx: &mut T
         lab.record(cx, &box_).and_then(|record| record.hidden),
         Some(true)
     );
+}
+
+// a WSL distribution
+
+#[gpui::test]
+fn reads_a_wsl_distribution_only_while_it_runs_and_starts_it_for_what_a_person_asks(
+    cx: &mut TestAppContext,
+) {
+    let lab = Lab::new(cx);
+    let ubuntu = EnvironmentHost::wsl("Ubuntu");
+    let sessions = |lab: &Lab, cx: &mut TestAppContext| {
+        lab.record(cx, &ubuntu).expect("a record").sessions.len()
+    };
+    lab.listed(cx, &ubuntu, vec![session("work")]);
+
+    // Not known to run: nothing is read in it, and what it kept went with it.
+    lab.refresh(cx, &ubuntu);
+    cx.run_until_parked();
+    assert_eq!(lab.reads(), 0);
+    assert_eq!(sessions(&lab, cx), 0);
+
+    // It runs, however its name was typed: it is read in the distribution.
+    lab.hub(cx, |hub, cx| {
+        hub.set_wsl_running(["ubuntu".to_string()], cx)
+    });
+    lab.api.read("wsl:Ubuntu", reading(vec![session("work")]));
+    lab.refresh(cx, &ubuntu);
+    cx.run_until_parked();
+    assert_eq!(*lab.api.reads.borrow(), [("wsl:Ubuntu".to_string(), false)]);
+    assert_eq!(sessions(&lab, cx), 1);
+
+    // It stopped since it was listed: its sessions are gone, and the window is asked which
+    // distributions run now.
+    lab.api.read(
+        "wsl:Ubuntu",
+        Err(ApiError::new(409, "The distribution is not running.")),
+    );
+    lab.window.said.borrow_mut().clear();
+    lab.refresh(cx, &ubuntu);
+    cx.run_until_parked();
+    assert_eq!(sessions(&lab, cx), 0);
+    assert_eq!(lab.link(cx, &ubuntu), Some(offline()));
+    assert_eq!(*lab.window.said.borrow(), [Said::ReadWsl]);
+
+    // What a person asks of a stopped one goes to it all the same, which starts it.
+    lab.hub(cx, |hub, cx| hub.set_wsl_running(Vec::new(), cx));
+    lab.window.said.borrow_mut().clear();
+    lab.hub(cx, |hub, cx| hub.start_rex_server(&ubuntu, cx));
+    cx.run_until_parked();
+    assert_eq!(
+        lab.actions().last().map(|(source, _)| source.clone()),
+        Some("wsl:Ubuntu".to_string())
+    );
+    assert!(lab.window.said.borrow().contains(&Said::ReadWsl));
 }

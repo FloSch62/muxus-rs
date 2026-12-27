@@ -263,6 +263,7 @@ pub enum Said {
     AskLink(String, RexOpenQuestion),
     OpenLink(String),
     SetOpenLinks,
+    ReadWsl,
 }
 
 #[derive(Default)]
@@ -351,6 +352,7 @@ impl Lab {
                     shown.said.borrow_mut().push(Said::OpenLink(link.clone()));
                 }
                 RexHubEvent::SetOpenLinks(_) => shown.said.borrow_mut().push(Said::SetOpenLinks),
+                RexHubEvent::ReadWsl => shown.said.borrow_mut().push(Said::ReadWsl),
             })
             .detach();
         });

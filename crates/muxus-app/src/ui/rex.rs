@@ -92,6 +92,8 @@ struct Told {
     keepalive: f64,
     visible: bool,
     active: bool,
+    /// The WSL distributions that run (`wslRunning`).
+    wsl: Vec<String>,
 }
 
 /// One window's hub.
@@ -447,6 +449,15 @@ impl AppShell {
             keepalive: self.prefs.ssh_keepalive_interval_seconds,
             visible: self.window_visible,
             active: self.window_active,
+            // An installed distribution runs unless WSL said that it does not.
+            wsl: self
+                .sidebar
+                .read(cx)
+                .wsl_distributions()
+                .iter()
+                .filter(|distribution| distribution.running != Some(false))
+                .map(|distribution| distribution.name.clone())
+                .collect(),
         };
         let before = slot(cx, id)
             .map(|slot| slot.told.clone())
@@ -459,6 +470,9 @@ impl AppShell {
                     hub.set_prefs(prefs, cx);
                 }
                 hub.set_keepalive(told.keepalive);
+                if before.wsl != told.wsl {
+                    hub.set_wsl_running(told.wsl.iter().cloned(), cx);
+                }
                 if before.visible != told.visible {
                     hub.set_visible(told.visible, cx);
                 }
@@ -555,6 +569,16 @@ impl AppShell {
             .or_else(|| {
                 let hub = self.rex_hub_now(cx)?;
                 hub.read(cx).hosts().hosts.get(key).map(rex_record_host)
+            })
+            // A distribution that keeps nothing yet has no record, and can take a first
+            // session (`wslEnvironmentHost`).
+            .or_else(|| {
+                self.sidebar
+                    .read(cx)
+                    .wsl_distributions()
+                    .iter()
+                    .map(|distribution| EnvironmentHost::wsl(&distribution.name))
+                    .find(|host| host.key == key)
             })
     }
 
@@ -660,6 +684,7 @@ impl AppShell {
                 cx,
             ),
             RexHubEvent::OpenLink(url) => cx.open_url(url),
+            RexHubEvent::ReadWsl => self.load_wsl_distributions(cx),
             RexHubEvent::SetOpenLinks(open) => {
                 self.prefs.rex_open_links = *open;
                 self.prefs_changed(cx);
