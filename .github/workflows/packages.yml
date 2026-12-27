@@ -18,11 +18,13 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
+      # g++: the terminal engine (rio-vt) builds a C++ library, simdutf, in a build script;
+      # the package then depends on libstdc++6, which dpkg-shlibdeps names.
       - name: Install build dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            pkg-config dpkg-dev desktop-file-utils \
+            pkg-config g++ dpkg-dev desktop-file-utils \
             libfontconfig-dev libfreetype-dev libwayland-dev \
             libxkbcommon-dev libxkbcommon-x11-dev libx11-xcb-dev libxcb1-dev \
             libwebkit2gtk-4.1-dev
