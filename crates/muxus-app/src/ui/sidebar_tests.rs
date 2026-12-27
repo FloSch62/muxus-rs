@@ -553,6 +553,7 @@ mod menus {
             new_terminals: NewTerminalKind::default(),
             stay_connected: false,
             windows: false,
+            browsers: None,
         }
     }
 
