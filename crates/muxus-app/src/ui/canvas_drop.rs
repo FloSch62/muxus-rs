@@ -770,7 +770,8 @@ impl AppShell {
     /// - `drop-hint`: over the middle of the tab in front.
     /// - `drop-exit`: shown at the right of the tab in front, and the heading of its pane
     ///   held outside the layout, over the Hosts panel.
-    /// - `drop-open-in`: no tab but a host out of the Hosts panel, over the row of tabs.
+    /// - `drop-open-in`: the two side by side, and no tab but a host out of the Hosts panel
+    ///   over the row of tabs.
     pub(crate) fn hold_in_the_air(&mut self, scene: &str, cx: &mut Context<Self>) {
         let (Some(dragged), Some(front)) = (
             self.tabs.tabs.first().map(|tab| tab.id.clone()),
@@ -778,15 +779,30 @@ impl AppShell {
         ) else {
             return;
         };
-        // The press that picked it up took the keyboard (`tab_took_keyboard`).
-        cx.defer(|cx| {
-            for window in cx.windows() {
-                let _ = window.update(cx, |_, window, cx| window.blur(cx));
-            }
-        });
+        // The two share the room first, as they do in the sandbox by then.
+        if matches!(scene, "drop-exit" | "drop-open-in") {
+            self.tabs
+                .show_beside(&dragged, PaneDirection::Right, Some(&front), None);
+            self.tabs_changed(cx);
+        }
+        // The press that picked it up took the keyboard (`tab_took_keyboard`), which the tab
+        // in front has got by then for the change just made.
+        cx.spawn(async move |_, cx| {
+            let pause = cx.background_executor().timer(Duration::from_millis(300));
+            pause.await;
+            let _ = cx.update(|cx| {
+                for window in cx.windows() {
+                    let _ = window.update(cx, |_, window, cx| window.blur(cx));
+                }
+            });
+        })
+        .detach();
         cx.notify();
         if scene == "drop-open-in" {
-            self.tab_motion.open_in = self.tabs.tab(&front).map(|tab| tab.pane_id.clone());
+            let active = self.tabs.active_id.as_deref();
+            self.tab_motion.open_in = active
+                .and_then(|id| self.tabs.tab(id))
+                .map(|tab| tab.pane_id.clone());
             return;
         }
         self.tab_motion.dragging = Some(dragged.clone());
@@ -803,11 +819,8 @@ impl AppShell {
                 });
             }
             "drop-exit" => {
-                self.tabs
-                    .show_beside(&dragged, PaneDirection::Right, Some(&front), None);
                 self.tab_motion.heading = true;
                 self.tab_motion.canvas.exit = Some(point(px(151.), px(520.)));
-                self.tabs_changed(cx);
             }
             _ => {
                 let canvas = self.geometry.canvas.get();
@@ -824,7 +837,6 @@ impl AppShell {
                 self.set_canvas_aim(aim.map(|aim| (drag, aim)), cx);
             }
         }
-        cx.notify();
     }
 }
 
