@@ -59,21 +59,22 @@ pub fn offset_at(text: &Rope, position: SrPosition) -> usize {
     text.point_to_offset(Point::new(row, column))
 }
 
-/// The problems srpls found, as the editor keeps them. A hint is not a problem.
+/// The problems srpls found, as the editor keeps them: an error, a warning, a hint, and
+/// anything else an info.
 pub fn markers(diagnostics: &[SrDiagnostic], text: &Rope) -> Vec<Marker> {
     diagnostics
         .iter()
-        .filter(|diagnostic| diagnostic.severity != Some(4))
         .map(|diagnostic| {
             let start = offset_at(text, diagnostic.range.start);
             let end = offset_at(text, diagnostic.range.end).max(start);
             Marker {
                 range: start..end,
                 message: diagnostic.message.clone().into(),
-                severity: if diagnostic.severity == Some(1) {
-                    Severity::Error
-                } else {
-                    Severity::Warning
+                severity: match diagnostic.severity {
+                    Some(1) => Severity::Error,
+                    Some(2) => Severity::Warning,
+                    Some(4) => Severity::Hint,
+                    _ => Severity::Info,
                 },
                 source: Some("srpls"),
                 code: None,
@@ -620,12 +621,15 @@ mod tests {
             &text,
         );
         let adm = CONFIG.find("adm").unwrap();
-        assert_eq!(found.len(), 3);
+        assert_eq!(found.len(), 4);
         assert_eq!(found[0].range, adm..adm + 3);
         assert_eq!(found[0].severity, Severity::Error);
         assert_eq!(found[0].source, Some("srpls"));
         assert_eq!(found[1].severity, Severity::Warning);
-        assert_eq!(found[2].severity, Severity::Warning);
+        // What is neither an error, a warning nor a hint is an info, as in the client.
+        assert_eq!(found[2].severity, Severity::Info);
+        assert_eq!(found[3].severity, Severity::Hint);
+        assert_eq!(found[3].message.as_ref(), "a hint");
     }
 
     #[test]

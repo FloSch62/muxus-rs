@@ -7,11 +7,12 @@ use std::time::Duration;
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use gpui::{Focusable, TestAppContext, WindowHandle};
+use gpui::{Focusable, Modifiers, TestAppContext, VisualTestContext, WindowHandle};
 use muxus_app::features::sftp::dialogs::UnsavedFileChoice;
 use muxus_app::features::sftp::editor::foreign::{
     ForeignTab, ForeignTabKind, ForeignTabLabel, ForeignTabRequest, register_foreign_tab_kind,
 };
+use muxus_app::features::sftp::editor::markers::Severity;
 use muxus_app::features::sftp::editor::registry::{remote_editor_tabs, unsaved_files};
 use muxus_app::features::sftp::editor::tabs::EditorPosition;
 use muxus_app::features::sftp::editor::workspace::{
@@ -640,4 +641,163 @@ fn an_sr_config_is_checked_by_its_language_server(cx: &mut TestAppContext) {
         message,
         SrLanguageClientMessage::Open { doc, .. } if doc != DOC
     )));
+}
+
+/// A window on one SR OS config that its language server has open: the stand-in for the
+/// server's line, and what was sent to it so far is taken.
+fn open_sr_config(fx: &Fixture, line: &FakeLine, cx: &mut TestAppContext) -> WindowHandle<Scene> {
+    cx.update(|cx| {
+        let store = line.store(cx);
+        SrLanguageStore::set_global(store, cx);
+    });
+    let (window, _) = open_files(fx, &["/pe1.sros.cfg"], |_| {}, cx);
+    wait_until(
+        cx,
+        Duration::from_secs(20),
+        "the config to be sent to its language server",
+        |_| !line.sent.borrow().is_empty(),
+    );
+    tell(
+        line,
+        serde_json::json!({
+            "op": "server", "language": "sros",
+            "state": {"status": "running", "serverVersion": "0.1.8"}
+        }),
+    );
+    tell(
+        line,
+        serde_json::json!({
+            "op": "document", "doc": SR_DOC,
+            "state": {"format": "brace", "version": "25.10", "loadedVersion": "25.10",
+                      "modelsLoaded": true}
+        }),
+    );
+    cx.run_until_parked();
+    window
+}
+
+const SR_DOC: &str = "tab-1:/pe1.sros.cfg";
+
+fn tell(line: &FakeLine, value: serde_json::Value) {
+    line.tell(serde_json::from_value::<SrLanguageServerMessage>(value).unwrap());
+}
+
+/// Rest the pointer on the character at `offset` of the file in front.
+fn point_at(window: WindowHandle<Scene>, offset: usize, cx: &mut TestAppContext) {
+    let bounds = window
+        .update(cx, |scene, _, cx| {
+            scene.editor.read(cx).text_bounds(offset..offset + 1, cx)
+        })
+        .unwrap()
+        .expect("the character is on screen");
+    let mut visual = VisualTestContext::from_window(window.into(), cx);
+    visual.simulate_mouse_move(bounds.center(), None, Modifiers::none());
+    visual.run_until_parked();
+}
+
+fn hover_lines(window: WindowHandle<Scene>, cx: &mut TestAppContext) -> Option<Vec<String>> {
+    window
+        .update(cx, |scene, _, cx| scene.editor.read(cx).hover_lines())
+        .unwrap()
+}
+
+/// Let the clock of the test go on by `millis`.
+fn pass(cx: &mut TestAppContext, millis: u64) {
+    cx.executor().advance_clock(Duration::from_millis(millis));
+    cx.run_until_parked();
+}
+
+/// srpls grades what it finds four ways, and the editor keeps all four as Monaco does: an
+/// error, a warning and an info are squiggled and stepped to with F8, a hint is three dots
+/// under its first two columns that F8 passes over, and the hover tells each of them.
+#[gpui::test]
+fn problems_of_srpls_keep_their_severity_down_to_the_hint(cx: &mut TestAppContext) {
+    const CONFIG: &str = "configure {\n    port 1/1/c1 {\n        admin-state enabel\n        mtu 9212\n        description \"to pe2\"\n        peer-as 65001\n    }\n}\n";
+    let fx = Fixture::start(|root| {
+        std::fs::write(root.join("pe1.sros.cfg"), CONFIG).unwrap();
+    });
+    let line = FakeLine::default();
+    let window = open_sr_config(&fx, &line, cx);
+    let found = |text: &str, severity: u8, message: &str| {
+        let (row, content) = CONFIG
+            .lines()
+            .enumerate()
+            .find(|(_, content)| content.contains(text))
+            .unwrap();
+        let start = content.find(text).unwrap();
+        serde_json::json!({
+            "range": {"start": {"line": row, "character": start},
+                      "end": {"line": row, "character": start + text.len()}},
+            "severity": severity, "message": message
+        })
+    };
+    // Told out of order: the editor sorts them by how bad they are.
+    tell(
+        &line,
+        serde_json::json!({"op": "diagnostics", "doc": SR_DOC, "diagnostics": [
+            found("peer-as", 4, "a hint"),
+            found("\"to pe2\"", 3, "an info"),
+            found("9212", 2, "a warning"),
+            found("enabel", 1, "an error"),
+        ]}),
+    );
+    let problems = |cx: &mut TestAppContext| {
+        window
+            .update(cx, |scene, _, cx| scene.editor.read(cx).problems())
+            .unwrap()
+    };
+    wait_until(cx, Duration::from_secs(5), "the problems to show", |cx| {
+        // The status bar counts errors and warnings only.
+        problems(cx).is_some_and(|(counts, _)| counts == (1, 1))
+    });
+    let at = |text: &str| CONFIG.find(text).unwrap();
+    let marks = window
+        .update(cx, |scene, _, cx| scene.editor.read(cx).problem_marks())
+        .unwrap();
+    assert_eq!(
+        marks,
+        [
+            (Severity::Error, at("enabel")..at("enabel") + 6),
+            (Severity::Warning, at("9212")..at("9212") + 4),
+            (Severity::Info, at("\"to pe2\"")..at("\"to pe2\"") + 8),
+            // A hint marks two columns, whatever it is about.
+            (Severity::Hint, at("peer-as")..at("peer-as") + 2),
+        ]
+    );
+
+    // F8 goes from the worst on and comes round without the hint.
+    for expected in [
+        (1, at("enabel")),
+        (2, at("9212")),
+        (3, at("\"to pe2\"")),
+        (1, at("enabel")),
+    ] {
+        cx.simulate_keystrokes(window.into(), "f8");
+        cx.run_until_parked();
+        assert_eq!(problems(cx).unwrap().1, Some(expected));
+    }
+    cx.simulate_keystrokes(window.into(), "escape");
+    cx.run_until_parked();
+    assert_eq!(problems(cx).unwrap().1, None);
+
+    // The hover waits for the pointer to rest (250 ms), on a hint as on a problem.
+    point_at(window, at("peer-as") + 1, cx);
+    pass(cx, 200);
+    assert_eq!(hover_lines(window, cx), None);
+    pass(cx, 60);
+    assert_eq!(hover_lines(window, cx), Some(vec!["a hint".to_string()]));
+    // Past the hint's two columns there is nothing to tell: the hover stays for the time
+    // the pointer would need to reach it (300 ms) and goes.
+    point_at(window, at("peer-as") + 4, cx);
+    pass(cx, 250);
+    assert_eq!(hover_lines(window, cx), Some(vec!["a hint".to_string()]));
+    pass(cx, 60);
+    assert_eq!(hover_lines(window, cx), None);
+    // A key takes a hover away at once.
+    point_at(window, at("9212") + 2, cx);
+    pass(cx, 260);
+    assert_eq!(hover_lines(window, cx), Some(vec!["a warning".to_string()]));
+    cx.simulate_keystrokes(window.into(), "right");
+    cx.run_until_parked();
+    assert_eq!(hover_lines(window, cx), None);
 }

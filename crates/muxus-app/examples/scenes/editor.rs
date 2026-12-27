@@ -26,7 +26,9 @@ use muxus_app::features::sftp::editor::workspace::{
 use muxus_app::features::sftp::{self, services};
 use muxus_app::features::sr_language::connection::SrLanguageStore;
 use muxus_app::features::sr_language::connection::testing::FakeLine;
-use muxus_core::sr_language::{SrLanguageCall, SrLanguageClientMessage, SrLanguageServerMessage};
+use muxus_core::sr_language::{
+    SrLanguageCall, SrLanguageClientMessage, SrLanguageServerMessage, SrPosition,
+};
 use muxus_ui::gpui_kit::{
     App, AppContext, Bounds, Context, Entity, IntoElement, ParentElement, Render, Styled,
     TitlebarOptions, Window, WindowBounds, WindowDecorations, WindowOptions, div, point, px, size,
@@ -106,6 +108,22 @@ fn sr_line(text: &str) -> i64 {
 }
 
 /// A node of the SR Tree: what `fields` say of it, and what it holds.
+/// A problem srpls reports for the first `text` of the config.
+fn sr_problem(text: &str, severity: u8, message: &str) -> Value {
+    let (line, content) = SR_CONFIG
+        .lines()
+        .enumerate()
+        .find(|(_, content)| content.contains(text))
+        .expect("the demo config has the text");
+    let start = content.find(text).unwrap_or(0);
+    json!({
+        "range": {"start": {"line": line, "character": start},
+                  "end": {"line": line, "character": start + text.len()}},
+        "severity": severity,
+        "message": message,
+    })
+}
+
 fn sr_node(label: &str, line: i64, fields: Value, children: Vec<Value>) -> Value {
     let mut node = json!({"label": label, "line": line});
     if let Some(fields) = fields.as_object() {
@@ -179,23 +197,45 @@ fn sr_inventory() -> Value {
     ])
 }
 
+/// What the stand-in tells of the word at `position`, as srpls words it.
+fn sr_hover(position: SrPosition) -> Value {
+    let Some(line) = SR_CONFIG.lines().nth(position.line as usize) else {
+        return Value::Null;
+    };
+    let at = (position.character as usize).min(line.len());
+    let word = |c: char| c.is_alphanumeric() || c == '-';
+    let start = line[..at].rfind(|c| !word(c)).map_or(0, |i| i + 1);
+    let end = line[at..].find(|c| !word(c)).map_or(line.len(), |i| at + i);
+    if start == end {
+        return Value::Null;
+    }
+    let name = &line[start..end];
+    json!({
+        "contents": {"kind": "markdown", "value": format!(
+            "**{name}** — *leaf ({name})*\n\nWhat the model of release `25.10` says of `{name}`.")},
+        "range": {"start": {"line": position.line, "character": start},
+                  "end": {"line": position.line, "character": end}},
+    })
+}
+
 /// What a stand-in for srpls answers the editor: the file is checked against 25.10, one
 /// value is wrong, and the tree lists what the config sets.
 fn sr_answer(message: SrLanguageClientMessage) -> Vec<Value> {
     match message {
         SrLanguageClientMessage::Open { doc, .. } => {
-            let line = sr_line("admin-state enabel");
             vec![
                 json!({"op": "server", "language": "sros",
                        "state": {"status": "running", "serverVersion": "0.1.8"}}),
                 json!({"op": "document", "doc": doc, "state": {
                     "format": "brace", "version": "25.10", "loadedVersion": "25.10",
                     "modelsLoaded": true}}),
-                json!({"op": "diagnostics", "doc": doc, "diagnostics": [{
-                    "range": {"start": {"line": line, "character": 24},
-                              "end": {"line": line, "character": 30}},
-                    "severity": 1,
-                    "message": "\"enabel\" is not one of: enable, disable"}]}),
+                // One of each severity: an error, a warning, an info and a hint.
+                json!({"op": "diagnostics", "doc": doc, "diagnostics": [
+                    sr_problem("enabel", 1, "\"enabel\" is not one of: enable, disable"),
+                    sr_problem("9212", 2, "mtu 9212 is above what the breakout allows"),
+                    sr_problem("\"to pe2\"", 3, "the description is not unique"),
+                    sr_problem("peer-as", 4, "peer-as is the router's own autonomous system"),
+                ]}),
             ]
         }
         SrLanguageClientMessage::Call { id, call } => {
@@ -214,6 +254,7 @@ fn sr_answer(message: SrLanguageClientMessage) -> Vec<Value> {
                     {"line": sr_line("bgp {"), "path": "/configure router \"Base\" bgp"},
                     {"line": sr_line("vprn \"red\""), "path": "/configure service vprn \"red\""}
                 ]),
+                SrLanguageCall::Hover { position, .. } => sr_hover(position),
                 SrLanguageCall::Versions { .. } => json!({
                     "available": ["25.10.R1", "25.7.R2", "25.3.R3", "24.10.R6"],
                     "installed": ["25.10.R1"]

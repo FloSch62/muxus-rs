@@ -9,7 +9,8 @@ use std::rc::Rc;
 
 use muxus_ui::gpui_kit::base::input::EditorState;
 use muxus_ui::gpui_kit::{
-    App, Bounds, Entity, Hsla, IntoElement, Pixels, Styled, Window, canvas, fill, point, size,
+    App, Bounds, ContentMask, Entity, Hsla, IntoElement, Pixels, Styled, Window, canvas, fill,
+    point, size,
 };
 use muxus_ui::syntax::MonacoColors;
 use muxus_ui::theme::AppTheme;
@@ -437,6 +438,71 @@ pub fn gutter_layer(
                     [true, !data.selection_empty, true, true],
                 );
             }
+        },
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full()
+}
+
+/// Notes where the editor's box is in the window, for what is placed over the text by its
+/// place in the window (the hover, the suggest widget, sticky scroll).
+pub fn box_probe(place: Rc<Cell<Bounds<Pixels>>>) -> impl IntoElement {
+    canvas(move |bounds, _, _| place.set(bounds), |_, (), _, _| {})
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+}
+
+/// The layer over the text: a hint's three dots at the bottom left of its first columns
+/// (Monaco's `squiggly-hint`: a 12 by 3 picture of three dots 2px wide and 2px apart). The
+/// dots are clipped to the text, between the gutter and the room kept on the right.
+pub fn hint_layer(
+    editor: Entity<EditorState>,
+    hints: Vec<usize>,
+    frame: EditorFrame,
+    line_count: usize,
+    right_room: f32,
+    app: &'static AppTheme,
+) -> impl IntoElement {
+    canvas(
+        |_, _, _| {},
+        move |bounds, (), window, cx| {
+            if hints.is_empty() {
+                return;
+            }
+            let color = super::palette::WidgetColors::for_theme(app).hint;
+            let left = content_left(&frame, line_count, window);
+            let text = Bounds::from_corners(
+                point(bounds.origin.x + Pixels::from(left), bounds.origin.y),
+                point(
+                    bounds.origin.x + bounds.size.width - Pixels::from(right_room),
+                    bounds.origin.y + bounds.size.height,
+                ),
+            );
+            // Only the hints on lines the editor laid out have a place.
+            let state = editor.read(cx);
+            let places: Vec<_> = hints
+                .iter()
+                .filter_map(|offset| state.range_to_bounds(&(*offset..*offset)))
+                .map(|at| point(at.origin.x, at.origin.y + at.size.height - Pixels::from(3.)))
+                .collect();
+            window.with_content_mask(Some(ContentMask { bounds: text }), |window| {
+                for place in places {
+                    for dot in 0..3 {
+                        let origin = point(place.x + Pixels::from(4. * dot as f32), place.y);
+                        window.paint_quad(
+                            fill(
+                                Bounds::new(origin, size(Pixels::from(2.), Pixels::from(2.))),
+                                color,
+                            )
+                            .corner_radii(Pixels::from(1.)),
+                        );
+                    }
+                }
+            });
         },
     )
     .absolute()

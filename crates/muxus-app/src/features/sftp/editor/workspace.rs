@@ -10,6 +10,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -21,10 +22,10 @@ use muxus_ui::gpui_kit::base::input::{
     Position, RopeExt as _, TabSize,
 };
 use muxus_ui::gpui_kit::{
-    AnyElement, App, AppContext, AsyncWindowContext, ClickEvent, Context, Edges, ElementId, Entity,
-    EventEmitter, FocusHandle, Focusable, InteractiveElement, IntoElement, KeyDownEvent,
-    MouseButton, ParentElement, Pixels, Point, Render, SharedString, StatefulInteractiveElement,
-    Styled, Subscription, Task, WeakEntity, Window, div, px, relative,
+    AnyElement, App, AppContext, AsyncWindowContext, Bounds, ClickEvent, Context, Edges, ElementId,
+    Entity, EventEmitter, FocusHandle, Focusable, InteractiveElement, IntoElement, KeyDownEvent,
+    MouseButton, MouseMoveEvent, ParentElement, Pixels, Point, Render, SharedString,
+    StatefulInteractiveElement, Styled, Subscription, Task, WeakEntity, Window, div, px, relative,
 };
 use muxus_ui::icon::icon;
 use muxus_ui::label::{label, paragraph};
@@ -49,9 +50,11 @@ use super::language::{
     GENERAL_TEXT_LANGUAGE_ID, header_language_label, highlighter_language, is_sr_language,
     language_for_path, language_label, language_options,
 };
+use super::markers::Severity;
 use super::minimap::{MinimapFrame, SharedMinimap, minimap_layer};
 use super::overlays::{
-    EditorFrame, RULER_WIDTH, char_width, content_left, gutter_layer, under_text_layer,
+    EditorFrame, RULER_WIDTH, box_probe, char_width, content_left, gutter_layer, hint_layer,
+    under_text_layer,
 };
 use super::problem_widget::{WidgetActions, WidgetPlace, render_problem_widget};
 use super::registry::{
@@ -174,6 +177,8 @@ struct Document {
     /// The minimap's hover, drag and drawn lines, and its width as the last frame laid it out.
     minimap: SharedMinimap,
     minimap_room: Rc<Cell<f32>>,
+    /// Where the editor's box was in the window when it was last drawn.
+    text_box: Rc<Cell<Bounds<Pixels>>>,
     /// A later look at a large text after typing pauses.
     analysis: Option<Task<()>>,
     /// The file as its language server knows it, while it is a Nokia SR config.
@@ -210,6 +215,7 @@ struct GotoLine {
     _events: Subscription,
 }
 
+mod hovering;
 mod sr;
 
 /// The paddings the editor is given (Monaco's 12px above and below, the gutter's start).
@@ -360,6 +366,8 @@ pub struct RemoteEditorWorkspace {
     /// The file the editor last took the keyboard for while in front.
     focused_for: Option<String>,
     goto: Option<GotoLine>,
+    /// What the pointer rests on, and the hover telling of it.
+    hovering: hovering::Hovering,
     _closer: Task<()>,
 }
 
@@ -568,6 +576,7 @@ impl RemoteEditorWorkspace {
             loads: HashMap::new(),
             focused_for: None,
             goto: None,
+            hovering: hovering::Hovering::default(),
             _closer: closer,
         };
         workspace.sync(window, cx);
@@ -684,6 +693,39 @@ impl RemoteEditorWorkspace {
             .widget()
             .map(|widget| (widget.number, widget.marker.range.start));
         Some((document.features.problem_counts(), widget))
+    }
+
+    /// What marks the text of the file in front: each problem and hint with the bytes its
+    /// squiggle or dots are under, in the order F8 goes (hints, which it skips, last).
+    pub fn problem_marks(&self) -> Vec<(Severity, Range<usize>)> {
+        self.front_document()
+            .map(|document| document.features.marks())
+            .unwrap_or_default()
+    }
+
+    /// What the hover over the text says, line for line: its problems, then what the
+    /// language server told.
+    pub fn hover_lines(&self) -> Option<Vec<String>> {
+        let content = self.hovering.shown()?;
+        let mut lines: Vec<String> = content
+            .markers
+            .iter()
+            .map(|marker| marker.message.to_string())
+            .collect();
+        lines.extend(content.markdown.as_ref().map(ToString::to_string));
+        Some(lines)
+    }
+
+    /// Where bytes of the file in front are drawn in the window, when they are on screen.
+    pub fn text_bounds(&self, range: Range<usize>, cx: &App) -> Option<Bounds<Pixels>> {
+        self.front_document()?
+            .editor
+            .read(cx)
+            .range_to_bounds(&range)
+    }
+
+    fn front_document(&self) -> Option<&Document> {
+        self.documents.get(self.options.active_path.as_ref()?)
     }
 
     /// The cursor's byte offset in the file in front.
@@ -1012,6 +1054,7 @@ impl RemoteEditorWorkspace {
                 document.dirty = text.as_ref() != document.saved_content;
                 document.conflict = false;
                 this.unsaved_changed(cx);
+                this.hover_dismiss(cx);
                 this.text_changed(&watched, cx);
                 this.sr_text_changed(&watched, window, cx);
                 cx.notify();
@@ -1023,6 +1066,7 @@ impl RemoteEditorWorkspace {
             if let Some(document) = this.documents.get_mut(&observed) {
                 document.features.cursor_moved(&editor, app, cx);
             }
+            this.hover_editor_changed(&observed, cx);
             cx.notify();
         })
         .detach();
@@ -1066,11 +1110,13 @@ impl RemoteEditorWorkspace {
             fold_icon_renderer: Some(crate::util::code_editor::mouseover_fold_icons_in(
                 colors.line_number,
             )),
-            // Monaco's squiggles.
+            // Monaco's squiggles. A hint has none: its three dots are drawn over the text
+            // (`overlays::hint_layer`).
             diagnostics: DiagnosticColors {
                 error: colors.error,
                 warning: colors.warning,
-                ..base.diagnostics
+                info: super::palette::WidgetColors::for_theme(app).info,
+                hint: alpha(colors.error, 0.),
             },
             ..base
         };
@@ -1121,6 +1167,7 @@ impl RemoteEditorWorkspace {
                     features,
                     minimap: SharedMinimap::default(),
                     minimap_room: Rc::new(Cell::new(0.)),
+                    text_box: Rc::default(),
                     analysis: None,
                     sr: None,
                     _events: events,
@@ -1462,6 +1509,8 @@ impl RemoteEditorWorkspace {
         let modifiers = keystroke.modifiers;
         let primary = modifiers.platform || modifiers.control;
         let key = keystroke.key.as_str();
+        // A key takes the hover away.
+        self.hover_dismiss(cx);
         if self
             .options
             .active_path
@@ -1788,6 +1837,17 @@ impl RemoteEditorWorkspace {
     /// next or previous problem opens in Monaco's marker widget, with the cursor on it and
     /// the view centered on it when it was out of sight.
     fn step_marker(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.step_marker_from(forward, None, window, cx);
+    }
+
+    /// The step of F8 from `from`, or from the cursor.
+    fn step_marker_from(
+        &mut self,
+        forward: bool,
+        from: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(path) = self.options.active_path.clone() else {
             return;
         };
@@ -1800,7 +1860,7 @@ impl RemoteEditorWorkspace {
         let editor = document.editor.clone();
         let (offset, text) = {
             let state = editor.read(cx);
-            (state.cursor(), state.text().to_string())
+            (from.unwrap_or(state.cursor()), state.text().to_string())
         };
         if document
             .features
@@ -3011,6 +3071,15 @@ impl Render for RemoteEditorWorkspace {
                     app,
                 );
                 let problem_widget = self.render_problem_widget(frame, app, window, cx);
+                let hover = self.render_hover(app, cx);
+                let hints = hint_layer(
+                    document.editor.clone(),
+                    document.features.hint_starts(),
+                    frame,
+                    overlay.line_count,
+                    document.minimap_room.get() + RULER_WIDTH,
+                    app,
+                );
                 body.child(
                     div()
                         .flex()
@@ -3018,10 +3087,21 @@ impl Render for RemoteEditorWorkspace {
                         .min_h_0()
                         .child(
                             div()
+                                .id("remote-editor-text")
                                 .relative()
                                 .flex_1()
                                 .min_w_0()
                                 .h_full()
+                                .on_mouse_move(cx.listener(
+                                    |this, event: &MouseMoveEvent, _, cx| {
+                                        this.hover_pointer(event.position, cx);
+                                    },
+                                ))
+                                .on_hover(cx.listener(|this, over: &bool, _, cx| {
+                                    if !*over {
+                                        this.hover_left(cx);
+                                    }
+                                }))
                                 .bg(colors.background)
                                 .font_family(fonts::MONO)
                                 .text_size(px(13.))
@@ -3029,6 +3109,7 @@ impl Render for RemoteEditorWorkspace {
                                 .text_color(colors.foreground)
                                 // Under the text: the current line's box and the overview ruler;
                                 // over the gutter: the line box's gutter part.
+                                .child(box_probe(document.text_box.clone()))
                                 .child(under_text_layer(
                                     document.editor.clone(),
                                     overlay.clone(),
@@ -3038,7 +3119,9 @@ impl Render for RemoteEditorWorkspace {
                                 .child(Editor::new(&document.editor))
                                 .child(minimap)
                                 .child(gutter_layer(document.editor.clone(), overlay, frame, app))
+                                .child(hints)
                                 .children(problem_widget)
+                                .children(hover)
                                 .children(self.render_goto_line(&theme)),
                         )
                         .children(sr_tree),
