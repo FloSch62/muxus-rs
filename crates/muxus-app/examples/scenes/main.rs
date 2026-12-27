@@ -33,6 +33,7 @@ mod sftp;
 mod support;
 mod tmux;
 mod vault;
+mod web_page;
 mod workspaces;
 
 /// The features, by the name the first argument gives.
@@ -57,6 +58,7 @@ const FEATURES: &[(&str, fn())] = &[
     ("sftp", sftp::main),
     ("tmux", tmux::main),
     ("vault", vault::main),
+    ("web_page", web_page::main),
     ("workspaces", workspaces::main),
 ];
 
