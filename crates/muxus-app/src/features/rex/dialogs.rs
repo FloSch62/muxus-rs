@@ -332,7 +332,7 @@ impl RexDialog {
     }
 
     /// A button that says how the question ended.
-    fn button(
+    fn answer_button(
         &self,
         id: &'static str,
         text: &'static str,
@@ -382,7 +382,7 @@ impl RexDialog {
                     .items_center()
                     .gap(px(8.))
                     .child(
-                        self.button(
+                        self.answer_button(
                             "rex-end-cancel",
                             "Cancel",
                             |_| RexDialogEvent::Answered(RexAnswer::Dismissed),
@@ -392,7 +392,7 @@ impl RexDialog {
                         .min_height(TALL_BUTTON),
                     )
                     .child(
-                        self.button(
+                        self.answer_button(
                             "rex-end-confirm",
                             asked.confirm_label,
                             |this| {
@@ -461,7 +461,7 @@ impl RexDialog {
                 ),
             );
         let end = self
-            .button(
+            .answer_button(
                 "rex-close-end",
                 asked.end_label,
                 |_| RexDialogEvent::Answered(RexAnswer::End),
@@ -481,7 +481,7 @@ impl RexDialog {
         let actions = compact_actions()
             .child(div().mr_auto().child(end))
             .child(
-                self.button(
+                self.answer_button(
                     "rex-close-cancel",
                     asked.cancel_label,
                     |_| RexDialogEvent::Answered(RexAnswer::Dismissed),
@@ -491,7 +491,7 @@ impl RexDialog {
                 .min_height(TALL_BUTTON),
             )
             .child(
-                self.button(
+                self.answer_button(
                     "rex-close-detach",
                     asked.detach_label,
                     |_| RexDialogEvent::Answered(RexAnswer::Detach),
@@ -629,7 +629,7 @@ impl RexDialog {
             .justify_end()
             .gap(px(8.))
             .p(px(8.))
-            .child(self.button(
+            .child(self.answer_button(
                 "rex-link-cancel",
                 "Cancel",
                 |_| RexDialogEvent::Link {
@@ -639,7 +639,7 @@ impl RexDialog {
                 cx,
             ))
             .child(
-                self.button(
+                self.answer_button(
                     "rex-link-open",
                     asked.confirm_label,
                     |this| RexDialogEvent::Link {

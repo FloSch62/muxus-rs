@@ -175,7 +175,7 @@ impl RexRequest {
 
 /// A button at the end of a line (`LineAction`).
 #[derive(Debug, Clone, PartialEq)]
-pub struct LineButton {
+pub struct LineAction {
     pub label: &'static str,
     /// The icon, by its name under `assets/icons`.
     pub icon: &'static str,
@@ -230,7 +230,7 @@ pub struct KeptLine {
     /// Label and value pairs shown when the pointer rests on the line.
     pub hint: Vec<(&'static str, String)>,
     /// What a double click or Enter does: the same as its button.
-    pub button: LineButton,
+    pub button: LineAction,
     /// What the "…" button is called.
     pub menu_label: String,
     pub menu: Vec<LineEntry>,
@@ -247,7 +247,7 @@ pub struct KeptSection {
     /// How many sessions it keeps, or that it is not running.
     pub status: String,
     /// The buttons of the heading.
-    pub actions: Vec<LineButton>,
+    pub actions: Vec<LineAction>,
     /// What stands beneath the heading in words.
     pub notes: Vec<String>,
     pub lines: Vec<KeptLine>,
@@ -380,7 +380,7 @@ fn terminal_line(
             ("Waits for", rex_waits_for(status).map(str::to_owned)),
             ("By", status.and_then(|status| status.app.clone())),
         ]),
-        button: LineButton {
+        button: LineAction {
             label: "Attach in a tab",
             icon: "TerminalOutlined",
             request: RexRequest::Open {
@@ -427,7 +427,7 @@ pub fn kept_section(
 
     let mut actions = Vec::new();
     if view.hidden {
-        actions.push(LineButton {
+        actions.push(LineAction {
             label: "Show its sessions in the sidebar",
             icon: "PushPinOutlined",
             request: RexRequest::ShowInSidebar {
@@ -437,7 +437,7 @@ pub fn kept_section(
     }
     if unsupported.is_none() && !detached_only {
         actions.push(if running {
-            LineButton {
+            LineAction {
                 label: "New session",
                 icon: "AddOutlined",
                 request: RexRequest::NewSession {
@@ -446,7 +446,7 @@ pub fn kept_section(
                 },
             }
         } else {
-            LineButton {
+            LineAction {
                 label: "Start the Rex server",
                 icon: "PlayArrowOutlined",
                 request: RexRequest::StartServer { host: host.clone() },
@@ -603,7 +603,7 @@ fn session_lines(
             ),
             ("Waits for", rex_waits_for(urgent).map(str::to_owned)),
         ]),
-        button: LineButton {
+        button: LineAction {
             label: if terminals.len() > 1 {
                 "Open with its layout"
             } else {
@@ -658,7 +658,7 @@ fn session_lines(
             detail: Some(plural(window.terminals.len(), "terminal")),
             status: rex_status_label(rex_most_urgent(&window.terminals)),
             hint: Vec::new(),
-            button: LineButton {
+            button: LineAction {
                 label: "Open with its layout",
                 icon: "ViewQuiltOutlined",
                 request: RexRequest::OpenWindow {

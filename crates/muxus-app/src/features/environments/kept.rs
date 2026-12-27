@@ -18,7 +18,7 @@ use super::panel::{EnvironmentsPanel, EnvironmentsPanelEvent, MenuEntry, PanelAc
 use super::sections::Section;
 use super::tree::{LineSpec, LineStatus, note_line, tree_line};
 use crate::features::rex::section::{
-    KeptEnvironment, KeptLine, LineButton, REFRESH_MS, RexRequest, SectionView, kept_section,
+    KeptEnvironment, KeptLine, LineAction, REFRESH_MS, RexRequest, SectionView, kept_section,
 };
 use crate::features::rex::state_icon::rex_state_icon;
 
@@ -86,7 +86,7 @@ impl EnvironmentsPanel {
     }
 
     /// A button of a line or of the heading. A test finds it by `kept:` and its id.
-    fn kept_button(&self, id: String, button: &LineButton, cx: &mut Context<Self>) -> AnyElement {
+    fn kept_button(&self, id: String, button: &LineAction, cx: &mut Context<Self>) -> AnyElement {
         let named = format!("kept:{id}");
         div()
             .flex_none()
