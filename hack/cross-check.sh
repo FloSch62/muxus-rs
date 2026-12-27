@@ -8,16 +8,18 @@
 # and zig (https://ziglang.org/download/, or name the program in ZIG), the one C and C++
 # compiler here that brings the headers of both targets along. It compiles what the build
 # scripts of the crates below compile and nothing else: the C++ library (simdutf) of
-# muxus-term's terminal engine, rio-vt, with `zig c++`, and the bundled SQLite and zstd of
-# muxus-store, which muxus-import's tests write stores with, with `zig cc`.
+# muxus-term's terminal engine, rio-vt, with `zig c++`, and with `zig cc` the bundled SQLite
+# and zstd of muxus-store, the aws-lc (C and assembly) that muxus-ssh, muxus-rdp and
+# muxus-mgmt encrypt with, and muxus-rdp's libz.
 #
 # 1. `cargo clippy --all-targets -D warnings` for both targets on every crate whose C and
-#    C++ zig compiles (the list below). The others build more: muxus-ssh (aws-lc), muxus-rdp
-#    (aws-lc, libz), muxus-mgmt (aws-lc), muxus-ui (gpui's shaders on Windows, tree-sitter on
-#    macOS), and through them muxus-session, muxus-term-view and muxus-app.
-# 2. hack/cross-check: the platform modules of those crates (OS credential store, history
-#    disk space, single instance, local host stats, connection diagnostics, installer
-#    hand-off) compiled on their own, the same way.
+#    C++ zig compiles (the list below), muxus-session with all it reaches among them. The
+#    others build more: muxus-ui (gpui's shaders on Windows, tree-sitter on macOS), and
+#    through it muxus-term-view and muxus-app.
+# 2. hack/cross-check: platform modules compiled on their own, the same way: those of
+#    muxus-app (single instance), and those of muxus-store, muxus-ssh and muxus-session it
+#    held before their crates were in the list (OS credential store, history disk space,
+#    agent pipe, local host stats, connection diagnostics, installer hand-off).
 #
 # Nothing here runs the code; it only proves it compiles and passes clippy.
 
@@ -29,7 +31,7 @@ export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$root/target-cross}"
 
 crates=(
   muxus-core muxus-os muxus-serial muxus-local muxus-telnet muxus-term muxus-import
-  muxus-vnc muxus-webview
+  muxus-vnc muxus-webview muxus-store muxus-ssh muxus-rdp muxus-mgmt muxus-session
 )
 packages=()
 for crate in "${crates[@]}"; do
@@ -41,9 +43,10 @@ zig="${ZIG:-zig}"
 if ! command -v "$zig" >/dev/null 2>&1; then
   {
     echo "hack/cross-check.sh: zig is not installed."
-    echo "  muxus-term's terminal engine (rio-vt) builds the C++ library simdutf, and"
-    echo "  muxus-import's tests the bundled SQLite and zstd; this check compiles them for"
-    echo "  Windows and macOS with \`zig c++\` and \`zig cc\`. Install zig from"
+    echo "  muxus-term's terminal engine (rio-vt) builds the C++ library simdutf, muxus-store"
+    echo "  the bundled SQLite and zstd, and muxus-ssh, muxus-rdp and muxus-mgmt aws-lc and"
+    echo "  libz; this check compiles them for Windows and macOS with \`zig c++\` and"
+    echo "  \`zig cc\`. Install zig from"
     echo "  https://ziglang.org/download/ or name the program in ZIG."
   } >&2
   exit 1
