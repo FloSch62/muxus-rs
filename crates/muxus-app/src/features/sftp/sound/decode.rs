@@ -70,6 +70,86 @@ impl AsRef<[u8]> for Bytes {
     }
 }
 
+/// The silence of a film without sound. It is played like a sound, so that such a film has
+/// the same clock, the same end and the same controls as one with sound.
+pub struct Silence {
+    info: SoundInfo,
+    at: u64,
+}
+
+impl Silence {
+    /// Frames a second: there is nothing to hear, so few will do.
+    const RATE: u32 = 8000;
+
+    /// Silence that lasts `seconds`.
+    pub fn of(seconds: f64) -> Self {
+        Self {
+            info: SoundInfo {
+                rate: Self::RATE,
+                channels: 1,
+                frames: Some((seconds.max(0.) * f64::from(Self::RATE)).round() as u64),
+            },
+            at: 0,
+        }
+    }
+}
+
+/// What a player plays: the sound of a file, or silence.
+pub enum Sound {
+    File(Box<SoundReader>),
+    Silence(Silence),
+}
+
+impl From<SoundReader> for Sound {
+    fn from(reader: SoundReader) -> Self {
+        Self::File(Box::new(reader))
+    }
+}
+
+impl From<Silence> for Sound {
+    fn from(silence: Silence) -> Self {
+        Self::Silence(silence)
+    }
+}
+
+impl Sound {
+    pub fn info(&self) -> SoundInfo {
+        match self {
+            Self::File(reader) => reader.info(),
+            Self::Silence(silence) => silence.info,
+        }
+    }
+
+    /// As [`SoundReader::read`]; silence comes a tenth of a second at a time.
+    pub fn read(&mut self, out: &mut Vec<f32>) -> Option<u64> {
+        match self {
+            Self::File(reader) => reader.read(out),
+            Self::Silence(silence) => {
+                let frames = silence.info.frames.unwrap_or_default();
+                let start = silence.at.min(frames);
+                let count = (frames - start).min(u64::from(Silence::RATE / 10));
+                if count == 0 {
+                    return None;
+                }
+                out.resize(out.len() + count as usize, 0.);
+                silence.at = start + count;
+                Some(start)
+            }
+        }
+    }
+
+    /// As [`SoundReader::seek`].
+    pub fn seek(&mut self, seconds: f64) {
+        match self {
+            Self::File(reader) => reader.seek(seconds),
+            Self::Silence(silence) => {
+                let frame = (seconds.max(0.) * f64::from(Silence::RATE)).round() as u64;
+                silence.at = frame.min(silence.info.frames.unwrap_or_default());
+            }
+        }
+    }
+}
+
 /// An open sound file.
 pub struct SoundReader {
     bytes: Arc<Vec<u8>>,

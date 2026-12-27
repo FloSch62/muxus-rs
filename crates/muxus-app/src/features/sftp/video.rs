@@ -7,7 +7,7 @@
 
 use std::collections::VecDeque;
 use std::io::Cursor;
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use matroska_demuxer::{Frame as MkvFrame, MatroskaFile, TrackType};
 use yuv::{YuvPlanarImage, YuvRange, YuvStandardMatrix};
@@ -76,15 +76,62 @@ struct Planes<'a> {
     height: u32,
     chroma: Chroma,
     full_range: bool,
+    /// What the stream says of its colors, where it says anything: those of high
+    /// definition, or those of standard definition.
+    high: Option<bool>,
 }
 
-/// The matrix a picture without a word about it is read with, which is the engine's rule:
-/// the one of standard definition below 720 lines, the one of high definition from there.
-fn matrix_of(height: u32) -> YuvStandardMatrix {
-    if height < 720 {
-        YuvStandardMatrix::Bt601
-    } else {
-        YuvStandardMatrix::Bt709
+/// Red, green and blue of standard definition (SMPTE 170M) as those of the screen (sRGB),
+/// in linear light: the engine shows a picture of standard definition in its own colors,
+/// which are a little apart from the screen's.
+const STANDARD_TO_SCREEN: [[f32; 3]; 3] = [
+    [0.939_554, 0.050_173, 0.010_273],
+    [0.017_775, 0.965_793, 0.016_431],
+    [-0.001_622, -0.004_370, 1.005_993],
+];
+
+/// The light of each of the 256 steps of a color, and the step of a light (in 4096ths).
+fn curves() -> &'static ([f32; 256], Vec<u8>) {
+    static CURVES: OnceLock<([f32; 256], Vec<u8>)> = OnceLock::new();
+    CURVES.get_or_init(|| {
+        let light = std::array::from_fn(|step| {
+            let value = step as f32 / 255.;
+            if value <= 0.040_45 {
+                value / 12.92
+            } else {
+                ((value + 0.055) / 1.055).powf(2.4)
+            }
+        });
+        let step = (0..=4095)
+            .map(|light| {
+                let light = light as f32 / 4095.;
+                let value = if light <= 0.003_130_8 {
+                    light * 12.92
+                } else {
+                    1.055 * light.powf(1. / 2.4) - 0.055
+                };
+                (value * 255.).round() as u8
+            })
+            .collect();
+        (light, step)
+    })
+}
+
+/// Turn pixels in the colors of standard definition into the screen's.
+fn standard_to_screen(bgra: &mut [u8]) {
+    let (light, step) = curves();
+    let [red, green, blue] = STANDARD_TO_SCREEN;
+    for pixel in bgra.as_chunks_mut::<4>().0 {
+        let (r, g, b) = (
+            light[pixel[2] as usize],
+            light[pixel[1] as usize],
+            light[pixel[0] as usize],
+        );
+        let turned = |row: [f32; 3]| {
+            let light = (row[0] * r + row[1] * g + row[2] * b).clamp(0., 1.);
+            step[(light * 4095.).round() as usize]
+        };
+        (pixel[2], pixel[1], pixel[0]) = (turned(red), turned(green), turned(blue));
     }
 }
 
@@ -106,13 +153,23 @@ fn to_bgra(planes: &Planes<'_>, at: f64) -> Result<Picture, String> {
     } else {
         YuvRange::Limited
     };
-    let matrix = matrix_of(height);
+    // A picture without a word about its colors has those of standard definition below
+    // 720 lines and those of high definition from there, which is the engine's rule.
+    let high = planes.high.unwrap_or(height >= 720);
+    let matrix = if high {
+        YuvStandardMatrix::Bt709
+    } else {
+        YuvStandardMatrix::Bt601
+    };
     let done = match planes.chroma {
         Chroma::Quarter => yuv::yuv420_to_bgra(&image, &mut bgra, width * 4, range, matrix),
         Chroma::Half => yuv::yuv422_to_bgra(&image, &mut bgra, width * 4, range, matrix),
         Chroma::Full => yuv::yuv444_to_bgra(&image, &mut bgra, width * 4, range, matrix),
     };
     done.map_err(|error| error.to_string())?;
+    if !high {
+        standard_to_screen(&mut bgra);
+    }
     Ok(Picture {
         at,
         width,
@@ -154,6 +211,7 @@ struct H264 {
     config: Vec<u8>,
     length_size: usize,
     full_range: bool,
+    high: Option<bool>,
     decoder: rust_h264::decoder::OrderedDecoder<i64>,
 }
 
@@ -163,6 +221,7 @@ impl H264 {
             config,
             length_size: 4,
             full_range: false,
+            high: None,
             decoder: rust_h264::decoder::OrderedDecoder::new(),
         };
         this.reset()?;
@@ -192,6 +251,7 @@ impl H264 {
                     height: frame.height,
                     chroma,
                     full_range: self.full_range,
+                    high: self.high,
                 },
                 seconds(at),
             );
@@ -207,6 +267,7 @@ impl H264 {
                 height: frame.height,
                 chroma,
                 full_range: self.full_range,
+                high: self.high,
             },
             seconds(at),
         )
@@ -242,6 +303,12 @@ impl Decode for H264 {
         for nal in &config.sps_nals {
             if let Ok(info) = rust_h264::nal::parse_sps_info(nal) {
                 self.full_range = info.full_range;
+                // 1 is the matrix of high definition, 5 and 6 are those of standard.
+                self.high = match info.matrix {
+                    1 => Some(true),
+                    5 | 6 => Some(false),
+                    _ => None,
+                };
                 depth = info.max_reorder_frames;
             }
         }
@@ -279,6 +346,7 @@ impl Decode for Vp8 {
                 height: picture.height,
                 chroma: Chroma::Quarter,
                 full_range: false,
+                high: None,
             },
             at,
         )?);
@@ -323,6 +391,7 @@ impl Vp9 {
                         height,
                         chroma,
                         full_range: false,
+                        high: None,
                     },
                     at,
                 )?
@@ -343,6 +412,7 @@ impl Vp9 {
                         height,
                         chroma,
                         full_range: false,
+                        high: None,
                     },
                     at,
                 )?
@@ -421,6 +491,7 @@ impl Av1 {
                         height: picture.height(),
                         chroma,
                         full_range,
+                        high: None,
                     },
                     at,
                 )?
@@ -437,6 +508,7 @@ impl Av1 {
                         height: picture.height(),
                         chroma,
                         full_range,
+                        high: None,
                     },
                     at,
                 )?
@@ -755,6 +827,158 @@ impl VideoReader {
     }
 }
 
+/// What the thread that decodes tells whoever shows the pictures.
+pub enum Told {
+    /// The file is open, or its pictures cannot be shown.
+    Opened(Result<VideoInfo, Unshown>),
+    /// A picture is there where none was: at the start, or after a jump.
+    Picture,
+}
+
+/// How many decoded pictures wait to be shown.
+const AHEAD: usize = 4;
+/// A time asked for this far ahead of the last one is a jump, not the film going on.
+const JUMP: f64 = 1.5;
+
+struct Queue {
+    pictures: VecDeque<Picture>,
+    jump: Option<f64>,
+    /// The time last asked for.
+    asked: f64,
+    /// Nothing was taken yet: the first picture is on show before its own time.
+    fresh: bool,
+    ended: bool,
+    closed: bool,
+}
+
+type Shared = (Mutex<Queue>, Condvar);
+
+fn locked(queue: &Mutex<Queue>) -> MutexGuard<'_, Queue> {
+    queue.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The pictures of a film, decoded on a thread of their own a little ahead of the time they
+/// are shown at. The thread ends when this is dropped.
+pub struct Frames {
+    shared: Arc<Shared>,
+}
+
+impl Frames {
+    /// Open `bytes` and start decoding. `told` is called on the thread that does it.
+    pub fn start(bytes: Arc<Vec<u8>>, told: impl Fn(Told) + Send + 'static) -> Self {
+        let shared = Arc::new((
+            Mutex::new(Queue {
+                pictures: VecDeque::new(),
+                jump: None,
+                asked: 0.,
+                fresh: true,
+                ended: false,
+                closed: false,
+            }),
+            Condvar::new(),
+        ));
+        let theirs = shared.clone();
+        let spawned = std::thread::Builder::new()
+            .name("film".into())
+            .spawn(move || decode(&theirs, bytes, &told));
+        if spawned.is_err() {
+            locked(&shared.0).closed = true;
+        }
+        Self { shared }
+    }
+
+    /// The picture on show at `position`, if it is another one than the last taken: the
+    /// newest decoded picture at or before that time. A time before the last one asked
+    /// for, or far after it, starts the decoding again from there.
+    pub fn take(&self, position: f64) -> Option<Picture> {
+        let (queue, wake) = &*self.shared;
+        let mut queue = locked(queue);
+        let jumped = position < queue.asked - 0.05 || position > queue.asked + JUMP;
+        queue.asked = position;
+        if jumped {
+            queue.pictures.clear();
+            queue.jump = Some(position);
+            queue.fresh = true;
+            wake.notify_all();
+            return None;
+        }
+        let mut latest = None;
+        while queue
+            .pictures
+            .front()
+            .is_some_and(|picture| picture.at <= position + 0.001)
+        {
+            latest = queue.pictures.pop_front();
+        }
+        if latest.is_none() && queue.fresh {
+            latest = queue.pictures.pop_front();
+        }
+        if latest.is_some() {
+            queue.fresh = false;
+            wake.notify_all();
+        }
+        latest
+    }
+}
+
+impl Drop for Frames {
+    fn drop(&mut self) {
+        locked(&self.shared.0).closed = true;
+        self.shared.1.notify_all();
+    }
+}
+
+/// The decoding thread: keeps a few pictures ready and sleeps while they are.
+fn decode(shared: &Shared, bytes: Arc<Vec<u8>>, told: &dyn Fn(Told)) {
+    let mut reader = match VideoReader::open(bytes) {
+        Ok(reader) => reader,
+        Err(why) => {
+            told(Told::Opened(Err(why)));
+            return;
+        }
+    };
+    told(Told::Opened(Ok(reader.info())));
+    let (queue, wake) = shared;
+    loop {
+        let jump = {
+            let mut queue = locked(queue);
+            loop {
+                if queue.closed {
+                    return;
+                }
+                if let Some(to) = queue.jump.take() {
+                    queue.ended = false;
+                    break Some(to);
+                }
+                if !queue.ended && queue.pictures.len() < AHEAD {
+                    break None;
+                }
+                queue = wake.wait(queue).unwrap_or_else(PoisonError::into_inner);
+            }
+        };
+        if let Some(to) = jump {
+            reader.seek(to);
+        }
+        let picture = reader.read();
+        let mut queue = locked(queue);
+        // Asked for another time meanwhile: this picture is of the old one.
+        if queue.jump.is_some() {
+            continue;
+        }
+        match picture {
+            Some(picture) => {
+                let first = queue.pictures.is_empty();
+                queue.pictures.push_back(picture);
+                drop(queue);
+                if first {
+                    told(Told::Picture);
+                }
+            }
+            None => queue.ended = true,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -877,5 +1101,58 @@ mod tests {
         assert!(VideoReader::open(Arc::new(b"not a film at all".to_vec())).is_err());
         assert!(VideoReader::open(fixture("tone.m4a")).is_err());
         assert!(VideoReader::open(fixture("tone.weba")).is_err());
+    }
+
+    #[test]
+    fn pictures_are_decoded_ahead_and_taken_by_their_time() {
+        let (tell, told) = std::sync::mpsc::channel();
+        let frames = Frames::start(fixture("bars.mp4"), move |told| {
+            let _ = tell.send(matches!(told, Told::Opened(Ok(_)) | Told::Picture));
+        });
+        let wait = || {
+            told.recv_timeout(std::time::Duration::from_secs(20))
+                .expect("word of it")
+        };
+        // Opened, then the first picture, which is on show from the start.
+        assert!(wait());
+        assert!(wait());
+        let first = frames.take(0.).expect("the first picture");
+        assert!(first.at.abs() < 0.011 && is_red(middle(&first)));
+        assert!(
+            frames.take(0.).is_none(),
+            "the same picture is not given twice"
+        );
+        // The film goes on: later pictures come as their time does, older ones are passed over.
+        let later = loop {
+            match frames.take(0.35) {
+                Some(picture) if picture.at > 0.25 => break picture,
+                _ => std::thread::sleep(std::time::Duration::from_millis(5)),
+            }
+        };
+        assert!((later.at - 0.3).abs() < 0.011);
+        // A jump back and one far ahead start again from the picture on show there.
+        for (to, at, red) in [(0.1, 0.1, true), (5., 0.9, false)] {
+            assert!(frames.take(to).is_none());
+            let picture = loop {
+                match frames.take(to) {
+                    Some(picture) => break picture,
+                    None => std::thread::sleep(std::time::Duration::from_millis(5)),
+                }
+            };
+            assert!((picture.at - at).abs() < 0.011, "{to} gave {}", picture.at);
+            assert_eq!(is_red(middle(&picture)), red);
+        }
+    }
+
+    #[test]
+    fn a_file_without_pictures_is_said_to_have_none() {
+        let (tell, told) = std::sync::mpsc::channel();
+        let _frames = Frames::start(fixture("tone.m4a"), move |told| {
+            let _ = tell.send(matches!(told, Told::Opened(Err(_))));
+        });
+        assert!(
+            told.recv_timeout(std::time::Duration::from_secs(20))
+                .expect("word of it")
+        );
     }
 }

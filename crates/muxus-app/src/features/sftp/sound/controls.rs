@@ -56,6 +56,84 @@ pub const SPEED_MARK: f32 = 18.;
 /// While a sound plays its time is told this often, in milliseconds (`timeupdate`).
 pub const TOLD_EVERY: u64 = 250;
 
+/// A film's controls (`video::-webkit-media-controls` at its small size): each button is a
+/// box of 48 with a circle of 36 behind its icon, in a row over a timeline of 24 whose
+/// track is 16 from either edge; the open volume is 116 wide with 112 behind it, 4 from the
+/// right. They lie on a shade of 112 at the foot of the picture.
+///
+/// The engine has them in two sizes (`sizing-small`, `sizing-large`), the large ones on a
+/// film at least [`FILM_LARGE_FROM`] wide: boxes of 64 with circles of 44 and icons of 32,
+/// 16 from either end of the row, the track 32 from either edge, on a shade of 222.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FilmSize {
+    pub button: f32,
+    pub circle: f32,
+    pub glyph: f32,
+    /// The room before the first button of the row and after its last.
+    pub before: f32,
+    pub after: f32,
+    /// The timeline's track from either edge.
+    pub edge: f32,
+    pub volume_open: f32,
+    /// What lies behind the volume ends this far from its right, and is this wide while
+    /// the volume is closed.
+    pub back_right: f32,
+    pub back_closed: f32,
+    pub shade: f32,
+    /// Where the menu ends, from the right of the picture.
+    pub menu_right: f32,
+}
+
+pub const FILM_SMALL: FilmSize = FilmSize {
+    button: 48.,
+    circle: 36.,
+    glyph: 20.,
+    before: 0.,
+    after: 0.,
+    edge: 16.,
+    volume_open: 116.,
+    back_right: 4.,
+    back_closed: 36.,
+    shade: 112.,
+    menu_right: 4.,
+};
+
+pub const FILM_LARGE: FilmSize = FilmSize {
+    button: 64.,
+    circle: 44.,
+    glyph: 32.,
+    before: 16.,
+    after: 16.,
+    edge: 32.,
+    volume_open: 132.,
+    back_right: 8.,
+    back_closed: 36.,
+    shade: 222.,
+    menu_right: 20.,
+};
+
+pub const FILM_LARGE_FROM: f32 = 1441.;
+
+/// The size of the controls of a film that is `width` wide.
+pub fn film_size(width: f32) -> FilmSize {
+    if width >= FILM_LARGE_FROM {
+        FILM_LARGE
+    } else {
+        FILM_SMALL
+    }
+}
+
+pub const FILM_TIMELINE: f32 = 24.;
+/// Where a film's menu ends, from the foot of the picture.
+pub const FILM_MENU_BOTTOM: f32 = 28.;
+/// The controls of a film that plays go this long after the pointer last moved over the
+/// picture or the film began to play, in a second; at once when the pointer leaves the
+/// film; not while the pointer is on them. They are back at once, or in a quarter of a
+/// second where they had not quite gone.
+pub const FILM_HIDE_AFTER: u64 = 2500;
+pub const FILM_FADE_OUT: u64 = 1000;
+pub const FILM_FADE: u64 = 250;
+
 /// The speeds the list offers, and what it calls them.
 pub const RATES: [(f64, &str); 8] = [
     (0.25, "0.25"),

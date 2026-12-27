@@ -12,7 +12,9 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use super::decode::{SoundInfo, SoundReader};
+#[cfg(test)]
+use super::decode::SoundReader;
+use super::decode::{Sound, SoundInfo};
 use super::sink::{ClockSink, Sink, SoundFormat};
 use super::stretch::{Resample, Stretch, remix};
 
@@ -151,7 +153,7 @@ struct Span {
 
 /// The work of playing: what is wanted is brought about and the sink is fed, a tick at a time.
 pub struct Core {
-    reader: SoundReader,
+    reader: Sound,
     info: SoundInfo,
     sink: Box<dyn Sink>,
     format: SoundFormat,
@@ -190,7 +192,8 @@ pub struct Core {
 }
 
 impl Core {
-    pub fn new(reader: SoundReader, sink: Box<dyn Sink>) -> Self {
+    pub fn new(reader: impl Into<Sound>, sink: Box<dyn Sink>) -> Self {
+        let reader = reader.into();
         let info = reader.info();
         let format = sink.format();
         Self {
@@ -459,10 +462,11 @@ impl SoundPlayer {
     /// output on that thread, for the format wished for; `changed` is called there when the
     /// sound has come to its end.
     pub fn new(
-        reader: SoundReader,
+        reader: impl Into<Sound>,
         sink: impl FnOnce(SoundFormat) -> Box<dyn Sink> + Send + 'static,
         changed: impl Fn() + Send + 'static,
     ) -> Self {
+        let reader: Sound = reader.into();
         let info = reader.info();
         let start = (
             Wanted::new(info),
@@ -532,7 +536,7 @@ impl Drop for SoundPlayer {
 }
 
 /// The player's thread: ticks while the sound plays, sleeps while it does not.
-fn play(shared: &Shared, reader: SoundReader, sink: Box<dyn Sink>, changed: &dyn Fn()) {
+fn play(shared: &Shared, reader: Sound, sink: Box<dyn Sink>, changed: &dyn Fn()) {
     let mut core = Core::new(reader, sink);
     loop {
         let (asked, seen) = *shared.wanted();

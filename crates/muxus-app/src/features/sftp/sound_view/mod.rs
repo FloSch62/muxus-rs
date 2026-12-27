@@ -19,7 +19,8 @@ use muxus_ui::gpui_kit::{
     AnyElement, App, Bounds, BoxShadow, ClickEvent, Context, Div, EventEmitter, FocusHandle,
     Global, Hsla, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Render, ScrollHandle, SharedString,
-    Stateful, StatefulInteractiveElement, Styled, Task, Window, canvas, deferred, div, point, px,
+    Stateful, StatefulInteractiveElement, Styled, Task, Window, canvas, deferred, div,
+    linear_color_stop, linear_gradient, point, px,
 };
 use muxus_ui::icon::icon;
 use muxus_ui::label::{Label, label};
@@ -30,13 +31,13 @@ use muxus_ui::zoom::unzoom;
 use super::palette::media_controls as colors;
 use super::pdf_view::scroll::ReaderScroll;
 use super::sound::controls::{
-    self, Act, BUTTON, BUTTON_FADE, EDGE, GLYPH, HEIGHT, MENU_BOTTOM, MENU_RIGHT, MENU_ROW,
-    MENU_TEXT, MENU_WIDTH, Part, RATES, ROW_LINE, SLIDER_EDGE, SLIDER_FADE, SPEED_HEIGHT,
+    self, Act, BUTTON, BUTTON_FADE, EDGE, FilmSize, GLYPH, HEIGHT, MENU_BOTTOM, MENU_RIGHT,
+    MENU_ROW, MENU_TEXT, MENU_WIDTH, Part, RATES, ROW_LINE, SLIDER_EDGE, SLIDER_FADE, SPEED_HEIGHT,
     SPEED_ROW, SPEED_SCROLLBAR, THUMB, TRACK, VOLUME_OPEN, VOLUME_TRACK, WIDTH,
 };
-use super::sound::decode::SoundReader;
+use super::sound::decode::{Silence, Sound, SoundReader};
 use super::sound::player::{PlayerState, SoundPlayer};
-use super::sound::sink::{Sink, SoundFormat};
+use super::sound::sink::{ClockSink, Sink, SoundFormat};
 
 /// What the player asks of the page around it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,6 +46,11 @@ pub enum SoundViewEvent {
     Download,
     /// Nothing here decodes the file (the element's `error`).
     Failed,
+    /// A film's button for the whole screen, a double click on its picture or the Esc key
+    /// there: the film takes the screen, or gives it back.
+    Fullscreen(bool),
+    /// "Picture in picture" of a film's menu.
+    PictureInPicture,
 }
 
 /// Makes the output a sound is played to, for the format wished for.
@@ -128,6 +134,14 @@ impl Eased {
         }
     }
 
+    /// As [`Self::aim`], and the way there takes so long.
+    fn aim_in(&mut self, to: f32, takes: u64) {
+        if to != self.to {
+            self.takes = Duration::from_millis(takes);
+        }
+        self.aim(to);
+    }
+
     fn aim(&mut self, to: f32) {
         if to != self.to {
             self.from = self.now();
@@ -178,6 +192,33 @@ enum Held {
 /// Where a part was drawn: its left edge and its width, in CSS pixels of the window.
 type Place = Rc<Cell<Option<(f32, f32)>>>;
 
+/// How a slider is drawn: on a dark ground, and as a film's.
+#[derive(Clone, Copy)]
+struct Skin {
+    dark: bool,
+    film: bool,
+}
+
+/// What the controls of a film have beyond those of a sound.
+struct Film {
+    size: FilmSize,
+    /// When the pointer last moved over the film, or the film began to play; nothing once
+    /// the pointer left.
+    stirred: Option<Instant>,
+    /// The pointer is on the row of buttons or the timeline.
+    over_bar: bool,
+    was_paused: bool,
+    /// How much of the controls is to be seen.
+    panel: Eased,
+    over_full: bool,
+    full_glow: Eased,
+    full_focus: FocusHandle,
+    fullscreen: bool,
+    /// The window was not on the whole screen before the film took it.
+    took_screen: bool,
+    _hiding: Option<Task<()>>,
+}
+
 pub struct SoundView {
     stage: Stage,
     /// What the controls show. The time of a sound that plays is told every quarter of a
@@ -203,6 +244,9 @@ pub struct SoundView {
     dots: Rc<Cell<Option<Bounds<Pixels>>>>,
     speeds: ScrollHandle,
     family: SharedString,
+    film: Option<Film>,
+    /// How wide the controls of a sound are.
+    width: f32,
     _opening: Option<Task<()>>,
     telling: Option<Task<()>>,
     _ending: Option<Task<()>>,
@@ -221,6 +265,17 @@ impl SoundView {
     /// A player for the file's `bytes`, which it starts to read; `name` says by its ending
     /// what kind of sound to expect.
     pub fn new(bytes: Arc<Vec<u8>>, name: &str, cx: &mut Context<Self>) -> Self {
+        Self::open(bytes, name, None, cx)
+    }
+
+    /// The controls of a film whose pictures last `seconds`: they lie over the pictures and
+    /// play the film's sound. A film without sound plays silence of that length, so that it
+    /// has the same clock and the same end.
+    pub fn film(bytes: Arc<Vec<u8>>, name: &str, seconds: f64, cx: &mut Context<Self>) -> Self {
+        Self::open(bytes, name, Some(seconds), cx)
+    }
+
+    fn open(bytes: Arc<Vec<u8>>, name: &str, film: Option<f64>, cx: &mut Context<Self>) -> Self {
         let extension = name
             .rsplit_once('.')
             .map(|(_, extension)| extension.to_ascii_lowercase())
@@ -229,6 +284,11 @@ impl SoundView {
             .try_global::<SoundOutput>()
             .map(|output| output.0.clone())
             .unwrap_or_else(|| Arc::new(super::sound::open_sink));
+        // Silence needs no device: it runs against the clock (the one a test put in, if any).
+        let clock: SinkMaker = cx
+            .try_global::<SoundOutput>()
+            .map(|output| output.0.clone())
+            .unwrap_or_else(|| Arc::new(|wish| Box::new(ClockSink::system(wish)) as Box<dyn Sink>));
         let opening = cx.spawn(async move |this, cx| {
             let opened = cx
                 .background_executor()
@@ -236,11 +296,14 @@ impl SoundView {
                 .await;
             let _ = this.update(cx, |this, cx| match opened {
                 Ok(reader) => this.ready(reader, output, cx),
-                Err(_) => {
-                    this.stage = Stage::Failed;
-                    cx.emit(SoundViewEvent::Failed);
-                    cx.notify();
-                }
+                Err(_) => match film {
+                    Some(seconds) => this.ready(Silence::of(seconds), clock, cx),
+                    None => {
+                        this.stage = Stage::Failed;
+                        cx.emit(SoundViewEvent::Failed);
+                        cx.notify();
+                    }
+                },
             });
         });
         Self {
@@ -271,13 +334,27 @@ impl SoundView {
             dots: Rc::default(),
             speeds: ScrollHandle::new(),
             family: system_sans(cx),
+            width: WIDTH,
+            film: film.map(|_| Film {
+                size: controls::FILM_SMALL,
+                stirred: None,
+                over_bar: false,
+                was_paused: true,
+                panel: Eased::at(1., controls::FILM_FADE),
+                over_full: false,
+                full_glow: Eased::at(0., BUTTON_FADE),
+                full_focus: cx.focus_handle().tab_stop(true),
+                fullscreen: false,
+                took_screen: false,
+                _hiding: None,
+            }),
             _opening: Some(opening),
             telling: None,
             _ending: None,
         }
     }
 
-    fn ready(&mut self, reader: SoundReader, output: SinkMaker, cx: &mut Context<Self>) {
+    fn ready(&mut self, reader: impl Into<Sound>, output: SinkMaker, cx: &mut Context<Self>) {
         let (ended, ends) = async_channel::unbounded::<()>();
         let player = SoundPlayer::new(
             reader,
@@ -481,6 +558,105 @@ impl SoundView {
         cx.notify();
     }
 
+    /// Whether these are the controls of a film.
+    pub fn is_film(&self) -> bool {
+        self.film.is_some()
+    }
+
+    /// A film's controls are there while it does not play, while its menu is open, a
+    /// slider is held or the pointer is on them, and for a while after the pointer moved
+    /// over the film or the film began to play.
+    pub fn film_shown(&self) -> bool {
+        let Some(film) = &self.film else {
+            return true;
+        };
+        self.shown.paused
+            || self.menu.is_some()
+            || self.held.is_some()
+            || film.over_bar
+            || film
+                .stirred
+                .is_some_and(|at| at.elapsed() < Duration::from_millis(controls::FILM_HIDE_AFTER))
+    }
+
+    /// The film is so wide: its controls have the size the engine gives them there.
+    pub fn set_film_width(&mut self, width: f32, cx: &mut Context<Self>) {
+        let size = controls::film_size(width);
+        if let Some(film) = &mut self.film
+            && film.size != size
+        {
+            film.size = size;
+            cx.notify();
+        }
+    }
+
+    /// The controls of a sound are so wide: the engine's are as wide as their player.
+    pub fn set_width(&mut self, width: f32) {
+        self.width = width;
+    }
+
+    /// As if so much time had passed for what comes and goes of a film's controls.
+    pub fn rest(&mut self, by: Duration, cx: &mut Context<Self>) {
+        if let Some(film) = &mut self.film {
+            film.stirred = film.stirred.map(|at| at.checked_sub(by).unwrap_or(at));
+            film.panel.since = film.panel.since.checked_sub(by).unwrap_or(film.panel.since);
+        }
+        cx.notify();
+    }
+
+    /// The size of a film's controls.
+    pub fn film_size(&self) -> Option<FilmSize> {
+        self.film.as_ref().map(|film| film.size)
+    }
+
+    /// The film has the whole screen.
+    pub fn fullscreen(&self) -> bool {
+        self.film.as_ref().is_some_and(|film| film.fullscreen)
+    }
+
+    /// The film takes the whole screen, or gives it back.
+    pub fn toggle_fullscreen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(film) = &mut self.film else {
+            return;
+        };
+        film.fullscreen = !film.fullscreen;
+        let on = film.fullscreen;
+        // The window is given back as it was taken: one that had the screen keeps it.
+        if on {
+            film.took_screen = !window.is_fullscreen();
+        }
+        if film.took_screen && window.is_fullscreen() != on {
+            window.toggle_fullscreen();
+        }
+        cx.emit(SoundViewEvent::Fullscreen(on));
+        cx.notify();
+    }
+
+    fn picture_in_picture(&mut self, cx: &mut Context<Self>) {
+        self.menu = None;
+        cx.emit(SoundViewEvent::PictureInPicture);
+        cx.notify();
+    }
+
+    /// The pointer moved over the film: its controls come back and stay a while.
+    fn stir(&mut self, _: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.linger(cx);
+        cx.notify();
+    }
+
+    /// The controls of the film stay from now for as long as they do.
+    fn linger(&mut self, cx: &mut Context<Self>) {
+        let Some(film) = &mut self.film else {
+            return;
+        };
+        film.stirred = Some(Instant::now());
+        let wait = Duration::from_millis(controls::FILM_HIDE_AFTER + 20);
+        film._hiding = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(wait).await;
+            let _ = this.update(cx, |_, cx| cx.notify());
+        }));
+    }
+
     fn act(&mut self, act: Act, cx: &mut Context<Self>) {
         let now = self.sound();
         match act {
@@ -542,12 +718,17 @@ impl SoundView {
                 let row = if key == "up" {
                     row.saturating_sub(1)
                 } else {
-                    (row + 1).min(1)
+                    (row + 1).min(usize::from(self.film.is_some()) + 1)
                 };
                 self.menu = Some(SoundMenu::Menu { row, lined: true });
             }
             (SoundMenu::Menu { row: 0, .. }, _) if press => {
                 self.download(cx);
+                self.quiet = true;
+                window.focus(&more, cx);
+            }
+            (SoundMenu::Menu { row: 2, .. }, _) if press => {
+                self.picture_in_picture(cx);
                 self.quiet = true;
                 window.focus(&more, cx);
             }
@@ -594,6 +775,11 @@ impl SoundView {
                 _ => key,
             };
             self.menu_key(open, key, window, cx);
+            return;
+        }
+        if key == "escape" && self.fullscreen() {
+            self.toggle_fullscreen(window, cx);
+            cx.stop_propagation();
             return;
         }
         self.quiet = false;
@@ -758,8 +944,17 @@ impl SoundView {
         };
         // The menu is there before the sound is.
         let enabled = part == Part::More || self.is_ready();
+        let film = self.film.is_some();
         let ink = hex(colors::INK[usize::from(dark)]);
-        let (shade, strength) = colors::POINTED;
+        let (shade, strength) = if film {
+            colors::FILM_POINTED
+        } else {
+            colors::POINTED
+        };
+        let (boxed, inset, drawn) = match self.film_size() {
+            Some(size) => (size.button, (size.button - size.circle) / 2., size.glyph),
+            None => (BUTTON, 0., GLYPH),
+        };
         div()
             .id(id)
             .debug_selector(move || id.into())
@@ -769,7 +964,7 @@ impl SoundView {
             .flex_none()
             .items_center()
             .justify_center()
-            .size(px(BUTTON))
+            .size(px(boxed))
             .map(|button| match enabled {
                 true => button.cursor_pointer(),
                 false => button.opacity(colors::DISABLED),
@@ -777,11 +972,14 @@ impl SoundView {
             .child(
                 div()
                     .absolute()
-                    .inset_0()
+                    .top(px(inset))
+                    .left(px(inset))
+                    .right(px(inset))
+                    .bottom(px(inset))
                     .rounded_full()
                     .bg(alpha(hex(shade), strength * glow)),
             )
-            .child(icon(glyph, GLYPH, ink))
+            .child(icon(glyph, drawn, ink))
             .children(self.ring(part, dark, window).into_iter().flatten())
     }
 
@@ -795,8 +993,9 @@ impl SoundView {
         filled: (f32, f32),
         thumb: (f32, f32),
         names: [&'static str; 3],
-        dark: bool,
+        skin: Skin,
     ) -> Div {
+        let Skin { dark, film } = skin;
         let pick = usize::from(dark);
         let ink = hex(colors::INK[pick]);
         let whole = width.map_or(0., f32::floor);
@@ -822,7 +1021,14 @@ impl SoundView {
             .relative()
             .h(px(TRACK))
             .rounded(px(TRACK / 2.))
-            .bg(alpha(ink, colors::TRACK));
+            .bg(alpha(
+                ink,
+                if film {
+                    colors::FILM_TRACK
+                } else {
+                    colors::TRACK
+                },
+            ));
         track = match (grows, width) {
             (true, _) => track.flex_1().min_w_0(),
             (false, width) => track.flex_none().w(px(width.unwrap_or_default())),
@@ -846,7 +1052,7 @@ impl SoundView {
                     .size(px(THUMB))
                     .rounded_full()
                     .opacity(shown)
-                    .bg(alpha(ink, colors::STRONG))
+                    .bg(alpha(ink, if film { 1. } else { colors::STRONG }))
                     .shadow(vec![BoxShadow {
                         color: hex(colors::THUMB_GLOW[pick]),
                         offset: point(px(0.), px(0.)),
@@ -865,14 +1071,18 @@ impl SoundView {
         let text = alpha(ink, colors::STRONG);
         let focused = hex(colors::MENU_FOCUSED[pick]);
         let dots = self.dots.clone();
+        let (menu_right, menu_bottom) = match self.film_size() {
+            Some(size) => (size.menu_right, controls::FILM_MENU_BOTTOM),
+            None => (MENU_RIGHT, MENU_BOTTOM),
+        };
         let sheet = |id: &'static str| {
             div()
                 .id(id)
                 .debug_selector(move || id.into())
                 .occlude()
                 .absolute()
-                .right(px(MENU_RIGHT))
-                .bottom(px(MENU_BOTTOM))
+                .right(px(menu_right))
+                .bottom(px(menu_bottom))
                 .w(px(MENU_WIDTH))
                 .rounded(px(2.))
                 .bg(hex(colors::MENU[pick]))
@@ -959,7 +1169,7 @@ impl SoundView {
                                 ),
                         )
                 };
-                sheet("sound-menu")
+                let menu = sheet("sound-menu")
                     .child(
                         entry(0, "sound-download", "FileDownload", "Download").on_click(
                             cx.listener(|this, _, window, cx| {
@@ -971,7 +1181,18 @@ impl SoundView {
                     .child(
                         entry(1, "sound-speed", "SlowMotionVideo", "Playback speed")
                             .on_click(cx.listener(|this, _, _, cx| this.show_speeds(false, cx))),
+                    );
+                if self.film.is_some() {
+                    menu.child(
+                        entry(2, "sound-pip", "PictureInPictureAlt", "Picture in picture")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.picture_in_picture(cx);
+                                window.blur(cx);
+                            })),
                     )
+                } else {
+                    menu
+                }
             }
             SoundMenu::Speeds { row: on, lined } => {
                 let wide = MENU_WIDTH - SPEED_SCROLLBAR;
@@ -1066,7 +1287,13 @@ impl Render for SoundView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let dark = cx.theme().mode.is_dark();
         let pick = usize::from(dark);
-        let ink = hex(colors::INK[pick]);
+        // A film's controls are white whatever the theme; its menu follows the theme.
+        let film = self.film.is_some();
+        let lit = dark || film;
+        let sized = self.film_size().unwrap_or(controls::FILM_SMALL);
+        let boxed = if film { sized.button } else { BUTTON };
+        let volume_open = if film { sized.volume_open } else { VOLUME_OPEN };
+        let ink = hex(colors::INK[usize::from(lit)]);
         let ready = self.is_ready();
         let state = self.shown;
         let focused = |part: Part| self.focus[part as usize].is_focused(window);
@@ -1095,6 +1322,29 @@ impl Render for SoundView {
         self.volume_open.aim(f32::from(u8::from(open)));
         self.volume_back.aim(f32::from(u8::from(open)));
         self.volume_thumb.aim(f32::from(u8::from(volume_thumb)));
+        // A film that begins to play keeps its controls a while.
+        if self
+            .film
+            .as_ref()
+            .is_some_and(|film| film.was_paused && !self.shown.paused)
+        {
+            self.linger(cx);
+        }
+        let film_shown = self.film_shown();
+        let paused = self.shown.paused;
+        if let Some(film) = &mut self.film {
+            film.was_paused = paused;
+            match film_shown {
+                // Back at once where they had gone, quickly where they were going.
+                true if film.panel.now() <= 0. => {
+                    film.panel = Eased::at(1., controls::FILM_FADE);
+                }
+                true => film.panel.aim_in(1., controls::FILM_FADE),
+                false => film.panel.aim_in(0., controls::FILM_FADE_OUT),
+            }
+            let on = ready && (film.over_full || film.full_focus.is_focused(window));
+            film.full_glow.aim(f32::from(u8::from(on)));
+        }
         let moving = [
             self.play_glow,
             self.more_glow,
@@ -1104,7 +1354,11 @@ impl Render for SoundView {
             self.volume_thumb,
         ]
         .iter()
-        .any(Eased::moving);
+        .any(Eased::moving)
+            || self
+                .film
+                .as_ref()
+                .is_some_and(|film| film.panel.moving() || film.full_glow.moving());
         // The list of speeds knows how far it scrolls once it was laid out: its scrollbar
         // is drawn then.
         let unmeasured = matches!(self.menu, Some(SoundMenu::Speeds { .. }))
@@ -1119,7 +1373,7 @@ impl Render for SoundView {
                 Part::Play,
                 if state.paused { "PlayArrow" } else { "Pause" },
                 self.play_glow.now(),
-                dark,
+                lit,
                 window,
             )
             .on_hover(cx.listener(|this, over: &bool, _, cx| {
@@ -1133,12 +1387,16 @@ impl Render for SoundView {
             }));
 
         let (now, length) = controls::time_texts(state.position, state.duration);
-        let strong = alpha(ink, colors::STRONG);
+        let strong = if film {
+            ink
+        } else {
+            alpha(ink, colors::STRONG)
+        };
         let times = div()
             .flex()
             .flex_none()
             .items_center()
-            .ml(px(controls::TIME_BEFORE))
+            .ml(px(if film { 0. } else { controls::TIME_BEFORE }))
             .child(
                 div()
                     .debug_selector(|| "sound-time".into())
@@ -1161,11 +1419,20 @@ impl Render for SoundView {
             .track_focus(&self.focus[Part::Timeline as usize])
             .relative()
             .flex()
-            .flex_1()
-            .min_w_0()
-            .items_center()
-            .h(px(BUTTON))
-            .px(px(SLIDER_EDGE))
+            .map(|timeline| match film {
+                true => timeline
+                    .flex_none()
+                    .w_full()
+                    .items_start()
+                    .h(px(controls::FILM_TIMELINE))
+                    .px(px(sized.edge)),
+                false => timeline
+                    .flex_1()
+                    .min_w_0()
+                    .items_center()
+                    .h(px(BUTTON))
+                    .px(px(SLIDER_EDGE)),
+            })
             .when(ready, |timeline| timeline.cursor_pointer())
             .on_hover(cx.listener(|this, over: &bool, _, cx| {
                 this.over[Part::Timeline as usize] = *over;
@@ -1179,25 +1446,25 @@ impl Render for SoundView {
                     wide.map(controls::loaded_width),
                     (
                         wide.map_or(0., |wide| controls::played_width(at, wide)),
-                        colors::STRONG,
+                        if film { 1. } else { colors::STRONG },
                     ),
                     (
                         wide.map_or(0., |wide| controls::thumb_left(at, wide)),
                         self.time_thumb.now(),
                     ),
                     ["sound-track", "sound-played", "sound-thumb"],
-                    dark,
+                    Skin { dark: lit, film },
                 )
                 .child(Self::placed(&self.track)),
             )
-            .children(
-                self.ring(Part::Timeline, dark, window)
-                    .into_iter()
-                    .flatten(),
-            );
+            .children(self.ring(Part::Timeline, lit, window).into_iter().flatten());
 
         let shown = controls::shown_volume(state.volume, state.muted);
-        let (shade, strength) = colors::POINTED;
+        let (shade, strength) = if film {
+            colors::FILM_POINTED
+        } else {
+            colors::POINTED
+        };
         let volume = div()
             .id("sound-volume")
             .debug_selector(|| "sound-volume".into())
@@ -1206,13 +1473,24 @@ impl Render for SoundView {
             .flex_none()
             .items_center()
             .justify_end()
-            .h(px(BUTTON))
-            .w(px(BUTTON + (VOLUME_OPEN - BUTTON) * open))
+            .h(px(boxed))
+            .w(px(boxed + (volume_open - boxed) * open))
             .on_hover(cx.listener(|this, over: &bool, _, cx| {
                 this.over[Part::Volume as usize] = *over;
                 cx.notify();
             }))
-            .child(
+            .child(if film {
+                let (circle, closed) = (sized.circle, sized.back_closed);
+                let opened = sized.volume_open - sized.back_right;
+                div()
+                    .absolute()
+                    .right(px(sized.back_right))
+                    .top(px((boxed - circle) / 2.))
+                    .h(px(circle))
+                    .w(px(closed + (opened - closed) * open))
+                    .rounded(px(circle / 2.))
+                    .bg(alpha(hex(shade), strength * self.volume_back.now()))
+            } else {
                 div()
                     .absolute()
                     .right_0()
@@ -1220,8 +1498,8 @@ impl Render for SoundView {
                     .h(px(BUTTON))
                     .w(px(BUTTON + (VOLUME_OPEN - BUTTON) * open))
                     .rounded(px(BUTTON / 2.))
-                    .bg(alpha(hex(shade), strength * self.volume_back.now())),
-            )
+                    .bg(alpha(hex(shade), strength * self.volume_back.now()))
+            })
             .when(open > 0., |volume| {
                 volume.child(
                     div()
@@ -1232,7 +1510,7 @@ impl Render for SoundView {
                         .flex()
                         .flex_none()
                         .items_center()
-                        .h(px(BUTTON))
+                        .h(px(boxed))
                         .w(px(VOLUME_TRACK * open))
                         .cursor_pointer()
                         .when(open < 1., |slider| slider.overflow_hidden())
@@ -1246,7 +1524,10 @@ impl Render for SoundView {
                                 Some(VOLUME_TRACK),
                                 false,
                                 None,
-                                (controls::volume_width(shown), colors::LOADED),
+                                (
+                                    controls::volume_width(shown),
+                                    if film { 1. } else { colors::LOADED },
+                                ),
                                 (
                                     controls::thumb_left(f64::from(shown), VOLUME_TRACK),
                                     self.volume_thumb.now(),
@@ -1256,11 +1537,11 @@ impl Render for SoundView {
                                     "sound-volume-filled",
                                     "sound-volume-thumb",
                                 ],
-                                dark,
+                                Skin { dark: lit, film },
                             )
                             .child(Self::placed(&self.slider)),
                         )
-                        .children(self.ring(Part::Volume, dark, window).into_iter().flatten()),
+                        .children(self.ring(Part::Volume, lit, window).into_iter().flatten()),
                 )
             })
             .child(
@@ -1272,7 +1553,7 @@ impl Render for SoundView {
                         "VolumeUp"
                     },
                     0.,
-                    dark,
+                    lit,
                     window,
                 )
                 .on_click(cx.listener(|this, event: &ClickEvent, _, cx| {
@@ -1284,7 +1565,7 @@ impl Render for SoundView {
 
         let dots = self.dots.clone();
         let more = self
-            .round(Part::More, "MoreVert", self.more_glow.now(), dark, window)
+            .round(Part::More, "MoreVert", self.more_glow.now(), lit, window)
             .on_hover(cx.listener(|this, over: &bool, _, cx| {
                 this.over[Part::More as usize] = *over;
                 cx.notify();
@@ -1300,20 +1581,11 @@ impl Render for SoundView {
                     .size_full(),
             );
 
-        div()
+        let root = div()
             .id("sound-player")
             .debug_selector(|| "sound-player".into())
             .track_focus(&self.focus[Part::Player as usize])
             .relative()
-            .flex()
-            .flex_none()
-            .items_center()
-            .w(px(WIDTH))
-            .max_w_full()
-            .h(px(HEIGHT))
-            .px(px(EDGE))
-            .rounded(px(HEIGHT / 2.))
-            .bg(tint(colors::PANEL[pick]))
             .on_key_down(cx.listener(Self::on_key))
             .on_mouse_down(
                 MouseButton::Left,
@@ -1321,14 +1593,174 @@ impl Render for SoundView {
                     this.quiet = false;
                     cx.notify();
                 }),
+            );
+        let rings = self.ring(Part::Player, lit, window);
+        let menu = self.menu.map(|open| self.render_menu(open, dark, cx));
+        let holding = self.holding(cx);
+        let Some(film) = &self.film else {
+            return root
+                .flex()
+                .flex_none()
+                .items_center()
+                .w(px(self.width))
+                .max_w_full()
+                .h(px(HEIGHT))
+                .px(px(EDGE))
+                .rounded(px(HEIGHT / 2.))
+                .bg(tint(colors::PANEL[pick]))
+                .child(play)
+                .child(times)
+                .child(timeline)
+                .child(volume)
+                .child(more)
+                .children(rings.into_iter().flatten())
+                .children(holding)
+                .children(menu)
+                .into_any_element();
+        };
+        // A film: its picture takes a click, and over the picture's foot lie a shade, the
+        // row of buttons and the timeline, which go while it plays and the pointer rests.
+        let seen = film.panel.now();
+        let fullscreen = film.fullscreen;
+        let (shade, strength) = colors::FILM_POINTED;
+        let inset = (sized.button - sized.circle) / 2.;
+        let full = div()
+            .id("sound-full")
+            .debug_selector(|| "sound-full".into())
+            .track_focus(&film.full_focus)
+            .relative()
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .size(px(sized.button))
+            .map(|button| match ready {
+                true => button.cursor_pointer(),
+                false => button.opacity(colors::DISABLED),
+            })
+            .child(
+                div()
+                    .absolute()
+                    .top(px(inset))
+                    .left(px(inset))
+                    .right(px(inset))
+                    .bottom(px(inset))
+                    .rounded_full()
+                    .bg(alpha(hex(shade), strength * film.full_glow.now())),
             )
-            .child(play)
-            .child(times)
-            .child(timeline)
-            .child(volume)
-            .child(more)
-            .children(self.ring(Part::Player, dark, window).into_iter().flatten())
-            .children(self.holding(cx))
-            .children(self.menu.map(|open| self.render_menu(open, dark, cx)))
+            .child(icon(
+                if fullscreen {
+                    "FullscreenExit"
+                } else {
+                    "Fullscreen"
+                },
+                sized.glyph,
+                ink,
+            ))
+            .on_hover(cx.listener(|this, over: &bool, _, cx| {
+                if let Some(film) = &mut this.film {
+                    film.over_full = *over;
+                }
+                cx.notify();
+            }))
+            .on_click(cx.listener(|this, _, window, cx| this.toggle_fullscreen(window, cx)));
+        let grain = window.scale_factor() * muxus_ui::zoom::zoom();
+        let shades = colors::FILM_SHADE.windows(2).map(|pair| {
+            let ((from, light), (to, deep)) = (pair[0], pair[1]);
+            // Each slice ends on a whole pixel, so that no seam shows between two.
+            let (from, to) = (
+                (from * sized.shade * grain).round() / grain,
+                (to * sized.shade * grain).round() / grain,
+            );
+            div()
+                .absolute()
+                .left_0()
+                .right_0()
+                .top(px(from))
+                .h(px(to - from))
+                .bg(linear_gradient(
+                    180.,
+                    linear_color_stop(alpha(hex(colors::FILM_ROOM), light), 0.),
+                    linear_color_stop(alpha(hex(colors::FILM_ROOM), deep), 1.),
+                ))
+        });
+        root.size_full()
+            .on_mouse_move(cx.listener(Self::stir))
+            .on_hover(cx.listener(|this, over: &bool, _, cx| {
+                // The pointer left: the controls of a film that plays go at once.
+                if let Some(film) = &mut this.film
+                    && !*over
+                {
+                    film.stirred = None;
+                }
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .id("sound-picture")
+                    .debug_selector(|| "sound-picture".into())
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .right_0()
+                    .bottom(px(sized.button + controls::FILM_TIMELINE))
+                    .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
+                        // The second click of two undoes the first and takes the screen.
+                        this.toggle_play(cx);
+                        if event.click_count() == 2 {
+                            this.toggle_fullscreen(window, cx);
+                        }
+                    })),
+            )
+            .when(seen > 0., |root| {
+                root.child(
+                    div()
+                        .debug_selector(|| "sound-panel".into())
+                        .absolute()
+                        .left_0()
+                        .right_0()
+                        .bottom_0()
+                        .h(px(sized.shade))
+                        .opacity(seen)
+                        .children(shades)
+                        .child(
+                            div()
+                                .id("sound-bar")
+                                .debug_selector(|| "sound-bar".into())
+                                .absolute()
+                                .left_0()
+                                .right_0()
+                                .bottom_0()
+                                .flex()
+                                .flex_col()
+                                .on_hover(cx.listener(|this, over: &bool, _, cx| {
+                                    if let Some(film) = &mut this.film {
+                                        film.over_bar = *over;
+                                    }
+                                    cx.notify();
+                                }))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_none()
+                                        .items_center()
+                                        .h(px(sized.button))
+                                        .pl(px(sized.before))
+                                        .pr(px(sized.after))
+                                        .child(play)
+                                        .child(times)
+                                        .child(div().flex_1())
+                                        .child(volume)
+                                        .child(full)
+                                        .child(more),
+                                )
+                                .child(timeline),
+                        ),
+                )
+            })
+            .children(rings.into_iter().flatten())
+            .children(holding)
+            .children(menu)
+            .into_any_element()
     }
 }

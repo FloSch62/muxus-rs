@@ -40,5 +40,6 @@ pub mod thumbnails;
 pub mod tool_pane;
 pub mod transfer;
 pub mod video;
+pub mod video_view;
 pub mod view;
 pub mod window;

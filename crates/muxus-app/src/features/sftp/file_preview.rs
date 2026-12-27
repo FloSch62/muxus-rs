@@ -117,9 +117,6 @@ pub enum FileFallbackReason {
     Editor(EditorRefusal),
     PreviewTooLarge,
     PreviewFailed,
-    /// Nothing in this app plays or reads the kind: video and PDFs. The client has no such
-    /// page, it shows them itself.
-    LeftToPrograms,
 }
 
 /// What a page says where a file is not shown.
@@ -180,14 +177,6 @@ pub fn file_fallback_text(
         FileFallbackReason::PreviewFailed => (
             format!("{name} cannot be shown here"),
             kind.map_or("It could not be read.", unreadable).to_string(),
-        ),
-        FileFallbackReason::LeftToPrograms => (
-            format!("{name} cannot be shown here"),
-            match kind {
-                Some(FilePreviewKind::Pdf) => "PDFs are left to your own programs.",
-                _ => "Video is left to your own programs.",
-            }
-            .to_string(),
         ),
     };
     FileFallbackText { title, detail }
@@ -388,19 +377,6 @@ mod tests {
         assert_eq!(
             file_fallback_text("odd", failed, None, None).detail,
             "It could not be read."
-        );
-    }
-
-    /// No test of the client's: it plays video and reads PDFs itself.
-    #[test]
-    fn says_of_video_and_pdfs_that_other_programs_show_them() {
-        let left = FileFallbackReason::LeftToPrograms;
-        let pdf = file_fallback_text("manual.pdf", left, Some(FilePreviewKind::Pdf), None);
-        assert_eq!(pdf.title, "manual.pdf cannot be shown here");
-        assert_eq!(pdf.detail, "PDFs are left to your own programs.");
-        assert_eq!(
-            file_fallback_text("clip.webm", left, Some(FilePreviewKind::Video), None).detail,
-            "Video is left to your own programs."
         );
     }
 }

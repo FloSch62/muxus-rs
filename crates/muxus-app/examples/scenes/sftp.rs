@@ -17,8 +17,8 @@
 //! beside web-01) and `local` (this computer's files, in the sidebar).
 //! `MUXUS_SCENE=preview` shows a file as itself or the page that stands in for it, by
 //! `MUXUS_PREVIEW=picture|font|pdf|binary`, or the file `MUXUS_PREVIEW_FILE` names;
-//! `MUXUS_PDF` works the reader of a PDF and `MUXUS_AUDIO` the player of a sound file (see
-//! there).
+//! `MUXUS_PDF` works the reader of a PDF and `MUXUS_AUDIO` the player of a sound file or the
+//! controls of a video (see there).
 //! `MUXUS_SFTP_VIEW=details|tree|icons|large-icons` picks the view (the tree opens `conf` and
 //! `logs`), `MUXUS_SFTP_SELECT=a,b` selects entries, `MUXUS_SFTP_SECOND=local` shows this
 //! computer's files on the second side, and `MUXUS_SFTP_SECOND=host:<alias>` a host of the

@@ -41,6 +41,30 @@ pub mod media_controls {
     pub const MENU_SHADOW: (&str, f32) = ("#000000", 0.4);
     pub const CHECK: &str = "#4285f4";
     pub const SCROLL_THUMB: [&str; 2] = ["#d1d1d1", "#5e5e5e"];
+    /// A film's controls are white; the circle behind a button the pointer is on.
+    pub const FILM_POINTED: (&str, f32) = ("#202124", 0.71);
+    pub const FILM_TRACK: f32 = 0.3;
+    /// The room around a film, and the shade at the foot of its picture: how far down the
+    /// shade (of 1) it is how dark.
+    pub const FILM_ROOM: &str = "#000000";
+    pub const FILM_SHADE: [(f32, f32); 16] = [
+        (0., 0.),
+        (0.081, 0.01),
+        (0.155, 0.047),
+        (0.225, 0.106),
+        (0.29, 0.176),
+        (0.353, 0.26),
+        (0.412, 0.353),
+        (0.471, 0.45),
+        (0.529, 0.55),
+        (0.588, 0.647),
+        (0.647, 0.74),
+        (0.71, 0.824),
+        (0.775, 0.894),
+        (0.845, 0.953),
+        (0.919, 0.99),
+        (1., 1.),
+    ];
 }
 
 /// Chromium's PDF reader, which the client leaves a PDF to (`PdfViewer` of

@@ -48,6 +48,7 @@ use super::palette::{PICTURE_SQUARE, PICTURE_SQUARES_DARK, PICTURE_SQUARES_LIGHT
 use super::pdf_view::{PdfView, PdfViewEvent};
 use super::services::{notify, services};
 use super::sound_view::{SoundView, SoundViewEvent};
+use super::video_view::{VideoView, VideoViewEvent};
 
 /// Something the tab around the page does for it.
 pub type Hook = Rc<dyn Fn(&mut Window, &mut App)>;
@@ -128,6 +129,8 @@ pub enum PreviewState {
     Document,
     /// A sound file in its player.
     Sound,
+    /// A video file in its player.
+    Video,
     Fallback(FileFallbackReason),
     Failed(String),
 }
@@ -145,6 +148,8 @@ enum Shown {
     Document(Entity<PdfView>),
     /// A sound file, in the player that plays it.
     Sound(Entity<SoundView>),
+    /// A video file, in the player that plays it.
+    Film(Entity<VideoView>),
     /// What stands where the file cannot be shown.
     Fallback(FileFallbackReason),
     /// The file could not be fetched: trying again may show it.
@@ -168,6 +173,13 @@ struct Fetched {
     mtime_ms: Option<i64>,
 }
 
+/// What a video said of itself when it was open.
+struct FilmOpened {
+    /// The size of its pictures, where it has any that are decoded.
+    size: Option<(u32, u32)>,
+    controls: Option<Entity<SoundView>>,
+}
+
 pub struct FilePreviewPage {
     conn_id: Option<String>,
     path: String,
@@ -179,6 +191,8 @@ pub struct FilePreviewPage {
     shown: Shown,
     fetched: Option<Fetched>,
     zoom: ImageZoom,
+    /// Of a video that is open: the size of its pictures, and its controls.
+    film: Option<FilmOpened>,
     /// The room the picture has, to tell whether it was scaled down.
     room: Rc<Cell<Option<Bounds<Pixels>>>>,
     /// A program is being started for the file.
@@ -348,6 +362,7 @@ impl FilePreviewPage {
             },
             fetched: None,
             zoom: ImageZoom::Fit,
+            film: None,
             room: Rc::new(Cell::new(None)),
             opening: false,
             open_with: None,
@@ -362,12 +377,10 @@ impl FilePreviewPage {
         self.conn_id.as_deref().is_some_and(is_local_side)
     }
 
-    /// The kind of preview the file gets here: pictures, fonts and PDFs are drawn and sound
-    /// is played, video is handed to the programs of this computer.
+    /// The kind of preview the file gets here: pictures, fonts and PDFs are drawn, sound
+    /// and video are played.
     fn drawn(&self) -> Option<FilePreviewKind> {
-        self.format
-            .map(|format| format.kind)
-            .filter(|kind| *kind != FilePreviewKind::Video)
+        self.format.map(|format| format.kind)
     }
 
     /// What the page shows now.
@@ -378,6 +391,7 @@ impl FilePreviewPage {
             Shown::Typeface(_) => PreviewState::Typeface,
             Shown::Document(_) => PreviewState::Document,
             Shown::Sound(_) => PreviewState::Sound,
+            Shown::Film(_) => PreviewState::Video,
             Shown::Fallback(reason) => PreviewState::Fallback(*reason),
             Shown::Failed(message) => PreviewState::Failed(message.clone()),
         }
@@ -395,6 +409,7 @@ impl FilePreviewPage {
     pub fn player(&self) -> Option<Entity<SoundView>> {
         match &self.shown {
             Shown::Sound(player) => Some(player.clone()),
+            Shown::Film(_) => self.film.as_ref().and_then(|film| film.controls.clone()),
             _ => None,
         }
     }
@@ -411,6 +426,12 @@ impl FilePreviewPage {
                 size: Some((width, height)),
                 ..
             }) => Some(format!("{width} × {height}")),
+            // As the client says it of a video (`onLoadedMetadata`).
+            Shown::Film(_) => self
+                .film
+                .as_ref()
+                .and_then(|film| film.size)
+                .map(|(width, height)| format!("{width} × {height}")),
             _ => None,
         }
     }
@@ -436,8 +457,7 @@ impl FilePreviewPage {
             return;
         }
         let Some(kind) = self.drawn() else {
-            // Video: nothing here plays it.
-            self.shown = Shown::Fallback(FileFallbackReason::LeftToPrograms);
+            self.shown = Shown::Fallback(FileFallbackReason::PreviewFailed);
             cx.notify();
             return;
         };
@@ -521,6 +541,9 @@ impl FilePreviewPage {
                 FilePreviewKind::Audio => {
                     Some(Shown::Sound(cx.new(|cx| SoundView::new(bytes, &name, cx))))
                 }
+                FilePreviewKind::Video => {
+                    Some(Shown::Film(cx.new(|cx| VideoView::new(bytes, &name, cx))))
+                }
                 _ => {
                     let font = cx
                         .background_executor()
@@ -555,6 +578,25 @@ impl FilePreviewPage {
                             SoundViewEvent::Download => this.download(cx),
                             SoundViewEvent::Failed => {
                                 this.shown = Shown::Fallback(FileFallbackReason::PreviewFailed);
+                                cx.notify();
+                            }
+                            _ => {}
+                        }))
+                    }
+                    // The same of a video; once it is open the page's header says its size.
+                    Some(Shown::Film(video)) => {
+                        Some(cx.subscribe(video, |this, video, event, cx| match event {
+                            VideoViewEvent::Download => this.download(cx),
+                            VideoViewEvent::Failed => {
+                                this.shown = Shown::Fallback(FileFallbackReason::PreviewFailed);
+                                cx.notify();
+                            }
+                            VideoViewEvent::Opened => {
+                                let video = video.read(cx);
+                                this.film = Some(FilmOpened {
+                                    size: video.size(),
+                                    controls: video.controls(),
+                                });
                                 cx.notify();
                             }
                         }))
@@ -1275,6 +1317,13 @@ impl Render for FilePreviewPage {
                 .child(reader.clone())
                 .into_any_element(),
             Shown::Sound(player) => self.render_sound(player.clone(), &theme),
+            Shown::Film(video) => div()
+                .flex()
+                .flex_1()
+                .min_h_0()
+                .min_w_0()
+                .child(video.clone())
+                .into_any_element(),
             Shown::Fallback(reason) => self.render_fallback(*reason, &theme, cx),
             Shown::Failed(message) => self.render_failed(message.clone(), &theme, cx),
         };

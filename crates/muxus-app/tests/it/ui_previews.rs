@@ -53,6 +53,11 @@ fn seed(root: &std::path::Path) {
         include_bytes!("../fixtures/previews/tone.wav"),
     )
     .unwrap();
+    std::fs::write(
+        root.join("film.mp4"),
+        include_bytes!("../fixtures/previews/film.mp4"),
+    )
+    .unwrap();
     // No sound at all under the name of one.
     let noise: Vec<u8> = (0..4096u32).map(|at| (at * 31 % 251) as u8).collect();
     std::fs::write(root.join("noise.mp3"), noise).unwrap();
@@ -147,6 +152,37 @@ fn a_pdf_is_a_tab_with_its_reader(cx: &mut TestAppContext) {
     reader.read_with(cx, |reader, _| {
         assert_eq!(reader.title(), "Operations manual");
         assert_eq!(reader.page_count(), 3);
+    });
+}
+
+/// A video file is a tab with its player, and the page's header says the size of its
+/// pictures once the file is open.
+#[gpui::test]
+fn a_video_file_is_a_tab_with_its_player(cx: &mut TestAppContext) {
+    let fx = Fixture::start(seed);
+    // The sound plays to nobody.
+    cx.update(|cx| {
+        cx.set_global(SoundOutput(Arc::new(|format| {
+            Box::new(ClockSink::system(format))
+        })));
+    });
+    let _window = open_files(&fx, &["/film.mp4"], cx);
+    let (shown, state) = page("/film.mp4", cx);
+    assert_eq!(state, PreviewState::Video);
+    wait_until(cx, Duration::from_secs(20), "the film", |cx| {
+        shown.read_with(cx, |shown, cx| {
+            shown.detail().as_deref() == Some("640 × 360")
+                && shown
+                    .player()
+                    .is_some_and(|controls| controls.read(cx).is_ready())
+        })
+    });
+    let controls = cx
+        .update(|cx| shown.read(cx).player())
+        .expect("the controls");
+    controls.read_with(cx, |controls, _| {
+        assert!(controls.is_film());
+        assert_eq!(controls.state().duration, 2.);
     });
 }
 
