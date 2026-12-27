@@ -127,8 +127,8 @@ piece is built and tested here and still has to be mounted by the window (see
 | Feature | TypeScript source | Status | Note |
 |---|---|---|---|
 | Local sessions: the browser of a local terminal shows this computer's files and follows the shell's folder | file-browser.ts (`fileBrowserConnection`), layout/Sidebar.tsx | done | the folder of PowerShell, tmux and WSL shells is what the terminal packages report as the tab's `terminal_cwd`; that of a shell in a WSL distribution is kept as its Windows path (`\\wsl.localhost\<name>\…`, `hosts::wsl::followed_cwd`), which cannot be run here |
-| Two sides: *Show other files beside*, the picker, pane titles, the status page, the copy arrows, dragging from one side to the other, stacking under 640px | SftpPanel.tsx, components/files/FilePaneTitle.tsx, FileSideStatus.tsx, FileSidePicker.tsx, state/file-side.ts, file-side-sources.ts, files-drag.ts | partial | `panel/sides.rs`, `file_side.rs` (file-side.test.ts ported for what is here): this computer, the same server in another folder, and the open sessions. Missing: saved hosts in the picker, connecting to one for the side, and *Reconnect* — they need the window's sign-in prompts |
-| Views: Details, Tree, Icons, Large icons with thumbnails of pictures; the view and sort menu | sftp-view.ts, components/files/FileListing.tsx, FileViewMenu.tsx, sftp-thumbnails.ts | done | `view.rs`, `panel/listing.rs`, `thumbnails.rs`; the three test files ported |
+| Two sides: *Show other files beside*, the picker, pane titles, the status page, the copy arrows, dragging from one side to the other, stacking under 640px | SftpPanel.tsx, components/files/FilePaneTitle.tsx, FileSideStatus.tsx, FileSidePicker.tsx, state/file-side.ts, file-side-sources.ts, files-drag.ts | done | `panel/sides.rs`, `file_side.rs` (file-side.test.ts ported): this computer, the same server in another folder, the open sessions and the saved hosts. A saved host picked under *Show beside* is connected for the side alone, its sign-in questions (password, passphrase, host key, one-time code) are asked in the window the side is in, and *Reconnect* on the status page tries again. The second side belongs to its window (`SftpServices` no longer carries one for all windows) |
+| Views: Details, Tree, Icons, Large icons with thumbnails of pictures; the view and sort menu | sftp-view.ts, components/files/FileListing.tsx, FileViewMenu.tsx, sftp-thumbnails.ts | done | `view.rs`, `panel/listing.rs`, `thumbnails.rs`; the three test files ported. The thumbnail of an AVIF picture comes from `avif.rs` (the one that stands still, of a file whose pictures follow one another) |
 | One click opens, or a double click by a setting | sftp-view.ts (`fileOpenGesture`) | done | the setting is read through `browser_prefs.rs` (keys `fileBrowserView`, `fileBrowserOpenGesture`, `fileBrowserLocalSide` of `prefs.extra` until the store has typed fields); its row in the settings is the settings package's |
 | Keyboard: arrows (Left and Right open and close a folder of the tree), Home/End, Page Up/Down, Enter, Backspace for the folder above, F2, typing a name's start, Ctrl/Cmd+A, Esc, Delete | components/files/FileListing.tsx | done | `view.rs` (`moved_cursor`, `type_ahead_index`), `panel/listing.rs`, `selection.rs`; sftp-selection.test.ts ported |
 | The row menu of 0.18 | components/files/FilePane.tsx | done | |
@@ -137,17 +137,19 @@ piece is built and tested here and still has to be mounted by the window (see
 | A panel of the sidebar only, with the 0.18 header | file-browser.ts, layout/Sidebar.tsx, SftpPanel.tsx (`PanelHeader`) | done | the sheet theme and 30px fields in the sidebar |
 | *Fill the window* and Esc | layout/Sidebar.tsx (`fullView`) | partial | the browser's part is done (`SftpPanelEvent::FullChanged`, `DockedFileBrowser::set_full`). window: drawn for now as a sheet over the window from `ui/sftp.rs`; the 0.18 sidebar's `fullView` replaces it |
 | The file browser as a tool pane in a tab | components/ToolPane.tsx | partial | `tool_pane.rs`: `files_tool_pane` builds the browser (no title row of its own, `SftpPanel::header_actions` for the pane's heading). window: the tool tab, its notices (*Connecting…*, *This host offers no SFTP*) and keeping `place_now()` are not there |
-| Rename selects the name without its extension | components/files/file-targets.ts (`renamedPart`) | partial | `file_targets::renamed_part` ported and tested; the prompt still selects the whole name |
-| Files dropped from the desktop onto a folder row go into that folder | files-drag.ts | missing | they go into the folder on show; entries dragged from the other side do go into the folder row |
+| Rename selects the name without its extension | components/files/file-targets.ts (`renamedPart`) | done | the prompt opens with `file_targets::renamed_part` selected (`PromptOptions::initial_selection`): a folder's whole name, a file's name up to its last dot, a dot file whole (`panel/tests.rs`) |
+| Files dropped from the desktop onto a folder row go into that folder | files-drag.ts | done | the row under the pointer is marked and named in the hint while the files are over it, and takes them; anywhere else they go into the folder on show (`panel/listing.rs`, `panel/tests.rs`) |
 
 ### Previews and opening
 
 | Feature | TypeScript source | Status | Note |
 |---|---|---|---|
 | Which files are shown as themselves, what is said of one that is not | client/src/file-preview.ts | done | `file_preview.rs`; file-preview.test.ts ported |
-| Pictures: fitted, enlarged or filling by a click, squares behind what is transparent, size in the header | components/FilePreview.tsx (`ImageViewer`) | done | `preview_page.rs`. The engine has no zoom cursors (a hand), smooths an enlarged picture instead of showing its pixels, and an SVG gets no squares |
-| Fonts: the letters and the line at five sizes | components/FilePreview.tsx (`FontViewer`) | partial | TTF and OTF in the file's own family, weight and slant. WOFF and WOFF2 get the page below: the text system does not read them |
-| Sound, video, PDF | components/FilePreview.tsx (`AudioViewer`, `VideoViewer`, `PdfViewer`) | partial | no player and no reader in this app: the page below with the same actions, saying *Sound and video are left to your own programs.* / *PDFs are left to your own programs.* |
+| Pictures: fitted, enlarged or filling by a click, squares behind what is transparent, size in the header | components/FilePreview.tsx (`ImageViewer`) | done | `preview_page.rs`, `picture.rs`. A GIF, APNG or WebP that moves moves (a time below 11 ms between two pictures is a tenth of a second, as in the engine); a picture that fills the room shows its pixels as blocks (`imageRendering: pixelated`, made on the processor since the renderer only smooths); an SVG has the size it says it has, squares behind it, and is drawn anew at every size; a `.cur` file is read as the icon file it is; the picture's `title` (*Click to enlarge*, *Click to fit*) is a tooltip. Compared with the client (a PNG with a hole and an SVG, fitted and filling): 0.00% fitted, 0.4% filling (the tooltip). **The pointer is a hand, not the zoom-in and zoom-out cursors**: GPUI's `CursorStyle` (gpui 0.3.0 `platform.rs`) has no such members and no way to set a cursor of one's own. A picture that moves and holds more than 256 MiB of pixels stops where they are reached; a picture that moves plays on without end where its file asks for a number of rounds. An AVIF picture (`avif.rs`) is read as the engine reads it, see *Pictures* below |
+| Fonts: the letters and the line at five sizes | components/FilePreview.tsx (`FontViewer`) | done | TTF and OTF in the file's own family, weight and slant. A WOFF or WOFF2 file is unpacked into the font it wraps (`wuff` 0.2.10, pure Rust) and shown the same way; one that does not unpack gets the page below, as a font Chromium cannot load does upstream. A line too long for the page goes on below, broken where the engine breaks it (between words, inside one only where it is too long alone), the size beside it on the baseline of its first line; a sign the file has none for is written in Chromium's standard font (Times New Roman, or what the system has in its place: Liberation Serif, Tinos, Nimbus Roman, DejaVu Serif), since GPUI asks no fallback of the caller's for a sign below 128 (`gpui_renderer_wgpu` 0.3.0 `cosmic_text_system.rs`, `pick_covering_slot`) |
+| PDF | components/FilePreview.tsx (`PdfViewer`: a frame with Chromium's own reader) | done | The reader is rebuilt as Electron 45.8.2 shows it. `pdf.rs`: the document through `hayro` 0.10.0 (pure Rust), Chromium's page layout (single and two-up, insets, the 4px between pages), fitting, the zoom steps, the device pixels a page and its shadow land on, the words of *Document properties*; tested. `pdf_view/`: the toolbar (sidebar, title, page number, zoom, fit, rotate, download, the menu), the thumbnails, the pages in a room that scrolls, the keys and Ctrl+wheel, *Two page view*, *Show annotations*, *Document properties*, the password dialog and the dialog for a file that is no PDF (`tests/it/ui_pdf_reader.rs`, `ui_previews.rs`). Sizes, colors, the icons and the Roboto font are the reader's own. What differs is under [The PDF reader](#the-pdf-reader) |
+| Sound | components/FilePreview.tsx (`AudioViewer`) | done | The file's icon, its name and Chromium's media controls as Electron 45.8.2 draws them, light and dark: play and pause, the time, the timeline, mute with the volume that opens beside it, the menu with *Download* and *Playback speed* and its list, the keys and the focus rings (`sound/controls.rs`, `sound_view/`; `tests/it/ui_audio_player.rs`). It plays: `symphonia` 0.6.1 reads MP3, WAV, FLAC, Ogg Vorbis, AAC-LC in M4A and ADTS, and WebM, `symphonia-opus` 0.1.3 Opus (`sound/decode.rs`); the speed keeps the pitch (`sound/stretch.rs`); the sound goes to the PulseAudio or PipeWire server on Linux (`pulseaudio` 0.3.2, `sound/pulse.rs`) and to the system's device on Windows and macOS (`cpal` 0.18.2, `sound/device.rs`); with no server or device it plays silently against a clock, as Chromium does. What differs is under [The sound player](#the-sound-player) |
+| Video | components/FilePreview.tsx (`VideoViewer`) | done | The picture at its own size, or as large as fits, in the middle of a black room under Chromium's video controls as Electron 45.8.2 draws them (`video.rs`, `video_view.rs`, the film's look of `sound_view`): the row of buttons over the timeline on the shade at the picture's foot, in the engine's two sizes (the large one from a width of 1441), gone two and a half seconds after the pointer last moved while the film plays and back with it; the menu with *Download*, *Playback speed* and *Picture in picture*; the whole screen by its button, a double click and Esc; a small window of the film's own (`video_pip.rs`). MP4, M4V and MOV with H.264 or AV1 and WebM with VP8, VP9 or AV1 are decoded in Rust; a film in HEVC plays its sound alone, as it does in the client. The header says the size of the pictures. See "The video player" |
 | The page for a binary, non-UTF-8 or too large file: *Open with default program*, *Open with…*, *Show in file manager*, *Download*, *Open as text* | components/FilePreview.tsx (`FileFallback`), RemoteEditorWorkspace.tsx | done | `preview_page.rs` with the header of 0.18 (reload, open, download, save, close) and the bar while a file loads. window: a view for the editor's tab strip, not registered there yet |
 | This computer's files open in your programs where they are | client/src/local-open.ts (`openLocalFile`) | done | no copy is made |
 | The temporary editor tab of a single click | state/tabs.ts (`previewPath`) | other package | the browser sends `SftpPanelEvent::PreviewFile`; the tab is the editor package's |
@@ -169,9 +171,10 @@ before and after the port, and the client's own figures for the same change:
 `sides` against `sftp-sides.png` and `sidebar` against `sftp.png` were compared as crops side
 by side: layout, labels, arrows, the hint, the selection and the columns are within 1 to 3
 px. What differs is the window's: the sidebar card's rounded corner, its 1px border and 6px
-inset (the scene draws a plain panel), and the dates of the seeded files. Tree, Icons, Large
-icons, this computer's files, the dark two sides and the four preview pages were checked by
-eye; they have no reference picture.
+inset (the scene draws a plain panel), and the dates of the seeded files. The numbers of both, light and dark,
+are in the table of screenshots below. Tree, Icons, Large icons and this computer's files
+were checked by eye; they have no reference picture. The preview pages were compared with
+the running 0.18 client (the same table, and the sections on the PDF reader and the players).
 
 ### In the window, and what it still has to do
 
@@ -182,8 +185,9 @@ sidebar's own state; a tool tab for files is made with `tool_pane::files_tool_pa
 its `place_now()` (`ui/tool_pane.rs::sync_file_panes`); `SftpPanelEvent::PreviewFile` opens the
 temporary tab; `download_file::Partials::shared().remove_all()` runs at quit (`ui/mod.rs`).
 
-- Register `preview_page::FilePreviewPage` with the editor's tab strip (`shows_file`,
-  `also_text`, `stands_in_for` say which files it takes): only the scenes show the page.
+Done since: `preview_page::FilePreviewPage` is a tab kind of the editor's strip
+(`preview_tab::register_preview_tabs`, called from `ui/features.rs`), opened as the temporary
+tab on `SftpPanelEvent::PreviewFile`, in the main window and in the file browser window.
 - Settings: the row for the opening click; remove 0.15's *file browser position* row. When the
   store has typed fields for the three keys above, `browser_prefs.rs` switches to them (its
   test says when).
@@ -202,6 +206,12 @@ Crops of the reference: the panel is `1040,93,380,787`, the editor
 | remote-editor.png, editor | 1.81% | 1.60% | the cursor (not drawn in the capture), text ±1 device px; the `yaml` label is `textDisabled`. Measured under Xvfb with lavapipe (`GPUI_X11_SCALE_FACTOR=2`), as this machine has no GNOME Shell; the minimap stays hidden as in the reference (no pointer over it); the earlier 2.09% (GNOME Shell) still lacked the current-line box, occurrence highlight, link underlines and overview ruler |
 | remote-editor.png, panel | 1.67% | — | as sftp.png |
 | remote-editor.png of 0.18, the editor (`scenes editor`, crop `334,97,1079,750`) | 1.60% | 1.53% | the text and its indent guides start 1.5 CSS px further left than Monaco's (line numbers within 1 device px; the gutter is the kit's), the number of the last, empty line is not dimmed, the cursor is drawn; status bar within 1 to 2 device px |
+| a picture (PNG with a hole, SVG), fitted / filling, against the 0.18 client at 1365×714 (`scenes sftp`, `MUXUS_SCENE=preview MUXUS_PREVIEW_FILE=…`) | 0.00% / 0.41% | — | filling: the tooltip, which a capture of the client does not show |
+| AVIF: with a hole, turned, turned and mirrored, a grid, cut at the corner, cut in the middle; fitted / filling | 0.00–0.01% / 0.01–0.40% | — | as above |
+| a font (JetBrains Mono bold italic as TTF; a WOFF2 of box-drawing signs only, so every letter is the standard font's), against the 0.18 client's editor at 1079 wide | 1.69%, 1.51% | 1.56%, 1.41% | the edges of the letters; every line and label within 1 device px |
+| a film (640×360, H.264) and a sound file (MP3) at rest, against the 0.18 client's editor at 1079 wide | 0.88%, 0.26% | 0.88%, 0.25% | the edges of the signs and the time; the states of the players are in their sections below |
+| sftp-sides.png, the left side (`48,59,690,420` of the reference, `scenes sftp` with `MUXUS_SCENE=sides`) | 2.68% | 2.71% | the panel is 6 px wider (the window's card inset, see below), so the filter and the reload sign sit 2–3 px further right; the dates of the seeded files |
+| sftp-sides.png, the right side | 5.92% | 4.17% | as the left side; the reference has the pointer on *Copy 2 selected items to web-02* and its tooltip |
 
 The sidebar and window scenes have no reference shots; they were checked by eye.
 
@@ -222,6 +232,123 @@ The sidebar and window scenes have no reference shots; they were checked by eye.
   SFTP session, and folders are picked with the desktop's chooser.
 - **An upload's error is shown at once** without the `Connection: close` the HTTP route needed.
 
+### The PDF reader
+
+Compared with captures of the client at device scale 2 in fourteen states (one and two pages
+a row, turned, 95% to 300%, the sidebar open and shut, the menu, the properties, the password
+and the error dialog, light and dark): 0.2% to 0.5% of the pixels differ by more than 24/255,
+3.4% on a page full of text. What differs:
+
+- **The pages are drawn by hayro, not PDFium.** Positions and sizes coincide to the pixel;
+  the edges of letters are smoothed differently, and a font the file does not embed is
+  replaced by another face (a Helvetica-Bold heading is about 1.5% narrower at 300%).
+- **Draw, Undo, Redo and Print are drawn disabled.** The client's reader draws ink onto the
+  pages and saves it into the file, and prints through the system's print dialog. Nothing
+  here writes annotations into a PDF, and GPUI 0.3.0 has no way to the print dialogs
+  (`gpui::Platform` has no printing). *Present* is disabled in the client too.
+- **No text selection, search, links, form fields or outline.** hayro draws pages; it gives
+  no positions of the text or of the links on them.
+- **The reader speaks English.** Chromium words its reader in the system's language.
+- **The sidebar's state** is kept while the app runs, as the client keeps it for the
+  session; it slides in and out in the client and changes at once here.
+- **The title of a document without one** is the generated name of the blob, as in the
+  client (a new one each time the file is loaded).
+- The rounded lower corners in the client's captures are the window's panel, not the reader.
+
+### The sound player
+
+Compared with captures of the client at device scale 2 (idle, playing, seeked, muted, ended,
+the pointer over a button, the volume open, the menu, the list of speeds, light and dark):
+0.4% to 1.0% of the pixels differ by more than 24/255, which is the smoothing of the text
+(GPUI subpixel, Chromium grayscale) and a few edge pixels of the speaker. What differs:
+
+- **AAC Main, HE-AAC and AAC with more than two channels do not play**: `symphonia-codec-aac`
+  0.6.1 turns them down (`src/aac/mod.rs`, "aac too complex") and no other maintained decoder
+  in Rust reads them. Such a file gets the page for a file that could not be shown, as a file
+  Chromium cannot decode does in the client.
+- **Some cut-off files do not open** where Chromium plays their start: a WebM or a
+  fast-start MP4 cut short, a short damaged Ogg or FLAC.
+- **The menu appears at once**; in the client it grows out of its corner (GPUI elements have
+  no transform).
+- **A machine with ALSA alone stays silent.** `cpal` on Linux, `rodio`, `kira`, `alsa` and
+  `tinyaudio` need the system's ALSA development files to build (`alsa-sys` asks pkg-config
+  for `alsa.pc`), `cubeb` needs cmake, `pipewire` and `libpulse-binding` bind C libraries;
+  `pulseaudio` speaks the server's protocol in Rust, which PipeWire answers too.
+- Opus decoders ruled out: `opus-decoder` 0.1.1 (no licence text in the crate), `ropus`
+  (a C build step that looks outside its own folder), `opus-rs`, `rusty-opus`, `opus1`,
+  `unsafe-libopus` (hundreds of unsafe lines or a mechanical translation of the C library),
+  `opus`, `audiopus`, `symphonia-adapter-libopus` (the C library).
+
+### The video player
+
+Compared with captures of the client at device scale 2 (a film of 640 by 360: at rest, the
+pointer over play, over the volume, over the timeline, the menu, the list of speeds, the
+picture after a jump, a film in HEVC): 0.03% to 0.24% of the pixels differ by more than
+24/255. The measures were read from the running client over the DevTools protocol (the boxes
+and computed styles of the engine's shadow tree), the times by watching the panel's opacity,
+the small window from captures of the screen.
+
+- **Decoders**: `re_mp4` 0.6.0 and `matroska-demuxer` 0.8.3 read the containers,
+  `rust_h264` 0.6.1, `vp8-decoder` 0.1.3, `rusty_vp9` 0.4.0 and `rusty_av1d` 1.3.0 (without
+  its assembly) decode, `yuv` 0.8.23 turns the planes into pixels; all of them Rust with no
+  build step. Pictures of standard definition are shown in the colours the engine gives
+  them (the BT.601 matrix, SMPTE 170M primaries brought to sRGB), those from 720 lines in
+  BT.709. Ruled out: `openh264` (C++), `rusty_h264-decoder` (no licence text for its own
+  code), `kodecs-h264`, `h264r-decoder`, `z264` (no interlaced pictures), `rav1d` (assembly
+  by default, a C interface only), `rav1d-safe` and `zenav1-aom-decode` (AGPL), `av1oxide`
+  (needs a newer compiler), `vp9dec` (few users, much unsafe code), `sk-vpx-sys` and
+  `vp9-sys` (libvpx in C), and the `oxideav`, `filmcraft`, `nanocodec`, `fabric` and
+  `zvidlib` families (scaffolds, no licence text, or a build script).
+- **The pictures of a film in HEVC are not shown, as in the client**: Electron 45.8.2 plays
+  the sound of such a film in a player of 300 by 150 with the controls of a sound, and so
+  does this app. Symphonia turns an MP4 down whose picture setup is longer than a kilobyte
+  (as x265 writes it); the sound is read from a copy without that setup.
+- **A film the decoder turns down plays its sound alone** where Chromium shows its pictures:
+  H.264 in 4:4:4, lossless or with flexible macroblock order.
+- **Everything is decoded on the processor**, the pictures a few ahead of the sound's clock;
+  a film too large for the machine drops pictures and keeps its time. How fast each decoder
+  is on large films was not measured.
+- **The whole screen is the window's**: the window takes the screen and the film fills the
+  window, since GPUI has no element that does; the engine's "Press Esc to exit full screen"
+  is not shown.
+- **The small window** ("Picture in picture") has the engine's size and place (a fifth of
+  the screen, brought to the film's shape, 2% from the corner), its shade and its controls
+  as measured. It names the app where Chromium names the page's address beside its icon;
+  the sign for "back" is Material's picture-in-picture sign and the text is in the system's
+  sans, where Chromium draws its own sign and the desktop's font. On X11 it lies above every
+  window and the window manager neither moves nor resizes it (GPUI's `WindowKind::PopUp` is
+  the only kind that stays on top); on Wayland the compositor places it and nothing keeps
+  it on top, as no protocol lets an app ask for that.
+- **The menu appears at once**, as the sound player's does.
+
+### Pictures
+
+- **AVIF.** The `image` crate reads AVIF only through the C library dav1d (`avif-native`:
+  `dav1d-sys`, which links a library of the system), so the file is read in `avif.rs` and its
+  AV1 pictures are decoded by `rusty_av1d`, the decoder of the video player.
+  `avif-parse` 2.1.0, the maintained reader of the container, was ruled out: it refuses a
+  picture laid as a grid (`src/lib.rs:930`) and reads neither a turn, a mirroring, a cut nor
+  pictures that follow one another. Read here, each compared with the client on a file of its
+  own (0.00–0.01% apart, fitted and filling): the picture and the item that lets it through
+  (also where the colors are kept multiplied by it); the tiles of a grid, cut to its size; a
+  quarter turn (`irot`) and a mirroring (`imir`), turned first whatever the order they are
+  said in; a cut (`clap`) only where it begins at the picture's corner, the whole picture
+  otherwise, which is Chromium's rule; the matrix and range the file says (`colr` of the
+  kind `nclx`) before those of the AV1 picture, BT.601 where neither says one; samples of
+  10 and 12 bits as 8; a file that is pictures following one another before all else
+  (`avis`) moves, with the track that lets them through, and falls back on its picture
+  that stands still. Sizes up to the 16384 × 16384 pixels and 32768 a side that the engine's
+  reader takes.
+- **What an AVIF picture does not get**: the matrices YCgCo-Re and YCgCo-Ro (16, 17), which
+  `yuv` 0.8.23 does not convert — such a file shows the cannot-preview page; a grid of
+  grids, and bytes kept in another item or another file (`iloc` construction 2 and data
+  references), which no encoder in use writes.
+- **Colors of a profile.** A picture's embedded color profile, primaries other than the
+  screen's and the curves of HDR are not converted (Chromium manages colors): `image`
+  0.25 hands out the samples as they are, for PNG, JPEG, WebP and AVIF alike, and GPUI
+  draws them as sRGB.
+- **The zoom cursors** (see the row above): a hand, since GPUI has none.
+
 ## Needs from other crates
 
 - `muxus-session`: `Backend::sftp_upload` cannot be cancelled (it spawns the
@@ -238,6 +365,16 @@ The sidebar and window scenes have no reference shots; they were checked by eye.
 range extraction of gpui-component 0.7.3
 (`src/highlighter/input_adapter.rs`, Apache-2.0). Monaco's language aliases
 and theme colors (MIT) were used as data.
+
+The PDF reader's icons are Chromium's (`assets/icons/PdfReader*.svg`, BSD-3-Clause,
+`assets/icons/LICENSE-chromium.txt`; `hack/extract_pdf_reader_assets.mjs` reads them from the
+client's Electron), its font is Roboto (`assets/fonts/Roboto-400.woff2`, `Roboto-500.woff2`,
+Apache-2.0, `assets/fonts/Roboto-LICENSE.txt`). `hayro` and `wuff` are MIT OR Apache-2.0; their
+texts are in `packaging/licenses`.
+
+The sound and video players draw Material's icons where Chromium has the same signs;
+`assets/icons/PictureInPictureExit.svg` is drawn for this app after the sign of the engine's
+menu. The decoders' licence texts are in `packaging/licenses` (`third_party_licenses.py`).
 
 ## Integration pass
 

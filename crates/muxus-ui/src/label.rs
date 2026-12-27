@@ -650,7 +650,7 @@ impl Paragraph {
         self
     }
 
-    /// Another face than the UI's: the mono one, for text that is read letter by letter.
+    /// Another family than the interface's.
     pub fn family(mut self, family: impl Into<SharedString>) -> Self {
         self.family = family.into();
         self

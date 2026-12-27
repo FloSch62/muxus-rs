@@ -9,16 +9,23 @@
 //!
 //! `MUXUS_SCENE`: `sftp` (beside the terminal, `sftp.png`), `remote-editor`
 //! (`remote-editor.png`), `sidebar` (docked in the sidebar), `window` (the
-//! SFTP window). `MUXUS_THEME=dark` for the dark variants. Everything lives in
+//! file browser's own window; `MUXUS_SFTP_OPEN=a,b?` opens files beside it, one ending
+//! in `?` only to look at). `MUXUS_THEME=dark` for the dark variants. Everything lives in
 //! a scratch folder; nothing touches the real home directory.
 //!
 //! More of the file browser: `sides` (two sides filling the window, `sftp-sides.png`: web-02
 //! beside web-01) and `local` (this computer's files, in the sidebar).
 //! `MUXUS_SCENE=preview` shows a file as itself or the page that stands in for it, by
-//! `MUXUS_PREVIEW=picture|font|pdf|binary`.
+//! `MUXUS_PREVIEW=picture|font|pdf|binary`, or the file `MUXUS_PREVIEW_FILE` names;
+//! `MUXUS_PDF` works the reader of a PDF and `MUXUS_AUDIO` the player of a sound file or the
+//! controls of a video (see there).
 //! `MUXUS_SFTP_VIEW=details|tree|icons|large-icons` picks the view (the tree opens `conf` and
 //! `logs`), `MUXUS_SFTP_SELECT=a,b` selects entries, `MUXUS_SFTP_SECOND=local` shows this
-//! computer's files on the second side.
+//! computer's files on the second side, and `MUXUS_SFTP_SECOND=host:<alias>` a host of the
+//! scene's SSH configuration the window connects to by itself: `host:db-01` is not there
+//! (the reason and "Reconnect"), `host:web-01` asks for a password nobody gives (still
+//! connecting). `MUXUS_SFTP_PICKER=1` opens "Show beside" with the saved hosts, and
+//! `MUXUS_SFTP_RENAME=1` the prompt that renames the selected entry.
 //!
 //! `MUXUS_EDITOR_FILE=<local file>` copies that file into the remote home and
 //! opens it in the `remote-editor` scene instead of `docker-compose.yml`.
@@ -31,13 +38,16 @@ use muxus_app::features::sftp::dialogs::DialogHost;
 use muxus_app::features::sftp::editor::workspace::{
     EditorSource, RemoteEditorOptions, RemoteEditorWorkspace,
 };
-use muxus_app::features::sftp::file_side::FileSideSession;
+use muxus_app::features::sftp::file_side::{FileSideHost, FileSideSession};
 use muxus_app::features::sftp::panel::{SftpPanel, SftpPanelEvent, SftpPanelOptions};
 use muxus_app::features::sftp::placement::SftpPlace;
 use muxus_app::features::sftp::preview_page::{
     FilePreviewPage, FilePreviewRequest, PreviewHooks, Refused,
 };
 use muxus_app::features::sftp::selection::SftpSelectGesture;
+use muxus_app::features::sftp::sound::controls::Part;
+use muxus_app::features::sftp::sound::sink::{ClockSink, SinkProbe};
+use muxus_app::features::sftp::sound_view::SoundOutput;
 use muxus_app::features::sftp::view::FileBrowserView;
 use muxus_app::features::sftp::window::{SftpWindow, SftpWindowLaunch};
 use muxus_app::features::sftp::{self, services};
@@ -125,7 +135,12 @@ fn seed_remote(root: &Path) -> PathBuf {
         )
         .unwrap();
         std::fs::write(home.join("backup.tar.gz"), [0x1f, 0x8b, 8, 0, 0, 0, 0, 0]).unwrap();
-        std::fs::write(home.join("manual.pdf"), b"%PDF-1.7\n").unwrap();
+        std::fs::write(home.join("manual.pdf"), manual_pdf()).unwrap();
+        // Any other file to show as itself (`MUXUS_PREVIEW_FILE`).
+        if let Ok(file) = std::env::var("MUXUS_PREVIEW_FILE") {
+            let file = Path::new(&file);
+            std::fs::copy(file, home.join(file.file_name().unwrap())).unwrap();
+        }
     }
     let when = Local
         .with_ymd_and_hms(2026, 7, 25, 20, 17, 0)
@@ -252,6 +267,8 @@ pub(super) fn start_demo(scratch: &Path, with_second: bool) -> Demo {
             )
         })
         .collect();
+    // A host nothing answers for: what a side says that could not connect.
+    let config = format!("{config}Host db-01\n  HostName 127.0.0.1\n  User postgres\n  Port 1\n");
     std::fs::write(home.join(".ssh/config"), config).unwrap();
     let mut options = BackendOptions::sandbox(scratch.join("data"), &home);
     options.runtime = RuntimeChoice::Handle(runtime.handle().clone());
@@ -407,6 +424,75 @@ impl Render for Scene {
 }
 
 /// The window's root: a placed scene, or the SFTP window itself.
+/// A manual of three A4 pages, written out by hand: a heading, lines of text and three
+/// shapes on each.
+fn manual_pdf() -> Vec<u8> {
+    const PAGES: usize = 3;
+    let mut objects: Vec<String> = Vec::new();
+    let kids: Vec<String> = (0..PAGES)
+        .map(|page| format!("{} 0 R", 5 + 2 * page))
+        .collect();
+    objects.push("<< /Type /Catalog /Pages 2 0 R >>".into());
+    objects.push(format!(
+        "<< /Type /Pages /Kids [{}] /Count {PAGES} >>",
+        kids.join(" ")
+    ));
+    objects.push("<< /Type /Font /Subtype /Type1 /BaseFont /Times-Bold >>".into());
+    objects.push("<< /Type /Font /Subtype /Type1 /BaseFont /Times-Roman >>".into());
+    for page in 0..PAGES {
+        let mut content = format!(
+            "BT /F1 24 Tf 57 760 Td (Operations manual) Tj ET\n\
+             BT /F1 18 Tf 57 720 Td (Chapter {}) Tj ET\n",
+            page + 1
+        );
+        let line = "The quick brown fox jumps over the lazy dog. The quick brown fox jumps over.";
+        for row in 0..8 {
+            content.push_str(&format!(
+                "BT /F2 12 Tf 57 {} Td ({line}) Tj ET\n",
+                690 - 14 * row
+            ));
+        }
+        content.push_str(
+            "0.24 0.35 1 rg 57 470 100 100 re f\n\
+             0.9 0.22 0.21 rg 177 520 m 177 547.6 199.4 570 227 570 c 254.6 570 277 547.6 277 520 c \
+             277 492.4 254.6 470 227 470 c 199.4 470 177 492.4 177 520 c f\n\
+             0.26 0.63 0.28 rg 297 470 m 397 470 l 347 570 l f\n",
+        );
+        content.push_str(&format!(
+            "0.3 g BT /F2 12 Tf 57 400 Td (Page {} of {PAGES}) Tj ET",
+            page + 1
+        ));
+        objects.push(format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] \
+             /Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents {} 0 R >>",
+            6 + 2 * page
+        ));
+        objects.push(format!(
+            "<< /Length {} >>\nstream\n{content}\nendstream",
+            content.len()
+        ));
+    }
+    let mut file = String::from("%PDF-1.7\n");
+    let mut offsets = Vec::new();
+    for (index, object) in objects.iter().enumerate() {
+        offsets.push(file.len());
+        file.push_str(&format!("{} 0 obj\n{object}\nendobj\n", index + 1));
+    }
+    let xref = file.len();
+    file.push_str(&format!(
+        "xref\n0 {}\n0000000000 65535 f \n",
+        objects.len() + 1
+    ));
+    for offset in offsets {
+        file.push_str(&format!("{offset:010} 00000 n \n"));
+    }
+    file.push_str(&format!(
+        "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+        objects.len() + 1
+    ));
+    file.into_bytes()
+}
+
 enum Wrapper {
     Scene(Entity<Scene>),
     Window(Entity<SftpWindow>),
@@ -472,13 +558,32 @@ pub fn main() {
                         path: "/home/deploy".into(),
                     };
                     let root = cx.new(|cx| SftpWindow::new(launch, window, cx));
+                    // `MUXUS_SFTP_OPEN=a,b`: files open beside the browser, the last one in
+                    // front; a name ending in `?` is only looked at.
+                    if let Ok(names) = std::env::var("MUXUS_SFTP_OPEN") {
+                        root.update(cx, |root, cx| {
+                            for name in names.split(',') {
+                                let (name, looked_at) = match name.strip_suffix('?') {
+                                    Some(name) => (name, true),
+                                    None => (name, false),
+                                };
+                                let path = format!("/home/deploy/{name}");
+                                root.open_file(path, looked_at, window, cx);
+                            }
+                        });
+                    }
                     return cx.new(|_| Wrapper::Window(root));
                 }
                 if scene == "preview" {
                     // `MUXUS_PREVIEW`: `picture`, `font`, `pdf`, or `binary` (a file the editor
                     // turned down).
                     let shown = std::env::var("MUXUS_PREVIEW").unwrap_or_default();
+                    let own = std::env::var("MUXUS_PREVIEW_FILE").ok().and_then(|file| {
+                        let name = Path::new(&file).file_name()?.to_str()?.to_string();
+                        Some(&*name.leak())
+                    });
                     let (name, refused) = match shown.as_str() {
+                        _ if own.is_some() => (own.unwrap_or_default(), None),
                         "font" => ("JetBrainsMono-BoldItalic.ttf", None),
                         "pdf" => ("manual.pdf", None),
                         "binary" => (
@@ -497,11 +602,131 @@ pub fn main() {
                         refused,
                         hooks: PreviewHooks {
                             show_as_text: None,
-                            save_all: None,
                             close: Some(std::rc::Rc::new(|_, _| {})),
+                            ..PreviewHooks::default()
                         },
                     };
+                    // `MUXUS_AUDIO`: what is done in the player of a sound file once the file is
+                    // read, in order: `play` (or pause), `seek:<seconds>`, `run:<milliseconds>`
+                    // (so much of the sound is heard), `volume:<0 to 1>`, `mute`,
+                    // `rate:<speed>`, `menu`, `speeds`, `pip` (a film's small window), `over:<play|timeline|volume|slider|more|none>`
+                    // (the pointer is there). The sound plays to nobody, against a clock that
+                    // only `run` moves, so a picture of it is the same each time.
+                    let audio = std::env::var("MUXUS_AUDIO").ok();
+                    let clock = std::sync::Arc::new(std::sync::Mutex::new(None::<SinkProbe>));
+                    if audio.is_some() {
+                        let clock = clock.clone();
+                        cx.set_global(SoundOutput(std::sync::Arc::new(move |format| {
+                            let (sink, probe) = ClockSink::manual(format);
+                            *clock.lock().unwrap() = Some(probe);
+                            Box::new(sink)
+                        })));
+                    }
                     let page = cx.new(|cx| FilePreviewPage::new(request, cx));
+                    if let Some(steps) = audio {
+                        let page = page.clone();
+                        cx.spawn(async move |cx| {
+                            let pause = async |cx: &mut muxus_ui::gpui_kit::AsyncApp, ms: u64| {
+                                cx.background_executor()
+                                    .timer(std::time::Duration::from_millis(ms))
+                                    .await;
+                            };
+                            let player = loop {
+                                pause(cx, 100).await;
+                                let player = cx.update(|cx| page.read(cx).player());
+                                if let Some(player) = player
+                                    && cx.update(|cx| player.read(cx).is_ready())
+                                {
+                                    break player;
+                                }
+                            };
+                            for step in steps.split(',') {
+                                pause(cx, 400).await;
+                                let (step, value) = step.split_once(':').unwrap_or((step, ""));
+                                if step == "run" {
+                                    // In small steps: the player's thread feeds the sink as
+                                    // the sink's clock goes on.
+                                    let total = value.parse::<u64>().unwrap_or_default();
+                                    for _ in 0..total / 20 {
+                                        if let Some(probe) = clock.lock().unwrap().as_ref() {
+                                            probe.advance(std::time::Duration::from_millis(20));
+                                        }
+                                        pause(cx, 25).await;
+                                    }
+                                    continue;
+                                }
+                                player.update(cx, |player, cx| match step {
+                                    "play" => player.toggle_play(cx),
+                                    "seek" => player.seek(value.parse().unwrap_or_default(), cx),
+                                    "volume" => player.set_volume(value.parse().unwrap_or(1.), cx),
+                                    "mute" => player.toggle_mute(cx),
+                                    "rate" => player.set_rate(value.parse().unwrap_or(1.), cx),
+                                    "menu" => player.toggle_menu(cx),
+                                    "pip" => player.picture_in_picture(cx),
+                                    "speeds" => player.show_speeds(false, cx),
+                                    "over" => player.point_at(
+                                        match value {
+                                            "play" => Some(Part::Play),
+                                            "timeline" => Some(Part::Timeline),
+                                            "volume" => Some(Part::Mute),
+                                            "slider" => Some(Part::Volume),
+                                            "more" => Some(Part::More),
+                                            _ => None,
+                                        },
+                                        cx,
+                                    ),
+                                    _ => {}
+                                });
+                            }
+                        })
+                        .detach();
+                    }
+                    // `MUXUS_PDF`: what is done in the reader once it is there, in order:
+                    // `menu`, `fit`, `sidebar`, `two`, `rotate`, `zoom-in`, `zoom-out`,
+                    // `page:<number>`, `properties`, `password:<typed>`, `submit`.
+                    if let Ok(steps) = std::env::var("MUXUS_PDF") {
+                        let page = page.clone();
+                        cx.spawn(async move |cx| {
+                            let reader = loop {
+                                cx.background_executor()
+                                    .timer(std::time::Duration::from_millis(100))
+                                    .await;
+                                let reader = cx.update(|cx| page.read(cx).reader());
+                                if let Some(reader) = reader {
+                                    break reader;
+                                }
+                            };
+                            for step in steps.split(',') {
+                                // Each step sees the room the one before it left.
+                                cx.background_executor()
+                                    .timer(std::time::Duration::from_millis(400))
+                                    .await;
+                                reader.update(cx, |reader, cx| match step {
+                                    "menu" => reader.toggle_menu(cx),
+                                    "fit" => reader.toggle_fit(cx),
+                                    "sidebar" => reader.toggle_sidebar(cx),
+                                    "two" => reader.toggle_two_pages(cx),
+                                    "rotate" => reader.rotate(cx),
+                                    "zoom-in" => reader.zoom_in(cx),
+                                    "zoom-out" => reader.zoom_out(cx),
+                                    "properties" => reader.show_properties(true, cx),
+                                    "submit" => reader.submit_password(cx),
+                                    _ if step.starts_with("password:") => {
+                                        reader.type_password(&step["password:".len()..], cx);
+                                    }
+                                    _ => {
+                                        let number = step
+                                            .strip_prefix("page:")
+                                            .and_then(|number| number.parse::<usize>().ok());
+                                        if let Some(number) = number {
+                                            reader.go_to_page(number.saturating_sub(1), cx);
+                                        }
+                                    }
+                                });
+                            }
+                        })
+                        .detach();
+                    }
                     return cx.new(|_| Wrapper::Preview(page));
                 }
                 let filled = scene == "sides";
@@ -547,9 +772,38 @@ pub fn main() {
                         }
                     }
                 });
-                if filled || std::env::var("MUXUS_SFTP_SECOND").is_ok() {
+                // `MUXUS_SFTP_RENAME=1`: the prompt that renames the selected entry, once the
+                // folder is listed.
+                if std::env::var("MUXUS_SFTP_RENAME").is_ok() {
+                    let panel = panel.clone();
+                    let handle = window.window_handle();
+                    cx.spawn(async move |cx| {
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_millis(1500))
+                            .await;
+                        let _ = handle.update(cx, |_, window, cx| {
+                            panel.update(cx, |panel, cx| panel.rename_selected(window, cx));
+                        });
+                    })
+                    .detach();
+                }
+                let beside = std::env::var("MUXUS_SFTP_SECOND").ok();
+                if let Some(alias) = beside
+                    .as_deref()
+                    .and_then(|side| side.strip_prefix("host:"))
+                {
+                    let host = FileSideHost {
+                        key: format!("ssh:{alias}"),
+                        label: alias.into(),
+                        profile: muxus_core::protocol::SshProfile::new(alias),
+                    };
+                    let side = panel.read(cx).side_store().clone();
+                    side.update(cx, |side, cx| side.show_host(host, None, cx));
+                    panel.update(cx, |panel, cx| panel.set_second_side(true, cx));
+                } else if filled || beside.is_some() {
                     if let Some(second) = second.clone() {
-                        services::services(cx).side.update(cx, |side, cx| {
+                        let side = panel.read(cx).side_store().clone();
+                        side.update(cx, |side, cx| {
                             side.show_session(
                                 &FileSideSession {
                                     conn_id: second,
@@ -562,6 +816,15 @@ pub fn main() {
                         });
                     }
                     panel.update(cx, |panel, cx| panel.set_second_side(true, cx));
+                }
+                if std::env::var("MUXUS_SFTP_PICKER").is_ok() {
+                    // Under the button that changes what the second side shows.
+                    let panel = panel.clone();
+                    window.defer(cx, move |window, cx| {
+                        panel.update(cx, |panel, cx| {
+                            panel.open_side_picker(point(px(16.), px(92.)), window, cx)
+                        });
+                    });
                 }
                 let dialogs = cx.new(|_| DialogHost::new());
                 sftp::local_open::install_dialog_host(dialogs.clone(), cx);

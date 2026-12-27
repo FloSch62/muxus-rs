@@ -216,7 +216,6 @@ impl AppShell {
                 // display server sees it; the window is the active one all the same.
                 this.window_active = window.is_window_active() || this.web_page_has_keyboard(cx);
                 if this.window_active {
-                    this.sftp.window_in_focus();
                     // Whether the system wants less motion is read at start-up; on macOS
                     // and Windows nothing tells of a change, so the window asks again when
                     // it comes to the front, as it does after a visit to the settings.

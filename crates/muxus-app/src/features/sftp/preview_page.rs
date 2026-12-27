@@ -2,29 +2,31 @@
 //! `client/src/components/FilePreview.tsx` (`FilePreview`, `FileFallback`) with the header
 //! and the ways out `RemoteEditorWorkspace.tsx` gives them.
 //!
-//! Pictures and fonts are drawn here. Sound, video and PDFs have no player in this app: they
-//! get the same page as a file the editor turned down, which hands them to the programs of
-//! this computer (**Open with default program**, **Open with…**, **Show in file manager**,
-//! **Download**).
+//! Pictures and fonts are drawn here, a PDF is read in its reader and a sound file is played
+//! by its player. Video has no player in this app: it gets the same page as a file the
+//! editor turned down, which hands it to the programs of this computer (**Open with default
+//! program**, **Open with…**, **Show in file manager**, **Download**).
 //!
 //! The page is a view for the editor's tab strip: [`FilePreviewPage::new`] with the file and
 //! what the tab offers ([`PreviewHooks`]). [`shows_file`], [`also_text`] and [`stands_in_for`]
 //! say which files it takes.
 
 use std::borrow::Cow;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use muxus_core::api::{LocalOpenTarget, SftpEntryType};
 use muxus_ssh::sftp::local::local_native_path;
 use muxus_ui::color::hex;
 use muxus_ui::gpui_kit::{
-    AnyElement, App, AppContext, Bounds, Context, Entity, FontWeight, Image, ImageFormat,
-    ImageSource, InteractiveElement, IntoElement, ObjectFit, ParentElement, Pixels, Render,
-    RenderImage, SharedString, StatefulInteractiveElement, Styled, StyledImage, Subscription, Task,
-    Window, canvas, div, fill, img, point, px, size,
+    AnyElement, App, AppContext, Bounds, Context, DevicePixels, Entity, Font, FontFeatures,
+    FontStyle, FontWeight, Image, ImageFormat, ImageSource, InteractiveElement, IntoElement,
+    ObjectFit, ParentElement, ParsedSvg, Pixels, Render, RenderImage, SharedString,
+    StatefulInteractiveElement, Styled, StyledImage, StyledText, Subscription, SvgSize, Task,
+    TextRun, Window, canvas, div, fill, img, point, px, size,
 };
 use muxus_ui::label::{label, paragraph};
 use muxus_ui::theme::{ActiveTheme, Status, Theme, fonts};
@@ -45,18 +47,30 @@ use super::icons::file_type_icon_scaled;
 use super::local_open::{self, DownloadedFile, OpenWithChooser, RemoteFile};
 use super::open_with::{OpenWithDialog, OpenWithEvent, PICKED_PREFIX};
 use super::palette::{PICTURE_SQUARE, PICTURE_SQUARES_DARK, PICTURE_SQUARES_LIGHT};
+use super::pdf_view::{PdfView, PdfViewEvent};
+use super::picture::{Decoded, decoded_picture, enlarged};
 use super::services::{notify, services};
+use super::sound_view::{SoundView, SoundViewEvent};
+use super::video_view::{VideoView, VideoViewEvent};
 
 /// Something the tab around the page does for it.
 pub type Hook = Rc<dyn Fn(&mut Window, &mut App)>;
+/// Something the page asks of its host.
+pub type Asked = Rc<dyn Fn(&App) -> bool>;
 
 /// What the tab around the page offers.
 #[derive(Clone, Default)]
 pub struct PreviewHooks {
     /// Show the file as text instead (**Edit as text**, **Open as text**).
     pub show_as_text: Option<Hook>,
-    /// Save the unsaved files of the other tabs; none while there are none.
+    /// Save the unsaved files of the other tabs.
     pub save_all: Option<Hook>,
+    /// Whether another tab has an unsaved file now; where nothing says, one has as long as
+    /// `save_all` is there.
+    pub unsaved: Option<Asked>,
+    /// Ask the file's server for its text again, where the page stands in for a file the
+    /// editor turned down (**Reload**).
+    pub reload: Option<Hook>,
     /// Close the tab.
     pub close: Option<Hook>,
 }
@@ -108,6 +122,22 @@ enum ImageZoom {
     Fill,
 }
 
+/// What a page shows, for whoever looks at it from outside.
+#[derive(Clone, Debug, PartialEq)]
+pub enum PreviewState {
+    Loading,
+    Picture,
+    Typeface,
+    /// A PDF in its reader.
+    Document,
+    /// A sound file in its player.
+    Sound,
+    /// A video file in its player.
+    Video,
+    Fallback(FileFallbackReason),
+    Failed(String),
+}
+
 enum Shown {
     /// Being fetched: how much has arrived, of how much.
     Loading {
@@ -117,11 +147,20 @@ enum Shown {
     Picture(Picture),
     /// A typeface, as its file names it.
     Typeface(Typeface),
+    /// A PDF, in the reader that draws its pages.
+    Document(Entity<PdfView>),
+    /// A sound file, in the player that plays it.
+    Sound(Entity<SoundView>),
+    /// A video file, in the player that plays it.
+    Film(Entity<VideoView>),
     /// What stands where the file cannot be shown.
     Fallback(FileFallbackReason),
     /// The file could not be fetched: trying again may show it.
     Failed(String),
 }
+
+/// A picture as it was made for a size on the screen, in pixels of the screen.
+type Drawn = ((u32, u32), Arc<RenderImage>);
 
 /// A picture to draw.
 #[derive(Clone)]
@@ -131,6 +170,12 @@ struct Picture {
     size: Option<(u32, u32)>,
     /// Some of it lets through what is behind it.
     transparent: bool,
+    /// Its pixels, where it is made of pixels, and its drawing, where it is a drawing.
+    pixels: Option<Arc<RenderImage>>,
+    drawing: Option<Rc<ParsedSvg>>,
+    /// What was last made of it for the size it is drawn at, in pixels of the screen: a
+    /// drawing in exactly that size, or a picture enlarged without smoothing.
+    drawn: Rc<RefCell<Option<Drawn>>>,
 }
 
 /// The bytes of a file as they were fetched.
@@ -138,6 +183,13 @@ struct Picture {
 struct Fetched {
     bytes: Arc<Vec<u8>>,
     mtime_ms: Option<i64>,
+}
+
+/// What a video said of itself when it was open.
+struct FilmOpened {
+    /// The size of its pictures, where it has any that are decoded.
+    size: Option<(u32, u32)>,
+    controls: Option<Entity<SoundView>>,
 }
 
 pub struct FilePreviewPage {
@@ -151,49 +203,80 @@ pub struct FilePreviewPage {
     shown: Shown,
     fetched: Option<Fetched>,
     zoom: ImageZoom,
+    /// Of a video that is open: the size of its pictures, and its controls.
+    film: Option<FilmOpened>,
     /// The room the picture has, to tell whether it was scaled down.
     room: Rc<Cell<Option<Bounds<Pixels>>>>,
     /// A program is being started for the file.
     opening: bool,
     open_with: Option<(Entity<OpenWithDialog>, Subscription)>,
     load: Option<Task<()>>,
-}
-
-/// A picture as it was read off the thread that draws: its pixels, its size, and whether some
-/// of it lets through what is behind it.
-struct Decoded {
-    image: Arc<RenderImage>,
-    size: (u32, u32),
-    transparent: bool,
+    /// What a PDF's reader or a sound's player asks of the page.
+    reader: Option<Subscription>,
 }
 
 impl From<Decoded> for Picture {
     fn from(decoded: Decoded) -> Self {
         Self {
-            source: ImageSource::Render(decoded.image),
+            source: ImageSource::Render(decoded.image.clone()),
             size: Some(decoded.size),
             transparent: decoded.transparent,
+            pixels: Some(decoded.image),
+            drawing: None,
+            drawn: Rc::default(),
         }
     }
 }
 
-/// A picture ready to draw.
-fn decoded_picture(bytes: &[u8]) -> Option<Decoded> {
-    let decoded = image::load_from_memory(bytes).ok()?;
-    let mut pixels = decoded.into_rgba8();
-    let size = pixels.dimensions();
-    let mut transparent = false;
-    // The renderer reads blue first.
-    for pixel in pixels.as_chunks_mut::<4>().0 {
-        pixel.swap(0, 2);
-        transparent |= pixel[3] < u8::MAX;
+/// The lines a text takes in a width, broken where the engine breaks it: between words, the
+/// space at the end of a line hanging over its edge, and inside a word only where the word
+/// alone is too long for a line (`overflowWrap: 'anywhere'`).
+fn broken(text: &str, width: f32, measure: impl Fn(&str) -> f32) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut line = String::new();
+    for word in text.split(' ') {
+        let longer = if line.is_empty() {
+            word.to_string()
+        } else {
+            format!("{line} {word}")
+        };
+        if measure(&longer) <= width {
+            line = longer;
+            continue;
+        }
+        if !line.is_empty() {
+            lines.push(std::mem::take(&mut line));
+        }
+        line = word.to_string();
+        while measure(&line) > width {
+            // As many of its letters as fit, and one at least.
+            let fits = line
+                .char_indices()
+                .map(|(at, letter)| at + letter.len_utf8())
+                .take_while(|end| measure(&line[..*end]) <= width)
+                .last();
+            let end = fits.unwrap_or_else(|| line.chars().next().map_or(0, char::len_utf8));
+            if end == 0 || end >= line.len() {
+                break;
+            }
+            let rest = line.split_off(end);
+            lines.push(std::mem::replace(&mut line, rest));
+        }
     }
-    let frame = image::Frame::new(pixels);
-    Some(Decoded {
-        image: Arc::new(RenderImage::new(vec![frame])),
-        size,
-        transparent,
-    })
+    lines.push(line);
+    lines
+}
+
+/// The first of Chromium's standard fonts that this system has.
+fn standard_font(window: &Window) -> Option<SharedString> {
+    static FOUND: OnceLock<Option<&'static str>> = OnceLock::new();
+    let found = FOUND.get_or_init(|| {
+        let have = window.text_system().all_font_names();
+        STANDARD_FONTS
+            .into_iter()
+            .find(|family| have.iter().any(|name| name == family))
+    });
+    found.map(SharedString::from)
 }
 
 /// How large a picture is drawn while it is made to fit: never larger than it is, and
@@ -213,6 +296,19 @@ pub struct Typeface {
     pub family: SharedString,
     pub weight: f32,
     pub italic: bool,
+    /// The signs of the page's lines that the font has none for.
+    pub lacks: Arc<BTreeSet<char>>,
+}
+
+/// A font file as the text system reads it: a WOFF or WOFF2 file is unpacked into the
+/// OpenType font it wraps (the engine's `FontFace` does the same with the bytes it is given).
+/// `None` for a wrapper that is broken.
+pub fn font_bytes(bytes: &[u8]) -> Option<Cow<'_, [u8]>> {
+    match bytes.get(..4) {
+        Some(b"wOFF") => wuff::decompress_woff1(bytes).ok().map(Cow::Owned),
+        Some(b"wOF2") => wuff::decompress_woff2(bytes).ok().map(Cow::Owned),
+        _ => Some(Cow::Borrowed(bytes)),
+    }
 }
 
 /// The face a font file holds: its family (the typographic one where it names one), its
@@ -223,6 +319,14 @@ pub fn typeface(bytes: &[u8]) -> Option<Typeface> {
         family: font_family(&face)?.into(),
         weight: f32::from(face.weight().to_number()),
         italic: face.is_italic(),
+        lacks: Arc::new(
+            SPECIMEN_GLYPHS
+                .iter()
+                .chain([&SPECIMEN_LINE])
+                .flat_map(|line| line.chars())
+                .filter(|sign| face.glyph_index(*sign).is_none())
+                .collect(),
+        ),
     })
 }
 
@@ -253,6 +357,16 @@ fn font_family(face: &ttf_parser::Face<'_>) -> Option<String> {
 /// The room left around a picture that is made to fit.
 const PICTURE_MARGIN: f32 = 16.;
 
+/// Chromium's standard font (`Times New Roman`, on macOS `Times`) and the fonts a Linux
+/// system has in its place.
+const STANDARD_FONTS: [&str; 6] = [
+    "Times New Roman",
+    "Times",
+    "Liberation Serif",
+    "Tinos",
+    "Nimbus Roman",
+    "DejaVu Serif",
+];
 const SPECIMEN_SIZES: [f32; 5] = [48., 32., 24., 18., 14.];
 const SPECIMEN_LINE: &str = "The quick brown fox jumps over the lazy dog";
 const SPECIMEN_GLYPHS: [&str; 3] = [
@@ -307,10 +421,12 @@ impl FilePreviewPage {
             },
             fetched: None,
             zoom: ImageZoom::Fit,
+            film: None,
             room: Rc::new(Cell::new(None)),
             opening: false,
             open_with: None,
             load: None,
+            reader: None,
         };
         page.load(cx);
         page
@@ -320,12 +436,46 @@ impl FilePreviewPage {
         self.conn_id.as_deref().is_some_and(is_local_side)
     }
 
-    /// The kind of preview the file gets here: pictures and fonts are drawn, the rest is
-    /// handed to the programs of this computer.
+    /// The kind of preview the file gets here: pictures, fonts and PDFs are drawn, sound
+    /// and video are played.
     fn drawn(&self) -> Option<FilePreviewKind> {
-        self.format
-            .map(|format| format.kind)
-            .filter(|kind| matches!(kind, FilePreviewKind::Image | FilePreviewKind::Font))
+        self.format.map(|format| format.kind)
+    }
+
+    /// What the page shows now.
+    pub fn state(&self) -> PreviewState {
+        match &self.shown {
+            Shown::Loading { .. } => PreviewState::Loading,
+            Shown::Picture(_) => PreviewState::Picture,
+            Shown::Typeface(_) => PreviewState::Typeface,
+            Shown::Document(_) => PreviewState::Document,
+            Shown::Sound(_) => PreviewState::Sound,
+            Shown::Film(_) => PreviewState::Video,
+            Shown::Fallback(reason) => PreviewState::Fallback(*reason),
+            Shown::Failed(message) => PreviewState::Failed(message.clone()),
+        }
+    }
+
+    /// The reader of a PDF, once the document is open.
+    pub fn reader(&self) -> Option<Entity<PdfView>> {
+        match &self.shown {
+            Shown::Document(reader) => Some(reader.clone()),
+            _ => None,
+        }
+    }
+
+    /// The player of a sound file, once the file is here.
+    pub fn player(&self) -> Option<Entity<SoundView>> {
+        match &self.shown {
+            Shown::Sound(player) => Some(player.clone()),
+            Shown::Film(_) => self.film.as_ref().and_then(|film| film.controls.clone()),
+            _ => None,
+        }
+    }
+
+    /// What the tab around the page offers it.
+    pub fn hooks(&self) -> &PreviewHooks {
+        &self.hooks
     }
 
     /// Something worth saying beside the file's kind, such as a picture's size.
@@ -335,11 +485,26 @@ impl FilePreviewPage {
                 size: Some((width, height)),
                 ..
             }) => Some(format!("{width} × {height}")),
+            // As the client says it of a video (`onLoadedMetadata`).
+            Shown::Film(_) => self
+                .film
+                .as_ref()
+                .and_then(|film| film.size)
+                .map(|(width, height)| format!("{width} × {height}")),
             _ => None,
         }
     }
 
-    /// Fetch the file and show it: again after **Reload**.
+    /// **Reload**: the file is fetched anew; a file the editor turned down is asked of its
+    /// server again, where the tab around the page does that.
+    pub fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.hooks.reload.clone().filter(|_| self.refused.is_some()) {
+            Some(reload) => reload(window, cx),
+            None => self.load(cx),
+        }
+    }
+
+    /// Fetch the file and show it.
     pub fn load(&mut self, cx: &mut Context<Self>) {
         self.fetched = None;
         self.zoom = ImageZoom::Fit;
@@ -351,8 +516,7 @@ impl FilePreviewPage {
             return;
         }
         let Some(kind) = self.drawn() else {
-            // Sound, video and PDFs: nothing here plays or reads them.
-            self.shown = Shown::Fallback(FileFallbackReason::LeftToPrograms);
+            self.shown = Shown::Fallback(FileFallbackReason::PreviewFailed);
             cx.notify();
             return;
         };
@@ -367,6 +531,7 @@ impl FilePreviewPage {
         };
         let backend = services(cx).backend;
         let path = self.path.clone();
+        let name = self.name.clone();
         let vector = self
             .format
             .is_some_and(|format| format.mime == "image/svg+xml");
@@ -415,31 +580,111 @@ impl FilePreviewPage {
             };
             let bytes = fetched.bytes.clone();
             let shown = match kind {
-                FilePreviewKind::Image if vector => Some(Shown::Picture(Picture {
-                    source: ImageSource::Image(Arc::new(Image::from_bytes(
-                        ImageFormat::Svg,
-                        bytes.to_vec(),
-                    ))),
-                    size: None,
-                    transparent: false,
-                })),
+                FilePreviewKind::Image if vector => {
+                    // A drawing has the size it says it has, and is drawn anew at every
+                    // size it is shown at.
+                    let drawing = cx.update(|cx| {
+                        let renderer = cx.svg_renderer();
+                        let parsed = renderer.parse_svg(&bytes).ok()?;
+                        // The renderer draws twice as large as it is asked to, so that it is
+                        // smooth: half of that is the drawing's own size.
+                        let once = renderer
+                            .render_parsed(&parsed, SvgSize::ScaleFactor(0.5))
+                            .ok()?;
+                        let size = once.size(0);
+                        let natural = |side: i32| u32::try_from(side).unwrap_or_default();
+                        Some((parsed, (natural(size.width.0), natural(size.height.0))))
+                    });
+                    let (drawing, size) = match drawing {
+                        Some((parsed, size)) => (Some(Rc::new(parsed)), Some(size)),
+                        None => (None, None),
+                    };
+                    Some(Shown::Picture(Picture {
+                        source: ImageSource::Image(Arc::new(Image::from_bytes(
+                            ImageFormat::Svg,
+                            bytes.to_vec(),
+                        ))),
+                        size,
+                        transparent: drawing.is_some(),
+                        pixels: None,
+                        drawing,
+                        drawn: Rc::default(),
+                    }))
+                }
                 FilePreviewKind::Image => cx
                     .background_executor()
                     .spawn(async move { decoded_picture(&bytes) })
                     .await
                     .map(|decoded| Shown::Picture(decoded.into())),
-                _ => typeface(&bytes).and_then(|face| {
-                    // From the bytes: the typeface is this file's, whatever is installed.
-                    cx.update(|cx| {
-                        cx.text_system()
-                            .add_fonts(vec![Cow::Owned(bytes.to_vec())])
-                            .ok()
+                // The reader opens the document itself: it may ask for a password, or
+                // say that the file is no PDF.
+                FilePreviewKind::Pdf => Some(Shown::Document(cx.new(|cx| PdfView::new(bytes, cx)))),
+                // The player reads the file itself, and says so where nothing decodes it.
+                FilePreviewKind::Audio => {
+                    Some(Shown::Sound(cx.new(|cx| SoundView::new(bytes, &name, cx))))
+                }
+                FilePreviewKind::Video => {
+                    Some(Shown::Film(cx.new(|cx| VideoView::new(bytes, &name, cx))))
+                }
+                _ => {
+                    let font = cx
+                        .background_executor()
+                        .spawn(async move {
+                            let font = font_bytes(&bytes)?.into_owned();
+                            Some((typeface(&font)?, font))
+                        })
+                        .await;
+                    font.and_then(|(face, font)| {
+                        // From the bytes: the typeface is this file's, whatever is installed.
+                        cx.update(|cx| cx.text_system().add_fonts(vec![Cow::Owned(font)]).ok())
+                            .map(|()| Shown::Typeface(face))
                     })
-                    .map(|()| Shown::Typeface(face))
-                }),
+                }
             };
             let _ = this.update(cx, |this, cx| {
                 this.fetched = Some(fetched);
+                // The reader's own download button saves the file as the page's does, and
+                // its "Reload" fetches the file again.
+                this.reader = match &shown {
+                    Some(Shown::Document(reader)) => {
+                        Some(cx.subscribe(reader, |this, _, event, cx| match event {
+                            PdfViewEvent::Download => this.download(cx),
+                            PdfViewEvent::Reload => this.load(cx),
+                        }))
+                    }
+                    // The player's "Download" saves the file as the page's does; a file
+                    // nothing here decodes gets the page of one that could not be shown,
+                    // as the client's player says so of it (`onFailed`).
+                    Some(Shown::Sound(player)) => {
+                        Some(cx.subscribe(player, |this, _, event, cx| match event {
+                            SoundViewEvent::Download => this.download(cx),
+                            SoundViewEvent::Failed => {
+                                this.shown = Shown::Fallback(FileFallbackReason::PreviewFailed);
+                                cx.notify();
+                            }
+                            _ => {}
+                        }))
+                    }
+                    // The same of a video; once it is open the page's header says its size.
+                    Some(Shown::Film(video)) => {
+                        Some(cx.subscribe(video, |this, video, event, cx| match event {
+                            VideoViewEvent::Download => this.download(cx),
+                            VideoViewEvent::Failed => {
+                                this.shown = Shown::Fallback(FileFallbackReason::PreviewFailed);
+                                cx.notify();
+                            }
+                            VideoViewEvent::Opened => {
+                                let video = video.read(cx);
+                                this.film = Some(FilmOpened {
+                                    size: video.size(),
+                                    controls: video.controls(),
+                                });
+                                cx.notify();
+                            }
+                        }))
+                    }
+                    _ => None,
+                };
                 // The bytes are not what the name promised, or nothing here can read them.
                 this.shown = shown.unwrap_or(Shown::Fallback(FileFallbackReason::PreviewFailed));
                 cx.notify();
@@ -717,7 +962,7 @@ impl FilePreviewPage {
                 IconButton::new("preview-reload", "Refresh")
                     .tooltip(reload)
                     .disabled(matches!(self.shown, Shown::Loading { .. }))
-                    .on_click(cx.listener(|this, _, _, cx| this.load(cx))),
+                    .on_click(cx.listener(|this, _, window, cx| this.reload(window, cx))),
             );
         if self.format.is_some_and(|format| format.text)
             && let Some(show_as_text) = self.hooks.show_as_text.clone()
@@ -752,15 +997,21 @@ impl FilePreviewPage {
                 .tooltip("Save (Ctrl/Cmd+S)")
                 .disabled(true),
         );
-        let mut save_all = IconButton::new("preview-save-all", "SaveAsOutlined")
+        let unsaved = self
+            .hooks
+            .unsaved
+            .as_ref()
+            .is_none_or(|unsaved| unsaved(cx));
+        let save_all = self.hooks.save_all.clone().filter(|_| unsaved);
+        let mut save_all_button = IconButton::new("preview-save-all", "SaveAsOutlined")
             .tooltip("Save all (Ctrl/Cmd+K, S)")
-            .disabled(self.hooks.save_all.is_none());
-        if let Some(hook) = self.hooks.save_all.clone() {
-            save_all = save_all
+            .disabled(save_all.is_none());
+        if let Some(hook) = save_all {
+            save_all_button = save_all_button
                 .color(ButtonColor::Primary)
                 .on_click(move |_, window, cx| hook(window, cx));
         }
-        row = row.child(save_all);
+        row = row.child(save_all_button);
         if let Some(close) = self.hooks.close.clone() {
             row = row.child(
                 IconButton::new("preview-close", "Close")
@@ -770,7 +1021,12 @@ impl FilePreviewPage {
         row.into_any_element()
     }
 
-    fn render_picture(&self, picture: &Picture, cx: &mut Context<Self>) -> AnyElement {
+    fn render_picture(
+        &self,
+        picture: &Picture,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let theme = *cx.theme();
         let probe = self.room.clone();
         let was = probe.get().map(|room| room.size);
@@ -782,6 +1038,65 @@ impl FilePreviewPage {
             .size
             .zip(self.picture_room())
             .map(|(natural, room)| fitted(natural, room));
+        // Filling the room: as large as fits, whatever its own size.
+        let filling = picture
+            .size
+            .zip(self.picture_room())
+            .and_then(|(natural, room)| {
+                let (width, height) = (natural.0 as f32, natural.1 as f32);
+                let scale = (room.0 / width).min(room.1 / height);
+                (scale.is_finite() && scale > 0.).then_some((width * scale, height * scale))
+            });
+        // The size it has on the screen, and what is drawn of it there: a drawing in
+        // exactly that size, a picture larger than it is with its pixels as blocks
+        // (`imageRendering: pixelated` of the room it fills).
+        let laid = match (self.zoom, picture.size) {
+            (ImageZoom::Actual, Some((width, height))) => Some((width as f32, height as f32)),
+            (ImageZoom::Fit, Some(_)) => fit,
+            (ImageZoom::Fill, Some(_)) => filling,
+            _ => None,
+        };
+        let exact = laid.and_then(|(width, height)| {
+            let scale = window.scale_factor();
+            let wanted = (
+                (width * scale).round() as u32,
+                (height * scale).round() as u32,
+            );
+            let natural = picture.size?;
+            let larger = wanted.0 > natural.0 || wanted.1 > natural.1;
+            if picture.drawing.is_none() && !(self.zoom == ImageZoom::Fill && larger) {
+                return None;
+            }
+            let mut drawn = picture.drawn.borrow_mut();
+            if let Some((size, image)) = &*drawn
+                && *size == wanted
+            {
+                return Some(image.clone());
+            }
+            let image = match (&picture.drawing, &picture.pixels) {
+                (Some(drawing), _) => cx
+                    .svg_renderer()
+                    .render_parsed(
+                        drawing,
+                        SvgSize::ExactSize(size(
+                            DevicePixels(wanted.0 as i32),
+                            DevicePixels(wanted.1 as i32),
+                        )),
+                    )
+                    .ok(),
+                (None, Some(pixels)) => enlarged(pixels, wanted),
+                _ => None,
+            }?;
+            if let Some((_, old)) = drawn.replace((wanted, image.clone())) {
+                // The renderer keeps what it drew: what is replaced is given back.
+                cx.drop_image(old, None);
+            }
+            Some(image)
+        });
+        let shown = match exact {
+            Some(image) => img(ImageSource::Render(image)).id("preview-picture"),
+            None => shown,
+        };
         let (shown, squares) = match (self.zoom, picture.size, fit) {
             // In reach of the scrollbars once it does not fit.
             (ImageZoom::Actual, Some((width, height)), _) => (
@@ -791,11 +1106,28 @@ impl FilePreviewPage {
             (ImageZoom::Fit, Some(_), Some((width, height))) => {
                 (shown.flex_none().w(px(width)).h(px(height)), true)
             }
+            (ImageZoom::Fill, Some(_), _) if filling.is_some() => {
+                let (width, height) = filling.unwrap_or_default();
+                (shown.flex_none().w(px(width)).h(px(height)), false)
+            }
             (ImageZoom::Fit, _, _) => (shown.size_full().object_fit(ObjectFit::ScaleDown), false),
             _ => (shown.size_full().object_fit(ObjectFit::Contain), false),
         };
+        // The engine's `title`, which says what a click does now, not when the pointer came.
+        let page = cx.entity().downgrade();
         let shown = shown
             .cursor_pointer()
+            .tooltip(move |window, cx| {
+                let fits = page
+                    .upgrade()
+                    .is_none_or(|page| page.read(cx).zoom == ImageZoom::Fit);
+                let title = if fits {
+                    "Click to enlarge"
+                } else {
+                    "Click to fit"
+                };
+                Tooltip::text(title)(window, cx)
+            })
             .on_click(cx.listener(|this, _, _, cx| this.toggle_zoom(cx)));
         let shown = if squares && picture.transparent {
             div()
@@ -840,17 +1172,107 @@ impl FilePreviewPage {
         frame.child(shown).into_any_element()
     }
 
-    fn render_typeface(&self, face: Typeface, theme: &Theme) -> AnyElement {
+    fn render_typeface(
+        &self,
+        face: Typeface,
+        theme: &Theme,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let p = theme.palette;
-        let lettered = |size: f32, line_height: f32, text: &'static str| {
-            let line = div()
-                .font_family(face.family.clone())
-                .font_weight(FontWeight(face.weight))
+        // How far below the top of its line a line of text has its baseline: the leading
+        // split evenly, the font's ascent and descent in whole pixels as the engine has them.
+        let baseline = |font: &Font, size: f32, line_height: f32| {
+            let system = window.text_system();
+            let id = system.resolve_font(font);
+            let ascent = f32::from(system.ascent(id, px(size))).round();
+            // Below the baseline, which some platforms say as a number below nought.
+            let descent = f32::from(system.descent(id, px(size))).abs().round();
+            (ascent + (line_height - ascent - descent) / 2.).floor()
+        };
+        let sample = Font {
+            family: face.family.clone(),
+            features: FontFeatures::default(),
+            fallbacks: None,
+            weight: FontWeight(face.weight),
+            style: if face.italic {
+                FontStyle::Italic
+            } else {
+                FontStyle::Normal
+            },
+        };
+        let small = Font {
+            family: fonts::UI.into(),
+            features: FontFeatures::default(),
+            fallbacks: None,
+            weight: FontWeight::NORMAL,
+            style: FontStyle::Normal,
+        };
+        // The page's room, once it is known: the lines are broken here, as the engine
+        // breaks them, and each is drawn as one.
+        let room = self
+            .room
+            .get()
+            .map(|room| f32::from(room.size.width) - 2. * 24.);
+        // What the file has no sign for is written in the engine's own font, upright and
+        // of normal weight: the renderer would take a font of its own choosing, and asks
+        // nobody for a sign below 128.
+        let standard = standard_font(window).map(|family| Font {
+            family,
+            features: FontFeatures::default(),
+            fallbacks: None,
+            weight: FontWeight::NORMAL,
+            style: FontStyle::Normal,
+        });
+        let runs = |text: &str| {
+            let mut runs: Vec<TextRun> = Vec::new();
+            let mut before = None;
+            for sign in text.chars() {
+                let other = standard.as_ref().filter(|_| face.lacks.contains(&sign));
+                match runs.last_mut() {
+                    Some(run) if before == Some(other.is_some()) => run.len += sign.len_utf8(),
+                    _ => runs.push(TextRun {
+                        len: sign.len_utf8(),
+                        font: other.unwrap_or(&sample).clone(),
+                        color: p.text.primary,
+                        background_color: None,
+                        underline: None,
+                        strikethrough: None,
+                    }),
+                }
+                before = Some(other.is_some());
+            }
+            runs
+        };
+        let lettered = |size: f32, line_height: f32, text: &'static str, less: f32| {
+            let wide = |text: &str| {
+                let line = window.text_system().shape_line(
+                    SharedString::from(text.to_string()),
+                    px(size),
+                    &runs(text),
+                    None,
+                );
+                f32::from(line.width)
+            };
+            let lines = match room {
+                Some(room) => broken(text, room - less, wide),
+                None => vec![text.to_string()],
+            };
+            div()
+                .flex()
+                .flex_col()
+                .font(sample.clone())
                 .text_size(px(size))
                 .line_height(px(line_height))
-                .child(text);
-            if face.italic { line.italic() } else { line }
+                .whitespace_nowrap()
+                .children(lines.into_iter().map(|line| {
+                    let runs = runs(&line);
+                    div().child(StyledText::new(line).with_runs(runs))
+                }))
         };
+        let probe = self.room.clone();
+        let was = probe.get().map(|room| room.size);
+        let entity = cx.entity().downgrade();
         let caption = theme.typography.caption;
         let mut page = div()
             .id("preview-typeface")
@@ -860,28 +1282,61 @@ impl FilePreviewPage {
             .min_h_0()
             .overflow_y_scroll()
             .p(px(24.))
-            .text_color(p.text.primary);
+            .text_color(p.text.primary)
+            .child(
+                canvas(
+                    move |bounds, window, _| {
+                        probe.set(Some(bounds));
+                        if was != Some(bounds.size) {
+                            window.on_next_frame(move |_, cx| {
+                                let _ = entity.update(cx, |_, cx| cx.notify());
+                            });
+                        }
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full(),
+            );
         for line in SPECIMEN_GLYPHS {
-            page = page.child(lettered(22., 33., line));
+            page = page.child(lettered(22., 33., line, 0.));
         }
         let mut sizes = div().mt(px(24.)).flex().flex_col();
         for size in SPECIMEN_SIZES {
+            // `alignItems: 'baseline'`: the first lines of the two stand on one line, so the
+            // one whose baseline is higher moves down by the difference. A line too long for
+            // the page goes on below (`overflowWrap: 'anywhere'`).
+            let down = baseline(&sample, size, size * 1.25)
+                - baseline(&small, caption.size, caption.line_height);
             sizes = sizes.child(
                 div()
                     .flex()
-                    .items_baseline()
+                    .items_start()
                     .gap(px(16.))
                     .mb(px(8.))
                     .child(
-                        div().w(px(28.)).flex_none().flex().justify_end().child(
-                            label(format!("{size}"))
-                                .size(caption.size)
-                                .line_height(caption.line_height)
-                                .color(p.text.disabled)
-                                .no_truncate(),
-                        ),
+                        div()
+                            .mt(px(down.max(0.)))
+                            .w(px(28.))
+                            .flex_none()
+                            .flex()
+                            .justify_end()
+                            .child(
+                                label(format!("{size}"))
+                                    .size(caption.size)
+                                    .line_height(caption.line_height)
+                                    .color(p.text.disabled)
+                                    .no_truncate(),
+                            ),
                     )
-                    .child(lettered(size, size * 1.25, SPECIMEN_LINE)),
+                    .child(
+                        lettered(size, size * 1.25, SPECIMEN_LINE, 28. + 16.)
+                            .mt(px((-down).max(0.)))
+                            .flex_1()
+                            .min_w_0(),
+                    ),
             );
         }
         page.child(sizes).into_any_element()
@@ -1000,6 +1455,61 @@ impl FilePreviewPage {
             .into_any_element()
     }
 
+    /// A sound file as the client shows it (`AudioViewer`): its icon, its name and under
+    /// them the player, in the middle of the page.
+    fn render_sound(&self, player: Entity<SoundView>, theme: &Theme) -> AnyElement {
+        /// The icon as the lists draw it and how much larger it is here (`scale(2.4)`,
+        /// which leaves its place in the column as small as it was); the room between the
+        /// three (`spacing={2}`).
+        const ICON: f32 = 19.;
+        const SCALE: f32 = 2.4;
+        const BETWEEN: f32 = 16.;
+        let body2 = theme.typography.body2;
+        let outside = ICON * (1. - SCALE) / 2.;
+        div()
+            .debug_selector(|| "preview-sound".into())
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .items_center()
+            .justify_center()
+            .p(px(24.))
+            .child(
+                div()
+                    .debug_selector(|| "preview-sound-icon".into())
+                    .relative()
+                    .flex_none()
+                    .size(px(ICON))
+                    .child(div().absolute().left(px(outside)).top(px(outside)).child(
+                        file_type_icon_scaled(&self.name, SftpEntryType::File, SCALE),
+                    )),
+            )
+            .child(
+                div()
+                    .debug_selector(|| "preview-sound-name".into())
+                    .flex_none()
+                    .max_w_full()
+                    .mt(px(BETWEEN))
+                    .child(
+                        label(self.name.clone())
+                            .size(body2.size)
+                            .line_height(body2.line_height)
+                            .color(theme.palette.text.primary),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .justify_center()
+                    .w_full()
+                    .mt(px(BETWEEN))
+                    .child(player),
+            )
+            .into_any_element()
+    }
+
     /// The bar under the header while the file is fetched or a program is started for it.
     fn progress_bar(&self, theme: &Theme) -> Option<AnyElement> {
         match self.shown {
@@ -1053,7 +1563,7 @@ impl FilePreviewPage {
 }
 
 impl Render for FilePreviewPage {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = *cx.theme();
         let p = theme.palette;
         let caption = theme.typography.caption;
@@ -1083,8 +1593,23 @@ impl Render for FilePreviewPage {
                     .no_truncate()
                 }))
                 .into_any_element(),
-            Shown::Picture(picture) => self.render_picture(&picture.clone(), cx),
-            Shown::Typeface(face) => self.render_typeface(face.clone(), &theme),
+            Shown::Picture(picture) => self.render_picture(&picture.clone(), window, cx),
+            Shown::Typeface(face) => self.render_typeface(face.clone(), &theme, window, cx),
+            Shown::Document(reader) => div()
+                .flex()
+                .flex_1()
+                .min_h_0()
+                .min_w_0()
+                .child(reader.clone())
+                .into_any_element(),
+            Shown::Sound(player) => self.render_sound(player.clone(), &theme),
+            Shown::Film(video) => div()
+                .flex()
+                .flex_1()
+                .min_h_0()
+                .min_w_0()
+                .child(video.clone())
+                .into_any_element(),
             Shown::Fallback(reason) => self.render_fallback(*reason, &theme, cx),
             Shown::Failed(message) => self.render_failed(message.clone(), &theme, cx),
         };
@@ -1118,6 +1643,23 @@ mod tests {
         assert!(stands_in_for(Some("EDITOR_BINARY_FILE")));
         assert!(!stands_in_for(Some("SFTP_STATUS")));
         assert!(!stands_in_for(None));
+    }
+
+    /// No test of the client's: the engine breaks the lines of its page itself.
+    #[test]
+    fn a_line_is_broken_between_words_and_inside_one_too_long() {
+        let wide = |text: &str| text.chars().count() as f32 * 10.;
+        assert_eq!(broken("The quick brown", 200., wide), ["The quick brown"]);
+        // The space a line ends on hangs over the edge: nine letters fit ninety.
+        assert_eq!(broken("The quick brown", 90., wide), ["The quick", "brown"]);
+        assert_eq!(
+            broken("The quick brown", 89., wide),
+            ["The", "quick", "brown"]
+        );
+        // A word alone on its line and still too long goes on below, wherever it must.
+        assert_eq!(broken("The quick", 30., wide), ["The", "qui", "ck"]);
+        assert_eq!(broken("ab", 5., wide), ["a", "b"]);
+        assert_eq!(broken("", 5., wide), [""]);
     }
 
     #[test]
@@ -1155,9 +1697,85 @@ mod tests {
         let regular = typeface(&std::fs::read(fonts.join("Inter-400.ttf")).unwrap()).unwrap();
         assert_eq!(regular.family.as_ref(), "Inter");
         assert_eq!((regular.weight, regular.italic), (400., false));
+        // It has every sign of the page's lines.
+        assert!(regular.lacks.is_empty());
         let slanted =
             typeface(&std::fs::read(fonts.join("JetBrainsMono-700-Italic.ttf")).unwrap()).unwrap();
         assert_eq!(slanted.family.as_ref(), "JetBrains Mono");
         assert_eq!((slanted.weight, slanted.italic), (700., true));
+    }
+
+    /// A font packed as the WOFF it would be served as: its tables deflated one by one.
+    fn woff(sfnt: &[u8]) -> Vec<u8> {
+        use std::io::Write;
+
+        let word = |at: usize| u32::from_be_bytes(sfnt[at..at + 4].try_into().unwrap());
+        let tables = usize::from(u16::from_be_bytes([sfnt[4], sfnt[5]]));
+        let mut directory = Vec::new();
+        let mut data = Vec::new();
+        let mut unpacked = 12 + 16 * tables;
+        for table in 0..tables {
+            let record = 12 + 16 * table;
+            let (offset, length) = (word(record + 8) as usize, word(record + 12) as usize);
+            let mut deflate =
+                flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+            deflate.write_all(&sfnt[offset..offset + length]).unwrap();
+            let deflated = deflate.finish().unwrap();
+            // A table that does not shrink is kept as it is.
+            let stored = if deflated.len() < length {
+                &deflated[..]
+            } else {
+                &sfnt[offset..offset + length]
+            };
+            directory.extend_from_slice(&sfnt[record..record + 4]);
+            let at = 44 + 20 * tables + data.len();
+            for value in [at, stored.len(), length] {
+                directory.extend_from_slice(&(value as u32).to_be_bytes());
+            }
+            directory.extend_from_slice(&sfnt[record + 4..record + 8]);
+            data.extend_from_slice(stored);
+            data.resize(data.len().next_multiple_of(4), 0);
+            unpacked += length.next_multiple_of(4);
+        }
+        let mut file = b"wOFF".to_vec();
+        file.extend_from_slice(&sfnt[..4]);
+        file.extend_from_slice(&((44 + directory.len() + data.len()) as u32).to_be_bytes());
+        file.extend_from_slice(&(tables as u16).to_be_bytes());
+        file.extend_from_slice(&[0; 2]);
+        file.extend_from_slice(&(unpacked as u32).to_be_bytes());
+        // Its version, and neither metadata nor private data.
+        file.extend_from_slice(&[0; 24]);
+        file.extend_from_slice(&directory);
+        file.extend_from_slice(&data);
+        file
+    }
+
+    fn fixture(name: &str) -> Vec<u8> {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/previews");
+        std::fs::read(fixtures.join(name)).unwrap()
+    }
+
+    #[test]
+    fn a_woff_or_woff2_file_is_unpacked_into_the_font_it_wraps() {
+        let packed = fixture("box-drawing.woff2");
+        assert!(typeface(&packed).is_none(), "the wrapper itself is no font");
+        let font = font_bytes(&packed).expect("a WOFF2 file");
+        let face = typeface(&font).expect("the font inside");
+        assert_eq!(face.family.as_ref(), "Muxus Box Drawing");
+        // A font of lines and corners has no letter of the page's lines.
+        assert!(SPECIMEN_LINE.chars().all(|sign| face.lacks.contains(&sign)));
+        // The same font as a WOFF: its tables deflated.
+        let wrapped = woff(&font);
+        assert!(wrapped.len() < font.len());
+        let again = font_bytes(&wrapped).expect("a WOFF file");
+        assert_eq!(typeface(&again), Some(face));
+        // A font that is not wrapped is read as it is.
+        let fonts = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts");
+        let plain = std::fs::read(fonts.join("Inter-400.ttf")).unwrap();
+        assert!(matches!(font_bytes(&plain), Some(Cow::Borrowed(_))));
+        // A wrapper that is cut short holds no font.
+        assert!(font_bytes(&packed[..packed.len() / 2]).is_none());
+        assert!(font_bytes(&wrapped[..wrapped.len() / 2]).is_none());
+        assert!(font_bytes(b"wOFF").is_none());
     }
 }

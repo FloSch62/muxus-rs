@@ -6828,42 +6828,40 @@ mod polish {
         assert_eq!(named(&new, cx).as_deref(), Some("edge-7"));
     }
 
-    /// The sessions the second side of a file browser offers are one list for the whole
-    /// program, and every window handed its own over whenever it was drawn and found
-    /// another's there: two windows with different tabs drew each other again without end.
-    /// A window hands its sessions over when they change, or when it comes into focus.
+    /// The sessions the second side of a file browser offers are each window's own: two
+    /// windows with different tabs each list theirs, whichever was drawn last, and neither
+    /// list is written again once the windows are at rest. (They were one list for the whole
+    /// program once, and two windows took it from each other with every frame.)
     #[gpui::test]
     fn two_windows_with_different_tabs_come_to_rest(cx: &mut TestAppContext) {
-        use muxus_app::features::sftp::services::services;
+        use muxus_app::features::sftp::file_side::{FileSideStore, side_store};
 
-        let fx = Fixture::start(|_| {});
-        let (window, ids) = window_with(&fx, &["web-01", "db-01"], cx);
-        allow_further_windows(&fx, cx);
-        // The list is handed over a few times while a window opens, not for ever: the count
-        // stops this test where the windows would not stop.
-        let handed = std::rc::Rc::new(std::cell::Cell::new(0usize));
-        let counted = handed.clone();
-        let _watch = cx.update(|cx| {
-            let side = services(cx).side;
-            cx.observe(&side, move |_, _| {
-                counted.set(counted.get() + 1);
-                assert!(
-                    counted.get() < 40,
-                    "the windows keep taking the list of sessions from each other"
-                );
-            })
-        });
-        let listed = |cx: &mut TestAppContext| -> Vec<String> {
+        fn side<V: 'static + gpui::Render>(
+            window: &gpui::WindowHandle<V>,
+            cx: &mut TestAppContext,
+        ) -> gpui::Entity<FileSideStore> {
+            window
+                .update(cx, |_, window, cx| side_store(window, cx))
+                .unwrap()
+        }
+        fn listed<V: 'static + gpui::Render>(
+            window: &gpui::WindowHandle<V>,
+            cx: &mut TestAppContext,
+        ) -> Vec<String> {
+            let side = side(window, cx);
             cx.update(|cx| {
-                let side = services(cx).side;
                 side.read(cx)
                     .tabs()
                     .iter()
                     .map(|tab| tab.id.clone())
                     .collect()
             })
-        };
-        assert_eq!(listed(cx), ids);
+        }
+
+        let fx = Fixture::start(|_| {});
+        let (window, ids) = window_with(&fx, &["web-01", "db-01"], cx);
+        allow_further_windows(&fx, cx);
+        assert_eq!(listed(&window, cx), ids);
 
         let mut known = vec![window.window_id()];
         window
@@ -6883,23 +6881,33 @@ mod polish {
             .unwrap();
         assert_eq!(others.len(), 1);
         assert!(!ids.contains(&others[0]));
-        // The window that opened last handed its sessions over last.
-        assert_eq!(listed(cx), others);
-        let at_rest = handed.get();
-        frames(&window, cx);
-        frames(&new, cx);
-        assert_eq!(handed.get(), at_rest);
-        // The first window comes into focus again: the list is its own.
-        window
-            .update(cx, |shell, window, cx| {
-                shell.sftp.window_in_focus();
-                cx.notify();
-                window.refresh();
-            })
-            .unwrap();
-        frames(&window, cx);
-        frames(&new, cx);
-        assert_eq!(listed(cx), ids);
+        // Each window offers its own sessions.
+        assert_eq!(listed(&new, cx), others);
+        assert_eq!(listed(&window, cx), ids);
+
+        // At rest neither list is handed over again, however often the windows are drawn.
+        let handed = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let (first, second) = (side(&window, cx), side(&new, cx));
+        let _watch = cx.update(|cx| {
+            let (one, two) = (handed.clone(), handed.clone());
+            [
+                cx.observe(&first, move |_, _| one.set(one.get() + 1)),
+                cx.observe(&second, move |_, _| two.set(two.get() + 1)),
+            ]
+        });
+        for _ in 0..3 {
+            window
+                .update(cx, |_, window, cx| {
+                    cx.notify();
+                    window.refresh();
+                })
+                .unwrap();
+            frames(&window, cx);
+            frames(&new, cx);
+        }
+        assert_eq!(handed.get(), 0);
+        assert_eq!(listed(&new, cx), others);
+        assert_eq!(listed(&window, cx), ids);
     }
 }
 

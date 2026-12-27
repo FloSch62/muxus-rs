@@ -3,21 +3,25 @@
 //! their terminal, the SFTP window, and files dropped on terminals.
 
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
+use muxus_app::features::forwarding::start::{DialAnswer, DialPrompt};
+use muxus_app::features::settings::SettingsPrefs;
 use muxus_app::features::sftp::docked::{DockedEvent, DockedFileBrowser, DockedTab};
 use muxus_app::features::sftp::editor::workspace::{
     EditorSource, RemoteEditorEvent, RemoteEditorOptions, RemoteEditorWorkspace,
 };
-use muxus_app::features::sftp::file_side::SideTab;
+use muxus_app::features::sftp::file_side::{FileSideEvent, SideTab, side_store};
 use muxus_app::features::sftp::panel::SftpPanelEvent;
 use muxus_app::features::sftp::placement::{
     self, BrowserTabFacts, FileBrowserPlacement, SidebarView,
 };
-use muxus_app::features::sftp::services::services;
 use muxus_app::features::sftp::terminal_drop::{
     TerminalDropTab, drop_intent, handle_terminal_drop, terminal_drop_overlay,
 };
-use muxus_app::features::sftp::window::{SftpWindowLaunch, open_sftp_window};
+use muxus_app::features::sftp::window::{
+    SftpWindowLaunch, SignInDialog, open_sftp_window, set_sign_in_dialog,
+};
 use muxus_app::keymap::hints::chord_label;
 use muxus_app::model::SessionProfile;
 use muxus_app::state::tab_state::EditorPosition;
@@ -32,7 +36,42 @@ use muxus_ui::gpui_kit::{
 use muxus_ui::theme::ActiveTheme;
 
 use crate::ui::paste_progress::paste_progress_overlay;
+use crate::ui::prompts::{PromptAnswer, PromptDialog, PromptReply, SessionPrompt};
 use crate::ui::shell::AppShell;
+
+fn session_prompt(prompt: DialPrompt) -> SessionPrompt {
+    match prompt {
+        DialPrompt::Auth(info) => SessionPrompt::Auth(info),
+        DialPrompt::HostKey(challenge) => SessionPrompt::HostKey(challenge),
+    }
+}
+
+/// The sign-in questions of a file browser window are asked in the dialogs of this window
+/// (`WindowDialPrompts`, which every window of the client mounts).
+pub fn install_sign_in_dialog(cx: &mut muxus_ui::gpui_kit::App) {
+    let show =
+        |prompt, reply: async_channel::Sender<DialAnswer>, window: &mut Window, cx: &mut _| {
+            let remember = SettingsPrefs::global(cx)
+                .is_some_and(|prefs| prefs.read(cx).prefs().remember_passwords_by_default);
+            let prompt = session_prompt(prompt);
+            let dialog =
+                cx.new(|cx| PromptDialog::new(String::new(), prompt, remember, window, cx));
+            let answers = cx.subscribe(&dialog, move |_, answer: &PromptAnswer, _| {
+                let answer = match answer.clone() {
+                    PromptAnswer::Auth(response) => DialAnswer::Auth(response),
+                    PromptAnswer::HostKey(accept) | PromptAnswer::Certificate(accept) => {
+                        DialAnswer::HostKey(accept)
+                    }
+                };
+                let _ = reply.try_send(answer);
+            });
+            SignInDialog {
+                view: dialog.into(),
+                answers,
+            }
+        };
+    set_sign_in_dialog(Rc::new(show), cx);
+}
 
 /// The window's file browsers and editors.
 #[derive(Default)]
@@ -41,19 +80,8 @@ pub struct SftpState {
     editors: HashMap<String, (Entity<RemoteEditorWorkspace>, Subscription)>,
     /// The browser of the sidebar's File browser view.
     docked: Option<(Entity<DockedFileBrowser>, Subscription)>,
-    /// The sessions this window handed last to the second side of the file browsers. That
-    /// list is one for the whole program (`SftpServices::side`), so a window hands its own
-    /// over when they change or when it comes into focus, and not whenever another window's
-    /// are there: two windows with different tabs took the list from each other with every
-    /// frame, and neither came to rest.
-    side_tabs: Option<Vec<SideTab>>,
-}
-
-impl SftpState {
-    /// The window came into focus: its sessions are the ones the second side offers.
-    pub(crate) fn window_in_focus(&mut self) {
-        self.side_tabs = None;
-    }
+    /// Hears the sign-in questions of the window's second side.
+    side_events: Option<Subscription>,
 }
 
 fn status_name(status: TabStatus) -> &'static str {
@@ -360,11 +388,18 @@ impl AppShell {
                 profile: tab.profile.clone(),
             })
             .collect();
-        if self.sftp.side_tabs.as_deref() == Some(side_tabs.as_slice()) {
-            return;
+        let side = side_store(window, cx);
+        if self.sftp.side_events.is_none() {
+            // A host the second side connects to signs in through this window's questions.
+            let events = cx.subscribe(&side, |this, _, event: &FileSideEvent, cx| match event {
+                FileSideEvent::Prompt { key, prompt, reply } => {
+                    let reply = Some(PromptReply::Tunnel(reply.clone()));
+                    this.queue_prompt(key.clone(), session_prompt(prompt.clone()), reply, cx);
+                }
+                FileSideEvent::Withdraw { key } => this.close_prompts_of(key, cx),
+            });
+            self.sftp.side_events = Some(events);
         }
-        self.sftp.side_tabs = Some(side_tabs.clone());
-        let side = services(cx).side;
         if side.read(cx).tabs() != side_tabs.as_slice() {
             side.update(cx, |side, cx| side.set_tabs(side_tabs, cx));
         }

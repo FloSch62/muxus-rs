@@ -80,6 +80,9 @@ pub struct PromptOptions {
     pub description: Option<String>,
     pub label: String,
     pub initial_value: String,
+    /// How much of the initial value is selected when the question opens, from its start, in
+    /// bytes; all of it without one (`initialSelection`).
+    pub initial_selection: Option<usize>,
     pub placeholder: Option<String>,
     pub confirm_label: String,
     /// Lets an empty value be submitted, e.g. to clear an optional name.
@@ -96,6 +99,7 @@ impl Default for PromptOptions {
             description: None,
             label: String::new(),
             initial_value: String::new(),
+            initial_selection: None,
             placeholder: None,
             confirm_label: "Save".into(),
             allow_empty: false,
@@ -106,6 +110,13 @@ impl Default for PromptOptions {
 }
 
 impl PromptOptions {
+    /// The part of the initial value that is selected when the question opens.
+    pub fn selected(&self) -> std::ops::Range<usize> {
+        let all = self.initial_value.len();
+        let end = self.initial_selection.map_or(all, |end| end.min(all));
+        0..end
+    }
+
     /// What would be submitted for `value`, the problem blocking it, and
     /// whether it can be submitted (`PromptBody`'s rules).
     pub fn evaluate(&self, value: &str) -> (String, Option<String>, bool) {
@@ -201,6 +212,17 @@ impl DialogQueue {
         }
     }
 
+    /// What the prompt in front holds in its field, and the part of it that is selected.
+    pub fn prompt_selection(&self, cx: &App) -> Option<(String, std::ops::Range<usize>)> {
+        match self.queue.front()? {
+            Request::Prompt { input, .. } => {
+                let input = input.read(cx);
+                Some((input.value().to_string(), input.selected_range()))
+            }
+            _ => None,
+        }
+    }
+
     fn opened<V: 'static>(&mut self, window: &mut Window, cx: &mut Context<V>) {
         if self.queue.len() == 1 {
             self.restore = window.focused(cx);
@@ -211,10 +233,14 @@ impl DialogQueue {
 
     fn focus_head<V: 'static>(&mut self, window: &mut Window, cx: &mut Context<V>) {
         match self.queue.front() {
-            Some(Request::Prompt { input, .. }) => {
+            Some(Request::Prompt { input, options, .. }) => {
                 let handle = input.read(cx).focus_handle(cx);
                 window.focus(&handle, cx);
-                input.update(cx, |state, cx| state.select_all(window, cx));
+                let selected = options.selected();
+                input.update(cx, |state, cx| {
+                    state.select_all(window, cx);
+                    state.set_selected_range(selected, cx);
+                });
             }
             Some(Request::Confirm { .. } | Request::UnsavedFile { .. }) => {
                 let handle = self.focus.get_or_insert_with(|| cx.focus_handle()).clone();
@@ -356,7 +382,8 @@ impl DialogQueue {
         }
     }
 
-    fn dismiss<V: 'static>(&mut self, window: &mut Window, cx: &mut Context<V>) {
+    /// Close the question in front unanswered, as Escape does.
+    pub fn dismiss<V: 'static>(&mut self, window: &mut Window, cx: &mut Context<V>) {
         match self.queue.front() {
             Some(Request::Confirm { .. }) => self.answer_confirm(false, window, cx),
             Some(Request::UnsavedFile { .. }) => self.answer_unsaved_file(None, window, cx),
