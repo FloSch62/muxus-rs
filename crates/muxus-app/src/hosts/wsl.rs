@@ -124,6 +124,30 @@ pub fn followed_cwd(tab: &TerminalTab, reported: &str) -> String {
     }
 }
 
+/// The folder its server tells for a terminal (`terminal-cwd` in `terminal-session.ts`): a
+/// shell in a tmux pane seldom reports its folder, and tmux knows it all the same. An
+/// absolute path is followed as one the shell reports is ([`followed_cwd`]); anything else
+/// is no folder to be in. Returns whether the tab changed.
+pub fn follow_server_cwd(tabs: &mut TabsState, tab_id: &str, told: &str) -> bool {
+    if !told.starts_with('/') {
+        return false;
+    }
+    let Some(tab) = tabs.tab(tab_id) else {
+        return false;
+    };
+    let cwd = followed_cwd(tab, told);
+    if tab.terminal_cwd.as_deref() == Some(cwd.as_str()) {
+        return false;
+    }
+    tabs.update(
+        tab_id,
+        TabPatch {
+            terminal_cwd: Some(Some(cwd)),
+            ..Default::default()
+        },
+    )
+}
+
 /// Whether a distribution runs, in a few words; none when WSL did not say.
 pub fn wsl_distribution_state(distribution: &WslDistribution) -> Option<String> {
     wsl_state_label(
@@ -1334,6 +1358,65 @@ pub(crate) mod tests {
         let tab = tabs.tab(&cmd).expect("the tab");
         assert_eq!(followed_cwd(tab, "/home/me"), "/home/me");
         assert!(!wsl_session_ready(&mut tabs, "gone", &said));
+    }
+
+    #[test]
+    fn a_folder_its_server_tells_is_followed_as_one_its_shell_reports() {
+        let local = |shell: &str, args: &[&str], environment: Option<serde_json::Value>| {
+            SessionProfile::Local(crate::model::LocalProfile {
+                shell: Some(shell.into()),
+                args: Some(args.iter().map(|arg| (*arg).to_owned()).collect()),
+                environment: environment
+                    .map(|target| serde_json::from_value(target).expect("a target")),
+                ..Default::default()
+            })
+        };
+        let cwd = |tabs: &TabsState, id: &str| {
+            tabs.tab(id)
+                .and_then(|tab| tab.terminal_cwd.clone())
+                .unwrap_or_default()
+        };
+        let mut tabs = TabsState::with_pane("pane-test", IdGen::sequential());
+        // A tmux session in a distribution: the tab is nowhere until tmux tells where its
+        // pane is, and keeps that by the Windows path, as every file of this computer.
+        let kept = tabs.open(
+            local(
+                "wsl.exe",
+                &["-d", "Ubuntu"],
+                Some(serde_json::json!({"kind": "tmux", "session": "main"})),
+            ),
+            "main",
+        );
+        let said = WslSessionInfo {
+            distribution: "Ubuntu".into(),
+            home: "/home/me".into(),
+            cwd: "/home/me".into(),
+        };
+        wsl_session_ready(&mut tabs, &kept, &said);
+        assert_eq!(cwd(&tabs, &kept), "");
+        assert!(follow_server_cwd(&mut tabs, &kept, "/home/me/work"));
+        assert_eq!(cwd(&tabs, &kept), r"\\wsl.localhost\Ubuntu\home\me\work");
+        // The same folder again is no news.
+        assert!(!follow_server_cwd(&mut tabs, &kept, "/home/me/work"));
+        // A folder of Windows has its path already.
+        assert!(follow_server_cwd(&mut tabs, &kept, "/mnt/c/Users/me"));
+        assert_eq!(cwd(&tabs, &kept), r"C:\Users\me");
+        assert!(!follow_server_cwd(&mut tabs, &kept, "/mnt/c/Users/me"));
+        // Only an absolute path is a folder to follow.
+        for told in ["", "work", "~/work", r"C:\Users\me\work"] {
+            assert!(!follow_server_cwd(&mut tabs, &kept, told), "{told}");
+        }
+        assert_eq!(cwd(&tabs, &kept), r"C:\Users\me");
+
+        // On a host that is no distribution the folder is kept as it is told.
+        let remote = tabs.open(crate::model::ssh_profile("build-01"), "build-01");
+        assert!(follow_server_cwd(&mut tabs, &remote, "/srv/app"));
+        assert_eq!(cwd(&tabs, &remote), "/srv/app");
+        assert!(!follow_server_cwd(&mut tabs, &remote, "/srv/app"));
+        assert!(follow_server_cwd(&mut tabs, &remote, "/srv"));
+        assert_eq!(cwd(&tabs, &remote), "/srv");
+        // A tab that is gone follows nothing.
+        assert!(!follow_server_cwd(&mut tabs, "gone", "/srv"));
     }
 
     #[test]
