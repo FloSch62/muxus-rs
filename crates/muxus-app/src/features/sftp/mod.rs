@@ -26,6 +26,7 @@ pub mod palette;
 pub mod panel;
 pub mod pdf;
 pub mod pdf_view;
+pub mod picture;
 pub mod placement;
 pub mod preview_page;
 pub mod preview_tab;

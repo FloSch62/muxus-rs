@@ -12,7 +12,7 @@
 //! say which files it takes.
 
 use std::borrow::Cow;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -21,10 +21,10 @@ use muxus_core::api::{LocalOpenTarget, SftpEntryType};
 use muxus_ssh::sftp::local::local_native_path;
 use muxus_ui::color::hex;
 use muxus_ui::gpui_kit::{
-    AnyElement, App, AppContext, Bounds, Context, Entity, FontWeight, Image, ImageFormat,
-    ImageSource, InteractiveElement, IntoElement, ObjectFit, ParentElement, Pixels, Render,
-    RenderImage, SharedString, StatefulInteractiveElement, Styled, StyledImage, Subscription, Task,
-    Window, canvas, div, fill, img, point, px, size,
+    AnyElement, App, AppContext, Bounds, Context, DevicePixels, Entity, FontWeight, Image,
+    ImageFormat, ImageSource, InteractiveElement, IntoElement, ObjectFit, ParentElement, ParsedSvg,
+    Pixels, Render, RenderImage, SharedString, StatefulInteractiveElement, Styled, StyledImage,
+    Subscription, SvgSize, Task, Window, canvas, div, fill, img, point, px, size,
 };
 use muxus_ui::label::{label, paragraph};
 use muxus_ui::theme::{ActiveTheme, Status, Theme, fonts};
@@ -46,6 +46,7 @@ use super::local_open::{self, DownloadedFile, OpenWithChooser, RemoteFile};
 use super::open_with::{OpenWithDialog, OpenWithEvent, PICKED_PREFIX};
 use super::palette::{PICTURE_SQUARE, PICTURE_SQUARES_DARK, PICTURE_SQUARES_LIGHT};
 use super::pdf_view::{PdfView, PdfViewEvent};
+use super::picture::{Decoded, decoded_picture, enlarged};
 use super::services::{notify, services};
 use super::sound_view::{SoundView, SoundViewEvent};
 use super::video_view::{VideoView, VideoViewEvent};
@@ -156,6 +157,9 @@ enum Shown {
     Failed(String),
 }
 
+/// A picture as it was made for a size on the screen, in pixels of the screen.
+type Drawn = ((u32, u32), Arc<RenderImage>);
+
 /// A picture to draw.
 #[derive(Clone)]
 struct Picture {
@@ -164,6 +168,12 @@ struct Picture {
     size: Option<(u32, u32)>,
     /// Some of it lets through what is behind it.
     transparent: bool,
+    /// Its pixels, where it is made of pixels, and its drawing, where it is a drawing.
+    pixels: Option<Arc<RenderImage>>,
+    drawing: Option<Rc<ParsedSvg>>,
+    /// What was last made of it for the size it is drawn at, in pixels of the screen: a
+    /// drawing in exactly that size, or a picture enlarged without smoothing.
+    drawn: Rc<RefCell<Option<Drawn>>>,
 }
 
 /// The bytes of a file as they were fetched.
@@ -203,41 +213,17 @@ pub struct FilePreviewPage {
     reader: Option<Subscription>,
 }
 
-/// A picture as it was read off the thread that draws: its pixels, its size, and whether some
-/// of it lets through what is behind it.
-struct Decoded {
-    image: Arc<RenderImage>,
-    size: (u32, u32),
-    transparent: bool,
-}
-
 impl From<Decoded> for Picture {
     fn from(decoded: Decoded) -> Self {
         Self {
-            source: ImageSource::Render(decoded.image),
+            source: ImageSource::Render(decoded.image.clone()),
             size: Some(decoded.size),
             transparent: decoded.transparent,
+            pixels: Some(decoded.image),
+            drawing: None,
+            drawn: Rc::default(),
         }
     }
-}
-
-/// A picture ready to draw.
-fn decoded_picture(bytes: &[u8]) -> Option<Decoded> {
-    let decoded = image::load_from_memory(bytes).ok()?;
-    let mut pixels = decoded.into_rgba8();
-    let size = pixels.dimensions();
-    let mut transparent = false;
-    // The renderer reads blue first.
-    for pixel in pixels.as_chunks_mut::<4>().0 {
-        pixel.swap(0, 2);
-        transparent |= pixel[3] < u8::MAX;
-    }
-    let frame = image::Frame::new(pixels);
-    Some(Decoded {
-        image: Arc::new(RenderImage::new(vec![frame])),
-        size,
-        transparent,
-    })
 }
 
 /// How large a picture is drawn while it is made to fit: never larger than it is, and
@@ -521,14 +507,37 @@ impl FilePreviewPage {
             };
             let bytes = fetched.bytes.clone();
             let shown = match kind {
-                FilePreviewKind::Image if vector => Some(Shown::Picture(Picture {
-                    source: ImageSource::Image(Arc::new(Image::from_bytes(
-                        ImageFormat::Svg,
-                        bytes.to_vec(),
-                    ))),
-                    size: None,
-                    transparent: false,
-                })),
+                FilePreviewKind::Image if vector => {
+                    // A drawing has the size it says it has, and is drawn anew at every
+                    // size it is shown at.
+                    let drawing = cx.update(|cx| {
+                        let renderer = cx.svg_renderer();
+                        let parsed = renderer.parse_svg(&bytes).ok()?;
+                        // The renderer draws twice as large as it is asked to, so that it is
+                        // smooth: half of that is the drawing's own size.
+                        let once = renderer
+                            .render_parsed(&parsed, SvgSize::ScaleFactor(0.5))
+                            .ok()?;
+                        let size = once.size(0);
+                        let natural = |side: i32| u32::try_from(side).unwrap_or_default();
+                        Some((parsed, (natural(size.width.0), natural(size.height.0))))
+                    });
+                    let (drawing, size) = match drawing {
+                        Some((parsed, size)) => (Some(Rc::new(parsed)), Some(size)),
+                        None => (None, None),
+                    };
+                    Some(Shown::Picture(Picture {
+                        source: ImageSource::Image(Arc::new(Image::from_bytes(
+                            ImageFormat::Svg,
+                            bytes.to_vec(),
+                        ))),
+                        size,
+                        transparent: drawing.is_some(),
+                        pixels: None,
+                        drawing,
+                        drawn: Rc::default(),
+                    }))
+                }
                 FilePreviewKind::Image => cx
                     .background_executor()
                     .spawn(async move { decoded_picture(&bytes) })
@@ -939,7 +948,12 @@ impl FilePreviewPage {
         row.into_any_element()
     }
 
-    fn render_picture(&self, picture: &Picture, cx: &mut Context<Self>) -> AnyElement {
+    fn render_picture(
+        &self,
+        picture: &Picture,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let theme = *cx.theme();
         let probe = self.room.clone();
         let was = probe.get().map(|room| room.size);
@@ -951,6 +965,65 @@ impl FilePreviewPage {
             .size
             .zip(self.picture_room())
             .map(|(natural, room)| fitted(natural, room));
+        // Filling the room: as large as fits, whatever its own size.
+        let filling = picture
+            .size
+            .zip(self.picture_room())
+            .and_then(|(natural, room)| {
+                let (width, height) = (natural.0 as f32, natural.1 as f32);
+                let scale = (room.0 / width).min(room.1 / height);
+                (scale.is_finite() && scale > 0.).then_some((width * scale, height * scale))
+            });
+        // The size it has on the screen, and what is drawn of it there: a drawing in
+        // exactly that size, a picture larger than it is with its pixels as blocks
+        // (`imageRendering: pixelated` of the room it fills).
+        let laid = match (self.zoom, picture.size) {
+            (ImageZoom::Actual, Some((width, height))) => Some((width as f32, height as f32)),
+            (ImageZoom::Fit, Some(_)) => fit,
+            (ImageZoom::Fill, Some(_)) => filling,
+            _ => None,
+        };
+        let exact = laid.and_then(|(width, height)| {
+            let scale = window.scale_factor();
+            let wanted = (
+                (width * scale).round() as u32,
+                (height * scale).round() as u32,
+            );
+            let natural = picture.size?;
+            let larger = wanted.0 > natural.0 || wanted.1 > natural.1;
+            if picture.drawing.is_none() && !(self.zoom == ImageZoom::Fill && larger) {
+                return None;
+            }
+            let mut drawn = picture.drawn.borrow_mut();
+            if let Some((size, image)) = &*drawn
+                && *size == wanted
+            {
+                return Some(image.clone());
+            }
+            let image = match (&picture.drawing, &picture.pixels) {
+                (Some(drawing), _) => cx
+                    .svg_renderer()
+                    .render_parsed(
+                        drawing,
+                        SvgSize::ExactSize(size(
+                            DevicePixels(wanted.0 as i32),
+                            DevicePixels(wanted.1 as i32),
+                        )),
+                    )
+                    .ok(),
+                (None, Some(pixels)) => enlarged(pixels, wanted),
+                _ => None,
+            }?;
+            if let Some((_, old)) = drawn.replace((wanted, image.clone())) {
+                // The renderer keeps what it drew: what is replaced is given back.
+                cx.drop_image(old, None);
+            }
+            Some(image)
+        });
+        let shown = match exact {
+            Some(image) => img(ImageSource::Render(image)).id("preview-picture"),
+            None => shown,
+        };
         let (shown, squares) = match (self.zoom, picture.size, fit) {
             // In reach of the scrollbars once it does not fit.
             (ImageZoom::Actual, Some((width, height)), _) => (
@@ -960,11 +1033,28 @@ impl FilePreviewPage {
             (ImageZoom::Fit, Some(_), Some((width, height))) => {
                 (shown.flex_none().w(px(width)).h(px(height)), true)
             }
+            (ImageZoom::Fill, Some(_), _) if filling.is_some() => {
+                let (width, height) = filling.unwrap_or_default();
+                (shown.flex_none().w(px(width)).h(px(height)), false)
+            }
             (ImageZoom::Fit, _, _) => (shown.size_full().object_fit(ObjectFit::ScaleDown), false),
             _ => (shown.size_full().object_fit(ObjectFit::Contain), false),
         };
+        // The engine's `title`, which says what a click does now, not when the pointer came.
+        let page = cx.entity().downgrade();
         let shown = shown
             .cursor_pointer()
+            .tooltip(move |window, cx| {
+                let fits = page
+                    .upgrade()
+                    .is_none_or(|page| page.read(cx).zoom == ImageZoom::Fit);
+                let title = if fits {
+                    "Click to enlarge"
+                } else {
+                    "Click to fit"
+                };
+                Tooltip::text(title)(window, cx)
+            })
             .on_click(cx.listener(|this, _, _, cx| this.toggle_zoom(cx)));
         let shown = if squares && picture.transparent {
             div()
@@ -1277,7 +1367,7 @@ impl FilePreviewPage {
 }
 
 impl Render for FilePreviewPage {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = *cx.theme();
         let p = theme.palette;
         let caption = theme.typography.caption;
@@ -1307,7 +1397,7 @@ impl Render for FilePreviewPage {
                     .no_truncate()
                 }))
                 .into_any_element(),
-            Shown::Picture(picture) => self.render_picture(&picture.clone(), cx),
+            Shown::Picture(picture) => self.render_picture(&picture.clone(), window, cx),
             Shown::Typeface(face) => self.render_typeface(face.clone(), &theme),
             Shown::Document(reader) => div()
                 .flex()

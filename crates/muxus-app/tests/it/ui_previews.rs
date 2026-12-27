@@ -288,6 +288,11 @@ fn a_drawing_is_shown_and_its_text_edited_on_request(cx: &mut TestAppContext) {
     let window = open_files(&fx, &["/logo.svg"], cx);
     let (shown, state) = page("/logo.svg", cx);
     assert_eq!(state, PreviewState::Picture);
+    // A drawing has the size it says it has, as the engine's `naturalWidth` is.
+    assert_eq!(
+        shown.read_with(cx, |shown, _| shown.detail()).as_deref(),
+        Some("8 × 8")
+    );
     let as_text = cx.update(|cx| {
         shown
             .read(cx)
