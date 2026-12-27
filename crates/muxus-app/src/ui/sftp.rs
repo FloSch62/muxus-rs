@@ -128,14 +128,9 @@ impl AppShell {
         self.place_file_browser(placement, cx);
     }
 
-    /// `openEditor`: a remote (or local) file above the tab's terminal.
-    pub fn open_editor(&mut self, tab_id: &str, path: &str, cx: &mut Context<Self>) {
-        self.open_editor_file(tab_id, path, false, None, cx);
-    }
-
-    /// `openEditor(tabId, path, preview, position)`: as a `preview`, the file takes the tab of
-    /// the one that was only being looked at; with a `position`, the cursor goes to that line
-    /// and column once the file is loaded.
+    /// `openEditor(tabId, path, preview, position)`: a remote (or local) file above the tab's
+    /// terminal. As a `preview`, the file takes the tab of the one that was only being looked
+    /// at; with a `position`, the cursor goes to that line and column once the file is loaded.
     pub fn open_editor_file(
         &mut self,
         tab_id: &str,
@@ -174,9 +169,10 @@ impl AppShell {
 
     fn on_panel_event(&mut self, tab_id: &str, event: &SftpPanelEvent, cx: &mut Context<Self>) {
         match event {
-            // The editor's temporary tab is the editor's to build: until then a file that is
-            // only looked at opens like any other.
+            // A file that is only looked at (one click) opens in the temporary tab, which the
+            // next one looked at takes over (`openEditor(tab.id, path, preview)`).
             SftpPanelEvent::OpenFile(path) | SftpPanelEvent::PreviewFile(path) => {
+                let preview = matches!(event, SftpPanelEvent::PreviewFile(_));
                 // The file opens in the session's tab, which the files would cover.
                 if self.file_browser_full() {
                     self.set_sidebar_full(false, cx);
@@ -191,7 +187,7 @@ impl AppShell {
                 } else {
                     path.clone()
                 };
-                self.open_editor(tab_id, &path, cx)
+                self.open_editor_file(tab_id, &path, preview, None, cx)
             }
             // The sidebar's view in front fills the window beside the rail (`fullView` of
             // `Sidebar.tsx`).

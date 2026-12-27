@@ -416,9 +416,9 @@ impl AppShell {
         }
     }
 
-    /// `onOpenFile` of a files pane: the file opens above the pane. The editor's temporary
-    /// tab is the editor's to build: until then a file that is only looked at opens like any
-    /// other.
+    /// `onOpenFile` of a files pane: the file opens above the pane. One that is only looked at
+    /// (one click) opens in the temporary tab, which the next one looked at takes over
+    /// (`openEditor(tab.id, path, preview)`).
     fn on_files_pane_event(
         &mut self,
         tab_id: &str,
@@ -438,7 +438,8 @@ impl AppShell {
         } else {
             path.clone()
         };
-        self.open_editor(tab_id, &path, cx);
+        let preview = matches!(event, SftpPanelEvent::PreviewFile(_));
+        self.open_editor_file(tab_id, &path, preview, None, cx);
     }
 
     /// `keepPlace`: where the browser of a files pane is, is kept on its tab, so the pane

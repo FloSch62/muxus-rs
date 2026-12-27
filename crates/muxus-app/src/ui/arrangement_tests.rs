@@ -1,6 +1,7 @@
 //! What the window's workspace saves of its arrangement, with the window on a backend: the
 //! runtime hears of every change to the tabs, as upstream's does of every change to its store
-//! (`useTabsStore.subscribe` in `workspace-persistence.ts`).
+//! (`useTabsStore.subscribe` in `workspace-persistence.ts`). And what a walk through the
+//! window beside the client's showed to be different: the temporary tab of a file.
 
 #[path = "../../tests/it/support/mod.rs"]
 mod support;
@@ -11,9 +12,14 @@ use std::time::Duration;
 use gpui::{TestAppContext, WindowHandle};
 use muxus_app::data_source::BackendSource;
 use muxus_app::features::settings::SettingsPrefs;
+use muxus_app::features::sftp::docked::DockedEvent;
+use muxus_app::features::sftp::panel::SftpPanelEvent;
 use muxus_app::features::workspaces::model::SAVE_DELAY;
 use muxus_app::sidebar::folder_prefs::FolderPrefs;
+use muxus_app::state::pane_actions;
 use muxus_app::state::tab_state::Edge;
+use muxus_app::state::tabs::TabPatch;
+use muxus_app::state::workspace_layout::PaneTool;
 use muxus_core::api::WorkspaceLayoutV1;
 use support::{Fixture, allow_backend_threads, wait_until};
 
@@ -152,4 +158,134 @@ fn the_place_of_a_tab_in_its_row_is_saved(cx: &mut TestAppContext) {
     wait_stored(&fx, "the order of the row to be saved", cx, |layout| {
         order(layout) == [b.clone(), a.clone(), c.clone()]
     });
+}
+
+/// Two frames: one lays the window out, the next is drawn with the sizes it had.
+fn frames(window: &WindowHandle<AppShell>, cx: &mut TestAppContext) {
+    for _ in 0..2 {
+        window.update(cx, |_, window, _| window.refresh()).unwrap();
+        cx.run_until_parked();
+    }
+}
+
+/// The files open on a tab: all of them, and the one that is only being looked at.
+fn open_files(
+    window: &WindowHandle<AppShell>,
+    tab: &str,
+    cx: &mut TestAppContext,
+) -> (Vec<String>, Option<String>) {
+    cx.run_until_parked();
+    window
+        .update(cx, |shell, _, _| {
+            let tab = shell.tabs.tab(tab).unwrap();
+            (tab.editor_paths.clone(), tab.preview_editor_path.clone())
+        })
+        .unwrap()
+}
+
+/// `files.md`, "Opening files": one click opens a file in a temporary tab that the next
+/// file takes over, and a double-click keeps it. A files pane opened every file to stay, so
+/// each click left one more tab.
+#[gpui::test]
+fn a_file_looked_at_in_a_files_pane_has_the_temporary_tab(cx: &mut TestAppContext) {
+    let fx = Fixture::start(|_| {});
+    for name in ["one.txt", "two.txt", "three.txt"] {
+        std::fs::write(fx.scratch.path().join(name), "x").unwrap();
+    }
+    let window = window(&fx, cx);
+    let folder = fx.scratch.path().to_string_lossy().into_owned();
+    let tool = window
+        .update(cx, |shell, _, cx| {
+            let id = pane_actions::open_tool(
+                &mut shell.tabs,
+                &muxus_app::model::local_profile(),
+                PaneTool::Files,
+                "This computer",
+                None,
+                None,
+                None,
+            )
+            .expect("the files pane");
+            shell.tabs.update(
+                &id,
+                TabPatch {
+                    terminal_cwd: Some(Some(folder.clone())),
+                    ..TabPatch::default()
+                },
+            );
+            shell.tabs_changed(cx);
+            id
+        })
+        .unwrap();
+    wait_until(cx, Duration::from_secs(30), "the listing", |cx| {
+        cx.executor().advance_clock(Duration::from_millis(10));
+        frames(&window, cx);
+        window
+            .update(cx, |shell, _, cx| {
+                shell.files_pane(&tool).is_some_and(|panel| {
+                    let names = panel.read(cx).entry_names();
+                    names.iter().any(|name| name == "three.txt")
+                })
+            })
+            .unwrap()
+    });
+    let panel = window
+        .update(cx, |shell, _, _| shell.files_pane(&tool))
+        .unwrap()
+        .expect("the browser");
+    let [one, two, three] =
+        ["one.txt", "two.txt", "three.txt"].map(|name| format!("{folder}/{name}"));
+    let emit = |event: SftpPanelEvent, cx: &mut TestAppContext| {
+        panel.update(cx, |_, cx| cx.emit(event));
+    };
+
+    emit(SftpPanelEvent::PreviewFile(one.clone()), cx);
+    assert_eq!(
+        open_files(&window, &tool, cx),
+        (vec![one.clone()], Some(one.clone()))
+    );
+    // The next file looked at takes the tab over.
+    emit(SftpPanelEvent::PreviewFile(two.clone()), cx);
+    assert_eq!(
+        open_files(&window, &tool, cx),
+        (vec![two.clone()], Some(two.clone()))
+    );
+    // A double-click keeps it, and the next file looked at has a tab of its own.
+    emit(SftpPanelEvent::OpenFile(two.clone()), cx);
+    assert_eq!(open_files(&window, &tool, cx), (vec![two.clone()], None));
+    emit(SftpPanelEvent::PreviewFile(three.clone()), cx);
+    assert_eq!(
+        open_files(&window, &tool, cx),
+        (vec![two, three.clone()], Some(three))
+    );
+}
+
+/// The same from the sidebar's file browser, for the tab in front.
+#[gpui::test]
+fn a_file_looked_at_in_the_sidebar_has_the_temporary_tab(cx: &mut TestAppContext) {
+    let fx = Fixture::start(|_| {});
+    let window = window(&fx, cx);
+    let [a] = idle_tabs(&window, cx);
+    frames(&window, cx);
+    let docked = window
+        .update(cx, |shell, _, _| shell.docked_file_browser())
+        .unwrap()
+        .expect("the sidebar's browser");
+    let look_at = |path: &str, cx: &mut TestAppContext| {
+        let event = DockedEvent::Panel {
+            tab_id: a.clone(),
+            event: SftpPanelEvent::PreviewFile(path.to_owned()),
+        };
+        docked.update(cx, |_, cx| cx.emit(event));
+    };
+
+    look_at("/srv/one.txt", cx);
+    look_at("/srv/two.txt", cx);
+    assert_eq!(
+        open_files(&window, &a, cx),
+        (
+            vec!["/srv/two.txt".to_owned()],
+            Some("/srv/two.txt".to_owned())
+        )
+    );
 }
