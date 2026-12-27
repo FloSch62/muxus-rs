@@ -308,7 +308,7 @@ pub fn color_brackets(
 
 /// The bracket tokens of a syntax tree (strings and comments hold none: their brackets are
 /// not tokens of their own).
-fn tree_brackets(node: tree_sitter::Node, out: &mut Vec<(usize, char)>) {
+pub(crate) fn tree_brackets(node: tree_sitter::Node, out: &mut Vec<(usize, char)>) {
     if node.child_count() == 0 {
         if !node.is_named() || node.kind().len() == 1 {
             let mut chars = node.kind().chars();

@@ -58,3 +58,29 @@ pub fn overview_marks(dark: bool) -> (Hsla, Hsla) {
 pub fn whitespace(dark: bool) -> Hsla {
     hex(if dark { "#e3e4e229" } else { "#33333333" })
 }
+
+/// A switch of the find widget: what lies under the pointer on it, and the ground, the edge
+/// and the ink of one that is on (`inputOption.hoverBackground`, `activeBackground`,
+/// `activeBorder`, `activeForeground`).
+pub fn find_switch(dark: bool) -> [Hsla; 4] {
+    if dark {
+        [
+            hex("#5a5d5e80"),
+            hex("#007fd466"),
+            hex("#007acc"),
+            hex("#ffffff"),
+        ]
+    } else {
+        [
+            hex("#b8b8b850"),
+            hex("#0090f133"),
+            hex("#007acc"),
+            hex("#000000"),
+        ]
+    }
+}
+
+/// The edge of the message beside the cursor (`inputValidation.infoBorder`).
+pub fn message_edge() -> Hsla {
+    hex("#007acc")
+}

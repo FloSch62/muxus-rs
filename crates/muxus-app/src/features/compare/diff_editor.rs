@@ -23,10 +23,10 @@ use std::time::Instant;
 use muxus_ui::color::alpha;
 use muxus_ui::gpui_kit::base::ScrollbarHandle as _;
 use muxus_ui::gpui_kit::base::input::{
-    Copy as CopyText, DefinitionProvider, Editor, EditorLineNumberRenderer, EditorState, Escape,
-    FoldRange, HighlightStyleResolver, Input, InputEdit, InputEditorStyle, InputEvent,
-    InputHighlighter, InputHighlighterFactory, InputState, Position, Rope, RopeExt as _, Search,
-    SelectAll, Spacer, SpacerProvider, TabSize,
+    Backspace, Copy as CopyText, Cut, DefinitionProvider, Delete, Editor, EditorLineNumberRenderer,
+    EditorState, Enter, Escape, FoldRange, HighlightStyleResolver, Input, InputEdit,
+    InputEditorStyle, InputEvent, InputHighlighter, InputHighlighterFactory, InputState, Paste,
+    Position, Rope, RopeExt as _, Search, SelectAll, Spacer, SpacerProvider, TabSize,
 };
 use muxus_ui::gpui_kit::{
     AnyElement, App, AppContext, Bounds, ClipboardItem, ContentMask, Context, Corners, CursorStyle,
@@ -47,8 +47,8 @@ use super::diff_layout::{
 };
 use super::diff_scroll::{DRAG_RESET, Reveal, Thumb, overview_zone, slider};
 use super::palette::{
-    diagonal_fill, hidden_lines, indent_guide, overview_marks, sash_shadow, scrollbar_slider,
-    whitespace,
+    diagonal_fill, find_switch, hidden_lines, indent_guide, overview_marks, sash_shadow,
+    scrollbar_slider, whitespace,
 };
 use super::rows::{InlineRow, Visible, visible_rows};
 use crate::features::management::palette::diff_colors;
@@ -57,6 +57,9 @@ use crate::features::sftp::editor::links::{DetectedLink, detect_links, link_at};
 use crate::features::sftp::editor::occurrences::{MAX_SEARCHED_BYTES, Occurrences, occurrences};
 use crate::features::sftp::editor::overlays::{Lane, Mark, RulerMap, lane_extent, merge_marks};
 use crate::util::code_editor::{BracketPools, highlighter_factory};
+
+mod keys;
+pub use keys::{FindSwitches, READ_ONLY};
 
 /// The column of the mark of a line taken out or put in, between its number and its text
 /// (`lineDecorationsWidth`).
@@ -670,6 +673,12 @@ pub struct DiffEditor {
     all_selected: [bool; 2],
     /// The find bar, while it is open.
     find: Option<Find>,
+    /// The switches of the find of each text.
+    switches: [FindSwitches; 2],
+    /// Go to Line, while its box is open.
+    goto: Option<keys::GotoLine>,
+    /// "Cannot edit in read-only editor", while it stands beside a cursor.
+    message: Option<keys::Message>,
     /// How many letters fit in a row of the one column, where long lines go on in the
     /// next row: told by the editor once it is laid out.
     columns: Option<usize>,
@@ -718,6 +727,9 @@ impl DiffEditor {
             panes: None,
             all_selected: [false; 2],
             find: None,
+            switches: [FindSwitches::default(); 2],
+            goto: None,
+            message: None,
             columns: None,
             filled: None,
             inline: mode == DiffMode::Inline,
@@ -985,20 +997,30 @@ impl DiffEditor {
 
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let modifiers = event.keystroke.modifiers;
-        if modifiers.control || modifiers.alt || modifiers.platform {
-            return;
-        }
+        let plain = !(modifiers.control || modifiers.alt || modifiers.platform);
         match event.keystroke.key.as_str() {
-            "f7" => {
+            "f7" if plain => {
                 cx.stop_propagation();
                 self.go_to_change(!modifiers.shift, window, cx);
             }
             // The next match and the one before, with the find bar open or closed.
-            "f3" => {
+            "f3" if plain => {
                 cx.stop_propagation();
                 self.find_step(!modifiers.shift, window, cx);
             }
-            _ => {}
+            _ => {
+                if self.other_key(&event.keystroke, window, cx) {
+                    cx.stop_propagation();
+                }
+            }
+        }
+    }
+
+    /// Something was to be put into the text with the keyboard, or taken out of it: the kit's
+    /// editor leaves a read-only text as it is, and Monaco says so beside the cursor.
+    fn on_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(side) = self.focused(window, cx) {
+            self.say_read_only(side, cx);
         }
     }
 
@@ -1017,7 +1039,14 @@ impl DiffEditor {
     }
 
     fn on_escape(&mut self, _: &Escape, window: &mut Window, cx: &mut Context<Self>) {
-        if self.find.is_some() {
+        // Monaco's Escape closes the message before anything else, then the quick input.
+        if self.read_only_message().is_some() {
+            cx.stop_propagation();
+            self.close_message(cx);
+        } else if self.goto_line_open().is_some() {
+            cx.stop_propagation();
+            self.close_goto_line(false, window, cx);
+        } else if self.find.is_some() {
             cx.stop_propagation();
             self.close_find(window, cx);
         }
@@ -1096,8 +1125,10 @@ impl DiffEditor {
             return;
         };
         let query = find.field.read(cx).value().to_string();
+        let switches = self.switches[find.side];
         panes[find.side].editor.clone().update(cx, |state, cx| {
-            state.set_search_query(query, true, cx);
+            state.set_search_query(query, !switches.match_case, cx);
+            state.set_search_whole_word(switches.whole_word, cx);
             let matcher = &state.search_session().matcher;
             let current = matcher
                 .current()
@@ -1154,7 +1185,13 @@ impl DiffEditor {
 
     /// The find bar: the field, which match of how many the search stands on, and the
     /// buttons that go to the one before and the next and that close it.
-    fn find_bar(&self, find: &Find, colors: &MonacoColors, cx: &mut Context<Self>) -> AnyElement {
+    fn find_bar(
+        &self,
+        find: &Find,
+        colors: &MonacoColors,
+        dark: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let count = self.panes.as_ref().map_or((0, None), |panes| {
             let matcher = &panes[find.side].editor.read(cx).search_session().matcher;
             (matcher.len(), matcher.current())
@@ -1164,6 +1201,50 @@ impl DiffEditor {
             _ => "No results".to_owned(),
         };
         let ink = colors.quick_input_foreground;
+        // The switches stand in the field, at its right: Match Case and Match Whole Word.
+        let (side, switches) = (find.side, self.switches[find.side]);
+        let [under_pointer, on_ground, on_edge, on_ink] = find_switch(dark);
+        let switch = |id: &'static str, name: &'static str, on: bool, whole_word: bool| {
+            let switch = div()
+                .id(id)
+                .debug_selector(|| id.into())
+                .size(px(20.))
+                .ml(px(2.))
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .rounded(px(3.))
+                .border_1()
+                .border_color(alpha(on_edge, if on { 1. } else { 0. }))
+                .cursor_pointer();
+            let switch = if on {
+                switch.bg(on_ground)
+            } else {
+                switch.hover(|style| style.bg(under_pointer))
+            };
+            switch
+                .child(muxus_ui::icon::icon(
+                    name,
+                    16.,
+                    if on { on_ink } else { ink },
+                ))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.toggle_find_switch(side, whole_word, cx);
+                }))
+        };
+        let case = switch(
+            "diff-find-case",
+            "CodiconCaseSensitive",
+            switches.match_case,
+            false,
+        );
+        let word = switch(
+            "diff-find-word",
+            "CodiconWholeWord",
+            switches.whole_word,
+            true,
+        );
         let button = |id: &'static str,
                       name: &'static str,
                       on: fn(&mut Self, &mut Window, &mut Context<Self>)| {
@@ -1214,7 +1295,9 @@ impl DiffEditor {
                     .border_1()
                     .border_color(colors.quick_input_border)
                     .bg(colors.quick_input_field)
-                    .child(div().flex_1().min_w_0().child(Input::new(&find.field))),
+                    .child(div().flex_1().min_w_0().child(Input::new(&find.field)))
+                    .child(case)
+                    .child(word),
             )
             .child(div().min_w(px(69.)).text_size(px(12.)).child(label))
             .child(button(
@@ -1296,6 +1379,9 @@ impl DiffEditor {
             if matches!(event, InputEvent::Focus | InputEvent::Blur) {
                 this.keyboard_moved(cx);
             }
+            if matches!(event, InputEvent::Blur) {
+                this.close_message(cx);
+            }
         });
         Pane {
             editor,
@@ -1311,6 +1397,12 @@ impl DiffEditor {
     /// An editor moved its cursor or scrolled: what is drawn around its text follows.
     fn editor_moved(&mut self, side: usize, cx: &mut Context<Self>) {
         cx.notify();
+        let said = self.message.as_ref().filter(|said| said.side == side);
+        if let (Some(said), Some(panes)) = (said, &self.panes)
+            && panes[side].editor.read(cx).cursor() != said.cursor
+        {
+            self.close_message(cx);
+        }
         if let Some(panes) = self.panes.as_ref().filter(|_| self.all_selected[side]) {
             let state = panes[side].editor.read(cx);
             if state.selected_range() != (0..state.text().len()) {
@@ -1539,6 +1631,11 @@ struct Frame {
     shared: Rc<PaneShared>,
     /// Whether this editor has the keyboard.
     focused: bool,
+    /// The line Go to Line points at.
+    goto: Option<usize>,
+    /// Where the cursor was when the message of a read-only text was said, and the lines
+    /// around it the pointer may move over.
+    said: Option<(usize, Rc<Cell<Option<(i32, i32)>>>)>,
 }
 
 /// A line in view, or the rows between two lines.
@@ -2059,6 +2156,14 @@ fn under_layer(frame: Frame) -> impl IntoElement {
                 return;
             };
             let under = read_under(&frame, state, &laid);
+            // The line Go to Line points at, across the text (Monaco's `rangeHighlight`).
+            let pointed = frame
+                .goto
+                .and_then(|line| state.display_map().buffer_line_to_display_row_range(line));
+            if let Some(rows) = pointed {
+                let ink = MonacoColors::for_theme(frame.app).range_highlight;
+                window.paint_quad(fill(laid.content(rows.start, rows.len()), ink));
+            }
             if frame.look.wrap {
                 // The room at the right follows the width the text has now.
                 let content = unzoom(bounds.right() - laid.text_left);
@@ -2546,6 +2651,27 @@ fn paint_over(
     let Some(laid) = Laid::of(state, bounds) else {
         return;
     };
+    // The message of a read-only text goes when the pointer leaves the lines around it: three
+    // before the cursor's, and three after the one the pointer first moved on.
+    if let Some((cursor, reach)) = frame.said.clone()
+        && let Some(at) = position(state, cursor)
+    {
+        let (view, area, line_height) = (frame.view.clone(), laid.text_area(), laid.line_height);
+        let row = at.y + px(ROW_SHIFT);
+        window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+            if phase != DispatchPhase::Bubble || !area.contains(&event.position) {
+                return;
+            }
+            let line = ((event.position.y - row) / line_height).floor() as i32;
+            match reach.get() {
+                None => reach.set(Some(((-3).min(line + 3), (-3).max(line + 3)))),
+                Some((first, end)) if line < first || line >= end => {
+                    let _ = view.update(cx, |this, cx| this.close_message(cx));
+                }
+                Some(_) => {}
+            }
+        });
+    }
     let mut over = Over::default();
     let model = &frame.computed.model;
     walk(state, &laid, &frame.plan, |item| match item {
@@ -2955,6 +3081,14 @@ impl Render for DiffEditor {
         let width = measured.map(|bounds| unzoom(bounds.size.width));
         let inline = effective_mode(self.mode, width) == DiffMode::Inline;
         self.inline = inline;
+        // The message of a read-only text goes when the text loses the keyboard.
+        let keyed = self.focused(window, cx);
+        if self
+            .read_only_message()
+            .is_some_and(|side| keyed != Some(side))
+        {
+            self.close_message(cx);
+        }
         self.fill(inline, window, cx);
         self.style(window, cx);
         self.look_up(window, cx);
@@ -2982,13 +3116,19 @@ impl Render for DiffEditor {
                 links: pane.links.clone(),
                 shared: pane.shared.clone(),
                 focused: focused == Some(side),
+                goto: self.goto_line_shown(side),
+                said: self
+                    .message
+                    .as_ref()
+                    .filter(|said| said.side == side)
+                    .map(|said| (said.cursor, said.reach.clone())),
             }
         };
         let find_side = self.find.as_ref().map(|find| find.side);
         let find_bar = Cell::new(
             self.find
                 .as_ref()
-                .map(|find| self.find_bar(find, &colors, cx)),
+                .map(|find| self.find_bar(find, &colors, dark, cx)),
         );
         let pane = |side: usize| {
             let pane = &panes[side];
@@ -3013,13 +3153,20 @@ impl Render for DiffEditor {
                 .child(Editor::new(&pane.editor).with_line_number_renderer(numbers))
                 .child(over_layer(layer))
                 .children(bar)
+                .children(self.goto_line_box(side, &colors))
+                .children(self.message_box(side, &colors, cx))
         };
         let frame = frame
             .on_key_down(cx.listener(Self::on_key_down))
             .capture_action(cx.listener(Self::on_copy))
             .capture_action(cx.listener(Self::on_select_all))
             .capture_action(cx.listener(Self::on_search))
-            .capture_action(cx.listener(Self::on_escape));
+            .capture_action(cx.listener(Self::on_escape))
+            .capture_action(cx.listener(|this, _: &Enter, window, cx| this.on_edit(window, cx)))
+            .capture_action(cx.listener(|this, _: &Backspace, window, cx| this.on_edit(window, cx)))
+            .capture_action(cx.listener(|this, _: &Delete, window, cx| this.on_edit(window, cx)))
+            .capture_action(cx.listener(|this, _: &Cut, window, cx| this.on_edit(window, cx)))
+            .capture_action(cx.listener(|this, _: &Paste, window, cx| this.on_edit(window, cx)));
         // One overview ruler stands beside both texts.
         let overview = |original: Option<Frame>| {
             (look.overview > 0.).then(|| {

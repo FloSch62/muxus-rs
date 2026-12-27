@@ -254,6 +254,37 @@ fn quick_input(
         .child(body)
 }
 
+/// Go to Line as it lies over an editor, at the top in the middle: the field, and under it
+/// what the position typed leads to.
+pub(crate) fn goto_line_box(
+    colors: &MonacoColors,
+    input: &Entity<InputState>,
+    leads_to: String,
+) -> AnyElement {
+    let row = div()
+        .h(px(22.))
+        .px(px(11.))
+        .flex()
+        .items_center()
+        .rounded(px(3.))
+        .bg(colors.quick_input_focus)
+        .child(
+            label(leads_to)
+                .size(13.)
+                .line_height(22.)
+                .color(colors.quick_input_focus_ink),
+        );
+    div()
+        .absolute()
+        .top_0()
+        .left_0()
+        .right_0()
+        .flex()
+        .justify_center()
+        .child(quick_input(colors, input, row.into_any_element()))
+        .into_any_element()
+}
+
 /// Go to Line, open over the editor (Monaco's quick input).
 struct GotoLine {
     path: String,
@@ -2265,30 +2296,11 @@ impl RemoteEditorWorkspace {
     fn render_goto_line(&self, theme: &Theme) -> Option<AnyElement> {
         let goto = self.goto.as_ref()?;
         let colors = MonacoColors::for_theme(theme.app);
-        let row = div()
-            .h(px(22.))
-            .px(px(11.))
-            .flex()
-            .items_center()
-            .rounded(px(3.))
-            .bg(colors.quick_input_focus)
-            .child(
-                label(goto.target.label.clone())
-                    .size(13.)
-                    .line_height(22.)
-                    .color(colors.quick_input_focus_ink),
-            );
-        Some(
-            div()
-                .absolute()
-                .top_0()
-                .left_0()
-                .right_0()
-                .flex()
-                .justify_center()
-                .child(quick_input(&colors, &goto.input, row.into_any_element()))
-                .into_any_element(),
-        )
+        Some(goto_line_box(
+            &colors,
+            &goto.input,
+            goto.target.label.clone(),
+        ))
     }
 
     // --- rendering --------------------------------------------------------------------------

@@ -14,7 +14,7 @@ use muxus_ui::syntax::MonacoTokens;
 use super::rows::{DiffModel, InlineRow, Line, SideRow, Visible, diff_model, text_lines};
 pub use super::rows::{Reach, line_starts};
 use crate::features::sftp::editor::indentation::guess_indentation;
-use crate::util::code_editor::MAX_HIGHLIGHT_BYTES;
+use crate::util::code_editor::{MAX_HIGHLIGHT_BYTES, tree_brackets};
 
 /// Narrower than this, the two sides are shown as one (`renderSideBySideInlineBreakpoint`).
 pub const INLINE_BREAKPOINT: f32 = 700.;
@@ -161,6 +161,14 @@ impl Syntax {
             highlighter,
             starts: line_starts(text),
         })
+    }
+
+    /// The brackets of the text that are tokens of its syntax tree, each with its byte
+    /// offset, in the order of the text: strings and comments hold none.
+    pub fn brackets(&self) -> Option<Vec<(usize, char)>> {
+        let mut found = Vec::new();
+        tree_brackets(self.highlighter.tree()?.root_node(), &mut found);
+        Some(found)
     }
 
     /// The colors of line `number` (from 1), as ranges of its text.
