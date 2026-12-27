@@ -8,7 +8,7 @@
 //!
 //! `MUXUS_SCENE`: `side` (default), `folds` (two changes far apart, what lies between
 //! them folded away), `long` (lines longer than the view, which go on in the next row),
-//! `mixed` (lines only one side has), `tall` (more lines than fit; `tall-scrolled` 100px
+//! `mixed` (lines only one side has), `hunks` (changes with lines put in between them), `tall` (more lines than fit; `tall-scrolled` 100px
 //! down), each also as one column (`inline`, `folds-inline`,
 //! ...), and `one` (only the first text yet). `MUXUS_THEME=dark` for the dark variant.
 
@@ -85,6 +85,10 @@ pub fn main() {
                         include_str!("texts/mixed.before.txt"),
                         include_str!("texts/mixed.after.txt"),
                     ),
+                    "hunks" => (
+                        include_str!("texts/hunks.before.txt"),
+                        include_str!("texts/hunks.after.txt"),
+                    ),
                     _ => (
                         include_str!("texts/compose.before.txt"),
                         include_str!("texts/compose.after.txt"),
@@ -115,7 +119,7 @@ pub fn main() {
                         cx.background_executor()
                             .timer(std::time::Duration::from_millis(400))
                             .await;
-                        let _ = cx.update(|cx| {
+                        cx.update(|cx| {
                             let editors = dialog
                                 .upgrade()
                                 .and_then(|dialog| dialog.read(cx).diff())

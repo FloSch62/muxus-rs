@@ -301,6 +301,9 @@ impl Laid {
 }
 
 /// What an editor's helpers read of the comparison: the line numbers and the rows between
+/// How large an editor's text is with its paddings, and how much of it shows.
+type ScrollRange = (Size<Pixels>, Size<Pixels>);
+
 /// the lines come from its plan, the colors of a line from the whole text.
 struct PaneShared {
     plan: RefCell<Rc<PanePlan>>,
@@ -317,11 +320,11 @@ struct PaneShared {
     lane: Cell<f32>,
     /// How large the editor's text is with its paddings, and how much of it shows: what
     /// the editor tells its scrollbar.
-    range: Cell<Option<(Size<Pixels>, Size<Pixels>)>>,
+    range: Cell<Option<ScrollRange>>,
     /// When the sliders show.
     reveal: RefCell<Reveal>,
     /// How far the editor was scrolled when it was last drawn, and how far it could be.
-    drawn_at: Cell<Option<(Point<Pixels>, Option<(Size<Pixels>, Size<Pixels>)>)>>,
+    drawn_at: Cell<Option<(Point<Pixels>, Option<ScrollRange>)>>,
     /// The slider that is dragged.
     drag: RefCell<Option<Drag>>,
     /// The editor was told to scroll where the other one is: the next place it is drawn
@@ -661,7 +664,7 @@ impl DiffEditor {
     /// The comparison of two texts, worked out before it is shown: a scene's, or a test's.
     pub fn computed(original: &str, modified: &str, mode: DiffMode) -> Self {
         let mut view = Self::empty(original.to_owned().into(), modified.to_owned().into(), mode);
-        view.computed = Some(Rc::new(Computed::of(original, modified, false)));
+        view.computed = Some(Rc::new(Computed::of(original, modified, true)));
         view
     }
 
@@ -670,7 +673,8 @@ impl DiffEditor {
             texts: (original, modified),
             mode,
             look: DiffLook::GIT,
-            ignore_whitespace: false,
+            // Monaco's `ignoreTrimWhitespace`, which the Git comparison leaves as it is.
+            ignore_whitespace: true,
             grammar: None,
             off_side: false,
             syntax: [None, None],
@@ -1648,9 +1652,11 @@ fn read_under(frame: &Frame, state: &EditorState, laid: &Laid) -> Under {
                 return;
             }
             let marks = drawn_marks(&line.marks, line.reach, shown.len());
-            let rest = line.reach == Reach::Rest && marks.iter().any(|mark| !mark.is_empty());
-            for mark in &marks {
-                if mark.is_empty() && line.reach != Reach::Text {
+            // The last change of the line goes on in the next one: it is drawn through the
+            // rest of the row, from where it starts, were that the line's end.
+            let rest = line.reach == Reach::Rest && !marks.is_empty();
+            for (at, mark) in marks.iter().enumerate() {
+                if mark.is_empty() && !(rest && at + 1 == marks.len()) {
                     // Letters only the other side has: a bar three pixels wide where they
                     // are missing, a pixel further left where they were taken out
                     // (`diff-range-empty`).
@@ -1898,12 +1904,7 @@ fn paint_removed(
         .text_system()
         .shape_line(shown.into(), font_size, &runs, None);
     let text_x = laid.text_left + laid.scroll.x;
-    let reach = frame
-        .computed
-        .inline_reach
-        .get(taken_out)
-        .copied()
-        .unwrap_or(Reach::Marks);
+    let reach = line.reach;
     // A line taken out is drawn as text of its own, so only its letters are marked: the
     // mark does not go on to the edge as it does in an editor.
     let marks = drawn_marks(&line.marks, reach, line.text.len());

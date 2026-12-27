@@ -14,7 +14,9 @@
 //! pane has it, without its own header). Other texts in the comparison: `folds` (two
 //! changes far apart, what lies between them folded away), `long` (lines longer than the
 //! view), `scrolled` (the same scrolled sideways, with a selection), `mixed` (lines only
-//! one side has); `folds-inline` and `mixed-inline` show them as one column.
+//! one side has), `hunks` (changes with lines put in between them, lines taken out, and
+//! a line that differs in the whitespace at its end only); `folds-inline`, `mixed-inline`
+//! and `hunks-inline` show them as one column.
 //! `MUXUS_THEME=dark` for the dark variant.
 
 use muxus_app::features::source_control::diff_view::{GitDiffTab, git_diff_tab};
@@ -464,6 +466,10 @@ pub fn main() {
                             include_str!("texts/mixed.before.txt"),
                             include_str!("texts/mixed.after.txt"),
                         ),
+                        "hunks" => (
+                            include_str!("texts/hunks.before.txt"),
+                            include_str!("texts/hunks.after.txt"),
+                        ),
                         _ => (ORIGINAL, MODIFIED),
                     };
                     tab.update(cx, |tab, cx| {
@@ -496,7 +502,7 @@ pub fn main() {
                             cx.background_executor()
                                 .timer(std::time::Duration::from_millis(400))
                                 .await;
-                            let _ = cx.update(|cx| {
+                            cx.update(|cx| {
                                 let editors = tab
                                     .upgrade()
                                     .and_then(|tab| tab.read(cx).view())

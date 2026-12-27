@@ -11,7 +11,8 @@ use muxus_ui::gpui_kit::base::input::Rope;
 use muxus_ui::gpui_kit::component::highlighter::{LanguageRegistry, SyntaxHighlighter};
 use muxus_ui::syntax::MonacoTokens;
 
-use super::rows::{DiffModel, InlineRow, Line, SideRow, Visible, diff_model};
+use super::rows::{DiffModel, InlineRow, Line, SideRow, Visible, diff_model, text_lines};
+pub use super::rows::{Reach, line_starts};
 use crate::features::sftp::editor::indentation::guess_indentation;
 use crate::util::code_editor::MAX_HIGHLIGHT_BYTES;
 
@@ -35,152 +36,21 @@ pub fn effective_mode(mode: DiffMode, width: Option<f32>) -> DiffMode {
     }
 }
 
-/// How far the darker tint of a change goes on a line.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Reach {
-    /// The changed characters.
-    Marks,
-    /// The changed characters and the rest of the row after the line: the change goes on
-    /// into lines the other side does not have.
-    Rest,
-    /// The whole row: the line is on one side only.
-    Whole,
-    /// The line's letters and no more of its row: the line is on one side only, and the
-    /// text ends with it, so no line break is part of the change.
-    Text,
-}
-
 /// The changed characters of a line as they are drawn: all of it where the line is on one
-/// side only, and the last change through the line's end where it goes on into the next.
+/// side only, and the last change through the line's end where it goes on in the next line.
 /// An empty range is a place where the other side has letters this one lacks.
 pub fn drawn_marks(marks: &[Range<usize>], reach: Reach, len: usize) -> Vec<Range<usize>> {
     match reach {
-        Reach::Whole | Reach::Text => std::iter::once(0..len).collect(),
+        Reach::Whole => std::iter::once(0..len).collect(),
         Reach::Marks => marks.to_vec(),
         Reach::Rest => {
             let mut marks = marks.to_vec();
-            if let Some(last) = marks.iter().rposition(|mark| !mark.is_empty()) {
-                marks[last].end = len;
-                marks.truncate(last + 1);
+            if let Some(last) = marks.last_mut() {
+                last.end = len.max(last.start);
             }
             marks
         }
     }
-}
-
-/// Whether the last change of a line ends it, give or take a character: an editor joins
-/// changes that so little keeps apart, here the line's change and the line break after it.
-fn reaches_end(line: &Line) -> bool {
-    let last = line.marks.iter().rev().find(|mark| !mark.is_empty());
-    last.is_some_and(|mark| {
-        line.text
-            .get(mark.end..)
-            .is_some_and(|rest| rest.chars().count() <= 1)
-    })
-}
-
-fn paired_reach(line: &Line, runs_on: bool) -> Reach {
-    if runs_on && reaches_end(line) {
-        Reach::Rest
-    } else {
-        Reach::Marks
-    }
-}
-
-/// The reach of the change on the left and on the right of each side-by-side row, as an
-/// editor draws it.
-pub fn side_reach(rows: &[SideRow]) -> Vec<(Reach, Reach)> {
-    let paired = |row: &SideRow| {
-        matches!(
-            row,
-            SideRow::Changed {
-                left: Some(_),
-                right: Some(_)
-            }
-        )
-    };
-    // The rows of the last change, when nothing follows it: there both texts end, and no
-    // line break stands after their last lines for a change to go on over.
-    let tail = rows
-        .iter()
-        .rposition(|row| matches!(row, SideRow::Same { .. }))
-        .map_or(0, |at| at + 1);
-    rows.iter()
-        .enumerate()
-        .map(|(index, row)| match row {
-            SideRow::Changed {
-                left: Some(left),
-                right: Some(right),
-            } => {
-                let (more_left, more_right) = match rows.get(index + 1) {
-                    Some(SideRow::Changed { left, right }) => (
-                        left.is_some() && right.is_none(),
-                        left.is_none() && right.is_some(),
-                    ),
-                    _ => (false, false),
-                };
-                let ends = index >= tail;
-                (
-                    paired_reach(left, more_left || (more_right && !ends)),
-                    paired_reach(right, more_right || (more_left && !ends)),
-                )
-            }
-            SideRow::Changed { .. } => {
-                let last = index + 1 == rows.len() && rows[tail..index].iter().any(paired);
-                let reach = if last { Reach::Text } else { Reach::Whole };
-                (reach, reach)
-            }
-            SideRow::Same { .. } => (Reach::Marks, Reach::Marks),
-        })
-        .collect()
-}
-
-/// The same for the rows of the inline view, where the lines taken out of a change stand
-/// above the lines put in.
-pub fn inline_reach(rows: &[InlineRow]) -> Vec<Reach> {
-    let mut reach = vec![Reach::Marks; rows.len()];
-    let line_of = |row: &InlineRow| match row {
-        InlineRow::Removed(line) | InlineRow::Added(line) => Some(line.clone()),
-        InlineRow::Same { .. } => None,
-    };
-    let mut at = 0;
-    while at < rows.len() {
-        let removed = rows[at..]
-            .iter()
-            .take_while(|row| matches!(row, InlineRow::Removed(_)))
-            .count();
-        let added = rows[at + removed..]
-            .iter()
-            .take_while(|row| matches!(row, InlineRow::Added(_)))
-            .count();
-        if removed + added == 0 {
-            at += 1;
-            continue;
-        }
-        let paired = removed.min(added);
-        // Nothing follows the last change: there both texts end.
-        let ends = at + removed + added == rows.len();
-        for (start, count) in [(at, removed), (at + removed, added)] {
-            for offset in 0..count {
-                reach[start + offset] = if offset >= paired {
-                    if ends && paired > 0 && offset + 1 == count {
-                        Reach::Text
-                    } else {
-                        Reach::Whole
-                    }
-                } else {
-                    // The side with fewer lines ends with its last one: no line break
-                    // stands after it for the change to go on over.
-                    let runs_on =
-                        offset + 1 == paired && removed != added && !(ends && count == paired);
-                    line_of(&rows[start + offset])
-                        .map_or(Reach::Marks, |line| paired_reach(&line, runs_on))
-                };
-            }
-        }
-        at += removed + added;
-    }
-    reach
 }
 
 /// The columns a line is indented by, a tab reaching the next stop; `None` for a line of
@@ -212,8 +82,8 @@ pub struct Guides {
 pub fn indent_guides(text: &str) -> Guides {
     let (_, size) = guess_indentation(text, 4, true);
     let size = size.max(1);
-    let indents: Vec<Option<usize>> = text
-        .split('\n')
+    let indents: Vec<Option<usize>> = text_lines(text)
+        .into_iter()
         .map(|line| indent_columns(line, size))
         .collect();
     // For each line, the indentation of the nearest line below it that has text.
@@ -257,8 +127,6 @@ pub fn indent_guides(text: &str) -> Guides {
 /// The rows of two texts and what is drawn on them.
 pub struct Computed {
     pub model: DiffModel,
-    pub side_reach: Vec<(Reach, Reach)>,
-    pub inline_reach: Vec<Reach>,
     /// Of the original, then of the changed text.
     pub guides: [Guides; 2],
 }
@@ -267,8 +135,6 @@ impl Computed {
     pub fn of(original: &str, modified: &str, ignore_trim_whitespace: bool) -> Self {
         let model = diff_model(original, modified, ignore_trim_whitespace);
         Self {
-            side_reach: side_reach(&model.side),
-            inline_reach: inline_reach(&model.inline),
             guides: [indent_guides(original), indent_guides(modified)],
             model,
         }
@@ -291,11 +157,9 @@ impl Syntax {
         LanguageRegistry::singleton().language(grammar)?;
         let mut highlighter = SyntaxHighlighter::new(grammar);
         highlighter.update(None, &Rope::from(text), None);
-        let mut starts = vec![0];
-        starts.extend(text.match_indices('\n').map(|(at, _)| at + 1));
         Some(Self {
             highlighter,
-            starts,
+            starts: line_starts(text),
         })
     }
 
@@ -633,10 +497,7 @@ pub fn side_plans(computed: &Computed, visible: &[Visible]) -> [PanePlan; 2] {
             }
             Visible::Row(index) => index,
         };
-        let (Some(row), Some(&reach)) = (
-            computed.model.side.get(index),
-            computed.side_reach.get(index),
-        ) else {
+        let Some(row) = computed.model.side.get(index) else {
             continue;
         };
         let at = (left.plan.lines.len(), right.plan.lines.len());
@@ -649,11 +510,11 @@ pub fn side_plans(computed: &Computed, visible: &[Visible]) -> [PanePlan; 2] {
             pair: Some(pair),
             above: Vec::new(),
         };
-        let changed = |line: &Line, change: Change, reach: Reach, pair: Option<usize>| PaneLine {
+        let changed = |line: &Line, change: Change, pair: Option<usize>| PaneLine {
             number: line.number,
             other: None,
             change,
-            reach,
+            reach: line.reach,
             marks: line.marks.clone(),
             pair,
             above: Vec::new(),
@@ -678,14 +539,14 @@ pub fn side_plans(computed: &Computed, visible: &[Visible]) -> [PanePlan; 2] {
                 match removed {
                     Some(line) => left.line(
                         &line.text,
-                        changed(line, Change::Removed, reach.0, added.as_ref().map(|_| at.1)),
+                        changed(line, Change::Removed, added.as_ref().map(|_| at.1)),
                     ),
                     None => left.gap(Gap::Filler),
                 }
                 match added {
                     Some(line) => right.line(
                         &line.text,
-                        changed(line, Change::Added, reach.1, removed.as_ref().map(|_| at.0)),
+                        changed(line, Change::Added, removed.as_ref().map(|_| at.0)),
                     ),
                     None => right.gap(Gap::Filler),
                 }
@@ -695,12 +556,12 @@ pub fn side_plans(computed: &Computed, visible: &[Visible]) -> [PanePlan; 2] {
     let mut plans = [left.finish(Change::Removed), right.finish(Change::Added)];
     // The line an empty text was given stands beside the other side's first line.
     for side in 0..2 {
-        if plans[side].lines.len() == 1 && plans[side].lines[0].pair == Some(0) {
-            if let Some(first) = plans[1 - side].lines.first_mut()
-                && first.pair.is_none()
-            {
-                first.pair = Some(0);
-            }
+        if plans[side].lines.len() == 1
+            && plans[side].lines[0].pair == Some(0)
+            && let Some(first) = plans[1 - side].lines.first_mut()
+            && first.pair.is_none()
+        {
+            first.pair = Some(0);
         }
     }
     plans
@@ -746,11 +607,7 @@ pub fn inline_plan(computed: &Computed, visible: &[Visible], columns: Option<usi
                     number: line.number,
                     other: None,
                     change: Change::Added,
-                    reach: computed
-                        .inline_reach
-                        .get(index)
-                        .copied()
-                        .unwrap_or(Reach::Marks),
+                    reach: line.reach,
                     marks: line.marks.clone(),
                     pair: None,
                     above: Vec::new(),
@@ -762,13 +619,6 @@ pub fn inline_plan(computed: &Computed, visible: &[Visible], columns: Option<usi
     let mut plan = pane.finish(Change::Added);
     plan.columns = columns;
     plan
-}
-
-/// Where each line of a text starts.
-pub fn line_starts(text: &str) -> Vec<usize> {
-    let mut starts = vec![0];
-    starts.extend(text.match_indices('\n').map(|(at, _)| at + 1));
-    starts
 }
 
 /// The lines (as the editors number them, from 0) where a change starts, in a plan: the
@@ -799,6 +649,7 @@ pub fn change_starts(plan: &PanePlan) -> Vec<usize> {
 }
 
 #[cfg(test)]
+#[allow(clippy::single_range_in_vec_init)]
 mod tests {
     use std::collections::HashSet;
 
@@ -850,6 +701,33 @@ mod tests {
         );
     }
 
+    /// The reach of the change on the left and on the right of each side-by-side row; a row
+    /// one side has no line in has that of its one line twice.
+    fn side_reach(computed: &Computed) -> Vec<(Reach, Reach)> {
+        let rows = computed.model.side.iter();
+        rows.map(|row| match row {
+            SideRow::Changed { left, right } => {
+                let left = left.as_ref().map(|line| line.reach);
+                let right = right.as_ref().map(|line| line.reach);
+                (
+                    left.or(right).unwrap_or_default(),
+                    right.or(left).unwrap_or_default(),
+                )
+            }
+            SideRow::Same { .. } => (Reach::Marks, Reach::Marks),
+        })
+        .collect()
+    }
+
+    fn inline_reach(computed: &Computed) -> Vec<Reach> {
+        let rows = computed.model.inline.iter();
+        rows.map(|row| match row {
+            InlineRow::Removed(line) | InlineRow::Added(line) => line.reach,
+            InlineRow::Same { .. } => Reach::Marks,
+        })
+        .collect()
+    }
+
     #[test]
     fn a_change_that_goes_on_into_new_lines_is_drawn_to_the_end_of_its_row() {
         let computed = Computed::of(BEFORE, AFTER, false);
@@ -857,31 +735,33 @@ mod tests {
         // the line added under it, and the empty line after the last line break.
         assert_eq!(computed.model.side.len(), 7);
         assert_eq!(
-            computed.side_reach,
+            side_reach(&computed),
             vec![
                 (Reach::Marks, Reach::Marks),
                 (Reach::Marks, Reach::Marks),
                 // "2.8.1" became "2.14.1": the characters only.
                 (Reach::Marks, Reach::Marks),
                 (Reach::Marks, Reach::Marks),
-                // "10s" became "5s" and a line more: both to the end of the row.
+                // "10s" became "5s" and a line more: both to the end of the row, and the
+                // line put in from its first letter on.
                 (Reach::Rest, Reach::Rest),
-                (Reach::Whole, Reach::Whole),
+                (Reach::Rest, Reach::Rest),
                 (Reach::Marks, Reach::Marks),
             ]
         );
         // Inline: each change's lines taken out stand above its lines put in.
         assert_eq!(
-            computed.inline_reach,
+            inline_reach(&computed),
             vec![
                 Reach::Marks,
                 Reach::Marks,
                 Reach::Marks,
                 Reach::Marks,
                 Reach::Marks,
+                // A line taken out is marked at its letters and no further.
+                Reach::Marks,
                 Reach::Rest,
                 Reach::Rest,
-                Reach::Whole,
                 Reach::Marks,
             ]
         );
@@ -891,19 +771,24 @@ mod tests {
     fn a_change_inside_a_line_stays_inside_it() {
         // As many lines before as after: nothing runs on.
         let computed = Computed::of("a = 10s\nb\n", "a = 5s\nb\n", false);
-        assert_eq!(computed.side_reach[0], (Reach::Marks, Reach::Marks));
+        assert_eq!(side_reach(&computed)[0], (Reach::Marks, Reach::Marks));
         // The change is far from the end of its line.
         let computed = Computed::of(
             "port: 80 # the edge\n",
             "port: 8080 # the edge\nmore\n",
             false,
         );
-        assert_eq!(computed.side_reach[0], (Reach::Marks, Reach::Marks));
-        assert_eq!(computed.side_reach[1], (Reach::Whole, Reach::Whole));
+        assert_eq!(side_reach(&computed)[0], (Reach::Marks, Reach::Marks));
+        assert_eq!(side_reach(&computed)[1], (Reach::Rest, Reach::Rest));
         // Lines only taken out, and lines only put in.
         let computed = Computed::of("a\nb\nc\n", "a\nc\n", false);
-        assert_eq!(computed.side_reach[1], (Reach::Whole, Reach::Whole));
-        assert_eq!(computed.inline_reach[1], Reach::Whole);
+        assert_eq!(side_reach(&computed)[1], (Reach::Whole, Reach::Whole));
+        // Taken out, a line is marked at its letters in the inline view.
+        assert_eq!(inline_reach(&computed)[1], Reach::Marks);
+        assert!(matches!(
+            &computed.model.inline[1],
+            InlineRow::Removed(line) if line.marks == [0..1]
+        ));
     }
 
     #[test]
@@ -964,7 +849,7 @@ mod tests {
         );
         assert_eq!(
             (right.lines[5].change, right.lines[5].reach),
-            (Change::Added, Reach::Whole)
+            (Change::Added, Reach::Rest)
         );
         assert_eq!(right.lines[5].number, 6);
         assert_eq!(left.line_range(1), 10..17);
@@ -1071,27 +956,27 @@ mod tests {
         // letters go.
         let computed = Computed::of("a\nx: 10s", "a\nx: 5s\nr: 3", false);
         assert_eq!(
-            computed.side_reach[1..],
-            [(Reach::Marks, Reach::Rest), (Reach::Text, Reach::Text)]
+            side_reach(&computed)[1..],
+            [(Reach::Marks, Reach::Rest), (Reach::Marks, Reach::Marks)]
         );
         assert_eq!(
-            computed.inline_reach[1..],
-            [Reach::Marks, Reach::Rest, Reach::Text]
+            inline_reach(&computed)[1..],
+            [Reach::Marks, Reach::Rest, Reach::Marks]
         );
         // With a line after them the change goes on over the line breaks.
         let computed = Computed::of("a\nx: 10s\n", "a\nx: 5s\nr: 3\n", false);
         assert_eq!(
-            computed.side_reach[1..3],
-            [(Reach::Rest, Reach::Rest), (Reach::Whole, Reach::Whole)]
+            side_reach(&computed)[1..3],
+            [(Reach::Rest, Reach::Rest), (Reach::Rest, Reach::Rest)]
         );
         assert_eq!(
-            computed.inline_reach[1..4],
-            [Reach::Rest, Reach::Rest, Reach::Whole]
+            inline_reach(&computed)[1..4],
+            [Reach::Marks, Reach::Rest, Reach::Rest]
         );
         // Lines only one side has at the end of both texts are marked as wide as their rows.
         let computed = Computed::of("a", "a\nb\nc", false);
         assert_eq!(
-            computed.side_reach[1..],
+            side_reach(&computed)[1..],
             [(Reach::Whole, Reach::Whole), (Reach::Whole, Reach::Whole)]
         );
     }
@@ -1100,11 +985,10 @@ mod tests {
     fn marks_are_drawn_through_the_line_where_the_change_goes_on() {
         let marks = [2..4, 6..6];
         assert_eq!(drawn_marks(&marks, Reach::Marks, 9), marks);
-        assert_eq!(drawn_marks(&marks, Reach::Rest, 9), [2..9]);
+        // The last one goes on, were it a place alone.
+        assert_eq!(drawn_marks(&marks, Reach::Rest, 9), [2..4, 6..9]);
         assert_eq!(drawn_marks(&marks, Reach::Whole, 9), [0..9]);
-        assert_eq!(drawn_marks(&marks, Reach::Text, 9), [0..9]);
-        // A place alone is not a change that could go on.
-        assert_eq!(drawn_marks(&[3..3], Reach::Rest, 9), [3..3]);
+        assert_eq!(drawn_marks(&[9..9], Reach::Rest, 9), [9..9]);
     }
 
     #[test]

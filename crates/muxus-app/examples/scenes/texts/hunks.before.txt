@@ -1,0 +1,18 @@
+services:
+  edge:
+    image: traefik:2.8.1
+    command: --providers.docker
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      LOG_LEVEL: info
+      REGION: eu-west-1
+    healthcheck:
+      interval: 10s
+      timeout: 2s
+  cache:
+    image: redis:7
+    restart: always   
+volumes:
+  data: {}
