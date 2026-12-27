@@ -50,7 +50,7 @@ use super::download::{
 use super::download_file::{PickedDownload, PickedSink, SinkOutcome, SinkWork};
 use super::file_preview::file_preview_format;
 use super::file_side::THIS_COMPUTER;
-use super::file_targets::{copied_paths, delete_in_turn, deletion_roots};
+use super::file_targets::{copied_paths, delete_in_turn, deletion_roots, renamed_part};
 use super::file_transfers::{
     FileTransferRun, PaneSide, cancel_file_transfer, pane_slot, start_file_transfer, terminal_slot,
 };
@@ -417,6 +417,18 @@ impl SftpPanel {
     pub fn select_with(&mut self, name: &str, gesture: SftpSelectGesture, cx: &mut Context<Self>) {
         self.selection = select_sftp_entry(&self.selection, name, gesture, &self.entry_names());
         cx.notify();
+    }
+
+    /// "Rename…" for the one selected entry (F2).
+    pub fn rename_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(row) = self.single_row() {
+            self.rename(row, window, cx);
+        }
+    }
+
+    /// What the question on screen holds in its field, and the part of it that is selected.
+    pub fn prompt_selection(&self, cx: &App) -> Option<(String, std::ops::Range<usize>)> {
+        self.dialogs.prompt_selection(cx)
     }
 
     /// The selected names, in listing order.
@@ -1729,6 +1741,7 @@ impl SftpPanel {
                 title: format!("Rename {}", entry.name),
                 label: "New name".into(),
                 initial_value: entry.name.clone(),
+                initial_selection: Some(renamed_part(&entry).len()),
                 confirm_label: "Rename".into(),
                 validate: Some(Self::valid_name()),
                 ..PromptOptions::default()

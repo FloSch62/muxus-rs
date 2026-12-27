@@ -678,3 +678,42 @@ fn what_is_dragged_from_one_side_is_copied_into_the_folder_of_the_other(cx: &mut
     });
     panel.wait_for_rows(&["logs", "app.log", "notes.txt", "readme.txt"], cx);
 }
+
+/// `initialSelection: renamedPart(entry).length`: a file's extension is left out of what is
+/// selected, so typing replaces the name and keeps the kind; a folder's name is selected whole.
+#[gpui::test]
+fn rename_selects_the_name_without_the_extension(cx: &mut TestAppContext) {
+    let panel = local_panel(cx);
+    let asked = |name: &str, cx: &mut TestAppContext| {
+        panel.update(cx, |panel, window, cx| {
+            panel.select(name, cx);
+            panel.rename_selected(window, cx);
+        });
+        cx.run_until_parked();
+        panel.update(cx, |panel, window, cx| {
+            assert_eq!(
+                panel.dialogs.title(),
+                Some(format!("Rename {name}").as_str())
+            );
+            let selection = panel.prompt_selection(cx).expect("the question");
+            panel.dialogs.dismiss(window, cx);
+            selection
+        })
+    };
+    assert_eq!(asked("notes.txt", cx), ("notes.txt".to_string(), 0..5));
+    assert_eq!(asked("logs", cx), ("logs".to_string(), 0..4));
+}
+
+/// The part that is selected is counted as the field counts it, also where a name is not
+/// ASCII.
+#[test]
+fn a_prompt_selects_all_of_its_value_or_the_part_asked_for() {
+    let options = |initial_selection| PromptOptions {
+        initial_value: "übung.txt".into(),
+        initial_selection,
+        ..PromptOptions::default()
+    };
+    assert_eq!(options(None).selected(), 0.."übung.txt".len());
+    assert_eq!(options(Some("übung".len())).selected(), 0..6);
+    assert_eq!(options(Some(99)).selected(), 0.."übung.txt".len());
+}
