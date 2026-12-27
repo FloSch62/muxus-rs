@@ -49,8 +49,8 @@ use muxus_ui::gpui_kit::{
 };
 use muxus_ui::icon::icon;
 use muxus_ui::theme::Theme;
-use muxus_ui::widgets::Submenu;
 use muxus_ui::widgets::menu::{self, MenuItem, menu_divider};
+use muxus_ui::widgets::{AnchorBounds, Submenu, bounds_probe};
 
 use crate::ui::environments::EnvironmentsRequest;
 use crate::ui::sidebar::{SessionSidebar, SidebarAction, SidebarEvent};
@@ -1853,10 +1853,15 @@ impl SessionSidebar {
             NewOnHost::Ask { label, servers } => (label, Some(servers)),
         };
         let entity = cx.entity().downgrade();
+        let button = AnchorBounds::default();
+        let at = button.clone();
         row_action(group, id, "Add", label, move |event, _, cx| {
             let (on, servers, open) = (on.clone(), servers.clone(), open.clone());
-            // The button folds away when the pointer leaves the row: the menu keeps the spot.
-            let position = event.position();
+            // The button folds away when the pointer leaves the row: the menu keeps the spot,
+            // under the button's left corner (`setAt({ top: box.bottom, left: box.left })`).
+            let position = at
+                .get()
+                .map_or_else(|| event.position(), |button| button.bottom_left());
             let _ = entity.update(cx, |this, cx| match servers {
                 Some(servers) => {
                     this.menu = Some(SidebarMenu::NewOnHost {
@@ -1869,6 +1874,7 @@ impl SessionSidebar {
                 None => cx.emit(open),
             });
         })
+        .child(bounds_probe(&button))
     }
 
     /// The rows of a menu as it would open now.

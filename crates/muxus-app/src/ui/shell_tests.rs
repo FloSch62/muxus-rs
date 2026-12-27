@@ -8080,7 +8080,9 @@ mod rex {
         use muxus_store::prefs::state::NewTerminalKind;
 
         use crate::ui::sidebar::{SidebarAction, SidebarEvent};
-        use crate::ui::sidebar_menus::{KeptAsk, MenuCommand, MenuRow, NewOn, new_on_host_rows};
+        use crate::ui::sidebar_menus::{
+            KeptAsk, MenuCommand, MenuRow, NewOn, SidebarMenu, new_on_host_rows,
+        };
         let fx = Fixture::start(|_| {});
         let (window, _stood_in) = kept_window(&fx, cx);
         cx.simulate_window_resize(window.into(), gpui::size(gpui::px(1200.), gpui::px(800.)));
@@ -8162,6 +8164,41 @@ mod rex {
                 servers: vec![SessionServer::Tmux],
             }
         );
+        // The button takes no room until its row is hovered. Its menu opens under the button's
+        // left corner, where the client puts it, and not where the pointer happened to be.
+        let selector = "row-action-local-terminal-new";
+        let folded = painted(&window, selector, cx).expect("the + of the row");
+        let over = gpui::point(folded.origin.x - gpui::px(40.), folded.center().y);
+        gpui::VisualTestContext::from_window(window.into(), cx).simulate_mouse_move(
+            over,
+            None,
+            gpui::Modifiers::none(),
+        );
+        drawn(&window, cx);
+        let button = painted(&window, selector, cx).expect("the + of the row");
+        assert!(button.size.width > gpui::px(0.), "{button:?}");
+        let pressed = gpui::point(button.right() - gpui::px(2.), button.top() + gpui::px(2.));
+        click_at(&window, pressed, cx);
+        let menu = window
+            .update(cx, |shell, _, cx| shell.sidebar.read(cx).menu.clone())
+            .unwrap();
+        let Some(SidebarMenu::NewOnHost {
+            position, servers, ..
+        }) = menu
+        else {
+            panic!("the menu of the +");
+        };
+        assert_eq!(position, button.bottom_left());
+        assert_eq!(servers, [SessionServer::Tmux]);
+        window
+            .update(cx, |shell, _, cx| {
+                shell.sidebar.update(cx, |sidebar, cx| {
+                    sidebar.menu = None;
+                    cx.notify();
+                })
+            })
+            .unwrap();
+        drawn(&window, cx);
         assert!(matches!(
             &rows[2].1,
             SidebarAction::KeptSessions { key, ask: KeptAsk::NewSession(SessionServer::Tmux) }
