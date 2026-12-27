@@ -216,6 +216,57 @@ fn sr_blocks() -> Vec<(usize, usize, usize)> {
     blocks
 }
 
+/// The outline of the config as srpls gives it: a block is a struct from the line that
+/// opens it to the line of its closing brace, and a leaf a property with its value.
+fn sr_symbols() -> Value {
+    fn symbols(lines: &[&str], from: usize, to: usize) -> Vec<Value> {
+        let mut found = Vec::new();
+        let mut line = from;
+        while line < to {
+            let content = lines[line].trim();
+            let range = |end: usize, width: usize| {
+                json!({"start": {"line": line, "character": 0},
+                       "end": {"line": end, "character": width}})
+            };
+            let name_range = json!({
+                "start": {"line": line, "character": lines[line].len() - lines[line].trim_start().len()},
+                "end": {"line": line, "character": lines[line].trim_end().len()}});
+            if let Some(name) = content.strip_suffix('{') {
+                let mut depth = 0;
+                let mut end = line;
+                for (index, inner) in lines.iter().enumerate().take(to).skip(line) {
+                    let inner = inner.trim();
+                    if inner.ends_with('{') {
+                        depth += 1;
+                    } else if inner == "}" {
+                        depth -= 1;
+                        if depth == 0 {
+                            end = index;
+                            break;
+                        }
+                    }
+                }
+                found.push(json!({
+                    "name": name.trim(), "kind": 23,
+                    "range": range(end, 0), "selectionRange": name_range,
+                    "children": symbols(lines, line + 1, end)}));
+                line = end + 1;
+                continue;
+            }
+            if !content.is_empty() && content != "}" && !content.starts_with('#') {
+                let (name, detail) = content.split_once(' ').unwrap_or((content, ""));
+                found.push(json!({
+                    "name": name, "detail": detail, "kind": 7,
+                    "range": range(line, lines[line].len()), "selectionRange": name_range}));
+            }
+            line += 1;
+        }
+        found
+    }
+    let lines: Vec<&str> = SR_CONFIG.lines().collect();
+    Value::Array(symbols(&lines, 0, lines.len()))
+}
+
 /// What the stand-in tells of the word at `position`, as srpls words it.
 fn sr_hover(position: SrPosition) -> Value {
     let Some(line) = SR_CONFIG.lines().nth(position.line as usize) else {
@@ -274,6 +325,7 @@ fn sr_answer(message: SrLanguageClientMessage) -> Vec<Value> {
                     {"line": sr_line("vprn \"red\""), "path": "/configure service vprn \"red\""}
                 ]),
                 SrLanguageCall::Hover { position, .. } => sr_hover(position),
+                SrLanguageCall::Symbols { .. } => sr_symbols(),
                 // srpls ends a block on the line of its closing brace.
                 SrLanguageCall::Folding { .. } => Value::Array(
                     sr_blocks()

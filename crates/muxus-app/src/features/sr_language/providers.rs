@@ -20,12 +20,13 @@ use muxus_ui::gpui_kit::base::input::{
     CompletionProvider, EditorState, HighlightStyleResolver, HoverProvider, Point, Rope, RopeExt,
     TextDecoration, TextDecorationCollection,
 };
-use muxus_ui::gpui_kit::{App, Entity, Task, Window};
+use muxus_ui::gpui_kit::{App, Entity, HighlightStyle, Task, Window};
 use muxus_ui::syntax::MonacoTokens;
 use serde_json::Value;
 
 use super::connection::SrLanguageStore;
 use crate::features::sftp::editor::markers::{Marker, Severity};
+use crate::features::sftp::editor::outline::{Place, Symbol};
 
 /// The token types srpls 0.1.8 declares, used until a running server names its own.
 pub const DEFAULT_TOKEN_TYPES: [&str; 7] = [
@@ -460,6 +461,48 @@ pub fn fold_lines(answer: &Value, line_count: usize) -> Vec<(usize, usize)> {
     kept.into_iter().map(|(range, _)| range).collect()
 }
 
+/// The outline srpls gives (`symbols`), as the editor's side of srpls hands it to Monaco
+/// (`symbolOf`): LSP counts the kinds from one and Monaco from zero, and an entry without
+/// a range is left out.
+pub fn symbols(answer: &Value) -> Vec<Symbol> {
+    fn place(position: &Value) -> Option<Place> {
+        Some(Place {
+            line: position.get("line")?.as_u64()? as usize,
+            column: position.get("character")?.as_u64()? as usize,
+        })
+    }
+    fn range(range: &Value) -> Option<(Place, Place)> {
+        Some((place(range.get("start")?)?, place(range.get("end")?)?))
+    }
+    fn symbol(entry: &Value) -> Option<Symbol> {
+        let all = range(entry.get("range")?)?;
+        Some(Symbol {
+            name: entry.get("name")?.as_str()?.to_string(),
+            detail: entry
+                .get("detail")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            kind: entry.get("kind").and_then(Value::as_u64).map_or(0, |kind| {
+                kind.saturating_sub(1).min(u64::from(u8::MAX)) as u8
+            }),
+            range: all,
+            selection: entry.get("selectionRange").and_then(range).unwrap_or(all),
+            children: entry
+                .get("children")
+                .and_then(Value::as_array)
+                .map(|children| children.iter().filter_map(symbol).collect())
+                .unwrap_or_default(),
+        })
+    }
+    answer
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(symbol)
+        .collect()
+}
+
 /// One of the two answers about a config's structure.
 pub enum SrStructure {
     Folding(Option<Value>),
@@ -476,8 +519,10 @@ pub struct SrDocument {
     /// The snippets of the completions last offered.
     snippets: Rc<RefCell<Vec<Snippet>>>,
     tokens: RefCell<Option<TextDecorationCollection>>,
+    /// The colors srpls last gave, and the text it gave them for.
+    colored: RefCell<Option<(Rope, Vec<TextDecoration>)>>,
     token_task: RefCell<Option<Task<()>>>,
-    structure_task: RefCell<Option<Task<()>>>,
+    structure_task: RefCell<Option<(Task<()>, Task<()>)>>,
 }
 
 impl SrDocument {
@@ -504,6 +549,7 @@ impl SrDocument {
             indent: RefCell::new("    ".to_string()),
             snippets: Rc::default(),
             tokens: RefCell::new(None),
+            colored: RefCell::new(None),
             token_task: RefCell::new(None),
             structure_task: RefCell::new(None),
         });
@@ -524,6 +570,7 @@ impl SrDocument {
         });
         self.token_task.take();
         self.structure_task.take();
+        self.colored.take();
         if let Some(tokens) = self.tokens.take() {
             tokens.clear(cx);
         }
@@ -566,30 +613,65 @@ impl SrDocument {
             .update(cx, |store, cx| store.ask(&doc, call(doc.clone()), cx))
     }
 
+    /// The colors srpls gave line `line` of `text`, as bytes of that line: for drawing the
+    /// line somewhere else than in the editor (sticky scroll). None while the line is not
+    /// the one srpls colored.
+    pub fn line_colors(&self, text: &Rope, line: usize) -> Vec<(Range<usize>, HighlightStyle)> {
+        let colored = self.colored.borrow();
+        let Some((then, colors)) = colored.as_ref() else {
+            return Vec::new();
+        };
+        if line >= then.lines_len() || line >= text.lines_len() {
+            return Vec::new();
+        }
+        let content = then.slice_line(line).to_string();
+        if content != text.slice_line(line) {
+            return Vec::new();
+        }
+        let start = then.line_start_offset(line);
+        let end = start + content.len();
+        let first = colors.partition_point(|color| color.range.end <= start);
+        colors[first..]
+            .iter()
+            .take_while(|color| color.range.start < end)
+            .map(|color| {
+                (
+                    color.range.start.max(start) - start..color.range.end.min(end) - start,
+                    color.style,
+                )
+            })
+            .collect()
+    }
+
     /// Ask what folds in the file (`folding`) and what its outline is (`symbols`), `delay`
-    /// from now; a later call takes this one's place. `tell` hears each answer as it comes,
-    /// as srpls gave it or none.
+    /// from now; a later call takes this one's place. `tell` hears each answer when it
+    /// comes, as srpls gave it or none.
     pub fn structure(
         self: &Rc<Self>,
         delay: Duration,
         cx: &mut App,
         tell: impl Fn(SrStructure, &mut App) + 'static,
     ) {
-        let this = self.clone();
-        let task = cx.spawn(async move |cx| {
-            cx.background_executor().timer(delay).await;
-            let (folding, symbols) = cx.update(|cx| {
-                (
-                    this.ask(|doc| SrLanguageCall::Folding { doc }, cx),
-                    this.ask(|doc| SrLanguageCall::Symbols { doc }, cx),
-                )
-            });
-            let folding = folding.await;
-            cx.update(|cx| tell(SrStructure::Folding(folding), cx));
-            let symbols = symbols.await;
-            cx.update(|cx| tell(SrStructure::Symbols(symbols), cx));
+        let tell = Rc::new(tell);
+        let folding = cx.spawn({
+            let (this, tell) = (self.clone(), tell.clone());
+            async move |cx| {
+                cx.background_executor().timer(delay).await;
+                let ask = cx.update(|cx| this.ask(|doc| SrLanguageCall::Folding { doc }, cx));
+                let answer = ask.await;
+                cx.update(|cx| tell(SrStructure::Folding(answer), cx));
+            }
         });
-        *self.structure_task.borrow_mut() = Some(task);
+        let symbols = cx.spawn({
+            let this = self.clone();
+            async move |cx| {
+                cx.background_executor().timer(delay).await;
+                let ask = cx.update(|cx| this.ask(|doc| SrLanguageCall::Symbols { doc }, cx));
+                let answer = ask.await;
+                cx.update(|cx| tell(SrStructure::Symbols(answer), cx));
+            }
+        });
+        *self.structure_task.borrow_mut() = Some((folding, symbols));
     }
 
     /// Ask for the highlighting only the YANG models know and lay it over the grammar's,
@@ -630,6 +712,7 @@ impl SrDocument {
                         Some(TextDecoration::new(range, styles.style(name(kind)?)?))
                     })
                     .collect();
+                *this.colored.borrow_mut() = Some((text.clone(), decorations.clone()));
                 let existing = this.tokens.borrow().clone();
                 match existing {
                     Some(collection) => collection.set(decorations, cx),
@@ -732,6 +815,48 @@ mod tests {
         let kept = folds(&many, 20_003);
         assert_eq!(kept.len(), 5_000);
         assert_eq!(kept[..3], [(0, 20_001), (1, 3), (5, 7)]);
+    }
+
+    /// The outline of srpls 0.1.8 for a port in a config.
+    #[test]
+    fn the_outline_is_what_srpls_names() {
+        let answer = json!([{
+            "name": "configure", "kind": 23,
+            "range": {"start": {"line": 1, "character": 0}, "end": {"line": 7, "character": 0}},
+            "selectionRange": {"start": {"line": 1, "character": 0},
+                               "end": {"line": 1, "character": 9}},
+            "children": [{
+                "name": "port 1/1/c1", "kind": 23,
+                "range": {"start": {"line": 2, "character": 0},
+                          "end": {"line": 6, "character": 0}},
+                "selectionRange": {"start": {"line": 2, "character": 4},
+                                   "end": {"line": 2, "character": 15}},
+                "children": [
+                    {"name": "admin-state", "detail": "enable", "kind": 7,
+                     "range": {"start": {"line": 3, "character": 0},
+                               "end": {"line": 3, "character": 11}},
+                     "selectionRange": {"start": {"line": 3, "character": 8},
+                                        "end": {"line": 3, "character": 19}}},
+                    // Without a range it is no symbol.
+                    {"name": "lost", "kind": 7}
+                ]
+            }]
+        }]);
+        let outline = symbols(&answer);
+        assert_eq!(outline.len(), 1);
+        let configure = &outline[0];
+        // LSP's Struct (23) is Monaco's 22, its Property (7) Monaco's 6.
+        assert_eq!((configure.name.as_str(), configure.kind), ("configure", 22));
+        assert_eq!(configure.range.1, Place { line: 7, column: 0 });
+        let port = &configure.children[0];
+        assert_eq!(port.selection.0, Place { line: 2, column: 4 });
+        assert_eq!(port.children.len(), 1);
+        let leaf = &port.children[0];
+        assert_eq!(
+            (leaf.name.as_str(), leaf.detail.as_str(), leaf.kind),
+            ("admin-state", "enable", 6)
+        );
+        assert!(symbols(&Value::Null).is_empty());
     }
 
     #[test]

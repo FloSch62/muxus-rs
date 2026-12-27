@@ -24,8 +24,9 @@ use muxus_ui::gpui_kit::base::input::{
 use muxus_ui::gpui_kit::{
     AnyElement, App, AppContext, AsyncWindowContext, Bounds, ClickEvent, Context, Edges, ElementId,
     Entity, EventEmitter, FocusHandle, Focusable, InteractiveElement, IntoElement, KeyDownEvent,
-    MouseButton, MouseMoveEvent, ParentElement, Pixels, Point, Render, SharedString,
-    StatefulInteractiveElement, Styled, Subscription, Task, WeakEntity, Window, div, px, relative,
+    ModifiersChangedEvent, MouseButton, MouseMoveEvent, ParentElement, Pixels, Point, Render,
+    SharedString, StatefulInteractiveElement, Styled, Subscription, Task, WeakEntity, Window, div,
+    px, relative,
 };
 use muxus_ui::icon::icon;
 use muxus_ui::label::{label, paragraph};
@@ -183,6 +184,10 @@ struct Document {
     analysis: Option<Task<()>>,
     /// The file as its language server knows it, while it is a Nokia SR config.
     sr: Option<Rc<crate::features::sr_language::providers::SrDocument>>,
+    /// The file's outline, when a language server gives one.
+    outline: Option<Rc<Vec<super::outline::Symbol>>>,
+    /// The blocks sticky scroll goes by, as last built.
+    sticky_model: RefCell<Option<structure::StickyModel>>,
     _events: Subscription,
 }
 
@@ -217,6 +222,7 @@ struct GotoLine {
 
 mod hovering;
 mod sr;
+mod structure;
 
 /// The paddings the editor is given (Monaco's 12px above and below, the gutter's start).
 const EDITOR_PADDING_TOP: f32 = 11.;
@@ -368,6 +374,7 @@ pub struct RemoteEditorWorkspace {
     goto: Option<GotoLine>,
     /// What the pointer rests on, and the hover telling of it.
     hovering: hovering::Hovering,
+    sticky_ui: structure::StickyUi,
     _closer: Task<()>,
 }
 
@@ -577,6 +584,7 @@ impl RemoteEditorWorkspace {
             focused_for: None,
             goto: None,
             hovering: hovering::Hovering::default(),
+            sticky_ui: structure::StickyUi::default(),
             _closer: closer,
         };
         workspace.sync(window, cx);
@@ -1225,6 +1233,8 @@ impl RemoteEditorWorkspace {
                     text_box: Rc::default(),
                     analysis: None,
                     sr: None,
+                    outline: None,
+                    sticky_model: RefCell::new(None),
                     _events: events,
                 },
             );
@@ -3127,6 +3137,7 @@ impl Render for RemoteEditorWorkspace {
                 );
                 let problem_widget = self.render_problem_widget(frame, app, window, cx);
                 let hover = self.render_hover(app, cx);
+                let sticky = structure::sticky_layer(cx.entity(), frame, app);
                 let hints = hint_layer(
                     document.editor.clone(),
                     document.features.hint_starts(),
@@ -3172,10 +3183,12 @@ impl Render for RemoteEditorWorkspace {
                                     app,
                                 ))
                                 .child(Editor::new(&document.editor))
-                                .child(minimap)
                                 .child(gutter_layer(document.editor.clone(), overlay, frame, app))
                                 .child(hints)
                                 .children(problem_widget)
+                                // Over the text and under the minimap, as Monaco stacks them.
+                                .child(sticky)
+                                .child(minimap)
                                 .children(hover)
                                 .children(self.render_goto_line(&theme)),
                         )

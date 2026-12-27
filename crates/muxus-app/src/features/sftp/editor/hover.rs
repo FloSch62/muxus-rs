@@ -76,12 +76,15 @@ impl HoverPlace {
     }
 }
 
+type ClickHandler = dyn Fn(&ClickEvent, &mut Window, &mut App);
+type HoverHandler = dyn Fn(&bool, &mut Window, &mut App);
+
 /// What the hover does when it is used.
 pub struct HoverActions {
     /// "View Problem": open the problem's widget.
-    pub view_problem: Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>,
+    pub view_problem: Rc<ClickHandler>,
     /// The pointer came over the hover, or left it.
-    pub hovered: Rc<dyn Fn(&bool, &mut Window, &mut App)>,
+    pub hovered: Rc<HoverHandler>,
 }
 
 /// The icon of a severity in a hover (`SeverityIcon.className`: a hint takes the info's).

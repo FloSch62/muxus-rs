@@ -7,7 +7,10 @@ use std::time::Duration;
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use gpui::{Focusable, Modifiers, TestAppContext, VisualTestContext, WindowHandle};
+use gpui::{
+    Focusable, Modifiers, ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext,
+    WindowHandle, point, px, size,
+};
 use muxus_app::features::sftp::dialogs::UnsavedFileChoice;
 use muxus_app::features::sftp::editor::foreign::{
     ForeignTab, ForeignTabKind, ForeignTabLabel, ForeignTabRequest, register_foreign_tab_kind,
@@ -943,4 +946,216 @@ fn a_text_file_folds_by_its_indentation(cx: &mut TestAppContext) {
         .update(cx, |scene, _, cx| scene.editor.read(cx).hidden_lines(cx))
         .unwrap();
     assert_eq!(hidden, [1, 2, 3]);
+}
+
+fn is_symbols(call: &SrLanguageCall) -> bool {
+    matches!(call, SrLanguageCall::Symbols { .. })
+}
+
+/// Turn the wheel over the text of the file in front: `down` pixels further into the file.
+fn wheel(window: WindowHandle<Scene>, down: f32, cx: &mut TestAppContext) {
+    let over = window
+        .update(cx, |scene, _, cx| {
+            scene.editor.read(cx).text_bounds(0..1, cx)
+        })
+        .unwrap()
+        .map_or(point(px(300.), px(300.)), |bounds| {
+            bounds.center() + point(px(200.), px(100.))
+        });
+    let mut visual = VisualTestContext::from_window(window.into(), cx);
+    visual.simulate_event(ScrollEvent {
+        position: over,
+        delta: ScrollDelta::Pixels(point(px(0.), px(-down))),
+        ..Default::default()
+    });
+    visual.run_until_parked();
+}
+
+/// Give the window a size in which the editor shows some twenty lines.
+fn small_window(window: WindowHandle<Scene>, cx: &mut TestAppContext) {
+    let visual = VisualTestContext::from_window(window.into(), cx);
+    visual.simulate_resize(size(px(900.), px(520.)));
+    cx.run_until_parked();
+}
+
+fn sticky_lines(window: WindowHandle<Scene>, cx: &mut TestAppContext) -> Vec<usize> {
+    window
+        .update(cx, |scene, _, cx| scene.editor.read(cx).sticky_lines(cx))
+        .unwrap()
+}
+
+/// Sticky scroll goes by the outline srpls gives: the lines that open the blocks around the
+/// top of the view stay there while their block is scrolled through, a block's end pushes
+/// its line out, and a click on one goes to it.
+#[gpui::test]
+fn the_blocks_around_the_top_of_an_sr_config_stick(cx: &mut TestAppContext) {
+    // configure { router "Base" { interface "a" { 40 leaves } interface "b" { 40 leaves } } }
+    let leaves = |name: &str| -> String {
+        (0..40)
+            .map(|leaf| format!("            {name}-{leaf} enable\n"))
+            .collect()
+    };
+    let config = format!(
+        "configure {{\n    router \"Base\" {{\n        interface \"a\" {{\n{}        }}\n        interface \"b\" {{\n{}        }}\n    }}\n}}\n",
+        leaves("a"),
+        leaves("b")
+    );
+    let text = config.clone();
+    let fx = Fixture::start(move |root| {
+        std::fs::write(root.join("pe1.sros.cfg"), &text).unwrap();
+    });
+    let line = FakeLine::default();
+    let window = open_sr_config(&fx, &line, cx);
+    small_window(window, cx);
+    // Lines from zero: 0 configure, 1 router, 2 interface a, 3..=42 leaves, 43 its brace,
+    // 44 interface b, 45..=84 leaves, 85 its brace, 86 and 87 the last two braces.
+    let block = |name: &str, lines: (usize, usize), column: usize, children: serde_json::Value| {
+        serde_json::json!({
+            "name": name, "kind": 23,
+            "range": {"start": {"line": lines.0, "character": 0},
+                      "end": {"line": lines.1, "character": 0}},
+            "selectionRange": {"start": {"line": lines.0, "character": column},
+                               "end": {"line": lines.0, "character": column + name.len()}},
+            "children": children
+        })
+    };
+    answer(
+        &line,
+        is_symbols,
+        serde_json::json!([block(
+            "configure",
+            (0, 87),
+            0,
+            serde_json::json!([block(
+                "router \"Base\"",
+                (1, 86),
+                4,
+                serde_json::json!([
+                    block("interface \"a\"", (2, 43), 8, serde_json::json!([])),
+                    block("interface \"b\"", (44, 85), 8, serde_json::json!([])),
+                ])
+            )])
+        )]),
+    );
+    cx.run_until_parked();
+    let outline = window
+        .update(cx, |scene, _, cx| scene.editor.read(cx).outline())
+        .unwrap();
+    assert_eq!(
+        outline,
+        [
+            (0, "configure".to_string()),
+            (1, "router \"Base\"".to_string()),
+            (2, "interface \"a\"".to_string()),
+            (2, "interface \"b\"".to_string()),
+        ]
+    );
+
+    // At the top of the file nothing sticks.
+    assert_eq!(sticky_lines(window, cx), Vec::<usize>::new());
+    // Lines are 18 high under 11 of padding: 200 down, the first three are out of sight and
+    // open the blocks around what is shown.
+    wheel(window, 200., cx);
+    assert_eq!(sticky_lines(window, cx), [1, 2, 3]);
+    // Into the second interface: its line takes the place of the first's.
+    wheel(window, 700., cx);
+    assert_eq!(sticky_lines(window, cx), [1, 2, 45]);
+
+    // Shift and a click go to where the line's block ends: the second interface's brace.
+    let mut visual = VisualTestContext::from_window(window.into(), cx);
+    let bounds = visual
+        .debug_bounds("sticky-scroll-line-2")
+        .expect("the third sticky line is drawn");
+    visual.simulate_click(
+        bounds.origin + point(px(60.), px(9.)),
+        Modifiers {
+            shift: true,
+            ..Modifiers::none()
+        },
+    );
+    visual.run_until_parked();
+    let brace: usize = config.split_inclusive('\n').take(85).map(str::len).sum();
+    assert_eq!(cursor(window, cx), Some(brace));
+    assert_eq!(sticky_lines(window, cx), [1, 2, 45]);
+
+    // A click on the router's line goes to it: the cursor is on its name, and it is back in
+    // sight, so nothing has to stick.
+    let mut visual = VisualTestContext::from_window(window.into(), cx);
+    let bounds = visual
+        .debug_bounds("sticky-scroll-line-1")
+        .expect("the second sticky line is drawn");
+    visual.simulate_click(bounds.origin + point(px(60.), px(9.)), Modifiers::none());
+    visual.run_until_parked();
+    assert_eq!(cursor(window, cx), Some(config.find("router").unwrap()));
+    assert_eq!(sticky_lines(window, cx), Vec::<usize>::new());
+}
+
+/// Without an outline the blocks are what folds: a text file's indentation.
+#[gpui::test]
+fn the_indented_blocks_of_a_text_file_stick(cx: &mut TestAppContext) {
+    let text: String = std::iter::once("servers:\n".to_string())
+        .chain(std::iter::once("  web:\n".to_string()))
+        .chain((0..60).map(|line| format!("    option-{line}: yes\n")))
+        .chain(std::iter::once("done\n".to_string()))
+        // Enough below the block to scroll while it is folded.
+        .chain((0..60).map(|line| format!("tail-{line}\n")))
+        .collect();
+    let fx = Fixture::start(move |root| {
+        std::fs::write(root.join("notes.txt"), &text).unwrap();
+    });
+    let (window, _) = open_files(&fx, &["/notes.txt"], |_| {}, cx);
+    wait_until(cx, Duration::from_secs(20), "the file to load", |cx| {
+        front_text(window, cx).is_some_and(|text| !text.is_empty())
+    });
+    cx.run_until_parked();
+    small_window(window, cx);
+    assert_eq!(sticky_lines(window, cx), Vec::<usize>::new());
+    wheel(window, 300., cx);
+    assert_eq!(sticky_lines(window, cx), [1, 2]);
+
+    // The chevron beside a sticky line, shown while the pointer is over the numbers, folds
+    // the line's block and leaves the line where it stuck.
+    let mut visual = VisualTestContext::from_window(window.into(), cx);
+    let numbers = visual
+        .debug_bounds("sticky-scroll-line-1")
+        .expect("the second sticky line is drawn");
+    visual.simulate_mouse_move(
+        numbers.origin - point(px(30.), px(-9.)),
+        None,
+        Modifiers::none(),
+    );
+    visual.run_until_parked();
+    let chevron = visual
+        .debug_bounds("sticky-scroll-fold-1")
+        .expect("the second sticky line has a chevron");
+    visual.simulate_click(chevron.center(), Modifiers::none());
+    visual.run_until_parked();
+    let folds = window
+        .update(cx, |scene, _, cx| scene.editor.read(cx).hidden_lines(cx))
+        .unwrap();
+    assert_eq!(folds, (2..62).collect::<Vec<usize>>());
+    assert_eq!(sticky_lines(window, cx), [1, 2]);
+    let mut visual = VisualTestContext::from_window(window.into(), cx);
+    let chevron = visual
+        .debug_bounds("sticky-scroll-fold-1")
+        .expect("the folded sticky line keeps its chevron");
+    visual.simulate_click(chevron.center(), Modifiers::none());
+    visual.run_until_parked();
+    let folds = window
+        .update(cx, |scene, _, cx| scene.editor.read(cx).hidden_lines(cx))
+        .unwrap();
+    assert_eq!(folds, Vec::<usize>::new());
+
+    // A folded block is one line: it sticks while that line leaves the view, and no longer.
+    window
+        .update(cx, |scene, _, cx| {
+            scene
+                .editor
+                .update(cx, |editor, cx| editor.set_folded(0, true, cx))
+        })
+        .unwrap();
+    cx.run_until_parked();
+    assert_eq!(sticky_lines(window, cx), [1]);
+    wheel(window, 18., cx);
+    assert_eq!(sticky_lines(window, cx), Vec::<usize>::new());
 }

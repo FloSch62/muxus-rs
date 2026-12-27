@@ -123,10 +123,11 @@ impl RemoteEditorWorkspace {
             document.sr = Some(sr);
             self.sr_structure_load(path, Duration::ZERO, cx);
         } else {
-            // The folds are the highlighter's again.
+            // The folds are the highlighter's again, and there is no outline.
             document
                 .features
                 .set_server_folds(None, &document.editor, cx);
+            document.outline = None;
         }
     }
 
@@ -170,7 +171,12 @@ impl RemoteEditorWorkspace {
                     .features
                     .set_server_folds(Some(folds), &document.editor, cx);
             }
-            SrStructure::Symbols(_symbols) => {}
+            SrStructure::Symbols(symbols) => {
+                let outline = providers::symbols(&symbols.unwrap_or(Value::Null));
+                if let Some(document) = self.documents.get_mut(path) {
+                    document.outline = Some(Rc::new(outline));
+                }
+            }
         }
         cx.notify();
     }
