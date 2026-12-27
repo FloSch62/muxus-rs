@@ -25,7 +25,9 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use muxus_app::features::environments::model::{EnvironmentHost, environment_host_for_managed};
+use muxus_app::features::environments::model::{
+    EnvironmentHost, environment_badges, environment_host_for_managed,
+};
 use muxus_app::features::host_editor::demo::{DemoSandbox, seed};
 use muxus_app::features::sftp::editor::foreign::{
     ForeignTab, ForeignTabKind, ForeignTabLabel, ForeignTabRequest, register_foreign_tab_kind,
@@ -36,6 +38,7 @@ use muxus_app::features::source_control::model::{
     DiffRequest, DiffTab, diff_tab_file, parse_diff_tab_path, working_diff,
 };
 use muxus_app::hosts::ManagedHost;
+use muxus_app::model::SessionProfile;
 use muxus_app::state::pane_actions::{self, ToolSource};
 use muxus_app::state::tabs::{TabPatch, TabStatus, TerminalTab};
 use muxus_app::state::ui::SidebarView;
@@ -120,15 +123,67 @@ fn now_ms() -> u64 {
 
 /// web-01 as the workloads know the sidebar's host.
 fn web_host(shell: &AppShell) -> Option<EnvironmentHost> {
+    demo_host(shell, HOST)
+}
+
+/// A host of the demo's ssh_config as the workloads know it.
+fn demo_host(shell: &AppShell, alias: &str) -> Option<EnvironmentHost> {
     let host = shell
         .catalog
         .ssh
         .hosts
         .iter()
-        .find(|host| host.alias == HOST)
+        .find(|host| host.alias == alias)
         .cloned()
         .map(ManagedHost::ssh)?;
     environment_host_for_managed(&host)
+}
+
+/// What discovery reads on a demo host a tab has connected to. The capture answers it for
+/// the web servers with their Compose project (`installCaptureFakes`), so in every picture
+/// that shows one of them connected its row ends with Docker's mark. No other demo host
+/// runs anything.
+///
+/// Called when a scene's steps are done: a tab that connects is read by itself, and that
+/// reading of a host that is not there would take this one's place.
+pub fn show_discoveries(shell: &mut AppShell, cx: &mut Context<AppShell>) {
+    let connected: Vec<String> = shell
+        .tabs
+        .tabs
+        .iter()
+        .filter(|tab| tab.status == TabStatus::Connected)
+        .filter_map(|tab| match &tab.profile {
+            Some(SessionProfile::Ssh(profile)) => Some(profile.target.clone()),
+            _ => None,
+        })
+        .filter(|alias| alias.starts_with("web-"))
+        .collect();
+    if connected.is_empty() {
+        return;
+    }
+    // A scene with a sandbox of its own has the window's hub, which the rows follow.
+    if let Some(hub) = shell.environments_hub(cx) {
+        for alias in connected {
+            if let Some(host) = demo_host(shell, &alias) {
+                hub.update(cx, |hub, cx| {
+                    hub.show_reading(host, web_containers_of(&alias), now_ms(), cx)
+                });
+            }
+        }
+        return;
+    }
+    // The demo's own window reads nothing: its rows are told.
+    let mut marks = shell.sidebar.read(cx).environment_marks.clone();
+    for alias in connected {
+        if let Some(host) = demo_host(shell, &alias) {
+            marks
+                .marks
+                .insert(host.key, environment_badges(&web_containers_of(&alias)));
+        }
+    }
+    shell
+        .sidebar
+        .update(cx, |sidebar, cx| sidebar.set_environment_marks(marks, cx));
 }
 
 /// web-01's tab.
@@ -155,9 +210,15 @@ fn published(host_ip: &str, port: u16) -> ContainerPort {
     }
 }
 
-fn container(id: &str, name: &str, image: &str, ports: Vec<ContainerPort>) -> ContainerInfo {
+fn container(
+    host: &str,
+    id: &str,
+    name: &str,
+    image: &str,
+    ports: Vec<ContainerPort>,
+) -> ContainerInfo {
     ContainerInfo {
-        id: format!("{HOST}{id}"),
+        id: format!("{host}{id}"),
         name: name.into(),
         image: image.into(),
         state: "running".into(),
@@ -168,25 +229,33 @@ fn container(id: &str, name: &str, image: &str, ports: Vec<ContainerPort>) -> Co
     }
 }
 
-/// The Compose project the demo web servers run (`WEB_CONTAINERS`).
+/// The Compose project web-01 runs.
 fn web_containers() -> Vec<HostEnvironment> {
+    web_containers_of(HOST)
+}
+
+/// The Compose project the demo web servers run (`WEB_CONTAINERS`).
+fn web_containers_of(host: &str) -> Vec<HostEnvironment> {
     vec![HostEnvironment::Containers(ContainerRuntimeEnvironment {
         runtime: ContainerRuntime::Docker,
         version: Some("27.3.1".into()),
         containers: vec![
             container(
+                host,
                 "a1",
                 "edge",
                 "registry.internal/edge:2.14.1",
                 vec![published("127.0.0.1", 8080)],
             ),
             container(
+                host,
                 "b2",
                 "nginx",
                 "nginx:1.27-alpine",
                 vec![published("0.0.0.0", 443), published("0.0.0.0", 80)],
             ),
             container(
+                host,
                 "c3",
                 "node-exporter",
                 "prom/node-exporter:v1.8.2",

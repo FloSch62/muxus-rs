@@ -116,6 +116,8 @@ pub fn scene_prefs(scene: &str, prefs: &mut Prefs) {
     if scene == "rail-right" {
         prefs.sidebar_position = crate::ui::prefs::Side::Right;
     }
+    // A scene's hosts are not there to be read again: what the scene says they run stays.
+    prefs.environment_refresh_seconds = 0.;
     // Only its own scenes: `grouped-panes` has "-panes" in its name too.
     if scene.starts_with("strip-") {
         crate::ui::strip_scenes::prefs(scene, prefs);
@@ -760,6 +762,8 @@ async fn run_steps(this: WeakEntity<AppShell>, steps: Vec<Step>, cx: &mut AsyncA
             Step::Wait(ms) => pause(ms).await,
         }
     }
+    // What discovery reads on the hosts the scene has connected to, as the capture answers it.
+    let _ = this.update(cx, crate::ui::panel_scenes::show_discoveries);
 }
 
 /// Wait (up to 10 s) for the active terminal to show a prompt.
