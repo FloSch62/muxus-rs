@@ -596,9 +596,11 @@ impl Render for AppShell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         muxus_ui::zoom::apply_to_window(window);
         self.sync_feature_state(cx);
+        // Before the terminals: the page of the tab in front takes the keyboard as a
+        // terminal would.
+        self.sync_web_pages(window, cx);
         self.sync_terminals(window, cx);
         self.sync_session_views(window, cx);
-        self.sync_web_pages(window, cx);
         self.sync_sftp(window, cx);
         self.sync_prompt_dialog(window, cx);
         self.sync_environments(cx);
