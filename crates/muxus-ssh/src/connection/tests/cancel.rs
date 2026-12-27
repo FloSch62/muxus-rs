@@ -89,6 +89,9 @@ impl ConnectIo for GivingUp {
             let _ = given_up.wait_for(|given_up| *given_up).await;
         })
     }
+    fn given_up(&self) -> bool {
+        *self.given_up.borrow()
+    }
 }
 
 struct Attempt {
@@ -355,6 +358,124 @@ async fn gives_up_a_target_the_jump_host_cannot_reach_without_touching_who_else_
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(!second.lease.connection().is_closed());
     assert_eq!(app.connections(), 1);
+}
+
+/// The io of a tab that is closed at its password prompt. That it is closed is known at once;
+/// its own dial hears of it when the question fails, a moment later.
+struct ClosedTab {
+    asked: watch::Sender<bool>,
+    closed: watch::Sender<bool>,
+    heard: watch::Sender<bool>,
+}
+
+impl ClosedTab {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            asked: watch::Sender::new(false),
+            closed: watch::Sender::new(false),
+            heard: watch::Sender::new(false),
+        })
+    }
+}
+
+impl ConnectIo for ClosedTab {
+    fn status(&self, _message: &str, _transient: bool) {}
+    fn prompt(
+        &self,
+        _info: AuthPromptInfo,
+    ) -> BoxFuture<'_, Result<AuthPromptResponse, Cancelled>> {
+        Box::pin(async move {
+            self.asked.send_replace(true);
+            let mut heard = self.heard.subscribe();
+            let _ = heard.wait_for(|heard| *heard).await;
+            Err(Cancelled)
+        })
+    }
+    fn host_key(&self, _challenge: HostKeyChallenge) -> BoxFuture<'_, Result<bool, Cancelled>> {
+        Box::pin(async { Ok(true) })
+    }
+    fn given_up(&self) -> bool {
+        *self.closed.borrow()
+    }
+}
+
+/// Muxus fix: the next session to a host was now and then told "authentication cancelled"
+/// without having been asked anything. It had found the dial of a tab closed a moment
+/// before, still running because the close had not reached it, and waited for that one.
+#[tokio::test]
+async fn hands_nobody_the_cancelled_question_of_a_tab_closed_before_they_came() {
+    let server = start(spec()).await;
+    let sandbox = Sandbox::new();
+    write(&sandbox, &[host("lab", server.port(), &[])]);
+    let manager = sandbox.manager();
+
+    let tab = ClosedTab::new();
+    let first = tokio::spawn({
+        let (manager, io) = (manager.clone(), tab.clone());
+        async move { connect(&manager, "lab", io).await.map(|_| ()) }
+    });
+    let mut asked = tab.asked.subscribe();
+    tokio::time::timeout(Duration::from_secs(10), asked.wait_for(|asked| *asked))
+        .await
+        .expect("the first dial asks its question")
+        .unwrap();
+    tab.closed.send_replace(true);
+
+    // Whoever comes now dials for itself and is asked.
+    let io = TestIo::accepting(PASSWORD);
+    let second = tokio::time::timeout(
+        Duration::from_secs(10),
+        connect(&manager, "lab", io.clone()),
+    )
+    .await
+    .expect("it does not wait for the closed tab's dial")
+    .unwrap();
+    assert_eq!(io.prompt_count(), 1);
+    assert!(
+        !io.statuses()
+            .iter()
+            .any(|status| status.starts_with("Waiting for the SSH connection"))
+    );
+
+    tab.heard.send_replace(true);
+    let err = first.await.unwrap().unwrap_err();
+    assert!(
+        err.to_string().contains("authentication cancelled"),
+        "{err}"
+    );
+    assert!(!second.lease.connection().is_closed());
+    second.lease.release();
+}
+
+/// Muxus fix: a window lets go of its connections on its own thread, and a destructor on
+/// whichever thread it runs on. Ending the connection there panicked with "there is no
+/// reactor running".
+#[tokio::test]
+async fn lets_go_of_a_connection_from_a_thread_without_a_runtime() {
+    let jump = start(spec()).await;
+    let app = start(spec()).await;
+    let sandbox = Sandbox::new();
+    write(
+        &sandbox,
+        &[
+            host("app", app.port(), &["  ProxyJump bastion"]),
+            host("bastion", jump.port(), &[]),
+        ],
+    );
+    let manager = sandbox.manager();
+    let lease = connect(&manager, "app", TestIo::accepting(PASSWORD))
+        .await
+        .unwrap();
+    let connection = lease.lease.connection().clone();
+
+    std::thread::spawn(move || lease.lease.release())
+        .join()
+        .expect("letting go needs no runtime");
+    wait_until("the connection closes", || connection.is_closed()).await;
+    // The jump host that is still open ends from there as well.
+    std::thread::spawn(move || manager.close_all())
+        .join()
+        .expect("closing everything needs no runtime");
 }
 
 /// Records who a question was about and where it said the connection is going.

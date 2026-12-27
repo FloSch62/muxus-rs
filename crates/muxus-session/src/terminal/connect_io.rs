@@ -56,6 +56,12 @@ impl ConnectIo for SessionConnectIo {
             }
         })
     }
+
+    /// A closed tab's dial is not one to wait for: its question is about to fail, and the
+    /// next session to the same host would be told "authentication cancelled" in its place.
+    fn given_up(&self) -> bool {
+        self.facade.let_go()
+    }
 }
 
 /// The prompts of a quiet dial: a connection nobody asked for, made to keep something on screen
@@ -83,5 +89,9 @@ impl ConnectIo for QuietConnectIo {
     fn host_key(&self, _challenge: HostKeyChallenge) -> BoxFuture<'_, Result<bool, Cancelled>> {
         self.unanswered.store(true, Ordering::SeqCst);
         Box::pin(async { Ok(false) })
+    }
+
+    fn given_up(&self) -> bool {
+        self.asked.given_up()
     }
 }

@@ -69,6 +69,9 @@ struct Attachment {
     generation: u64,
     events: async_channel::Sender<SessionEvent>,
     unread: Arc<AtomicUsize>,
+    /// Set by the window's handle the moment it closes the session, before the session has
+    /// heard of it.
+    let_go: Arc<AtomicBool>,
 }
 
 #[derive(Default)]
@@ -136,10 +139,12 @@ impl Facade {
         state.generation += 1;
         let (tx, rx) = async_channel::unbounded();
         let unread = Arc::new(AtomicUsize::new(0));
+        let let_go = Arc::new(AtomicBool::new(false));
         state.current = Some(Attachment {
             generation: state.generation,
             events: tx,
             unread: unread.clone(),
+            let_go: let_go.clone(),
         });
         SessionHandle {
             terminal_id: self.terminal_id.clone(),
@@ -148,6 +153,8 @@ impl Facade {
             events: rx,
             unread,
             done: AtomicBool::new(false),
+            let_go,
+            ends_when_detached: self.reattach_grace.is_zero(),
         }
     }
 
@@ -169,6 +176,17 @@ impl Facade {
 
     pub fn is_closed(&self) -> bool {
         self.state().closed
+    }
+
+    /// The session has ended, or its window has closed it and the session has yet to hear of
+    /// it: the close travels through the session's input, behind whatever was sent before.
+    pub fn let_go(&self) -> bool {
+        let state = self.state();
+        state.closed
+            || state
+                .current
+                .as_ref()
+                .is_some_and(|current| current.let_go.load(Ordering::SeqCst))
     }
 
     /// Feed a frame to the session handler, as if the window had sent it.

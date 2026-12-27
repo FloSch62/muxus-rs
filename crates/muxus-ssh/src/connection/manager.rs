@@ -844,6 +844,9 @@ struct DialWaiters {
 struct WaiterState {
     /// The dial has ended: whoever leaves now gives nothing up.
     settled: bool,
+    /// Those who wait, by the place each took.
+    waiting: Vec<(u64, Arc<dyn ConnectIo>)>,
+    next_place: u64,
 }
 
 impl DialWaiters {
@@ -857,13 +860,28 @@ impl DialWaiters {
 
     /// One more attempt waits for the dial. `None` when the dial has been given up, which
     /// nobody joins.
-    fn join(self: &Arc<Self>) -> Option<DialWaiter> {
-        let _state = lock(&self.state);
+    ///
+    /// A dial is given up as well once everyone who waits for it has let go, although none of
+    /// their attempts has heard of it yet (`waiters.signal.aborted`, which is set the moment
+    /// a socket closes). Such a dial is about to end with the answer to a question nobody
+    /// looks at any more, "authentication cancelled": whoever comes now did not ask for that
+    /// and dials for itself.
+    fn join(self: &Arc<Self>, io: &Arc<dyn ConnectIo>) -> Option<DialWaiter> {
+        let mut state = lock(&self.state);
         if *self.given_up.borrow() {
             return None;
         }
+        if !state.waiting.is_empty() && state.waiting.iter().all(|(_, io)| io.given_up()) {
+            return None;
+        }
+        let place = state.next_place;
+        state.next_place += 1;
+        state.waiting.push((place, io.clone()));
         self.count.send_modify(|count| *count += 1);
-        Some(DialWaiter(self.clone()))
+        Some(DialWaiter {
+            waiters: self.clone(),
+            place,
+        })
     }
 
     /// The dial has ended, so nobody who leaves from here on gives it up.
@@ -880,14 +898,18 @@ impl DialWaiters {
 
 /// One attempt's place among the waiters of a dial; dropped when the attempt has its answer or
 /// has been given up.
-struct DialWaiter(Arc<DialWaiters>);
+struct DialWaiter {
+    waiters: Arc<DialWaiters>,
+    place: u64,
+}
 
 impl Drop for DialWaiter {
     fn drop(&mut self) {
-        let state = lock(&self.0.state);
-        self.0.count.send_modify(|count| *count -= 1);
-        if *self.0.count.borrow() == 0 && !state.settled {
-            self.0.given_up.send_replace(true);
+        let mut state = lock(&self.waiters.state);
+        state.waiting.retain(|(place, _)| *place != self.place);
+        self.waiters.count.send_modify(|count| *count -= 1);
+        if *self.waiters.count.borrow() == 0 && !state.settled {
+            self.waiters.given_up.send_replace(true);
         }
     }
 }
@@ -1469,7 +1491,8 @@ impl SshConnectionManager {
                         Some(token) => dial.fresh_token.as_deref() == Some(token.as_str()),
                         None => true,
                     });
-                let join = |dial: &PendingDial| Some((dial.result.clone(), dial.waiters.join()?));
+                let join =
+                    |dial: &PendingDial| Some((dial.result.clone(), dial.waiters.join(&io)?));
                 match &fresh_token {
                     Some(_) => { joinable }.find_map(join),
                     None => joinable.rev().find_map(join),
@@ -1503,7 +1526,7 @@ impl SshConnectionManager {
         // The dial runs on its own, so it goes on for whoever else waits for it when the
         // attempt that started it is given up, and ends once all of them have been.
         let waiters = DialWaiters::new();
-        let waiter = waiters.join().expect("a new dial has not been given up");
+        let waiter = waiters.join(&io).expect("a new dial has not been given up");
         let (tx, mut rx) = watch::channel(None);
         let dial_id = {
             let mut next = lock(&self.inner.next_dial);
@@ -1556,8 +1579,8 @@ impl SshConnectionManager {
                     *lock(&first_lease) = Some(lease);
                     conn
                 });
-                waiters.settle();
-                let _ = tx.send(Some(result));
+                // Off the list before the answer is out: who finds the dial there joined it
+                // while it ran, and nobody is handed the failure of a dial that is over.
                 {
                     let mut dials = lock(&manager.inner.pending_dials);
                     if let Some(list) = dials.get_mut(&dial.key) {
@@ -1567,6 +1590,8 @@ impl SshConnectionManager {
                         }
                     }
                 }
+                waiters.settle();
+                let _ = tx.send(Some(result));
                 // A connection whose first attempt was given up lives on with those who took a
                 // lease of their own, and closes when nobody did.
                 waiters.left().await;

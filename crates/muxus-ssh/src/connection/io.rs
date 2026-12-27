@@ -47,6 +47,13 @@ pub trait ConnectIo: Send + Sync {
     fn cancelled(&self) -> BoxFuture<'_, ()> {
         Box::pin(std::future::pending())
     }
+    /// Whether whoever asked for the connection has let it go already (`signal.aborted`),
+    /// answered at once and from any thread. The attempt itself hears of it a moment later,
+    /// through [`cancelled`](Self::cancelled) or a question that fails; until then its dial
+    /// still runs, and nobody else may take it for one that somebody waits for.
+    fn given_up(&self) -> bool {
+        false
+    }
 }
 
 /// `io` for the sign-in to a jump host, whose questions name where the connection is going
@@ -90,6 +97,10 @@ impl ConnectIo for JumpHostIo {
 
     fn cancelled(&self) -> BoxFuture<'_, ()> {
         self.io.cancelled()
+    }
+
+    fn given_up(&self) -> bool {
+        self.io.given_up()
     }
 }
 
