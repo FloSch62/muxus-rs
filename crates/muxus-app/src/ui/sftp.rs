@@ -227,7 +227,11 @@ impl AppShell {
 
     /// Bring the file browsers and editors in line with the tabs.
     pub fn sync_sftp(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.data.backend().is_none() {
+        // Without a backend there are no files, but for a scene that brought their services
+        // along (`panel_scenes`).
+        if self.data.backend().is_none()
+            && !cx.has_global::<muxus_app::features::sftp::services::SftpServices>()
+        {
             return;
         }
         // Editors: every tab with open files keeps its workspace.

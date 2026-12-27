@@ -305,6 +305,9 @@ pub fn open_scene(shell: &mut AppShell, scene: &str, cx: &mut Context<AppShell>)
                 Step::Prompt,
                 Step::Wait(700),
                 Step::Do(crate::ui::panel_scenes::open_source_control),
+                Step::Wait(300),
+                // A click on the change of docker-compose.yml.
+                Step::Do(crate::ui::panel_scenes::open_compose_change),
             ]
         }
         // A tool of a pane under its heading, and alone under its tab with its title row.

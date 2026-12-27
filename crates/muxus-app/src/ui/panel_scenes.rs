@@ -27,6 +27,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use muxus_app::features::environments::model::{EnvironmentHost, environment_host_for_managed};
 use muxus_app::features::host_editor::demo::{DemoSandbox, seed};
+use muxus_app::features::sftp::editor::foreign::{
+    ForeignTab, ForeignTabKind, ForeignTabLabel, ForeignTabRequest, register_foreign_tab_kind,
+};
+use muxus_app::features::sftp::editor::workspace::EditorSource;
+use muxus_app::features::source_control::diff_view::{GitDiffEvent, GitDiffTab, diff_heading};
+use muxus_app::features::source_control::model::{
+    DiffRequest, DiffTab, diff_tab_file, parse_diff_tab_path, working_diff,
+};
 use muxus_app::hosts::ManagedHost;
 use muxus_app::state::pane_actions::{self, ToolSource};
 use muxus_app::state::tabs::{TabPatch, TabStatus, TerminalTab};
@@ -42,9 +50,9 @@ use muxus_core::environments::{
 };
 use muxus_core::source_control::{
     GitChangeArea, GitChangeKind, GitFileChange, GitHead, GitRemote, GitRepository,
-    SourceControlStatusResponse,
+    SourceControlFileResponse, SourceControlStatusResponse, SourceControlTarget,
 };
-use muxus_ui::gpui_kit::Context;
+use muxus_ui::gpui_kit::{App, AppContext, Context, Focusable, Window};
 
 use crate::ui::prefs::Prefs;
 use crate::ui::shell::AppShell;
@@ -350,7 +358,7 @@ fn change(path: &str, area: GitChangeArea, lines: (u32, u32)) -> GitFileChange {
 }
 
 /// The repository of the reference capture (`fakeSourceControl`).
-fn edge() -> GitRepository {
+pub(crate) fn edge() -> GitRepository {
     GitRepository {
         root: "/home/deploy/edge".into(),
         folders: vec!["/home/deploy".into()],
@@ -489,4 +497,119 @@ pub fn show_host_files(shell: &mut AppShell, cx: &mut Context<AppShell>) {
         },
     );
     shell.tabs_changed(cx);
+}
+
+/// The two versions the capture compares (`fakeSourceControl`): web-01's docker-compose.yml
+/// as the index has it and as the working tree does.
+pub(crate) fn compose_versions() -> (String, String) {
+    let original = [
+        "services:",
+        "  edge:",
+        "    image: ghcr.io/acme/edge:2.8.1",
+        "    restart: unless-stopped",
+        "    ports:",
+        "      - \"80:8080\"",
+        "    environment:",
+        "      LOG_LEVEL: info",
+        "      UPSTREAM: http://cache-01:6379",
+        "    healthcheck:",
+        "      test: curl -fsS localhost:8080/healthz",
+        "      interval: 10s",
+        "",
+    ]
+    .join("\n");
+    let modified = original
+        .replace("2.8.1", "2.14.1")
+        .replace("interval: 10s", "interval: 5s\n      retries: 3");
+    (original, modified)
+}
+
+/// What the editor's strip says of the comparison a path names, as it says of any.
+pub(crate) fn comparison_label(path: &str) -> Option<ForeignTabLabel> {
+    let tab = parse_diff_tab_path(path)?;
+    let file = diff_tab_file(&tab);
+    Some(ForeignTabLabel {
+        name: tab.request.title.clone(),
+        tooltip: Some(diff_heading(&tab)),
+        icon_name: file.rsplit('/').next().unwrap_or(file).to_owned(),
+    })
+}
+
+/// The comparisons of a scene: the editor shows them as it shows any, but with the two
+/// versions the scene brings, since there is no repository to read them from.
+struct SceneComparisons {
+    backend: muxus_session::Backend,
+}
+
+impl ForeignTabKind for SceneComparisons {
+    fn claims(&self, path: &str, _: &EditorSource) -> bool {
+        parse_diff_tab_path(path).is_some()
+    }
+
+    fn label(&self, path: &str) -> Option<ForeignTabLabel> {
+        comparison_label(path)
+    }
+
+    fn open(&self, request: ForeignTabRequest, window: &mut Window, cx: &mut App) -> ForeignTab {
+        let tab = parse_diff_tab_path(&request.path).unwrap_or_else(|| DiffTab {
+            target: SourceControlTarget::Local,
+            root: String::new(),
+            request: DiffRequest {
+                title: String::new(),
+                original: None,
+                modified: None,
+            },
+        });
+        let backend = self.backend.clone();
+        let view = cx.new(|cx| {
+            let mut view = GitDiffTab::new(tab, backend, cx).in_editor(&request.tab_id, cx);
+            let (original, modified) = compose_versions();
+            let text = |text| SourceControlFileResponse::Ok { text };
+            view.show(text(original), text(modified), cx);
+            view
+        });
+        let host = request.host;
+        window
+            .subscribe(
+                &view,
+                cx,
+                move |_, event: &GitDiffEvent, window, cx| match event {
+                    GitDiffEvent::OpenFile { path } => host.open_file(path, cx),
+                    GitDiffEvent::Close => host.close(window, cx),
+                },
+            )
+            .detach();
+        ForeignTab {
+            focus: Some(view.focus_handle(cx)),
+            view: view.into(),
+        }
+    }
+}
+
+/// `source-control`: a click on the change of docker-compose.yml, which opens the index
+/// against the working tree beside the session's files, in the tab the next one takes over.
+pub fn open_compose_change(shell: &mut AppShell, cx: &mut Context<AppShell>) {
+    use muxus_app::features::sftp::services::{self, SftpServices};
+
+    let Some(backend) = shell.panels.scene_backend.clone() else {
+        return;
+    };
+    // The editor the comparison is a tab of works with the files' services.
+    if !cx.has_global::<SftpServices>() {
+        services::init(backend.clone(), std::rc::Rc::new(|_, _, _, _| {}), cx);
+    }
+    register_foreign_tab_kind(std::rc::Rc::new(SceneComparisons { backend }), cx);
+    let Some(hub) = shell.source_control_hub(cx) else {
+        return;
+    };
+    hub.update(cx, |hub, cx| {
+        let Some(scope) = hub.scope_view(hub.followed()).scope else {
+            return;
+        };
+        let repository = edge();
+        let compose = |change: &&GitFileChange| change.path == "docker-compose.yml";
+        if let Some(change) = repository.changes.iter().find(compose) {
+            hub.open_diff(&scope, &repository.root, working_diff(change), false, cx);
+        }
+    });
 }

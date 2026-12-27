@@ -1201,3 +1201,51 @@ fn the_file_browser_of_the_scene_shows_the_folder_the_scene_brings(cx: &mut Test
     );
     assert!(!fetching, "nothing is asked of a host that is not there");
 }
+
+/// Scene `source-control`: the reference picture shows the change of docker-compose.yml
+/// opened beside the session (`docs/assets/screenshots/source-control.png`), and the scene
+/// showed the panel alone. It opens the change now, with the two versions of the capture
+/// (`fakeSourceControl`): they differ by the lines the row of the change counts, and the
+/// editor's strip names the comparison as the client's does.
+#[test]
+fn the_comparison_of_the_scene_is_the_one_its_row_counts() {
+    use crate::ui::panel_scenes::{comparison_label, compose_versions, edge};
+    use muxus_app::features::source_control::model::{DiffTab, diff_tab_path, working_diff};
+    use muxus_core::source_control::SourceControlTarget;
+
+    let (original, modified) = compose_versions();
+    let (before, after): (Vec<&str>, Vec<&str>) =
+        (original.lines().collect(), modified.lines().collect());
+    let gone = before.iter().filter(|line| !after.contains(line)).count();
+    let come = after.iter().filter(|line| !before.contains(line)).count();
+    let repository = edge();
+    let row = repository
+        .changes
+        .iter()
+        .find(|change| change.path == "docker-compose.yml")
+        .expect("the change of the scene");
+    assert_eq!(
+        (row.additions, row.deletions),
+        (Some(come as u32), Some(gone as u32))
+    );
+    assert_eq!((come, gone), (3, 2));
+    assert!(modified.contains("edge:2.14.1") && modified.contains("      retries: 3\n"));
+
+    // The index against the working tree, under the name the strip and the heading show.
+    let path = diff_tab_path(&DiffTab {
+        target: SourceControlTarget::Local,
+        root: repository.root.clone(),
+        request: working_diff(row),
+    });
+    let label = comparison_label(&path).expect("a comparison");
+    assert_eq!(label.name, "docker-compose.yml (working tree)");
+    assert_eq!(
+        label.tooltip.as_deref(),
+        Some("docker-compose.yml · Index ↔ docker-compose.yml · Working tree")
+    );
+    assert_eq!(label.icon_name, "docker-compose.yml");
+    assert_eq!(
+        comparison_label("/home/deploy/edge/docker-compose.yml"),
+        None
+    );
+}
