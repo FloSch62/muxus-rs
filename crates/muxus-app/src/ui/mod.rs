@@ -19,6 +19,7 @@ mod features;
 mod group_controls;
 mod host_actions;
 mod hosts_tab;
+mod kept_sessions;
 mod launcher;
 mod monitor_tab;
 mod new_tab;

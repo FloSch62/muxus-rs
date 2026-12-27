@@ -259,6 +259,8 @@ pub enum DontAskAgain {
     CloseConnected,
     /// `confirmDisconnectOnClose`
     DisconnectOnClose,
+    /// `confirmRexEnd`: the question before a terminal or a session is ended on its server.
+    EndOnServer,
 }
 
 /// The tab opening a host leads to: one of its sessions that has not ended, else its first.
@@ -332,7 +334,7 @@ pub fn open_managed_hosts(
 }
 
 /// Open a tab that is called and colored like another one.
-fn open_like(tabs: &mut TabsState, tab: &TerminalTab, profile: SessionProfile) -> String {
+pub fn open_like(tabs: &mut TabsState, tab: &TerminalTab, profile: SessionProfile) -> String {
     let id = tabs.open(profile, tab.title.clone());
     if tab.color.as_deref().is_some_and(|color| !color.is_empty()) || tab.auto_title.is_some() {
         tabs.update(

@@ -160,6 +160,9 @@ pub struct AppShell {
     pub rail: crate::ui::rail::RailState,
     /// The pages of the tabs and panes that are still to be filled (`ui::new_tab`).
     pub new_tab: crate::ui::new_tab::NewTabState,
+    /// The sessions servers keep: their questions, and what is read of the hosts
+    /// (`ui::kept_sessions`).
+    pub kept: crate::ui::kept_sessions::KeptState,
     /// What the panels of other packages keep in this window (`ui::panels`).
     pub panels: crate::ui::panels::WindowPanels,
     _subscriptions: Vec<Subscription>,
@@ -277,6 +280,7 @@ impl AppShell {
             bars: Default::default(),
             rail: Default::default(),
             new_tab: Default::default(),
+            kept: Default::default(),
             panels: Default::default(),
             _subscriptions: subscriptions,
         };
@@ -285,6 +289,7 @@ impl AppShell {
         shell.load_catalog(cx);
         shell.sync_sidebar_shells(cx);
         shell.load_wsl_distributions(cx);
+        shell.start_kept_sessions(cx);
         if crate::ui::perf::perf().is_some() {
             // The heartbeat: a timer on the UI thread that notes how late it wakes.
             cx.spawn(async move |_, cx| {
@@ -697,6 +702,7 @@ impl Render for AppShell {
         if let Some((dialog, _)) = &self.confirm {
             root = root.child(dialog.clone());
         }
+        root = root.children(self.render_kept_dialogs());
         root = root.children(self.feature_layers());
         root = root.children(self.overlays.iter().map(|overlay| overlay.view.clone()));
         // Questions draw over feature dialogs: a script's hosts ask while Scripts is open.

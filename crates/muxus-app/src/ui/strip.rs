@@ -862,8 +862,7 @@ impl AppShell {
         cx: &mut Context<Self>,
     ) {
         self.tabs.focus_pane(pane_id);
-        self.tabs
-            .split_active_pane(direction, self.prefs.split_inherits_session);
+        self.split_active_pane_here(direction, cx);
         self.tabs_changed(cx);
     }
 
@@ -1341,7 +1340,7 @@ impl AppShell {
         .tooltip(close_label)
         .on_click(cx.listener(move |this, _, window, cx| {
             cx.stop_propagation();
-            this.request_close_tabs(vec![close_id.clone()], window, cx);
+            this.request_close_tab_terminal(&close_id, window, cx);
         }));
         let mut end = div()
             .relative()

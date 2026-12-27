@@ -10,7 +10,6 @@ use muxus_app::keymap::hints::chord_label;
 use muxus_app::session::LinkInput;
 use muxus_app::state::kept_tabs::kept_session_tabs;
 use muxus_app::state::pane_actions::choose_pane;
-use muxus_app::state::session_actions::{split_beside, split_tab_pane};
 use muxus_app::state::tab_menu::{
     FLAGS, REMOVE_FLAG, TabMenuAction, TabMenuFacts, TabMenuItem, TabMenuRow, flag_choice,
     flag_hint, split_menu_items, tab_menu,
@@ -107,9 +106,9 @@ impl AppShell {
             can_send_text_file: self.can_send_text_file(tab_id),
             can_send_special_key: self.can_send_special_key(tab_id),
             can_save_workspace: self.can_save_split(cx),
-            // Ending a terminal on its server (`closeKeptTab` of `rex-actions.ts`) is not in
-            // the window yet: the row comes with it.
-            can_end_terminal: false,
+            // The model draws the row only for a tab whose terminal can be ended
+            // (`canEndTabTerminal`).
+            can_end_terminal: true,
         }
     }
 
@@ -363,9 +362,9 @@ impl AppShell {
             Do::Reconnect(mode) => self.tabs.reconnect(&[tab_id], mode),
             Do::Rename => return self.open_rename_tab(tab_id, window, cx),
             Do::Duplicate => {
-                // The new terminal of a session a server keeps is asked of that server where
-                // sessions are opened (`rexSiblingProfile`); the model takes it as `sibling`.
-                self.tabs.duplicate_tab(tab_id);
+                // A terminal a server keeps is duplicated by that server: a new terminal in
+                // its session (`rexSiblingProfile`).
+                self.duplicate_tab_here(tab_id, cx);
             }
             Do::SetPinned(pinned) => {
                 self.tabs.set_pinned(tab_id, pinned);
@@ -380,23 +379,11 @@ impl AppShell {
                 );
             }
             Do::PlaceBeside(direction) => self.place_beside_focus(tab_id, direction),
-            Do::Split(direction) => split_beside(
-                &mut self.tabs,
-                Some(tab_id),
-                direction,
-                self.prefs.split_inherits_session,
-                None,
-            ),
+            Do::Split(direction) => self.split_beside_here(Some(tab_id), direction, cx),
             Do::AddPane(direction) => choose_pane(&mut self.tabs, Some(tab_id), direction),
             // The new pane takes the keyboard, so nothing hands it back to the terminal.
             Do::SplitPane(direction) => {
-                split_tab_pane(
-                    &mut self.tabs,
-                    tab_id,
-                    direction,
-                    self.prefs.split_inherits_session,
-                    None,
-                );
+                self.split_tab_pane_here(tab_id, direction, cx);
             }
             Do::ShowAlone => self.tabs.show_alone(&[tab_id]),
             Do::HidePane => {
@@ -484,8 +471,8 @@ impl AppShell {
                 });
             }
             Do::CloseTabs(ids) => return self.request_close_tabs(ids, window, cx),
-            // See `can_end_terminal` in [`Self::tab_menu_facts`]: the row is not drawn yet.
-            Do::EndTerminal => return,
+            // `closeKeptTab(tab, memberName(tab, allTabs), 'end')`.
+            Do::EndTerminal => return self.end_tab_terminal(tab_id, window, cx),
         }
         self.tabs_changed(cx);
     }

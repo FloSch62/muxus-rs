@@ -1290,15 +1290,19 @@ impl AppShell {
             }
             TerminalServerMessage::TransferReady => false,
             // The server of a kept terminal (Rex, tmux) said that its session changed
-            // (`rexTabNews`): renamed, the tab asks for it by the new name from now on. No
-            // host's sessions are listed in this window yet; whoever lists them reads the
-            // host again here (`readForNews`).
+            // (`rexTabNews`): renamed, the tab asks for it by the new name from now on. Where
+            // the host's sessions are remembered the host is read again right away
+            // (`readForNews`), and that reading names the tab.
             TerminalServerMessage::KeptSession { name } => {
+                let host = self.kept_news_host(tab_id, cx);
+                if let Some(host) = &host {
+                    self.read_kept_for_news(host, cx);
+                }
                 muxus_app::state::kept_tabs::kept_session_news(
                     &mut self.tabs,
                     tab_id,
                     name.as_deref(),
-                    false,
+                    host.is_some(),
                 )
             }
             // A shell in a tmux pane seldom reports its folder; tmux knows it all the same.

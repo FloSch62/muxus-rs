@@ -39,6 +39,9 @@ pub enum ConfirmAction {
         path: String,
         label: String,
     },
+    /// End on its server what the window was asked to end: a kept terminal, or its whole
+    /// session (`ui::kept_sessions`).
+    EndKept,
 }
 
 /// `confirmAction`'s options.

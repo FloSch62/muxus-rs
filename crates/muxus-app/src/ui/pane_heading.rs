@@ -260,7 +260,7 @@ impl AppShell {
                 .icon_size(15.)
                 .tooltip(close_label)
                 .on_click(cx.listener(move |this, _, window, cx| {
-                    this.request_close_tabs(vec![id.clone()], window, cx);
+                    this.request_close_tab_terminal(&id, window, cx);
                 })),
         ));
 

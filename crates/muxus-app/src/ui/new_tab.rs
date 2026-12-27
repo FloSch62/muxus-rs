@@ -13,22 +13,15 @@ use std::collections::HashMap;
 use std::time::Instant;
 
 use muxus_app::features::environments::model::EnvironmentStatus;
-use muxus_app::features::tmux::actions::act_for_tab;
-use muxus_app::features::tmux::plan::{sibling_action, sibling_target};
 use muxus_app::features::tmux::records::TmuxHostRecord;
 use muxus_app::keymap::dispatch::SEARCH_SHORTCUTS_KEY_CONTEXT;
-use muxus_app::model::SessionProfile;
-use muxus_app::state::kept_tabs::tmux_source;
 use muxus_app::state::new_pane::{
     self, ADD_HOST_KEY, Card, Page, PageInput, Pick, Place, Rest, Row, RowAction, WslLauncher,
 };
-use muxus_app::state::pane_actions::split_session;
 use muxus_app::state::pane_canvas::{TabContent, tab_content};
 use muxus_app::state::tab_strip::TabGlyph;
 use muxus_app::state::tabs::TerminalTab;
 use muxus_app::state::workspace_layout::PaneDirection;
-use muxus_core::tmux::SplitSide;
-use muxus_session::tmux::terminal::TmuxTarget;
 use muxus_ui::color::{alpha, try_hex};
 use muxus_ui::gpui_kit::base::input::{InputEvent, InputState};
 use muxus_ui::gpui_kit::{
@@ -39,12 +32,13 @@ use muxus_ui::gpui_kit::{
 use muxus_ui::host_icon::host_icon;
 use muxus_ui::icon::icon;
 use muxus_ui::label::{label, paragraph};
-use muxus_ui::theme::{ActiveTheme, Status, Theme};
+use muxus_ui::theme::{ActiveTheme, Theme};
 use muxus_ui::widgets::IconButton;
 use muxus_ui::widgets::focus::KeepFocus;
 use muxus_ui::widgets::search_field::input_base;
 use muxus_ui::zoom::unzoom;
 
+use crate::ui::kept_sessions::SiblingUse;
 use crate::ui::shell::AppShell;
 use crate::ui::sidebar_feed::kept_hosts;
 use crate::ui::strip::tip_below;
@@ -249,7 +243,7 @@ impl AppShell {
 
     /// A tab that was filled, or closed, has no page any more, and neither has a pane that
     /// got a tab.
-    fn drop_filled_pages(&mut self) {
+    pub(crate) fn drop_filled_pages(&mut self) {
         let tabs = &self.tabs;
         self.new_tab
             .pages
@@ -1013,8 +1007,8 @@ impl AppShell {
 
     /// Another terminal of the session a tab shows, which a server keeps
     /// (`rexSiblingProfile` and `splitSession`): the server makes the terminal first, beside
-    /// the tab's own, and the tab that shows it takes the place of `replace`. tmux is asked
-    /// here; a Rex server's answer plugs in beside it.
+    /// the tab's own, and the tab that shows it takes the place of `replace`
+    /// (`ui::kept_sessions`).
     pub(crate) fn split_kept_session(
         &mut self,
         tab_id: String,
@@ -1022,69 +1016,8 @@ impl AppShell {
         replace: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        let Some(tab) = self.tabs.tab(&tab_id) else {
-            return;
-        };
-        let environment = match &tab.profile {
-            Some(SessionProfile::Local(local)) => local.environment.as_ref(),
-            Some(SessionProfile::Ssh(ssh)) => ssh.environment.as_ref(),
-            _ => None,
-        };
-        let Some(target) = TmuxTarget::of(environment) else {
-            return;
-        };
-        let side = match direction {
-            PaneDirection::Left => SplitSide::Left,
-            PaneDirection::Right => SplitSide::Right,
-            PaneDirection::Up => SplitSide::Up,
-            PaneDirection::Down => SplitSide::Down,
-        };
-        let (Some(action), Some(backend), Some(profile)) = (
-            sibling_action(&target, Some(side)),
-            self.data.backend(),
-            tab.profile.clone(),
-        ) else {
-            return;
-        };
-        let source = tmux_source(tab);
-        cx.spawn(async move |this, cx| {
-            let made = act_for_tab(&backend, source, action).await;
-            let _ = this.update(cx, |this, cx| match made {
-                Ok(done) => {
-                    // An answer without the terminal it made is a refusal too.
-                    let Some(made) = done.made else {
-                        let said = match done.output.trim() {
-                            "" => "tmux refused.".to_owned(),
-                            said => said.to_owned(),
-                        };
-                        return this.show_toast(Status::Error, said, cx);
-                    };
-                    let environment = Some(sibling_target(&target, &made).environment());
-                    let sibling = match profile {
-                        SessionProfile::Local(mut local) => {
-                            local.environment = environment;
-                            SessionProfile::Local(local)
-                        }
-                        SessionProfile::Ssh(mut ssh) => {
-                            ssh.environment = environment;
-                            SessionProfile::Ssh(ssh)
-                        }
-                        other => other,
-                    };
-                    split_session(
-                        &mut this.tabs,
-                        &tab_id,
-                        Some(sibling),
-                        direction,
-                        replace.as_deref(),
-                    );
-                    this.drop_filled_pages();
-                    this.tabs_changed(cx);
-                }
-                Err(message) => this.show_toast(Status::Error, message, cx),
-            });
-        })
-        .detach();
+        let then = SiblingUse::Beside { direction, replace };
+        self.kept_sibling(&tab_id, Some(direction), then, cx);
     }
 }
 

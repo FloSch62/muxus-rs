@@ -351,6 +351,7 @@ impl AppShell {
         match preference {
             DontAskAgain::CloseConnected => self.prefs.confirm_close_connected = false,
             DontAskAgain::DisconnectOnClose => self.prefs.confirm_disconnect_on_close = false,
+            DontAskAgain::EndOnServer => self.prefs.confirm_rex_end = false,
         }
         self.prefs_changed(cx);
     }
@@ -387,6 +388,7 @@ impl AppShell {
                 ConfirmAction::DeleteFolder { key, path, label } => {
                     self.delete_folder_now(&key, &path, &label, cx)
                 }
+                ConfirmAction::EndKept => self.end_kept_confirmed(window, cx),
             }
         }
         cx.notify();

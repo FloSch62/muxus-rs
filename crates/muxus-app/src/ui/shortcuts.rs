@@ -199,10 +199,15 @@ impl AppShell {
             }
             id => match self.run_ui_command(id, window, cx) {
                 Some(handled) => handled,
-                None => matches!(
-                    run_tabs_command(&mut self.tabs, id, context),
-                    CommandOutcome::Ran(true)
-                ),
+                // A terminal a server keeps is copied by that server, for a split or a
+                // duplicate (`ui::kept_sessions`).
+                None => match self.run_kept_command(id, cx) {
+                    Some(handled) => handled,
+                    None => matches!(
+                        run_tabs_command(&mut self.tabs, id, context),
+                        CommandOutcome::Ran(true)
+                    ),
+                },
             },
         };
         if handled {

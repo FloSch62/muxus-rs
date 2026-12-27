@@ -6,10 +6,10 @@
 
 use muxus_app::keymap::hints::chord_label;
 use muxus_app::model::SessionProfile;
+use muxus_app::state::kept_actions::{END_SESSION_ROW, RECONNECT_TO_END, session_tab};
 use muxus_app::state::pane_actions::{
     choose_in_tab_view, choose_pane, group_name, is_kept_tab, member_name,
 };
-use muxus_app::state::session_actions::{split_beside, split_tab_view};
 use muxus_app::state::tab_groups::{
     Placement, StripGroup, TabGroup, arrange_panes, compose_groups, groups_in_strip,
 };
@@ -664,16 +664,8 @@ impl AppShell {
                             self.chord_tooltip(split_label(actions.copies, direction), command),
                         )
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            // The new terminal of a session a server keeps is asked of that
-                            // server where sessions are opened; without one, the split asks
-                            // what to show.
-                            split_beside(
-                                &mut this.tabs,
-                                Some(&source),
-                                direction,
-                                this.prefs.split_inherits_session,
-                                None,
-                            );
+                            // A session a server keeps is split by that server.
+                            this.split_beside_here(Some(&source), direction, cx);
                             this.tabs_changed(cx);
                         })),
                     ACTION_SIZE,
@@ -687,12 +679,7 @@ impl AppShell {
                     .tooltip(self.chord_tooltip("Split tab view", "tab-view.split"))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.focus_row_view(view.as_deref());
-                        split_tab_view(
-                            &mut this.tabs,
-                            Some(&source),
-                            this.prefs.split_inherits_session,
-                            None,
-                        );
+                        this.split_tab_view_here(Some(&source), cx);
                         this.tabs_changed(cx);
                     })),
                 ACTION_SIZE,
@@ -950,6 +937,8 @@ impl AppShell {
             .filter(|_| entry.front.new_pane.is_some())
             .unwrap_or(entry.front);
         let kept = is_kept_tab(named);
+        // The tab of the group that can end its session on the server (`sessionTab`).
+        let ender = session_tab(named, &entry.members).map(|tab| tab.id.clone());
         let members: Vec<String> = entry.members.iter().map(|item| item.id.clone()).collect();
         let actions = group_actions(entry.placement);
         let tiled = labels.get(front).is_some_and(|label| label.tile.is_some());
@@ -1021,7 +1010,7 @@ impl AppShell {
         if !actions.is_empty() {
             paper = paper.child(menu_divider(&theme));
         }
-        paper.child(
+        let paper = paper.child(
             MenuItem::new(
                 "tab-group-close",
                 if kept {
@@ -1035,6 +1024,22 @@ impl AppShell {
                 this.menu = None;
                 this.request_close_tabs(members.clone(), window, cx);
             })),
-        )
+        );
+        if !kept {
+            return paper;
+        }
+        // Ending stops the session for everyone, where detaching only closes its tabs.
+        let mut end = MenuItem::new("tab-group-end-session", END_SESSION_ROW)
+            .icon("Close")
+            .destructive()
+            .disabled(ender.is_none());
+        end = match ender {
+            Some(tab) => end.on_click(cx.listener(move |this, _, window, cx| {
+                this.menu = None;
+                this.ask_end_group_session(&tab, window, cx);
+            })),
+            None => end.secondary(RECONNECT_TO_END),
+        };
+        paper.child(end)
     }
 }
