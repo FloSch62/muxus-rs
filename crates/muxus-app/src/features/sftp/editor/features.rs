@@ -487,7 +487,7 @@ impl DocumentFeatures {
             cursor_line: state.cursor_position().line as usize,
             line_count: state.text().lines_len().max(1),
             selection_empty: state.selected_range().is_empty(),
-            previewed_line: None,
+            previewed_lines: None,
             probe: Some((self.probe.clone(), self.analyzed_version)),
             minimap_room: None,
         }

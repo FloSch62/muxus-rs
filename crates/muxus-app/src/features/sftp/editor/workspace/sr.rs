@@ -176,6 +176,7 @@ impl RemoteEditorWorkspace {
                 if let Some(document) = self.documents.get_mut(path) {
                     document.outline = Some(Rc::new(outline));
                 }
+                self.goto_symbol_outline(path, cx);
             }
         }
         cx.notify();

@@ -56,6 +56,18 @@ pub struct WidgetColors {
     pub symbol_class: Hsla,
     pub symbol_field: Hsla,
     pub symbol_method: Hsla,
+    /// A quick pick's list: `list.hoverBackground`, `descriptionForeground` (the heading
+    /// of a group), `pickerGroup.border` (the line over a group), and the letters that
+    /// match (`list.highlightForeground`, on the focused row
+    /// `quickInputList.focusHighlightForeground`).
+    pub list_hover: Hsla,
+    pub description: Hsla,
+    pub group_border: Hsla,
+    pub list_highlight: Hsla,
+    pub list_focus_highlight: Hsla,
+    /// `editorOverviewRuler.rangeHighlightForeground`: the ruler's mark of what a quick
+    /// pick previews.
+    pub ruler_range_highlight: Hsla,
 }
 
 impl WidgetColors {
@@ -100,6 +112,26 @@ impl WidgetColors {
             symbol_class: pick("#d67e00", "#ee9d28"),
             symbol_field: pick("#007acc", "#75beff"),
             symbol_method: pick("#652d90", "#b180d7"),
+            list_hover: pick("#f0f0f0", "#2a2d2e"),
+            description: if dark {
+                alpha(editor.quick_input_foreground, 0.7)
+            } else {
+                hex("#717171")
+            },
+            group_border: pick("#cccedb", "#3f3f46"),
+            list_highlight: pick("#0066bf", "#2aaaff"),
+            list_focus_highlight: pick("#bbe7ff", "#2aaaff"),
+            ruler_range_highlight: hex("#007acc99"),
+        }
+    }
+
+    /// The color of a symbol kind's glyph (`symbolIcons.css`), by Monaco's `SymbolKind`.
+    pub fn symbol_kind(&self, kind: u8) -> Hsla {
+        match kind {
+            4 | 9 | 23 => self.symbol_class,
+            7 | 10 | 12 | 21 => self.symbol_field,
+            5 | 8 | 11 => self.symbol_method,
+            _ => self.symbol,
         }
     }
 }

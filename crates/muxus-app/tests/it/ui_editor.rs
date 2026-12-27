@@ -1159,3 +1159,258 @@ fn the_indented_blocks_of_a_text_file_stick(cx: &mut TestAppContext) {
     wheel(window, 18., cx);
     assert_eq!(sticky_lines(window, cx), Vec::<usize>::new());
 }
+
+/// The rows of Go to Symbol: each symbol's name, and a star before the one the keys are on.
+fn symbol_rows(window: WindowHandle<Scene>, cx: &mut TestAppContext) -> Option<Vec<String>> {
+    window
+        .update(cx, |scene, _, cx| scene.editor.read(cx).goto_symbol_rows())
+        .unwrap()
+        .map(|rows| {
+            rows.into_iter()
+                .map(|(name, container, active)| {
+                    let star = if active { "*" } else { "" };
+                    if container.is_empty() {
+                        format!("{star}{name}")
+                    } else {
+                        format!("{star}{name} in {container}")
+                    }
+                })
+                .collect()
+        })
+}
+
+fn quick_input(
+    window: WindowHandle<Scene>,
+    cx: &mut TestAppContext,
+) -> Option<(&'static str, String)> {
+    window
+        .update(cx, |scene, _, cx| {
+            scene.editor.read(cx).quick_input_value(cx)
+        })
+        .unwrap()
+}
+
+fn scroll_top(window: WindowHandle<Scene>, cx: &mut TestAppContext) -> f32 {
+    window
+        .update(cx, |scene, _, cx| scene.editor.read(cx).scroll_top(cx))
+        .unwrap()
+}
+
+/// Go to Symbol (Ctrl+Shift+O) lists the outline srpls gives, starts on the symbol the
+/// cursor is in, narrows to what is typed with the best match first, shows the symbol the
+/// keys are on, and goes to the one that is picked; with a colon in the place of the "@"
+/// the quick input is Go to Line.
+#[gpui::test]
+fn go_to_symbol_lists_the_outline_and_goes_to_what_is_picked(cx: &mut TestAppContext) {
+    // Lines from zero: 0 configure, 1 port, 2 its admin-state, 3 its brace, 4 router,
+    // 5 autonomous-system, 6 interface, 7..=66 its leaves, 67 its admin-state, 68 its brace,
+    // 69 and 70 the last two braces.
+    let leaves: String = (0..60)
+        .map(|leaf| format!("            leaf-{leaf} enable\n"))
+        .collect();
+    let config = format!(
+        "configure {{\n    port 1/1/c1 {{\n        admin-state enable\n    }}\n    router \"Base\" {{\n        autonomous-system 65001\n        interface \"system\" {{\n{leaves}            admin-state enable\n        }}\n    }}\n}}\n"
+    );
+    let text = config.clone();
+    let fx = Fixture::start(move |root| {
+        std::fs::write(root.join("pe1.sros.cfg"), &text).unwrap();
+    });
+    let line = FakeLine::default();
+    let window = open_sr_config(&fx, &line, cx);
+    small_window(window, cx);
+    let symbol = |name: &str,
+                  kind: u8,
+                  lines: (usize, usize),
+                  column: usize,
+                  children: serde_json::Value| {
+        serde_json::json!({
+            "name": name, "kind": kind,
+            "range": {"start": {"line": lines.0, "character": 0},
+                      "end": {"line": lines.1,
+                              "character": if lines.0 == lines.1 { 40 } else { 0 }}},
+            "selectionRange": {"start": {"line": lines.0, "character": column},
+                               "end": {"line": lines.0, "character": column + name.len()}},
+            "children": children
+        })
+    };
+    let none = || serde_json::json!([]);
+    answer(
+        &line,
+        is_symbols,
+        serde_json::json!([symbol(
+            "configure",
+            23,
+            (0, 70),
+            0,
+            serde_json::json!([
+                symbol(
+                    "port 1/1/c1",
+                    23,
+                    (1, 3),
+                    4,
+                    serde_json::json!([symbol("admin-state", 7, (2, 2), 8, none())])
+                ),
+                symbol(
+                    "router \"Base\"",
+                    23,
+                    (4, 69),
+                    4,
+                    serde_json::json!([
+                        symbol("autonomous-system", 7, (5, 5), 8, none()),
+                        symbol(
+                            "interface \"system\"",
+                            23,
+                            (6, 68),
+                            8,
+                            serde_json::json!([symbol("admin-state", 7, (67, 67), 12, none())])
+                        ),
+                    ])
+                ),
+            ])
+        )]),
+    );
+    cx.run_until_parked();
+
+    // The cursor on the autonomous system's line: the list starts on that symbol.
+    let on_as = config.find("autonomous-system").unwrap();
+    let bounds = window
+        .update(cx, |scene, _, cx| {
+            scene.editor.read(cx).text_bounds(on_as..on_as + 1, cx)
+        })
+        .unwrap()
+        .expect("the line is on screen");
+    let mut visual = VisualTestContext::from_window(window.into(), cx);
+    visual.simulate_click(bounds.origin + point(px(1.), px(9.)), Modifiers::none());
+    visual.run_until_parked();
+    assert_eq!(cursor(window, cx), Some(on_as));
+    cx.simulate_keystrokes(window.into(), "ctrl-shift-o");
+    cx.run_until_parked();
+    assert_eq!(quick_input(window, cx), Some(("symbol", "@".to_string())));
+    let rows = |rows: &[&str]| Some(rows.iter().map(|row| row.to_string()).collect::<Vec<_>>());
+    assert_eq!(
+        symbol_rows(window, cx),
+        rows(&[
+            "configure",
+            "port 1/1/c1 in configure",
+            "admin-state in port 1/1/c1",
+            "router \"Base\" in configure",
+            "*autonomous-system in router \"Base\"",
+            "interface \"system\" in router \"Base\"",
+            "admin-state in interface \"system\"",
+        ])
+    );
+
+    // What is typed narrows the list, which starts on its first row; the arrows go around.
+    cx.simulate_input(window.into(), "adm");
+    cx.run_until_parked();
+    assert_eq!(
+        symbol_rows(window, cx),
+        rows(&[
+            "*admin-state in port 1/1/c1",
+            "admin-state in interface \"system\""
+        ])
+    );
+    assert_eq!(scroll_top(window, cx), 0.);
+    cx.simulate_keystrokes(window.into(), "up");
+    cx.run_until_parked();
+    assert_eq!(
+        symbol_rows(window, cx),
+        rows(&[
+            "admin-state in port 1/1/c1",
+            "*admin-state in interface \"system\""
+        ])
+    );
+    // The symbol the keys are on is shown: line 67 is far down the file.
+    let shown = scroll_top(window, cx);
+    assert!(shown > 500., "{shown}");
+
+    // Escape puts the view back and the list away.
+    cx.simulate_keystrokes(window.into(), "escape");
+    cx.run_until_parked();
+    assert_eq!(symbol_rows(window, cx), None);
+    assert_eq!(scroll_top(window, cx), 0.);
+    assert_eq!(cursor(window, cx), Some(on_as));
+
+    // With a colon the quick input is Go to Line, and with an "@" again Go to Symbol.
+    cx.simulate_keystrokes(window.into(), "ctrl-shift-o");
+    cx.simulate_keystrokes(window.into(), "ctrl-a");
+    cx.simulate_input(window.into(), ":3");
+    cx.run_until_parked();
+    assert_eq!(quick_input(window, cx), Some(("line", ":3".to_string())));
+    assert_eq!(symbol_rows(window, cx), None);
+    cx.simulate_keystrokes(window.into(), "ctrl-a");
+    cx.simulate_input(window.into(), "@sys base");
+    cx.run_until_parked();
+    assert_eq!(
+        quick_input(window, cx),
+        Some(("symbol", "@sys base".to_string()))
+    );
+    // The first word is for the symbol and the second for what holds it.
+    assert_eq!(
+        symbol_rows(window, cx),
+        rows(&[
+            "*autonomous-system in router \"Base\"",
+            "interface \"system\" in router \"Base\""
+        ])
+    );
+
+    // After a colon the symbols are grouped by their kind.
+    cx.simulate_keystrokes(window.into(), "ctrl-a");
+    cx.simulate_input(window.into(), "@:");
+    cx.run_until_parked();
+    assert_eq!(
+        symbol_rows(window, cx),
+        rows(&[
+            "*admin-state in port 1/1/c1",
+            "autonomous-system in router \"Base\"",
+            "admin-state in interface \"system\"",
+            "configure",
+            "port 1/1/c1 in configure",
+            "router \"Base\" in configure",
+            "interface \"system\" in router \"Base\"",
+        ])
+    );
+
+    // Enter goes to the symbol the keys are on: the start of its name.
+    cx.simulate_keystrokes(window.into(), "down down enter");
+    cx.run_until_parked();
+    assert_eq!(symbol_rows(window, cx), None);
+    assert_eq!(
+        cursor(window, cx),
+        Some(config.rfind("admin-state").unwrap())
+    );
+
+    // A click on a row goes to its symbol as well.
+    cx.simulate_keystrokes(window.into(), "ctrl-shift-o");
+    cx.run_until_parked();
+    let mut visual = VisualTestContext::from_window(window.into(), cx);
+    let row = visual
+        .debug_bounds("goto-symbol-row-1")
+        .expect("the second row is drawn");
+    visual.simulate_click(row.center(), Modifiers::none());
+    visual.run_until_parked();
+    assert_eq!(symbol_rows(window, cx), None);
+    assert_eq!(cursor(window, cx), Some(config.find("port").unwrap()));
+}
+
+/// A file without an outline to go by has no Go to Symbol: the keys do nothing there.
+#[gpui::test]
+fn go_to_symbol_is_for_files_with_an_outline(cx: &mut TestAppContext) {
+    let fx = Fixture::start(|root| {
+        std::fs::write(root.join("notes.txt"), "one\ntwo\n").unwrap();
+    });
+    let (window, _) = open_files(&fx, &["/notes.txt"], |_| {}, cx);
+    wait_until(cx, Duration::from_secs(20), "the file to load", |cx| {
+        front_text(window, cx).is_some_and(|text| !text.is_empty())
+    });
+    cx.run_until_parked();
+    cx.simulate_keystrokes(window.into(), "ctrl-shift-o");
+    cx.run_until_parked();
+    assert_eq!(quick_input(window, cx), None);
+    // Go to Line stays Go to Line there, whatever is typed.
+    cx.simulate_keystrokes(window.into(), "ctrl-g");
+    cx.simulate_keystrokes(window.into(), "ctrl-a");
+    cx.simulate_input(window.into(), "@");
+    cx.run_until_parked();
+    assert_eq!(quick_input(window, cx), Some(("line", "@".to_string())));
+}

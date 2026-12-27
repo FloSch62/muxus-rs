@@ -46,7 +46,16 @@ impl SymbolKind {
     /// The heading of the kind's group when Go to Symbol sorts by kind ("@:"), for `count`
     /// symbols.
     pub fn group_label(self, count: usize) -> String {
-        let kind = match self.0 {
+        format!("{} ({count})", self.group_name())
+    }
+
+    /// The heading with the count's place still in it, as Monaco compares the headings.
+    pub fn group_label_template(self) -> String {
+        format!("{} ({{0}})", self.group_name())
+    }
+
+    fn group_name(self) -> &'static str {
+        match self.0 {
             0 => "files",
             1 => "modules",
             2 => "namespaces",
@@ -72,8 +81,7 @@ impl SymbolKind {
             24 => "operators",
             25 => "type parameters",
             _ => "properties",
-        };
-        format!("{kind} ({count})")
+        }
     }
 }
 
