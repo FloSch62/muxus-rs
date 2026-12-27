@@ -126,6 +126,11 @@ impl MultiExecControl {
         cx.notify();
     }
 
+    /// Whether the popover is open: focus mode keeps the button of an open list.
+    pub fn is_open(&self) -> bool {
+        self.open
+    }
+
     /// Open the popover (the window's shortcut or the top bar).
     pub fn open(&mut self, cx: &mut Context<Self>) {
         self.open = true;
@@ -413,8 +418,12 @@ impl MultiExecControl {
                         TextField::new("multi-exec-group-name", &self.group_name).full_width(),
                     ))
                     .child(
+                        // Beside a field that takes the whole width the button gives way down
+                        // to its least width (64px): the content keeps its size, and what is
+                        // left of the padding is 5px a side.
                         Button::new("multi-exec-save", "Save")
                             .outlined()
+                            .padding_x(5.)
                             .start_icon("SaveOutlined")
                             .disabled(!has_name)
                             .on_click(move |_, window, cx| {
