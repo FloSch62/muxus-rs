@@ -3653,7 +3653,7 @@ mod tab_rows {
             })
             .unwrap()
             .expect("a tab lies under a corner of the arrow");
-        VisualTestContext::from_window((*window).into(), cx).simulate_mouse_move(
+        VisualTestContext::from_window(*window, cx).simulate_mouse_move(
             corner,
             None,
             Modifiers::none(),
@@ -3663,7 +3663,7 @@ mod tab_rows {
         assert_eq!(front(&window, cx), Some(beneath.clone()));
         // On its disc the press is the arrow's again.
         if let Some(arrow) = painted(&window, later, cx) {
-            VisualTestContext::from_window((*window).into(), cx).simulate_mouse_move(
+            VisualTestContext::from_window(*window, cx).simulate_mouse_move(
                 arrow.center(),
                 None,
                 Modifiers::none(),

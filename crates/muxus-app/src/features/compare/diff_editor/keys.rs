@@ -43,6 +43,10 @@ pub(super) struct GotoLine {
     _events: Subscription,
 }
 
+/// The lines around a message the pointer may move over, counted from the line of the
+/// cursor, once the pointer has moved.
+pub(super) type Reach = Rc<Cell<Option<(i32, i32)>>>;
+
 /// "Cannot edit in read-only editor", beside the cursor of a text.
 pub(super) struct Message {
     pub(super) side: usize,
@@ -50,9 +54,7 @@ pub(super) struct Message {
     pub(super) cursor: usize,
     /// Which showing it is: each comes in anew.
     serial: usize,
-    /// The lines around the cursor's the pointer may move over, counted from that line,
-    /// once the pointer has moved.
-    pub(super) reach: Rc<Cell<Option<(i32, i32)>>>,
+    pub(super) reach: Reach,
     /// It is going: gone when this ends.
     going: Option<Task<()>>,
 }

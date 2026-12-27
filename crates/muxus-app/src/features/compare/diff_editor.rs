@@ -1605,7 +1605,7 @@ struct Frame {
     goto: Option<usize>,
     /// Where the cursor was when the message of a read-only text was said, and the lines
     /// around it the pointer may move over.
-    said: Option<(usize, Rc<Cell<Option<(i32, i32)>>>)>,
+    said: Option<(usize, keys::Reach)>,
 }
 
 /// A line in view, or the rows between two lines.
