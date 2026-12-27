@@ -905,19 +905,38 @@ const KEPT_HOST: &str = "ssh:box";
 
 /// What a hub keeps of a host its Rex server was read on, with one session, as it is stored.
 fn stored_rex_host() -> String {
+    stored_rex_host_with(&["work"])
+}
+
+/// A Rex server that runs and keeps these sessions, each of one terminal.
+fn rex_with(sessions: &[&str]) -> muxus_core::rex::RexEnvironment {
+    let sessions = sessions
+        .iter()
+        .map(|name| {
+            serde_json::from_value(serde_json::json!({
+                "id": format!("session:{name}"),
+                "label": name,
+                "windows": [{
+                    "id": format!("window:{name}"),
+                    "label": "w",
+                    "terminals": [{ "id": format!("block:{name}"), "label": "shell" }],
+                    "layout": { "terminal": format!("block:{name}") },
+                }],
+            }))
+            .unwrap()
+        })
+        .collect();
+    muxus_core::rex::RexEnvironment {
+        version: None,
+        running: true,
+        sessions,
+    }
+}
+
+/// The same host with these sessions.
+fn stored_rex_host_with(sessions: &[&str]) -> String {
     use muxus_app::features::environments::model::EnvironmentHost;
     use muxus_app::features::rex::hosts::{Found, KeptFound, RexHosts};
-    let session: muxus_core::rex::RexSession = serde_json::from_value(serde_json::json!({
-        "id": "session:work",
-        "label": "work",
-        "windows": [{
-            "id": "window:work",
-            "label": "w",
-            "terminals": [{ "id": "block:work", "label": "shell" }],
-            "layout": { "terminal": "block:work" },
-        }],
-    }))
-    .unwrap();
     let host = EnvironmentHost {
         key: KEPT_HOST.into(),
         label: "box".into(),
@@ -928,11 +947,7 @@ fn stored_rex_host() -> String {
     hosts.remember(
         &host,
         &KeptFound {
-            rex: Found::Read(muxus_core::rex::RexEnvironment {
-                version: None,
-                running: true,
-                sessions: vec![session],
-            }),
+            rex: Found::Read(rex_with(sessions)),
             ..KeptFound::default()
         },
         1_796_724_000_000,
@@ -1027,6 +1042,111 @@ fn the_hosts_panel_lists_what_the_rex_hub_holds_and_changes_it_through_the_hub(
             .flatten()
             .is_some_and(|stored| stored.contains("\"hidden\":true"))
     });
+}
+
+/// What the hosts tab asks for a host that keeps sessions is the window's to do, as it is
+/// for the rows of the Hosts panel: the place of a session among its neighbours, and for a
+/// host that is not saved its menu and opening it as it was typed.
+#[gpui::test]
+fn the_hosts_tab_asks_the_window_for_what_a_host_that_keeps_sessions_offers(
+    cx: &mut TestAppContext,
+) {
+    use super::sidebar_menus::SidebarMenu;
+    use muxus_app::features::hosts_tab::{HostsTabEvent, UnsavedAsk};
+    use muxus_app::features::rex::hosts::{Found, KeptFound, RexHosts};
+    use muxus_app::features::rex::sessions::typed_rex_host;
+    use muxus_app::state::tab_state::Edge;
+    const TYPED: &str = "target:ops@staging";
+
+    let fx = Fixture::start(|_| {});
+    let window = main_window(&fx, cx);
+    let hub = hub_with_a_host(&window, cx);
+    // The saved host keeps two sessions, and beside it a host that was only typed keeps one.
+    let mut hosts = RexHosts::from_stored(Some(&stored_rex_host_with(&["work", "logs"])));
+    hosts.remember(
+        &typed_rex_host("ops@staging").expect("a destination"),
+        &KeptFound {
+            rex: Found::Read(rex_with(&["rollout"])),
+            ..KeptFound::default()
+        },
+        1_796_724_000_000,
+    );
+    hub.update(cx, |hub, cx| hub.stored_changed(Some(&hosts.stored()), cx));
+    cx.run_until_parked();
+    assert_eq!(listed_hosts(&window, cx), [KEPT_HOST, TYPED]);
+    let id = window
+        .update(cx, |shell, window, cx| {
+            let id = shell.tabs.open_hosts();
+            shell.tabs_changed(cx);
+            window.refresh();
+            id
+        })
+        .unwrap();
+    cx.run_until_parked();
+    let view = window
+        .update(cx, |shell, _, _| shell.hosts_tab_of(&id))
+        .unwrap()
+        .expect("the view of the hosts tab");
+    let order = |cx: &mut TestAppContext| {
+        hub.read_with(cx, |hub, _| {
+            hub.hosts().hosts[KEPT_HOST].session_order.clone()
+        })
+    };
+    assert_eq!(order(cx), None);
+
+    // A session dropped before another goes there, and the hub keeps the order.
+    view.update(cx, |_, cx| {
+        cx.emit(HostsTabEvent::PlaceSession {
+            host: KEPT_HOST.into(),
+            session: "session:logs".into(),
+            target: "session:work".into(),
+            edge: Edge::Before,
+        })
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        order(cx),
+        Some(vec!["session:logs".to_string(), "session:work".to_string()])
+    );
+
+    // The menu of a host that is not saved is the one its row has in the panel.
+    view.update(cx, |_, cx| {
+        cx.emit(HostsTabEvent::UnsavedHost {
+            key: TYPED.into(),
+            ask: UnsavedAsk::Menu(gpui::Point::default()),
+        })
+    });
+    cx.run_until_parked();
+    window
+        .update(cx, |shell, _, cx| {
+            let sidebar = shell.sidebar.read(cx);
+            assert!(matches!(
+                &sidebar.menu,
+                Some(SidebarMenu::KeptHost { key, .. }) if key == TYPED
+            ));
+        })
+        .unwrap();
+
+    // Its + opens one more session on what was typed.
+    let titles = |cx: &mut TestAppContext| {
+        window
+            .update(cx, |shell, _, _| {
+                let titles = shell.tabs.tabs.iter().map(|tab| tab.title.clone());
+                titles.collect::<Vec<_>>()
+            })
+            .unwrap()
+    };
+    let before = titles(cx);
+    view.update(cx, |_, cx| {
+        cx.emit(HostsTabEvent::UnsavedHost {
+            key: TYPED.into(),
+            ask: UnsavedAsk::Open { new_session: true },
+        })
+    });
+    cx.run_until_parked();
+    let after = titles(cx);
+    assert_eq!(after.len(), before.len() + 1, "{before:?} then {after:?}");
+    assert_eq!(after.last().map(String::as_str), Some("ops@staging"));
 }
 
 /// What one window's hub writes, the hub of every other window reads again.

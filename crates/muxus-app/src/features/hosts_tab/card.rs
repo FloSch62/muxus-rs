@@ -9,9 +9,9 @@
 use muxus_ui::color::{alpha, try_hex};
 use muxus_ui::gpui_kit::prelude::FluentBuilder;
 use muxus_ui::gpui_kit::{
-    AnyElement, ClickEvent, Context, Div, ElementId, InteractiveElement, IntoElement, MouseButton,
-    MouseDownEvent, ParentElement, SharedString, Stateful, StatefulInteractiveElement, Styled,
-    Window, div, px,
+    AnyElement, ClickEvent, Context, Div, ElementId, Hsla, InteractiveElement, IntoElement,
+    MouseButton, MouseDownEvent, ParentElement, SharedString, Stateful, StatefulInteractiveElement,
+    Styled, Window, div, px,
 };
 use muxus_ui::host_name::host_name;
 use muxus_ui::icon::icon;
@@ -21,6 +21,7 @@ use muxus_ui::widgets::{AnchorBounds, IconButton};
 use muxus_ui::zoom::unzoom;
 
 use super::controls::place;
+use super::kept::UnsavedAsk;
 use super::layout::{HOST_CARD_HEIGHT, Rect, card_spare};
 use super::model::{LiveDot, NewOnHost, close_tabs_label, live_dot, new_on_host};
 use super::rows::{ROW_GAP, row_action, row_note};
@@ -111,9 +112,41 @@ fn card_icon(glyph: impl IntoElement, live: Option<LiveDot>, theme: &Theme) -> D
     tile
 }
 
+/// What is listed like a host without being a saved one (`RunItemProps`): this computer,
+/// and a host with kept sessions that was only typed. It opens and lists like a host; it
+/// is not selected, dragged or filed.
+pub(super) struct RunItem {
+    /// The key its sessions and its marks are kept under.
+    pub key: String,
+    pub title: SharedString,
+    pub subtitle: &'static str,
+    pub glyph: &'static str,
+    /// The colour its icon was given.
+    pub color: Option<Hsla>,
+    /// What an ordinary tab to it is called.
+    pub plain_label: &'static str,
+    /// Its line offers to save it as a host, ahead of its server's mark.
+    pub save: bool,
+}
+
+impl RunItem {
+    /// This computer.
+    pub(super) fn local() -> Self {
+        Self {
+            key: LOCAL_ENVIRONMENT_KEY.into(),
+            title: "Local terminal".into(),
+            subtitle: "Shell on this computer",
+            glyph: "Terminal",
+            color: None,
+            plain_label: "New terminal",
+            save: false,
+        }
+    }
+}
+
 /// `CardText`: the name, with how many sessions are open where there are several, and
-/// where the host lives.
-fn card_text(title: SharedString, subtitle: String, count: u32, theme: &Theme) -> Div {
+/// the line that says where the host lives (`RunningLine`).
+fn card_text(title: SharedString, line: Div, count: u32, theme: &Theme) -> Div {
     let p = theme.palette;
     let mut name = div()
         .flex()
@@ -142,13 +175,11 @@ fn card_text(title: SharedString, subtitle: String, count: u32, theme: &Theme) -
             ),
         );
     }
-    div().flex_1().min_w_0().child(name).child(
-        div()
-            .h(px(18.))
-            .min_w_0()
-            .overflow_hidden()
-            .child(row_note(subtitle, p.text.secondary)),
-    )
+    div()
+        .flex_1()
+        .min_w_0()
+        .child(name)
+        .child(line.h(px(18.)).overflow_hidden())
 }
 
 impl HostsTab {
@@ -188,6 +219,12 @@ impl HostsTab {
                     // keeps the spot.
                     let position = event.position();
                     let _ = tab.update(cx, |this, cx| match servers {
+                        Some(servers) if this.is_unsaved(&key) => {
+                            cx.emit(HostsTabEvent::UnsavedHost {
+                                key,
+                                ask: UnsavedAsk::NewSessionMenu { position, servers },
+                            });
+                        }
                         Some(servers) => cx.emit(HostsTabEvent::NewSessionMenu {
                             host: this.host_by_key.get(&key).cloned(),
                             position,
@@ -224,11 +261,11 @@ impl HostsTab {
         actions
     }
 
-    /// One more terminal of the kind new terminals are set to be: on a host, or on this
-    /// computer.
+    /// One more terminal of the kind new terminals are set to be: on a host, on this
+    /// computer, or on a host that is not saved.
     fn new_session(&mut self, key: &str, cx: &mut Context<Self>) {
-        if key == LOCAL_ENVIRONMENT_KEY {
-            cx.emit(HostsTabEvent::OpenLocalTerminal { plain: false });
+        if !self.host_by_key.contains_key(key) {
+            self.open_run_item(key, true, cx);
         } else {
             self.activate(
                 key,
@@ -283,10 +320,10 @@ impl HostsTab {
                         .get()
                         .map_or_else(|| event.position(), |button| button.bottom_left());
                     let _ = tab.update(cx, |this, cx| {
-                        if key == LOCAL_ENVIRONMENT_KEY {
-                            cx.emit(HostsTabEvent::LocalMenu { position });
-                        } else {
+                        if this.host_by_key.contains_key(&key) {
                             this.open_host_menu(&key, position, cx);
+                        } else {
+                            this.run_item_menu(&key, position, cx);
                         }
                     });
                 }),
@@ -369,34 +406,35 @@ impl HostsTab {
     }
 
     /// The clicks of what is listed like a host without being a saved one
-    /// (`runItemGestures`): this computer's card or row.
-    pub(super) fn local_gestures(
+    /// (`runItemGestures`): the card or the row of this computer, and of a host that is
+    /// not saved.
+    pub(super) fn run_gestures(
         &self,
         line: Stateful<Div>,
+        key: &str,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        line.on_click(cx.listener(|this, event: &ClickEvent, _, cx| {
+        let (click_key, middle_key, menu_key) = (key.to_string(), key.to_string(), key.to_string());
+        line.on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
             cx.stop_propagation();
             if event.standard_click()
                 && click_opens_row(event.click_count() as u32, this.open_gesture)
             {
-                cx.emit(HostsTabEvent::OpenLocalTerminal { plain: false });
+                this.open_run_item(&click_key, false, cx);
             }
         }))
         .on_mouse_down(
             MouseButton::Middle,
-            cx.listener(|_, _, _, cx| {
+            cx.listener(move |this, _, _, cx| {
                 cx.stop_propagation();
-                cx.emit(HostsTabEvent::OpenLocalTerminal { plain: false });
+                this.open_run_item(&middle_key, true, cx);
             }),
         )
         .on_mouse_down(
             MouseButton::Right,
-            cx.listener(|_, event: &MouseDownEvent, _, cx| {
+            cx.listener(move |this, event: &MouseDownEvent, _, cx| {
                 cx.stop_propagation();
-                cx.emit(HostsTabEvent::LocalMenu {
-                    position: event.position,
-                });
+                this.run_item_menu(&menu_key, event.position, cx);
             }),
         )
     }
@@ -410,8 +448,14 @@ impl HostsTab {
     }
 
     /// `CardRows`: the rows of a card, their names in the column of the card's own.
-    fn card_rows(&self, key: &str, theme: &Theme, cx: &mut Context<Self>) -> Option<Div> {
-        let rows = self.session_rows(key, theme, cx)?;
+    fn card_rows(
+        &self,
+        key: &str,
+        theme: &Theme,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        let rows = self.session_rows(key, theme, window, cx)?;
         Some(
             div()
                 .flex_none()
@@ -465,10 +509,21 @@ impl HostsTab {
             .child(card_icon(glyph, live_dot(live), theme))
             .child(card_text(
                 title.clone(),
-                // A distribution has no login: what its card says is whether it runs.
-                self.wsl
-                    .host_state(host)
-                    .unwrap_or_else(|| managed_host_address(host)),
+                self.running_line(
+                    key,
+                    row_note(
+                        // A distribution has no login: what its card says is whether it
+                        // runs.
+                        self.wsl
+                            .host_state(host)
+                            .unwrap_or_else(|| managed_host_address(host)),
+                        p.text.secondary,
+                    ),
+                    None,
+                    &group,
+                    theme,
+                    cx,
+                ),
                 live.map_or(0, |live| live.connected),
                 theme,
             ))
@@ -491,7 +546,7 @@ impl HostsTab {
             theme,
         )
         .child(head)
-        .children(self.card_rows(key, theme, cx));
+        .children(self.card_rows(key, theme, window, cx));
         place(div(), &rect)
             .when(self.dragged(key), |el| el.opacity(0.4))
             .child(shell)
@@ -512,40 +567,48 @@ impl HostsTab {
             .into_any_element()
     }
 
-    /// `RunCard` for this computer.
-    pub(super) fn local_card(
+    /// `RunCard`: a card for what is no saved host but has things running all the same.
+    pub(super) fn run_card(
         &self,
+        item: &RunItem,
         rect: Rect,
         theme: &Theme,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let p = theme.palette;
-        let key = LOCAL_ENVIRONMENT_KEY;
-        let title: SharedString = "Local terminal".into();
-        let group: SharedString = "hosts-tab-host-local".into();
+        let key = item.key.as_str();
+        let group: SharedString = format!("hosts-tab-host-{key}").into();
         let live_tabs = self
             .sessions
             .by_key
             .get(key)
             .map_or(0, |sessions| sessions.live_tabs);
         let head = self
-            .local_gestures(
+            .run_gestures(
                 card_head(
-                    "hosts-tab-card-head-local".into(),
+                    ElementId::Name(format!("hosts-tab-card-head-{key}").into()),
                     &group,
                     self.card_spare(window),
                 ),
+                key,
                 cx,
             )
             .child(card_icon(
-                icon("Terminal", 17., p.text.secondary),
+                icon(item.glyph, 17., item.color.unwrap_or(p.text.secondary)),
                 (live_tabs > 0).then_some(LiveDot::Connected),
                 theme,
             ))
             .child(card_text(
-                title.clone(),
-                "Shell on this computer".into(),
+                item.title.clone(),
+                self.running_line(
+                    key,
+                    row_note(item.subtitle, p.text.secondary),
+                    self.save_link(item, theme, cx),
+                    &group,
+                    theme,
+                    cx,
+                ),
                 0,
                 theme,
             ))
@@ -555,15 +618,19 @@ impl HostsTab {
                     .flex_none()
                     .items_center()
                     .gap(px(ROW_GAP))
-                    .children(self.running_actions(key, &group, "New terminal", cx))
+                    .children(self.running_actions(key, &group, item.plain_label, cx))
                     .children(self.environment_mark(key, window, cx))
-                    .child(self.menu_handle(key, &title, &group, 16., -4., cx)),
+                    .child(self.menu_handle(key, &item.title, &group, 16., -4., cx)),
             );
         place(div(), &rect)
             .child(
-                card_shell("hosts-tab-card-local".into(), false, theme)
-                    .child(head)
-                    .children(self.card_rows(key, theme, cx)),
+                card_shell(
+                    ElementId::Name(format!("hosts-tab-card-{key}").into()),
+                    false,
+                    theme,
+                )
+                .child(head)
+                .children(self.card_rows(key, theme, window, cx)),
             )
             .into_any_element()
     }
