@@ -21,7 +21,7 @@ mod scrollbar;
 mod view;
 
 pub use muxus_term;
-pub use view::{LineActions, TerminalView, new_terminal_view};
+pub use view::{LineActions, PinnedSize, TerminalView, new_terminal_view};
 
 use muxus_core::input_modes::TerminalInputModes;
 use muxus_core::stream::TerminalSize;
@@ -178,7 +178,8 @@ pub enum TerminalViewEvent {
     /// The user asked to paste this text (the selection Linux pastes on a middle click) and the
     /// app pastes it as its paste command pastes text ([`TerminalView::set_app_pastes`]).
     PasteTextRequested(String),
-    /// The grid changed size (sent to the transport as well).
+    /// The grid changed size: sent to the transport as well, unless its server gave it
+    /// ([`TerminalView::apply_server_size`]).
     Resized(TerminalSize),
     /// The user typed this, already sent to the session with the host's keys; the bytes are the
     /// keystrokes as typed (multi-execution mirrors them through

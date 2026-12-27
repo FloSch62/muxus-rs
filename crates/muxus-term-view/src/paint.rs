@@ -303,10 +303,13 @@ fn cell_x(origin: f32, col: usize, cell: CellSize) -> f32 {
     origin + col as f32 * cell.width
 }
 
-/// Paint the frame into `bounds` (the `.xterm` padding box).
+/// Paint the frame into `bounds` (the `.xterm` padding box). `whole` is everything the grid
+/// may cover: the same box, or more where the grid is larger than its pane and the pane
+/// scrolls.
 pub(crate) fn paint_frame(
     frame: &Frame,
     bounds: Bounds<Pixels>,
+    whole: Bounds<Pixels>,
     window: &mut Window,
     cx: &mut App,
 ) {
@@ -322,7 +325,7 @@ pub(crate) fn paint_frame(
 
     let paint_images = |layer: ImageLayer, window: &mut Window| {
         for image in frame.images.iter().filter(|image| image.layer == layer) {
-            paint_image(image, origin_x, origin_y, cell, bounds, window);
+            paint_image(image, origin_x, origin_y, cell, whole, window);
         }
     };
     let row_y = |row_index: usize| origin_y + row_index as f32 * cell.height;
