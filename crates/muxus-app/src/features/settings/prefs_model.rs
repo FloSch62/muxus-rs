@@ -226,7 +226,7 @@ impl SettingsPrefs {
             let mut snapshot = first;
             loop {
                 if let Err(error) = backend.set_prefs(snapshot).await {
-                    eprintln!("could not save the preferences: {error}");
+                    muxus_os::console_error!("could not save the preferences: {error}");
                 }
                 let next = this
                     .update(cx, |model, _| {

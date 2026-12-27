@@ -28,20 +28,28 @@ use muxus_ui::icon::{SMALL, icon};
 use muxus_ui::theme::{ActiveTheme, Status, Theme, fonts};
 use muxus_ui::widgets::dialog::{dialog_actions, dialog_paper, dialog_title, modal};
 use muxus_ui::widgets::display::divider;
+use muxus_ui::widgets::form_control::{FormControl, FormControlLabel};
 use muxus_ui::widgets::list::{ListItemButton, list_item_text, pitch_correction};
 use muxus_ui::widgets::menu::{self, MenuItem};
 use muxus_ui::widgets::tooltip::AnchorBounds;
-use muxus_ui::widgets::{Alert, Button, ButtonColor, Chip, IconButton, Select, Switch, TextField};
+use muxus_ui::widgets::{Alert, Button, ButtonColor, Chip, IconButton, Select, TextField};
 
 use super::format::{
     MAX_PREVIEW_EVENTS, MAX_PREVIEW_MATCHES, SnippetPart, date_boundary, detail_subtitle,
-    group_digits, list_secondary, match_caption, snippet_parts,
+    group_digits, list_secondary, loaded_caption, match_caption, snippet_parts,
 };
 use super::matches::{TranscriptMatch, find_transcript_matches_in_chunks, utf16_to_byte};
 use crate::export::export_filename;
 use crate::features::launcher::kit::{
     AskAnswer, AskDialog, AskRequest, PromptField, show_toast, text, text_weight,
 };
+
+/// The `sm` and `md` breakpoints of the theme, in CSS pixels: from `md` up the list is beside
+/// the transcript, between the two the filters share their lines.
+const SM: f32 = 600.;
+const MD: f32 = 900.;
+/// How tall the list of sessions may be while it is above the transcript.
+const NARROW_LIST_HEIGHT: f32 = 180.;
 
 /// Searches wait for typing to pause this long.
 const DEBOUNCE: Duration = Duration::from_millis(300);
@@ -685,7 +693,7 @@ fn date_field(
 
 impl SessionHistoryDialog {
     /// The search, host, connection and date filters.
-    fn filters(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+    fn filters(&self, theme: &Theme, width: f32, cx: &mut Context<Self>) -> AnyElement {
         let p = &theme.palette;
         let kind_label = KINDS
             .iter()
@@ -693,73 +701,71 @@ impl SessionHistoryDialog {
             .map(|(_, label)| *label)
             .unwrap_or("All");
         let kind_toggle = cx.entity().downgrade();
-        div()
+        let cell = || div().flex_1().min_w_0();
+        let row = || div().flex().gap(Theme::spacing(1.));
+        let search = TextField::new("history-search", &self.search)
+            .placeholder("Search all retained output")
+            .start(icon("Search", SMALL, p.action.active))
+            .full_width();
+        let host = TextField::new("history-host", &self.host_input)
+            .placeholder("Filter host")
+            .full_width();
+        let kind = Select::new(
+            "history-kind",
+            if self.kind.is_empty() { "" } else { kind_label },
+        )
+        .label("Connection")
+        .open(self.kind_open)
+        .full_width()
+        .track_bounds(&self.kind_anchor)
+        .on_click(move |_, _, cx| {
+            let _ = kind_toggle.update(cx, |this, cx| {
+                this.kind_open = !this.kind_open;
+                cx.notify();
+            });
+        });
+        let from = cell().child(date_field("history-from", "From", &self.from_input, theme));
+        let to = cell().child(date_field("history-to", "To", &self.to_input, theme));
+        let filters = div()
             .flex()
             .flex_col()
             .flex_none()
             .gap(Theme::spacing(1.))
-            .p(Theme::spacing(1.5))
-            .child(
-                TextField::new("history-search", &self.search)
-                    .placeholder("Search all retained output")
-                    .start(icon("Search", SMALL, p.action.active))
-                    .full_width(),
-            )
-            .child(
-                TextField::new("history-host", &self.host_input)
-                    .placeholder("Filter host")
-                    .full_width(),
-            )
-            .child(
-                Select::new(
-                    "history-kind",
-                    if self.kind.is_empty() { "" } else { kind_label },
-                )
-                .label("Connection")
-                .open(self.kind_open)
-                .full_width()
-                .track_bounds(&self.kind_anchor)
-                .on_click(move |_, _, cx| {
-                    let _ = kind_toggle.update(cx, |this, cx| {
-                        this.kind_open = !this.kind_open;
-                        cx.notify();
-                    });
-                }),
-            )
-            .child(
-                div()
-                    .flex()
-                    .gap(Theme::spacing(1.))
-                    .child(div().flex_1().min_w_0().child(date_field(
-                        "history-from",
-                        "From",
-                        &self.from_input,
-                        theme,
-                    )))
-                    .child(div().flex_1().min_w_0().child(date_field(
-                        "history-to",
-                        "To",
-                        &self.to_input,
-                        theme,
-                    ))),
-            )
-            .into_any_element()
+            .p(Theme::spacing(1.5));
+        // Between `sm` and `md` the two fields share a line, and so do the three filters.
+        let filters = if (SM..MD).contains(&width) {
+            filters
+                .child(row().child(cell().child(search)).child(cell().child(host)))
+                .child(row().child(cell().child(kind)).child(from).child(to))
+        } else {
+            filters
+                .child(search)
+                .child(host)
+                .child(kind)
+                .child(row().child(from).child(to))
+        };
+        filters.into_any_element()
     }
 
-    /// The retained sessions.
-    fn session_list(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+    /// The retained sessions. In a narrow window the list is above the transcript, and no
+    /// taller than a few rows.
+    fn session_list(&self, theme: &Theme, narrow: bool, cx: &mut Context<Self>) -> AnyElement {
         let p = &theme.palette;
         let t = &theme.typography;
         let weak = cx.entity().downgrade();
         let selected_id = self.selected().map(|session| session.id.clone());
-        let mut list = div()
+        let list = div()
             .id("history-list")
             .flex()
             .flex_col()
-            .flex_1()
             .min_h_0()
             .overflow_y_scroll()
             .track_scroll(&self.list_scroll);
+        let mut list = if narrow {
+            list.flex_none().max_h(px(NARROW_LIST_HEIGHT))
+        } else {
+            list.flex_1()
+        };
         // MUI: 1 + 4 + 6 + 2 × 18.59 + 6 + 4 per row; GPUI lays it out at 60.
         let chrome_pitch = 1. + 2. * Theme::spacing_css(0.5) + 12. + 2. * t.body2.line_height;
         for (index, session) in self.sessions.iter().enumerate() {
@@ -1001,17 +1007,20 @@ impl SessionHistoryDialog {
         }
         let toggle = weak.clone();
         let show = self.show_timestamps;
+        // A `FormControlLabel` in a plain box: the switch hangs 11px into the gutter, and
+        // only the switch and its words are the click target.
         let mut timestamps = div().flex().flex_col().child(
-            div()
-                .id("history-timestamps")
-                .flex()
-                .items_center()
-                .cursor_pointer()
+            div().flex().child(
+                FormControlLabel::new(
+                    "history-timestamps",
+                    FormControl::Switch(show),
+                    "Show timestamps (UTC)",
+                )
+                .small()
                 .on_click(move |_, _, cx| {
                     let _ = toggle.update(cx, |this, cx| this.set_timestamps(!show, cx));
-                })
-                .child(Switch::new("history-timestamps-switch", show).small())
-                .child(text("Show timestamps (UTC)", t.body1, p.text.primary)),
+                }),
+            ),
         );
         if show {
             let approximate = self.detail.as_ref().is_some_and(|detail| {
@@ -1111,36 +1120,36 @@ impl Render for SessionHistoryDialog {
             muxus_ui::zoom::unzoom(viewport.height),
         );
 
+        // The count is shown once there is a list to count.
+        let listed = !(self.loading && self.sessions.is_empty());
         let title = dialog_title(&theme)
             .gap(Theme::spacing(1.))
             .child(text("Session history", t.h6, p.text.primary))
-            .child(
-                Chip::new(format!(
-                    "{}{} loaded",
+            .children(listed.then(|| {
+                Chip::new(loaded_caption(
                     self.sessions.len(),
-                    if self.next_cursor.is_some() { "+" } else { "" }
+                    self.next_cursor.is_some(),
                 ))
-                .outlined(),
-            );
+                .outlined()
+            }));
+        // Below `md` the list is above the transcript, and the dialog scrolls.
+        let narrow = vw < MD;
 
         let empty_line = |message: &str| {
             div()
                 .p(Theme::spacing(2.))
                 .child(text(message.to_owned(), t.body1, p.text.secondary))
         };
-        let mut left = div()
-            .flex()
-            .flex_col()
-            .w(px(340.))
-            .flex_none()
-            .min_h_0()
-            // `borderRight: { md: 1 }` resets the border color after
-            // `borderColor: 'divider'`, so the line is drawn in the text color.
-            .border_r_1()
-            .border_color(p.text.primary)
-            .child(self.filters(&theme, cx))
+        let left = div().flex().flex_col().flex_none().border_color(p.divider);
+        let left = if narrow {
+            left.w_full().border_b_1()
+        } else {
+            left.w(px(340.)).min_h_0().border_r_1()
+        };
+        let mut left = left
+            .child(self.filters(&theme, vw, cx))
             .child(divider(&theme))
-            .child(self.session_list(&theme, cx));
+            .child(self.session_list(&theme, narrow, cx));
         if self.loading {
             left = left.child(empty_line("Loading history…"));
         } else if self.sessions.is_empty() {
@@ -1151,14 +1160,15 @@ impl Render for SessionHistoryDialog {
             }));
         }
 
-        let mut right = div()
+        let right = div()
             .flex()
             .flex_col()
             .flex_1()
             .min_w_0()
-            .min_h_0()
             .p(Theme::spacing(2.))
             .gap(Theme::spacing(1.5));
+        // One above the other, both keep the height they need.
+        let mut right = if narrow { right } else { right.min_h_0() };
         if let Some(error) = &self.error {
             right = right.child(Alert::new(Status::Error, error.clone()));
         }
@@ -1183,17 +1193,22 @@ impl Render for SessionHistoryDialog {
             .w(px(width))
             .h(px(height))
             .child(title)
-            .child(
-                div()
+            .child({
+                let content = div()
+                    .id("history-content")
                     .flex()
                     .flex_1()
                     .min_h_0()
                     .border_t_1()
                     .border_b_1()
-                    .border_color(p.divider)
-                    .child(left)
-                    .child(right),
-            )
+                    .border_color(p.divider);
+                let content = if narrow {
+                    content.flex_col().overflow_y_scroll()
+                } else {
+                    content
+                };
+                content.child(left).child(right)
+            })
             .child(
                 dialog_actions().child(Button::new("history-done", "Done").contained().on_click(
                     move |_, _, cx| {
@@ -1219,12 +1234,13 @@ impl Render for SessionHistoryDialog {
         if self.kind_open
             && let Some(bounds) = self.kind_anchor.get()
         {
-            let mut items = menu::paper(&theme).min_w(bounds.size.width);
+            let mut items = menu::select_paper(&theme).min_w(bounds.size.width);
             for (index, (value, label)) in KINDS.iter().enumerate() {
                 let value: &'static str = value;
                 let w = weak.clone();
                 items = items.child(
                     MenuItem::new(("history-kind-option", index), *label)
+                        .option()
                         .selected(value == self.kind)
                         .on_click(move |_, _, cx| {
                             let _ = w.update(cx, |this, cx| {
