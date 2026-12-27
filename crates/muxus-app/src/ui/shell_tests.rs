@@ -8175,6 +8175,141 @@ mod rex {
         assert_eq!((session.as_str(), block.as_str()), ("same-id", "9"));
     }
 
+    /// "does not end or detach a replacement block while the dialog is open": the question
+    /// was asked of one terminal, and the tab is attached to another by the time it is
+    /// answered. Neither answer is carried out, and the window says why.
+    #[gpui::test]
+    fn a_terminal_replaced_while_its_question_was_open_is_left(cx: &mut TestAppContext) {
+        let fx = Fixture::start(|_| {});
+        let (window, _stood_in) = kept_window(&fx, cx);
+        cx.simulate_window_resize(window.into(), gpui::size(gpui::px(1200.), gpui::px(800.)));
+        let tab = window
+            .update(cx, |shell, _, cx| {
+                let tab = attach(shell, "1", None);
+                shell.tabs_changed(cx);
+                tab
+            })
+            .unwrap();
+        settle(&window, cx);
+        for end in [true, false] {
+            press_strip_close(&window, &tab, cx);
+            assert!(matches!(question(&window, cx), Some(RexQuestion::Close(_))));
+            window
+                .update(cx, |shell, _, _| {
+                    let block = if end { "2" } else { "3" };
+                    shell.tabs.set_rex_terminal(&tab, "same-id", block, None)
+                })
+                .unwrap();
+            if end {
+                click(&window, "rex-close-end", cx);
+            } else {
+                press(&window, "enter", cx);
+            }
+            let told = said(&window, cx).expect("why nothing was done");
+            assert_eq!(told.0, Status::Warning, "{told:?}");
+            assert_eq!(question(&window, cx), None);
+            assert_eq!(ids(&window, cx), std::slice::from_ref(&tab));
+        }
+        assert!(requests().is_empty());
+    }
+
+    /// What a host's menu asks of the hub through the window (`HostMenu.tsx`): "Look for Rex
+    /// and tmux sessions" says what was found when there is nothing to list ("says that this
+    /// computer has neither Rex nor tmux, and lists nothing") and lists the host when there
+    /// is, taking it out of the sidebar and watching it are kept with the host, and "Connect
+    /// in tmux session" opens a tab straight into the server's first session.
+    #[gpui::test]
+    fn a_hosts_menu_looks_for_sessions_hides_them_and_connects(cx: &mut TestAppContext) {
+        use muxus_core::rex::SessionServer;
+        use muxus_core::tmux::{TmuxEnvironment, TmuxReadingResponse, TmuxSession};
+
+        use crate::ui::sidebar_menus::KeptAsk;
+        let fx = Fixture::start(|_| {});
+        let (window, _stood_in) = kept_window(&fx, cx);
+        let hub = hub_holding(&window, cx, |_| {});
+        let keeps = |sessions: Option<Vec<TmuxSession>>| {
+            let environment = sessions.map(|sessions| TmuxEnvironment {
+                version: None,
+                sessions,
+                unsupported: None,
+            });
+            stand_in::with(|servers| {
+                servers.keeps = Some(KeptReading {
+                    tmux: TmuxReadingResponse {
+                        environment,
+                        ..Default::default()
+                    },
+                    ..KeptReading::default()
+                });
+            });
+        };
+        let ask = |ask: KeptAsk, cx: &mut TestAppContext| {
+            window
+                .update(cx, |shell, _, cx| shell.on_kept_ask("local", ask, cx))
+                .unwrap();
+            said(&window, cx)
+        };
+        keeps(None);
+        let neither = "Neither Rex nor tmux is installed on this computer.";
+        assert_eq!(
+            ask(KeptAsk::Look, cx),
+            Some((Status::Info, neither.to_owned()))
+        );
+        keeps(Some(Vec::new()));
+        let none = "tmux keeps no session on this computer, and Rex is not installed there.";
+        assert_eq!(
+            ask(KeptAsk::Look, cx),
+            Some((Status::Info, none.to_owned()))
+        );
+        let deploy: TmuxSession = serde_json::from_value(json!({
+            "id": "$0", "label": "deploy", "server": "tmux",
+            "windows": [{
+                "id": "@0", "label": "w",
+                "terminals": [{ "id": "%0", "label": "shell" }],
+                "layout": { "terminal": "%0" },
+            }],
+        }))
+        .expect("a session");
+        keeps(Some(vec![deploy]));
+        assert_eq!(ask(KeptAsk::Look, cx), None);
+        let flags = |cx: &mut TestAppContext| {
+            hub.read_with(cx, |hub, _| {
+                let record = hub.hosts().hosts.get("local").expect("a record");
+                let labels = record.sessions.iter().map(|session| session.label.clone());
+                (
+                    labels.collect::<Vec<_>>(),
+                    record.hidden == Some(true),
+                    record.monitor_sessions == Some(true),
+                )
+            })
+        };
+        assert_eq!(flags(cx), (vec!["deploy".to_owned()], false, false));
+        ask(KeptAsk::Hide(true), cx);
+        ask(KeptAsk::Monitor(true), cx);
+        let (_, hidden, watched) = flags(cx);
+        assert!(hidden && watched);
+        // Looking again brings the host back into the lists.
+        assert_eq!(ask(KeptAsk::Look, cx), None);
+        ask(KeptAsk::Monitor(false), cx);
+        assert_eq!(flags(cx), (vec!["deploy".to_owned()], false, false));
+
+        // "Connect in tmux session": a tab straight into the server's first session.
+        requests();
+        ask(KeptAsk::Connect(SessionServer::Tmux), cx);
+        let straight = window
+            .update(cx, |shell, _, _| {
+                let tab = shell.tabs.tabs.last().expect("a tab");
+                let kept = kept_session(tab.profile.as_ref()).expect("a kept terminal");
+                (tab.title.clone(), kept.kind, kept.session, kept.block)
+            })
+            .unwrap();
+        assert_eq!(
+            straight,
+            ("tmux".to_owned(), SessionServer::Tmux, None, None)
+        );
+        assert!(requests().is_empty());
+    }
+
     /// tmux inside a WSL distribution (`environmentSource`, `refreshRex` and the WSL effect
     /// of `useEnvironmentDiscovery`): what it keeps is read through WSL once the window lists
     /// the distribution as running, a stopped one is not started to look into it, and what
