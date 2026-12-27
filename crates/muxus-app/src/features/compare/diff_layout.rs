@@ -337,8 +337,139 @@ pub enum Gap {
     /// Unchanged lines folded away: which of the view's folds, and how many lines.
     Hidden { fold: usize, count: usize },
     /// A line taken out, which the inline view shows above the lines put in: a row of the
-    /// model's inline rows.
-    Removed { row: usize },
+    /// model's inline rows, and which of the rows a long line goes on in.
+    Removed { row: usize, part: usize },
+}
+
+/// The texts' `tabSize`.
+pub const TAB_SIZE: usize = 2;
+/// Monaco's `wordWrapBreakBeforeCharacters` and `wordWrapBreakAfterCharacters`.
+const BREAK_BEFORE: &str = "([{‘“〈《「『【〔（［｛｢£¥＄￡￥+＋";
+const BREAK_AFTER: &str = " \t})]?|/&.,;¢°′″‰℃、。｡､￠，．：；？！％・･ゝゞヽヾーァィゥェォッャュョヮヵヶぁぃぅぇぉっゃゅょゎゕゖㇰㇱㇲㇳㇴㇵㇶㇷㇸㇹㇺㇻㇼㇽㇾㇿ々〻ｧｨｩｪｫｬｭｮｯｰ”〉》」』】〕）］｝｣";
+/// The columns a wide character takes (`typicalFullwidthCharacterWidth` over the width of
+/// a letter; the browser measures it on whatever font the machine has for such characters).
+const WIDE: usize = 2;
+
+/// What a character does to the row it stands in (`WrappingCharacterClassifier`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Breaks {
+    Nowhere,
+    Before,
+    After,
+    Ideographic,
+}
+
+fn breaks_of(unit: u16) -> Breaks {
+    if unit >= 256 && matches!(unit, 0x3040..=0x30FF | 0x3400..=0x4DBF | 0x4E00..=0x9FFF) {
+        return Breaks::Ideographic;
+    }
+    let listed = |list: &str| list.encode_utf16().any(|other| other == unit);
+    if listed(BREAK_AFTER) {
+        Breaks::After
+    } else if listed(BREAK_BEFORE) {
+        Breaks::Before
+    } else {
+        Breaks::Nowhere
+    }
+}
+
+/// Where Monaco breaks a line too long for `columns` letters into rows, as byte offsets
+/// (`createLineBreaks` of its `monospaceLineBreaksComputer`, with the rows after the first
+/// one level further in than the line: `wrappingIndent: 'indent'`). Nothing for a line that
+/// fits. Monaco counts in UTF-16 units, so this does too.
+pub fn monaco_breaks(text: &str, columns: usize, tab_size: usize) -> Vec<usize> {
+    let units: Vec<u16> = text.encode_utf16().collect();
+    if units.len() <= 1 || columns == 0 || tab_size == 0 {
+        return Vec::new();
+    }
+    let high = |unit: u16| (0xD800..=0xDBFF).contains(&unit);
+    let width = |unit: u16, column: usize| {
+        if unit == 9 {
+            tab_size - column % tab_size
+        } else if matches!(unit, 0x2E80..=0xD7AF | 0xF900..=0xFAFF | 0xFF01..=0xFF5E) || unit < 32 {
+            WIDE
+        } else {
+            1
+        }
+    };
+    // How far in the rows after the first stand (`computeWrappedTextIndentLength`): the
+    // line's own blanks and one level more, unless nothing would fit beside them.
+    let indent = units
+        .iter()
+        .position(|&unit| unit != 32 && unit != 9)
+        .map_or(0, |first| {
+            let mut indent = units[..first].iter().fold(0, |indent, &unit| {
+                indent
+                    + if unit == 9 {
+                        tab_size - indent % tab_size
+                    } else {
+                        1
+                    }
+            });
+            indent += tab_size - indent % tab_size;
+            if indent + WIDE > columns { 0 } else { indent }
+        });
+    let later = columns - indent;
+    let mut found: Vec<usize> = Vec::new();
+    // The last place the row could be broken at, and how wide the row is up to it.
+    let (mut place, mut place_width) = (0, 0);
+    let mut limit = columns;
+    let mut before = units[0];
+    let mut column = width(before, 0);
+    let mut at = 1;
+    if high(before) {
+        // The two halves of a character outside the BMP are never parted.
+        column += 1;
+        before = units[1];
+        at = 2;
+    }
+    let mut before = breaks_of(before);
+    while at < units.len() {
+        let start = at;
+        let unit = units[at];
+        let (kind, wide) = if high(unit) {
+            at += 1;
+            (Breaks::Nowhere, 2)
+        } else {
+            (breaks_of(unit), width(unit, column))
+        };
+        let can_break = unit != 32
+            && ((before == Breaks::After && kind != Breaks::After)
+                || (before != Breaks::Before && kind == Breaks::Before)
+                || (before == Breaks::Ideographic && kind != Breaks::After)
+                || (kind == Breaks::Ideographic && before != Breaks::Before));
+        if can_break {
+            (place, place_width) = (start, column);
+        }
+        column += wide;
+        if column > limit {
+            if place == 0 || column - place_width > later {
+                // No place to break at: the row ends before this character.
+                (place, place_width) = (start, column - wide);
+            }
+            if place > found.last().copied().unwrap_or(0) {
+                found.push(place);
+                limit = place_width + later;
+                place = 0;
+            }
+        }
+        before = kind;
+        at += 1;
+    }
+    // From UTF-16 units to bytes.
+    let mut bytes = Vec::with_capacity(found.len());
+    let (mut unit, mut next) = (0, 0);
+    for (byte, character) in text.char_indices() {
+        if next == found.len() {
+            break;
+        }
+        if unit == found[next] {
+            bytes.push(byte);
+            next += 1;
+        }
+        unit += character.len_utf16();
+    }
+    bytes
 }
 
 /// What happened to a line an editor holds.
@@ -377,6 +508,9 @@ pub struct PanePlan {
     pub starts: Vec<usize>,
     /// The rows under the last line.
     pub below: Vec<Gap>,
+    /// How many letters fit in a row, where long lines go on in the next one: what the
+    /// lines taken out were broken into rows for.
+    pub columns: Option<usize>,
 }
 
 impl PanePlan {
@@ -574,7 +708,7 @@ pub fn side_plans(computed: &Computed, visible: &[Visible]) -> [PanePlan; 2] {
 
 /// The one editor of the inline view: the changed text, with the lines taken out standing
 /// above the lines put in. `visible` are the rows of the model's inline view.
-pub fn inline_plan(computed: &Computed, visible: &[Visible]) -> PanePlan {
+pub fn inline_plan(computed: &Computed, visible: &[Visible], columns: Option<usize>) -> PanePlan {
     let mut pane = PaneBuilder::default();
     for item in visible {
         let index = match *item {
@@ -597,7 +731,15 @@ pub fn inline_plan(computed: &Computed, visible: &[Visible]) -> PanePlan {
                     above: Vec::new(),
                 },
             ),
-            Some(InlineRow::Removed(_)) => pane.gap(Gap::Removed { row: index }),
+            Some(InlineRow::Removed(line)) => {
+                // A long line goes on in as many rows as Monaco breaks it into.
+                let rows = columns.map_or(1, |columns| {
+                    monaco_breaks(&line.text, columns, TAB_SIZE).len() + 1
+                });
+                for part in 0..rows {
+                    pane.gap(Gap::Removed { row: index, part });
+                }
+            }
             Some(InlineRow::Added(line)) => pane.line(
                 &line.text,
                 PaneLine {
@@ -617,7 +759,9 @@ pub fn inline_plan(computed: &Computed, visible: &[Visible]) -> PanePlan {
             None => {}
         }
     }
-    pane.finish(Change::Added)
+    let mut plan = pane.finish(Change::Added);
+    plan.columns = columns;
+    plan
 }
 
 /// Where each line of a text starts.
@@ -796,7 +940,7 @@ mod tests {
         let inline = visible_rows(model.inline.len(), &model.inline_folds, &none);
         (
             side_plans(&computed, &side),
-            inline_plan(&computed, &inline),
+            inline_plan(&computed, &inline, None),
         )
     }
 
@@ -827,8 +971,8 @@ mod tests {
         assert_eq!(left.line_at(12), 1);
         // One column: each change's lines taken out stand above its lines put in.
         assert_eq!(inline.text, AFTER);
-        assert_eq!(inline.lines[2].above, [Gap::Removed { row: 2 }]);
-        assert_eq!(inline.lines[4].above, [Gap::Removed { row: 5 }]);
+        assert_eq!(inline.lines[2].above, [Gap::Removed { row: 2, part: 0 }]);
+        assert_eq!(inline.lines[4].above, [Gap::Removed { row: 5, part: 0 }]);
         assert_eq!(inline.lines[0].other, Some(1));
         assert_eq!(
             (inline.lines[6].number, inline.lines[6].other),
@@ -893,7 +1037,10 @@ mod tests {
         assert_eq!(inline.lines[0].change, Change::Added);
         assert_eq!(
             inline.lines[0].above,
-            [Gap::Removed { row: 0 }, Gap::Removed { row: 1 }]
+            [
+                Gap::Removed { row: 0, part: 0 },
+                Gap::Removed { row: 1, part: 0 }
+            ]
         );
         let ([left, right], inline) = plans("", "");
         for plan in [left, right, inline] {
@@ -958,5 +1105,57 @@ mod tests {
         assert_eq!(drawn_marks(&marks, Reach::Text, 9), [0..9]);
         // A place alone is not a change that could go on.
         assert_eq!(drawn_marks(&[3..3], Reach::Rest, 9), [3..3]);
+    }
+
+    #[test]
+    fn long_lines_are_broken_where_monaco_breaks_them() {
+        // Written by hack/monaco-line-breaks-golden.mjs from Monaco's own code.
+        let cases: Vec<serde_json::Value> =
+            serde_json::from_str(include_str!("fixtures/line_breaks.json")).unwrap();
+        assert!(cases.len() > 500);
+        for case in &cases {
+            let text = case["text"].as_str().unwrap();
+            let columns = case["columns"].as_u64().unwrap() as usize;
+            let tab = case["tab"].as_u64().unwrap() as usize;
+            // The fixture counts in UTF-16 units, as Monaco does.
+            let units: Vec<usize> = monaco_breaks(text, columns, tab)
+                .into_iter()
+                .map(|byte| text[..byte].encode_utf16().count())
+                .collect();
+            let expected: Vec<usize> = case["breaks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|unit| unit.as_u64().unwrap() as usize)
+                .collect();
+            assert_eq!(
+                units, expected,
+                "{text:?} at {columns} columns, tabs of {tab}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_long_line_taken_out_takes_the_rows_it_is_broken_into() {
+        let long = format!("x: {}", "word ".repeat(30));
+        let computed = Computed::of(&format!("a\n{long}\nb"), "a\nb", false);
+        let none = HashSet::new();
+        let rows = visible_rows(
+            computed.model.inline.len(),
+            &computed.model.inline_folds,
+            &none,
+        );
+        let plan = inline_plan(&computed, &rows, None);
+        assert_eq!(plan.lines[1].above, [Gap::Removed { row: 1, part: 0 }]);
+        let plan = inline_plan(&computed, &rows, Some(40));
+        assert_eq!(plan.columns, Some(40));
+        let parts = monaco_breaks(&long, 40, TAB_SIZE).len() + 1;
+        assert!(parts > 2);
+        assert_eq!(
+            plan.lines[1].above,
+            (0..parts)
+                .map(|part| Gap::Removed { row: 1, part })
+                .collect::<Vec<_>>()
+        );
     }
 }

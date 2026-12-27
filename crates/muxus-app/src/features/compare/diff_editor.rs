@@ -41,8 +41,8 @@ use muxus_ui::widgets::{AnchorBounds, bounds_probe};
 use muxus_ui::zoom::{layout_px, unzoom};
 
 use super::diff_layout::{
-    Change, Computed, DiffMode, Gap, PaneLine, PanePlan, Reach, Syntax, change_starts, drawn_marks,
-    effective_mode, inline_plan, line_starts, side_plans,
+    Change, Computed, DiffMode, Gap, PaneLine, PanePlan, Reach, Syntax, TAB_SIZE, change_starts,
+    drawn_marks, effective_mode, inline_plan, line_starts, monaco_breaks, side_plans,
 };
 use super::diff_scroll::{DRAG_RESET, Reveal, Slider, overview_zone, slider};
 use super::palette::{
@@ -183,10 +183,16 @@ impl DiffLook {
     /// `gpui-base`'s `input/base/element.rs`); half a letter keeps rounding out of it.
     fn kept_for(&self, content: f32) -> f32 {
         let letter = 0.6 * self.font_size;
-        let columns = ((content - self.edge.width() - 2.) / letter)
-            .floor()
-            .max(1.);
+        let columns = self.columns_for(content) as f32;
         (content - (columns + 0.5) * letter - KIT_RIGHT_MARGIN).max(0.)
+    }
+
+    /// Monaco's `viewportColumn` for a text `content` wide.
+    fn columns_for(&self, content: f32) -> usize {
+        let letter = 0.6 * self.font_size;
+        ((content - self.edge.width() - 2.) / letter)
+            .floor()
+            .max(1.) as usize
     }
 }
 
@@ -313,8 +319,8 @@ struct PaneShared {
     range: Cell<Option<(Size<Pixels>, Size<Pixels>)>>,
     /// When the sliders show.
     reveal: RefCell<Reveal>,
-    /// Where the editor was last drawn scrolled to.
-    drawn_at: Cell<Option<Point<Pixels>>>,
+    /// How far the editor was scrolled when it was last drawn, and how far it could be.
+    drawn_at: Cell<Option<(Point<Pixels>, Option<(Size<Pixels>, Size<Pixels>)>)>>,
     /// The slider that is dragged.
     drag: RefCell<Option<Drag>>,
     /// The room kept free at the right of the text, in CSS pixels: what makes long lines
@@ -600,7 +606,7 @@ const ORIGINAL: usize = 0;
 const MODIFIED: usize = 1;
 
 /// What the editors were last filled for: the rows, the view, and what was unfolded.
-type Filled = (u64, bool, usize, usize);
+type Filled = (u64, bool, usize, usize, Option<usize>);
 
 /// Two texts compared: read-only, with unchanged stretches folded away.
 pub struct DiffEditor {
@@ -622,6 +628,9 @@ pub struct DiffEditor {
     expanded_inline: HashSet<usize>,
     bounds: AnchorBounds,
     panes: Option<[Pane; 2]>,
+    /// How many letters fit in a row of the one column, where long lines go on in the
+    /// next row: told by the editor once it is laid out.
+    columns: Option<usize>,
     filled: Option<Filled>,
     /// Whether the view was last drawn as one column.
     inline: bool,
@@ -669,6 +678,7 @@ impl DiffEditor {
             expanded_inline: HashSet::new(),
             bounds: AnchorBounds::default(),
             panes: None,
+            columns: None,
             filled: None,
             inline: mode == DiffMode::Inline,
             wants_focus: false,
@@ -953,7 +963,7 @@ impl DiffEditor {
                 .soft_wrap(look.wrap)
                 .folding(false)
                 .indent_guides(false)
-                .scroll_beyond_last_line(None)
+                .scroll_beyond_last_line(Some(0))
                 .default_value("");
             state.set_highlighter_factory(pane_highlighters(shared.clone(), look.brackets), cx);
             state.set_readonly(true, cx);
@@ -1036,11 +1046,14 @@ impl DiffEditor {
         let Some(computed) = self.computed.clone() else {
             return;
         };
+        // The lines taken out are broken into rows for the width of the one column.
+        let columns = self.columns.filter(|_| inline && self.look.wrap);
         let key = (
             self.generation,
             inline,
             self.expanded_side.len(),
             self.expanded_inline.len(),
+            columns,
         );
         if self.filled == Some(key) && self.panes.is_some() {
             return;
@@ -1059,7 +1072,10 @@ impl DiffEditor {
             self.panes = Some(panes);
         }
         let plans = if inline {
-            [PanePlan::default(), inline_plan(&computed, &visible)]
+            [
+                PanePlan::default(),
+                inline_plan(&computed, &visible, columns),
+            ]
         } else {
             side_plans(&computed, &visible)
         };
@@ -1528,7 +1544,8 @@ struct Under {
     quads: Vec<(Bounds<Pixels>, Hsla)>,
     fillers: Vec<Bounds<Pixels>>,
     /// A row, and the row of the inline view whose line was taken out.
-    removed: Vec<(usize, usize)>,
+    /// The rows of lines taken out: the row, the line, and which of the line's rows.
+    removed: Vec<(usize, usize, usize)>,
     /// The rows of the cursor's line, and whether nothing is selected.
     cursor: Option<(Range<usize>, bool)>,
     marks: Vec<Mark>,
@@ -1555,8 +1572,11 @@ fn read_under(frame: &Frame, state: &EditorState, laid: &Laid) -> Under {
                         under.fillers.push(laid.content(row + at, run));
                         at += run;
                     }
-                    Gap::Removed { row: taken_out } => {
-                        under.removed.push((row + at, taken_out));
+                    Gap::Removed {
+                        row: taken_out,
+                        part,
+                    } => {
+                        under.removed.push((row + at, taken_out, part));
                         at += 1;
                     }
                     Gap::Hidden { .. } => at += 1,
@@ -1729,14 +1749,25 @@ fn under_layer(frame: Frame) -> impl IntoElement {
             let under = read_under(&frame, state, &laid);
             if frame.look.wrap {
                 // The room at the right follows the width the text has now.
-                let kept = frame.look.kept_for(unzoom(bounds.right() - laid.text_left));
+                let content = unzoom(bounds.right() - laid.text_left);
+                let kept = frame.look.kept_for(content);
                 if frame.shared.kept.replace(Some(kept)) != Some(kept) {
                     let (editor, look) = (frame.editor.clone(), frame.look);
+                    let columns = (frame.side == MODIFIED).then(|| look.columns_for(content));
+                    let view = frame.view.clone();
                     window.defer(cx, move |_, cx| {
                         editor.update(cx, |state, cx| {
                             state.set_editor_paddings(look.paddings(Some(kept)));
                             cx.notify();
                         });
+                        if let Some(columns) = columns {
+                            let _ = view.update(cx, |view, cx| {
+                                if view.columns != Some(columns) {
+                                    view.columns = Some(columns);
+                                    cx.notify();
+                                }
+                            });
+                        }
                     });
                 }
             }
@@ -1775,8 +1806,8 @@ fn under_layer(frame: Frame) -> impl IntoElement {
                 for bounds in &under.fillers {
                     paint_stripes(*bounds, text_x, stripes, window);
                 }
-                for &(row, taken_out) in &under.removed {
-                    paint_removed(&frame, &laid, row, taken_out, window, cx);
+                for &(row, taken_out, part) in &under.removed {
+                    paint_removed(&frame, &laid, row, (taken_out, part), window, cx);
                 }
                 for &(place, is_tab) in &under.blanks {
                     let sign = if is_tab { &tab } else { &blank };
@@ -1800,7 +1831,7 @@ fn paint_removed(
     frame: &Frame,
     laid: &Laid,
     row: usize,
-    taken_out: usize,
+    (taken_out, part): (usize, usize),
     window: &mut Window,
     cx: &mut App,
 ) {
@@ -1814,7 +1845,7 @@ fn paint_removed(
     let tints = diff_colors(frame.dark);
     window.paint_quad(fill(content, tints.removed_line));
     let colors = MonacoColors::for_theme(frame.app);
-    let (shown, at) = expand_tabs(&line.text, 2);
+    let (shown, at) = expand_tabs(&line.text, TAB_SIZE);
     let tokens = frame
         .grammar
         .clone()
@@ -1843,25 +1874,47 @@ fn paint_removed(
     // A line taken out is drawn as text of its own, so only its letters are marked: the
     // mark does not go on to the edge as it does in an editor.
     let marks = drawn_marks(&line.marks, reach, line.text.len());
-    let x = |byte: usize| text_x + shaped.x_for_index(at[byte.min(line.text.len())]);
+    // The stretch of the line that stands in this row: a long line goes on in the rows
+    // Monaco breaks it into, each from the left edge of the text.
+    let breaks = frame
+        .plan
+        .columns
+        .map(|columns| monaco_breaks(&line.text, columns, TAB_SIZE))
+        .unwrap_or_default();
+    let from = part.checked_sub(1).and_then(|at| breaks.get(at)).copied();
+    let stretch = from.unwrap_or(0)..breaks.get(part).copied().unwrap_or(line.text.len());
+    let x = |byte: usize| shaped.x_for_index(at[byte.min(line.text.len())]);
+    let shift = text_x - x(stretch.start);
     for mark in &marks {
-        let (from, to) = (x(mark.start), x(mark.end));
+        let (from, to) = (mark.start.max(stretch.start), mark.end.min(stretch.end));
+        if from >= to {
+            continue;
+        }
         window.paint_quad(fill(
             Bounds::new(
-                point(from, content.top()),
-                size((to - from).max(px(0.)), content.size.height),
+                point(shift + x(from), content.top()),
+                size(x(to) - x(from), content.size.height),
             ),
             tints.removed_text,
         ));
     }
-    let _ = shaped.paint(
-        point(text_x, laid.editor_top(row)),
-        laid.line_height,
-        TextAlign::Left,
-        None,
-        window,
-        cx,
+    let shown = Bounds::new(
+        point(text_x, content.top()),
+        size(x(stretch.end) - x(stretch.start), content.size.height),
     );
+    let mask = ContentMask {
+        bounds: shown.intersect(&window.content_mask().bounds),
+    };
+    window.with_content_mask(Some(mask), |window| {
+        let _ = shaped.paint(
+            point(shift, laid.editor_top(row)),
+            laid.line_height,
+            TextAlign::Left,
+            None,
+            window,
+            cx,
+        );
+    });
 }
 
 /// An editor's overview ruler: its border, the word the cursor is on, and the cursor.
@@ -2191,11 +2244,17 @@ fn paint_over(
     walk(state, &laid, &frame.plan, |item| match item {
         Item::Gaps { row, gaps } => {
             for (at, gap) in gaps.iter().enumerate() {
-                if let Gap::Removed { row: taken_out } = *gap
+                if let Gap::Removed {
+                    row: taken_out,
+                    part,
+                } = *gap
                     && let Some(InlineRow::Removed(line)) = model.inline.get(taken_out)
                 {
+                    // Each row a long line goes on in has the mark; the first its number.
                     over.signs.push((row + at, false));
-                    over.numbers.push((row + at, line.number));
+                    if part == 0 {
+                        over.numbers.push((row + at, line.number));
+                    }
                 }
             }
         }
@@ -2328,8 +2387,10 @@ fn paint_over(
         let now = Instant::now();
         let (opacity, moving) = {
             let mut reveal = frame.shared.reveal.borrow_mut();
-            let was = frame.shared.drawn_at.replace(Some(laid.scroll));
-            if was.is_some_and(|was| was != laid.scroll) {
+            // The sliders show while the text moves, and when it grows or shrinks: at
+            // first too, as Monaco's do when an editor is laid out.
+            let drawn = (laid.scroll, frame.shared.range.get());
+            if frame.shared.drawn_at.replace(Some(drawn)) != Some(drawn) {
                 reveal.scrolled(now);
             }
             reveal.step(now)
