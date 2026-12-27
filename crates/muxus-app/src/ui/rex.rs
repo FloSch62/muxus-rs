@@ -42,7 +42,9 @@ use muxus_app::features::rex::tabs::{
 use muxus_app::features::settings::section::{SettingsSection, SettingsTarget};
 use muxus_app::features::sftp::editor::registry::confirm_discard_remote_editors;
 use muxus_app::hosts::ManagedHost;
-use muxus_app::hosts::sidebar_sessions::{KeptLink, KeptLinkReason, KeptLinkState};
+use muxus_app::hosts::sidebar_sessions::{
+    HostSessionRow, KeptLink, KeptLinkReason, KeptLinkState, SessionNode,
+};
 use muxus_app::model::SessionProfile;
 use muxus_app::session::link::LinkInput;
 use muxus_app::state::pane_actions::member_name;
@@ -69,7 +71,7 @@ use muxus_ui::theme::Status;
 
 use crate::ui::prompts::{PromptReply, SessionPrompt};
 use crate::ui::shell::AppShell;
-use crate::ui::sidebar_menus::{KeptAsk, NewOn};
+use crate::ui::sidebar_menus::{KeptAsk, KeptRowAsk, NewOn};
 
 /// The dialog a question of the hub is shown in.
 const QUESTION: &str = "rex-question";
@@ -1217,6 +1219,55 @@ impl AppShell {
             }
             KeptAsk::Disconnect => hub.update(cx, |hub, cx| hub.disconnect_rex_host(&host, cx)),
         }
+    }
+
+    /// The menu of a session a server keeps, or of one terminal of it, asks its server for
+    /// something (`SessionRowMenu.tsx`).
+    pub(crate) fn on_kept_row_ask(
+        &mut self,
+        node: &SessionNode,
+        ask: KeptRowAsk,
+        cx: &mut Context<Self>,
+    ) {
+        let request = match &node.row {
+            HostSessionRow::KeptSession { host, session, .. } => {
+                let Some(host) = self.rex_host(&host.key, cx) else {
+                    return;
+                };
+                let session = session.clone();
+                match ask {
+                    KeptRowAsk::NewTerminal => RexRequest::NewTerminal { host, session },
+                    KeptRowAsk::Rename => RexRequest::RenameSession { host, session },
+                    KeptRowAsk::End => RexRequest::EndSession { host, session },
+                }
+            }
+            HostSessionRow::KeptTerminal {
+                host,
+                session,
+                terminal,
+                ..
+            } => {
+                let Some(host) = self.rex_host(&host.key, cx) else {
+                    return;
+                };
+                let (session, terminal) = (session.clone(), terminal.clone());
+                match ask {
+                    KeptRowAsk::Rename => RexRequest::RenameTerminal {
+                        host,
+                        session,
+                        terminal,
+                    },
+                    KeptRowAsk::End => RexRequest::CloseTerminal {
+                        host,
+                        session,
+                        terminal,
+                    },
+                    KeptRowAsk::NewTerminal => return,
+                }
+            }
+            HostSessionRow::Tab { .. } => return,
+        };
+        self.rex_request(request, cx);
     }
 
     /// A click on a session a server keeps, or on one terminal of it: attach to it, or go to

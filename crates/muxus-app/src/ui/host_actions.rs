@@ -625,6 +625,7 @@ impl AppShell {
             SidebarAction::PlainTerminal(on) => self.open_plain_terminal(&on, cx),
             SidebarAction::OpenPage { host, in_browser } => self.open_page(&host, in_browser, cx),
             SidebarAction::KeptSessions { key, ask } => self.on_kept_ask(&key, ask, cx),
+            SidebarAction::KeptRow { node, ask } => self.on_kept_row_ask(&node, ask, cx),
             // The backend lists the distributions and does not start or stop one yet
             // (`/api/local-shells/wsl/start`, `/api/local-shells/wsl/stop`).
             SidebarAction::Wsl { name, start } => self.show_toast(

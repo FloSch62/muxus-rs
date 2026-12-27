@@ -13,6 +13,7 @@ use muxus_app::features::environments::model::{
 use muxus_app::features::host_editor::logic::management_prefill::management_host_prefill;
 use muxus_app::features::host_editor::view::NewHost;
 use muxus_app::features::hosts_tab::model::{NewOnHost, new_on_host};
+use muxus_app::features::rex::actions::can_rename_rex_terminal;
 use muxus_app::features::settings::SettingsPrefs;
 use muxus_app::features::shared_sessions::store::{is_reading, link_for_folder};
 use muxus_app::features::tmux::names::server_name;
@@ -173,6 +174,20 @@ pub enum KeptAsk {
     /// "Disconnect from tmux": let go of the connection kept for reading its sessions
     /// (`disconnectRexHost`).
     Disconnect,
+}
+
+/// What the menu of a session a server keeps, or of one terminal of it, asks of the server
+/// (`SessionRowMenu.tsx`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeptRowAsk {
+    /// "New terminal" of a session (`newRexTerminal`).
+    NewTerminal,
+    /// "Rename…" of a session or of a terminal (`askRenameRexSession`,
+    /// `askRenameRexTerminal`).
+    Rename,
+    /// "End session…" of a session, "Close terminal…" of a terminal (`askEndRexSession`,
+    /// `askCloseRexTerminal`).
+    End,
 }
 
 /// What a click on a row does.
@@ -1412,22 +1427,48 @@ pub(crate) fn local_shell_menu_rows(input: &LocalShellMenuInput<'_>) -> Vec<Menu
 pub(crate) fn session_menu_rows(node: &Arc<SessionNode>, can_move: (bool, bool)) -> Vec<MenuRow> {
     let open = || act(SidebarAction::OpenSession(node.clone()));
     let close = || act(SidebarAction::CloseSession(node.clone()));
+    let kept = |ask: KeptRowAsk| {
+        act(SidebarAction::KeptRow {
+            node: node.clone(),
+            ask,
+        })
+    };
     match &node.row {
-        HostSessionRow::KeptTerminal { tab_id, .. } => vec![
-            plain_entry(
-                "session-attach",
-                if tab_id.is_some() {
-                    "Show its tab"
-                } else {
-                    "Attach in a tab"
-                },
-                open(),
-            )
-            .into(),
-            plain_entry("session-close-tab", "Close its tab", close())
-                .disabled(tab_id.is_none())
+        HostSessionRow::KeptTerminal {
+            tab_id,
+            session,
+            terminal,
+            ..
+        } => {
+            let mut rows: Vec<MenuRow> = vec![
+                plain_entry(
+                    "session-attach",
+                    if tab_id.is_some() {
+                        "Show its tab"
+                    } else {
+                        "Attach in a tab"
+                    },
+                    open(),
+                )
                 .into(),
-        ],
+            ];
+            // tmux names windows, not the panes that share one.
+            if can_rename_rex_terminal(session, terminal) {
+                rows.push(
+                    plain_entry("session-rename", "Rename…", kept(KeptRowAsk::Rename)).into(),
+                );
+            }
+            rows.extend([
+                plain_entry("session-close-tab", "Close its tab", close())
+                    .disabled(tab_id.is_none())
+                    .into(),
+                MenuRow::Divider,
+                plain_entry("session-end", "Close terminal…", kept(KeptRowAsk::End))
+                    .destructive()
+                    .into(),
+            ]);
+            rows
+        }
         HostSessionRow::KeptSession { tab_ids, .. } => {
             let (up, down) = can_move;
             let mut rows: Vec<MenuRow> = vec![
@@ -1441,6 +1482,13 @@ pub(crate) fn session_menu_rows(node: &Arc<SessionNode>, can_move: (bool, bool))
                     open(),
                 )
                 .into(),
+                plain_entry(
+                    "session-new-terminal",
+                    "New terminal",
+                    kept(KeptRowAsk::NewTerminal),
+                )
+                .into(),
+                plain_entry("session-rename", "Rename…", kept(KeptRowAsk::Rename)).into(),
             ];
             if up || down {
                 rows.push(MenuRow::Divider);
@@ -1471,6 +1519,11 @@ pub(crate) fn session_menu_rows(node: &Arc<SessionNode>, can_move: (bool, bool))
                 )
                 .disabled(tab_ids.is_empty())
                 .into(),
+            );
+            rows.push(
+                plain_entry("session-end", "End session…", kept(KeptRowAsk::End))
+                    .destructive()
+                    .into(),
             );
             rows
         }

@@ -169,6 +169,12 @@ pub enum SidebarAction {
         key: String,
         ask: crate::ui::sidebar_menus::KeptAsk,
     },
+    /// What the menu of a session a server keeps, or of one terminal of it, asks of the
+    /// server.
+    KeptRow {
+        node: Arc<SessionNode>,
+        ask: crate::ui::sidebar_menus::KeptRowAsk,
+    },
     /// Keep a WSL distribution running in the background, or stop it ("Stop…").
     Wsl {
         name: String,

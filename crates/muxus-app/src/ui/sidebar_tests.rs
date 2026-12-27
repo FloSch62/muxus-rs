@@ -393,7 +393,7 @@ fn the_selection_bar_follows_the_selection(cx: &mut TestAppContext) {
 mod menus {
     use std::sync::Arc;
 
-    use muxus_app::features::tmux::records::{TmuxHostRecord, TmuxInfo};
+    use muxus_app::features::tmux::records::{ListedHost, TmuxHostRecord, TmuxInfo};
     use muxus_app::hosts::ManagedHost;
     use muxus_app::hosts::sidebar_sessions::{
         HostSessionRow, KeptLink, KeptLinkReason, KeptLinkState, SessionNode,
@@ -404,16 +404,16 @@ mod menus {
     use muxus_app::state::tabs::TabStatus;
     use muxus_core::api::{SavedHostKind, SavedHostProfile, WslDistribution};
     use muxus_core::protocol::{SavedHostSessionProfile, SshGateway, TelnetProfile, WebProfile};
-    use muxus_core::tmux::SessionServer;
+    use muxus_core::tmux::{SessionServer, TmuxPane, TmuxSession};
     use muxus_store::prefs::state::{LocalShellProfileConfig, NewTerminalKind};
     use serde_json::json;
 
     use super::*;
     use crate::ui::sidebar_menus::{
-        FolderLink, FolderMenuInput, HostMenuInput, KeptAsk, KeptFacts, LocalShellMenuInput,
-        MenuCommand, MenuEntry, MenuRow, NewOn, PanelMenuInput, SidebarMenu, add_menu_rows,
-        folder_menu_rows, host_menu_rows, local_shell_menu_rows, new_on_host_rows, panel_menu_rows,
-        selected_hosts_menu_rows, session_menu_rows,
+        FolderLink, FolderMenuInput, HostMenuInput, KeptAsk, KeptFacts, KeptRowAsk,
+        LocalShellMenuInput, MenuCommand, MenuEntry, MenuRow, NewOn, PanelMenuInput, SidebarMenu,
+        add_menu_rows, folder_menu_rows, host_menu_rows, local_shell_menu_rows, new_on_host_rows,
+        panel_menu_rows, selected_hosts_menu_rows, session_menu_rows,
     };
 
     /// A menu as its labels from the top: `---` for a divider, and the rows of a submenu
@@ -1829,6 +1829,112 @@ mod menus {
         ));
         let rows = session_menu_rows(&tab(TabStatus::Closed), (false, false));
         assert_eq!(labels(&rows), ["Show and reconnect", "Close tab"]);
+    }
+
+    /// A session a server keeps and one terminal of it: the rows that ask the server.
+    #[test]
+    fn the_menu_of_a_kept_session_and_of_one_of_its_terminals() {
+        let terminals = json!([
+            { "id": "block:a", "label": "shell" },
+            { "id": "block:b", "label": "shell" },
+        ]);
+        let session = |server: &str| -> TmuxSession {
+            serde_json::from_value(json!({
+                "id": "session:work",
+                "label": "work",
+                "server": server,
+                "windows": [{
+                    "id": "window:1",
+                    "label": "w",
+                    "terminals": terminals,
+                    "layout": { "terminal": "block:a" },
+                }],
+            }))
+            .expect("a session")
+        };
+        let terminal: TmuxPane =
+            serde_json::from_value(json!({ "id": "block:a", "label": "shell" }))
+                .expect("a terminal");
+        let asked = |rows: &[MenuRow], label: &str| match action(row(rows, label)) {
+            SidebarAction::KeptRow { node, ask } => {
+                assert_eq!(node.host_key, "local");
+                *ask
+            }
+            other => panic!("unexpected {other:?}"),
+        };
+
+        let kept = Arc::new(SessionNode {
+            key: "session:work".into(),
+            host_key: "local".into(),
+            label: "work".into(),
+            row: HostSessionRow::KeptSession {
+                host: ListedHost::local(),
+                session: session("rex"),
+                terminals: vec![terminal.clone()],
+                tab_ids: Vec::new(),
+                fallback_tab_ids: Vec::new(),
+                live: true,
+                current: false,
+            },
+            children: Vec::new(),
+        });
+        let rows = session_menu_rows(&kept, (true, false));
+        assert_eq!(
+            labels(&rows),
+            [
+                "Open",
+                "New terminal",
+                "Rename…",
+                "---",
+                "Move up",
+                "Move down",
+                "---",
+                "Close its tab",
+                "End session…",
+            ]
+        );
+        assert_eq!(disabled(&rows), ["Move down", "Close its tab"]);
+        assert!(row(&rows, "End session…").destructive);
+        assert_eq!(asked(&rows, "New terminal"), KeptRowAsk::NewTerminal);
+        assert_eq!(asked(&rows, "Rename…"), KeptRowAsk::Rename);
+        assert_eq!(asked(&rows, "End session…"), KeptRowAsk::End);
+
+        let one = |server: &str| {
+            Arc::new(SessionNode {
+                key: "terminal:block:a".into(),
+                host_key: "local".into(),
+                label: "shell".into(),
+                row: HostSessionRow::KeptTerminal {
+                    host: ListedHost::local(),
+                    session: session(server),
+                    terminal: terminal.clone(),
+                    tab_id: None,
+                    live: true,
+                    current: false,
+                },
+                children: Vec::new(),
+            })
+        };
+        let rows = session_menu_rows(&one("rex"), (false, false));
+        assert_eq!(
+            labels(&rows),
+            [
+                "Attach in a tab",
+                "Rename…",
+                "Close its tab",
+                "---",
+                "Close terminal…"
+            ]
+        );
+        assert_eq!(asked(&rows, "Rename…"), KeptRowAsk::Rename);
+        assert_eq!(asked(&rows, "Close terminal…"), KeptRowAsk::End);
+        assert!(row(&rows, "Close terminal…").destructive);
+        // tmux names windows, not the panes that share one.
+        let rows = session_menu_rows(&one("tmux"), (false, false));
+        assert_eq!(
+            labels(&rows),
+            ["Attach in a tab", "Close its tab", "---", "Close terminal…"]
+        );
     }
 }
 
