@@ -271,6 +271,14 @@ pub fn reveal_room(client_width: f32, actions_width: f32) -> f32 {
     (client_width.round() - actions_width.round()).max(0.)
 }
 
+/// How wide the offer to take a tab out of its split is. It lies over the buttons at the end
+/// of the tab's row, which are `actions_width` wide with the line on their left
+/// (`TileDropHint`: `width: 'calc(100% - 4px)'` of the box inside that line, and
+/// `minWidth: 94`).
+pub fn separate_hint_width(actions_width: f32) -> f32 {
+    (actions_width - 1. - 4.).max(94.)
+}
+
 /// What a group's name that stays in sight covers of its row on the left, as `revealTab`
 /// reads it: the name's `offsetWidth` and the 4px after it.
 pub fn reveal_inset(header: f32) -> f32 {
@@ -904,6 +912,17 @@ mod tests {
     /// 116.34 wide and stays in sight, a tab of 120.36 at 463.8 brings the row from 329 to
     /// 308; and in a row of 421 a tab of 120 at 353 brings it to 238. Read in fractions the
     /// first two come to 48.56 and 307.46.
+    /// Measured in the client: buttons of 176.56 in all carry an offer of 171.56, 2 from
+    /// their right end. Here it was a pixel wider, over the line on the buttons' left.
+    #[test]
+    fn the_offer_to_leave_a_split_stays_inside_the_line_of_the_buttons() {
+        assert!((separate_hint_width(176.56) - 171.56).abs() < 0.001);
+        // A row with few buttons still has room for the word.
+        assert_eq!(separate_hint_width(60.), 94.);
+        assert_eq!(separate_hint_width(99.), 94.);
+        assert_eq!(separate_hint_width(100.), 95.);
+    }
+
     #[test]
     fn a_tab_is_brought_into_view_by_whole_pixels() {
         assert_eq!(reveal_room(661., 149.56), 511.);

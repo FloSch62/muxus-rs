@@ -26,7 +26,7 @@ use muxus_app::state::canvas_drop::{
 use muxus_app::state::tab_drag::in_tile_zone;
 use muxus_app::state::tab_groups::group_key;
 use muxus_app::state::tab_strip::{
-    GROUP_PADDING, RowLayout, TAB_SCROLL_EDGE, reveal_inset, reveal_scroll,
+    GROUP_PADDING, RowLayout, TAB_SCROLL_EDGE, reveal_inset, reveal_scroll, separate_hint_width,
 };
 use muxus_app::state::tab_transfer::{TransferPlacement, adopt_transferred_tab, incoming_tab};
 use muxus_app::state::tab_views::{view_labels, view_of_pane, view_of_tab};
@@ -1153,7 +1153,7 @@ impl AppShell {
                 .top(px(4.))
                 .bottom(px(4.))
                 .right(px(2.))
-                .w(px((actions_width - 4.).max(94.)))
+                .w(px(separate_hint_width(actions_width)))
                 .into_any_element(),
         )
     }
