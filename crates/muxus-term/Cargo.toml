@@ -12,7 +12,12 @@ async-channel = "2"
 base64 = "0.23"
 chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
 fancy-regex = "0.22"
+# Pictures in the terminal: what kitty's protocol sends packed is zlib, and the files it and
+# iTerm2's protocol send are PNG, JPEG, GIF and WebP, read as a browser reads them for the
+# image addon of xterm.js.
+flate2 = "1"
 futures-lite = "2"
+image = { version = "0.25", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
 memchr = "2"
 muxus-core.workspace = true
 percent-encoding = "2"

@@ -51,10 +51,15 @@ pub enum Segment {
     ScrollUp { count: u16, at_cursor: bool },
     /// A question the emulator answers as xterm.js does in the Electron app, never passed on.
     Query(Query),
-    /// A string that can carry an image was passed on and has ended. The engine has placed
-    /// the image and moved the cursor by then; the emulator sees to the rows the engine counts
-    /// short when a cell is not whole pixels.
+    /// A string that can carry a picture, or a piece of one, from its introducer on: for what
+    /// reads pictures as xterm.js's image addon does, never for the engine's own reading of
+    /// them. What turns out to be another string goes to the engine from there.
+    PictureBytes(Vec<u8>),
+    /// A string that can carry a picture has ended.
     Picture(Picture),
+    /// XTSMGRAPHICS (`CSI ? Pi ; Pa ; Pv S`), never passed on: its parameters, answered as
+    /// the image addon answers.
+    Graphics(Vec<u32>),
     /// SGR 53 (`true`) or 55 inside a `CSI … m`, never passed on: the engine keeps no
     /// overline, the emulator does. The codes before it in the same sequence were passed on
     /// before this, those after it follow.
@@ -138,6 +143,8 @@ pub enum Query {
     Version,
     /// DECXCPR (`CSI ? 6 n`): where the cursor is.
     CursorPosition,
+    /// `CSI ? 996 n`: whether the colors are dark or light.
+    ColorScheme,
     /// DECRQM (`CSI ? Ps $ p`, or `CSI Ps $ p` for an ANSI mode): the state of a mode.
     Mode { private: bool, mode: u32 },
     /// DECRQSS (`DCS $ q Pt ST`): the setting `Pt` names.
@@ -181,9 +188,10 @@ const BARE_OSC: [u32; 5] = [104, 105, 110, 111, 112];
 pub const TRACKED_PRIVATE_MODES: [u16; 9] = [9, 1000, 1002, 1003, 1006, 1016, 47, 1047, 1049];
 /// The private modes the emulator follows because the engine does them differently from xterm.js
 /// or not at all: reverse video (5), the application keypad (66), the first focus report
-/// (1004) and the saved cursor (1048). The alternate screens without a saved cursor (47, 1047),
-/// which the engine lacks too, are among the tracked ones.
-const ENGINE_PRIVATE_MODES: [u16; 4] = [5, 66, 1004, 1048];
+/// (1004), the saved cursor (1048) and the reports of a changed color scheme (2031). The
+/// alternate screens without a saved cursor (47, 1047), which the engine lacks too, are among
+/// the tracked ones.
+const ENGINE_PRIVATE_MODES: [u16; 5] = [5, 66, 1004, 1048, 2031];
 /// Private modes the engine has and xterm.js does not, which the engine is never told to switch
 /// on (the emulator answers DECRQM itself, and reports them as unknown): DECLRMM (69, left and right margins: with it on,
 /// `CSI s` would set margins instead of saving the cursor) and grapheme clustering (2027: a
@@ -207,6 +215,8 @@ pub struct StreamFilter {
     osc_code: u32,
     /// The string being passed on can carry an image.
     picture: Option<Picture>,
+    /// The bytes being passed on are such a string's ([`Segment::PictureBytes`]).
+    own: bool,
     /// The last thing the terminal did was print a character. REP (`CSI Ps b`) repeats that
     /// character only then: xterm.js forgets it with every control character and every
     /// sequence, the engine keeps it.
@@ -229,6 +239,7 @@ impl Default for StreamFilter {
             pending: Vec::new(),
             osc_code: 0,
             picture: None,
+            own: false,
             printed: false,
             partial: Vec::new(),
             decoded: false,
@@ -246,8 +257,27 @@ impl StreamFilter {
 
     fn flush_bytes(&mut self) {
         if !self.bytes.is_empty() {
-            self.out
-                .push(Segment::Bytes(std::mem::take(&mut self.bytes)));
+            let bytes = std::mem::take(&mut self.bytes);
+            self.out.push(if self.own {
+                Segment::PictureBytes(bytes)
+            } else {
+                Segment::Bytes(bytes)
+            });
+        }
+    }
+
+    /// A string that can carry a picture begins: its bytes go out apart from the rest.
+    fn begin_picture(&mut self, picture: Picture) {
+        self.flush_bytes();
+        self.own = true;
+        self.picture = Some(picture);
+    }
+
+    /// The bytes after this are no such string's.
+    fn end_picture(&mut self) {
+        if self.own {
+            self.flush_bytes();
+            self.own = false;
         }
     }
 
@@ -262,6 +292,7 @@ impl StreamFilter {
         if let Some(picture) = self.picture.take() {
             self.push(Segment::Picture(picture));
         }
+        self.end_picture();
     }
 
     /// Filter one read; returns the segments that are complete.
@@ -518,6 +549,7 @@ impl StreamFilter {
         }
         self.pending.clear();
         self.picture = None;
+        self.end_picture();
         self.state = State::Ground;
     }
 
@@ -570,13 +602,13 @@ impl StreamFilter {
                     self.state = State::DcsStart;
                 }
                 b'_' | b'^' | b'X' => {
+                    if byte == b'_' {
+                        self.begin_picture(Picture::Kitty);
+                    }
                     self.bytes.extend_from_slice(&self.pending);
                     self.bytes.push(byte);
                     self.pending.clear();
                     self.state = State::StringPass;
-                    if byte == b'_' {
-                        self.picture = Some(Picture::Kitty);
-                    }
                 }
                 b'c' => {
                     self.bytes.extend_from_slice(b"\x1bc");
@@ -675,12 +707,12 @@ impl StreamFilter {
                     }
                 } else {
                     // Not ours: pass what was read and the rest of the sequence.
+                    if self.osc_code == 1337 {
+                        self.begin_picture(Picture::Iterm);
+                    }
                     self.bytes.extend_from_slice(&self.pending);
                     self.pending.clear();
                     self.state = State::OscPass;
-                    if self.osc_code == 1337 {
-                        self.picture = Some(Picture::Iterm);
-                    }
                     self.step_osc_pass(byte);
                 }
             }
@@ -739,10 +771,10 @@ impl StreamFilter {
                     self.state = State::DcsQuery;
                 } else {
                     // Sixel and the rest: for the engine, from the introducer on.
+                    self.begin_picture(Picture::Sixel);
                     self.bytes.extend_from_slice(&self.pending);
                     self.pending.clear();
                     self.state = State::StringPass;
-                    self.picture = Some(Picture::Sixel);
                     self.step(byte);
                 }
             }
@@ -754,11 +786,11 @@ impl StreamFilter {
                 }
                 _ if self.pending.len() == 1 && byte != b'q' => {
                     // Not a request after all: the string is the engine's.
+                    self.begin_picture(Picture::Sixel);
                     self.bytes.extend_from_slice(b"\x1bP");
                     self.bytes.extend_from_slice(&self.pending);
                     self.pending.clear();
                     self.state = State::StringPass;
-                    self.picture = Some(Picture::Sixel);
                     self.step(byte);
                 }
                 _ => {
@@ -911,6 +943,9 @@ impl StreamFilter {
             (Some(b'?'), false, b'n') if parse_first_param(&body[1..]) == Some(6) => {
                 self.push(Segment::Query(Query::CursorPosition))
             }
+            (Some(b'?'), false, b'n') if parse_first_param(&body[1..]) == Some(996) => {
+                self.push(Segment::Query(Query::ColorScheme))
+            }
             (Some(b'?'), true, b'p') if body.last() == Some(&b'$') => {
                 let mode = parse_first_param(&body[1..body.len() - 1]).unwrap_or(0);
                 self.push(Segment::Query(Query::Mode {
@@ -961,6 +996,22 @@ impl StreamFilter {
                 self.bytes.extend_from_slice(sequence);
                 let style = parse_first_param(&body[..body.len() - 1]).unwrap_or(0);
                 self.push(Segment::CursorStyle(style.min(u32::from(u16::MAX)) as u16));
+            }
+            (Some(b'?'), false, b'S') => {
+                let params = body[1..]
+                    .split(|b| *b == b';')
+                    .map(|param| {
+                        param.iter().take_while(|b| b.is_ascii_digit()).fold(
+                            0u32,
+                            |value, digit| {
+                                value
+                                    .saturating_mul(10)
+                                    .saturating_add(u32::from(digit - b'0'))
+                            },
+                        )
+                    })
+                    .collect();
+                self.push(Segment::Graphics(params));
             }
             (None, false, b't') => {
                 let params = body
@@ -1156,6 +1207,9 @@ mod tests {
         for segment in segments {
             match (merged.last_mut(), segment) {
                 (Some(Segment::Bytes(previous)), Segment::Bytes(next)) => previous.extend(next),
+                (Some(Segment::PictureBytes(previous)), Segment::PictureBytes(next)) => {
+                    previous.extend(next);
+                }
                 (_, segment) => merged.push(segment),
             }
         }
@@ -1241,7 +1295,10 @@ mod tests {
     /// A string that can carry an image and what follows it, as they come out: the emulator
     /// is told where the string ends.
     fn string_then(string: &str, picture: Picture, rest: &str) -> Vec<Segment> {
-        let mut segments = vec![bytes(string), Segment::Picture(picture)];
+        let mut segments = vec![
+            Segment::PictureBytes(string.as_bytes().to_vec()),
+            Segment::Picture(picture),
+        ];
         if !rest.is_empty() {
             segments.push(bytes(rest));
         }
@@ -1472,6 +1529,9 @@ mod tests {
         for segment in segments {
             match (merged.last_mut(), segment) {
                 (Some(Segment::Bytes(previous)), Segment::Bytes(next)) => previous.extend(next),
+                (Some(Segment::PictureBytes(previous)), Segment::PictureBytes(next)) => {
+                    previous.extend(next);
+                }
                 (_, segment) => merged.push(segment),
             }
         }
@@ -1571,7 +1631,17 @@ mod tests {
             [
                 scroll(1, false),
                 scroll(2, true),
-                bytes("\x1b[T\x1b[L\x1b[?1;1;0S")
+                bytes("\x1b[T\x1b[L"),
+                Segment::Graphics(vec![1, 1, 0]),
+            ]
+        );
+        // XTSMGRAPHICS with what parameters it has, a missing one being 0.
+        assert_eq!(
+            run(&[b"\x1b[?S\x1b[?2;1S\x1b[?1;;7S"]),
+            [
+                Segment::Graphics(vec![0]),
+                Segment::Graphics(vec![2, 1]),
+                Segment::Graphics(vec![1, 0, 7]),
             ]
         );
         // The engine is told of a saved and a restored cursor, and so is the emulator.

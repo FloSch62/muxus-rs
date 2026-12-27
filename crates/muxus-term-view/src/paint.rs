@@ -164,18 +164,20 @@ pub(crate) struct FrameCursor {
     pub italic: bool,
 }
 
+/// A run of cells in one row that show a picture (see `pictures`). All in logical pixels, from
+/// the corner of the viewport's first cell.
 #[derive(Clone)]
 pub(crate) struct FrameImage {
-    /// Row of the top edge relative to the viewport (negative when it starts above).
-    pub row: isize,
-    pub col: usize,
-    /// How far into that cell the image starts, in logical pixels.
-    pub offset: (f32, f32),
+    /// Where the top left corner of the whole picture lies.
+    pub origin: (f32, f32),
+    /// The part the run shows of it: its corner and its size.
+    pub corner: (f32, f32),
+    pub shown: (f32, f32),
     pub image: Arc<RenderImage>,
-    /// Size in logical pixels.
+    /// The size of the whole picture.
     pub width: f32,
     pub height: f32,
-    /// The sprite's border outside that size on each side (x, y), in logical pixels.
+    /// The sprite's border outside that size on each side (x, y).
     pub border: (f32, f32),
     pub layer: ImageLayer,
 }
@@ -322,7 +324,7 @@ pub(crate) fn paint_frame(
 
     let paint_images = |layer: ImageLayer, window: &mut Window| {
         for image in frame.images.iter().filter(|image| image.layer == layer) {
-            paint_image(image, origin_x, origin_y, cell, bounds, window);
+            paint_image(image, origin_x, origin_y, bounds, window);
         }
     };
     let row_y = |row_index: usize| origin_y + row_index as f32 * cell.height;
@@ -746,13 +748,15 @@ fn paint_image(
     image: &FrameImage,
     origin_x: f32,
     origin_y: f32,
-    cell: CellSize,
     bounds: Bounds<Pixels>,
     window: &mut Window,
 ) {
-    let x = cell_x(origin_x, image.col, cell) + image.offset.0;
-    let y = origin_y + image.row as f32 * cell.height + image.offset.1;
+    let (x, y) = (origin_x + image.origin.0, origin_y + image.origin.1);
     let image_bounds = Bounds::new(point(px(x), px(y)), size(px(image.width), px(image.height)));
+    let shown = Bounds::new(
+        point(px(origin_x + image.corner.0), px(origin_y + image.corner.1)),
+        size(px(image.shown.0), px(image.shown.1)),
+    );
     let (border_x, border_y) = image.border;
     let sprite_bounds = Bounds::new(
         point(px(x - border_x), px(y - border_y)),
@@ -762,7 +766,7 @@ fn paint_image(
         ),
     );
     let _ = window.paint_image(
-        bounds.intersect(&image_bounds),
+        bounds.intersect(&image_bounds).intersect(&shown),
         sprite_bounds,
         Default::default(),
         image.image.clone(),

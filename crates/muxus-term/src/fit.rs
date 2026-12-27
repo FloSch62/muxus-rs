@@ -66,6 +66,26 @@ pub fn cell_metrics(
     }
 }
 
+/// The cell as xterm.js's renderer has it for pictures and size reports (`dimensions.css.cell`):
+/// its whole pixels of the display over the pixel ratio, in the doubles JavaScript divides.
+/// A float would put a picture's last row on the wrong side of a cell's edge (92 pixels are 5
+/// rows of 18.4, and 6 of the float's 18.399999). The ratio is the float scale widened, as
+/// Chromium's `devicePixelRatio` is. Returns the width, the height and the ratio.
+pub fn css_cell(cell: CellMetrics, scale_factor: f32) -> (f64, f64, f64) {
+    let scale = if scale_factor > 0.0 {
+        scale_factor
+    } else {
+        1.0
+    };
+    let ratio = f64::from(scale);
+    let device = |logical: f32| f64::from((logical * scale).round());
+    (
+        device(cell.width) / ratio,
+        device(cell.height) / ratio,
+        ratio,
+    )
+}
+
 /// Columns and rows that fit `available` logical pixels (padding and scrollbar already removed),
 /// as `FitAddon.proposeDimensions`: whole pixels of the container, floored cell counts, and
 /// xterm's minimums.
@@ -89,6 +109,31 @@ pub fn fit_grid(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// At 125 % the cell is 10 by 23 pixels of the display, 8 by 18.4 in CSS pixels: the
+    /// quotient JavaScript has, which a float does not hold.
+    #[test]
+    fn the_css_cell_is_the_quotient_javascript_has() {
+        let font = FontMetrics {
+            char_width: 8.4,
+            char_height: 18.0,
+        };
+        let cell = cell_metrics(font, 1.0, 0.0, 1.25);
+        assert_eq!(css_cell(cell, 1.25), (8.0, 23.0 / 1.25, 1.25));
+        assert_eq!((92.0 / css_cell(cell, 1.25).1).ceil(), 5.0);
+        assert_eq!((92.0 / f64::from(cell.height)).ceil(), 6.0);
+        // With a line height of 1.1 the cell is 25 pixels high, 20 in CSS pixels.
+        let cell = cell_metrics(font, 1.1, 0.0, 1.25);
+        assert_eq!(css_cell(cell, 1.25), (8.0, 20.0, 1.25));
+        // Chromium widens the float it keeps the scale in.
+        let cell = cell_metrics(font, 1.0, 0.0, 1.1);
+        let ratio = f64::from(1.1f32);
+        assert_eq!(css_cell(cell, 1.1), (9.0 / ratio, 20.0 / ratio, ratio));
+        assert_eq!(
+            css_cell(cell_metrics(font, 1.0, 0.0, 1.0), 0.0),
+            (8.0, 18.0, 1.0)
+        );
+    }
 
     #[test]
     fn fits_a_container_the_layout_has_measured() {
