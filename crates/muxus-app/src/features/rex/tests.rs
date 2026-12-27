@@ -11,6 +11,7 @@ mod lab;
 mod new_terminals;
 mod open;
 mod replies;
+mod section;
 mod session_flows;
 mod session_tabs;
 mod sessions;

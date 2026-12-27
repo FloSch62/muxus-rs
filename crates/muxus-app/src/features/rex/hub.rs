@@ -35,7 +35,11 @@ use muxus_store::prefs::state::RexOpenLinks;
 use muxus_ui::gpui_kit::{Context, EventEmitter};
 
 use super::RexPrefs;
-use super::actions::RexDeed;
+use super::actions::{
+    Asked, RexAnswer, RexAsk, RexDeed, ask_close_rex_terminal, ask_close_rex_window,
+    ask_end_rex_session, ask_new_rex_session, ask_rename_rex_session, ask_rename_rex_terminal,
+    ask_rename_rex_window,
+};
 use super::hosts::{
     KeptFound, PlaceEdge, RexHostRecord, RexHosts, RexLink, RexLinkState, read_stored_hosts,
     record_keeps_sessions, rex_link_of, rex_record_host, write_stored_hosts,
@@ -45,6 +49,7 @@ use super::open::{
     LinkForward, LinkForwarding, RexOpenContext, RexOpenDecision, RexOpenGate, RexOpenQuestion,
     RexOpenResult, TAB_NOT_CONNECTED,
 };
+use super::section::RexRequest;
 use super::sessions::{
     CloseKept, KeptAction, KeptClose, KeptConnection, KeptReading, LastReading, NEWS_READ_MS,
     NOT_READY_TO_ASK, QUIET_PARALLEL, QuietEnd, QuietTries, ReadFailure, RexHostAdded, TEND_MS,
@@ -2658,6 +2663,113 @@ impl RexHub {
             }
         }
         done
+    }
+
+    // -----------------------------------------------------------------------
+    // What a line of the Workloads panel asks for
+    // -----------------------------------------------------------------------
+
+    /// Carry out what a line of the Workloads panel asked for ([`RexRequest`]). What comes
+    /// back is a question to put before the person first (a
+    /// [`super::dialogs::RexDialog`] of its [`RexAsk::question`], then
+    /// [`RexHub::rex_answered`]); nothing where the request was carried out or needed
+    /// nothing.
+    pub fn request(&mut self, request: RexRequest, cx: &mut Context<Self>) -> Option<Box<RexAsk>> {
+        let prefs = self.prefs.clone();
+        let asked = match request {
+            // The panel lists what was read just now: it opens as it is listed.
+            RexRequest::Open {
+                host,
+                session,
+                terminal,
+            } => {
+                self.open(&host, &session, terminal.as_ref(), cx);
+                Asked::Nothing
+            }
+            RexRequest::OpenListed { host, session } => {
+                self.open_listed_rex_session(&host, &session, None, cx);
+                Asked::Nothing
+            }
+            RexRequest::OpenWindow {
+                host,
+                session,
+                window,
+            } => {
+                self.open_rex_window(&host, &session, &window, cx);
+                Asked::Nothing
+            }
+            RexRequest::NewSession { host, server } => ask_new_rex_session(&host, server),
+            RexRequest::StartServer { host } => {
+                self.start_rex_server(&host, cx);
+                Asked::Nothing
+            }
+            RexRequest::NewTerminal { host, session } => {
+                self.new_rex_terminal(&host, &session, cx);
+                Asked::Nothing
+            }
+            RexRequest::Split {
+                host,
+                session,
+                terminal,
+                direction,
+            } => {
+                self.split_rex_terminal(&host, &session, &terminal, direction, cx);
+                Asked::Nothing
+            }
+            RexRequest::RenameSession { host, session } => ask_rename_rex_session(&host, &session),
+            RexRequest::RenameWindow {
+                host,
+                session,
+                window,
+            } => ask_rename_rex_window(&host, &session, &window),
+            RexRequest::RenameTerminal {
+                host,
+                session,
+                terminal,
+            } => ask_rename_rex_terminal(&host, &session, &terminal),
+            RexRequest::EndSession { host, session } => {
+                ask_end_rex_session(&host, &session, &prefs)
+            }
+            RexRequest::CloseWindow {
+                host,
+                session,
+                window,
+            } => ask_close_rex_window(&host, &session, &window, &prefs),
+            RexRequest::CloseTerminal {
+                host,
+                session,
+                terminal,
+            } => ask_close_rex_terminal(&host, &session, &terminal, &prefs),
+            RexRequest::ShowInSidebar { host } => {
+                self.set_hidden(&host, false, cx);
+                Asked::Nothing
+            }
+            // Nothing is read for a window nobody looks at.
+            RexRequest::Refresh { host } => {
+                if self.visible {
+                    self.refresh_rex(&host, false, cx);
+                }
+                Asked::Nothing
+            }
+        };
+        match asked {
+            Asked::Nothing => None,
+            Asked::Do(deed) => {
+                self.rex_do(*deed, cx);
+                None
+            }
+            Asked::Ask(ask) => Some(ask),
+        }
+    }
+
+    /// Do what the answer to a question comes to. True where the box of the question was
+    /// ticked: whoever holds the preferences then turns `confirmRexEnd` off.
+    pub fn rex_answered(&mut self, ask: RexAsk, answer: RexAnswer, cx: &mut Context<Self>) -> bool {
+        let answered = ask.answer(answer);
+        if let Some(deed) = answered.deed {
+            self.rex_do(deed, cx);
+        }
+        answered.stop_asking
     }
 
     // -----------------------------------------------------------------------

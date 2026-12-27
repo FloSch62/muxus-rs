@@ -4,7 +4,8 @@
 //! kept tab holds back.
 //!
 //! Most of it draws nothing: these are the rules the sidebar, the menus and the terminal view
-//! ask. What is drawn here is the questions ([`dialogs::RexDialog`]).
+//! ask. What is drawn here is the questions ([`dialogs::RexDialog`]) and the mark of what the
+//! programs of some terminals report ([`state_icon::rex_state_icon`]).
 //!
 //! # What the sidebar, the tabs and the settings use
 //!
@@ -56,6 +57,14 @@
 //! ([`open::RexOpenQuestion`]) before the person, over the whole window, and emits how it
 //! ended as a [`dialogs::RexDialogEvent`]: the answer goes to [`actions::RexAsk::answer`], the
 //! one about a link to [`hub::RexHub::rex_open_answered`].
+//!
+//! # What the Workloads panel lists
+//!
+//! [`section::kept_section`] is the section of one server on one host as data: the heading,
+//! what stands beneath it in words, and a line per session, window and terminal, each with
+//! the [`section::RexRequest`] its button and its menu entries ask for. The panel draws it
+//! and hands the request on; [`hub::RexHub::request`] carries it out, or hands back the
+//! question to put first, whose answer [`hub::RexHub::rex_answered`] takes.
 
 use muxus_store::prefs::PrefsState;
 use muxus_store::prefs::state::{KeptTabCloseAction, NewTerminalKind, RexOpenLinks};
@@ -67,7 +76,9 @@ pub mod hub;
 pub mod info;
 pub mod open;
 pub mod replies;
+pub mod section;
 pub mod sessions;
+pub mod state_icon;
 pub mod tabs;
 
 #[cfg(test)]
