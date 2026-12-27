@@ -1538,7 +1538,10 @@ fn the_colors_of_the_rail_its_connector_and_the_corner_of_the_card_take_their_ti
 /// (`lastFocused`), and to the list of files only where nothing had it or where that was a
 /// plain text field, in which no shortcut works. Here a files pane that came back to the
 /// front always put the keyboard in its list: someone filtering the files had to press the
-/// filter again. The filter gets the keyboard back now; the field of the path does not.
+/// filter again. The filter gets the keyboard back now, and so does a button of the bars or
+/// the heading of a column that had it (a page keeps its buttons while their tab is hidden;
+/// here the browser keeps their places); the field of the path does not, and neither does
+/// a button that cannot be pressed any more.
 #[gpui::test]
 fn a_files_pane_gives_the_keyboard_back_to_what_had_it_last(cx: &mut TestAppContext) {
     use muxus_app::features::sftp::panel::KeyboardStop;
@@ -1637,6 +1640,71 @@ fn a_files_pane_gives_the_keyboard_back_to_what_had_it_last(cx: &mut TestAppCont
     go_to(&terminal, cx);
     go_to(&files, cx);
     assert!(at(KeyboardStop::Listing, cx));
+
+    // A button of the bars, the button of the views and the heading of a column are no
+    // text fields: the one that had the keyboard has it again.
+    let stop = |id: &'static str, cx: &mut TestAppContext| {
+        window
+            .update(cx, |_, _, cx| {
+                panel.update(cx, |panel, cx| panel.control_stop(id, cx))
+            })
+            .unwrap()
+    };
+    let on = |id: &'static str, cx: &mut TestAppContext| {
+        let stop = stop(id, cx);
+        window
+            .update(cx, |_, window, _| stop.is_focused(window))
+            .unwrap()
+    };
+    let take = |id: &'static str, cx: &mut TestAppContext| {
+        let stop = stop(id, cx);
+        window
+            .update(cx, |_, window, cx| window.focus(&stop, cx))
+            .unwrap();
+        frames(&window, cx);
+    };
+    for id in ["sftp-refresh", "sftp-view", "sftp-sort-size"] {
+        take(id, cx);
+        assert!(on(id, cx));
+        go_to(&terminal, cx);
+        assert!(in_terminal(cx) && !on(id, cx));
+        go_to(&files, cx);
+        assert!(on(id, cx), "{id} has the keyboard again");
+        assert!(!at(KeyboardStop::Listing, cx) && !in_terminal(cx));
+    }
+    // And it is the heading on screen that has it: Enter sorts by its column.
+    let sorted =
+        |cx: &mut TestAppContext| window.update(cx, |_, _, cx| panel.read(cx).sort()).unwrap();
+    let before = sorted(cx);
+    let mut keys = VisualTestContext::from_window(window.into(), cx);
+    keys.simulate_keystrokes("enter");
+    // A key presses what has the keyboard when it is let go.
+    keys.simulate_event(muxus_ui::gpui_kit::KeyUpEvent {
+        keystroke: muxus_ui::gpui_kit::Keystroke::parse("enter").unwrap(),
+    });
+    frames(&window, cx);
+    assert_ne!(sorted(cx), before, "the heading was pressed");
+
+    // A button that cannot be pressed any more when its tab comes back (the folder on
+    // screen has no parent) leaves the keyboard to the list.
+    let folder = window
+        .update(cx, |_, _, cx| panel.read(cx).current_path())
+        .unwrap();
+    assert_ne!(folder, "/");
+    take("sftp-parent", cx);
+    assert!(on("sftp-parent", cx));
+    go_to(&terminal, cx);
+    window
+        .update(cx, |_, window, cx| {
+            panel.update(cx, |panel, cx| panel.navigate_to("/".into(), window, cx))
+        })
+        .unwrap();
+    go_to(&files, cx);
+    assert!(
+        at(KeyboardStop::Listing, cx),
+        "not to a button that cannot be pressed"
+    );
+    assert!(!on("sftp-parent", cx));
 }
 
 /// A `NestedMenu` that stays on the page when it closes fades out over the 120 ms it faded
