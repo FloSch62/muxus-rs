@@ -185,6 +185,16 @@ pub fn seen_through(color: Hsla, opacity: f32, behind: Hsla) -> Hsla {
     .into()
 }
 
+/// The veil over a piece of a dimmed picture that cannot be drawn in other colors (a
+/// picture, a ring that turns, a badge that colors itself): `behind` at what the picture's
+/// opacity leaves of it. The piece is drawn outright on its ground, the opaque color the
+/// picture by itself has under it, and the veil over the box of both. Every point comes out
+/// as in the dimmed picture: where the piece is opaque, where it lets its ground through,
+/// and beside it, where the veiled ground is the color [`seen_through`] gives the ground.
+pub fn veil(opacity: f32, behind: Hsla) -> Hsla {
+    alpha(Hsla { a: 1., ..behind }, 1. - opacity.clamp(0., 1.))
+}
+
 /// The color `t` (0–1) of the way from one to another, as a page's transition moves a
 /// color: channel by channel in sRGB, each weighted by its opacity.
 pub fn lerp(from: Hsla, to: Hsla, t: f32) -> Hsla {
@@ -423,6 +433,39 @@ mod tests {
         // Nothing of the picture shows at 0, all of it at 1.
         assert_eq!(rgb8(seen_through(hex("#1a1b1f"), 0., behind)), rgb8(behind));
         assert_eq!(rgb8(seen_through(hex("#1a1b1f"), 1., behind)), (26, 27, 31));
+    }
+
+    /// A piece that keeps its own colors, on the ground the picture has under it and under
+    /// the veil: the dimmed picture at every point, whatever the piece lets through, and
+    /// beside the piece the ground as `seen_through` draws it.
+    #[test]
+    fn a_piece_under_a_veil_comes_out_as_in_the_dimmed_picture() {
+        let behind = hex("#eff0f3");
+        let close = |a: Hsla, b: Hsla| {
+            let (a, b) = (a.to_rgb(), b.to_rgb());
+            [(a.r, b.r), (a.g, b.g), (a.b, b.b)]
+                .iter()
+                .all(|(x, y)| (x - y).abs() < 0.5 / 255.)
+        };
+        for surface in [hex("#ffffff"), alpha(hex("#3d63dd"), 0.12), hex("#23252b")] {
+            // The ground: the surface as the picture by itself shows it.
+            let ground = over(surface, behind);
+            for piece in [
+                hex("#e5484d"),
+                alpha(hex("#30a46c"), 0.5),
+                alpha(hex("#000000"), 0.),
+            ] {
+                let dimmed = mix_srgb(over(piece, ground), 0.4, behind);
+                let veiled = over(veil(0.4, behind), over(piece, ground));
+                assert!(close(dimmed, veiled), "{dimmed:?} against {veiled:?}");
+            }
+            // Beside the piece the box is the color of the surface around it.
+            let around = over(seen_through(surface, 0.4, behind), behind);
+            assert!(close(over(veil(0.4, behind), ground), around));
+        }
+        // No veil over a picture shown whole, nothing but the veil over one not shown.
+        assert_eq!(veil(1., behind).a, 0.);
+        assert_eq!(veil(0., behind).a, 1.);
     }
 
     #[test]
