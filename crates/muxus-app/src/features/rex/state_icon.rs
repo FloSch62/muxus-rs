@@ -65,6 +65,7 @@ pub fn rex_state_icon(mark: RexStateMark, theme: &Theme) -> AnyElement {
             .child(
                 WorkingRing::new(10., p.primary.main)
                     .thickness(6.)
+                    .track(progress.is_some())
                     .progress(progress.map(|progress| progress as f32)),
             )
             .into_any_element(),
