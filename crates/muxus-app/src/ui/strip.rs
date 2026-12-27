@@ -811,7 +811,7 @@ impl AppShell {
         }
         // What the row takes of a drag is the drops' (`ui::tab_drag`): a tab, hosts, a listed
         // session and the tools of the rail.
-        strip = self.strip_drops(strip, &ctx.pane_id, cx);
+        strip = self.strip_drops(strip, &ctx.pane_id, !shared, window, cx);
         let drop = self
             .tab_motion
             .drop

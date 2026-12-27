@@ -271,6 +271,60 @@ pub fn reveal_room(client_width: f32, actions_width: f32) -> f32 {
     (client_width.round() - actions_width.round()).max(0.)
 }
 
+/// How long the accent's line under a row of tabs takes to come and to go
+/// (`transition: box-shadow` of the row, `theme.transitions.duration.shortest`).
+pub const ROW_LINE_FADE_MS: f32 = 150.;
+
+/// The accent's line under a row of tabs that would open what is dragged over it, on its way
+/// in or out: how much of it showed when it set off, how much it is going to show, and how
+/// long that takes. A line that turns around before it has arrived goes back from where it
+/// is and takes as much less time as it has less way to go, as a page's transition does.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RowLineFade {
+    from: f32,
+    to: f32,
+    lasts_ms: f32,
+}
+
+impl RowLineFade {
+    /// From `shown` of the line (0 none, 1 all of it) toward all of it, or toward none.
+    pub fn toward(lit: bool, shown: f32) -> Self {
+        let (from, to) = (shown.clamp(0., 1.), if lit { 1. } else { 0. });
+        Self {
+            from,
+            to,
+            lasts_ms: ROW_LINE_FADE_MS * (to - from).abs(),
+        }
+    }
+
+    /// Whether the line is coming.
+    pub fn lit(&self) -> bool {
+        self.to > 0.
+    }
+
+    /// Whether the line has arrived `elapsed_ms` after it set off.
+    pub fn over(&self, elapsed_ms: f32) -> bool {
+        elapsed_ms >= self.lasts_ms
+    }
+
+    /// How much of the line shows `elapsed_ms` after it set off. `ease` is the timing
+    /// function of the transition.
+    pub fn amount(&self, elapsed_ms: f32, ease: impl Fn(f32) -> f32) -> f32 {
+        if self.over(elapsed_ms) {
+            return self.to;
+        }
+        let along = ease((elapsed_ms / self.lasts_ms).clamp(0., 1.));
+        self.from + (self.to - self.from) * along
+    }
+}
+
+/// How high the line under a row is with `amount` of the accent's line showing: from the
+/// row's own line (`rest`: 1px inside a pane, none on the canvas) to the accent's 2px
+/// (`inset 0 -1px` to `inset 0 -2px`).
+pub fn row_line_height(rest: f32, amount: f32) -> f32 {
+    rest + (2. - rest) * amount.clamp(0., 1.)
+}
+
 /// How wide the offer to take a tab out of its split is. It lies over the buttons at the end
 /// of the tab's row, which are `actions_width` wide with the line on their left
 /// (`TileDropHint`: `width: 'calc(100% - 4px)'` of the box inside that line, and
@@ -912,6 +966,44 @@ mod tests {
     /// 116.34 wide and stays in sight, a tab of 120.36 at 463.8 brings the row from 329 to
     /// 308; and in a row of 421 a tab of 120 at 353 brings it to 238. Read in fractions the
     /// first two come to 48.56 and 307.46.
+    /// `transition: box-shadow 150ms` of a row of tabs: the accent's line comes and goes in
+    /// 150 ms, and one that turns around on its way goes back from where it is, in as much
+    /// less time as it has less way to go.
+    #[test]
+    fn the_line_under_a_row_comes_and_goes_in_150_ms() {
+        let linear = |x: f32| x;
+        let coming = RowLineFade::toward(true, 0.);
+        assert!(coming.lit());
+        assert_eq!(coming.amount(0., linear), 0.);
+        assert!((coming.amount(75., linear) - 0.5).abs() < 1e-6);
+        assert!(!coming.over(149.));
+        assert!(coming.over(150.));
+        assert_eq!(coming.amount(400., linear), 1.);
+        // The timing function shapes the way, not its ends.
+        let slow_start = |x: f32| x * x;
+        assert!((coming.amount(75., slow_start) - 0.25).abs() < 1e-6);
+        assert_eq!(coming.amount(150., slow_start), 1.);
+
+        // Turned around a third of the way in: back from a third, in a third of the time.
+        let going = RowLineFade::toward(false, 1. / 3.);
+        assert!(!going.lit());
+        assert!((going.amount(0., linear) - 1. / 3.).abs() < 1e-6);
+        assert!((going.amount(25., linear) - 1. / 6.).abs() < 1e-6);
+        assert!(!going.over(49.));
+        assert!(going.over(50.1));
+        assert_eq!(going.amount(60., linear), 0.);
+        // Nothing to do takes no time.
+        assert!(RowLineFade::toward(false, 0.).over(0.));
+
+        // The line grows out of the row's own: 1px inside a pane, none on the canvas.
+        assert_eq!(row_line_height(1., 0.), 1.);
+        assert_eq!(row_line_height(1., 0.5), 1.5);
+        assert_eq!(row_line_height(1., 1.), 2.);
+        assert_eq!(row_line_height(0., 0.), 0.);
+        assert_eq!(row_line_height(0., 0.5), 1.);
+        assert_eq!(row_line_height(0., 1.), 2.);
+    }
+
     /// Measured in the client: buttons of 176.56 in all carry an offer of 171.56, 2 from
     /// their right end. Here it was a pixel wider, over the line on the buttons' left.
     #[test]

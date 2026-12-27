@@ -26,7 +26,8 @@ use muxus_app::state::canvas_drop::{
 use muxus_app::state::tab_drag::in_tile_zone;
 use muxus_app::state::tab_groups::group_key;
 use muxus_app::state::tab_strip::{
-    GROUP_PADDING, RowLayout, TAB_SCROLL_EDGE, reveal_inset, reveal_scroll, separate_hint_width,
+    GROUP_PADDING, RowLayout, RowLineFade, TAB_SCROLL_EDGE, reveal_inset, reveal_scroll,
+    row_line_height, separate_hint_width,
 };
 use muxus_app::state::tab_transfer::{TransferPlacement, adopt_transferred_tab, incoming_tab};
 use muxus_app::state::tab_views::{view_labels, view_of_pane, view_of_tab};
@@ -41,6 +42,7 @@ use muxus_ui::gpui_kit::{
 use muxus_ui::icon::icon;
 use muxus_ui::label::label;
 use muxus_ui::theme::{ActiveTheme, Status, Theme};
+use muxus_ui::widgets::dialog::ease_in_out;
 
 use crate::ui::canvas_drop::{DraggedSession, DropState};
 use crate::ui::rail::DraggedRailItem;
@@ -154,6 +156,8 @@ pub struct TabMotion {
     /// The pane whose row hosts, a listed session or a tool of the rail would open in, with
     /// no tab of the row aimed at (`hostDropOver`).
     pub open_in: Option<String>,
+    /// The accent's line under such a row on its way in or out, by pane, and when it set off.
+    open_in_lines: HashMap<String, (RowLineFade, Instant)>,
     /// What the canvas under the rows shows of the drag (`ui::canvas_drop`).
     pub canvas: DropState,
     /// Escape calls a drag off: the window listens for it from its first frame on.
@@ -1006,24 +1010,58 @@ impl AppShell {
     /// `data-host-drop`): the row follows a tab, hosts, a listed session and the tools of the
     /// rail while they are over it and takes them when they are let go; while it would open
     /// what is dragged in its pane it wears the accent's wash and a line along its bottom.
+    /// `own_line` says that the row has a line of its own there, which the accent's grows
+    /// out of.
     pub(crate) fn strip_drops(
-        &self,
+        &mut self,
         mut strip: Stateful<Div>,
         pane_id: &str,
+        own_line: bool,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        if self.tab_motion.open_in.as_deref() == Some(pane_id) {
-            let primary = cx.theme().palette.primary.main;
-            strip = strip.bg(alpha(primary, 0.14)).child(
-                div()
-                    .debug_selector(|| "strip-open-in".into())
-                    .absolute()
-                    .left_0()
-                    .right_0()
-                    .bottom_0()
-                    .h(px(2.))
-                    .bg(primary),
-            );
+        let lit = self.tab_motion.open_in.as_deref() == Some(pane_id);
+        let primary = cx.theme().palette.primary.main;
+        if lit {
+            strip = strip.bg(alpha(primary, 0.14));
+        }
+        // The wash is there at once; the line comes and goes in 150 ms
+        // (`transition: box-shadow` of the row), out of the row's own line where it has one.
+        let now = Instant::now();
+        let since = |from: Instant| now.duration_since(from).as_secs_f32() * 1000.;
+        let lines = &mut self.tab_motion.open_in_lines;
+        let before = lines.get(pane_id).copied();
+        let shown = before.map_or(0., |(fade, from)| fade.amount(since(from), ease_in_out));
+        if before.map_or(lit, |(fade, _)| fade.lit() != lit) {
+            lines.insert(pane_id.to_owned(), (RowLineFade::toward(lit, shown), now));
+        }
+        if let Some((fade, from)) = lines.get(pane_id).copied() {
+            let amount = fade.amount(since(from), ease_in_out);
+            if !fade.over(since(from)) {
+                window.request_animation_frame();
+            } else if !lit {
+                lines.remove(pane_id);
+            }
+            if lit || amount > 0. {
+                // Over the row's own line, which shows through what is not there yet.
+                let rest = if own_line { 1. } else { 0. };
+                strip = strip.child(
+                    div()
+                        .debug_selector(move || {
+                            if lit {
+                                "strip-open-in".into()
+                            } else {
+                                "strip-open-in-leaving".into()
+                            }
+                        })
+                        .absolute()
+                        .left_0()
+                        .right_0()
+                        .bottom_0()
+                        .h(px(row_line_height(rest, amount)))
+                        .bg(alpha(primary, amount)),
+                );
+            }
         }
         let pane = || pane_id.to_owned();
         let (over_tab, on_tab) = (pane(), pane());

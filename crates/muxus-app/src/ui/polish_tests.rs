@@ -846,6 +846,12 @@ fn a_management_view_takes_no_keyboard_when_its_tab_comes_to_the_front(cx: &mut 
     assert!(kept, "whoever types elsewhere goes on typing there");
 }
 
+/// One frame.
+fn frame(window: &WindowHandle<AppShell>, cx: &mut TestAppContext) {
+    window.update(cx, |_, window, _| window.refresh()).unwrap();
+    cx.run_until_parked();
+}
+
 /// Where something that names itself is painted.
 fn painted(
     window: &WindowHandle<AppShell>,
@@ -944,4 +950,51 @@ fn the_pointer_says_what_an_aim_does_and_the_aim_stays_put_where_less_motion_is_
         Modifiers::none(),
     );
     frames(&window, cx);
+}
+
+/// `transition: box-shadow` of a row of tabs (150 ms): the accent's line under a row that
+/// would open what is dragged over it grows in, and fades out once the row would not, while
+/// the wash comes and goes at once. Here the line was there and gone from one frame to the
+/// next.
+#[gpui::test]
+fn the_line_under_a_row_that_takes_a_drop_fades_in_and_out(cx: &mut TestAppContext) {
+    let fx = Fixture::start(|_| {});
+    let (window, ids) = window_with(&fx, &["a"], cx);
+    let pane = window
+        .update(cx, |shell, _, _| {
+            shell.tabs.tab(&ids[0]).expect("the tab").pane_id.clone()
+        })
+        .unwrap();
+    let open_in = |pane: Option<&str>, cx: &mut TestAppContext| {
+        window
+            .update(cx, |shell, _, cx| {
+                shell.tab_motion.open_in = pane.map(str::to_owned);
+                cx.notify();
+            })
+            .unwrap();
+        frame(&window, cx);
+    };
+    let longer_than_the_fade = Duration::from_millis(220);
+    assert!(painted(&window, "strip-open-in", cx).is_none());
+
+    // The row would open what is dragged: its line sets off from nothing (a row of the
+    // canvas has no line of its own), and is the accent's 2px once the fade is through.
+    open_in(Some(&pane), cx);
+    let line = painted(&window, "strip-open-in", cx).expect("the line");
+    assert_eq!(line.size.height, px(0.));
+    std::thread::sleep(longer_than_the_fade);
+    frame(&window, cx);
+    let line = painted(&window, "strip-open-in", cx).expect("the line");
+    assert_eq!(line.size.height, px(2.));
+
+    // It would no longer: the line leaves from where it is, and is gone when the fade is
+    // through.
+    open_in(None, cx);
+    assert!(painted(&window, "strip-open-in", cx).is_none());
+    let leaving = painted(&window, "strip-open-in-leaving", cx).expect("the line on its way out");
+    assert_eq!(leaving.size.height, px(2.));
+    std::thread::sleep(longer_than_the_fade);
+    frame(&window, cx);
+    assert!(painted(&window, "strip-open-in-leaving", cx).is_none());
+    assert!(painted(&window, "strip-open-in", cx).is_none());
 }
