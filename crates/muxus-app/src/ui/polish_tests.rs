@@ -568,3 +568,105 @@ fn the_count_of_mirrored_terminals_is_smaller_on_the_bar_of_focus_mode(cx: &mut 
     focus_mode(false, cx);
     assert!(!compact(cx));
 }
+
+/// `LayoutChoices`: the drawings of "Pane layout" are items of their menu. In the client
+/// Down walks Separate tabs, Columns, Rows and then the rows under them, Left and Right do
+/// nothing, and Enter and Space choose the drawing under the keyboard. Here the drawings
+/// took the pointer alone: the arrows walked the rows under them and nothing else.
+#[gpui::test]
+fn the_drawings_of_the_layout_menu_are_walked_and_chosen_with_the_keyboard(
+    cx: &mut TestAppContext,
+) {
+    use muxus_app::state::tab_menu::TabMenuAction;
+    use muxus_app::state::workspace_layout::{PaneDirection, flatten_pane_layout};
+    use muxus_ui::gpui_kit::{KeyUpEvent, Keystroke};
+
+    use crate::ui::shell::ShellMenu;
+    use crate::ui::strip::StripMenu;
+
+    let fx = Fixture::start(|_| {});
+    let (window, ids) = window_with(&fx, &["web-01"], cx);
+    // Two panes on screen, side by side.
+    window
+        .update(cx, |shell, window, cx| {
+            let split = TabMenuAction::Split(PaneDirection::Right);
+            shell.run_tab_menu_action(&ids[0], split, window, cx);
+            for tab in &mut shell.tabs.tabs {
+                tab.connect_on_mount = false;
+            }
+        })
+        .unwrap();
+    frames(&window, cx);
+    // How the panes on screen share it: how many stand side by side, and how many one
+    // above the other.
+    let on_screen = |cx: &mut TestAppContext| {
+        window
+            .update(cx, |shell, _, _| {
+                let stage = shell.tabs.stage.as_ref().expect("panes on screen");
+                let panes = flatten_pane_layout(stage).panes;
+                let apart = |of: fn(&muxus_app::state::workspace_layout::LayoutRect) -> f64| {
+                    let mut starts: Vec<i64> = panes
+                        .iter()
+                        .map(|pane| (of(&pane.rect) * 1000.) as i64)
+                        .collect();
+                    starts.sort_unstable();
+                    starts.dedup();
+                    starts.len()
+                };
+                (apart(|rect| rect.x), apart(|rect| rect.y))
+            })
+            .unwrap()
+    };
+    let (columns, rows, tabs) = ((2, 1), (1, 2), (1, 1));
+    assert_eq!(on_screen(cx), columns);
+
+    // The menu opened, the keyboard on its first item, then the keys of `walk`, then `press`
+    // pressed and let go: a key presses an item when it is let go.
+    let choose = |walk: &str, press: &'static str, cx: &mut TestAppContext| {
+        window
+            .update(cx, |shell, _, cx| {
+                shell.menu = Some(ShellMenu::Strip(StripMenu::Layout {
+                    view_id: None,
+                    position: point(px(700.), px(80.)),
+                }));
+                cx.notify();
+            })
+            .unwrap();
+        frames(&window, cx);
+        // Tests have no frame loop: the frame after the one that drew the menu, in which
+        // the menu takes the keyboard.
+        window
+            .update(cx, |_, window, cx| window.simulate_next_frame(cx))
+            .unwrap();
+        cx.run_until_parked();
+        cx.simulate_keystrokes(window.into(), "home");
+        cx.simulate_keystrokes(window.into(), walk);
+        cx.simulate_keystrokes(window.into(), press);
+        VisualTestContext::from_window(window.into(), cx).simulate_event(KeyUpEvent {
+            keystroke: Keystroke::parse(press).unwrap(),
+        });
+        frames(&window, cx);
+        let open = window
+            .update(cx, |shell, _, _| shell.menu.take().is_some())
+            .unwrap();
+        (open, on_screen(cx))
+    };
+    // The first item is "Separate tabs", and Down from it "Columns", then "Rows".
+    assert_eq!(choose("down down", "enter", cx), (false, rows));
+    assert_eq!(choose("down", "space", cx), (false, columns));
+    assert_eq!(choose("down down", "space", cx), (false, rows));
+    // Under the drawings comes "Even out panes", which leaves the panes where they are, and
+    // Up from it is the last drawing again.
+    assert_eq!(choose("down down down", "enter", cx), (false, rows));
+    assert_eq!(
+        choose("down down down up up", "enter", cx),
+        (false, columns)
+    );
+    // Left and Right are no keys of this menu: the drawings are no row to walk.
+    assert_eq!(
+        choose("down down right left left", "enter", cx),
+        (false, rows)
+    );
+    // The first item itself: the tab in front has the window alone.
+    assert_eq!(choose("right", "enter", cx), (false, tabs));
+}

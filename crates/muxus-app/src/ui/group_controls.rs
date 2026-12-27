@@ -38,7 +38,7 @@ use muxus_ui::label::label;
 use muxus_ui::text::TextStyleExt;
 use muxus_ui::theme::tab_style::{GroupSurface, group_surface};
 use muxus_ui::theme::{ActiveTheme, Theme};
-use muxus_ui::widgets::menu::{self, MenuItem, menu_divider};
+use muxus_ui::widgets::menu::{self, MenuChoice, MenuItem, menu_divider};
 use muxus_ui::widgets::tooltip::Placement as TipPlacement;
 use muxus_ui::widgets::typography::{caption, text};
 use muxus_ui::widgets::{AnchorBounds, IconButton, Tooltip, bounds_probe};
@@ -798,42 +798,56 @@ impl AppShell {
             return menu::paper(&theme);
         };
         let pane = tab.pane_id.clone();
-        let (hover, bright) = (p.action.hover, p.text.primary);
-        let choice = |name: &'static str, root: &PaneNode| {
+        let (hover, bright, quiet) = (p.action.hover, p.text.primary, p.text.secondary);
+        // A row of a menu under the keyboard (`.Mui-focusVisible`).
+        let under_keys = p.action.selected;
+        // Each drawing is an item of the menu (`MenuItem` in `LayoutChoices`): the arrows
+        // stop at it on their way down the menu, and Enter and Space choose it. Under the
+        // keyboard it looks as it does under the pointer, on the tint of such a row.
+        let choice = |name: &'static str, root: PaneNode| {
             let group: SharedString = format!("layout-choice-{name}").into();
-            div()
-                .id(ElementId::Name(group.clone()))
-                .group(group.clone())
-                .flex()
-                .flex_col()
-                .flex_none()
-                .items_center()
-                .gap(px(4.))
-                .px(px(menu::ITEM_PADDING_X))
-                .py(px(menu::ITEM_PADDING_Y))
-                .rounded(px(menu::ITEM_RADIUS))
-                .cursor_pointer()
-                .hover(move |s| s.bg(hover))
-                .child(layout_diagram(
-                    root,
-                    &pane,
-                    CHOICE_DIAGRAM,
-                    p.text.secondary,
-                    Some((group.clone(), bright)),
-                ))
-                .child(
-                    div()
-                        .ui_font(12., 450.)
-                        .line_height(px(18.))
-                        .text_color(p.text.secondary)
-                        .whitespace_nowrap()
-                        .group_hover(group, move |s| s.text_color(bright))
-                        .child(name),
-                )
-                .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+            let pane = pane.clone();
+            MenuChoice::new(ElementId::Name(group.clone()))
+                .label(name)
+                .content(move |choice, focused| {
+                    let ink = if focused { bright } else { quiet };
+                    choice
+                        .group(group.clone())
+                        .flex()
+                        .flex_col()
+                        .flex_none()
+                        .items_center()
+                        .gap(px(4.))
+                        .px(px(menu::ITEM_PADDING_X))
+                        .py(px(menu::ITEM_PADDING_Y))
+                        .rounded(px(menu::ITEM_RADIUS))
+                        .map(|choice| {
+                            if focused {
+                                choice.bg(under_keys)
+                            } else {
+                                choice.hover(move |s| s.bg(hover))
+                            }
+                        })
+                        .child(layout_diagram(
+                            &root,
+                            &pane,
+                            CHOICE_DIAGRAM,
+                            ink,
+                            Some((group.clone(), bright)),
+                        ))
+                        .child(
+                            div()
+                                .ui_font(12., 450.)
+                                .line_height(px(18.))
+                                .text_color(ink)
+                                .whitespace_nowrap()
+                                .group_hover(group, move |s| s.text_color(bright))
+                                .child(name),
+                        )
+                })
         };
         let mut choices = div().flex().child(
-            choice("Separate tabs", &PaneNode::pane(pane.clone(), None)).on_click(cx.listener({
+            choice("Separate tabs", PaneNode::pane(pane.clone(), None)).on_click(cx.listener({
                 let view = view_id.map(str::to_owned);
                 move |this, _: &ClickEvent, _, cx| {
                     this.menu = None;
@@ -847,7 +861,7 @@ impl AppShell {
         let ids = IdGen::sequential();
         for (mode, name) in layouts_for(count_panes(&stage)) {
             let root = compose_groups(&groups, &arrange_panes(&stage, &tab.id, mode, &ids));
-            choices = choices.child(choice(name, &root).on_click(cx.listener({
+            choices = choices.child(choice(name, root).on_click(cx.listener({
                 let view = view_id.map(str::to_owned);
                 move |this, _: &ClickEvent, _, cx| {
                     this.menu = None;
