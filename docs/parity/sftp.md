@@ -209,6 +209,7 @@ Crops of the reference: the panel is `1040,93,380,787`, the editor
 | a picture (PNG with a hole, SVG), fitted / filling, against the 0.18 client at 1365×714 (`scenes sftp`, `MUXUS_SCENE=preview MUXUS_PREVIEW_FILE=…`) | 0.00% / 0.41% | — | filling: the tooltip, which a capture of the client does not show |
 | AVIF: with a hole, turned, turned and mirrored, a grid, cut at the corner, cut in the middle; fitted / filling | 0.00–0.01% / 0.01–0.40% | — | as above |
 | a font (JetBrains Mono bold italic as TTF; a WOFF2 of box-drawing signs only, so every letter is the standard font's), against the 0.18 client's editor at 1079 wide | 1.69%, 1.51% | 1.56%, 1.41% | the edges of the letters; every line and label within 1 device px |
+| a film (640×360, H.264) and a sound file (MP3) at rest, against the 0.18 client's editor at 1079 wide | 0.88%, 0.26% | 0.88%, 0.25% | the edges of the signs and the time; the states of the players are in their sections below |
 | sftp-sides.png, the left side (`48,59,690,420` of the reference, `scenes sftp` with `MUXUS_SCENE=sides`) | 2.68% | 2.71% | the panel is 6 px wider (the window's card inset, see below), so the filter and the reload sign sit 2–3 px further right; the dates of the seeded files |
 | sftp-sides.png, the right side | 5.92% | 4.17% | as the left side; the reference has the pointer on *Copy 2 selected items to web-02* and its tooltip |
 
