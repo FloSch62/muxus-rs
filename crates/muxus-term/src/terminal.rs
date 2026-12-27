@@ -468,7 +468,12 @@ impl Emulator {
         // A run of text does not go on from one write to the next.
         self.core.end_run();
         self.filter.mind_runs(self.core.minds_runs());
-        let segments = self.filter.feed(data);
+        let segments = if self.filter.passes(data) {
+            self.core.process(data);
+            Vec::new()
+        } else {
+            self.filter.feed(data)
+        };
         for segment in segments {
             match segment {
                 Segment::Bytes(bytes) => self.core.process(&bytes),

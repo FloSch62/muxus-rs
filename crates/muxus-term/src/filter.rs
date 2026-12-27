@@ -203,6 +203,9 @@ const SOFT_HYPHEN: [u8; 2] = [0xc2, 0xad];
 const MAX_DCS_QUERY: usize = 256;
 /// A CSI sequence longer than this passes through as is instead of being buffered further.
 const MAX_CSI: usize = 4096;
+/// A CSI sequence with no more parameter bytes than this, and all of it in one write, is read
+/// in one go.
+const FAST_CSI: usize = 64;
 /// OSC payloads longer than this are dropped rather than buffered without bound.
 const MAX_OSC_PAYLOAD: usize = 1 << 20;
 
@@ -310,29 +313,69 @@ impl StreamFilter {
         self.runs = on;
     }
 
-    pub fn feed(&mut self, input: &[u8]) -> Vec<Segment> {
-        if self.partial.is_empty() && input.is_ascii() {
-            self.take(input);
-        } else {
-            let text = self.decode(input);
-            self.decoded = true;
-            self.take(&text);
-            self.decoded = false;
+    /// Whether a write is text and nothing else, which the emulator can hand to the engine as
+    /// it is: what `feed` would give back is these bytes in one piece. Most of what a program
+    /// prints in bulk is such writes, and they are neither copied nor walked through.
+    pub fn passes(&mut self, input: &[u8]) -> bool {
+        let plain = self.state == State::Ground
+            && !self.runs
+            && self.partial.is_empty()
+            && input.is_ascii()
+            && memchr::memchr(0x1b, input).is_none();
+        if plain {
+            self.printed_by(input);
         }
+        plain
+    }
+
+    pub fn feed(&mut self, input: &[u8]) -> Vec<Segment> {
+        let mut begun = 0;
+        if !self.partial.is_empty() {
+            // The character the write before ended in the middle of, with what can continue it.
+            begun = input
+                .iter()
+                .position(|byte| !(0x80..0xc0).contains(byte))
+                .unwrap_or(input.len());
+            self.take_encoded(&input[..begun], begun == input.len());
+        }
+        self.take(&input[begun..]);
         // Bytes passed through so far go out now; a partial sequence stays pending.
         self.flush_bytes();
         std::mem::take(&mut self.out)
     }
 
-    /// Read a write that is not plain ASCII as xterm.js reads UTF-8: bytes that are no UTF-8
-    /// are left out, a sequence the write ends in the middle of waits for the next write, and
-    /// a byte order mark is no character. The C1 controls become one byte each (see [`c1`]).
-    /// What comes back is UTF-8 but for those.
-    fn decode(&mut self, input: &[u8]) -> Vec<u8> {
-        let mut bytes = std::mem::take(&mut self.partial);
-        bytes.extend_from_slice(input);
+    /// A piece of a write that is not plain ASCII, read as xterm.js reads UTF-8 (see
+    /// `decode`) and then taken as any other. Only these pieces are read so: most of what a
+    /// terminal is sent is ASCII, which needs no reading. A piece ends where the write does
+    /// (`last`) or before an ASCII byte, so no character lies across two of them.
+    fn take_encoded(&mut self, piece: &[u8], last: bool) {
+        self.decoded = true;
+        if self.partial.is_empty() && std::str::from_utf8(piece).is_ok() && !rewritten(piece) {
+            // It is what reading it would give.
+            self.take(piece);
+        } else {
+            let text = self.decode(piece, last);
+            self.take(&text);
+        }
+        self.decoded = false;
+    }
+
+    /// Read bytes as xterm.js reads UTF-8: bytes that are no UTF-8 are left out, a sequence
+    /// the write ends in the middle of (`last`: these are its last bytes) waits for the next
+    /// write, and a byte order mark is no character. The C1 controls become one byte each
+    /// (see [`c1`]). What comes back is UTF-8 but for those.
+    fn decode(&mut self, input: &[u8], last: bool) -> Vec<u8> {
+        let joined;
+        let bytes = if self.partial.is_empty() {
+            input
+        } else {
+            let mut all = std::mem::take(&mut self.partial);
+            all.extend_from_slice(input);
+            joined = all;
+            &joined[..]
+        };
         let mut text = Vec::with_capacity(bytes.len());
-        let mut rest = &bytes[..];
+        let mut rest = bytes;
         loop {
             match std::str::from_utf8(rest) {
                 Ok(valid) => {
@@ -345,7 +388,10 @@ impl StreamFilter {
                     match error.error_len() {
                         Some(length) => rest = &after[length..],
                         None => {
-                            self.partial = after.to_vec();
+                            // Before a byte that does not go on with it, it is no UTF-8.
+                            if last {
+                                self.partial = after.to_vec();
+                            }
                             break;
                         }
                     }
@@ -357,6 +403,13 @@ impl StreamFilter {
 
     fn take(&mut self, input: &[u8]) {
         let mut index = 0;
+        // Where the next byte is that is not ASCII. What was read as UTF-8 already is not
+        // looked at again.
+        let mut high = if self.decoded {
+            usize::MAX
+        } else {
+            next_high(input, 0)
+        };
         while index < input.len() {
             // Text and the payloads of strings passed through are copied in runs up to the next
             // byte that can change the state; only those bytes go through `step`.
@@ -401,8 +454,40 @@ impl StreamFilter {
             if let Some(run) = run
                 && run > 0
             {
-                self.take_run(&rest[..run]);
                 index += run;
+                if index <= high {
+                    self.take_run(&rest[..run]);
+                } else {
+                    self.take_encoded(&rest[..run], index == input.len());
+                    high = next_high(input, index);
+                }
+                continue;
+            }
+            // A whole control sequence, which most are: `finish_csi` without the steps to it.
+            if self.state == State::Ground
+                && let [0x1b, b'[', after @ ..] = rest
+                && let Some(body) = after
+                    .iter()
+                    .take(FAST_CSI)
+                    .position(|byte| !(0x20..=0x3f).contains(byte))
+                && (0x40..=0x7e).contains(&after[body])
+            {
+                self.finish_csi(&rest[..body + 3]);
+                index += body + 3;
+                if self.runs {
+                    self.push(Segment::RunEnds);
+                }
+                continue;
+            }
+            if index == high {
+                // Outside a run: the bytes up to the next ASCII one.
+                let more = rest
+                    .iter()
+                    .position(|byte| *byte < 0x80)
+                    .unwrap_or(rest.len());
+                index += more;
+                self.take_encoded(&rest[..more], index == input.len());
+                high = next_high(input, index);
                 continue;
             }
             self.step(input[index]);
@@ -1080,6 +1165,33 @@ impl StreamFilter {
 }
 
 /// Copy decoded text, with each C1 control as its one byte and without byte order marks.
+/// Where the first byte from `from` on is that is not ASCII, or the length where none is.
+fn next_high(input: &[u8], from: usize) -> usize {
+    let rest = &input[from..];
+    if rest.is_ascii() {
+        return input.len();
+    }
+    let mut at = 0;
+    while rest.len() - at >= 32 && rest[at..at + 32].is_ascii() {
+        at += 32;
+    }
+    let within = rest[at..].iter().position(|byte| *byte >= 0x80);
+    from + at + within.unwrap_or(rest.len() - at)
+}
+
+/// Whether `push_decoded` changes this text: it holds a C1 control or a byte order mark.
+fn rewritten(text: &[u8]) -> bool {
+    let mut index = 0;
+    while let Some(found) = memchr::memchr2(0xc2, 0xef, &text[index..]) {
+        let at = index + found;
+        if matches!(text[at..], [0xc2, 0x80..=0x9f, ..] | [0xef, 0xbb, 0xbf, ..]) {
+            return true;
+        }
+        index = at + 1;
+    }
+    false
+}
+
 fn push_decoded(out: &mut Vec<u8>, text: &[u8]) {
     let mut passed = 0;
     let mut index = 0;

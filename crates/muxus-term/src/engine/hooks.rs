@@ -1335,6 +1335,38 @@ impl Hooks<'_> {
     }
 }
 
+impl Hooks<'_> {
+    /// [`Handler::input_ascii_str`] where something may be in the way of the text.
+    #[inline(never)]
+    fn input_ascii_str_with_care(&mut self, text: &str) {
+        // Half a wide character anywhere on the row is in the way too.
+        if self.marks.orphans || self.marks.last_width.is_some() || !self.clear_of_marks(text.len())
+        {
+            return self.print_ascii_with_care(text);
+        }
+        // The character printed last is one of these now.
+        self.marks.dropped = false;
+        self.term.input_ascii_str(text);
+    }
+
+    /// [`Handler::linefeed`] where the rows have marks to keep.
+    #[inline(never)]
+    fn linefeed_with_care(&mut self) {
+        let row = self.term.grid.cursor.pos.row.0;
+        // A cursor one further than past the last column (see `Marks::beyond`) comes back by
+        // one as any that waits to wrap does, and so still waits.
+        let beyond =
+            std::mem::take(&mut self.marks.beyond) > 0 && self.term.grid.cursor.should_wrap;
+        self.scrolling_index(|term| term.linefeed());
+        if beyond {
+            self.term.grid.cursor.should_wrap = true;
+        }
+        if self.term.grid.cursor.pos.row.0 == row + 1 {
+            self.set_wraps(row, false);
+        }
+    }
+}
+
 impl Handler for Hooks<'_> {
     // ---- text ----------------------------------------------------------------------------
 
@@ -1353,16 +1385,9 @@ impl Handler for Hooks<'_> {
 
     #[inline]
     fn input_ascii_str(&mut self, text: &str) {
+        // Kept apart, so that text with nothing in its way goes straight to the engine.
         if self.marks.careful {
-            // Half a wide character anywhere on the row is in the way too.
-            if self.marks.orphans
-                || self.marks.last_width.is_some()
-                || !self.clear_of_marks(text.len())
-            {
-                return self.print_ascii_with_care(text);
-            }
-            // The character printed last is one of these now.
-            self.marks.dropped = false;
+            return self.input_ascii_str_with_care(text);
         }
         self.term.input_ascii_str(text);
     }
@@ -1506,18 +1531,7 @@ impl Handler for Hooks<'_> {
         if !self.marks.careful {
             return self.term.linefeed();
         }
-        let row = self.term.grid.cursor.pos.row.0;
-        // A cursor one further than past the last column (see `Marks::beyond`) comes back by
-        // one as any that waits to wrap does, and so still waits.
-        let beyond =
-            std::mem::take(&mut self.marks.beyond) > 0 && self.term.grid.cursor.should_wrap;
-        self.scrolling_index(|term| term.linefeed());
-        if beyond {
-            self.term.grid.cursor.should_wrap = true;
-        }
-        if self.term.grid.cursor.pos.row.0 == row + 1 {
-            self.set_wraps(row, false);
-        }
+        self.linefeed_with_care();
     }
 
     #[inline]
