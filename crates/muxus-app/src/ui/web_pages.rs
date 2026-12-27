@@ -6,7 +6,8 @@
 //! A page is drawn by a process of its own (`muxus_webview::PageHosts`), one for all the tabs
 //! of a saved page, so they share its cookies and its route. Where the display server lets a
 //! window sit inside another one (X11), the page is in the tab; elsewhere it is in a window
-//! of its own that follows the tab.
+//! of its own that follows the tab. `MUXUS_WEB_PAGES=window` (read once at startup) asks
+//! for the window on X11 too.
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -93,7 +94,9 @@ impl Global for WebPages {}
 pub fn install(backend: &Backend, cx: &mut App) {
     let user_data = backend.paths().user_data.clone();
     // GPUI draws its windows itself; only on X11 can another process put one inside.
-    let embeds = cfg!(target_os = "linux") && cx.compositor_name() == "X11";
+    let embeds = cfg!(target_os = "linux")
+        && cx.compositor_name() == "X11"
+        && std::env::var("MUXUS_WEB_PAGES").as_deref() != Ok("window");
     let hosts = muxus_webview::AVAILABLE
         .then(|| PageHosts::for_current_exe(user_data.join("web-pages")).ok())
         .flatten()
@@ -348,9 +351,16 @@ fn dispatch(event: PageHostEvent, cx: &mut App) {
             PageEvent::CycleTab { view, back } => in_shell(view, cx, |shell, _, window, cx| {
                 shell.run_command(if back { "tab.previous" } else { "tab.next" }, window, cx);
             }),
-            PageEvent::Pressed { view } => in_shell(view, cx, |shell, tab_id, window, cx| {
-                shell.web_page_pressed(tab_id, window, cx)
-            }),
+            PageEvent::Pressed { view } => {
+                // A menu that was open closes as for a press beside it. What it tells may be
+                // the window's shell, so that is not being updated meanwhile.
+                in_window(view, cx, |window, cx| {
+                    occlusion::press_outside(window, cx);
+                });
+                in_shell(view, cx, |shell, tab_id, window, cx| {
+                    shell.web_page_pressed(tab_id, window, cx)
+                })
+            }
             PageEvent::Opened { view, embedded } => {
                 in_view(view, cx, |view, _, cx| view.opened(embedded, cx))
             }
@@ -410,6 +420,21 @@ fn in_view(
     let _ = window.update(cx, |_, window, cx| {
         let _ = view.update(cx, |view, cx| run(view, window, cx));
     });
+}
+
+/// Run something in the window of the view a page's process names, with nothing of it
+/// being updated.
+fn in_window(id: u64, cx: &mut App, run: impl FnOnce(&mut Window, &mut App)) {
+    let Some(window) = cx
+        .global::<WebPages>()
+        .views
+        .iter()
+        .find(|entry| entry.id == id)
+        .map(|entry| entry.window)
+    else {
+        return;
+    };
+    let _ = window.update(cx, |_, window, cx| run(window, cx));
 }
 
 /// Run something in the window of the view a page's process names.
@@ -646,6 +671,20 @@ impl AppShell {
                 view.start(cx);
             });
         }
+        // The page of the tab in front takes the keyboard when its tab comes to the front,
+        // and gets it back from a dialog, as a terminal does (`sync_terminals`); menus and
+        // dialogs keep it.
+        let front = self.tabs.active_id.clone();
+        if front != self.focused_tab
+            && self.menu.is_none()
+            && !self.modal_open()
+            && let Some(id) = front.filter(|id| self.web_pages.tabs.contains_key(id))
+        {
+            self.focused_tab = Some(id.clone());
+            cx.defer_in(window, move |this, window, cx| {
+                this.focus_web_page(&id, window, cx);
+            });
+        }
         // What this frame draws over the pages is known once it is painted.
         occlusion::watch_frame(window);
         let shell = cx.entity().downgrade();
@@ -810,16 +849,28 @@ impl AppShell {
                 title,
                 url,
             } => self.open_web_page_in_browser(profile.clone(), title.clone(), url.clone(), cx),
+            // `dom-ready`: the page of the tab in front takes the keyboard; menus and
+            // dialogs keep it.
+            WebPageViewEvent::Ready => {
+                if self.tabs.active_id.as_deref() == Some(tab_id)
+                    && self.menu.is_none()
+                    && !self.modal_open()
+                {
+                    self.focused_tab = Some(tab_id.to_owned());
+                    self.focus_web_page(tab_id, window, cx);
+                }
+            }
             WebPageViewEvent::Keyboard { held } => {
                 // The page takes the keyboard from the window as the display server sees
                 // it; the window is the active one all the same.
-                let held = *held || self.web_page_has_keyboard(cx);
-                occlusion::hold_keyboard(window, held);
-                self.window_active = window.is_window_active() || held;
+                let any = *held || self.web_page_has_keyboard(cx);
+                occlusion::hold_keyboard(window, any);
+                self.window_active = window.is_window_active() || any;
+                // The pane of the page that took it is the one in front.
                 if let Some(pane_id) = self
                     .tabs
                     .tab(tab_id)
-                    .filter(|_| held)
+                    .filter(|tab| *held && tab.pane_id != self.tabs.active_pane_id)
                     .map(|tab| tab.pane_id.clone())
                 {
                     self.tabs.focus_pane(&pane_id);
@@ -830,10 +881,9 @@ impl AppShell {
         }
     }
 
-    /// A mouse button went down inside a page: its pane is the one in front, the page has
-    /// the keyboard, and a menu that was open closes as for a press beside it.
+    /// A mouse button went down inside a page: its pane is the one in front, and the page
+    /// has the keyboard.
     fn web_page_pressed(&mut self, tab_id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        occlusion::press_outside(window, cx);
         if let Some(pane_id) = self.tabs.tab(tab_id).map(|tab| tab.pane_id.clone()) {
             self.tabs.focus_pane(&pane_id);
             self.tabs_changed(cx);

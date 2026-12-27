@@ -60,6 +60,8 @@ pub enum WebPageViewEvent {
     },
     /// The page took the keyboard, or lost it. One that has it is in the pane in front.
     Keyboard { held: bool },
+    /// The page's view is there and tells of itself for the first time.
+    Ready,
 }
 
 /// Asks something of a page's process; false when the page has none.
@@ -174,6 +176,8 @@ pub struct WebPageView {
     held: bool,
     /// The page's process was asked to show the view.
     asked: bool,
+    /// The view told of itself since it was asked for.
+    ready: bool,
     parent: Option<u64>,
     /// The page is inside the tab; otherwise in a window of its own.
     embedded: bool,
@@ -227,6 +231,7 @@ impl WebPageView {
             browsers: None,
             held: false,
             asked: false,
+            ready: false,
             embedded: parent.is_some(),
             parent,
             slot: Rc::new(Slot::default()),
@@ -367,6 +372,7 @@ impl WebPageView {
         self.placed = None;
         self.keyboard = false;
         self.has_keyboard = false;
+        self.ready = false;
         self.asked = self.send(
             PageCommand::Open {
                 view: self.id,
@@ -443,6 +449,12 @@ impl WebPageView {
     ) {
         self.state.told(url, loading, can_go_back, can_go_forward);
         self.show_address(window, cx);
+        // The first word of a view: it is there (`dom-ready`), and takes the keyboard when
+        // its tab is the one in front.
+        if !self.ready {
+            self.ready = true;
+            cx.emit(WebPageViewEvent::Ready);
+        }
         cx.notify();
     }
 
@@ -1107,3 +1119,6 @@ impl Render for WebPageView {
             .child(body)
     }
 }
+
+#[cfg(test)]
+mod tests;
