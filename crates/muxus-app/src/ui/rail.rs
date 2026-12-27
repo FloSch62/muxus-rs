@@ -22,9 +22,9 @@ use muxus_app::state::flow_geometry::{
 use muxus_app::state::rail_outline::{Outline, Seg, carve_half, connector};
 use muxus_app::state::sidebar_rail::{
     CONNECTOR_SLIDE_MS, RAIL_LABEL_OFFSET, RailAction, RailCarveEnd, RailEntry, RailItemId,
-    appearance_label, badge_text, forwarding_label, pin_label, rail_ease, rail_entries,
-    rail_items_left_out, rail_key_target, rail_motion_ms, revealed_width, roving_view, shown_view,
-    source_control_label, transition, view_meta, view_order,
+    appearance_label, badge_text, forwarding_label, panel_fill_share, pin_label, rail_ease,
+    rail_entries, rail_items_left_out, rail_key_target, rail_motion_ms, revealed_width,
+    roving_view, shown_view, source_control_label, transition, view_meta, view_order,
 };
 use muxus_app::state::ui::{EnvironmentsScope, ShowsSidebar, SidebarState, SidebarView};
 use muxus_app::state::window_prefs;
@@ -91,6 +91,8 @@ pub struct RailState {
     reveals: HashMap<RailItemId, Glide>,
     /// The view in front, and since when: it settles in as it comes to the front.
     front: Option<(SidebarView, Instant)>,
+    /// Since when the view in front fills the window: it grows out of the sidebar it was.
+    full_since: Option<Instant>,
 }
 
 /// A value on its way to where it belongs, as a CSS transition moves a property: from
@@ -200,6 +202,14 @@ impl RailState {
     /// Since when the view in front is in front, for the way it settles in.
     pub fn front_since(&self) -> Option<Instant> {
         self.front.map(|(_, since)| since)
+    }
+
+    /// How far the panel that fills the window has grown out of the sidebar it was, and
+    /// whether it still grows (`panel_fill_share`); grown where no panel fills it.
+    pub fn fill_share(&self, reduce_motion: bool) -> (f32, bool) {
+        self.full_since.map_or((1., false), |since| {
+            panel_fill_share(since.elapsed().as_secs_f32() * 1000., reduce_motion)
+        })
     }
 
     /// The radius of the card's corner beside the rail's first item, on its way to `to`
@@ -446,6 +456,13 @@ impl AppShell {
         // Changing views or closing the panel always ends the overlay.
         if !(open && self.rail.full_view == Some(view)) {
             self.rail.full_view = None;
+        }
+        // A panel grows from the frame it fills the window in (`muxus-panel-fill`).
+        match self.rail.full_view {
+            Some(_) => {
+                self.rail.full_since.get_or_insert_with(Instant::now);
+            }
+            None => self.rail.full_since = None,
         }
         if open && view == SidebarView::SourceControl {
             self.rail.source_control_opened = true;

@@ -1545,3 +1545,77 @@ fn the_menus_of_a_terminal_fade_out_and_the_menu_of_a_tab_is_gone_at_once(cx: &m
     show(None, cx);
     assert_eq!(leaving(cx), (false, None));
 }
+
+/// `muxus-panel-fill` of `Sidebar.tsx`: a panel that fills the window grows out of the
+/// sidebar it was over 200 ms. It is laid out from the first frame where it ends up and as
+/// wide as it ends up, and cut to the sidebar's width at first, so nothing in it is laid out
+/// anew on the way. Where less motion is asked for it fills at once, and on the way back it
+/// is the sidebar again at once: only the panel that fills has the animation. Here the
+/// panel filled the window from one frame to the next.
+#[gpui::test]
+fn a_panel_that_fills_the_window_grows_out_of_the_sidebar_it_was(cx: &mut TestAppContext) {
+    use muxus_app::state::flow_geometry::rail_width;
+    use muxus_app::state::ui::SidebarView;
+
+    let fx = Fixture::start(|_| {});
+    let (window, _) = window_with(&fx, &["a"], cx);
+    let fill = |full: bool, cx: &mut TestAppContext| {
+        window
+            .update(cx, |shell, _, cx| {
+                if !shell.rail.sidebar.sidebar_panel_open {
+                    shell.toggle_sidebar_view(SidebarView::Hosts, cx);
+                }
+                shell.set_sidebar_full(full, cx);
+            })
+            .unwrap();
+        frame(&window, cx);
+    };
+    let growth = |cx: &mut TestAppContext| {
+        window
+            .update(cx, |shell, _, cx| shell.rail.fill_share(cx.reduce_motion()))
+            .unwrap()
+    };
+    let over_the_panes = |cx: &mut TestAppContext| painted(&window, "sidebar-panel-full", cx);
+    let longer_than_the_growing = Duration::from_millis(260);
+    let (rail, beside) = window
+        .update(cx, |shell, _, _| {
+            let rail = rail_width(shell.rail_pinned());
+            (rail, shell.prefs.sidebar_width as f32)
+        })
+        .unwrap();
+    assert_eq!(over_the_panes(cx), None);
+    assert_eq!(growth(cx), (1., false));
+
+    // The view fills the window: it is on its way, and already lies where it ends up, from
+    // a pixel into the rail to the window's far edge.
+    fill(true, cx);
+    let (share, growing) = growth(cx);
+    assert!(growing && share < 1., "{share}");
+    let whole = over_the_panes(cx).expect("the panel over the panes");
+    assert_eq!((whole.left(), whole.right()), (px(rail - 1.), px(1200.)));
+    assert!(
+        whole.size.width > px(beside),
+        "wider than the sidebar it was"
+    );
+    // Half-way it lies no differently, and after 200 ms it has grown.
+    std::thread::sleep(Duration::from_millis(40));
+    frame(&window, cx);
+    let (later, growing) = growth(cx);
+    assert!(growing && later > share, "{share} then {later}");
+    assert_eq!(over_the_panes(cx), Some(whole));
+    std::thread::sleep(longer_than_the_growing);
+    frame(&window, cx);
+    assert_eq!(growth(cx), (1., false));
+    assert_eq!(over_the_panes(cx), Some(whole));
+
+    // The room goes back to the panes from one frame to the next.
+    fill(false, cx);
+    assert_eq!(over_the_panes(cx), None);
+    assert_eq!(growth(cx), (1., false));
+
+    // Where less motion is asked for, the panel fills the window at once.
+    cx.update(|cx| cx.set_reduce_motion(true));
+    fill(true, cx);
+    assert_eq!(growth(cx), (1., false));
+    assert_eq!(over_the_panes(cx), Some(whole));
+}

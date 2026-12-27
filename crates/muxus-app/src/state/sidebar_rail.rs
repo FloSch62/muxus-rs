@@ -366,6 +366,9 @@ pub const VIEW_SETTLE_MS: f32 = 180.;
 pub const CARD_CORNER_MS: f32 = 200.;
 /// How far to the left of its place a view starts (`translateX(-6px)`).
 pub const VIEW_SETTLE_OFFSET: f32 = -6.;
+/// How long a panel that fills the window takes to grow out of the sidebar it was
+/// (`animation: muxus-panel-fill-… 200ms cubic-bezier(0.2, 0, 0, 1)` of `Sidebar.tsx`).
+pub const PANEL_FILL_MS: f32 = 200.;
 
 /// The height of `cubic-bezier(x1, y1, x2, y2)` where it is `x` of the way along.
 fn cubic_bezier(x1: f32, y1: f32, x2: f32, y2: f32, x: f32) -> f32 {
@@ -419,6 +422,17 @@ pub fn transition(
     (from + (to - from) * ease(progress), true)
 }
 
+/// How far a panel that fills the window has grown out of the sidebar it was, `elapsed_ms`
+/// after it began to: 0 is the sidebar's width, 1 the whole of the room beside the rail; and
+/// whether it still grows (`muxus-panel-fill`: the panel is laid out as wide as it ends up
+/// and cut to the sidebar's width at first). It fills at once where less motion is asked
+/// for (`animation: none`). Only the panel that fills has the animation: on its way back it
+/// is the sidebar again from one frame to the next.
+pub fn panel_fill_share(elapsed_ms: f32, reduce_motion: bool) -> (f32, bool) {
+    let lasts = rail_motion_ms(PANEL_FILL_MS, reduce_motion);
+    transition(0., 1., elapsed_ms, lasts, view_ease)
+}
+
 /// How wide an unpinned item is while its label is on its way out of the rail or back:
 /// the item's `max-width` runs between the icon's square and its widest, and the item is
 /// as wide as its content up to that.
@@ -450,6 +464,21 @@ mod tests {
                 (1., false)
             );
         }
+    }
+
+    /// `muxus-panel-fill`: 200 ms along `cubic-bezier(0.2, 0, 0, 1)`, which is fast at
+    /// first, and no time at all where less motion is asked for.
+    #[test]
+    fn a_panel_that_fills_the_window_grows_for_200_ms() {
+        let (first, growing) = panel_fill_share(0., false);
+        assert!(growing && first.abs() < 1e-6, "{first}");
+        let (early, growing) = panel_fill_share(50., false);
+        assert!(growing && early > 0.5 && early < 1., "{early}");
+        let (late, growing) = panel_fill_share(150., false);
+        assert!(growing && late > early && late < 1., "{late}");
+        assert_eq!(panel_fill_share(200., false), (1., false));
+        assert_eq!(panel_fill_share(900., false), (1., false));
+        assert_eq!(panel_fill_share(0., true), (1., false));
     }
 
     #[test]

@@ -20,6 +20,7 @@ use muxus_ui::gpui_kit::{
 };
 use muxus_ui::theme::ActiveTheme;
 use muxus_ui::theme::sheet_scope::sheet_scope;
+use muxus_ui::widgets::reveal::{RevealFrom, reveal};
 use muxus_ui::widgets::{PanelEdge, PanelHeader, PanelResizeHandle};
 
 use crate::ui::panels::{headed_panel, title_row};
@@ -127,7 +128,22 @@ impl AppShell {
                 } else {
                     overlay.left(px(rail - 1.)).right_0()
                 };
-                over.push(overlay.into_any_element());
+                let overlay = overlay.debug_selector(|| "sidebar-panel-full".into());
+                // It grows out of the sidebar it was, rather than appearing: laid out as
+                // wide as it ends up, and cut to the frame's width at first
+                // (`muxus-panel-fill`, with `--panel-width` the frame's).
+                let (grown, growing) = self.rail.fill_share(cx.reduce_motion());
+                if growing {
+                    window.request_animation_frame();
+                    let from = if on_right {
+                        RevealFrom::Right
+                    } else {
+                        RevealFrom::Left
+                    };
+                    over.push(reveal(overlay, from, px(width), grown).into_any_element());
+                } else {
+                    over.push(overlay.into_any_element());
+                }
             } else {
                 let shell = cx.entity().downgrade();
                 let (id, default, clamp): (&'static str, f64, fn(f64, f64) -> f64) = if environments
