@@ -38,7 +38,7 @@ use muxus_ui::widgets::focus::{KeepFocus, TabStop};
 use muxus_ui::widgets::menu::{self, MenuItem, menu_divider};
 use muxus_ui::widgets::meter::METER_WIDTH;
 use muxus_ui::widgets::tooltip::{AnchorBounds, Tooltip, bounds_probe};
-use muxus_ui::widgets::{IconButton, Placement, UsageLevel, usage_meter};
+use muxus_ui::widgets::{IconButton, Placement, UsageLevel, UsageMeter};
 
 use crate::ui::prefs::STATUS_BAR_ITEMS;
 use crate::ui::shell::{AppShell, ShellMenu};
@@ -436,8 +436,9 @@ fn status_text(text: impl Into<SharedString>, color: Hsla) -> Label {
         .color(color)
 }
 
-/// `<UsageMeter fraction=… />`: neutral until usage gets high (`meterLevel`).
-fn meter(fraction: f64, theme: &Theme) -> Div {
+/// `<UsageMeter fraction=… />` of the reading `item`: neutral until usage gets high
+/// (`meterLevel`), its fill following a new value over 300 ms.
+fn meter(item: StatusBarItem, fraction: f64) -> UsageMeter {
     let clamped = if fraction.is_finite() {
         fraction.clamp(0., 1.)
     } else {
@@ -448,7 +449,8 @@ fn meter(fraction: f64, theme: &Theme) -> Div {
         MeterLevel::Warning => UsageLevel::Warning,
         MeterLevel::Normal => UsageLevel::Normal,
     };
-    usage_meter(theme, clamped as f32, level)
+    let id = SharedString::from(format!("status-meter-{}", item.id()));
+    UsageMeter::new(id, clamped as f32, level)
 }
 
 /// `Stat`: a label in the secondary ink, a meter, and the value.
@@ -488,7 +490,7 @@ fn stat_element(
         pieces += 1;
     }
     if let Some(fraction) = parts.meter {
-        stat = stat.child(meter(fraction, theme));
+        stat = stat.child(meter(item, fraction));
         pieces += 1;
     }
     let gaps = STAT_GAP * pieces as f32
