@@ -1539,6 +1539,36 @@ mod menus {
         assert_eq!(disabled(&rows), ["Sort all hosts alphabetically"]);
     }
 
+    /// `HostMenu` is a `NestedMenu`, which fades in over 120 ms; `SelectedHostsMenu` and
+    /// the sidebar's other menus are plain ones and are there at once. Here the menu of a
+    /// host was there at once too.
+    #[gpui::test]
+    fn the_menu_of_one_host_fades_in(cx: &mut TestAppContext) {
+        let mut h = harness(cx);
+        let of_host = |h: &mut Harness<'_>, name: &str| SidebarMenu::Host {
+            host: host_named(h, name),
+            position: at(),
+        };
+        let fade = |h: &mut Harness<'_>, menu: &SidebarMenu| {
+            h.sidebar
+                .read_with(h.cx, |sidebar, _| sidebar.menu_fade(menu))
+        };
+        let alpha = of_host(&mut h, "alpha");
+        assert_eq!(fade(&mut h, &alpha), Some(120));
+        assert_eq!(fade(&mut h, &SidebarMenu::Panel { position: at() }), None);
+        assert_eq!(fade(&mut h, &SidebarMenu::Add { position: at() }), None);
+
+        // Two hosts are selected: the menu of one of them is the menu of the selection, the
+        // menu of a host outside it is that host's.
+        for label in ["alpha", "beta"] {
+            let at = h.row_point(label, 0.5);
+            h.cx.simulate_click(at, Modifiers::control());
+        }
+        assert_eq!(fade(&mut h, &alpha), None);
+        let gamma = of_host(&mut h, "gamma");
+        assert_eq!(fade(&mut h, &gamma), Some(120));
+    }
+
     /// Choosing a row closes the menu and does what the row says.
     #[gpui::test]
     fn choosing_a_row_closes_the_menu(cx: &mut TestAppContext) {

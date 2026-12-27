@@ -2099,8 +2099,7 @@ impl SessionSidebar {
     ) -> AnyElement {
         let rows = self.menu_rows(&menu, cx);
         let mut paper = menu::paper(theme);
-        if matches!(&menu, SidebarMenu::Host { host, .. } if host.is_saved() && self.menu_selection(host).is_some())
-        {
+        if self.of_selection(&menu) {
             paper = paper.max_w(px(SELECTION_MENU_MAX_WIDTH));
         }
         let paper = paper.children(Self::row_elements(rows, theme, cx));
@@ -2108,6 +2107,23 @@ impl SessionSidebar {
         let dismiss = move |_: &mut Window, cx: &mut App| {
             let _ = sidebar.update(cx, |this, cx| this.close_menu(cx));
         };
-        menu::popup(menu.position(), dismiss, paper).into_any_element()
+        let popup = menu::popup(menu.position(), dismiss, paper);
+        match self.menu_fade(&menu) {
+            Some(ms) => popup.fade_in(ms).into_any_element(),
+            None => popup.into_any_element(),
+        }
+    }
+
+    /// Whether `menu` is the one of several selected hosts (`SelectedHostsMenu`).
+    fn of_selection(&self, menu: &SidebarMenu) -> bool {
+        matches!(menu, SidebarMenu::Host { host, .. } if host.is_saved() && self.menu_selection(host).is_some())
+    }
+
+    /// `NestedMenu`: the menu of one host has lists off its rows and fades in over 120 ms
+    /// (`HostMenu` of `HostContextMenu.tsx`). It is taken off the page as it closes
+    /// (`if (!menu) return null`), so nothing of it fades out. The menu of several selected
+    /// hosts is a plain `Menu`, like the sidebar's other menus: there at once.
+    pub(crate) fn menu_fade(&self, menu: &SidebarMenu) -> Option<u64> {
+        (matches!(menu, SidebarMenu::Host { .. }) && !self.of_selection(menu)).then_some(120)
     }
 }
