@@ -3,9 +3,10 @@
 
 use crate::support;
 
+use std::sync::Arc;
 use std::time::Duration;
 
-use gpui::{TestAppContext, WindowHandle};
+use gpui::{TestAppContext, VisualTestContext, WindowHandle};
 use muxus_app::features::sftp::editor::workspace::{
     EditorSource, RemoteEditorOptions, RemoteEditorWorkspace,
 };
@@ -13,6 +14,8 @@ use muxus_app::features::sftp::file_preview::{EditorRefusal, FileFallbackReason}
 use muxus_app::features::sftp::pdf_view::{PdfStage, PdfViewEvent};
 use muxus_app::features::sftp::preview_page::{FilePreviewPage, PreviewState};
 use muxus_app::features::sftp::preview_tab::open_preview;
+use muxus_app::features::sftp::sound::sink::ClockSink;
+use muxus_app::features::sftp::sound_view::SoundOutput;
 use muxus_ui::gpui_kit::{
     AppContext, Context, Entity, IntoElement, ParentElement, Render, Window, div,
 };
@@ -45,6 +48,14 @@ fn seed(root: &std::path::Path) {
     )
     .unwrap();
     std::fs::write(root.join("torn.pdf"), "%PDF-1.7\nno more than this\n").unwrap();
+    std::fs::write(
+        root.join("tone.wav"),
+        include_bytes!("../fixtures/previews/tone.wav"),
+    )
+    .unwrap();
+    // No sound at all under the name of one.
+    let noise: Vec<u8> = (0..4096u32).map(|at| (at * 31 % 251) as u8).collect();
+    std::fs::write(root.join("noise.mp3"), noise).unwrap();
 }
 
 fn open_files(fx: &Fixture, paths: &[&str], cx: &mut TestAppContext) -> WindowHandle<Scene> {
@@ -137,6 +148,70 @@ fn a_pdf_is_a_tab_with_its_reader(cx: &mut TestAppContext) {
         assert_eq!(reader.title(), "Operations manual");
         assert_eq!(reader.page_count(), 3);
     });
+}
+
+/// A sound file is a tab with the client's column: its icon, its name and the player, which
+/// reads the file and can play it.
+#[gpui::test]
+fn a_sound_file_is_a_tab_with_its_player(cx: &mut TestAppContext) {
+    let fx = Fixture::start(seed);
+    // The sound plays to nobody.
+    cx.update(|cx| {
+        cx.set_global(SoundOutput(Arc::new(|format| {
+            Box::new(ClockSink::system(format))
+        })));
+    });
+    let window = open_files(&fx, &["/tone.wav"], cx);
+    let (shown, state) = page("/tone.wav", cx);
+    assert_eq!(state, PreviewState::Sound);
+    let player = cx.update(|cx| shown.read(cx).player()).expect("the player");
+    wait_until(cx, Duration::from_secs(20), "the sound", |cx| {
+        player.read_with(cx, |player, _| player.is_ready())
+    });
+    assert_eq!(
+        player.read_with(cx, |player, _| player.state().duration),
+        1.
+    );
+    // The column in the middle of the page: 16 between the icon, the name and the player.
+    let mut visual = VisualTestContext::from_window(window.into(), cx);
+    let place = |visual: &mut VisualTestContext, name: &'static str| {
+        let place = visual
+            .debug_bounds(name)
+            .unwrap_or_else(|| panic!("{name} is drawn"));
+        (
+            f32::from(place.origin.x),
+            f32::from(place.origin.y),
+            f32::from(place.size.width),
+            f32::from(place.size.height),
+        )
+    };
+    let room = place(&mut visual, "preview-sound");
+    let icon = place(&mut visual, "preview-sound-icon");
+    let name = place(&mut visual, "preview-sound-name");
+    let panel = place(&mut visual, "sound-player");
+    assert_eq!((icon.2, icon.3), (19., 19.));
+    assert_eq!((panel.2, panel.3), (460., 54.));
+    assert!((name.3 - 18.59).abs() <= 0.5, "the name is {} high", name.3);
+    assert!((name.1 - (icon.1 + icon.3 + 16.)).abs() <= 0.5);
+    assert!((panel.1 - (name.1 + name.3 + 16.)).abs() <= 0.5);
+    assert!((panel.0 + panel.2 / 2. - (room.0 + room.2 / 2.)).abs() <= 0.5);
+    assert!((icon.0 + icon.2 / 2. - (room.0 + room.2 / 2.)).abs() <= 0.5);
+    let column = icon.3 + 16. + name.3 + 16. + panel.3;
+    assert!((icon.1 - (room.1 + (room.3 - column) / 2.)).abs() <= 0.5);
+}
+
+/// A file nothing here decodes gets the page of one that could not be shown, as the
+/// client's player has it (`onFailed`).
+#[gpui::test]
+fn a_sound_file_nothing_decodes_cannot_be_shown(cx: &mut TestAppContext) {
+    let fx = Fixture::start(seed);
+    let _window = open_files(&fx, &["/noise.mp3"], cx);
+    let (noise, _) = page("/noise.mp3", cx);
+    wait_until(cx, Duration::from_secs(20), "the failure", |cx| {
+        noise.read_with(cx, |page, _| page.state())
+            == PreviewState::Fallback(FileFallbackReason::PreviewFailed)
+    });
+    assert_eq!(cx.update(|cx| noise.read(cx).player()), None);
 }
 
 /// A file that is no PDF has the reader say so, and **Reload** there fetches it again.

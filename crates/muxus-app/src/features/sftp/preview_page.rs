@@ -2,10 +2,10 @@
 //! `client/src/components/FilePreview.tsx` (`FilePreview`, `FileFallback`) with the header
 //! and the ways out `RemoteEditorWorkspace.tsx` gives them.
 //!
-//! Pictures and fonts are drawn here. Sound, video and PDFs have no player in this app: they
-//! get the same page as a file the editor turned down, which hands them to the programs of
-//! this computer (**Open with default program**, **Open with…**, **Show in file manager**,
-//! **Download**).
+//! Pictures and fonts are drawn here, a PDF is read in its reader and a sound file is played
+//! by its player. Video has no player in this app: it gets the same page as a file the
+//! editor turned down, which hands it to the programs of this computer (**Open with default
+//! program**, **Open with…**, **Show in file manager**, **Download**).
 //!
 //! The page is a view for the editor's tab strip: [`FilePreviewPage::new`] with the file and
 //! what the tab offers ([`PreviewHooks`]). [`shows_file`], [`also_text`] and [`stands_in_for`]
@@ -47,6 +47,7 @@ use super::open_with::{OpenWithDialog, OpenWithEvent, PICKED_PREFIX};
 use super::palette::{PICTURE_SQUARE, PICTURE_SQUARES_DARK, PICTURE_SQUARES_LIGHT};
 use super::pdf_view::{PdfView, PdfViewEvent};
 use super::services::{notify, services};
+use super::sound_view::{SoundView, SoundViewEvent};
 
 /// Something the tab around the page does for it.
 pub type Hook = Rc<dyn Fn(&mut Window, &mut App)>;
@@ -125,6 +126,8 @@ pub enum PreviewState {
     Typeface,
     /// A PDF in its reader.
     Document,
+    /// A sound file in its player.
+    Sound,
     Fallback(FileFallbackReason),
     Failed(String),
 }
@@ -140,6 +143,8 @@ enum Shown {
     Typeface(Typeface),
     /// A PDF, in the reader that draws its pages.
     Document(Entity<PdfView>),
+    /// A sound file, in the player that plays it.
+    Sound(Entity<SoundView>),
     /// What stands where the file cannot be shown.
     Fallback(FileFallbackReason),
     /// The file could not be fetched: trying again may show it.
@@ -180,7 +185,7 @@ pub struct FilePreviewPage {
     opening: bool,
     open_with: Option<(Entity<OpenWithDialog>, Subscription)>,
     load: Option<Task<()>>,
-    /// What a PDF's reader asks of the page.
+    /// What a PDF's reader or a sound's player asks of the page.
     reader: Option<Subscription>,
 }
 
@@ -357,15 +362,12 @@ impl FilePreviewPage {
         self.conn_id.as_deref().is_some_and(is_local_side)
     }
 
-    /// The kind of preview the file gets here: pictures, fonts and PDFs are drawn, the rest
-    /// is handed to the programs of this computer.
+    /// The kind of preview the file gets here: pictures, fonts and PDFs are drawn and sound
+    /// is played, video is handed to the programs of this computer.
     fn drawn(&self) -> Option<FilePreviewKind> {
-        self.format.map(|format| format.kind).filter(|kind| {
-            matches!(
-                kind,
-                FilePreviewKind::Image | FilePreviewKind::Font | FilePreviewKind::Pdf
-            )
-        })
+        self.format
+            .map(|format| format.kind)
+            .filter(|kind| *kind != FilePreviewKind::Video)
     }
 
     /// What the page shows now.
@@ -375,6 +377,7 @@ impl FilePreviewPage {
             Shown::Picture(_) => PreviewState::Picture,
             Shown::Typeface(_) => PreviewState::Typeface,
             Shown::Document(_) => PreviewState::Document,
+            Shown::Sound(_) => PreviewState::Sound,
             Shown::Fallback(reason) => PreviewState::Fallback(*reason),
             Shown::Failed(message) => PreviewState::Failed(message.clone()),
         }
@@ -384,6 +387,14 @@ impl FilePreviewPage {
     pub fn reader(&self) -> Option<Entity<PdfView>> {
         match &self.shown {
             Shown::Document(reader) => Some(reader.clone()),
+            _ => None,
+        }
+    }
+
+    /// The player of a sound file, once the file is here.
+    pub fn player(&self) -> Option<Entity<SoundView>> {
+        match &self.shown {
+            Shown::Sound(player) => Some(player.clone()),
             _ => None,
         }
     }
@@ -425,7 +436,7 @@ impl FilePreviewPage {
             return;
         }
         let Some(kind) = self.drawn() else {
-            // Sound, video and PDFs: nothing here plays or reads them.
+            // Video: nothing here plays it.
             self.shown = Shown::Fallback(FileFallbackReason::LeftToPrograms);
             cx.notify();
             return;
@@ -441,6 +452,7 @@ impl FilePreviewPage {
         };
         let backend = services(cx).backend;
         let path = self.path.clone();
+        let name = self.name.clone();
         let vector = self
             .format
             .is_some_and(|format| format.mime == "image/svg+xml");
@@ -505,6 +517,10 @@ impl FilePreviewPage {
                 // The reader opens the document itself: it may ask for a password, or
                 // say that the file is no PDF.
                 FilePreviewKind::Pdf => Some(Shown::Document(cx.new(|cx| PdfView::new(bytes, cx)))),
+                // The player reads the file itself, and says so where nothing decodes it.
+                FilePreviewKind::Audio => {
+                    Some(Shown::Sound(cx.new(|cx| SoundView::new(bytes, &name, cx))))
+                }
                 _ => {
                     let font = cx
                         .background_executor()
@@ -529,6 +545,18 @@ impl FilePreviewPage {
                         Some(cx.subscribe(reader, |this, _, event, cx| match event {
                             PdfViewEvent::Download => this.download(cx),
                             PdfViewEvent::Reload => this.load(cx),
+                        }))
+                    }
+                    // The player's "Download" saves the file as the page's does; a file
+                    // nothing here decodes gets the page of one that could not be shown,
+                    // as the client's player says so of it (`onFailed`).
+                    Some(Shown::Sound(player)) => {
+                        Some(cx.subscribe(player, |this, _, event, cx| match event {
+                            SoundViewEvent::Download => this.download(cx),
+                            SoundViewEvent::Failed => {
+                                this.shown = Shown::Fallback(FileFallbackReason::PreviewFailed);
+                                cx.notify();
+                            }
                         }))
                     }
                     _ => None,
@@ -1099,6 +1127,61 @@ impl FilePreviewPage {
             .into_any_element()
     }
 
+    /// A sound file as the client shows it (`AudioViewer`): its icon, its name and under
+    /// them the player, in the middle of the page.
+    fn render_sound(&self, player: Entity<SoundView>, theme: &Theme) -> AnyElement {
+        /// The icon as the lists draw it and how much larger it is here (`scale(2.4)`,
+        /// which leaves its place in the column as small as it was); the room between the
+        /// three (`spacing={2}`).
+        const ICON: f32 = 19.;
+        const SCALE: f32 = 2.4;
+        const BETWEEN: f32 = 16.;
+        let body2 = theme.typography.body2;
+        let outside = ICON * (1. - SCALE) / 2.;
+        div()
+            .debug_selector(|| "preview-sound".into())
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .items_center()
+            .justify_center()
+            .p(px(24.))
+            .child(
+                div()
+                    .debug_selector(|| "preview-sound-icon".into())
+                    .relative()
+                    .flex_none()
+                    .size(px(ICON))
+                    .child(div().absolute().left(px(outside)).top(px(outside)).child(
+                        file_type_icon_scaled(&self.name, SftpEntryType::File, SCALE),
+                    )),
+            )
+            .child(
+                div()
+                    .debug_selector(|| "preview-sound-name".into())
+                    .flex_none()
+                    .max_w_full()
+                    .mt(px(BETWEEN))
+                    .child(
+                        label(self.name.clone())
+                            .size(body2.size)
+                            .line_height(body2.line_height)
+                            .color(theme.palette.text.primary),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .justify_center()
+                    .w_full()
+                    .mt(px(BETWEEN))
+                    .child(player),
+            )
+            .into_any_element()
+    }
+
     /// The bar under the header while the file is fetched or a program is started for it.
     fn progress_bar(&self, theme: &Theme) -> Option<AnyElement> {
         match self.shown {
@@ -1191,6 +1274,7 @@ impl Render for FilePreviewPage {
                 .min_w_0()
                 .child(reader.clone())
                 .into_any_element(),
+            Shown::Sound(player) => self.render_sound(player.clone(), &theme),
             Shown::Fallback(reason) => self.render_fallback(*reason, &theme, cx),
             Shown::Failed(message) => self.render_failed(message.clone(), &theme, cx),
         };

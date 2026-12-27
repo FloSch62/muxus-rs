@@ -8,7 +8,7 @@
 //! draws the document.
 
 mod dialogs;
-mod scroll;
+pub(super) mod scroll;
 mod typed;
 
 use std::borrow::Cow;
@@ -98,6 +98,8 @@ fn load_fonts(cx: &mut App) {
         return;
     }
     cx.set_global(Loaded);
+    // The player of a sound asks the system for Roboto; it is asked before this one is here.
+    super::sound_view::system_sans(cx);
     macro_rules! font {
         ($file:literal) => {
             include_bytes!(concat!(

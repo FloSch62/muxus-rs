@@ -1,12 +1,13 @@
 //! One of Chromium's own scrollbars, as the reader has them whatever the window's theme: a
-//! light track with an arrow at each end and a round thumb.
+//! light track with an arrow at each end and a round thumb. The list of speeds of a sound's
+//! player has the same one in its own colors.
 
 use muxus_ui::color::hex;
 use muxus_ui::gpui_kit as gpui;
 use muxus_ui::gpui_kit::{
-    App, AppContext, ElementId, EmptyView, EntityId, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, RenderOnce, ScrollHandle, StatefulInteractiveElement, Styled, Window, div,
-    point, px,
+    App, AppContext, ElementId, EmptyView, EntityId, Hsla, InteractiveElement, IntoElement,
+    MouseButton, ParentElement, RenderOnce, ScrollHandle, StatefulInteractiveElement, Styled,
+    Window, div, point, px,
 };
 use muxus_ui::icon::icon;
 use muxus_ui::zoom::{layout_px, zoom as interface_zoom};
@@ -33,10 +34,13 @@ struct Grab {
 /// The scrollbar of the scroll container whose `handle` it works, down or across. It
 /// fills the element it is put in, beside the container.
 #[derive(IntoElement)]
-pub(super) struct ReaderScroll {
+pub(in crate::features::sftp) struct ReaderScroll {
     id: ElementId,
     handle: ScrollHandle,
     down: bool,
+    /// The thumb and the arrows, and the track; `None` for no track at all.
+    ink: Hsla,
+    track: Option<Hsla>,
 }
 
 impl ReaderScroll {
@@ -45,7 +49,16 @@ impl ReaderScroll {
             id: id.into(),
             handle: handle.clone(),
             down,
+            ink: hex(colors::SCROLL_THUMB),
+            track: Some(hex(colors::SCROLL_TRACK)),
         }
+    }
+
+    /// The scrollbar in other colors than the reader's.
+    pub fn inked(mut self, ink: Hsla, track: Option<Hsla>) -> Self {
+        self.ink = ink;
+        self.track = track;
+        self
     }
 }
 
@@ -95,9 +108,14 @@ fn thumb(room: f32, reach: f32, scrolled: f32, scale: f32) -> Option<(f32, f32)>
 
 impl RenderOnce for ReaderScroll {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let Self { id, handle, down } = self;
+        let Self {
+            id,
+            handle,
+            down,
+            ink,
+            track,
+        } = self;
         let scale = interface_zoom();
-        let ink = hex(colors::SCROLL_THUMB);
         let grab = window.use_keyed_state(id.clone(), cx, |_, _| Grab { at: 0. });
         let owner = grab.entity_id();
         let (room, reach, scrolled, _) = measured(&handle, down);
@@ -140,8 +158,10 @@ impl RenderOnce for ReaderScroll {
             .id(id)
             .relative()
             .size_full()
-            .bg(hex(colors::SCROLL_TRACK))
             .block_mouse_except_scroll();
+        if let Some(track) = track {
+            bar = bar.bg(track);
+        }
         if let Some((length, start)) = thumb(room, reach, scrolled, scale) {
             let inset = (SCROLLBAR - THUMB) / 2.;
             let from = layout_px(ARROW * scale + start);

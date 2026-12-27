@@ -13,6 +13,7 @@ mod desktop_windows;
 mod host_monitor;
 mod host_stats_pane;
 mod support;
+mod ui_audio_player;
 mod ui_command_buttons;
 mod ui_editor;
 mod ui_environments;

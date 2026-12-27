@@ -117,8 +117,8 @@ pub enum FileFallbackReason {
     Editor(EditorRefusal),
     PreviewTooLarge,
     PreviewFailed,
-    /// Nothing in this app plays or reads the kind: sound, video and PDFs. The client has no
-    /// such page, it shows them itself.
+    /// Nothing in this app plays or reads the kind: video and PDFs. The client has no such
+    /// page, it shows them itself.
     LeftToPrograms,
 }
 
@@ -185,7 +185,7 @@ pub fn file_fallback_text(
             format!("{name} cannot be shown here"),
             match kind {
                 Some(FilePreviewKind::Pdf) => "PDFs are left to your own programs.",
-                _ => "Sound and video are left to your own programs.",
+                _ => "Video is left to your own programs.",
             }
             .to_string(),
         ),
@@ -391,18 +391,16 @@ mod tests {
         );
     }
 
-    /// No test of the client's: it plays sound and video and reads PDFs itself.
+    /// No test of the client's: it plays video and reads PDFs itself.
     #[test]
-    fn says_of_sound_video_and_pdfs_that_other_programs_show_them() {
+    fn says_of_video_and_pdfs_that_other_programs_show_them() {
         let left = FileFallbackReason::LeftToPrograms;
         let pdf = file_fallback_text("manual.pdf", left, Some(FilePreviewKind::Pdf), None);
         assert_eq!(pdf.title, "manual.pdf cannot be shown here");
         assert_eq!(pdf.detail, "PDFs are left to your own programs.");
-        for kind in [FilePreviewKind::Audio, FilePreviewKind::Video] {
-            assert_eq!(
-                file_fallback_text("clip.webm", left, Some(kind), None).detail,
-                "Sound and video are left to your own programs."
-            );
-        }
+        assert_eq!(
+            file_fallback_text("clip.webm", left, Some(FilePreviewKind::Video), None).detail,
+            "Video is left to your own programs."
+        );
     }
 }
