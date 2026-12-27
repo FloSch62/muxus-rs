@@ -142,15 +142,17 @@ dependencies take 5 GB of a target directory before anything of ours is built. S
 ## Checking Windows and macOS code from Linux
 
 `hack/cross-check.sh` runs clippy for `x86_64-pc-windows-gnu` and `x86_64-apple-darwin` (rustup
-targets, no C toolchain) on every crate without a C build step, and on `hack/cross-check`, which
-compiles the platform modules of the other crates on their own. Crates that build C (SQLite, zstd,
-ring, aws-lc, libz, tree-sitter, GPUI's shaders) cannot be checked that way, so new Windows or macOS
-code goes into a checkable crate (`muxus-os` holds what has no better home) or into a module the
-harness includes. It proves the code compiles, not that it works: none of it runs here.
+targets, no C toolchain of their own) on the crates named in the script, and on
+`hack/cross-check`, which compiles the platform modules of the other crates on their own. Crates
+that build ring, aws-lc, libz, tree-sitter or GPUI's shaders cannot be checked that way, so new
+Windows or macOS code goes into a checkable crate (`muxus-os` holds what has no better home) or
+into a module the harness includes. It proves the code compiles, not that it works: none of it
+runs here.
 
-One C++ library is compiled for both targets all the same: simdutf, which the terminal engine of
-`muxus-term` builds. The script uses `zig c++` for it (zig brings the headers of both targets;
-install it from ziglang.org or name the program in `ZIG`) and stops with that advice when zig is
-missing. An older zig (0.15.2) cannot compile simdutf's AVX-512 code; the script tries, leaves
-that part of the library out there and says so (0.17.1 compiles all of it). The Rust code it
-checks is the same.
+Three libraries are compiled for both targets all the same, with zig, which brings the headers of
+both along (install it from ziglang.org or name the program in `ZIG`; the script stops with that
+advice when zig is missing): simdutf (C++, `zig c++`), which the terminal engine of `muxus-term`
+builds, and the bundled SQLite and zstd (C, `zig cc`) of `muxus-store`, which the tests of
+`muxus-import` write stores with. An older zig (0.15.2) cannot compile simdutf's AVX-512 code;
+the script tries, leaves that part of the library out there and says so (0.17.1 compiles all of
+it). The Rust code it checks is the same.
