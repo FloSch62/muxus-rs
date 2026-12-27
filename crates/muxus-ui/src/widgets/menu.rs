@@ -17,9 +17,10 @@ use std::rc::Rc;
 
 use crate::zoom::px;
 use gpui_kit::{
-    Anchor, AnyElement, App, BoxShadow, ClickEvent, Decorations, Div, Edges, ElementId, FontWeight,
-    InteractiveElement, IntoElement, MouseButton, ParentElement, Pixels, Point, RenderOnce,
-    SharedString, StatefulInteractiveElement, Styled, Window, anchored, deferred, div, point,
+    Anchor, Animation, AnimationExt, AnyElement, App, BoxShadow, ClickEvent, Decorations, Div,
+    Edges, ElementId, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement,
+    Pixels, Point, RenderOnce, SharedString, StatefulInteractiveElement, Styled, Window, anchored,
+    deferred, div, point,
 };
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -155,6 +156,7 @@ pub fn popup_at(
         on_dismiss: Rc::new(on_dismiss),
         content: content.into_any_element(),
         modal: true,
+        fade: None,
     }
 }
 
@@ -166,12 +168,21 @@ pub struct Popup {
     on_dismiss: crate::widgets::dialog::CloseHandler,
     content: AnyElement,
     modal: bool,
+    fade: Option<std::time::Duration>,
 }
 
 impl Popup {
     /// No backdrop: presses outside dismiss the popup and reach their target.
     pub fn non_modal(mut self) -> Self {
         self.modal = false;
+        self
+    }
+
+    /// The menu fades in over `ms` (`slots={{ transition: Fade }}` with a
+    /// `transitionDuration`, as a menu with lists off its rows has it). A menu is there at
+    /// once otherwise.
+    pub fn fade_in(mut self, ms: u64) -> Self {
+        self.fade = Some(std::time::Duration::from_millis(ms));
         self
     }
 }
@@ -193,6 +204,18 @@ pub(crate) fn unused_frame_inset(window: &Window) -> Pixels {
 
 impl RenderOnce for Popup {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let content = match self.fade {
+            Some(lasts) => div()
+                .id("menu-fade")
+                .child(self.content)
+                .with_animation(
+                    "menu-fade-in",
+                    Animation::new(lasts).with_easing(crate::widgets::dialog::ease_in_out),
+                    |menu, shown| menu.opacity(shown),
+                )
+                .into_any_element(),
+            None => self.content,
+        };
         let size = window.viewport_size();
         short_window(window);
         let inset = unused_frame_inset(window);
@@ -243,9 +266,7 @@ impl RenderOnce for Popup {
                                 outside.clone(),
                             ))
                             .on_mouse_down_out(move |_, window, cx| outside(window, cx))
-                            .child(OptionScope {
-                                child: self.content,
-                            }),
+                            .child(OptionScope { child: content }),
                     ),
                 ),
             )
@@ -294,7 +315,7 @@ impl RenderOnce for Popup {
                                     .on_mouse_down(MouseButton::Right, |_, _, cx| {
                                         cx.stop_propagation()
                                     })
-                                    .child(MenuScope::new(registry, self.content)),
+                                    .child(MenuScope::new(registry, content)),
                             ),
                         ),
                     ),

@@ -2,6 +2,8 @@
 //! (`alpha`, `lighten`, `darken`, `getContrastRatio`), so derived palette
 //! entries come out exactly as MUI computes them.
 
+use std::time::{Duration, Instant};
+
 use gpui_kit::{Hsla, Rgba};
 
 /// `#rgb`, `#rrggbb` or `#rrggbbaa`. Anything else is opaque magenta, loud on purpose.
@@ -164,6 +166,76 @@ pub fn mix_srgb(top: Hsla, share: f32, bottom: Hsla) -> Hsla {
     over(alpha(top, share), Hsla { a: 1., ..bottom })
 }
 
+/// The color `t` (0–1) of the way from one to another, as a page's transition moves a
+/// color: channel by channel in sRGB, each weighted by its opacity.
+pub fn lerp(from: Hsla, to: Hsla, t: f32) -> Hsla {
+    let t = t.clamp(0., 1.);
+    let (a, b) = (from.to_rgb(), to.to_rgb());
+    let opacity = a.a + (b.a - a.a) * t;
+    if opacity <= 0. {
+        return Hsla { a: 0., ..to };
+    }
+    let channel = |x: f32, y: f32| (x * a.a + (y * b.a - x * a.a) * t) / opacity;
+    Rgba {
+        r: channel(a.r, b.r),
+        g: channel(a.g, b.g),
+        b: channel(a.b, b.b),
+        a: opacity,
+    }
+    .into()
+}
+
+/// CSS `ease`, which a transition without a timing function runs on:
+/// `cubic-bezier(0.25, 0.1, 0.25, 1)`.
+pub fn ease(x: f32) -> f32 {
+    crate::widgets::dialog::cubic_bezier(0.25, 0.1, 0.25, 1., x.clamp(0., 1.))
+}
+
+/// A color on its way to another (`transition: border-color 120ms`): it sets off from what
+/// shows when another color is asked for, and arrives along CSS `ease`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ColorMove {
+    from: Hsla,
+    to: Hsla,
+    started: Instant,
+}
+
+impl ColorMove {
+    /// A color at rest.
+    pub fn at(color: Hsla, now: Instant) -> Self {
+        Self {
+            from: color,
+            to: color,
+            started: now,
+        }
+    }
+
+    /// `target` is wanted from `now` on. One that is wanted already changes nothing.
+    pub fn toward(&mut self, target: Hsla, now: Instant, lasts: Duration) {
+        if target != self.to {
+            *self = Self {
+                from: self.shown(now, lasts),
+                to: target,
+                started: now,
+            };
+        }
+    }
+
+    /// Whether the color is still on its way at `now`.
+    pub fn moving(&self, now: Instant, lasts: Duration) -> bool {
+        self.from != self.to && now.duration_since(self.started) < lasts
+    }
+
+    /// What shows at `now`.
+    pub fn shown(&self, now: Instant, lasts: Duration) -> Hsla {
+        if !self.moving(now, lasts) {
+            return self.to;
+        }
+        let along = now.duration_since(self.started).as_secs_f32() / lasts.as_secs_f32();
+        lerp(self.from, self.to, ease(along))
+    }
+}
+
 /// A color in OKLab (CSS Color 4): lightness 0–1 and the two opponent axes. Values outside
 /// the sRGB gamut are kept as they are, as CSS keeps them between two color functions.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -295,6 +367,50 @@ mod tests {
             rgb8(mix_srgb(hex("#ffffff"), 0.5, hex("#000000"))),
             (128, 128, 128)
         );
+    }
+
+    /// `transition: border-color 120ms`: half of the way from one opaque color to another is
+    /// their mean, a color that fades in from nothing keeps its hue, and a color on its way
+    /// that is sent elsewhere sets off from what shows.
+    #[test]
+    fn a_color_moves_to_another_as_a_transition_moves_it() {
+        let close = |a: Hsla, b: Hsla| {
+            let (a, b) = (a.to_rgb(), b.to_rgb());
+            [a.r - b.r, a.g - b.g, a.b - b.b, a.a - b.a]
+                .iter()
+                .all(|d| d.abs() < 0.004)
+        };
+        let (edge, accent) = (hex("#dbdbe0"), hex("#3d5afe"));
+        assert!(close(lerp(edge, accent, 0.), edge));
+        assert!(close(lerp(edge, accent, 1.), accent));
+        assert!(close(lerp(edge, accent, 0.5), rgba8(140, 155, 239, 1.)));
+        // Out of nothing: the accent at half its strength, not a grey on the way.
+        assert!(close(
+            lerp(alpha(accent, 0.), accent, 0.5),
+            alpha(accent, 0.5)
+        ));
+
+        let lasts = Duration::from_millis(120);
+        let start = Instant::now();
+        let after = |ms: u64| start + Duration::from_millis(ms);
+        let mut color = ColorMove::at(edge, start);
+        assert!(!color.moving(start, lasts));
+        assert_eq!(color.shown(after(500), lasts), edge);
+        color.toward(accent, start, lasts);
+        assert!(color.moving(after(60), lasts));
+        assert!(close(color.shown(start, lasts), edge));
+        // CSS `ease` is ahead of the clock: most of the way at half time.
+        let half = color.shown(after(60), lasts);
+        assert!(close(half, lerp(edge, accent, ease(0.5))));
+        assert!(ease(0.5) > 0.75 && ease(0.5) < 0.85);
+        assert_eq!(color.shown(after(120), lasts), accent);
+        assert!(!color.moving(after(120), lasts));
+        // Asked for again, nothing starts over; sent back, it leaves from where it is.
+        color.toward(accent, after(60), lasts);
+        assert!(close(color.shown(after(60), lasts), half));
+        color.toward(edge, after(60), lasts);
+        assert!(close(color.shown(after(60), lasts), half));
+        assert_eq!(color.shown(after(180), lasts), edge);
     }
 
     #[test]
