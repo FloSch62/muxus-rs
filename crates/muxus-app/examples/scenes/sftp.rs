@@ -9,7 +9,8 @@
 //!
 //! `MUXUS_SCENE`: `sftp` (beside the terminal, `sftp.png`), `remote-editor`
 //! (`remote-editor.png`), `sidebar` (docked in the sidebar), `window` (the
-//! SFTP window). `MUXUS_THEME=dark` for the dark variants. Everything lives in
+//! file browser's own window; `MUXUS_SFTP_OPEN=a,b?` opens files beside it, one ending
+//! in `?` only to look at). `MUXUS_THEME=dark` for the dark variants. Everything lives in
 //! a scratch folder; nothing touches the real home directory.
 //!
 //! More of the file browser: `sides` (two sides filling the window, `sftp-sides.png`: web-02
@@ -477,6 +478,20 @@ pub fn main() {
                         path: "/home/deploy".into(),
                     };
                     let root = cx.new(|cx| SftpWindow::new(launch, window, cx));
+                    // `MUXUS_SFTP_OPEN=a,b`: files open beside the browser, the last one in
+                    // front; a name ending in `?` is only looked at.
+                    if let Ok(names) = std::env::var("MUXUS_SFTP_OPEN") {
+                        root.update(cx, |root, cx| {
+                            for name in names.split(',') {
+                                let (name, looked_at) = match name.strip_suffix('?') {
+                                    Some(name) => (name, true),
+                                    None => (name, false),
+                                };
+                                let path = format!("/home/deploy/{name}");
+                                root.open_file(path, looked_at, window, cx);
+                            }
+                        });
+                    }
                     return cx.new(|_| Wrapper::Window(root));
                 }
                 if scene == "preview" {
