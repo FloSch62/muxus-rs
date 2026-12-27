@@ -277,6 +277,17 @@ pub struct CopyPeer {
 /// Takes the files one side hands to the other, with whose files they are.
 pub type SendToPeer = Rc<dyn Fn(CopySide, Vec<DownloadTarget>, &mut Window, &mut App)>;
 
+/// What can hold the keyboard in a file browser for as long as it shows its files.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyboardStop {
+    /// The list of the files (`[data-file-listing]`).
+    Listing,
+    /// The field that filters them by name.
+    Filter,
+    /// The field of the folder's path.
+    Path,
+}
+
 impl EventEmitter<SftpPanelEvent> for SftpPanel {}
 
 impl Focusable for SftpPanel {
@@ -407,6 +418,30 @@ impl SftpPanel {
     /// Whether the list of files has the keyboard.
     pub fn listing_focused(&self, window: &Window) -> bool {
         self.listing_focus.is_focused(window)
+    }
+
+    /// Where the keyboard is while it is at `stop`.
+    pub fn keyboard_stop(&self, stop: KeyboardStop, cx: &App) -> FocusHandle {
+        match stop {
+            KeyboardStop::Listing => self.listing_focus.clone(),
+            KeyboardStop::Filter => self.filter_input.focus_handle(cx),
+            KeyboardStop::Path => self.path_input.focus_handle(cx),
+        }
+    }
+
+    /// Give the keyboard back to what had it last in the browser (`lastFocused` of
+    /// `tab-focus.ts`); `last` is what lost it when it left the browser. The list of files
+    /// takes it where nothing had it, and where that was the field of the path: in a plain
+    /// text field no shortcut works, not even the one to the next tab
+    /// (`typingTarget(last) !== 'text'`). The filter lets the shortcuts through
+    /// (`data-app-shortcuts`) and takes the keyboard again. Whatever else can have it in a
+    /// browser, the field of a question or of a name being changed, is gone by then.
+    pub fn focus_again(&self, last: Option<&FocusHandle>, window: &mut Window, cx: &mut App) {
+        let filter = self.keyboard_stop(KeyboardStop::Filter, cx);
+        match last {
+            Some(last) if *last == filter => window.focus(last, cx),
+            _ => self.focus_listing(window, cx),
+        }
     }
 
     /// The names on screen, in their order.
