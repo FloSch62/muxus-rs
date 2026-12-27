@@ -43,6 +43,7 @@ use crate::login_sequence::{
 
 mod system_ssh;
 mod tmux;
+mod wsl;
 
 type Writer = Arc<dyn Fn(Vec<u8>) + Send + Sync>;
 type PasteWriter =
@@ -813,12 +814,13 @@ impl Session {
                 .on_close(move || recorder.end(SessionEndStatus::Disconnected));
         }
 
-        // A pane a host's tmux keeps is attached to, on this computer or over SSH.
-        if let Some((ssh, target)) = tmux::tmux_target(&profile) {
+        // A pane a host's tmux keeps is attached to, on this computer, in one of its WSL
+        // distributions or over SSH.
+        if let Some((host, target)) = tmux::tmux_target(&profile) {
             let unattended = lock(&self.io).unattended;
             return self
                 .tmux(
-                    ssh,
+                    host,
                     target,
                     fresh_transport,
                     unattended,
@@ -838,6 +840,7 @@ impl Session {
                     return Ok(());
                 }
                 self.local(local, cols, rows, recorder, handle_logging, environment)
+                    .await
             }
             TerminalProfile::Serial(serial) => self.serial(serial, recorder, handle_logging).await,
             TerminalProfile::Telnet(telnet) => {
@@ -888,7 +891,7 @@ impl Session {
         Some(session)
     }
 
-    fn local(
+    async fn local(
         self: &Arc<Self>,
         profile: LocalProfile,
         cols: u32,
@@ -897,6 +900,33 @@ impl Session {
         handle_logging: LoggingControl,
         environment: muxus_local::LocalEnvironment,
     ) -> Result<(), String> {
+        // A shell in a distribution, or a container, pod or console entered from inside one.
+        let launch = match environment.platform {
+            muxus_core::platform::Platform::Windows => muxus_core::wsl::wsl_launch(
+                profile.shell.as_deref(),
+                profile.args.as_deref().unwrap_or_default(),
+            ),
+            _ => None,
+        };
+        let mut wsl = None;
+        if let Some(mut launch) = launch {
+            let shown = launch.distribution.clone().unwrap_or_else(|| "WSL".into());
+            launch.command |= profile.environment.is_some();
+            wsl = self
+                .start_wsl(
+                    &recorder,
+                    &shown,
+                    launch,
+                    environment.integration_root.as_deref(),
+                )
+                .await?;
+            if self.facade.is_closed() {
+                return Ok(());
+            }
+            if let Some(session) = &wsl {
+                self.use_wsl(&session.distribution);
+            }
+        }
         let pty = muxus_local::spawn_local_pty(
             &profile,
             TerminalSize {
@@ -906,7 +936,7 @@ impl Session {
                 pixel_height: 0,
             },
             &environment,
-            None,
+            wsl.as_ref(),
         )
         .map_err(|error| error.to_string())?;
         let (link, events) = TransportLink::new(pty.channels);
@@ -927,8 +957,15 @@ impl Session {
             recorder.clone(),
             "local shell".to_string(),
         );
+        // A container's paths are its own, not those of the distribution it is entered from.
+        let ready_wsl = wsl
+            .as_ref()
+            .filter(|_| profile.environment.is_none())
+            .map(|session| wsl::wsl_info(session, &session.cwd));
         let pump = {
             let facade = self.facade.clone();
+            let shared = self.shared.clone();
+            let distribution = wsl.map(|session| session.distribution);
             async move {
                 let mut events = TransportOutput::new(events);
                 while let Some(event) = events.next().await {
@@ -941,7 +978,18 @@ impl Session {
                         }
                         TransportEvent::Exit { code, .. } => {
                             *lock(&finisher.exit_code) = code;
-                            finisher.finish(ExitReason::Completed, None);
+                            // Stopping a distribution ends its shells with a status that
+                            // does not say so.
+                            let stopped = match &distribution {
+                                Some(distribution)
+                                    if code != Some(0)
+                                        && !shared.wsl.is_running(distribution).await =>
+                                {
+                                    Some(format!("“{distribution}” was stopped."))
+                                }
+                                _ => None,
+                            };
+                            finisher.finish(ExitReason::Completed, stopped);
                             return;
                         }
                         TransportEvent::Error(message) => {
@@ -964,7 +1012,7 @@ impl Session {
             system_open_ssh: None,
             summary: None,
             kept: None,
-            wsl: None,
+            wsl: ready_wsl,
         });
         // Output flows once `ready` is out, as the socket's listeners fired only afterwards.
         tokio::spawn(pump);

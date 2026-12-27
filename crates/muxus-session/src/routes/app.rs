@@ -9,8 +9,7 @@ use std::time::Duration;
 use http_body_util::{BodyExt, Empty, Limited};
 use hyper::body::Bytes;
 use muxus_core::api::{
-    AppInfo, AppLogsResponse, SerialPortsResponse, UpdateCheckResult, WslDistributionsResponse,
-    X11SettingsUpdate, X11Status,
+    AppInfo, AppLogsResponse, SerialPortsResponse, UpdateCheckResult, X11SettingsUpdate, X11Status,
 };
 use muxus_core::update_version::is_newer_version;
 use serde::{Deserialize, Serialize};
@@ -133,17 +132,6 @@ impl Backend {
     pub async fn clear_app_logs(&self) -> ApiResult<bool> {
         clear_app_log();
         Ok(true)
-    }
-
-    /// `GET /api/local-shells/wsl`: read on every request, so a distribution installed or
-    /// removed while Muxus runs shows up the next time the list is asked for.
-    pub async fn wsl_distributions(&self) -> ApiResult<WslDistributionsResponse> {
-        self.blocking(|_| {
-            Ok(WslDistributionsResponse {
-                distributions: muxus_local::wsl::list_wsl_distributions(),
-            })
-        })
-        .await
     }
 
     /// `GET /api/serial/ports`.
