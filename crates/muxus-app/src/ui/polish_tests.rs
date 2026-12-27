@@ -1619,3 +1619,44 @@ fn a_panel_that_fills_the_window_grows_out_of_the_sidebar_it_was(cx: &mut TestAp
     assert_eq!(growth(cx), (1., false));
     assert_eq!(over_the_panes(cx), Some(whole));
 }
+
+/// `prefers-reduced-motion` is live in a page: a change in the system's settings reaches
+/// the client at once. Here the system is asked at start-up (the kit's component layers do
+/// it), and the desktop portal of Linux tells of a change; macOS and Windows are only read
+/// when asked. So the window asks again each time it comes to the front, which it does
+/// after a visit to the system's settings, and not when it goes behind. What the system
+/// answers cannot be had in a test, which is never told; what is checked is that it is
+/// asked, and that asking leaves the flag alone where there is no answer.
+#[gpui::test]
+fn the_window_asks_again_for_less_motion_when_it_comes_to_the_front(cx: &mut TestAppContext) {
+    let fx = Fixture::start(|_| {});
+    let (window, _) = window_with(&fx, &["a"], cx);
+    let asked =
+        |cx: &mut TestAppContext| window.update(cx, |shell, _, _| shell.motion_asked).unwrap();
+    let to_the_front = |cx: &mut TestAppContext| {
+        window
+            .update(cx, |_, window, _| window.activate_window())
+            .unwrap();
+        cx.run_until_parked();
+    };
+    let behind = |cx: &mut TestAppContext| {
+        VisualTestContext::from_window(window.into(), cx).deactivate_window();
+        cx.run_until_parked();
+    };
+    to_the_front(cx);
+    let before = asked(cx);
+    assert!(before >= 1, "asked when it came to the front");
+
+    // Behind another window nothing is asked; in front again, once more.
+    behind(cx);
+    assert_eq!(asked(cx), before);
+    to_the_front(cx);
+    assert_eq!(asked(cx), before + 1);
+
+    // A flag set by hand (a test's, here) is not undone by the asking.
+    cx.update(|cx| cx.set_reduce_motion(true));
+    behind(cx);
+    to_the_front(cx);
+    assert_eq!(asked(cx), before + 2);
+    assert!(cx.update(|cx| cx.reduce_motion()));
+}

@@ -88,6 +88,9 @@ pub struct AppShell {
     /// menu the last frame showed (`ui::top_bar::follow_menu`).
     pub(crate) menu_leaving: Option<(ShellMenu, std::time::Instant)>,
     pub(crate) menu_shown: Option<ShellMenu>,
+    /// How often the window asked the system again whether it wants less motion.
+    #[cfg(test)]
+    pub(crate) motion_asked: usize,
     pub focus_mode: bool,
     pub workspace_name: String,
     /// Forwards the backend reports (the top bar badge). The backend is not
@@ -210,6 +213,14 @@ impl AppShell {
                 this.window_active = window.is_window_active() || this.web_page_has_keyboard(cx);
                 if this.window_active {
                     this.sftp.window_in_focus();
+                    // Whether the system wants less motion is read at start-up; on macOS
+                    // and Windows nothing tells of a change, so the window asks again when
+                    // it comes to the front, as it does after a visit to the settings.
+                    muxus_ui::follow_system_motion(cx);
+                    #[cfg(test)]
+                    {
+                        this.motion_asked += 1;
+                    }
                 }
                 cx.notify();
             }),
@@ -255,6 +266,8 @@ impl AppShell {
             menu: None,
             menu_leaving: None,
             menu_shown: None,
+            #[cfg(test)]
+            motion_asked: 0,
             focus_mode: false,
             workspace_name: "Unsaved workspace".into(),
             alt_held: false,
