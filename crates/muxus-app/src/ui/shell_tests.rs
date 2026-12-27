@@ -898,3 +898,234 @@ fn the_hosts_tab_is_mounted_and_its_layout_is_the_preference(cx: &mut TestAppCon
         HostsTabView::Table
     );
 }
+
+// The window's Rex hub (`ui/rex.rs`).
+
+const KEPT_HOST: &str = "ssh:box";
+
+/// What a hub keeps of a host its Rex server was read on, with one session, as it is stored.
+fn stored_rex_host() -> String {
+    use muxus_app::features::environments::model::EnvironmentHost;
+    use muxus_app::features::rex::hosts::{Found, KeptFound, RexHosts};
+    let session: muxus_core::rex::RexSession = serde_json::from_value(serde_json::json!({
+        "id": "session:work",
+        "label": "work",
+        "windows": [{
+            "id": "window:work",
+            "label": "w",
+            "terminals": [{ "id": "block:work", "label": "shell" }],
+            "layout": { "terminal": "block:work" },
+        }],
+    }))
+    .unwrap();
+    let host = EnvironmentHost {
+        key: KEPT_HOST.into(),
+        label: "box".into(),
+        profile: Some(muxus_core::protocol::SshProfile::new("box")),
+        ..EnvironmentHost::default()
+    };
+    let mut hosts = RexHosts::default();
+    hosts.remember(
+        &host,
+        &KeptFound {
+            rex: Found::Read(muxus_core::rex::RexEnvironment {
+                version: None,
+                running: true,
+                sessions: vec![session],
+            }),
+            ..KeptFound::default()
+        },
+        1_796_724_000_000,
+    );
+    hosts.stored()
+}
+
+/// The window's hub, once it has read what is stored, holding one remembered host.
+fn hub_with_a_host(
+    window: &WindowHandle<AppShell>,
+    cx: &mut TestAppContext,
+) -> gpui::Entity<muxus_app::features::rex::hub::RexHub> {
+    let hub = window
+        .update(cx, |shell, _, cx| shell.rex_hub(cx))
+        .unwrap()
+        .expect("a window on a backend has a hub");
+    wait_until(cx, Duration::from_secs(10), "the stored hosts", |cx| {
+        cx.run_until_parked();
+        hub.read_with(cx, |hub, _| hub.loaded())
+    });
+    let stored = stored_rex_host();
+    hub.update(cx, |hub, cx| hub.stored_changed(Some(&stored), cx));
+    cx.run_until_parked();
+    hub
+}
+
+fn listed_hosts(window: &WindowHandle<AppShell>, cx: &mut TestAppContext) -> Vec<String> {
+    window
+        .update(cx, |shell, _, cx| {
+            let (listings, _) = shell.kept_listings(cx);
+            listings
+                .iter()
+                .map(|listing| listing.host.key.clone())
+                .collect()
+        })
+        .unwrap()
+}
+
+/// The Hosts panel lists what the window's hub holds, and what the panel and a host's menu
+/// change goes through the hub, which keeps it in the client state.
+#[gpui::test]
+fn the_hosts_panel_lists_what_the_rex_hub_holds_and_changes_it_through_the_hub(
+    cx: &mut TestAppContext,
+) {
+    use super::sidebar::SidebarAction;
+    use super::sidebar_menus::KeptAsk;
+    let fx = Fixture::start(|_| {});
+    let window = main_window(&fx, cx);
+    let hub = hub_with_a_host(&window, cx);
+    assert_eq!(listed_hosts(&window, cx), [KEPT_HOST]);
+
+    // Folding the sessions beneath the row is the hub's to keep.
+    window
+        .update(cx, |shell, window, cx| {
+            shell.on_hosts_panel_action(
+                SidebarAction::FoldSessions {
+                    key: KEPT_HOST.into(),
+                    folded: true,
+                },
+                window,
+                cx,
+            )
+        })
+        .unwrap();
+    cx.run_until_parked();
+    assert_eq!(
+        hub.read_with(cx, |hub, _| hub.hosts().collapsed.clone()),
+        [KEPT_HOST]
+    );
+    let folded = window
+        .update(cx, |shell, _, cx| shell.kept_listings(cx).1)
+        .unwrap();
+    assert!(folded.contains(KEPT_HOST));
+
+    // "Hide its Rex sessions" takes the host out of the list, and the hub writes it.
+    window
+        .update(cx, |shell, _, cx| {
+            shell.on_kept_ask(KEPT_HOST, KeptAsk::Hide(true), cx)
+        })
+        .unwrap();
+    cx.run_until_parked();
+    assert!(listed_hosts(&window, cx).is_empty());
+    assert_eq!(
+        hub.read_with(cx, |hub, _| hub.hosts().hosts[KEPT_HOST].hidden),
+        Some(true)
+    );
+    wait_until(cx, Duration::from_secs(10), "the stored item", |cx| {
+        cx.run_until_parked();
+        fx.runtime
+            .block_on(fx.backend.client_state_item("muxus-rex-hosts"))
+            .ok()
+            .flatten()
+            .is_some_and(|stored| stored.contains("\"hidden\":true"))
+    });
+}
+
+/// What one window's hub writes, the hub of every other window reads again.
+#[gpui::test]
+fn a_second_window_follows_what_the_first_one_wrote_of_the_rex_hosts(cx: &mut TestAppContext) {
+    use super::sidebar_menus::KeptAsk;
+    let fx = Fixture::start(|_| {});
+    let first = main_window(&fx, cx);
+    let backend = fx.backend.clone();
+    let second = cx.add_window(move |window, cx| {
+        let mut shell = AppShell::new(
+            Arc::new(BackendSource::new(backend)),
+            muxus_app::model::Catalog::default(),
+            FolderPrefs::default(),
+            Default::default(),
+            window,
+            cx,
+        );
+        shell.install_window_features(None, window, cx);
+        shell
+    });
+    let other = second
+        .update(cx, |shell, _, cx| shell.rex_hub(cx))
+        .unwrap()
+        .expect("a hub");
+    wait_until(
+        cx,
+        Duration::from_secs(10),
+        "the second window's hub",
+        |cx| {
+            cx.run_until_parked();
+            other.read_with(cx, |hub, _| hub.loaded())
+        },
+    );
+    hub_with_a_host(&first, cx);
+    assert!(other.read_with(cx, |hub, _| hub.hosts().hosts.is_empty()));
+
+    // A change the first window writes reaches the second.
+    first
+        .update(cx, |shell, _, cx| {
+            shell.on_kept_ask(KEPT_HOST, KeptAsk::Monitor(true), cx)
+        })
+        .unwrap();
+    wait_until(cx, Duration::from_secs(10), "the other window", |cx| {
+        cx.run_until_parked();
+        other.read_with(cx, |hub, _| {
+            hub.hosts()
+                .hosts
+                .get(KEPT_HOST)
+                .is_some_and(|record| record.monitor_sessions == Some(true))
+        })
+    });
+    assert_eq!(listed_hosts(&second, cx), [KEPT_HOST]);
+}
+
+/// New terminals are sessions of the server the setting names where that server was found on
+/// the host, and an ordinary session where the launch asks for one.
+#[gpui::test]
+fn a_connect_starts_a_kept_session_where_new_terminals_are_set_to_be_one(cx: &mut TestAppContext) {
+    use muxus_app::features::rex::tabs::{is_rex_tab, tab_server};
+    use muxus_core::rex::SessionServer;
+    use muxus_store::prefs::state::NewTerminalKind;
+    let fx = Fixture::start(|_| {});
+    let window = main_window(&fx, cx);
+    hub_with_a_host(&window, cx);
+    let (asked, kept, plain, tmux) = window
+        .update(cx, |shell, _, cx| {
+            let box_profile = || muxus_app::model::ssh_profile("box");
+            // Set to ask: connecting itself opens the ordinary session.
+            let asked = shell.new_terminals(false, cx).profile(box_profile(), None);
+            shell.prefs.new_terminals = NewTerminalKind::Rex;
+            let kept = shell.connect_to_target("box", "box", None, cx);
+            let plain = shell.new_terminals(true, cx).profile(box_profile(), None);
+            // No tmux was found there.
+            shell.prefs.new_terminals = NewTerminalKind::Tmux;
+            let tmux = shell.new_terminals(false, cx).profile(box_profile(), None);
+            (asked, shell.tabs.tab(&kept).cloned(), plain, tmux)
+        })
+        .unwrap();
+    assert_eq!(asked, muxus_app::model::ssh_profile("box"));
+    assert_eq!(plain, muxus_app::model::ssh_profile("box"));
+    assert_eq!(tmux, muxus_app::model::ssh_profile("box"));
+    let kept = kept.expect("the tab");
+    assert!(is_rex_tab(&kept));
+    assert_eq!(tab_server(&kept), Some(SessionServer::Rex));
+}
+
+#[test]
+fn a_restored_tab_and_an_automatic_reconnect_connect_unattended() {
+    use muxus_app::state::tabs::{IdGen, TabsState};
+    let mut tabs = TabsState::with_pane("pane", IdGen::sequential());
+    let id = tabs.open(muxus_app::model::ssh_profile("box"), "box");
+    let mut tab = tabs.tab(&id).unwrap().clone();
+    assert!(!super::rex::connects_unattended(&tab));
+    tab.restored = true;
+    assert!(super::rex::connects_unattended(&tab));
+    // A reconnect the person asked for is theirs, also on a restored tab.
+    tab.reconnect_request = 1;
+    assert!(!super::rex::connects_unattended(&tab));
+    tab.reconnect_unattended = true;
+    assert!(super::rex::connects_unattended(&tab));
+}
