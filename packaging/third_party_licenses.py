@@ -23,9 +23,14 @@ LICENSE_PREFIXES = ("license", "licence", "copying", "notice", "copyright", "unl
 # packaging/licenses. The crates of the terminal engine are published without the license of
 # the repository they come from, and the simdutf crate ships its own license but not that of
 # the C++ library it builds. The wuff and alloc-stdlib crates are published without the
-# license file of their repositories.
+# license file of their repositories, and so are dasp_sample and the bindings to Apple's
+# sound frameworks, which the sound player's device on Windows and macOS brings.
 SUPPLEMENTS = {
     "alloc-stdlib": ["alloc-stdlib-LICENSE.txt"],
+    "dasp_sample": ["dasp-LICENSE-MIT.txt"],
+    "objc2-audio-toolbox": ["objc2-LICENSE-MIT.txt"],
+    "objc2-core-audio": ["objc2-LICENSE-MIT.txt"],
+    "objc2-core-audio-types": ["objc2-LICENSE-MIT.txt"],
     "wuff": ["wuff-LICENSE.txt"],
     "rio-vt": ["rio-LICENSE.txt"],
     "rio-graphics": ["rio-LICENSE.txt"],

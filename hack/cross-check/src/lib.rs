@@ -38,6 +38,16 @@ pub mod events;
 #[path = "../../../crates/muxus-app/src/features/desktop/single_instance.rs"]
 pub mod single_instance;
 
+/// `muxus_app::features::sftp::sound::sink`: where decoded sound goes, for `device`.
+#[path = "../../../crates/muxus-app/src/features/sftp/sound/sink.rs"]
+pub mod sink;
+
+/// `muxus_app::features::sftp::sound::device`: the sound device of Windows and macOS (WASAPI
+/// and Core Audio, through cpal).
+#[cfg(any(windows, target_os = "macos"))]
+#[path = "../../../crates/muxus-app/src/features/sftp/sound/device.rs"]
+pub mod device;
+
 /// `muxus_app::features::desktop::launch`, named in `events`' documentation.
 pub mod launch {
     pub fn plan_launch() {}

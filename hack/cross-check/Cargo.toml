@@ -40,6 +40,10 @@ apple-native-keyring-store = { version = "1", features = ["keychain"] }
 windows-native-keyring-store = "1"
 windows-sys = { version = "0.101", features = ["Win32_Storage_FileSystem", "Win32_Foundation"] }
 
+# As in crates/muxus-app/Cargo.toml.
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+cpal = "=0.18.2"
+
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 rustix = { version = "1", features = ["fs"] }
