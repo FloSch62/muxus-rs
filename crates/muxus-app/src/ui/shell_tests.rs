@@ -7188,6 +7188,177 @@ mod rex {
         assert_eq!(after.last().map(String::as_str), Some("ops@staging"));
     }
 
+    /// `SessionRowMenu` of `HostsViewImpl.tsx` is given the tab's own `sessions`: "Move up"
+    /// and "Move down" of a row of the hosts tab trade the session's place with the one listed
+    /// next to it there, where the tab's search may have left out what the panel lists
+    /// between the two.
+    #[gpui::test]
+    fn the_menu_of_a_row_of_the_hosts_tab_moves_a_session_among_the_rows_listed_there(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::ui::sidebar_menus::{MenuCommand, MenuEntry, MenuRow, SidebarMenu};
+        use muxus_app::features::hosts_tab::HostsTabEvent;
+        use muxus_app::features::rex::hosts::RexHosts;
+        use muxus_app::hosts::sidebar_sessions::{SessionNode, SidebarSessions};
+        use muxus_app::model::{Catalog, ResolvedHostSettings, SshHostEntry};
+
+        /// The sessions listed beneath the host, by name.
+        fn listed(sessions: &SidebarSessions) -> Vec<Arc<SessionNode>> {
+            sessions
+                .by_key
+                .get(KEPT_HOST)
+                .map(|host| host.rows.clone())
+                .unwrap_or_default()
+        }
+        fn names(rows: &[Arc<SessionNode>]) -> Vec<&str> {
+            rows.iter().map(|row| row.label.as_str()).collect()
+        }
+
+        let fx = Fixture::start(|_| {});
+        let window = main_window(&fx, cx);
+        let hub = hub_with_a_host(&window, cx);
+        let hosts = RexHosts::from_stored(Some(&stored_rex_host_with(&["alpha", "beta", "alto"])));
+        hub.update(cx, |hub, cx| hub.stored_changed(Some(&hosts.stored()), cx));
+        let id = window
+            .update(cx, |shell, window, cx| {
+                let mut catalog = Catalog::default();
+                catalog.ssh.hosts = vec![SshHostEntry {
+                    alias: "box".into(),
+                    aliases: vec!["box".into()],
+                    file: "/home/test/.ssh/config".into(),
+                    resolved: ResolvedHostSettings {
+                        hostname: "127.0.0.1".into(),
+                        port: 1,
+                        ..Default::default()
+                    },
+                    metadata: None,
+                    description: None,
+                    options: Default::default(),
+                }];
+                shell.set_catalog(catalog, cx);
+                let id = shell.tabs.open_hosts();
+                shell.tabs_changed(cx);
+                window.refresh();
+                id
+            })
+            .unwrap();
+        drawn(&window, cx);
+        let view = window
+            .update(cx, |shell, _, _| shell.hosts_tab_of(&id))
+            .unwrap()
+            .expect("the view of the hosts tab");
+
+        // The tab's search finds two of the three sessions; the panel lists them all.
+        window
+            .update(cx, |_, window, cx| {
+                view.update(cx, |tab, cx| tab.focus_search(window, cx))
+            })
+            .unwrap();
+        cx.simulate_input(window.into(), "al");
+        drawn(&window, cx);
+        let in_tab = view.read_with(cx, |tab, _| listed(tab.sessions()));
+        assert_eq!(names(&in_tab), ["alpha", "alto"]);
+        let in_panel = window
+            .update(cx, |shell, _, cx| listed(&shell.sidebar.read(cx).sessions))
+            .unwrap();
+        assert_eq!(names(&in_panel), ["alpha", "beta", "alto"]);
+
+        // The menu of a session's row: what "Move up" and "Move down" say and do.
+        let moves = |cx: &mut TestAppContext| -> Vec<MenuEntry> {
+            window
+                .update(cx, |shell, _, cx| {
+                    let sidebar = shell.sidebar.read(cx);
+                    let menu = sidebar.menu.clone().expect("a menu");
+                    assert!(matches!(menu, SidebarMenu::Session { .. }));
+                    let rows = sidebar.menu_rows(&menu, cx);
+                    let moves = rows.into_iter().filter_map(|row| match row {
+                        MenuRow::Item(entry)
+                            if matches!(entry.command, MenuCommand::MoveSession { .. }) =>
+                        {
+                            Some(*entry)
+                        }
+                        _ => None,
+                    });
+                    moves.collect()
+                })
+                .unwrap()
+        };
+        let order = |cx: &mut TestAppContext| {
+            hub.read_with(cx, |hub, _| {
+                hub.hosts().hosts[KEPT_HOST].session_order.clone()
+            })
+        };
+        let ordered = |names: [&str; 3]| Some(names.map(|name| format!("session:{name}")).to_vec());
+
+        // Asked for in the tab, "alto" has "alpha" above it and nothing below it.
+        let alto = in_tab[1].clone();
+        view.update(cx, |_, cx| {
+            cx.emit(HostsTabEvent::SessionMenu {
+                node: alto.clone(),
+                position: gpui::Point::default(),
+            })
+        });
+        cx.run_until_parked();
+        let rows = moves(cx);
+        assert_eq!(
+            rows.iter()
+                .map(|row| (row.label.as_str(), row.disabled))
+                .collect::<Vec<_>>(),
+            [("Move up", false), ("Move down", true)]
+        );
+        // "Move up" puts it before "alpha", not before "beta" as the panel would.
+        let up = rows[0].command.clone();
+        window
+            .update(cx, |shell, _, cx| {
+                shell
+                    .sidebar
+                    .update(cx, |sidebar, cx| sidebar.run_menu_command(up, cx))
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(order(cx), ordered(["alto", "alpha", "beta"]));
+        // The menu is gone, and with it where it was asked for: the next one is the panel's.
+        window
+            .update(cx, |shell, _, cx| {
+                let sidebar = shell.sidebar.read(cx);
+                assert!(sidebar.menu.is_none());
+                assert!(!sidebar.menu_outside);
+                assert!(sidebar.outside_tab.is_none());
+                assert!(sidebar.outside_selection.is_none());
+            })
+            .unwrap();
+
+        // Asked for in the panel, the same row moves among the rows the panel lists: "alto"
+        // is the first of three there now, and goes below "alpha".
+        drawn(&window, cx);
+        window
+            .update(cx, |shell, _, cx| {
+                shell.sidebar.update(cx, |sidebar, cx| {
+                    let alto = listed(&sidebar.sessions)[0].clone();
+                    assert_eq!(alto.label, "alto");
+                    sidebar.open_session_menu(alto, gpui::Point::default(), cx);
+                })
+            })
+            .unwrap();
+        let rows = moves(cx);
+        assert_eq!(
+            rows.iter()
+                .map(|row| (row.label.as_str(), row.disabled))
+                .collect::<Vec<_>>(),
+            [("Move up", true), ("Move down", false)]
+        );
+        let down = rows[1].command.clone();
+        window
+            .update(cx, |shell, _, cx| {
+                shell
+                    .sidebar
+                    .update(cx, |sidebar, cx| sidebar.run_menu_command(down, cx))
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(order(cx), ordered(["alpha", "alto", "beta"]));
+    }
+
     /// What one window's hub writes, the hub of every other window reads again.
     #[gpui::test]
     fn a_second_window_follows_what_the_first_one_wrote_of_the_rex_hosts(cx: &mut TestAppContext) {

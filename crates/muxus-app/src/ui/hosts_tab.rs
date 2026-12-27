@@ -205,9 +205,10 @@ impl AppShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let tab = view.downgrade();
         let menu = |this: &mut Self, menu: SidebarMenu, selection, cx: &mut Context<Self>| {
             this.sidebar.update(cx, |sidebar, cx| {
-                sidebar.open_menu_outside(menu, selection, cx)
+                sidebar.open_menu_outside(menu, selection, tab.clone(), cx)
             });
             cx.notify();
         };

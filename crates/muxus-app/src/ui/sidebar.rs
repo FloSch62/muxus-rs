@@ -13,6 +13,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use muxus_app::features::environments::model::LOCAL_ENVIRONMENT_KEY;
+use muxus_app::features::hosts_tab::HostsTab;
 use muxus_app::features::rex::host_mark::listing_stale;
 use muxus_app::features::shared_sessions::logic::folder_link_tooltip;
 use muxus_app::features::shared_sessions::store::{SharedSessions, link_for_folder};
@@ -66,8 +67,8 @@ use muxus_ui::gpui_kit::{
     AnyElement, App, AppContext, Context, CursorStyle, ElementId, Entity, EventEmitter,
     FocusHandle, Focusable, Hsla, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
     MouseDownEvent, ParentElement, Pixels, Point, Render, ScrollHandle, SharedString,
-    StatefulInteractiveElement, Styled, Subscription, Transformation, Window, canvas, div, img, px,
-    radians,
+    StatefulInteractiveElement, Styled, Subscription, Transformation, WeakEntity, Window, canvas,
+    div, img, px, radians,
 };
 use muxus_ui::icon::icon;
 use muxus_ui::label::{Label, label, paragraph};
@@ -364,6 +365,9 @@ pub struct SessionSidebar {
     pub(crate) menu_outside: bool,
     /// The hosts such a menu acts on where several are selected there.
     pub(crate) outside_selection: Option<Vec<ManagedHost>>,
+    /// The hosts tab such a menu was asked for in: a session moves among the rows that
+    /// tab lists, which its own search may have narrowed.
+    pub(crate) outside_tab: Option<WeakEntity<HostsTab>>,
     /// The host whose open-sessions menu the window shows (`sessionsMenuKey`).
     sessions_menu_key: Option<String>,
     /// How the hosts are laid out, and what the flat list is grouped by.
@@ -449,6 +453,7 @@ impl SessionSidebar {
             catalog_rev: 0,
             menu_outside: false,
             outside_selection: None,
+            outside_tab: None,
             sessions_menu_key: None,
             host_view: SidebarHostView::Tree,
             host_grouping: SidebarHostGrouping::Recent,
@@ -1193,23 +1198,26 @@ impl SessionSidebar {
     pub(crate) fn close_menu(&mut self, cx: &mut Context<Self>) {
         self.menu_outside = false;
         self.outside_selection = None;
+        self.outside_tab = None;
         if self.menu.take().is_some() {
             cx.notify();
         }
     }
 
     /// A menu of this panel for something listed elsewhere in the window: a host, a folder
-    /// or a row of the hosts tab. `selection` is what is selected there, which a host's
+    /// or a row of the hosts tab `tab`. `selection` is what is selected there, which a host's
     /// menu acts on when the host is one of several.
     pub(crate) fn open_menu_outside(
         &mut self,
         menu: SidebarMenu,
         selection: Vec<ManagedHost>,
+        tab: WeakEntity<HostsTab>,
         cx: &mut Context<Self>,
     ) {
         self.menu = Some(menu);
         self.menu_outside = true;
         self.outside_selection = Some(selection);
+        self.outside_tab = Some(tab);
         cx.notify();
     }
 

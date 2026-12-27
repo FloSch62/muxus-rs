@@ -12,6 +12,7 @@ use muxus_app::features::environments::model::{
 };
 use muxus_app::features::host_editor::logic::management_prefill::management_host_prefill;
 use muxus_app::features::host_editor::view::NewHost;
+use muxus_app::features::hosts_tab::HostsTab;
 use muxus_app::features::hosts_tab::model::{NewOnHost, new_on_host_found};
 use muxus_app::features::rex::actions::can_rename_rex_terminal;
 use muxus_app::features::rex::save_host::typed_target;
@@ -26,9 +27,10 @@ use muxus_app::hosts::ManagedHost;
 use muxus_app::hosts::managed::{
     in_list_order, managed_host_copy_command, managed_host_display_name, managed_host_supports_sftp,
 };
-use muxus_app::hosts::session_row_actions::can_move_session_row;
+use muxus_app::hosts::session_row_actions::{can_move_session_row, move_session_row};
 use muxus_app::hosts::sidebar_sessions::{
     HostSessionRow, KeptLink, KeptLinkReason, KeptLinkState, KeptListing, SessionNode, SessionStep,
+    SidebarSessions,
 };
 use muxus_app::hosts::system_openssh::{
     SYSTEM_OPENSSH_UNAVAILABLE, SYSTEM_OPENSSH_WINDOWS_UNAVAILABLE,
@@ -44,8 +46,9 @@ use muxus_core::tmux::SessionServer;
 use muxus_core::web_pages::WebPageBrowsers;
 use muxus_store::prefs::state::{LocalShellProfileConfig, NewTerminalKind};
 use muxus_ui::gpui_kit::{
-    AnyElement, App, ClickEvent, ClipboardItem, Context, Div, ElementId, IntoElement,
-    ParentElement, Pixels, Point, SharedString, Stateful, Styled, Transformation, Window, px, size,
+    AnyElement, App, ClickEvent, ClipboardItem, Context, Div, ElementId, Entity, IntoElement,
+    ParentElement, Pixels, Point, SharedString, Stateful, Styled, Transformation, WeakEntity,
+    Window, px, size,
 };
 use muxus_ui::icon::icon;
 use muxus_ui::theme::Theme;
@@ -211,6 +214,9 @@ pub(crate) enum MenuCommand {
     MoveFolder { key: String, delta: isize },
     /// Fold a folder and everything inside it.
     CollapseSubtree(String),
+    /// Trade a kept session's place with the session listed above it or below it, where the
+    /// menu was asked for.
+    MoveSession { node: Arc<SessionNode>, up: bool },
 }
 
 /// A row that does something.
@@ -1658,18 +1664,11 @@ pub(crate) fn session_menu_rows(node: &Arc<SessionNode>, can_move: (bool, bool))
                     ("Move up", "session-up", true, up),
                     ("Move down", "session-down", false, down),
                 ] {
-                    rows.push(
-                        plain_entry(
-                            id,
-                            label,
-                            act(SidebarAction::MoveSession {
-                                node: node.clone(),
-                                up: step_up,
-                            }),
-                        )
-                        .disabled(!possible)
-                        .into(),
-                    );
+                    let moved = MenuCommand::MoveSession {
+                        node: node.clone(),
+                        up: step_up,
+                    };
+                    rows.push(plain_entry(id, label, moved).disabled(!possible).into());
                 }
             }
             rows.push(MenuRow::Divider);
@@ -2030,19 +2029,42 @@ impl SessionSidebar {
                     stay_connected,
                 })
             }
-            SidebarMenu::Session { node, .. } => session_menu_rows(
-                node,
-                (
-                    can_move_session_row(&self.sessions, node, SessionStep::Up),
-                    can_move_session_row(&self.sessions, node, SessionStep::Down),
-                ),
-            ),
+            SidebarMenu::Session { node, .. } => {
+                let tab = self.outside_tab.as_ref().and_then(WeakEntity::upgrade);
+                let sessions = self.sessions_of_menu(tab.as_ref(), cx);
+                session_menu_rows(
+                    node,
+                    (
+                        can_move_session_row(sessions, node, SessionStep::Up),
+                        can_move_session_row(sessions, node, SessionStep::Down),
+                    ),
+                )
+            }
+        }
+    }
+
+    /// The rows a session's menu moves it among: those listed where the menu was asked for.
+    /// The hosts tab lists its own, which its search narrows apart from the panel's
+    /// (`canMove` and `onMove` of its `SessionRowMenu` are settled against its `sessions`).
+    fn sessions_of_menu<'a>(
+        &'a self,
+        tab: Option<&'a Entity<HostsTab>>,
+        cx: &'a App,
+    ) -> &'a SidebarSessions {
+        match tab {
+            Some(tab) => tab.read(cx).sessions(),
+            None => &self.sessions,
         }
     }
 
     /// Every row closes the menu, then does what it says.
     pub(crate) fn run_menu_command(&mut self, command: MenuCommand, cx: &mut Context<Self>) {
+        // What the menu was told of where it was asked for goes with it: the next menu of
+        // the panel is the panel's to draw again.
+        let tab = self.outside_tab.take().and_then(|tab| tab.upgrade());
         self.menu = None;
+        self.menu_outside = false;
+        self.outside_selection = None;
         match command {
             MenuCommand::Emit(event) => cx.emit(event),
             MenuCommand::Copy(text) => {
@@ -2051,6 +2073,22 @@ impl SessionSidebar {
             }
             MenuCommand::MoveFolder { key, delta } => self.move_folder(&key, delta, cx),
             MenuCommand::CollapseSubtree(key) => self.collapse_subtree(&key, cx),
+            MenuCommand::MoveSession { node, up } => {
+                let step = if up {
+                    SessionStep::Up
+                } else {
+                    SessionStep::Down
+                };
+                let sessions = self.sessions_of_menu(tab.as_ref(), cx);
+                if let Some(place) = move_session_row(sessions, &node, step) {
+                    cx.emit(SidebarEvent::Action(SidebarAction::PlaceSession {
+                        host: place.host_key,
+                        session: place.session,
+                        target: place.target,
+                        edge: place.edge,
+                    }));
+                }
+            }
         }
         cx.notify();
     }
