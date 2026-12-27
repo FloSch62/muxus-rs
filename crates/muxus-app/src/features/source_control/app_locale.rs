@@ -185,7 +185,7 @@ fn fallbacks(locale: &Locale) -> Vec<String> {
     let mut found = Vec::new();
     let mut first = true;
     while !steps.get().is_unknown() {
-        let mut step = steps.get().clone();
+        let mut step = *steps.get();
         if !first && step.language == language && step.script.is_none() {
             step.script = script;
         }

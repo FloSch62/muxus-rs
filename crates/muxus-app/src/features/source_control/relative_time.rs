@@ -54,7 +54,7 @@ impl Plural {
         };
         match self.million {
             _ if count <= 200 => digit(&self.small, count),
-            Some(million) if count % 1_000_000 == 0 => million,
+            Some(million) if count.is_multiple_of(1_000_000) => million,
             _ => digit(&self.modulo, count % 100),
         }
     }
@@ -64,10 +64,12 @@ impl Plural {
 struct Language {
     plural: usize,
     number: Number,
-    /// For each unit: the words around the number for each category, and the ages that are
-    /// said otherwise.
-    units: Vec<(Vec<Option<Vec<String>>>, Vec<(u64, String)>)>,
+    units: Vec<Unit>,
 }
+
+/// How a unit is said: the words around the number for each category, and the ages that are
+/// said otherwise.
+type Unit = (Vec<Option<Vec<String>>>, Vec<(u64, String)>);
 
 /// How a language writes a whole number: its ten digits, what stands between the groups,
 /// how long the last group and the others are, and from how many digits on a number is
