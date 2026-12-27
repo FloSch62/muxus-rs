@@ -9,6 +9,7 @@ use indexmap::IndexMap;
 use muxus_core::api::WslDistribution;
 use muxus_core::wsl::wsl_distribution_of;
 use muxus_local::profile::{opens_wsl_distribution, wsl_shell_profile};
+use muxus_session::environments::EnvironmentSource;
 use muxus_store::prefs::state::{LocalShellProfileConfig, WslHostPlacement};
 
 use crate::features::environments::model::EnvironmentHost;
@@ -69,6 +70,18 @@ pub fn known_wsl_distribution<'a>(
 pub fn wsl_running(distributions: &[WslDistribution], name: &str) -> bool {
     known_wsl_distribution(distributions, name)
         .is_some_and(|distribution| distribution.running != Some(false))
+}
+
+/// Where what a distribution runs and keeps is read (`environmentSource` for a host that is
+/// one): through WSL while it runs. A stopped one is started only for something a person
+/// asked for, never to look into it.
+pub fn wsl_source(
+    distributions: &[WslDistribution],
+    distribution: &str,
+    interactive: bool,
+) -> Option<EnvironmentSource> {
+    (interactive || wsl_running(distributions, distribution))
+        .then(|| EnvironmentSource::wsl(distribution))
 }
 
 /// Whether a distribution runs, in a few words; none when WSL did not say.

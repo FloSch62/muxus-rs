@@ -58,6 +58,10 @@ pub fn listed_host_for_managed(host: &ManagedHost) -> Option<ListedHost> {
     if let Some(color) = host.color.filter(|color| !color.is_empty()) {
         rest.insert("color".into(), Value::String(color));
     }
+    // A WSL distribution: its sessions start in it, and it has no profile.
+    if let Some(distribution) = host.wsl {
+        rest.insert("wsl".into(), Value::String(distribution));
+    }
     Some(ListedHost {
         key: host.key,
         label: host.label,
@@ -1149,5 +1153,24 @@ mod tests {
         assert!(listed.system_open_ssh);
         assert_eq!(listed.rest["profile"]["target"], "build-01");
         assert_eq!(listed.color(), Some("#16a34a"));
+        assert_eq!(listed.wsl(), None);
+    }
+
+    #[test]
+    fn a_wsl_distribution_is_listed_by_its_name_and_connects_through_nothing() {
+        use crate::hosts::managed::WslHostEntry;
+
+        let host = ManagedHost::wsl(WslHostEntry {
+            name: "Ubuntu".into(),
+            launcher: Default::default(),
+            automatic: true,
+            metadata: Default::default(),
+            sort_order: None,
+        });
+        let listed = listed_host_for_managed(&host).expect("a host that runs commands");
+        assert_eq!(listed.key, "wsl:ubuntu");
+        assert_eq!(listed.label, "Ubuntu");
+        assert_eq!(listed.wsl(), Some("Ubuntu"));
+        assert!(!listed.rest.contains_key("profile"));
     }
 }

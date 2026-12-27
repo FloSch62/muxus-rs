@@ -5,10 +5,9 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 
-use base64::Engine as _;
 use indexmap::IndexMap;
+use muxus_app::features::wsl::{WslChanged, WslFeed, distribution_pictures};
 use muxus_app::hosts::sidebar_sessions::{KeptLink, KeptLinkState};
 use muxus_app::hosts::wsl::{
     WslHostPlacementChange, WslListing, is_wsl_host_key, launcher_tooltip, place_wsl_hosts,
@@ -21,9 +20,9 @@ use muxus_local::profile::{opens_wsl_distribution, saved_wsl_shell_profile};
 use muxus_store::prefs::state::{LocalShellProfileConfig, WslHostPlacement};
 use muxus_ui::gpui_kit::prelude::FluentBuilder;
 use muxus_ui::gpui_kit::{
-    AnyElement, App, AppContext, Context, ElementId, Image, ImageFormat, InteractiveElement,
-    IntoElement, MouseButton, MouseDownEvent, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, img, px,
+    AnyElement, App, AppContext, Context, ElementId, Image, InteractiveElement, IntoElement,
+    MouseButton, MouseDownEvent, ParentElement, SharedString, StatefulInteractiveElement, Styled,
+    Window, div, img, px,
 };
 use muxus_ui::icon::icon;
 use muxus_ui::theme::{Status, Theme};
@@ -40,12 +39,6 @@ use crate::ui::sidebar::{
 use crate::ui::sidebar_feed::kept_hosts;
 use crate::ui::sidebar_menus::SidebarMenu;
 use crate::ui::sidebar_rows::row_action;
-
-/// The list of distributions is read again this often (`refetchInterval` of
-/// `useWslDistributions`): one started or stopped elsewhere shows within it.
-const WSL_REFRESH: Duration = Duration::from_secs(30);
-/// And when the window comes to the front, unless it was read this recently (`staleTime`).
-const WSL_FRESH: Duration = Duration::from_secs(10);
 
 /// A row under "Local terminal": a saved profile, or a distribution listed automatically.
 #[derive(Clone, Debug, PartialEq)]
@@ -68,8 +61,8 @@ pub struct LocalShells {
     placement: IndexMap<String, WslHostPlacement>,
     /// The distributions being started or stopped, by their name in lower case.
     pending: BTreeSet<String>,
-    /// When the distributions were last read; never, before the first answer.
-    read_at: Option<Instant>,
+    /// The distributions were listed at least once: before, nothing is known of any.
+    read: bool,
     /// What the lists of hosts know of the distributions, kept in step with the above.
     pub(crate) listing: WslListing,
 }
@@ -200,23 +193,6 @@ fn to_local(profile: &LocalShellProfileConfig) -> muxus_local::profile::LocalShe
     }
 }
 
-/// A `data:` URL image (the distributions' icons are `.ico` files).
-fn data_url_image(url: &str) -> Option<Arc<Image>> {
-    let (meta, data) = url.strip_prefix("data:")?.split_once(',')?;
-    let mime = meta.strip_suffix(";base64")?;
-    let format = match mime {
-        "image/x-icon" | "image/vnd.microsoft.icon" => ImageFormat::Ico,
-        "image/png" => ImageFormat::Png,
-        "image/bmp" => ImageFormat::Bmp,
-        "image/svg+xml" => ImageFormat::Svg,
-        _ => return None,
-    };
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(data)
-        .ok()?;
-    Some(Arc::new(Image::from_bytes(format, bytes)))
-}
-
 /// `LiveDot`: the mark on the icon of something that runs. A 7px dot at right -3 / bottom
 /// -2 of a 15px icon, inside a 2px ring in the sidebar's colour (the `box-shadow` ring).
 pub(crate) fn live_dot(theme: &Theme) -> impl IntoElement {
@@ -260,7 +236,7 @@ impl SessionSidebar {
         cx: &mut Context<Self>,
     ) {
         let shells = &mut self.local_shells;
-        let read_before = shells.read_at.replace(Instant::now()).is_some();
+        let read_before = std::mem::replace(&mut shells.read, true);
         if read_before && shells.distributions == distributions {
             return;
         }
@@ -271,27 +247,16 @@ impl SessionSidebar {
                 .collect()
         };
         if pictures(&shells.distributions) != pictures(&distributions) {
-            shells.icons = distributions
-                .iter()
-                .filter_map(|distribution| {
-                    let image = data_url_image(distribution.icon.as_deref()?)?;
-                    Some((distribution.name.clone(), image))
-                })
-                .collect();
+            shells.icons = distribution_pictures(&distributions);
         }
         shells.distributions = distributions;
         self.wsl_hosts_changed(cx);
     }
 
-    /// A distribution is being started or stopped, or no longer is.
-    pub fn set_wsl_pending(&mut self, name: &str, pending: bool, cx: &mut Context<Self>) {
-        let name = name.to_lowercase();
-        let changed = if pending {
-            self.local_shells.pending.insert(name)
-        } else {
-            self.local_shells.pending.remove(&name)
-        };
-        if changed {
+    /// The distributions being started or stopped right now, by their names in lower case.
+    pub fn set_wsl_pending(&mut self, pending: BTreeSet<String>, cx: &mut Context<Self>) {
+        if self.local_shells.pending != pending {
+            self.local_shells.pending = pending;
             self.wsl_hosts_changed(cx);
         }
     }
@@ -315,22 +280,15 @@ impl SessionSidebar {
 
     /// The distributions were read at least once.
     pub fn wsl_read(&self) -> bool {
-        self.local_shells.read_at.is_some()
+        self.local_shells.read
     }
 
     /// The window came to the front: the distributions are read again unless they were
-    /// read a moment ago (`refetchOnWindowFocus` with `staleTime`). Only Windows has any.
+    /// read a moment ago (`refetchOnWindowFocus`). Only Windows has any.
     pub(crate) fn window_activated(&mut self, window: &Window, cx: &mut Context<Self>) {
-        if !window.is_window_active()
-            || muxus_core::platform::Platform::current() != muxus_core::platform::Platform::Windows
+        if window.is_window_active()
+            && muxus_core::platform::Platform::current() == muxus_core::platform::Platform::Windows
         {
-            return;
-        }
-        let stale = self
-            .local_shells
-            .read_at
-            .is_none_or(|at| at.elapsed() >= WSL_FRESH);
-        if stale {
             cx.emit(SidebarEvent::Action(SidebarAction::ReadWsl));
         }
     }
@@ -498,48 +456,46 @@ impl AppShell {
         self.follow_wsl(cx);
     }
 
-    /// Read the installed WSL distributions, and again every while (only Windows has any).
+    /// The installed WSL distributions reach this window from the list every window
+    /// shares, which is read at once and again every while (only Windows has any).
     pub fn load_wsl_distributions(&mut self, cx: &mut Context<Self>) {
-        if muxus_core::platform::Platform::current() != muxus_core::platform::Platform::Windows {
-            return;
-        }
-        self.read_wsl_distributions(cx);
-        cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor().timer(WSL_REFRESH).await;
-                if this
-                    .update(cx, |this, cx| this.read_wsl_distributions(cx))
-                    .is_err()
-                {
-                    return;
-                }
-            }
-        })
-        .detach();
-    }
-
-    /// Read the installed WSL distributions now.
-    pub(crate) fn read_wsl_distributions(&mut self, cx: &mut Context<Self>) {
         let Some(backend) = self.data.backend() else {
             return;
         };
-        cx.spawn(async move |this, cx| {
-            if let Ok(response) = backend.wsl_distributions().await {
-                let _ = this.update(cx, |this, cx| this.publish_wsl(response.distributions, cx));
-            }
-        })
-        .detach();
+        let feed = WslFeed::of(&backend, cx);
+        cx.subscribe(&feed, |this, _, _: &WslChanged, cx| this.wsl_changed(cx))
+            .detach();
+        if muxus_core::platform::Platform::current() == muxus_core::platform::Platform::Windows {
+            feed.update(cx, |feed, cx| feed.watch(cx));
+        }
     }
 
-    /// A list of the distributions reaches every view of them (`setWslPublisher`): the
-    /// panel and the hosts tabs, and what is read of the hosts.
-    pub(crate) fn publish_wsl(
-        &mut self,
-        distributions: Vec<WslDistribution>,
-        cx: &mut Context<Self>,
-    ) {
+    /// Read the installed WSL distributions, unless they were read a moment ago.
+    pub(crate) fn read_wsl_distributions(&mut self, cx: &mut Context<Self>) {
+        if let Some(feed) = WslFeed::global(cx) {
+            feed.update(cx, |feed, cx| feed.read_if_stale(cx));
+        }
+    }
+
+    /// What is known of the distributions changed: it reaches every view of them in this
+    /// window, the panel and the hosts tabs, and what is read of the hosts.
+    fn wsl_changed(&mut self, cx: &mut Context<Self>) {
+        let Some(feed) = WslFeed::global(cx) else {
+            return;
+        };
+        let (read, distributions, pending) = {
+            let feed = feed.read(cx);
+            (
+                feed.is_read(),
+                feed.distributions().to_vec(),
+                feed.pending(),
+            )
+        };
         self.sidebar.update(cx, |sidebar, cx| {
-            sidebar.set_wsl_distributions(distributions, cx)
+            sidebar.set_wsl_pending(pending, cx);
+            if read {
+                sidebar.set_wsl_distributions(distributions, cx);
+            }
         });
         self.follow_wsl(cx);
         cx.notify();
@@ -694,31 +650,16 @@ impl AppShell {
     }
 
     /// The request itself: while it is under way the rows of the distribution say so, its
-    /// answer is the new list, and a failure is said and the list read again.
+    /// answer is the new list, and a failure is said.
     fn run_wsl_action(&mut self, name: &str, start: bool, cx: &mut Context<Self>) {
-        let Some(backend) = self.data.backend() else {
+        let Some(feed) = WslFeed::global(cx) else {
             return;
         };
-        self.sidebar
-            .update(cx, |sidebar, cx| sidebar.set_wsl_pending(name, true, cx));
-        let name = name.to_string();
+        let request = feed.update(cx, |feed, cx| feed.run(name, start, cx));
         cx.spawn(async move |this, cx| {
-            let result = if start {
-                backend.wsl_start(&name).await
-            } else {
-                backend.wsl_stop(&name).await
-            };
-            let _ = this.update(cx, |this, cx| {
-                this.sidebar
-                    .update(cx, |sidebar, cx| sidebar.set_wsl_pending(&name, false, cx));
-                match result {
-                    Ok(response) => this.publish_wsl(response.distributions, cx),
-                    Err(error) => {
-                        this.show_toast(Status::Error, error.message, cx);
-                        this.read_wsl_distributions(cx);
-                    }
-                }
-            });
+            if let Err(message) = request.await {
+                let _ = this.update(cx, |this, cx| this.show_toast(Status::Error, message, cx));
+            }
         })
         .detach();
     }
@@ -798,16 +739,6 @@ mod tests {
             ..shells
         };
         assert_eq!(hidden.visible("").len(), 1);
-    }
-
-    #[test]
-    fn reads_icon_data_urls() {
-        // A 1x1 PNG.
-        let url = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
-        let image = data_url_image(url).expect("decodes");
-        assert_eq!(image.format, ImageFormat::Png);
-        assert!(data_url_image("data:text/plain;base64,aGk=").is_none());
-        assert!(data_url_image("https://example.test/icon.ico").is_none());
     }
 
     #[test]

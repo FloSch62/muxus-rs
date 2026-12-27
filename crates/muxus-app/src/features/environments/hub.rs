@@ -23,7 +23,7 @@ use super::model::{
     discovery_enabled_for, environment_badges, live_connection_for,
 };
 use crate::features::forwarding::start::{DialAnswer, DialPrompt};
-use crate::hosts::wsl::wsl_running;
+use crate::hosts::wsl::{wsl_running, wsl_source};
 use crate::model::{SavedHostProfile, SshHostEntry, SshProfile};
 use muxus_core::api::WslDistribution;
 
@@ -562,9 +562,7 @@ impl EnvironmentsHub {
         cx: &mut Context<Self>,
     ) -> Task<Result<Option<EnvironmentSource>, String>> {
         if let Some(distribution) = &host.wsl {
-            // A stopped distribution is started only for something a person asked for.
-            return Task::ready(Ok((interactive || wsl_running(&self.wsl, distribution))
-                .then(|| EnvironmentSource::wsl(distribution))));
+            return Task::ready(Ok(wsl_source(&self.wsl, distribution, interactive)));
         }
         let Some(profile) = host.profile.clone() else {
             return Task::ready(Ok(Some(EnvironmentSource::Local)));

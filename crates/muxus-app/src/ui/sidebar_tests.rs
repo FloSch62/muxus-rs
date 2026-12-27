@@ -1709,7 +1709,7 @@ mod menus {
 
         // While one is being started or stopped, neither is asked of it again.
         h.sidebar.update(h.cx, |sidebar, cx| {
-            sidebar.set_wsl_pending("ubuntu", true, cx)
+            sidebar.set_wsl_pending(["ubuntu".to_string()].into(), cx)
         });
         assert_eq!(
             disabled(&menu(&mut h, ubuntu)),

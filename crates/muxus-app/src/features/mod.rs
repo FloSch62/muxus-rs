@@ -26,3 +26,4 @@ pub mod tmux;
 pub mod vault;
 pub mod web_hosts;
 pub mod workspaces;
+pub mod wsl;
