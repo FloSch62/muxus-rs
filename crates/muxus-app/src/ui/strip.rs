@@ -6,11 +6,14 @@
 //! `muxus_app::state::tab_strip`.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use indexmap::IndexMap;
 use muxus_app::features::notices::tab_strip::{
     TabScrollState, earlier_tabs_button, later_tabs_button, scroll_row_by, scroll_step, wheel_delta,
 };
+use muxus_app::features::wsl::{local_shell_picture, picture_icon};
+use muxus_app::model::SessionProfile;
 use muxus_app::state::pane_actions::{close_button_label, named_by_host};
 use muxus_app::state::tab_groups::{
     TabGroup, TabLabel, groups_in_strip, tab_labels, tabs_in_strip,
@@ -28,9 +31,9 @@ use muxus_ui::color::{alpha, try_hex};
 use muxus_ui::gpui_kit::prelude::FluentBuilder;
 use muxus_ui::gpui_kit::{
     Animation, AnimationExt, AnyElement, AnyView, App, AppContext, BoxShadow, ClickEvent, Context,
-    CursorStyle, Div, ElementId, Hsla, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
-    MouseDownEvent, ParentElement, Pixels, Point, Render, SharedString, StatefulInteractiveElement,
-    Styled, Window, canvas, div, img, point, px,
+    CursorStyle, Div, ElementId, Hsla, Image, InteractiveElement, IntoElement, KeyDownEvent,
+    MouseButton, MouseDownEvent, ParentElement, Pixels, Point, Render, SharedString,
+    StatefulInteractiveElement, Styled, Window, canvas, div, img, point, px,
 };
 use muxus_ui::host_icon::{host_icon, host_icon_asset};
 use muxus_ui::host_name::host_name;
@@ -182,6 +185,9 @@ pub(crate) struct GroupSpot {
 /// What the rows of tabs keep between frames.
 #[derive(Default)]
 pub struct StripState {
+    /// The picture of the WSL distribution each local tab runs in, by the tab, as the frame
+    /// being drawn found them (`useWslDistribution` of `LocalShellIcon`).
+    pictures: HashMap<String, Arc<Image>>,
     /// Which groups have their tabs folded away or out, in each row (`expansion` of each
     /// `TabStrip`): by the row, then by the group's key.
     pub expansion: HashMap<String, HashMap<String, bool>>,
@@ -883,6 +889,49 @@ impl AppShell {
         cx.notify();
     }
 
+    /// Before a frame is drawn: the picture of the WSL distribution each local tab runs in.
+    /// Only Windows has any.
+    pub(crate) fn sync_shell_pictures(&mut self, cx: &App) {
+        self.strip.pictures = self
+            .tabs
+            .tabs
+            .iter()
+            .filter_map(|tab| {
+                let SessionProfile::Local(local) = tab.profile.as_ref()? else {
+                    return None;
+                };
+                let picture =
+                    local_shell_picture(local.shell.as_deref(), local.args.as_deref(), cx)?;
+                Some((tab.id.clone(), picture))
+            })
+            .collect();
+    }
+
+    /// Whether the tab is drawn with the picture of a WSL distribution.
+    #[cfg(test)]
+    pub(crate) fn has_shell_picture(&self, tab_id: &str) -> bool {
+        self.strip.pictures.contains_key(tab_id)
+    }
+
+    /// A tab's icon as it is drawn (`TabMark`, `GroupMark`): a WSL tab shows its
+    /// distribution's own picture, as Windows Terminal does. The mark of a Rex or tmux
+    /// session stays.
+    pub(crate) fn tab_mark(
+        &self,
+        tab_id: &str,
+        glyph: &TabGlyph,
+        size: f32,
+        color: Hsla,
+        theme: &Theme,
+    ) -> AnyElement {
+        match self.strip.pictures.get(tab_id) {
+            Some(picture) if !matches!(glyph, TabGlyph::Kept(_)) => {
+                picture_icon(picture.clone(), size).into_any_element()
+            }
+            _ => glyph_icon(glyph, size, color, theme),
+        }
+    }
+
     /// `TabMark`: the icon of a tab, in its row and on the heading of its pane. Under a group's
     /// name (`grouped`) the name says the host, and the tab what its pane holds.
     pub(crate) fn tab_glyph(&self, tab: &TerminalTab, grouped: bool) -> TabGlyph {
@@ -1028,7 +1077,7 @@ impl AppShell {
                 )
                 .into_any_element()
         } else {
-            glyph_icon(&look.glyph, 16., icon_ink, theme)
+            self.tab_mark(&tab.id, &look.glyph, 16., icon_ink, theme)
         };
         let mut mark = div()
             .id(ElementId::Name(format!("tab-icon-{}", tab.id).into()))

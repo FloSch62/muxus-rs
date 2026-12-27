@@ -3803,6 +3803,67 @@ mod tab_rows {
         later(cx);
         assert_eq!(named(cx), None);
     }
+
+    /// A tab of a shell in a WSL distribution wears the distribution's own picture in the
+    /// place of its icon (`LocalShellIcon` of `TabMark`); a shell of this computer keeps
+    /// its icon.
+    #[gpui::test]
+    fn a_tab_in_a_wsl_distribution_wears_its_picture(cx: &mut TestAppContext) {
+        use muxus_app::features::wsl::WslFeed;
+        use muxus_app::model::{LocalProfile, SessionProfile};
+        use muxus_core::api::WslDistribution;
+
+        let fx = Fixture::start(|_| {});
+        let (window, _) = window_with(&fx, &[], cx);
+        let (inside, plain) = window
+            .update(cx, |shell, _, cx| {
+                let local = |program: &str, args: &[&str]| {
+                    SessionProfile::Local(LocalProfile {
+                        shell: Some(program.to_owned()),
+                        args: Some(args.iter().map(|arg| (*arg).to_owned()).collect()),
+                        ..LocalProfile::default()
+                    })
+                };
+                let inside = shell
+                    .tabs
+                    .open(local("wsl.exe", &["-d", "Ubuntu"]), "Ubuntu");
+                let plain = shell.tabs.open(local("/bin/sh", &[]), "sh");
+                for tab in shell.tabs.tabs.iter_mut() {
+                    tab.connect_on_mount = false;
+                }
+                shell.tabs_changed(cx);
+                (inside, plain)
+            })
+            .unwrap();
+        frames(&window, cx);
+        // Nothing is known of the distributions yet: every tab has its icon.
+        let pictured = |cx: &mut TestAppContext, id: &str| {
+            window
+                .update(cx, |shell, _, _| shell.has_shell_picture(id))
+                .unwrap()
+        };
+        assert!(!pictured(cx, &inside));
+        cx.update(|cx| {
+            let feed = WslFeed::global(cx).expect("the list of distributions every window shares");
+            feed.update(cx, |feed, cx| {
+                feed.publish(
+                    vec![WslDistribution {
+                        name: "Ubuntu".into(),
+                        is_default: true,
+                        running: Some(true),
+                        kept: None,
+                        sessions: None,
+                        // A 1x1 PNG.
+                        icon: Some("data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=".into()),
+                    }],
+                    cx,
+                )
+            });
+        });
+        frames(&window, cx);
+        assert!(pictured(cx, &inside));
+        assert!(!pictured(cx, &plain));
+    }
 }
 
 mod tab_menu {

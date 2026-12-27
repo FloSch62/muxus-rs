@@ -24,7 +24,7 @@ use muxus_ui::widgets::{IconButton, Tooltip};
 
 use crate::ui::canvas::heading_group;
 use crate::ui::shell::AppShell;
-use crate::ui::strip::{DraggedTab, glyph_asset, glyph_icon};
+use crate::ui::strip::{DraggedTab, glyph_asset};
 
 /// A heading this narrow keeps its pane's name and the close button only (the container
 /// query of `PaneHeading`).
@@ -157,7 +157,8 @@ impl AppShell {
             .cursor(CursorStyle::OpenHand)
             // There is no menu here: a right click leaves the keyboard where it is.
             .keep_focus_on_secondary_press()
-            .child(glyph_icon(
+            .child(self.tab_mark(
+                &tab.id,
                 &glyph,
                 15.,
                 color.map_or(ink, |color| tab_ink(&theme, color)),

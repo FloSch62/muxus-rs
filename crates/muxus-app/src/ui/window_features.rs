@@ -769,6 +769,7 @@ impl AppShell {
 
     /// Note whether the vault's startup question is open (it keeps the keyboard then).
     pub fn sync_feature_state(&mut self, cx: &App) {
+        self.sync_shell_pictures(cx);
         self.features.vault_blocking = self
             .features
             .vault_unlock

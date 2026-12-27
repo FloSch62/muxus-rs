@@ -22,8 +22,7 @@ use muxus_ui::widgets::{AnchorBounds, IconButton};
 
 use crate::ui::shell::{AppShell, ShellMenu};
 use crate::ui::strip::{
-    ACTION_SIZE, ActionsRow, RowContext, SMALL_BUTTON, StripMenu, click_position, glyph_icon,
-    svg_pin,
+    ACTION_SIZE, ActionsRow, RowContext, SMALL_BUTTON, StripMenu, click_position, svg_pin,
 };
 
 /// The ways the window's tabs are arranged (`LAYOUTS` of `TabPaneActions.tsx`).
@@ -408,7 +407,8 @@ impl AppShell {
                 // The folder tells the terminals of one host apart.
                 .secondary(running_tab_folder(&tab).unwrap_or_else(|| tab_status_label(&tab)))
                 // The icon's column, 28px as the theme sets it, and the row's 8px gap.
-                .leading(div().flex().min_w(px(36.)).child(glyph_icon(
+                .leading(div().flex().min_w(px(36.)).child(self.tab_mark(
+                    &tab.id,
                     &glyph,
                     muxus_ui::icon::SMALL,
                     ink,

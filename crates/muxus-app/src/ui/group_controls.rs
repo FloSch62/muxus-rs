@@ -44,8 +44,7 @@ use muxus_ui::widgets::{AnchorBounds, IconButton, Tooltip, bounds_probe};
 use crate::ui::shell::{AppShell, ShellMenu};
 use crate::ui::strip::{
     ACTION_SIZE, ActionsRow, DraggedTab, DraggedTabView, GroupSpot, ROW_HEIGHT, RowContext,
-    SHARED_TAB_HEIGHT, SMALL_BUTTON, StripMenu, click_position, glyph_asset, glyph_icon, ring,
-    tip_below,
+    SHARED_TAB_HEIGHT, SMALL_BUTTON, StripMenu, click_position, glyph_asset, ring, tip_below,
 };
 
 /// The name of a group is at most this wide (`maxWidth: 224`).
@@ -295,7 +294,8 @@ impl AppShell {
             .tab_stop(true)
             .focusable()
             .focus_visible(move |s| s.shadow(vec![ring(ink)]))
-            .child(glyph_icon(
+            .child(self.tab_mark(
+                &group.front.id,
                 &group.glyph,
                 16.,
                 surface.ink.unwrap_or(ink),

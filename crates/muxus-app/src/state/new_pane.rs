@@ -172,6 +172,9 @@ pub struct Row {
     pub hint: Option<String>,
     pub actions: Vec<RowAction>,
     pub pick: Pick,
+    /// The shell that starts it, where the row is a WSL distribution: the distribution's
+    /// picture is drawn in the place of the icon (`LocalShellIcon` of `target.launcher`).
+    pub launcher: Option<LocalShellProfileConfig>,
 }
 
 /// What the page shows, top to bottom.
@@ -658,6 +661,7 @@ pub fn page(input: &PageInput<'_>) -> Page {
                     choice: Choice::Session,
                     server: None,
                 },
+                launcher: None,
             });
         }
     }
@@ -891,6 +895,7 @@ pub fn page(input: &PageInput<'_>) -> Page {
                 },
                 None => open(Choice::Session, default_server),
             },
+            launcher: target.launcher.clone(),
         };
         if open_id.is_some() {
             open_hosts.push(row);

@@ -14,6 +14,7 @@ use std::time::Instant;
 
 use muxus_app::features::environments::model::EnvironmentStatus;
 use muxus_app::features::tmux::records::TmuxHostRecord;
+use muxus_app::features::wsl::{local_shell_picture, picture_icon};
 use muxus_app::keymap::dispatch::SEARCH_SHORTCUTS_KEY_CONTEXT;
 use muxus_app::state::new_pane::{
     self, ADD_HOST_KEY, Card, Page, PageInput, Pick, Place, Rest, Row, RowAction, WslLauncher,
@@ -271,10 +272,23 @@ impl AppShell {
 
     /// The shells that enter the WSL distributions of this computer, each with its
     /// distribution as a host (`useWslLauncherHosts` over the saved shells and
-    /// `useWslShellProfiles`). Distributions as hosts are not in the window yet: the page
-    /// lists none, and they plug in here.
-    pub(crate) fn wsl_launchers(&self, _cx: &App) -> Vec<WslLauncher> {
-        Vec::new()
+    /// `useWslShellProfiles`): what the Hosts panel knows of the distributions, in the
+    /// order of the launchers. Only Windows has any.
+    pub(crate) fn wsl_launchers(&self, cx: &App) -> Vec<WslLauncher> {
+        let listing = self.sidebar.read(cx).wsl_listing();
+        listing
+            .launchers
+            .iter()
+            .filter_map(|launcher| {
+                let host = listing.launcher_hosts.get(&launcher.id)?;
+                Some(WslLauncher {
+                    launcher: launcher.clone(),
+                    key: host.key.clone(),
+                    label: host.label.clone(),
+                    distribution: host.wsl.clone()?,
+                })
+            })
+            .collect()
     }
 
     /// What is known of each host's environments, by the host's key
@@ -691,13 +705,21 @@ impl AppShell {
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.run_new_pane_pick(&open_place, pick.clone(), window, cx);
             }))
-            .child(glyph(
-                &row.icon,
-                16.,
-                tint.unwrap_or(p.text.secondary),
-                None,
-                theme,
-            ))
+            .child(
+                match row.launcher.as_ref().and_then(|launcher| {
+                    local_shell_picture(Some(&launcher.shell), Some(&launcher.args), cx)
+                }) {
+                    // A distribution's own picture, as Windows shows it (`LocalShellIcon`).
+                    Some(picture) => picture_icon(picture, 18.).into_any_element(),
+                    None => glyph(
+                        &row.icon,
+                        16.,
+                        tint.unwrap_or(p.text.secondary),
+                        None,
+                        theme,
+                    ),
+                },
+            )
             .child(
                 label(row.label.clone())
                     .size(13.)
