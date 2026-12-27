@@ -8,6 +8,7 @@ mod host_actions;
 mod host_records;
 mod hub;
 mod lab;
+mod launcher;
 mod new_terminals;
 mod open;
 mod replies;

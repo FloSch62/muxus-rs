@@ -332,6 +332,9 @@ impl AppShell {
                     hub.update(cx, |hub, cx| hub.show_host(*host, cx));
                 }
             }
+            // A kept terminal is the Rex hub's to attach to (`RexHub::request`): the window
+            // has none yet.
+            EnvironmentLaunch::Kept(_) => {}
         }
     }
 
