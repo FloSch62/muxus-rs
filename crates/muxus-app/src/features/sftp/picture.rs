@@ -13,6 +13,8 @@ use image::codecs::webp::WebPDecoder;
 use image::{AnimationDecoder, Delay, Frame, ImageFormat, RgbaImage, imageops};
 use muxus_ui::gpui_kit::RenderImage;
 
+use super::avif;
+
 /// The pictures of one file are kept up to so many bytes; one that moves and has more
 /// stops moving where they are reached, and none larger is enlarged without smoothing.
 const KEPT: usize = 256 << 20;
@@ -88,6 +90,12 @@ fn blue_first(pixels: &mut RgbaImage) -> bool {
     transparent
 }
 
+/// The time a picture of one that moves stays: what its file says, or the engine's tenth of
+/// a second where that is next to none.
+fn stays(said: Duration) -> Delay {
+    Delay::from_saturating_duration(if said < SHORTEST { INSTEAD } else { said })
+}
+
 /// A picture file decoded: every picture of one that moves, with the time each stays.
 pub fn decoded_picture(bytes: &[u8]) -> Option<Decoded> {
     if let Some(frames) = moving(bytes) {
@@ -97,17 +105,41 @@ pub fn decoded_picture(bytes: &[u8]) -> Option<Decoded> {
             .into_iter()
             .map(|frame| {
                 let (left, top) = (frame.left(), frame.top());
-                let stays = Duration::from(frame.delay());
-                let stays = if stays < SHORTEST { INSTEAD } else { stays };
+                let stays = stays(Duration::from(frame.delay()));
                 let mut pixels = frame.into_buffer();
                 size = pixels.dimensions();
                 transparent |= blue_first(&mut pixels);
-                Frame::from_parts(pixels, left, top, Delay::from_saturating_duration(stays))
+                Frame::from_parts(pixels, left, top, stays)
             })
             .collect();
         return Some(Decoded {
             image: Arc::new(RenderImage::new(frames)),
             size,
+            transparent,
+        });
+    }
+    if avif::is_avif(bytes) {
+        // One that is pictures following one another before all else, as the engine has it;
+        // its picture that stands still where they cannot be read.
+        if avif::moves(bytes)
+            && let Some((frames, transparent)) = avif::pictures(bytes, KEPT)
+            && let [(first, _), _, ..] = &frames[..]
+        {
+            let size = first.dimensions();
+            let frames: Vec<Frame> = frames
+                .into_iter()
+                .map(|(pixels, said)| Frame::from_parts(pixels, 0, 0, stays(said)))
+                .collect();
+            return Some(Decoded {
+                image: Arc::new(RenderImage::new(frames)),
+                size,
+                transparent,
+            });
+        }
+        let (pixels, transparent) = avif::picture(bytes)?;
+        return Some(Decoded {
+            size: pixels.dimensions(),
+            image: Arc::new(RenderImage::new(vec![Frame::new(pixels)])),
             transparent,
         });
     }
@@ -213,6 +245,23 @@ mod tests {
             assert!(decoded.image.frame_count() > 1, "{name}");
             assert_eq!(decoded.image.delay(0).numer_denom_ms(), (200, 1), "{name}");
         }
+    }
+
+    #[test]
+    fn an_avif_file_is_read_still_or_moving() {
+        let read = |name: &str| {
+            let path = format!(
+                "{}/tests/fixtures/previews/{name}",
+                env!("CARGO_MANIFEST_DIR")
+            );
+            decoded_picture(&std::fs::read(path).unwrap()).expect("the picture")
+        };
+        let still = read("still.avif");
+        assert_eq!((still.size, still.image.frame_count()), ((12, 9), 1));
+        assert!(still.transparent);
+        let moving = read("moving.avif");
+        assert_eq!((moving.size, moving.image.frame_count()), ((16, 12), 3));
+        assert_eq!(moving.image.delay(1).numer_denom_ms(), (200, 1));
     }
 
     #[test]

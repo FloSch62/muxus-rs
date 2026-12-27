@@ -11,6 +11,8 @@ use std::sync::Arc;
 use muxus_core::api::{SftpEntry, SftpEntryType};
 use muxus_ui::gpui_kit::RenderImage;
 
+use super::avif;
+
 /// A larger image is shown by its icon: fetching it for a thumbnail would cost more than it
 /// shows.
 pub const MAX_THUMBNAIL_SOURCE_BYTES: u64 = 4 * 1024 * 1024;
@@ -171,14 +173,24 @@ impl<P: Clone> Thumbnails<P> {
 
 /// The picture kept of a raster image: scaled down, in the byte order the window draws.
 pub fn scaled_picture(bytes: &[u8]) -> Option<Arc<RenderImage>> {
-    let decoded = image::load_from_memory(bytes).ok()?;
+    // An AVIF picture is read here, and comes in the byte order the window draws.
+    let (decoded, drawn) = if avif::is_avif(bytes) {
+        (
+            image::DynamicImage::ImageRgba8(avif::picture(bytes)?.0),
+            true,
+        )
+    } else {
+        (image::load_from_memory(bytes).ok()?, false)
+    };
     let (width, height) = thumbnail_size(decoded.width(), decoded.height());
     let mut picture = decoded
         .resize_exact(width, height, image::imageops::FilterType::Triangle)
         .into_rgba8();
     // GPUI draws BGRA.
-    for pixel in picture.as_chunks_mut::<4>().0 {
-        pixel.swap(0, 2);
+    if !drawn {
+        for pixel in picture.as_chunks_mut::<4>().0 {
+            pixel.swap(0, 2);
+        }
     }
     Some(Arc::new(RenderImage::new(vec![image::Frame::new(picture)])))
 }
@@ -372,5 +384,22 @@ mod tests {
         // Red arrives as the window draws it: blue first.
         assert_eq!(&picture.as_bytes(0).unwrap()[..4], [0, 0, 255, 255]);
         assert!(scaled_picture(b"not an image").is_none());
+        // An AVIF picture, which the client's engine reads itself: the one that stands
+        // still of a file whose pictures follow one another.
+        for (name, size) in [("grid.avif", (120, 64)), ("moving.avif", (16, 12))] {
+            let path = format!(
+                "{}/tests/fixtures/previews/{name}",
+                env!("CARGO_MANIFEST_DIR")
+            );
+            let picture = scaled_picture(&std::fs::read(path).unwrap()).expect("a picture");
+            let drawn = picture.size(0);
+            assert_eq!((drawn.width.0, drawn.height.0), size, "{name}");
+            // Red, blue first.
+            let middle = (size.1 / 2 * size.0 + size.0 / 4) as usize * 4;
+            let [blue, _, red, _] = picture.as_bytes(0).unwrap()[middle..middle + 4] else {
+                unreachable!()
+            };
+            assert!(red > 150 && blue < 100, "{name}");
+        }
     }
 }

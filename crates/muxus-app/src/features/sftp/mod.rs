@@ -4,6 +4,7 @@
 //! modules they use. Every file operation goes through
 //! `muxus_session::Backend`.
 
+pub mod avif;
 pub mod background_transfers;
 pub mod browser_prefs;
 pub mod copy;

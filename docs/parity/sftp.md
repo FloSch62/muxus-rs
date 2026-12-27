@@ -128,7 +128,7 @@ piece is built and tested here and still has to be mounted by the window (see
 |---|---|---|---|
 | Local sessions: the browser of a local terminal shows this computer's files and follows the shell's folder | file-browser.ts (`fileBrowserConnection`), layout/Sidebar.tsx | done | the folder of PowerShell, tmux and WSL shells is what the terminal packages report as the tab's `terminal_cwd`; that of a shell in a WSL distribution is kept as its Windows path (`\\wsl.localhost\<name>\…`, `hosts::wsl::followed_cwd`), which cannot be run here |
 | Two sides: *Show other files beside*, the picker, pane titles, the status page, the copy arrows, dragging from one side to the other, stacking under 640px | SftpPanel.tsx, components/files/FilePaneTitle.tsx, FileSideStatus.tsx, FileSidePicker.tsx, state/file-side.ts, file-side-sources.ts, files-drag.ts | done | `panel/sides.rs`, `file_side.rs` (file-side.test.ts ported): this computer, the same server in another folder, the open sessions and the saved hosts. A saved host picked under *Show beside* is connected for the side alone, its sign-in questions (password, passphrase, host key, one-time code) are asked in the window the side is in, and *Reconnect* on the status page tries again. The second side belongs to its window (`SftpServices` no longer carries one for all windows) |
-| Views: Details, Tree, Icons, Large icons with thumbnails of pictures; the view and sort menu | sftp-view.ts, components/files/FileListing.tsx, FileViewMenu.tsx, sftp-thumbnails.ts | done | `view.rs`, `panel/listing.rs`, `thumbnails.rs`; the three test files ported |
+| Views: Details, Tree, Icons, Large icons with thumbnails of pictures; the view and sort menu | sftp-view.ts, components/files/FileListing.tsx, FileViewMenu.tsx, sftp-thumbnails.ts | done | `view.rs`, `panel/listing.rs`, `thumbnails.rs`; the three test files ported. The thumbnail of an AVIF picture comes from `avif.rs` (the one that stands still, of a file whose pictures follow one another) |
 | One click opens, or a double click by a setting | sftp-view.ts (`fileOpenGesture`) | done | the setting is read through `browser_prefs.rs` (keys `fileBrowserView`, `fileBrowserOpenGesture`, `fileBrowserLocalSide` of `prefs.extra` until the store has typed fields); its row in the settings is the settings package's |
 | Keyboard: arrows (Left and Right open and close a folder of the tree), Home/End, Page Up/Down, Enter, Backspace for the folder above, F2, typing a name's start, Ctrl/Cmd+A, Esc, Delete | components/files/FileListing.tsx | done | `view.rs` (`moved_cursor`, `type_ahead_index`), `panel/listing.rs`, `selection.rs`; sftp-selection.test.ts ported |
 | The row menu of 0.18 | components/files/FilePane.tsx | done | |
@@ -145,7 +145,7 @@ piece is built and tested here and still has to be mounted by the window (see
 | Feature | TypeScript source | Status | Note |
 |---|---|---|---|
 | Which files are shown as themselves, what is said of one that is not | client/src/file-preview.ts | done | `file_preview.rs`; file-preview.test.ts ported |
-| Pictures: fitted, enlarged or filling by a click, squares behind what is transparent, size in the header | components/FilePreview.tsx (`ImageViewer`) | done | `preview_page.rs`, `picture.rs`. A GIF, APNG or WebP that moves moves (a time below 11 ms between two pictures is a tenth of a second, as in the engine); a picture that fills the room shows its pixels as blocks (`imageRendering: pixelated`, made on the processor since the renderer only smooths); an SVG has the size it says it has, squares behind it, and is drawn anew at every size; a `.cur` file is read as the icon file it is; the picture's `title` (*Click to enlarge*, *Click to fit*) is a tooltip. Compared with the client (a PNG with a hole and an SVG, fitted and filling): 0.00% fitted, 0.4% filling (the tooltip). **The pointer is a hand, not the zoom-in and zoom-out cursors**: GPUI's `CursorStyle` (gpui 0.3.0 `platform.rs`) has no such members and no way to set a cursor of one's own. A picture that moves and holds more than 256 MiB of pixels stops where they are reached; a picture that moves plays on without end where its file asks for a number of rounds |
+| Pictures: fitted, enlarged or filling by a click, squares behind what is transparent, size in the header | components/FilePreview.tsx (`ImageViewer`) | done | `preview_page.rs`, `picture.rs`. A GIF, APNG or WebP that moves moves (a time below 11 ms between two pictures is a tenth of a second, as in the engine); a picture that fills the room shows its pixels as blocks (`imageRendering: pixelated`, made on the processor since the renderer only smooths); an SVG has the size it says it has, squares behind it, and is drawn anew at every size; a `.cur` file is read as the icon file it is; the picture's `title` (*Click to enlarge*, *Click to fit*) is a tooltip. Compared with the client (a PNG with a hole and an SVG, fitted and filling): 0.00% fitted, 0.4% filling (the tooltip). **The pointer is a hand, not the zoom-in and zoom-out cursors**: GPUI's `CursorStyle` (gpui 0.3.0 `platform.rs`) has no such members and no way to set a cursor of one's own. A picture that moves and holds more than 256 MiB of pixels stops where they are reached; a picture that moves plays on without end where its file asks for a number of rounds. An AVIF picture (`avif.rs`) is read as the engine reads it, see *Pictures* below |
 | Fonts: the letters and the line at five sizes | components/FilePreview.tsx (`FontViewer`) | done | TTF and OTF in the file's own family, weight and slant. A WOFF or WOFF2 file is unpacked into the font it wraps (`wuff` 0.2.10, pure Rust) and shown the same way; one that does not unpack gets the page below, as a font Chromium cannot load does upstream |
 | PDF | components/FilePreview.tsx (`PdfViewer`: a frame with Chromium's own reader) | done | The reader is rebuilt as Electron 45.8.2 shows it. `pdf.rs`: the document through `hayro` 0.10.0 (pure Rust), Chromium's page layout (single and two-up, insets, the 4px between pages), fitting, the zoom steps, the device pixels a page and its shadow land on, the words of *Document properties*; tested. `pdf_view/`: the toolbar (sidebar, title, page number, zoom, fit, rotate, download, the menu), the thumbnails, the pages in a room that scrolls, the keys and Ctrl+wheel, *Two page view*, *Show annotations*, *Document properties*, the password dialog and the dialog for a file that is no PDF (`tests/it/ui_pdf_reader.rs`, `ui_previews.rs`). Sizes, colors, the icons and the Roboto font are the reader's own. What differs is under [The PDF reader](#the-pdf-reader) |
 | Sound | components/FilePreview.tsx (`AudioViewer`) | done | The file's icon, its name and Chromium's media controls as Electron 45.8.2 draws them, light and dark: play and pause, the time, the timeline, mute with the volume that opens beside it, the menu with *Download* and *Playback speed* and its list, the keys and the focus rings (`sound/controls.rs`, `sound_view/`; `tests/it/ui_audio_player.rs`). It plays: `symphonia` 0.6.1 reads MP3, WAV, FLAC, Ogg Vorbis, AAC-LC in M4A and ADTS, and WebM, `symphonia-opus` 0.1.3 Opus (`sound/decode.rs`); the speed keeps the pitch (`sound/stretch.rs`); the sound goes to the PulseAudio or PipeWire server on Linux (`pulseaudio` 0.3.2, `sound/pulse.rs`) and to the system's device on Windows and macOS (`cpal` 0.18.2, `sound/device.rs`); with no server or device it plays silently against a clock, as Chromium does. What differs is under [The sound player](#the-sound-player) |
@@ -205,6 +205,8 @@ Crops of the reference: the panel is `1040,93,380,787`, the editor
 | remote-editor.png, editor | 1.81% | 1.60% | the cursor (not drawn in the capture), text ±1 device px; the `yaml` label is `textDisabled`. Measured under Xvfb with lavapipe (`GPUI_X11_SCALE_FACTOR=2`), as this machine has no GNOME Shell; the minimap stays hidden as in the reference (no pointer over it); the earlier 2.09% (GNOME Shell) still lacked the current-line box, occurrence highlight, link underlines and overview ruler |
 | remote-editor.png, panel | 1.67% | — | as sftp.png |
 | remote-editor.png of 0.18, the editor (`scenes editor`, crop `334,97,1079,750`) | 1.60% | 1.53% | the text and its indent guides start 1.5 CSS px further left than Monaco's (line numbers within 1 device px; the gutter is the kit's), the number of the last, empty line is not dimmed, the cursor is drawn; status bar within 1 to 2 device px |
+| a picture (PNG with a hole, SVG), fitted / filling, against the 0.18 client at 1365×714 (`scenes sftp`, `MUXUS_SCENE=preview MUXUS_PREVIEW_FILE=…`) | 0.00% / 0.41% | — | filling: the tooltip, which a capture of the client does not show |
+| AVIF: with a hole, turned, turned and mirrored, a grid, cut at the corner, cut in the middle; fitted / filling | 0.00–0.01% / 0.01–0.40% | — | as above |
 
 The sidebar and window scenes have no reference shots; they were checked by eye.
 
@@ -313,6 +315,34 @@ the small window from captures of the screen.
   the only kind that stays on top); on Wayland the compositor places it and nothing keeps
   it on top, as no protocol lets an app ask for that.
 - **The menu appears at once**, as the sound player's does.
+
+### Pictures
+
+- **AVIF.** The `image` crate reads AVIF only through the C library dav1d (`avif-native`:
+  `dav1d-sys`, which links a library of the system), so the file is read in `avif.rs` and its
+  AV1 pictures are decoded by `rusty_av1d`, the decoder of the video player.
+  `avif-parse` 2.1.0, the maintained reader of the container, was ruled out: it refuses a
+  picture laid as a grid (`src/lib.rs:930`) and reads neither a turn, a mirroring, a cut nor
+  pictures that follow one another. Read here, each compared with the client on a file of its
+  own (0.00–0.01% apart, fitted and filling): the picture and the item that lets it through
+  (also where the colors are kept multiplied by it); the tiles of a grid, cut to its size; a
+  quarter turn (`irot`) and a mirroring (`imir`), turned first whatever the order they are
+  said in; a cut (`clap`) only where it begins at the picture's corner, the whole picture
+  otherwise, which is Chromium's rule; the matrix and range the file says (`colr` of the
+  kind `nclx`) before those of the AV1 picture, BT.601 where neither says one; samples of
+  10 and 12 bits as 8; a file that is pictures following one another before all else
+  (`avis`) moves, with the track that lets them through, and falls back on its picture
+  that stands still. Sizes up to the 16384 × 16384 pixels and 32768 a side that the engine's
+  reader takes.
+- **What an AVIF picture does not get**: the matrices YCgCo-Re and YCgCo-Ro (16, 17), which
+  `yuv` 0.8.23 does not convert — such a file shows the cannot-preview page; a grid of
+  grids, and bytes kept in another item or another file (`iloc` construction 2 and data
+  references), which no encoder in use writes.
+- **Colors of a profile.** A picture's embedded color profile, primaries other than the
+  screen's and the curves of HDR are not converted (Chromium manages colors): `image`
+  0.25 hands out the samples as they are, for PNG, JPEG, WebP and AVIF alike, and GPUI
+  draws them as sRGB.
+- **The zoom cursors** (see the row above): a hand, since GPUI has none.
 
 ## Needs from other crates
 

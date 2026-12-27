@@ -179,7 +179,7 @@ fn to_bgra(planes: &Planes<'_>, at: f64) -> Result<Picture, String> {
 }
 
 /// Samples of more than eight bits, two bytes each with the low one first, as eight.
-fn narrowed(plane: &[u8], depth: u32) -> Vec<u8> {
+pub(super) fn narrowed(plane: &[u8], depth: u32) -> Vec<u8> {
     let shift = depth.saturating_sub(8);
     plane
         .as_chunks::<2>()
