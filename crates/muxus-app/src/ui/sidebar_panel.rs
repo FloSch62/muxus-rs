@@ -7,8 +7,8 @@ use muxus_app::features::forwarding::panel as forwarding;
 use muxus_app::sidebar_width::{DEFAULT_SIDEBAR_WIDTH, clamp_sidebar_width};
 use muxus_app::state::flow_geometry::{CARD_INSET, CARD_RADIUS, rail_width};
 use muxus_app::state::sidebar_rail::{
-    ENVIRONMENTS_PANEL_LABEL, SOURCE_CONTROL_PANEL_LABEL, VIEW_SETTLE_MS, VIEW_SETTLE_OFFSET,
-    frame_width, rail_motion_ms, transition, view_ease, view_meta,
+    CARD_CORNER_MS, ENVIRONMENTS_PANEL_LABEL, SOURCE_CONTROL_PANEL_LABEL, VIEW_SETTLE_MS,
+    VIEW_SETTLE_OFFSET, frame_width, rail_motion_ms, transition, view_ease, view_meta,
 };
 use muxus_app::state::ui::SidebarView;
 use muxus_store::prefs::layout::{
@@ -257,10 +257,15 @@ impl AppShell {
             }
         }
 
+        // `transition: border-radius 200ms cubic-bezier(0.4, 0, 0.2, 1)`.
         let mut radii = [CARD_RADIUS; 4];
-        if joined_at_top {
-            radii[if on_right { 1 } else { 0 }] = 0.;
+        let lasts = rail_motion_ms(CARD_CORNER_MS, cx.reduce_motion());
+        let straight = if joined_at_top { 0. } else { CARD_RADIUS };
+        let (corner, turning) = self.rail.card_corner(straight, lasts);
+        if turning {
+            window.request_animation_frame();
         }
+        radii[if on_right { 1 } else { 0 }] = corner;
         let (canvas_color, edge) = (p.sidebar, p.sidebar_edge);
         div()
             .relative()

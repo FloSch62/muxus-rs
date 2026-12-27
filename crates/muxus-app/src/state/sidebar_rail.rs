@@ -361,6 +361,9 @@ pub const RAIL_LABEL_OFFSET: f32 = -4.;
 pub const CONNECTOR_SLIDE_MS: f32 = 260.;
 /// How long a view takes to settle in when it comes to the front (`muxus-sidebar-view`).
 pub const VIEW_SETTLE_MS: f32 = 180.;
+/// `transition: border-radius 200ms` of the card: its corner beside the rail's first item
+/// straightens as the item joins it and rounds again as another does.
+pub const CARD_CORNER_MS: f32 = 200.;
 /// How far to the left of its place a view starts (`translateX(-6px)`).
 pub const VIEW_SETTLE_OFFSET: f32 = -6.;
 

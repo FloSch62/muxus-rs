@@ -29,7 +29,7 @@ use muxus_app::state::sidebar_rail::{
 use muxus_app::state::ui::{EnvironmentsScope, ShowsSidebar, SidebarState, SidebarView};
 use muxus_app::state::window_prefs;
 use muxus_app::state::workspace_layout::ViewKind;
-use muxus_ui::color::hex;
+use muxus_ui::color::{hex, lerp};
 use muxus_ui::gpui_kit::{
     AnyElement, App, AppContext, Bounds, Context, Div, ElementId, FocusHandle, Hsla,
     InteractiveElement, IntoElement, KeyDownEvent, ParentElement, PathBuilder, Pixels, Point,
@@ -79,6 +79,14 @@ pub struct RailState {
     shown: bool,
     /// Where the connector is on its way to the item it joins.
     connector: Option<Glide>,
+    /// The item the connector joined last, and how far it has faded in: 0 gone, 1 there.
+    connector_at: Option<usize>,
+    connector_shown: Option<Glide>,
+    /// The corner of the card beside the rail's first item, on its way between the card's
+    /// radius and none.
+    corner: Option<Glide>,
+    /// The ink of each item and the wash of its row, which take the rail's 160ms to change.
+    tints: HashMap<RailItemId, [Tint; 2]>,
     /// How far out of the rail each label is: 0 in, 1 out.
     reveals: HashMap<RailItemId, Glide>,
     /// The view in front, and since when: it settles in as it comes to the front.
@@ -92,21 +100,28 @@ struct Glide {
     from: f32,
     to: f32,
     since: Instant,
+    /// The curve it moves along: the rail's, unless the client names another.
+    ease: fn(f32) -> f32,
 }
 
 impl Glide {
     fn at_rest(value: f32) -> Self {
+        Self::at_rest_on(value, rail_ease)
+    }
+
+    fn at_rest_on(value: f32, ease: fn(f32) -> f32) -> Self {
         Self {
             from: value,
             to: value,
             since: Instant::now(),
+            ease,
         }
     }
 
     /// Where the value is now, and whether it is still on its way.
     fn now(&self, duration_ms: f32) -> (f32, bool) {
         let elapsed = self.since.elapsed().as_secs_f32() * 1000.;
-        transition(self.from, self.to, elapsed, duration_ms, rail_ease)
+        transition(self.from, self.to, elapsed, duration_ms, self.ease)
     }
 
     /// Head for `to` from wherever the value is now.
@@ -117,7 +132,47 @@ impl Glide {
                 from,
                 to,
                 since: Instant::now(),
+                ease: self.ease,
             };
+        }
+    }
+}
+
+/// A color on its way to another, as a CSS transition moves it: from what shows when
+/// another is asked for (`transition: color RAIL_MOTION` of an item, `background-color
+/// RAIL_MOTION` of its row).
+#[derive(Clone, Copy)]
+struct Tint {
+    from: Hsla,
+    to: Hsla,
+    along: Glide,
+}
+
+impl Tint {
+    fn at_rest(color: Hsla) -> Self {
+        Self {
+            from: color,
+            to: color,
+            along: Glide::at_rest(1.),
+        }
+    }
+
+    /// What shows now, and whether it is still on its way.
+    fn now(&self, duration_ms: f32) -> (Hsla, bool) {
+        let (along, moving) = self.along.now(duration_ms);
+        if moving {
+            (lerp(self.from, self.to, along), true)
+        } else {
+            (self.to, false)
+        }
+    }
+
+    fn head_for(&mut self, to: Hsla, duration_ms: f32) {
+        if self.to != to {
+            let (from, _) = self.now(duration_ms);
+            let mut along = Glide::at_rest(0.);
+            along.head_for(1., duration_ms);
+            *self = Self { from, to, along };
         }
     }
 }
@@ -146,6 +201,37 @@ impl RailState {
     pub fn front_since(&self) -> Option<Instant> {
         self.front.map(|(_, since)| since)
     }
+
+    /// The radius of the card's corner beside the rail's first item, on its way to `to`
+    /// (`transition: border-radius 200ms` of the card), and whether it is still on its way.
+    pub fn card_corner(&mut self, to: f32, duration_ms: f32) -> (f32, bool) {
+        let corner = self.corner.get_or_insert_with(|| Glide::at_rest(to));
+        corner.head_for(to, duration_ms);
+        corner.now(duration_ms)
+    }
+
+    /// What of the rail is on its way now, for a test: the ink of `id` with whether it
+    /// changes, how far the connector has faded in, and the card's corner.
+    #[cfg(test)]
+    pub(crate) fn in_motion(&self, id: RailItemId, reduce: bool) -> RailMotion {
+        use muxus_app::state::sidebar_rail::CARD_CORNER_MS;
+        let item = rail_motion_ms(RAIL_MOTION_MS as f32, reduce);
+        RailMotion {
+            ink: self.tints.get(&id).map(|tints| tints[0].now(item)),
+            connector: self.connector_shown.map(|shown| shown.now(item)),
+            corner: self
+                .corner
+                .map(|corner| corner.now(rail_motion_ms(CARD_CORNER_MS, reduce))),
+        }
+    }
+}
+
+#[cfg(test)]
+#[derive(Debug)]
+pub(crate) struct RailMotion {
+    pub ink: Option<(Hsla, bool)>,
+    pub connector: Option<(f32, bool)>,
+    pub corner: Option<(f32, bool)>,
 }
 
 /// A rail item on its way to the pane canvas or a tab strip (`beginRailDrag` of
@@ -637,6 +723,20 @@ impl AppShell {
             .sidebar_panel_open
             .then(|| views.iter().position(|entry| *entry == view))
             .flatten();
+        // The connector fades in as the panel opens and out as it closes
+        // (`opacity 160ms ease` of `Connector`).
+        let fade = rail_motion_ms(RAIL_MOTION_MS as f32, cx.reduce_motion());
+        let there = if joined.is_some() { 1. } else { 0. };
+        let shown = self
+            .rail
+            .connector_shown
+            .get_or_insert_with(|| Glide::at_rest_on(there, muxus_ui::color::ease));
+        shown.head_for(there, fade);
+        let (opacity, fading) = shown.now(fade);
+        if fading {
+            window.request_animation_frame();
+        }
+        let mut shift = 0.;
         if let Some(index) = joined {
             // The connector slides from the item it joined to the one it joins now
             // (`transform 260ms` of `Connector`); it starts where the panel opens.
@@ -651,10 +751,21 @@ impl AppShell {
             if sliding {
                 window.request_animation_frame();
             }
-            let shift = at - top;
+            shift = at - top;
+            self.rail.connector_at = Some(index);
+        } else {
+            self.rail.connector = None;
+            // The card is gone with the panel: one that comes back has its corners at once.
+            self.rail.corner = None;
+        }
+        let drawn = joined.or(self.rail.connector_at).filter(|_| opacity > 0.);
+        if let Some(index) = drawn {
             let outline = connector(index, pinned);
             let mirror = on_right.then(|| rail_width(pinned));
-            let (sheet, edge) = (p.sidebar_sheet, p.sidebar_edge);
+            let (sheet, edge) = (
+                p.sidebar_sheet.opacity(opacity),
+                p.sidebar_edge.opacity(opacity),
+            );
             rail = rail.child(
                 canvas(
                     |_, _, _| {},
@@ -668,8 +779,6 @@ impl AppShell {
                 .left_0()
                 .size_full(),
             );
-        } else {
-            self.rail.connector = None;
         }
         for item in upper {
             rail = rail.child(self.render_rail_item(item, &views, &theme, window, cx));
@@ -742,6 +851,21 @@ impl AppShell {
         } else {
             (item.active && !item.connected).then_some(p.action.selected)
         };
+        // `transition: color RAIL_MOTION` of the item, `background-color RAIL_MOTION` of its
+        // row: neither changes from one frame to the next.
+        let lasts = rail_motion_ms(RAIL_MOTION_MS as f32, cx.reduce_motion());
+        let wash = highlight.unwrap_or_else(|| p.action.hover.opacity(0.));
+        let tints = self
+            .rail
+            .tints
+            .entry(id)
+            .or_insert_with(|| [Tint::at_rest(ink), Tint::at_rest(wash)]);
+        tints[0].head_for(ink, lasts);
+        tints[1].head_for(wash, lasts);
+        let ((ink, inking), (wash, washing)) = (tints[0].now(lasts), tints[1].now(lasts));
+        if inking || washing {
+            window.request_animation_frame();
+        }
 
         let key = item_key(id);
         let mut button = div()
@@ -803,10 +927,7 @@ impl AppShell {
         }
         // The highlighted row, and the ring the keyboard draws around it rather than around
         // the label carved beyond the rail.
-        let mut row = div().absolute().inset_0().rounded(px(6.));
-        if let Some(color) = highlight {
-            row = row.bg(color);
-        }
+        let mut row = div().absolute().inset_0().rounded(px(6.)).bg(wash);
         if keyboard {
             row = row.border_2().border_color(p.primary.main);
         }

@@ -1249,3 +1249,93 @@ fn the_comparison_of_the_scene_is_the_one_its_row_counts() {
         None
     );
 }
+
+/// `RailItem.tsx` and `Sidebar.tsx`: the ink of an item and the wash of its row change over
+/// the rail's 160 ms, the connector fades with the panel over as long, and the corner of the
+/// card beside the rail's first item turns over 200 ms. Here they changed from one frame to
+/// the next. Where less motion is asked for, they still do.
+#[gpui::test]
+fn the_colors_of_the_rail_its_connector_and_the_corner_of_the_card_take_their_time(
+    cx: &mut TestAppContext,
+) {
+    use muxus_app::state::sidebar_rail::RailItemId;
+    use muxus_app::state::ui::SidebarView;
+    use muxus_ui::theme::ActiveTheme;
+
+    let fx = Fixture::start(|_| {});
+    let window = main_window(&fx, cx);
+    cx.simulate_window_resize(window.into(), size(px(1200.), px(800.)));
+    frames(&window, cx);
+    let files = RailItemId::View(SidebarView::Files);
+    let motion = |reduce: bool, cx: &mut TestAppContext| {
+        window
+            .update(cx, |shell, _, _| shell.rail.in_motion(files, reduce))
+            .unwrap()
+    };
+    let rest = |cx: &mut TestAppContext| {
+        std::thread::sleep(Duration::from_millis(320));
+        frame(&window, cx);
+    };
+    let (plain, lit) = window
+        .update(cx, |_, _, cx| {
+            let p = cx.theme().palette;
+            (p.text.secondary, p.primary.main)
+        })
+        .unwrap();
+
+    // The hosts in front, beside the rail's first item: the connector is there, the card's
+    // corner beside it straight, and the item of the files in the rail's plain ink.
+    rest(cx);
+    let before = motion(false, cx);
+    assert_eq!(before.connector, Some((1., false)));
+    assert_eq!(before.corner, Some((0., false)));
+    assert_eq!(before.ink, Some((plain, false)));
+
+    // The files come to the front: their item takes the accent and the corner rounds, both
+    // on their way one frame later and there after their time.
+    window
+        .update(cx, |shell, _, cx| {
+            shell.set_sidebar_view(SidebarView::Files, cx)
+        })
+        .unwrap();
+    frame(&window, cx);
+    let changing = motion(false, cx);
+    assert!(changing.ink.is_some_and(|(_, changing)| changing));
+    assert!(changing.corner.is_some_and(|(_, turning)| turning));
+    rest(cx);
+    let after = motion(false, cx);
+    assert_eq!(after.ink, Some((lit, false)));
+    assert!(
+        after
+            .corner
+            .is_some_and(|(radius, turning)| radius > 0. && !turning)
+    );
+
+    // The panel closes: the connector fades out and is gone after its time.
+    window
+        .update(cx, |shell, _, cx| {
+            shell.toggle_sidebar_view(SidebarView::Files, cx)
+        })
+        .unwrap();
+    frame(&window, cx);
+    assert!(
+        motion(false, cx)
+            .connector
+            .is_some_and(|(_, fading)| fading)
+    );
+    rest(cx);
+    assert_eq!(motion(false, cx).connector, Some((0., false)));
+
+    // Where less motion is asked for, the panel opens with everything in its place.
+    cx.update(|cx| cx.set_reduce_motion(true));
+    window
+        .update(cx, |shell, _, cx| {
+            shell.toggle_sidebar_view(SidebarView::Hosts, cx)
+        })
+        .unwrap();
+    frame(&window, cx);
+    let still = motion(true, cx);
+    assert_eq!(still.connector, Some((1., false)));
+    assert_eq!(still.ink, Some((plain, false)));
+    assert_eq!(still.corner, Some((0., false)));
+}
