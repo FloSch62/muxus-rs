@@ -102,6 +102,10 @@ impl WorkspaceLayoutHost for ShellLayoutHost {
         let layout = layout_from_core(layout);
         let groups = groups.to_vec();
         let _ = self.shell.update(cx, |shell, cx| {
+            // What the terminals show is stored first: a restored tab that has the id of an
+            // open one starts its terminal over from that (`snapshots.dispose()` of a
+            // terminal that leaves).
+            shell.flush_snapshots(cx);
             shell
                 .tabs
                 .restore(&layout, RestoreWorkspaceOptions { connect_remote });

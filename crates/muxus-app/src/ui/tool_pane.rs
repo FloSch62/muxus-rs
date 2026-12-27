@@ -107,6 +107,9 @@ struct ToolLease {
     /// that is asked to connect again lets go of the lease and dials anew.
     profile: SessionProfile,
     request: u32,
+    /// The restore of a layout it was dialed under (`TabsState::restore_count`): a restored
+    /// tab may have the id of one that is open, and its pane dials for itself.
+    restore: u32,
     /// Dials, then holds the connection until it goes away. Dropping it lets go of both.
     _task: Task<()>,
 }
@@ -182,9 +185,10 @@ impl AppShell {
                 },
             );
         }
+        let restore = self.tabs.restore_count;
         self.canvas.tools.leases.retain(|id, lease| {
             remote.get(id).is_some_and(|(profile, request)| {
-                lease.request == *request && &lease.profile == profile
+                lease.request == *request && &lease.profile == profile && lease.restore == restore
             })
         });
         // Without a backend (the scenes of the documentation) nothing is dialed and nothing is
@@ -203,6 +207,7 @@ impl AppShell {
                     ToolLease {
                         profile,
                         request,
+                        restore,
                         _task: task,
                     },
                 );

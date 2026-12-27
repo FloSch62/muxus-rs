@@ -167,6 +167,8 @@ pub struct TabTerminal {
     profile: SessionProfile,
     /// Distinguishes this view and session from the ones a reconnect replaced.
     pub generation: u64,
+    /// The restore of a layout it was started under (`TabsState::restore_count`).
+    restore: u32,
     seen_reconnect_request: u32,
     seen_search_request: u32,
     awaiting_size: bool,
@@ -520,15 +522,25 @@ impl AppShell {
             .filter_map(TerminalTabInfo::of)
             .collect();
         let live: HashSet<&str> = infos.iter().map(|info| info.id.as_str()).collect();
+        // A restored tab may have the id of one that is open: its terminal starts over with
+        // it, from the output that was stored (`key={`${restoreCount}:${tab.id}`}` of
+        // `PaneCanvas.tsx`, which mounts the tab's pane anew).
+        let restore = self.tabs.restore_count;
         let gone: Vec<String> = self
             .terminals
-            .keys()
-            .filter(|id| !live.contains(id.as_str()))
-            .cloned()
+            .iter()
+            .filter(|(id, terminal)| !live.contains(id.as_str()) || terminal.restore != restore)
+            .map(|(id, _)| id.clone())
             .collect();
         for id in gone {
             if let Some(mut terminal) = self.terminals.remove(&id) {
                 terminal.shutdown(cx);
+                if terminal.restore != restore {
+                    self.snapshots_fetched.remove(&id);
+                    if self.focused_tab.as_deref() == Some(id.as_str()) {
+                        self.focused_tab = None;
+                    }
+                }
             }
         }
         for info in &infos {
@@ -672,6 +684,7 @@ impl AppShell {
             ends,
             profile: info.profile.clone(),
             generation,
+            restore: self.tabs.restore_count,
             seen_reconnect_request: info.reconnect_request,
             seen_search_request: info.search_request,
             awaiting_size: should_connect,

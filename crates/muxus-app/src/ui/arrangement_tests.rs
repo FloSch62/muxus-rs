@@ -2,8 +2,9 @@
 //! runtime hears of every change to the tabs, as upstream's does of every change to its store
 //! (`useTabsStore.subscribe` in `workspace-persistence.ts`). And what a walk through the
 //! window beside the client's showed to be different: the temporary tab of a file, the
-//! shortcuts of a window in which what had the keyboard is no longer shown, and the question
-//! about unsaved files before the workspace dialog opens a workspace.
+//! shortcuts of a window in which what had the keyboard is no longer shown, the question
+//! about unsaved files before the workspace dialog opens a workspace, and the terminals of a
+//! workspace that is opened over tabs of its own ids.
 
 // The fixture of the window's tests (`ui/shell_tests.rs` brings it in the same way): a
 // second module of one file, which the tests of a file of their own cannot avoid.
@@ -608,4 +609,73 @@ fn the_workspace_dialog_asks_about_unsaved_files_before_a_workspace_opens(cx: &m
         open(cx) == first.name
     });
     assert_eq!(question(cx), None);
+}
+
+/// `key={`${restoreCount}:${tab.id}`}` of `PaneCanvas.tsx`: a workspace that is opened takes
+/// the place of the window's tabs, and a tab of it may have the id of one that is open, as
+/// every tab of a copy of the open workspace has. The window kept such a tab's terminal: the
+/// session that the question had said would end went on, under a tab that waited for a
+/// connection nobody made.
+#[gpui::test]
+fn a_workspace_opened_over_tabs_of_its_ids_starts_their_terminals_over(cx: &mut TestAppContext) {
+    let fx = Fixture::start(|_| {});
+    let window = window(&fx, cx);
+    cx.simulate_window_resize(window.into(), size(px(1200.), px(800.)));
+    let [a] = idle_tabs(&window, cx);
+    frames(&window, cx);
+    wait_stored(&fx, "the workspace the window saves by itself", cx, |_| {
+        true
+    });
+    let workspaces = window
+        .update(cx, |shell, _, _| shell.workspaces.clone())
+        .unwrap()
+        .expect("a workspace runtime");
+    // A copy is the workspace that is open: its tab has the id of the first one's.
+    workspaces.update(cx, |workspaces, cx| workspaces.save_as("Lab", cx).detach());
+    let open = |cx: &mut TestAppContext| {
+        workspaces.read_with(cx, |workspaces, _| workspaces.state().active_name.clone())
+    };
+    wait_until(cx, Duration::from_secs(20), "the copy", |cx| {
+        open(cx) == "Lab"
+    });
+    let other = |cx: &mut TestAppContext| {
+        workspaces.read_with(cx, |workspaces, _| {
+            let saved = workspaces.state().workspaces.iter();
+            saved
+                .clone()
+                .find(|workspace| workspace.name != "Lab")
+                .cloned()
+        })
+    };
+    wait_until(cx, Duration::from_secs(20), "the saved workspaces", |cx| {
+        other(cx).is_some()
+    });
+    let first = other(cx).expect("the first workspace");
+    let terminal = |cx: &mut TestAppContext| {
+        window
+            .update(cx, |shell, _, _| {
+                let terminal = shell.terminals.get(&a)?;
+                Some(terminal.generation)
+            })
+            .unwrap()
+    };
+    let before = terminal(cx).expect("the tab's terminal");
+
+    // Restored tabs of other computers wait for a key here, so that nothing is dialed.
+    window
+        .update(cx, |shell, _, cx| {
+            shell.prefs.auto_reconnect_remote = false;
+            shell.tabs_changed(cx);
+        })
+        .unwrap();
+    workspaces.update(cx, |workspaces, cx| workspaces.open(&first.id, cx).detach());
+    wait_until(cx, Duration::from_secs(20), "the workspace", |cx| {
+        open(cx) == first.name
+    });
+    frames(&window, cx);
+    let after = terminal(cx).expect("the restored tab's terminal");
+    assert_ne!(
+        after, before,
+        "the terminal of the tab before is not the restored tab's"
+    );
 }
