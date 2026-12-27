@@ -380,11 +380,13 @@ fn cut_at(
             };
         }
     }
-    // Keep as many characters as fit in front of the dots.
-    let keep = (0..total)
+    // Keep as many characters as fit in front of the dots, and the first one whatever the
+    // room: a browser never puts the dots in the place of the first character. Where the two
+    // do not fit, they are cut at the end of the box.
+    let keep = (1..total)
         .rev()
         .find(|chars| width_of(*chars) + dots <= available)
-        .unwrap_or(0);
+        .unwrap_or(1);
     CutAt::End(keep)
 }
 
@@ -926,5 +928,22 @@ mod tests {
     fn a_line_with_no_room_for_its_end_is_cut_at_its_end() {
         // The dots and an end of 20 characters are wider than the line.
         assert_eq!(cut(140., Some(5)), CutAt::End(19));
+    }
+
+    /// `text-overflow: ellipsis` in Chromium, measured on the heading of a pane that gets
+    /// narrower: "Terminal web-01" ends as "w…", then as that cut at the end of its box, and
+    /// never as the dots alone. Here the dots took the place of the first character.
+    #[test]
+    fn the_first_character_stays_in_front_of_the_dots_whatever_the_room() {
+        // Two characters and the dots fit in 21px, one and the dots in 14px.
+        assert_eq!(cut(21., None), CutAt::End(2));
+        assert_eq!(cut(20., None), CutAt::End(1));
+        assert_eq!(cut(14., None), CutAt::End(1));
+        // Narrower than that the two are still there, and the box cuts them.
+        assert_eq!(cut(13., None), CutAt::End(1));
+        assert_eq!(cut(3., None), CutAt::End(1));
+        assert_eq!(cut(0., None), CutAt::End(1));
+        // An end to keep changes nothing of it.
+        assert_eq!(cut(10., Some(18)), CutAt::End(1));
     }
 }
