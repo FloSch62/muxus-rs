@@ -1018,6 +1018,102 @@ mod tests {
         }
     }
 
+    /// A host that keeps nothing yet lists only its tabs, and the + of its line offers a
+    /// first session of what was found on it.
+    #[gpui::test]
+    fn the_plus_of_a_host_that_keeps_nothing_yet_offers_a_first_session(cx: &mut TestAppContext) {
+        use muxus_store::prefs::state::NewTerminalKind;
+
+        use crate::features::hosts_tab::model::NewOnHost;
+        use crate::hosts::sidebar_sessions::UnlistedKept;
+        use crate::hosts::sidebar_sessions::fixtures::tab;
+
+        let mut h = harness(HostsTabView::Cards, cx);
+        let key = saved().key;
+        let mut found = listing(saved(), &[], KeptLink::of(KeptLinkState::Live)).record;
+        found.servers = Some(vec![SessionServer::Tmux]);
+        let feed = |found: Option<&TmuxHostRecord>| HostsTabFeed {
+            tabs: vec![tab("tab-1", &key)],
+            unlisted: found
+                .map(|record| {
+                    let unlisted = UnlistedKept {
+                        record: record.clone(),
+                        link: Some(KeptLink::of(KeptLinkState::Live)),
+                    };
+                    (key.clone(), unlisted)
+                })
+                .into_iter()
+                .collect(),
+            ..HostsTabFeed::default()
+        };
+        let offer = |h: &mut Harness<'_>, feed: HostsTabFeed, kind: NewTerminalKind| {
+            h.tab.update(h.cx, |tab, cx| {
+                tab.set_new_terminals(kind, cx);
+                tab.set_feed(feed, cx);
+            });
+            h.redraw();
+            h.tab.read_with(h.cx, |tab, _| {
+                // Its tab is all the host lists.
+                assert!(tab.kept_of(&key).is_none());
+                assert_eq!(tab.running[&key].len(), 1);
+                tab.new_on_host_of(&key, "New session")
+            })
+        };
+        // Nothing was found on the host: one kind, and nothing to ask.
+        assert_eq!(
+            offer(&mut h, feed(None), NewTerminalKind::Ask),
+            NewOnHost::Open {
+                label: "New session".into()
+            }
+        );
+        // tmux was found there, and keeps nothing yet.
+        assert_eq!(
+            offer(&mut h, feed(Some(&found)), NewTerminalKind::Ask),
+            NewOnHost::Ask {
+                label: "New session or tmux session".into(),
+                servers: vec![SessionServer::Tmux],
+            }
+        );
+        assert_eq!(
+            offer(&mut h, feed(Some(&found)), NewTerminalKind::Tmux),
+            NewOnHost::Open {
+                label: "New tmux session".into()
+            }
+        );
+
+        // Where it asks, its menu opens under the button's left corner, wherever on the
+        // button the press was.
+        offer(&mut h, feed(Some(&found)), NewTerminalKind::Ask);
+        let plus: &'static str =
+            Box::leak(format!("row-action-hosts-tab-new-{key}").into_boxed_str());
+        // Folded away it has no width, and its place is in the line that unfolds it.
+        let folded = h.cx.debug_bounds(plus).expect("the + of the line");
+        h.cx.simulate_mouse_move(
+            folded.origin + point(px(-4.), px(4.)),
+            None,
+            Modifiers::none(),
+        );
+        h.redraw();
+        let button = h.cx.debug_bounds(plus).expect("the + of the line");
+        assert!(button.size.width > px(0.), "{button:?}");
+        h.asked();
+        h.cx.simulate_click(button.center() + point(px(3.), px(2.)), Modifiers::none());
+        match h.asked().as_slice() {
+            [
+                HostsTabEvent::NewSessionMenu {
+                    host: Some(host),
+                    position,
+                    servers,
+                },
+            ] => {
+                assert_eq!(host.key(), key);
+                assert_eq!(*position, button.bottom_left());
+                assert_eq!(servers, &[SessionServer::Tmux]);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
     /// Each row beneath a host is a tab stop of its own. Alt+Up and Alt+Down move the row of
     /// a session among the sessions of its host; of the list's keys only the selection's are
     /// heard there.

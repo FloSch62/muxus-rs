@@ -16,7 +16,8 @@ use crate::hosts::managed::{ManagedHost, best_managed_host_match};
 use crate::hosts::navigation::{CardBounds, neighbour_key, range_of};
 use crate::hosts::sections::{HostSection, SectionKind};
 use crate::hosts::sidebar_sessions::{
-    KeptLinkState, KeptListing, SessionStep, SidebarSessions, is_session_row_key, local_row_matches,
+    KeptLinkState, KeptListing, SessionStep, SidebarSessions, UnlistedKept, is_session_row_key,
+    local_row_matches,
 };
 use crate::hosts::table::{
     HOST_KIND_LABELS, HostKind, HostsTableRow, HostsTableSort, format_last_used, hosts_table_row,
@@ -654,14 +655,22 @@ pub enum NewOnHost {
 }
 
 /// `plain_label` is what an ordinary tab to the host is called: a session, or a terminal
-/// on this computer. `kept` is what was found on the host that keeps sessions.
+/// on this computer. `kept` is what the tab lists of the host that keeps sessions, and
+/// `unlisted` what was found on a host it lists nothing of: one that keeps nothing yet
+/// still has its tabs beneath it, and their + offers a first session.
 pub fn new_on_host(
     plain_label: &str,
     kind: NewTerminalKind,
     kept: Option<&KeptListing>,
+    unlisted: Option<&UnlistedKept>,
 ) -> NewOnHost {
-    let record = kept.map(|kept| &kept.record);
-    let live = kept.is_some_and(|kept| kept.link.state == KeptLinkState::Live);
+    let record = kept
+        .map(|kept| &kept.record)
+        .or(unlisted.map(|found| &found.record));
+    let link = kept
+        .map(|kept| &kept.link)
+        .or(unlisted.and_then(|found| found.link.as_ref()));
+    let live = link.is_some_and(|link| link.state == KeptLinkState::Live);
     new_on_host_found(plain_label, kind, record, live)
 }
 
@@ -1503,6 +1512,7 @@ mod tests {
 
     #[test]
     fn the_plus_opens_what_new_terminals_are_set_to_be_and_asks_only_where_it_is_set_to() {
+        use crate::hosts::sidebar_sessions::KeptLink;
         use crate::hosts::sidebar_sessions::fixtures::{build, listing, session};
         let open = |label: &str| NewOnHost::Open {
             label: label.into(),
@@ -1511,34 +1521,34 @@ mod tests {
         let rex = listing(&build(), &[session("main")]);
         // Nothing keeps sessions there: one kind, and nothing to ask.
         assert_eq!(
-            new_on_host("New session", NewTerminalKind::Ask, None),
+            new_on_host("New session", NewTerminalKind::Ask, None, None),
             open("New session")
         );
         assert_eq!(
-            new_on_host("New session", NewTerminalKind::Ask, Some(&rex)),
+            new_on_host("New session", NewTerminalKind::Ask, Some(&rex), None),
             NewOnHost::Ask {
                 label: "New session or Rex session".into(),
                 servers: vec![SessionServer::Rex],
             }
         );
         assert_eq!(
-            new_on_host("New terminal", NewTerminalKind::Rex, Some(&rex)),
+            new_on_host("New terminal", NewTerminalKind::Rex, Some(&rex), None),
             open("New Rex session")
         );
         assert_eq!(
-            new_on_host("New session", NewTerminalKind::Normal, Some(&rex)),
+            new_on_host("New session", NewTerminalKind::Normal, Some(&rex), None),
             open("New session")
         );
         // Set to tmux where only Rex was found: an ordinary one.
         assert_eq!(
-            new_on_host("New session", NewTerminalKind::Tmux, Some(&rex)),
+            new_on_host("New session", NewTerminalKind::Tmux, Some(&rex), None),
             open("New session")
         );
         // A Rex server that is known not to run takes no session: nothing to ask.
         let mut stopped = rex.clone();
         stopped.record.running = false;
         assert_eq!(
-            new_on_host("New session", NewTerminalKind::Ask, Some(&stopped)),
+            new_on_host("New session", NewTerminalKind::Ask, Some(&stopped), None),
             open("New session")
         );
         // A host that keeps nothing yet is listed nowhere: what was found on it is offered.
@@ -1551,10 +1561,51 @@ mod tests {
                 servers: vec![SessionServer::Rex],
             }
         );
+        // The tab lists nothing of such a host, and is told what was found on it. Read as it
+        // is now, tmux takes a first session and a Rex server that does not run takes none.
+        let mut first = UnlistedKept {
+            record: found.clone(),
+            link: Some(KeptLink::of(KeptLinkState::Live)),
+        };
+        first.record.servers = Some(vec![SessionServer::Rex, SessionServer::Tmux]);
+        first.record.running = false;
+        assert_eq!(
+            new_on_host("New session", NewTerminalKind::Ask, None, Some(&first)),
+            NewOnHost::Ask {
+                label: "New session or tmux session".into(),
+                servers: vec![SessionServer::Tmux],
+            }
+        );
+        assert_eq!(
+            new_on_host("New session", NewTerminalKind::Tmux, None, Some(&first)),
+            open("New tmux session")
+        );
+        // Nothing was tried yet: its Rex server may run.
+        first.link = None;
+        assert_eq!(
+            new_on_host("New session", NewTerminalKind::Ask, None, Some(&first)),
+            NewOnHost::Ask {
+                label: "New session or Rex or tmux session".into(),
+                servers: vec![SessionServer::Rex, SessionServer::Tmux],
+            }
+        );
+        // What the tab lists of a host is what counts where it lists something.
+        assert_eq!(
+            new_on_host(
+                "New session",
+                NewTerminalKind::Ask,
+                Some(&rex),
+                Some(&first)
+            ),
+            NewOnHost::Ask {
+                label: "New session or Rex session".into(),
+                servers: vec![SessionServer::Rex],
+            }
+        );
         let mut both = rex.clone();
         both.record.servers = Some(vec![SessionServer::Rex, SessionServer::Tmux]);
         assert_eq!(
-            new_on_host("New terminal", NewTerminalKind::Ask, Some(&both)),
+            new_on_host("New terminal", NewTerminalKind::Ask, Some(&both), None),
             NewOnHost::Ask {
                 label: "New terminal or Rex or tmux session".into(),
                 servers: vec![SessionServer::Rex, SessionServer::Tmux],

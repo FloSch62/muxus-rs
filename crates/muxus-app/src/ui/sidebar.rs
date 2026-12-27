@@ -16,11 +16,11 @@ use muxus_app::features::environments::model::LOCAL_ENVIRONMENT_KEY;
 use muxus_app::features::rex::host_mark::listing_stale;
 use muxus_app::features::shared_sessions::logic::folder_link_tooltip;
 use muxus_app::features::shared_sessions::store::{SharedSessions, link_for_folder};
-use muxus_app::features::tmux::records::{TmuxHostRecord, kept_servers_label};
+use muxus_app::features::tmux::records::kept_servers_label;
+pub use muxus_app::hosts::sidebar_sessions::UnlistedKept;
 use muxus_app::hosts::sidebar_sessions::{
-    HostSessions, KeptLink, KeptListing, SessionNode, SidebarSessions, SidebarSessionsInput,
-    SidebarTab, build_sidebar_sessions, is_session_row_key, narrow_host_groups,
-    share_sidebar_sessions,
+    HostSessions, KeptListing, SessionNode, SidebarSessions, SidebarSessionsInput, SidebarTab,
+    build_sidebar_sessions, is_session_row_key, narrow_host_groups, share_sidebar_sessions,
 };
 use muxus_app::hosts::table::{HostKind, host_folder_label, managed_host_kind};
 use muxus_app::hosts::tree::{
@@ -123,14 +123,6 @@ pub struct SidebarFeed {
     /// out of the sidebar by hand, and those that keep nothing yet. Their menus put the
     /// sessions back, or start a first one.
     pub unlisted: BTreeMap<String, UnlistedKept>,
-}
-
-/// The record of a host whose kept sessions the panel does not list, and how current it is
-/// where something was tried.
-#[derive(Clone, Debug, PartialEq)]
-pub struct UnlistedKept {
-    pub record: TmuxHostRecord,
-    pub link: Option<KeptLink>,
 }
 
 /// A right-click handler on a fixed row.

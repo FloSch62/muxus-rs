@@ -66,6 +66,7 @@ impl AppShell {
             icons: feed.icons.clone(),
             listings: feed.listings.clone(),
             folded: feed.folded.clone(),
+            unlisted: feed.unlisted.clone(),
         };
         for id in wanted {
             if !self.hosts_tabs.views.contains_key(&id) {

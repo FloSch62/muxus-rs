@@ -52,7 +52,7 @@ use crate::hosts::sections::{
     HostSection, SectionDropPlan, SectionDropTarget, SectionKind, host_sections,
 };
 use crate::hosts::sidebar_sessions::{
-    KeptListing, SessionNode, SidebarSessions, SidebarSessionsInput, SidebarTab,
+    KeptListing, SessionNode, SidebarSessions, SidebarSessionsInput, SidebarTab, UnlistedKept,
     build_sidebar_sessions,
 };
 use crate::hosts::table::{
@@ -134,6 +134,9 @@ pub struct HostsTabFeed {
     pub listings: Vec<KeptListing>,
     /// The rows whose sessions are folded away, kept for every window and every run.
     pub folded: BTreeSet<String>,
+    /// What was found on the hosts whose kept sessions are not listed, by key: the + of
+    /// such a host offers a first session of it.
+    pub unlisted: BTreeMap<String, UnlistedKept>,
 }
 
 /// What the tab asks of the window.

@@ -136,8 +136,13 @@ pub(super) fn row_action(
     // known before that. So the width follows what the last frame found, which only an
     // element with an id remembers, and only one that is painted hears of the pointer: it
     // is clipped to no width instead of being hidden.
+    let name = match &id {
+        ElementId::Name(name) => name.clone(),
+        _ => SharedString::default(),
+    };
     div()
         .id(id.clone())
+        .debug_selector(move || format!("row-action-{name}"))
         .flex_none()
         .w(px(0.))
         .ml(px(-ROW_GAP))

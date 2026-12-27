@@ -17,7 +17,7 @@ use muxus_ui::host_name::host_name;
 use muxus_ui::icon::icon;
 use muxus_ui::label::label;
 use muxus_ui::theme::Theme;
-use muxus_ui::widgets::{AnchorBounds, IconButton};
+use muxus_ui::widgets::{AnchorBounds, IconButton, bounds_probe};
 use muxus_ui::zoom::unzoom;
 
 use super::controls::place;
@@ -202,10 +202,12 @@ impl HostsTab {
         let mut actions = Vec::new();
         let tab = cx.entity().downgrade();
         let new_key = key.to_string();
-        let (new_label, servers) = match new_on_host(plain_label, self.new_terminals, kept) {
+        let (new_label, servers) = match self.new_on_host_of(key, plain_label) {
             NewOnHost::Open { label } => (label, None),
             NewOnHost::Ask { label, servers } => (label, Some(servers)),
         };
+        let button = AnchorBounds::default();
+        let at = button.clone();
         actions.push(
             row_action(
                 group,
@@ -216,8 +218,11 @@ impl HostsTab {
                     let key = new_key.clone();
                     let servers = servers.clone();
                     // The button folds away when the pointer leaves the line: the menu
-                    // keeps the spot.
-                    let position = event.position();
+                    // keeps the spot, under the button's left corner
+                    // (`setAt({ top: box.bottom, left: box.left })`).
+                    let position = at
+                        .get()
+                        .map_or_else(|| event.position(), |button| button.bottom_left());
                     let _ = tab.update(cx, |this, cx| match servers {
                         Some(servers) if this.is_unsaved(&key) => {
                             cx.emit(HostsTabEvent::UnsavedHost {
@@ -234,6 +239,7 @@ impl HostsTab {
                     });
                 },
             )
+            .child(bounds_probe(&button))
             .into_any_element(),
         );
         if open_tabs > 0 {
@@ -259,6 +265,14 @@ impl HostsTab {
             );
         }
         actions
+    }
+
+    /// What the + of a host's line does (`NewOnHost`). A host that keeps nothing yet lists
+    /// only its tabs: what was found on it says what its + offers, as `NewOnHost` reads the
+    /// record under the host's key, listed or not.
+    pub(super) fn new_on_host_of(&self, key: &str, plain_label: &str) -> NewOnHost {
+        let unlisted = self.feed.unlisted.get(key);
+        new_on_host(plain_label, self.new_terminals, self.kept_of(key), unlisted)
     }
 
     /// One more terminal of the kind new terminals are set to be: on a host, on this
