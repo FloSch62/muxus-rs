@@ -45,7 +45,7 @@ use super::diff_layout::{
     Change, Computed, DiffMode, Gap, PaneLine, PanePlan, Reach, Syntax, TAB_SIZE, change_starts,
     drawn_marks, effective_mode, inline_plan, line_starts, monaco_breaks, side_plans,
 };
-use super::diff_scroll::{DRAG_RESET, Reveal, Slider, overview_zone, slider};
+use super::diff_scroll::{DRAG_RESET, Reveal, Thumb, overview_zone, slider};
 use super::palette::{
     diagonal_fill, hidden_lines, indent_guide, overview_marks, sash_shadow, scrollbar_slider,
     whitespace,
@@ -337,7 +337,7 @@ struct PaneShared {
 struct Drag {
     grip: GripKind,
     pointer: Point<Pixels>,
-    slider: Slider,
+    slider: Thumb,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2022,7 +2022,7 @@ struct Grip {
     kind: GripKind,
     /// What the slider moves on.
     bar: Bounds<Pixels>,
-    slider: Slider,
+    slider: Thumb,
     hitbox: Hitbox,
     editor: Entity<EditorState>,
     shared: Rc<PaneShared>,
@@ -2149,7 +2149,7 @@ impl Grip {
 
 /// The scrollbars an editor needs now (`ScrollableElement`): the one at its right edge, as
 /// high as the editor, and the one under its text, which leaves the first its corner.
-fn scrollbars(frame: &Frame, laid: &Laid) -> Vec<(GripKind, Bounds<Pixels>, Slider)> {
+fn scrollbars(frame: &Frame, laid: &Laid) -> Vec<(GripKind, Bounds<Pixels>, Thumb)> {
     let Some((content, viewport)) = frame.shared.range.get() else {
         return Vec::new();
     };

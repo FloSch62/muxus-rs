@@ -20,7 +20,7 @@ const MIN_ZONE: f32 = 4.;
 
 /// The slider of a scrollbar.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Slider {
+pub struct Thumb {
     pub size: f32,
     /// From the start of the bar.
     pub position: f32,
@@ -34,10 +34,10 @@ pub struct Slider {
 
 /// The slider of a view that shows `visible` of `scroll_size`, scrolled by `scrolled`; the
 /// bar is as long as the view less `opposite`, what the other bar takes of it.
-pub fn slider(visible: f32, opposite: f32, scroll_size: f32, scrolled: f32) -> Slider {
+pub fn slider(visible: f32, opposite: f32, scroll_size: f32, scrolled: f32) -> Thumb {
     let available = (visible - opposite).max(0.);
     if scroll_size <= visible || scroll_size <= 0. {
-        return Slider {
+        return Thumb {
             size: available,
             position: 0.,
             ratio: 0.,
@@ -50,7 +50,7 @@ pub fn slider(visible: f32, opposite: f32, scroll_size: f32, scrolled: f32) -> S
         .max(MIN_SLIDER)
         .round();
     let ratio = (available - size) / (scroll_size - visible);
-    Slider {
+    Thumb {
         size,
         position: (scrolled * ratio).round(),
         ratio,
@@ -59,7 +59,7 @@ pub fn slider(visible: f32, opposite: f32, scroll_size: f32, scrolled: f32) -> S
     }
 }
 
-impl Slider {
+impl Thumb {
     /// How far the text is scrolled once the slider's middle is at `offset` of the bar: a
     /// press beside the slider brings it there (`getDesiredScrollPositionFromOffset`).
     pub fn scrolled_for_middle(&self, offset: f32) -> f32 {
