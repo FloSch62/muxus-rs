@@ -38,6 +38,7 @@ use muxus_app::state::tabs::TabStatus;
 use muxus_core::api::{SavedHostProfile, WslDistribution};
 use muxus_core::protocol::{SavedHostSessionProfile, WebProfile};
 use muxus_core::tmux::SessionServer;
+use muxus_core::web_pages::WebPageBrowsers;
 use muxus_store::prefs::state::{LocalShellProfileConfig, NewTerminalKind};
 use muxus_ui::gpui_kit::{
     AnyElement, App, ClickEvent, ClipboardItem, Context, IntoElement, ParentElement, Pixels, Point,
@@ -260,11 +261,12 @@ fn web_page(host: &ManagedHost) -> Option<&WebProfile> {
 }
 
 /// Whether a page can be handed to a browser of this computer, and what to call that
-/// (`webBrowserOffer`). A page reached directly opens in the default browser, whose name
-/// this build does not ask for. A page behind a gateway needs a browser that takes a proxy
-/// for one profile, and none is looked for yet: it is offered nothing.
-fn web_browser_offer(page: &WebProfile) -> Option<&'static str> {
-    page.ssh_gateway.is_none().then_some("Open in browser")
+/// (`useWebBrowserOffer`): "Open in Chrome" for a browser that is known, "Open in browser"
+/// otherwise, and nothing for a page behind a gateway while no browser that takes a proxy
+/// for one profile was found.
+fn web_browser_offer(page: &WebProfile, browsers: Option<&WebPageBrowsers>) -> Option<String> {
+    muxus_app::features::web_hosts::offer::web_browser_offer(page, browsers, true)
+        .map(|offer| offer.label)
 }
 
 /// What is known of what keeps sessions on a row's host: its record as last read, and how
@@ -311,6 +313,8 @@ pub(crate) struct HostMenuInput<'a> {
     pub stay_connected: bool,
     /// This computer runs Windows.
     pub windows: bool,
+    /// The browsers of this computer a web page can be handed to, as they were last found.
+    pub browsers: Option<&'a WebPageBrowsers>,
 }
 
 /// The menu of one host (`HostMenu`).
@@ -348,7 +352,7 @@ pub(crate) fn host_menu_rows(input: &HostMenuInput<'_>) -> Vec<MenuRow> {
     .filter(|server| session_servers_of(record).contains(server) && plain_ssh);
 
     let page = web_page(host);
-    let browser_offer = page.and_then(web_browser_offer);
+    let browser_offer = page.and_then(|page| web_browser_offer(page, input.browsers));
     // A page set to open in the browser: that is what opening it does, and the tab is the
     // other way.
     let browser_first =
@@ -477,7 +481,7 @@ pub(crate) fn host_menu_rows(input: &HostMenuInput<'_>) -> Vec<MenuRow> {
 
     let mut rows: Vec<MenuRow> = Vec::new();
     rows.push(
-        match (browser_first, browser_offer) {
+        match (browser_first, browser_offer.clone()) {
             (true, Some(label)) => entry(
                 "host-connect",
                 label,
@@ -1574,6 +1578,7 @@ impl SessionSidebar {
                 // Where the menu's host sits among its siblings, for Move up and Move down.
                 let (index, total) = self.host_position(&key);
                 let reorder = self.reorder_enabled();
+                let browsers = crate::ui::web_hosts::known_web_browsers(cx);
                 host_menu_rows(&HostMenuInput {
                     host,
                     profiles: &self.catalog.profiles,
@@ -1586,6 +1591,7 @@ impl SessionSidebar {
                     stay_connected,
                     windows: muxus_core::platform::Platform::current()
                         == muxus_core::platform::Platform::Windows,
+                    browsers: browsers.as_ref(),
                 })
             }
             SidebarMenu::Folder { key, .. } => {

@@ -1,6 +1,6 @@
 [package]
 name = "muxus-webview"
-description = "Saved web pages in their own browser windows (port of electron/src/web-windows.ts)"
+description = "Saved web pages shown beside the terminals, each in a process of its own (port of electron/src/web-pages.ts and web-browser.ts)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -8,11 +8,13 @@ repository.workspace = true
 rust-version.workspace = true
 
 [features]
-# The browser window itself: wry and tao, on WebKitGTK (Linux), WKWebView (macOS) or
+# The page views themselves: wry and tao, on WebKitGTK (Linux), WKWebView (macOS) or
 # WebView2 (Windows). Linux builds need the WebKitGTK 4.1 development files
 # (libwebkit2gtk-4.1-dev) and the package then depends on its runtime. Without the
-# feature, Muxus opens pages in the system browser instead.
-webview = ["dep:wry", "dep:tao", "dep:gtk", "dep:webkit2gtk", "dep:sha2"]
+# feature, Muxus opens pages in a browser of the computer instead.
+webview = [
+    "dep:wry", "dep:tao", "dep:gtk", "dep:webkit2gtk", "dep:sha2", "dep:gdkx11", "dep:x11rb",
+]
 
 [dependencies]
 muxus-core.workspace = true
@@ -25,9 +27,18 @@ wry = { version = "0.58", optional = true, default-features = false, features = 
 # Without tao's D-Bus and X11 extras: GTK draws the window on X11 and Wayland alike.
 tao = { version = "0.38", optional = true, default-features = false, features = ["rwh_06"] }
 
+[target.'cfg(unix)'.dependencies]
+# Asks a browser Muxus started to end, as Node's `child.kill()` does.
+rustix = { version = "1", features = ["process"] }
+
 [target.'cfg(target_os = "linux")'.dependencies]
-# The same versions wry builds on: the window's certificate prompt and its
-# keyboard shortcuts talk to WebKitGTK directly.
+# `x11` lets a page be a child of the app's window under X11 (`build_as_child`).
+wry = { version = "0.58", optional = true, default-features = false, features = ["x11"] }
+# The same versions wry builds on: the certificate prompt, the page's keys and its menu talk
+# to WebKitGTK directly. A page inside the app's window is given the keyboard, and cut out
+# where the app draws over it, through the X server (the version GPUI already brings).
+gdkx11 = { version = "0.19", optional = true }
+x11rb = { version = "0.13", optional = true, features = ["shape"] }
 gtk = { version = "0.19", optional = true }
 webkit2gtk = { version = "3", optional = true, features = ["v2_38"] }
 sha2 = { version = "0.11", optional = true }
