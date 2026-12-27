@@ -1110,6 +1110,121 @@ fn corpus() -> Vec<Case> {
             4,
             vec![Step::Write(b"a\xc2\x9b31mb\xc2\x85c".to_vec())],
         ),
+        // The character sets: the national ones, the four places and the shifts between
+        // them, what DECSC keeps, and REP through a set.
+        case(
+            "charset-national",
+            24,
+            4,
+            vec![
+                w("\x1b(A#a\x1b(4[]|\x1b(K@[\\]{|}~\x1b(B#[\r\n"),
+                w("\x1b(C[\\]\x1b(5{|}\x1b(R#@\x1b(Q@[\x1b(Y#\\\x1b(E@[\x1b(6\\]\x1b(Z#@\r\n"),
+                w("\x1b(H@[\x1b(7\\]\x1b(=#@_\x1b(0_`a~\x1b(1q\x1b(B"),
+            ],
+        ),
+        case(
+            "charset-shifts",
+            24,
+            3,
+            vec![
+                w("\x1b)0\x1b*A\x1b+K"),
+                w("q\x0eq\x0fq\x1bnq#\x1boq@\x1b~q\x1b}#\x1b|@\x0fq"),
+            ],
+        ),
+        case(
+            "charset-places",
+            24,
+            3,
+            vec![w(
+                "\x1b-0\x0eq\x0f\x1b.A\x1bn#\x0f\x1b/Aq#\x1b(0q\x1b%@q\x1b(0\x0eq\x1b%Gq\x1b(#0q",
+            )],
+        ),
+        case(
+            "charset-saved",
+            24,
+            3,
+            vec![
+                w("\x1b)0\x1b7\x1b(A\x1b)B\x1b+K\x1bo@\x1b8#\x0eq\x0f\x1bo@\x0f\r\n"),
+                w("\x1b(0\x1b[!pq#\x0eq\x1b8\x0eq\x0fq\r\n"),
+                w("\x1b(0\x1b)0\x1b[?2hq\x0eq\x0f\x1b[?1049h\x1b(A#\x1b[?1049l#"),
+            ],
+        ),
+        case(
+            "charset-rep",
+            24,
+            3,
+            vec![w(
+                "\x1b(4]\x1b[2b[\x1b[b\x1b(0_\x1b[bq\x1b[2b\x1b(Be\u{301}\x1b(4\x1b[b\x1b(B",
+            )],
+        ),
+        // What xterm.js has no handler for, where the engine has one.
+        case(
+            "esc-unknown",
+            20,
+            3,
+            vec![w(
+                "ab\x1b6c\x1b9d\x1bVe\x1bWf\x1bZg\x1b[1;1H\x1b6X\x1b[1;20H\x1b9Y",
+            )],
+        ),
+        case(
+            "csi-unknown",
+            20,
+            5,
+            vec![
+                w("abc\x1b[62;1\"p\x1b[>4;1m\x1b[#{\x1b[=c\x1b[?3hd\x1b[?3le\x1b[3 Xf"),
+                w("\x1b[1^g\x1b[2:3eh\x1b[2:3bi\x1b[1;2:3Hj\x1b[?T\x1b[>Sk"),
+            ],
+        ),
+        // A character that is not ASCII inside a sequence ends it, and is dropped.
+        case(
+            "non-ascii-in-sequences",
+            24,
+            4,
+            vec![
+                Step::Write(b"a\x1b\xc3\xa93S\x1b[?\xc2\xad47h\x1b(\xc3\xa9B".to_vec()),
+                Step::Write(
+                    b"\r\nb\x1bP\xc3\xa9q\x1b\\c\x1b_\xc3\xa9x\x1b\\d\x1b^\xc3\xa9\x1b\\e".to_vec(),
+                ),
+                Step::Write(
+                    b"\r\nf\x1b[1?\xc3\xa9hg\x1b[1 \xc3\xa9qh\x1b]0;\xc3\xa9\x07i\x1b[2b".to_vec(),
+                ),
+            ],
+        ),
+        // Controls inside a sequence act at once, and a private marker after one counts
+        // only where xterm.js reads the sequence by its table: begun at the end of a write.
+        case(
+            "controls-in-sequences",
+            12,
+            6,
+            vec![
+                w("abc\r\ndef\x1b[\x08?1J|\x1b[?\x081Jg\r\n"),
+                w("hij\x1b[\x7f?1Kk\x1b["),
+                w("\x08?1Kl\x1b"),
+                w("[\x08?1Km\r\n"),
+                w("nop\x1b[1\x08\x08Xq\x1b[1"),
+                w("\rr\x1b]0;t\x1b[\x08?2Ks\x1b^x\x1b[\x08?1Kt"),
+            ],
+        ),
+        // A sequence xterm.js passes over leaves the character printed last as it is, and
+        // so does a string that is dropped before it ends.
+        case(
+            "rep-after-nothing",
+            30,
+            3,
+            vec![
+                w("a\x1b[1?h\x1b[2bb\x1b[5=m\x1b[bc\x1b[1 2q\x1b[b\r\n"),
+                w("d\x1b^zz\x1b[2be\x1bXy\x07y\x1b\\\x1b[bf\x1bP\x1b[2bg\x1b_\x18\x1b[b\r\n"),
+                Step::Write(
+                    b"v\x1b]0;t\xc2\x9b3bw\x1b^\xc2\x9c\x1b[2bx\x1bPq\xc2\x9c\x1b[b".to_vec(),
+                ),
+            ],
+        ),
+        case(
+            "sos-pm-bel",
+            20,
+            3,
+            vec![w("a\x1b^x\x07y\x1b\\b\x1bXq\x07r\x18c\x1b^\r\n\x08\x1b\\d")],
+        ),
         // What the emulator does on top of the engine, held against xterm.js itself.
         case(
             "decsc-scroll",
@@ -1527,6 +1642,13 @@ fn picture_cases() -> Vec<Case> {
     written_pictures(&mut add);
     picture_cases_more(&mut add);
     large_pictures(&mut add);
+    // A Sixel string with text in it that is no Sixel data.
+    add(
+        "sixel-odd-data",
+        11,
+        4,
+        &["中abcde中fghijk\x1bPq$中xyza中bcdefghijklmn中中opqr\x1b[1Tstu"],
+    );
     // A resize with pictures on the screen.
     let resized = |name: &str, cols: u16, rows: u16, steps: Vec<Step>| {
         stepped(&format!("pic-{name}"), cols, rows, steps)
