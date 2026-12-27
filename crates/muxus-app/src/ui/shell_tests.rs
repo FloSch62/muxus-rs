@@ -5960,3 +5960,131 @@ mod drops {
         assert_eq!(in_view(&window, cx).len(), 1);
     }
 }
+
+/// The open ends the window's parts left, closed one by one.
+mod polish {
+    use muxus_app::state::tab_menu::TabMenuAction;
+    use muxus_app::state::workspace_layout::PaneDirection;
+    use muxus_ui::gpui_kit::{Pixels, Point, point, px, size};
+
+    use super::*;
+    use crate::ui::shell::ShellMenu;
+
+    /// A few frames: a menu is laid out by what the frame before it measured.
+    fn frames(window: &WindowHandle<AppShell>, cx: &mut TestAppContext) {
+        for _ in 0..4 {
+            window.update(cx, |_, window, _| window.refresh()).unwrap();
+            cx.run_until_parked();
+        }
+    }
+
+    /// A window of 1200 by 800 with one tab for each of `hosts`, none of which connects.
+    fn window_with(
+        fx: &Fixture,
+        hosts: &[&str],
+        cx: &mut TestAppContext,
+    ) -> (WindowHandle<AppShell>, Vec<String>) {
+        let window = main_window(fx, cx);
+        cx.simulate_window_resize(window.into(), size(px(1200.), px(800.)));
+        let ids = window
+            .update(cx, |shell, _, cx| {
+                let ids: Vec<String> = hosts
+                    .iter()
+                    .map(|host| shell.tabs.open(muxus_app::model::ssh_profile(*host), *host))
+                    .collect();
+                for tab in &mut shell.tabs.tabs {
+                    tab.connect_on_mount = false;
+                }
+                shell.tabs_changed(cx);
+                ids
+            })
+            .unwrap();
+        frames(&window, cx);
+        (window, ids)
+    }
+
+    /// Choose a row of the menu of `tab`.
+    fn choose(
+        window: &WindowHandle<AppShell>,
+        tab: &str,
+        action: TabMenuAction,
+        cx: &mut TestAppContext,
+    ) {
+        window
+            .update(cx, |shell, window, cx| {
+                shell.run_tab_menu_action(tab, action, window, cx);
+                for tab in &mut shell.tabs.tabs {
+                    tab.connect_on_mount = false;
+                }
+            })
+            .unwrap();
+        frames(window, cx);
+    }
+
+    /// Where the menu of `tab` opens: for the menu key, or for a right click at `pointer`.
+    fn menu_at(
+        window: &WindowHandle<AppShell>,
+        tab: &str,
+        pointer: Option<Point<Pixels>>,
+        cx: &mut TestAppContext,
+    ) -> Point<Pixels> {
+        window
+            .update(cx, |shell, _, cx| {
+                shell.open_tab_menu(tab, pointer, cx);
+                let at = match &shell.menu {
+                    Some(ShellMenu::Tab { position, .. }) => *position,
+                    _ => panic!("the menu of the tab is open"),
+                };
+                shell.menu = None;
+                at
+            })
+            .unwrap()
+    }
+
+    /// `openMenu` of `TabStrip.tsx` puts a tab's menu 3px under the tab's box, and a tab
+    /// of a split has the box of any other tab, its outline included: in the client both
+    /// are 29px tall from 4px under the top of their row, and both menus open at the same
+    /// height. Here the box of a tab in a split was measured inside its outline, a pixel
+    /// short on every outlined side, and its menu opened a pixel higher.
+    #[gpui::test]
+    fn the_menu_of_a_tab_in_a_split_opens_as_far_under_it_as_any_other(cx: &mut TestAppContext) {
+        let fx = Fixture::start(|_| {});
+        let (window, ids) = window_with(&fx, &["web-01"], cx);
+        let alone = tab_bounds(&window, &ids[0], cx);
+        assert_eq!(alone.size.height, px(29.));
+        let under = alone.bottom() + px(3.);
+        assert_eq!(
+            menu_at(&window, &ids[0], None, cx),
+            point(alone.left(), under)
+        );
+
+        choose(
+            &window,
+            &ids[0],
+            TabMenuAction::Split(PaneDirection::Right),
+            cx,
+        );
+        let tiled: Vec<String> = window
+            .update(cx, |shell, _, _| {
+                shell.tabs.tabs.iter().map(|tab| tab.id.clone()).collect()
+            })
+            .unwrap();
+        assert_eq!(tiled.len(), 2);
+        let boxes: Vec<PxBounds> = tiled.iter().map(|id| tab_bounds(&window, id, cx)).collect();
+        for bounds in &boxes {
+            assert_eq!(bounds.top(), alone.top());
+            assert_eq!(bounds.bottom(), alone.bottom());
+        }
+        // The two share one outline: the second starts where the first ends.
+        assert_eq!(boxes[0].left(), alone.left());
+        assert_eq!(boxes[1].left(), boxes[0].right());
+        for (id, bounds) in tiled.iter().zip(&boxes) {
+            assert_eq!(menu_at(&window, id, None, cx), point(bounds.left(), under));
+            let pointer = point(bounds.left() + px(40.5), bounds.top() + px(9.));
+            assert_eq!(
+                menu_at(&window, id, Some(pointer), cx),
+                point(pointer.x, under)
+            );
+        }
+    }
+}

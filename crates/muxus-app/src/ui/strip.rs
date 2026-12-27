@@ -1185,6 +1185,25 @@ impl AppShell {
 
         let id = tab.id.clone();
         let geometry = self.geometry.clone();
+        // The box of a tab is its outline's too (`getBoundingClientRect`), and what is laid
+        // over a box covers only what lies inside its border: the probe reaches out over
+        // the outline a tab of a split wears.
+        let outlined = look.tile.as_ref().map(|tile| {
+            let outline = tile_outline(
+                theme,
+                tile.index,
+                tile.visible,
+                tile.joined_left,
+                tile.joined_right,
+                flat,
+            );
+            (outline.left_edge, outline.right_edge)
+        });
+        let over = |edge: bool| px(if edge { -1. } else { 0. });
+        let (probe_y, probe_left, probe_right) = match outlined {
+            Some((left, right)) => (over(true), over(left), over(right)),
+            None => (over(false), over(false), over(false)),
+        };
         let mut el = div()
             .id(ElementId::Name(format!("tab-{}", tab.id).into()))
             .group(group.clone())
@@ -1214,7 +1233,10 @@ impl AppShell {
                     |_, _, _, _| {},
                 )
                 .absolute()
-                .size_full(),
+                .top(probe_y)
+                .bottom(probe_y)
+                .left(probe_left)
+                .right(probe_right),
             )
             .child(mark)
             .child(title_box);
@@ -1522,7 +1544,8 @@ impl AppShell {
     }
 
     /// `openMenu`: a tab's menu, under the tab: at the pointer's place along the row for a
-    /// right click, at the tab's start for the menu key.
+    /// right click, at the tab's start for the menu key. The tab's edges count in whole
+    /// pixels (`Math.round(rect.bottom) + 3`, `Math.round(rect.left)`).
     pub(crate) fn open_tab_menu(
         &mut self,
         tab_id: &str,
@@ -1531,8 +1554,8 @@ impl AppShell {
     ) {
         let bounds = self.geometry.tabs.borrow().get(tab_id).copied();
         let position = match (bounds, pointer) {
-            (Some(bounds), Some(pointer)) => point(pointer.x, bounds.bottom() + px(3.)),
-            (Some(bounds), None) => point(bounds.left(), bounds.bottom() + px(3.)),
+            (Some(bounds), Some(pointer)) => point(pointer.x, bounds.bottom().round() + px(3.)),
+            (Some(bounds), None) => point(bounds.left().round(), bounds.bottom().round() + px(3.)),
             (None, pointer) => pointer.unwrap_or_default(),
         };
         self.menu = Some(ShellMenu::Tab {
