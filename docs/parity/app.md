@@ -4,14 +4,18 @@ The main window with live sessions: the startup sequence, the data folder, a
 `muxus_term_view::TerminalView` per terminal tab and pane, remote desktop and
 management views for the other tabs, how a session ends, reconnects and is
 diagnosed, the prompts sessions raise, the status bar, and how every feature
-screen (`features/*`) is mounted, opened and answered. The window chrome (top
-bar, sidebar, tab strip, panes) is tracked in `ui-shell.md`; each feature's
-own screens in its parity file.
+screen (`features/*`) is mounted, opened and answered. The window itself as
+Muxus v0.18.0 has it (the sidebar's rail and its panel, the top bar and the
+status bar, the rows of tabs, the pane canvas with its tab views and tool
+panes, the new tab page, the menus of tabs and what is dragged and dropped)
+is tracked row by row in `ui-shell.md`, with its scenes, what was checked by
+hand against the client, what is open and where each package plugs in; each
+feature's own screens are in its parity file.
 
 ```bash
 cargo run -p muxus-app                        # the app (debug: development data folder)
 MUXUS_SCENE=overview cargo run -p muxus-app   # docs demo catalog, no backend
-hack/app-shots.sh                                     # screenshot set against the docs screenshots
+hack/app-shots.sh --binary target/debug/muxus --out shots   # the eight reference scenes, light and dark, compared
 hack/regress.py capture <dir> --bin <examples> --app <muxus>   # every scene of every feature, light and dark
 hack/regress.py compare <before> <after>              # share of differing pixels per scene
 hack/perf.sh --binary target-release/release/muxus    # throughput, frame pacing, UI blocking, memory
@@ -95,8 +99,10 @@ keeps running (WAL included, automatic vault key copied, preferences copied).
    plain update check then reads `<folder>/latest.json`. Without the variable
    About says "No updates are published for this build." and the update
    notice never shows.
-7. The main window opens (app id `muxus`); further windows (a host or tab in
-   a new window, a workspace in a new window) open on the same backend.
+7. The main window opens (app id `muxus`) with one shared strip of tabs
+   unless `groupTabs` is off (`AppShell::sync_tab_grouping`); further windows
+   (a host or tab in a new window, a workspace in a new window) open on the
+   same backend (`ui/desktop.rs::start_window_launch`).
 
 ## Status
 
@@ -107,14 +113,14 @@ keeps running (WAL included, automatic vault key copied, preferences copied).
 | Development data folder seeded from the installed app | `development-database.ts` | done | database by backup API, `client-state.json`, vault id remap and key copy |
 | Updater off by default | `updater.ts` | done | only with `MUXUS_UPDATE_FEED`; neutral "no updates" otherwise |
 | Data source | `api/*.ts` | done | `data_source::DataSource`: `BackendSource`, `DemoSource`, `LocalSource` |
-| Terminal per tab and pane | `components/TerminalViewImpl.tsx` | done | |
+| Terminal per tab and pane | `components/TerminalViewImpl.tsx` | done | `ui/terminal.rs::sync_terminals` keeps a terminal for every tab with a session; `ui/canvas.rs::render_terminal_session` shows it in its pane, under the tab's open files |
 | Session link and output pump | `ws/terminal-socket.ts`, xterm.js write queue | done | streaming output is gathered over an event-loop turn or two, so a `seq` flood is ~1 k updates/s instead of ~35 k; 16 KiB pieces, the UI thread yields every 12 ms (a 1 ms timer; on Windows the task goes to the back of GPUI's queue instead, whose loop paints and takes input after 10 ms of tasks, since a timer there sleeps to the next 15.6 ms tick: `yield_to_event_loop`) |
 | Remote desktop tabs | `RemoteDesktopView.tsx` | done | `ui/session_views.rs`: one `RemoteDesktopView` per tab; status, prompts, toasts, reconnects, titles, focus |
 | Management tabs (gNMI, NETCONF) | `ManagementView.tsx` | done | same, `ManagementView` |
-| Shared auth, host-key and certificate dialogs | `AuthPromptDialog`, `HostKeyDialog`, `DesktopCertificateDialog`, `auth-prompt-text.ts` (6fcf3b7) | done | one queue per window for terminals, desktops, management sessions and tunnel dials. A multi-line prompt (Duo's menu) labels its field with the last line and shows the lines before it above the field (`ui/prompts.rs::prompt_text`, auth-prompt-text.test.ts ported) |
+| Shared auth, host-key and certificate dialogs | `AuthPromptDialog`, `HostKeyDialog`, `DesktopCertificateDialog`, `auth-prompt-text.ts` (6fcf3b7) | done | one queue per window for terminals, desktops, management sessions and tunnel dials; a jump host is named with where the connection is going (`jump_host_text`); the questions of a dial that belongs to no tab are answered as cancelled when what asked closes (`close_prompts_of`, `close_prompts_under`; `ui-shell.md` says where that is wired). A multi-line prompt (Duo's menu) labels its field with the last line and shows the lines before it above the field (`ui/prompts.rs::prompt_text`, auth-prompt-text.test.ts ported) |
 | Session end, reconnect, auto-reconnect, tmux/screen reattach | `connection-recovery.ts` | done | |
 | Connection diagnostics (D) | `terminal/connection-diagnostics.ts` | done | `session::diagnostics` (the two copies merged) |
-| Status bar host statistics | `StatusBar.tsx`, `api/host-stats.ts` | done | pauses while no frame of the window is shown, resumes when it shows again |
+| Status bar host statistics | `StatusBar.tsx`, `api/host-stats.ts` | done | `ui/status_bar.rs::poll_host_stats`: every 3 s while the window has the focus, every 15 s while it has not, not at all while no frame of the window is shown |
 | What a system OpenSSH tab cannot do (Send BREAK, SFTP menu items, file browser reason, Follow terminal folder, status bar, launcher, saved tunnels, tunnel editor, host menu on Windows) | `system-openssh.ts`, `TabStrip.tsx`, `QuickLauncherDialog.tsx`, `ForwardingPanel.tsx`, `TunnelEditorDialog.tsx`, `HostContextMenu.tsx`, `StatusBar.tsx` | done | `hosts::system_openssh`; tabs keep `system_open_ssh` from `ready`. The containers menu is greyed as the environments port does (`environments.md`); script greying belongs to the scripts work |
 | Host editor, bulk edit, organize, folder dialog, launch group | `HostEditorDialog.tsx`, `SessionSidebar.tsx` | done | `ui/host_actions.rs`: every sidebar menu item; deletes behind the client's questions; order writes; Add host card and button; "Save & connect" |
 | Shared sessions in the window: the + menu, a followed folder's icon, tooltip, failure mark and menu entries, the dialogs, the checks while the app runs | `SessionSidebar.tsx`, `sidebar/AddMenu.tsx`, `SharedSessionsWindowDialog.tsx`, `SharedSessionsSync.tsx` | done | `ui/shared_sessions.rs`, `ui/sidebar_menus.rs`; see `shared-sessions.md` |
@@ -122,21 +128,26 @@ keeps running (WAL included, automatic vault key copied, preferences copied).
 | Host sessions menu | `HostSessionsMenu.tsx` | done | anchored at the row's edge (sidebar side aware); status dot, "Current tab"/"Tab N", details, the last two lines of output, "New session" with the middle-click hint |
 | Terminal scrollback kept across restarts | `TerminalViewImpl.tsx` (`persistSnapshot`) | done | output marks the tab dirty, a snapshot is stored after 1.5 s of quiet and every 10 s; closing the window flushes; a restored tab replays it before it connects |
 | "New secret…" in host fields | `VaultSecretField.tsx` | done | opens the vault's secret dialog; the field takes the new secret |
-| Settings window, shortcuts editor | `SettingsWindow.tsx`, `ShortcutsDialog.tsx` | done | top bar, `app.settings`, `app.shortcuts`, local shell settings; the dispatcher stands down while a chord is recorded |
-| Quick launcher, host picker, quick connect | `QuickLauncherDialog.tsx`, `quick-launcher-results.ts`, `HostPickerPopover.tsx` | done | every result kind and action of v0.18.0 (`dialogs-a.md`); `launcher_context` hands over the tabs in the order they were used, whether a host is being edited and whether the window stays on top; tunnels start with the shared prompts (`forwarding::start::start`), and a sign-in that was cancelled is no error. "Open source control" still only repaints (`show_source_control` in `ui/launcher.rs`): it waits for the window's switch between the sidebar's views. |
-| Workspaces (restore, autosave, dialog, new windows) | `workspace-persistence.ts`, `WorkspaceDialog.tsx` | done | the window implements `WorkspaceLayoutHost` through a layout mirror (the runtime never reads the shell mid-update); one `WorkspaceBus`; restore waits for the vault's startup unlock; groups restored with `MultiExec::set_groups` |
+| Settings window, shortcuts editor | `SettingsWindow.tsx`, `ShortcutsDialog.tsx` | done | the rail's two buttons, `app.settings`, `app.shortcuts`, local shell settings; the dispatcher stands down while a chord is recorded |
+| Quick launcher, host picker, quick connect | `QuickLauncherDialog.tsx`, `quick-launcher-results.ts`, `HostPickerPopover.tsx` | done | every result kind and action of v0.18.0 (`dialogs-a.md`); `launcher_context` hands over the tabs in the order they were used, whether a host is being edited and whether the window stays on top; tunnels start with the shared prompts (`forwarding::start::start`), and a sign-in that was cancelled is no error. "Open source control" shows the sidebar's Source control view (`show_source_control` in `ui/launcher.rs`), "Open workloads" its Workloads view; a host, a local terminal and a saved shell open as what new terminals are set to be (`connect_saved`, `open_saved_shell`) |
+| Workspaces (restore, autosave, dialog, new windows) | `workspace-persistence.ts`, `WorkspaceDialog.tsx` | done (0.18) | the window implements `WorkspaceLayoutHost` through a layout mirror (the runtime never reads the shell mid-update); one `WorkspaceBus`; restore waits for the vault's startup unlock; groups restored with `MultiExec::set_groups`. The layout of 0.18 is stored whole and as the client writes it (tiling, tab views, the hosts and monitor tabs, tool panes, pages: `features::workspaces::layout::window_snapshot` over `state::workspace_snapshot::window_layout`), and the workspace hears of every change to the tabs, the tab in front and a tab's place in its row included. The top bar's workspace menu names, renames, copies and switches (`ui/top_bar.rs::workspace_menu`, `switch_workspace`); a split is saved as a workspace from the menus of tabs (`ui/tab_placement.rs::save_split`). Opening or restoring a workspace asks first when sessions would end and when files are unsaved, from the menu and from the dialog; a workspace opened over tabs of its own ids ends their sessions and connects its tabs. Checked step by step against the client (`ui-shell.md`, "Checked by hand against the client") |
 | Command buttons, action bar, command menu, multi-execution | `ActionBar.tsx`, `CommandButtonMenu.tsx`, `MultiExecControl.tsx` | done | command hooks route typing, focus, secrets and the caret to the window the command ran in; buttons are typed at the host's paste pace and mirrored at each host's; typed keys reach mirrored terminals with each host's own Backspace and Enter, pastes are pasted by each mirrored terminal |
 | Paste paths: host Enter key, prompt waiting, the stop note, look-alike preview, paste progress and cancel | `TerminalViewImpl.tsx` (`pasteText`, `pasteIntoSession`, `paste-progress`, `onContextMenu`), `state/paste-progress.ts` (`PasteProgress`, `pasteProgressLabel`, `pasteProgressPercent`, `markPasteStopNoted`, `pasteStoppedNotice`, `cancelPaste`), `PasteProgress.tsx` (`TabPasteProgress`, `PasteProgressOverlay`), `PasteConfirmDialog.tsx` | done | `ui/terminal.rs`, `ui/terminal_typing.rs`, `ui/paste_dialog.rs`, `ui/paste_progress.rs`, `state/paste_progress.rs`. A running paced paste shows on its tab (a 13px warning ring after the pin, "Pasting line n of m. Click to cancel.") and over its terminal (the Paper at the bottom right: paste icon, the line caption over a determinate warning `LinearProgress`, Cancel); both cancel it in every mirrored terminal (`paste-cancel`). The progress goes when the paste is done, cancelled or stopped, and when the session's channel closes (a window it returns to is sent it again). The view's own right-click paste (and its paste action) goes through the app's paste command, previewed and paced like it (`TerminalView::set_app_pastes`, `TerminalViewEvent::PasteRequested`). Shell test `a_paced_paste_shows_its_progress_until_it_is_cancelled`, view test `a_right_click_paste_goes_to_the_app_when_it_paces_pastes`. |
 | Send text file | `terminal/send-text-file.ts`, `TabStrip.tsx`, `TopBar.tsx`, `keymap/commands.ts`, `QuickLauncherDialog.tsx` | done | `terminal.send-text-file` (unbound), the tab menu and the terminal menu; the launcher lists it only for serial, Telnet and SSH tabs; the file is read off the UI thread |
 | Vault: startup unlock, send secret | `PasswordVaultStartupUnlock`, `SendSecretMenu` | done | the unlock keeps the keyboard while it asks |
-| SFTP: panel, docked browser and rail, SFTP window, editors, drop to upload | `AppShell.tsx`, `Sidebar.tsx`, `file-browser.ts` | done | `ui/sftp.rs`; file links in terminals open in the editor; unsaved files are asked about before tabs close |
-| Session history, log viewer, session import, forwarding panel, update notice | `SessionHistoryDialog`, `LogViewerDialog`, import dialogs, `ForwardingPanel`, `UpdateNotification` | done | top bar, launcher, settings hooks |
-| Tab menu, rename, overflow | `TabStrip.tsx` | done | every item of the client's menu (reconnect + tmux/screen, force reconnect, flags, multi-execution, logging, BREAK); rows scroll with arrows and the wheel |
+| SFTP: the sidebar's File browser view, the files tool of a pane, SFTP window, editors, drop to upload | `AppShell.tsx`, `Sidebar.tsx`, `ToolPane.tsx`, `file-browser.ts` | done | `ui/sftp.rs` (the sidebar's view, which can fill the window, and the open files above a terminal or a tool), `ui/tool_pane.rs` (the files tool with a connection of its own); file links in terminals open in the editor; a file that is only looked at opens in the temporary tab; unsaved files are asked about before tabs close |
+| Session history, log viewer, session import, forwarding panel, update notice | `SessionHistoryDialog`, `LogViewerDialog`, import dialogs, `ForwardingPanel`, `UpdateNotification` | done | the rail (session history; Port forwarding is a view of the sidebar and the Ports tool of a pane), launcher, settings hooks |
+| Tab menu, rename, overflow | `TabStrip.tsx`, `TabContextMenu.tsx`, `TabPlacement.tsx`, `useTabViewport.ts` | done (0.18) | the rows of a tab's menu are data (`state::tab_menu::tab_menu`) for every kind of tab: placing and splitting, "Pane layout", tab views and windows, "Session actions" (reconnect + tmux/screen, force reconnect, logging), "Send special key", flags, multi-execution, the rows that close and "End terminal…" for a terminal a server keeps; `ui/tab_menu.rs` draws them and carries them out. A full row scrolls under arrows and with the wheel and lists its tabs. See `ui-shell.md` |
+| Rows of tabs, pane canvas, tab views, tool panes | `TabStrip.tsx`, `GroupControls.tsx`, `layout/PaneCanvas.tsx`, `ToolPane.tsx` | done (0.18) | one shared strip with tab groups and up to four tab views, or a strip on every pane (`groupTabs`); panes as sheets with headings, dividers, zoom and focus mode; the tools of a pane (File browser, Ports, Source control, Workloads, a host's statistics), the hosts tab, the host monitor and saved web pages as tabs. `ui/strip.rs`, `ui/group_controls.rs`, `ui/canvas.rs`, `ui/pane_heading.rs`, `ui/tool_pane.rs` over `state::tab_strip` and `state::pane_canvas`; rows, tests and pictures in `ui-shell.md` |
+| New tab page and the pane that asks what to show | `EmptyPane.tsx` | done (0.18); Rex left out | `ui/new_tab.rs` over `state::new_pane`: the field, the cards, "Sessions" and "Hosts", an address typed in the tab's place |
+| Drops on rows of tabs and on the canvas (tabs, headings, hosts, sessions, the rail's tools) | `useTabDrop.ts`, `canvas-drop.ts`, `layout/PaneCanvas.tsx` | partial (0.18) | `ui/tab_drag.rs`, `ui/canvas_drop.rs` over `state::canvas_drop`; missing: a pointer shape per aim, the variant for reduced motion, drags of the hosts tab's session rows (`ui-shell.md`, "Open") |
+| Terminals a server keeps: closing, ending, one more of a session, reading hosts | `rex-actions.ts`, `rex-sessions.ts`, `rex-tabs.ts` | done for tmux (0.18); Rex is a gap | `ui/kept_sessions.rs` over `state::kept_actions` and `state::kept_tabs`; see `tmux.md` and `ui-shell.md` |
+| Questions before sessions end: closing tabs, panes and the window, replacing tabs, forced reconnects | `DialogHost.tsx`, `session-actions.ts` | done (0.18) | `ui/closing.rs` asks the model's `Question` values (`request_close_tabs`, `request_close_pane`, `request_force_reconnect`) with "Don't ask again"; unsaved remote files are asked about first (`after_unsaved_files`); a tab whose terminal a server keeps asks whether to detach or to end (`request_close_tab_terminal`) |
 | Session logging controls | `TopBar.tsx`, `session-actions.ts` | done | start/stop, log to file (save dialog with the backend's suggestion), show, pause, input capture |
-| Open/move a tab in a new window, drag a tab out | `tab-transfer.ts`, `tab-drag.ts`, `electron/src/tab-detach.ts` | done | a move carries the live session over (checked end to end); a tab let go outside its window goes to the Muxus window under the pointer (where window positions are known: not on Wayland) or into a window of its own (`ui/tab_drag.rs`) |
+| Open/move a tab in a new window, drag a tab out | `tab-transfer.ts`, `tab-drag.ts`, `electron/src/tab-detach.ts` | partial (0.18) | a move carries the live session over (checked end to end) and the name Muxus gave the tab (`ui/tab_actions.rs::open_tab_in_new_window`); a tab let go outside its window goes to the Muxus window under the pointer (where window positions are known: not on Wayland) or into a window of its own (`ui/tab_drag.rs`). Missing: a tab without a session (the hosts tab, the host monitor) opens an empty window, as a launch cannot carry it |
 | Interface zoom | `applyInterfaceZoom` | done | Settings → Appearance "Interface scale" (80–150%), applied live to every window. `muxus_ui::zoom`: `px` scales CSS sizes, the rem follows, `layout_px`/`unzoom` convert values already in layout space, `window_px` keeps window geometry unscaled. Like Electron there is no chord for it; Ctrl+Shift+=/−/0 zoom the terminal font |
 | Secondary windows (settings, SFTP) | `BrowserWindow` frame | done | client decorations with the window controls on every window (`app_window_options`); the close button runs the window's close hooks (`on_close_request`) |
-| Keyboard shortcuts | `keymap/*` | done | every command id of the client is handled |
+| Keyboard shortcuts | `keymap/*` | done | every command id of the client is handled (`ui/shortcuts.rs`); the window hears them in an empty window and when what had the keyboard is no longer shown; tooltips and menu rows name the chord the user has bound (`AppShell::chord_tooltip`) |
 
 ## Performance
 
@@ -172,11 +183,10 @@ run is under "Final verification"; `terminal-perf.md` has the history.
   and management scenes (0.01–0.09%, clocks and timestamps). Three changed
   for the better: the dark management review dialog (its baseline caught an
   empty desktop) and the raw JSON editor, light and dark (see
-  `management-ui.md`). `hack/app-shots.sh`:
-  overview 1.82% / 1.71% against the docs screenshots (1.71% / 1.72%
-  before); panes 6.08% / 5.97%, as the July reference predates the current
-  demo catalog and the status bar; the unmaximized window edge check passes
-  in both themes.
+  `management-ui.md`). That run was before the window was rebuilt for 0.18. For the window
+  of 0.18 `hack/app-shots.sh` compares eight scenes with the reference
+  pictures of v0.18.0, light and dark: the numbers are in `ui-shell.md`
+  under "Scenes" (overview 1.25% / 1.22%, panes 2.48% / 2.29%).
 - **Performance** (`hack/perf.sh`, release, two runs): `seq 1 2000000`
   1.04–1.05 s, `cat` of 50 MB 1.24–1.34 s; worst p95 frame gap 20.6–26.8 ms;
   opening nine tabs blocks the UI thread for 15.5–24.9 ms at most; RSS
@@ -218,9 +228,10 @@ hack/e2e/run.py down --work DIR [--images]   # containers, scope, scratch folder
   keyboard-interactive, jump host and host-key sign-ins; telnet, serial and
   local terminals; VNC and RDP; SFTP upload, download, new folder, rename,
   delete and the editor; local, remote and SOCKS tunnels carrying HTTP with
-  the top bar badge following them; a denied forward and a port in use
-  showing their errors; tunnels from `~/.ssh/config`. All nine pass on the
-  release build.
+  the forwarding badge following them; a denied forward and a port in use
+  showing their errors; tunnels from `~/.ssh/config`. All nine passed on the
+  release build before the window was rebuilt for 0.18; the tunnel scenario still looks for
+  the badge in the top bar, and the badge is on the sidebar's rail now.
 
 What the pass found and fixed: the SFTP list cancelled by every render's
 folder sync; the tunnel badge only polled from the launcher and "Save &
