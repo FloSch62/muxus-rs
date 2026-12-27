@@ -241,13 +241,13 @@ impl HostStatsReader {
             key: key.clone(),
             token,
         };
-        let run = tokio::spawn(async move {
-            let _clear = clear;
-            read.await
-        });
+        let (answer, answered) = tokio::sync::oneshot::channel();
         let reading = async move {
-            run.await
-                .unwrap_or_else(|error| Err(ApiError::internal(error.to_string())))
+            answered.await.unwrap_or_else(|_| {
+                Err(ApiError::internal(
+                    "the reading ended before it had an answer",
+                ))
+            })
         }
         .boxed()
         .shared();
@@ -255,6 +255,14 @@ impl HostStatsReader {
             token,
             rank,
             reading: reading.clone(),
+        });
+        // The run starts once the list is let go of. A runtime that is shutting down drops
+        // the run where it is started, and with it `clear`, which takes the list itself: under
+        // the lock that waited on this very thread for good.
+        drop(in_flight);
+        tokio::spawn(async move {
+            let _clear = clear;
+            let _ = answer.send(read.await);
         });
         reading
     }
