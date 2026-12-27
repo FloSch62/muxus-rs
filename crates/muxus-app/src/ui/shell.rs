@@ -196,7 +196,9 @@ impl AppShell {
                 }
             }),
             cx.observe_window_activation(window, |this, window, cx| {
-                this.window_active = window.is_window_active();
+                // A page in a tab that holds the keyboard takes it from the window as the
+                // display server sees it; the window is the active one all the same.
+                this.window_active = window.is_window_active() || this.web_page_has_keyboard(cx);
                 cx.notify();
             }),
             // Folder collapse, order and styles live in the preferences.
@@ -596,6 +598,7 @@ impl Render for AppShell {
         self.sync_feature_state(cx);
         self.sync_terminals(window, cx);
         self.sync_session_views(window, cx);
+        self.sync_web_pages(window, cx);
         self.sync_sftp(window, cx);
         self.sync_prompt_dialog(window, cx);
         self.sync_environments(cx);
