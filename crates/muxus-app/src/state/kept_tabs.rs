@@ -76,7 +76,7 @@ pub fn tmux_source(tab: &TerminalTab) -> Option<EnvironmentSource> {
 /// The profile of a tab attached to a pane `host`'s tmux keeps (`rexProfile`): the host's
 /// own with the pane as its environment, and for a WSL distribution the launch of its shell
 /// (`wslProfile`). None for a host whose record holds no profile a session can open.
-fn profile_on(host: &ListedHost, target: &TmuxTarget) -> Option<SessionProfile> {
+pub fn profile_on(host: &ListedHost, target: &TmuxTarget) -> Option<SessionProfile> {
     match host.wsl() {
         Some(distribution) => Some(SessionProfile::Local(LocalProfile {
             shell: Some("wsl.exe".into()),

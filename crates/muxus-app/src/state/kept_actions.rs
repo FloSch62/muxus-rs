@@ -18,9 +18,10 @@ use crate::features::environments::model::tab_runs_commands;
 use crate::features::tmux::names::server_name;
 use crate::features::tmux::plan::{sibling_action, sibling_target};
 use crate::features::tmux::records::ListedHost;
+use crate::hosts::host_sessions::tab_wsl_distribution;
 use crate::hosts::sidebar_sessions::{KeptLink, KeptLinkReason, KeptLinkState};
 use crate::model::SessionProfile;
-use crate::state::kept_tabs::kept_session_tabs;
+use crate::state::kept_tabs::{kept_session_tabs, tmux_source};
 use crate::state::pane_actions::{
     KeptTabCloseAction, can_end_tab_session, can_end_tab_terminal, member_name,
 };
@@ -457,6 +458,13 @@ pub fn tab_on_host(tab: &TerminalTab, host: &ListedHost) -> bool {
         Some(id) => ssh.profile_id.as_deref() == Some(id),
         None => ssh.profile_id.is_none() && text("target") == Some(ssh.target.as_str()),
     }
+}
+
+/// Where the server that keeps a tab's terminal is asked for something: on this computer,
+/// in the tab's WSL distribution, or over its own connection (`tabKeptSource`). None while
+/// the tab has no connection, and for a shell of WSL whose distribution is not known yet.
+pub fn tab_kept_source(tab: &TerminalTab) -> Option<EnvironmentSource> {
+    tmux_source(tab).or_else(|| tab_wsl_distribution(tab).map(EnvironmentSource::wsl))
 }
 
 /// Where a host's servers are read without a login of the window's own: on this computer,

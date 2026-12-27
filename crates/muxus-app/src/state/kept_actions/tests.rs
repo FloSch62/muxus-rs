@@ -291,7 +291,10 @@ fn a_tab_that_joined_another_session_meanwhile_stays_open() {
     let affected = affected_tabs(&state.tabs, &tab, KeptEnd::EndSession);
     assert_eq!(affected.len(), 2);
     state.set_rex_terminal(&sibling.id, "other", "2", None);
-    assert_eq!(ended_now(&state.tabs, &affected), [tab.id.clone()]);
+    assert_eq!(
+        ended_now(&state.tabs, &affected),
+        std::slice::from_ref(&tab.id)
+    );
     // An exit that cleared the connection before the answer came does not keep a tab open.
     state.update(
         &tab.id,
@@ -301,7 +304,10 @@ fn a_tab_that_joined_another_session_meanwhile_stays_open() {
             ..TabPatch::default()
         },
     );
-    assert_eq!(ended_now(&state.tabs, &affected), [tab.id.clone()]);
+    assert_eq!(
+        ended_now(&state.tabs, &affected),
+        std::slice::from_ref(&tab.id)
+    );
 }
 
 #[test]
@@ -576,4 +582,38 @@ fn the_background_tries_an_unreachable_host_again_with_growing_waits() {
     assert_eq!(tries["gone"].failures, 1);
     assert_eq!(tries["recent"], QuietTries::failed(None, 100_000));
     assert_eq!(tries["up"], QuietTries::reached(0));
+}
+
+/// `tabKeptSource`: this computer, the tab's WSL distribution once it is known, or the
+/// tab's own connection.
+#[test]
+fn a_tabs_server_is_asked_where_the_tab_is() {
+    let mut state = store();
+    let here = attach(&mut state, SessionServer::Tmux, "1", None);
+    assert_eq!(tab_kept_source(&here), Some(EnvironmentSource::Local));
+    let there = attach(&mut state, SessionServer::Tmux, "2", Some("alice"));
+    assert_eq!(
+        tab_kept_source(&there),
+        Some(EnvironmentSource::ssh("connection-alice"))
+    );
+    let wsl = |args: &[&str]| -> SessionProfile {
+        serde_json::from_value(json!({
+            "kind": "local",
+            "shell": "wsl.exe",
+            "args": args,
+            "environment": { "kind": "tmux", "session": "$0", "block": "%0" },
+        }))
+        .expect("a profile")
+    };
+    let named = state.open(wsl(&["-d", "Ubuntu"]), "Ubuntu");
+    let named = state.tab(&named).expect("the tab").clone();
+    assert_eq!(
+        tab_kept_source(&named),
+        Some(EnvironmentSource::wsl("Ubuntu"))
+    );
+    // Plain `wsl.exe` is the default distribution, which the server names once the tab is
+    // open.
+    let default = state.open(wsl(&[]), "WSL");
+    let default = state.tab(&default).expect("the tab").clone();
+    assert_eq!(tab_kept_source(&default), None);
 }

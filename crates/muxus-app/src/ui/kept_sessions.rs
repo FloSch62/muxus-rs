@@ -19,25 +19,27 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+use muxus_app::features::environments::model::EnvironmentHost;
 use muxus_app::features::environments::model::EnvironmentStatus;
 use muxus_app::features::forwarding::start::{DialAnswer, DialPrompt, dial};
+use muxus_app::features::launcher::sessions::open_local_shell_profile;
 use muxus_app::features::settings::section::{SettingsSection, SettingsTarget};
-use muxus_app::features::tmux::actions::{
-    TmuxApi, act_for_tab, listed_now, look_for_sessions, new_session,
-};
+use muxus_app::features::tmux::actions::{TmuxApi, act_for_tab, listed_now, new_session};
 use muxus_app::features::tmux::dialogs::{TmuxAnswer, TmuxDialog, TmuxQuestion};
 use muxus_app::features::tmux::names::server_name;
 use muxus_app::features::tmux::plan::{
     TmuxCanvas, connect_in_tmux, new_session_target, open_made, open_session, open_terminal,
-    tmux_profile,
 };
 use muxus_app::features::tmux::records::{
     HOSTS_STORAGE_NAME, ListedHost, TmuxFound, found_of, keeps_current, new_terminals_server,
     nothing_listed, record_keeps_sessions, record_listed, remember_tmux,
 };
+use muxus_app::features::wsl::refresh_wsl_distributions;
 use muxus_app::hosts::ManagedHost;
+use muxus_app::hosts::host_sessions::wsl_host_key;
 use muxus_app::hosts::kept_hosts::listed_host_for_managed;
 use muxus_app::hosts::sidebar_sessions::{KeptLink, KeptLinkReason, KeptLinkState};
+use muxus_app::hosts::wsl::{wsl_running, wsl_source};
 use muxus_app::model::SessionProfile;
 use muxus_app::sidebar::open_host::OpenableHost;
 use muxus_app::state::kept_actions::{
@@ -46,9 +48,9 @@ use muxus_app::state::kept_actions::{
     TERMINAL_CHANGED, TerminalClose, affected_tabs, can_end, close_by_button, close_kept_tab,
     end_request, end_session_question, ended_now, link_after_failed_login, quiet_try_due,
     reading_source, retry_unreachable, sibling_profile, sibling_request, still_attached,
-    tab_on_host, unreachable_link,
+    tab_kept_source, tab_on_host, unreachable_link,
 };
-use muxus_app::state::kept_tabs::{follow_tmux_reading, tmux_source, tmux_target};
+use muxus_app::state::kept_tabs::{follow_tmux_reading, profile_on, tmux_target};
 use muxus_app::state::pane_actions::{
     KeptTabCloseAction, is_kept_tab, member_name, shows_kept_terminal, split_session,
     split_session_to_tab_view,
@@ -65,9 +67,10 @@ use muxus_core::protocol::TerminalClientMessage;
 use muxus_core::tmux::{
     SessionServer, TmuxAction, TmuxActionResponse, TmuxPane, TmuxReadingResponse, TmuxSession,
 };
+use muxus_core::wsl::wsl_distribution_of;
 use muxus_session::environments::EnvironmentSource;
 use muxus_session::{SessionEvent, SessionHandle};
-use muxus_store::prefs::state::NewTerminalKind;
+use muxus_store::prefs::state::{LocalShellProfileConfig, NewTerminalKind};
 use muxus_ui::color::alpha;
 use muxus_ui::gpui_kit::{
     AnyElement, App, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable,
@@ -131,6 +134,48 @@ impl TmuxApi for KeptApi {
     }
 }
 
+/// A reading that did not come back: what was said, and the status it was refused with
+/// where the backend gave one.
+pub(crate) struct ReadingFailed {
+    pub said: String,
+    pub status: Option<u16>,
+}
+
+impl KeptApi {
+    /// Look for a place's sessions (`fetchKeptSessions`). A failure keeps its status: a
+    /// connection that is gone (404) and a distribution that stopped (409) are not a
+    /// reading that slipped.
+    async fn read(
+        &self,
+        source: EnvironmentSource,
+        fresh: bool,
+    ) -> Result<TmuxReadingResponse, ReadingFailed> {
+        match self {
+            #[cfg(not(test))]
+            KeptApi::Backend(backend) => {
+                let read = backend.tmux_sessions(source, fresh).await;
+                read.map_err(|error| ReadingFailed {
+                    said: error.message,
+                    status: Some(error.status),
+                })
+            }
+            #[cfg(test)]
+            KeptApi::StandIn(server) => {
+                let _ = fresh;
+                let status = server.refused.lock().unwrap().get(&source).copied();
+                let read = server.sessions(source);
+                match status {
+                    Some(status) => Err(ReadingFailed {
+                        said: "the place refused".into(),
+                        status: Some(status),
+                    }),
+                    None => read.map_err(|said| ReadingFailed { said, status: None }),
+                }
+            }
+        }
+    }
+}
+
 /// A server's answers as a test gives them, and what the window asked.
 #[cfg(test)]
 #[derive(Default)]
@@ -143,6 +188,8 @@ pub(crate) struct StandIn {
     pub kept: std::sync::Mutex<HashMap<EnvironmentSource, Result<TmuxReadingResponse, String>>>,
     /// Every reading asked for.
     pub read: std::sync::Mutex<Vec<EnvironmentSource>>,
+    /// The places that refuse a reading, with the status they refuse it with.
+    pub refused: std::sync::Mutex<HashMap<EnvironmentSource, u16>>,
 }
 
 #[cfg(test)]
@@ -547,7 +594,7 @@ impl AppShell {
                 return;
             };
             let host = this.kept_host_of_tab(&tab, cx);
-            let source = tmux_source(&tab);
+            let source = tab_kept_source(&tab);
             cx.spawn(async move |this, cx| {
                 let ended = Self::ask_kept_server(api, source, request).await;
                 let _ = this.update(cx, |this, cx| {
@@ -591,7 +638,7 @@ impl AppShell {
         ) else {
             return;
         };
-        let source = tmux_source(&tab);
+        let source = tab_kept_source(&tab);
         cx.spawn(async move |this, cx| {
             let made = Self::ask_kept_server(api, source, request).await;
             let sibling = made.and_then(|answer| sibling_profile(&profile, &answer));
@@ -838,12 +885,11 @@ impl AppShell {
         cx.notify();
     }
 
-    /// This computer, the sidebar's hosts that run commands, and the hosts something was
-    /// found on that the sidebar does not list.
+    /// This computer, the sidebar's hosts that run commands with the WSL distributions
+    /// among them, and the hosts something was found on that the sidebar does not list.
     fn kept_candidates(&self, cx: &mut Context<Self>) -> Vec<ListedHost> {
         let mut hosts = vec![ListedHost::local()];
-        let listed = self.sidebar.read(cx).all_hosts();
-        hosts.extend(listed.iter().filter_map(listed_host_for_managed));
+        hosts.extend(self.kept_rows(cx).into_values());
         let kept = kept_hosts(cx);
         for key in &kept.order {
             if let Some(record) = kept.hosts.get(key)
@@ -853,6 +899,17 @@ impl AppShell {
             }
         }
         hosts
+    }
+
+    /// The hosts that have a row, by their key: the saved ones and those of the SSH
+    /// configuration, and the WSL distributions listed as hosts (`useListedHosts`).
+    pub(crate) fn kept_rows(&self, cx: &App) -> HashMap<String, ListedHost> {
+        let sidebar = self.sidebar.read(cx);
+        let listed = sidebar.all_hosts();
+        let rows = listed.iter().chain(&sidebar.wsl_listing().hosts);
+        rows.filter_map(listed_host_for_managed)
+            .map(|host| (host.key.clone(), host))
+            .collect()
     }
 
     /// The host with this key, as the sidebar has it now.
@@ -873,9 +930,20 @@ impl AppShell {
         hosts.find(|host| tmux_target(tab, host).is_some())
     }
 
-    /// Where a host is read now: this computer, a tab's connection, or the connection the
-    /// window holds for the host's sessions.
-    fn kept_source(&self, host: &ListedHost) -> Option<EnvironmentSource> {
+    /// Where a host is read now (`environmentSource`): this computer, a tab's connection,
+    /// the connection the window holds for the host's sessions, or a WSL distribution
+    /// while it runs. A stopped distribution is started only for something a person asked
+    /// for (`interactive`), never to look into it.
+    fn kept_source(
+        &self,
+        host: &ListedHost,
+        interactive: bool,
+        cx: &App,
+    ) -> Option<EnvironmentSource> {
+        if let Some(distribution) = host.wsl() {
+            let listing = self.sidebar.read(cx).wsl_listing();
+            return wsl_source(&listing.distributions, distribution, interactive);
+        }
         reading_source(&self.tabs.tabs, host).or_else(|| {
             let held = self.kept.held.get(&host.key)?;
             Some(EnvironmentSource::ssh(held.conn_id.clone()))
@@ -891,6 +959,18 @@ impl AppShell {
         fresh: bool,
         cx: &mut Context<Self>,
     ) -> Task<()> {
+        self.read_kept(host, fresh, false, cx)
+    }
+
+    /// The reading itself. `started` says that something a person asked for has just run
+    /// in the host, so a WSL distribution is read whatever its last listing said of it.
+    fn read_kept(
+        &mut self,
+        host: &ListedHost,
+        fresh: bool,
+        started: bool,
+        cx: &mut Context<Self>,
+    ) -> Task<()> {
         let key = host.key.clone();
         if self.kept.reading.contains(&key) {
             return Task::ready(());
@@ -898,11 +978,16 @@ impl AppShell {
         let Some(api) = self.kept_api() else {
             return Task::ready(());
         };
-        let Some(source) = self.kept_source(host) else {
+        let Some(source) = self.kept_source(host, started, cx) else {
             let kept = kept_hosts(cx);
             let live = |link: &KeptLink| link.state == KeptLinkState::Live;
+            // What a stopped distribution kept is gone with it.
+            let mut changed = host.wsl().is_some() && kept.stopped(&key, now_ms());
             if kept.links.get(&key).is_some_and(live) {
-                kept.set_link(&key, KeptLink::of(KeptLinkState::Offline));
+                changed |= kept.set_link(&key, KeptLink::of(KeptLinkState::Offline));
+            }
+            if changed {
+                self.kept_store_changed(cx);
                 cx.notify();
             }
             return Task::ready(());
@@ -910,34 +995,63 @@ impl AppShell {
         self.kept.reading.insert(key);
         let host = host.clone();
         cx.spawn(async move |this, cx| {
-            let reading = look_for_sessions(&api, source, fresh).await;
-            let _ = this.update(cx, |this, cx| this.kept_was_read(&host, reading, cx));
+            let reading = api.read(source.clone(), fresh).await;
+            let _ = this.update(cx, |this, cx| {
+                this.kept_was_read(&host, &source, reading, cx)
+            });
         })
     }
 
     fn kept_was_read(
         &mut self,
         host: &ListedHost,
-        reading: Result<TmuxReadingResponse, String>,
+        source: &EnvironmentSource,
+        reading: Result<TmuxReadingResponse, ReadingFailed>,
         cx: &mut Context<Self>,
     ) {
         let key = host.key.as_str();
         self.kept.reading.remove(key);
-        match reading {
-            Ok(reading) => {
+        match (reading, source) {
+            (Ok(reading), _) => {
                 self.kept.failed.read(key);
                 let (found, problem) = found_of(&reading);
                 self.remember_kept(host, &found, problem, cx);
             }
+            // The connection the reading went over is gone: the next look finds another, or
+            // none (`dropConnection`).
+            (Err(failed), source) if failed.status == Some(404) => {
+                let held = |held: &KeptConnection| matches!(source, EnvironmentSource::Ssh { conn_id } if *conn_id == held.conn_id);
+                if self.kept.held.get(key).is_some_and(held) {
+                    self.kept.held.remove(key);
+                }
+            }
+            // The distribution stopped since it was last listed, and what it kept with it.
+            (Err(failed), EnvironmentSource::Wsl { .. }) if failed.status == Some(409) => {
+                let kept = kept_hosts(cx);
+                kept.stopped(key, now_ms());
+                kept.set_link(key, KeptLink::of(KeptLinkState::Offline));
+                refresh_wsl_distributions(cx);
+            }
             // One slip is let pass; after two in a row the list says that it is not current.
-            Err(said) => {
-                if let Some(link) = self.kept.failed.failed(key, &said) {
+            (Err(failed), _) => {
+                if let Some(link) = self.kept.failed.failed(key, &failed.said) {
                     kept_hosts(cx).set_link(key, link);
                 }
             }
         }
         self.kept_store_changed(cx);
         cx.notify();
+    }
+
+    /// The distributions that were just seen to run while workloads are not looked for:
+    /// their sessions are read (`refreshRex` in the WSL effect of
+    /// `useEnvironmentDiscovery`, `WslFollowed::read`).
+    pub(crate) fn read_kept_of(&mut self, hosts: &[EnvironmentHost], cx: &mut Context<Self>) {
+        for host in hosts {
+            if let Some(host) = self.kept_host(&host.key, cx) {
+                self.refresh_kept(&host, false, cx).detach();
+            }
+        }
     }
 
     /// Keep what a reading found on a host, say so on its row, and let its tabs follow.
@@ -1095,7 +1209,7 @@ impl AppShell {
     fn tend_kept_host(&mut self, host: &ListedHost, cx: &mut Context<Self>) {
         let key = host.key.clone();
         let background = self.kept_monitoring(host, cx);
-        if self.kept_source(host).is_some() {
+        if self.kept_source(host, false, cx).is_some() {
             self.refresh_kept(host, false, cx).detach();
             if !background || !host.is_remote() || self.kept.held.contains_key(&key) {
                 return;
@@ -1111,8 +1225,16 @@ impl AppShell {
             }
             return;
         }
-        // A WSL distribution is read where its code names a source for it.
+        // Never started for a list: what a stopped distribution kept is gone, and its row
+        // says so.
         if host.wsl().is_some() {
+            let kept = kept_hosts(cx);
+            let mut changed = kept.stopped(&key, now_ms());
+            changed |= kept.set_link(&key, KeptLink::of(KeptLinkState::Offline));
+            if changed {
+                self.kept_store_changed(cx);
+                cx.notify();
+            }
             return;
         }
         let kept = kept_hosts(cx);
@@ -1175,7 +1297,7 @@ impl AppShell {
             return;
         }
         self.stop_keeping_kept(key);
-        if self.kept_source(host).is_none() {
+        if self.kept_source(host, false, cx).is_none() {
             kept_hosts(cx).set_link(key, KeptLink::of(KeptLinkState::Offline));
             cx.notify();
         }
@@ -1195,7 +1317,7 @@ impl AppShell {
         if !quiet {
             // Asking for the host takes back an earlier "disconnect".
             self.kept.released.remove(&key);
-            if self.kept_source(host).is_some() {
+            if self.kept_source(host, false, cx).is_some() {
                 return Task::ready(true);
             }
         }
@@ -1417,7 +1539,7 @@ impl AppShell {
         self.kept
             .quiet
             .insert(key.to_owned(), QuietTries::reached(now_ms()));
-        if self.kept_source(host).is_some() {
+        if self.kept_source(host, false, cx).is_some() {
             return;
         }
         let kept = kept_hosts(cx);
@@ -1469,11 +1591,10 @@ impl AppShell {
             .iter()
             .any(|tab| tab.target.session.as_deref() == Some(session.id.as_str()));
         let live = |link: &KeptLink| link.state == KeptLinkState::Live;
-        let current = self.kept_source(host).is_some()
-            && kept_hosts(cx)
-                .links
-                .get(&host.key)
-                .map_or(!host.is_remote(), live);
+        // A host without a word on its row is this computer, which is always there.
+        let there = !host.is_remote() && host.wsl().is_none();
+        let current = self.kept_source(host, false, cx).is_some()
+            && kept_hosts(cx).links.get(&host.key).map_or(there, live);
         if on_screen || current {
             self.open_kept(host, session, pane, cx);
             return;
@@ -1530,6 +1651,53 @@ impl AppShell {
         new_terminals_server(kept_hosts(cx).hosts.get(key), Some(wanted))
     }
 
+    /// A saved shell of this computer (`openLocalShellProfile`): the shell itself, or for
+    /// one that stands for a WSL distribution a session of its own on the server new
+    /// terminals are kept by there (`localShellSession`). `plain` asks for the shell
+    /// whatever new terminals are.
+    pub(crate) fn open_saved_shell(
+        &mut self,
+        saved: &LocalShellProfileConfig,
+        plain: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let now = Instant::now();
+        let distribution = wsl_distribution_of(Some(&saved.shell), &saved.args).filter(|_| !plain);
+        let kept = distribution.and_then(|distribution| {
+            let mut host = ListedHost {
+                key: wsl_host_key(&distribution),
+                label: distribution.clone(),
+                ..ListedHost::default()
+            };
+            host.rest.insert("wsl".into(), distribution.clone().into());
+            // A Rex server starts its session here once Rex is in the tree.
+            let SessionServer::Tmux = self.new_terminals_server_on(&host.key, cx)? else {
+                return None;
+            };
+            let profile = profile_on(&host, &new_session_target())?;
+            let named = saved.name.trim();
+            let title = if named.is_empty() {
+                distribution
+            } else {
+                named.to_owned()
+            };
+            Some((format!("kept:{}:tmux", host.key), profile, title))
+        });
+        match kept {
+            Some((key, profile, title)) => {
+                self.launch_guard
+                    .launch_once(&mut self.tabs, key, now, |tabs| {
+                        open_or_replace(tabs, profile, &title, None)
+                    });
+            }
+            None => {
+                let (tabs, guard) = (&mut self.tabs, &mut self.launch_guard);
+                open_local_shell_profile(tabs, guard, saved, None, now);
+            }
+        }
+        self.tabs_changed(cx);
+    }
+
     /// One more terminal on a host, as the + of its row and a click that connects ask for
     /// it (`openLocalTerminal`, `connectManagedHost` and `connectTarget` with their
     /// `plain`): of the kind new terminals are set to be where that server was found on the
@@ -1542,6 +1710,11 @@ impl AppShell {
         plain: bool,
         cx: &mut Context<Self>,
     ) {
+        // A distribution opens as the shell that enters it does (`connectManagedHost`).
+        if let Some(OpenableHost::Saved(ManagedHost::Wsl(entry))) = host {
+            self.open_saved_shell(&entry.launcher, plain, cx);
+            return;
+        }
         let listed = match host {
             None => Some(ListedHost::local()),
             // A saved host that names what it attaches to keeps doing that
@@ -1569,8 +1742,9 @@ impl AppShell {
             .filter(|_| !plain)
             .and_then(|listed| self.new_terminals_server_on(&listed.key, cx));
         let started = match (&listed, server) {
+            // On a WSL distribution the session starts in it (`localShellSession`).
             (Some(listed), Some(SessionServer::Tmux)) => {
-                tmux_profile(listed, &new_session_target()).map(|profile| (listed, profile))
+                profile_on(listed, &new_session_target()).map(|profile| (listed, profile))
             }
             // A Rex server starts its session here once Rex is in the tree.
             _ => None,
@@ -1748,27 +1922,46 @@ impl AppShell {
         let Some(api) = self.kept_api() else {
             return;
         };
-        let read = host.clone();
-        self.with_kept_access(host, cx, move |this, cx| {
-            let host = read;
-            let source = this.kept_source(&host);
+        let asked = host.clone();
+        let run = move |this: &mut Self, cx: &mut Context<Self>| {
+            let host = asked;
+            let source = this.kept_source(&host, true, cx);
             cx.spawn(async move |this, cx| {
                 let done = Self::ask_kept_server(api, source, KeptRequest::Tmux(action)).await;
                 let _ = this.update(cx, |this, cx| {
-                    match done {
+                    let done = match done {
                         Ok(answer) => {
                             if let Some(made) = &answer.made {
                                 open_made(&mut this.tabs, &host, made, None, None);
                                 this.tabs_changed(cx);
                             }
+                            true
                         }
-                        Err(said) => this.show_toast(Status::Error, said, cx),
+                        Err(said) => {
+                            this.show_toast(Status::Error, said, cx);
+                            false
+                        }
+                    };
+                    // What was asked may have started the distribution: it is read as
+                    // running from here on.
+                    let started = host.wsl().is_some_and(|distribution| {
+                        let listing = this.sidebar.read(cx).wsl_listing();
+                        !wsl_running(&listing.distributions, distribution)
+                    });
+                    if started {
+                        refresh_wsl_distributions(cx);
                     }
-                    this.refresh_kept(&host, false, cx).detach();
+                    this.read_kept(&host, false, started && done, cx).detach();
                 });
             })
             .detach();
-        });
+        };
+        // A distribution that is stopped is started by what is asked of it (`rexSource`).
+        if host.wsl().is_some() {
+            run(self, cx);
+            return;
+        }
+        self.with_kept_access(host, cx, run);
     }
 }
 
@@ -1816,3 +2009,7 @@ fn is_kept_profile(profile: &SessionProfile) -> bool {
         _ => false,
     }
 }
+
+#[cfg(test)]
+#[path = "kept_sessions_tests.rs"]
+mod tests;
