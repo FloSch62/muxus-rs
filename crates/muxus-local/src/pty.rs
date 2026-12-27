@@ -22,6 +22,9 @@ use crate::profile::LocalProfile;
 use crate::shell_integration::{integration_root, shell_integration};
 use crate::terminal_locale::{macos_locale_installed, system_locale, terminal_locale};
 use crate::windows_executable::find_windows_executable;
+use crate::wsl::distributions::{WslSession, wsl_terminal_environment};
+use crate::wsl::hosts::wsl_environment_argv;
+use muxus_core::wsl::wsl_launch;
 
 /// The terminal type local terminals (and SSH sessions) announce.
 pub const DEFAULT_TERM: &str = "xterm-256color";
@@ -306,13 +309,29 @@ fn start_failure(error: io::Error, plan: &LocalPtyPlan, cwd: Option<&str>) -> io
 }
 
 /// Resolve the shell, arguments, working directory and environment of a local terminal.
-pub fn plan_local_pty(profile: &LocalProfile, environment: &LocalEnvironment) -> LocalPtyPlan {
+/// `wsl` is what [`WslDistributions::prepare`] said of the distribution the profile enters.
+///
+/// [`WslDistributions::prepare`]: crate::wsl::distributions::WslDistributions::prepare
+pub fn plan_local_pty(
+    profile: &LocalProfile,
+    environment: &LocalEnvironment,
+    wsl: Option<&WslSession>,
+) -> LocalPtyPlan {
+    let platform = environment.platform;
     // A container, pod or console session runs its tool directly, with no
     // shell integration: the shell it ends up in belongs to the container.
     let entered = profile
         .environment
         .as_ref()
-        .and_then(|target| muxus_core::environments::environment_argv(target).ok());
+        .and_then(|target| muxus_core::environments::environment_argv(target).ok())
+        .map(|argv| {
+            wsl_environment_argv(
+                profile.shell.as_deref(),
+                profile.args.as_deref().unwrap_or_default(),
+                argv,
+                platform,
+            )
+        });
     let program = match &entered {
         Some(argv) => argv[0].clone(),
         None => profile
@@ -323,7 +342,6 @@ pub fn plan_local_pty(profile: &LocalProfile, environment: &LocalEnvironment) ->
             .map(str::to_string)
             .unwrap_or_else(|| default_shell(&environment.vars, environment.platform)),
     };
-    let platform = environment.platform;
     let integration = match &entered {
         Some(_) => crate::shell_integration::ShellIntegration::default(),
         None => shell_integration(
@@ -354,6 +372,10 @@ pub fn plan_local_pty(profile: &LocalProfile, environment: &LocalEnvironment) ->
     );
     for (name, value) in locale.into_iter().chain(integration.env) {
         set_env_var(&mut env, name, value, platform);
+    }
+    if wsl_launch(Some(&program), &args).is_some() {
+        let session = if entered.is_some() { None } else { wsl };
+        env = wsl_terminal_environment(env, session, platform);
     }
     let cwd = profile
         .cwd
@@ -403,8 +425,9 @@ pub fn spawn_local_pty(
     profile: &LocalProfile,
     size: TerminalSize,
     environment: &LocalEnvironment,
+    wsl: Option<&WslSession>,
 ) -> io::Result<LocalPty> {
-    let mut plan = plan_local_pty(profile, environment);
+    let mut plan = plan_local_pty(profile, environment, wsl);
     plan.program = pty_executable(&plan.program, environment)?;
     let cwd = profile.cwd.as_deref();
     spawn_pty(

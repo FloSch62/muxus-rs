@@ -3,9 +3,10 @@
 
 use crate::support;
 
+#[cfg(unix)]
+use muxus_core::environments::ListeningPortsResponse;
 use muxus_core::environments::{
     ContainerAction, ContainerRuntime, EnvironmentAction, EnvironmentPortRequest,
-    ListeningPortsResponse,
 };
 use muxus_core::protocol::{AuthPromptResponse, TerminalClientMessage, TerminalServerMessage};
 use muxus_session::SessionEvent;

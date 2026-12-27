@@ -1,0 +1,346 @@
+{
+  "hostToolPath": "PATH=\"$PATH:/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin:/snap/bin:/opt/homebrew/bin:$HOME/.local/bin:$HOME/Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS\"",
+  "sessionWatch": "PATH=\"$PATH:/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin:/snap/bin:/opt/homebrew/bin:$HOME/.local/bin:$HOME/Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS\"; export PATH; if command -v flock >/dev/null 2>&1; then for d in \"${XDG_RUNTIME_DIR:-}\" /tmp; do f=\"$d/muxus-sessions-$(id -u).lock\"; if [ -n \"$d\" ] && (: >>\"$f\") 2>/dev/null; then exec 9>>\"$f\"; flock -n 9 || exit 0; break; fi; done; fi; empty=0; while [ \"$empty\" -lt 2 ]; do sleep 15 9>&-; kept=0; if tmux list-sessions >/dev/null 2>&1 9>&-; then kept=1; fi; if [ \"$kept\" = 0 ] && { ! command -v pgrep >/dev/null 2>&1 || pgrep -u \"$(id -u)\" -f \"rex server ru[n]\" >/dev/null 2>&1; }; then if rex --autostart=false --color never ls --json 2>/dev/null 9>&- | tr -d ' \\n\\t' | grep -q '\"sessions\":\\[[^]]'; then kept=1; fi; fi; if [ \"$kept\" = 1 ]; then empty=0; else empty=$((empty+1)); fi; done",
+  "relays": {
+    "socat": "exec socat - \"UNIX-CONNECT:$1\"",
+    "rex": "exec rex --autostart=false __internal dial-stdio",
+    "python3": "exec python3 -c 'exec(\"import os,sys,socket,threading\\ns=socket.socket(socket.AF_UNIX)\\ns.connect(sys.argv[1])\\ndef up():\\n while 1:\\n  d=os.read(0,65536)\\n  if not d: break\\n  s.sendall(d)\\n s.shutdown(1)\\nthreading.Thread(target=up,daemon=True).start()\\nwhile 1:\\n d=s.recv(65536)\\n if not d: break\\n while d: d=d[os.write(1,d):]\\n\")' \"$1\"",
+    "perl": "exec perl -MIO::Socket::UNIX -MIO::Select -e '$s=IO::Socket::UNIX->new(Peer=>$ARGV[0]) or exit 1; binmode STDIN; binmode STDOUT; $r=IO::Select->new(\\*STDIN,$s); W: while(1){ for $h ($r->can_read){ $n=sysread($h,$b,65536); last W unless $n; $o=$h==$s?\\*STDOUT:$s; $w=0; while($w<$n){ $k=syswrite($o,$b,$n-$w,$w); last W unless defined $k; $w+=$k } } }' \"$1\""
+  },
+  "relayScript": "PATH=\"$PATH:/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin:/snap/bin:/opt/homebrew/bin:$HOME/.local/bin:$HOME/Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS\"; export PATH; if command -v socat >/dev/null 2>&1; then exec socat - \"UNIX-CONNECT:$1\"; fi; if rex --autostart=false __internal dial-stdio --help >/dev/null 2>&1; then exec rex --autostart=false __internal dial-stdio; fi; if command -v python3 >/dev/null 2>&1; then exec python3 -c 'exec(\"import os,sys,socket,threading\\ns=socket.socket(socket.AF_UNIX)\\ns.connect(sys.argv[1])\\ndef up():\\n while 1:\\n  d=os.read(0,65536)\\n  if not d: break\\n  s.sendall(d)\\n s.shutdown(1)\\nthreading.Thread(target=up,daemon=True).start()\\nwhile 1:\\n d=s.recv(65536)\\n if not d: break\\n while d: d=d[os.write(1,d):]\\n\")' \"$1\"; fi; if perl -MIO::Socket::UNIX -MIO::Select -e 1 >/dev/null 2>&1; then exec perl -MIO::Socket::UNIX -MIO::Select -e '$s=IO::Socket::UNIX->new(Peer=>$ARGV[0]) or exit 1; binmode STDIN; binmode STDOUT; $r=IO::Select->new(\\*STDIN,$s); W: while(1){ for $h ($r->can_read){ $n=sysread($h,$b,65536); last W unless $n; $o=$h==$s?\\*STDOUT:$s; $w=0; while($w<$n){ $k=syswrite($o,$b,$n-$w,$w); last W unless defined $k; $w+=$k } } }' \"$1\"; fi; echo \"nothing in this distribution can reach a Unix socket: install socat, python3 or perl\" >&2; exit 127",
+  "relayScriptPerl": "PATH=\"$PATH:/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin:/snap/bin:/opt/homebrew/bin:$HOME/.local/bin:$HOME/Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS\"; export PATH; if perl -MIO::Socket::UNIX -MIO::Select -e 1 >/dev/null 2>&1; then exec perl -MIO::Socket::UNIX -MIO::Select -e '$s=IO::Socket::UNIX->new(Peer=>$ARGV[0]) or exit 1; binmode STDIN; binmode STDOUT; $r=IO::Select->new(\\*STDIN,$s); W: while(1){ for $h ($r->can_read){ $n=sysread($h,$b,65536); last W unless $n; $o=$h==$s?\\*STDOUT:$s; $w=0; while($w<$n){ $k=syswrite($o,$b,$n-$w,$w); last W unless defined $k; $w+=$k } } }' \"$1\"; fi; echo \"nothing in this distribution can reach a Unix socket: install socat, python3 or perl\" >&2; exit 127",
+  "failures": [
+    {
+      "output": "Keine Distribution mit diesem Namen.\r\nFehlercode: Wsl/Service/WSL_E_DISTRO_NOT_FOUND\r\n",
+      "distribution": "Containerlab",
+      "message": "WSL has no distribution named “Containerlab”. It may have been renamed or removed."
+    },
+    {
+      "output": "Keine Distribution mit diesem Namen.\r\nFehlercode: Wsl/Service/WSL_E_DISTRO_NOT_FOUND\r\n",
+      "message": "WSL has no distribution named the default distribution. It may have been renamed or removed."
+    },
+    {
+      "output": "Wsl/Service/WSL_E_DEFAULT_DISTRO_NOT_FOUND",
+      "message": "WSL has no distribution installed. Run \"wsl --install\" in PowerShell to install one."
+    },
+    {
+      "output": "Error code: Wsl/Service/CreateInstance/WSL_E_USER_NOT_FOUND",
+      "distribution": "Ubuntu",
+      "message": "The user this shell starts as does not exist in “Ubuntu”."
+    },
+    {
+      "output": "Wsl/WSL_E_WSL_OPTIONAL_COMPONENT_REQUIRED",
+      "distribution": "Ubuntu",
+      "message": "Windows cannot run WSL yet. Run \"wsl --install --no-distribution\" as administrator, restart, and check that virtualization is on in the firmware. (Wsl/WSL_E_WSL_OPTIONAL_COMPONENT_REQUIRED)"
+    },
+    {
+      "output": "Wsl/Service/CreateVm/WSL_E_VIRTUAL_MACHINE_PLATFORM_REQUIRED",
+      "distribution": "Ubuntu",
+      "message": "Windows cannot run WSL yet. Run \"wsl --install --no-distribution\" as administrator, restart, and check that virtualization is on in the firmware. (Wsl/Service/CreateVm/WSL_E_VIRTUAL_MACHINE_PLATFORM_REQUIRED)"
+    },
+    {
+      "output": "Wsl/Service/CreateInstance/CreateVm/HCS/HCS_E_HYPERV_NOT_INSTALLED",
+      "message": "Windows cannot run WSL yet. Run \"wsl --install --no-distribution\" as administrator, restart, and check that virtualization is on in the firmware. (Wsl/Service/CreateInstance/CreateVm/HCS/HCS_E_HYPERV_NOT_INSTALLED)"
+    },
+    {
+      "output": "Wsl/Service/CreateInstance/CreateVm/HCS/HCS_E_SERVICE_NOT_AVAILABLE",
+      "distribution": "Ubuntu",
+      "message": "Windows cannot run WSL yet. Run \"wsl --install --no-distribution\" as administrator, restart, and check that virtualization is on in the firmware. (Wsl/Service/CreateInstance/CreateVm/HCS/HCS_E_SERVICE_NOT_AVAILABLE)"
+    },
+    {
+      "output": "Wsl/Service/CreateInstance/MountDisk/HCS/ERROR_SHARING_VIOLATION",
+      "distribution": "Ubuntu",
+      "message": "The disk of “Ubuntu” is in use by another program. Close it, or run \"wsl --shutdown\", and try again. (Wsl/Service/CreateInstance/MountDisk/HCS/ERROR_SHARING_VIOLATION)"
+    },
+    {
+      "output": "Etwas ging schief.\r\nFehlercode: Wsl/Service/E_FAIL\r\n",
+      "distribution": "Ubuntu",
+      "message": "WSL could not start “Ubuntu”: Etwas ging schief. Fehlercode: Wsl/Service/E_FAIL"
+    },
+    {
+      "output": "  \r\n ",
+      "distribution": "Ubuntu",
+      "message": "WSL could not start “Ubuntu”."
+    },
+    {
+      "output": "",
+      "message": "WSL could not start the default distribution."
+    },
+    {
+      "output": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+      "distribution": "Ubuntu",
+      "message": "WSL could not start “Ubuntu”: xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+    }
+  ],
+  "watchLaunches": [
+    {
+      "distribution": "Ubuntu-24.04",
+      "script": "PATH=\"$PATH:/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin:/snap/bin:/opt/homebrew/bin:$HOME/.local/bin:$HOME/Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS\"; export PATH; if command -v flock >/dev/null 2>&1; then for d in \"${XDG_RUNTIME_DIR:-}\" /tmp; do f=\"$d/muxus-sessions-$(id -u).lock\"; if [ -n \"$d\" ] && (: >>\"$f\") 2>/dev/null; then exec 9>>\"$f\"; flock -n 9 || exit 0; break; fi; done; fi; empty=0; while [ \"$empty\" -lt 2 ]; do sleep 15 9>&-; kept=0; if tmux list-sessions >/dev/null 2>&1 9>&-; then kept=1; fi; if [ \"$kept\" = 0 ] && { ! command -v pgrep >/dev/null 2>&1 || pgrep -u \"$(id -u)\" -f \"rex server ru[n]\" >/dev/null 2>&1; }; then if rex --autostart=false --color never ls --json 2>/dev/null 9>&- | tr -d ' \\n\\t' | grep -q '\"sessions\":\\[[^]]'; then kept=1; fi; fi; if [ \"$kept\" = 1 ]; then empty=0; else empty=$((empty+1)); fi; done",
+      "env": {
+        "SystemRoot": "C:\\Windows",
+        "WSLENV": "FOO/p"
+      },
+      "launch": {
+        "file": "C:\\Windows\\System32\\cmd.exe",
+        "args": [
+          "/d",
+          "/s",
+          "/c",
+          "\"\"C:\\Windows\\System32\\wsl.exe\" -d Ubuntu-24.04 --cd ~ --exec /bin/sh -c \"eval \\\"$MUXUS_WSL_WATCH\\\"\"\""
+        ],
+        "options": {
+          "stdio": "ignore",
+          "windowsHide": true,
+          "windowsVerbatimArguments": true,
+          "env": {
+            "SystemRoot": "C:\\Windows",
+            "WSLENV": "FOO/p:MUXUS_WSL_WATCH/u",
+            "MUXUS_WSL_WATCH": "PATH=\"$PATH:/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin:/snap/bin:/opt/homebrew/bin:$HOME/.local/bin:$HOME/Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS\"; export PATH; if command -v flock >/dev/null 2>&1; then for d in \"${XDG_RUNTIME_DIR:-}\" /tmp; do f=\"$d/muxus-sessions-$(id -u).lock\"; if [ -n \"$d\" ] && (: >>\"$f\") 2>/dev/null; then exec 9>>\"$f\"; flock -n 9 || exit 0; break; fi; done; fi; empty=0; while [ \"$empty\" -lt 2 ]; do sleep 15 9>&-; kept=0; if tmux list-sessions >/dev/null 2>&1 9>&-; then kept=1; fi; if [ \"$kept\" = 0 ] && { ! command -v pgrep >/dev/null 2>&1 || pgrep -u \"$(id -u)\" -f \"rex server ru[n]\" >/dev/null 2>&1; }; then if rex --autostart=false --color never ls --json 2>/dev/null 9>&- | tr -d ' \\n\\t' | grep -q '\"sessions\":\\[[^]]'; then kept=1; fi; fi; if [ \"$kept\" = 1 ]; then empty=0; else empty=$((empty+1)); fi; done"
+          }
+        }
+      }
+    },
+    {
+      "distribution": "Ubuntu",
+      "script": "true",
+      "env": {
+        "SystemRoot": "C:\\Windows"
+      },
+      "launch": {
+        "file": "C:\\Windows\\System32\\cmd.exe",
+        "args": [
+          "/d",
+          "/s",
+          "/c",
+          "\"\"C:\\Windows\\System32\\wsl.exe\" -d Ubuntu --cd ~ --exec /bin/sh -c \"eval \\\"$MUXUS_WSL_WATCH\\\"\"\""
+        ],
+        "options": {
+          "stdio": "ignore",
+          "windowsHide": true,
+          "windowsVerbatimArguments": true,
+          "env": {
+            "SystemRoot": "C:\\Windows",
+            "MUXUS_WSL_WATCH": "true",
+            "WSLENV": "MUXUS_WSL_WATCH/u"
+          }
+        }
+      }
+    },
+    {
+      "distribution": "My & Distro",
+      "script": "true",
+      "env": {
+        "SystemRoot": "C:\\Windows",
+        "WSLENV": "FOO/p"
+      },
+      "launch": {
+        "file": "C:\\Windows\\System32\\wsl.exe",
+        "args": [
+          "-d",
+          "My & Distro",
+          "--cd",
+          "~",
+          "--exec",
+          "/bin/sh",
+          "-c",
+          "true"
+        ],
+        "options": {
+          "stdio": "ignore",
+          "windowsHide": true
+        }
+      }
+    },
+    {
+      "distribution": "Ubuntu",
+      "script": "true",
+      "env": {
+        "windir": "D:\\WINNT"
+      },
+      "launch": {
+        "file": "D:\\WINNT\\System32\\cmd.exe",
+        "args": [
+          "/d",
+          "/s",
+          "/c",
+          "\"\"D:\\WINNT\\System32\\wsl.exe\" -d Ubuntu --cd ~ --exec /bin/sh -c \"eval \\\"$MUXUS_WSL_WATCH\\\"\"\""
+        ],
+        "options": {
+          "stdio": "ignore",
+          "windowsHide": true,
+          "windowsVerbatimArguments": true,
+          "env": {
+            "windir": "D:\\WINNT",
+            "MUXUS_WSL_WATCH": "true",
+            "WSLENV": "MUXUS_WSL_WATCH/u"
+          }
+        }
+      }
+    },
+    {
+      "distribution": "Ubuntu",
+      "script": "true",
+      "env": {},
+      "launch": {
+        "file": "C:\\Windows\\System32\\cmd.exe",
+        "args": [
+          "/d",
+          "/s",
+          "/c",
+          "\"\"C:\\Windows\\System32\\wsl.exe\" -d Ubuntu --cd ~ --exec /bin/sh -c \"eval \\\"$MUXUS_WSL_WATCH\\\"\"\""
+        ],
+        "options": {
+          "stdio": "ignore",
+          "windowsHide": true,
+          "windowsVerbatimArguments": true,
+          "env": {
+            "MUXUS_WSL_WATCH": "true",
+            "WSLENV": "MUXUS_WSL_WATCH/u"
+          }
+        }
+      }
+    },
+    {
+      "distribution": "Ubuntu",
+      "script": "true",
+      "env": {
+        "SystemRoot": "C:\\100%"
+      },
+      "launch": {
+        "file": "C:\\100%\\System32\\wsl.exe",
+        "args": [
+          "-d",
+          "Ubuntu",
+          "--cd",
+          "~",
+          "--exec",
+          "/bin/sh",
+          "-c",
+          "true"
+        ],
+        "options": {
+          "stdio": "ignore",
+          "windowsHide": true
+        }
+      }
+    }
+  ],
+  "terminalEnvironments": [
+    {
+      "env": {
+        "COLORTERM": "truecolor",
+        "TERM_PROGRAM": "muxus-kitty",
+        "WSLENV": "GOPATH/l:COLORTERM"
+      },
+      "integration": [
+        [
+          "ZDOTDIR",
+          "C:\\shims\\zsh"
+        ]
+      ],
+      "result": {
+        "COLORTERM": "truecolor",
+        "TERM_PROGRAM": "muxus-kitty",
+        "WSLENV": "GOPATH/l:COLORTERM:TERM_PROGRAM:ZDOTDIR/p",
+        "ZDOTDIR": "C:\\shims\\zsh"
+      }
+    },
+    {
+      "env": {
+        "COLORTERM": "truecolor",
+        "PI_HYPERLINKS": "1"
+      },
+      "result": {
+        "COLORTERM": "truecolor",
+        "PI_HYPERLINKS": "1",
+        "WSLENV": "COLORTERM:PI_HYPERLINKS"
+      }
+    },
+    {
+      "env": {
+        "WSLENV": "PS0:A/u::PROMPT_COMMAND/w"
+      },
+      "integration": [
+        [
+          "PROMPT_COMMAND",
+          "p"
+        ],
+        [
+          "PS0",
+          "s"
+        ]
+      ],
+      "result": {
+        "WSLENV": "A/u:PROMPT_COMMAND:PS0",
+        "PROMPT_COMMAND": "p",
+        "PS0": "s"
+      }
+    },
+    {
+      "env": {},
+      "result": {
+        "WSLENV": ""
+      }
+    }
+  ],
+  "probe": {
+    "args": [
+      "-d",
+      "Ubuntu",
+      "--cd",
+      "~",
+      "--exec",
+      "/bin/sh",
+      "-s"
+    ],
+    "options": {
+      "input": "printf 'muxus:%s\\n' \"$WSL_DISTRO_NAME\" \"$HOME\" \"$PWD\" \"$SHELL\"\nif [ -r \"$MUXUS_SHIM/.zprofile\" ]; then printf 'muxus:shim\\n'; fi\n",
+      "env": {
+        "MUXUS_SHIM": "/shims/zsh",
+        "WSLENV": "MUXUS_SHIM/p"
+      },
+      "timeoutMs": 90000
+    }
+  },
+  "bashIntegration": [
+    [
+      "PROMPT_COMMAND",
+      "__muxus_status=$?; __muxus_cwd=${PWD//\\\\/\\\\\\\\}; __muxus_cwd=${__muxus_cwd//;/\\\\x3b}; printf '\\e]133;D;%s\\a\\e]133;P;Cwd=%s\\a\\e]133;A\\a' \"$__muxus_status\" \"$__muxus_cwd\""
+    ],
+    [
+      "PS0",
+      "\\[\\e]133;C\\a\\]"
+    ]
+  ],
+  "zshIntegration": [
+    [
+      "ZDOTDIR",
+      "/shims/zsh"
+    ]
+  ],
+  "executables": [
+    {
+      "env": {
+        "SystemRoot": "C:\\Windows"
+      },
+      "file": "C:\\Windows\\System32\\wsl.exe"
+    },
+    {
+      "env": {
+        "windir": "D:\\WINNT"
+      },
+      "file": "D:\\WINNT\\System32\\wsl.exe"
+    },
+    {
+      "env": {
+        "SystemRoot": "",
+        "windir": "E:\\Win"
+      },
+      "file": "E:\\Win\\System32\\wsl.exe"
+    },
+    {
+      "env": {},
+      "file": "C:\\Windows\\System32\\wsl.exe"
+    }
+  ]
+}

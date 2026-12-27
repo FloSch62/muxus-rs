@@ -55,7 +55,7 @@ fn shown_icon(tab: &TerminalTab) -> Option<&'static str> {
     environment_tab_icon(profile)
 }
 
-fn kept_hosts(cx: &mut App) -> &mut KeptHosts {
+pub(crate) fn kept_hosts(cx: &mut App) -> &mut KeptHosts {
     &mut cx.default_global::<KeptHostsStore>().0
 }
 
@@ -194,7 +194,7 @@ impl AppShell {
         let Some(DragSource::Host { hosts: dragged }) = &drag.source else {
             return;
         };
-        let all = self.all_managed_hosts();
+        let all = self.listed_hosts(cx);
         let dragged: Vec<ManagedHost> = dragged
             .iter()
             .filter_map(|dragged| all.iter().find(|host| host.key() == dragged.host_key))

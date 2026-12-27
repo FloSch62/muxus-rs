@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use muxus_app::data_source::connect_size;
+use muxus_app::hosts::wsl::followed_cwd;
 use muxus_app::model::{HostMetadata, ProfileKind, SessionProfile};
 use muxus_app::session::diagnostics::{
     diagnose_connection, diagnosis_failed, diagnosis_started, settled_diagnosis,
@@ -46,7 +47,8 @@ use muxus_term_view::muxus_term::host_links::{
 };
 use muxus_term_view::muxus_term::keywords::resolve_keyword_highlights;
 use muxus_term_view::muxus_term::links::{
-    ActionWords, EditorPosition, LinkActivation, PathSource, resolve_terminal_file_path,
+    ActionWords, EditorPosition, LinkActivation, PathSource, WslHome, resolve_terminal_file_path,
+    wsl_terminal_file_path,
 };
 use muxus_term_view::muxus_term::mac_option_key::MacOptionAsMeta as TermOptionAsMeta;
 use muxus_term_view::muxus_term::middle_click::MiddleClickAction as TermMiddleClick;
@@ -694,6 +696,7 @@ impl AppShell {
                     system_open_ssh: Some(None),
                     sftp_open: Some(false),
                     terminal_cwd: Some(None),
+                    wsl: Some(None),
                     ..Default::default()
                 },
             );
@@ -1278,6 +1281,7 @@ impl AppShell {
             Some(terminal) => terminal.profile.kind(),
             None => return false,
         };
+        self.wsl_session_news(tab_id, &message, cx);
         match message {
             TerminalServerMessage::Session { terminal_id } => {
                 self.tabs.update(
@@ -2133,15 +2137,18 @@ impl AppShell {
                 self.open_linked_file(tab_id, &path, position, cx);
             }
             TerminalViewEvent::CwdChanged(cwd) => {
+                // In WSL a folder is kept by its Windows path, like every file of this
+                // computer.
+                let cwd = self.tabs.tab(tab_id).map(|tab| followed_cwd(tab, cwd));
                 let changed = self
                     .tabs
                     .tab(tab_id)
-                    .is_some_and(|tab| tab.terminal_cwd.as_deref() != Some(cwd));
+                    .is_some_and(|tab| tab.terminal_cwd != cwd);
                 if changed {
                     self.tabs.update(
                         tab_id,
                         TabPatch {
-                            terminal_cwd: Some(Some(cwd.clone())),
+                            terminal_cwd: Some(cwd),
                             ..Default::default()
                         },
                     );
@@ -2289,7 +2296,20 @@ impl AppShell {
             "The {place} working directory is unavailable. Click an absolute path instead."
         );
         let cwd = tab.terminal_cwd.clone();
-        if let Some(path) = resolve_terminal_file_path(candidate, cwd.as_deref(), None, source) {
+        // A program in WSL prints the distribution's paths; the files are opened by the
+        // Windows ones.
+        let found = match tab.wsl.as_ref().filter(|_| local) {
+            Some(wsl) => wsl_terminal_file_path(
+                candidate,
+                cwd.as_deref(),
+                &WslHome {
+                    distribution: wsl.distribution.clone(),
+                    home: wsl.home.clone(),
+                },
+            ),
+            None => resolve_terminal_file_path(candidate, cwd.as_deref(), None, source),
+        };
+        if let Some(path) = found {
             self.open_editor_at(tab_id, &path, position, cx);
             return;
         }

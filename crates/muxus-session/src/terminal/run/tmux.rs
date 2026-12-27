@@ -1,5 +1,6 @@
-//! A terminal that outlives its tab: a pane a host's tmux keeps running, on this computer or
-//! on the far end of an SSH connection (the tmux half of `server/src/ws/kept-terminal.ts`).
+//! A terminal that outlives its tab: a pane a host's tmux keeps running, on this computer, in
+//! one of its WSL distributions or on the far end of an SSH connection (the tmux half of
+//! `server/src/ws/kept-terminal.ts`).
 //!
 //! No shell is started for the tab. Over SSH the connection is made as for any terminal,
 //! prompts and all, and the pane is attached through the control client the host's tabs
@@ -10,31 +11,47 @@ use std::sync::{Arc, Mutex};
 
 use muxus_core::api::SessionEndStatus;
 use muxus_core::environments::{EnvironmentTarget, KeptTerminal};
+use muxus_core::platform::Platform;
 use muxus_core::protocol::{
-    ConnectionHealth, DEFAULT_BREAK_DURATION_MS, ExitReason, KeptAttachment, SshProfile,
-    TerminalClientMessage, TerminalProfile, TerminalServerMessage,
+    ConnectionHealth, DEFAULT_BREAK_DURATION_MS, ExitReason, KeptAttachment, LocalProfile,
+    SshProfile, TerminalClientMessage, TerminalProfile, TerminalServerMessage,
 };
 use muxus_core::stream::TransportEvent;
+use muxus_core::wsl::WslLaunch;
+use muxus_local::wsl::distributions::WslSession;
+use muxus_local::wsl::hosts::{WslTarget, wsl_host_key, wsl_target_of};
 use muxus_ssh::connection::health::TransportHealth;
 use muxus_ssh::connection::{ConnectOptions, ConnectionLeaseOwner, MuxedConnectionLease};
 use muxus_tmux::{EndingReason, TmuxAttachError, TmuxTerminalNotice};
 
+use super::wsl::wsl_info;
 use super::{Finisher, LoggingControl, Session, lock};
 use crate::logging::SessionRecorder;
 use crate::terminal::connect_io::SessionConnectIo;
 use crate::terminal::link::{TransportLink, TransportOutput};
 use crate::tmux::terminal::{ATTACHING_STATUS, TRANSPORT_LOST, TmuxTarget};
 
-/// The tmux pane a profile asks for, when it asks for one, and the SSH profile that leads
-/// to its host; without one the pane is on this computer.
-pub(super) fn tmux_target(profile: &TerminalProfile) -> Option<(Option<SshProfile>, KeptTerminal)> {
+/// Where the host of a kept pane is reached: over SSH, or on this computer, where the
+/// profile's shell says whether that is a WSL distribution.
+pub(super) enum KeptHost {
+    Ssh(Box<SshProfile>),
+    Local(Box<LocalProfile>),
+}
+
+/// The tmux pane a profile asks for, when it asks for one, and the profile that leads to
+/// its host.
+pub(super) fn tmux_target(profile: &TerminalProfile) -> Option<(KeptHost, KeptTerminal)> {
     match profile {
         TerminalProfile::Local(local) => match &local.environment {
-            Some(EnvironmentTarget::Tmux(target)) => Some((None, target.clone())),
+            Some(EnvironmentTarget::Tmux(target)) => {
+                Some((KeptHost::Local(Box::new(local.clone())), target.clone()))
+            }
             _ => None,
         },
         TerminalProfile::Ssh(ssh) => match &ssh.environment {
-            Some(EnvironmentTarget::Tmux(target)) => Some((Some(ssh.clone()), target.clone())),
+            Some(EnvironmentTarget::Tmux(target)) => {
+                Some((KeptHost::Ssh(Box::new(ssh.clone())), target.clone()))
+            }
             _ => None,
         },
         _ => None,
@@ -56,11 +73,11 @@ fn notice_message(notice: TmuxTerminalNotice) -> TerminalServerMessage {
 }
 
 impl Session {
-    /// Attach a pane a host's tmux keeps, locally or over SSH.
+    /// Attach a pane a host's tmux keeps, locally, in WSL or over SSH.
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn tmux(
         self: &Arc<Self>,
-        ssh: Option<SshProfile>,
+        host: KeptHost,
         target: KeptTerminal,
         fresh_transport: Option<String>,
         unattended: bool,
@@ -70,6 +87,10 @@ impl Session {
         handle_logging: LoggingControl,
     ) -> Result<(), String> {
         let shared = self.shared.clone();
+        let (ssh, local) = match host {
+            KeptHost::Ssh(ssh) => (Some(*ssh), None),
+            KeptHost::Local(local) => (None, Some(*local)),
+        };
         let lease = match &ssh {
             None => None,
             Some(ssh) => {
@@ -123,12 +144,55 @@ impl Session {
         }
         self.facade.on_close(release);
 
-        let tmux_host = match &conn {
-            Some(conn) => {
+        // A session a WSL distribution keeps: reached through wsl.exe, in a distribution that
+        // runs. A stopped one is started for the tab, also for one that comes back with the
+        // window, as a host is dialed again for its tab. Only the lists of sessions start
+        // nothing.
+        let asked = match &local {
+            Some(local) if shared.platform() == Platform::Windows => wsl_target_of(
+                local.shell.as_deref(),
+                local.args.as_deref().unwrap_or_default(),
+            ),
+            _ => None,
+        };
+        let mut in_wsl: Option<(WslTarget, Option<WslSession>)> = None;
+        if let Some(asked) = asked {
+            let distribution = shared.wsl.resolve(asked.distribution.as_deref()).await?;
+            if self.facade.is_closed() {
+                return Ok(());
+            }
+            let wsl_target = WslTarget {
+                distribution: distribution.clone(),
+                user: asked.user,
+            };
+            let mut options = vec!["-d".to_string(), distribution.clone()];
+            if let Some(user) = &wsl_target.user {
+                options.extend(["-u".to_string(), user.clone()]);
+            }
+            let launch = WslLaunch {
+                distribution: Some(distribution.clone()),
+                options,
+                command: true,
+            };
+            let session = self
+                .start_wsl(&recorder, &distribution, launch, None)
+                .await?;
+            if self.facade.is_closed() {
+                return Ok(());
+            }
+            // While the tab is attached the distribution runs anyway, and its lists are
+            // read live.
+            self.use_wsl(&distribution);
+            in_wsl = Some((wsl_target, session));
+        }
+
+        let tmux_host = match (&conn, &in_wsl) {
+            (Some(conn), _) => {
                 shared.tmux.watch(conn);
                 shared.tmux.ssh_host(conn)
             }
-            None => {
+            (None, Some((wsl_target, _))) => shared.wsl.tmux_host(wsl_target),
+            (None, None) => {
                 let environment = shared.local_environment_when_read().await;
                 shared.tmux.local_host(Some(environment.vars))
             }
@@ -156,6 +220,11 @@ impl Session {
         if self.facade.is_closed() {
             terminal.close();
             return Ok(());
+        }
+        // The session is to outlive this tab, and Muxus: its distribution is kept running
+        // for it.
+        if let Some((wsl_target, _)) = &in_wsl {
+            shared.wsl.session_started(&wsl_target.distribution).await;
         }
 
         if let Some(conn) = &conn {
@@ -219,7 +288,10 @@ impl Session {
                 block: attachment.block().to_string(),
                 name: attachment.name(),
             }),
-            wsl: None,
+            wsl: in_wsl
+                .as_ref()
+                .and_then(|(_, session)| session.as_ref())
+                .map(|session| wsl_info(session, &session.home)),
         });
         let channels = {
             let facade = self.facade.clone();
@@ -248,9 +320,10 @@ impl Session {
             });
         }
         self.answer_breaks(&link);
-        let label = match &conn {
-            Some(conn) => format!("tmux {}", conn.host),
-            None => "tmux local".to_string(),
+        let label = match (&conn, &in_wsl) {
+            (Some(conn), _) => format!("tmux {}", conn.host),
+            (None, Some((wsl_target, _))) => format!("tmux {}", wsl_host_key(wsl_target)),
+            (None, None) => "tmux local".to_string(),
         };
         let finisher = Finisher::new(self.facade.clone(), recorder.clone(), label);
         let pacer = lock(&self.io).pacer.clone();

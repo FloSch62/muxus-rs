@@ -16,18 +16,18 @@ const WSL_HOST_PREFIX: &str = "wsl:";
 
 /// The key a distribution's sessions and workloads are kept under. WSL takes its names in
 /// any case (`wslHostKey`).
-pub(super) fn wsl_host_key(distribution: &str) -> String {
+pub fn wsl_host_key(distribution: &str) -> String {
     format!("{WSL_HOST_PREFIX}{}", distribution.to_lowercase())
 }
 
 /// `isWslHostKey`.
-pub(super) fn is_wsl_host_key(key: &str) -> bool {
+pub fn is_wsl_host_key(key: &str) -> bool {
     key.starts_with(WSL_HOST_PREFIX)
 }
 
 /// The distribution a local tab is in: the one its launch names, or for plain `wsl.exe`
 /// the default one, which the server names once the tab is open (`tabWslDistribution`).
-pub(super) fn tab_wsl_distribution(tab: &TerminalTab) -> Option<String> {
+pub fn tab_wsl_distribution(tab: &TerminalTab) -> Option<String> {
     let Some(SessionProfile::Local(profile)) = &tab.profile else {
         return None;
     };

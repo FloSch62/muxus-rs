@@ -9,20 +9,58 @@ use muxus_local::profile::{
 use muxus_store::prefs::state::LocalShellProfileConfig;
 use muxus_ui::gpui_kit::prelude::FluentBuilder;
 use muxus_ui::gpui_kit::{
-    AnyElement, Context, IntoElement, ParentElement, SharedString, Styled, Window, div, px,
+    AnyElement, Context, Hsla, InteractiveElement, IntoElement, ParentElement, SharedString,
+    Styled, Window, div, px,
 };
 use muxus_ui::icon::{SMALL, icon};
 use muxus_ui::label::{label, paragraph};
-use muxus_ui::theme::{ActiveTheme, Theme};
+use muxus_ui::theme::{ActiveTheme, Status, Theme};
+use muxus_ui::widgets::progress::CircularProgress;
 use muxus_ui::widgets::{Button, ButtonColor, IconButton};
 
 use super::super::texts;
 use super::fields::field;
 use super::kit::{BODY2, CAPTION, group, page, row, secondary_text, snap};
 use super::window::SettingsWindow;
+use crate::features::wsl::{WslFeed, WslReading, picture_icon};
+use crate::hosts::wsl::wsl_stop_question;
 
 /// `fontFamily: 'monospace'` as Chrome resolves it on Linux.
 const MONOSPACE: &str = "DejaVu Sans Mono";
+
+/// A button whose request is under way (`loading` of MUI's `Button`): it takes no click, its
+/// label keeps its place unseen, and a spinner turns in the middle of it.
+fn loading_button(theme: &Theme, button: Button, spinner: SharedString, text: &str) -> Button {
+    let size = theme.typography.px_to_rem(13.);
+    button.disabled(true).label_element(
+        div()
+            .relative()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                label(text.to_owned())
+                    .size(size)
+                    .weight(theme.typography.button.weight)
+                    .line_height(size * 1.75)
+                    .color(Hsla::transparent_black())
+                    .no_truncate(),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(CircularProgress::new(
+                        spinner,
+                        16.,
+                        theme.palette.action.disabled,
+                    )),
+            ),
+    )
+}
 
 /// A profile as the prefs store it, from the local crate's shape.
 fn to_store(profile: muxus_local::profile::LocalShellProfileConfig) -> LocalShellProfileConfig {
@@ -389,6 +427,37 @@ impl SettingsWindow {
             .into_any_element()
     }
 
+    /// Start a distribution and keep it running, or stop it with everything in it
+    /// (`useWslActions`). Stopping asks first.
+    fn wsl_action(&mut self, name: &str, start: bool, cx: &mut Context<Self>) {
+        if start {
+            self.run_wsl_action(name, true, cx);
+            return;
+        }
+        let (title, description, confirm_label) = wsl_stop_question(name);
+        let name = name.to_string();
+        self.confirm(
+            title,
+            description,
+            confirm_label,
+            true,
+            move |this, _, cx| this.run_wsl_action(&name, false, cx),
+            cx,
+        );
+    }
+
+    /// The request itself: its answer is the new list, and a failure is said.
+    fn run_wsl_action(&mut self, name: &str, start: bool, cx: &mut Context<Self>) {
+        let feed = WslFeed::of(&self.backend, cx);
+        let request = feed.update(cx, |feed, cx| feed.run(name, start, cx));
+        cx.spawn(async move |this, cx| {
+            if let Err(message) = request.await {
+                let _ = this.update(cx, |this, cx| this.show_toast(Status::Error, message, cx));
+            }
+        })
+        .detach();
+    }
+
     /// Installed WSL distributions: listed wherever a local terminal can be
     /// launched, and one click away from a saved profile.
     fn wsl_group(
@@ -398,20 +467,23 @@ impl SettingsWindow {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let p = theme.palette;
-        if self.state.wsl.is_none() {
-            self.state.wsl = Some(super::window::Load::Pending);
-            let backend = self.backend.clone();
-            self.fetch(
-                cx,
-                async move { backend.wsl_distributions().await },
-                |this, result, _| {
-                    this.state.wsl = Some(match result {
-                        Ok(response) => super::window::Load::Ready(response.distributions),
-                        Err(error) => super::window::Load::Failed(error.to_string()),
-                    });
-                },
-            );
+        // The list every window shares (`useWslDistributions`): one started or stopped from
+        // the sidebar shows here at once, and the other way round.
+        let feed = WslFeed::of(&self.backend, cx);
+        if !self.state.wsl_followed {
+            self.state.wsl_followed = true;
+            self.keep_subscription(cx.observe(&feed, |_, _, cx| cx.notify()));
+            feed.update(cx, |feed, cx| feed.read_if_stale(cx));
         }
+        let (reading, listed, pending, pictures) = {
+            let feed = feed.read(cx);
+            (
+                feed.reading(),
+                feed.distributions().to_vec(),
+                feed.pending(),
+                feed.pictures().clone(),
+            )
+        };
         let mut section = group("WSL distributions").row(self.switch_row(
             theme,
             "settings-show-wsl",
@@ -420,15 +492,13 @@ impl SettingsWindow {
             prefs.show_wsl_distributions,
             |p, value| p.show_wsl_distributions = value,
         ));
-        let distributions: Vec<WslDistribution> = match &self.state.wsl {
-            Some(super::window::Load::Ready(list)) if !list.is_empty() => list.clone(),
+        let distributions: Vec<WslDistribution> = match reading {
+            WslReading::Ready if !listed.is_empty() => listed,
             other => {
                 let text = match other {
-                    Some(super::window::Load::Failed(_)) => {
-                        "The installed distributions could not be read."
-                    }
-                    Some(super::window::Load::Ready(_)) => "No WSL distributions are installed.",
-                    _ => "Looking for WSL distributions\u{2026}",
+                    WslReading::Failed => "The installed distributions could not be read.",
+                    WslReading::Ready => "No WSL distributions are installed.",
+                    WslReading::Pending => "Looking for WSL distributions\u{2026}",
                 };
                 return section
                     .row(
@@ -500,6 +570,38 @@ impl SettingsWindow {
                     .into_any_element()
                 }
             };
+            // `WslStateButton`: start it and keep it running, or stop it after asking.
+            // Nothing while WSL has not said whether it runs.
+            let state_button = distribution.running.map(|running| {
+                let busy = pending.contains(&distribution.name.to_lowercase());
+                let id =
+                    |part: &str| SharedString::from(format!("wsl-{part}-{}", distribution.name));
+                let (text, color) = if running {
+                    ("Stop\u{2026}", ButtonColor::Inherit)
+                } else {
+                    ("Start", ButtonColor::Primary)
+                };
+                let button = Button::new(id("run"), text).color(color);
+                let button = if busy {
+                    loading_button(theme, button, id("running"), text)
+                } else {
+                    let name = distribution.name.clone();
+                    button.on_click(
+                        cx.listener(move |this, _, _, cx| this.wsl_action(&name, !running, cx)),
+                    )
+                };
+                // Under a name a test finds.
+                let named = format!("wsl-run-{}", distribution.name);
+                div()
+                    .flex_none()
+                    .debug_selector(move || named)
+                    .child(button)
+            });
+            // The distribution's own picture where it ships one (`LocalShellIcon`).
+            let glyph = match pictures.get(&distribution.name) {
+                Some(picture) => picture_icon(picture.clone(), 20.).into_any_element(),
+                None => icon("Terminal", 20., p.text.secondary).into_any_element(),
+            };
             let highlighted = self.state.highlighted.as_deref() == Some(launch.id.as_str());
             section = section.row(
                 div()
@@ -509,7 +611,7 @@ impl SettingsWindow {
                     .gap(px(12.))
                     .px(px(16.))
                     .py(px(10.))
-                    .child(icon("Terminal", 20., p.text.secondary))
+                    .child(glyph)
                     .child(
                         div()
                             .flex()
@@ -530,6 +632,7 @@ impl SettingsWindow {
                                     .color(p.text.secondary),
                             ),
                     )
+                    .children(state_button)
                     .child(trailing)
                     .when(highlighted, |d| {
                         d.child(

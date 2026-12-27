@@ -18,6 +18,7 @@ pub mod system_openssh;
 pub mod table;
 pub mod tree;
 pub mod views;
+pub mod wsl;
 
 #[cfg(test)]
 pub(crate) mod test_support;

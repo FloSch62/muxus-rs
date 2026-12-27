@@ -10,10 +10,9 @@ use muxus_ui::color::{alpha, try_hex};
 use muxus_ui::gpui_kit::prelude::FluentBuilder;
 use muxus_ui::gpui_kit::{
     AnyElement, ClickEvent, Context, Div, ElementId, InteractiveElement, IntoElement, MouseButton,
-    MouseDownEvent, ParentElement, SharedString, Stateful, StatefulInteractiveElement, Styled, Svg,
+    MouseDownEvent, ParentElement, SharedString, Stateful, StatefulInteractiveElement, Styled,
     Window, div, px,
 };
-use muxus_ui::host_icon::host_icon;
 use muxus_ui::host_name::host_name;
 use muxus_ui::icon::icon;
 use muxus_ui::label::label;
@@ -29,7 +28,6 @@ use super::view::{HostsTab, HostsTabEvent};
 use crate::features::environments::model::LOCAL_ENVIRONMENT_KEY;
 use crate::features::tmux::records::kept_servers_label;
 use crate::hosts::managed::{ManagedHost, managed_host_address};
-use crate::sidebar::kind_icon::host_kind_icon_name;
 use crate::sidebar::open_host::ListPosition;
 use crate::sidebar::row_clicks::{HostActivation, click_opens_row};
 
@@ -78,7 +76,7 @@ fn card_head(id: ElementId, group: &SharedString, spare: f32) -> Stateful<Div> {
 }
 
 /// `CardIcon`: the host's icon on its tile, with the dot of a host tabs are open to.
-fn card_icon(glyph: Svg, live: Option<LiveDot>, theme: &Theme) -> Div {
+fn card_icon(glyph: impl IntoElement, live: Option<LiveDot>, theme: &Theme) -> Div {
     let p = theme.palette;
     let mut tile = div()
         .relative()
@@ -449,15 +447,9 @@ impl HostsTab {
             .and_then(try_hex);
         let group: SharedString = format!("hosts-tab-host-{key}").into();
         let glyph = if selected {
-            icon("Check", 17., p.primary.main)
+            icon("Check", 17., p.primary.main).into_any_element()
         } else {
-            host_icon(
-                host.metadata()
-                    .and_then(|metadata| metadata.icon.as_deref()),
-                host_kind_icon_name(host.kind()),
-                17.,
-                color.unwrap_or(p.text.secondary),
-            )
+            self.host_glyph(host, 17., color.unwrap_or(p.text.secondary))
         };
         let head = self
             .host_gestures(
@@ -473,7 +465,10 @@ impl HostsTab {
             .child(card_icon(glyph, live_dot(live), theme))
             .child(card_text(
                 title.clone(),
-                managed_host_address(host),
+                // A distribution has no login: what its card says is whether it runs.
+                self.wsl
+                    .host_state(host)
+                    .unwrap_or_else(|| managed_host_address(host)),
                 live.map_or(0, |live| live.connected),
                 theme,
             ))

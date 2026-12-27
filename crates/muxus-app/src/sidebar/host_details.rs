@@ -69,6 +69,7 @@ pub fn host_detail_lines(
 ) -> Vec<String> {
     let mut lines = Vec::new();
     let entry = match host {
+        ManagedHost::Wsl(_) => return lines,
         ManagedHost::Profile(entry) => entry,
         ManagedHost::Ssh(entry) => {
             if let Some(description) = entry.description.as_deref().filter(|d| !d.is_empty()) {

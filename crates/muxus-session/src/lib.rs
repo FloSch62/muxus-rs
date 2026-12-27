@@ -54,6 +54,7 @@ pub mod stats;
 pub mod terminal;
 pub mod tmux;
 pub mod updater;
+pub mod wsl;
 
 pub use backend::{
     Backend, BackendOptions, EnvLookup, RuntimeChoice, SrLanguageConfigure, UPDATE_FEED_VAR,

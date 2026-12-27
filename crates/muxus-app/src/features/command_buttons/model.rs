@@ -222,6 +222,8 @@ impl CommandButtons {
                     .patch_saved_host_metadata(&entry.id, patch)
                     .await
                     .map(drop),
+                // Only a saved host opens a command group of its own.
+                ManagedHost::Wsl(_) => Ok(()),
             };
             let _ = this.update(cx, |this, cx| match result {
                 Ok(()) => this.refresh_hosts(cx),

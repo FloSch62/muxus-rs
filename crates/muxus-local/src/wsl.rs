@@ -1,6 +1,14 @@
 //! Installed Windows Subsystem for Linux distributions, read from the
 //! registry (`server/src/local/wsl.ts`). The parsing is platform-neutral so it
 //! can be tested anywhere; only the registry query itself is Windows-only.
+//!
+//! - [`distributions`]: starting, stopping and entering them, and what keeps one running.
+//! - [`hosts`]: a distribution as a host of its own, reached through `wsl.exe`.
+//! - [`system`]: the `wsl.exe` of this computer.
+
+pub mod distributions;
+pub mod hosts;
+pub mod system;
 
 use std::cmp::Ordering;
 use std::collections::HashSet;

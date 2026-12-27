@@ -29,8 +29,8 @@ use muxus_app::hosts::views::{
     HostListOptions, build_host_list_tree, build_host_scope_tree, is_section_key,
 };
 use muxus_app::hosts::{
-    HostTree, ManagedHost, RowNode, VisibleNode, best_managed_host_match, group_managed_hosts,
-    managed_host_address,
+    HostTree, ManagedHost, RowNode, VisibleNode, best_managed_host_match,
+    managed::group_listed_hosts, managed_host_address,
 };
 use muxus_app::model::Catalog;
 use muxus_app::sidebar::folder_icons::folder_icon_name;
@@ -63,7 +63,7 @@ use muxus_ui::gpui_kit::{
     AnyElement, App, AppContext, Context, CursorStyle, ElementId, Entity, EventEmitter,
     FocusHandle, Focusable, Hsla, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
     MouseDownEvent, ParentElement, Pixels, Point, Render, ScrollHandle, SharedString,
-    StatefulInteractiveElement, Styled, Subscription, Transformation, Window, canvas, div, px,
+    StatefulInteractiveElement, Styled, Subscription, Transformation, Window, canvas, div, img, px,
     radians,
 };
 use muxus_ui::icon::icon;
@@ -230,6 +230,8 @@ pub enum SidebarAction {
     },
     /// "Save as profile" on a listed WSL distribution.
     SaveWslProfile(LocalShellProfileConfig),
+    /// Read the installed WSL distributions again: the window came to the front.
+    ReadWsl,
     /// The Workloads panel: a row's mark or "Workloads".
     Environments(crate::ui::environments::EnvironmentsRequest),
     /// The layout of the hosts changed: the window keeps it (`sidebarHostView`).
@@ -416,6 +418,11 @@ impl SessionSidebar {
                 subscription,
                 // A folder that follows a shared sessions link shows how the link is doing.
                 cx.observe_global::<SharedSessions>(|_, cx| cx.notify()),
+                // A WSL distribution installed, started or stopped while the window was
+                // away shows once it is back.
+                cx.observe_window_activation(window, |this, window, cx| {
+                    this.window_activated(window, cx)
+                }),
             ],
         };
         sidebar.rebuild();
@@ -701,13 +708,16 @@ impl SessionSidebar {
         let filtering = !needle.is_empty();
         let narrowed = self.narrowed();
         let ssh = &self.catalog.ssh;
+        // The WSL distributions are hosts of the list like the saved ones.
+        let wsl_hosts = &self.local_shells.listing.hosts;
         let grouped = |filter: &str| {
-            group_managed_hosts(
+            group_listed_hosts(
                 &ssh.hosts,
                 &self.catalog.profiles,
                 &ssh.files,
                 Some(&ssh.path),
                 filter,
+                wsl_hosts,
             )
         };
         let all_groups = grouped("");
@@ -716,7 +726,13 @@ impl SessionSidebar {
             .flat_map(|group| group.hosts.iter().cloned())
             .collect();
         self.host_total = all_hosts.len();
-        let host_keys: HashSet<String> = all_hosts.iter().map(ManagedHost::key).collect();
+        let host_keys: HashSet<String> = all_hosts
+            .iter()
+            .filter(|host| host.is_saved())
+            .map(ManagedHost::key)
+            .collect();
+        // What runs in a distribution that has a row is listed beneath that row.
+        let wsl_keys = self.local_shells.listing.keys();
         let matched_groups = filtering.then(|| grouped(&needle));
         // The hosts the search finds by themselves; what runs on them is all listed.
         let host_matches: Option<HashSet<String>> = matched_groups.as_ref().map(|groups| {
@@ -728,7 +744,7 @@ impl SessionSidebar {
         self.sessions = build_sidebar_sessions(SidebarSessionsInput {
             listings: &self.feed.listings,
             host_keys: &host_keys,
-            wsl_keys: None,
+            wsl_keys: Some(&wsl_keys),
             tabs: &self.feed.tabs,
             active_id: self.feed.active_id.as_deref(),
             needle: &needle,
@@ -870,12 +886,13 @@ impl SessionSidebar {
 
     pub(crate) fn all_hosts(&self) -> Vec<ManagedHost> {
         let ssh = &self.catalog.ssh;
-        let groups = group_managed_hosts(
+        let groups = group_listed_hosts(
             &ssh.hosts,
             &self.catalog.profiles,
             &ssh.files,
             Some(&ssh.path),
             "",
+            &self.local_shells.listing.hosts,
         );
         groups.into_iter().flat_map(|group| group.hosts).collect()
     }
@@ -1968,13 +1985,27 @@ impl SessionSidebar {
                     .metadata()
                     .and_then(|m| m.color.as_deref())
                     .and_then(try_hex);
-                let live = self.live.get(&key).copied().unwrap_or_default();
+                // A distribution has no login: what its row says is whether it runs.
+                let wsl = host.wsl_entry();
+                let distribution = self.local_shells.listing.distribution_of(host);
+                let stopped = self.local_shells.listing.is_stopped(host);
+                let wsl_running =
+                    distribution.is_some_and(|distribution| distribution.running == Some(true));
+                let live = if wsl.is_some() {
+                    LiveCounts::default()
+                } else {
+                    self.live.get(&key).copied().unwrap_or_default()
+                };
                 let title: SharedString = host.display_name().to_string().into();
                 let address = managed_host_address(host);
                 let group_name: SharedString = format!("host-row-{key}").into();
                 // What runs on the host: the rows listed beneath it.
                 let sessions = self.sessions.by_key.get(&key);
-                let kept = sessions.and_then(|sessions| sessions.kept.as_ref());
+                // What a stopped distribution kept is gone: only one that runs says something
+                // of its servers.
+                let kept = sessions
+                    .and_then(|sessions| sessions.kept.as_ref())
+                    .filter(|_| !stopped);
                 let open_tabs = sessions.map_or(0, |sessions| sessions.tab_ids.len());
                 // Folds only what is listed beneath it: a host nothing runs on has no chevron.
                 let foldable = row.expanded.is_some();
@@ -2003,13 +2034,25 @@ impl SessionSidebar {
                     .flex_none()
                     // The chevron and the row's gap take the slot a host without one leaves empty.
                     .when(!foldable, |el| el.ml(px(TREE_CHEVRON_SLOT)))
-                    .child(muxus_ui::host_icon::host_icon(
-                        host.metadata().and_then(|m| m.icon.as_deref()),
-                        host_kind_icon_name(host.kind()),
-                        16.,
-                        color.unwrap_or(p.text.secondary),
-                    ));
-                if live.connected > 0 {
+                    .child(
+                        // A distribution shows the picture it ships, or a terminal
+                        // (`wslHostIcon`).
+                        match wsl.and_then(|entry| self.local_shells.icon_of(&entry.name)) {
+                            Some(image) => img(image).size(px(16.)).flex_none().into_any_element(),
+                            None => muxus_ui::host_icon::host_icon(
+                                host.metadata().and_then(|m| m.icon.as_deref()),
+                                if wsl.is_some() {
+                                    "TerminalOutlined"
+                                } else {
+                                    host_kind_icon_name(host.kind())
+                                },
+                                16.,
+                                color.unwrap_or(p.text.secondary),
+                            )
+                            .into_any_element(),
+                        },
+                    );
+                if live.connected > 0 || wsl_running {
                     // 7px dot at right -3 / bottom -2 of the icon, inside a 2px
                     // ring in the sidebar color (MUI's box-shadow ring).
                     icon_box = icon_box.child(
@@ -2115,7 +2158,11 @@ impl SessionSidebar {
                         &group_name,
                         ElementId::Name(format!("host-new-{key}").into()),
                         "Add",
-                        "New session",
+                        if wsl.is_some() {
+                            "New terminal"
+                        } else {
+                            "New session"
+                        },
                         move |_, _, cx| {
                             let host = host.clone();
                             let _ = entity.update(cx, |_, cx| {
@@ -2150,7 +2197,20 @@ impl SessionSidebar {
                         },
                     ));
                 }
-                let card = hover_card(host, &self.catalog.profiles);
+                if let Some(distribution) = distribution {
+                    el = el.children(self.wsl_run_action(
+                        &group_name,
+                        &key,
+                        distribution,
+                        theme,
+                        cx,
+                    ));
+                }
+                let card = hover_card(
+                    host,
+                    &self.catalog.profiles,
+                    self.local_shells.listing.host_state(host),
+                );
                 // Hover cards open toward the panes, wherever the sidebar docks.
                 let placement = if self.on_right {
                     Placement::Left
@@ -2187,70 +2247,74 @@ impl SessionSidebar {
                 }
                 // The buttons unfold ahead of the marks, which stay where the pointer went
                 // for them. The mark of the host's own server (Rex) follows them here.
-                el.children(self.environment_mark(&key, window, cx))
-                    .child(bounds_probe(&row_anchor))
-                    // The card would cover an open menu; MUI's modal menu takes
-                    // the hover away from the row.
-                    .when(menu_closed, |el| {
-                        el.tooltip(Tooltip::filed_card(
-                            card.folder,
-                            title,
-                            card.address,
-                            card.details,
-                            Some(row_anchor.clone()),
-                            placement,
-                        ))
-                        .tooltip_show_delay(std::time::Duration::from_millis(400))
-                    })
-                    .on_click(cx.listener(
-                        move |this, event: &muxus_ui::gpui_kit::ClickEvent, _, cx| {
-                            cx.stop_propagation();
-                            let modifiers = event.modifiers();
-                            let clicks = event.click_count() as u32;
-                            // The sessions menu opens beside the row, toward the panes
-                            // (`anchorOrigin: top/toward`), its top on the row's top.
-                            this.click_position = row_anchor
-                                .get()
-                                .map(|row| sessions_list_position(row, on_right))
-                                .or_else(|| event.mouse_position());
-                            this.activate_host(
-                                host_for_click.clone(),
-                                HostActivation {
-                                    new_session: modifiers.shift,
-                                    repeat: clicks > 1,
-                                    clicks: Some(clicks),
-                                    toggle_selection: modifiers.control || modifiers.platform,
-                                    extend_selection: modifiers.shift,
-                                },
-                                cx,
-                            );
-                        },
+                el.children(
+                    (!stopped)
+                        .then(|| self.environment_mark(&key, window, cx))
+                        .flatten(),
+                )
+                .child(bounds_probe(&row_anchor))
+                // The card would cover an open menu; MUI's modal menu takes
+                // the hover away from the row.
+                .when(menu_closed, |el| {
+                    el.tooltip(Tooltip::filed_card(
+                        card.folder,
+                        title,
+                        card.address,
+                        card.details,
+                        Some(row_anchor.clone()),
+                        placement,
                     ))
-                    .on_mouse_down(
-                        MouseButton::Middle,
-                        cx.listener(move |this, _, _, cx| {
-                            this.activate_host(
-                                host_for_middle.clone(),
-                                HostActivation {
-                                    new_session: true,
-                                    ..Default::default()
-                                },
-                                cx,
-                            );
-                        }),
-                    )
-                    .on_mouse_down(
-                        MouseButton::Right,
-                        cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                            cx.stop_propagation();
-                            this.menu = Some(SidebarMenu::Host {
-                                host: host_for_menu.clone(),
-                                position: event.position,
-                            });
-                            cx.notify();
-                        }),
-                    )
-                    .into_any_element()
+                    .tooltip_show_delay(std::time::Duration::from_millis(400))
+                })
+                .on_click(cx.listener(
+                    move |this, event: &muxus_ui::gpui_kit::ClickEvent, _, cx| {
+                        cx.stop_propagation();
+                        let modifiers = event.modifiers();
+                        let clicks = event.click_count() as u32;
+                        // The sessions menu opens beside the row, toward the panes
+                        // (`anchorOrigin: top/toward`), its top on the row's top.
+                        this.click_position = row_anchor
+                            .get()
+                            .map(|row| sessions_list_position(row, on_right))
+                            .or_else(|| event.mouse_position());
+                        this.activate_host(
+                            host_for_click.clone(),
+                            HostActivation {
+                                new_session: modifiers.shift,
+                                repeat: clicks > 1,
+                                clicks: Some(clicks),
+                                toggle_selection: modifiers.control || modifiers.platform,
+                                extend_selection: modifiers.shift,
+                            },
+                            cx,
+                        );
+                    },
+                ))
+                .on_mouse_down(
+                    MouseButton::Middle,
+                    cx.listener(move |this, _, _, cx| {
+                        this.activate_host(
+                            host_for_middle.clone(),
+                            HostActivation {
+                                new_session: true,
+                                ..Default::default()
+                            },
+                            cx,
+                        );
+                    }),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        this.menu = Some(SidebarMenu::Host {
+                            host: host_for_menu.clone(),
+                            position: event.position,
+                        });
+                        cx.notify();
+                    }),
+                )
+                .into_any_element()
             }
             RowNode::Folder {
                 label,
@@ -2572,7 +2636,13 @@ struct HoverCard {
     details: Vec<SharedString>,
 }
 
-fn hover_card(host: &ManagedHost, saved: &[muxus_app::model::SavedHostProfile]) -> HoverCard {
+/// `wsl_state`: whether the distribution a WSL host stands for runs, which is all its
+/// card says of it.
+fn hover_card(
+    host: &ManagedHost,
+    saved: &[muxus_app::model::SavedHostProfile],
+    wsl_state: Option<String>,
+) -> HoverCard {
     let address = managed_host_address(host);
     let path = folder_segments(host.group());
     HoverCard {
@@ -2582,10 +2652,13 @@ fn hover_card(host: &ManagedHost, saved: &[muxus_app::model::SavedHostProfile]) 
         } else {
             vec![address.into()]
         },
-        details: host_detail_lines(host, Some(saved))
-            .into_iter()
-            .map(Into::into)
-            .collect(),
+        details: match wsl_state {
+            Some(state) => vec![state.into()],
+            None => host_detail_lines(host, Some(saved))
+                .into_iter()
+                .map(Into::into)
+                .collect(),
+        },
     }
 }
 

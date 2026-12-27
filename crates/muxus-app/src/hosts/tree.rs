@@ -41,10 +41,10 @@ pub const UNFILED_KEY: &str = "file:unfiled";
 pub const UNPLACED_KEY: &str = "file:unplaced";
 
 /// A distribution that was neither filed in a folder nor given a place among the hosts.
-/// A WSL distribution is not a kind of `ManagedHost` in this tree yet (the WSL hosts add
-/// it), so nothing is unplaced until then.
-fn is_unplaced(_host: &ManagedHost) -> bool {
-    false
+fn is_unplaced(host: &ManagedHost) -> bool {
+    host.wsl_entry().is_some_and(|entry| {
+        entry.metadata.group.as_deref().is_none_or(str::is_empty) && entry.sort_order.is_none()
+    })
 }
 
 /// Index of a folder in `HostTree::folders`.
@@ -1453,6 +1453,7 @@ mod tests {
             .map(|host| match host {
                 ManagedHost::Ssh(entry) => entry.alias.clone(),
                 ManagedHost::Profile(entry) => entry.id.clone(),
+                ManagedHost::Wsl(entry) => entry.name.clone(),
             })
             .collect();
         assert_eq!(keys, ["a", "b", "loose"]);

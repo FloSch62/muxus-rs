@@ -15,6 +15,7 @@ use crate::backend::{Backend, Shared};
 use crate::environments::EnvironmentSource;
 use crate::environments::probe::script_probe_runner;
 use crate::error::{ApiError, ApiResult};
+use crate::wsl::WslKept;
 
 /// What keeps a host's connection while its tmux is asked.
 enum HostLease {
@@ -51,9 +52,10 @@ fn reach(
                 .local_host(Some(shared.local_environment().vars)),
             lease: None,
         }),
-        EnvironmentSource::Wsl { distribution } => {
-            Err(crate::routes::environments::wsl_unreachable(distribution))
-        }
+        // A distribution is asked through `crate::wsl::WslHosts`, which first sees that it runs.
+        EnvironmentSource::Wsl { .. } => Err(ApiError::internal(
+            "a WSL distribution is reached on its own",
+        )),
         EnvironmentSource::Ssh { conn_id } => {
             if let Some(lease) = shared.connections.system_sessions().acquire(conn_id) {
                 // Commands run over the user's ssh; a tmux client needs a channel of
@@ -93,6 +95,30 @@ impl Backend {
         fresh: bool,
     ) -> ApiResult<TmuxReadingResponse> {
         self.run(move |shared| async move {
+            if let EnvironmentSource::Wsl { distribution } = &source {
+                // A distribution nothing of Muxus keeps running is read seldom, so that it
+                // stops when WSL would stop it; what is found is word to its keeper.
+                return shared
+                    .wsl
+                    .polled(&shared, distribution, "sessions/tmux", fresh, |reached| {
+                        let shared = shared.clone();
+                        async move {
+                            let host = shared.wsl.tmux_host(&reached.target);
+                            let reading = shared.tmux.read(&host, fresh).await;
+                            let sessions = reading
+                                .environment
+                                .as_ref()
+                                .map_or(0, |tmux| tmux.sessions.len());
+                            let read = sessions > 0 || reading.problem.is_none();
+                            shared
+                                .wsl
+                                .note_kept(&reached, WslKept::Tmux, read.then_some(sessions))
+                                .await;
+                            Ok(reading)
+                        }
+                    })
+                    .await;
+            }
             let reached = reach(&shared, &source, ConnectionLeaseOwner::Environments)?;
             let reading = shared.tmux.read(&reached.host, fresh).await;
             reached.release();
@@ -112,6 +138,23 @@ impl Backend {
         let mut action = action;
         action.validate().map_err(ApiError::invalid)?;
         self.run(move |shared| async move {
+            if let EnvironmentSource::Wsl { distribution } = &source {
+                // A person asked: a distribution that is stopped is started for it.
+                return shared
+                    .wsl
+                    .within(&shared, distribution, true, |reached| {
+                        let shared = shared.clone();
+                        async move {
+                            let host = shared.wsl.tmux_host(&reached.target);
+                            let done = shared.tmux.act(&host, &action).await;
+                            if done.ok && action.starts_session() {
+                                shared.wsl.session_started(&reached.distribution).await;
+                            }
+                            Ok(done)
+                        }
+                    })
+                    .await;
+            }
             let reached = reach(&shared, &source, ConnectionLeaseOwner::Environments)?;
             let done = shared.tmux.act(&reached.host, &action).await;
             reached.release();
@@ -143,6 +186,9 @@ async fn attach(
     source: EnvironmentSource,
     wanted: TmuxAttachOptions,
 ) -> Result<TmuxAttachment, TmuxAttachError> {
+    if let EnvironmentSource::Wsl { distribution } = &source {
+        return attach_in_wsl(&shared, distribution, &wanted).await;
+    }
     let Reached { host, lease } = reach(&shared, &source, ConnectionLeaseOwner::Terminal)
         .map_err(|error| TmuxAttachError::Other(error.message))?;
     match lease {
@@ -153,4 +199,32 @@ async fn attach(
             attached
         }
     }
+}
+
+/// Attach to a pane of a WSL distribution's tmux. A stopped distribution is started for it;
+/// while the attachment lives the distribution is in use, and it is kept running for the
+/// session, which is to outlive the attachment and Muxus.
+async fn attach_in_wsl(
+    shared: &Arc<Shared>,
+    distribution: &str,
+    wanted: &TmuxAttachOptions,
+) -> Result<TmuxAttachment, TmuxAttachError> {
+    let reached = shared
+        .wsl
+        .within(
+            shared,
+            distribution,
+            true,
+            |reached| async move { Ok(reached) },
+        )
+        .await
+        .map_err(|error| TmuxAttachError::Other(error.message))?;
+    let using = shared
+        .wsl
+        .distributions
+        .use_distribution(&reached.distribution);
+    let host = shared.wsl.tmux_host(&reached.target);
+    let attachment = shared.tmux.attach(&host, wanted).await?;
+    shared.wsl.session_started(&reached.distribution).await;
+    Ok(attachment.keeping(using))
 }

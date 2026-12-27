@@ -67,6 +67,19 @@ const BATCH_TIMEOUT: Duration = Duration::from_secs(60);
 /// Pod lists and topology files can be large, but not this large.
 const MAX_OUTPUT: usize = 16 * 1024 * 1024;
 
+/// Where the Rex app for macOS keeps its `rex`, under the home folder: in its own support
+/// folder and on no PATH. The app itself looks there last, after the PATH and ~/.local/bin.
+pub const REX_APP_CLI_DIR: &str = "Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS";
+
+/// Where a host's tools are looked for beyond the PATH a command gets, as a line of sh.
+/// ~/.local/bin is where tools a user installed for themselves live, Rex among them, and
+/// /opt/homebrew/bin is Homebrew's on a Mac.
+pub fn host_tool_path() -> String {
+    format!(
+        r#"PATH="$PATH:/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin:/snap/bin:/opt/homebrew/bin:$HOME/.local/bin:$HOME/{REX_APP_CLI_DIR}""#
+    )
+}
+
 const SECTION: &str = "@@muxus-env:";
 const EXIT: &str = "@@muxus-env-exit:";
 const MISSING: &str = "@@muxus-env-missing";
@@ -78,8 +91,7 @@ pub fn probe_script(probes: &[Probe]) -> String {
     let mut lines: Vec<String> = vec![
         "LC_ALL=C".into(),
         "export LC_ALL".into(),
-        r#"PATH="$PATH:/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin:/snap/bin""#
-            .into(),
+        host_tool_path(),
         "export PATH".into(),
         r#"muxus_limit="""#.into(),
         format!(

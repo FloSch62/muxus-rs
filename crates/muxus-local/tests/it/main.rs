@@ -15,3 +15,6 @@ mod shell_integration;
 mod terminal_locale;
 mod windows_executable;
 mod wsl;
+mod wsl_distributions;
+mod wsl_hosts;
+mod wsl_system;

@@ -12,6 +12,8 @@
 //! - `MUXUS_LAUNCHER_QUERY=<text>` (default `web`; empty shows the suggestions)
 //! - `MUXUS_LAUNCHER_SCENE=picker` shows the empty pane's host picker instead
 //!   (the `host-picker` capture: opened from the "Saved host" card)
+//! - `MUXUS_LAUNCHER_WSL=1` lists the WSL distributions of `support::wsl` among the shells
+//!   (try `MUXUS_LAUNCHER_QUERY=wsl`)
 //! - `MUXUS_WINDOW=fullscreen` fills the monitor
 //! - `MUXUS_DATA_DIR=<dir>` keeps the sandbox there instead of a temp dir
 
@@ -134,7 +136,7 @@ pub fn main() {
             editing_host: false,
             always_on_top: false,
             shown_command_group: DEFAULT_COMMAND_GROUP_ID.into(),
-            wsl_shell_profiles: Vec::new(),
+            wsl_shell_profiles: wsl_shells(&backend, cx),
             environments: web_containers("web-01"),
             workspaces: query.is_empty().then(|| {
                 let host = Rc::new(DemoLayoutHost {
@@ -155,4 +157,20 @@ pub fn main() {
         launcher.update(cx, |launcher, cx| launcher.set_query(&query, window, cx));
         launcher.into()
     });
+}
+
+/// `MUXUS_LAUNCHER_WSL`: the shells that enter the distributions of a computer with WSL,
+/// whose list every view reads their pictures from.
+fn wsl_shells(
+    backend: &muxus_session::Backend,
+    cx: &mut muxus_ui::gpui_kit::App,
+) -> Vec<muxus_store::prefs::state::LocalShellProfileConfig> {
+    if std::env::var_os("MUXUS_LAUNCHER_WSL").is_none() {
+        return Vec::new();
+    }
+    let distributions = crate::support::wsl::listed();
+    let shells = muxus_app::hosts::wsl::wsl_shell_launchers(&[], true, &distributions);
+    muxus_app::features::wsl::WslFeed::of(backend, cx)
+        .update(cx, |feed, cx| feed.publish(distributions, cx));
+    shells
 }

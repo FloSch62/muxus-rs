@@ -26,6 +26,7 @@ pub fn is_script_host(host: &ManagedHost) -> bool {
     match host {
         ManagedHost::Ssh(_) => true,
         ManagedHost::Profile(entry) => matches!(entry.profile, SavedHostSessionProfile::Ssh(_)),
+        ManagedHost::Wsl(_) => false,
     }
 }
 
@@ -36,6 +37,8 @@ pub fn script_target(host: &ManagedHost) -> Option<ScriptTarget> {
         return None;
     }
     match host {
+        // A WSL distribution is entered through wsl.exe: there is no SSH to run a script over.
+        ManagedHost::Wsl(_) => None,
         ManagedHost::Ssh(entry) => Some(ScriptTarget {
             key: format!("ssh:{}", entry.alias),
             label: host_display_name(entry).to_owned(),

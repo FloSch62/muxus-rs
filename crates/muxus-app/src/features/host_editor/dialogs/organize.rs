@@ -119,6 +119,7 @@ impl OrganizeDialog {
         match &self.host {
             ManagedHost::Ssh(entry) => entry.alias.clone(),
             ManagedHost::Profile(entry) => entry.name.clone(),
+            ManagedHost::Wsl(entry) => entry.name.clone(),
         }
     }
 
