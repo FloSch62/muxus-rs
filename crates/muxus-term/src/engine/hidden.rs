@@ -204,6 +204,13 @@ pub(super) fn carry(grid: &mut Grid<Square>, line: Line, number: u32) {
     grid.row_mut(line).marks().push(TAG, tag, true);
 }
 
+/// Take a row's number away: it is all of its line.
+pub(super) fn forget(grid: &mut Grid<Square>, line: Line) {
+    if grid.row(line).header().has_marks() {
+        grid.row_mut(line).marks().remove(TAG);
+    }
+}
+
 /// What is right of the screen, of every line that is longer than the screen is wide.
 #[derive(Default)]
 pub(super) struct Hidden {

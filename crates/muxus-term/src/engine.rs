@@ -881,6 +881,9 @@ impl Core {
         self.hooks().sync_start();
         // The cursor keeps its column, one past the last included.
         let beyond = self.marks.beyond;
+        // xterm.js makes the cursor's line the first of its list and cuts the list after it:
+        // its ring of lines stays where it is.
+        let start = self.marks.start;
         let rows = self.term.screen_lines();
         let cursor = self.term.grid.cursor.clone();
         let row = cursor.pos.row.0.max(0) as usize;
@@ -897,9 +900,16 @@ impl Core {
         self.advance(b"\x1b[3J");
         self.term.grid.cursor = cursor;
         self.term.grid.cursor.pos.row = Line(0);
+        if self.marks.hidden.is_some() {
+            // Every row below is a new line, as long as the screen is wide.
+            for row in 1..rows {
+                hidden::forget(&mut self.term.grid, Line(row as i32));
+            }
+        }
         self.marks.beyond = beyond;
+        self.marks.start = start;
+        self.hooks().keep_extra();
         if !self.is_alt_screen() {
-            // xterm.js sets its list of lines to the one line: nothing leaves its top.
             self.marks.start_at = self.lines_trimmed();
         }
         // The pen's style is looked up again: the table it pointed into may have been swept.
