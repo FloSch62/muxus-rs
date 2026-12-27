@@ -76,10 +76,14 @@ pub struct WidgetActions {
     pub close: ClickHandler,
 }
 
-fn severity_color(severity: Severity, colors: &MonacoColors) -> Hsla {
+/// `editorMarkerNavigationError.background`, `…Warning…`, `…Info…`: the severity's
+/// squiggle color.
+fn severity_color(severity: Severity, app: &AppTheme) -> Hsla {
+    let colors = MonacoColors::for_theme(app);
     match severity {
         Severity::Error => colors.error,
         Severity::Warning => colors.warning,
+        Severity::Info | Severity::Hint => super::palette::WidgetColors::for_theme(app).info,
     }
 }
 
@@ -126,13 +130,14 @@ pub fn render_problem_widget(
     actions: WidgetActions,
 ) -> AnyElement {
     let colors = MonacoColors::for_theme(app);
-    let frame = severity_color(widget.marker.severity, &colors);
+    let frame = severity_color(widget.marker.severity, app);
     let mut head_background = frame;
     head_background.a *= 0.1;
     let layout = zone_layout(height_in_lines(&widget.marker.message), place.line_height);
     let glyph = match widget.marker.severity {
         Severity::Error => "CodiconError",
         Severity::Warning => "CodiconWarning",
+        Severity::Info | Severity::Hint => "CodiconInfo",
     };
     let title = div()
         .flex()

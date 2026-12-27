@@ -41,6 +41,8 @@ pub struct HighlighterProbe {
     grammar: SharedString,
     tree: Option<tree_sitter::Tree>,
     highlighter: Weak<RefCell<Box<dyn InputHighlighter>>>,
+    /// What folds when a language server says it, in place of what the highlighter finds.
+    folds: Option<Vec<(usize, usize)>>,
 }
 
 /// One editor's probe.
@@ -60,6 +62,68 @@ impl HighlighterProbe {
     /// The syntax tree of the text as it is now, for a tree-sitter grammar.
     pub fn tree(&self) -> Option<&tree_sitter::Tree> {
         self.tree.as_ref()
+    }
+
+    /// The blocks a language server says fold, each as its first line and the last line it
+    /// hides (Monaco's folding region). While they are set, the editor folds by them and
+    /// not by what its highlighter finds, and they follow the lines through every edit
+    /// until the server answers anew. `None` gives the folds back to the highlighter.
+    pub fn set_folds(&mut self, folds: Option<Vec<(usize, usize)>>) {
+        self.folds = folds;
+    }
+
+    /// The blocks a language server said fold, where they are now.
+    pub fn folds(&self) -> Option<&[(usize, usize)]> {
+        self.folds.as_deref()
+    }
+
+    /// What folds in `text` now: the language server's blocks, or else what the highlighter
+    /// finds. For handing to the editor when the first took the other's place.
+    pub fn fold_ranges(&self, text: &Rope) -> Vec<FoldRange> {
+        if let Some(folds) = self.fold_candidates() {
+            return folds;
+        }
+        self.highlighter
+            .upgrade()
+            .and_then(|highlighter| Some(highlighter.try_borrow().ok()?.fold_ranges(text)))
+            .unwrap_or_default()
+    }
+
+    /// The folds as the editor takes them: it hides the lines between a range's two ends.
+    fn fold_candidates(&self) -> Option<Vec<FoldRange>> {
+        let folds = self.folds.as_ref()?;
+        Some(
+            folds
+                .iter()
+                .map(|&(start, end)| FoldRange::new(start, end + 1))
+                .collect(),
+        )
+    }
+
+    /// Follow an edit as Monaco's folding regions do: a region reaches from the end of
+    /// its first line to the end of its last, and both ends move with the text.
+    fn shift_folds(&mut self, edit: &InputEdit) {
+        let Some(folds) = self.folds.as_mut() else {
+            return;
+        };
+        let first = edit.start_position.row;
+        let (old_last, new_last) = (edit.old_end_position.row, edit.new_end_position.row);
+        if old_last == new_last {
+            return;
+        }
+        let moved = |line: usize| {
+            if line < first {
+                line
+            } else if line >= old_last {
+                line - old_last + new_last
+            } else {
+                new_last
+            }
+        };
+        folds.retain_mut(|(start, end)| {
+            (*start, *end) = (moved(*start), moved(*end));
+            end > start
+        });
     }
 
     /// The highlighter's style runs over `range`, as the editor paints them; `None` without a
@@ -101,6 +165,9 @@ impl InputHighlighter for Probed {
         window: &mut Window,
         cx: &mut Context<EditorState>,
     ) {
+        if let Some(edit) = &edit {
+            self.probe.borrow_mut().shift_folds(edit);
+        }
         self.inner
             .borrow_mut()
             .update(edit, text, folding, window, cx);
@@ -114,6 +181,9 @@ impl InputHighlighter for Probed {
         window: &mut Window,
         cx: &mut Context<EditorState>,
     ) {
+        for (edit, _) in edits {
+            self.probe.borrow_mut().shift_folds(edit);
+        }
         self.inner
             .borrow_mut()
             .update_batch(edits, folding, window, cx);
@@ -129,10 +199,18 @@ impl InputHighlighter for Probed {
     }
 
     fn fold_ranges(&self, text: &Rope) -> Vec<FoldRange> {
+        if let Some(folds) = self.probe.borrow().fold_candidates() {
+            return folds;
+        }
         self.inner.borrow().fold_ranges(text)
     }
 
     fn fold_ranges_for_edit(&self, range: Range<usize>, text: &Rope) -> Vec<FoldRange> {
+        // The editor drops the candidates on the edited lines and takes these in their
+        // place: all of a language server's are handed back, each where it is now.
+        if let Some(folds) = self.probe.borrow().fold_candidates() {
+            return folds;
+        }
         self.inner.borrow().fold_ranges_for_edit(range, text)
     }
 }
@@ -148,6 +226,7 @@ pub fn probe_highlighter(
         state.version += 1;
         state.grammar = inner.borrow().language();
         state.tree = None;
+        state.folds = None;
         state.highlighter = Rc::downgrade(&inner);
     }
     Box::new(Probed {
@@ -428,7 +507,45 @@ fn tree_sitter_factory(pools: BracketPools, probe: Option<SharedProbe>) -> Input
 
 #[cfg(test)]
 mod tests {
+    use muxus_ui::gpui_kit::base::input::Point;
+
     use super::*;
+
+    /// A language server's folds keep to their lines while the text changes under them, as
+    /// Monaco's folding regions do between two answers of a folding provider.
+    #[test]
+    fn server_folds_follow_the_lines_through_edits() {
+        // Rows `first..=old_last` became rows `first..=new_last`.
+        let edit = |first: usize, old_last: usize, new_last: usize| InputEdit {
+            start_byte: 0,
+            old_end_byte: 0,
+            new_end_byte: 0,
+            start_position: Point::new(first, 0),
+            old_end_position: Point::new(old_last, 0),
+            new_end_position: Point::new(new_last, 0),
+        };
+        let after = |folds: &[(usize, usize)], edit: InputEdit| {
+            let mut probe = HighlighterProbe::default();
+            probe.set_folds(Some(folds.to_vec()));
+            probe.shift_folds(&edit);
+            probe.folds().unwrap().to_vec()
+        };
+        let folds = [(1, 8), (2, 4), (6, 7)];
+        // Typing in a line moves nothing.
+        assert_eq!(after(&folds, edit(3, 3, 3)), folds);
+        // A new line above everything, and one inside the first inner block.
+        assert_eq!(after(&folds, edit(0, 0, 1)), [(2, 9), (3, 5), (7, 8)]);
+        assert_eq!(after(&folds, edit(3, 3, 4)), [(1, 9), (2, 5), (7, 8)]);
+        // Lines 3 to 5 joined into one: the block that ended among them ends there, and
+        // the ones after move up.
+        assert_eq!(after(&folds, edit(3, 5, 3)), [(1, 6), (2, 3), (4, 5)]);
+        // A block whose lines are all gone is gone.
+        assert_eq!(after(&folds, edit(2, 4, 2)), [(1, 6), (4, 5)]);
+        // Without a server's folds there is nothing to follow.
+        let mut probe = HighlighterProbe::default();
+        probe.shift_folds(&edit(0, 0, 1));
+        assert_eq!(probe.folds(), None);
+    }
 
     #[test]
     fn colors_brackets_by_depth_across_kinds() {

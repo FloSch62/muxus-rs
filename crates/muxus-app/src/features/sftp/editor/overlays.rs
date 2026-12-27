@@ -9,7 +9,8 @@ use std::rc::Rc;
 
 use muxus_ui::gpui_kit::base::input::EditorState;
 use muxus_ui::gpui_kit::{
-    App, Bounds, Entity, Hsla, IntoElement, Pixels, Styled, Window, canvas, fill, point, size,
+    App, Bounds, ContentMask, Entity, Hsla, IntoElement, Pixels, Styled, Window, canvas, fill,
+    point, size,
 };
 use muxus_ui::syntax::MonacoColors;
 use muxus_ui::theme::AppTheme;
@@ -198,8 +199,9 @@ pub struct OverlayData {
     pub cursor_line: usize,
     pub line_count: usize,
     pub selection_empty: bool,
-    /// The line Go to Line previews (0-based), banded across the editor.
-    pub previewed_line: Option<usize>,
+    /// The lines a quick pick previews (the first and the last, 0-based), banded across the
+    /// editor and marked on the ruler: Go to Line's line, Go to Symbol's symbol.
+    pub previewed_lines: Option<(usize, usize)>,
     /// The highlighter's probe and the parse the problems come from: a parse made while the
     /// editor rendered asks for another frame, so the problems follow it.
     pub probe: Option<(SharedProbe, u64)>,
@@ -337,24 +339,37 @@ pub fn under_text_layer(
                 room.set(minimap);
                 window.refresh();
             }
-            if let (Some(line), Some(geometry)) = (
-                data.previewed_line,
+            if let (Some((first, last)), Some(geometry)) = (
+                data.previewed_lines,
                 editor.read(cx).prepaint_caret_geometry(),
             ) {
-                // `editor.rangeHighlightBackground`, the whole line.
-                let top = f32::from(frame.padding_top)
-                    + line as f32 * line_height
-                    + f32::from(geometry.scroll_offset().y);
-                window.paint_quad(fill(
-                    Bounds::new(
-                        point(
-                            bounds.origin.x + Pixels::from(left),
-                            bounds.origin.y + Pixels::from(top),
+                // `editor.rangeHighlightBackground`, the whole lines, as far as they show.
+                let state = editor.read(cx);
+                let display = state.display_map();
+                let first_row = display.buffer_line_to_display_row(first);
+                let end_row = display
+                    .buffer_line_to_display_row_range(last)
+                    .map_or(display.buffer_line_to_display_row(last) + 1, |rows| {
+                        rows.end
+                    })
+                    .max(first_row + 1);
+                let scroll = f32::from(geometry.scroll_offset().y);
+                let top = (f32::from(frame.padding_top) + first_row as f32 * line_height + scroll)
+                    .max(0.);
+                let bottom = (f32::from(frame.padding_top) + end_row as f32 * line_height + scroll)
+                    .min(height);
+                if bottom > top {
+                    window.paint_quad(fill(
+                        Bounds::new(
+                            point(
+                                bounds.origin.x + Pixels::from(left),
+                                bounds.origin.y + Pixels::from(top),
+                            ),
+                            size(Pixels::from(right - left), Pixels::from(bottom - top)),
                         ),
-                        size(Pixels::from(right - left), Pixels::from(line_height)),
-                    ),
-                    colors.range_highlight,
-                ));
+                        colors.range_highlight,
+                    ));
+                }
             }
             if let Some((top, line_height)) = cursor_line_top(&editor, bounds, cx) {
                 let (_, content) = line_boxes(top, line_height, left, right, data.selection_empty);
@@ -401,6 +416,12 @@ pub fn under_text_layer(
             for (mark_lane, extent, color) in merge_marks(&data.marks, &map) {
                 window.paint_quad(fill(lane(mark_lane, extent), color));
             }
+            if let Some(lines) = data.previewed_lines {
+                window.paint_quad(fill(
+                    lane(Lane::Full, map.mark_extent(lines)),
+                    super::palette::WidgetColors::for_theme(app).ruler_range_highlight,
+                ));
+            }
             window.paint_quad(fill(
                 lane(Lane::Full, map.cursor_extent(data.cursor_line)),
                 colors.overview_ruler_cursor,
@@ -437,6 +458,71 @@ pub fn gutter_layer(
                     [true, !data.selection_empty, true, true],
                 );
             }
+        },
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full()
+}
+
+/// Notes where the editor's box is in the window, for what is placed over the text by its
+/// place in the window (the hover, the suggest widget, sticky scroll).
+pub fn box_probe(place: Rc<Cell<Bounds<Pixels>>>) -> impl IntoElement {
+    canvas(move |bounds, _, _| place.set(bounds), |_, (), _, _| {})
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+}
+
+/// The layer over the text: a hint's three dots at the bottom left of its first columns
+/// (Monaco's `squiggly-hint`: a 12 by 3 picture of three dots 2px wide and 2px apart). The
+/// dots are clipped to the text, between the gutter and the room kept on the right.
+pub fn hint_layer(
+    editor: Entity<EditorState>,
+    hints: Vec<usize>,
+    frame: EditorFrame,
+    line_count: usize,
+    right_room: f32,
+    app: &'static AppTheme,
+) -> impl IntoElement {
+    canvas(
+        |_, _, _| {},
+        move |bounds, (), window, cx| {
+            if hints.is_empty() {
+                return;
+            }
+            let color = super::palette::WidgetColors::for_theme(app).hint;
+            let left = content_left(&frame, line_count, window);
+            let text = Bounds::from_corners(
+                point(bounds.origin.x + Pixels::from(left), bounds.origin.y),
+                point(
+                    bounds.origin.x + bounds.size.width - Pixels::from(right_room),
+                    bounds.origin.y + bounds.size.height,
+                ),
+            );
+            // Only the hints on lines the editor laid out have a place.
+            let state = editor.read(cx);
+            let places: Vec<_> = hints
+                .iter()
+                .filter_map(|offset| state.range_to_bounds(&(*offset..*offset)))
+                .map(|at| point(at.origin.x, at.origin.y + at.size.height - Pixels::from(3.)))
+                .collect();
+            window.with_content_mask(Some(ContentMask { bounds: text }), |window| {
+                for place in places {
+                    for dot in 0..3 {
+                        let origin = point(place.x + Pixels::from(4. * dot as f32), place.y);
+                        window.paint_quad(
+                            fill(
+                                Bounds::new(origin, size(Pixels::from(2.), Pixels::from(2.))),
+                                color,
+                            )
+                            .corner_radii(Pixels::from(1.)),
+                        );
+                    }
+                }
+            });
         },
     )
     .absolute()
