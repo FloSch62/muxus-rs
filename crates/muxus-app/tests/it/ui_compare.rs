@@ -597,3 +597,27 @@ fn the_compare_dialog_shows_its_texts_in_two_editors_beside_an_overview_ruler(
     drop(view);
     drop(runtime);
 }
+
+#[gpui::test]
+fn f7_goes_from_change_to_change_in_a_comparison(cx: &mut TestAppContext) {
+    let mut view = open(DiffMode::SideBySide, DiffLook::GIT, (1100., 600.), cx);
+    let word = view.offset(MODIFIED, "key003");
+    let at = view.place(MODIFIED, word);
+    view.click(at);
+    // F7 goes to the next change and Shift+F7 back, around the ends.
+    let line_of = |view: &mut Opened, side: usize| {
+        let (_, cursor) = view.selection(side);
+        let text = view
+            .editor(side)
+            .read_with(&view.cx, |state, _| state.value());
+        text[..cursor].matches('\n').count()
+    };
+    let start = line_of(&mut view, MODIFIED);
+    view.keys("f7");
+    let first = line_of(&mut view, MODIFIED);
+    view.keys("f7");
+    let second = line_of(&mut view, MODIFIED);
+    assert!(start < first && first < second, "{start} {first} {second}");
+    view.keys("shift-f7");
+    assert_eq!(line_of(&mut view, MODIFIED), first);
+}
