@@ -181,6 +181,8 @@ pub struct Emulator {
     title: String,
     /// DECSCNM: the screen is shown in reverse video.
     reverse_video: bool,
+    /// Whether the terminal has the keyboard focus, as its owner said last.
+    focused: bool,
     scrollback_limit: usize,
     /// A received LF also returns to the start of the line (a host's implicit CR).
     implicit_cr: bool,
@@ -232,6 +234,7 @@ impl Emulator {
             cell_size,
             title: String::new(),
             reverse_video: false,
+            focused: false,
             scrollback_limit: config.scrollback,
             implicit_cr: false,
             image_pixel_limit: image_pixel_limit(ACTIVE_IMAGE_STORAGE_MB),
@@ -715,6 +718,9 @@ impl Emulator {
                     self.core.cursor_restored();
                 }
                 (5, _) => self.reverse_video = set,
+                // xterm.js says whether it has the focus the moment a program asks for the
+                // reports; the changes after that are the owner's to send.
+                (1004, true) => self.reply(if self.focused { "\x1b[I" } else { "\x1b[O" }),
                 // DECNKM, which the engine has as DECKPAM and DECKPNM alone.
                 (66, true) => self.core.process(b"\x1b="),
                 (66, false) => self.core.process(b"\x1b>"),
@@ -864,6 +870,12 @@ impl Emulator {
     /// Focus in/out reports (DECSET 1004).
     pub fn focus_reporting(&self) -> bool {
         self.core.focus_reporting()
+    }
+
+    /// Whether the terminal has the keyboard focus: what a program is told when it turns the
+    /// focus reports on. Whoever owns the terminal sends the reports of the changes itself.
+    pub fn set_focused(&mut self, focused: bool) {
+        self.focused = focused;
     }
 
     /// The kitty keyboard flags the program negotiated.
@@ -2250,6 +2262,11 @@ mod tests {
         );
         // Each as the program set it.
         term.write(b"\x1b[?1;6;66;1004;2004;2026h\x1b[?7;25l\x1b[4;20h\x1b[2 q");
+        // Turning the focus reports on is answered with who has the focus.
+        assert_eq!(replies(&mut term), "\x1b[O");
+        term.set_focused(true);
+        term.write(b"\x1b[?1004l\x1b[?1004h");
+        assert_eq!(replies(&mut term), "\x1b[I");
         term.write(b"\x1b[?1003h\x1b[?1016h\x1b[?47h");
         let set: Vec<u32> = ask(&mut term, true, &private)
             .into_iter()

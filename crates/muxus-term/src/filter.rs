@@ -123,10 +123,10 @@ const BARE_OSC: [u32; 5] = [104, 105, 110, 111, 112];
 /// toggle others (the cursor, 25) on every redraw; those stay in the byte stream.
 pub const TRACKED_PRIVATE_MODES: [u16; 9] = [9, 1000, 1002, 1003, 1006, 1016, 47, 1047, 1049];
 /// The private modes the emulator follows because the engine does them differently from xterm.js
-/// or not at all: reverse video (5), the application keypad (66) and the saved cursor (1048).
-/// The alternate screens without a saved cursor (47, 1047), which the engine lacks too, are
-/// among the tracked ones.
-const ENGINE_PRIVATE_MODES: [u16; 3] = [5, 66, 1048];
+/// or not at all: reverse video (5), the application keypad (66), the first focus report
+/// (1004) and the saved cursor (1048). The alternate screens without a saved cursor (47, 1047),
+/// which the engine lacks too, are among the tracked ones.
+const ENGINE_PRIVATE_MODES: [u16; 4] = [5, 66, 1004, 1048];
 /// Private modes the engine has and xterm.js does not, which the engine is never told to switch
 /// on (the emulator answers DECRQM itself, and reports them as unknown): DECLRMM (69, left and right margins: with it on,
 /// `CSI s` would set margins instead of saving the cursor) and grapheme clustering (2027: a

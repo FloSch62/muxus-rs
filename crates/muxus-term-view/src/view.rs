@@ -1191,6 +1191,8 @@ impl TerminalView {
         self.focused = focused;
         self.restart_blink();
         self.schedule_tick(cx);
+        // The emulator answers a program that turns focus reports on later.
+        self.emulator.set_focused(focused);
         if self.emulator.focus_reporting() && !self.closed {
             let report = if focused {
                 b"\x1b[I".to_vec()
@@ -4064,6 +4066,25 @@ mod tests {
         // On the primary screen too, with nothing laid over the rows.
         write(&view, cx, "prompt");
         assert_eq!(view.update(cx, built), 1);
+    }
+
+    #[gpui::test]
+    fn a_program_that_asks_for_focus_reports_hears_at_once_who_has_the_focus(
+        cx: &mut TestAppContext,
+    ) {
+        let (view, ends, cx) = terminal(cx, TerminalSettings::default(), 20, 4);
+        view.update(cx, |view, cx| view.set_focused(true, cx));
+        assert_eq!(sent(&ends, cx), "");
+        write(&view, cx, "\x1b[?1004h");
+        assert_eq!(sent(&ends, cx), "\x1b[I");
+        // The changes are reported as before.
+        view.update(cx, |view, cx| view.set_focused(false, cx));
+        assert_eq!(sent(&ends, cx), "\x1b[O");
+        write(&view, cx, "\x1b[?1004l\x1b[?1004h");
+        assert_eq!(sent(&ends, cx), "\x1b[O");
+        write(&view, cx, "\x1b[?1004l");
+        view.update(cx, |view, cx| view.set_focused(true, cx));
+        assert_eq!(sent(&ends, cx), "");
     }
 
     /// A program that opens a synchronized update is still putting the screen together: the
