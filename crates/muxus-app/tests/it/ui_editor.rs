@@ -1658,6 +1658,27 @@ fn suggestions_are_listed_narrowed_and_put_in_as_monaco_does(cx: &mut TestAppCon
         "ethernet",
     ]);
     assert_eq!(suggest_rows(window, cx), Some((all.clone(), 0)));
+    // Ctrl+Space shows more of the row the keys are on beside the list, row after row,
+    // until it is pressed again.
+    let told = |cx: &mut TestAppContext| {
+        window
+            .update(cx, |scene, _, cx| scene.editor.read(cx).suggest_told())
+            .unwrap()
+    };
+    assert_eq!(told(cx), None);
+    key(cx, "ctrl-space");
+    assert_eq!(
+        told(cx),
+        Some((Some("Administrative state of the port".to_string()), None))
+    );
+    key(cx, "down");
+    assert_eq!(
+        told(cx),
+        Some((Some("Enter the access context".to_string()), None))
+    );
+    key(cx, "up ctrl-space");
+    assert_eq!(told(cx), None);
+    assert_eq!(suggest_rows(window, cx), Some((all.clone(), 0)));
 
     // What is typed narrows the list: only a word that starts with it is left, and srpls
     // is not asked again.
@@ -1763,6 +1784,41 @@ fn suggestions_are_listed_narrowed_and_put_in_as_monaco_does(cx: &mut TestAppCon
     cx.run_until_parked();
     assert_eq!(suggest_view(window, cx), SuggestView::Empty);
     key(cx, "escape");
+    assert_eq!(suggest_view(window, cx), SuggestView::Hidden);
+
+    // A click in the text closes a list, and so does the keyboard going elsewhere.
+    key(cx, "ctrl-space");
+    answer(&line, is_completion, port_suggestions(4, 10, 10));
+    cx.run_until_parked();
+    assert_eq!(suggest_view(window, cx), SuggestView::Open);
+    let at = window
+        .update(cx, |scene, _, cx| {
+            scene.editor.read(cx).text_bounds(0..1, cx)
+        })
+        .unwrap()
+        .expect("the first character is on screen");
+    let mut visual = VisualTestContext::from_window(window.into(), cx);
+    visual.simulate_click(at.center(), Modifiers::none());
+    visual.run_until_parked();
+    assert_eq!(suggest_view(window, cx), SuggestView::Hidden);
+    // (A window tells of the keyboard only while it is the one in front.)
+    let draw = |cx: &mut TestAppContext| {
+        cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))
+            .unwrap();
+        cx.run_until_parked();
+    };
+    cx.update_window(window.into(), |_, window, _| window.activate_window())
+        .unwrap();
+    draw(cx);
+    key(cx, "ctrl-space");
+    answer(&line, is_completion, port_suggestions(0, 0, 0));
+    cx.run_until_parked();
+    assert_eq!(suggest_view(window, cx), SuggestView::Open);
+    window
+        .update(cx, |scene, window, cx| scene.elsewhere.focus(window, cx))
+        .unwrap();
+    // (The editor hears of it when the window is next drawn.)
+    draw(cx);
     assert_eq!(suggest_view(window, cx), SuggestView::Hidden);
 }
 
@@ -1930,4 +1986,52 @@ fn a_block_goes_in_as_a_snippet_and_tab_walks_its_stops(cx: &mut TestAppContext)
     key(cx, "escape");
     assert_eq!(snippet_stops(window, cx), []);
     assert!(front_text(window, cx).unwrap().contains("mtu 9212 \n"));
+}
+
+/// Tab at the end of a word asks srpls and puts its best suggestion in without showing a
+/// list (`tabCompletion`); when there is nothing to put in, the tab is typed.
+#[gpui::test]
+fn tab_at_the_end_of_a_word_puts_the_best_suggestion_in(cx: &mut TestAppContext) {
+    const CONFIG: &str = "configure {\n    port 1/1/c1 {\n        adm\n    }\n}\n";
+    let fx = Fixture::start(|root| {
+        std::fs::write(root.join("pe1.sros.cfg"), CONFIG).unwrap();
+    });
+    let line = FakeLine::default();
+    let window = open_sr_config(&fx, &line, cx);
+    line.take_sent();
+    let key = |cx: &mut TestAppContext, keys: &str| {
+        cx.simulate_keystrokes(window.into(), keys);
+        cx.run_until_parked();
+    };
+    let word_end = CONFIG.find("adm").unwrap() + 3;
+    place_cursor(window, word_end, cx);
+    key(cx, "tab");
+    assert_eq!(asked(&line), [(2, 11)]);
+    // Nothing is typed while srpls is asked, and nothing shows.
+    assert_eq!(front_text(window, cx).as_deref(), Some(CONFIG));
+    pass(cx, 60);
+    assert_eq!(suggest_view(window, cx), SuggestView::Hidden);
+    answer(&line, is_completion, port_suggestions(2, 8, 11));
+    cx.run_until_parked();
+    assert_eq!(suggest_view(window, cx), SuggestView::Hidden);
+    assert_eq!(
+        front_text(window, cx).as_deref(),
+        Some("configure {\n    port 1/1/c1 {\n        admin-state \n    }\n}\n")
+    );
+    assert_eq!(cursor(window, cx), Some(word_end + 9));
+
+    // srpls has nothing for the word: Tab is the editor's.
+    let end = CONFIG.find("c1 {").unwrap() + 2;
+    place_cursor(window, end, cx);
+    line.take_sent();
+    key(cx, "tab");
+    assert_eq!(asked(&line), [(1, 15)]);
+    answer(&line, is_completion, serde_json::json!([]));
+    cx.run_until_parked();
+    let text = front_text(window, cx).unwrap();
+    assert!(
+        text.starts_with("configure {\n    port 1/1/c1  "),
+        "{text:?}"
+    );
+    assert_eq!(asked(&line), [(1, 15)]);
 }

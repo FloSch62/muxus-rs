@@ -9,13 +9,14 @@
 use std::collections::HashSet;
 
 use lsp_types::{CompletionItem, CompletionTextEdit, TextEdit};
+use muxus_ui::gpui_kit::base::TextView;
 use muxus_ui::gpui_kit::base::input::{
     Backspace, Enter, Escape, IndentInline, InputEditsEvent, MoveDown, MovePageDown, MovePageUp,
     MoveUp, OutdentInline, Redo, Rope, Undo,
 };
 use muxus_ui::gpui_kit::{
-    BoxShadow, ContentMask, Div, FontWeight, HighlightStyle, ScrollHandle, Stateful, StyledText,
-    anchored, canvas, deferred, fill, outline, point, size,
+    Anchor, BoxShadow, ContentMask, Div, FontWeight, HighlightStyle, ScrollHandle, Stateful,
+    StyleRefinement, StyledText, anchored, canvas, deferred, fill, outline, point, size,
 };
 
 use super::super::palette::WidgetColors;
@@ -37,6 +38,8 @@ const SHOWN_ROWS: usize = 12;
 const WIDTH: f32 = 430.;
 /// The room kept between the list and the window's edges.
 const VERTICAL_ROOM: f32 = 22.;
+/// How wide what a row has to tell is shown beside the list.
+const DETAILS_WIDTH: f32 = 330.;
 const HORIZONTAL_ROOM: f32 = 14.;
 
 pub(super) const LOADING: &str = "Loading...";
@@ -90,6 +93,8 @@ pub(super) struct Suggesting {
     focused: usize,
     /// "Show More": what the row the keys are on has to tell, beside the list.
     details: bool,
+    /// Where that was drawn last, for its height.
+    details_box: Rc<Cell<Bounds<Pixels>>>,
     list: ScrollHandle,
     request: u64,
     ask: Option<Task<()>>,
@@ -907,15 +912,8 @@ impl RemoteEditorWorkspace {
         } else {
             snippet::escape(&item.insert_text)
         };
-        self.snippet_insert(
-            &path,
-            &template,
-            before,
-            after,
-            !item.keep_whitespace,
-            window,
-            cx,
-        );
+        let fit = !item.keep_whitespace;
+        self.snippet_insert(&path, &template, (before, after), fit, window, cx);
         if item.next_stop {
             self.snippet_step(&path, Some(true), window, cx);
         }
@@ -928,8 +926,7 @@ impl RemoteEditorWorkspace {
         &mut self,
         path: &str,
         template: &str,
-        before: usize,
-        after: usize,
+        (before, after): (usize, usize),
         adjust: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1221,6 +1218,23 @@ impl RemoteEditorWorkspace {
         Some((labels, suggesting.focused))
     }
 
+    /// What stands beside the list while it shows more of the row the keys are on: what
+    /// the row tells in short, and at length.
+    pub fn suggest_told(&self) -> Option<(Option<String>, Option<String>)> {
+        let suggesting = &self.suggesting;
+        let path = suggesting.path.as_deref()?;
+        let item = suggesting
+            .model
+            .as_ref()?
+            .item(self.suggest_listed(path)?)?;
+        let more = item.documentation.is_some()
+            || item
+                .detail
+                .as_ref()
+                .is_some_and(|detail| *detail != item.label);
+        (suggesting.details && more).then(|| (item.detail.clone(), item.documentation.clone()))
+    }
+
     /// The stops of the snippet the file in front is in: where each is, and whether it
     /// is the last one.
     pub fn snippet_stops(&self) -> Vec<(Range<usize>, bool)> {
@@ -1237,6 +1251,14 @@ impl RemoteEditorWorkspace {
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    /// Write a snippet at the cursors of the file in front, fitted to their lines, and go
+    /// to its first stop (Monaco's "Insert Snippet").
+    pub fn insert_snippet(&mut self, template: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(path) = self.options.active_path.clone() {
+            self.snippet_insert(&path, template, (0, 0), true, window, cx);
+        }
     }
 
     /// Give the text of the file in front the keyboard, with the cursor at `offset`.
@@ -1380,7 +1402,7 @@ impl RemoteEditorWorkspace {
             SuggestView::Empty => Some(NO_SUGGESTIONS),
             _ => None,
         };
-        let (width, height, above, body) = if let Some(message) = message {
+        let (width, height, above, body, told) = if let Some(message) = message {
             let body = div()
                 .size_full()
                 .pl(px(22.))
@@ -1388,7 +1410,7 @@ impl RemoteEditorWorkspace {
                 .items_center()
                 .child(message)
                 .into_any_element();
-            (WIDTH / 2., row_height, false, body)
+            (WIDTH / 2., row_height, false, body, None)
         } else {
             let model = suggesting.model.as_ref()?;
             let count = model.entries().len();
@@ -1577,7 +1599,10 @@ impl RemoteEditorWorkspace {
                 .child(list)
                 .child(bar)
                 .into_any_element();
-            (width, height, above, body)
+            let told = focused
+                .filter(|_| suggesting.details && more)
+                .map(|item| (item.detail.clone(), item.documentation.clone()));
+            (width, height, above, body, told)
         };
         let left = caret_left
             .min(window_width - (width + 2. + HORIZONTAL_ROOM))
@@ -1608,15 +1633,130 @@ impl RemoteEditorWorkspace {
             .line_height(px(row_height))
             .text_color(colors.suggest_foreground)
             .child(body);
-        Some(
+        let list = deferred(
+            anchored()
+                .position(point(px(left), px(top)))
+                .snap_to_window()
+                .child(widget),
+        )
+        .with_priority(1);
+        // What the row has to tell, beside the list: right of it where that fits, else
+        // left of it, else under or over it (`SuggestDetailsOverlay`).
+        let details = told.map(|(detail, documentation)| {
+            let (right, bottom) = (left + width + 2., top + height + 2.);
+            let measured = f32::from(suggesting.details_box.get().size.height);
+            let east = window_width - (right + 1. + HORIZONTAL_ROOM) - DETAILS_WIDTH;
+            let west = left - 1. - HORIZONTAL_ROOM - DETAILS_WIDTH;
+            let vertical = if above {
+                top - VERTICAL_ROOM - measured
+            } else {
+                window_height - bottom - VERTICAL_ROOM - measured
+            };
+            let beside = east >= 0. || west >= 0. || east.max(west) >= vertical;
+            let (x, pane_width) = if !beside {
+                (left, width - 2.)
+            } else if east >= 0. || east >= west {
+                (right - 1., DETAILS_WIDTH)
+            } else {
+                (
+                    (left - DETAILS_WIDTH - 1.).max(HORIZONTAL_ROOM),
+                    DETAILS_WIDTH,
+                )
+            };
+            // Level with the top of a list under the line; with the bottom of one over
+            // it once it is the taller of the two.
+            let (corner, y, room) = if !beside && above {
+                (Anchor::BottomLeft, top + 1., top - VERTICAL_ROOM)
+            } else if !beside {
+                (
+                    Anchor::TopLeft,
+                    bottom - 1.,
+                    window_height - bottom - VERTICAL_ROOM,
+                )
+            } else if above && measured > height + 2. {
+                (Anchor::BottomLeft, bottom, bottom - 2. - VERTICAL_ROOM)
+            } else {
+                (
+                    Anchor::TopLeft,
+                    top,
+                    window_height - top - 2. - VERTICAL_ROOM,
+                )
+            };
+            let both = detail.is_some() && documentation.is_some();
+            let code = StyleRefinement::default()
+                .font_family(fonts::MONO)
+                .bg(colors.code_background)
+                .rounded(px(3.))
+                .px(px(13. * 0.4));
+            let pane = div()
+                .id("suggest-details")
+                .debug_selector(|| "suggest-details".to_string())
+                .occlude()
+                .relative()
+                .w(px(pane_width + 2.))
+                .min_h(px(2. * row_height + 2.))
+                .max_h(px(room.max(2. * row_height) + 2.))
+                .overflow_y_scroll()
+                .border_1()
+                .border_color(colors.suggest_border)
+                .bg(colors.suggest_background)
+                .text_color(colors.suggest_foreground)
+                .text_size(px(13.))
+                .line_height(px(row_height))
+                .child(box_probe(suggesting.details_box.clone()))
+                .children(detail.map(|detail| {
+                    // Capped as Monaco caps it.
+                    let detail = match detail.char_indices().nth(100_000) {
+                        Some((cut, _)) => format!("{}…", &detail[..cut]),
+                        None => detail,
+                    };
+                    div()
+                        .mr(px(24.))
+                        .pt(px(4.))
+                        .pb(px(if both { 12. } else { 4. }))
+                        .pl(px(5.))
+                        .opacity(0.7)
+                        .font_family(fonts::MONO)
+                        .child(detail)
+                }))
+                .children(documentation.map(|told| {
+                    div().px(px(5.)).py(px(4.)).font_family(fonts::UI).child(
+                        TextView::markdown("suggest-details-docs", told)
+                            .inline_code_style(code)
+                            .selectable(false),
+                    )
+                }))
+                .child(
+                    div()
+                        .id("suggest-details-close")
+                        .absolute()
+                        .top(px(6.))
+                        .right(px(2.))
+                        .size(px(row_height))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, window, cx| {
+                                window.prevent_default();
+                                cx.stop_propagation();
+                                this.suggesting.details = false;
+                                cx.notify();
+                            }),
+                        )
+                        .child(icon("CodiconClose", 14., colors.suggest_foreground)),
+                );
             deferred(
                 anchored()
-                    .position(point(px(left), px(top)))
+                    .anchor(corner)
+                    .position(point(px(x), px(y)))
                     .snap_to_window()
-                    .child(widget),
+                    .child(pane),
             )
-            .with_priority(1)
-            .into_any_element(),
-        )
+            .with_priority(2)
+        });
+        Some(div().child(list).children(details).into_any_element())
     }
 }

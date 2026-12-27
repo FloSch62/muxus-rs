@@ -1708,6 +1708,11 @@ mod tests {
 
     use super::*;
 
+    /// One range, as a list of ranges.
+    fn one(range: Range<usize>) -> Vec<Range<usize>> {
+        std::iter::once(range).collect()
+    }
+
     /// Monaco's own parser, whitespace fitting and variables on these templates (run under
     /// Node): the template, the whitespace of the line, the indentation (size, blanks),
     /// whether whitespace is fitted, whether a last stop is enforced; then the text and the
@@ -2308,49 +2313,49 @@ mod tests {
         assert_eq!(session.step(Some(true)), [15..16, 22..23, 29..30]);
         assert!(session.within_placeholders(&[15..16, 22..23, 29..30]));
         assert!(session.within_placeholders(&[16..16, 23..23, 30..30]));
-        assert!(!session.within_placeholders(&[16..16]));
+        assert!(!session.within_placeholders(&one(16..16)));
         assert!(!session.within_placeholders(&[12..12, 23..23, 30..30]));
         // Typing over them (the first, then the second, then the third) keeps each in place.
         session.apply_edit(15, 16, 3);
         session.apply_edit(24, 25, 3);
         session.apply_edit(33, 34, 3);
         assert_eq!(session.step(None), [15..18, 24..27, 33..36]);
-        assert_eq!(session.step(Some(true)), [30..31]);
+        assert_eq!(session.step(Some(true)), one(30..31));
         assert!(!session.is_at_first() && !session.is_at_last());
         assert_eq!(session.step(Some(false)), [15..18, 24..27, 33..36]);
-        assert_eq!(session.step(Some(true)), [30..31]);
-        assert_eq!(session.step(Some(true)), [43..43]);
+        assert_eq!(session.step(Some(true)), one(30..31));
+        assert_eq!(session.step(Some(true)), one(43..43));
         assert!(session.is_at_last());
         // The last stop is no place to stay in.
-        assert!(!session.within_placeholders(&[43..43]));
+        assert!(!session.within_placeholders(&one(43..43)));
         // Beyond the last there is nothing.
-        assert_eq!(session.step(Some(true)), [43..43]);
+        assert_eq!(session.step(Some(true)), one(43..43));
     }
 
     #[test]
     fn a_stop_whose_text_was_deleted_is_passed_over() {
         let (_, mut session) = session("${1:one} ${2:two} ${3:three}", 0);
-        assert_eq!(session.step(Some(true)), [0..3]);
+        assert_eq!(session.step(Some(true)), one(0..3));
         // The second stop's text goes, with the blank after it.
         session.apply_edit(4, 8, 0);
-        assert_eq!(session.step(Some(true)), [4..9]);
-        assert_eq!(session.step(Some(false)), [0..3]);
+        assert_eq!(session.step(Some(true)), one(4..9));
+        assert_eq!(session.step(Some(false)), one(0..3));
     }
 
     #[test]
     fn a_snippet_written_into_a_stop_takes_its_place_among_the_stops() {
         let (_, mut session) = session("a ${1:one} b ${2:two} c", 0);
-        assert_eq!(session.step(Some(true)), [2..5]);
+        assert_eq!(session.step(Some(true)), one(2..5));
         // "one" is replaced by the text of "x(${1:y}, ${2:z})$0".
         let nested = Snippet::parse("x(${1:y}, ${2:z})$0", true, true);
         assert!(!nested.is_trivial());
         session.apply_edit(2, 5, nested.text().len());
         session.merge(vec![OneSnippet::new(&nested, 2, "")]);
-        assert_eq!(session.step(None), [4..5]);
-        assert_eq!(session.step(Some(true)), [7..8]);
-        assert_eq!(session.step(Some(true)), [9..9]);
-        assert_eq!(session.step(Some(true)), [12..15]);
-        assert_eq!(session.step(Some(true)), [17..17]);
+        assert_eq!(session.step(None), one(4..5));
+        assert_eq!(session.step(Some(true)), one(7..8));
+        assert_eq!(session.step(Some(true)), one(9..9));
+        assert_eq!(session.step(Some(true)), one(12..15));
+        assert_eq!(session.step(Some(true)), one(17..17));
         assert!(session.is_at_last());
         // Text and a lone last stop at the end are trivial: nothing to merge.
         assert!(Snippet::parse("access {}$0", true, true).is_trivial());
@@ -2362,7 +2367,7 @@ mod tests {
     fn choices_and_escapes() {
         let (text, mut session) = session("${1|one,two|} $0", 3);
         assert_eq!(text, "one ");
-        assert_eq!(session.step(Some(true)), [3..6]);
+        assert_eq!(session.step(Some(true)), one(3..6));
         assert_eq!(
             session.active_choice(),
             Some((3..6, vec!["one".to_string(), "two".to_string()]))

@@ -11,7 +11,9 @@
 //! `preview` (the file is only being looked at: its tab is slanted, and `README.md` is kept
 //! beside it), `position` (`deploy.sh` opened at line 4, column 3, as a terminal link does).
 //! `sr` (a Nokia SR OS config checked by a stand-in for srpls, the SR Tree beside it),
-//! `sr-menu` (the menu of its status bar item) and `sr-goto` (Go to path).
+//! `sr-menu` (the menu of its status bar item), `sr-goto` (Go to path), `sr-suggest`
+//! (what srpls offers in a port, listed at the cursor) and `sr-snippet` (a snippet with
+//! stops written into the port, its first stop selected).
 //! `MUXUS_THEME=dark` for the dark variants; `MUXUS_EDITOR_FILE=<local file>` opens that file
 //! instead. Everything lives in a scratch folder; nothing touches the real home directory.
 
@@ -288,6 +290,9 @@ fn sr_hover(position: SrPosition) -> Value {
     })
 }
 
+/// A snippet with stops: a name that stands twice, a choice, and the last stop.
+const SR_SNIPPET: &str = "ethernet {\n\tmode ${1|access,network,hybrid|}\n\tdescription \"${2:to} ${3:pe2}\"\n\tmtu ${4:9212}\n\t# ${2} ${3}$0\n}\n";
+
 /// The config as the stand-in was last told it.
 static SR_TEXT: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
 
@@ -558,7 +563,7 @@ pub fn main() {
                             column: 3,
                         });
                     }
-                    "sr" | "sr-menu" | "sr-goto" => {
+                    "sr" | "sr-menu" | "sr-goto" | "sr-suggest" | "sr-snippet" => {
                         options.paths = vec![file("pe1.sros.cfg")];
                         options.active_path = Some(file("pe1.sros.cfg"));
                     }
@@ -598,6 +603,15 @@ pub fn main() {
                                 match scene.as_str() {
                                     "sr-menu" => workspace.show_sr_menu(cx),
                                     "sr-goto" => workspace.open_sr_goto_path(window, cx),
+                                    "sr-suggest" => {
+                                        let at = SR_CONFIG.find("connector {").unwrap_or(0);
+                                        workspace.suggest_at(at, window, cx);
+                                    }
+                                    "sr-snippet" => {
+                                        let at = SR_CONFIG.find("connector {").unwrap_or(0);
+                                        workspace.place_cursor(at, window, cx);
+                                        workspace.insert_snippet(SR_SNIPPET, window, cx);
+                                    }
                                     _ => workspace.show_sr_tree(true, cx),
                                 }
                             });
