@@ -497,7 +497,10 @@ impl Core {
             // up for every line that came back, and back with what was trimmed off the top.
             let trimmed = (self.lines_trimmed() - evicted) as usize;
             // What is trimmed off the top takes the saved cursor's line up with it.
-            self.saved_line[0] = self.saved_line[0].map(|line| (line - trimmed as i64).max(0));
+            if trimmed > 0 {
+                let saved = &mut self.saved_line[0];
+                *saved = saved.map(|line| (line - trimmed as i64).max(0));
+            }
             let now = self.scrollback_len() + trimmed;
             top = if now >= history {
                 top + (now - history)
@@ -511,7 +514,7 @@ impl Core {
                 self.scrollback_len() as i64 + i64::from(self.term.grid.saved_cursor.pos.row.0);
             let buffer = resize::Buffer {
                 first: self.marks.first[0],
-                saved: self.saved_line[0].unwrap_or(engine).max(0) as usize,
+                saved: self.saved_line[0].unwrap_or(engine),
                 top,
                 limit: self.scrollback_limit,
                 start: self.marks.start,
@@ -521,7 +524,7 @@ impl Core {
                 term.resize(size(cols, rows, cell));
             });
             self.marks.first[0] = done.first;
-            self.saved_line[0] = Some(done.saved as i64);
+            self.saved_line[0] = Some(done.saved);
             top = done.top;
             self.pictures_follow(&done.lines);
             lines = track_lines.then_some(done.lines);
@@ -849,7 +852,9 @@ impl Core {
         self.hooks().keep_extra();
         // The saved cursor's line is counted from the top of the buffer.
         let left = before.saturating_sub(self.scrollback_len()) as i64;
-        self.saved_line[0] = self.saved_line[0].map(|line| (line - left).max(0));
+        if left > 0 {
+            self.saved_line[0] = self.saved_line[0].map(|line| (line - left).max(0));
+        }
         self.marks.start_at = self.lines_trimmed();
         self.marks.careful = true;
     }

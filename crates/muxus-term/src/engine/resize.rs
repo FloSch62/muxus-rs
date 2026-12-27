@@ -272,8 +272,8 @@ fn swap<L: EventListener>(term: &mut Crosswords<L>, first: usize, second: usize)
 pub(super) struct Buffer {
     /// Whether the first line continues one that left the scrollback.
     pub first: bool,
-    /// The line the saved cursor is on (`savedY`).
-    pub saved: usize,
+    /// The line the saved cursor is on (`savedY`). xterm.js lets it go below nought.
+    pub saved: i64,
     /// The line the viewport's top row shows (`ydisp`).
     pub top: usize,
     /// Lines of scrollback kept.
@@ -285,7 +285,7 @@ pub(super) struct Buffer {
 /// What a change of width made of [`Buffer`], and where the lines went.
 pub(super) struct Reflowed {
     pub first: bool,
-    pub saved: usize,
+    pub saved: i64,
     pub top: usize,
     pub lines: LineMap,
 }
@@ -295,7 +295,7 @@ struct Book {
     ybase: usize,
     y: usize,
     ydisp: usize,
-    saved: usize,
+    saved: i64,
     /// `lines.length`.
     len: usize,
     rows: usize,
@@ -350,7 +350,7 @@ pub(super) fn columns<L: EventListener>(
     book.y = book.y.min(book.len.saturating_sub(book.ybase + 1));
     let grid = &mut term.grid;
     grid.cursor.pos.row = Line(book.y.min(rows - 1) as i32);
-    let saved = (book.saved as i64 - book.ybase as i64).clamp(0, rows as i64 - 1);
+    let saved = (book.saved - book.ybase as i64).clamp(0, rows as i64 - 1);
     grid.saved_cursor.pos.row = Line(saved as i32);
     Reflowed {
         first: wrapped.first().copied().unwrap_or(false),
@@ -509,7 +509,7 @@ fn larger<L: EventListener>(
             back += 1;
         }
     }
-    book.saved = book.saved.saturating_sub(removed);
+    book.saved = (book.saved - removed as i64).max(0);
     pull(term, back);
     wrapped.truncate(total - removed);
     for index in total - removed..book.len {
@@ -602,7 +602,11 @@ fn smaller<L: EventListener>(
         let last_length = trimmed(&group.rows[count - 1].cells);
         let lengths = new_lengths(&group, old_cols, new_cols);
         if lengths.len() < count {
-            // xterm.js fails here (it reads a row the line does not have) and leaves the line.
+            // A line that needs fewer rows than it has (one row with nothing in it that
+            // continues the row before): xterm.js leaves it as it is, and still counts the
+            // saved cursor's line by the rows it "gained", which is one fewer.
+            let gained = lengths.len() as i64 - count as i64;
+            book.saved = (book.saved + gained).min(book.ybase as i64 + rows - 1);
             continue;
         }
         let add = lengths.len() - count;
@@ -684,8 +688,7 @@ fn smaller<L: EventListener>(
                 book.ybase += 1;
             }
         }
-        let floor = (book.ybase as i64 + rows - 1).max(0) as usize;
-        book.saved = (book.saved + add).min(floor);
+        book.saved = (book.saved + add as i64).min(book.ybase as i64 + rows - 1);
     }
     if inserts.is_empty() {
         return;
@@ -787,7 +790,7 @@ fn smaller<L: EventListener>(
         book.len = book.len + short - lost;
         book.ybase -= lost;
         book.ydisp = book.ydisp.saturating_sub(lost);
-        book.saved = book.saved.saturating_sub(lost);
+        book.saved -= lost as i64;
         lines.trim += lost;
         term.grid.update_history(limit);
     }
