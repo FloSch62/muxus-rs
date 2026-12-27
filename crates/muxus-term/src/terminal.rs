@@ -1,7 +1,8 @@
-//! The terminal emulator: `par-term-emu-core-rust` behind the Muxus stream filter, with the
-//! behaviour Muxus configures xterm.js for — Unicode 11 widths, ED2 scrolling the screen into the
-//! scrollback (`scrollOnEraseInDisplay`), OSC 52 writes without reads, shell-integration marks and
-//! current-directory tracking, kitty keyboard and graphics, and xterm's window-size reports.
+//! The terminal emulator: the engine (rio-vt, see [`crate::engine`]) behind the Muxus stream
+//! filter, with the behaviour Muxus configures xterm.js for — Unicode 11 widths, ED2 scrolling the
+//! screen into the scrollback (`scrollOnEraseInDisplay`), OSC 52 writes without reads,
+//! shell-integration marks and current-directory tracking, kitty keyboard and graphics, and
+//! xterm's window-size reports.
 //!
 //! The emulator is UI-free: feed it output with [`Emulator::write`], read what it wants to tell the
 //! session and the app with [`Emulator::take_events`], and paint it through the [`TextBuffer`] and
@@ -9,19 +10,11 @@
 
 use std::collections::HashMap;
 
-use par_term_emu_core_rust::cell::{Cell, UnderlineStyle as CoreUnderline};
-use par_term_emu_core_rust::color::{Color, NamedColor};
-use par_term_emu_core_rust::cursor::CursorStyle as CoreCursorStyle;
-use par_term_emu_core_rust::graphics::TerminalGraphic;
-use par_term_emu_core_rust::grid::BufferReflow;
-use par_term_emu_core_rust::terminal::Terminal as Core;
-
 use crate::buffer::{CellText, TextBuffer};
 use crate::color::{Rgba, parse_css_color};
 use crate::color_stack::ColorStack;
-use crate::filter::{
-    ANSI_BLACK_BG_SENTINEL, ANSI_WHITE_FG_SENTINEL, DEFAULT_FG_SENTINEL, Segment, StreamFilter,
-};
+use crate::engine::{Core, LineMap};
+use crate::filter::{Query, Segment, StreamFilter};
 use crate::mouse::{MouseEncoding, MouseProtocol};
 use crate::osc52::{Osc52Action, handle_osc52};
 use crate::palette::{ResolvedPalette, TerminalTheme};
@@ -30,10 +23,7 @@ use crate::program_status::{
     parse_program_status,
 };
 use crate::shell_integration::{CommandMarkerHost, CommandTracker, CwdTracker};
-use crate::style::{
-    CellColor, CellStyle, ColorOverrides, EffectiveColors, SPECIAL_COLORS, StyledCell,
-    UnderlineStyle,
-};
+use crate::style::{ColorOverrides, EffectiveColors, SPECIAL_COLORS, StyledCell};
 
 /// What the emulator tells its owner after processing output.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -96,6 +86,8 @@ pub struct ImagePlacement {
 
 /// The image storage of the visible tab, in MB (`ACTIVE_IMAGE_STORAGE_MB` in
 /// `TerminalViewImpl.tsx`).
+/// The xterm.js the Electron app ships (`@xterm/xterm`'s `Version.ts`), which XTVERSION names.
+const XTERM_VERSION: &str = "6.1.0-beta.340";
 pub const ACTIVE_IMAGE_STORAGE_MB: f64 = 64.0;
 /// The image storage of a tab in the background, in MB.
 pub const BACKGROUND_IMAGE_STORAGE_MB: f64 = 16.0;
@@ -105,19 +97,10 @@ fn image_pixel_limit(megabytes: f64) -> usize {
     (megabytes.clamp(0.5, 1000.0) / 4.0 * 1_000_000.0) as usize
 }
 
-fn stored_image_pixels(core: &Core) -> usize {
-    core.all_graphics()
-        .iter()
-        .chain(core.all_scrollback_graphics())
-        .filter(|graphic| !graphic.is_virtual)
-        .map(|graphic| graphic.width * graphic.height)
-        .sum()
-}
-
 /// The rows of the screen whose cells changed, see [`Emulator::take_changed_rows`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChangedRows {
-    /// More than single rows.
+    /// More than single rows: a scroll, a resize, the other screen, a picture.
     All,
     /// These rows of the screen, the first one 0; none of them when nothing changed.
     Rows(Vec<usize>),
@@ -139,93 +122,6 @@ impl Default for EmulatorConfig {
             rows: 24,
             scrollback: 10_000,
         }
-    }
-}
-
-const fn rgb(value: (u8, u8, u8)) -> Color {
-    Color::Rgb(value.0, value.1, value.2)
-}
-
-/// The cell color a stored color stands for.
-fn fg_color(color: Color) -> CellColor {
-    match color {
-        Color::Named(NamedColor::White) => CellColor::Default,
-        Color::Rgb(r, g, b) if (r, g, b) == DEFAULT_FG_SENTINEL => CellColor::Default,
-        Color::Rgb(r, g, b) if (r, g, b) == ANSI_WHITE_FG_SENTINEL => CellColor::Palette(7),
-        other => plain_color(other),
-    }
-}
-
-fn bg_color(color: Color) -> CellColor {
-    match color {
-        Color::Named(NamedColor::Black) => CellColor::Default,
-        Color::Rgb(r, g, b) if (r, g, b) == ANSI_BLACK_BG_SENTINEL => CellColor::Palette(0),
-        other => plain_color(other),
-    }
-}
-
-fn plain_color(color: Color) -> CellColor {
-    match color {
-        Color::Named(named) => CellColor::Palette(named as u8),
-        Color::Indexed(index) => CellColor::Palette(index),
-        Color::Rgb(r, g, b) => CellColor::Rgb(r, g, b),
-    }
-}
-
-/// Whether a program wrote this cell. Blank and erased cells keep the emulator's built-in
-/// default foreground, which the filter's pen never uses.
-fn has_content(cell: &Cell) -> bool {
-    !(cell.c() == ' '
-        && cell.fg() == Color::Named(NamedColor::White)
-        && cell.combining().is_empty())
-        && cell.c() != '\0'
-}
-
-fn cell_text(cell: &Cell) -> CellText {
-    if cell.flags().wide_char_spacer() {
-        return CellText::new("", 0);
-    }
-    let width = if cell.flags().wide_char() { 2 } else { 1 };
-    if has_content(cell) {
-        CellText::new(cell.get_grapheme(), width)
-    } else {
-        CellText::new("", width)
-    }
-}
-
-fn styled_cell(cell: &Cell) -> StyledCell {
-    let text = cell_text(cell);
-    let flags = cell.flags();
-    let underline = if flags.underline() {
-        match flags.underline_style {
-            CoreUnderline::None | CoreUnderline::Straight => UnderlineStyle::Single,
-            CoreUnderline::Double => UnderlineStyle::Double,
-            CoreUnderline::Curly => UnderlineStyle::Curly,
-            CoreUnderline::Dotted => UnderlineStyle::Dotted,
-            CoreUnderline::Dashed => UnderlineStyle::Dashed,
-        }
-    } else {
-        UnderlineStyle::None
-    };
-    StyledCell {
-        text: text.text,
-        width: text.width,
-        style: CellStyle {
-            fg: fg_color(cell.fg()),
-            bg: bg_color(cell.bg()),
-            // Only SGR 58 sets it, so ANSI white is palette 7, never the default stand-in.
-            underline_color: cell.underline_color().map(plain_color),
-            underline,
-            bold: flags.bold(),
-            dim: flags.dim(),
-            italic: flags.italic(),
-            blink: flags.blink(),
-            inverse: flags.reverse(),
-            invisible: flags.hidden(),
-            strikethrough: flags.strikethrough(),
-            overline: flags.overline(),
-        },
-        hyperlink: flags.hyperlink_id.map(|id| id.get()),
     }
 }
 
@@ -283,9 +179,8 @@ pub struct Emulator {
     /// Cell size in logical pixels, for the pixel-size reports.
     cell_size: (f32, f32),
     title: String,
-    bell_count: u64,
-    /// Absolute top line of every image seen on screen, so it stays put in the scrollback.
-    image_tops: HashMap<u64, (u64, usize)>,
+    /// DECSCNM: the screen is shown in reverse video.
+    reverse_video: bool,
     scrollback_limit: usize,
     /// A received LF also returns to the start of the line (a host's implicit CR).
     implicit_cr: bool,
@@ -295,10 +190,6 @@ pub struct Emulator {
     /// screen they are on: a full-screen program has lines of its own.
     markers: HashMap<u64, (u64, bool)>,
     next_marker: u64,
-    /// When the program opened the synchronized update it has not ended yet.
-    update_opened: Option<std::time::Instant>,
-    /// The content generation [`Emulator::take_changed_rows`] last saw.
-    rows_seen: u64,
 }
 
 impl std::fmt::Debug for Emulator {
@@ -312,26 +203,14 @@ impl std::fmt::Debug for Emulator {
 
 impl Emulator {
     pub fn new(config: EmulatorConfig, theme: &TerminalTheme) -> Self {
-        let mut core = Core::with_scrollback(
+        let cell_size = (8.0, 17.0);
+        let core = Core::new(
             usize::from(config.cols.max(2)),
             usize::from(config.rows.max(1)),
             config.scrollback,
+            cell_size,
         );
-        core.set_unicode_version(par_term_emu_core_rust::UnicodeVersion::Unicode11);
-        core.set_allow_clipboard_read(false);
-        // Scrollback lines without their trailing blank cells: a scrolled
-        // line then costs in proportion to its text, not the screen width.
-        // Readers already pad short lines (scrollback lines keep the width
-        // they scrolled off at, so they are short after the screen widens).
-        core.set_compact_scrollback(true);
-        // Resizes treat the scrollback and the screen as one buffer, as xterm.js does: the
-        // cursor follows its line, lines come back from the scrollback, and a width change
-        // rewraps everything but the cursor's line.
-        core.set_xterm_resize(true);
-        // Every character keeps its own width (`❤️` is 1 column, `👨‍💻` 4), as `wcwidth` counts
-        // and xterm.js with Unicode 11 widths draws, so the cursor stays where the program puts it.
-        core.set_codepoint_widths(true);
-        let mut emulator = Self {
+        Self {
             core,
             filter: StreamFilter::new(),
             events: Vec::new(),
@@ -350,28 +229,15 @@ impl Emulator {
             program_status: true,
             replies_muted: false,
             display_offset: 0,
-            cell_size: (8.0, 17.0),
+            cell_size,
             title: String::new(),
-            bell_count: 0,
-            image_tops: HashMap::new(),
+            reverse_video: false,
             scrollback_limit: config.scrollback,
             implicit_cr: false,
             image_pixel_limit: image_pixel_limit(ACTIVE_IMAGE_STORAGE_MB),
             markers: HashMap::new(),
             next_marker: 0,
-            update_opened: None,
-            rows_seen: u64::MAX,
-        };
-        emulator.init_pen();
-        emulator.apply_palette();
-        emulator
-    }
-
-    /// Point the emulator's pen at the default-foreground stand-in, so every written cell is told
-    /// apart from a blank one.
-    fn init_pen(&mut self) {
-        self.core.set_default_fg(rgb(DEFAULT_FG_SENTINEL));
-        self.core.process(b"\x1b[0m");
+        }
     }
 
     /// The palette entry in effect: the theme's, or what a program set with OSC 4.
@@ -383,16 +249,6 @@ impl Emulator {
             .unwrap_or(self.palette.ansi[usize::from(index)])
     }
 
-    /// Keep the engine's copy of the ANSI colors (which its own palette reports read) in step.
-    fn apply_palette(&mut self) {
-        for index in 0..16 {
-            let c = self.palette_color(index as u8);
-            let _ = self
-                .core
-                .set_ansi_palette_color(index, Color::Rgb(c.r, c.g, c.b));
-        }
-    }
-
     // ---- configuration -------------------------------------------------------------------
 
     pub fn set_theme(&mut self, theme: &TerminalTheme) {
@@ -401,7 +257,6 @@ impl Emulator {
         }
         self.theme = theme.clone();
         self.palette = ResolvedPalette::new(theme);
-        self.apply_palette();
     }
 
     pub fn theme(&self) -> &TerminalTheme {
@@ -426,7 +281,7 @@ impl Emulator {
     }
 
     fn apply_implicit_cr(&mut self) {
-        if self.core.line_feed_new_line_mode() != self.implicit_cr {
+        if self.core.line_feed_new_line() != self.implicit_cr {
             self.core.process(if self.implicit_cr {
                 b"\x1b[20h"
             } else {
@@ -457,15 +312,7 @@ impl Emulator {
     /// The cell size in logical pixels, for CSI 14/16 t reports and images.
     pub fn set_cell_size(&mut self, width: f32, height: f32) {
         self.cell_size = (width, height);
-        self.core.set_cell_dimensions(
-            width.round().max(1.0) as u32,
-            height.round().max(1.0) as u32,
-        );
-        let (cols, rows) = self.core.size();
-        self.core.set_pixel_size(
-            (width * cols as f32).round() as usize,
-            (height * rows as f32).round() as usize,
-        );
+        self.core.set_cell_size(width, height);
     }
 
     pub fn scrollback_limit(&self) -> usize {
@@ -480,7 +327,7 @@ impl Emulator {
         }
         let before = self.lines_trimmed();
         self.scrollback_limit = lines;
-        self.core.set_max_scrollback(lines);
+        self.core.set_scrollback_limit(lines);
         self.after_change(before);
     }
 
@@ -493,8 +340,7 @@ impl Emulator {
             return;
         }
         self.image_pixel_limit = limit;
-        self.enforce_image_limit();
-        self.track_images();
+        self.core.enforce_image_limit(limit);
     }
 
     /// The image storage limit in MB.
@@ -504,33 +350,7 @@ impl Emulator {
 
     /// Image data held, in MB (the image addon's `storageUsage`).
     pub fn image_storage_usage(&self) -> f64 {
-        stored_image_pixels(&self.core) as f64 * 4.0 / 1_000_000.0
-    }
-
-    /// The image addon's `_evictOldest`: drop the oldest images until the rest fit the limit.
-    /// The newest image always stays, as the addon stores it after making room.
-    fn enforce_image_limit(&mut self) {
-        let mut images: Vec<(u64, usize)> = self
-            .core
-            .all_graphics()
-            .iter()
-            .chain(self.core.all_scrollback_graphics())
-            .filter(|graphic| !graphic.is_virtual)
-            .map(|graphic| (graphic.id, graphic.width * graphic.height))
-            .collect();
-        let mut stored: usize = images.iter().map(|(_, pixels)| pixels).sum();
-        if stored <= self.image_pixel_limit {
-            return;
-        }
-        images.sort_by_key(|(id, _)| *id);
-        let store = self.core.graphics_store_mut();
-        for (id, pixels) in &images[..images.len() - 1] {
-            if stored <= self.image_pixel_limit {
-                break;
-            }
-            store.remove_graphic_everywhere(*id);
-            stored -= pixels;
-        }
+        self.core.stored_image_pixels() as f64 * 4.0 / 1_000_000.0
     }
 
     // ---- geometry ------------------------------------------------------------------------
@@ -553,84 +373,57 @@ impl Emulator {
             return;
         }
         let before = self.lines_trimmed();
-        let alternate = self.core.is_alt_screen_active();
-        let primary = self.core.grid();
-        let floor = (primary.total_lines_scrolled() - primary.scrollback_len()) as u64;
-        // The alternate screen has no scrollback: the primary viewport is at its bottom.
-        let viewed = if alternate {
-            primary.scrollback_len()
-        } else {
-            self.viewport_top()
-        };
-        let top = self.core.resize_with_viewport(cols, rows, viewed);
-        if let Some(reflow) = self.core.take_buffer_reflow() {
-            self.follow_reflow(floor, &reflow);
+        let alternate = self.core.is_alt_screen();
+        let resized = self
+            .core
+            .resize(cols, rows, self.viewport_top(), !alternate);
+        if let Some(lines) = &resized.lines {
+            self.follow_reflow(lines);
         }
         if !alternate {
-            self.display_offset = self.scrollback_len().saturating_sub(top);
+            self.display_offset = self.scrollback_len().saturating_sub(resized.viewport_top);
         }
-        self.set_cell_size(self.cell_size.0, self.cell_size.1);
         self.after_change(before);
     }
 
     /// The buffer was resized: what the emulator marks on lines follows them, as xterm's
     /// markers do. Marks on a line that went away (a row emptied by joining a wrapped line, or a
-    /// line trimmed off the top) are disposed; an image keeps the line its top moved into.
-    /// `floor` is the primary screen's first absolute line before the resize.
-    fn follow_reflow(&mut self, floor: u64, reflow: &BufferReflow) {
-        let first = floor + reflow.trimmed as u64;
-        let old_len = reflow.lines.len() as u64;
-        let marker = |line: u64| -> Option<u64> {
-            match line.checked_sub(floor) {
-                Some(index) if index < old_len => {
-                    reflow.lines[index as usize].map(|line| first + line as u64)
-                }
-                // Past the buffer's end: not a line any more.
-                Some(_) => None,
-                None => Some(line),
-            }
-        };
+    /// line trimmed off the top) are disposed.
+    fn follow_reflow(&mut self, lines: &LineMap) {
         self.failed_commands = self
             .failed_commands
             .iter()
-            .filter_map(|line| marker(*line))
+            .filter_map(|line| lines.follow(*line))
             .collect();
         self.failed_commands.dedup();
-        self.commands.map_marker(|line| marker(*line));
+        self.commands.map_marker(|line| lines.follow(*line));
         // The alternate screen is not reflowed, and its lines count on their own.
-        self.markers
-            .retain(|_, (line, alternate)| match (*alternate, marker(*line)) {
+        self.markers.retain(
+            |_, (line, alternate)| match (*alternate, lines.follow(*line)) {
                 (true, _) => true,
                 (false, Some(moved)) => {
                     *line = moved;
                     true
                 }
                 (false, None) => false,
-            });
-        let image = |line: u64| -> u64 {
-            match line.checked_sub(floor) {
-                Some(index) if index < old_len => reflow
-                    .follow(index as usize)
-                    .map_or(first, |line| first + line as u64),
-                _ => line,
-            }
-        };
-        for (top, _) in self.image_tops.values_mut() {
-            *top = image(*top);
-        }
+            },
+        );
     }
 
     // ---- input ---------------------------------------------------------------------------
 
     /// Process program output.
     pub fn write(&mut self, data: &[u8]) {
-        let before = self.lines_trimmed() + self.core.active_grid().scrollback_len() as u64;
+        let before = self.lines_trimmed() + self.scrollback_len() as u64;
         let segments = self.filter.feed(data);
         for segment in segments {
             match segment {
                 Segment::Bytes(bytes) => self.core.process(&bytes),
                 Segment::Osc { code, data } => self.handle_osc(code, &data),
-                Segment::EraseDisplay => self.erase_display(),
+                // ED 2. On the normal screen the screen's lines scroll into the scrollback
+                // instead of being blanked (xterm.js's `scrollOnEraseInDisplay`), so a shell
+                // that clears on login cannot destroy restored history.
+                Segment::EraseDisplay => self.core.erase_display(),
                 Segment::Reset { hard } => {
                     if hard && self.implicit_cr {
                         // The option outlives a reset, as xterm.js's does.
@@ -646,9 +439,9 @@ impl Emulator {
                         self.cursor_blink = None;
                         self.overrides = ColorOverrides::default();
                         self.color_stack = ColorStack::default();
-                        self.apply_palette();
+                        self.reverse_video = false;
+                        self.core.after_reset();
                     }
-                    self.init_pen();
                 }
                 Segment::PrivateModes { modes, set } => self.private_modes(&modes, set),
                 Segment::CursorStyle(style) => self.cursor_style(style),
@@ -656,44 +449,54 @@ impl Emulator {
                 Segment::PushColors(params) => self.push_colors(&params),
                 Segment::PopColors(params) => self.pop_colors(&params),
                 Segment::ReportColors => self.reply(self.color_stack.report()),
+                Segment::CursorSaved => self.core.cursor_saved(),
+                Segment::CursorRestored => self.core.cursor_restored(),
+                Segment::Erase { above: false } => self.core.erase_below(),
+                Segment::Erase { above: true } => self.core.erase_above(),
+                Segment::BackTab(count) => self.core.back_tab(count),
+                Segment::Overline(on) => self.core.set_overline(on),
+                Segment::Picture(picture) => self.core.picture_placed(picture),
+                Segment::ScrollUp {
+                    count,
+                    at_cursor: false,
+                } => self.core.scroll_up(count),
+                Segment::ScrollUp {
+                    count,
+                    at_cursor: true,
+                } => self.core.delete_lines(count),
+                Segment::Query(query) => self.answer(query),
             }
         }
         self.collect_core_events();
         // A viewport scrolled back stays on its lines while output arrives (xterm's
         // isUserScrolling); at the bottom it follows the output.
-        let after = self.lines_trimmed() + self.core.active_grid().scrollback_len() as u64;
+        let after = self.lines_trimmed() + self.scrollback_len() as u64;
         if self.display_offset > 0 && after > before {
             self.display_offset += (after - before) as usize;
         }
         self.display_offset = self.display_offset.min(self.scrollback_len());
-        self.enforce_image_limit();
-        self.track_images();
+        self.core.enforce_image_limit(self.image_pixel_limit);
     }
 
     fn after_change(&mut self, _trimmed_before: u64) {
         self.display_offset = self.display_offset.min(self.scrollback_len());
         self.collect_core_events();
-        self.track_images();
     }
 
     fn collect_core_events(&mut self) {
-        let responses = self.core.drain_responses();
-        if !responses.is_empty() && !self.replies_muted {
-            self.events.push(EmulatorEvent::Reply(responses));
+        self.core.settle();
+        let replies = self.core.take_replies();
+        if !replies.is_empty() && !self.replies_muted {
+            self.events.push(EmulatorEvent::Reply(replies));
         }
         if self.core.title() != self.title {
             let title = self.core.title().to_string();
             self.title = title.clone();
             self.events.push(EmulatorEvent::TitleChanged(title));
         }
-        let bells = self.core.bell_count();
-        if bells != self.bell_count {
-            self.bell_count = bells;
+        if self.core.take_bell() {
             self.events.push(EmulatorEvent::Bell);
         }
-        // The emulator's own event queues are not used; keep them from growing.
-        let _ = self.core.poll_events();
-        let _ = self.core.drain_bell_events();
     }
 
     /// Events produced since the last call, in order.
@@ -704,7 +507,7 @@ impl Emulator {
     fn reply(&mut self, data: impl Into<Vec<u8>>) {
         // Answers the engine queued for earlier sequences go first, so a program that fences
         // a query with DA1 reads the replies in the order it asked.
-        let earlier = self.core.drain_responses();
+        let earlier = self.core.take_replies();
         if self.replies_muted {
             return;
         }
@@ -840,7 +643,6 @@ impl Emulator {
                 self.set_indexed_color(index, Some(color));
             }
         }
-        self.apply_palette();
     }
 
     /// OSC 104 and OSC 105: back to the theme's colors for the listed entries (numbered as in
@@ -860,7 +662,6 @@ impl Emulator {
                 self.set_indexed_color(index, None);
             }
         }
-        self.apply_palette();
     }
 
     /// XTPUSHCOLORS: save the OSC 4 and OSC 10/11/12 colors, once per parameter, as xterm does.
@@ -877,7 +678,6 @@ impl Emulator {
                 self.overrides = colors;
             }
         }
-        self.apply_palette();
     }
 
     fn private_modes(&mut self, modes: &[u16], set: bool) {
@@ -891,11 +691,76 @@ impl Emulator {
                 (1006, true) => self.mouse_encoding = MouseEncoding::Sgr,
                 (1016, true) => self.mouse_encoding = MouseEncoding::SgrPixels,
                 (1006 | 1016, false) => self.mouse_encoding = MouseEncoding::Default,
-                (47 | 1047 | 1049, _) => self.display_offset = 0,
-                (2026, _) => self.update_opened = set.then(std::time::Instant::now),
+                (47 | 1047 | 1049, _) => {
+                    self.display_offset = 0;
+                    match (mode, set) {
+                        // The engine has `?1049` alone, which the program's bytes did.
+                        (1049, true) => self.core.cursor_saved_for_alt(),
+                        (1049, false) => {
+                            // Leaving restores the cursor saved on entering.
+                            self.core.cursor_restored();
+                            self.core.left_alt_screen();
+                        }
+                        (_, true) => self.core.enter_alt_screen(),
+                        (_, false) => self.core.leave_alt_screen(),
+                    }
+                }
+                // The engine has no `?1048`: it is DECSC and DECRC.
+                (1048, true) => {
+                    self.core.process(b"\x1b7");
+                    self.core.cursor_saved();
+                }
+                (1048, false) => {
+                    self.core.process(b"\x1b8");
+                    self.core.cursor_restored();
+                }
+                (5, _) => self.reverse_video = set,
                 _ => {}
             }
         }
+    }
+
+    /// Answer what xterm.js answers in the Electron app, so a program finds the same terminal
+    /// in both: the engine would say it is Rio, with Rio's features.
+    fn answer(&mut self, query: Query) {
+        let reply = match query {
+            // The image addon's: a VT220 with Sixel, national character sets and ANSI colors.
+            Query::PrimaryAttributes => "\x1b[?62;4;9;22c".to_string(),
+            Query::SecondaryAttributes => "\x1b[>0;276;0c".to_string(),
+            Query::Version => format!("\x1bP>|xterm.js({XTERM_VERSION})\x1b\\"),
+            Query::CursorPosition => {
+                let cursor = self.core.cursor();
+                format!("\x1b[?{};{}R", cursor.row + 1, cursor.col + 1)
+            }
+            Query::UnknownMode(mode) => format!("\x1b[?{mode};0$y"),
+            // `InputHandler.requestStatusString`.
+            Query::Status(setting) => {
+                let value = match setting.as_str() {
+                    "\"q" => Some(format!("{}\"q", u8::from(self.core.pen_protected()))),
+                    "\"p" => Some("61;1\"p".to_string()),
+                    "r" => {
+                        let (top, bottom) = self.core.scroll_region();
+                        Some(format!("{};{}r", top + 1, bottom + 1))
+                    }
+                    "m" => Some("0m".to_string()),
+                    " q" => {
+                        let style = match self.cursor_shape {
+                            Some(CursorShape::Underline) => 4,
+                            Some(CursorShape::Bar) => 6,
+                            _ => 2,
+                        };
+                        let blink = self.cursor_blink.unwrap_or(true);
+                        Some(format!("{} q", style - u8::from(blink)))
+                    }
+                    _ => None,
+                };
+                match value {
+                    Some(value) => format!("\x1bP1$r{value}\x1b\\"),
+                    None => "\x1bP0$r\x1b\\".to_string(),
+                }
+            }
+        };
+        self.reply(reply);
     }
 
     fn cursor_style(&mut self, style: u16) {
@@ -926,30 +791,6 @@ impl Emulator {
         }
     }
 
-    /// ED 2. On the normal screen the screen's lines scroll into the scrollback instead of being
-    /// blanked, so a shell that clears on login cannot destroy restored history.
-    fn erase_display(&mut self) {
-        let (cols, rows) = self.core.size();
-        let full_region = self.core.scroll_region() == (0, rows.saturating_sub(1));
-        if self.core.is_alt_screen_active() || self.core.origin_mode() || !full_region {
-            self.core.process(b"\x1b[2J");
-            return;
-        }
-        let grid = self.core.active_grid();
-        let last = (0..rows).rev().find(|row| {
-            grid.row(*row)
-                .is_some_and(|cells| cells.iter().any(has_content))
-        });
-        let Some(last) = last else { return };
-        let cursor = *self.core.cursor();
-        let mut sequence = format!("\x1b[{rows};1H").into_bytes();
-        sequence.extend(std::iter::repeat_n(b'\n', last + 1));
-        sequence.extend(
-            format!("\x1b[{};{}H", cursor.row + 1, cursor.col.min(cols - 1) + 1).into_bytes(),
-        );
-        self.core.process(&sequence);
-    }
-
     // ---- state ---------------------------------------------------------------------------
 
     pub fn title(&self) -> &str {
@@ -961,7 +802,7 @@ impl Emulator {
     }
 
     pub fn is_alt_screen(&self) -> bool {
-        self.core.is_alt_screen_active()
+        self.core.is_alt_screen()
     }
 
     pub fn application_cursor(&self) -> bool {
@@ -974,12 +815,12 @@ impl Emulator {
 
     /// Focus in/out reports (DECSET 1004).
     pub fn focus_reporting(&self) -> bool {
-        self.core.focus_tracking()
+        self.core.focus_reporting()
     }
 
     /// The kitty keyboard flags the program negotiated.
     pub fn kitty_keyboard_flags(&self) -> u16 {
-        self.core.keyboard_flags()
+        self.core.kitty_keyboard_flags()
     }
 
     pub fn mouse_protocol(&self) -> MouseProtocol {
@@ -991,16 +832,14 @@ impl Emulator {
     }
 
     /// A synchronized update (`CSI ? 2026 h`) is open: the program is still putting the screen
-    /// together, and what is drawn now may be half of it. One that never ends counts as over
-    /// after a second, as in xterm.js.
+    /// together, and what is drawn now may be half of it.
     pub fn synchronized_update(&self) -> bool {
-        self.update_opened
-            .is_some_and(|opened| opened.elapsed() < std::time::Duration::from_secs(1))
+        self.core.synchronized_update()
     }
 
     /// DECSCNM reverse video.
     pub fn reverse_video(&self) -> bool {
-        self.core.reverse_video()
+        self.reverse_video
     }
 
     pub fn cursor(&self) -> CursorState {
@@ -1009,52 +848,48 @@ impl Emulator {
             line: self.scrollback_len() + cursor.row,
             col: cursor.col.min(self.cols().saturating_sub(1)),
             visible: cursor.visible,
-            shape: self.cursor_shape.or(match cursor.style {
-                CoreCursorStyle::BlinkingBlock => None,
-                CoreCursorStyle::SteadyBlock => Some(CursorShape::Block),
-                CoreCursorStyle::BlinkingUnderline | CoreCursorStyle::SteadyUnderline => {
-                    Some(CursorShape::Underline)
-                }
-                CoreCursorStyle::BlinkingBar | CoreCursorStyle::SteadyBar => Some(CursorShape::Bar),
-            }),
+            shape: self.cursor_shape,
             blink: self.cursor_blink,
         }
     }
 
     // ---- lines and scrolling -------------------------------------------------------------
 
-    /// Pack rows of the scrollback into less memory; returns whether more is left to do.
-    /// Nothing here: this engine keeps scrollback lines one way only.
-    pub fn compact_scrollback(&mut self, _blocks: usize) -> bool {
-        false
+    pub fn scrollback_len(&self) -> usize {
+        self.core.scrollback_len()
     }
 
-    pub fn scrollback_len(&self) -> usize {
-        self.core.active_grid().scrollback_len()
+    /// Pack rows of the scrollback into less memory, at most `blocks` blocks of 256 rows (a
+    /// block takes well under a millisecond). Output leaves the rows it scrolled away as they
+    /// were written, and reading a packed row (drawing it, searching, copying) unpacks its
+    /// block; whoever owns the terminal calls this once it has rested, until it returns
+    /// `false` (nothing left to pack). What can be read stays the same.
+    pub fn compact_scrollback(&mut self, blocks: usize) -> bool {
+        self.core.compact_scrollback(blocks)
     }
 
     /// Lines dropped from the top of the scrollback since the terminal started.
     /// A number that grows whenever the screen's or the scrollback's cells
-    /// change (the engine's damage generation): a renderer that remembers it
+    /// change (and when the cursor moves): a renderer that remembers it
     /// can tell that nothing it drew from the buffer changed.
     pub fn content_generation(&self) -> u64 {
-        self.core.damage_generation()
+        self.core.generation()
     }
 
-    /// The rows of the screen whose cells changed since this was last asked. This engine
-    /// does not say which: all of them whenever anything changed.
+    /// The rows of the screen whose cells changed since this was last asked; a row the
+    /// cursor left or came to counts as changed. A program that redraws a full screen in
+    /// place changes a few rows a write: whoever keeps what it built from the rows (the
+    /// view, its painted cells) builds those again and keeps the others. One reader only:
+    /// asking takes the answer away.
     pub fn take_changed_rows(&mut self) -> ChangedRows {
-        let now = self.content_generation();
-        if std::mem::replace(&mut self.rows_seen, now) == now {
-            ChangedRows::Rows(Vec::new())
-        } else {
-            ChangedRows::All
+        match self.core.take_changed_rows() {
+            Some(rows) => ChangedRows::Rows(rows),
+            None => ChangedRows::All,
         }
     }
 
     pub fn lines_trimmed(&self) -> u64 {
-        let grid = self.core.active_grid();
-        (grid.total_lines_scrolled() - grid.scrollback_len()) as u64
+        self.core.lines_trimmed()
     }
 
     /// The absolute number of a buffer line: stable while lines scroll and are trimmed.
@@ -1128,25 +963,14 @@ impl Emulator {
         self.display_offset = self.scrollback_len() - top;
     }
 
-    fn core_line(&self, line: usize) -> Option<&[Cell]> {
-        let grid = self.core.active_grid();
-        let scrollback = grid.scrollback_len();
-        if line < scrollback {
-            grid.scrollback_line(line)
-        } else {
-            grid.row(line - scrollback)
-        }
-    }
-
     /// The cells of a buffer line with their styles, for painting.
     pub fn styled_line(&self, line: usize) -> Option<Vec<StyledCell>> {
-        let cells = self.core_line(line)?;
-        Some(cells.iter().map(styled_cell).collect())
+        self.core.styled_line(line)
     }
 
     /// The URL of an OSC 8 hyperlink.
     pub fn hyperlink_url(&self, id: u32) -> Option<String> {
-        self.core.get_hyperlink_url(id)
+        self.core.hyperlink_url(id)
     }
 
     /// Lines of commands that failed, as buffer lines (scrollbar marks).
@@ -1159,54 +983,22 @@ impl Emulator {
 
     // ---- images --------------------------------------------------------------------------
 
-    fn graphic_cells(&self, graphic: &TerminalGraphic) -> Option<(f32, f32)> {
-        let placement = &graphic.placement;
-        match (placement.columns, placement.rows) {
-            (Some(cols), Some(rows)) => Some((cols as f32, rows as f32)),
-            _ => None,
-        }
-    }
-
-    fn track_images(&mut self) {
-        let trimmed = self.lines_trimmed();
-        let scrollback = self.scrollback_len() as u64;
-        let mut seen = std::collections::HashSet::new();
-        for graphic in self.core.all_graphics() {
-            seen.insert(graphic.id);
-            let top = (trimmed + scrollback + graphic.position.1 as u64)
-                .saturating_sub(graphic.scroll_offset_rows as u64);
-            self.image_tops
-                .insert(graphic.id, (top, graphic.position.0));
-        }
-        for graphic in self.core.all_scrollback_graphics() {
-            seen.insert(graphic.id);
-        }
-        self.image_tops.retain(|id, _| seen.contains(id));
-    }
-
     /// Images to paint, with the buffer line of their top edge.
     pub fn images(&self) -> Vec<ImagePlacement> {
         let trimmed = self.lines_trimmed() as i64;
-        let graphics = self
-            .core
-            .all_graphics()
-            .iter()
-            .chain(self.core.all_scrollback_graphics());
-        graphics
-            .filter(|graphic| !graphic.is_virtual)
-            .filter_map(|graphic| {
-                let (top, col) = *self.image_tops.get(&graphic.id)?;
-                Some(ImagePlacement {
-                    id: graphic.id,
-                    line: (top as i64 - trimmed) as isize,
-                    col,
-                    offset: (0.0, 0.0),
-                    pixels: graphic.pixels.clone(),
-                    width: graphic.width,
-                    height: graphic.height,
-                    cells: self.graphic_cells(graphic),
-                    z_index: graphic.placement.z_index,
-                })
+        self.core
+            .images()
+            .into_iter()
+            .map(|image| ImagePlacement {
+                id: image.id,
+                line: (image.line - trimmed) as isize,
+                col: image.col,
+                offset: image.offset,
+                pixels: image.pixels,
+                width: image.width,
+                height: image.height,
+                cells: image.cells,
+                z_index: image.z_index,
             })
             .collect()
     }
@@ -1216,17 +1008,10 @@ impl Emulator {
     /// xterm's `clear()`: the cursor's line becomes the first line and everything else, the
     /// scrollback included, is cleared.
     pub fn clear(&mut self) {
-        if self.core.is_alt_screen_active() {
+        if self.core.is_alt_screen() {
             return;
         }
-        let cursor = *self.core.cursor();
-        let line = self.scrollback_len() + cursor.row;
-        let row =
-            crate::serialize::serialize_line_cells(&self.styled_line(line).unwrap_or_default());
-        let mut sequence = b"\x1b[3J\x1b[H".to_vec();
-        sequence.extend(row.into_bytes());
-        sequence.extend(format!("\x1b[0m\x1b[1;{}H", cursor.col + 1).into_bytes());
-        self.core.process(&sequence);
+        self.core.clear();
         self.failed_commands.clear();
         self.markers.retain(|_, (_, alternate)| *alternate);
         self.display_offset = 0;
@@ -1315,57 +1100,20 @@ impl TextBuffer for Emulator {
     }
 
     fn is_wrapped(&self, line: usize) -> bool {
-        if line == 0 {
-            return false;
-        }
-        let grid = self.core.active_grid();
-        let previous = line - 1;
-        let scrollback = grid.scrollback_len();
-        if previous < scrollback {
-            grid.is_scrollback_wrapped(previous)
-        } else {
-            grid.is_line_wrapped(previous - scrollback)
-        }
+        line > 0 && self.core.wraps(line - 1)
     }
 
     fn line_cells(&self, line: usize) -> Option<Vec<CellText>> {
-        self.core_line(line)
-            .map(|cells| cells.iter().map(cell_text).collect())
+        self.core.line_cells(line)
     }
 
     fn is_underlined(&self, line: usize, col: usize) -> bool {
-        self.core_line(line)
-            .and_then(|cells| cells.get(col))
-            .is_some_and(|cell| cell.flags().underline())
+        self.core.is_underlined(line, col)
     }
 
     // The same text as the cells give, read without building them.
     fn line_string(&self, line: usize) -> Option<String> {
-        let cells = self.core_line(line)?;
-        let end = cells
-            .iter()
-            .rposition(|cell| !cell.flags().wide_char_spacer() && has_content(cell))
-            .map_or(0, |last| {
-                last + if cells[last].flags().wide_char() {
-                    2
-                } else {
-                    1
-                }
-            });
-        let mut text = String::with_capacity(end);
-        let mut column = 0;
-        while column < end.min(cells.len()) {
-            let cell = &cells[column];
-            if cell.flags().wide_char_spacer() || !has_content(cell) {
-                text.push(' ');
-            } else if cell.combining().is_empty() {
-                text.push(cell.c());
-            } else {
-                text.push_str(&cell.get_grapheme());
-            }
-            column += if cell.flags().wide_char() { 2 } else { 1 };
-        }
-        Some(text)
+        self.core.line_string(line)
     }
 }
 
@@ -1374,6 +1122,7 @@ mod tests {
     use super::*;
     use crate::buffer::line_text;
     use crate::palette::terminal_scheme;
+    use crate::style::{CellColor, UnderlineStyle};
 
     fn emulator(cols: u16, rows: u16) -> Emulator {
         Emulator::new(
@@ -1484,6 +1233,17 @@ mod tests {
         );
         assert_eq!(cells[3].style.fg, CellColor::Default);
         assert!(cells[3].text.is_empty());
+        // The 256-color spellings are the same two colors, and no color stands in for them.
+        term.write(b"\r\n\x1b[38;5;7;48:5:0mA\x1b[38;2;1;2;7;48;2;1;2;0mB");
+        let cells = term.styled_line(term.scrollback_len() + 1).unwrap();
+        assert_eq!(
+            (cells[0].style.fg, cells[0].style.bg),
+            (CellColor::Palette(7), CellColor::Palette(0))
+        );
+        assert_eq!(
+            (cells[1].style.fg, cells[1].style.bg),
+            (CellColor::Rgb(1, 2, 7), CellColor::Rgb(1, 2, 0))
+        );
     }
 
     #[test]
@@ -2316,5 +2076,563 @@ mod tests {
         assert_eq!(screen(&term)[0], "$ ");
         term.write(b"\x1bc");
         assert_eq!(program_status(&mut term), [ProgramStatusSignal::Reset]);
+    }
+
+    // ---- what the emulator does on top of the engine, each as xterm.js does it ----------
+
+    #[test]
+    fn says_it_is_the_xterm_js_of_the_electron_app() {
+        let mut term = emulator(20, 4);
+        term.write(b"\x1b[c\x1b[>c\x1b[>q");
+        assert_eq!(
+            replies(&mut term),
+            "\x1b[?62;4;9;22c\x1b[>0;276;0c\x1bP>|xterm.js(6.1.0-beta.340)\x1b\\"
+        );
+        // Only the request without a parameter, or with 0, is answered.
+        term.write(b"\x1b[1c\x1b[>1c\x1b[>1q\x1b[0c");
+        assert_eq!(replies(&mut term), "\x1b[?62;4;9;22c");
+        // xterm.js has no answer to XTGETTCAP.
+        term.write(b"\x1bP+q544e\x1b\\");
+        assert_eq!(replies(&mut term), "");
+    }
+
+    #[test]
+    fn answers_status_requests_as_xterm_js_does() {
+        let mut term = emulator(20, 6);
+        term.write(b"\x1bP$qm\x1b\\\x1bP$qr\x1b\\\x1bP$q q\x1b\\");
+        assert_eq!(
+            replies(&mut term),
+            "\x1bP1$r0m\x1b\\\x1bP1$r1;6r\x1b\\\x1bP1$r1 q\x1b\\"
+        );
+        term.write(b"\x1bP$q\"p\x1b\\\x1bP$q\"q\x1b\\\x1bP$qs\x1b\\");
+        assert_eq!(
+            replies(&mut term),
+            "\x1bP1$r61;1\"p\x1b\\\x1bP1$r0\"q\x1b\\\x1bP0$r\x1b\\"
+        );
+        // What the program set, and asking for the scroll region moves nothing.
+        term.write(b"\x1b[2;4r\x1b[3;5Hx\x1b[5 q\x1b[1\"q");
+        term.write(b"\x1bP$qr\x1b\\\x1bP$q q\x1b\\\x1bP$q\"q\x1b\\y");
+        assert_eq!(
+            replies(&mut term),
+            "\x1bP1$r2;4r\x1b\\\x1bP1$r5 q\x1b\\\x1bP1$r1\"q\x1b\\"
+        );
+        assert_eq!(screen(&term)[2], "    xy");
+        // The region still holds: a line feed on its last row scrolls inside it.
+        term.write(b"\x1b[4;1Hlast\nz");
+        assert_eq!(screen(&term)[2..5], ["last", "    z", ""]);
+    }
+
+    #[test]
+    fn reports_the_cursor_and_knows_no_mode_xterm_js_lacks() {
+        let mut term = emulator(20, 4);
+        term.write(b"ab\x1b[?6n\x1b[?2027$p\x1b[?69$p\x1b[?2027h\x1b[?69h\x1b[?2027$p");
+        assert_eq!(
+            replies(&mut term),
+            "\x1b[?1;3R\x1b[?2027;0$y\x1b[?69;0$y\x1b[?2027;0$y"
+        );
+        // Every character keeps its own width, and `CSI s` saves the cursor.
+        term.write("\r\u{1F468}\u{200D}\u{1F4BB}x".as_bytes());
+        assert_eq!(term.cursor().col, 5);
+        term.write(b"\r\x1b[2Kab\x1b[s\r\ncd\x1b[uX");
+        assert_eq!(screen(&term)[..2], ["abX", "cd"]);
+    }
+
+    #[test]
+    fn the_plain_alternate_screens_take_the_cursor_along_and_save_nothing() {
+        let mut term = emulator(20, 4);
+        term.write(b"abc\x1b7\x1b[?47hone");
+        assert!(term.is_alt_screen());
+        assert_eq!(screen(&term)[0], "   one");
+        term.write(b"\x1b[?47l1");
+        assert!(!term.is_alt_screen());
+        assert_eq!(screen(&term)[0], "abc   1");
+        // What DECSC saved before is still what DECRC restores.
+        term.write(b"\x1b8X");
+        assert_eq!(screen(&term)[0], "abcX  1");
+        // `?1047` the same; the alternate screen starts empty each time.
+        term.write(b"\x1b[?1047h");
+        assert_eq!(screen(&term)[0], "");
+        term.write(b"two\x1b[?1047l2");
+        assert_eq!(screen(&term)[0], "abcX  12");
+        // `?1048` is DECSC and DECRC.
+        term.write(b"\x1b[?1048h\r\nq\x1b[?1048l3");
+        assert_eq!(screen(&term)[..2], ["abcX  123", "q"]);
+
+        // In with `?47h`, out with `?1049l`: the cursor DECSC saved comes back.
+        let mut term = emulator(20, 4);
+        term.write(b"ab\x1b7cd\x1b[?47hxyz\x1b[?1049lX");
+        assert!(!term.is_alt_screen());
+        assert_eq!(screen(&term)[0], "abXd");
+    }
+
+    #[test]
+    fn a_cursor_waiting_to_wrap_is_past_the_line_for_an_erase_and_a_tab_back() {
+        // ED 0 keeps the character in the last column.
+        let mut term = emulator(10, 4);
+        term.write(b"0123456789\x1b[JX");
+        assert_eq!(screen(&term)[..2], ["0123456789", "X"]);
+        // It still erases the rows below.
+        let mut term = emulator(10, 4);
+        term.write(b"\r\nbelow\x1b[H0123456789\x1b[J");
+        assert_eq!(screen(&term)[..2], ["0123456789", ""]);
+        assert_eq!(term.cursor().col, 9);
+        // CBT does nothing there, and goes back a tab stop anywhere else.
+        let mut term = emulator(10, 4);
+        term.write(b"0123456789\x1b[ZW");
+        assert_eq!(screen(&term)[..2], ["0123456789", "W"]);
+        term.write(b"\x1b[5G\x1b[ZV");
+        assert_eq!(screen(&term)[1], "V");
+    }
+
+    #[test]
+    fn erase_above_takes_the_first_row_when_the_cursor_is_on_the_second() {
+        let mut term = emulator(10, 4);
+        term.write(b"0123456789abcdef\x1b[2;3H\x1b[1J");
+        assert_eq!(screen(&term)[..2], ["", "   def"]);
+        assert!(!term.is_wrapped(2));
+    }
+
+    #[test]
+    fn lines_scrolled_or_deleted_off_the_top_do_not_reach_the_scrollback() {
+        let lines = b"line 0\r\nline 1\r\nline 2\r\nline 3\r\nline 4";
+        // SU: xterm.js takes the lines out of the buffer.
+        let mut term = emulator(10, 5);
+        term.write(lines);
+        term.write(b"\x1b[2S");
+        assert_eq!(screen(&term), ["line 2", "line 3", "line 4", "", ""]);
+        assert_eq!(term.scrollback_len(), 0);
+        term.write(b"\x1b[9S");
+        assert_eq!(screen(&term), ["", "", "", "", ""]);
+        // DL on the first row, which leaves the cursor in the first column.
+        let mut term = emulator(10, 5);
+        term.write(lines);
+        term.write(b"\x1b[1;4H\x1b[MX");
+        assert_eq!(screen(&term), ["Xine 1", "line 2", "line 3", "line 4", ""]);
+        assert_eq!(term.scrollback_len(), 0);
+        // Rows under the region stay, and so does a region that starts lower.
+        let mut term = emulator(10, 5);
+        term.write(lines);
+        term.write(b"\x1b[1;3r\x1b[S\x1b[r");
+        assert_eq!(screen(&term), ["line 1", "line 2", "", "line 3", "line 4"]);
+        term.write(b"\x1b[2;4r\x1b[S\x1b[r");
+        assert_eq!(screen(&term), ["line 1", "", "line 3", "", "line 4"]);
+        assert_eq!(term.scrollback_len(), 0);
+        // A line feed on the last row still fills the scrollback.
+        term.write(b"\x1b[5;1H\n");
+        assert_eq!(term.scrollback_len(), 1);
+    }
+
+    #[test]
+    fn a_keycap_keeps_its_emoji_selector() {
+        let mut term = emulator(10, 2);
+        term.write("1\u{FE0F}\u{20E3}x".as_bytes());
+        let cells = term.styled_line(0).unwrap();
+        assert_eq!(cells[0].text, "1\u{FE0F}\u{20E3}");
+        assert_eq!((cells[0].width, cells[1].text.as_str()), (1, "x"));
+    }
+
+    #[test]
+    fn a_restored_cursor_is_on_the_line_it_was_saved_on() {
+        // xterm.js saves the cursor's line of the buffer: lines that scrolled away since
+        // bring it back that many rows higher.
+        let mut term = emulator(10, 3);
+        term.write(b"a\r\nb\r\nc\x1b7\r\nd\r\ne\x1b8X");
+        assert_eq!(screen(&term), ["cX", "d", "e"]);
+        // Once its line has left the screen the cursor comes back to the first row.
+        term.write(b"\r\n\r\n\r\nf\x1b8Y");
+        assert_eq!(screen(&term), ["dY", "e", "f"]);
+        // With the scrollback full no line is added to it, and the cursor returns to its row.
+        let mut term = Emulator::new(
+            EmulatorConfig {
+                cols: 10,
+                rows: 3,
+                scrollback: 2,
+            },
+            &terminal_scheme(None, &[]).theme,
+        );
+        term.write(b"1\r\n2\r\n3\r\n4\r\n5\x1b7\r\n6\x1b8X");
+        assert_eq!(screen(&term), ["4", "5", "6X"]);
+    }
+
+    #[test]
+    fn a_narrower_screen_takes_a_wide_character_it_cuts_from_the_cursor_line() {
+        let mut term = emulator(10, 3);
+        term.write("ab中中中中".as_bytes());
+        term.resize(7, 3);
+        // Column 6 held the left half of the third one.
+        assert_eq!(screen(&term)[0], "ab中中");
+        let cells = term.styled_line(0).unwrap();
+        assert_eq!((cells[6].text.as_str(), cells[6].width), ("", 1));
+    }
+
+    #[test]
+    fn a_rewrap_below_the_cursor_leaves_it_on_its_row_of_the_screen() {
+        // `Buffer._reflowSmaller`: with a scrollback for them, the lines move and the cursor's
+        // row does not.
+        let mut term = emulator(20, 6);
+        term.write(b"line 0\r\nline 1\r\nline 2\r\nline 3\r\n");
+        term.write(b"The quick brown fox jumps over the lazy dog and keeps running");
+        term.write(b"\x1b[2;3H");
+        term.resize(10, 6);
+        term.write(b"#");
+        assert_eq!(screen(&term)[1], "ju#ps over");
+    }
+
+    #[test]
+    fn a_saved_cursor_follows_its_line_through_a_rewrap() {
+        let mut term = emulator(20, 6);
+        term.write(b"line 0\r\nline 1\r\nline 2\r\n");
+        term.write(b"The quick brown fox jumps over the lazy dog and keeps running");
+        term.write(b"\x1b7\r\nmore");
+        term.resize(10, 6);
+        term.write(b"\x1b8S");
+        assert_eq!(screen(&term)[4..], ["gS", "more"]);
+    }
+
+    #[test]
+    fn the_cursor_line_is_rewrapped_once_a_line_below_it_takes_more_rows() {
+        // xterm.js finds the line it leaves to the program by a count the rows added below
+        // have moved on (`Buffer._reflowSmaller`); corpus case
+        // `resize-cursor-line-with-longer-below`.
+        let mut term = emulator(20, 6);
+        term.write(b"old 0\r\nold 1\r\nold 2\r\nold 3\r\nold 4\r\nold 5\r\n");
+        term.write(b"The quick brown fox jumps over\r\nthe lazy dog and runs far away\r\n$ ");
+        term.write(b"\x1b[3;5H");
+        term.resize(12, 6);
+        term.write(b"#");
+        assert_eq!(
+            screen(&term),
+            [
+                "own fox jump",
+                "s over",
+                "the #azy dog",
+                " and runs fa",
+                "r away",
+                "$ "
+            ]
+        );
+        // Nothing below it grows on the way back, so this time the line stays as it is.
+        term.resize(20, 6);
+        assert_eq!(
+            screen(&term)[2..5],
+            ["the #azy dog", " and runs fa", "r away"]
+        );
+    }
+
+    #[test]
+    fn rows_cut_from_the_bottom_take_the_end_of_a_wrapped_line_with_them() {
+        let mut term = emulator(20, 6);
+        term.write(b"The quick brown fox jumps over the lazy dog and runs\x1b[1;4H");
+        term.resize(20, 2);
+        term.resize(12, 4);
+        // No row was added for a line that goes on below the screen.
+        assert_eq!(screen(&term), ["The quick br", "jumps over t", "", ""]);
+        assert_eq!(term.scrollback_len(), 0);
+    }
+
+    #[test]
+    fn erase_display_scrolls_the_rows_down_to_the_last_one_with_text() {
+        // xterm.js with `scrollOnEraseInDisplay`; corpus case `ed2-scrolls-the-text-only`.
+        let mut term = emulator(20, 6);
+        term.write(b"one\r\ntwo\r\n\x1b[5;3H\x1b[2J");
+        assert_eq!(term.scrollback_len(), 2);
+        assert_eq!(term.cursor().line, 2 + 4);
+        // A screen without text stays where it is.
+        term.write(b"\x1b[2J");
+        assert_eq!(term.scrollback_len(), 2);
+        term.write(b"c\x1b[2J");
+        assert_eq!(term.scrollback_len(), 2 + 5);
+    }
+
+    #[test]
+    fn a_packed_scrollback_reads_as_before_and_takes_what_comes_next() {
+        let config = EmulatorConfig {
+            cols: 40,
+            rows: 5,
+            scrollback: 2000,
+        };
+        let mut term = Emulator::new(config, &terminal_scheme(None, &[]).theme);
+        for line in 0..1000 {
+            term.write(format!("\x1b[3{}mline {line}\x1b[0m of the log\r\n", line % 8).as_bytes());
+        }
+        let before = (
+            term.buffer_text(),
+            term.styled_line(300),
+            term.content_generation(),
+        );
+        // A thousand lines are three blocks of 256 rows and a rest that stays as it is.
+        assert!(term.compact_scrollback(1), "more than one block to pack");
+        let mut blocks = 1;
+        while term.compact_scrollback(1) {
+            blocks += 1;
+        }
+        assert!((2..=4).contains(&blocks), "{blocks} blocks");
+        assert!(
+            !term.compact_scrollback(usize::MAX),
+            "nothing is left to pack"
+        );
+        let after = (
+            term.buffer_text(),
+            term.styled_line(300),
+            term.content_generation(),
+        );
+        assert_eq!(before, after);
+
+        // Output, a rewrap and a search go on over packed rows.
+        term.write(b"one more\r\n");
+        assert_eq!(term.scrollback_len(), 997);
+        term.resize(20, 5);
+        term.resize(40, 5);
+        assert_eq!(line_text(&term, 300).unwrap(), "line 300 of the log");
+        assert!(
+            term.buffer_text()
+                .ends_with("line 999 of the log\none more\n")
+        );
+    }
+
+    /// The engine has no overline: the emulator keeps it in a bit of the style's flags that
+    /// the engine leaves alone.
+    #[test]
+    fn an_overline_is_drawn_where_it_was_written_and_goes_where_the_pen_goes() {
+        let mut term = emulator(20, 4);
+        let overlined = |term: &Emulator, row: usize| -> String {
+            term.styled_line(term.scrollback_len() + row)
+                .unwrap()
+                .iter()
+                .map(|cell| if cell.style.overline { '^' } else { '.' })
+                .collect::<String>()
+                .trim_end_matches('.')
+                .to_string()
+        };
+        term.write(b"a\x1b[1;53;31mbc\x1b[55md\x1b[53me\x1b[0mf\x1b[6mg");
+        assert_eq!(overlined(&term, 0), ".^^.^");
+        let cells = term.styled_line(term.scrollback_len()).unwrap();
+        assert!(cells[1].style.bold && cells[1].style.fg == CellColor::Palette(1));
+        assert!(cells[4].style.bold && !cells[5].style.bold);
+        // SGR 6 is no blinking in xterm.js, and no overline here.
+        assert!(!cells[6].style.blink && !cells[6].style.overline);
+
+        // The pen is saved and restored with it, and the alternate screen starts with it.
+        term.write(b"\r\n\x1b[53m\x1b7\x1b[0mx\x1b8y\x1b[?1049hz\x1b[?1049l");
+        // The restored pen wrote `y` over the `x`.
+        assert_eq!(overlined(&term, 1), "^");
+        // Erased cells take the pen's background and nothing else of it.
+        term.write(b"\r\n\x1b[53m\x1b[44mgone\x1b[2K\x1b[5X\x1b[0m\r");
+        assert_eq!(overlined(&term, 2), "");
+        // A rewrap takes it along, and a snapshot writes it out and reads it back.
+        term.write(b"\x1b[53mlong \x1b[0m\r\n");
+        term.resize(3, 4);
+        term.resize(20, 4);
+        let lines = |term: &Emulator| -> Vec<String> {
+            (0..term.length())
+                .map(|line| {
+                    term.styled_line(line)
+                        .unwrap()
+                        .iter()
+                        .map(|cell| if cell.style.overline { '^' } else { '.' })
+                        .collect::<String>()
+                        .trim_end_matches('.')
+                        .to_string()
+                })
+                .filter(|line| !line.is_empty())
+                .collect()
+        };
+        assert_eq!(lines(&term), [".^^.^", "^", "^^^^^"]);
+        let snapshot = crate::serialize::snapshot(&term, None).unwrap();
+        let mut restored = emulator(20, 4);
+        restored.write(snapshot.as_bytes());
+        assert_eq!(lines(&restored), [".^^.^", "^", "^^^^^"]);
+    }
+
+    /// A Sixel image of one color.
+    fn sixel_image(width: usize, height: usize) -> String {
+        let mut text = format!("\x1bPq\"1;1;{width};{height}#0;2;100;0;0");
+        for _ in 0..height.div_ceil(6) {
+            text += &format!("#0!{width}~-");
+        }
+        text + "\x1b\\"
+    }
+
+    /// A PNG of one color, written without compression.
+    fn png(width: u32, height: u32) -> Vec<u8> {
+        fn crc(bytes: &[u8]) -> u32 {
+            let mut crc = !0u32;
+            for &byte in bytes {
+                crc ^= u32::from(byte);
+                for _ in 0..8 {
+                    crc = if crc & 1 == 1 {
+                        (crc >> 1) ^ 0xEDB8_8320
+                    } else {
+                        crc >> 1
+                    };
+                }
+            }
+            !crc
+        }
+        fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+            out.extend((data.len() as u32).to_be_bytes());
+            let body = [kind.as_slice(), data].concat();
+            out.extend_from_slice(&body);
+            out.extend(crc(&body).to_be_bytes());
+        }
+        // Each row: the filter (none), then its pixels.
+        let row = [vec![0], [200, 60, 60].repeat(width as usize)].concat();
+        let rows = row.repeat(height as usize);
+        let mut data = vec![0x78, 0x01];
+        let mut blocks = rows.chunks(0xFFFF).peekable();
+        while let Some(block) = blocks.next() {
+            data.push(u8::from(blocks.peek().is_none()));
+            data.extend((block.len() as u16).to_le_bytes());
+            data.extend((!(block.len() as u16)).to_le_bytes());
+            data.extend_from_slice(block);
+        }
+        let (mut low, mut high) = (1u32, 0u32);
+        for &byte in &rows {
+            low = (low + u32::from(byte)) % 65521;
+            high = (high + low) % 65521;
+        }
+        data.extend((high << 16 | low).to_be_bytes());
+        let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+        let header = [
+            width.to_be_bytes().as_slice(),
+            height.to_be_bytes().as_slice(),
+            &[8, 2, 0, 0, 0],
+        ]
+        .concat();
+        chunk(&mut out, b"IHDR", &header);
+        chunk(&mut out, b"IDAT", &data);
+        chunk(&mut out, b"IEND", &[]);
+        out
+    }
+
+    fn iterm_image(width: u32, height: u32, arguments: &str) -> String {
+        use base64::Engine;
+        let file = base64::engine::general_purpose::STANDARD.encode(png(width, height));
+        format!("\x1b]1337;File=inline=1{arguments}:{file}\x07")
+    }
+
+    fn kitty_png(width: u32, height: u32, keys: &str) -> String {
+        use base64::Engine;
+        let file = base64::engine::general_purpose::STANDARD.encode(png(width, height));
+        let chunks: Vec<&str> = file
+            .as_bytes()
+            .chunks(4096)
+            .map(|chunk| std::str::from_utf8(chunk).unwrap())
+            .collect();
+        let mut text = String::new();
+        for (index, chunk) in chunks.iter().enumerate() {
+            let more = u8::from(index + 1 < chunks.len());
+            let keys = if index == 0 {
+                format!("a=T,f=100,q=2{keys},")
+            } else {
+                String::new()
+            };
+            text += &format!("\x1b_G{keys}m={more};{chunk}\x1b\\");
+        }
+        text
+    }
+
+    /// Where the cursor is after `image` came on the second row of a screen of 80 by 24,
+    /// first row and column 0, and the buffer line the image is on.
+    fn after_image(cell: (f32, f32), image: &str) -> ((usize, usize), isize) {
+        let mut term = emulator(80, 24);
+        term.set_cell_size(cell.0, cell.1);
+        term.write(b"$ show\r\n");
+        term.write(image.as_bytes());
+        let images = term.images();
+        assert_eq!(images.len(), 1);
+        let cursor = term.cursor();
+        ((cursor.line, cursor.col), images[0].line)
+    }
+
+    /// xterm.js's image addon gives an image at the size of its pixels `ceil(pixels / cell)`
+    /// rows and columns, with the cell as it is drawn (`ImageStorage.addImage`: `cols`,
+    /// `rows`), and leaves the cursor on the last row: in the image's first column after a
+    /// Sixel image, in the first column after the image otherwise (`cursorPos`, and
+    /// `KittyGraphicsHandler._decodeAndDisplay`). On a display scaled by two a cell is often
+    /// half a pixel short of a whole number, 19.5 pixels here; the engine counts with 20.
+    #[test]
+    fn an_image_ends_on_the_last_row_it_reaches_into_when_a_cell_is_not_whole_pixels() {
+        const HALF: (f32, f32) = (8.0, 19.5);
+        // 120 pixels are 6.15 rows: the image reaches into a seventh.
+        assert_eq!(after_image(HALF, &sixel_image(240, 120)), ((7, 0), 1));
+        // 78 pixels are four rows, and no more.
+        assert_eq!(after_image(HALF, &sixel_image(240, 78)), ((4, 0), 1));
+        // 160 pixels are 8.2 rows.
+        assert_eq!(after_image(HALF, &iterm_image(320, 160, "")), ((9, 40), 1));
+        assert_eq!(after_image(HALF, &kitty_png(320, 160, "")), ((9, 40), 1));
+        // With cells of whole pixels the engine counts as the addon does.
+        const WHOLE: (f32, f32) = (8.0, 20.0);
+        assert_eq!(after_image(WHOLE, &sixel_image(240, 120)), ((6, 0), 1));
+        assert_eq!(after_image(WHOLE, &iterm_image(320, 160, "")), ((8, 40), 1));
+        assert_eq!(after_image(WHOLE, &kitty_png(320, 160, "")), ((8, 40), 1));
+        // Columns too: 320 pixels are 37.6 columns of 8.5.
+        const NARROW: (f32, f32) = (8.5, 20.0);
+        assert_eq!(after_image(NARROW, &sixel_image(240, 120)), ((6, 0), 1));
+        assert_eq!(
+            after_image(NARROW, &iterm_image(320, 160, "")),
+            ((8, 38), 1)
+        );
+        assert_eq!(after_image(NARROW, &kitty_png(320, 160, "")), ((8, 38), 1));
+        // A third of a pixel, as on a display scaled by one and a half: 58 pixels are three
+        // rows of 58/3.
+        assert_eq!(
+            after_image((8.0, 58.0 / 3.0), &sixel_image(8, 60)),
+            ((4, 0), 1)
+        );
+        assert_eq!(
+            after_image((8.0, 58.0 / 3.0), &kitty_png(8, 58, "")),
+            ((3, 1), 1)
+        );
+    }
+
+    #[test]
+    fn an_image_sized_in_cells_or_told_to_leave_the_cursor_keeps_the_engines_count() {
+        const HALF: (f32, f32) = (8.0, 19.5);
+        // kitty's `c` and `r`: the image is stretched over the cells.
+        assert_eq!(
+            after_image(HALF, &kitty_png(320, 160, ",c=20,r=5")),
+            ((5, 20), 1)
+        );
+        // `C=1` and `doNotMoveCursor`: the cursor stays.
+        assert_eq!(after_image(HALF, &kitty_png(320, 160, ",C=1")), ((1, 0), 1));
+        assert_eq!(
+            after_image(HALF, &iterm_image(320, 160, ";doNotMoveCursor=1")),
+            ((1, 0), 1)
+        );
+        // An iTerm2 image given a size in cells covers them.
+        assert_eq!(
+            after_image(
+                HALF,
+                &iterm_image(320, 160, ";width=20;height=5;preserveAspectRatio=0")
+            ),
+            ((5, 20), 1)
+        );
+    }
+
+    #[test]
+    fn the_rows_an_image_reaches_into_scroll_the_screen_as_its_other_rows_do() {
+        let mut term = emulator(80, 8);
+        term.set_cell_size(8.0, 19.5);
+        term.write(b"one\r\ntwo\r\nthree\r\n");
+        // Seven rows from the fourth row of eight: two scroll away, and the text after the
+        // image is on the row below its last.
+        term.write(sixel_image(240, 120).as_bytes());
+        term.write(b"\r\nafter");
+        assert_eq!(term.scrollback_len(), 3);
+        assert_eq!(term.images()[0].line, 3);
+        let cursor = term.cursor();
+        assert_eq!((cursor.line, cursor.col), (10, 5));
+        assert_eq!(line_text(&term, 10).unwrap(), "after");
+        // The image arrives in pieces as well as in one.
+        let mut pieces = emulator(80, 8);
+        pieces.set_cell_size(8.0, 19.5);
+        pieces.write(b"one\r\ntwo\r\nthree\r\n");
+        for piece in sixel_image(240, 120).as_bytes().chunks(7) {
+            pieces.write(piece);
+        }
+        pieces.write(b"\r\nafter");
+        assert_eq!(screen(&pieces), screen(&term));
+        assert_eq!(pieces.cursor(), term.cursor());
     }
 }

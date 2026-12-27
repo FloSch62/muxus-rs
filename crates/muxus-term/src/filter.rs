@@ -1,20 +1,13 @@
 //! A streaming pre-parser in front of the emulator. It finds the few sequences Muxus handles itself
 //! — OSC 4, 5, 7, 10, 11, 12, 52, 104, 105, 110, 111, 112, 133, 633 and 7501, the mouse modes,
 //! erase-in-display, resets and the color stack (XTPUSHCOLORS, XTPOPCOLORS, XTREPORTCOLORS) — and
-//! rewrites the two SGR colors the emulator cannot tell apart from the default colors (ANSI white
-//! foreground and ANSI black background). Everything else passes through unchanged, split at the
-//! points where a handled sequence sits so the terminal state is right when it is handled.
+//! those the engine (rio-vt) does differently from xterm.js or answers as Rio: the saved cursor,
+//! ED 0 and 1, CBT, SU and DL, SGR 21, 53 and 55, the questions about the terminal's identity
+//! and settings, and the end of a string that can carry an image. Everything else passes
+//! through unchanged, split at the points where a handled sequence sits so the terminal state
+//! is right when it is handled.
 //!
 //! Sequences may be split across reads; the filter keeps the partial sequence until it completes.
-
-/// Truecolor stand-ins for SGR 37 and SGR 40 (and their 256-color spellings). The emulator stores
-/// the default colors as ANSI white and black; these keep explicitly chosen white and black apart
-/// so they follow the palette instead of the theme's default colors.
-pub const ANSI_WHITE_FG_SENTINEL: (u8, u8, u8) = (1, 2, 7);
-pub const ANSI_BLACK_BG_SENTINEL: (u8, u8, u8) = (1, 2, 0);
-/// The emulator's default foreground: written cells carry it, blank cells carry ANSI white, which
-/// is how blank cells and written spaces are told apart (xterm's "has content").
-pub const DEFAULT_FG_SENTINEL: (u8, u8, u8) = (1, 2, 3);
 
 /// One piece of filtered output, in stream order.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,41 +36,32 @@ pub enum Segment {
     /// XTREPORTCOLORS (`CSI # R`), never passed on.
     ReportColors,
     /// DECSC (`ESC 7`) or SCOSC (`CSI s`) was passed on: the cursor is saved.
-    #[cfg(feature = "engine-rio")]
     CursorSaved,
     /// DECRC (`ESC 8`) or SCORC (`CSI u`) was passed on: the cursor is back where it was saved.
-    #[cfg(feature = "engine-rio")]
     CursorRestored,
     /// ED 0 (`CSI J`, erase below) or ED 1 (erase above). Never passed on: the engine does both
     /// differently from xterm.js in a corner each, so the emulator does them.
-    #[cfg(feature = "engine-rio")]
     Erase { above: bool },
     /// CBT (`CSI Ps Z`), never passed on: xterm.js leaves the cursor where it is while it waits
     /// to wrap, which only the emulator knows.
-    #[cfg(feature = "engine-rio")]
     BackTab(u16),
     /// SU (`CSI Ps S`) or DL (`CSI Ps M`), never passed on: where the engine would keep the
     /// lines that leave the top of the screen in the scrollback, the emulator drops them as
     /// xterm.js does.
-    #[cfg(feature = "engine-rio")]
     ScrollUp { count: u16, at_cursor: bool },
     /// A question the emulator answers as xterm.js does in the Electron app, never passed on.
-    #[cfg(feature = "engine-rio")]
     Query(Query),
     /// A string that can carry an image was passed on and has ended. The engine has placed
     /// the image and moved the cursor by then; the emulator sees to the rows the engine counts
     /// short when a cell is not whole pixels.
-    #[cfg(feature = "engine-rio")]
     Picture(Picture),
     /// SGR 53 (`true`) or 55 inside a `CSI … m`, never passed on: the engine keeps no
     /// overline, the emulator does. The codes before it in the same sequence were passed on
     /// before this, those after it follow.
-    #[cfg(feature = "engine-rio")]
     Overline(bool),
 }
 
 /// The strings of [`Segment::Picture`].
-#[cfg(feature = "engine-rio")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Picture {
     /// A DCS string.
@@ -89,7 +73,6 @@ pub enum Picture {
 }
 
 /// The questions of [`Segment::Query`].
-#[cfg(feature = "engine-rio")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Query {
     /// DA1 (`CSI c`).
@@ -123,12 +106,9 @@ enum State {
     StringPass,
     StringEscape,
     /// Saw `ESC P`: the next byte tells a question (`$`, `+`) from data for the engine.
-    #[cfg(feature = "engine-rio")]
     DcsStart,
     /// Buffering DECRQSS (`DCS $ q`) or XTGETTCAP (`DCS + q`).
-    #[cfg(feature = "engine-rio")]
     DcsQuery,
-    #[cfg(feature = "engine-rio")]
     DcsQueryEscape,
 }
 
@@ -145,16 +125,13 @@ pub const TRACKED_PRIVATE_MODES: [u16; 9] = [9, 1000, 1002, 1003, 1006, 1016, 47
 /// The private modes the emulator follows because the engine does them differently from xterm.js
 /// or not at all: reverse video (5) and the saved cursor (1048). The alternate screens without a
 /// saved cursor (47, 1047), which the engine lacks too, are among the tracked ones.
-#[cfg(feature = "engine-rio")]
 const ENGINE_PRIVATE_MODES: [u16; 2] = [5, 1048];
 /// Private modes the engine has and xterm.js does not, which the engine is never told to switch
 /// on and which are reported as unknown: DECLRMM (69, left and right margins: with it on,
 /// `CSI s` would set margins instead of saving the cursor) and grapheme clustering (2027: a
 /// character keeps the width `wcwidth` gives it, as in xterm.js with Unicode 11 widths).
-#[cfg(feature = "engine-rio")]
 const WITHHELD_PRIVATE_MODES: [u16; 2] = [69, 2027];
 /// A DECRQSS or XTGETTCAP request longer than this is dropped.
-#[cfg(feature = "engine-rio")]
 const MAX_DCS_QUERY: usize = 256;
 /// A CSI sequence longer than this passes through as is instead of being buffered further.
 const MAX_CSI: usize = 4096;
@@ -169,7 +146,6 @@ pub struct StreamFilter {
     pending: Vec<u8>,
     osc_code: u32,
     /// The string being passed on can carry an image.
-    #[cfg(feature = "engine-rio")]
     picture: Option<Picture>,
     out: Vec<Segment>,
     bytes: Vec<u8>,
@@ -181,7 +157,6 @@ impl Default for StreamFilter {
             state: State::Ground,
             pending: Vec::new(),
             osc_code: 0,
-            #[cfg(feature = "engine-rio")]
             picture: None,
             out: Vec::new(),
             bytes: Vec::new(),
@@ -209,7 +184,6 @@ impl StreamFilter {
     /// A string that was passed on is over.
     fn end_string(&mut self) {
         self.state = State::Ground;
-        #[cfg(feature = "engine-rio")]
         if let Some(picture) = self.picture.take() {
             self.push(Segment::Picture(picture));
         }
@@ -292,24 +266,15 @@ impl StreamFilter {
                     self.osc_code = 0;
                     self.state = State::OscCode;
                 }
-                #[cfg(feature = "engine-rio")]
                 b'P' => {
                     self.pending.push(byte);
                     self.state = State::DcsStart;
-                }
-                #[cfg(not(feature = "engine-rio"))]
-                b'P' => {
-                    self.bytes.extend_from_slice(&self.pending);
-                    self.bytes.push(byte);
-                    self.pending.clear();
-                    self.state = State::StringPass;
                 }
                 b'_' | b'^' | b'X' => {
                     self.bytes.extend_from_slice(&self.pending);
                     self.bytes.push(byte);
                     self.pending.clear();
                     self.state = State::StringPass;
-                    #[cfg(feature = "engine-rio")]
                     if byte == b'_' {
                         self.picture = Some(Picture::Kitty);
                     }
@@ -320,7 +285,6 @@ impl StreamFilter {
                     self.state = State::Ground;
                     self.push(Segment::Reset { hard: true });
                 }
-                #[cfg(feature = "engine-rio")]
                 b'7' | b'8' => {
                     self.bytes.push(0x1b);
                     self.bytes.push(byte);
@@ -396,7 +360,6 @@ impl StreamFilter {
                     self.bytes.extend_from_slice(&self.pending);
                     self.pending.clear();
                     self.state = State::OscPass;
-                    #[cfg(feature = "engine-rio")]
                     if self.osc_code == 1337 {
                         self.picture = Some(Picture::Iterm);
                     }
@@ -445,7 +408,6 @@ impl StreamFilter {
                     self.state = State::StringPass;
                 }
             }
-            #[cfg(feature = "engine-rio")]
             State::DcsStart => {
                 if matches!(byte, b'$' | b'+') {
                     self.pending.clear();
@@ -460,7 +422,6 @@ impl StreamFilter {
                     self.step(byte);
                 }
             }
-            #[cfg(feature = "engine-rio")]
             State::DcsQuery => match byte {
                 0x1b => self.state = State::DcsQueryEscape,
                 0x18 | 0x1a => {
@@ -482,7 +443,6 @@ impl StreamFilter {
                     }
                 }
             },
-            #[cfg(feature = "engine-rio")]
             State::DcsQueryEscape => {
                 self.finish_dcs_query();
                 if byte != b'\\' {
@@ -497,7 +457,6 @@ impl StreamFilter {
 
     /// The end of a DECRQSS or XTGETTCAP request. xterm.js answers the first and has no
     /// answer to the second, so neither reaches the engine, which would answer as Rio.
-    #[cfg(feature = "engine-rio")]
     fn finish_dcs_query(&mut self) {
         let request = std::mem::take(&mut self.pending);
         self.state = State::Ground;
@@ -545,16 +504,6 @@ impl StreamFilter {
             .filter(|b| matches!(b, b'?' | b'>' | b'<' | b'='));
         let intermediates = body.iter().any(|b| (0x20..=0x2f).contains(b));
         match (private, intermediates, final_byte) {
-            #[cfg(not(feature = "engine-rio"))]
-            (None, false, b'm') => {
-                if sgr_needs_rewrite(body) {
-                    let rewritten = rewrite_sgr(body);
-                    self.bytes.extend_from_slice(&rewritten);
-                } else {
-                    self.bytes.extend_from_slice(sequence);
-                }
-            }
-            #[cfg(feature = "engine-rio")]
             (None, false, b'm') => {
                 if sgr_needs_rewrite(body) {
                     for piece in rewrite_sgr(body) {
@@ -570,7 +519,6 @@ impl StreamFilter {
             (None, false, b'J') if parse_first_param(body) == Some(2) => {
                 self.push(Segment::EraseDisplay)
             }
-            #[cfg(feature = "engine-rio")]
             (None, false, b'J') if matches!(parse_first_param(body), Some(0 | 1)) => {
                 self.push(Segment::Erase {
                     above: parse_first_param(body) == Some(1),
@@ -578,16 +526,13 @@ impl StreamFilter {
             }
             // DECSED 2: with `scrollOnEraseInDisplay` xterm.js scrolls the screen away for it
             // as for ED 2, protected cells and all.
-            #[cfg(feature = "engine-rio")]
             (Some(b'?'), false, b'J') if parse_first_param(&body[1..]) == Some(2) => {
                 self.push(Segment::EraseDisplay)
             }
-            #[cfg(feature = "engine-rio")]
             (None, false, b'Z') => {
                 let count = parse_first_param(body).unwrap_or(1).clamp(1, 0xffff) as u16;
                 self.push(Segment::BackTab(count))
             }
-            #[cfg(feature = "engine-rio")]
             (None, false, b'S' | b'M') => {
                 let count = parse_first_param(body).unwrap_or(1).clamp(1, 0xffff) as u16;
                 self.push(Segment::ScrollUp {
@@ -597,7 +542,6 @@ impl StreamFilter {
             }
             // What the terminal is: xterm.js answers a request without a parameter or with 0,
             // and no other.
-            #[cfg(feature = "engine-rio")]
             (None, false, b'c') | (Some(b'>'), false, b'c' | b'q') => {
                 let params = if private.is_some() { &body[1..] } else { body };
                 if parse_first_param(params) == Some(0) {
@@ -608,11 +552,9 @@ impl StreamFilter {
                     }));
                 }
             }
-            #[cfg(feature = "engine-rio")]
             (Some(b'?'), false, b'n') if parse_first_param(&body[1..]) == Some(6) => {
                 self.push(Segment::Query(Query::CursorPosition))
             }
-            #[cfg(feature = "engine-rio")]
             (Some(b'?'), true, b'p')
                 if body.last() == Some(&b'$')
                     && parse_first_param(&body[1..body.len() - 1]).is_some_and(|mode| {
@@ -627,14 +569,9 @@ impl StreamFilter {
                     .split(|b| *b == b';')
                     .filter_map(|p| std::str::from_utf8(p).ok()?.parse::<u16>().ok())
                     .collect();
-                #[cfg(feature = "engine-rio")]
                 let tracked = |mode: &u16| {
                     TRACKED_PRIVATE_MODES.contains(mode) || ENGINE_PRIVATE_MODES.contains(mode)
                 };
-                // This engine does not say whether a synchronized update is open.
-                #[cfg(not(feature = "engine-rio"))]
-                let tracked = |mode: &u16| TRACKED_PRIVATE_MODES.contains(mode) || *mode == 2026;
-                #[cfg(feature = "engine-rio")]
                 if final_byte == b'h' && modes.iter().any(|m| WITHHELD_PRIVATE_MODES.contains(m)) {
                     let rest: Vec<String> = modes
                         .iter()
@@ -648,8 +585,6 @@ impl StreamFilter {
                 } else {
                     self.bytes.extend_from_slice(sequence);
                 }
-                #[cfg(not(feature = "engine-rio"))]
-                self.bytes.extend_from_slice(sequence);
                 if modes.iter().any(tracked) {
                     self.push(Segment::PrivateModes {
                         modes,
@@ -700,7 +635,6 @@ impl StreamFilter {
                     _ => Segment::ReportColors,
                 });
             }
-            #[cfg(feature = "engine-rio")]
             (None, false, b's' | b'u') => {
                 self.bytes.extend_from_slice(sequence);
                 self.push(if final_byte == b's' {
@@ -727,9 +661,8 @@ fn parse_first_param(body: &[u8]) -> Option<u32> {
 }
 
 /// Whether `rewrite_sgr` would change an SGR body: nearly every SGR passes through unchanged.
-/// rio-vt keeps ANSI white and black apart from the default colors itself; what it reads
-/// differently from xterm.js is SGR 21, and it has no overline (SGR 53 and 55).
-#[cfg(feature = "engine-rio")]
+/// What the engine reads differently from xterm.js is SGR 21, and it has no overline (SGR 53
+/// and 55).
 fn sgr_needs_rewrite(body: &[u8]) -> bool {
     if !body
         .windows(2)
@@ -759,7 +692,6 @@ fn sgr_needs_rewrite(body: &[u8]) -> bool {
 }
 
 /// A piece of an SGR sequence as the engine gets it.
-#[cfg(feature = "engine-rio")]
 #[derive(Debug, PartialEq, Eq)]
 enum SgrPiece {
     /// A whole `CSI … m` for the engine.
@@ -771,7 +703,6 @@ enum SgrPiece {
 /// An SGR sequence for the engine: SGR 21 becomes `4:2` (a double underline in xterm.js, "not
 /// bold" to the engine), and the sequence is cut at SGR 53 and 55, which the emulator does.
 /// Everything else is kept byte for byte.
-#[cfg(feature = "engine-rio")]
 fn rewrite_sgr(body: &[u8]) -> Vec<SgrPiece> {
     let mut pieces = Vec::new();
     let mut codes: Vec<&[u8]> = Vec::new();
@@ -812,152 +743,12 @@ fn rewrite_sgr(body: &[u8]) -> Vec<SgrPiece> {
     pieces
 }
 
-/// Whether `rewrite_sgr` would change an SGR body: the same walk over its parameters, without
-/// allocating, since nearly every SGR passes through unchanged.
-#[cfg(not(feature = "engine-rio"))]
-fn sgr_needs_rewrite(body: &[u8]) -> bool {
-    let mut groups = body.split(|b| *b == b';');
-    while let Some(group) = groups.next() {
-        if group.contains(&b':') {
-            let mut parts = group.split(|b| *b == b':');
-            let (first, mode, value, extra) =
-                (parts.next(), parts.next(), parts.next(), parts.next());
-            if extra.is_none()
-                && mode == Some(b"5")
-                && matches!(
-                    (first, value),
-                    (Some(b"38"), Some(b"7")) | (Some(b"48"), Some(b"0"))
-                )
-            {
-                return true;
-            }
-            continue;
-        }
-        match group {
-            b"37" | b"40" => return true,
-            b"38" | b"48" | b"58" => {
-                let mut ahead = groups.clone();
-                let (mode, value) = (ahead.next(), ahead.next());
-                // `5;n` and `2;r;g;b` are arguments, not codes; anything else is read as a code.
-                let arguments = match mode {
-                    Some(b"5") => 2,
-                    Some(b"2") => 4,
-                    _ => 0,
-                };
-                if arguments == 2
-                    && ((group == b"38" && value == Some(b"7"))
-                        || (group == b"48" && value == Some(b"0")))
-                {
-                    return true;
-                }
-                for _ in 0..arguments {
-                    groups.next();
-                }
-            }
-            _ => {}
-        }
-    }
-    false
-}
-
-/// Rewrite SGR 37, 40, 38;5;7 and 48;5;0 (in either the `;` or `:` form) to their truecolor
-/// stand-ins; everything else is kept byte for byte.
-#[cfg(not(feature = "engine-rio"))]
-fn rewrite_sgr(body: &[u8]) -> Vec<u8> {
-    let text = String::from_utf8_lossy(body);
-    let groups: Vec<&str> = text.split(';').collect();
-    let mut out: Vec<String> = Vec::with_capacity(groups.len());
-    let white = format!(
-        "38;2;{};{};{}",
-        ANSI_WHITE_FG_SENTINEL.0, ANSI_WHITE_FG_SENTINEL.1, ANSI_WHITE_FG_SENTINEL.2
-    );
-    let black = format!(
-        "48;2;{};{};{}",
-        ANSI_BLACK_BG_SENTINEL.0, ANSI_BLACK_BG_SENTINEL.1, ANSI_BLACK_BG_SENTINEL.2
-    );
-    let mut index = 0;
-    let mut changed = false;
-    while index < groups.len() {
-        let group = groups[index];
-        if group.contains(':') {
-            // Colon sub-parameters carry their own arguments.
-            let parts: Vec<&str> = group.split(':').collect();
-            match (parts[0], parts.get(1).copied(), parts.get(2).copied()) {
-                ("38", Some("5"), Some("7")) if parts.len() == 3 => {
-                    out.push(white.clone());
-                    changed = true;
-                }
-                ("48", Some("5"), Some("0")) if parts.len() == 3 => {
-                    out.push(black.clone());
-                    changed = true;
-                }
-                _ => out.push(group.to_string()),
-            }
-            index += 1;
-            continue;
-        }
-        match group {
-            "37" => {
-                out.push(white.clone());
-                changed = true;
-                index += 1;
-            }
-            "40" => {
-                out.push(black.clone());
-                changed = true;
-                index += 1;
-            }
-            "38" | "48" | "58" => {
-                let mode = groups.get(index + 1).copied();
-                let take = match mode {
-                    Some("5") => 3,
-                    Some("2") => 5,
-                    _ => 1,
-                };
-                if take == 3 && groups.get(index + 2).is_some() {
-                    let value = groups[index + 2];
-                    if group == "38" && value == "7" {
-                        out.push(white.clone());
-                        changed = true;
-                        index += 3;
-                        continue;
-                    }
-                    if group == "48" && value == "0" {
-                        out.push(black.clone());
-                        changed = true;
-                        index += 3;
-                        continue;
-                    }
-                }
-                let end = (index + take).min(groups.len());
-                out.extend(groups[index..end].iter().map(|g| g.to_string()));
-                index = end;
-            }
-            _ => {
-                out.push(group.to_string());
-                index += 1;
-            }
-        }
-    }
-    let mut sequence = b"\x1b[".to_vec();
-    if changed {
-        sequence.extend_from_slice(out.join(";").as_bytes());
-    } else {
-        sequence.extend_from_slice(body);
-    }
-    sequence.push(b'm');
-    sequence
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     /// An SGR code the filter spells differently for the engine, and what it becomes.
-    #[cfg(feature = "engine-rio")]
     const REWRITTEN: (&str, &str) = ("21", "4:2");
-    #[cfg(not(feature = "engine-rio"))]
-    const REWRITTEN: (&str, &str) = ("37", "38;2;1;2;7");
 
     fn run(chunks: &[&[u8]]) -> Vec<Segment> {
         let mut filter = StreamFilter::new();
@@ -1053,26 +844,13 @@ mod tests {
     }
 
     /// A string that can carry an image and what follows it, as they come out: the emulator
-    /// on rio-vt is told where the string ends.
-    fn string_then(string: &str, kind: &str, rest: &str) -> Vec<Segment> {
-        #[cfg(feature = "engine-rio")]
-        {
-            let picture = match kind {
-                "sixel" => Picture::Sixel,
-                "kitty" => Picture::Kitty,
-                _ => Picture::Iterm,
-            };
-            let mut segments = vec![bytes(string), Segment::Picture(picture)];
-            if !rest.is_empty() {
-                segments.push(bytes(rest));
-            }
-            segments
+    /// is told where the string ends.
+    fn string_then(string: &str, picture: Picture, rest: &str) -> Vec<Segment> {
+        let mut segments = vec![bytes(string), Segment::Picture(picture)];
+        if !rest.is_empty() {
+            segments.push(bytes(rest));
         }
-        #[cfg(not(feature = "engine-rio"))]
-        {
-            let _ = kind;
-            vec![bytes(&format!("{string}{rest}"))]
-        }
+        segments
     }
 
     #[test]
@@ -1083,16 +861,19 @@ mod tests {
         let sent = format!("{kitty}y");
         assert_eq!(
             run(&[&sent.as_bytes()[..10], &sent.as_bytes()[10..]]),
-            string_then(kitty, "kitty", "y")
+            string_then(kitty, Picture::Kitty, "y")
         );
         for file in [
             "\x1b]1337;File=inline=1:iVBORw0KGgo=\x07",
             "\x1b]1337;File=inline=1:iVBORw0KGgo=\x1b\\",
         ] {
             let sent = format!("{file}y");
-            assert_eq!(run(&[sent.as_bytes()]), string_then(file, "iterm", "y"));
+            assert_eq!(
+                run(&[sent.as_bytes()]),
+                string_then(file, Picture::Iterm, "y")
+            );
             let (head, tail) = sent.as_bytes().split_at(file.len() - 1);
-            assert_eq!(run(&[head, tail]), string_then(file, "iterm", "y"));
+            assert_eq!(run(&[head, tail]), string_then(file, Picture::Iterm, "y"));
         }
         // A privacy message and a start of string carry none.
         let other = "\x1b^note\x1b\\\x1bXnote\x1b\\y";
@@ -1101,7 +882,6 @@ mod tests {
         assert_eq!(run(&[hyperlink.as_bytes()]), [bytes(hyperlink)]);
     }
 
-    #[cfg(feature = "engine-rio")]
     #[test]
     fn spells_the_double_underline_for_the_engine_and_keeps_the_colors() {
         assert_eq!(run(&[b"\x1b[21m"]), [bytes("\x1b[4:2m")]);
@@ -1138,34 +918,12 @@ mod tests {
         }
     }
 
-    #[cfg(not(feature = "engine-rio"))]
-    #[test]
-    fn rewrites_explicit_white_and_black() {
-        assert_eq!(
-            run(&[b"\x1b[1;37;40m"]),
-            [bytes("\x1b[1;38;2;1;2;7;48;2;1;2;0m")]
-        );
-        assert_eq!(
-            run(&[b"\x1b[38;5;7m\x1b[48:5:0m"]),
-            [bytes("\x1b[38;2;1;2;7m\x1b[48;2;1;2;0m")]
-        );
-        // Values inside extended colors are not SGR codes.
-        assert_eq!(
-            run(&[b"\x1b[38;2;37;40;37m\x1b[38;5;40m"]),
-            [bytes("\x1b[38;2;37;40;37m\x1b[38;5;40m")]
-        );
-        assert_eq!(run(&[b"\x1b[>4;1m"]), [bytes("\x1b[>4;1m")]);
-    }
-
     #[test]
     fn reports_erase_display_resets_and_private_modes() {
         assert_eq!(
             run(&[b"x\x1b[2Jy"]),
             [bytes("x"), Segment::EraseDisplay, bytes("y")]
         );
-        #[cfg(not(feature = "engine-rio"))]
-        assert_eq!(run(&[b"\x1b[J\x1b[3J"]), [bytes("\x1b[J\x1b[3J")]);
-        #[cfg(feature = "engine-rio")]
         assert_eq!(
             run(&[b"\x1b[J\x1b[3J"]),
             [Segment::Erase { above: false }, bytes("\x1b[3J")]
@@ -1248,7 +1006,6 @@ mod tests {
             "153;550",
         ] {
             let unchanged = [b"\x1b[", body.as_bytes(), b"m"].concat();
-            #[cfg(feature = "engine-rio")]
             let unchanged = vec![SgrPiece::Codes(unchanged)];
             assert_eq!(
                 sgr_needs_rewrite(body.as_bytes()),
@@ -1277,7 +1034,6 @@ mod tests {
                 body.push_str(TOKENS[next(TOKENS.len())]);
             }
             let unchanged = [b"\x1b[", body.as_bytes(), b"m"].concat();
-            #[cfg(feature = "engine-rio")]
             let unchanged = vec![SgrPiece::Codes(unchanged)];
             assert_eq!(
                 sgr_needs_rewrite(body.as_bytes()),
@@ -1293,7 +1049,7 @@ mod tests {
         let sixel = format!("\x1bPq#0;2;0;0;0{payload}\x1b\\");
         let sent = format!("{sixel}z");
         let (head, tail) = sent.as_bytes().split_at(4_000);
-        assert_eq!(run(&[head, tail]), string_then(&sixel, "sixel", "z"));
+        assert_eq!(run(&[head, tail]), string_then(&sixel, Picture::Sixel, "z"));
         let osc = format!("\x1b]7;file://host/{payload}\x07z");
         let (head, tail) = osc.as_bytes().split_at(4_000);
         assert_eq!(
@@ -1399,7 +1155,6 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "engine-rio")]
     #[test]
     fn keeps_from_the_engine_what_the_emulator_does_in_its_place() {
         assert_eq!(
@@ -1447,7 +1202,6 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "engine-rio")]
     #[test]
     fn takes_the_questions_the_emulator_answers_as_xterm_js() {
         let query = Segment::Query;
@@ -1484,7 +1238,7 @@ mod tests {
         );
         // Sixel and every other device control string is the engine's.
         for string in ["\x1bPq#0~\x1b\\", "\x1bP0;1;0q~-\x1b\\", "\x1bP$x\x1b\\"] {
-            let segments = string_then(string, "sixel", "");
+            let segments = string_then(string, Picture::Sixel, "");
             assert_eq!(run(&[string.as_bytes()]), segments);
             let (first, rest) = string.as_bytes().split_at(3);
             assert_eq!(run(&[first, rest]), segments);

@@ -1,5 +1,6 @@
 //! The emulator's state after a corpus of short streams, written out to compare two versions of
-//! the engine with each other and with xterm.js (`hack/term-oracle.mjs`):
+//! the engine (rio-vt: a new release against the pinned one) with each other and with xterm.js
+//! (`hack/term-oracle.mjs`):
 //!
 //! ```text
 //! MUXUS_TERM_STATES=/tmp/states/engine.txt cargo test -p muxus-term --test it engine_states:: -- --ignored
@@ -1371,10 +1372,8 @@ fn the_rows_named_as_changed_are_all_that_changed() {
         }
         kept_rows += kept.frames * 50 - kept.rebuilt;
     }
-    // On the engine that names rows, most of them were kept.
-    if cfg!(feature = "engine-rio") {
-        assert!(kept_rows > 100_000, "{kept_rows} rows were kept");
-    }
+    // The engine names rows: most of them were kept.
+    assert!(kept_rows > 100_000, "{kept_rows} rows were kept");
 }
 
 #[test]

@@ -4047,17 +4047,9 @@ mod tests {
 
         // The row that was written and the row the cursor left.
         write(&view, cx, "\x1b[3;1Hchanged");
-        let mut probe = Emulator::new(
-            EmulatorConfig::default(),
-            &muxus_term::palette::terminal_scheme(None, &[]).theme,
-        );
-        probe.write(b"a");
-        probe.take_changed_rows();
-        probe.write(b"b");
-        let names_rows = probe.take_changed_rows() != ChangedRows::All;
-        assert_eq!(view.update(cx, built), if names_rows { 2 } else { 10 });
+        assert_eq!(view.update(cx, built), 2);
         write(&view, cx, "\x1b[3;9H, twice\x1b[9;1H\x1b[2Kand this one");
-        assert_eq!(view.update(cx, built), if names_rows { 2 } else { 10 });
+        assert_eq!(view.update(cx, built), 2);
 
         // What every row is drawn with changed: the blink phase, the focus.
         view.update(cx, |view, _| view.blink_visible = !view.blink_visible);
@@ -4071,7 +4063,7 @@ mod tests {
         assert_eq!(view.update(cx, built), 10);
         // On the primary screen too, with nothing laid over the rows.
         write(&view, cx, "prompt");
-        assert_eq!(view.update(cx, built), if names_rows { 1 } else { 10 });
+        assert_eq!(view.update(cx, built), 1);
     }
 
     /// A program that opens a synchronized update is still putting the screen together: the

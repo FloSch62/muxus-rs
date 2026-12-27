@@ -6,12 +6,12 @@
 //! ```
 //!
 //! Feeds each stream in 16 KiB pieces (what the app's output pump hands the emulator) into a
-//! 200×50 terminal with 10 000 lines of scrollback, twice: straight into the engine
-//! (`par-term-emu-core-rust`, or `rio-vt` with the feature `engine-rio`), and through
-//! [`Emulator::write`] (the Muxus stream filter and its bookkeeping, what a tab runs). Streams: `seq` (`seq 1 2000000`), `log` (the 50 MB of plain log
-//! lines `hack/perf.sh` cats), `ansi-log` (50 MB of colored log lines), `ls` (a colored
-//! `ls -la`), `htop` and `vim` (full-screen redraws on the alternate screen). The best of
-//! `--runs` runs is reported.
+//! 200×50 terminal with 10 000 lines of scrollback, twice: straight into the engine (`rio-vt`),
+//! and through [`Emulator::write`] (the Muxus stream filter and its bookkeeping, what a tab
+//! runs). Streams: `seq` (`seq 1 2000000`), `log` (the 50 MB of plain log lines
+//! `hack/perf.sh` cats), `ansi-log` (50 MB of colored log lines), `ls` (a colored `ls -la`),
+//! `htop` and `vim` (full-screen redraws on the alternate screen). The best of `--runs` runs
+//! is reported.
 //!
 //! `--resize` instead fills an emulator with each stream and reports what it holds and what a
 //! settled window resize costs it: the resident memory the filled emulator added (run one
@@ -110,29 +110,8 @@ fn stream(name: &str, cols: usize, rows: usize) -> Vec<u8> {
     }
 }
 
-/// Seconds to feed `data` straight into the engine, set up for scrollback as the emulator sets
-/// it up (compact lines).
-#[cfg(not(feature = "engine-rio"))]
-fn engine(options: &Options, data: &[u8]) -> f64 {
-    let mut core = par_term_emu_core_rust::terminal::Terminal::with_scrollback(
-        options.cols,
-        options.rows,
-        options.scrollback,
-    );
-    core.set_compact_scrollback(true);
-    let started = Instant::now();
-    for chunk in data.chunks(options.chunk) {
-        core.process(chunk);
-        let _ = core.drain_responses();
-    }
-    let took = started.elapsed().as_secs_f64();
-    std::hint::black_box(core.active_grid().scrollback_len());
-    took
-}
-
 /// Seconds to feed `data` straight into the engine (`rio-vt`), set up as the emulator sets it
 /// up (every character its own width), with nobody listening to what it reports.
-#[cfg(feature = "engine-rio")]
 fn engine(options: &Options, data: &[u8]) -> f64 {
     use rio_vt::ansi::CursorShape;
     use rio_vt::crosswords::{Crosswords, CrosswordsSize};
