@@ -1000,7 +1000,6 @@ impl WebPageView {
         if let Some(action) = notice.kind.action() {
             let button = Button::new("web-notice-action", action)
                 .contained()
-                .medium()
                 .start_icon(if notice.kind == NoticeKind::NoTabs {
                     "OpenInNew"
                 } else {
@@ -1021,7 +1020,6 @@ impl WebPageView {
         {
             actions.push(
                 Button::new("web-notice-browser", offer.label)
-                    .medium()
                     .color(ButtonColor::Inherit)
                     .start_icon("OpenInNew")
                     .on_click(cx.listener(|this, _, _, cx| this.open_in_browser(cx)))
@@ -1036,7 +1034,6 @@ impl WebPageView {
         let actions = vec![
             Button::new("web-show-window", SHOW_WINDOW)
                 .contained()
-                .medium()
                 .start_icon("OpenInNew")
                 .on_click(cx.listener(|this, _, window, cx| this.take_keyboard(window, cx)))
                 .into_any_element(),
