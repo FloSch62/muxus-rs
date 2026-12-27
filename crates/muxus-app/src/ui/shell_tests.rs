@@ -6224,6 +6224,68 @@ mod polish {
         cx.update(|cx| cx.set_global(crate::ui::MainWindowEnv { backend }));
     }
 
+    /// `moveTabToNewWindow` hands the tab itself to the new window (the `tab-transfer`
+    /// launch), whatever it shows. Here only a session was handed over, as a new tab of
+    /// its profile: the hosts and the host monitor, which have none, left their window for
+    /// an empty one, and a terminal arrived without its pin.
+    #[gpui::test]
+    fn a_tab_moves_to_a_window_of_its_own_as_it_is(cx: &mut TestAppContext) {
+        use muxus_app::state::tabs::{TabPatch, ViewKind};
+
+        let fx = Fixture::start(|_| {});
+        let (window, ids) = window_with(&fx, &["web-01", "db-01"], cx);
+        allow_further_windows(&fx, cx);
+        let red = muxus_ui::theme::TAB_FLAG_COLORS[0];
+        let (hosts, monitor) = window
+            .update(cx, |shell, _, cx| {
+                let hosts = shell.tabs.open_hosts();
+                let monitor = shell.tabs.open_monitor();
+                shell.tabs.update(
+                    &hosts,
+                    TabPatch {
+                        color: Some(Some(red.to_owned())),
+                        ..TabPatch::default()
+                    },
+                );
+                shell.tabs.set_pinned(&ids[0], true);
+                shell.tabs_changed(cx);
+                (hosts, monitor)
+            })
+            .unwrap();
+        frames(&window, cx);
+        let mut known = vec![window.window_id()];
+        let mut moved = |id: &str, cx: &mut TestAppContext| {
+            choose(&window, id, TabMenuAction::MoveToNewWindow, cx);
+            let new = opened_window(&mut known, cx);
+            let left = window
+                .update(cx, |shell, _, _| shell.tabs.tab(id).is_none())
+                .unwrap();
+            assert!(left, "the tab left its window");
+            new.update(cx, |shell, _, _| {
+                assert_eq!(shell.tabs.active_id.as_deref(), Some(id));
+                shell.tabs.tab(id).cloned().expect("the tab arrived")
+            })
+            .unwrap()
+        };
+
+        let arrived = moved(&hosts, cx);
+        assert_eq!(arrived.view, Some(ViewKind::Hosts));
+        assert_eq!(arrived.color.as_deref(), Some(red));
+        let arrived = moved(&monitor, cx);
+        assert_eq!(arrived.view, Some(ViewKind::Monitor));
+        // A terminal keeps what a new tab of its profile would not have: its pin.
+        let arrived = moved(&ids[0], cx);
+        assert_eq!(arrived.title, "web-01");
+        assert!(arrived.pinned);
+        assert!(arrived.profile.is_some());
+        let stayed: Vec<String> = window
+            .update(cx, |shell, _, _| {
+                shell.tabs.tabs.iter().map(|tab| tab.id.clone()).collect()
+            })
+            .unwrap();
+        assert_eq!(stayed, [ids[1].clone()]);
+    }
+
     /// The sessions the second side of a file browser offers are one list for the whole
     /// program, and every window handed its own over whenever it was drawn and found
     /// another's there: two windows with different tabs drew each other again without end.

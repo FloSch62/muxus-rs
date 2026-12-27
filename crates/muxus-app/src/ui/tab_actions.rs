@@ -270,14 +270,31 @@ impl AppShell {
         items
     }
 
-    /// `openTabInNewWindow` / `moveTabToNewWindow`: the session in a window of its own (a
-    /// new session there; a move closes this tab once the new one is open).
+    /// `moveTabToNewWindow` / `openTabInNewWindow`: the tab in a window of its own. A move
+    /// hands the tab itself over, whatever it shows (the hosts and the host monitor too), its
+    /// live session along with it, and it leaves this window; a copy starts the tab's
+    /// session once more there, and a tab without a session has none to start.
     pub fn open_tab_in_new_window(
         &mut self,
         tab: &TerminalTab,
         moving: bool,
         cx: &mut Context<Self>,
     ) {
+        if moving {
+            // The new window attaches to the session that runs; without one the tab arrives
+            // as it is.
+            let transfer = self.detach_terminal(&tab.id, cx);
+            crate::ui::open_main_window(
+                crate::ui::MainWindowLaunch::Tab {
+                    tab: Box::new(tab.clone()),
+                    transfer,
+                },
+                cx,
+            );
+            self.tabs.close(&tab.id);
+            self.tabs_changed(cx);
+            return;
+        }
         // What the tab is called goes along, with the name Muxus gave it under a name of
         // the person's.
         let Some(muxus_core::api::AppWindowLaunch::Session {
@@ -287,21 +304,7 @@ impl AppShell {
             color,
         }) = muxus_app::state::session_actions::session_launch(tab)
         else {
-            // A tab without a session has nothing to hand over: it leaves this window for
-            // an empty one, as one dragged out of the window does.
-            if moving {
-                crate::ui::open_main_window(crate::ui::MainWindowLaunch::Blank, cx);
-                self.tabs.close(&tab.id);
-                self.tabs_changed(cx);
-            }
             return;
-        };
-        // A move takes the live session along (the new window attaches to it); without one
-        // (or for a copy) the new window starts its own.
-        let transfer = if moving {
-            self.detach_terminal(&tab.id, cx)
-        } else {
-            None
         };
         crate::ui::open_main_window(
             crate::ui::MainWindowLaunch::Session {
@@ -309,14 +312,9 @@ impl AppShell {
                 title,
                 auto_title,
                 color,
-                transfer,
             },
             cx,
         );
-        if moving {
-            self.tabs.close(&tab.id);
-            self.tabs_changed(cx);
-        }
     }
 }
 

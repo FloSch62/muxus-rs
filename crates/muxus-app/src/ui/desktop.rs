@@ -146,7 +146,6 @@ impl AppShell {
                 title,
                 auto_title,
                 color,
-                transfer,
             } => {
                 let launch = muxus_core::api::AppWindowLaunch::Session {
                     profile: *profile,
@@ -154,13 +153,17 @@ impl AppShell {
                     auto_title,
                     color,
                 };
-                if let Some(id) =
-                    muxus_app::state::session_actions::open_session_launch(&mut self.tabs, launch)
-                    && let Some(transfer) = transfer
-                {
-                    self.transfers.insert(id, transfer);
-                }
+                muxus_app::state::session_actions::open_session_launch(&mut self.tabs, launch);
                 self.tabs_changed(cx);
+            }
+            // `receiveTabTransfer(transferId, activePaneId)` of `main.tsx`: the tab joins the
+            // pane in focus, which is where a place outside of all the window has leads.
+            crate::ui::MainWindowLaunch::Tab { tab, transfer } => {
+                let nowhere = muxus_ui::gpui_kit::point(
+                    muxus_ui::gpui_kit::px(-1.),
+                    muxus_ui::gpui_kit::px(-1.),
+                );
+                self.adopt_tab(*tab, transfer, nowhere, cx);
             }
             // The workspace runtime restores or creates it (its initial selection).
             crate::ui::MainWindowLaunch::Workspace { name, .. } => self.workspace_name = name,

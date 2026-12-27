@@ -1159,13 +1159,7 @@ impl AppShell {
 
     /// A tab dragged out of the window: a window of its own, the live session moving along.
     pub(crate) fn detach_tab(&mut self, tab: &TerminalTab, cx: &mut Context<Self>) {
-        if tab.profile.is_some() {
-            self.open_tab_in_new_window(tab, true, cx);
-        } else {
-            crate::ui::open_main_window(crate::ui::MainWindowLaunch::Blank, cx);
-            self.tabs.close(&tab.id);
-            self.tabs_changed(cx);
-        }
+        self.open_tab_in_new_window(tab, true, cx);
     }
 
     /// A tab let go over another Muxus window: it moves there (`receiveTabTransfer`), the

@@ -335,7 +335,6 @@ impl AppShell {
                     .color
                     .clone()
                     .filter(|color| !color.is_empty()),
-                transfer: None,
             },
             cx,
         );
