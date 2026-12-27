@@ -132,8 +132,13 @@ pub enum SidebarEvent {
         anchor: Option<Point<Pixels>>,
     },
     OpenLocalTerminal,
-    /// A saved local shell profile or a listed WSL distribution.
-    OpenLocalShell(LocalShellProfileConfig),
+    /// A saved local shell profile or a listed WSL distribution (`openLocalShellProfile`):
+    /// a click on its row opens what new terminals are set to be in a distribution, its
+    /// menu's entry the shell itself whatever they are (`plain`).
+    OpenLocalShell {
+        profile: LocalShellProfileConfig,
+        plain: bool,
+    },
     QuickConnect(String),
     AddHost {
         prefill: Option<String>,

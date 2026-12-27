@@ -425,7 +425,10 @@ impl SessionSidebar {
             cx.listener(move |this, event: &muxus_ui::gpui_kit::ClickEvent, _, cx| {
                 cx.stop_propagation();
                 if click_opens_row(event.click_count() as u32, this.open_gesture) {
-                    cx.emit(SidebarEvent::OpenLocalShell(open.clone()));
+                    cx.emit(SidebarEvent::OpenLocalShell {
+                        profile: open.clone(),
+                        plain: false,
+                    });
                 }
             }),
         )

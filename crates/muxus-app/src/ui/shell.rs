@@ -476,14 +476,8 @@ impl AppShell {
                 anchor,
             } => self.open_sidebar_host(host, *new_session, *repeat, *anchor, window, cx),
             SidebarEvent::OpenLocalTerminal => self.new_on_host(None, false, cx),
-            SidebarEvent::OpenLocalShell(profile) => {
-                muxus_app::features::launcher::sessions::open_local_shell_profile(
-                    &mut self.tabs,
-                    &mut self.launch_guard,
-                    profile,
-                    None,
-                    now,
-                );
+            SidebarEvent::OpenLocalShell { profile, plain } => {
+                self.open_saved_shell(profile, *plain, cx);
             }
             SidebarEvent::QuickConnect(target) => {
                 connect_target(

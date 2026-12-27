@@ -1209,9 +1209,16 @@ pub(crate) fn local_shell_menu_rows(input: &LocalShellMenuInput<'_>) -> Vec<Menu
                 "Open"
             },
             "Terminal",
+            // Named beside "New tmux session", this one is the ordinary terminal.
             MenuCommand::Emit(match input.profile {
-                Some(profile) => SidebarEvent::OpenLocalShell(profile.clone()),
-                None => SidebarEvent::OpenLocalTerminal,
+                Some(profile) => SidebarEvent::OpenLocalShell {
+                    profile: profile.clone(),
+                    plain: true,
+                },
+                None => SidebarEvent::Action(SidebarAction::NewOnHost {
+                    host: None,
+                    plain: true,
+                }),
             }),
         )
         .into(),

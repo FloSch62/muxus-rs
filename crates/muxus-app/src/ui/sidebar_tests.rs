@@ -1673,7 +1673,8 @@ mod menus {
         );
         assert!(matches!(
             &row(&rows, "Open").command,
-            MenuCommand::Emit(SidebarEvent::OpenLocalShell(profile)) if profile.id == "mine"
+            MenuCommand::Emit(SidebarEvent::OpenLocalShell { profile, plain: true })
+                if profile.id == "mine"
         ));
         // One listed automatically can be saved as a profile; stopped, there is nothing
         // of it to stop.
@@ -1726,9 +1727,13 @@ mod menus {
             labels(&rows),
             ["New terminal", "---", "Local shell settings…"]
         );
+        // Beside "New tmux session" it is the ordinary terminal, whatever new terminals are.
         assert!(matches!(
-            row(&rows, "New terminal").command,
-            MenuCommand::Emit(SidebarEvent::OpenLocalTerminal)
+            action(row(&rows, "New terminal")),
+            SidebarAction::NewOnHost {
+                host: None,
+                plain: true
+            }
         ));
         assert!(matches!(
             action(row(&rows, "Local shell settings…")),
@@ -1763,7 +1768,8 @@ mod menus {
         assert_eq!(labels(&rows), ["Open", "---", "Local shell settings…"]);
         assert!(matches!(
             &row(&rows, "Open").command,
-            MenuCommand::Emit(SidebarEvent::OpenLocalShell(profile)) if profile.id == "fish"
+            MenuCommand::Emit(SidebarEvent::OpenLocalShell { profile, plain: true })
+                if profile.id == "fish"
         ));
         assert!(matches!(
             action(row(&rows, "Local shell settings…")),
