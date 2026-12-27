@@ -85,6 +85,7 @@ pub struct IconButton {
     wash: Option<(Hsla, Hsla)>,
     turned: bool,
     tab_stop: bool,
+    radius: Option<f32>,
 }
 
 impl IconButton {
@@ -107,7 +108,15 @@ impl IconButton {
             wash: None,
             turned: false,
             tab_stop: true,
+            radius: None,
         }
+    }
+
+    /// `sx={{ borderRadius }}` in px: a button in a toolbar is a rounded square, not the
+    /// circle an icon button is by default.
+    pub fn radius(mut self, radius: f32) -> Self {
+        self.radius = Some(radius);
+        self
     }
 
     /// `tabIndex={-1}`: out of the tab order (an Autocomplete's own buttons).
@@ -236,7 +245,7 @@ impl RenderOnce for IconButton {
             .items_center()
             .justify_center()
             .size(px(size))
-            .rounded(px(size / 2.))
+            .rounded(px(self.radius.unwrap_or(size / 2.)))
             .when_some(
                 self.selected.then_some(theme.palette.action.selected),
                 |b, bg| b.bg(bg),

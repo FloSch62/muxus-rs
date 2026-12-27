@@ -395,7 +395,10 @@ impl AppShell {
                 }
                 None => match self.session_views.get(&tab.id) {
                     Some(view) => div().size_full().child(view.any_view()).into_any_element(),
-                    None => session_placeholder(&tab, &theme),
+                    None => match self.web_page_element(&tab.id) {
+                        Some(page) => div().size_full().child(page).into_any_element(),
+                        None => session_placeholder(&tab, &theme),
+                    },
                 },
             },
         }

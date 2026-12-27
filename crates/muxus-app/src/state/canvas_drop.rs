@@ -9,7 +9,7 @@
 use std::time::Instant;
 
 use super::pane_actions::{ToolSource, choose_pane, open_tool, tools_of};
-use super::session_actions::{LaunchGuard, connect_managed_host};
+use super::session_actions::{LaunchGuard, OpenOptions, connect_managed_host_with};
 use super::tab_canvas::{can_place_tab_beside, tab_view_of};
 use super::tab_state::{Edge, TabsState, TerminalTab};
 use super::tab_views::{
@@ -779,8 +779,10 @@ pub fn drop_on_canvas(
                 DropZone::Side { direction, .. } | DropZone::Edge { direction, .. } => *direction,
             };
             for host in hosts {
+                // What is dropped on a pane belongs there, a page set to open in the
+                // browser too (`inTab`).
                 let id = open_at(state, &place, |state| {
-                    connect_managed_host(state, guard, host, None, now);
+                    connect_managed_host_with(state, guard, host, None, OpenOptions::in_tab(), now);
                 });
                 let pane_id = id.and_then(|id| state.tab(&id).map(|tab| tab.pane_id.clone()));
                 if let Some(pane_id) = pane_id {
