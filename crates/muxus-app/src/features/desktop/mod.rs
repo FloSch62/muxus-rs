@@ -42,6 +42,7 @@ pub mod main_log;
 pub mod single_instance;
 pub mod unsaved_files;
 pub mod updates;
+pub mod version_flag;
 
 /// The desktop file name (`muxus.desktop`) and window class every Muxus window uses.
 pub const APP_ID: &str = "muxus";
