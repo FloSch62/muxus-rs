@@ -201,7 +201,7 @@ Crops of the reference: the panel is `1040,93,380,787`, the editor
 | sftp.png, panel | 1.66% | 2.44% | the drag hint is `textDisabled` as the current client draws it (the reference predates that); text ±1 device px; the dark reference has other timestamps |
 | remote-editor.png, editor | 1.81% | 1.60% | the cursor (not drawn in the capture), text ±1 device px; the `yaml` label is `textDisabled`. Measured under Xvfb with lavapipe (`GPUI_X11_SCALE_FACTOR=2`), as this machine has no GNOME Shell; the minimap stays hidden as in the reference (no pointer over it); the earlier 2.09% (GNOME Shell) still lacked the current-line box, occurrence highlight, link underlines and overview ruler |
 | remote-editor.png, panel | 1.67% | — | as sftp.png |
-| remote-editor.png of 0.18, the editor (`scenes editor`, crop `334,97,1079,750`) | 1.63% | 1.58% | the text and its indent guides start 1.5 CSS px further left than Monaco's (line numbers within 1 device px; the gutter is the kit's), the number of the last, empty line is not dimmed, the cursor is drawn; status bar within 1 to 2 device px |
+| remote-editor.png of 0.18, the editor (`scenes editor`, crop `334,97,1079,750`) | 1.60% | 1.53% | the text and its indent guides start 1.5 CSS px further left than Monaco's (line numbers within 1 device px; the gutter is the kit's), the number of the last, empty line is not dimmed, the cursor is drawn; status bar within 1 to 2 device px |
 
 The sidebar and window scenes have no reference shots; they were checked by eye.
 
