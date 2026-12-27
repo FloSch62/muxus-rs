@@ -10,6 +10,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
 
 use muxus_app::features::sftp::editor::workspace::RemoteEditorWorkspace;
 use muxus_app::state::pane_canvas::{
@@ -24,12 +25,12 @@ use muxus_app::state::tab_titles::tab_title;
 use muxus_app::state::tab_views::view_labels;
 use muxus_app::state::tabs::TerminalTab;
 use muxus_app::state::workspace_layout::{FlatDivider, LayoutRect, PaneTool, SplitDirection};
-use muxus_ui::color::{alpha, over, try_hex};
+use muxus_ui::color::{ColorMove, alpha, over, try_hex};
 use muxus_ui::gpui_kit::{
     AnyElement, AnyView, App, Bounds, Context, CursorStyle, DispatchPhase, Div, ElementId,
     FocusHandle, Hsla, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, SharedString, StyleRefinement, Styled,
-    Window, canvas, div, px, relative,
+    MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, SharedString, StatefulInteractiveElement,
+    StyleRefinement, Styled, Window, canvas, div, px, relative,
 };
 use muxus_ui::theme::{ActiveTheme, Theme, sheet};
 use muxus_ui::widgets::focus::focus_visible;
@@ -73,6 +74,12 @@ pub struct CanvasState {
     pub drag: Option<SplitDrag>,
     /// Each divider's stop in the window's Tab order, by its split.
     dividers: HashMap<String, FocusHandle>,
+    /// The dividers the pointer is on.
+    reached: HashSet<String>,
+    /// The edge of each sheet in view and the line of each divider, by pane and by split,
+    /// which take 120 ms to change their color.
+    edges: HashMap<String, ColorMove>,
+    lines: HashMap<String, ColorMove>,
     /// What each tab in front paints its pane with (`usePaneSurfaceStore`).
     pub surfaces: PaneSurfaces,
     /// The tool panes' connections and views (`ui::tool_pane`).
@@ -86,6 +93,46 @@ pub struct CanvasState {
     /// (`arrival` of `tab-focus.ts`): asked by what shows the tab the next time the window is
     /// brought in line with its tabs, and spent with that.
     arrival: Option<Arrival>,
+}
+
+/// `transition: border-color 120ms` of a sheet, and `opacity 120ms, background-color 120ms` of
+/// the line of a divider.
+const EDGE_FADE: Duration = Duration::from_millis(120);
+
+/// The color `key` shows on its way to `target`: one that is new is there at once, one that
+/// changes takes [`EDGE_FADE`] to do so.
+fn on_its_way(
+    colors: &mut HashMap<String, ColorMove>,
+    key: &str,
+    target: Hsla,
+    window: &mut Window,
+) -> Hsla {
+    let now = Instant::now();
+    let color = colors
+        .entry(key.to_owned())
+        .or_insert_with(|| ColorMove::at(target, now));
+    color.toward(target, now, EDGE_FADE);
+    if color.moving(now, EDGE_FADE) {
+        window.request_animation_frame();
+    }
+    color.shown(now, EDGE_FADE)
+}
+
+#[cfg(test)]
+impl CanvasState {
+    /// The color the edge of a sheet shows now, and whether it is on its way to another.
+    pub(crate) fn edge_of(&self, pane_id: &str) -> Option<(Hsla, bool)> {
+        let now = Instant::now();
+        let edge = self.edges.get(pane_id)?;
+        Some((edge.shown(now, EDGE_FADE), edge.moving(now, EDGE_FADE)))
+    }
+
+    /// The same for the line of a divider, by its split.
+    pub(crate) fn line_of(&self, split_id: &str) -> Option<(Hsla, bool)> {
+        let now = Instant::now();
+        let line = self.lines.get(split_id)?;
+        Some((line.shown(now, EDGE_FADE), line.moving(now, EDGE_FADE)))
+    }
 }
 
 /// What every sheet of one frame is drawn with.
@@ -269,6 +316,28 @@ impl AppShell {
             .iter()
             .filter(|pane| pane.in_view)
             .partition(|pane| pane.zoomed);
+        // A sheet or a divider that comes into view has its color at once.
+        let in_view = |pane: &&PaneBox| pane.in_view;
+        let shown: HashSet<&str> = plan
+            .panes
+            .iter()
+            .filter(in_view)
+            .map(|pane| pane.pane.id.as_str())
+            .collect();
+        self.canvas
+            .edges
+            .retain(|pane, _| shown.contains(pane.as_str()));
+        let parted: HashSet<&str> = plan
+            .dividers
+            .iter()
+            .map(|divider| divider.split_id.as_str())
+            .collect();
+        self.canvas
+            .lines
+            .retain(|split, _| parted.contains(split.as_str()));
+        self.canvas
+            .reached
+            .retain(|split| parted.contains(split.as_str()));
         for pane in under.into_iter().chain(above) {
             let label = pane
                 .pane
@@ -375,6 +444,8 @@ impl AppShell {
         } else {
             p.sidebar_edge
         };
+        // `transition: border-color 120ms`.
+        let edge = on_its_way(&mut self.canvas.edges, &pane_id, edge, window);
 
         let header = match pane.header {
             PaneHeader::None => None,
@@ -548,21 +619,28 @@ impl AppShell {
             .drag
             .as_ref()
             .is_some_and(|drag| drag.split_id == divider.split_id);
-        let reached = dragged || focus_visible(&focus, window);
+        let reached = dragged
+            || focus_visible(&focus, window)
+            || self.canvas.reached.contains(&divider.split_id);
         let horizontal = divider.direction == SplitDirection::Horizontal;
-        let group: SharedString = format!("split-divider-{}", divider.split_id).into();
-        let hover = group.clone();
 
-        // `::after`: the line of the handle.
+        // `::after`: the line of the handle, which takes 120 ms to show and to go
+        // (`transition: opacity 120ms, background-color 120ms`).
         let rest = if flush {
             theme.palette.sidebar_edge
         } else {
             alpha(primary, 0.)
         };
+        let color = on_its_way(
+            &mut self.canvas.lines,
+            &divider.split_id,
+            if reached { primary } else { rest },
+            window,
+        );
         let line = div()
+            .debug_selector(|| format!("split-line-{}", divider.split_id))
             .absolute()
-            .bg(if reached { primary } else { rest })
-            .group_hover(hover, move |style| style.bg(primary));
+            .bg(color);
         let line = match (flush, horizontal) {
             (true, true) => line.top_0().bottom_0().left(px(HALF_GAP)).w(px(1.)),
             (true, false) => line.left_0().right_0().top(px(HALF_GAP)).h(px(1.)),
@@ -595,12 +673,25 @@ impl AppShell {
                 format!("split-divider-{}", divider.split_id).into(),
             ))
             .debug_selector(|| format!("split-divider-{}", divider.split_id))
-            .group(group)
             .absolute()
             // Over the gutters of the panes beside it, which do not hear its presses.
             .occlude()
             .track_focus(&focus)
             .child(line)
+            // The pointer on the handle shows its line (`:hover::after`).
+            .on_hover(cx.listener({
+                let split = divider.split_id.clone();
+                move |this, over: &bool, _, cx| {
+                    let changed = if *over {
+                        this.canvas.reached.insert(split.clone())
+                    } else {
+                        this.canvas.reached.remove(&split)
+                    };
+                    if changed {
+                        cx.notify();
+                    }
+                }
+            }))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, event: &MouseDownEvent, window, cx| {

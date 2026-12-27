@@ -998,3 +998,135 @@ fn the_line_under_a_row_that_takes_a_drop_fades_in_and_out(cx: &mut TestAppConte
     assert!(painted(&window, "strip-open-in-leaving", cx).is_none());
     assert!(painted(&window, "strip-open-in", cx).is_none());
 }
+
+/// `transition: border-color 120ms` of a sheet and `opacity 120ms, background-color 120ms`
+/// of the line of a divider (`PaneCanvas.tsx`, `SplitDivider.tsx`): the outline of the pane
+/// that takes the focus comes in 120 ms and the one of the pane that loses it goes in as
+/// long, and so does the line of a divider that is reached for. Here they changed from one
+/// frame to the next.
+#[gpui::test]
+fn the_edge_of_a_sheet_and_the_line_of_a_divider_take_120_ms_to_change(cx: &mut TestAppContext) {
+    use muxus_app::state::tab_menu::TabMenuAction;
+    use muxus_app::state::workspace_layout::PaneDirection;
+    use muxus_ui::color::alpha;
+    use muxus_ui::theme::ActiveTheme;
+
+    let fx = Fixture::start(|_| {});
+    let (window, ids) = window_with(&fx, &["web-01"], cx);
+    // Two panes side by side: the one in focus wears the accent's outline.
+    window
+        .update(cx, |shell, window, cx| {
+            shell.prefs.active_pane_border = true;
+            let split = TabMenuAction::Split(PaneDirection::Right);
+            shell.run_tab_menu_action(&ids[0], split, window, cx);
+            for tab in &mut shell.tabs.tabs {
+                tab.connect_on_mount = false;
+            }
+        })
+        .unwrap();
+    frames(&window, cx);
+    let longer_than_the_change = Duration::from_millis(180);
+    std::thread::sleep(longer_than_the_change);
+    frame(&window, cx);
+    let (focused, other, split) = window
+        .update(cx, |shell, _, _| {
+            let focused = shell.tabs.active_pane_id.clone();
+            let mut panes = shell.tabs.tabs.iter().map(|tab| tab.pane_id.clone());
+            let other = panes.find(|pane| *pane != focused).expect("a second pane");
+            let plan = muxus_app::state::pane_canvas::plan_canvas(&shell.tabs, None, false);
+            let split = plan.dividers.first().expect("a divider").split_id.clone();
+            (focused, other, split)
+        })
+        .unwrap();
+    let edge = |pane: &str, cx: &mut TestAppContext| {
+        window
+            .update(cx, |shell, _, _| shell.canvas.edge_of(pane))
+            .unwrap()
+            .expect("the sheet's edge")
+    };
+    let plain = window
+        .update(cx, |_, _, cx| cx.theme().palette.sidebar_edge)
+        .unwrap();
+    // The accent over what the sheet shows.
+    let accent = edge(&focused, cx).0;
+    assert_ne!(accent, plain);
+    assert_eq!(edge(&focused, cx), (accent, false));
+    assert_eq!(edge(&other, cx), (plain, false));
+
+    // The focus goes to the other pane: one frame later both edges are on their way, and
+    // 120 ms later they have arrived.
+    window
+        .update(cx, |shell, _, cx| {
+            shell.tabs.focus_pane(&other);
+            shell.tabs_changed(cx);
+        })
+        .unwrap();
+    frame(&window, cx);
+    assert!(edge(&focused, cx).1 && edge(&other, cx).1);
+    std::thread::sleep(longer_than_the_change);
+    frame(&window, cx);
+    assert_eq!(edge(&focused, cx), (plain, false));
+    assert_eq!(edge(&other, cx), (accent, false));
+
+    // The pointer on the divider between them: its line shows in 120 ms, and goes in as
+    // long once the pointer is off it.
+    let line = |cx: &mut TestAppContext| {
+        window
+            .update(cx, |shell, _, _| shell.canvas.line_of(&split))
+            .unwrap()
+            .expect("the divider's line")
+    };
+    let primary = window
+        .update(cx, |_, _, cx| cx.theme().palette.primary.main)
+        .unwrap();
+    assert_eq!(line(cx), (alpha(primary, 0.), false));
+    let selector: &'static str = Box::leak(format!("split-divider-{split}").into_boxed_str());
+    let handle = painted(&window, selector, cx).expect("the divider");
+    let point_at = |at: Point<Pixels>, cx: &mut TestAppContext| {
+        VisualTestContext::from_window(window.into(), cx).simulate_mouse_move(
+            at,
+            None,
+            Modifiers::none(),
+        );
+        frame(&window, cx);
+    };
+    point_at(handle.center(), cx);
+    frame(&window, cx);
+    assert!(line(cx).1, "the line is on its way in");
+    std::thread::sleep(longer_than_the_change);
+    frame(&window, cx);
+    assert_eq!(line(cx), (primary, false));
+    point_at(handle.center() + point(px(200.), px(0.)), cx);
+    frame(&window, cx);
+    assert!(line(cx).1, "the line is on its way out");
+    std::thread::sleep(longer_than_the_change);
+    frame(&window, cx);
+    assert_eq!(line(cx), (alpha(primary, 0.), false));
+}
+
+/// `NestedMenu`: the menus with lists off their rows fade in over 120 ms; the window's other
+/// menus are there at once.
+#[test]
+fn the_menus_with_lists_off_their_rows_fade_in() {
+    use crate::ui::shell::ShellMenu;
+    use crate::ui::strip::StripMenu;
+    use crate::ui::top_bar::nested_menu_fade;
+
+    let position = point(px(10.), px(10.));
+    let tab = ShellMenu::Tab {
+        tab_id: "a".into(),
+        position,
+    };
+    assert_eq!(nested_menu_fade(&tab), Some(120));
+    assert_eq!(
+        nested_menu_fade(&ShellMenu::TerminalActions { position }),
+        Some(120)
+    );
+    let layout = ShellMenu::Strip(StripMenu::Layout {
+        view_id: None,
+        position,
+    });
+    assert_eq!(nested_menu_fade(&layout), None);
+    assert_eq!(nested_menu_fade(&ShellMenu::Workspaces { position }), None);
+    assert_eq!(nested_menu_fade(&ShellMenu::StatusBar { position }), None);
+}

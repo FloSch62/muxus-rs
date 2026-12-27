@@ -676,6 +676,7 @@ impl AppShell {
         let dismiss = move |_: &mut Window, cx: &mut muxus_ui::gpui_kit::App| {
             let _ = shell.update(cx, |this, cx| this.close_menu(cx));
         };
+        let fade = nested_menu_fade(&menu);
         let (position, content): (_, Div) = match menu {
             ShellMenu::Workspaces { position } => (position, self.workspace_menu(cx)),
             // The rail's menu places itself beside its item.
@@ -715,6 +716,22 @@ impl AppShell {
                 .into_any_element();
             }
         };
-        menu::popup(position, dismiss, content).into_any_element()
+        let popup = menu::popup(position, dismiss, content);
+        match fade {
+            Some(ms) => popup.fade_in(ms).into_any_element(),
+            None => popup.into_any_element(),
+        }
     }
+}
+
+/// `NestedMenu`: a menu with lists off its rows fades in over 120 ms
+/// (`slots={{ transition: Fade }}`, `transitionDuration={120}`): the menu of a tab, the menu
+/// of what a terminal has selected, and the top bar's menu of the terminal in front. The
+/// window's other menus are there at once.
+pub(crate) fn nested_menu_fade(menu: &ShellMenu) -> Option<u64> {
+    matches!(
+        menu,
+        ShellMenu::Tab { .. } | ShellMenu::Terminal { .. } | ShellMenu::TerminalActions { .. }
+    )
+    .then_some(120)
 }
