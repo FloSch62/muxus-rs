@@ -58,6 +58,7 @@ use muxus_app::state::session_actions::{
 use muxus_app::state::tab_state::Edge;
 use muxus_app::state::tab_titles::tab_title;
 use muxus_app::state::tabs::{TabStatus, TerminalTab};
+use muxus_app::state::window_prefs;
 use muxus_app::state::workspace_layout::{PaneDirection, find_pane};
 use muxus_core::protocol::{
     KeptAttachment, TerminalClientMessage, TerminalColors, TerminalPaletteColor,
@@ -1206,7 +1207,7 @@ impl AppShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let action = self.prefs.kept_tab_close_action;
+        let action = window_prefs::kept_tab_close_action(&self.prefs);
         if !self.close_kept_tab_as(tab_id, action, cx) {
             self.request_close_tabs(vec![tab_id.to_owned()], window, cx);
         }
@@ -1214,12 +1215,7 @@ impl AppShell {
 
     /// What the × of a tab says it does (`closeButtonLabel`).
     pub(crate) fn tab_close_label(&self, tab: &TerminalTab) -> String {
-        use muxus_app::state::pane_actions::KeptTabCloseAction as Close;
-        let action = match self.prefs.kept_tab_close_action {
-            KeptTabCloseAction::Ask => Close::Ask,
-            KeptTabCloseAction::Detach => Close::Detach,
-            KeptTabCloseAction::End => Close::End,
-        };
+        let action = window_prefs::kept_tab_close_action(&self.prefs);
         muxus_app::state::pane_actions::close_button_label(tab, action, &self.tabs.tabs)
     }
 
