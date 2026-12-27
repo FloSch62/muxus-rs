@@ -5,9 +5,7 @@ use std::time::Instant;
 use muxus_app::features::desktop::always_on_top;
 use muxus_app::features::forwarding::start::{self as tunnels, DialAnswer, DialPrompt};
 use muxus_app::features::launcher::catalog::LauncherAction;
-use muxus_app::features::launcher::sessions::{
-    open_default_local_terminal, open_local_shell_profile,
-};
+use muxus_app::features::launcher::sessions::open_default_local_terminal;
 use muxus_app::features::launcher::{LauncherContext, LauncherEvent, open_quick_launcher};
 use muxus_app::model::SessionProfile;
 use muxus_app::state::session_actions::connect_target;
@@ -89,15 +87,7 @@ impl AppShell {
                     now,
                 );
             }
-            LauncherEvent::OpenLocalShell(profile) => {
-                open_local_shell_profile(
-                    &mut self.tabs,
-                    &mut self.launch_guard,
-                    &profile,
-                    None,
-                    now,
-                );
-            }
+            LauncherEvent::OpenLocalShell(profile) => self.open_saved_shell(&profile, false, cx),
             LauncherEvent::OpenHistory { query, selected_id } => {
                 self.open_history(&query, Some(selected_id), window, cx);
             }
@@ -120,7 +110,7 @@ impl AppShell {
     ) {
         self.close_overlay("launcher", window, cx);
         match action {
-            LauncherAction::NewLocal => self.open_local(None, cx),
+            LauncherAction::NewLocal => self.new_on_host(None, false, cx),
             LauncherAction::NewHost => self.add_host(None, window, cx),
             LauncherAction::SharedSessions => self.open_shared_sessions_link(None, window, cx),
             LauncherAction::Settings => self.open_settings(None, cx),
