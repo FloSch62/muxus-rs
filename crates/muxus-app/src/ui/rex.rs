@@ -17,11 +17,15 @@ use muxus_app::features::environments::model::{
     EnvironmentHost, LOCAL_ENVIRONMENT_KEY, environment_host_for_managed,
 };
 use muxus_app::features::forwarding::start::DialPrompt;
+use muxus_app::features::host_editor::view::rex::{
+    RexAdded, RexHostChoice, RexHosts as EditorRexHosts, rex_form_offered, set_rex_hosts,
+};
 use muxus_app::features::rex::RexPrefs;
 use muxus_app::features::rex::actions::{Asked, RexAnswer, RexAsk, close_kept_tab};
 use muxus_app::features::rex::dialogs::{RexDialog, RexDialogEvent};
 use muxus_app::features::rex::hosts::{
-    KeptFound, PlaceEdge, RexHosts, RexLink, RexLinkReason, RexLinkState, rex_record_host,
+    KeptFound, PlaceEdge, RexHosts, RexLink, RexLinkReason, RexLinkState, record_listed,
+    rex_record_host,
 };
 use muxus_app::features::rex::hub::{
     DialError, DialRequest, Dialed, Later, RexApi, RexHub, RexHubEvent, ToastKind,
@@ -29,7 +33,7 @@ use muxus_app::features::rex::hub::{
 use muxus_app::features::rex::open::{LinkForward, RexOpenContext, RexOpenQuestion};
 use muxus_app::features::rex::section::RexRequest;
 use muxus_app::features::rex::sessions::{
-    KeptAction, KeptReading, RexHostAdded, can_end_tab_terminal,
+    KeptAction, KeptReading, RexHostAdded, can_end_tab_terminal, typed_rex_host,
 };
 use muxus_app::features::rex::tabs::{
     NewTerminals, connect_in_rex, rex_tab_attached, shows_rex_terminal,
@@ -58,7 +62,7 @@ use muxus_store::prefs::state::{KeptTabCloseAction, NewTerminalKind};
 use muxus_term::palette::TerminalTheme;
 use muxus_term::terminal_colors::theme_colors;
 use muxus_ui::gpui_kit::{
-    App, AppContext, Context, Entity, EntityId, Global, Subscription, Window,
+    App, AppContext, Context, Entity, EntityId, Global, Subscription, Task, Window,
 };
 use muxus_ui::theme::Status;
 
@@ -103,7 +107,7 @@ struct Slot {
     /// The colors the server of each attached kept tab was last told.
     colors: HashMap<String, TerminalColors>,
     _subscriptions: Vec<Subscription>,
-    _follow: muxus_ui::gpui_kit::Task<()>,
+    _follow: Task<()>,
 }
 
 #[derive(Default)]
@@ -223,6 +227,109 @@ pub(crate) fn connects_unattended(tab: &TerminalTab) -> bool {
     }
 }
 
+/// What the "Rex / tmux" form of the "Add host" editor asks (`RexHostEditorContent.tsx`),
+/// answered by the hub of the window in front: the editor is that window's.
+struct EditorHosts;
+
+fn front_shell(cx: &App) -> Option<Entity<AppShell>> {
+    let shells = crate::ui::features::shells(cx);
+    shells
+        .iter()
+        .find(|shell| shell.read(cx).window_active)
+        .or(shells.first())
+        .cloned()
+}
+
+fn not_added() -> RexAdded {
+    RexAdded {
+        added: false,
+        problem: None,
+    }
+}
+
+impl EditorRexHosts for EditorHosts {
+    fn choices(&self, cx: &App) -> Vec<RexHostChoice> {
+        let Some(shell) = front_shell(cx) else {
+            return Vec::new();
+        };
+        let listed = slot(cx, shell.entity_id()).map(|slot| slot.hub.read(cx).hosts());
+        let local = EnvironmentHost::local();
+        let mut choices = vec![RexHostChoice {
+            key: local.key,
+            label: local.label,
+            detail: Some("What Rex or tmux keeps running on this machine".into()),
+        }];
+        for entry in shell.read(cx).sidebar.read(cx).all_hosts() {
+            // A host that goes through the system's ssh gives Muxus no way to the Rex
+            // socket, or to a tmux client.
+            let Some(host) = environment_host_for_managed(&entry)
+                .filter(|host| host.system_open_ssh != Some(true))
+            else {
+                continue;
+            };
+            let detail = host
+                .profile
+                .as_ref()
+                .map(|profile| profile.target.clone())
+                .filter(|target| *target != host.label);
+            choices.push(RexHostChoice {
+                key: host.key,
+                label: host.label,
+                detail,
+            });
+        }
+        // Hosts whose sessions are in the sidebar already have nothing to add.
+        choices
+            .retain(|choice| !record_listed(listed.and_then(|hosts| hosts.hosts.get(&choice.key))));
+        choices
+    }
+
+    fn typed(&self, text: &str, _: &App) -> Option<RexHostChoice> {
+        typed_rex_host(text).map(|host| RexHostChoice {
+            key: host.key,
+            label: host.label,
+            detail: None,
+        })
+    }
+
+    fn add(&self, host: &RexHostChoice, cx: &mut App) -> Task<RexAdded> {
+        let Some(shell) = front_shell(cx) else {
+            return Task::ready(not_added());
+        };
+        let added = shell.update(cx, |shell, cx| {
+            // A host of the sidebar, or the destination that was typed.
+            let host = shell
+                .rex_host(&host.key, cx)
+                .or_else(|| typed_rex_host(&host.label))?;
+            let hub = shell.rex_hub(cx)?;
+            Some(hub.update(cx, |hub, cx| hub.add_rex_host(&host, cx)))
+        });
+        cx.spawn(async move |_| {
+            let Some(added) = added else {
+                return not_added();
+            };
+            match added.wait().await {
+                Some(RexHostAdded::Added) => RexAdded {
+                    added: true,
+                    problem: None,
+                },
+                Some(RexHostAdded::NotAdded { problem }) => RexAdded {
+                    added: false,
+                    problem,
+                },
+                None => not_added(),
+            }
+        })
+    }
+
+    fn cancel(&self, key: &str, cx: &mut App) {
+        let hub = front_shell(cx).and_then(|shell| Some(slot(cx, shell.entity_id())?.hub.clone()));
+        if let Some(hub) = hub {
+            hub.update(cx, |hub, _| hub.cancel_rex_connect(key));
+        }
+    }
+}
+
 fn kept_link(link: &RexLink) -> KeptLink {
     KeptLink {
         state: match link.state {
@@ -246,6 +353,10 @@ impl AppShell {
             return Some(slot.hub.clone());
         }
         let backend = self.data.backend()?;
+        // The "Add host" editor offers "Rex / tmux" from here on.
+        if !rex_form_offered(cx) {
+            set_rex_hosts(Rc::new(EditorHosts), cx);
+        }
         let (wrote, written) = async_channel::unbounded();
         let api: Rc<dyn RexApi> = Rc::new(WindowApi { backend, wrote });
         let hub = cx.new(|cx| {
