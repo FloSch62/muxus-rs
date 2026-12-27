@@ -221,6 +221,10 @@ impl AppShell {
             this.publish_layout(cx);
             cx.notify();
         }));
+        // `useTabsStore.subscribe` of the workspace runtime: whatever changed the tabs told the
+        // window to draw again, and the runtime hears of it then. A click on a tab or on the
+        // name of a group changes no more than which tab is in front, and that is saved too.
+        subscriptions.push(cx.observe_self(|this, cx| this.publish_layout(cx)));
         self.features.command_buttons = Some(model);
         self.features.action_bar = Some(bar);
         self.features.multi_exec_control = Some(control);
@@ -376,11 +380,9 @@ impl AppShell {
         let multi_exec = self.multi_exec.read(cx).state().clone();
         let changed = {
             let mut mirror = self.features.layout_mirror.borrow_mut();
-            let changed = mirror.tabs.tabs != self.tabs.tabs
-                || mirror.tabs.root != self.tabs.root
-                || mirror.tabs.active_pane_id != self.tabs.active_pane_id
-                || mirror.tabs.active_id != self.tabs.active_id
-                || mirror.multi_exec != multi_exec;
+            // All of it: a layout also saves what only the groups, the tab views and the
+            // tiling say (the share of a tab view, a tab's place in its row).
+            let changed = mirror.tabs != self.tabs || mirror.multi_exec != multi_exec;
             if changed {
                 mirror.tabs = self.tabs.clone();
                 mirror.multi_exec = multi_exec;

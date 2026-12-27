@@ -8,6 +8,8 @@
 //!   `hack/capture.mjs` and [`scenes`]), on the demo catalog with the demo
 //!   hosts' shells run locally.
 
+#[cfg(test)]
+mod arrangement_tests;
 mod canvas;
 mod canvas_drop;
 mod closing;
