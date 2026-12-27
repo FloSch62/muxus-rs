@@ -124,20 +124,22 @@ L5 (it depends on `muxus-core` only; `muxus-app` uses it).
 ## Platforms
 
 - **Linux, X11** (WebKitGTK 4.1, wry 0.58, tao 0.38, gtk 0.19, webkit2gtk 3.1): built with the
-  feature, linted and unit-tested in a Debian 13 container, and the app itself run there under
-  Xvfb with openbox (2026-12-27) on a scratch home with the demo hosts: a page opens in its tab and
-  takes the keyboard (typing reaches the page); Back, Forward and the address field work; a second tab hides the
-  page and shows it again; the tab's menu, the host's menu, tooltips and toasts are drawn over the
-  page and a press in the page closes the menu; a dialog hides the page and gives the keyboard
-  back when it closes; Ctrl+W inside the page closes its tab; two pages side by side each take the
-  keyboard and bring their pane to the front; resizing the window and collapsing the sidebar
-  moves the page; while a tab is dragged the page is hidden; a workspace with two pages is restored with the page behind loaded out of
-  sight; a page behind a gateway asks to trust the gateway's key, loads "via web-01", says "The
-  route through web-01 is no longer there." when its forward is stopped and loads again after
-  **Try again**; the same page in a second app window; no page process is left when the app ends.
-  The page process alone (`examples/web_window.rs`) was checked there against a logging SOCKS5
-  proxy: two views in one window, another application taking the keyboard, the parent window going
-  away, routes changed while the page is open, and the failure numbers.
+  feature, linted and unit-tested in a Debian 13 container, and the app itself run there under Xvfb
+  with openbox (2026-12-27) on a scratch home with the demo hosts: a page opens in its tab and takes
+  the keyboard (typing reaches the page); Back, Forward and the address field work; a second tab
+  hides the page and shows it again; the tab's menu, the host's menu, tooltips and toasts are drawn
+  over the page and a press in the page closes the menu; a dialog hides the page and gives the
+  keyboard back when it closes (the question before a tab closes, the quick launcher); Ctrl+W inside
+  the page closes its tab; a terminal tab beside the page tabs takes the keyboard with its tab; two
+  pages side by side each take the keyboard and bring their pane to the front; resizing the window
+  and collapsing the sidebar moves the page; while a tab is dragged the page is hidden; a workspace
+  with two pages is restored with the page behind loaded out of sight; a page behind a gateway asks
+  to trust the gateway's key, loads "via web-01", says "The route through web-01 is no longer
+  there." when its forward is stopped and loads again after **Try again**; the same page in a second
+  app window; no page process is left when the app ends. The page process alone
+  (`examples/web_window.rs`) was checked there against a logging SOCKS5 proxy: two views in one
+  window, another application taking the keyboard, the parent window going away, routes changed
+  while the page is open, and the failure numbers.
 - **Linux, a window of its own**: the same run with `MUXUS_WEB_PAGES=window`: the window opens
   with the tab, the bar's address field drives it and brings it forward, **Show window** focuses
   it, closing it leaves **Open page** (which opens it again), and it closes with its tab. Not run
