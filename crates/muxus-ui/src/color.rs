@@ -166,6 +166,25 @@ pub fn mix_srgb(top: Hsla, share: f32, bottom: Hsla) -> Hsla {
     over(alpha(top, share), Hsla { a: 1., ..bottom })
 }
 
+/// What `color` comes to in a picture shown at `opacity` over `behind`, the opaque color
+/// that lies behind all of the picture (CSS `opacity` on an element with children): the
+/// color to draw outright where a group cannot be dimmed as one. Its own opacity stays, so
+/// the layers of the picture are drawn one over another as they were, each in the color
+/// this gives, and every point comes out as in the dimmed picture: the surface, what lies
+/// on it, the soft edge of a letter and a shadow beside it alike.
+pub fn seen_through(color: Hsla, opacity: f32, behind: Hsla) -> Hsla {
+    let (color, behind) = (color.to_rgb(), behind.to_rgb());
+    let share = opacity.clamp(0., 1.);
+    let channel = |own: f32, under: f32| under + (own - under) * share;
+    Rgba {
+        r: channel(color.r, behind.r),
+        g: channel(color.g, behind.g),
+        b: channel(color.b, behind.b),
+        a: color.a,
+    }
+    .into()
+}
+
 /// The color `t` (0–1) of the way from one to another, as a page's transition moves a
 /// color: channel by channel in sRGB, each weighted by its opacity.
 pub fn lerp(from: Hsla, to: Hsla, t: f32) -> Hsla {
@@ -372,6 +391,40 @@ mod tests {
     /// `transition: border-color 120ms`: half of the way from one opaque color to another is
     /// their mean, a color that fades in from nothing keeps its hue, and a color on its way
     /// that is sent elsewhere sets off from what shows.
+    /// A surface, a wash on it and the soft edge of a letter, dimmed as one picture over
+    /// what is behind them, and drawn one by one in the colors `seen_through` gives: the
+    /// same at every point, also where the surface lets what is behind it through.
+    #[test]
+    fn the_layers_of_a_dimmed_picture_can_be_drawn_outright() {
+        let behind = hex("#eff0f3");
+        let letter = alpha(hex("#1a1b1f"), 0.5);
+        let wash = alpha(hex("#3d63dd"), 0.3);
+        let shadow = alpha(hex("#000000"), 0.1);
+        for surface in [hex("#ffffff"), alpha(hex("#3d63dd"), 0.12), hex("#23252b")] {
+            let layers = [shadow, surface, wash, letter];
+            // The picture by itself over what is behind it, then shown at four tenths.
+            let whole = layers
+                .iter()
+                .fold(behind, |under, layer| over(*layer, under));
+            let dimmed = mix_srgb(whole, 0.4, behind);
+            // Each layer in its own color, one over another.
+            let outright = layers.iter().fold(behind, |under, layer| {
+                over(seen_through(*layer, 0.4, behind), under)
+            });
+            let (a, b) = (dimmed.to_rgb(), outright.to_rgb());
+            for (x, y) in [(a.r, b.r), (a.g, b.g), (a.b, b.b)] {
+                assert!(
+                    (x - y).abs() < 0.5 / 255.,
+                    "{dimmed:?} against {outright:?}"
+                );
+            }
+            assert_eq!(seen_through(surface, 0.4, behind).a, surface.a);
+        }
+        // Nothing of the picture shows at 0, all of it at 1.
+        assert_eq!(rgb8(seen_through(hex("#1a1b1f"), 0., behind)), rgb8(behind));
+        assert_eq!(rgb8(seen_through(hex("#1a1b1f"), 1., behind)), (26, 27, 31));
+    }
+
     #[test]
     fn a_color_moves_to_another_as_a_transition_moves_it() {
         let close = |a: Hsla, b: Hsla| {
