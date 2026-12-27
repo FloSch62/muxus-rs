@@ -26,7 +26,7 @@ use gpui_kit::{
 };
 
 use crate::icon::icon;
-use crate::label::label;
+use crate::label::{label, paragraph};
 use crate::theme::{ActiveTheme, fonts};
 
 /// Where the bubble sits relative to its control (`placement`).
@@ -318,63 +318,57 @@ impl Render for Tooltip {
         // A line longer than MUI's 300px wraps, and the bubble is that wide.
         let wraps = self.lines.is_empty() && self.widest_line(window) > css(300. - 20.);
         let filed = self.overline.is_some() || !self.details.is_empty();
-        bubble = if filed {
-            // `Stack spacing={0.25} sx={{ py: 0.25 }}`: the line above the title is smaller
-            // and paler, and what follows the address stands 4px further down.
-            bubble.child(
-                div()
+        bubble =
+            if filed {
+                // `Stack spacing={0.25} sx={{ py: 0.25 }}`: the line above the title is smaller
+                // and paler, and what follows the address stands 4px further down. Each is a
+                // line of the page's 1.5 at its own size, set on Chromium's line model.
+                let white = theme.palette.common_white;
+                let line = |text: &SharedString, size: f32, weight: f32, opacity: f32| {
+                    paragraph(text.clone())
+                        .size(size)
+                        .weight(weight)
+                        .line_height(size * 1.5)
+                        .color(white.opacity(opacity))
+                };
+                bubble.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .py(px(2.))
+                        .children(self.overline.iter().map(|text| line(text, 11., 500., 0.6)))
+                        .child(line(&self.text, 12., 600., 1.))
+                        .children(self.lines.iter().map(|text| line(text, 12., 500., 0.7)))
+                        .when(!self.details.is_empty(), |card| {
+                            card.child(div().flex().flex_col().gap(px(2.)).pt(px(4.)).children(
+                                self.details.iter().map(|text| line(text, 12., 500., 0.7)),
+                            ))
+                        }),
+                )
+            } else if wraps {
+                bubble.w(px(300.)).child(self.text.clone())
+            } else if self.lines.is_empty() {
+                bubble.child(
+                    label(self.text.clone())
+                        .size(12.)
+                        .weight(500.)
+                        .line_height(18.)
+                        .color(theme.palette.common_white)
+                        .no_truncate(),
+                )
+            } else {
+                bubble
                     .flex()
                     .flex_col()
                     .gap(px(2.))
-                    .py(px(2.))
-                    .children(
-                        self.overline
-                            .iter()
-                            .map(|line| div().opacity(0.6).text_size(px(11.)).child(line.clone())),
-                    )
                     .child(div().font_weight(FontWeight(600.)).child(self.text.clone()))
                     .children(
                         self.lines
                             .iter()
                             .map(|line| div().opacity(0.7).child(line.clone())),
                     )
-                    .when(!self.details.is_empty(), |card| {
-                        card.child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(2.))
-                                .pt(px(4.))
-                                .opacity(0.7)
-                                .children(
-                                    self.details.iter().map(|line| div().child(line.clone())),
-                                ),
-                        )
-                    }),
-            )
-        } else if wraps {
-            bubble.w(px(300.)).child(self.text.clone())
-        } else if self.lines.is_empty() {
-            bubble.child(
-                label(self.text.clone())
-                    .size(12.)
-                    .weight(500.)
-                    .line_height(18.)
-                    .color(theme.palette.common_white)
-                    .no_truncate(),
-            )
-        } else {
-            bubble
-                .flex()
-                .flex_col()
-                .gap(px(2.))
-                .child(div().font_weight(FontWeight(600.)).child(self.text.clone()))
-                .children(
-                    self.lines
-                        .iter()
-                        .map(|line| div().opacity(0.7).child(line.clone())),
-                )
-        };
+            };
         let bubble = bubble.child(crate::widgets::occlusion::occluder());
         let Some(anchor) = self.anchor else {
             return div().mt(px(GAP)).child(bubble);
