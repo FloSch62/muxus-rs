@@ -24,6 +24,8 @@
 //!   dialog of the database and `=unlock` its unlock dialog
 //! - `MUXUS_SETTINGS_SHARED_SESSIONS=1` follows a few shared sessions links: one read from
 //!   a file, one whose address answers nothing, one never read
+//! - `MUXUS_SETTINGS_WSL=1` makes the computer one with WSL (`support::wsl`), which Local
+//!   shells then lists; `=starting` shows Debian being started
 //! - `MUXUS_WINDOW=fullscreen` fills the monitor (as the capture viewport does)
 //! - `MUXUS_DATA_DIR=<dir>` keeps the sandbox there instead of a temp dir
 
@@ -294,8 +296,13 @@ pub fn main() {
     let home = scratch.join("home");
     let _ = std::fs::create_dir_all(home.join(".ssh"));
     let _ = std::fs::write(home.join(".ssh").join("config"), DEMO_SSH_CONFIG);
-    let backend = Backend::start_blocking(BackendOptions::sandbox(scratch.join("data"), &home))
-        .expect("start the sandboxed backend");
+    let wsl = std::env::var("MUXUS_SETTINGS_WSL").ok();
+    let starting = wsl.as_deref() == Some("starting");
+    let mut options = BackendOptions::sandbox(scratch.join("data"), &home);
+    if wsl.is_some() {
+        crate::support::wsl::with_wsl(&mut options, starting);
+    }
+    let backend = Backend::start_blocking(options).expect("start the sandboxed backend");
     let prefs = futures_lite::future::block_on(async {
         let mut prefs = backend.prefs().await.expect("read prefs");
         screenshot_prefs(&mut prefs, mode);
@@ -401,6 +408,11 @@ pub fn main() {
                             });
                         })
                         .detach();
+                    }
+                    if starting {
+                        let feed = muxus_app::features::wsl::WslFeed::of(&backend, cx);
+                        feed.update(cx, |feed, cx| feed.run("Debian", true, cx))
+                            .detach();
                     }
                     if scroll > 0. {
                         let view = view.downgrade();

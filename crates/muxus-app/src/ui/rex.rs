@@ -455,7 +455,8 @@ impl AppShell {
             wsl: self
                 .sidebar
                 .read(cx)
-                .wsl_distributions()
+                .wsl_listing()
+                .distributions
                 .iter()
                 .filter(|distribution| distribution.running != Some(false))
                 .map(|distribution| distribution.name.clone())
@@ -577,7 +578,8 @@ impl AppShell {
             .or_else(|| {
                 self.sidebar
                     .read(cx)
-                    .wsl_distributions()
+                    .wsl_listing()
+                    .distributions
                     .iter()
                     .map(|distribution| EnvironmentHost::wsl(&distribution.name))
                     .find(|host| host.key == key)
@@ -686,7 +688,7 @@ impl AppShell {
                 cx,
             ),
             RexHubEvent::OpenLink(url) => cx.open_url(url),
-            RexHubEvent::ReadWsl => self.load_wsl_distributions(cx),
+            RexHubEvent::ReadWsl => muxus_app::features::wsl::refresh_wsl_distributions(cx),
             RexHubEvent::SetOpenLinks(open) => {
                 self.prefs.rex_open_links = *open;
                 self.prefs_changed(cx);

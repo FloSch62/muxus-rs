@@ -127,6 +127,8 @@ impl NewOn {
     pub(crate) fn plain_label(&self) -> &'static str {
         match self {
             NewOn::Local => "New terminal",
+            // A distribution is entered by a shell of this computer.
+            NewOn::Host(host) if host.wsl_entry().is_some() => "New terminal",
             NewOn::Host(_) | NewOn::Typed { .. } => "New session",
         }
     }
@@ -316,7 +318,7 @@ fn web_page(host: &ManagedHost) -> Option<&WebProfile> {
             SavedHostSessionProfile::Web(page) => Some(page),
             _ => None,
         },
-        ManagedHost::Ssh(_) => None,
+        ManagedHost::Ssh(_) | ManagedHost::Wsl(_) => None,
     }
 }
 
@@ -381,8 +383,8 @@ pub(crate) struct HostMenuInput<'a> {
 
 /// The menu of one host (`HostMenu`).
 ///
-/// A WSL distribution as a host (`host.kind === 'wsl'`) is not listed by this build, so
-/// its branches are left out.
+/// A WSL distribution as a host (`host.kind === 'wsl'`) never opens this menu: it is
+/// entered by a shell, and its menu is that shell's ([`local_shell_menu_rows`]).
 pub(crate) fn host_menu_rows(input: &HostMenuInput<'_>) -> Vec<MenuRow> {
     let host = input.host;
     let key = host.key();
@@ -408,6 +410,7 @@ pub(crate) fn host_menu_rows(input: &HostMenuInput<'_>) -> Vec<MenuRow> {
             &entry.profile,
             SavedHostSessionProfile::Ssh(profile) if profile.environment.is_none()
         ),
+        ManagedHost::Wsl(_) => false,
     };
     let connects_in = match input.new_terminals {
         NewTerminalKind::Rex => Some(SessionServer::Rex),
@@ -1281,19 +1284,24 @@ pub(crate) struct LocalShellMenuInput<'a> {
     pub profile: Option<&'a LocalShellProfileConfig>,
     /// An installed WSL distribution listed automatically, not a saved profile.
     pub wsl: bool,
+    /// The key what the row stands for keeps its sessions under: this computer's, or that
+    /// of the WSL distribution it is the row of.
+    pub key: &'a str,
     /// The tabs of what the row stands for: this computer's, for the Local terminal row.
     pub open_tabs: &'a [String],
     /// What keeps sessions where the row stands for.
     pub kept: KeptFacts<'a>,
     /// The installed WSL distribution the row's launch starts (`useWslDistribution`).
     pub distribution: Option<&'a WslDistribution>,
+    /// The WSL distribution the row stands for as a host of the lists, where it is the one
+    /// that lists what the distribution keeps (`wslHost`).
+    pub wsl_host: Option<&'a ManagedHost>,
+    /// The distribution is being started or stopped (`useWslActionPending`).
+    pub wsl_pending: bool,
     pub stay_connected: bool,
 }
 
 /// Right-click on Local terminal, a saved shell profile or a WSL distribution.
-///
-/// A WSL distribution is no host of this build's sidebar, so what the client offers its
-/// row as one is left out: a first session ("New tmux session…") and "Move to folder…".
 pub(crate) fn local_shell_menu_rows(input: &LocalShellMenuInput<'_>) -> Vec<MenuRow> {
     let mut rows: Vec<MenuRow> = vec![
         // Beside "New tmux session" the row's own entry says which kind it opens.
@@ -1312,13 +1320,13 @@ pub(crate) fn local_shell_menu_rows(input: &LocalShellMenuInput<'_>) -> Vec<Menu
         )
         .into(),
     ];
-    if let Some(record) = input
+    let listed = input
         .kept
         .record
-        .filter(|record| record_listed(Some(*record)))
-    {
+        .filter(|record| record_listed(Some(*record)));
+    if let Some(record) = listed {
         rows.extend(kept_host_rows(&KeptHostInput {
-            key: LOCAL_ENVIRONMENT_KEY,
+            key: input.key,
             record,
             link: input.kept.link,
             remote: false,
@@ -1328,6 +1336,35 @@ pub(crate) fn local_shell_menu_rows(input: &LocalShellMenuInput<'_>) -> Vec<Menu
             connection_kept: false,
         }));
     }
+    // A running distribution that keeps nothing yet is not listed with its servers, and
+    // can still take a first session. Rex has not landed in this build, so only tmux is
+    // offered.
+    let running = input
+        .distribution
+        .is_some_and(|distribution| distribution.running == Some(true));
+    if input.wsl_host.is_some() && running && listed.is_none() && !input.kept.hidden() {
+        let live = input
+            .kept
+            .link
+            .is_some_and(|link| link.state == KeptLinkState::Live);
+        for server in startable_servers_of(input.kept.record, live)
+            .into_iter()
+            .filter(|server| *server == SessionServer::Tmux)
+        {
+            rows.push(
+                entry(
+                    format!("shell-new-{}", server.as_str()),
+                    format!("New {} session…", server_name(server)),
+                    "Add",
+                    act(SidebarAction::KeptSessions {
+                        key: input.key.to_owned(),
+                        ask: KeptAsk::NewSession(server),
+                    }),
+                )
+                .into(),
+            );
+        }
+    }
     // The row's sessions were taken out of the sidebar: the menu puts them back.
     if input.kept.hidden() {
         rows.push(
@@ -1336,7 +1373,7 @@ pub(crate) fn local_shell_menu_rows(input: &LocalShellMenuInput<'_>) -> Vec<Menu
                 "Show its Rex sessions",
                 "PushPinOutlined",
                 act(SidebarAction::KeptSessions {
-                    key: LOCAL_ENVIRONMENT_KEY.to_owned(),
+                    key: input.key.to_owned(),
                     ask: KeptAsk::Hide(false),
                 }),
             )
@@ -1370,6 +1407,7 @@ pub(crate) fn local_shell_menu_rows(input: &LocalShellMenuInput<'_>) -> Vec<Menu
                         start: true,
                     }),
                 )
+                .disabled(input.wsl_pending)
                 .into(),
             );
         }
@@ -1384,9 +1422,22 @@ pub(crate) fn local_shell_menu_rows(input: &LocalShellMenuInput<'_>) -> Vec<Menu
                         start: false,
                     }),
                 )
+                .disabled(input.wsl_pending)
                 .into(),
             );
         }
+    }
+    // A distribution is listed with the hosts, and filed in a folder like one.
+    if let Some(host) = input.wsl_host {
+        rows.push(
+            entry(
+                "shell-move-to-folder",
+                "Move to folder…",
+                "DriveFileMoveOutlined",
+                act(SidebarAction::MoveHosts(vec![host.clone()])),
+            )
+            .into(),
+        );
     }
     if let Some(profile) = input.profile.filter(|_| input.wsl) {
         rows.push(
@@ -1689,6 +1740,19 @@ impl SessionSidebar {
 
     /// The rows of a menu as it would open now.
     pub(crate) fn menu_rows(&self, menu: &SidebarMenu, cx: &App) -> Vec<MenuRow> {
+        // A distribution is entered by a shell, and its menu is that shell's (`openMenu`).
+        if let SidebarMenu::Host { host, position } = menu
+            && let Some(entry) = host.wsl_entry()
+        {
+            return self.menu_rows(
+                &SidebarMenu::LocalShell {
+                    position: *position,
+                    profile: Some(entry.launcher.clone()),
+                    wsl: entry.automatic,
+                },
+                cx,
+            );
+        }
         let (new_terminals, stay_connected) = SettingsPrefs::global(cx)
             .map(|prefs| {
                 let prefs = prefs.read(cx).prefs();
@@ -1780,23 +1844,36 @@ impl SessionSidebar {
             SidebarMenu::Add { .. } => add_menu_rows(self.reorder_enabled()),
             SidebarMenu::NewOnHost { on, servers, .. } => new_on_host_rows(on, servers),
             SidebarMenu::LocalShell { profile, wsl, .. } => {
-                // Of the row the menu is for. Only this computer's row lists what runs: a
-                // WSL distribution is no host here, so a shell's row has nothing beneath it.
-                let (open_tabs, kept) = match profile {
-                    None => (
-                        self.open_tabs(LOCAL_ENVIRONMENT_KEY),
-                        self.kept_facts(LOCAL_ENVIRONMENT_KEY),
-                    ),
-                    Some(_) => (&[][..], KeptFacts::default()),
+                // Of the row the menu is for: this computer's row lists what runs here, and
+                // the row that stands for a WSL distribution what runs in it. Any other
+                // shell's row has nothing beneath it.
+                let listing = &self.local_shells.listing;
+                let wsl_host = profile
+                    .as_ref()
+                    .and_then(|profile| listing.host_of_launcher(&profile.id));
+                let key = match (profile, wsl_host) {
+                    (None, _) => LOCAL_ENVIRONMENT_KEY.to_owned(),
+                    (Some(_), Some(host)) => host.key(),
+                    (Some(_), None) => String::new(),
                 };
+                let (open_tabs, kept) = if key.is_empty() {
+                    (&[][..], KeptFacts::default())
+                } else {
+                    (self.open_tabs(&key), self.kept_facts(&key))
+                };
+                let distribution = profile
+                    .as_ref()
+                    .and_then(|profile| self.local_shells.distribution_of(profile));
                 local_shell_menu_rows(&LocalShellMenuInput {
                     profile: profile.as_ref(),
                     wsl: *wsl,
+                    key: &key,
                     open_tabs,
                     kept,
-                    distribution: profile
-                        .as_ref()
-                        .and_then(|profile| self.local_shells.distribution_of(profile)),
+                    distribution,
+                    wsl_host,
+                    wsl_pending: distribution
+                        .is_some_and(|distribution| listing.is_pending(&distribution.name)),
                     stay_connected,
                 })
             }
@@ -1875,7 +1952,8 @@ impl SessionSidebar {
     ) -> AnyElement {
         let rows = self.menu_rows(&menu, cx);
         let mut paper = menu::paper(theme);
-        if matches!(&menu, SidebarMenu::Host { host, .. } if self.menu_selection(host).is_some()) {
+        if matches!(&menu, SidebarMenu::Host { host, .. } if host.is_saved() && self.menu_selection(host).is_some())
+        {
             paper = paper.max_w(px(SELECTION_MENU_MAX_WIDTH));
         }
         let paper = paper.children(Self::row_elements(rows, theme, cx));

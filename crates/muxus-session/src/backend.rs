@@ -112,6 +112,8 @@ pub struct BackendOptions {
     /// srpls and a network of their own. `None` leaves it as the backend sets it up: its data
     /// in the folder `srpls` beside the database, the models under `home`.
     pub sr_language: Option<SrLanguageConfigure>,
+    /// The WSL of this computer; tests give the backend one that answers as they say.
+    pub wsl: crate::wsl::WslOptions,
 }
 
 /// Adjusts the options of the SR language service (see [`BackendOptions::sr_language`]).
@@ -173,6 +175,7 @@ impl BackendOptions {
             system_openssh_args: Vec::new(),
             rex_program: None,
             sr_language: None,
+            wsl: crate::wsl::WslOptions::default(),
         }
     }
 
@@ -224,6 +227,7 @@ impl BackendOptions {
             system_openssh_args: Vec::new(),
             rex_program: Some(rex_program),
             sr_language: None,
+            wsl: crate::wsl::WslOptions::default(),
         }
     }
 }
@@ -274,6 +278,11 @@ pub(crate) struct Shared {
     pub rex: Arc<crate::rex::RexService>,
     /// The tmux of this computer and of the connected hosts (`ctx.tmux`).
     pub tmux: crate::tmux::TmuxSessions,
+    /// The WSL distributions of this computer (`ctx.wsl`), and what reaches into them.
+    pub wsl: Arc<crate::wsl::WslHosts>,
+    /// The system local terminals run on: this computer's, unless the environment the backend
+    /// was given says otherwise.
+    platform: muxus_core::platform::Platform,
     /// The git readings under way and the queue of actions of each repository.
     pub source_control: Arc<crate::source_control::State>,
     /// The srpls language servers for Nokia SR config files.
@@ -314,6 +323,11 @@ impl Shared {
             Ok(slot) if slot.is_some() => slot.clone().unwrap_or_else(LocalEnvironment::current),
             _ => LocalEnvironment::current(),
         }
+    }
+
+    /// The system local terminals run on. WSL is part of Windows.
+    pub fn platform(&self) -> muxus_core::platform::Platform {
+        self.platform
     }
 
     /// The ssh_config root file (`~/.ssh/config`).
@@ -418,6 +432,8 @@ impl Backend {
             shared.sessions.close_all();
             // Before the connections go: every client detaches, and the sessions run on.
             shared.tmux.close();
+            // What a person had kept running is let go; what sessions keep running stays.
+            shared.wsl.close();
             shared.script_runs.stop_all();
             shared.rex.close();
             shared.sr_language.close().await;
@@ -556,11 +572,18 @@ struct Parts {
     x11: Arc<LocalX11>,
     diagnostic_probes: Arc<dyn DiagnosticProbes>,
     sr_language: crate::sr_language::SrLanguageServiceOptions,
+    wsl: crate::wsl::WslOptions,
 }
 
 impl Parts {
     fn into_shared(self, runtime: Handle, owned: Option<Runtime>) -> Shared {
         let host_stats = host_stats_reader_for(self.connections.clone());
+        let platform = self
+            .local_environment
+            .as_ref()
+            .map_or_else(muxus_core::platform::Platform::current, |environment| {
+                environment.platform
+            });
         Shared {
             sr_language: crate::sr_language::SrLanguageService::new(
                 self.sr_language,
@@ -603,6 +626,8 @@ impl Parts {
             host_stats,
             environments: Default::default(),
             tmux: crate::tmux::TmuxSessions::new(),
+            wsl: Arc::new(crate::wsl::WslHosts::new(self.wsl)),
+            platform,
             source_control: Arc::default(),
             diagnostic_probes: self.diagnostic_probes,
             update_check: Mutex::new(Arc::new(tokio::sync::OnceCell::new())),
@@ -640,6 +665,7 @@ async fn initialize(options: BackendOptions, runtime: Handle) -> ApiResult<Parts
         system_openssh_args,
         rex_program,
         sr_language,
+        wsl,
         runtime: _,
     } = options;
     let key_store: Arc<dyn VaultKeyStore> =
@@ -796,6 +822,7 @@ async fn initialize(options: BackendOptions, runtime: Handle) -> ApiResult<Parts
         forwards,
         x11,
         diagnostic_probes,
+        wsl,
     })
 }
 

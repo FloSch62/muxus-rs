@@ -26,3 +26,4 @@ mod ui_sftp;
 mod ui_shared_sessions;
 mod ui_source_control;
 mod workspace_persistence;
+mod wsl_hosts;

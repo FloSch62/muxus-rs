@@ -25,7 +25,11 @@ use super::model::{
 use crate::features::forwarding::start::{DialAnswer, DialPrompt};
 use crate::features::rex::hosts::KeptFound;
 use crate::features::rex::sessions::KeptReading;
+use crate::hosts::wsl::{wsl_running, wsl_source};
 use crate::model::{SavedHostProfile, SshHostEntry, SshProfile};
+use muxus_core::api::WslDistribution;
+
+mod wsl;
 
 /// What the hub reads of its window.
 #[derive(Clone, Debug, PartialEq)]
@@ -148,6 +152,11 @@ pub struct EnvironmentsHub {
     ssh_hosts: Vec<SshHostEntry>,
     saved_profiles: Vec<SavedHostProfile>,
     catalog_loaded: bool,
+    /// The WSL distributions as they were last read: one that runs is read like this
+    /// computer, a stopped one is not started for a reading nobody asked for.
+    wsl: Vec<WslDistribution>,
+    /// The distributions seen to run, with whether workloads were looked for then.
+    wsl_read: HashMap<String, bool>,
     /// The hosts a connected tab of the window can run commands on, by key.
     live_keys: BTreeSet<String>,
     panel: PanelScope,
@@ -173,6 +182,8 @@ impl EnvironmentsHub {
             ssh_hosts: Vec::new(),
             saved_profiles: Vec::new(),
             catalog_loaded: false,
+            wsl: Vec::new(),
+            wsl_read: HashMap::new(),
             live_keys: BTreeSet::new(),
             panel: PanelScope::Closed,
             refresh: None,
@@ -362,6 +373,9 @@ impl EnvironmentsHub {
     /// a WSL distribution (listed only while it runs), the panel's own connection, or one
     /// kept for the host's sessions (`hostConnected`).
     pub fn host_connected(&self, host: &EnvironmentHost) -> bool {
+        if let Some(distribution) = &host.wsl {
+            return wsl_running(&self.wsl, distribution);
+        }
         host.profile.is_none()
             || self.dials.contains_key(&host.key)
             || self.kept.connections.contains_key(&host.key)
@@ -670,7 +684,7 @@ impl EnvironmentsHub {
         cx: &mut Context<Self>,
     ) -> Task<Result<Option<EnvironmentSource>, String>> {
         if let Some(distribution) = &host.wsl {
-            return Task::ready(Ok(Some(EnvironmentSource::wsl(distribution))));
+            return Task::ready(Ok(wsl_source(&self.wsl, distribution, interactive)));
         }
         let Some(profile) = host.profile.clone() else {
             return Task::ready(Ok(Some(EnvironmentSource::Local)));
@@ -913,10 +927,10 @@ async fn read_host(
             }
             Ok(Some(source)) => source,
         };
-        match backend
-            .environments(source.clone(), options.automatic)
-            .await
-        {
+        // A distribution is not kept running by the readings nobody asked for.
+        let idle =
+            options.automatic || (matches!(source, EnvironmentSource::Wsl { .. }) && options.quiet);
+        match backend.environments(source.clone(), idle).await {
             Ok(EnvironmentsResponse::Unsupported { message }) => {
                 return EntryPatch::status(EnvironmentStatus::Unsupported, Some(message));
             }

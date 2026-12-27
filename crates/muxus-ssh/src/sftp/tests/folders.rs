@@ -1,6 +1,7 @@
 //! Port of tests/unit/server/sftp-folders.test.ts, over the test server.
 
 use super::*;
+#[cfg(unix)]
 use crate::sftp::types::SftpEntryType;
 
 #[cfg(unix)]

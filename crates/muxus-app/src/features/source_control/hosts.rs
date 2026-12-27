@@ -13,14 +13,16 @@ use crate::hosts::managed::{
 };
 use crate::model::{ProfileKind, SavedHostProfile, SessionProfile, SshHostEntry};
 
-fn record_of(host: &ManagedHost) -> SourceControlHostRecord {
+fn record_of(host: &ManagedHost) -> Option<SourceControlHostRecord> {
     match host {
-        ManagedHost::Ssh(entry) => SourceControlHostRecord::Ssh {
+        ManagedHost::Ssh(entry) => Some(SourceControlHostRecord::Ssh {
             alias: entry.alias.clone(),
-        },
-        ManagedHost::Profile(entry) => SourceControlHostRecord::Profile {
+        }),
+        ManagedHost::Profile(entry) => Some(SourceControlHostRecord::Profile {
             id: entry.id.clone(),
-        },
+        }),
+        // A distribution has no record to keep a choice in.
+        ManagedHost::Wsl(_) => None,
     }
 }
 
@@ -43,7 +45,7 @@ pub fn source_control_host_for(
         key: managed_host_key(&managed),
         label: managed_host_display_name(&managed).to_owned(),
         choice: choice_of(&managed),
-        record: Some(record_of(&managed)),
+        record: record_of(&managed),
     })
 }
 

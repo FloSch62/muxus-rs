@@ -917,6 +917,16 @@ impl RexHub {
         }
     }
 
+    /// A WSL distribution stopped (the WSL effect of `useEnvironmentDiscovery`): nothing it
+    /// kept running is left, and nothing of it can be read.
+    pub fn wsl_stopped(&mut self, key: &str, cx: &mut Context<Self>) {
+        let now = self.now();
+        self.change_hosts(cx, |hosts| hosts.stopped(key, now));
+        if self.hosts.hosts.contains_key(key) {
+            self.set_link(key, RexLink::new(RexLinkState::Offline), cx);
+        }
+    }
+
     fn wsl_runs(&self, distribution: &str) -> bool {
         self.wsl_running.contains(&distribution.to_lowercase())
     }

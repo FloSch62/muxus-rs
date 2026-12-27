@@ -257,11 +257,10 @@ fn reach(shared: &Arc<Shared>, source: &EnvironmentSource) -> ApiResult<Reached>
                 release: Some(Box::new(move || lease.release())),
             })
         }
-        // A distribution's Rex is reached through what keeps the distributions (the WSL
-        // hosts feature); until that is here the answer is a stopped distribution's.
-        EnvironmentSource::Wsl { distribution } => {
-            Err(crate::routes::environments::wsl_unreachable(distribution))
-        }
+        // A distribution is asked through `crate::wsl::WslHosts`, which first sees that it runs.
+        EnvironmentSource::Wsl { .. } => Err(ApiError::internal(
+            "a WSL distribution has a Rex host of its own",
+        )),
     }
 }
 

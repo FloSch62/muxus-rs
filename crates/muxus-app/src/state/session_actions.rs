@@ -260,6 +260,12 @@ pub fn connect_managed_host_as(
                 .unwrap_or_else(|| entry.alias.clone());
             connect_target_as(tabs, guard, &entry.alias, &title, replace, now, as_new)
         }
+        // A distribution is entered by the shell that stands for it.
+        ManagedHost::Wsl(entry) => {
+            let (profile, title) =
+                crate::features::launcher::sessions::local_shell_launch(&entry.launcher);
+            open_local_terminal(tabs, guard, profile, &title, replace, now)
+        }
         ManagedHost::Profile(entry) => {
             if let muxus_core::protocol::SavedHostSessionProfile::Web(page) = &entry.profile {
                 // Only a build with page views shows a page in a tab; elsewhere a browser
@@ -345,6 +351,15 @@ pub fn session_set_entry(host: &ManagedHost) -> Option<crate::state::tabs::Sessi
             title: host.display_name().to_string(),
             color,
         },
+        ManagedHost::Wsl(entry) => {
+            let (profile, title) =
+                crate::features::launcher::sessions::local_shell_launch(&entry.launcher);
+            crate::state::tabs::SessionSetEntry {
+                profile,
+                title,
+                color,
+            }
+        }
     })
 }
 

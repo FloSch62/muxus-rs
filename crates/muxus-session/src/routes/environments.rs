@@ -15,10 +15,11 @@ use muxus_core::api::{ForwardRequest, ForwardStatus, ForwardType};
 use muxus_core::environments::{
     ContainerRuntime, ContainerlabTopologyResponse, EnvironmentAction, EnvironmentActionResponse,
     EnvironmentAddressesResponse, EnvironmentPortRequest, EnvironmentPortResponse,
-    EnvironmentsResponse, KUBE_CONTEXT_PATTERN, KUBE_NAME_PATTERN, KubernetesNamespacesResponse,
-    KubernetesPodsResponse, LIBVIRT_DOMAIN_PATTERN, LibvirtDisplayResponse, LibvirtUri,
-    ListeningPortsResponse, PROXMOX_MAX_VMID, PROXMOX_MIN_VMID, ProxmoxGuestType, is_kube_context,
-    is_kube_name, is_libvirt_domain,
+    EnvironmentProblem, EnvironmentProvider, EnvironmentsResponse, HostEnvironment,
+    KUBE_CONTEXT_PATTERN, KUBE_NAME_PATTERN, KubernetesNamespacesResponse, KubernetesPodsResponse,
+    LIBVIRT_DOMAIN_PATTERN, LibvirtDisplayResponse, LibvirtUri, ListeningPortsResponse,
+    PROXMOX_MAX_VMID, PROXMOX_MIN_VMID, ProxmoxGuestType, is_kube_context, is_kube_name,
+    is_libvirt_domain,
 };
 use muxus_core::validate::Validate;
 use muxus_rex::RexHost;
@@ -36,6 +37,7 @@ use crate::environments::ports::listening_ports;
 use crate::environments::probe::{ProbeRunner, remote_probe_runner, script_probe_runner};
 use crate::environments::{EnvironmentSource, kubus_available};
 use crate::error::{ApiError, ApiResult};
+use crate::wsl::{WslKept, WslReached};
 
 /// What keeps a runner's connection while it runs.
 enum RunnerLease {
@@ -93,7 +95,10 @@ fn runner(shared: &Shared, source: &EnvironmentSource) -> ApiResult<Runner> {
             run: crate::rex::local_probes(shared),
             lease: None,
         }),
-        EnvironmentSource::Wsl { distribution } => Err(wsl_unreachable(distribution)),
+        // A distribution is asked through `crate::wsl::WslHosts`, which first sees that it runs.
+        EnvironmentSource::Wsl { .. } => Err(ApiError::internal(
+            "a WSL distribution has a runner of its own",
+        )),
         EnvironmentSource::Ssh { conn_id } => {
             if let Some(lease) = shared.connections.system_sessions().acquire(conn_id) {
                 let session = lease.connection().clone();
@@ -141,17 +146,44 @@ fn check_domain(domain: &str) -> ApiResult<()> {
     }
 }
 
-/// Why a WSL distribution cannot be asked (`inWsl`). Off Windows there is none. On Windows
-/// the probes run through `wsl.exe` ([`crate::environments::probe::shell_probe_runner`]) once
-/// something keeps the distributions (which run, which Muxus holds, how seldom an idle one
-/// is read): that keeper is the WSL hosts feature's, and until it is here the answer is the
-/// one a stopped distribution gets, so that the panel shows the host as not running.
-pub(crate) fn wsl_unreachable(distribution: &str) -> ApiError {
-    if cfg!(windows) {
-        ApiError::new(409, format!("“{distribution}” is not running."))
-    } else {
-        ApiError::not_found("WSL is part of Windows.")
-    }
+/// What a discovery found of tmux in a WSL distribution, for the distribution's keeper: how
+/// many sessions, or `None` for a tmux that is there and could not be read.
+fn tmux_sessions_found(
+    environments: &[HostEnvironment],
+    problems: &[EnvironmentProblem],
+) -> Option<usize> {
+    let sessions = environments
+        .iter()
+        .find_map(|environment| match environment {
+            HostEnvironment::Tmux(tmux) => Some(tmux.sessions.len()),
+            _ => None,
+        })
+        .unwrap_or(0);
+    let unread = problems
+        .iter()
+        .any(|problem| problem.provider == EnvironmentProvider::Tmux);
+    (sessions > 0 || !unread).then_some(sessions)
+}
+
+/// What a WSL distribution runs, and word to its keeper of the sessions found in it.
+async fn discover_in_wsl(shared: &Shared, reached: WslReached) -> ApiResult<EnvironmentsResponse> {
+    let run = shared.wsl.probe_runner(&reached.target);
+    let found = discover_environments_with(&run, None)
+        .await
+        .map_err(ApiError::internal)?;
+    shared
+        .wsl
+        .note_kept(
+            &reached,
+            WslKept::Tmux,
+            tmux_sessions_found(&found.environments, &found.problems),
+        )
+        .await;
+    Ok(EnvironmentsResponse::Ok {
+        sampled_at: chrono::Utc::now().timestamp_millis().max(0) as u64,
+        environments: found.environments,
+        problems: found.problems,
+    })
 }
 
 /// Ports below this need privileges to listen on.
@@ -185,6 +217,15 @@ impl Backend {
         Fut: Future<Output = ApiResult<T>> + Send + 'static,
     {
         self.run(move |shared| async move {
+            if let EnvironmentSource::Wsl { distribution } = &source {
+                // Nothing is started for a question: a stopped distribution says it is.
+                return shared
+                    .wsl
+                    .within(&shared, distribution, false, |reached| {
+                        work(shared.wsl.probe_runner(&reached.target))
+                    })
+                    .await;
+            }
             let runner = runner(&shared, &source)?;
             let result = work(runner.run.clone()).await;
             runner.release();
@@ -193,8 +234,10 @@ impl Backend {
         .await
     }
 
-    /// `GET /api/environments/local` and `/api/environments/ssh/:connId`. Requests for the
-    /// same host and mode share one reading.
+    /// `GET /api/environments/local`, `/api/environments/ssh/:connId` and
+    /// `/api/environments/wsl/:distribution`. Requests for the same host and mode share one
+    /// reading. A WSL distribution that nothing of Muxus keeps running is read seldom by the
+    /// lists that ask by themselves (`auto`), and now when a person asks.
     pub async fn environments(
         &self,
         source: EnvironmentSource,
@@ -205,6 +248,14 @@ impl Backend {
                 let shared = shared.clone();
                 let source = source.clone();
                 async move {
+                    if let EnvironmentSource::Wsl { distribution } = &source {
+                        return shared
+                            .wsl
+                            .polled(&shared, distribution, "environments", !auto, |reached| {
+                                discover_in_wsl(&shared, reached)
+                            })
+                            .await;
+                    }
                     let runner = runner(&shared, &source)?;
                     if auto && !runner.runs_commands().await {
                         runner.release();

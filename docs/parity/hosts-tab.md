@@ -76,7 +76,11 @@ pixels per px: **1.46%** (light) and **1.76%** (dark) of the pixels differ by mo
 
 ## Not ported / differences
 
-- **WSL distributions as hosts** (`host.kind === 'wsl'`): their cards, state line and shell menu.
+- **WSL distributions as hosts** (`host.kind === 'wsl'`) are ported and cannot be run here: a
+  card and a table row each, with the state where other hosts have an address ("Stopped",
+  "Kept running for its 2 sessions"), the distribution's picture, the kind filter "WSL" and the
+  shell menu (`HostsTab::set_wsl`; “WSL distributions as hosts” in `transports.md`). Scene:
+  the window with `MUXUS_SCENE=hosts-tab MUXUS_SCENE_WSL=1`.
 - **Rex**: the Rex mark and notes of a host (`RexHostMark`, `RexHostNotes`, a stale listing in
   `RunningLine`), the group "Session hosts not saved" with "Save as host", and moving a Rex
   session among its neighbours. The place is kept: a card's line ends with its actions, its marks

@@ -197,6 +197,7 @@ impl EnvironmentsStore {
 /// (`environmentHostForManaged`).
 pub fn environment_host_for_managed(host: &ManagedHost) -> Option<EnvironmentHost> {
     match host {
+        ManagedHost::Wsl(entry) => Some(EnvironmentHost::wsl(&entry.name)),
         ManagedHost::Ssh(entry) => Some(EnvironmentHost {
             key: host.key(),
             label: host.display_name().to_string(),

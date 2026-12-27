@@ -267,6 +267,7 @@ fn plans_the_environment_of_a_local_shell() {
             ..LocalProfile::default()
         },
         &environment,
+        None,
     );
     assert_eq!(plan.program, "/bin/zsh");
     assert_eq!(plan.cwd, home.path());
@@ -290,7 +291,7 @@ fn plans_cmd_on_windows_from_variables_in_windows_casing() {
         .vars
         .insert("ComSpec".into(), r"C:\Windows\system32\cmd.exe".into());
     environment.vars.insert("Prompt".into(), "$S$P$G".into());
-    let plan = plan_local_pty(&LocalProfile::default(), &environment);
+    let plan = plan_local_pty(&LocalProfile::default(), &environment, None);
     assert_eq!(plan.program, r"C:\Windows\system32\cmd.exe");
     let prompts: Vec<_> = plan
         .env
@@ -319,6 +320,7 @@ fn plans_powershell_on_windows_with_the_folder_report_last() {
             ..LocalProfile::default()
         },
         &environment,
+        None,
     );
     assert_eq!(
         plan.args,
@@ -337,6 +339,7 @@ fn plans_powershell_on_windows_with_the_folder_report_last() {
             ..LocalProfile::default()
         },
         &environment,
+        None,
     );
     assert_eq!(plan.args, ["-File", "setup.ps1"]);
 }
@@ -356,7 +359,7 @@ fn gives_a_mac_shell_the_locale_the_app_started_without() {
         shell: Some("/bin/sh".into()),
         ..LocalProfile::default()
     };
-    let plan = plan_local_pty(&profile, &environment);
+    let plan = plan_local_pty(&profile, &environment, None);
     // Which of the two depends on the locales this computer has.
     assert!(
         plan.env.get("LANG").map(String::as_str) == Some("de_DE.UTF-8")
@@ -365,12 +368,12 @@ fn gives_a_mac_shell_the_locale_the_app_started_without() {
         plan.env
     );
     environment.vars.insert("LANG".into(), "C".into());
-    let plan = plan_local_pty(&profile, &environment);
+    let plan = plan_local_pty(&profile, &environment, None);
     assert_eq!(plan.env["LANG"], "C");
     assert!(!plan.env.contains_key("LC_CTYPE"));
     environment.platform = Platform::Linux;
     environment.vars.remove("LANG");
-    let plan = plan_local_pty(&profile, &environment);
+    let plan = plan_local_pty(&profile, &environment, None);
     assert!(!plan.env.contains_key("LANG") && !plan.env.contains_key("LC_CTYPE"));
 }
 
@@ -394,6 +397,7 @@ fn enters_a_container_instead_of_starting_a_shell() {
             ..LocalProfile::default()
         },
         &environment,
+        None,
     );
     assert_eq!(plan.program, "docker");
     assert_eq!(
@@ -403,6 +407,112 @@ fn enters_a_container_instead_of_starting_a_shell() {
     assert_eq!(plan.env["TERM"], "xterm-256color");
     assert!(!plan.env.contains_key("MUXUS_USER_ZDOTDIR"));
     assert_eq!(plan.env["ZDOTDIR"], "/home/u/.config/zsh");
+}
+
+/// A terminal in WSL: the distribution sees only what WSLENV names, and its login shell is
+/// given what `WslDistributions::prepare` found for it.
+#[test]
+fn shares_the_terminal_and_the_shell_integration_with_a_wsl_distribution() {
+    use muxus_local::wsl::distributions::WslSession;
+    let home = tempfile::tempdir().unwrap();
+    let mut environment = scratch_environment(home.path());
+    environment.platform = Platform::Windows;
+    environment.vars.insert("WslEnv".into(), "GOPATH/l".into());
+    let profile = LocalProfile {
+        shell: Some("wsl.exe".into()),
+        args: Some(["-d", "Ubuntu", "--cd", "~"].map(String::from).to_vec()),
+        ..LocalProfile::default()
+    };
+    let session = WslSession {
+        distribution: "Ubuntu".into(),
+        home: "/home/me".into(),
+        cwd: "/home/me".into(),
+        integration: vec![("ZDOTDIR".into(), r"C:\shims\zsh".into())],
+    };
+    let plan = plan_local_pty(&profile, &environment, Some(&session));
+    assert_eq!(plan.program, "wsl.exe");
+    assert_eq!(plan.args, ["-d", "Ubuntu", "--cd", "~"]);
+    assert_eq!(
+        plan.env["WSLENV"],
+        "GOPATH/l:COLORTERM:TERM_PROGRAM:PI_IMAGE_PROTOCOL:PI_HYPERLINKS:ZDOTDIR/p"
+    );
+    assert!(!plan.env.contains_key("WslEnv"));
+    assert_eq!(plan.env["ZDOTDIR"], r"C:\shims\zsh");
+
+    // Without a word from the distribution the terminal is shared all the same.
+    let plan = plan_local_pty(&profile, &environment, None);
+    assert_eq!(
+        plan.env["WSLENV"],
+        "GOPATH/l:COLORTERM:TERM_PROGRAM:PI_IMAGE_PROTOCOL:PI_HYPERLINKS"
+    );
+    assert!(!plan.env.contains_key("ZDOTDIR"));
+
+    // Another shell is given nothing of it.
+    let plan = plan_local_pty(
+        &LocalProfile {
+            shell: Some("pwsh.exe".into()),
+            ..LocalProfile::default()
+        },
+        &environment,
+        Some(&session),
+    );
+    assert_eq!(plan.env["WslEnv"], "GOPATH/l");
+    assert!(!plan.env.contains_key("ZDOTDIR"));
+}
+
+/// A container a WSL distribution runs is entered from inside it, with the distribution's
+/// own tool, and the shell it ends up in is the container's: no integration.
+#[test]
+fn enters_a_container_from_inside_a_wsl_distribution() {
+    use muxus_core::environments::{ContainerRuntime, ContainerShell, EnvironmentTarget};
+    use muxus_local::wsl::distributions::WslSession;
+    let home = tempfile::tempdir().unwrap();
+    let mut environment = scratch_environment(home.path());
+    environment.platform = Platform::Windows;
+    let profile = LocalProfile {
+        shell: Some("wsl.exe".into()),
+        args: Some(["-d", "Lab"].map(String::from).to_vec()),
+        environment: Some(EnvironmentTarget::Container {
+            runtime: ContainerRuntime::Docker,
+            container: "web".into(),
+            shell: Some(ContainerShell::Sh),
+        }),
+        ..LocalProfile::default()
+    };
+    let session = WslSession {
+        integration: vec![("PS0".into(), "x".into())],
+        ..WslSession::default()
+    };
+    let plan = plan_local_pty(&profile, &environment, Some(&session));
+    assert_eq!(plan.program, "wsl.exe");
+    assert_eq!(
+        plan.args,
+        [
+            "-d",
+            "Lab",
+            "--cd",
+            "~",
+            "--exec",
+            "docker",
+            "exec",
+            "-it",
+            "-e",
+            "TERM=xterm-256color",
+            "web",
+            "sh"
+        ]
+    );
+    assert_eq!(
+        plan.env["WSLENV"],
+        "COLORTERM:TERM_PROGRAM:PI_IMAGE_PROTOCOL:PI_HYPERLINKS"
+    );
+    assert!(!plan.env.contains_key("PS0"));
+
+    // Off Windows a program called wsl.exe is nothing special: the tool runs here.
+    environment.platform = Platform::Linux;
+    let plan = plan_local_pty(&profile, &environment, None);
+    assert_eq!(plan.program, "docker");
+    assert!(!plan.env.contains_key("WSLENV"));
 }
 
 // The live sessions run on Unix only.
@@ -469,7 +579,7 @@ fn runs_bash_with_shell_integration_and_the_startup_command() {
         startup_command: Some("echo started-$((40+2))\nexit 3".into()),
         ..LocalProfile::default()
     };
-    let pty = spawn_local_pty(&profile, size(), &environment).expect("spawn bash");
+    let pty = spawn_local_pty(&profile, size(), &environment, None).expect("spawn bash");
     assert_eq!(pty.shell, "/bin/bash");
     let first = collect(
         &pty.channels,
@@ -511,6 +621,7 @@ fn reports_failed_commands_and_cwd_from_zsh() {
         },
         size(),
         &environment,
+        None,
     )
     .expect("spawn zsh");
     let ready = collect(
@@ -603,6 +714,7 @@ fn closes_a_terminal_whose_shell_has_already_exited() {
         },
         size(),
         &environment,
+        None,
     )
     .expect("spawn sh");
     let ended = collect(&pty.channels, |_| false, Duration::from_secs(10));
