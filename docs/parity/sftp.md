@@ -144,7 +144,8 @@ piece is built and tested here and still has to be mounted by the window (see
 | Pictures: fitted, enlarged or filling by a click, squares behind what is transparent, size in the header | components/FilePreview.tsx (`ImageViewer`) | done | `preview_page.rs`. The engine has no zoom cursors (a hand), smooths an enlarged picture instead of showing its pixels, and an SVG gets no squares |
 | Fonts: the letters and the line at five sizes | components/FilePreview.tsx (`FontViewer`) | done | TTF and OTF in the file's own family, weight and slant. A WOFF or WOFF2 file is unpacked into the font it wraps (`wuff` 0.2.10, pure Rust) and shown the same way; one that does not unpack gets the page below, as a font Chromium cannot load does upstream |
 | PDF | components/FilePreview.tsx (`PdfViewer`: a frame with Chromium's own reader) | done | The reader is rebuilt as Electron 45.8.2 shows it. `pdf.rs`: the document through `hayro` 0.10.0 (pure Rust), Chromium's page layout (single and two-up, insets, the 4px between pages), fitting, the zoom steps, the device pixels a page and its shadow land on, the words of *Document properties*; tested. `pdf_view/`: the toolbar (sidebar, title, page number, zoom, fit, rotate, download, the menu), the thumbnails, the pages in a room that scrolls, the keys and Ctrl+wheel, *Two page view*, *Show annotations*, *Document properties*, the password dialog and the dialog for a file that is no PDF (`tests/it/ui_pdf_reader.rs`, `ui_previews.rs`). Sizes, colors, the icons and the Roboto font are the reader's own. What differs is under [The PDF reader](#the-pdf-reader) |
-| Sound, video | components/FilePreview.tsx (`AudioViewer`, `VideoViewer`) | partial | no player in this app yet: the page below with the same actions, saying *Sound and video are left to your own programs.* |
+| Sound | components/FilePreview.tsx (`AudioViewer`) | done | The file's icon, its name and Chromium's media controls as Electron 45.8.2 draws them, light and dark: play and pause, the time, the timeline, mute with the volume that opens beside it, the menu with *Download* and *Playback speed* and its list, the keys and the focus rings (`sound/controls.rs`, `sound_view/`; `tests/it/ui_audio_player.rs`). It plays: `symphonia` 0.6.1 reads MP3, WAV, FLAC, Ogg Vorbis, AAC-LC in M4A and ADTS, and WebM, `symphonia-opus` 0.1.3 Opus (`sound/decode.rs`); the speed keeps the pitch (`sound/stretch.rs`); the sound goes to the PulseAudio or PipeWire server on Linux (`pulseaudio` 0.3.2, `sound/pulse.rs`) and to the system's device on Windows and macOS (`cpal` 0.18.2, `sound/device.rs`); with no server or device it plays silently against a clock, as Chromium does. What differs is under [The sound player](#the-sound-player) |
+| Video | components/FilePreview.tsx (`VideoViewer`) | partial | no player in this app yet: the page below with the same actions, saying *Video is left to your own programs.* |
 | The page for a binary, non-UTF-8 or too large file: *Open with default program*, *Open with…*, *Show in file manager*, *Download*, *Open as text* | components/FilePreview.tsx (`FileFallback`), RemoteEditorWorkspace.tsx | done | `preview_page.rs` with the header of 0.18 (reload, open, download, save, close) and the bar while a file loads. window: a view for the editor's tab strip, not registered there yet |
 | This computer's files open in your programs where they are | client/src/local-open.ts (`openLocalFile`) | done | no copy is made |
 | The temporary editor tab of a single click | state/tabs.ts (`previewPath`) | other package | the browser sends `SftpPanelEvent::PreviewFile`; the tab is the editor package's |
@@ -242,6 +243,30 @@ and the error dialog, light and dark): 0.2% to 0.5% of the pixels differ by more
 - **The title of a document without one** is the generated name of the blob, as in the
   client (a new one each time the file is loaded).
 - The rounded lower corners in the client's captures are the window's panel, not the reader.
+
+### The sound player
+
+Compared with captures of the client at device scale 2 (idle, playing, seeked, muted, ended,
+the pointer over a button, the volume open, the menu, the list of speeds, light and dark):
+0.4% to 1.0% of the pixels differ by more than 24/255, which is the smoothing of the text
+(GPUI subpixel, Chromium grayscale) and a few edge pixels of the speaker. What differs:
+
+- **AAC Main, HE-AAC and AAC with more than two channels do not play**: `symphonia-codec-aac`
+  0.6.1 turns them down (`src/aac/mod.rs`, "aac too complex") and no other maintained decoder
+  in Rust reads them. Such a file gets the page for a file that could not be shown, as a file
+  Chromium cannot decode does in the client.
+- **Some cut-off files do not open** where Chromium plays their start: a WebM or a
+  fast-start MP4 cut short, a short damaged Ogg or FLAC.
+- **The menu appears at once**; in the client it grows out of its corner (GPUI elements have
+  no transform).
+- **A machine with ALSA alone stays silent.** `cpal` on Linux, `rodio`, `kira`, `alsa` and
+  `tinyaudio` need the system's ALSA development files to build (`alsa-sys` asks pkg-config
+  for `alsa.pc`), `cubeb` needs cmake, `pipewire` and `libpulse-binding` bind C libraries;
+  `pulseaudio` speaks the server's protocol in Rust, which PipeWire answers too.
+- Opus decoders ruled out: `opus-decoder` 0.1.1 (no licence text in the crate), `ropus`
+  (a C build step that looks outside its own folder), `opus-rs`, `rusty-opus`, `opus1`,
+  `unsafe-libopus` (hundreds of unsafe lines or a mechanical translation of the C library),
+  `opus`, `audiopus`, `symphonia-adapter-libopus` (the C library).
 
 ## Needs from other crates
 
