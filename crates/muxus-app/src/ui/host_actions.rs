@@ -140,6 +140,8 @@ impl AppShell {
             return;
         };
         let editor = open_host_editor(window, cx, backend, target);
+        // The browsers of this computer a web page can open in, for what the editor says.
+        self.tell_web_browsers(&editor, cx);
         self.mount_overlay(
             "host-editor",
             editor,
@@ -277,9 +279,10 @@ impl AppShell {
                     layout,
                     label,
                 } => {
-                    // Web pages open in their own windows next to the tabs; only the rest
-                    // replaces the tabs, so a group of pages alone leaves them untouched.
-                    let rest = this.open_web_hosts_of(hosts, cx);
+                    // A page set to open in the browser opens there, next to the tabs; only
+                    // the rest replaces the tabs, so a group of such pages alone leaves them
+                    // untouched.
+                    let rest = this.open_browser_pages_of(hosts, cx);
                     let entries: Vec<_> = rest.iter().filter_map(session_set_entry).collect();
                     let started = if entries.is_empty() {
                         Vec::new()
@@ -600,34 +603,37 @@ impl AppShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // A page opens in a window of its own next to the tabs: it has no tab to bring to
-        // the front.
-        let rest = self.open_web_hosts_of(hosts, cx);
         let first = open_managed_hosts(
             &mut self.tabs,
             &mut self.launch_guard,
-            &rest,
+            hosts,
             &tab_host_key,
             Instant::now(),
         );
+        // A page that opens in the browser has no tab: it goes there now.
+        self.pages_without_tab_to_browser(hosts, cx);
         if let Some(first) = first {
             self.focus_terminal(&first, window, cx);
         }
         self.tabs_changed(cx);
     }
 
-    /// A saved page from its host's menu: in a browser of this computer ("Open in
-    /// browser"), or where this build shows pages, a window of the page's own ("Open in
-    /// tab"). The browser is only offered for a page reached directly; one behind a gateway
-    /// opens in its window after all (`openPageInItsBrowser`).
+    /// A saved page from its host's menu: handed to a browser of this computer, with the
+    /// page's proxy when it goes through a gateway ("Open in Chrome", `openWebHostInBrowser`),
+    /// or given a tab whatever it says about browsers ("Open in tab",
+    /// `connectSavedHost` with `inTab`).
     fn open_page(&mut self, host: &ManagedHost, in_browser: bool, cx: &mut Context<Self>) {
         let ManagedHost::Profile(entry) = host else {
             return;
         };
-        match web_page(entry) {
-            Some((url, None)) if in_browser => cx.open_url(url),
-            Some(_) => self.open_web_host((**entry).clone(), cx),
-            None => {}
+        if web_page(entry).is_none() {
+            return;
+        }
+        if in_browser {
+            self.open_web_host_in_browser(entry, cx);
+        } else {
+            self.connect_host_in_tab(host, None, cx);
+            self.tabs_changed(cx);
         }
     }
 
@@ -639,9 +645,10 @@ impl AppShell {
         cx: &mut Context<Self>,
     ) {
         match action.clone() {
-            // A web page opens in its own browser window instead.
+            // A web page gets a tab in the new window whatever it says about browsers, or a
+            // browser where this build shows no pages in tabs.
             SidebarAction::OpenInNewWindow(host) => {
-                if let Some(host) = self.open_web_hosts_of(&[host], cx).pop() {
+                if self.open_page_in_new_window(&host, cx).is_none() {
                     crate::ui::open_main_window(
                         crate::ui::MainWindowLaunch::Host(Box::new(host)),
                         cx,

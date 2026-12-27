@@ -386,7 +386,7 @@ pub fn decorate_window(content: Stateful<Div>, window: &mut Window, cx: &App) ->
     let radius = window_corner_radius(window);
     let shadow = cx.theme().components.window_shadow;
     // An inactive window's shadow is lighter, as Chromium draws it.
-    let shade = if window.is_window_active() {
+    let shade = if crate::widgets::occlusion::window_is_active(window) {
         shadow
     } else {
         alpha(shadow, shadow.a * 0.7)

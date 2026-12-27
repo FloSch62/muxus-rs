@@ -145,6 +145,8 @@ pub struct AppShell {
     pub sftp: crate::ui::sftp::SftpState,
     /// Remote desktop and management tabs' views.
     pub session_views: crate::ui::session_views::SessionViews,
+    /// The views of the tabs that show saved web pages (`ui::web_pages`).
+    pub web_pages: crate::ui::web_pages::ShellPages,
     /// Feature dialogs drawn over the window (`ui::overlays`).
     pub overlays: Vec<crate::ui::overlays::Overlay>,
     /// This shell's window, for routing app-wide requests to it.
@@ -194,7 +196,9 @@ impl AppShell {
                 }
             }),
             cx.observe_window_activation(window, |this, window, cx| {
-                this.window_active = window.is_window_active();
+                // A page in a tab that holds the keyboard takes it from the window as the
+                // display server sees it; the window is the active one all the same.
+                this.window_active = window.is_window_active() || this.web_page_has_keyboard(cx);
                 cx.notify();
             }),
             // Folder collapse, order and styles live in the preferences.
@@ -255,6 +259,7 @@ impl AppShell {
             host_stats: Default::default(),
             overlays: Vec::new(),
             session_views: HashMap::new(),
+            web_pages: Default::default(),
             sftp: Default::default(),
             tab_scroll: HashMap::new(),
             transfers: HashMap::new(),
@@ -591,6 +596,9 @@ impl Render for AppShell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         muxus_ui::zoom::apply_to_window(window);
         self.sync_feature_state(cx);
+        // Before the terminals: the page of the tab in front takes the keyboard as a
+        // terminal would.
+        self.sync_web_pages(window, cx);
         self.sync_terminals(window, cx);
         self.sync_session_views(window, cx);
         self.sync_sftp(window, cx);
