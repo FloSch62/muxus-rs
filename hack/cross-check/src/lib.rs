@@ -43,9 +43,26 @@ pub mod launch {
     pub fn plan_launch() {}
 }
 
-/// `muxus_session::stats`: the local host stats (the Windows reading, the macOS CPU time).
-#[path = "../../../crates/muxus-session/src/stats/mod.rs"]
-pub mod stats;
+/// `muxus_session::stats::local`: the local host stats (the Windows reading, the macOS CPU time).
+#[path = "../../../crates/muxus-session/src/stats/local.rs"]
+pub mod local;
+
+/// `muxus_session::stats`, for `local`: the script's time limit, its output and its parser.
+#[cfg(unix)]
+pub const SCRIPT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+#[cfg(unix)]
+pub async fn collect_output(
+    _reader: impl tokio::io::AsyncRead + Unpin,
+    _timeout: std::time::Duration,
+) -> String {
+    String::new()
+}
+
+#[cfg(unix)]
+pub fn parse_host_stats(_output: &str) -> Option<muxus_core::api::HostStatsSample> {
+    None
+}
 
 /// `muxus_session::diagnostics`: connection diagnostics (the Windows ping and agent pipe probes).
 #[path = "../../../crates/muxus-session/src/diagnostics/mod.rs"]
