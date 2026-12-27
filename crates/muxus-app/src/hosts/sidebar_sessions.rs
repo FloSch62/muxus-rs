@@ -174,6 +174,76 @@ pub struct SidebarSessions {
     pub active: HashSet<String>,
 }
 
+/// Whether two readings of a host show the same. How long ago a server was read only shows
+/// while nothing reads it, so that alone is no change while it is read (`sessionsSignature`).
+fn shows_the_same(before: &HostSessions, next: &HostSessions) -> bool {
+    let read = |sessions: &HostSessions| {
+        sessions
+            .kept
+            .as_ref()
+            .is_some_and(|kept| kept.link.state == KeptLinkState::Live)
+    };
+    let (Some(was), Some(now)) = (&before.kept, &next.kept) else {
+        return before == next;
+    };
+    if !read(before) || !read(next) || was.record.seen_at == now.record.seen_at {
+        return before == next;
+    }
+    let mut leveled = next.clone();
+    if let Some(kept) = leveled.kept.as_mut() {
+        kept.record.seen_at = was.record.seen_at;
+    }
+    *before == leveled
+}
+
+/// The sessions as they were, wherever nothing that shows changed: a host that shows the
+/// same keeps what it had, the minute its server was read in included, and where one row of
+/// a host changed, or came to the front, the rows of the others stay the ones they were
+/// (`shareSidebarSessions`). What comes back equals `previous` when nothing changed at all.
+pub fn share_sidebar_sessions(
+    previous: Option<&SidebarSessions>,
+    next: SidebarSessions,
+) -> SidebarSessions {
+    let Some(previous) = previous else {
+        return next;
+    };
+    let SidebarSessions {
+        by_key,
+        unsaved,
+        active,
+    } = next;
+    let by_key = by_key
+        .into_iter()
+        .map(|(key, sessions)| {
+            let shared = match previous.by_key.get(&key) {
+                Some(before) if shows_the_same(before, &sessions) => before.clone(),
+                Some(before) => {
+                    let rows = sessions
+                        .rows
+                        .iter()
+                        .map(|row| {
+                            before
+                                .rows
+                                .iter()
+                                .find(|old| old.key == row.key && old == &row)
+                                .unwrap_or(row)
+                                .clone()
+                        })
+                        .collect();
+                    HostSessions { rows, ..sessions }
+                }
+                None => sessions,
+            };
+            (key, shared)
+        })
+        .collect();
+    SidebarSessions {
+        by_key,
+        unsaved,
+        active,
+    }
+}
+
 /// Keys of session rows start with one of these; no host key does.
 pub const KEPT_ROW_PREFIX: &str = "rex:";
 pub const TAB_ROW_PREFIX: &str = "tab:";
@@ -606,9 +676,8 @@ fn tabs_at<'a>(tabs_of: &'a HashMap<String, Vec<SidebarTab>>, key: &str) -> &'a 
 /// with kept sessions that is no sidebar host is listed only if it or something on it is
 /// found.
 ///
-/// Upstream hands the result through `shareSidebarSessions`, which gives back the objects
-/// of the last result wherever nothing that shows changed, so that React draws less. That
-/// has no place here: the values compare, and a row is an `Arc` for whoever keeps one.
+/// Whoever keeps the last result hands the new one through [`share_sidebar_sessions`], so
+/// that what did not change stays what it was.
 pub fn build_sidebar_sessions(input: SidebarSessionsInput<'_>) -> SidebarSessions {
     let SidebarSessionsInput {
         listings,
@@ -1486,6 +1555,132 @@ mod tests {
         let mut keys: Vec<&str> = keys.into_iter().map(String::as_str).collect();
         keys.sort_unstable();
         keys
+    }
+
+    #[test]
+    fn hands_back_what_it_had_wherever_nothing_that_shows_changed() {
+        let all = Everything::new();
+        let first = share_sidebar_sessions(None, build_sidebar_sessions(all.input()));
+        let again = share_sidebar_sessions(Some(&first), build_sidebar_sessions(all.input()));
+        assert_eq!(again, first);
+        for (key, sessions) in &again.by_key {
+            for (row, was) in sessions.rows.iter().zip(&first.by_key[key].rows) {
+                assert!(Arc::ptr_eq(row, was), "{key}");
+            }
+        }
+
+        // One host's tab changed: that host is new, the others and the lists are as they
+        // were.
+        let moved: Vec<SidebarTab> = all
+            .tabs
+            .iter()
+            .cloned()
+            .map(|entry| SidebarTab {
+                cwd: (entry.id == "t1").then(|| "/tmp".to_string()),
+                ..entry
+            })
+            .collect();
+        let next = share_sidebar_sessions(
+            Some(&first),
+            build_sidebar_sessions(SidebarSessionsInput {
+                tabs: &moved,
+                ..all.input()
+            }),
+        );
+        assert_ne!(next, first);
+        assert_ne!(next.by_key["ssh:db"], first.by_key["ssh:db"]);
+        assert!(!Arc::ptr_eq(
+            &next.by_key["ssh:db"].rows[0],
+            &first.by_key["ssh:db"].rows[0]
+        ));
+        assert_eq!(next.by_key[BUILD], first.by_key[BUILD]);
+        assert!(Arc::ptr_eq(
+            &next.by_key[BUILD].rows[0],
+            &first.by_key[BUILD].rows[0]
+        ));
+        assert_eq!(next.unsaved, first.unsaved);
+        assert_eq!(next.active, first.active);
+
+        // A host gone, or one more: the list is a new one.
+        let fewer_tabs: Vec<SidebarTab> = all
+            .tabs
+            .iter()
+            .filter(|entry| entry.id != "t1")
+            .cloned()
+            .collect();
+        let fewer = share_sidebar_sessions(
+            Some(&first),
+            build_sidebar_sessions(SidebarSessionsInput {
+                tabs: &fewer_tabs,
+                ..all.input()
+            }),
+        );
+        assert!(!fewer.by_key.contains_key("ssh:db"));
+        assert_ne!(fewer.active, first.active);
+        assert_eq!(fewer.by_key["local"], first.by_key["local"]);
+        assert!(Arc::ptr_eq(
+            &fewer.by_key["local"].rows[0],
+            &first.by_key["local"].rows[0]
+        ));
+    }
+
+    #[test]
+    fn keeps_the_rows_of_the_other_tabs_when_one_of_a_host_changes() {
+        let all = Everything::new();
+        let listed = [tab("l1", "local"), tab("l2", "local"), tab("l3", "local")];
+        let at = |active_id: &'static str| {
+            build_sidebar_sessions(SidebarSessionsInput {
+                listings: &[],
+                tabs: &listed,
+                active_id: Some(active_id),
+                ..all.input()
+            })
+        };
+        let first = share_sidebar_sessions(None, at("l1"));
+        let next = share_sidebar_sessions(Some(&first), at("l2"));
+        let (before, after) = (&first.by_key["local"].rows, &next.by_key["local"].rows);
+        let kept: Vec<bool> = after
+            .iter()
+            .zip(before)
+            .map(|(row, was)| Arc::ptr_eq(row, was))
+            .collect();
+        assert_eq!(kept, [false, false, true]);
+        let current: Vec<bool> = after
+            .iter()
+            .map(|row| matches!(row.row, HostSessionRow::Tab { current: true, .. }))
+            .collect();
+        assert_eq!(current, [false, true, false]);
+    }
+
+    #[test]
+    fn does_not_take_the_minute_a_server_was_read_in_for_a_change_while_it_is_read() {
+        let all = Everything::new();
+        let at = |seen_at: i64, state: KeptLinkState| {
+            let mut listing = listing_with(&build(), &[session("work")], KeptLink::of(state));
+            listing.record.seen_at = seen_at;
+            build_sidebar_sessions(SidebarSessionsInput {
+                listings: &[listing],
+                tabs: &[],
+                ..all.input()
+            })
+        };
+        let seen = |sessions: &SidebarSessions| {
+            sessions.by_key[BUILD]
+                .kept
+                .as_ref()
+                .map(|kept| kept.record.seen_at)
+        };
+        let live = share_sidebar_sessions(None, at(1_000, KeptLinkState::Live));
+        assert_eq!(
+            share_sidebar_sessions(Some(&live), at(61_000, KeptLinkState::Live)),
+            live
+        );
+
+        // Not read any more, how long ago it was is what the row says.
+        let offline = share_sidebar_sessions(Some(&live), at(61_000, KeptLinkState::Offline));
+        assert_eq!(seen(&offline), Some(61_000));
+        let later = share_sidebar_sessions(Some(&offline), at(121_000, KeptLinkState::Offline));
+        assert_eq!(seen(&later), Some(121_000));
     }
 
     #[test]

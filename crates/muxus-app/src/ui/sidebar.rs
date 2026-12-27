@@ -18,7 +18,7 @@ use muxus_app::features::shared_sessions::store::{SharedSessions, link_for_folde
 use muxus_app::features::tmux::records::kept_servers_label;
 use muxus_app::hosts::sidebar_sessions::{
     HostSessions, KeptListing, SessionNode, SidebarSessions, SidebarSessionsInput, SidebarTab,
-    build_sidebar_sessions, is_session_row_key, narrow_host_groups,
+    build_sidebar_sessions, is_session_row_key, narrow_host_groups, share_sidebar_sessions,
 };
 use muxus_app::hosts::table::{HostKind, host_folder_label, managed_host_kind};
 use muxus_app::hosts::tree::{
@@ -725,15 +725,19 @@ impl SessionSidebar {
                 .flat_map(|group| group.hosts.iter().map(ManagedHost::key))
                 .collect()
         });
-        self.sessions = build_sidebar_sessions(SidebarSessionsInput {
-            listings: &self.feed.listings,
-            host_keys: &host_keys,
-            wsl_keys: None,
-            tabs: &self.feed.tabs,
-            active_id: self.feed.active_id.as_deref(),
-            needle: &needle,
-            host_matches: host_matches.as_ref(),
-        });
+        // What did not change stays what it was: the servers are read every few seconds.
+        self.sessions = share_sidebar_sessions(
+            Some(&self.sessions),
+            build_sidebar_sessions(SidebarSessionsInput {
+                listings: &self.feed.listings,
+                host_keys: &host_keys,
+                wsl_keys: None,
+                tabs: &self.feed.tabs,
+                active_id: self.feed.active_id.as_deref(),
+                needle: &needle,
+                host_matches: host_matches.as_ref(),
+            }),
+        );
         // A search also finds a host by what runs on it, a session's name or the program
         // in one of its terminals, and the list can be narrowed to the hosts something
         // runs on at all.
