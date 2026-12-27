@@ -142,6 +142,139 @@ fn terminal_output_is_stored_for_a_restore(cx: &mut TestAppContext) {
     assert!(stored.is_some_and(|snapshot| !snapshot.data.is_empty()));
 }
 
+/// What the server of a kept terminal says of it while a tab shows it (`terminal-size`,
+/// `terminal-cwd`): the size tmux gives its pane is the terminal's until the pane's own is
+/// given back, and the folder of the pane is the tab's.
+#[gpui::test]
+fn what_a_terminals_server_says_of_it_reaches_the_terminal_and_the_tab(cx: &mut TestAppContext) {
+    use muxus_core::protocol::TerminalServerMessage;
+    let fx = Fixture::start(|_| {});
+    let window = main_window(&fx, cx);
+    let tab_id = window
+        .update(cx, |shell, window, cx| {
+            let id = shell.tabs.open(muxus_app::model::ssh_profile("box"), "box");
+            shell.tabs_changed(cx);
+            window.refresh();
+            id
+        })
+        .unwrap();
+    wait_connected(&window, &tab_id, cx);
+    let says = |cx: &mut TestAppContext, message: TerminalServerMessage| {
+        let changed = window
+            .update(cx, |shell, _, cx| {
+                shell.on_session_message(&tab_id, message, cx)
+            })
+            .unwrap();
+        cx.run_until_parked();
+        changed
+    };
+    let view = window
+        .update(cx, |shell, _, _| shell.terminal_of(&tab_id))
+        .unwrap()
+        .expect("the tab's terminal");
+    let held = |cx: &mut TestAppContext| {
+        view.read_with(cx, |view, _| {
+            let size = view.size();
+            let pinned = view.pinned_size();
+            (
+                (size.cols, size.rows),
+                pinned.map(|pinned| (pinned.cols, pinned.rows, pinned.noted)),
+            )
+        })
+    };
+    let (fits, pinned) = held(cx);
+    assert_eq!(pinned, None);
+    // Another size than fits the pane is the terminal's from then on, and is said.
+    let given = (fits.0 + 40, fits.1 + 10);
+    let size = |(cols, rows): (u16, u16)| TerminalServerMessage::TerminalSize {
+        cols: cols.into(),
+        rows: rows.into(),
+    };
+    assert!(!says(cx, size(given)));
+    assert_eq!(held(cx), (given, Some((given.0, given.1, true))));
+    // The size that fits is the window's own again.
+    assert!(!says(cx, size(fits)));
+    assert_eq!(held(cx), (fits, None));
+
+    let folder = |cx: &mut TestAppContext| {
+        window
+            .update(cx, |shell, _, _| {
+                shell
+                    .tabs
+                    .tab(&tab_id)
+                    .and_then(|tab| tab.terminal_cwd.clone())
+            })
+            .unwrap()
+    };
+    let cwd = |cwd: &str| TerminalServerMessage::TerminalCwd { cwd: cwd.into() };
+    assert!(says(cx, cwd("/srv/app")));
+    assert_eq!(folder(cx).as_deref(), Some("/srv/app"));
+    // The same folder is no news, and only an absolute path is one.
+    assert!(!says(cx, cwd("/srv/app")));
+    assert!(!says(cx, cwd("app")));
+    assert_eq!(folder(cx).as_deref(), Some("/srv/app"));
+}
+
+/// `kept-session` with a name: the session a tab shows was renamed, and the tab asks for it
+/// by that name and is called by it at once.
+#[gpui::test]
+fn a_kept_session_that_is_renamed_renames_the_tab_that_shows_it(cx: &mut TestAppContext) {
+    use muxus_app::features::rex::tabs::kept_target;
+    use muxus_core::protocol::{SshProfile, TerminalServerMessage};
+    let fx = Fixture::start(|_| {});
+    let window = main_window(&fx, cx);
+    let target = serde_json::json!({
+        "kind": "rex", "session": "session:one", "block": "block:x", "name": "deploys"
+    });
+    let profile = muxus_app::model::SessionProfile::Ssh(SshProfile {
+        environment: Some(serde_json::from_value(target).expect("a target")),
+        ..SshProfile::new("box")
+    });
+    let tab_id = window
+        .update(cx, |shell, window, cx| {
+            let id = shell.tabs.open(profile, "deploys · box");
+            shell.tabs_changed(cx);
+            window.refresh();
+            id
+        })
+        .unwrap();
+    wait_until(cx, Duration::from_secs(10), "the tab's terminal", |cx| {
+        cx.run_until_parked();
+        window
+            .update(cx, |shell, window, _| {
+                window.refresh();
+                shell.terminals.contains_key(&tab_id)
+            })
+            .unwrap()
+    });
+    let shown = |cx: &mut TestAppContext| {
+        window
+            .update(cx, |shell, _, _| {
+                let tab = shell.tabs.tab(&tab_id).expect("the tab");
+                let name = kept_target(tab.profile.as_ref())
+                    .and_then(|target| target.terminal.name.clone());
+                (tab.title.clone(), name)
+            })
+            .unwrap()
+    };
+    assert_eq!(shown(cx), ("deploys · box".into(), Some("deploys".into())));
+    let changed = window
+        .update(cx, |shell, _, cx| {
+            let renamed = TerminalServerMessage::KeptSession {
+                name: Some("rollouts".into()),
+            };
+            shell.on_session_message(&tab_id, renamed, cx)
+        })
+        .unwrap();
+    cx.run_until_parked();
+    // The hub changed the tabs itself.
+    assert!(!changed);
+    assert_eq!(
+        shown(cx),
+        ("rollouts · box".into(), Some("rollouts".into()))
+    );
+}
+
 /// A tab restored from a workspace replays its stored output first, then offers to
 /// reconnect below it.
 #[gpui::test]

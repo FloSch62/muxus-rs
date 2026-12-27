@@ -11,8 +11,8 @@ use gpui_kit::{
     ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable,
     InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, ParentElement, Pixels, Point, Render, RenderImage, ScrollDelta, ScrollEvent,
-    SharedString, StatefulInteractiveElement, Styled, Task, UTF16Selection, Window, canvas, div,
-    point,
+    ScrollHandle, SharedString, Size, StatefulInteractiveElement, Styled, Task, UTF16Selection,
+    Window, canvas, div, point, size,
 };
 use muxus_core::input_modes::{keyboard_input_data, local_echo_text};
 use muxus_core::stream::{TerminalSize, TransportChannels, TransportEvent, TransportInput};
@@ -23,7 +23,7 @@ use muxus_term::find::{
     MATCH_BACKGROUND, MATCH_OVERVIEW_RULER, MAX_FIND_MATCHES, can_search_for,
 };
 use muxus_term::fit::{
-    FontMetrics, cell_metrics, chromium_font_height, fit_grid, should_fit_terminal,
+    FontMetrics, cell_metrics, chromium_font_height, css_cell, fit_grid, should_fit_terminal,
 };
 use muxus_term::font_catalog::terminal_font_stack;
 use muxus_term::keyboard::{KeyAction, KeyEncodeContext, key_down};
@@ -40,6 +40,7 @@ use muxus_term::mouse::{
 };
 use muxus_term::move_to_cell::{MoveToCell, move_to_cell_sequence};
 use muxus_term::paste::{flag_paste_characters, requires_paste_confirmation, terminal_paste_data};
+use muxus_term::pinned_size::{TerminalCells, pinned_size_noted};
 use muxus_term::right_click::{
     RightClickContext, RightClickIntent, right_click_owned_by_program, right_click_selects_word,
     right_click_taken_from_program, terminal_right_click_intent,
@@ -49,7 +50,7 @@ use muxus_term::shell_integration::ERROR_MARK_COLOR;
 use muxus_term::style::{CellContext, EffectiveColors, resolve_cell};
 use muxus_term::terminal::{
     ACTIVE_IMAGE_STORAGE_MB, BACKGROUND_IMAGE_STORAGE_MB, ChangedRows, Emulator, EmulatorConfig,
-    EmulatorEvent,
+    EmulatorEvent, Picture,
 };
 use muxus_ui::zoom::{css, layout_px, px};
 
@@ -59,7 +60,10 @@ use muxus_ui::color::alpha;
 use muxus_ui::composition::Composition;
 use muxus_ui::label::label;
 use muxus_ui::theme::ActiveTheme;
+use muxus_ui::theme::layout::SCROLLBAR_SIZE;
 use muxus_ui::widgets::button::elevation;
+use muxus_ui::widgets::scrollbar as pane_scrollbar;
+use muxus_ui::widgets::typography::{VariantExt, caption, text};
 use muxus_ui::widgets::{IconButton, TextField, Tooltip};
 
 /// `MuiToggleButton`'s weight in the Muxus theme.
@@ -69,6 +73,9 @@ use crate::keys::keyboard_event;
 use crate::paint::{
     CellSize, FontSet, Frame, FrameCursor, FrameImage, FramePreedit, FrameRows, ImageLayer,
     PaintCell, RulerLane, RulerMark, Scrollbar, hsla, padding, paint_frame, scrollbar_width,
+};
+use crate::pictures::{
+    RunBox, drawn_size, placeholder_box, placeholder_pixels, placeholder_size, run_box, tile_runs,
 };
 use crate::scrollbar::{
     MINIMUM_SLIDER_SIZE, POINTER_DRAG_RESET_DISTANCE, ScrollbarState, line_for_position,
@@ -173,8 +180,102 @@ struct RowPaint {
 /// Where the terminal was laid out last, for mapping the pointer to cells.
 #[derive(Clone, Copy, Debug, Default)]
 struct Layout {
-    /// The `.xterm` padding box.
+    /// The `.xterm` padding box: as large as the inside of the pane, and moved by what the pane
+    /// is scrolled by.
     bounds: Option<Bounds<Pixels>>,
+    /// The inside of the pane, where the terminal shows: the pane without the scrollbars it
+    /// has while it scrolls.
+    pane: Option<Bounds<Pixels>>,
+    /// The size of the pane, the container `FitAddon` measures.
+    container: Option<Size<Pixels>>,
+}
+
+/// The size a server holds a terminal to, where that is not the size that fits its pane
+/// (the `pinned` state of `useTerminalDisplay`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PinnedSize {
+    pub cols: u16,
+    pub rows: u16,
+    /// It differs enough from the pane's to say so
+    /// ([`muxus_term::pinned_size::pinned_size_noted`]).
+    pub noted: bool,
+}
+
+/// What the note of a pinned size says when pointed at.
+const PINNED_SIZE_HINT: &str = "tmux decides how large this pane is: another client of its session, or the panes beside it, have a say. It takes the size of this tab when it can.";
+
+/// What the note of a pinned size reads: the columns and rows with a multiplication sign.
+fn pinned_size_text(pinned: PinnedSize) -> String {
+    format!("{}×{}", pinned.cols, pinned.rows)
+}
+
+/// Held by a frame of the window that shows the terminal, and dropped with it. The count is
+/// that of such frames: none while the tab is behind another one, where the terminal has no
+/// laid-out box (`display: none`) and nothing can be measured.
+struct InFrame(Rc<Cell<usize>>);
+
+impl InFrame {
+    fn new(frames: &Rc<Cell<usize>>) -> Self {
+        frames.set(frames.get() + 1);
+        Self(frames.clone())
+    }
+}
+
+impl Drop for InFrame {
+    fn drop(&mut self) {
+        self.0.set(self.0.get().saturating_sub(1));
+    }
+}
+
+/// The grid that fits a pane of `container`, as `FitAddon` fits it into the container without
+/// the `.xterm` padding and the scrollbar's width. None where there is nothing to measure.
+fn fit_container(container: Size<Pixels>, cell: CellSize, scrollback: usize) -> Option<(u16, u16)> {
+    let padding = padding();
+    let width = f32::from(container.width) - padding.left - padding.right;
+    let height = f32::from(container.height) - padding.top - padding.bottom;
+    if !should_fit_terminal(Some((width, height))) {
+        return None;
+    }
+    let scrollbar = if scrollback == 0 {
+        0.0
+    } else {
+        scrollbar_width()
+    };
+    fit_grid(
+        width - scrollbar,
+        height,
+        muxus_term::fit::CellMetrics {
+            width: cell.width,
+            height: cell.height,
+        },
+    )
+}
+
+/// The scrollbars of a box with `overflow: auto`, `room` large, over `content`: whether it has
+/// the one along its bottom and the one down its side. A scrollbar takes its thickness from
+/// the room the other direction has, which can call for the other one too.
+fn overflow_auto(room: (f32, f32), content: (f32, f32), bar: f32) -> (bool, bool) {
+    let mut across = content.0 > room.0;
+    let mut down = content.1 > room.1;
+    if across && !down {
+        down = content.1 > room.1 - bar;
+    } else if down && !across {
+        across = content.0 > room.0 - bar;
+    }
+    (across, down)
+}
+
+/// The thickness of the scrollbars of a pane that scrolls (`layout.scrollbarSize`), in layout
+/// space.
+fn pane_scrollbar_size() -> f32 {
+    css(SCROLLBAR_SIZE)
+}
+
+fn cells(size: (u16, u16)) -> TerminalCells {
+    TerminalCells {
+        cols: usize::from(size.0),
+        rows: usize::from(size.1),
+    }
 }
 
 /// A terminal: an emulator, a transport and a GPUI view that paints and drives it.
@@ -190,10 +291,28 @@ pub struct TerminalView {
     layout: Rc<Cell<Layout>>,
     cell: CellSize,
     fonts: FontSet,
-    metrics_key: Option<(SharedString, u32, u32, u32)>,
+    metrics_key: Option<(SharedString, u32, u32, u32, u32)>,
     fitted: bool,
     size: TerminalSize,
     resize_task: Option<Task<()>>,
+    /// The frames of the window that show the terminal ([`InFrame`]).
+    frames: Rc<Cell<usize>>,
+    /// The size the server gives this terminal, where that is not the size that fits here
+    /// (`pinRef`). tmux decides how large a pane is: another client of its session may be
+    /// the one that says, and panes of one window share its room.
+    pin: Option<(u16, u16)>,
+    /// The size last asked of the server on the connection that is open (`wantedRef`).
+    wanted: Option<TerminalSize>,
+    /// The size the server gives the terminal, and whether it differs enough from the
+    /// pane's to say so (`pinned`).
+    pinned: Option<PinnedSize>,
+    /// The font, the zoom or another setting a fit follows changed: the next frame fits.
+    fit_asked: bool,
+    /// Fits a terminal whose tab became the active one, a moment later.
+    fit_wake: async_channel::Sender<()>,
+    /// Where the pane is scrolled to: a pane tmux keeps larger than this tab has room for is
+    /// scrolled to, not cut off.
+    pane_scroll: ScrollHandle,
     selection: Option<Selection>,
     selecting: bool,
     /// When the left button went down on the grid, for Alt+click cursor moves.
@@ -235,6 +354,8 @@ pub struct TerminalView {
     left_at: Option<Instant>,
     scroll_remainder: f32,
     images: HashMap<u64, CachedImage>,
+    /// The pattern shown where a picture was that the terminal holds no more.
+    placeholder: Option<CachedImage>,
     /// Images replaced or gone since the last frame; they leave the atlas at the next one,
     /// once no painted frame shows them.
     retired_images: Vec<Arc<RenderImage>>,
@@ -263,9 +384,19 @@ pub struct TerminalView {
     _subscriptions: Vec<gpui_kit::Subscription>,
 }
 
-/// An image placement as the atlas holds it.
+/// A picture's sprite for a frame.
+struct PictureSprite {
+    image: Arc<RenderImage>,
+    /// The size the whole picture is drawn in, in logical pixels.
+    size: (f64, f64),
+    /// The sprite's border outside that size on each side.
+    border: (f32, f32),
+    layer: ImageLayer,
+}
+
+/// A picture as the atlas holds it.
 struct CachedImage {
-    /// The pixels it was made from: a frame of an animation hands the placement new ones.
+    /// The pixels it was made from.
     pixels: Arc<Vec<u8>>,
     /// Its size in device pixels.
     size: (u32, u32),
@@ -319,6 +450,7 @@ impl TerminalView {
             emulator.set_allow_osc52_write(settings.allow_osc52_write);
             emulator.set_implicit_cr(settings.input_modes.implicit_cr);
             emulator.set_program_status(settings.program_status);
+            emulator.set_cursor_options(settings.cursor_style, settings.cursor_blink);
             emulator
         };
         let focus = cx.focus_handle();
@@ -329,6 +461,22 @@ impl TerminalView {
         tasks.push(cx.background_spawn(async move {
             while let Ok(message) = input_rx.recv().await {
                 if transport_input.send(message).await.is_err() {
+                    break;
+                }
+            }
+        }));
+        // A tab that becomes the active one is fitted in the frame after (`requestAnimationFrame`
+        // in the client).
+        let (fit_wake, fit_woken) = async_channel::bounded::<()>(1);
+        tasks.push(cx.spawn(async move |this, cx| {
+            while fit_woken.recv().await.is_ok() {
+                let fitted = this.update(cx, |view, cx| {
+                    // Not drawn yet: the frame that shows the terminal fits it.
+                    if !view.fit_terminal(cx) {
+                        view.fit_asked = true;
+                    }
+                });
+                if fitted.is_err() {
                     break;
                 }
             }
@@ -356,7 +504,8 @@ impl TerminalView {
             cx.on_blur(&focus, window, |view, _, cx| view.set_focused(false, cx)),
             cx.on_release(|view, cx| {
                 let cached = view.images.drain().map(|(_, cached)| cached.image);
-                for image in view.retired_images.drain(..).chain(cached) {
+                let pattern = view.placeholder.take().map(|cached| cached.image);
+                for image in view.retired_images.drain(..).chain(cached).chain(pattern) {
                     cx.drop_image(image, None);
                 }
             }),
@@ -390,6 +539,13 @@ impl TerminalView {
                 pixel_height: 0,
             },
             resize_task: None,
+            frames: Rc::default(),
+            pin: None,
+            wanted: None,
+            pinned: None,
+            fit_asked: false,
+            fit_wake,
+            pane_scroll: ScrollHandle::new(),
             selection: None,
             selecting: false,
             mouse_down_at: None,
@@ -421,6 +577,7 @@ impl TerminalView {
             left_at: None,
             scroll_remainder: 0.0,
             images: HashMap::new(),
+            placeholder: None,
             retired_images: Vec::new(),
             scale_factor: 1.0,
             preedit: Composition::default(),
@@ -445,14 +602,52 @@ impl TerminalView {
         &self.emulator
     }
 
-    /// The grid size last sent to the transport.
+    /// The grid's size: the one last sent to the transport, or the one its server gave it
+    /// ([`Self::apply_server_size`]).
     pub fn size(&self) -> TerminalSize {
         self.size
+    }
+
+    /// The size the terminal has on its server, where that is not this window's to decide
+    /// (`applyServerSize`): a tmux pane follows the client typed into last, and shares its
+    /// window with the panes beside it. The grid takes the size, and keeps it where it is
+    /// not the one that fits the pane: it is then drawn with room to spare or scrolled to,
+    /// and every fit tells the transport what would fit instead of resizing the grid, until
+    /// the server gives that size or the pane comes to fit the one it gave.
+    pub fn apply_server_size(&mut self, cols: u32, rows: u32, cx: &mut Context<Self>) {
+        let narrow = |cells: u32| u16::try_from(cells).unwrap_or(u16::MAX);
+        let (cols, rows) = (narrow(cols), narrow(rows));
+        // The size the pane has on the server, which is what its program draws for.
+        let fits = self.fitting_size();
+        let same = fits == Some((cols, rows));
+        // Before the terminal takes the size, so that it is not asked for as this window's own.
+        self.pin = (!same).then_some((cols, rows));
+        self.show_pinned(fits, cx);
+        self.resize_grid(cols, rows, cx);
+    }
+
+    /// A new connection: what a server said of the size, and what it was asked, held for the
+    /// connection before (`resetSize`). The grid keeps its size until the next fit.
+    pub fn reset_size(&mut self, cx: &mut Context<Self>) {
+        self.pin = None;
+        self.wanted = None;
+        if self.pinned.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// The size the server holds the terminal to, while it is not the one that fits.
+    pub fn pinned_size(&self) -> Option<PinnedSize> {
+        self.pinned
     }
 
     /// Apply new settings; they take effect on the running terminal.
     pub fn set_settings(&mut self, settings: TerminalSettings, cx: &mut Context<Self>) {
         self.emulator.set_theme(&settings.theme);
+        self.emulator
+            .set_cursor_options(settings.cursor_style, settings.cursor_blink);
+        // A program that asked to hear of changed colors (`CSI ? 2031 h`) is told of the theme.
+        self.feed(&[], cx);
         self.emulator
             .set_allow_osc52_write(settings.allow_osc52_write);
         // Implicit CR follows the host live, like its keys.
@@ -463,6 +658,15 @@ impl TerminalView {
         self.emulator.set_scrollback_limit(settings.scrollback);
         self.sync_trimmed_lines();
         self.find_after_output(cx);
+        // The client fits whenever one of these preferences changes.
+        let old = &self.settings;
+        self.fit_asked |= old.font_size != settings.font_size
+            || old.font_family != settings.font_family
+            || old.line_height != settings.line_height
+            || old.cursor_blink != settings.cursor_blink
+            || old.cursor_style != settings.cursor_style
+            || old.scrollback != settings.scrollback
+            || old.theme != settings.theme;
         self.settings = settings;
         self.settings_version += 1;
         self.metrics_key = None;
@@ -485,6 +689,10 @@ impl TerminalView {
         } else {
             BACKGROUND_IMAGE_STORAGE_MB
         });
+        // Refit when this tab becomes visible: behind another one it had no size.
+        if active {
+            let _ = self.fit_wake.try_send(());
+        }
     }
 
     pub fn is_active(&self) -> bool {
@@ -655,6 +863,7 @@ impl TerminalView {
     pub fn zoom_reset(&mut self, cx: &mut Context<Self>) {
         self.zoom = 0.0;
         self.metrics_key = None;
+        self.fit_asked = true;
         cx.notify();
     }
 
@@ -997,6 +1206,7 @@ impl TerminalView {
         let next = (base + self.zoom + step).clamp(MIN_FONT_SIZE, MAX_FONT_SIZE);
         self.zoom = next - base;
         self.metrics_key = None;
+        self.fit_asked = true;
         cx.notify();
     }
 
@@ -1012,6 +1222,8 @@ impl TerminalView {
             size.to_bits(),
             self.settings.line_height.to_bits(),
             window.scale_factor().to_bits(),
+            // The interface's scale is in every length here.
+            muxus_ui::zoom::zoom().to_bits(),
         );
         if self.metrics_key.as_ref() == Some(&key) {
             return;
@@ -1045,43 +1257,119 @@ impl TerminalView {
         let chromium_ascent = ascent.round();
         let chromium_height = chromium_font_height(ascent, descent);
         let baseline_shift = (ascent + descent - chromium_height) / 2.0 + chromium_ascent - ascent;
-        self.cell = CellSize {
+        let cell = CellSize {
             width: metrics.width,
             height: metrics.height,
             baseline_shift,
         };
-        self.emulator.set_cell_size(metrics.width, metrics.height);
+        // Other cells fit another grid, whatever gave them: the display's scale and the
+        // interface's are not the view's to hear of.
+        self.fit_asked |= cell != self.cell;
+        self.cell = cell;
+        // The cell in CSS pixels as JavaScript has it, for pictures and size reports.
+        let (width, height, ratio) = css_cell(metrics, window.scale_factor());
+        self.emulator.set_pixel_ratio(ratio);
+        self.emulator.set_cell_size(width, height);
         self.fonts = fonts;
         self.metrics_key = Some(key);
         self.scale_factor = window.scale_factor();
     }
 
-    fn request_resize(&mut self, cols: u16, rows: u16, cx: &mut Context<Self>) {
+    /// The size that fits the pane, where there is something to measure (`fittingSize`): a
+    /// tab behind another one has no laid-out box.
+    fn fitting_size(&self) -> Option<(u16, u16)> {
+        if self.frames.get() == 0 {
+            return None;
+        }
+        fit_container(
+            self.layout.get().container?,
+            self.cell,
+            self.settings.scrollback,
+        )
+    }
+
+    /// The pane has another size, or is laid out again after its tab was behind another one
+    /// (the client's `ResizeObserver`).
+    fn pane_resized(&mut self, cx: &mut Context<Self>) {
         if !self.fitted {
             // The first measurable size is not a drag: apply it at once so the session starts at
             // the right width.
-            self.fitted = true;
-            self.apply_resize(cols, rows, cx);
-            return;
+            self.fitted = self.fit_terminal(cx);
+            if self.fitted {
+                return;
+            }
         }
         // Dragging a side panel changes the width every frame; refit once it holds still so the
         // remote shell is not SIGWINCHed dozens of times.
         self.resize_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(RESIZE_SETTLE).await;
-            let _ = this.update(cx, |view, cx| view.apply_resize(cols, rows, cx));
+            let _ = this.update(cx, |view, cx| {
+                view.fit_terminal(cx);
+            });
         }));
     }
 
-    fn apply_resize(&mut self, cols: u16, rows: u16, cx: &mut Context<Self>) {
-        self.emulator.resize(cols, rows);
-        // Another width rewraps the scrollback, which leaves it unpacked.
-        self.compact_after_rest(cx);
-        let size = TerminalSize {
+    /// Refit, unless the pane is hidden and there is nothing to measure (`fitTerminal`).
+    fn fit_terminal(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(fits) = self.fitting_size() else {
+            return false;
+        };
+        let Some(pin) = self.pin else {
+            self.resize_grid(fits.0, fits.1, cx);
+            return true;
+        };
+        // The server decides this terminal's size: it is told what would fit, and says what
+        // it gives.
+        if fits == pin {
+            self.pin = None;
+        }
+        self.show_pinned(Some(fits), cx);
+        // Once per size in cells: the pixels of a grid the server does not give are no news.
+        if self.wanted.map(|wanted| (wanted.cols, wanted.rows)) != Some(fits) {
+            self.send_wanted_size(self.sized(fits.0, fits.1));
+        }
+        true
+    }
+
+    /// The pin as the view shows it (`showPinned`).
+    fn show_pinned(&mut self, fits: Option<(u16, u16)>, cx: &mut Context<Self>) {
+        let next = self.pin.map(|pin| PinnedSize {
+            cols: pin.0,
+            rows: pin.1,
+            noted: pinned_size_noted(cells(pin), fits.map(cells)),
+        });
+        if next != self.pinned {
+            self.pinned = next;
+            cx.notify();
+        }
+    }
+
+    /// Ask the server for a size, once per size (`sendWantedSize`).
+    fn send_wanted_size(&mut self, size: TerminalSize) {
+        if self.closed || self.wanted == Some(size) {
+            return;
+        }
+        self.wanted = Some(size);
+        let _ = self.input.try_send(TransportInput::Resize(size));
+    }
+
+    /// A grid of `cols` by `rows` with the cells as they are now.
+    fn sized(&self, cols: u16, rows: u16) -> TerminalSize {
+        TerminalSize {
             cols,
             rows,
             pixel_width: (self.cell.width * f32::from(cols)).round() as u16,
             pixel_height: (self.cell.height * f32::from(rows)).round() as u16,
-        };
+        }
+    }
+
+    /// Give the grid a size (`term.resize`, and what xterm's `onResize` leads to).
+    fn resize_grid(&mut self, cols: u16, rows: u16, cx: &mut Context<Self>) {
+        self.emulator.resize(cols, rows);
+        // Another width rewraps the scrollback, which leaves it unpacked.
+        self.compact_after_rest(cx);
+        // The size the grid has: it is never smaller than xterm's least.
+        let size = self.sized(self.emulator.cols() as u16, self.emulator.rows() as u16);
         if (size.cols, size.rows) != (self.size.cols, self.size.rows) {
             // The lines moved under the selection (the scrollback reflows with the width);
             // xterm clears it when the rows change.
@@ -1094,12 +1382,63 @@ impl TerminalView {
         }
         if size != self.size {
             self.size = size;
-            if !self.closed {
-                let _ = self.input.try_send(TransportInput::Resize(size));
+            // A size the server gave is not one to ask it for.
+            if self.pin.is_none() {
+                self.send_wanted_size(size);
             }
             cx.emit(TerminalViewEvent::Resized(size));
         }
         cx.notify();
+    }
+
+    /// The grid with the `.xterm` padding before it: what the pane has to show, and scrolls
+    /// to where it has less room.
+    fn grid_extent(&self) -> (f32, f32) {
+        let padding = padding();
+        (
+            padding.left + self.emulator.cols() as f32 * self.cell.width,
+            padding.top + self.emulator.rows() as f32 * self.cell.height,
+        )
+    }
+
+    /// The scrollbars of the pane, along its bottom and down its side: a pane whose grid the
+    /// server keeps larger than the pane scrolls (`overflow: pinned ? 'auto' : 'hidden'`).
+    fn pane_bars(&self) -> (bool, bool) {
+        let Some(container) = self.layout.get().container else {
+            return (false, false);
+        };
+        if self.pinned.is_none() {
+            return (false, false);
+        }
+        overflow_auto(
+            (f32::from(container.width), f32::from(container.height)),
+            self.grid_extent(),
+            pane_scrollbar_size(),
+        )
+    }
+
+    /// Whether the wheel can move the pane: it scrolls, and has somewhere to scroll to.
+    fn pane_scrolls(&self) -> bool {
+        let max = self.pane_scroll.max_offset();
+        self.pinned.is_some() && (max.x > layout_px(0.0) || max.y > layout_px(0.0))
+    }
+
+    /// Scroll the pane by a wheel's distance, as the browser scrolls a box with scrollbars.
+    fn scroll_pane(&mut self, delta: Point<Pixels>, cx: &mut Context<Self>) {
+        if !self.pane_scrolls() {
+            return;
+        }
+        let max = self.pane_scroll.max_offset();
+        let before = self.pane_scroll.offset();
+        let zero = layout_px(0.0);
+        let after = point(
+            (before.x + delta.x).clamp(-max.x, zero),
+            (before.y + delta.y).clamp(-max.y, zero),
+        );
+        if after != before {
+            self.pane_scroll.set_offset(after);
+            cx.notify();
+        }
     }
 
     // ---- timing --------------------------------------------------------------------------
@@ -1296,6 +1635,14 @@ impl TerminalView {
             origin.x + layout_px(((column as f32 + 0.5) * self.cell.width).round()),
             origin.y + layout_px(((row + 1) as f32 * self.cell.height).round()),
         ))
+    }
+
+    /// Whether a window position is over the terminal: inside its pane.
+    fn over_pane(&self, position: Point<Pixels>) -> bool {
+        self.layout
+            .get()
+            .pane
+            .is_some_and(|pane| pane.contains(&position))
     }
 
     fn grid_origin(&self) -> Option<Point<Pixels>> {
@@ -1858,11 +2205,7 @@ impl TerminalView {
                 &event.modifiers,
             );
         }
-        let inside = self
-            .layout
-            .get()
-            .bounds
-            .is_some_and(|b| b.contains(&event.position));
+        let inside = self.over_pane(event.position);
         let (link, hint) = if inside {
             self.buffer_point(event.position, false)
                 .and_then(|p| self.link_under(p))
@@ -1897,11 +2240,7 @@ impl TerminalView {
             self.report_mouse(event.position, button, MouseAction::Up, &event.modifiers);
             return;
         }
-        let inside = self
-            .layout
-            .get()
-            .bounds
-            .is_some_and(|b| b.contains(&event.position));
+        let inside = self.over_pane(event.position);
         if event.button == MouseButton::Middle && std::mem::take(&mut self.middle_press) {
             // Only a middle click of the terminal's own pastes into it.
             if inside {
@@ -1956,7 +2295,9 @@ impl TerminalView {
         cx.notify();
     }
 
-    fn on_scroll(&mut self, event: &ScrollEvent, cx: &mut Context<Self>) {
+    /// The wheel over the terminal. False where the terminal leaves it to the pane around
+    /// it, which scrolls while the server keeps the grid larger than the pane.
+    fn on_scroll(&mut self, event: &ScrollEvent, cx: &mut Context<Self>) -> bool {
         // GPUI turns Shift+wheel into a horizontal scroll. The terminal has none, so Shift+wheel
         // scrolls vertically like the plain wheel (and still bypasses mouse reporting).
         let vertical = |x: f32, y: f32| {
@@ -1966,12 +2307,14 @@ impl TerminalView {
                 y
             }
         };
-        let lines = match event.delta {
-            ScrollDelta::Lines(delta) => vertical(delta.x, delta.y),
-            ScrollDelta::Pixels(delta) => {
-                vertical(f32::from(delta.x), f32::from(delta.y)) / self.cell.height
-            }
+        let (across, down) = match event.delta {
+            ScrollDelta::Lines(delta) => (delta.x, delta.y),
+            ScrollDelta::Pixels(delta) => (
+                f32::from(delta.x) / self.cell.height,
+                f32::from(delta.y) / self.cell.height,
+            ),
         };
+        let lines = vertical(across, down);
         if event.modifiers.control {
             // Ctrl+wheel zoom, the convention every terminal user tries first.
             if lines > 0.0 {
@@ -1979,14 +2322,19 @@ impl TerminalView {
             } else if lines < 0.0 {
                 self.zoom_out(cx);
             }
-            return;
+            return true;
+        }
+        // xterm keeps a wheel event from the box around it only when it did something with
+        // it: the rest scrolls that box, where it scrolls.
+        if self.pane_scrolls() && !self.takes_wheel(event, lines, across.abs() > down.abs()) {
+            return false;
         }
         self.scroll_remainder += lines;
         let whole = self.scroll_remainder.trunc();
         self.scroll_remainder -= whole;
         let amount = whole as isize;
         if amount == 0 {
-            return;
+            return true;
         }
         let up = amount > 0;
         if self.mouse_reporting(&event.modifiers)
@@ -2006,7 +2354,7 @@ impl TerminalView {
                     &event.modifiers,
                 );
             }
-            return;
+            return true;
         }
         if self.emulator.is_alt_screen() {
             // No scrollback in full-screen programs: the wheel becomes arrow keys.
@@ -2021,12 +2369,41 @@ impl TerminalView {
                     key.repeat(amount.unsigned_abs()).into_bytes(),
                 ));
             }
-            return;
+            return true;
         }
         self.emulator.scroll_lines(-amount);
         self.scrolled_at = Some(Instant::now());
         self.schedule_tick(cx);
         cx.notify();
+        true
+    }
+
+    /// Whether xterm keeps a wheel event to itself (it cancels the event) or lets the box
+    /// around it have it. A program that reads the wheel gets every event. Without a
+    /// scrollback, on the alternate screen, every one that goes up or down becomes arrow
+    /// keys. Otherwise xterm's scrollable element keeps the ones that moved the scrollback:
+    /// it follows the larger of the two directions, and has nothing that scrolls sideways.
+    fn takes_wheel(&self, event: &ScrollEvent, lines: f32, sideways: bool) -> bool {
+        if self.mouse_reporting(&event.modifiers)
+            && self.emulator.mouse_protocol() != muxus_term::mouse::MouseProtocol::X10
+        {
+            return true;
+        }
+        if lines == 0.0 {
+            return false;
+        }
+        if self.emulator.is_alt_screen() {
+            return true;
+        }
+        if sideways && !event.modifiers.shift {
+            return false;
+        }
+        let top = self.emulator.viewport_top();
+        if lines > 0.0 {
+            top > 0
+        } else {
+            top < self.emulator.scrollback_len()
+        }
     }
 
     // ---- keyboard ------------------------------------------------------------------------
@@ -2219,6 +2596,139 @@ impl TerminalView {
             self.retired_images.push(old.image);
         }
         Some((image, stretched))
+    }
+
+    /// The pictures in the rows of the viewport, run by run as xterm.js's image addon draws them
+    /// (`ImageStorage.render`): the pattern first where a picture was that the terminal holds
+    /// no more, then the pictures, those with the lower z-index first.
+    fn frame_pictures(&mut self, top: usize, rows: usize) -> Vec<FrameImage> {
+        let cell = self.emulator.cell_size();
+        let logical = |(x, y): (f64, f64)| (x as f32, y as f32);
+        let frame_image = |at: RunBox, sprite: &PictureSprite| FrameImage {
+            origin: logical(at.origin),
+            corner: logical(at.corner),
+            shown: logical(at.size),
+            image: sprite.image.clone(),
+            width: sprite.size.0 as f32,
+            height: sprite.size.1 as f32,
+            border: sprite.border,
+            layer: sprite.layer,
+        };
+        // `None` for a picture that is gone, and for one no sprite can be made of.
+        let mut sprites: HashMap<u64, Option<PictureSprite>> = HashMap::new();
+        let mut pattern = None;
+        let mut patterns = Vec::new();
+        let mut pictures: Vec<(f64, FrameImage)> = Vec::new();
+        for row in 0..rows {
+            let tiles = self.emulator.picture_tiles(top + row);
+            for run in tile_runs(&tiles) {
+                let Some(picture) = self.emulator.picture(run.picture) else {
+                    if pattern.is_none() {
+                        pattern = self.placeholder_sprite(cell);
+                    }
+                    if let Some(sprite) = &pattern {
+                        patterns.push(frame_image(placeholder_box(cell, &run, row), sprite));
+                    }
+                    continue;
+                };
+                let sprite = sprites
+                    .entry(run.picture)
+                    .or_insert_with(|| self.picture_sprite(&picture, cell));
+                if let Some(sprite) = sprite
+                    && let Some(at) = run_box(cell, sprite.size, picture.columns, &run, row)
+                {
+                    pictures.push((picture.z, frame_image(at, sprite)));
+                }
+            }
+        }
+        pictures.sort_by(|(a, _), (b, _)| a.total_cmp(b));
+        patterns
+            .into_iter()
+            .chain(pictures.into_iter().map(|(_, image)| image))
+            .collect()
+    }
+
+    /// The sprite of a picture at the size the addon draws it in at this cell size.
+    fn picture_sprite(&mut self, picture: &Picture, cell: (f64, f64)) -> Option<PictureSprite> {
+        let size = drawn_size(picture, cell);
+        let scale = f64::from(self.scale_factor);
+        let target = (
+            (size.0 * scale).round() as u32,
+            (size.1 * scale).round() as u32,
+        );
+        let (width, height) = (picture.width as usize, picture.height as usize);
+        let (image, bordered) =
+            self.render_image(picture.id, &picture.pixels, width, height, target)?;
+        // The border is one of the picture's pixels wide, as stretched.
+        let border = if bordered {
+            (
+                (size.0 / f64::from(picture.width)) as f32,
+                (size.1 / f64::from(picture.height)) as f32,
+            )
+        } else {
+            (0.0, 0.0)
+        };
+        Some(PictureSprite {
+            image,
+            size,
+            border,
+            layer: ImageLayer::of(picture.z as i32),
+        })
+    }
+
+    /// The addon's pattern for pictures that are gone, as wide as the text area. The GPU
+    /// stretches it to the display's pixels, as the browser does the addon's canvas.
+    fn placeholder_sprite(&mut self, cell: (f64, f64)) -> Option<PictureSprite> {
+        let size = placeholder_size(self.emulator.canvas_size().0, cell.1);
+        if self.placeholder.as_ref().map(|cached| cached.size) != Some(size) {
+            // Black and white: the same bytes in the BGRA of GPUI's sprites.
+            let pixels = placeholder_pixels(size.0, size.1);
+            let sprite = image::RgbaImage::from_raw(size.0, size.1, pixels)?;
+            let cached = CachedImage {
+                pixels: Arc::default(),
+                size,
+                image: Arc::new(RenderImage::new(vec![image::Frame::new(sprite)])),
+            };
+            if let Some(old) = self.placeholder.replace(cached) {
+                self.retired_images.push(old.image);
+            }
+        }
+        let cached = self.placeholder.as_ref()?;
+        Some(PictureSprite {
+            image: cached.image.clone(),
+            size: (f64::from(size.0), f64::from(size.1)),
+            border: (0.0, 0.0),
+            layer: ImageLayer::OverText,
+        })
+    }
+
+    /// The size the server holds the terminal to, in the pane's corner, where it differs
+    /// enough from the pane's to say so.
+    fn render_pinned_note(
+        &self,
+        pinned: PinnedSize,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let p = cx.theme().palette;
+        // `<Typography variant="caption" sx={{ fontSize: 11, ... }}>`: the variant's line
+        // height of 1.66 on the smaller size.
+        let variant = caption().size(11.0).line_height(11.0 * 1.66);
+        div()
+            .id("terminal-pinned-size")
+            .absolute()
+            .right(px(14.0))
+            .bottom(px(6.0))
+            .px(px(6.0))
+            .rounded(px(8.0))
+            .border(px(1.0))
+            .border_color(p.divider)
+            .bg(p.background_paper)
+            .opacity(0.85)
+            .cursor_default()
+            .occlude()
+            .debug_selector(|| "terminal-pinned-size".into())
+            .tooltip(Tooltip::text(PINNED_SIZE_HINT))
+            .child(text(pinned_size_text(pinned), variant, p.text.secondary))
     }
 
     /// The "Find in terminal" box: an elevated Paper at the top right with the query field (search
@@ -2712,56 +3222,15 @@ impl TerminalView {
                 },
             );
 
-        let mut images = Vec::new();
-        let mut live = std::collections::HashSet::new();
-        for placement in self.emulator.images() {
-            live.insert(placement.id);
-            let row = placement.line - top as isize;
-            let (width, height) = match placement.cells {
-                Some((c, r)) => (c * self.cell.width, r * self.cell.height),
-                None => (placement.width as f32, placement.height as f32),
-            };
-            if row + ((height / self.cell.height).ceil() as isize) < 0 || row > rows as isize {
-                continue;
-            }
-            let target = (
-                (width * self.scale_factor).round() as u32,
-                (height * self.scale_factor).round() as u32,
-            );
-            if let Some((image, bordered)) = self.render_image(
-                placement.id,
-                &placement.pixels,
-                placement.width,
-                placement.height,
-                target,
-            ) {
-                // The border is one of the image's pixels wide, as stretched.
-                let border = if bordered {
-                    (
-                        width / placement.width as f32,
-                        height / placement.height as f32,
-                    )
-                } else {
-                    (0.0, 0.0)
-                };
-                images.push(FrameImage {
-                    row,
-                    col: placement.col,
-                    offset: (
-                        placement.offset.0 * self.cell.width,
-                        placement.offset.1 * self.cell.height,
-                    ),
-                    image,
-                    width,
-                    height,
-                    border,
-                    layer: ImageLayer::of(placement.z_index),
-                });
-            }
-        }
-        let retired = &mut self.retired_images;
+        let images = if self.emulator.has_pictures() {
+            self.frame_pictures(top, rows)
+        } else {
+            Vec::new()
+        };
+        // The sprites of pictures the terminal holds no more leave the atlas.
+        let (emulator, retired) = (&self.emulator, &mut self.retired_images);
         self.images.retain(|id, cached| {
-            let keep = live.contains(id);
+            let keep = emulator.picture(*id).is_some();
             if !keep {
                 retired.push(cached.image.clone());
             }
@@ -2892,12 +3361,28 @@ impl Render for TerminalView {
         let colors = self.emulator.colors();
         let background = hsla(colors.background);
         let layout = self.layout.clone();
+        let painted_layout = self.layout.clone();
         let entity = cx.entity();
         let weak = entity.downgrade();
         let focus = self.focus.clone();
-        let current = (self.emulator.cols() as u16, self.emulator.rows() as u16);
-        let cell = self.cell;
-        let scrollback = self.settings.scrollback;
+        let frames = self.frames.clone();
+        let painted_frames = self.frames.clone();
+        let pane_scroll = self.pane_scroll.clone();
+        // A pane the server keeps larger than this tab has room for is scrolled to, not cut
+        // off: it has the scrollbars of a box with `overflow: auto`, which take their
+        // thickness from its inside.
+        let pinned = self.pinned;
+        let extent = self.grid_extent();
+        let bar = pane_scrollbar_size();
+        let (bar_across, bar_down) = self.pane_bars();
+        let bars = size(
+            layout_px(if bar_down { bar } else { 0.0 }),
+            layout_px(if bar_across { bar } else { 0.0 }),
+        );
+        // How far the pane scrolls, as the frame before this one laid it out: the thumbs of
+        // its scrollbars are drawn for that.
+        let scroll_max = self.pane_scroll.max_offset();
+        let refit = std::mem::take(&mut self.fit_asked);
         let mouse_cursor = if self.hovered_link.is_some() {
             CursorStyle::PointingHand
         } else if protocol_active(self.emulator.mouse_protocol()) {
@@ -2908,43 +3393,52 @@ impl Render for TerminalView {
 
         let grid = canvas(
             move |bounds, window, cx| {
-                layout.set(Layout {
-                    bounds: Some(bounds),
+                // The inside of the pane as this frame lays it out, and the pane around the
+                // scrollbars it was given.
+                let pane = pane_scroll.bounds();
+                let container = pane.size + bars;
+                let before = layout.replace(Layout {
+                    bounds: Some(Bounds::new(bounds.origin, pane.size)),
+                    pane: Some(pane),
+                    container: Some(container),
                 });
-                // FitAddon fits the grid into the container without the `.xterm` padding.
-                let padding = padding();
-                let width = f32::from(bounds.size.width) - padding.left - padding.right;
-                let height = f32::from(bounds.size.height) - padding.top - padding.bottom;
-                if should_fit_terminal(Some((width, height))) {
-                    let scrollbar = if scrollback == 0 {
-                        0.0
-                    } else {
-                        scrollbar_width()
-                    };
-                    let fitted = fit_grid(
-                        width - scrollbar,
-                        height,
-                        muxus_term::fit::CellMetrics {
-                            width: cell.width,
-                            height: cell.height,
-                        },
-                    );
-                    if let Some(size) = fitted
-                        && size != current
-                    {
-                        let weak = weak.clone();
-                        window.defer(cx, move |_, cx| {
-                            let _ =
-                                weak.update(cx, |view, cx| view.request_resize(size.0, size.1, cx));
+                // The client's `ResizeObserver`: the pane has another size, or is back from
+                // behind another tab, where it had none.
+                let resized = frames.get() == 0 || before.container != Some(container);
+                // The scrollbars this frame has are those of the size the pane had before, and
+                // their thumbs those of what it scrolled by then.
+                let room = (f32::from(container.width), f32::from(container.height));
+                let bars_differ = pinned.is_some()
+                    && (overflow_auto(room, extent, bar) != (bar_across, bar_down)
+                        || pane_scroll.max_offset() != scroll_max);
+                if resized || refit || bars_differ {
+                    let weak = weak.clone();
+                    window.defer(cx, move |_, cx| {
+                        let _ = weak.update(cx, |view, cx| {
+                            if resized {
+                                view.pane_resized(cx);
+                            }
+                            if refit {
+                                view.fit_terminal(cx);
+                            }
+                            if bars_differ {
+                                cx.notify();
+                            }
                         });
-                    }
+                    });
                 }
             },
             move |bounds, _, window, cx| {
-                paint_frame(&frame, bounds, window, cx);
-                window.handle_input(&focus, ElementInputHandler::new(bounds, entity.clone()), cx);
+                // The `.xterm` box is as large as the inside of the pane. A grid the server
+                // keeps larger is drawn past its edge, as far as the pane scrolls.
+                let xterm = painted_layout.get().bounds.unwrap_or(bounds);
+                paint_frame(&frame, xterm, bounds, window, cx);
+                window.handle_input(&focus, ElementInputHandler::new(xterm, entity.clone()), cx);
                 let view = entity.clone();
+                // Dropped with the frame: the view knows while it is in one.
+                let in_frame = InFrame::new(&painted_frames);
                 window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+                    let _ = &in_frame;
                     if phase == DispatchPhase::Bubble {
                         view.update(cx, |view, cx| view.on_mouse_move(event, cx));
                     }
@@ -2957,10 +3451,51 @@ impl Render for TerminalView {
                 });
             },
         )
-        .size_full();
+        .size_full()
+        .min_w(layout_px(extent.0))
+        .min_h(layout_px(extent.1));
 
         let search_bar =
             (self.search_open && self.search_input.is_some()).then(|| self.render_search_bar(cx));
+        let pinned_note = pinned
+            .filter(|pinned| pinned.noted)
+            .map(|pinned| self.render_pinned_note(pinned, cx));
+        let theme = *cx.theme();
+        // The inside of the pane: what the pane scrolls, where it scrolls.
+        let inside = div()
+            .id("terminal-pane")
+            .absolute()
+            .top_0()
+            .left_0()
+            .right(bars.width)
+            .bottom(bars.height)
+            .overflow_hidden()
+            .track_scroll(&self.pane_scroll)
+            .child(grid);
+        let scrollbar_down = bar_down.then(|| {
+            div()
+                .absolute()
+                .top_0()
+                .right_0()
+                .bottom(bars.height)
+                .w(bars.width)
+                .child(
+                    pane_scrollbar::vertical(&self.pane_scroll, &theme)
+                        .id("terminal-pane-scrollbar"),
+                )
+        });
+        let scrollbar_across = bar_across.then(|| {
+            div()
+                .absolute()
+                .left_0()
+                .bottom_0()
+                .right(bars.width)
+                .h(bars.height)
+                .child(
+                    pane_scrollbar::horizontal(&self.pane_scroll, &theme)
+                        .id("terminal-pane-scrollbar-across"),
+                )
+        });
         // No frame of its own: the pane's sheet is the terminal's edge.
         div()
             .relative()
@@ -2996,9 +3531,11 @@ impl Render for TerminalView {
                     .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
                     .on_mouse_down(MouseButton::Right, cx.listener(Self::on_mouse_down))
                     .on_mouse_down(MouseButton::Middle, cx.listener(Self::on_mouse_down))
-                    .on_scroll(
-                        cx.listener(|view, event: &ScrollEvent, _, cx| view.on_scroll(event, cx)),
-                    )
+                    .on_scroll(cx.listener(|view, event: &ScrollEvent, window, cx| {
+                        if !view.on_scroll(event, cx) {
+                            view.scroll_pane(event.delta.pixel_delta(window.line_height()), cx);
+                        }
+                    }))
                     .on_hover(cx.listener(|view, hovered: &bool, _, cx| {
                         view.hovered = *hovered;
                         if !*hovered {
@@ -3007,8 +3544,11 @@ impl Render for TerminalView {
                         }
                         cx.notify();
                     }))
-                    .child(grid),
+                    .child(inside)
+                    .children(scrollbar_down)
+                    .children(scrollbar_across),
             )
+            .children(pinned_note)
             .children(search_bar)
     }
 }
@@ -3950,6 +4490,13 @@ mod tests {
     #[gpui::test]
     fn the_scrollback_size_and_image_storage_follow_the_settings(cx: &mut TestAppContext) {
         let (view, _ends, cx) = terminal(cx, TerminalSettings::default(), 40, 10);
+        // New settings measure the font again, and other cells are fitted: the grid is the
+        // one that fits the window with the cells of the font.
+        view.update(cx, |view, cx| {
+            view.metrics_key = None;
+            cx.notify();
+        });
+        cx.run_until_parked();
         let lines: String = (0..100).map(|i| format!("line {i}\r\n")).collect();
         write(&view, cx, &lines);
         view.update(cx, |view, cx| {
@@ -4123,9 +4670,9 @@ mod tests {
         assert_eq!(cols, 30);
     }
 
-    /// New pixels for an image (sent again under its number, for the placement it has) make a
-    /// new sprite and retire the one they replaced, to leave the atlas; unchanged pixels keep
-    /// their sprite. A sprite the GPU stretches carries a border one image pixel wide.
+    /// New pixels for a picture (sent again under its number) are a new picture: it gets a
+    /// sprite of its own, and the sprite of the one it replaced leaves the atlas. A sprite the
+    /// GPU stretches carries a border one of the picture's pixels wide.
     #[gpui::test]
     fn new_pixels_for_an_image_replace_its_sprite_and_retire_the_old_one(cx: &mut TestAppContext) {
         const ST: &str = "\x1b\\";
@@ -4133,7 +4680,7 @@ mod tests {
         const ONES: &str = "AQEBAQEBAQEBAQEB";
         const TWOS: &str = "AgICAgICAgICAgIC";
         let (view, _ends, cx) = terminal(cx, TerminalSettings::default(), 40, 10);
-        // Stretched over 4×2 cells (40×40 px).
+        // Over 4×2 cells: the picture the terminal keeps is as large as they are.
         write(
             &view,
             cx,
@@ -4141,28 +4688,42 @@ mod tests {
         );
         let sprite = |view: &Entity<TerminalView>, cx: &mut VisualTestContext| {
             view.update(cx, |view, _| {
+                view.scale_factor = 2.0;
+                let (width, height) = view.emulator.cell_size();
                 let frame = view.build_frame();
-                assert_eq!(frame.images.len(), 1);
-                (frame.images[0].image.clone(), frame.images[0].border)
+                // A run for each of its two rows, of one sprite.
+                assert_eq!(frame.images.len(), 2);
+                assert!(Arc::ptr_eq(&frame.images[0].image, &frame.images[1].image));
+                let size = ((4.0 * width) as f32, (2.0 * height) as f32);
+                for (row, image) in frame.images.iter().enumerate() {
+                    assert_eq!((image.width, image.height), size);
+                    assert_eq!(image.origin, (0.0, 0.0));
+                    assert_eq!(image.corner, (0.0, (row as f64 * height) as f32));
+                    assert_eq!(image.shown, (size.0, height as f32));
+                }
+                (frame.images[0].image.clone(), frame.images[0].border, size)
             })
         };
-        let (first, border) = sprite(&view, cx);
-        assert_eq!(border, (20.0, 20.0));
+        let (first, border, size) = sprite(&view, cx);
+        assert_eq!(border, (1.0, 1.0));
         assert_eq!(
             first.size(0),
-            gpui::size(gpui::DevicePixels(4), gpui::DevicePixels(4)),
-            "the image's own 2×2 pixels and their border"
+            gpui::size(
+                gpui::DevicePixels(size.0 as i32 + 2),
+                gpui::DevicePixels(size.1 as i32 + 2)
+            ),
+            "the picture's own pixels and their border"
         );
-        let (again, _) = sprite(&view, cx);
+        let (again, ..) = sprite(&view, cx);
         assert!(Arc::ptr_eq(&first, &again));
         view.read_with(cx, |view, _| assert!(view.retired_images.is_empty()));
 
         write(
             &view,
             cx,
-            &format!("\x1b_Ga=T,i=3,p=1,f=24,s=2,v=2,q=2,c=4,r=2,C=1;{TWOS}{ST}"),
+            &format!("\x1b[H\x1b_Ga=T,i=3,p=1,f=24,s=2,v=2,q=2,c=4,r=2,C=1;{TWOS}{ST}"),
         );
-        let (second, _) = sprite(&view, cx);
+        let (second, ..) = sprite(&view, cx);
         assert!(!Arc::ptr_eq(&first, &second));
         view.read_with(cx, |view, _| {
             assert_eq!(view.images.len(), 1);
@@ -4195,25 +4756,25 @@ mod tests {
                 );
                 view.update(cx, |view, _| {
                     view.scale_factor = 1.25;
-                    let cell = view.cell;
+                    let (width, height) = view.emulator.cell_size();
                     let frame = view.build_frame();
+                    // A run for each row, 60 cells from the third column.
                     let shown: Vec<_> = frame
                         .images
                         .iter()
-                        .map(|image| (image.row, image.col, image.width, image.height))
+                        .map(|image| (image.corner, image.shown))
                         .collect();
-                    let expected: Vec<_> = (rows > 0)
-                        .then_some((
-                            top as isize,
-                            2,
-                            60.0 * cell.width,
-                            rows as f32 * cell.height,
-                        ))
-                        .into_iter()
+                    let expected: Vec<_> = (top..top + rows)
+                        .map(|row| {
+                            (
+                                ((2.0 * width) as f32, (row as f64 * height) as f32),
+                                ((60.0 * width) as f32, height as f32),
+                            )
+                        })
                         .collect();
                     assert_eq!(shown, expected, "{name}");
                     // Only the picture that is shown keeps a sprite.
-                    assert_eq!(view.images.len(), expected.len(), "{name}");
+                    assert_eq!(view.images.len(), usize::from(rows > 0), "{name}");
                 });
             };
         frame(
@@ -4227,6 +4788,825 @@ mod tests {
         frame(cx, "move down", 4, 14, remove("i") + &place(14, false));
         frame(cx, "move up", 1, 14, remove("a") + &place(14, false));
         frame(cx, "release", 0, 0, remove("I") + &place(14, false));
+    }
+
+    /// At 125 % a cell is 18.4 CSS pixels high. The rows and columns a picture takes are the
+    /// image addon's at that cell, and its rows are drawn as the addon rounds them, each for
+    /// itself. Text written into one of its cells takes that cell from it, and where a picture
+    /// was that the terminal holds no more the addon's pattern shows.
+    #[gpui::test]
+    fn a_picture_is_drawn_as_the_image_addon_draws_it_where_a_cell_is_not_whole_pixels(
+        cx: &mut TestAppContext,
+    ) {
+        let (view, _ends, cx) = terminal(cx, TerminalSettings::default(), 200, 30);
+        view.update(cx, |view, _| {
+            view.emulator.set_pixel_ratio(1.25);
+            view.emulator.set_cell_size(8.0, 23.0 / 1.25);
+        });
+        // 16 by 40 pixels, from the second row: 2 columns, and 3 rows of 18.4 pixels.
+        let sixel = format!(
+            "\r\n\x1bPq\"1;1;16;40#0;2;100;0;0{}#0!16N\x1b\\",
+            "#0!16~-".repeat(6)
+        );
+        write(&view, cx, &sixel);
+        let runs = |view: &mut TerminalView| -> Vec<_> {
+            view.scale_factor = 1.25;
+            view.build_frame()
+                .images
+                .iter()
+                .map(|image| (image.origin, image.corner, image.shown))
+                .collect()
+        };
+        view.update(cx, |view, _| {
+            let picture = &view.emulator.pictures()[0];
+            assert_eq!((picture.columns, picture.rows), (2, 3));
+            assert_eq!(
+                runs(view),
+                [
+                    ((0.0, 18.0), (0.0, 18.0), (16.0, 19.0)),
+                    ((0.0, 18.0), (0.0, 36.0), (16.0, 19.0)),
+                    // A pixel further down than the rows before, with the 3.2 that are left.
+                    ((0.0, 19.0), (0.0, 55.0), (16.0, 4.0)),
+                ]
+            );
+            let frame = view.build_frame();
+            let image = &frame.images[0];
+            assert_eq!((image.width, image.height), (16.0, 40.0));
+            assert_eq!(image.layer, ImageLayer::OverText);
+            // Stretched to the display's pixels by the GPU, with a border to sample.
+            assert_eq!(image.border, (1.0, 1.0));
+            assert_eq!(
+                image.image.size(0),
+                gpui::size(gpui::DevicePixels(18), gpui::DevicePixels(42))
+            );
+        });
+        // Text in the second cell of its second row.
+        write(&view, cx, "\x1b[3;2HX");
+        view.update(cx, |view, _| {
+            assert_eq!(runs(view)[1], ((0.0, 18.0), (0.0, 36.0), (8.0, 19.0)));
+            view.emulator.set_image_storage_limit(0.5);
+        });
+        // A picture of 1600 by 80 pixels further down needs all the room there is: the first
+        // one goes, and the cells that keep naming it show the pattern, which is drawn first.
+        let large = format!(
+            "\x1b[8;1H\x1bPq\"1;1;1600;80#0;2;0;100;0{}#0!1600B\x1b\\",
+            "#0!1600~-".repeat(13)
+        );
+        write(&view, cx, &large);
+        view.update(cx, |view, _| {
+            view.scale_factor = 1.25;
+            let frame = view.build_frame();
+            let pattern = view.placeholder.as_ref().unwrap().image.clone();
+            assert_eq!(
+                pattern.size(0),
+                gpui::size(gpui::DevicePixels(1600), gpui::DevicePixels(24))
+            );
+            assert_eq!(frame.images.len(), 3 + 5);
+            for (at, image) in frame.images.iter().enumerate() {
+                assert_eq!(Arc::ptr_eq(&image.image, &pattern), at < 3);
+                assert_eq!(image.layer, ImageLayer::OverText);
+            }
+            let row = |row: f64| (row * (23.0 / 1.25)) as f32;
+            assert_eq!(frame.images[1].corner, (0.0, row(2.0)));
+            assert_eq!(frame.images[1].shown, (8.0, row(1.0)));
+            assert_eq!(frame.images[2].shown, (16.0, row(1.0)));
+            assert_eq!(view.images.len(), 1);
+            assert_eq!(view.retired_images.len(), 1);
+        });
+    }
+
+    /// xterm.js answers for the cursor with its options, the cursor the user chose, and tells
+    /// a program that asked (`CSI ? 2031 h`) of a theme that turns the colors light or dark.
+    #[gpui::test]
+    fn programs_are_answered_with_the_cursor_and_the_theme_the_user_chose(cx: &mut TestAppContext) {
+        let settings = TerminalSettings {
+            cursor_style: muxus_term::terminal::CursorShape::Bar,
+            cursor_blink: false,
+            ..TerminalSettings::default()
+        };
+        let (view, ends, cx) = terminal(cx, settings.clone(), 40, 10);
+        sent(&ends, cx);
+        write(&view, cx, "\x1b[?12$p\x1bP$q q\x1b\\\x1b[?2031h");
+        assert_eq!(sent(&ends, cx), "\x1b[?12;2$y\x1bP1$r6 q\x1b\\");
+        let mut light = settings;
+        light.cursor_blink = true;
+        (light.theme.background, light.theme.foreground) = ("#ffffff".into(), "#000000".into());
+        view.update(cx, |view, cx| view.set_settings(light, cx));
+        write(&view, cx, "\x1b[?12$p");
+        assert_eq!(sent(&ends, cx), "\x1b[?997;2n\x1b[?12;1$y");
+    }
+
+    // ---- the size a server gives (`applyServerSize`) -------------------------------------
+
+    /// The window as large as `cols` × `rows` cells of 10×20px need and no larger.
+    fn resize_window(cx: &mut VisualTestContext, cols: u16, rows: u16) {
+        let padding = padding();
+        cx.simulate_resize(size(
+            layout_px(f32::from(cols) * 10.0 + padding.left + padding.right + scrollbar_width()),
+            layout_px(f32::from(rows) * 20.0 + padding.top + padding.bottom),
+        ));
+        cx.run_until_parked();
+    }
+
+    /// The pane held still for as long as a fit waits.
+    fn settle(cx: &mut VisualTestContext) {
+        cx.executor().advance_clock(RESIZE_SETTLE);
+        cx.run_until_parked();
+    }
+
+    /// A window that `cols` × `rows` cells fit, with the fit that follows.
+    fn fit_window(cx: &mut VisualTestContext, cols: u16, rows: u16) {
+        resize_window(cx, cols, rows);
+        settle(cx);
+    }
+
+    /// The sizes the view asked the session for since the last call.
+    fn asked(ends: &TransportEnds, cx: &mut VisualTestContext) -> Vec<(u16, u16)> {
+        cx.run_until_parked();
+        let mut sizes = Vec::new();
+        while let Ok(input) = ends.input.try_recv() {
+            if let TransportInput::Resize(size) = input {
+                sizes.push((size.cols, size.rows));
+            }
+        }
+        sizes
+    }
+
+    fn grid(view: &Entity<TerminalView>, cx: &mut VisualTestContext) -> (usize, usize) {
+        view.read_with(cx, |view, _| (view.emulator.cols(), view.emulator.rows()))
+    }
+
+    fn pinned(view: &Entity<TerminalView>, cx: &mut VisualTestContext) -> Option<(u16, u16, bool)> {
+        view.read_with(cx, |view, _| {
+            view.pinned_size()
+                .map(|pinned| (pinned.cols, pinned.rows, pinned.noted))
+        })
+    }
+
+    fn serve(view: &Entity<TerminalView>, cx: &mut VisualTestContext, cols: u32, rows: u32) {
+        view.update(cx, |view, cx| view.apply_server_size(cols, rows, cx));
+        cx.run_until_parked();
+    }
+
+    /// The tab became the active one.
+    fn activate(view: &Entity<TerminalView>, cx: &mut VisualTestContext) {
+        view.update(cx, |view, _| {
+            view.set_active(false);
+            view.set_active(true);
+        });
+        cx.run_until_parked();
+    }
+
+    /// An 80×24 terminal in a window it fits, on a connection that was asked nothing yet.
+    fn fitted_terminal(
+        cx: &mut TestAppContext,
+    ) -> (Entity<TerminalView>, TransportEnds, &mut VisualTestContext) {
+        let (view, ends, cx) = terminal(cx, TerminalSettings::default(), 80, 24);
+        fit_window(cx, 80, 24);
+        assert_eq!(grid(&view, cx), (80, 24));
+        assert_eq!(
+            view.read_with(cx, |view, _| view.fitting_size()),
+            Some((80, 24))
+        );
+        view.update(cx, |view, cx| view.reset_size(cx));
+        asked(&ends, cx);
+        (view, ends, cx)
+    }
+
+    #[gpui::test]
+    fn the_size_its_server_gives_is_taken_and_not_asked_for(cx: &mut TestAppContext) {
+        let (view, ends, cx) = fitted_terminal(cx);
+        let events = Rc::new(RefCell::new(Vec::new()));
+        cx.update(|_, cx| {
+            let events = events.clone();
+            cx.subscribe(&view, move |_, event: &TerminalViewEvent, _| {
+                if let TerminalViewEvent::Resized(size) = event {
+                    events.borrow_mut().push((size.cols, size.rows));
+                }
+            })
+            .detach();
+        });
+        // tmux gives the pane another size than fits: the grid takes it and is held to it.
+        serve(&view, cx, 100, 30);
+        assert_eq!(grid(&view, cx), (100, 30));
+        let size = view.read_with(cx, |view, _| view.size());
+        assert_eq!(
+            (size.cols, size.rows, size.pixel_width, size.pixel_height),
+            (100, 30, 1000, 600)
+        );
+        assert_eq!(pinned(&view, cx), Some((100, 30, true)));
+        assert_eq!(*events.borrow(), vec![(100, 30)]);
+        // The pin is there before the grid takes the size: it is not asked for as this
+        // window's own.
+        assert_eq!(asked(&ends, cx), vec![]);
+        // Frames that follow leave the grid as the server has it.
+        settle(cx);
+        cx.executor().advance_clock(Duration::from_secs(2));
+        cx.run_until_parked();
+        assert_eq!(grid(&view, cx), (100, 30));
+        assert_eq!(asked(&ends, cx), vec![]);
+        // The same size again changes nothing.
+        serve(&view, cx, 100, 30);
+        assert_eq!(pinned(&view, cx), Some((100, 30, true)));
+        assert_eq!(*events.borrow(), vec![(100, 30)]);
+        // Sizes past what a grid can have are held to its limit, and xterm's minimum applies
+        // to the grid while the pin is what the server said.
+        serve(&view, cx, 1, 0);
+        assert_eq!(grid(&view, cx), (2, 1));
+        assert_eq!(pinned(&view, cx), Some((1, 0, true)));
+        let size = view.read_with(cx, |view, _| view.size());
+        assert_eq!((size.cols, size.rows), (2, 1));
+        serve(&view, cx, 70_000, 30);
+        assert_eq!(pinned(&view, cx), Some((u16::MAX, 30, true)));
+        assert_eq!(asked(&ends, cx), vec![]);
+    }
+
+    #[gpui::test]
+    fn a_fit_of_a_pinned_terminal_tells_the_server_what_would_fit_once_per_size(
+        cx: &mut TestAppContext,
+    ) {
+        let (view, ends, cx) = fitted_terminal(cx);
+        serve(&view, cx, 100, 30);
+        // The pane changes: nothing is said while it is still moving.
+        resize_window(cx, 90, 24);
+        assert_eq!(asked(&ends, cx), vec![]);
+        cx.executor()
+            .advance_clock(RESIZE_SETTLE - Duration::from_millis(1));
+        cx.run_until_parked();
+        assert_eq!(asked(&ends, cx), vec![]);
+        // Once it holds still the server hears what would fit, and the grid stays as it is.
+        cx.executor().advance_clock(Duration::from_millis(1));
+        assert_eq!(asked(&ends, cx), vec![(90, 24)]);
+        assert_eq!(grid(&view, cx), (100, 30));
+        assert_eq!(pinned(&view, cx), Some((100, 30, true)));
+        // Another fit that measures the same asks nothing again.
+        activate(&view, cx);
+        assert_eq!(asked(&ends, cx), vec![]);
+        resize_window(cx, 90, 24);
+        settle(cx);
+        assert_eq!(asked(&ends, cx), vec![]);
+        // Another size is asked for.
+        fit_window(cx, 96, 28);
+        assert_eq!(asked(&ends, cx), vec![(96, 28)]);
+        assert_eq!(grid(&view, cx), (100, 30));
+        // A pane that comes to fit the size the server gives is no longer held to it: the
+        // server hears the size, and the next fit is the window's own again.
+        fit_window(cx, 100, 30);
+        assert_eq!(pinned(&view, cx), None);
+        assert_eq!(asked(&ends, cx), vec![(100, 30)]);
+        assert_eq!(grid(&view, cx), (100, 30));
+        fit_window(cx, 80, 24);
+        assert_eq!(grid(&view, cx), (80, 24));
+        assert_eq!(asked(&ends, cx), vec![(80, 24)]);
+    }
+
+    #[gpui::test]
+    fn the_tab_coming_to_the_front_the_zoom_and_the_font_fit_a_pinned_terminal(
+        cx: &mut TestAppContext,
+    ) {
+        let (view, ends, cx) = fitted_terminal(cx);
+        serve(&view, cx, 100, 30);
+        assert_eq!(asked(&ends, cx), vec![]);
+        // The tab becomes the active one: the first fit since the server said its size.
+        activate(&view, cx);
+        assert_eq!(asked(&ends, cx), vec![(80, 24)]);
+        assert_eq!(pinned(&view, cx), Some((100, 30, true)));
+        activate(&view, cx);
+        assert_eq!(asked(&ends, cx), vec![]);
+        // Zoom: other cells, and so another size that fits, in the frame that has them.
+        let fits = |view: &Entity<TerminalView>, cx: &mut VisualTestContext| {
+            view.read_with(cx, |view, _| view.fitting_size())
+                .expect("the pane is measured")
+        };
+        view.update(cx, |view, cx| view.zoom_in(cx));
+        cx.run_until_parked();
+        let zoomed = fits(&view, cx);
+        assert_ne!(zoomed, (80, 24));
+        assert_eq!(asked(&ends, cx), vec![zoomed]);
+        assert_eq!(grid(&view, cx), (100, 30));
+        view.update(cx, |view, cx| view.zoom_reset(cx));
+        cx.run_until_parked();
+        let reset = fits(&view, cx);
+        assert_ne!(reset, zoomed);
+        assert_eq!(asked(&ends, cx), vec![reset]);
+        // A preference the client fits for: the line height.
+        view.update(cx, |view, cx| {
+            let settings = TerminalSettings {
+                line_height: 1.5,
+                ..view.settings().clone()
+            };
+            view.set_settings(settings, cx);
+        });
+        cx.run_until_parked();
+        let spaced = fits(&view, cx);
+        assert_ne!(spaced, reset);
+        assert_eq!(asked(&ends, cx), vec![spaced]);
+        // One it does not fit for asks nothing, and neither does a fit of the same size.
+        view.update(cx, |view, cx| {
+            let settings = TerminalSettings {
+                copy_on_select: true,
+                ..view.settings().clone()
+            };
+            view.set_settings(settings, cx);
+        });
+        assert_eq!(asked(&ends, cx), vec![]);
+        assert_eq!(grid(&view, cx), (100, 30));
+        assert_eq!(
+            pinned(&view, cx).map(|pinned| (pinned.0, pinned.1)),
+            Some((100, 30))
+        );
+    }
+
+    #[gpui::test]
+    fn the_zoom_fits_a_terminal_at_once(cx: &mut TestAppContext) {
+        let (view, ends, cx) = fitted_terminal(cx);
+        // Not held to a size: the grid takes what fits the larger cells without the wait a
+        // dragged pane gets.
+        view.update(cx, |view, cx| view.zoom_in(cx));
+        cx.run_until_parked();
+        let fits = view
+            .read_with(cx, |view, _| view.fitting_size())
+            .expect("the pane is measured");
+        assert_ne!(fits, (80, 24));
+        assert_eq!(grid(&view, cx), (usize::from(fits.0), usize::from(fits.1)));
+        assert_eq!(asked(&ends, cx), vec![fits]);
+    }
+
+    #[gpui::test]
+    fn other_cells_are_fitted_whatever_gave_them(cx: &mut TestAppContext) {
+        let (view, ends, cx) = fitted_terminal(cx);
+        // The scale of the display or of the interface changed: the font is measured again.
+        view.update(cx, |view, cx| {
+            view.metrics_key = None;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let fits = view
+            .read_with(cx, |view, _| view.fitting_size())
+            .expect("the pane is measured");
+        assert_ne!(fits, (80, 24));
+        assert_eq!(grid(&view, cx), (usize::from(fits.0), usize::from(fits.1)));
+        assert_eq!(asked(&ends, cx), vec![fits]);
+        // The same cells measured again are not.
+        view.update(cx, |view, cx| {
+            view.metrics_key = None;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(!view.read_with(cx, |view, _| view.fit_asked));
+        assert_eq!(asked(&ends, cx), vec![]);
+    }
+
+    #[gpui::test]
+    fn a_server_size_that_fits_lets_go_of_the_terminal(cx: &mut TestAppContext) {
+        let (view, ends, cx) = fitted_terminal(cx);
+        // What fits is no pin, and with the grid at that size nothing happens at all.
+        serve(&view, cx, 80, 24);
+        assert_eq!(pinned(&view, cx), None);
+        assert_eq!(asked(&ends, cx), vec![]);
+        serve(&view, cx, 100, 30);
+        fit_window(cx, 90, 24);
+        assert_eq!(asked(&ends, cx), vec![(90, 24)]);
+        assert_eq!(pinned(&view, cx), Some((100, 30, true)));
+        // The server gives what it was asked: the grid takes it as its own, and the size is
+        // not asked for again.
+        serve(&view, cx, 90, 24);
+        assert_eq!(pinned(&view, cx), None);
+        assert_eq!(grid(&view, cx), (90, 24));
+        assert_eq!(asked(&ends, cx), vec![]);
+        // From here the window decides again.
+        fit_window(cx, 80, 24);
+        assert_eq!(grid(&view, cx), (80, 24));
+        assert_eq!(asked(&ends, cx), vec![(80, 24)]);
+        // A size that fits and was never asked for on this connection is asked for as the
+        // grid takes it, as any size of the window's own is.
+        serve(&view, cx, 100, 30);
+        view.update(cx, |view, cx| view.reset_size(cx));
+        serve(&view, cx, 80, 24);
+        assert_eq!(pinned(&view, cx), None);
+        assert_eq!(grid(&view, cx), (80, 24));
+        assert_eq!(asked(&ends, cx), vec![(80, 24)]);
+    }
+
+    #[gpui::test]
+    fn a_new_connection_forgets_the_pin_and_what_was_asked_without_a_fit(cx: &mut TestAppContext) {
+        let (view, ends, cx) = fitted_terminal(cx);
+        serve(&view, cx, 100, 30);
+        fit_window(cx, 90, 24);
+        assert_eq!(asked(&ends, cx), vec![(90, 24)]);
+        view.update(cx, |view, cx| view.reset_size(cx));
+        cx.run_until_parked();
+        // Nothing is held any more, and nothing was fitted or said.
+        assert_eq!(pinned(&view, cx), None);
+        assert_eq!(grid(&view, cx), (100, 30));
+        assert_eq!(asked(&ends, cx), vec![]);
+        settle(cx);
+        assert_eq!(grid(&view, cx), (100, 30));
+        assert_eq!(asked(&ends, cx), vec![]);
+        // The next fit is the window's own, and the size asked of the connection before is
+        // asked of this one.
+        activate(&view, cx);
+        assert_eq!(grid(&view, cx), (90, 24));
+        assert_eq!(asked(&ends, cx), vec![(90, 24)]);
+    }
+
+    /// A window that shows a terminal, or hides it as a tab behind another one is hidden.
+    struct Tabs {
+        terminal: Entity<TerminalView>,
+        front: bool,
+    }
+
+    impl Render for Tabs {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .when(self.front, |el| el.child(self.terminal.clone()))
+        }
+    }
+
+    #[gpui::test]
+    fn a_tab_behind_another_one_has_nothing_to_measure(cx: &mut TestAppContext) {
+        cx.update(|cx| muxus_ui::init(muxus_ui::theme::Mode::Light, cx));
+        let (channels, ends) = TransportChannels::pair(256);
+        let (tabs, cx) = cx.add_window_view(|window, cx| Tabs {
+            terminal: cx
+                .new(|cx| TerminalView::new(channels, TerminalSettings::default(), window, cx)),
+            front: true,
+        });
+        cx.run_until_parked();
+        let view = tabs.read_with(cx, |tabs, _| tabs.terminal.clone());
+        place(&view, cx, 80, 24);
+        fit_window(cx, 80, 24);
+        view.update(cx, |view, cx| view.reset_size(cx));
+        asked(&ends, cx);
+        let front = |cx: &mut VisualTestContext, front: bool| {
+            tabs.update(cx, |tabs, cx| {
+                tabs.front = front;
+                cx.notify();
+            });
+            cx.run_until_parked();
+        };
+        front(cx, false);
+        assert_eq!(view.read_with(cx, |view, _| view.fitting_size()), None);
+        // Even the size that would fit is a pin, and says so: nothing tells it is close.
+        serve(&view, cx, 80, 24);
+        assert_eq!(pinned(&view, cx), Some((80, 24, true)));
+        // A fit behind another tab does nothing.
+        view.update(cx, |view, cx| view.fit_terminal(cx));
+        settle(cx);
+        assert_eq!(pinned(&view, cx), Some((80, 24, true)));
+        assert_eq!(asked(&ends, cx), vec![]);
+        // The tab becomes the active one: it is fitted in the frame that shows it, without
+        // the wait of a pane that is dragged, and the pin fits.
+        activate(&view, cx);
+        assert_eq!(pinned(&view, cx), Some((80, 24, true)));
+        front(cx, true);
+        assert_eq!(
+            view.read_with(cx, |view, _| view.fitting_size()),
+            Some((80, 24))
+        );
+        assert_eq!(pinned(&view, cx), None);
+        assert_eq!(asked(&ends, cx), vec![(80, 24)]);
+        // Behind another tab again, the window changes and the server gives a size. Back in
+        // front the pane is one that changed its size: the server hears what fits once it
+        // holds still, and the grid is the server's.
+        front(cx, false);
+        resize_window(cx, 90, 24);
+        settle(cx);
+        serve(&view, cx, 100, 30);
+        assert_eq!(asked(&ends, cx), vec![]);
+        front(cx, true);
+        assert_eq!(asked(&ends, cx), vec![]);
+        settle(cx);
+        assert_eq!(pinned(&view, cx), Some((100, 30, true)));
+        assert_eq!(grid(&view, cx), (100, 30));
+        assert_eq!(asked(&ends, cx), vec![(90, 24)]);
+    }
+
+    #[gpui::test]
+    fn a_pinned_grid_stays_in_the_corner_and_the_pane_scrolls_to_what_it_cannot_show(
+        cx: &mut TestAppContext,
+    ) {
+        let (view, _ends, cx) = fitted_terminal(cx);
+        let origin = |view: &Entity<TerminalView>, cx: &mut VisualTestContext| {
+            let origin = view.read_with(cx, |view, _| view.grid_origin().expect("laid out"));
+            (f32::from(origin.x), f32::from(origin.y))
+        };
+        let scroll = |view: &Entity<TerminalView>, cx: &mut VisualTestContext| {
+            view.read_with(cx, |view, _| {
+                let (at, max) = (view.pane_scroll.offset(), view.pane_scroll.max_offset());
+                (
+                    (f32::from(at.x), f32::from(at.y)),
+                    (f32::from(max.x), f32::from(max.y)),
+                )
+            })
+        };
+        let bars = |view: &Entity<TerminalView>, cx: &mut VisualTestContext| {
+            view.read_with(cx, |view, _| view.pane_bars())
+        };
+        let wheel = |view: &Entity<TerminalView>, cx: &mut VisualTestContext, x: f32, y: f32| {
+            let position = view.read_with(cx, |view, _| {
+                view.layout.get().pane.expect("laid out").center()
+            });
+            cx.simulate_event(ScrollEvent {
+                position,
+                delta: ScrollDelta::Pixels(point(layout_px(x), layout_px(y))),
+                ..ScrollEvent::default()
+            });
+            cx.run_until_parked();
+        };
+        assert_eq!(origin(&view, cx), (10.0, 8.0));
+        // Smaller than the pane: where it was, with the room beside and below it left to the
+        // pane's background, and nothing to scroll.
+        serve(&view, cx, 60, 10);
+        assert_eq!(pinned(&view, cx), Some((60, 10, true)));
+        assert_eq!(origin(&view, cx), (10.0, 8.0));
+        assert_eq!(bars(&view, cx), (false, false));
+        assert_eq!(scroll(&view, cx), ((0.0, 0.0), (0.0, 0.0)));
+        view.read_with(cx, |view, _| {
+            let layout = view.layout.get();
+            // The pane is the window, 830 by 494, and the terminal's box fills it.
+            assert_eq!(layout.pane, layout.bounds);
+            let pane = layout.pane.expect("laid out");
+            assert_eq!(
+                (f32::from(pane.size.width), f32::from(pane.size.height)),
+                (830.0, 494.0)
+            );
+        });
+        wheel(&view, cx, 0.0, -40.0);
+        assert_eq!(origin(&view, cx), (10.0, 8.0));
+        // Wider than the pane: a scrollbar along the bottom, which takes 10px of the height.
+        serve(&view, cx, 100, 20);
+        assert_eq!(bars(&view, cx), (true, false));
+        // 10px of padding and 1000px of cells in 830px; 8px and 400px in 484px.
+        assert_eq!(scroll(&view, cx), ((0.0, 0.0), (180.0, 0.0)));
+        // Larger both ways: both scrollbars, each taking its thickness from the other's room.
+        serve(&view, cx, 100, 30);
+        assert_eq!(bars(&view, cx), (true, true));
+        assert_eq!(scroll(&view, cx), ((0.0, 0.0), (190.0, 124.0)));
+        assert_eq!(origin(&view, cx), (10.0, 8.0));
+        view.read_with(cx, |view, _| {
+            let layout = view.layout.get();
+            let (pane, xterm) = (
+                layout.pane.expect("laid out"),
+                layout.bounds.expect("laid out"),
+            );
+            assert_eq!(
+                (f32::from(pane.size.width), f32::from(pane.size.height)),
+                (820.0, 484.0)
+            );
+            // The terminal's own scrollbar is at the edge of its box, which is the pane's
+            // inside, not the grid's.
+            assert_eq!(xterm.size, pane.size);
+            assert_eq!(
+                layout.container.map(|size| f32::from(size.width)),
+                Some(830.0)
+            );
+        });
+        // The wheel moves the pane where the terminal has nothing to scroll, and the grid
+        // with it; the pointer is mapped to the cells where they are now.
+        wheel(&view, cx, 0.0, -50.0);
+        assert_eq!(scroll(&view, cx).0, (0.0, -50.0));
+        assert_eq!(origin(&view, cx), (10.0, -42.0));
+        wheel(&view, cx, -500.0, 0.0);
+        assert_eq!(scroll(&view, cx).0, (-190.0, -50.0));
+        assert_eq!(origin(&view, cx), (-180.0, -42.0));
+        let at = cell(&view, cx, 30, 10);
+        assert_eq!(
+            view.read_with(cx, |view, _| view
+                .buffer_point(at, false)
+                .map(|point| (point.col, point.line))),
+            Some((30, 10))
+        );
+        wheel(&view, cx, 0.0, -500.0);
+        assert_eq!(scroll(&view, cx).0, (-190.0, -124.0));
+        wheel(&view, cx, 500.0, 500.0);
+        assert_eq!(scroll(&view, cx).0, (0.0, 0.0));
+        // Let go of, the pane scrolls no more.
+        wheel(&view, cx, 0.0, -50.0);
+        serve(&view, cx, 80, 24);
+        assert_eq!(pinned(&view, cx), None);
+        assert_eq!(bars(&view, cx), (false, false));
+        assert_eq!(scroll(&view, cx), ((0.0, 0.0), (0.0, 0.0)));
+        assert_eq!(origin(&view, cx), (10.0, 8.0));
+    }
+
+    #[gpui::test]
+    fn the_scrollbars_of_a_pane_that_scrolls_are_worked_as_any_scrollbar(cx: &mut TestAppContext) {
+        let (view, ends, cx) = fitted_terminal(cx);
+        serve(&view, cx, 100, 30);
+        let scrolled = |view: &Entity<TerminalView>, cx: &mut VisualTestContext| {
+            cx.run_until_parked();
+            let at = view.read_with(cx, |view, _| view.pane_scroll.offset());
+            (-f32::from(at.x), -f32::from(at.y))
+        };
+        let at = |x: f32, y: f32| point(layout_px(x), layout_px(y));
+        let none = Modifiers::default();
+        // The inside of the pane is 820 by 484 and has 1010 by 608 to show. A press on the
+        // track beside the thumb pages toward it: by most of the pane, which is to the end.
+        cx.simulate_click(at(815.0, 489.0), none);
+        assert_eq!(scrolled(&view, cx), (190.0, 0.0));
+        cx.simulate_click(at(5.0, 489.0), none);
+        assert_eq!(scrolled(&view, cx), (0.0, 0.0));
+        cx.simulate_click(at(825.0, 480.0), none);
+        assert_eq!(scrolled(&view, cx), (0.0, 124.0));
+        cx.simulate_click(at(825.0, 5.0), none);
+        assert_eq!(scrolled(&view, cx), (0.0, 0.0));
+        // The thumb is dragged: it is the pane's share of the grid long, and the grid moves
+        // as much further as it is larger than the thumb's track.
+        cx.simulate_mouse_down(at(100.0, 489.0), MouseButton::Left, none);
+        cx.simulate_mouse_move(at(120.0, 489.0), MouseButton::Left, none);
+        cx.simulate_mouse_move(at(150.0, 489.0), MouseButton::Left, none);
+        let thumb = 820.0 * 820.0 / 1010.0;
+        let moved = scrolled(&view, cx);
+        assert!(
+            (moved.0 - 50.0 / (820.0 - thumb) * 190.0).abs() < 0.01,
+            "{moved:?}"
+        );
+        assert_eq!(moved.1, 0.0);
+        cx.simulate_mouse_up(at(150.0, 489.0), MouseButton::Left, none);
+        // None of it is the terminal's: nothing is selected, and its program hears nothing.
+        assert!(view.read_with(cx, |view, _| view.selection.is_none()));
+        assert_eq!(sent(&ends, cx), "");
+    }
+
+    #[gpui::test]
+    fn the_wheel_is_the_terminals_before_it_is_the_panes(cx: &mut TestAppContext) {
+        let (view, ends, cx) = fitted_terminal(cx);
+        let lines: String = (0..40).map(|i| format!("line {i}\r\n")).collect();
+        write(&view, cx, &lines);
+        serve(&view, cx, 100, 30);
+        let top = |view: &Entity<TerminalView>, cx: &mut VisualTestContext| {
+            view.read_with(cx, |view, _| view.emulator.viewport_top())
+        };
+        let scrolled = |view: &Entity<TerminalView>, cx: &mut VisualTestContext| {
+            let at = view.read_with(cx, |view, _| view.pane_scroll.offset());
+            (f32::from(at.x), f32::from(at.y))
+        };
+        let wheel = |view: &Entity<TerminalView>, cx: &mut VisualTestContext, x: f32, y: f32| {
+            let position = view.read_with(cx, |view, _| {
+                view.layout.get().pane.expect("laid out").center()
+            });
+            cx.simulate_event(ScrollEvent {
+                position,
+                delta: ScrollDelta::Pixels(point(layout_px(x), layout_px(y))),
+                ..ScrollEvent::default()
+            });
+            cx.run_until_parked();
+        };
+        let bottom = top(&view, cx);
+        assert!(bottom > 2, "{bottom}");
+        // Down at the bottom of the scrollback: nothing for the terminal to do, so the pane's.
+        wheel(&view, cx, 0.0, -40.0);
+        assert_eq!(
+            (top(&view, cx), scrolled(&view, cx)),
+            (bottom, (0.0, -40.0))
+        );
+        // Up: the scrollback has lines above, and takes it.
+        wheel(&view, cx, 0.0, 40.0);
+        assert_eq!(
+            (top(&view, cx), scrolled(&view, cx)),
+            (bottom - 2, (0.0, -40.0))
+        );
+        // Sideways is never the terminal's.
+        wheel(&view, cx, -30.0, 0.0);
+        assert_eq!(
+            (top(&view, cx), scrolled(&view, cx)),
+            (bottom - 2, (-30.0, -40.0))
+        );
+        // At the top of the scrollback, up is the pane's too.
+        view.update(cx, |view, cx| {
+            view.emulator.scroll_to_line(0);
+            cx.notify();
+        });
+        wheel(&view, cx, 0.0, 25.0);
+        assert_eq!((top(&view, cx), scrolled(&view, cx)), (0, (-30.0, -15.0)));
+        // A program that reads the wheel gets every turn of it.
+        write(&view, cx, "\x1b[?1000h\x1b[?1006h");
+        sent(&ends, cx);
+        wheel(&view, cx, 0.0, 20.0);
+        assert_eq!(scrolled(&view, cx), (-30.0, -15.0));
+        assert!(sent(&ends, cx).starts_with("\x1b[<64;"));
+        wheel(&view, cx, -20.0, 0.0);
+        assert_eq!(scrolled(&view, cx), (-30.0, -15.0));
+        // On the alternate screen the wheel is arrow keys, and only sideways is the pane's.
+        write(&view, cx, "\x1b[?1000l\x1b[?1006l\x1b[?1049h");
+        sent(&ends, cx);
+        wheel(&view, cx, 0.0, -20.0);
+        assert_eq!(sent(&ends, cx), "\x1b[B");
+        assert_eq!(scrolled(&view, cx), (-30.0, -15.0));
+        wheel(&view, cx, 20.0, 0.0);
+        assert_eq!(scrolled(&view, cx), (-10.0, -15.0));
+        assert_eq!(sent(&ends, cx), "");
+    }
+
+    #[gpui::test]
+    fn the_pinned_size_is_noted_in_the_corner_only_where_it_differs_enough(
+        cx: &mut TestAppContext,
+    ) {
+        let (view, _ends, cx) = fitted_terminal(cx);
+        assert_eq!(cx.debug_bounds("terminal-pinned-size"), None);
+        // A few cells short, as a pane beside two stacked ones is: held, and nothing said.
+        serve(&view, cx, 80, 21);
+        assert_eq!(pinned(&view, cx), Some((80, 21, false)));
+        assert_eq!(cx.debug_bounds("terminal-pinned-size"), None);
+        // Much of the pane empty: said.
+        serve(&view, cx, 80, 19);
+        assert_eq!(pinned(&view, cx), Some((80, 19, true)));
+        let note = cx.debug_bounds("terminal-pinned-size").expect("the note");
+        // `right: 14, bottom: 6` in the 830 by 494 pane; a line of 11px × 1.66 in a 1px border.
+        assert_eq!(f32::from(note.right()), 830.0 - 14.0);
+        assert_eq!(f32::from(note.bottom()), 494.0 - 6.0);
+        assert!(
+            (f32::from(note.size.height) - (11.0 * 1.66 + 2.0)).abs() < 0.5,
+            "{note:?}"
+        );
+        // Larger than the pane, in either direction: said.
+        serve(&view, cx, 81, 24);
+        assert_eq!(pinned(&view, cx), Some((81, 24, true)));
+        assert!(cx.debug_bounds("terminal-pinned-size").is_some());
+        // The pane changes and the difference with it.
+        fit_window(cx, 80, 28);
+        serve(&view, cx, 80, 24);
+        assert_eq!(pinned(&view, cx), Some((80, 24, false)));
+        assert_eq!(cx.debug_bounds("terminal-pinned-size"), None);
+        fit_window(cx, 80, 40);
+        assert_eq!(pinned(&view, cx), Some((80, 24, true)));
+        assert!(cx.debug_bounds("terminal-pinned-size").is_some());
+        // Let go of, nothing is said.
+        serve(&view, cx, 80, 40);
+        assert_eq!(pinned(&view, cx), None);
+        assert_eq!(cx.debug_bounds("terminal-pinned-size"), None);
+    }
+
+    #[test]
+    fn the_note_of_a_pinned_size_reads_as_in_the_client() {
+        let pinned = PinnedSize {
+            cols: 132,
+            rows: 43,
+            noted: true,
+        };
+        assert_eq!(pinned_size_text(pinned), "132\u{d7}43");
+        assert_eq!(
+            PINNED_SIZE_HINT,
+            "tmux decides how large this pane is: another client of its session, or the panes beside it, have a say. It takes the size of this tab when it can."
+        );
+    }
+
+    #[test]
+    fn a_box_that_scrolls_has_the_scrollbars_its_content_calls_for() {
+        // Content that fits has none.
+        assert_eq!(
+            overflow_auto((800.0, 400.0), (800.0, 400.0), 10.0),
+            (false, false)
+        );
+        // Wider: the one along the bottom, which leaves 390px of height.
+        assert_eq!(
+            overflow_auto((800.0, 400.0), (801.0, 390.0), 10.0),
+            (true, false)
+        );
+        // That can be what makes it too tall as well.
+        assert_eq!(
+            overflow_auto((800.0, 400.0), (801.0, 391.0), 10.0),
+            (true, true)
+        );
+        // The same the other way round.
+        assert_eq!(
+            overflow_auto((800.0, 400.0), (790.0, 401.0), 10.0),
+            (false, true)
+        );
+        assert_eq!(
+            overflow_auto((800.0, 400.0), (791.0, 401.0), 10.0),
+            (true, true)
+        );
+        assert_eq!(
+            overflow_auto((800.0, 400.0), (900.0, 500.0), 10.0),
+            (true, true)
+        );
+    }
+
+    #[test]
+    fn a_pane_is_fitted_without_its_padding_and_the_scrollbar() {
+        let cell = CellSize {
+            width: 10.0,
+            height: 20.0,
+            baseline_shift: 0.0,
+        };
+        let pane = |width: f32, height: f32| size(layout_px(width), layout_px(height));
+        // 830 − 10 − 6 − 14 and 494 − 8 − 6.
+        assert_eq!(
+            fit_container(pane(830.0, 494.0), cell, 1000),
+            Some((80, 24))
+        );
+        assert_eq!(
+            fit_container(pane(829.0, 493.0), cell, 1000),
+            Some((79, 23))
+        );
+        // Without a scrollback there is no scrollbar to leave room for.
+        assert_eq!(fit_container(pane(830.0, 494.0), cell, 0), Some((81, 24)));
+        // A pane that is not laid out has no size to fit.
+        assert_eq!(fit_container(pane(0.0, 0.0), cell, 1000), None);
+        assert_eq!(fit_container(pane(16.0, 494.0), cell, 1000), None);
     }
 
     #[test]

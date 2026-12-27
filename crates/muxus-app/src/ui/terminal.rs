@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use muxus_app::data_source::connect_size;
-use muxus_app::hosts::wsl::followed_cwd;
+use muxus_app::hosts::wsl::{follow_server_cwd, followed_cwd};
 use muxus_app::model::{HostMetadata, ProfileKind, SessionProfile};
 use muxus_app::session::diagnostics::{
     diagnose_connection, diagnosis_failed, diagnosis_started, settled_diagnosis,
@@ -959,6 +959,9 @@ impl AppShell {
             return;
         }
         terminal.awaiting_size = false;
+        // What a server said of the size, and what it was asked, held for the connection
+        // before (`display.resetSize()`).
+        terminal.view.update(cx, |view, cx| view.reset_size(cx));
         let Some(profile) = terminal.profile.as_terminal() else {
             return;
         };
@@ -1346,7 +1349,7 @@ impl AppShell {
     }
 
     /// One control message. Returns whether the tabs changed.
-    fn on_session_message(
+    pub(super) fn on_session_message(
         &mut self,
         tab_id: &str,
         message: TerminalServerMessage,
@@ -1377,25 +1380,15 @@ impl AppShell {
             }
             // A shell in a tmux pane seldom reports its folder; tmux knows it all the same.
             TerminalServerMessage::TerminalCwd { cwd } => {
-                let follows = cwd.starts_with('/')
-                    && self
-                        .tabs
-                        .tab(tab_id)
-                        .is_some_and(|tab| tab.terminal_cwd.as_deref() != Some(cwd.as_str()));
-                if follows {
-                    self.tabs.update(
-                        tab_id,
-                        TabPatch {
-                            terminal_cwd: Some(Some(cwd)),
-                            ..Default::default()
-                        },
-                    );
-                }
-                follows
+                follow_server_cwd(&mut self.tabs, tab_id, &cwd)
             }
-            // The size its server gives the terminal (`applyServerSize`): the view draws at
-            // the size of its pane and cannot be held to another yet.
-            TerminalServerMessage::TerminalSize { .. } => false,
+            // The size its server gives the terminal (`applyServerSize`).
+            TerminalServerMessage::TerminalSize { cols, rows } => {
+                if let Some(view) = self.terminal_of(tab_id) {
+                    view.update(cx, |view, cx| view.apply_server_size(cols, rows, cx));
+                }
+                false
+            }
             TerminalServerMessage::RexOpen { id, url } => {
                 self.rex_open_asked(tab_id, &id, &url, cx);
                 false

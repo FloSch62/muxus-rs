@@ -875,3 +875,79 @@ Nothing moved beyond what the runs scatter by themselves. What the port changed 
   looked for (the port branch is merged into the binary that was measured).
 - Typed keys showing sooner and floods costing less are the session's doing in 0.18 (what
   arrives together is handed on together): see "The session's side of a flood".
+
+## Closing the list against xterm.js
+
+The work after the port of 0.18 that made the terminal read and show everything as xterm.js
+does (`terminal.md`, "What still differs from xterm.js"), against the tree it started from
+(b6c5123). Same machine, same binary flags, `hack/cargo-gate.sh rustc --release -p muxus-term
+--example throughput`.
+
+How it was compared, at the end: the corpus (134 cases of text) the same as xterm.js in Node,
+whole and cut into pieces of 1 and of 2 bytes; the 235 cases with the image addon in a browser the
+same in grid and pictures at cells of 8x18 (ratio 1), 8x18.4 and 8x20 (ratio 1.25), with the one
+reply that is kept on purpose (`CSI # R`); 15123 of 15123 made-up cases of resizes, marks, mixed
+writes and options at a scrollback of 50 lines the same (10 of them up to the step where xterm.js
+breaks its own buffer); 12115 of 12116 made-up cases of random bytes and random sequences the
+same, whole and in pieces of 1 and 3 bytes (the one left is a random Sixel string, which xterm.js
+in Node cannot read without the addon; the same content is equal in the browser).
+
+### The six streams
+
+Instructions of one feed through the emulator (`perf stat -e instructions:u`, three feeds minus
+one, halved), in G:
+
+| stream   | before | now    |          |
+| -------- | ------ | ------ | -------- |
+| seq      | 1.6433 | 1.6368 | -0.40 %  |
+| log      | 0.9614 | 0.9657 | +0.45 %  |
+| ansi-log | 4.3659 | 4.0973 | -6.15 %  |
+| ls       | 0.8631 | 0.8223 | -4.73 %  |
+| htop     | 1.1343 | 1.0628 | -6.30 %  |
+| vim      | 1.4796 | 1.4502 | -1.99 %  |
+
+What paid for the filter's new rules: only the pieces of a write that are not ASCII are read as
+UTF-8, whole control sequences and plain text skip the filter's byte-by-byte reader, and a write
+of plain text goes to the engine past the hooks.
+
+### Memory and a resize
+
+`throughput <stream> --resize`, 200x50 with 10000 lines of scrollback: resident MB of the filled
+emulator, a resize to three quarters of the width and back (ms), the scrollback packed (MB, ms),
+the resize again from the packed scrollback (ms). Before: three runs; now: one.
+
+| stream   |        | resident | narrower | wider   | packed | pack     | narrower  | wider   |
+| -------- | ------ | -------- | -------- | ------- | ------ | -------- | --------- | ------- |
+| seq      | before | 16.3     | 0.5-0.6  | 0.5-0.8 | 1.0    | 7.9-8.1  | 6.2-8.3   | 0.5-0.6 |
+|          | now    | 16.3     | 0.1      | 0.4     | 1.0    | 7.7      | 6.9       | 0.3     |
+| log      | before | 17.0     | 0.4-0.5  | 0.4-0.5 | 1.5    | 8.1-8.5  | 6.0-6.6   | 0.5-0.6 |
+|          | now    | 17.0     | 0.1      | 0.2     | 1.5    | 8.6      | 6.8       | 0.2     |
+| ansi-log | before | 38.5     | 4.5-5.6  | 1.7-2.0 | 1.5    | 9.2-10.2 | 10.9-11.9 | 1.1-1.7 |
+|          | now    | 34.8     | 2.2      | 1.4     | 2.7    | 19.8     | 22.5      | 1.5     |
+| ls       | before | 16.3     | 0.5      | 0.5-0.7 | 1.3    | 8.2-8.6  | 7.0-7.8   | 0.4-0.5 |
+|          | now    | 16.3     | 0.1      | 0.3     | 1.3    | 8.3      | 7.2       | 0.2     |
+| htop     | before | 0.2      | 0.2      | 0.0     | 0.6    | 0.0      | 0.0       | 0.0     |
+|          | now    | 0.2      | 0.2      | 0.0     | 0.6    | 0.0      | 0.0       | 0.0     |
+| vim      | before | 1.6      | 0.1      | 0.0     | 0.8    | 0.0      | 0.0       | 0.0     |
+|          | now    | 1.6      | 0.1      | 0.0     | 0.8    | 0.0      | 0.0       | 0.0     |
+
+`--fill --size 137x50`: 5461 page faults and 10988 KiB into an empty scrollback (before 5465 and
+11004), none into the full one, as before.
+
+Two things were found and closed on the way. The one line more than the scrollback that the
+engine is given (`Hooks::keep_extra`) left rio-vt's ring of rows a thousand rows short of full,
+and those cost 1.1 to 1.6 MB of cells once the scrollback had filled (17.9 for 16.3 MB): the
+screen now starts a row taller and is cut back, which leaves the ring the one row. And a wrap
+mark is written only where it changes, since a row reached for to be written counts as written
+up to there.
+
+Open, the three numbers of `ansi-log` in the table that are worse (packed MB, pack ms, the
+resize from the packed scrollback): they are the state the first resize leaves, not the resize.
+Both trees hold the same 9293 lines after the width went to three quarters and back. The engine's
+own rewrap, which ran before, moved every row into fresh pages on the way: 17.4 MB resident
+afterwards, which pack to 1.5 MB in 9.5 ms. xterm.js's rewrap as ported changes rows in place and
+swaps them: 33.9 MB afterwards, as before the resize, which pack to 2.7 MB in 18 ms. A scrollback
+that was never resized packs to 2.3 MB in 20 ms on both trees, and a resize from that packed
+state takes 22.0 ms now and 23.8 ms before. To close it the rows would be moved into fresh pages
+after a rewrap that changed many lines (`Storage::take_all` and `replace_inner` are there for
+it), at a cost per resize that was not measured.

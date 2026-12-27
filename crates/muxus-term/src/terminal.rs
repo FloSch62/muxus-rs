@@ -13,8 +13,8 @@ use std::collections::HashMap;
 use crate::buffer::{CellText, TextBuffer};
 use crate::color::{Rgba, parse_css_color};
 use crate::color_stack::ColorStack;
-use crate::engine::{CELL_BYTES, Core, LineMap};
-use crate::filter::{Query, Segment, StreamFilter};
+use crate::engine::{CELL_BYTES, Colors, Core, LineMap, js_fixed};
+use crate::filter::{CharsetChange, Query, Segment, StreamFilter};
 use crate::mouse::{MouseEncoding, MouseProtocol};
 use crate::osc52::{Osc52Action, handle_osc52};
 use crate::palette::{ResolvedPalette, TerminalTheme};
@@ -66,23 +66,12 @@ pub struct CursorState {
     pub blink: Option<bool>,
 }
 
-/// An image on a buffer line.
-#[derive(Debug, Clone)]
-pub struct ImagePlacement {
-    pub id: u64,
-    /// Buffer line of the image's top edge (may be above the buffer when partly trimmed).
-    pub line: isize,
-    pub col: usize,
-    /// RGBA pixels.
-    pub pixels: std::sync::Arc<Vec<u8>>,
-    pub width: usize,
-    pub height: usize,
-    /// How far into its cell the image starts, in cells.
-    pub offset: (f32, f32),
-    /// Cells the image is stretched over; `None` paints it at the size of its pixels.
-    pub cells: Option<(f32, f32)>,
-    pub z_index: i32,
-}
+/// A picture the terminal shows, the pictures kitty's protocol was sent, the protocols, and
+/// what a cell shows of a picture: see [`Emulator::pictures`] and [`Emulator::picture_tiles`].
+pub use crate::engine::{
+    KittyData as KittyPicture, PictureData as Picture, Protocol as PictureProtocol,
+    TileData as PictureTile,
+};
 
 /// The image storage of the visible tab, in MB (`ACTIVE_IMAGE_STORAGE_MB` in
 /// `TerminalViewImpl.tsx`).
@@ -169,6 +158,10 @@ pub struct Emulator {
     mouse_encoding: MouseEncoding,
     cursor_shape: Option<CursorShape>,
     cursor_blink: Option<bool>,
+    /// The cursor the user chose (xterm.js's options `cursorStyle` and `cursorBlink`).
+    cursor_options: (CursorShape, bool),
+    /// `CSI ? 2031 h`: a program is told when the colors change.
+    color_scheme_updates: bool,
     overrides: ColorOverrides,
     /// What XTPUSHCOLORS saved of `overrides`.
     color_stack: ColorStack,
@@ -182,7 +175,7 @@ pub struct Emulator {
     /// Lines the viewport is scrolled up from the bottom.
     display_offset: usize,
     /// Cell size in logical pixels, for the pixel-size reports.
-    cell_size: (f32, f32),
+    cell_size: (f64, f64),
     title: String,
     /// DECSCNM: the screen is shown in reverse video.
     reverse_video: bool,
@@ -211,6 +204,11 @@ impl std::fmt::Debug for Emulator {
     }
 }
 
+/// xterm.js reads a write in pieces of this many bytes (its `MAX_PARSEBUFFER_LENGTH`), and a
+/// few things go by where a piece ends: a control sequence that begins right there is read by
+/// the table of its parser and not in one go (see the stream filter's `Entry`).
+const MAX_READ: usize = 131_072;
+
 impl Emulator {
     pub fn new(config: EmulatorConfig, theme: &TerminalTheme) -> Self {
         let cell_size = (8.0, 17.0);
@@ -231,6 +229,8 @@ impl Emulator {
             mouse_encoding: MouseEncoding::Default,
             cursor_shape: None,
             cursor_blink: None,
+            cursor_options: (CursorShape::Block, true),
+            color_scheme_updates: false,
             overrides: ColorOverrides::default(),
             color_stack: ColorStack::default(),
             palette: ResolvedPalette::new(theme),
@@ -269,6 +269,31 @@ impl Emulator {
         }
         self.theme = theme.clone();
         self.palette = ResolvedPalette::new(theme);
+        self.colors_changed();
+    }
+
+    /// The cursor the user chose. xterm.js answers DECRQM 12 and DECRQSS `SP q` with these
+    /// options, whatever DECSCUSR chose, and `CSI ? 12 h` and `l` change nothing (they would
+    /// with its `quirks.allowSetCursorBlink`, which Muxus leaves off).
+    pub fn set_cursor_options(&mut self, shape: CursorShape, blink: bool) {
+        self.cursor_options = (shape, blink);
+    }
+
+    /// `CSI ? 997 ; 1 n` for colors that are dark and `2` for light ones, as
+    /// `CoreBrowserTerminal._reportColorScheme` tells them apart: by which of the background
+    /// and the foreground is the darker.
+    fn color_scheme_report(&self) -> String {
+        let colors = self.colors();
+        let dark = colors.background.relative_luminance() < colors.foreground.relative_luminance();
+        format!("\x1b[?997;{}n", if dark { 1 } else { 2 })
+    }
+
+    /// A color was set, by the theme or by a program. xterm.js takes each for a change
+    /// (`ThemeService.modifyColors`) and tells a program that asked with `CSI ? 2031 h`.
+    fn colors_changed(&mut self) {
+        if self.color_scheme_updates {
+            self.reply(self.color_scheme_report());
+        }
     }
 
     pub fn theme(&self) -> &TerminalTheme {
@@ -321,10 +346,28 @@ impl Emulator {
         self.replies_muted = muted;
     }
 
-    /// The cell size in logical pixels, for CSI 14/16 t reports and images.
-    pub fn set_cell_size(&mut self, width: f32, height: f32) {
+    /// The cell size in logical pixels, for CSI 14/16 t reports and pictures: what xterm.js's
+    /// renderer has as its CSS cell, the cell in pixels of the display over the pixel ratio,
+    /// which need not be whole. A picture takes `ceil(pixels / cell)` rows and columns.
+    pub fn set_cell_size(&mut self, width: f64, height: f64) {
         self.cell_size = (width, height);
         self.core.set_cell_size(width, height);
+    }
+
+    pub fn cell_size(&self) -> (f64, f64) {
+        self.cell_size
+    }
+
+    /// The pixels of the display for one logical pixel. The size of the text area in logical
+    /// pixels is counted from the cell in the display's pixels, as xterm.js's renderer does.
+    pub fn set_pixel_ratio(&mut self, ratio: f64) {
+        self.core.set_pixel_ratio(ratio);
+    }
+
+    /// The size of the text area in logical pixels, whole ones (xterm.js's `css.canvas`):
+    /// what CSI 14 t reports, and what a picture sized in percent is measured by.
+    pub fn canvas_size(&self) -> (f64, f64) {
+        self.core.canvas_size()
     }
 
     pub fn scrollback_limit(&self) -> usize {
@@ -386,9 +429,9 @@ impl Emulator {
         }
         let before = self.lines_trimmed();
         let alternate = self.core.is_alt_screen();
-        let resized = self
-            .core
-            .resize(cols, rows, self.viewport_top(), !alternate);
+        // The screen behind a full-screen program is rewrapped as well, and what is marked
+        // on its lines follows them there too, as xterm.js's markers do.
+        let resized = self.core.resize(cols, rows, self.viewport_top(), true);
         if let Some(lines) = &resized.lines {
             self.follow_reflow(lines);
         }
@@ -426,17 +469,52 @@ impl Emulator {
 
     /// Process program output.
     pub fn write(&mut self, data: &[u8]) {
+        if data.len() <= MAX_READ {
+            return self.write_piece(data);
+        }
+        data.chunks(MAX_READ)
+            .for_each(|piece| self.write_piece(piece));
+    }
+
+    /// One write, as long as xterm.js reads at once.
+    fn write_piece(&mut self, data: &[u8]) {
         let before = self.lines_trimmed() + self.scrollback_len() as u64;
-        let segments = self.filter.feed(data);
+        // A run of text does not go on from one write to the next.
+        self.core.end_run();
+        self.filter.mind_runs(self.core.minds_runs());
+        let segments = if self.filter.passes(data) {
+            self.core.process_plain(data);
+            Vec::new()
+        } else {
+            self.filter.feed(data)
+        };
         for segment in segments {
             match segment {
                 Segment::Bytes(bytes) => self.core.process(&bytes),
+                Segment::RunEnds => self.core.end_run(),
+                Segment::Touch => self.core.touch(),
+                Segment::RowsDown(count) => self.core.rows_down(count),
                 Segment::Osc { code, data } => self.handle_osc(code, &data),
                 // ED 2. On the normal screen the screen's lines scroll into the scrollback
                 // instead of being blanked (xterm.js's `scrollOnEraseInDisplay`), so a shell
                 // that clears on login cannot destroy restored history.
                 Segment::EraseDisplay => self.core.erase_display(),
+                Segment::Unjoined(character) => self.core.unjoined(character),
+                Segment::Repeat(count) => self.core.repeat(count),
+                Segment::Charset(CharsetChange::Designate { slot, set }) => {
+                    self.core.designate_charset(slot, set);
+                }
+                Segment::Charset(CharsetChange::Shift(level)) => self.core.shift_charset(level),
+                Segment::Charset(CharsetChange::Default) => self.core.default_charset(),
+                Segment::ShiftColumns { count, left } => self.core.shift_columns(count, left),
                 Segment::Reset { hard } => {
+                    if !hard {
+                        // DECSTR: the cursor's style is the configured one again.
+                        self.core.soft_reset();
+                        self.cursor_shape = None;
+                        self.cursor_blink = None;
+                        self.color_scheme_updates = false;
+                    }
                     if hard && self.implicit_cr {
                         // The option outlives a reset, as xterm.js's does.
                         self.apply_implicit_cr();
@@ -449,6 +527,7 @@ impl Emulator {
                         self.mouse_encoding = MouseEncoding::Default;
                         self.cursor_shape = None;
                         self.cursor_blink = None;
+                        self.color_scheme_updates = false;
                         self.overrides = ColorOverrides::default();
                         self.color_stack = ColorStack::default();
                         self.reverse_video = false;
@@ -467,7 +546,10 @@ impl Emulator {
                 Segment::Erase { above: true } => self.core.erase_above(),
                 Segment::BackTab(count) => self.core.back_tab(count),
                 Segment::Overline(on) => self.core.set_overline(on),
-                Segment::Picture(picture) => self.core.picture_placed(picture),
+                Segment::PictureBytes(bytes) => self.picture_bytes(&bytes),
+                Segment::Graphics(params) => self.core.graphics_attributes(&params),
+                // The engine's reader has seen the end of the string itself.
+                Segment::Picture(_) => {}
                 Segment::ScrollUp {
                     count,
                     at_cursor: false,
@@ -479,6 +561,9 @@ impl Emulator {
                 Segment::Query(query) => self.answer(query),
             }
         }
+        if !self.filter.joins() {
+            self.core.forget_printed();
+        }
         self.collect_core_events();
         // A viewport scrolled back stays on its lines while output arrives (xterm's
         // isUserScrolling); at the bottom it follows the output.
@@ -488,6 +573,24 @@ impl Emulator {
         }
         self.display_offset = self.display_offset.min(self.scrollback_len());
         self.core.enforce_image_limit(self.image_pixel_limit);
+    }
+
+    /// A string that can carry a picture, or a piece of one. A Sixel picture fills what it
+    /// leaves out with the colour under the pen, which is the theme's with what programs set.
+    fn picture_bytes(&mut self, bytes: &[u8]) {
+        let rgb = |color: Rgba| [color.r, color.g, color.b];
+        let colors = self.colors();
+        let (overrides, theme) = (&self.overrides, &self.palette);
+        let entry = |index: u8| {
+            let themed = theme.ansi[usize::from(index)];
+            rgb(overrides.palette.get(&index).copied().unwrap_or(themed))
+        };
+        let colors = Colors {
+            foreground: rgb(colors.foreground),
+            background: rgb(colors.background),
+            palette: &entry,
+        };
+        self.core.picture_bytes(bytes, &colors);
     }
 
     fn after_change(&mut self, _trimmed_before: u64) {
@@ -571,9 +674,14 @@ impl Emulator {
             104 | 105 => self.reset_palette_colors(code, data),
             10..=12 => self.dynamic_colors(code, data),
             // Back to the theme's colors; the engine's own reset would set fixed ones.
-            110 => self.overrides.foreground = None,
-            111 => self.overrides.background = None,
-            112 => self.overrides.cursor = None,
+            110..=112 => {
+                match code {
+                    110 => self.overrides.foreground = None,
+                    111 => self.overrides.background = None,
+                    _ => self.overrides.cursor = None,
+                }
+                self.colors_changed();
+            }
             PROGRAM_STATUS_OSC if self.program_status => match parse_program_status(data) {
                 Some(ProgramStatusReport::Query) => self.reply(PROGRAM_STATUS_QUERY_REPLY),
                 Some(report) => {
@@ -610,6 +718,7 @@ impl Emulator {
                     11 => self.overrides.background = Some(color),
                     _ => self.overrides.cursor = Some(color),
                 }
+                self.colors_changed();
             }
         }
     }
@@ -653,6 +762,9 @@ impl Emulator {
                 self.reply(color_report(&format!("{code};{number}"), color));
             } else if let Some(color) = parse_x_color(value) {
                 self.set_indexed_color(index, Some(color));
+                if index < 256 {
+                    self.colors_changed();
+                }
             }
         }
     }
@@ -664,6 +776,7 @@ impl Emulator {
         if data.is_empty() {
             if code == 104 {
                 self.overrides.palette.clear();
+                self.colors_changed();
             }
             self.overrides.special = Default::default();
         } else {
@@ -672,6 +785,9 @@ impl Emulator {
                 .filter_map(|number| color_index(code, number))
             {
                 self.set_indexed_color(index, None);
+                if index < 256 {
+                    self.colors_changed();
+                }
             }
         }
     }
@@ -727,6 +843,7 @@ impl Emulator {
                     self.core.cursor_restored();
                 }
                 (5, _) => self.reverse_video = set,
+                (2031, _) => self.color_scheme_updates = set,
                 // xterm.js says whether it has the focus the moment a program asks for the
                 // reports; the changes after that are the owner's to send.
                 (1004, true) => self.reply(if self.focused { "\x1b[I" } else { "\x1b[O" }),
@@ -747,9 +864,10 @@ impl Emulator {
             Query::SecondaryAttributes => "\x1b[>0;276;0c".to_string(),
             Query::Version => format!("\x1bP>|xterm.js({XTERM_VERSION})\x1b\\"),
             Query::CursorPosition => {
-                let cursor = self.core.cursor();
-                format!("\x1b[?{};{}R", cursor.row + 1, cursor.col + 1)
+                let row = self.core.cursor().row;
+                format!("\x1b[?{};{}R", row + 1, self.core.cursor_x() + 1)
             }
+            Query::ColorScheme => self.color_scheme_report(),
             Query::Mode { private, mode } => {
                 let value = self.mode_report(private, mode);
                 format!("\x1b[{}{mode};{value}$y", if private { "?" } else { "" })
@@ -765,12 +883,13 @@ impl Emulator {
                     }
                     "m" => Some("0m".to_string()),
                     " q" => {
-                        let style = match self.cursor_shape {
-                            Some(CursorShape::Underline) => 4,
-                            Some(CursorShape::Bar) => 6,
-                            _ => 2,
+                        // The options, not what DECSCUSR chose (`requestStatusString`).
+                        let (shape, blink) = self.cursor_options;
+                        let style = match shape {
+                            CursorShape::Block => 2,
+                            CursorShape::Underline => 4,
+                            CursorShape::Bar => 6,
                         };
-                        let blink = self.cursor_blink.unwrap_or(true);
                         Some(format!("{} q", style - u8::from(blink)))
                     }
                     _ => None,
@@ -804,10 +923,10 @@ impl Emulator {
             7 => state(self.core.line_wrap()),
             8 => 3,
             9 => state(self.mouse_protocol == MouseProtocol::X10),
-            // The program's choice, or a cursor that blinks: the user's preference is the
-            // view's.
-            12 => state(self.cursor_blink.unwrap_or(true)),
+            // xterm.js's option, whatever DECSCUSR chose.
+            12 => state(self.cursor_options.1),
             25 => state(self.core.cursor().visible),
+            45 => state(self.core.reverse_wrap()),
             66 => state(self.core.application_keypad()),
             67 | 1005 | 1015 => 4,
             1000 => state(self.mouse_protocol == MouseProtocol::Vt200),
@@ -820,14 +939,18 @@ impl Emulator {
             1048 => 1,
             2004 => state(self.core.bracketed_paste()),
             2026 => state(self.core.synchronized_update()),
-            // 3 (132 columns) and 9001 (win32 input) are switched off in Muxus; 45 (reverse
-            // wraparound) is not done here.
+            // 3 (132 columns) and 9001 (win32 input) are switched off in Muxus.
             _ => 0,
         }
     }
 
     fn cursor_style(&mut self, style: u16) {
-        let style = if style == 0 { 1 } else { style };
+        if style == 0 {
+            // Back to the cursor the user chose (`setCursorStyle`).
+            self.cursor_shape = None;
+            self.cursor_blink = None;
+            return;
+        }
         self.cursor_shape = Some(match style {
             3 | 4 => CursorShape::Underline,
             5 | 6 => CursorShape::Bar,
@@ -840,13 +963,15 @@ impl Emulator {
     fn window_op(&mut self, params: &[u16]) {
         let (cols, rows) = self.core.size();
         match params.first().copied().unwrap_or(0) {
-            14 => {
-                let width = (self.cell_size.0 * cols as f32).round();
-                let height = (self.cell_size.1 * rows as f32).round();
+            // `CSI 14 ; 2 t` asks for the window, which xterm.js does not answer.
+            14 if params.get(1) != Some(&2) => {
+                let (width, height) = self.core.canvas_size();
                 self.reply(format!("\x1b[4;{height};{width}t"));
             }
+            // As xterm.js writes the cell: to the nearest whole pixel, a half going up.
             16 => {
-                let (width, height) = (self.cell_size.0.round(), self.cell_size.1.round());
+                let (width, height) = self.cell_size;
+                let (width, height) = (js_fixed(width, 0), js_fixed(height, 0));
                 self.reply(format!("\x1b[6;{height};{width}t"));
             }
             18 => self.reply(format!("\x1b[8;{rows};{cols}t")),
@@ -920,6 +1045,13 @@ impl Emulator {
             shape: self.cursor_shape,
             blink: self.cursor_blink,
         }
+    }
+
+    /// The cursor's column as xterm.js counts it (`buffer.cursorX`): the number of columns
+    /// while the cursor waits at the end of a row to wrap, where [`Emulator::cursor`] has the
+    /// last column.
+    pub fn cursor_x(&self) -> usize {
+        self.core.cursor_x()
     }
 
     // ---- lines and scrolling -------------------------------------------------------------
@@ -1075,26 +1207,48 @@ impl Emulator {
             .collect()
     }
 
-    // ---- images --------------------------------------------------------------------------
+    // ---- pictures ------------------------------------------------------------------------
+    //
+    // A picture is cut into tiles of one cell each, as xterm.js's image addon keeps it: every
+    // cell it covers shows one tile of it, text and all, and what moves or erases the cell
+    // does the same to its tile. The picture itself is kept until the line its last row was
+    // written on leaves the buffer or is erased, or until newer pictures need its room; the
+    // cells that still name it show a placeholder then.
 
-    /// Images to paint, with the buffer line of their top edge.
-    pub fn images(&self) -> Vec<ImagePlacement> {
-        let trimmed = self.lines_trimmed() as i64;
-        self.core
-            .images()
-            .into_iter()
-            .map(|image| ImagePlacement {
-                id: image.id,
-                line: (image.line - trimmed) as isize,
-                col: image.col,
-                offset: image.offset,
-                pixels: image.pixels,
-                width: image.width,
-                height: image.height,
-                cells: image.cells,
-                z_index: image.z_index,
-            })
-            .collect()
+    /// The pictures the terminal holds, the oldest first, each with the line of its buffer its
+    /// marker is on.
+    pub fn pictures(&self) -> Vec<Picture> {
+        self.core.pictures()
+    }
+
+    /// One of them.
+    pub fn picture(&self, id: u64) -> Option<Picture> {
+        self.core.picture(id)
+    }
+
+    /// Whether any cell can show a picture: none does before the first picture came.
+    pub fn has_pictures(&self) -> bool {
+        self.core.has_pictures()
+    }
+
+    /// The tiles in the cells of a buffer line, by column.
+    pub fn picture_tiles(&self, line: usize) -> Vec<PictureTile> {
+        self.core.picture_tiles(line)
+    }
+
+    /// The buffer lines that have tiles, with them.
+    pub fn picture_lines(&self) -> Vec<(usize, Vec<PictureTile>)> {
+        self.core.picture_lines()
+    }
+
+    /// The same for the primary screen's buffer while the alternate screen shows.
+    pub fn hidden_picture_lines(&self) -> &[(usize, Vec<PictureTile>)] {
+        self.core.hidden_picture_lines()
+    }
+
+    /// The pictures kitty's protocol was sent and still keeps, by id.
+    pub fn kitty_pictures(&self) -> Vec<KittyPicture> {
+        self.core.kitty_pictures()
     }
 
     // ---- whole-buffer operations ---------------------------------------------------------
@@ -1102,12 +1256,13 @@ impl Emulator {
     /// xterm's `clear()`: the cursor's line becomes the first line and everything else, the
     /// scrollback included, is cleared.
     pub fn clear(&mut self) {
-        if self.core.is_alt_screen() {
-            return;
-        }
+        // xterm.js clears the buffer that shows, and the markers of that buffer with it.
+        let shows = self.core.is_alt_screen();
         self.core.clear();
-        self.failed_commands.clear();
-        self.markers.retain(|_, (_, alternate)| *alternate);
+        if !shows {
+            self.failed_commands.clear();
+        }
+        self.markers.retain(|_, (_, alternate)| *alternate != shows);
         self.display_offset = 0;
         self.collect_core_events();
     }
@@ -1194,7 +1349,7 @@ impl TextBuffer for Emulator {
     }
 
     fn is_wrapped(&self, line: usize) -> bool {
-        line > 0 && self.core.wraps(line - 1)
+        self.core.continues(line)
     }
 
     fn line_cells(&self, line: usize) -> Option<Vec<CellText>> {
@@ -1696,25 +1851,48 @@ mod tests {
         term.set_cell_size(8.0, 16.0);
         let pixels = base64::engine::general_purpose::STANDARD.encode([255u8; 2 * 2 * 4]);
         term.write(format!("x\r\n\x1b_Ga=T,f=32,s=2,v=2;{pixels}\x1b\\").as_bytes());
-        let images = term.images();
-        assert_eq!(images.len(), 1);
+        let pictures = term.pictures();
+        assert_eq!(pictures.len(), 1);
+        let picture = &pictures[0];
         assert_eq!(
-            (
-                images[0].line,
-                images[0].col,
-                images[0].width,
-                images[0].height
-            ),
-            (1, 0, 2, 2)
+            (picture.line, picture.width, picture.height),
+            (1, 2, 2),
+            "on the line its last row was written on"
         );
+        assert_eq!((picture.columns, picture.rows), (1, 1));
+        let tile = PictureTile {
+            col: 0,
+            picture: Some(picture.id),
+            tile: 0,
+        };
+        assert_eq!(term.picture_lines(), [(1, vec![tile])]);
         term.write(b"\r\n\r\n\r\n\r\n\r\n");
-        let images = term.images();
+        let pictures = term.pictures();
         assert_eq!(
-            images.len(),
+            pictures.len(),
             1,
-            "the image scrolls into the scrollback with its line"
+            "the picture scrolls into the scrollback with its line"
         );
-        assert_eq!(images[0].line, 1);
+        assert_eq!(pictures[0].line, 1);
+        assert_eq!(term.picture_tiles(1), [tile]);
+        // The cell is the picture's and has no text.
+        assert_eq!(line_text(&term, 1).unwrap(), "");
+    }
+
+    /// Where a terminal shows pictures: the first buffer line and the first column of the
+    /// cells that do, and how many columns and rows they are.
+    fn shown_pictures(term: &Emulator) -> Option<(usize, usize, usize, usize)> {
+        let lines: Vec<(usize, Vec<usize>)> = term
+            .picture_lines()
+            .into_iter()
+            .map(|(line, tiles)| {
+                let shown = tiles.iter().filter(|tile| tile.picture.is_some());
+                (line, shown.map(|tile| tile.col).collect::<Vec<_>>())
+            })
+            .filter(|(_, cols)| !cols.is_empty())
+            .collect();
+        let (first, cols) = lines.first()?;
+        Some((*first, cols[0], cols.len(), lines.len()))
     }
 
     /// The frames of `hack/terminal-graphics.test.mjs`: a full-screen program crops a picture
@@ -1734,24 +1912,8 @@ mod tests {
         term.set_cell_size(8.0, 16.0);
         let mut frame = |name: &str, top: usize, rows: usize, data: String| {
             term.write(format!("\x1b[?2026h\x1b[{};3H{data}\x1b[?2026l", top + 1).as_bytes());
-            let shown: Vec<_> = term
-                .images()
-                .iter()
-                .map(|image| {
-                    (
-                        image.line,
-                        image.col,
-                        image.cells,
-                        image.width,
-                        image.height,
-                    )
-                })
-                .collect();
-            let expected: Vec<_> = (rows > 0)
-                .then_some((top as isize, 2, Some((60.0, rows as f32)), 1, 1))
-                .into_iter()
-                .collect();
-            assert_eq!(shown, expected, "{name}");
+            let expected = (rows > 0).then_some((top, 2, 60, rows));
+            assert_eq!(shown_pictures(&term), expected, "{name}");
         };
         // The program sends a new bitmap at a viewport edge, but only moves its placement
         // while the entire image stays in the viewport.
@@ -1782,23 +1944,25 @@ mod tests {
         for id in 1..=3 {
             term.write(kitty_image(id, 250).as_bytes());
         }
-        assert_eq!(term.images().len(), 3);
+        let ids = |term: &Emulator| -> Vec<u64> {
+            let pictures = term.pictures();
+            pictures.iter().map(|picture| picture.id).collect()
+        };
+        assert_eq!(ids(&term), [1, 2, 3]);
         assert!((term.image_storage_usage() - 0.75).abs() < 1e-9);
         // The smallest limit the addon takes holds two of them: the oldest goes.
         term.set_image_storage_limit(0.5);
-        let ids: Vec<u64> = term.images().iter().map(|image| image.id).collect();
-        assert_eq!(ids.len(), 2);
-        let newest = *ids.iter().max().unwrap();
+        assert_eq!(ids(&term), [2, 3]);
         // A new image makes room by dropping the oldest again.
         term.write(kitty_image(4, 250).as_bytes());
-        let after: Vec<u64> = term.images().iter().map(|image| image.id).collect();
-        assert_eq!(after.len(), 2);
-        assert!(after.contains(&newest));
-        assert!(!after.contains(&ids.iter().copied().min().unwrap()));
+        assert_eq!(ids(&term), [3, 4]);
         // An image larger than the whole limit is still shown, alone.
         term.write(kitty_image(5, 400).as_bytes());
-        assert_eq!(term.images().len(), 1);
-        assert_eq!(term.images()[0].width, 400);
+        assert_eq!(ids(&term), [5]);
+        assert_eq!(term.pictures()[0].width, 400);
+        // The cells of the pictures that went still name them, and show a placeholder.
+        assert!(term.picture(4).is_none());
+        assert!(term.has_pictures());
         // A background tab's limit is a quarter of the visible one's.
         assert_eq!(BACKGROUND_IMAGE_STORAGE_MB * 4.0, ACTIVE_IMAGE_STORAGE_MB);
     }
@@ -1930,6 +2094,31 @@ mod tests {
     }
 
     #[test]
+    fn marks_follow_their_lines_through_a_resize_behind_a_full_screen_program() {
+        let mut term = emulator(10, 4);
+        term.write(b"0123456789abcdef\r\n");
+        term.write(b"\x1b]133;C\x07false\r\n\x1b]133;D;1\x07$ ");
+        let failed = term.failed_command_lines();
+        assert_eq!(line_text(&term, failed[0]).unwrap(), "false");
+        term.write(b"\x1b[?1049hfull screen");
+        // Wider: the wrapped line above joins behind the program, and the mark moves up.
+        term.resize(20, 4);
+        term.write(b"\x1b[?1049l");
+        assert_eq!(line_text(&term, 0).unwrap(), "0123456789abcdef");
+        let failed = term.failed_command_lines();
+        assert_eq!(failed, [1]);
+        assert_eq!(line_text(&term, failed[0]).unwrap(), "false");
+        // Narrower, and seen while the program still runs: the scrollbar's marks are the
+        // primary screen's.
+        term.write(b"\x1b[?1049h");
+        term.resize(4, 4);
+        term.write(b"\x1b[?1049l");
+        let failed = term.failed_command_lines();
+        assert_eq!(line_text(&term, failed[0]).unwrap(), "fals");
+        assert_eq!(line_text(&term, failed[0] + 1).unwrap(), "e");
+    }
+
+    #[test]
     fn a_mark_on_a_row_that_joins_the_line_above_is_disposed() {
         let mut term = emulator(4, 4);
         // A failed command whose mark sits on the second row of a wrapped line.
@@ -1972,7 +2161,8 @@ mod tests {
         term.set_cell_size(8.0, 16.0);
         // A 1×6 red sixel column.
         term.write(b"\x1bPq#0;2;100;0;0#0~\x1b\\");
-        assert_eq!(term.images().len(), 1, "sixel");
+        assert_eq!(term.pictures().len(), 1, "sixel");
+        assert_eq!(term.pictures()[0].protocol, PictureProtocol::Sixel);
         // A 1×1 PNG through iTerm2's OSC 1337.
         const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==";
         let size = base64::engine::general_purpose::STANDARD
@@ -1980,7 +2170,8 @@ mod tests {
             .unwrap()
             .len();
         term.write(format!("\r\n\x1b]1337;File=inline=1;size={size}:{PNG}\x07").as_bytes());
-        assert_eq!(term.images().len(), 2, "iTerm2");
+        assert_eq!(term.pictures().len(), 2, "iTerm2");
+        assert_eq!(term.pictures()[1].protocol, PictureProtocol::Iterm);
     }
 
     #[test]
@@ -2203,17 +2394,48 @@ mod tests {
             replies(&mut term),
             "\x1bP1$r61;1\"p\x1b\\\x1bP1$r0\"q\x1b\\\x1bP0$r\x1b\\"
         );
-        // What the program set, and asking for the scroll region moves nothing.
+        // What the program set, and asking for the scroll region moves nothing. The cursor is
+        // the one of the options, whatever DECSCUSR chose.
         term.write(b"\x1b[2;4r\x1b[3;5Hx\x1b[5 q\x1b[1\"q");
         term.write(b"\x1bP$qr\x1b\\\x1bP$q q\x1b\\\x1bP$q\"q\x1b\\y");
         assert_eq!(
             replies(&mut term),
-            "\x1bP1$r2;4r\x1b\\\x1bP1$r5 q\x1b\\\x1bP1$r1\"q\x1b\\"
+            "\x1bP1$r2;4r\x1b\\\x1bP1$r1 q\x1b\\\x1bP1$r1\"q\x1b\\"
         );
+        term.set_cursor_options(CursorShape::Bar, false);
+        term.write(b"\x1b[?12h\x1bP$q q\x1b\\\x1b[?12$p");
+        assert_eq!(replies(&mut term), "\x1bP1$r6 q\x1b\\\x1b[?12;2$y");
         assert_eq!(screen(&term)[2], "    xy");
         // The region still holds: a line feed on its last row scrolls inside it.
         term.write(b"\x1b[4;1Hlast\nz");
         assert_eq!(screen(&term)[2..5], ["last", "    z", ""]);
+    }
+
+    /// `CSI ? 996 n`, and the reports `CSI ? 2031 h` asks for: one for every color a program
+    /// or the theme sets (`CoreBrowserTerminal._reportColorScheme`, `ThemeService`).
+    #[test]
+    fn tells_dark_colors_from_light_ones() {
+        let mut term = emulator(10, 2);
+        term.write(b"\x1b[?996n");
+        assert_eq!(replies(&mut term), "\x1b[?997;1n");
+        term.write(b"\x1b]11;#ffffff\x07\x1b[?996n");
+        assert_eq!(replies(&mut term), "\x1b[?997;2n");
+        term.write(b"\x1b[?2031h\x1b]111\x07");
+        assert_eq!(replies(&mut term), "\x1b[?997;1n");
+        term.write(b"\x1b]4;1;#123456;3;#654321\x07\x1b]104;1;3\x07\x1b]104\x07");
+        assert_eq!(replies(&mut term), "\x1b[?997;1n".repeat(5));
+        term.write(b"\x1b]10;#000000;#ffffff\x07");
+        assert_eq!(replies(&mut term), "\x1b[?997;2n".repeat(2));
+        // The theme the user picks is a change too.
+        term.write(b"\x1b]110\x07\x1b]111\x07");
+        term.take_events();
+        let mut light = term.theme().clone();
+        (light.background, light.foreground) = ("#ffffff".into(), "#000000".into());
+        term.set_theme(&light);
+        assert_eq!(replies(&mut term), "\x1b[?997;2n");
+        // Both resets end the reports.
+        term.write(b"\x1b[!p\x1b]11;#000000\x07\x1b[?2031h\x1bc\x1b]11;#ffffff\x07");
+        assert_eq!(replies(&mut term), "");
     }
 
     #[test]
@@ -2265,7 +2487,7 @@ mod tests {
                 (9, 2),
                 (12, 1),
                 (25, 1),
-                (45, 0),
+                (45, 2),
                 (47, 2),
                 (66, 2),
                 (67, 4),
@@ -2306,15 +2528,18 @@ mod tests {
             .into_iter()
             .filter_map(|(mode, value)| (value == 1).then_some(mode))
             .collect();
+        // Mode 12 is the option `cursorBlink`, which DECSCUSR leaves alone.
         assert_eq!(
             set,
-            [1, 6, 47, 66, 1003, 1004, 1016, 1047, 1048, 1049, 2004, 2026]
+            [
+                1, 6, 12, 47, 66, 1003, 1004, 1016, 1047, 1048, 1049, 2004, 2026
+            ]
         );
-        let reset: Vec<u32> = ask(&mut term, true, &[7, 12, 25, 9, 1000, 1002, 1006])
+        let reset: Vec<u32> = ask(&mut term, true, &[7, 25, 9, 1000, 1002, 1006])
             .into_iter()
             .filter_map(|(mode, value)| (value == 2).then_some(mode))
             .collect();
-        assert_eq!(reset, [7, 12, 25, 9, 1000, 1002, 1006]);
+        assert_eq!(reset, [7, 25, 9, 1000, 1002, 1006]);
         assert_eq!(ask(&mut term, false, &[4, 20]), [(4, 1), (20, 1)]);
     }
 
@@ -2714,16 +2939,16 @@ mod tests {
     }
 
     /// Where the cursor is after `image` came on the second row of a screen of 80 by 24,
-    /// first row and column 0, and the buffer line the image is on.
-    fn after_image(cell: (f32, f32), image: &str) -> ((usize, usize), isize) {
+    /// first row and column 0, and the buffer line the image starts on.
+    fn after_image(cell: (f64, f64), image: &str) -> ((usize, usize), usize) {
         let mut term = emulator(80, 24);
         term.set_cell_size(cell.0, cell.1);
         term.write(b"$ show\r\n");
         term.write(image.as_bytes());
-        let images = term.images();
-        assert_eq!(images.len(), 1);
+        assert_eq!(term.pictures().len(), 1);
         let cursor = term.cursor();
-        ((cursor.line, cursor.col), images[0].line)
+        let (line, ..) = shown_pictures(&term).unwrap();
+        ((cursor.line, cursor.col), line)
     }
 
     /// xterm.js's image addon gives an image at the size of its pixels `ceil(pixels / cell)`
@@ -2734,7 +2959,7 @@ mod tests {
     /// half a pixel short of a whole number, 19.5 pixels here; the engine counts with 20.
     #[test]
     fn an_image_ends_on_the_last_row_it_reaches_into_when_a_cell_is_not_whole_pixels() {
-        const HALF: (f32, f32) = (8.0, 19.5);
+        const HALF: (f64, f64) = (8.0, 19.5);
         // 120 pixels are 6.15 rows: the image reaches into a seventh.
         assert_eq!(after_image(HALF, &sixel_image(240, 120)), ((7, 0), 1));
         // 78 pixels are four rows, and no more.
@@ -2743,12 +2968,12 @@ mod tests {
         assert_eq!(after_image(HALF, &iterm_image(320, 160, "")), ((9, 40), 1));
         assert_eq!(after_image(HALF, &kitty_png(320, 160, "")), ((9, 40), 1));
         // With cells of whole pixels the engine counts as the addon does.
-        const WHOLE: (f32, f32) = (8.0, 20.0);
+        const WHOLE: (f64, f64) = (8.0, 20.0);
         assert_eq!(after_image(WHOLE, &sixel_image(240, 120)), ((6, 0), 1));
         assert_eq!(after_image(WHOLE, &iterm_image(320, 160, "")), ((8, 40), 1));
         assert_eq!(after_image(WHOLE, &kitty_png(320, 160, "")), ((8, 40), 1));
         // Columns too: 320 pixels are 37.6 columns of 8.5.
-        const NARROW: (f32, f32) = (8.5, 20.0);
+        const NARROW: (f64, f64) = (8.5, 20.0);
         assert_eq!(after_image(NARROW, &sixel_image(240, 120)), ((6, 0), 1));
         assert_eq!(
             after_image(NARROW, &iterm_image(320, 160, "")),
@@ -2769,17 +2994,17 @@ mod tests {
 
     #[test]
     fn an_image_sized_in_cells_or_told_to_leave_the_cursor_keeps_the_engines_count() {
-        const HALF: (f32, f32) = (8.0, 19.5);
+        const HALF: (f64, f64) = (8.0, 19.5);
         // kitty's `c` and `r`: the image is stretched over the cells.
         assert_eq!(
             after_image(HALF, &kitty_png(320, 160, ",c=20,r=5")),
             ((5, 20), 1)
         );
-        // `C=1` and `doNotMoveCursor`: the cursor stays.
+        // `C=1`: the cursor stays. The addon knows no `doNotMoveCursor` of iTerm2's.
         assert_eq!(after_image(HALF, &kitty_png(320, 160, ",C=1")), ((1, 0), 1));
         assert_eq!(
             after_image(HALF, &iterm_image(320, 160, ";doNotMoveCursor=1")),
-            ((1, 0), 1)
+            ((9, 40), 1)
         );
         // An iTerm2 image given a size in cells covers them.
         assert_eq!(
@@ -2801,7 +3026,8 @@ mod tests {
         term.write(sixel_image(240, 120).as_bytes());
         term.write(b"\r\nafter");
         assert_eq!(term.scrollback_len(), 3);
-        assert_eq!(term.images()[0].line, 3);
+        assert_eq!(shown_pictures(&term), Some((3, 0, 30, 7)));
+        assert_eq!(term.pictures()[0].line, 9);
         let cursor = term.cursor();
         assert_eq!((cursor.line, cursor.col), (10, 5));
         assert_eq!(line_text(&term, 10).unwrap(), "after");

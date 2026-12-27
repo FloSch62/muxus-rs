@@ -57,69 +57,69 @@ output at the sequences Muxus handles itself, and in the emulator on top of the 
   switched on, so a character keeps the width `wcwidth` gives it; nor are its left and right
   margins (`?69`), with which `CSI s` would not save the cursor. Kitty keyboard flags come from
   the engine.
+- **What xterm.js's parser does with a sequence** is done before the engine sees it
+  (`filter.rs`): only the ESC and CSI sequences xterm.js has a handler for go on (`CSI Ps ^` as
+  its scroll down; XTMODKEYS, DECSCL, DECBI and the like are dropped as there); a private marker
+  counts where its reader lets it, a sequence with a faulty part ends without acting, C0
+  controls inside a sequence act at once, a character that is not ASCII ends a sequence the way
+  its table says, SOS and PM strings are swallowed up to ESC, CAN, SUB or ST, and a write is read
+  in pieces of 131072 bytes as xterm.js reads it. Invalid UTF-8 shows nothing; C1 controls sent
+  as UTF-8 act.
+- **Character sets** are xterm.js's own (`engine/charsets.rs`, its `Charsets.ts` tables): the
+  national sets, G0 to G3 with SO, SI, LS2, LS3 and LS1R, the list DECSC keeps with its length,
+  REP printing through the set again, `?2h` (DECANM) putting the four back. `?3` (DECCOLM) does
+  nothing, as in the Electron app, which leaves `windowOptions.setWinLines` off.
+- **`?45`** (reverse wraparound) is done; **`?12`** changes nothing, as in the Electron app
+  (xterm.js acts on it only with `quirks.allowSetCursorBlink`, which Muxus leaves off); DECRQM 12
+  and DECRQSS `SP q` answer from the cursor preferences as xterm.js does from its options.
+- **A change of width** is xterm.js's `Buffer.resize` ported (`engine/resize.rs`), also for the
+  screen behind a full-screen program, and what is marked on lines (failed commands, command
+  marks, the saved cursor's line, pictures) follows them through it in both cases. A scrollback
+  of 0 lines is not rewrapped, a scrollback setting changed while the terminal runs trims or
+  keeps lines as xterm.js's ring does.
+- **Pictures** are kept the way `@xterm/addon-image` keeps them (`engine/images`), with the
+  options the Electron app gives the addon, at cells that are not whole pixels too.
 
 ## What still differs from xterm.js
 
-Found with `hack/term-oracle.mjs` (`terminal-perf.md`, "A new release of rio-vt"), with made-up
-resizes and in the app. Each with what a user sees of it.
+Compared with `hack/term-oracle.mjs` (xterm.js in Node), `hack/term-oracle-browser.mjs` (headless
+Chromium with `@xterm/addon-image` as the Electron app loads it) and
+`hack/term-oracle-compare.mjs`, on the corpus of `tests/it/engine_states.rs` (235 cases: 134 of
+text, 101 of pictures) and on made-up cases (`MUXUS_TERM_RESIZES`, `_MARKS`, `_MIXED`,
+`_OPTIONS`, `_BYTES`, `_SEQUENCES`, each also cut into pieces of a few bytes with
+`MUXUS_TERM_PIECES`, and at scrollbacks of 0, 1, 2, 3, 50, 1000 and 10000 lines). The numbers are
+in `terminal-perf.md`, "Closing the list against xterm.js".
 
-Text and cursor:
+What is left, each with why it stays:
 
-- **Bytes that are not UTF-8** show as `�`; xterm.js shows nothing for them. Seen when a
-  program prints a Latin-1 or a binary file.
-- **C1 controls sent as UTF-8** (U+0080 to U+009F, such as U+009B for CSI) are ignored, so the
-  rest of such a sequence shows as text (`31m`); xterm.js runs them. Programs that send 8-bit
-  controls to a UTF-8 terminal are rare.
-- **Reverse wraparound** (`?45`) is not done and is reported as unknown: Backspace in the first
-  column stays there. xterm.js has the mode; shells do not switch it on.
-- **`CSI ? 12 h` and `l`** do not change the cursor's blinking, which follows the preference and
-  DECSCUSR; in xterm.js they do, so there the cursor stops blinking once a curses program has
-  put it back with `cnorm`. DECRQM and DECRQSS report the program's own choice or a cursor
-  that blinks, not the preference.
-- **A cursor that waits to wrap** reports the last column to `CSI 6 n`; xterm.js reports one
-  more than the screen has.
-- **Wrap marks** in three corners. A character written into the last column of a row that
-  wraps, without the line being written on, ends the wrap there (a copy then has a line break
-  at that place and a narrower window wraps the two parts each by itself). An explicit line
-  feed onto the second row of a wrapped line leaves the two joined (no line break in a copy).
-  The first row left of a line whose beginning has left a full scrollback is not marked as a
-  continuation (nothing to see: there is no row above it).
-- **ICH on the right half of a wide character** leaves a blank cell where xterm.js leaves a
-  cell of no width: nothing to see, one space more in a copy of that row.
-- **A resize** keeps text in corners where xterm.js drops it (rows with text below the
-  cursor that its count of blank rows takes away). While a full-screen program runs, the screen
-  behind it is rewrapped when the program leaves, by the engine's rules: the line the cursor
-  was on is rewrapped too, and failed-command marks and the saved cursor of that screen do not
-  follow their lines, so a mark can sit a row off after quitting a program in a window that
-  was resized meanwhile.
-- **A scrollback of 0 lines** (xterm.js then does not rewrap) and the rules xterm.js follows
-  under Windows' ConPTY were not compared.
+- **A buffer xterm.js itself breaks.** A narrower width with a full scrollback and the cursor
+  above the last line can leave xterm.js's screen reaching past the end of its buffer: it counts
+  one line too few in `_reflowSmaller`, names the fault in `Buffer.resize` ("the cursor
+  position invariant ... can be violated during reflow") and from then on reads lines through
+  `CircularList.get`, which wraps round, so one line is there twice and another not at all. The
+  engine is the same as xterm.js up to that step (10 of the made-up cases reach it) and then
+  keeps every line once: rio-vt's grid is one ring of rows with each row in one place, and
+  holding a row twice would need a change in rio-vt itself.
+- **XTPUSHCOLORS, XTPOPCOLORS and XTREPORTCOLORS** (`CSI # P`, `Q`, `R`) are done and answered;
+  xterm.js has no handler for them. They were in this app before the port and are kept on
+  purpose (the one line of the corpus that differs: `reports`, step 3). Taking their arm out of
+  `filter.rs` (`csi_known`) makes them ignored as in xterm.js.
 
-Pictures:
+Not differences, for whoever looks for them here:
 
 - **kitty animation** (`a=f`, `a=a`, `a=c`) is answered with `EINVAL:unsupported action`, as the
-  image addon answers it: `kitten icat` of a GIF and programs such as kitty-doom show their
-  first picture only, as in the Electron app. The engine before rio-vt played them.
-- **A picture sent again under its number** without naming a placement gets a further placement
-  and keeps the earlier ones, as in kitty; the engine before replaced them. The addon was not
-  compared here (it needs a browser).
-- **With a cell that is not whole pixels** (the usual case on a scaled display) the engine
-  counts with the cell rounded up. The text after a picture in its own size goes on where the
-  addon puts it, but the engine does not know the last sliver of a row such a picture reaches
-  into (text written there does not cut the picture); a picture cut by text or by the edge is
-  drawn over the engine's cells, at most 2.5 % squeezed; an iTerm2 picture given a size is up
-  to 2.5 % shorter than in xterm.js; a kitty picture sized by `c` or `r` alone can take a row
-  more or fewer.
-- **An iTerm2 picture given a width, a height and `preserveAspectRatio`** is fitted inside the
-  box, as iTerm2 does; the addon goes by the width alone.
-- **A kitty picture that ends in the last column** leaves the cursor on that column (xterm.js:
-  waiting to wrap), and one that ends on the last row of the screen scrolls one line more.
-- **A picture that SU or DL scroll over the top of the screen** is cut at the first row.
+  image addon answers it: `kitten icat` of a GIF shows its first picture only, as in the Electron
+  app.
+- **The rules xterm.js follows under Windows' ConPTY** do not apply: the client never sets
+  `windowsPty`.
 
 Speed and memory (`terminal-perf.md`): the rows of the scrollback are held at full width until
-a terminal has rested (a flood of short lines peaks 8 to 16 MiB higher than before, and lower
-afterwards), the first resize of a packed scrollback unpacks it (7 to 16 ms), and one output
-batch takes 4 to 9 ms while a tab's scrollback fills for the first time.
+a terminal has rested (a flood of short lines peaks 8 to 16 MiB higher than before rio-vt, and
+lower afterwards), the first resize of a packed scrollback unpacks it (7 to 22 ms), and one
+output batch takes 4 to 9 ms while a tab's scrollback fills for the first time. Open: a change of
+width no longer moves the scrollback into fresh pages (the engine's own rewrap did, xterm.js's
+ported one changes rows in place), so a scrollback of long styled lines keeps the memory it had
+through a resize where it shrank to half before.
 
 ## Status
 
@@ -174,7 +174,8 @@ batch takes 4 to 9 ms while a tab's scrollback fills for the first time.
 | Option key on macOS | `terminal/mac-option-key.ts` (0.16) | done | `muxus_term::mac_option_key` (tests ported), `muxus_os::keys` tells the left from the right Option key; Option types the layout's characters unless `macOptionAsMeta` names the key held. Compiled for macOS, not run on a Mac. |
 | Middle-click paste | `terminal/middle-click.ts` (0.18) | done | `muxus_term::middle_click` (tests ported): pastes on every platform through the question for several lines, the primary selection on Linux (which the terminal's selection now is), unless `middleClickAction` turns it off; only a click that began and ended in the terminal counts. |
 | Links to a port of the far host | `terminal/host-links.ts` (0.17) | done | `muxus_term::host_links` (tests ported): the port is forwarded first and the link opens where the forward answers; a forward that fails says so and the link opens as it is. `samePort` is not in `EnvironmentPortRequest` yet. |
-| Pinned size note | `terminal/pinned-size.ts` | done | `muxus_term::pinned_size` (tests ported). The window receives `terminal-size` for a tab of a kept terminal and does not hold the view to it yet: `TerminalView` has no call that pins a size. |
+| Pinned size note | `terminal/pinned-size.ts` | done | `muxus_term::pinned_size` (tests ported). |
+| A terminal held to the size its server gives (`terminal-size`) | `useTerminalDisplay.ts` (`applyServerSize`, `fitTerminal`, `sendWantedSize`, `resetSize`), `TerminalViewImpl.tsx` | done | `TerminalView::apply_server_size`: the grid takes the size and is held to it where it is not the one that fits, the pin set before the resize so that the size is not asked of the transport. While it is held a fit (the pane held still for 90 ms, the tab becoming the active one, zoom, a preference or a scale that changes the cells) resizes nothing: it lets go where the pane fits the size, and otherwise tells the transport what would fit, once per size. A server size that fits lets go too, `reset_size` forgets the pin and what was asked for a new connection without a fit, and a tab behind another one measures nothing. The grid stays in the pane's corner over the terminal's background; a larger one is scrolled to as in a box with `overflow: auto` (scrollbars that take their room, the wheel where xterm would not keep it), and the size is noted bottom right where `pinned_size_noted` says so, with the client's text and hint. `PinnedSize`, `pinned_size()`. Tests in `view.rs`. |
 | Name of the far end from a program's title | `terminal/program-title.ts` (0.17) | done (data) | `muxus_term::program_title::{plain_program_title, name_from_title, ProgramTitles}` with program-title.test.ts; the view emits `TitleChanged`. Putting the name on the tab (`programTitle`, `takesProgramTitle` of `tab-titles.ts`) is the shell's, where the tab fields are. |
 | Colors a server that keeps the terminal is told | `terminal/terminal-colors.ts` | done (data) | `muxus_term::terminal_colors::{hex_color, theme_colors}` (the `themeColors` tests of rex-replies.test.ts); sent as `colors` by the Rex side. |
 | A terminal that leaves questions unanswered | `terminal/rex-replies.ts` | done (replaced) | `Emulator::set_replies_muted` / `TerminalView::set_replies_muted`: the engine and the emulator answer by themselves, so their answers are held back in place of the questions, the answer to a picture included (`isGraphicsReply` has nothing to tell apart: answers never come as input here). Turned on by the Rex and tmux side for a kept target. |
@@ -192,6 +193,9 @@ batch takes 4 to 9 ms while a tab's scrollback fills for the first time.
   (`SelectionService.ts`), search (`addon-search`), serializer (`addon-serialize`), URL matching
   (`addon-web-links`), overview ruler geometry (`OverviewRulerRenderer.ts`).
 - xterm.js `MoveToCell.ts` (MIT, © 2018 The xterm.js authors): Alt+click cursor moves.
+- xterm.js `Charsets.ts`, `EscapeSequenceParser.ts` and `InputHandler.ts` (MIT, © 2016, 2018 The
+  xterm.js authors): the tables of the character sets (`engine/charsets.rs`) and the rules of
+  what ends, ignores or acts inside a control sequence (`filter.rs`).
 - xterm.js `Buffer.ts`, `BufferReflow.ts` and `BufferLine.ts` (MIT, © 2017-2019 The xterm.js
   authors): the rules of the buffer resize, written anew over the engine's rewrap
   (`engine/resize.rs`). The image addon's `ImageStorage.ts` and `KittyGraphicsHandler.ts` (MIT,

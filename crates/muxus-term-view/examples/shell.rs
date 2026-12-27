@@ -7,7 +7,8 @@
 //!
 //! Environment knobs for screenshots: `MUXUS_TERM_LINE_HEIGHT` (the capture harness uses 1.1),
 //! `MUXUS_TERM_SCHEME` (a scheme id), `MUXUS_TERM_APP_LIGHT` (light app chrome),
-//! `MUXUS_TERM_SEARCH` (open find with this query).
+//! `MUXUS_TERM_SEARCH` (open find with this query), `MUXUS_TERM_SERVER_SIZE` (`COLSxROWS`: the
+//! terminal is held to this size as by a server that decides it, such as tmux).
 
 use std::io::{Read, Write};
 use std::path::PathBuf;
@@ -189,6 +190,12 @@ fn main() {
                 settings.app_dark = false;
             }
             let search = std::env::var("MUXUS_TERM_SEARCH").ok();
+            let server_size = std::env::var("MUXUS_TERM_SERVER_SIZE")
+                .ok()
+                .and_then(|size| {
+                    let (cols, rows) = size.split_once('x')?;
+                    Some((cols.parse::<u32>().ok()?, rows.parse::<u32>().ok()?))
+                });
             let bounds = Bounds::centered(None, size(px(1420.0), px(880.0)), cx);
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -218,6 +225,16 @@ fn main() {
                 );
                 terminal.update(cx, |view, cx| {
                     window.focus(view.focus_handle(), cx);
+                    if let Some((cols, rows)) = server_size {
+                        cx.spawn(async move |this, cx| {
+                            cx.background_executor()
+                                .timer(std::time::Duration::from_millis(2500))
+                                .await;
+                            let _ =
+                                this.update(cx, |view, cx| view.apply_server_size(cols, rows, cx));
+                        })
+                        .detach();
+                    }
                     if let Some(term) = search {
                         cx.spawn_in(window, async move |this, cx| {
                             cx.background_executor()
