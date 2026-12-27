@@ -200,10 +200,15 @@ impl Popup {
     }
 
     /// The menu has closed and is on its way out, `left` of it still showing (see
-    /// [`fade_left`]; MUI keeps a closed menu mounted until its `Fade` is through). What is
-    /// drawn is the picture of the menu where it was and nothing more: no press reaches its
-    /// rows or dismisses anything, a press beside it goes where it lands, and the keyboard
-    /// is not in it. Whoever shows it draws it again for every frame until nothing is left.
+    /// [`fade_left`]; MUI keeps a closed menu mounted until its `Fade` is through, and its
+    /// backdrop with it). What is drawn is the picture of the menu where it was, over the
+    /// backdrop that still covers the window: a press anywhere lands on that and goes no
+    /// further, whatever is under it keeps no hover, nothing is dismissed any more, and the
+    /// keyboard is not in the menu. Measured in the client: for the 120 ms a menu fades,
+    /// every point of the window answers with the backdrop, and a press on a button under
+    /// it does nothing. A list that stood open off a row is not in the picture, there as
+    /// here: it closes with the menu, in the first frame of the fade. Whoever shows the
+    /// menu draws it again for every frame until nothing is left.
     pub fn leaving(mut self, left: f32) -> Self {
         self.leaving = Some(left.clamp(0., 1.));
         self
@@ -285,23 +290,38 @@ impl RenderOnce for Popup {
         };
         if let Some(left) = self.leaving {
             // Laid out under a name of its own, the rows have none of the state they had as
-            // the open menu's: no list stands open off a row. The sheet over them takes the
-            // presses that would reach them.
+            // the open menu's: no list stands open off a row. The backdrop takes every press
+            // of the window, and the sheet over the rows those that would reach them.
+            let swallow =
+                |_: &gpui_kit::MouseDownEvent, _: &mut Window, cx: &mut App| cx.stop_propagation();
             return deferred(
-                placed.child(
-                    surface.child(
-                        div()
-                            .id("menu-leaving")
-                            .relative()
-                            .child(div().opacity(left).child(content))
-                            .child(
-                                div()
-                                    .id("menu-leaving-cover")
-                                    .absolute()
-                                    .inset_0()
-                                    .occlude(),
+                anchored().position(point(px(0.), px(0.))).child(
+                    div()
+                        .id("menu-leaving-backdrop")
+                        .w(size.width)
+                        .h(size.height)
+                        .occlude()
+                        .on_mouse_down(MouseButton::Left, swallow)
+                        .on_mouse_down(MouseButton::Right, swallow)
+                        .on_mouse_down(MouseButton::Middle, swallow)
+                        .child(
+                            placed.child(
+                                surface.child(
+                                    div()
+                                        .id("menu-leaving")
+                                        .relative()
+                                        .child(crate::widgets::occlusion::occluder())
+                                        .child(div().opacity(left).child(content))
+                                        .child(
+                                            div()
+                                                .id("menu-leaving-cover")
+                                                .absolute()
+                                                .inset_0()
+                                                .occlude(),
+                                        ),
+                                ),
                             ),
-                    ),
+                        ),
                 ),
             )
             .with_priority(MENU_LAYER)

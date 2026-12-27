@@ -140,11 +140,14 @@ impl Render for Leaving {
     }
 }
 
-/// A menu that has closed still shows for as long as it fades, and is a picture only: a
-/// press on one of its rows reaches neither the row nor what the menu covers, and a press
-/// beside it lands where it is made, with nothing to dismiss any more.
+/// A menu that has closed still shows for as long as it fades, and is a picture only, over
+/// the backdrop it had while it was open (MUI keeps both until the `Fade` is through;
+/// measured in the client, where every point of the window answers with the backdrop for
+/// those 120 ms): a press on one of its rows reaches neither the row nor what the menu
+/// covers, a press beside it does not reach what it lands on, and there is nothing to
+/// dismiss any more.
 #[gpui::test]
-fn a_menu_on_its_way_out_takes_no_press_and_holds_none_back(cx: &mut TestAppContext) {
+fn a_menu_on_its_way_out_keeps_every_press_of_the_window(cx: &mut TestAppContext) {
     let flags: [Rc<Cell<bool>>; 4] = Default::default();
     let [row, under, beside, dismissed] = flags.clone();
     let (_, cx) = cx.add_window_view(|_, _| Leaving {
@@ -159,5 +162,12 @@ fn a_menu_on_its_way_out_takes_no_press_and_holds_none_back(cx: &mut TestAppCont
     cx.simulate_click(point(px(60.), px(30.)), Modifiers::default());
     assert_eq!(state(&flags), [false, false, false, false]);
     cx.simulate_click(point(px(320.), px(310.)), Modifiers::default());
-    assert_eq!(state(&flags), [false, false, true, false]);
+    assert_eq!(state(&flags), [false, false, false, false]);
+    // With the other button too, which would open a menu of what is under it.
+    cx.simulate_mouse_down(
+        point(px(320.), px(310.)),
+        MouseButton::Right,
+        Modifiers::default(),
+    );
+    assert_eq!(state(&flags), [false, false, false, false]);
 }
