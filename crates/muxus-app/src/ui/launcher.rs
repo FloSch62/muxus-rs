@@ -3,7 +3,8 @@
 
 use std::time::Instant;
 
-use muxus_app::features::forwarding::start::{DialAnswer, DialPrompt, start_tunnel};
+use muxus_app::features::desktop::always_on_top;
+use muxus_app::features::forwarding::start::{DialAnswer, DialPrompt, start};
 use muxus_app::features::launcher::catalog::LauncherAction;
 use muxus_app::features::launcher::sessions::{
     open_default_local_terminal, open_local_shell_profile,
@@ -22,11 +23,17 @@ use crate::ui::shell::AppShell;
 
 impl AppShell {
     /// What the launcher needs to know about this window.
-    fn launcher_context(&mut self, cx: &mut Context<Self>) -> LauncherContext {
+    fn launcher_context(&mut self, window: &Window, cx: &mut Context<Self>) -> LauncherContext {
         LauncherContext {
             environments: self.environment_launch_items(cx),
             tabs: self.tabs.tabs.clone(),
             active_id: self.tabs.active_id.clone(),
+            recent_tab_ids: self.tabs.recent_tab_ids().to_vec(),
+            editing_host: self
+                .overlays
+                .iter()
+                .any(|overlay| overlay.key == "host-editor"),
+            always_on_top: always_on_top::is_on_top(window, cx).unwrap_or(false),
             shown_command_group: self.shown_command_group(cx),
             wsl_shell_profiles: self.sidebar.read(cx).wsl_shell_profiles(),
             workspaces: self.workspaces.clone(),
@@ -38,7 +45,7 @@ impl AppShell {
         let Some(backend) = self.data.backend() else {
             return;
         };
-        let context = self.launcher_context(cx);
+        let context = self.launcher_context(window, cx);
         let launcher = open_quick_launcher(backend, context, window, cx);
         self.mount_overlay(
             "launcher",
@@ -122,7 +129,6 @@ impl AppShell {
             LauncherAction::Workspaces => self.open_workspaces(window, cx),
             LauncherAction::History => self.open_history("", None, window, cx),
             LauncherAction::Commands => self.open_command_buttons(window, cx),
-            LauncherAction::Scripts => self.open_scripts(None, window, cx),
             LauncherAction::Tunnels => self.set_forwarding_open(true, cx),
             LauncherAction::Environments => {
                 if let Some(hub) = self.environments_hub(cx) {
@@ -131,16 +137,30 @@ impl AppShell {
                     });
                 }
             }
+            LauncherAction::SourceControl => self.show_source_control(cx),
             LauncherAction::Sftp => {
+                // `fileBrowserConnection(tab)`: a local session's files are this computer's,
+                // an SSH session's are its connection's while the server offers SFTP.
                 if let Some(tab) = self.tabs.active_tab().cloned()
-                    && matches!(tab.profile, Some(SessionProfile::Ssh(_)))
-                    && tab.conn_id.is_some()
+                    && match &tab.profile {
+                        Some(SessionProfile::Local(_)) => true,
+                        Some(_) => {
+                            tab.conn_id.as_deref().is_some_and(|id| !id.is_empty())
+                                && tab.sftp_available != Some(false)
+                        }
+                        None => false,
+                    }
                 {
                     self.toggle_file_browser(&tab.id, cx);
                 }
             }
-            LauncherAction::FindTerminal => self.tabs.request_search(),
         }
+    }
+
+    /// `ui.setSidebarView('source-control')`. The sidebar's rail and its views are drawn by
+    /// the window views of 0.18; where this tree has no such view yet, nothing is shown.
+    fn show_source_control(&mut self, cx: &mut Context<Self>) {
+        cx.notify();
     }
 
     /// `startTunnel`: its sign-in questions go through this window's prompt dialogs.
@@ -154,7 +174,7 @@ impl AppShell {
         cx.spawn(async move |weak, cx| {
             let name = tunnel.name.clone().unwrap_or_else(|| tunnel.target.clone());
             let key = format!("tunnel:{}", tunnel.id);
-            let result = start_tunnel(
+            let result = start(
                 &backend,
                 &tunnel,
                 keepalive,
@@ -183,7 +203,9 @@ impl AppShell {
                     Ok(_) => {
                         this.show_toast(Status::Success, format!("Started tunnel “{name}”."), cx)
                     }
-                    Err(message) => this.show_toast(Status::Error, message, cx),
+                    // A sign-in the person cancelled is no failure to tell them about.
+                    Err(error) if error.cancelled => {}
+                    Err(error) => this.show_toast(Status::Error, error.message, cx),
                 }
             });
         })

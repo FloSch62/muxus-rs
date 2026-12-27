@@ -51,6 +51,9 @@ fn reach(
                 .local_host(Some(shared.local_environment().vars)),
             lease: None,
         }),
+        EnvironmentSource::Wsl { distribution } => {
+            Err(crate::routes::environments::wsl_unreachable(distribution))
+        }
         EnvironmentSource::Ssh { conn_id } => {
             if let Some(lease) = shared.connections.system_sessions().acquire(conn_id) {
                 // Commands run over the user's ssh; a tmux client needs a channel of

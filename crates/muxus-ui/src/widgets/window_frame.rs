@@ -17,6 +17,7 @@
 //! screenshots (a browser viewport) look.
 
 use std::collections::HashMap;
+use std::io::Write as _;
 use std::rc::Rc;
 
 use crate::zoom::px;
@@ -38,7 +39,8 @@ use gpui_kit::{Global, WindowId};
 pub fn open_or_quit<T: 'static>(opening: Task<gpui_kit::Result<T>>, cx: &App) {
     cx.spawn(async move |cx| {
         if let Err(error) = opening.await {
-            eprintln!("the window did not open: {error:#}");
+            // A console nobody reads any more must not turn this line into a panic.
+            let _ = writeln!(std::io::stderr(), "the window did not open: {error:#}");
             cx.update(|cx| cx.quit());
         }
     })

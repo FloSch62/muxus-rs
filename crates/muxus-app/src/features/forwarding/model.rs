@@ -9,7 +9,7 @@ use muxus_core::api::{
     ForwardType, HostUpsertRequest, SshHostEntry, TunnelInput, TunnelRecord,
 };
 
-pub use crate::features::host_editor::logic::forwards::{describe_forward, forward_flag};
+pub use super::rule::{describe_forward, forward_address, forward_flag, forward_url};
 
 /// A per-tunnel switch, offered in the row menu as well as the editor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -425,8 +425,109 @@ pub const SAVED_AS_TUNNEL: &str = "Saved — the tunnel can now be started witho
 pub const SAVED_TO_CONFIG: &str = "Saved to ssh config — starts with every connection.";
 pub const NO_TUNNELS: &str = "Saved tunnels start and stop port forwarding without opening a terminal — closing terminals never takes a running tunnel down.";
 pub const NO_CONNECTIONS: &str = "No live SSH connections. Forwards on open sessions appear here.";
-pub const ADHOC_CAPTION: &str =
-    "Belongs to this terminal session; save it as a tunnel to keep it after the terminal closes.";
+pub const NO_FORWARDS: &str = "No forwards.";
+
+/// The rule a tunnel row shows: what is running once it is up, since that says where the
+/// forward really listens, otherwise what was saved.
+pub fn shown_rule(tunnel: &TunnelRecord, running: Option<&ForwardInfo>) -> ConfigForward {
+    match running.filter(|forward| forward.status == ForwardStatus::Active) {
+        Some(forward) => rule_of(
+            forward.kind,
+            forward.bind_port,
+            forward.target_host.as_deref(),
+            forward.target_port,
+        ),
+        None => rule_of(
+            tunnel.kind,
+            tunnel.bind_port,
+            tunnel.target_host.as_deref(),
+            tunnel.target_port,
+        ),
+    }
+}
+
+/// A rule's text in its two halves (`describeForward(rule).split(' → ')`): what it listens
+/// on and, unless it is a SOCKS proxy, where it leads.
+pub fn rule_halves(rule: &ConfigForward) -> (String, Option<String>) {
+    let text = describe_forward(rule);
+    match text.split_once(" → ") {
+        Some((source, target)) => (source.to_owned(), Some(target.to_owned())),
+        None => (text, None),
+    }
+}
+
+/// `ForwardTarget`: where a forward leads, the arrow held to it.
+pub fn target_text(target: &str) -> String {
+    format!("→\u{a0}{target}")
+}
+
+/// What a forward that is up offers at the address it listens on
+/// (`forwardAddressItems`). Nothing answers there while it is not.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AddressActions {
+    /// "Open in browser": the page of a local forward.
+    pub url: Option<String>,
+    /// "Copy address".
+    pub address: String,
+}
+
+pub fn address_actions(forward: Option<&ForwardInfo>) -> Option<AddressActions> {
+    let forward = forward.filter(|forward| forward.status == ForwardStatus::Active)?;
+    Some(AddressActions {
+        url: forward_url(forward.kind, forward.bind_port, forward.target_port),
+        address: forward_address(forward.bind_port),
+    })
+}
+
+/// The page a row's address opens: that of a local forward that is up.
+pub fn open_url(rule: &ConfigForward, active: bool) -> Option<String> {
+    active
+        .then(|| forward_url(rule.kind, rule.bind_port, rule.target_port))
+        .flatten()
+}
+
+/// The toast after "Copy address".
+pub fn copied_message(address: &str) -> String {
+    format!("Copied \"{address}\"")
+}
+
+/// Where the buttons of a session forward stand, by the width its connection has
+/// (`BESIDE_ADDRESS`, `BESIDE_RULE`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ForwardsLayout {
+    /// Too narrow for the buttons beside even an address: they go below the rule.
+    Below,
+    /// The sidebar: the buttons beside the address, where it leads on a line of its own.
+    BesideAddress,
+    /// A pane: the whole rule and its buttons on one line.
+    BesideRule,
+}
+
+/// The layout for a connection `width` px wide; the sidebar's until it was measured.
+pub fn forwards_layout(width: Option<f32>) -> ForwardsLayout {
+    match width {
+        Some(width) if width < 266. => ForwardsLayout::Below,
+        Some(width) if width > 440. => ForwardsLayout::BesideRule,
+        _ => ForwardsLayout::BesideAddress,
+    }
+}
+
+/// The connections a panel lists: every one, or in a tab's tool pane that tab's own.
+pub fn shown_connections<'a>(
+    connections: &'a [ConnectionInfo],
+    conn_id: Option<&str>,
+) -> Vec<&'a ConnectionInfo> {
+    connections
+        .iter()
+        .filter(|conn| conn_id.is_none_or(|id| conn.id == id))
+        .collect()
+}
+
+/// The start button's tooltip for a tunnel whose host connects with the computer's
+/// `ssh`, which a tunnel cannot use.
+pub fn system_openssh_tooltip(unavailable: &str, tunnel: &TunnelRecord) -> String {
+    format!("{unavailable}: {} uses it", tunnel.target)
+}
 
 #[cfg(test)]
 mod tests {
@@ -484,6 +585,125 @@ mod tests {
             use_config: None,
             sftp_available: true,
         }
+    }
+
+    #[test]
+    fn shows_the_rule_that_runs_once_a_tunnel_is_up() {
+        let saved = tunnel("t", None);
+        assert_eq!(shown_rule(&saved, None).bind_port, 3000);
+        // A tunnel that is starting shows what was saved.
+        let starting = forward("f", "c", Some("t"), ForwardStatus::Starting);
+        assert_eq!(shown_rule(&saved, Some(&starting)).bind_port, 3000);
+        let up = forward("f", "c", Some("t"), ForwardStatus::Active);
+        assert_eq!(shown_rule(&saved, Some(&up)).bind_port, 8080);
+    }
+
+    #[test]
+    fn splits_a_rule_into_what_it_listens_on_and_where_it_leads() {
+        let local = rule_of(
+            ForwardType::Local,
+            15432,
+            Some("db-01.prod.internal"),
+            Some(5432),
+        );
+        assert_eq!(
+            rule_halves(&local),
+            (
+                "127.0.0.1:15432".to_owned(),
+                Some("db-01.prod.internal:5432".to_owned())
+            )
+        );
+        assert_eq!(
+            target_text("db-01.prod.internal:5432"),
+            "→\u{a0}db-01.prod.internal:5432"
+        );
+        let socks = rule_of(ForwardType::Dynamic, 1080, None, None);
+        assert_eq!(
+            rule_halves(&socks),
+            ("SOCKS5 on 127.0.0.1:1080".to_owned(), None)
+        );
+        let remote = rule_of(ForwardType::Remote, 9000, Some("localhost"), Some(3000));
+        assert_eq!(
+            rule_halves(&remote),
+            ("remote :9000".to_owned(), Some("localhost:3000".to_owned()))
+        );
+    }
+
+    #[test]
+    fn offers_the_address_of_a_forward_only_while_it_is_up() {
+        assert_eq!(address_actions(None), None);
+        let starting = forward("f", "c", None, ForwardStatus::Starting);
+        assert_eq!(address_actions(Some(&starting)), None);
+        let failed = forward("f", "c", None, ForwardStatus::Error);
+        assert_eq!(address_actions(Some(&failed)), None);
+        // A local forward opens in the browser and its address can be copied.
+        let up = forward("f", "c", None, ForwardStatus::Active);
+        assert_eq!(
+            address_actions(Some(&up)),
+            Some(AddressActions {
+                url: Some("http://127.0.0.1:8080/".into()),
+                address: "127.0.0.1:8080".into(),
+            })
+        );
+        // The page behind a forward to an HTTPS port is asked for over HTTPS.
+        let https = ForwardInfo {
+            target_port: Some(8443),
+            ..up.clone()
+        };
+        assert_eq!(
+            address_actions(Some(&https)).unwrap().url.as_deref(),
+            Some("https://127.0.0.1:8080/")
+        );
+        // A SOCKS proxy and a remote forward are no pages; their address is copied all the same.
+        let socks = ForwardInfo {
+            kind: ForwardType::Dynamic,
+            bind_port: 1080,
+            target_host: None,
+            target_port: None,
+            ..up.clone()
+        };
+        assert_eq!(
+            address_actions(Some(&socks)),
+            Some(AddressActions {
+                url: None,
+                address: "127.0.0.1:1080".into(),
+            })
+        );
+        assert_eq!(
+            copied_message("127.0.0.1:1080"),
+            "Copied \"127.0.0.1:1080\""
+        );
+
+        let rule = rule_of(ForwardType::Local, 8080, Some("127.0.0.1"), Some(8080));
+        assert_eq!(
+            open_url(&rule, true).as_deref(),
+            Some("http://127.0.0.1:8080/")
+        );
+        assert_eq!(open_url(&rule, false), None);
+        assert_eq!(
+            open_url(&rule_of(ForwardType::Dynamic, 1080, None, None), true),
+            None
+        );
+    }
+
+    #[test]
+    fn puts_the_buttons_of_a_forward_where_its_connection_has_room() {
+        // Until the panel was measured it is the sidebar's.
+        assert_eq!(forwards_layout(None), ForwardsLayout::BesideAddress);
+        assert_eq!(forwards_layout(Some(265.9)), ForwardsLayout::Below);
+        assert_eq!(forwards_layout(Some(266.)), ForwardsLayout::BesideAddress);
+        assert_eq!(forwards_layout(Some(440.)), ForwardsLayout::BesideAddress);
+        assert_eq!(forwards_layout(Some(440.1)), ForwardsLayout::BesideRule);
+    }
+
+    #[test]
+    fn lists_every_connection_or_only_the_one_of_a_tab() {
+        let connections = [conn("web-01", 22), conn("db-01", 22)];
+        assert_eq!(shown_connections(&connections, None).len(), 2);
+        let own = shown_connections(&connections, Some("conn-db-01"));
+        assert_eq!(own.len(), 1);
+        assert_eq!(own[0].target, "db-01");
+        assert!(shown_connections(&connections, Some("gone")).is_empty());
     }
 
     #[test]

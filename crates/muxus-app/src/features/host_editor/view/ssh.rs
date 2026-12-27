@@ -4,12 +4,12 @@
 
 use std::rc::Rc;
 
-use muxus_core::api::{ForwardType, HostOptionExtra, SAVED_HOST_ALGORITHMS, SavedHostKind};
+use muxus_core::api::{HostOptionExtra, SAVED_HOST_ALGORITHMS, SavedHostKind};
 use muxus_core::js::js_trim;
 use muxus_core::protocol::RequestTty;
 use muxus_ui::gpui_kit::{
-    AnyElement, Context, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, px,
+    AnyElement, AppContext, Context, Div, Hsla, InteractiveElement, IntoElement, ParentElement,
+    SharedString, StatefulInteractiveElement, Styled, Window, div, px,
 };
 use muxus_ui::icon::SMALL;
 use muxus_ui::theme::{ActiveTheme, Theme, fonts};
@@ -18,6 +18,8 @@ use muxus_ui::widgets::{IconButton, Tooltip};
 use super::HostEditor;
 use super::form::{self, Choice};
 use super::icon_picker::{host_icon_picker, kind_icon};
+use crate::features::forwarding::rule::ForwardDraft;
+use crate::features::forwarding::rule_form::{ForwardRuleForm, ForwardRuleFormEvent};
 use crate::features::host_editor::logic::advanced_options::{
     LegacyPresetState, apply_legacy_preset, legacy_preset_state, option_value, unsupported_entries,
     with_option_value,
@@ -25,13 +27,15 @@ use crate::features::host_editor::logic::advanced_options::{
 use crate::features::host_editor::logic::draft::{
     ForwardX11Mode, RemoteCommandMode, Storage, draft_aliases,
 };
-use crate::features::host_editor::logic::forwards::{describe_forward, forward_flag};
+use crate::features::host_editor::logic::forwards::{
+    ForwardRuleDraft, describe_forward, forward_flag,
+};
 use crate::features::host_editor::logic::help::{remote_command_help, request_tty_help, x11_help};
 use crate::features::host_editor::logic::js::digits_only;
 use crate::features::host_editor::services::shorten_ssh_path;
 use crate::features::host_editor::widgets::section::caption_intro;
 use crate::features::host_editor::widgets::section::heading;
-use crate::features::host_editor::widgets::visuals::{diagram, host_color_picker};
+use crate::features::host_editor::widgets::visuals::host_color_picker;
 use crate::hosts::system_openssh::SYSTEM_OPENSSH_WINDOWS_UNAVAILABLE;
 use muxus_ui::widgets::Button;
 use muxus_ui::widgets::Chip;
@@ -39,8 +43,6 @@ use muxus_ui::widgets::display::divider;
 use muxus_ui::widgets::form_control::FormControl;
 use muxus_ui::widgets::form_control::FormControlLabel;
 use muxus_ui::widgets::form_field::{FieldBody, FormField};
-use muxus_ui::widgets::toggle_button::ToggleButton;
-use muxus_ui::widgets::toggle_button::ToggleButtonGroup;
 use muxus_ui::widgets::typography::code_size;
 use muxus_ui::widgets::typography::{body2, caption, mono, para};
 
@@ -530,7 +532,8 @@ impl HostEditor {
             .into_iter()
             .next()
             .or_else(|| (!self.ssh.hostname.is_empty()).then(|| self.ssh.hostname.clone()))
-            .unwrap_or_else(|| "SSH server".into());
+            // The form has its own words for a server without a name yet.
+            .unwrap_or_default();
         let platform = self.data.app_info.as_ref().map(|i| i.platform.clone());
         let x11 = self.data.x11.clone();
         let mode = self.ssh.forward_x11;
@@ -614,12 +617,7 @@ impl HostEditor {
                     row(1.)
                         .items_center()
                         .child(Chip::new(forward_flag(forward.kind)).mono().width(44.))
-                        .child(div().flex_1().min_w_0().child(mono(
-                            describe_forward(forward),
-                            12.,
-                            18.59,
-                            p.text.primary,
-                        )))
+                        .child(rule_line(&describe_forward(forward), p.text.primary))
                         .child(
                             div()
                                 .id(SharedString::from(format!("forward-remove-tip-{index}")))
@@ -646,123 +644,60 @@ impl HostEditor {
         col.into_any_element()
     }
 
-    /// The rule being written (`draft.pendingForward`): type toggle, live diagram and the
-    /// three fields. The Forwarding feature's shared form (`ForwardRuleForm.tsx`) takes this
-    /// place once it is there; it edits the same draft.
+    /// The rule being written (`draft.pendingForward`), in the form every forward is written
+    /// in (`ForwardRuleForm.tsx`, `useForwardRuleDraft`): the kinds, the route with its
+    /// diagram and the fields. The form edits the draft's pending rule.
     fn forward_rule_form(
         &mut self,
         server: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let theme = *cx.theme();
-        let kind = self.ssh.pending_forward.kind;
-        let entity = cx.entity().downgrade();
-        let toggle = |id: &'static str, value: ForwardType, label: &'static str| {
-            let entity = entity.clone();
-            ToggleButton::new(id, label, kind == value).on_click(move |_, _, cx| {
-                let _ = entity.update(cx, |this, cx| {
-                    this.ssh.pending_forward.kind = value;
-                    this.changed(cx);
-                });
-            })
-        };
-        let group = ToggleButtonGroup::new(vec![
-            toggle("forward-local", ForwardType::Local, "Local (-L)"),
-            toggle("forward-remote", ForwardType::Remote, "Remote (-R)"),
-            toggle("forward-dynamic", ForwardType::Dynamic, "SOCKS proxy (-D)"),
-        ]);
-        let rule = self.ssh.pending_forward.clone();
-        let bind = form::text_input_enter(
-            self,
-            "forward-bind",
-            window,
-            cx,
-            rule.bind_port.clone(),
-            |this, v, cx| {
-                let digits = digits_only(&v);
-                let fix = (digits != v).then(|| digits.clone());
-                this.ssh.pending_forward.bind_port = digits;
-                this.changed(cx);
-                fix
-            },
-            |this, window, cx| this.submit_forward(window, cx),
-        );
-        // "Add rule" on a rule that is not one yet marks what is missing.
-        let errors = self.forward_errors;
-        let port_missing = |port: &str| errors && port.is_empty();
-        let mut fields = row(1.5).child(
-            FormField::input("forward-bind-field", &bind)
-                .label(rule.bind_label())
-                .error(port_missing(&rule.bind_port))
-                .width(140.),
-        );
-        if kind != ForwardType::Dynamic {
-            let host = form::text_input(
-                self,
-                "forward-host",
-                window,
-                cx,
-                rule.target_host.clone(),
-                |this, v, cx| {
-                    this.ssh.pending_forward.target_host = v;
-                    this.changed(cx);
-                    None
-                },
-            );
-            let port = form::text_input_enter(
-                self,
-                "forward-port",
-                window,
-                cx,
-                rule.target_port.clone(),
-                |this, v, cx| {
-                    let digits = digits_only(&v);
-                    let fix = (digits != v).then(|| digits.clone());
-                    this.ssh.pending_forward.target_port = digits;
-                    this.changed(cx);
-                    fix
-                },
-                |this, window, cx| this.submit_forward(window, cx),
-            );
-            fields = fields
-                .child(
-                    FormField::input("forward-host-field", &host)
-                        .label("Target host")
-                        .error(errors && js_trim(&rule.target_host).is_empty()),
-                )
-                .child(
-                    FormField::input("forward-port-field", &port)
-                        .label("Target port")
-                        .error(port_missing(&rule.target_port))
-                        .width(140.),
+        let pending = form_draft(&self.ssh.pending_forward);
+        let form = match &self.forward_form {
+            Some((form, _)) => form.clone(),
+            None => {
+                let form = cx
+                    .new(|cx| ForwardRuleForm::new(pending.clone(), server.to_owned(), window, cx));
+                let events = cx.subscribe_in(
+                    &form,
+                    window,
+                    |this, form, event: &ForwardRuleFormEvent, window, cx| match event {
+                        ForwardRuleFormEvent::Changed => {
+                            this.ssh.pending_forward = pending_rule(form.read(cx).draft());
+                            this.changed(cx);
+                        }
+                        // Enter in a field adds the rule, as the button does.
+                        ForwardRuleFormEvent::Submit => this.submit_forward(window, cx),
+                    },
                 );
-        }
-        stack(2.)
-            .child(group)
-            .child(diagram(
-                &theme,
-                kind,
-                &rule.bind_port,
-                &rule.target_host,
-                &rule.target_port,
-                server,
-            ))
-            .child(fields)
-            .into_any_element()
+                self.forward_form = Some((form.clone(), events));
+                form
+            }
+        };
+        // The server is named as General names it, and the draft is the editor's: when
+        // another one took its place, the form shows that one.
+        form.update(cx, |form, cx| {
+            form.set_server(server.to_owned(), cx);
+            form.set_draft(pending, window, cx);
+        });
+        form.into_any_element()
     }
 
+    /// "Add rule": the pending rule joins the list and the next one starts from the same
+    /// kind and destination; a rule that is not one yet says what it lacks.
     fn submit_forward(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(rule) = self.ssh.pending_forward.rule() else {
-            self.forward_errors = true;
-            cx.notify();
+            if let Some((form, _)) = &self.forward_form {
+                form.update(cx, |form, cx| form.report_errors(window, cx));
+            }
             return;
         };
-        self.forward_errors = false;
         self.ssh.forwards.push(rule);
         self.ssh.pending_forward.after_submit();
-        self.inputs.set("forward-bind", "", window, cx);
-        self.inputs.set("forward-port", "", window, cx);
+        if let Some((form, _)) = &self.forward_form {
+            form.update(cx, |form, cx| form.clear_ports(window, cx));
+        }
         self.changed(cx);
     }
 
@@ -1197,5 +1132,51 @@ impl HostEditor {
                 p.text.secondary,
             ))
             .into_any_element()
+    }
+}
+
+/// A rule of the list: `fontSize: 12` on body2's line, in the monospace face, and the space
+/// between its words.
+const RULE_SIZE: f32 = 12.;
+const RULE_LINE: f32 = 18.59;
+const RULE_SPACE: f32 = RULE_SIZE * 0.6;
+
+/// A rule as the list shows it. The monospace face has no arrow; the system's draws it, as
+/// `"JetBrains Mono", monospace` has it in the client.
+fn rule_line(rule: &str, color: Hsla) -> Div {
+    let mut line = div()
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .flex_wrap()
+        .gap_x(px(RULE_SPACE));
+    for word in rule.split(' ').filter(|word| !word.is_empty()) {
+        let piece = mono(word.to_owned(), RULE_SIZE, RULE_LINE, color);
+        line = line.child(if word == "→" {
+            piece.family(fonts::SYSTEM_MONO).no_truncate()
+        } else {
+            piece
+        });
+    }
+    line
+}
+
+/// The draft's pending rule as the shared form holds it.
+fn form_draft(pending: &ForwardRuleDraft) -> ForwardDraft {
+    ForwardDraft {
+        kind: pending.kind,
+        bind_port: pending.bind_port.clone(),
+        target_host: pending.target_host.clone(),
+        target_port: pending.target_port.clone(),
+    }
+}
+
+/// What the form holds, back in the draft.
+fn pending_rule(draft: &ForwardDraft) -> ForwardRuleDraft {
+    ForwardRuleDraft {
+        kind: draft.kind,
+        bind_port: draft.bind_port.clone(),
+        target_host: draft.target_host.clone(),
+        target_port: draft.target_port.clone(),
     }
 }

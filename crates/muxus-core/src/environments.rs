@@ -801,6 +801,10 @@ pub enum HostEnvironment {
     Kubernetes(KubernetesEnvironment),
     Proxmox(ProxmoxEnvironment),
     Libvirt(LibvirtEnvironment),
+    /// A Rex server and the sessions it keeps running.
+    Rex(crate::rex::RexEnvironment),
+    /// A host's tmux and the sessions its server keeps running.
+    Tmux(crate::tmux::TmuxEnvironment),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1003,11 +1007,15 @@ pub struct EnvironmentActionResponse {
 
 /// Body of POST /api/environments/ssh/:connId/port: a port on the far side
 /// of an SSH host to open as a local listener (`portSchema`).
+#[skip_serializing_none]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct EnvironmentPortRequest {
     /// As seen from the SSH host: 127.0.0.1 for a published port, or a guest's address.
     pub host: String,
     pub port: u16,
+    /// Listen on the same port number here when it is free, as `ssh -L 8080:…:8080` would.
+    pub same_port: Option<bool>,
 }
 
 /// `/^[A-Za-z0-9.:_-]+$/`: a name or an IPv4 or IPv6 address, nothing an
@@ -1152,6 +1160,28 @@ mod tests {
         assert!(port(&"a".repeat(254), 80).is_err());
         assert!(port("host", 0).is_err());
         assert!(port("host", 65_536).is_err());
+        // The same number here is asked for by name, and left out otherwise.
+        let same: EnvironmentPortRequest =
+            parse_value(serde_json::json!({ "host": "127.0.0.1", "port": 8080, "samePort": true }))
+                .unwrap();
+        assert_eq!(same.same_port, Some(true));
+        assert_eq!(
+            serde_json::to_string(&port("127.0.0.1", 8080).unwrap()).unwrap(),
+            r#"{"host":"127.0.0.1","port":8080}"#
+        );
+    }
+
+    #[test]
+    fn a_tmux_server_is_one_of_the_things_a_host_runs() {
+        let listed = serde_json::json!({
+            "kind": "tmux",
+            "version": "3.4",
+            "sessions": [],
+            "unsupported": "too old",
+        });
+        let environment: HostEnvironment = serde_json::from_value(listed.clone()).unwrap();
+        assert!(matches!(environment, HostEnvironment::Tmux(_)));
+        assert_eq!(serde_json::to_value(&environment).unwrap(), listed);
     }
 
     #[test]
@@ -1180,5 +1210,39 @@ mod tests {
             panic!("ok response");
         };
         assert_eq!(environments.len(), 2);
+    }
+
+    #[test]
+    fn a_rex_server_is_one_of_the_things_a_host_runs() {
+        let listed = serde_json::json!({
+            "kind": "rex",
+            "version": "1.0.2",
+            "running": true,
+            "sessions": [{
+                "id": "session:a",
+                "label": "work",
+                "activeWindow": "window:a",
+                "windows": [{
+                    "id": "window:a",
+                    "label": "Window a",
+                    "terminals": [{ "id": "block:a", "label": "shell", "status": { "state": "working", "progress": 60 } }],
+                    "layout": { "terminal": "block:a" },
+                }],
+            }],
+        });
+        let environment: HostEnvironment = serde_json::from_value(listed.clone()).unwrap();
+        let HostEnvironment::Rex(rex) = &environment else {
+            panic!("{environment:?}");
+        };
+        assert_eq!(rex.sessions[0].windows[0].terminals[0].id, "block:a");
+        assert_eq!(serde_json::to_value(&environment).unwrap(), listed);
+        // Installed, and no server running: no version, and nothing kept.
+        let stopped = serde_json::json!({ "kind": "rex", "running": false, "sessions": [] });
+        let environment: HostEnvironment = serde_json::from_value(stopped.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&environment).unwrap(), stopped);
+        let problem: EnvironmentProblem =
+            serde_json::from_value(serde_json::json!({ "provider": "rex", "message": "no" }))
+                .unwrap();
+        assert_eq!(problem.provider, EnvironmentProvider::Rex);
     }
 }

@@ -2208,9 +2208,12 @@ impl AppShell {
             return;
         };
         cx.spawn(async move |this, cx| {
+            // The same number here where that is free, so the address in the browser is the
+            // one the server printed.
             let request = muxus_core::environments::EnvironmentPortRequest {
                 host: target.to_owned(),
                 port,
+                same_port: Some(true),
             };
             let forwarded = backend.environment_port(&conn_id, request).await;
             let _ = this.update(cx, |this, cx| match forwarded {

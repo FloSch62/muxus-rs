@@ -34,12 +34,13 @@ jobs:
           # The pull request's tests come from what changed since the base branch.
           # (0 is falsy in expressions, so the full-history case has to come last.)
           fetch-depth: ${{ github.event_name != 'pull_request' && 1 || 0 }}
+      # g++: the terminal engine (rio-vt) builds a C++ library, simdutf, in a build script.
       - name: Install build dependencies
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            pkg-config \
+            pkg-config g++ \
             libfontconfig-dev libfreetype-dev libwayland-dev \
             libxkbcommon-dev libxkbcommon-x11-dev libx11-xcb-dev libxcb1-dev \
             libwebkit2gtk-4.1-dev

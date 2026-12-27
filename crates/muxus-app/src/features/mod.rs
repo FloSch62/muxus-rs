@@ -20,6 +20,7 @@ pub mod scripts;
 pub mod settings;
 pub mod sftp;
 pub mod shared_sessions;
+pub mod source_control;
 pub mod sr_language;
 pub mod tmux;
 pub mod vault;

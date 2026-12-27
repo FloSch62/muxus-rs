@@ -9,9 +9,11 @@
 //!
 //! One module's tests: `cargo test -p muxus-app --test it ui_editor::`.
 
+mod desktop_windows;
 mod host_monitor;
 mod host_stats_pane;
 mod support;
+mod ui_command_buttons;
 mod ui_editor;
 mod ui_environments;
 mod ui_forwarding;
@@ -21,3 +23,5 @@ mod ui_scripts;
 mod ui_settings_window;
 mod ui_sftp;
 mod ui_shared_sessions;
+mod ui_source_control;
+mod workspace_persistence;

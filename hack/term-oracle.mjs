@@ -8,7 +8,9 @@
 // Muxus checkout's node_modules; Unicode 11 widths, ED 2 scrolling into the scrollback), writes
 // the text grids to DIR/xterm.grid and names the cases whose grid, wrap flags or cursor differ
 // from the engine's (DIR/engine.txt.grid). Images are the image addon's, which needs a browser:
-// for the image cases only the text and the cursor are compared.
+// for the image cases only the text and the cursor are compared. It also writes what xterm.js
+// answered to DIR/xterm.replies and lists the answers that differ from the engine's
+// (DIR/engine.txt.replies).
 import { readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -32,6 +34,8 @@ const { Unicode11Addon } = await import(
 );
 
 let out = '';
+// What xterm.js answered in each step, as the engine's file has it: case, step, the bytes in hex.
+let replies = '';
 for (const line of readFileSync(join(dir, 'engine.txt.corpus'), 'utf8').split('\n')) {
   if (!line) continue;
   const [name, cols, rows, steps] = line.split('\t');
@@ -47,6 +51,10 @@ for (const line of readFileSync(join(dir, 'engine.txt.corpus'), 'utf8').split('\
   });
   term.loadAddon(new Unicode11Addon());
   term.unicode.activeVersion = '11';
+  let answered = '';
+  term.onData((data) => {
+    answered += data;
+  });
   out += '== ' + name + '\n';
   let index = 0;
   for (const step of steps.split(';')) {
@@ -56,6 +64,12 @@ for (const line of readFileSync(join(dir, 'engine.txt.corpus'), 'utf8').split('\
     } else {
       const [newCols, newRows] = step.slice(2).split('x').map(Number);
       term.resize(newCols, newRows);
+    }
+    // Answers leave on a later turn of the loop.
+    await new Promise((done) => setTimeout(done, 0));
+    if (answered) {
+      replies += name + '\t' + index + '\t' + Buffer.from(answered, 'utf8').toString('hex') + '\n';
+      answered = '';
     }
     const buffer = term.buffer.active;
     out += ' step ' + index++ + '\n';
@@ -77,6 +91,7 @@ for (const line of readFileSync(join(dir, 'engine.txt.corpus'), 'utf8').split('\
   term.dispose();
 }
 writeFileSync(join(dir, 'xterm.grid'), out);
+writeFileSync(join(dir, 'xterm.replies'), replies);
 
 const cases = (text) => {
   const found = new Map();
@@ -91,3 +106,44 @@ const engine = cases(readFileSync(join(dir, 'engine.txt.grid'), 'utf8'));
 const differing = [...cases(out)].filter(([name, grid]) => engine.get(name) !== grid).map(([name]) => name);
 console.log(engine.size - differing.length + ' of ' + engine.size + ' cases read as in xterm.js');
 console.log('differing: ' + differing.join(' '));
+
+// The answers, sequence by sequence. This xterm.js has no renderer, no theme and no image addon, so
+// it has no answer where the app's has one: the sizes in pixels (CSI 14 t, CSI 16 t), the colors
+// (OSC 4, 10, 11, 12), OSC 52, the color stack (CSI # R), the kitty graphics replies, and DA1,
+// which the image addon answers in the app (CSI ? 62 ; 4 ; 9 ; 22 c).
+const sequences = (hex) => Buffer.from(hex, 'hex').toString('utf8').split(/(?=\x1b[\[P\]_])/).filter(Boolean);
+const answers = (text) => {
+  const found = new Map();
+  for (const line of text.split('\n')) {
+    if (!line) continue;
+    const [name, step, hex] = line.split('\t');
+    found.set(name + ' step ' + step, sequences(hex));
+  }
+  return found;
+};
+let engineReplies;
+try {
+  engineReplies = answers(readFileSync(join(dir, 'engine.txt.replies'), 'utf8'));
+} catch {
+  engineReplies = undefined;
+}
+if (engineReplies) {
+  const xtermReplies = answers(replies);
+  const steps = [...new Set([...engineReplies.keys(), ...xtermReplies.keys()])];
+  let same = 0;
+  const lines = [];
+  const show = (list) => list.map((sequence) => JSON.stringify(sequence)).join(' ');
+  for (const step of steps) {
+    const engineSaid = engineReplies.get(step) ?? [];
+    const xtermSaid = xtermReplies.get(step) ?? [];
+    const onlyXterm = xtermSaid.filter((sequence) => !engineSaid.includes(sequence));
+    const onlyEngine = engineSaid.filter((sequence) => !xtermSaid.includes(sequence));
+    if (onlyXterm.length === 0 && onlyEngine.length === 0) {
+      same++;
+      continue;
+    }
+    lines.push(step + '\n  only xterm.js: ' + show(onlyXterm) + '\n  only the engine: ' + show(onlyEngine));
+  }
+  console.log(same + ' of ' + steps.length + ' steps with answers are answered as in xterm.js');
+  for (const line of lines) console.log(line);
+}

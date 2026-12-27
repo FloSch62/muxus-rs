@@ -23,8 +23,12 @@ TypeScript disagree, the TypeScript wins.
   backend through executor-agnostic channels (`async-channel`), so GPUI's executor and tokio never need
   to share a runtime.
 - **SSH:** `russh` (with its `key-dsa` and `cipher-3des` features for legacy network gear).
-- **Terminal emulation:** `par-term-emu-core-rust` (kitty graphics, Sixel, iTerm2 images, kitty
-  keyboard). Rendering is ours, in `muxus-term-view`.
+- **Terminal emulation:** `rio-vt`, the terminal core of the Rio terminal (kitty graphics, Sixel,
+  iTerm2 images, kitty keyboard), pinned to one release and used as published. Only `muxus-term`'s
+  `engine` module names its types; what xterm.js does differently is built on top there and in the
+  stream filter (`docs/parity/terminal.md`). It builds one C++ library (simdutf) in a build script,
+  so a build needs a C++ compiler and the Linux binary links `libstdc++`. Rendering is ours, in
+  `muxus-term-view`.
 - **Storage:** SQLite through `rusqlite` with the `bundled` feature.
 - **TLS:** rustls everywhere. Never depend on `openssl-sys`.
 
@@ -111,6 +115,9 @@ The Linux packages build with `--features webview`, and Windows builds always ha
 with Windows); without it saved web pages open in the system
 browser, lab topologies are drawn natively, and nothing needs WebKitGTK.
 
+Besides a C compiler (SQLite, zstd, aws-lc and others build C), a build needs a C++ compiler
+(`g++` or `clang++`): the terminal engine builds simdutf.
+
 ### Keeping builds small
 
 An unoptimized `muxus` is about 410 MB, and so is every other binary that links the app; the
@@ -142,3 +149,10 @@ compiles the platform modules of the other crates on their own. Crates that buil
 ring, aws-lc, libz, tree-sitter, GPUI's shaders) cannot be checked that way, so new Windows or macOS
 code goes into a checkable crate (`muxus-os` holds what has no better home) or into a module the
 harness includes. It proves the code compiles, not that it works: none of it runs here.
+
+One C++ library is compiled for both targets all the same: simdutf, which the terminal engine of
+`muxus-term` builds. The script uses `zig c++` for it (zig brings the headers of both targets;
+install it from ziglang.org or name the program in `ZIG`) and stops with that advice when zig is
+missing. An older zig (0.15.2) cannot compile simdutf's AVX-512 code; the script tries, leaves
+that part of the library out there and says so (0.17.1 compiles all of it). The Rust code it
+checks is the same.

@@ -6,28 +6,34 @@ The terminal emulator and its view: the native counterpart of xterm.js 6.1 and i
 
 Crates:
 
-- `muxus-term` (L2, no GPUI): the emulator (`par-term-emu-core-rust` behind a stream filter),
+- `muxus-term` (L2, no GPUI): the emulator (the engine `rio-vt` behind a stream filter),
   schemes, keyboard and mouse encoding, selection, search, links, keyword highlighting,
   serialization and every pure helper of `client/src/terminal/`.
 - `muxus-term-view` (L5, GPUI): `TerminalView`, which paints an emulator on the cell grid and
   drives it from any `muxus_core::stream::TransportChannels`.
 
-Tests: `hack/cargo-gate.sh test -p muxus-term -p muxus-term-view --lib --tests` (455 in muxus-term, 6 in its `tests/it`, 40 in the view; the view's pointer, IME and settings tests run in GPUI's headless windows). Example:
+Tests: `hack/cargo-gate.sh test -p muxus-term -p muxus-term-view --lib --tests` (479 in muxus-term, 7 in its `tests/it`, 44 in the view; the view's pointer, IME and settings tests run in GPUI's headless windows). Example:
 `MUXUS_TERM_FONTS=<dir with ttf> cargo run -p muxus-term-view --example shell`.
 
 ## Emulator decisions
 
-`par-term-emu-core-rust` (=0.98.0, default features off) is the engine; `terminal-perf.md`
-("Engine 0.98.0") says why not a newer one and how to compare engine versions. Muxus-specific
-and xterm-specific behaviour sits in `muxus_term::filter::StreamFilter`, a streaming pre-parser that
-splits the output at the sequences Muxus handles itself:
+`rio-vt` (=0.6.0, the terminal core of the Rio terminal, with its `graphics` feature) is the
+engine, used as published; `muxus_term::engine` is the only module that names its types.
+`terminal-perf.md` ("Engine rio-vt") has what was measured when it replaced
+`par-term-emu-core-rust` and how a new release is taken. Muxus-specific and xterm-specific
+behaviour sits in `muxus_term::filter::StreamFilter`, a streaming pre-parser that splits the
+output at the sequences Muxus handles itself, and in the emulator on top of the engine:
 
-- **Default colors.** The engine stores SGR 37/40 exactly like the default colors (ANSI white and
-  black). The filter rewrites explicit 37, 40, 38;5;7 and 48;5;0 to truecolor stand-ins and the
-  emulator's pen uses a stand-in default foreground, so explicit white/black follow the palette
-  and blank cells are told apart from written spaces (xterm's "has content": trailing written
-  spaces survive selection and trimming, erased cells do not).
-- **ED 2** scrolls the screen into the scrollback (`scrollOnEraseInDisplay`) instead of blanking it.
+- **Default colors.** The engine keeps ANSI white and black apart from the default colors and a
+  written space apart from a blank cell (xterm's "has content": trailing written spaces survive
+  selection and trimming, erased cells do not), so the filter rewrites no color.
+- **ED 2** scrolls the screen into the scrollback (`scrollOnEraseInDisplay`) instead of blanking
+  it, the rows down to the last one with text, as xterm.js counts them. **ED 0 and 1**, **CBT**
+  and **SU/DL** are the emulator's where the engine does them differently: a cursor that waits
+  to wrap is past its line for an erase and stays for a tab back, and lines that SU or DL push
+  off the top are gone instead of entering the scrollback.
+- **The saved cursor** is xterm.js's: one per screen, kept on its line through a resize
+  (`savedY`); `?1048`, `?47` and `?1047`, which the engine lacks, are done with it.
 - **OSC 7/133/633** feed the ported `CwdTracker`/`CommandTracker`; **OSC 52** is write-only
   (queries answered empty on the same transport); **OSC 10/11/12** are answered from the theme and
   set overrides, **OSC 4/104** the palette on top of the theme, **OSC 5/105** (and OSC 4
@@ -39,7 +45,81 @@ splits the output at the sequences Muxus handles itself:
   cursor preference; **OSC 7501** (program status) is parsed and passed on as
   `EmulatorEvent::ProgramStatus`, its support query answered inline. An OSC reply first flushes
   the engine's own pending answers, so a query fenced with DA1 is answered in order.
-- Unicode 11 widths (the unicode11 addon), kitty keyboard flags from the engine.
+- **Who the terminal says it is.** DA1 (`CSI ? 62 ; 4 ; 9 ; 22 c`, the image addon's), DA2
+  (`CSI > 0 ; 276 ; 0 c`), XTVERSION (`xterm.js(<version>)`), DECRQSS, the cursor position and
+  DECRQM for every mode are answered as xterm.js answers them in the Electron app, so a program
+  finds the same terminal in both. The engine would answer as Rio, with Rio's modes. A program
+  that turns focus reports on (`?1004h`) is told at once who has the focus, and DECNKM (`?66`)
+  switches the application keypad.
+- **SGR 21** is a double underline, **SGR 53/55** the overline (kept by the emulator: the engine
+  has none), SGR 6 does not blink.
+- Unicode 11 widths (the unicode11 addon): the engine's grapheme clustering (`?2027`) is never
+  switched on, so a character keeps the width `wcwidth` gives it; nor are its left and right
+  margins (`?69`), with which `CSI s` would not save the cursor. Kitty keyboard flags come from
+  the engine.
+
+## What still differs from xterm.js
+
+Found with `hack/term-oracle.mjs` (`terminal-perf.md`, "A new release of rio-vt"), with made-up
+resizes and in the app. Each with what a user sees of it.
+
+Text and cursor:
+
+- **Bytes that are not UTF-8** show as `�`; xterm.js shows nothing for them. Seen when a
+  program prints a Latin-1 or a binary file.
+- **C1 controls sent as UTF-8** (U+0080 to U+009F, such as U+009B for CSI) are ignored, so the
+  rest of such a sequence shows as text (`31m`); xterm.js runs them. Programs that send 8-bit
+  controls to a UTF-8 terminal are rare.
+- **Reverse wraparound** (`?45`) is not done and is reported as unknown: Backspace in the first
+  column stays there. xterm.js has the mode; shells do not switch it on.
+- **`CSI ? 12 h` and `l`** do not change the cursor's blinking, which follows the preference and
+  DECSCUSR; in xterm.js they do, so there the cursor stops blinking once a curses program has
+  put it back with `cnorm`. DECRQM and DECRQSS report the program's own choice or a cursor
+  that blinks, not the preference.
+- **A cursor that waits to wrap** reports the last column to `CSI 6 n`; xterm.js reports one
+  more than the screen has.
+- **Wrap marks** in three corners. A character written into the last column of a row that
+  wraps, without the line being written on, ends the wrap there (a copy then has a line break
+  at that place and a narrower window wraps the two parts each by itself). An explicit line
+  feed onto the second row of a wrapped line leaves the two joined (no line break in a copy).
+  The first row left of a line whose beginning has left a full scrollback is not marked as a
+  continuation (nothing to see: there is no row above it).
+- **ICH on the right half of a wide character** leaves a blank cell where xterm.js leaves a
+  cell of no width: nothing to see, one space more in a copy of that row.
+- **A resize** keeps text in corners where xterm.js drops it (rows with text below the
+  cursor that its count of blank rows takes away). While a full-screen program runs, the screen
+  behind it is rewrapped when the program leaves, by the engine's rules: the line the cursor
+  was on is rewrapped too, and failed-command marks and the saved cursor of that screen do not
+  follow their lines, so a mark can sit a row off after quitting a program in a window that
+  was resized meanwhile.
+- **A scrollback of 0 lines** (xterm.js then does not rewrap) and the rules xterm.js follows
+  under Windows' ConPTY were not compared.
+
+Pictures:
+
+- **kitty animation** (`a=f`, `a=a`, `a=c`) is answered with `EINVAL:unsupported action`, as the
+  image addon answers it: `kitten icat` of a GIF and programs such as kitty-doom show their
+  first picture only, as in the Electron app. The engine before rio-vt played them.
+- **A picture sent again under its number** without naming a placement gets a further placement
+  and keeps the earlier ones, as in kitty; the engine before replaced them. The addon was not
+  compared here (it needs a browser).
+- **With a cell that is not whole pixels** (the usual case on a scaled display) the engine
+  counts with the cell rounded up. The text after a picture in its own size goes on where the
+  addon puts it, but the engine does not know the last sliver of a row such a picture reaches
+  into (text written there does not cut the picture); a picture cut by text or by the edge is
+  drawn over the engine's cells, at most 2.5 % squeezed; an iTerm2 picture given a size is up
+  to 2.5 % shorter than in xterm.js; a kitty picture sized by `c` or `r` alone can take a row
+  more or fewer.
+- **An iTerm2 picture given a width, a height and `preserveAspectRatio`** is fitted inside the
+  box, as iTerm2 does; the addon goes by the width alone.
+- **A kitty picture that ends in the last column** leaves the cursor on that column (xterm.js:
+  waiting to wrap), and one that ends on the last row of the screen scrolls one line more.
+- **A picture that SU or DL scroll over the top of the screen** is cut at the first row.
+
+Speed and memory (`terminal-perf.md`): the rows of the scrollback are held at full width until
+a terminal has rested (a flood of short lines peaks 8 to 16 MiB higher than before, and lower
+afterwards), the first resize of a packed scrollback unpacks it (7 to 16 ms), and one output
+batch takes 4 to 9 ms while a tab's scrollback fills for the first time.
 
 ## Status
 
@@ -72,7 +152,7 @@ splits the output at the sequences Muxus handles itself:
 | Send BREAK | `terminal/send-break.ts` | done | `supports_break`/`can_send_break`; `TerminalView::send_break` sends `TransportInput::Break`. The command and multi-exec rule live in the app. 0.18: serial and Telnet lines only (SSH has none); also the last row of **Send special key**. |
 | Shell integration (failed-command marks, cwd from OSC 7 / 133 / 633) | `terminal/shell-integration.ts` | done | Marks on absolute lines, painted in the overview ruler's left lane. |
 | SSH session summary | `terminal/ssh-session-summary.ts` | done | Uses `muxus_core::protocol::SshSessionSummary`. |
-| Scrollback snapshots (serialize, ladder, dividers, legacy migration, body budget) | `terminal/scrollback-snapshots.ts`, SerializeAddon | done | Serializer ported from SerializeAddon, so stored data replays in both apps. Differences: no closing SGR to the live pen (not exposed by the engine); nothing is stored while a full-screen program runs (the engine exposes the active screen only). Fetch/PUT and timers are the app's. 0.16/0.18: the divider resets the colors before it sets its own (`\x1b[0;90m`) and a divider that is stripped leaves the colors it set to the row that follows; `SnapshotChanges` (`watchSnapshotChanges`) counts output on the normal buffer and the switches between the buffers only, so a full-screen program that redraws stores nothing. The `saving` map of `snapshot-writer.ts` and the save at dispose are n/a: a tab's snapshot is fetched once, at its first mount, before any save of it. |
+| Scrollback snapshots (serialize, ladder, dividers, legacy migration, body budget) | `terminal/scrollback-snapshots.ts`, SerializeAddon | done | Serializer ported from SerializeAddon, so stored data replays in both apps. Differences: no closing SGR to the live pen (the emulator does not hand it out); nothing is stored while a full-screen program runs (the emulator hands out the active screen only). Fetch/PUT and timers are the app's. 0.16/0.18: the divider resets the colors before it sets its own (`\x1b[0;90m`) and a divider that is stripped leaves the colors it set to the row that follows; `SnapshotChanges` (`watchSnapshotChanges`) counts output on the normal buffer and the switches between the buffers only, so a full-screen program that redraws stores nothing. The `saving` map of `snapshot-writer.ts` and the save at dispose are n/a: a tab's snapshot is fetched once, at its first mount, before any save of it. |
 | Export as text / HTML, recent lines | `TerminalViewImpl` (`bufferText`, `recentLines`, `serializeAsHTML`), `terminal/buffer-text.ts` (v0.15 74aab72) | done | `Emulator::buffer_text` (`buffer::buffer_text`: soft-wrapped rows are joined back into one line, buffer-text.test.ts ported), `recent_lines`, `serialize::serialize_as_html`. 0.16: the two rows are **Save output as text…** and **Save output as HTML…** in the terminal's menu and the top bar's, and the commands `terminal.save-output` and `terminal.save-output-html` (`AppShell::save_terminal_output(tab_id, html, cx)`, also for a tab in the background; the tab menu's rows and the launcher entries are the shell's). |
 | Search (literal, case, whole word, regex; next/previous; incremental; counts) | SearchAddon | done | 0.18's own search (`terminal/find.ts`, `muxus_term::find`; find.test.ts ported): it reads the scrollback itself and starts at the newest match, Enter goes to the older one and Shift+Enter to the newer; matches are marked by the lines they are on and marked again once output has rested, and the current one follows its line through a reflow. Whole word also finds later matches on a line where the first candidate is not a whole word. Closing Find and Copy drop the selection unless Find made it (`clear_selection`), so the next right click pastes. |
 | Search box UI and overview-ruler marks | `TerminalViewImpl` search Paper | done | The kit's widgets: Paper (elevation 8, divider border, 8px corners) 8px from the top and 12px from the right, at most as wide as the pane and wrapping its buttons below the field in a narrow one, `TextField` 240px with the 17px search icon and the caption count, borderless small toggle buttons (Aa, W, .*; 12px, weight 550) and small icon buttons (KeyboardArrowUp/Down, Close) with the client's tooltips. Enter / Shift+Enter / Escape as in the client. Ruler marks as xterm draws them. Compared with `terminal-search.png` and `terminal-search-dark.png` through `MUXUS_SCENE=search`: the text grid and the marks land on the same device pixels (rows within one pixel, where Chromium snaps baselines to 38/40 px by turns); the box is 834×93 device pixels against 832×92. |
@@ -82,11 +162,11 @@ splits the output at the sequences Muxus handles itself:
 | Mouse reporting (X10, VT200, drag, any; default, SGR, SGR-pixels), wheel to arrows on the alternate screen | xterm `MouseService`, `MouseStateService` | done | UTF-8 (1005) and urxvt (1015) encodings are ignored as in xterm. |
 | Focus reporting, bracketed paste, application cursor | xterm | done | |
 | IME composition | xterm `CompositionHelper` | done | Through GPUI's input handler: the composition is drawn over the cursor cell as xterm's composition view (white on black, the terminal font, at most to the right edge, its end shown when longer), the IME reads it back (`text_for_range`, caret at its end) and places its window at the cursor; committed text goes to the session as typed. View test `an_ime_composition_shows_at_the_cursor_and_is_sent_when_committed`. Not tried with a real IME (IBus, fcitx, macOS). |
-| Kitty graphics, Sixel, iTerm2 images | ImageAddon | done | All three placed by the engine (tests), kitty verified against `kitty-graphics-dark.png`. Images keep their line in the scrollback and are scaled bilinearly like the addon's canvas: scaled down on the CPU (a filter that averages), stretched by the GPU's bilinear sampling with a one-pixel border repeating the edge (no atlas neighbour bleeds in). Kitty animation frames go beyond the addon, which answers `a=f` and `a=a` with "unsupported action" and keeps showing the first picture: as in kitty (in the engine since 0.82.0), `a=f,r=N` edits frame N in place (frame 1 is the image; the placement keeps its place and cell size, kitty-doom plays full-size), `a=f` without `r` appends a frame, `a=a,c=N` shows frame N; frames are not played on a timer. A placement's sprite is made again when its pixels change, and replaced sprites leave the atlas (`TerminalView::retired_images`). The z-index places an image as kitty does (`ImageLayer`): under the cells' backgrounds below `i32::MIN / 2`, between the backgrounds and the text for the other negative values, over the text from 0. Deliberately not as the addon, which puts every negative z under the backgrounds, where colored cells hide it (presenterm's slides place their images at `z=-2`). Storage limit as the addon's `storageLimit`: 64 MB while the tab is shown in the focused pane, 16 MB in the background (`TerminalView::set_active`, set by the app); the oldest images go first (`Emulator::set_image_storage_limit`, through the engine's `remove_graphic_everywhere`, which removes scrollback images too). 0.17: the frames of `hack/terminal-graphics.test.mjs` (a full-screen program crops and moves a picture) pass against the engine and against what the view paints at a display scale of 125% (`a_picture_a_full_screen_program_crops_and_moves_stays_whole`, `a_picture_that_is_cropped_and_moved_covers_the_cells_it_asked_for`). `MUXUS_SCENE=graphics` with the reference's own picture fed through the kitty protocol covers the same 1150×719 device pixels as in `kitty-graphics.png` and `kitty-graphics-dark.png` (0.4% and 0.3% of its pixels differ). |
+| Kitty graphics, Sixel, iTerm2 images | ImageAddon | done | All three placed by the engine (tests), kitty verified against `kitty-graphics-dark.png`. Images keep their line in the scrollback and are scaled bilinearly like the addon's canvas: scaled down on the CPU (a filter that averages), stretched by the GPU's bilinear sampling with a one-pixel border repeating the edge (no atlas neighbour bleeds in). After a picture the text goes on where the addon puts it: on the last row the picture reaches into, in its first column after a Sixel and in the first column after an iTerm2 or kitty picture, also when a cell is not whole pixels (`an_image_ends_on_the_last_row_it_reaches_into_when_a_cell_is_not_whole_pixels`). Kitty animation frames (`a=f`, `a=a`, `a=c`) are answered with "unsupported action" as the addon answers them, and the first picture stays (the engine before rio-vt played them; see "What still differs from xterm.js"). A placement's sprite is made again when its pixels change (the picture sent again under its number), and replaced sprites leave the atlas (`TerminalView::retired_images`). The z-index places an image as kitty does (`ImageLayer`): under the cells' backgrounds below `i32::MIN / 2`, between the backgrounds and the text for the other negative values, over the text from 0. Deliberately not as the addon, which puts every negative z under the backgrounds, where colored cells hide it (presenterm's slides place their images at `z=-2`). Storage limit as the addon's `storageLimit`: 64 MB while the tab is shown in the focused pane, 16 MB in the background (`TerminalView::set_active`, set by the app); the oldest images go first (`Emulator::set_image_storage_limit`; the store is the emulator's, `engine/images.rs`, and an image that leaves it leaves the scrollback too). 0.17: the frames of `hack/terminal-graphics.test.mjs` (a full-screen program crops and moves a picture) pass against the engine and against what the view paints at a display scale of 125% (`a_picture_a_full_screen_program_crops_and_moves_stays_whole`, `a_picture_that_is_cropped_and_moved_covers_the_cells_it_asked_for`). `MUXUS_SCENE=graphics` with the reference's own picture fed through the kitty protocol covers the same 1150×719 device pixels as in `kitty-graphics.png` and `kitty-graphics-dark.png` (0.4% and 0.3% of its pixels differ). |
 | Bell | xterm `onBell` | done | `TerminalViewEvent::Bell`; how to signal it is the app's. |
 | Zoom (Ctrl+wheel, actions, percent) | `TerminalViewImpl.applyZoom` | done | |
-| Live preference changes | `TerminalViewImpl` effects | done | Font, size, line height, theme, cursor, links, OSC 52, keyword rules and the scrollback size apply live; a smaller scrollback drops the oldest lines as xterm trims them (`Emulator::set_scrollback_limit`, through the engine's `set_max_scrollback`). |
-| Scrollback reflow on resize | xterm buffer reflow (`Buffer.resize`, `_reflowLarger`, `_reflowSmaller`, `BufferReflow.ts`) | done | xterm.js's resize, ported into the engine (`src/grid/reflow.rs` in `par-term-emu-core`, turned on with `set_xterm_resize`; its `Buffer.test.ts` and `BufferReflow.test.ts` cases ported): the scrollback and the screen reflow as one buffer, so a line running from the scrollback onto the screen rewraps as one, a wider window joins what the old width wrapped and pulls the lines back down, a narrower one wraps them, and the cursor (and the saved cursor) follows its line; the logical line the cursor is on is left to the program (`reflowCursorLine` off) and cut at the new width. A taller screen pulls lines back from the scrollback while the cursor is on the last line; a shorter one drops the lines below the cursor first. A pending wrap ends at a resize, as xterm clamps its cursor. The viewport moves by xterm's `ydisp` rules: at the bottom it stays there, scrolled back it keeps its index (one line up per row the screen gains). Failed-command marks and the running command follow their lines and are disposed with a row a join empties, as xterm's markers; images keep their lines; the selection is cleared on a size change. The alternate screen resizes as xterm's alternate buffer (no reflow, top rows dropped to keep the cursor's row); its rows are cut to the width where xterm.js leaves them long. Emulator tests `the_screen_and_the_scrollback_reflow_as_one_buffer`, `a_taller_screen_brings_lines_back_from_the_scrollback`, `a_scrolled_back_viewport_keeps_its_index_through_a_rewrap_as_xterm_does`, `a_mark_on_a_row_that_joins_the_line_above_is_disposed`. |
+| Live preference changes | `TerminalViewImpl` effects | done | Font, size, line height, theme, cursor, links, OSC 52, keyword rules and the scrollback size apply live; a smaller scrollback drops the oldest lines as xterm trims them (`Emulator::set_scrollback_limit`); one changed while a full-screen program runs applies when the program leaves. |
+| Scrollback reflow on resize | xterm buffer reflow (`Buffer.resize`, `_reflowLarger`, `_reflowSmaller`, `BufferReflow.ts`) | done | The engine rewraps the scrollback and the screen as one buffer; xterm.js's rules are laid over it in `muxus-term/src/engine/resize.rs` (the cursor's line taken out of the rewrap, the screen laid over the rewrapped buffer by xterm.js's count of rows, a map of where each line went for the marks). Checked against xterm.js itself with `hack/term-oracle.mjs`: the resize cases of the corpus and 300 made-up ones (`terminal-perf.md`). The scrollback and the screen reflow as one buffer, so a line running from the scrollback onto the screen rewraps as one, a wider window joins what the old width wrapped and pulls the lines back down, a narrower one wraps them, and the cursor (and the saved cursor) follows its line; the logical line the cursor is on is left to the program (`reflowCursorLine` off) and cut at the new width. A taller screen pulls lines back from the scrollback while the cursor is on the last line; a shorter one drops the lines below the cursor first. A pending wrap ends at a resize, as xterm clamps its cursor. The viewport moves by xterm's `ydisp` rules: at the bottom it stays there, scrolled back it keeps its index (one line up per row the screen gains). Failed-command marks and the running command follow their lines and are disposed with a row a join empties, as xterm's markers; images keep their lines; the selection is cleared on a size change. The alternate screen resizes as xterm's alternate buffer (no reflow, top rows dropped to keep the cursor's row); its rows are cut to the width where xterm.js leaves them long. Emulator tests `the_screen_and_the_scrollback_reflow_as_one_buffer`, `a_taller_screen_brings_lines_back_from_the_scrollback`, `a_scrolled_back_viewport_keeps_its_index_through_a_rewrap_as_xterm_does`, `a_mark_on_a_row_that_joins_the_line_above_is_disposed`. |
 | WebGL renderer preference | `@xterm/addon-webgl` | n/a | GPUI renders on the GPU; the preference has nothing to switch, so settings does not show it (it is still stored, see `settings.md`). |
 | Terminal registry / handle | `terminal/terminal-registry.ts` | n/a | Replaced by the `TerminalView` entity API. |
 | Session lifecycle (connect, reconnect, notices, type-ahead, transfer, logging) | `TerminalViewImpl` socket effect, `connection-recovery.ts` | done | In the app (`ui/terminal.rs`, `session/recovery.rs`, `muxus_session`): see `app.md` (session end, reconnect, auto-reconnect, tmux/screen reattach, scrollback kept across restarts, tab transfer) and `session.md` (transferable sessions, session logging, login sequences). The view offers `write_output`, `send_input`, `InputAfterExit` and `Exited`. 0.18: what is said about an ended session stands on rows made below the cursor (`ENDED_SESSION_ROOM`, `ended_session_line`), whole in a narrow pane and below what a full-screen program left; the words of the reconnect line reconnect or diagnose with a plain click (`recovery-links.ts`: `TerminalView::set_line_actions`, `TerminalViewEvent::LineAction`; its tests ported); Ctrl+C stops an attempt to connect or the wait before the next one (`cancel_connecting`), and turning automatic reconnect off says so in a waiting tab; a pause and the log file are carried over an automatic reconnect (`Connect.logging`). |
@@ -97,7 +177,7 @@ splits the output at the sequences Muxus handles itself:
 | Pinned size note | `terminal/pinned-size.ts` | done | `muxus_term::pinned_size` (tests ported); nothing pins a size until tmux and Rex tabs exist. |
 | Name of the far end from a program's title | `terminal/program-title.ts` (0.17) | done (data) | `muxus_term::program_title::{plain_program_title, name_from_title, ProgramTitles}` with program-title.test.ts; the view emits `TitleChanged`. Putting the name on the tab (`programTitle`, `takesProgramTitle` of `tab-titles.ts`) is the shell's, where the tab fields are. |
 | Colors a server that keeps the terminal is told | `terminal/terminal-colors.ts` | done (data) | `muxus_term::terminal_colors::{hex_color, theme_colors}` (the `themeColors` tests of rex-replies.test.ts); sent as `colors` by the Rex side. |
-| A terminal that leaves questions unanswered | `terminal/rex-replies.ts` | done (replaced) | `Emulator::set_replies_muted` / `TerminalView::set_replies_muted`: the engine answers by itself, so its answers are held back in place of the questions, the answer to a picture included (`isGraphicsReply` has nothing to tell apart: answers never come as input here). Turned on by the Rex and tmux side for a kept target. |
+| A terminal that leaves questions unanswered | `terminal/rex-replies.ts` | done (replaced) | `Emulator::set_replies_muted` / `TerminalView::set_replies_muted`: the engine and the emulator answer by themselves, so their answers are held back in place of the questions, the answer to a picture included (`isGraphicsReply` has nothing to tell apart: answers never come as input here). Turned on by the Rex and tmux side for a kept target. |
 | Idle terminal draws nothing | 0.16 (`4553a089`, hidden caret) | done | No frame while the cursor is hidden, scrolled out of view or the session has ended; the blink is the only repaint of a focused idle terminal and reuses the painted rows (`terminal-perf.md`, idle frames). The Chromium caret fix itself is n/a. |
 | Updates of a tab held for the next one, typing target | `components/terminal/tab-updates.ts`, `typing-target.ts` | n/a | One update of the tab store notifies once per turn here; where keys go is GPUI's focus and key contexts (`ui/shortcuts.rs`). |
 | Connection diagnostics report text | `terminal/connection-diagnostics.ts` | done | `muxus_app::session::diagnostics` (`format_connection_diagnostics` with `terminal_notice`; D on an ended SSH or Telnet tab); connection-diagnostics-format.test.ts ported. |
@@ -112,10 +192,15 @@ splits the output at the sequences Muxus handles itself:
   (`SelectionService.ts`), search (`addon-search`), serializer (`addon-serialize`), URL matching
   (`addon-web-links`), overview ruler geometry (`OverviewRulerRenderer.ts`).
 - xterm.js `MoveToCell.ts` (MIT, © 2018 The xterm.js authors): Alt+click cursor moves.
-- xterm.js `Buffer.ts` and `BufferReflow.ts` with their tests (MIT, © 2017-2019 The xterm.js
-  authors): the buffer resize and reflow, in the engine.
+- xterm.js `Buffer.ts`, `BufferReflow.ts` and `BufferLine.ts` (MIT, © 2017-2019 The xterm.js
+  authors): the rules of the buffer resize, written anew over the engine's rewrap
+  (`engine/resize.rs`). The image addon's `ImageStorage.ts` and `KittyGraphicsHandler.ts` (MIT,
+  © 2020, 2026 The xterm.js authors): the rows and columns a picture takes (`engine.rs`,
+  `engine/images.rs`).
 - VS Code `scrollbarState.ts`, `abstractScrollbar.ts` as bundled in xterm.js 6 (MIT, © Microsoft
   Corporation): the scrollbar's slider geometry and track presses.
-- par-term-emu-core-rust (MIT, Paul Robello): the emulator engine, a crates.io dependency.
+- rio-vt (MIT, Raphael Amorim and the Rio contributors): the emulator engine, a crates.io
+  dependency used as published. Its crates ship no license file and the `simdutf` crate it
+  builds not that of the C++ library; both texts are in `packaging/licenses`.
 
 

@@ -42,7 +42,7 @@ chmod 0644 "$DOC/copyright"
 
 # Library dependencies of the binary, plus what it loads at run time: Wayland, and Vulkan or
 # EGL for drawing.
-DEPENDS="libc6, libgcc-s1, libxcb1, libxkbcommon0, libxkbcommon-x11-0, zlib1g"
+DEPENDS="libc6, libgcc-s1, libstdc++6, libxcb1, libxkbcommon0, libxkbcommon-x11-0, zlib1g"
 if command -v dpkg-shlibdeps >/dev/null 2>&1; then
     SHLIBS="$(mktemp -d)"
     mkdir -p "$SHLIBS/debian"

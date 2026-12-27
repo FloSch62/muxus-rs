@@ -1,0 +1,1478 @@
+{
+ "limits": {
+  "maxListedChanges": 3000,
+  "maxCountedChanges": 300,
+  "maxChildRepositories": 30
+ },
+ "statusScripts": [
+  {
+   "folders": [],
+   "changesOnly": false,
+   "script": "LC_ALL=C\nGIT_OPTIONAL_LOCKS=0\nGIT_TERMINAL_PROMPT=0\nGIT_PAGER=cat\nPAGER=cat\nexport LC_ALL GIT_OPTIONAL_LOCKS GIT_TERMINAL_PROMPT GIT_PAGER PAGER\nunset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_NAMESPACE\nmxg() { printf '\\n@@muxus-git:%s\\n' \"$1\"; }\ng() { git -c core.quotePath=false -c color.ui=false \"$@\"; }\nmxg begin\nif ! command -v git >/dev/null 2>&1; then mxg no-git; mxg end; exit 0; fi\nmxg version; git --version\nseen='\n'\nmxg_repo() {\n  mxg folder-root; printf '%s\\n' \"$1\"\n  case \"$seen\" in *\"\n$1\n\"*) return ;; esac\n  seen=\"$seen$1\n\"\n  cd \"$1\" 2>/dev/null || return\n  mxg repo; printf '%s\\n' \"$1\"\n  gd=$(g rev-parse --git-dir 2>/dev/null)\n  mxg state\n  if [ -n \"$gd\" ]; then\n    for f in rebase-merge rebase-apply MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD BISECT_LOG; do\n      if [ -e \"$gd/$f\" ]; then printf '%s\\n' \"$f\"; fi\n    done\n  fi\n  st=$(g status --porcelain=v2 --branch 2>/dev/null | head -n 3004)\n  mxg status; printf '%s\\n' \"$st\"\n  n=$(printf '%s\\n' \"$st\" | grep -c '^[12u] ')\n  if [ \"$n\" -le 300 ]; then\n    mxg numstat-staged; g diff --cached --numstat --no-renames --no-ext-diff --no-textconv 2>/dev/null\n    mxg numstat; g diff --numstat --no-renames --no-ext-diff --no-textconv 2>/dev/null\n  fi\n  mxg stashes; g stash list -n 20 --format='%gd%x09%H%x09%ct%x09%gs' 2>/dev/null\n  mxg log; g log -n 25 --format='%H%x09%h%x09%ct%x09%an%x09%D%x09%s' 2>/dev/null\n  mxg remotes; g remote -v 2>/dev/null\n}\nmxg_folder() {\n  mxg folder; printf '%s\\n' \"$1\"\n  if ! cd \"$1\" 2>/dev/null; then mxg folder-error; printf 'The folder cannot be opened.\\n'; return; fi\n  top=$(g rev-parse --show-toplevel 2>/dev/null)\n  err=''\n  if [ -n \"$top\" ]; then\n    mxg_repo \"$top\"\n  else\n    err=$(g rev-parse --show-toplevel 2>&1 >/dev/null | head -n 4)\n  fi\n  found=0\n  for d in \"$1\"/*/; do\n    [ -e \"$d.git\" ] || continue\n    if [ \"$found\" -ge 30 ]; then mxg children-truncated; break; fi\n    found=$((found + 1))\n    child=$(cd \"$d\" 2>/dev/null && g rev-parse --show-toplevel 2>/dev/null)\n    if [ -n \"$child\" ]; then mxg_repo \"$child\"; fi\n  done\n  if [ -z \"$top\" ] && [ \"$found\" -eq 0 ] && [ -n \"$err\" ]; then\n    mxg folder-error; printf '%s\\n' \"$err\"\n  fi\n}\nmxg end\n"
+  },
+  {
+   "folders": [],
+   "changesOnly": true,
+   "script": "LC_ALL=C\nGIT_OPTIONAL_LOCKS=0\nGIT_TERMINAL_PROMPT=0\nGIT_PAGER=cat\nPAGER=cat\nexport LC_ALL GIT_OPTIONAL_LOCKS GIT_TERMINAL_PROMPT GIT_PAGER PAGER\nunset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_NAMESPACE\nmxg() { printf '\\n@@muxus-git:%s\\n' \"$1\"; }\ng() { git -c core.quotePath=false -c color.ui=false \"$@\"; }\nmxg begin\nif ! command -v git >/dev/null 2>&1; then mxg no-git; mxg end; exit 0; fi\nmxg version; git --version\nseen='\n'\nmxg_repo() {\n  mxg folder-root; printf '%s\\n' \"$1\"\n  case \"$seen\" in *\"\n$1\n\"*) return ;; esac\n  seen=\"$seen$1\n\"\n  cd \"$1\" 2>/dev/null || return\n  mxg repo; printf '%s\\n' \"$1\"\n  mxg status; g status --porcelain=v2 2>/dev/null | head -n 3000\n}\nmxg_folder() {\n  mxg folder; printf '%s\\n' \"$1\"\n  if ! cd \"$1\" 2>/dev/null; then mxg folder-error; printf 'The folder cannot be opened.\\n'; return; fi\n  top=$(g rev-parse --show-toplevel 2>/dev/null)\n  err=''\n  if [ -n \"$top\" ]; then\n    mxg_repo \"$top\"\n  else\n    err=$(g rev-parse --show-toplevel 2>&1 >/dev/null | head -n 4)\n  fi\n  found=0\n  for d in \"$1\"/*/; do\n    [ -e \"$d.git\" ] || continue\n    if [ \"$found\" -ge 30 ]; then mxg children-truncated; break; fi\n    found=$((found + 1))\n    child=$(cd \"$d\" 2>/dev/null && g rev-parse --show-toplevel 2>/dev/null)\n    if [ -n \"$child\" ]; then mxg_repo \"$child\"; fi\n  done\n  if [ -z \"$top\" ] && [ \"$found\" -eq 0 ] && [ -n \"$err\" ]; then\n    mxg folder-error; printf '%s\\n' \"$err\"\n  fi\n}\nmxg end\n"
+  },
+  {
+   "folders": [
+    "/srv/app"
+   ],
+   "changesOnly": false,
+   "script": "LC_ALL=C\nGIT_OPTIONAL_LOCKS=0\nGIT_TERMINAL_PROMPT=0\nGIT_PAGER=cat\nPAGER=cat\nexport LC_ALL GIT_OPTIONAL_LOCKS GIT_TERMINAL_PROMPT GIT_PAGER PAGER\nunset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_NAMESPACE\nmxg() { printf '\\n@@muxus-git:%s\\n' \"$1\"; }\ng() { git -c core.quotePath=false -c color.ui=false \"$@\"; }\nmxg begin\nif ! command -v git >/dev/null 2>&1; then mxg no-git; mxg end; exit 0; fi\nmxg version; git --version\nseen='\n'\nmxg_repo() {\n  mxg folder-root; printf '%s\\n' \"$1\"\n  case \"$seen\" in *\"\n$1\n\"*) return ;; esac\n  seen=\"$seen$1\n\"\n  cd \"$1\" 2>/dev/null || return\n  mxg repo; printf '%s\\n' \"$1\"\n  gd=$(g rev-parse --git-dir 2>/dev/null)\n  mxg state\n  if [ -n \"$gd\" ]; then\n    for f in rebase-merge rebase-apply MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD BISECT_LOG; do\n      if [ -e \"$gd/$f\" ]; then printf '%s\\n' \"$f\"; fi\n    done\n  fi\n  st=$(g status --porcelain=v2 --branch 2>/dev/null | head -n 3004)\n  mxg status; printf '%s\\n' \"$st\"\n  n=$(printf '%s\\n' \"$st\" | grep -c '^[12u] ')\n  if [ \"$n\" -le 300 ]; then\n    mxg numstat-staged; g diff --cached --numstat --no-renames --no-ext-diff --no-textconv 2>/dev/null\n    mxg numstat; g diff --numstat --no-renames --no-ext-diff --no-textconv 2>/dev/null\n  fi\n  mxg stashes; g stash list -n 20 --format='%gd%x09%H%x09%ct%x09%gs' 2>/dev/null\n  mxg log; g log -n 25 --format='%H%x09%h%x09%ct%x09%an%x09%D%x09%s' 2>/dev/null\n  mxg remotes; g remote -v 2>/dev/null\n}\nmxg_folder() {\n  mxg folder; printf '%s\\n' \"$1\"\n  if ! cd \"$1\" 2>/dev/null; then mxg folder-error; printf 'The folder cannot be opened.\\n'; return; fi\n  top=$(g rev-parse --show-toplevel 2>/dev/null)\n  err=''\n  if [ -n \"$top\" ]; then\n    mxg_repo \"$top\"\n  else\n    err=$(g rev-parse --show-toplevel 2>&1 >/dev/null | head -n 4)\n  fi\n  found=0\n  for d in \"$1\"/*/; do\n    [ -e \"$d.git\" ] || continue\n    if [ \"$found\" -ge 30 ]; then mxg children-truncated; break; fi\n    found=$((found + 1))\n    child=$(cd \"$d\" 2>/dev/null && g rev-parse --show-toplevel 2>/dev/null)\n    if [ -n \"$child\" ]; then mxg_repo \"$child\"; fi\n  done\n  if [ -z \"$top\" ] && [ \"$found\" -eq 0 ] && [ -n \"$err\" ]; then\n    mxg folder-error; printf '%s\\n' \"$err\"\n  fi\n}\nmxg_folder /srv/app\nmxg end\n"
+  },
+  {
+   "folders": [
+    "/srv/app"
+   ],
+   "changesOnly": true,
+   "script": "LC_ALL=C\nGIT_OPTIONAL_LOCKS=0\nGIT_TERMINAL_PROMPT=0\nGIT_PAGER=cat\nPAGER=cat\nexport LC_ALL GIT_OPTIONAL_LOCKS GIT_TERMINAL_PROMPT GIT_PAGER PAGER\nunset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_NAMESPACE\nmxg() { printf '\\n@@muxus-git:%s\\n' \"$1\"; }\ng() { git -c core.quotePath=false -c color.ui=false \"$@\"; }\nmxg begin\nif ! command -v git >/dev/null 2>&1; then mxg no-git; mxg end; exit 0; fi\nmxg version; git --version\nseen='\n'\nmxg_repo() {\n  mxg folder-root; printf '%s\\n' \"$1\"\n  case \"$seen\" in *\"\n$1\n\"*) return ;; esac\n  seen=\"$seen$1\n\"\n  cd \"$1\" 2>/dev/null || return\n  mxg repo; printf '%s\\n' \"$1\"\n  mxg status; g status --porcelain=v2 2>/dev/null | head -n 3000\n}\nmxg_folder() {\n  mxg folder; printf '%s\\n' \"$1\"\n  if ! cd \"$1\" 2>/dev/null; then mxg folder-error; printf 'The folder cannot be opened.\\n'; return; fi\n  top=$(g rev-parse --show-toplevel 2>/dev/null)\n  err=''\n  if [ -n \"$top\" ]; then\n    mxg_repo \"$top\"\n  else\n    err=$(g rev-parse --show-toplevel 2>&1 >/dev/null | head -n 4)\n  fi\n  found=0\n  for d in \"$1\"/*/; do\n    [ -e \"$d.git\" ] || continue\n    if [ \"$found\" -ge 30 ]; then mxg children-truncated; break; fi\n    found=$((found + 1))\n    child=$(cd \"$d\" 2>/dev/null && g rev-parse --show-toplevel 2>/dev/null)\n    if [ -n \"$child\" ]; then mxg_repo \"$child\"; fi\n  done\n  if [ -z \"$top\" ] && [ \"$found\" -eq 0 ] && [ -n \"$err\" ]; then\n    mxg folder-error; printf '%s\\n' \"$err\"\n  fi\n}\nmxg_folder /srv/app\nmxg end\n"
+  },
+  {
+   "folders": [
+    "/home/o'neil/my repo",
+    "/srv/app",
+    "C:/Users/me/src",
+    "~/x",
+    "/tmp/a$b"
+   ],
+   "changesOnly": false,
+   "script": "LC_ALL=C\nGIT_OPTIONAL_LOCKS=0\nGIT_TERMINAL_PROMPT=0\nGIT_PAGER=cat\nPAGER=cat\nexport LC_ALL GIT_OPTIONAL_LOCKS GIT_TERMINAL_PROMPT GIT_PAGER PAGER\nunset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_NAMESPACE\nmxg() { printf '\\n@@muxus-git:%s\\n' \"$1\"; }\ng() { git -c core.quotePath=false -c color.ui=false \"$@\"; }\nmxg begin\nif ! command -v git >/dev/null 2>&1; then mxg no-git; mxg end; exit 0; fi\nmxg version; git --version\nseen='\n'\nmxg_repo() {\n  mxg folder-root; printf '%s\\n' \"$1\"\n  case \"$seen\" in *\"\n$1\n\"*) return ;; esac\n  seen=\"$seen$1\n\"\n  cd \"$1\" 2>/dev/null || return\n  mxg repo; printf '%s\\n' \"$1\"\n  gd=$(g rev-parse --git-dir 2>/dev/null)\n  mxg state\n  if [ -n \"$gd\" ]; then\n    for f in rebase-merge rebase-apply MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD BISECT_LOG; do\n      if [ -e \"$gd/$f\" ]; then printf '%s\\n' \"$f\"; fi\n    done\n  fi\n  st=$(g status --porcelain=v2 --branch 2>/dev/null | head -n 3004)\n  mxg status; printf '%s\\n' \"$st\"\n  n=$(printf '%s\\n' \"$st\" | grep -c '^[12u] ')\n  if [ \"$n\" -le 300 ]; then\n    mxg numstat-staged; g diff --cached --numstat --no-renames --no-ext-diff --no-textconv 2>/dev/null\n    mxg numstat; g diff --numstat --no-renames --no-ext-diff --no-textconv 2>/dev/null\n  fi\n  mxg stashes; g stash list -n 20 --format='%gd%x09%H%x09%ct%x09%gs' 2>/dev/null\n  mxg log; g log -n 25 --format='%H%x09%h%x09%ct%x09%an%x09%D%x09%s' 2>/dev/null\n  mxg remotes; g remote -v 2>/dev/null\n}\nmxg_folder() {\n  mxg folder; printf '%s\\n' \"$1\"\n  if ! cd \"$1\" 2>/dev/null; then mxg folder-error; printf 'The folder cannot be opened.\\n'; return; fi\n  top=$(g rev-parse --show-toplevel 2>/dev/null)\n  err=''\n  if [ -n \"$top\" ]; then\n    mxg_repo \"$top\"\n  else\n    err=$(g rev-parse --show-toplevel 2>&1 >/dev/null | head -n 4)\n  fi\n  found=0\n  for d in \"$1\"/*/; do\n    [ -e \"$d.git\" ] || continue\n    if [ \"$found\" -ge 30 ]; then mxg children-truncated; break; fi\n    found=$((found + 1))\n    child=$(cd \"$d\" 2>/dev/null && g rev-parse --show-toplevel 2>/dev/null)\n    if [ -n \"$child\" ]; then mxg_repo \"$child\"; fi\n  done\n  if [ -z \"$top\" ] && [ \"$found\" -eq 0 ] && [ -n \"$err\" ]; then\n    mxg folder-error; printf '%s\\n' \"$err\"\n  fi\n}\nmxg_folder '/home/o'\\''neil/my repo'\nmxg_folder /srv/app\nmxg_folder C:/Users/me/src\nmxg_folder '~/x'\nmxg_folder '/tmp/a$b'\nmxg end\n"
+  },
+  {
+   "folders": [
+    "/home/o'neil/my repo",
+    "/srv/app",
+    "C:/Users/me/src",
+    "~/x",
+    "/tmp/a$b"
+   ],
+   "changesOnly": true,
+   "script": "LC_ALL=C\nGIT_OPTIONAL_LOCKS=0\nGIT_TERMINAL_PROMPT=0\nGIT_PAGER=cat\nPAGER=cat\nexport LC_ALL GIT_OPTIONAL_LOCKS GIT_TERMINAL_PROMPT GIT_PAGER PAGER\nunset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_NAMESPACE\nmxg() { printf '\\n@@muxus-git:%s\\n' \"$1\"; }\ng() { git -c core.quotePath=false -c color.ui=false \"$@\"; }\nmxg begin\nif ! command -v git >/dev/null 2>&1; then mxg no-git; mxg end; exit 0; fi\nmxg version; git --version\nseen='\n'\nmxg_repo() {\n  mxg folder-root; printf '%s\\n' \"$1\"\n  case \"$seen\" in *\"\n$1\n\"*) return ;; esac\n  seen=\"$seen$1\n\"\n  cd \"$1\" 2>/dev/null || return\n  mxg repo; printf '%s\\n' \"$1\"\n  mxg status; g status --porcelain=v2 2>/dev/null | head -n 3000\n}\nmxg_folder() {\n  mxg folder; printf '%s\\n' \"$1\"\n  if ! cd \"$1\" 2>/dev/null; then mxg folder-error; printf 'The folder cannot be opened.\\n'; return; fi\n  top=$(g rev-parse --show-toplevel 2>/dev/null)\n  err=''\n  if [ -n \"$top\" ]; then\n    mxg_repo \"$top\"\n  else\n    err=$(g rev-parse --show-toplevel 2>&1 >/dev/null | head -n 4)\n  fi\n  found=0\n  for d in \"$1\"/*/; do\n    [ -e \"$d.git\" ] || continue\n    if [ \"$found\" -ge 30 ]; then mxg children-truncated; break; fi\n    found=$((found + 1))\n    child=$(cd \"$d\" 2>/dev/null && g rev-parse --show-toplevel 2>/dev/null)\n    if [ -n \"$child\" ]; then mxg_repo \"$child\"; fi\n  done\n  if [ -z \"$top\" ] && [ \"$found\" -eq 0 ] && [ -n \"$err\" ]; then\n    mxg folder-error; printf '%s\\n' \"$err\"\n  fi\n}\nmxg_folder '/home/o'\\''neil/my repo'\nmxg_folder /srv/app\nmxg_folder C:/Users/me/src\nmxg_folder '~/x'\nmxg_folder '/tmp/a$b'\nmxg end\n"
+  }
+ ],
+ "actionCommands": [
+  {
+   "action": {
+    "kind": "stage",
+    "paths": "all"
+   },
+   "commands": "g add -A ."
+  },
+  {
+   "action": {
+    "kind": "stage",
+    "paths": []
+   },
+   "commands": "true"
+  },
+  {
+   "action": {
+    "kind": "stage",
+    "paths": [
+     "a.txt",
+     "-rf",
+     "it's *",
+     "dir/",
+     ":colon",
+     "ümlaut $HOME.txt"
+    ]
+   },
+   "commands": "gl add -A -- a.txt -rf 'it'\\''s *' dir/ :colon 'ümlaut $HOME.txt'"
+  },
+  {
+   "action": {
+    "kind": "unstage",
+    "paths": "all"
+   },
+   "commands": "if g rev-parse -q --verify HEAD >/dev/null 2>&1; then g reset -q; else g rm -r -q --cached .; fi"
+  },
+  {
+   "action": {
+    "kind": "unstage",
+    "paths": []
+   },
+   "commands": "true"
+  },
+  {
+   "action": {
+    "kind": "unstage",
+    "paths": [
+     "a b.txt",
+     "c.txt"
+    ]
+   },
+   "commands": "if g rev-parse -q --verify HEAD >/dev/null 2>&1; then gl reset -q -- 'a b.txt' c.txt; else gl rm -r -q --cached -- 'a b.txt' c.txt; fi"
+  },
+  {
+   "action": {
+    "kind": "discard",
+    "tracked": "all",
+    "untracked": "all"
+   },
+   "commands": "g checkout -q -- . && g clean -f -d -q"
+  },
+  {
+   "action": {
+    "kind": "discard",
+    "tracked": [],
+    "untracked": []
+   },
+   "commands": "true"
+  },
+  {
+   "action": {
+    "kind": "discard",
+    "tracked": [
+     "a.txt"
+    ],
+    "untracked": []
+   },
+   "commands": "gl checkout -q -- a.txt"
+  },
+  {
+   "action": {
+    "kind": "discard",
+    "tracked": [],
+    "untracked": [
+     "new/",
+     "b c"
+    ]
+   },
+   "commands": "gl clean -f -d -q -- new/ 'b c'"
+  },
+  {
+   "action": {
+    "kind": "discard",
+    "tracked": [
+     "a.txt",
+     "b.txt"
+    ],
+    "untracked": "all"
+   },
+   "commands": "gl checkout -q -- a.txt b.txt && g clean -f -d -q"
+  },
+  {
+   "action": {
+    "kind": "discard",
+    "tracked": "all",
+    "untracked": [
+     "x"
+    ]
+   },
+   "commands": "g checkout -q -- . && gl clean -f -d -q -- x"
+  },
+  {
+   "action": {
+    "kind": "commit",
+    "message": "plain"
+   },
+   "commands": "printf '%s' plain | g commit -q -F -"
+  },
+  {
+   "action": {
+    "kind": "commit",
+    "message": "it's \"quoted\" $(id) `id`\n\n# not a comment\nbody\n",
+    "all": true
+   },
+   "commands": "g add -A . && printf '%s' 'it'\\''s \"quoted\" $(id) `id`\n\n# not a comment\nbody\n' | g commit -q -F -"
+  },
+  {
+   "action": {
+    "kind": "commit",
+    "message": "",
+    "amend": true
+   },
+   "commands": "g commit -q --amend --no-edit"
+  },
+  {
+   "action": {
+    "kind": "commit",
+    "message": " \n\t",
+    "all": true,
+    "amend": true,
+    "push": true
+   },
+   "commands": "g add -A . && g commit -q --amend --no-edit && { g push; }"
+  },
+  {
+   "action": {
+    "kind": "commit",
+    "message": "and push",
+    "push": true
+   },
+   "commands": "printf '%s' 'and push' | g commit -q -F - && { g push; }"
+  },
+  {
+   "action": {
+    "kind": "commit",
+    "message": "and publish",
+    "push": true,
+    "remote": "origin"
+   },
+   "commands": "printf '%s' 'and publish' | g commit -q -F - && { if g rev-parse -q --verify '@{u}' >/dev/null 2>&1; then g push; else g push -u origin HEAD; fi; }"
+  },
+  {
+   "action": {
+    "kind": "commit",
+    "message": "remote without push",
+    "remote": "origin"
+   },
+   "commands": "printf '%s' 'remote without push' | g commit -q -F -"
+  },
+  {
+   "action": {
+    "kind": "undo-commit"
+   },
+   "commands": "if g rev-parse -q --verify 'HEAD^1' >/dev/null 2>&1; then g reset -q --soft 'HEAD^1'; else { printf '%s\\n' 'This is the first commit: there is no commit before it to go back to.'; false; }; fi"
+  },
+  {
+   "action": {
+    "kind": "fetch"
+   },
+   "commands": "g fetch"
+  },
+  {
+   "action": {
+    "kind": "pull"
+   },
+   "commands": "g pull"
+  },
+  {
+   "action": {
+    "kind": "push"
+   },
+   "commands": "g push"
+  },
+  {
+   "action": {
+    "kind": "push",
+    "remote": "origin"
+   },
+   "commands": "if g rev-parse -q --verify '@{u}' >/dev/null 2>&1; then g push; else g push -u origin HEAD; fi"
+  },
+  {
+   "action": {
+    "kind": "push",
+    "remote": "fork/one.two_three-four"
+   },
+   "commands": "if g rev-parse -q --verify '@{u}' >/dev/null 2>&1; then g push; else g push -u fork/one.two_three-four HEAD; fi"
+  },
+  {
+   "action": {
+    "kind": "sync"
+   },
+   "commands": "g pull && g push"
+  },
+  {
+   "action": {
+    "kind": "stash"
+   },
+   "commands": "g stash"
+  },
+  {
+   "action": {
+    "kind": "stash",
+    "untracked": true
+   },
+   "commands": "g stash -u"
+  },
+  {
+   "action": {
+    "kind": "stash",
+    "message": "work in progress"
+   },
+   "commands": "case \"$(git --version)\" in ('git version 1.'*|'git version 2.'[0-9].*|'git version 2.1'[0-2].*) g stash save 'work in progress' ;; (*) g stash push -m 'work in progress' ;; esac"
+  },
+  {
+   "action": {
+    "kind": "stash",
+    "untracked": true,
+    "message": "  it's -u  "
+   },
+   "commands": "case \"$(git --version)\" in ('git version 1.'*|'git version 2.'[0-9].*|'git version 2.1'[0-2].*) g stash save -u 'it'\\''s -u' ;; (*) g stash push -u -m 'it'\\''s -u' ;; esac"
+  },
+  {
+   "action": {
+    "kind": "stash",
+    "message": "--all"
+   },
+   "commands": "case \"$(git --version)\" in ('git version 1.'*|'git version 2.'[0-9].*|'git version 2.1'[0-2].*) g stash save ' --all' ;; (*) g stash push -m --all ;; esac"
+  },
+  {
+   "action": {
+    "kind": "stash",
+    "untracked": false,
+    "message": "   "
+   },
+   "commands": "g stash"
+  },
+  {
+   "action": {
+    "kind": "stash-apply",
+    "stash": {
+     "ref": "stash@{2}",
+     "hash": "0123456789abcdef0123456789abcdef01234567"
+    }
+   },
+   "commands": "if [ \"$(g rev-parse -q --verify 'stash@{2}' 2>/dev/null)\" = 0123456789abcdef0123456789abcdef01234567 ]; then g stash apply -q 'stash@{2}'; else { printf '%s\\n' 'The stashes have changed since they were listed. Look again and retry.'; false; }; fi"
+  },
+  {
+   "action": {
+    "kind": "stash-pop",
+    "stash": {
+     "ref": "stash@{2}",
+     "hash": "0123456789abcdef0123456789abcdef01234567"
+    }
+   },
+   "commands": "if [ \"$(g rev-parse -q --verify 'stash@{2}' 2>/dev/null)\" = 0123456789abcdef0123456789abcdef01234567 ]; then g stash pop -q 'stash@{2}'; else { printf '%s\\n' 'The stashes have changed since they were listed. Look again and retry.'; false; }; fi"
+  },
+  {
+   "action": {
+    "kind": "stash-drop",
+    "stash": {
+     "ref": "stash@{2}",
+     "hash": "0123456789abcdef0123456789abcdef01234567"
+    }
+   },
+   "commands": "if [ \"$(g rev-parse -q --verify 'stash@{2}' 2>/dev/null)\" = 0123456789abcdef0123456789abcdef01234567 ]; then g stash drop -q 'stash@{2}'; else { printf '%s\\n' 'The stashes have changed since they were listed. Look again and retry.'; false; }; fi"
+  },
+  {
+   "action": {
+    "kind": "continue",
+    "operation": "merge"
+   },
+   "commands": "g commit -q --no-edit"
+  },
+  {
+   "action": {
+    "kind": "continue",
+    "operation": "rebase"
+   },
+   "commands": "g rebase --continue"
+  },
+  {
+   "action": {
+    "kind": "continue",
+    "operation": "cherry-pick"
+   },
+   "commands": "g cherry-pick --continue"
+  },
+  {
+   "action": {
+    "kind": "continue",
+    "operation": "revert"
+   },
+   "commands": "g revert --continue"
+  },
+  {
+   "action": {
+    "kind": "continue",
+    "operation": "bisect"
+   },
+   "commands": "{ printf '%s\\n' 'A bisect is finished with Reset.'; false; }"
+  },
+  {
+   "action": {
+    "kind": "abort",
+    "operation": "merge"
+   },
+   "commands": "g merge --abort"
+  },
+  {
+   "action": {
+    "kind": "abort",
+    "operation": "rebase"
+   },
+   "commands": "g rebase --abort"
+  },
+  {
+   "action": {
+    "kind": "abort",
+    "operation": "cherry-pick"
+   },
+   "commands": "g cherry-pick --abort"
+  },
+  {
+   "action": {
+    "kind": "abort",
+    "operation": "revert"
+   },
+   "commands": "g revert --abort"
+  },
+  {
+   "action": {
+    "kind": "abort",
+    "operation": "bisect"
+   },
+   "commands": "g bisect reset"
+  }
+ ],
+ "actionScripts": [
+  {
+   "root": "/srv/app",
+   "action": {
+    "kind": "stage",
+    "paths": "all"
+   },
+   "folders": [],
+   "script": "LC_ALL=C\nGIT_OPTIONAL_LOCKS=0\nGIT_TERMINAL_PROMPT=0\nGIT_PAGER=cat\nPAGER=cat\nexport LC_ALL GIT_OPTIONAL_LOCKS GIT_TERMINAL_PROMPT GIT_PAGER PAGER\nunset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_NAMESPACE\nmxg() { printf '\\n@@muxus-git:%s\\n' \"$1\"; }\ng() { git -c core.quotePath=false -c color.ui=false \"$@\"; }\nGIT_EDITOR=:\nGIT_SEQUENCE_EDITOR=:\nGIT_MERGE_AUTOEDIT=no\nexport GIT_EDITOR GIT_SEQUENCE_EDITOR GIT_MERGE_AUTOEDIT\ngl() { g --literal-pathspecs \"$@\"; }\nmxg begin\nif ! command -v git >/dev/null 2>&1; then mxg no-git; mxg end; exit 0; fi\nmxg version; git --version\nseen='\n'\nmxg_repo() {\n  mxg folder-root; printf '%s\\n' \"$1\"\n  case \"$seen\" in *\"\n$1\n\"*) return ;; esac\n  seen=\"$seen$1\n\"\n  cd \"$1\" 2>/dev/null || return\n  mxg repo; printf '%s\\n' \"$1\"\n  gd=$(g rev-parse --git-dir 2>/dev/null)\n  mxg state\n  if [ -n \"$gd\" ]; then\n    for f in rebase-merge rebase-apply MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD BISECT_LOG; do\n      if [ -e \"$gd/$f\" ]; then printf '%s\\n' \"$f\"; fi\n    done\n  fi\n  st=$(g status --porcelain=v2 --branch 2>/dev/null | head -n 3004)\n  mxg status; printf '%s\\n' \"$st\"\n  n=$(printf '%s\\n' \"$st\" | grep -c '^[12u] ')\n  if [ \"$n\" -le 300 ]; then\n    mxg numstat-staged; g diff --cached --numstat --no-renames --no-ext-diff --no-textconv 2>/dev/null\n    mxg numstat; g diff --numstat --no-renames --no-ext-diff --no-textconv 2>/dev/null\n  fi\n  mxg stashes; g stash list -n 20 --format='%gd%x09%H%x09%ct%x09%gs' 2>/dev/null\n  mxg log; g log -n 25 --format='%H%x09%h%x09%ct%x09%an%x09%D%x09%s' 2>/dev/null\n  mxg remotes; g remote -v 2>/dev/null\n}\nmxg_folder() {\n  mxg folder; printf '%s\\n' \"$1\"\n  if ! cd \"$1\" 2>/dev/null; then mxg folder-error; printf 'The folder cannot be opened.\\n'; return; fi\n  top=$(g rev-parse --show-toplevel 2>/dev/null)\n  err=''\n  if [ -n \"$top\" ]; then\n    mxg_repo \"$top\"\n  else\n    err=$(g rev-parse --show-toplevel 2>&1 >/dev/null | head -n 4)\n  fi\n  found=0\n  for d in \"$1\"/*/; do\n    [ -e \"$d.git\" ] || continue\n    if [ \"$found\" -ge 30 ]; then mxg children-truncated; break; fi\n    found=$((found + 1))\n    child=$(cd \"$d\" 2>/dev/null && g rev-parse --show-toplevel 2>/dev/null)\n    if [ -n \"$child\" ]; then mxg_repo \"$child\"; fi\n  done\n  if [ -z \"$top\" ] && [ \"$found\" -eq 0 ] && [ -n \"$err\" ]; then\n    mxg folder-error; printf '%s\\n' \"$err\"\n  fi\n}\n(\ncd /srv/app 2>/dev/null && [ \"$(g rev-parse --show-toplevel 2>/dev/null)\" = /srv/app ] || { mxg action-gone; exit 0; }\nout=$( { g add -A .\n} </dev/null 2>&1 )\ncode=$?\nmxg action-exit; printf '%s\\n' \"$code\"\nmxg action-output; printf '%s\\n' \"$out\" | tail -n 200 | sed 's/^/|/'\n)\nmxg end\n"
+  },
+  {
+   "root": "/home/o'neil/my repo",
+   "action": {
+    "kind": "commit",
+    "message": "it's \"quoted\" $(id) `id`\n\n# not a comment\nbody\n",
+    "all": true
+   },
+   "folders": [
+    "/srv/app"
+   ],
+   "script": "LC_ALL=C\nGIT_OPTIONAL_LOCKS=0\nGIT_TERMINAL_PROMPT=0\nGIT_PAGER=cat\nPAGER=cat\nexport LC_ALL GIT_OPTIONAL_LOCKS GIT_TERMINAL_PROMPT GIT_PAGER PAGER\nunset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_NAMESPACE\nmxg() { printf '\\n@@muxus-git:%s\\n' \"$1\"; }\ng() { git -c core.quotePath=false -c color.ui=false \"$@\"; }\nGIT_EDITOR=:\nGIT_SEQUENCE_EDITOR=:\nGIT_MERGE_AUTOEDIT=no\nexport GIT_EDITOR GIT_SEQUENCE_EDITOR GIT_MERGE_AUTOEDIT\ngl() { g --literal-pathspecs \"$@\"; }\nmxg begin\nif ! command -v git >/dev/null 2>&1; then mxg no-git; mxg end; exit 0; fi\nmxg version; git --version\nseen='\n'\nmxg_repo() {\n  mxg folder-root; printf '%s\\n' \"$1\"\n  case \"$seen\" in *\"\n$1\n\"*) return ;; esac\n  seen=\"$seen$1\n\"\n  cd \"$1\" 2>/dev/null || return\n  mxg repo; printf '%s\\n' \"$1\"\n  gd=$(g rev-parse --git-dir 2>/dev/null)\n  mxg state\n  if [ -n \"$gd\" ]; then\n    for f in rebase-merge rebase-apply MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD BISECT_LOG; do\n      if [ -e \"$gd/$f\" ]; then printf '%s\\n' \"$f\"; fi\n    done\n  fi\n  st=$(g status --porcelain=v2 --branch 2>/dev/null | head -n 3004)\n  mxg status; printf '%s\\n' \"$st\"\n  n=$(printf '%s\\n' \"$st\" | grep -c '^[12u] ')\n  if [ \"$n\" -le 300 ]; then\n    mxg numstat-staged; g diff --cached --numstat --no-renames --no-ext-diff --no-textconv 2>/dev/null\n    mxg numstat; g diff --numstat --no-renames --no-ext-diff --no-textconv 2>/dev/null\n  fi\n  mxg stashes; g stash list -n 20 --format='%gd%x09%H%x09%ct%x09%gs' 2>/dev/null\n  mxg log; g log -n 25 --format='%H%x09%h%x09%ct%x09%an%x09%D%x09%s' 2>/dev/null\n  mxg remotes; g remote -v 2>/dev/null\n}\nmxg_folder() {\n  mxg folder; printf '%s\\n' \"$1\"\n  if ! cd \"$1\" 2>/dev/null; then mxg folder-error; printf 'The folder cannot be opened.\\n'; return; fi\n  top=$(g rev-parse --show-toplevel 2>/dev/null)\n  err=''\n  if [ -n \"$top\" ]; then\n    mxg_repo \"$top\"\n  else\n    err=$(g rev-parse --show-toplevel 2>&1 >/dev/null | head -n 4)\n  fi\n  found=0\n  for d in \"$1\"/*/; do\n    [ -e \"$d.git\" ] || continue\n    if [ \"$found\" -ge 30 ]; then mxg children-truncated; break; fi\n    found=$((found + 1))\n    child=$(cd \"$d\" 2>/dev/null && g rev-parse --show-toplevel 2>/dev/null)\n    if [ -n \"$child\" ]; then mxg_repo \"$child\"; fi\n  done\n  if [ -z \"$top\" ] && [ \"$found\" -eq 0 ] && [ -n \"$err\" ]; then\n    mxg folder-error; printf '%s\\n' \"$err\"\n  fi\n}\n(\ncd '/home/o'\\''neil/my repo' 2>/dev/null && [ \"$(g rev-parse --show-toplevel 2>/dev/null)\" = '/home/o'\\''neil/my repo' ] || { mxg action-gone; exit 0; }\nout=$( { g add -A . && printf '%s' 'it'\\''s \"quoted\" $(id) `id`\n\n# not a comment\nbody\n' | g commit -q -F -\n} </dev/null 2>&1 )\ncode=$?\nmxg action-exit; printf '%s\\n' \"$code\"\nmxg action-output; printf '%s\\n' \"$out\" | tail -n 200 | sed 's/^/|/'\n)\nmxg_folder /srv/app\nmxg end\n"
+  },
+  {
+   "root": "/srv/app",
+   "action": {
+    "kind": "push",
+    "remote": "origin"
+   },
+   "folders": [
+    "/home/o'neil/my repo",
+    "/srv/app",
+    "C:/Users/me/src",
+    "~/x",
+    "/tmp/a$b"
+   ],
+   "script": "LC_ALL=C\nGIT_OPTIONAL_LOCKS=0\nGIT_TERMINAL_PROMPT=0\nGIT_PAGER=cat\nPAGER=cat\nexport LC_ALL GIT_OPTIONAL_LOCKS GIT_TERMINAL_PROMPT GIT_PAGER PAGER\nunset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_NAMESPACE\nmxg() { printf '\\n@@muxus-git:%s\\n' \"$1\"; }\ng() { git -c core.quotePath=false -c color.ui=false \"$@\"; }\nGIT_EDITOR=:\nGIT_SEQUENCE_EDITOR=:\nGIT_MERGE_AUTOEDIT=no\nexport GIT_EDITOR GIT_SEQUENCE_EDITOR GIT_MERGE_AUTOEDIT\ngl() { g --literal-pathspecs \"$@\"; }\nmxg begin\nif ! command -v git >/dev/null 2>&1; then mxg no-git; mxg end; exit 0; fi\nmxg version; git --version\nseen='\n'\nmxg_repo() {\n  mxg folder-root; printf '%s\\n' \"$1\"\n  case \"$seen\" in *\"\n$1\n\"*) return ;; esac\n  seen=\"$seen$1\n\"\n  cd \"$1\" 2>/dev/null || return\n  mxg repo; printf '%s\\n' \"$1\"\n  gd=$(g rev-parse --git-dir 2>/dev/null)\n  mxg state\n  if [ -n \"$gd\" ]; then\n    for f in rebase-merge rebase-apply MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD BISECT_LOG; do\n      if [ -e \"$gd/$f\" ]; then printf '%s\\n' \"$f\"; fi\n    done\n  fi\n  st=$(g status --porcelain=v2 --branch 2>/dev/null | head -n 3004)\n  mxg status; printf '%s\\n' \"$st\"\n  n=$(printf '%s\\n' \"$st\" | grep -c '^[12u] ')\n  if [ \"$n\" -le 300 ]; then\n    mxg numstat-staged; g diff --cached --numstat --no-renames --no-ext-diff --no-textconv 2>/dev/null\n    mxg numstat; g diff --numstat --no-renames --no-ext-diff --no-textconv 2>/dev/null\n  fi\n  mxg stashes; g stash list -n 20 --format='%gd%x09%H%x09%ct%x09%gs' 2>/dev/null\n  mxg log; g log -n 25 --format='%H%x09%h%x09%ct%x09%an%x09%D%x09%s' 2>/dev/null\n  mxg remotes; g remote -v 2>/dev/null\n}\nmxg_folder() {\n  mxg folder; printf '%s\\n' \"$1\"\n  if ! cd \"$1\" 2>/dev/null; then mxg folder-error; printf 'The folder cannot be opened.\\n'; return; fi\n  top=$(g rev-parse --show-toplevel 2>/dev/null)\n  err=''\n  if [ -n \"$top\" ]; then\n    mxg_repo \"$top\"\n  else\n    err=$(g rev-parse --show-toplevel 2>&1 >/dev/null | head -n 4)\n  fi\n  found=0\n  for d in \"$1\"/*/; do\n    [ -e \"$d.git\" ] || continue\n    if [ \"$found\" -ge 30 ]; then mxg children-truncated; break; fi\n    found=$((found + 1))\n    child=$(cd \"$d\" 2>/dev/null && g rev-parse --show-toplevel 2>/dev/null)\n    if [ -n \"$child\" ]; then mxg_repo \"$child\"; fi\n  done\n  if [ -z \"$top\" ] && [ \"$found\" -eq 0 ] && [ -n \"$err\" ]; then\n    mxg folder-error; printf '%s\\n' \"$err\"\n  fi\n}\n(\ncd /srv/app 2>/dev/null && [ \"$(g rev-parse --show-toplevel 2>/dev/null)\" = /srv/app ] || { mxg action-gone; exit 0; }\nout=$( { if g rev-parse -q --verify '@{u}' >/dev/null 2>&1; then g push; else g push -u origin HEAD; fi\n} </dev/null 2>&1 )\ncode=$?\nmxg action-exit; printf '%s\\n' \"$code\"\nmxg action-output; printf '%s\\n' \"$out\" | tail -n 200 | sed 's/^/|/'\n)\nmxg_folder '/home/o'\\''neil/my repo'\nmxg_folder /srv/app\nmxg_folder C:/Users/me/src\nmxg_folder '~/x'\nmxg_folder '/tmp/a$b'\nmxg end\n"
+  },
+  {
+   "root": "/home/o'neil/my repo",
+   "action": {
+    "kind": "stash",
+    "message": "--all"
+   },
+   "folders": [],
+   "script": "LC_ALL=C\nGIT_OPTIONAL_LOCKS=0\nGIT_TERMINAL_PROMPT=0\nGIT_PAGER=cat\nPAGER=cat\nexport LC_ALL GIT_OPTIONAL_LOCKS GIT_TERMINAL_PROMPT GIT_PAGER PAGER\nunset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_NAMESPACE\nmxg() { printf '\\n@@muxus-git:%s\\n' \"$1\"; }\ng() { git -c core.quotePath=false -c color.ui=false \"$@\"; }\nGIT_EDITOR=:\nGIT_SEQUENCE_EDITOR=:\nGIT_MERGE_AUTOEDIT=no\nexport GIT_EDITOR GIT_SEQUENCE_EDITOR GIT_MERGE_AUTOEDIT\ngl() { g --literal-pathspecs \"$@\"; }\nmxg begin\nif ! command -v git >/dev/null 2>&1; then mxg no-git; mxg end; exit 0; fi\nmxg version; git --version\nseen='\n'\nmxg_repo() {\n  mxg folder-root; printf '%s\\n' \"$1\"\n  case \"$seen\" in *\"\n$1\n\"*) return ;; esac\n  seen=\"$seen$1\n\"\n  cd \"$1\" 2>/dev/null || return\n  mxg repo; printf '%s\\n' \"$1\"\n  gd=$(g rev-parse --git-dir 2>/dev/null)\n  mxg state\n  if [ -n \"$gd\" ]; then\n    for f in rebase-merge rebase-apply MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD BISECT_LOG; do\n      if [ -e \"$gd/$f\" ]; then printf '%s\\n' \"$f\"; fi\n    done\n  fi\n  st=$(g status --porcelain=v2 --branch 2>/dev/null | head -n 3004)\n  mxg status; printf '%s\\n' \"$st\"\n  n=$(printf '%s\\n' \"$st\" | grep -c '^[12u] ')\n  if [ \"$n\" -le 300 ]; then\n    mxg numstat-staged; g diff --cached --numstat --no-renames --no-ext-diff --no-textconv 2>/dev/null\n    mxg numstat; g diff --numstat --no-renames --no-ext-diff --no-textconv 2>/dev/null\n  fi\n  mxg stashes; g stash list -n 20 --format='%gd%x09%H%x09%ct%x09%gs' 2>/dev/null\n  mxg log; g log -n 25 --format='%H%x09%h%x09%ct%x09%an%x09%D%x09%s' 2>/dev/null\n  mxg remotes; g remote -v 2>/dev/null\n}\nmxg_folder() {\n  mxg folder; printf '%s\\n' \"$1\"\n  if ! cd \"$1\" 2>/dev/null; then mxg folder-error; printf 'The folder cannot be opened.\\n'; return; fi\n  top=$(g rev-parse --show-toplevel 2>/dev/null)\n  err=''\n  if [ -n \"$top\" ]; then\n    mxg_repo \"$top\"\n  else\n    err=$(g rev-parse --show-toplevel 2>&1 >/dev/null | head -n 4)\n  fi\n  found=0\n  for d in \"$1\"/*/; do\n    [ -e \"$d.git\" ] || continue\n    if [ \"$found\" -ge 30 ]; then mxg children-truncated; break; fi\n    found=$((found + 1))\n    child=$(cd \"$d\" 2>/dev/null && g rev-parse --show-toplevel 2>/dev/null)\n    if [ -n \"$child\" ]; then mxg_repo \"$child\"; fi\n  done\n  if [ -z \"$top\" ] && [ \"$found\" -eq 0 ] && [ -n \"$err\" ]; then\n    mxg folder-error; printf '%s\\n' \"$err\"\n  fi\n}\n(\ncd '/home/o'\\''neil/my repo' 2>/dev/null && [ \"$(g rev-parse --show-toplevel 2>/dev/null)\" = '/home/o'\\''neil/my repo' ] || { mxg action-gone; exit 0; }\nout=$( { case \"$(git --version)\" in ('git version 1.'*|'git version 2.'[0-9].*|'git version 2.1'[0-2].*) g stash save ' --all' ;; (*) g stash push -m --all ;; esac\n} </dev/null 2>&1 )\ncode=$?\nmxg action-exit; printf '%s\\n' \"$code\"\nmxg action-output; printf '%s\\n' \"$out\" | tail -n 200 | sed 's/^/|/'\n)\nmxg end\n"
+  }
+ ],
+ "fileScripts": [
+  {
+   "root": "/srv/app",
+   "path": "src/a.ts",
+   "version": {
+    "kind": "rev",
+    "rev": ""
+   },
+   "script": "LC_ALL=C\nGIT_OPTIONAL_LOCKS=0\nGIT_TERMINAL_PROMPT=0\nGIT_PAGER=cat\nPAGER=cat\nexport LC_ALL GIT_OPTIONAL_LOCKS GIT_TERMINAL_PROMPT GIT_PAGER PAGER\nunset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_NAMESPACE\nmxg() { printf '\\n@@muxus-git:%s\\n' \"$1\"; }\ng() { git -c core.quotePath=false -c color.ui=false \"$@\"; }\nmxg begin\ncd /srv/app 2>/dev/null || { mxg gone; exit 0; }\nif size=$(g cat-file -s :src/a.ts 2>/dev/null); then\n  mxg size; printf '%s\\n' \"$size\"\n  if [ \"$size\" -le 8388608 ]; then mxg content; g cat-file blob :src/a.ts; fi\nelse mxg missing; fi\n"
+  },
+  {
+   "root": "/home/o'neil/my repo",
+   "path": "dir/it's a file.txt",
+   "version": {
+    "kind": "rev",
+    "rev": ""
+   },
+   "script": "LC_ALL=C\nGIT_OPTIONAL_LOCKS=0\nGIT_TERMINAL_PROMPT=0\nGIT_PAGER=cat\nPAGER=cat\nexport LC_ALL GIT_OPTIONAL_LOCKS GIT_TERMINAL_PROMPT GIT_PAGER PAGER\nunset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_NAMESPACE\nmxg() { printf '\\n@@muxus-git:%s\\n' \"$1\"; }\ng() { git -c core.quotePath=false -c color.ui=false \"$@\"; }\nmxg begin\ncd '/home/o'\\''neil/my repo' 2>/dev/null || { mxg gone; exit 0; }\nif size=$(g cat-file -s ':dir/it'\\''s a file.txt' 2>/dev/null); then\n  mxg size; printf '%s\\n' \"$size\"\n  if [ \"$size\" -le 8388608 ]; then mxg content; g cat-file blob ':dir/it'\\''s a file.txt'; fi\nelse mxg missing; fi\n"
+  },
+  {
+   "root": "/srv/app",
+   "path": "src/a.ts",
+   "version": {
+    "kind": "rev",
+    "rev": "HEAD"
+   },
+   "script": "LC_ALL=C\nGIT_OPTIONAL_LOCKS=0\nGIT_TERMINAL_PROMPT=0\nGIT_PAGER=cat\nPAGER=cat\nexport LC_ALL GIT_OPTIONAL_LOCKS GIT_TERMINAL_PROMPT GIT_PAGER PAGER\nunset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_NAMESPACE\nmxg() { printf '\\n@@muxus-git:%s\\n' \"$1\"; }\ng() { git -c core.quotePath=false -c color.ui=false \"$@\"; }\nmxg begin\ncd /srv/app 2>/dev/null || { mxg gone; exit 0; }\nif size=$(g cat-file -s HEAD:src/a.ts 2>/dev/null); then\n  mxg size; printf '%s\\n' \"$size\"\n  if [ \"$size\" -le 8388608 ]; then mxg content; g cat-file blob HEAD:src/a.ts; fi\nelse mxg missing; fi\n"
+  },
+  {
+   "root": "/home/o'neil/my repo",
+   "path": "dir/it's a file.txt",
+   "version": {
+    "kind": "rev",
+    "rev": "HEAD"
+   },
+   "script": "LC_ALL=C\nGIT_OPTIONAL_LOCKS=0\nGIT_TERMINAL_PROMPT=0\nGIT_PAGER=cat\nPAGER=cat\nexport LC_ALL GIT_OPTIONAL_LOCKS GIT_TERMINAL_PROMPT GIT_PAGER PAGER\nunset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_NAMESPACE\nmxg() { printf '\\n@@muxus-git:%s\\n' \"$1\"; }\ng() { git -c core.quotePath=false -c color.ui=false \"$@\"; }\nmxg begin\ncd '/home/o'\\''neil/my repo' 2>/dev/null || { mxg gone; exit 0; }\nif size=$(g cat-file -s 'HEAD:dir/it'\\''s a file.txt' 2>/dev/null); then\n  mxg size; printf '%s\\n' \"$size\"\n  if [ \"$size\" -le 8388608 ]; then mxg content; g cat-file blob 'HEAD:dir/it'\\''s a file.txt'; fi\nelse mxg missing; fi\n"
+  },
+  {
+   "root": "/srv/app",
+   "path": "src/a.ts",
+   "version": {
+    "kind": "rev",
+    "rev": "0123abc^1"
+   },
+   "script": "LC_ALL=C\nGIT_OPTIONAL_LOCKS=0\nGIT_TERMINAL_PROMPT=0\nGIT_PAGER=cat\nPAGER=cat\nexport LC_ALL GIT_OPTIONAL_LOCKS GIT_TERMINAL_PROMPT GIT_PAGER PAGER\nunset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_NAMESPACE\nmxg() { printf '\\n@@muxus-git:%s\\n' \"$1\"; }\ng() { git -c core.quotePath=false -c color.ui=false \"$@\"; }\nmxg begin\ncd /srv/app 2>/dev/null || { mxg gone; exit 0; }\nif size=$(g cat-file -s '0123abc^1:src/a.ts' 2>/dev/null); then\n  mxg size; printf '%s\\n' \"$size\"\n  if [ \"$size\" -le 8388608 ]; then mxg content; g cat-file blob '0123abc^1:src/a.ts'; fi\nelse mxg missing; fi\n"
+  },
+  {
+   "root": "/home/o'neil/my repo",
+   "path": "dir/it's a file.txt",
+   "version": {
+    "kind": "rev",
+    "rev": "0123abc^1"
+   },
+   "script": "LC_ALL=C\nGIT_OPTIONAL_LOCKS=0\nGIT_TERMINAL_PROMPT=0\nGIT_PAGER=cat\nPAGER=cat\nexport LC_ALL GIT_OPTIONAL_LOCKS GIT_TERMINAL_PROMPT GIT_PAGER PAGER\nunset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_NAMESPACE\nmxg() { printf '\\n@@muxus-git:%s\\n' \"$1\"; }\ng() { git -c core.quotePath=false -c color.ui=false \"$@\"; }\nmxg begin\ncd '/home/o'\\''neil/my repo' 2>/dev/null || { mxg gone; exit 0; }\nif size=$(g cat-file -s '0123abc^1:dir/it'\\''s a file.txt' 2>/dev/null); then\n  mxg size; printf '%s\\n' \"$size\"\n  if [ \"$size\" -le 8388608 ]; then mxg content; g cat-file blob '0123abc^1:dir/it'\\''s a file.txt'; fi\nelse mxg missing; fi\n"
+  },
+  {
+   "root": "/srv/app",
+   "path": "src/a.ts",
+   "version": {
+    "kind": "worktree"
+   },
+   "script": "LC_ALL=C\nGIT_OPTIONAL_LOCKS=0\nGIT_TERMINAL_PROMPT=0\nGIT_PAGER=cat\nPAGER=cat\nexport LC_ALL GIT_OPTIONAL_LOCKS GIT_TERMINAL_PROMPT GIT_PAGER PAGER\nunset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_NAMESPACE\nmxg() { printf '\\n@@muxus-git:%s\\n' \"$1\"; }\ng() { git -c core.quotePath=false -c color.ui=false \"$@\"; }\nmxg begin\ncd /srv/app 2>/dev/null || { mxg gone; exit 0; }\nif [ -f src/a.ts ]; then\n  size=$(wc -c < src/a.ts | tr -d ' ')\n  mxg size; printf '%s\\n' \"$size\"\n  if [ \"$size\" -le 8388608 ]; then mxg content; cat src/a.ts; fi\nelse mxg missing; fi\n"
+  },
+  {
+   "root": "/home/o'neil/my repo",
+   "path": "dir/it's a file.txt",
+   "version": {
+    "kind": "worktree"
+   },
+   "script": "LC_ALL=C\nGIT_OPTIONAL_LOCKS=0\nGIT_TERMINAL_PROMPT=0\nGIT_PAGER=cat\nPAGER=cat\nexport LC_ALL GIT_OPTIONAL_LOCKS GIT_TERMINAL_PROMPT GIT_PAGER PAGER\nunset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_NAMESPACE\nmxg() { printf '\\n@@muxus-git:%s\\n' \"$1\"; }\ng() { git -c core.quotePath=false -c color.ui=false \"$@\"; }\nmxg begin\ncd '/home/o'\\''neil/my repo' 2>/dev/null || { mxg gone; exit 0; }\nif [ -f 'dir/it'\\''s a file.txt' ]; then\n  size=$(wc -c < 'dir/it'\\''s a file.txt' | tr -d ' ')\n  mxg size; printf '%s\\n' \"$size\"\n  if [ \"$size\" -le 8388608 ]; then mxg content; cat 'dir/it'\\''s a file.txt'; fi\nelse mxg missing; fi\n"
+  }
+ ],
+ "commitScripts": [
+  {
+   "root": "/srv/app",
+   "hash": "0123abc",
+   "script": "LC_ALL=C\nGIT_OPTIONAL_LOCKS=0\nGIT_TERMINAL_PROMPT=0\nGIT_PAGER=cat\nPAGER=cat\nexport LC_ALL GIT_OPTIONAL_LOCKS GIT_TERMINAL_PROMPT GIT_PAGER PAGER\nunset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_NAMESPACE\nmxg() { printf '\\n@@muxus-git:%s\\n' \"$1\"; }\ng() { git -c core.quotePath=false -c color.ui=false \"$@\"; }\nmxg begin\ncd /srv/app 2>/dev/null || { mxg gone; exit 0; }\nmxg meta; g log -1 --format='%H%x09%ct%x09%an%x09%P' 0123abc 2>/dev/null\nif p=$(g rev-parse -q --verify '0123abc^1' 2>/dev/null); then\n  mxg parent; printf '%s\\n' \"$p\"\n  mxg files; g diff --name-status -M --no-ext-diff '0123abc^1' 0123abc 2>/dev/null | head -n 3000\n  mxg numstat; g diff --numstat --no-renames --no-ext-diff --no-textconv '0123abc^1' 0123abc 2>/dev/null | head -n 3000\nelse\n  mxg files; g diff-tree --root -r -M --name-status --no-commit-id 0123abc 2>/dev/null | head -n 3000\n  mxg numstat; g diff-tree --root -r --numstat --no-renames --no-commit-id 0123abc 2>/dev/null | head -n 3000\nfi\nmxg message; g log -1 --format=%B 0123abc 2>/dev/null\nmxg end\n"
+  },
+  {
+   "root": "/home/o'neil/my repo",
+   "hash": "1234567890abcdef1234567890abcdef12345678",
+   "script": "LC_ALL=C\nGIT_OPTIONAL_LOCKS=0\nGIT_TERMINAL_PROMPT=0\nGIT_PAGER=cat\nPAGER=cat\nexport LC_ALL GIT_OPTIONAL_LOCKS GIT_TERMINAL_PROMPT GIT_PAGER PAGER\nunset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_NAMESPACE\nmxg() { printf '\\n@@muxus-git:%s\\n' \"$1\"; }\ng() { git -c core.quotePath=false -c color.ui=false \"$@\"; }\nmxg begin\ncd '/home/o'\\''neil/my repo' 2>/dev/null || { mxg gone; exit 0; }\nmxg meta; g log -1 --format='%H%x09%ct%x09%an%x09%P' 1234567890abcdef1234567890abcdef12345678 2>/dev/null\nif p=$(g rev-parse -q --verify '1234567890abcdef1234567890abcdef12345678^1' 2>/dev/null); then\n  mxg parent; printf '%s\\n' \"$p\"\n  mxg files; g diff --name-status -M --no-ext-diff '1234567890abcdef1234567890abcdef12345678^1' 1234567890abcdef1234567890abcdef12345678 2>/dev/null | head -n 3000\n  mxg numstat; g diff --numstat --no-renames --no-ext-diff --no-textconv '1234567890abcdef1234567890abcdef12345678^1' 1234567890abcdef1234567890abcdef12345678 2>/dev/null | head -n 3000\nelse\n  mxg files; g diff-tree --root -r -M --name-status --no-commit-id 1234567890abcdef1234567890abcdef12345678 2>/dev/null | head -n 3000\n  mxg numstat; g diff-tree --root -r --numstat --no-renames --no-commit-id 1234567890abcdef1234567890abcdef12345678 2>/dev/null | head -n 3000\nfi\nmxg message; g log -1 --format=%B 1234567890abcdef1234567890abcdef12345678 2>/dev/null\nmxg end\n"
+  }
+ ],
+ "statuses": [
+  {
+   "output": "\n@@muxus-git:begin\n\n@@muxus-git:version\ngit version 2.43.0\n\n@@muxus-git:folder\n/srv/app/sub\n\n@@muxus-git:folder-root\n/srv/app\n\n@@muxus-git:repo\n/srv/app\n\n@@muxus-git:state\nMERGE_HEAD\nBISECT_LOG\n\n@@muxus-git:status\n# branch.oid 1234567890abcdef1234567890abcdef12345678\n# branch.head feature/with space\n# branch.upstream origin/feature/with space\n# branch.ab +12 -3\n1 M. N... 100644 100644 100644 aaa bbb src/a.ts\n1 MM N... 100644 100644 100644 aaa bbb src/both.ts\n1 .D N... 100644 100644 000000 aaa aaa gone.txt\n1 A. N... 000000 100644 100644 aaa aaa image.png\n1 .T N... 100644 100644 120000 aaa aaa link\n1 .M SC.. 160000 160000 160000 aaa aaa vendor/lib\n2 R. N... 100644 100644 100644 aaa aaa R100 new name.txt\told name.txt\n2 C. N... 100644 100644 100644 aaa aaa C75 copy.txt\tsource.txt\n2 .R N... 100644 100644 100644 aaa aaa R100 later.txt\tearlier.txt\n2 R. N... 100644 100644 100644 aaa aaa R100 no-tab\nu UU N... 100644 100644 100644 100644 a b c conflict.txt\nu AA N... 100644 100644 100644 100644 a b c both added.txt\nu XY N... 100644 100644 100644 100644 a b c odd.txt\n? \"quote\\\"d \\303\\274.txt\"\n? build/\n! ignored.txt\n1 short\n\n@@muxus-git:numstat-staged\n3\t1\tsrc/a.ts\n1\t0\tsrc/both.ts\n-\t-\timage.png\n5\t0\tnew name.txt\ngarbage\n\n@@muxus-git:numstat\n2\t2\tsrc/both.ts\n0\t7\tgone.txt\n1\t1\tvendor/lib\n\n@@muxus-git:stashes\nstash@{0}\t0123456789abcdef0123456789abcdef01234567\t1700000100\tWIP on main: abc1234 subject\nstash@{1}\tfedcba9876543210fedcba9876543210fedcba98\tnot-a-time\tOn main: with\ta tab\nstash@{2}\tnothex\t1\tskipped\n\tabcdef1\t1\tno ref\n\n@@muxus-git:log\n1234567890abcdef1234567890abcdef12345678\t1234567\t1700000000\tSome One\tHEAD -> main, origin/main, tag: v1.0\tsubject with\ta tab\nabcdef1234567890abcdef1234567890abcdef12\tabcdef1\t1699990000\t\t\t\nabcdef1\nnot a commit\tx\t1\ty\t\tz\n\n@@muxus-git:remotes\norigin\thttps://user:token@github.com/a/b.git (fetch)\norigin\thttps://user:token@github.com/a/b.git (push)\nfork\tgit@github.com:me/b.git (fetch)\nlocal\t/srv/git/b (fetch).git (fetch)\nbad name\thttps://example.com/x.git (fetch)\n\n@@muxus-git:folder\n/srv/app\n\n@@muxus-git:folder-root\n/srv/app\n\n@@muxus-git:folder\n/srv/projects\n\n@@muxus-git:folder-root\n/srv/projects/one\n\n@@muxus-git:repo\n/srv/projects/one\n\n@@muxus-git:state\nrebase-merge\nMERGE_HEAD\n\n@@muxus-git:status\n# branch.oid (initial)\n# branch.head main\n\n@@muxus-git:numstat-staged\n\n@@muxus-git:numstat\n\n@@muxus-git:stashes\n\n@@muxus-git:log\n\n@@muxus-git:remotes\n\n@@muxus-git:folder-root\n/srv/app\n\n@@muxus-git:children-truncated\n\n@@muxus-git:folder\n/srv/refused\n\n@@muxus-git:folder-error\nfatal: detected dubious ownership in repository at '/srv/refused'\nTo add an exception for this directory, call:\n\n\tgit config --global --add safe.directory /srv/refused\n\n@@muxus-git:folder\n/tmp\n\n@@muxus-git:folder-error\nfatal: not a git repository (or any of the parent directories): .git\n\n@@muxus-git:folder\n/srv/missing\n\n@@muxus-git:folder-error\nThe folder cannot be opened.\n\n@@muxus-git:end\n",
+   "status": {
+    "status": "ok",
+    "gitVersion": "2.43.0",
+    "repositories": [
+     {
+      "root": "/srv/app",
+      "folders": [
+       "/srv/app/sub",
+       "/srv/app",
+       "/srv/projects"
+      ],
+      "head": {
+       "oid": "1234567890abcdef1234567890abcdef12345678",
+       "branch": "feature/with space",
+       "upstream": "origin/feature/with space",
+       "ahead": 12,
+       "behind": 3
+      },
+      "changes": [
+       {
+        "path": "src/a.ts",
+        "area": "staged",
+        "kind": "modified",
+        "additions": 3,
+        "deletions": 1
+       },
+       {
+        "path": "src/both.ts",
+        "area": "staged",
+        "kind": "modified",
+        "additions": 1,
+        "deletions": 0
+       },
+       {
+        "path": "src/both.ts",
+        "area": "unstaged",
+        "kind": "modified",
+        "additions": 2,
+        "deletions": 2
+       },
+       {
+        "path": "gone.txt",
+        "area": "unstaged",
+        "kind": "deleted",
+        "additions": 0,
+        "deletions": 7
+       },
+       {
+        "path": "image.png",
+        "area": "staged",
+        "kind": "added",
+        "binary": true
+       },
+       {
+        "path": "link",
+        "area": "unstaged",
+        "kind": "type-changed"
+       },
+       {
+        "path": "vendor/lib",
+        "area": "unstaged",
+        "kind": "modified",
+        "submodule": true
+       },
+       {
+        "path": "new name.txt",
+        "origPath": "old name.txt",
+        "area": "staged",
+        "kind": "renamed"
+       },
+       {
+        "path": "copy.txt",
+        "origPath": "source.txt",
+        "area": "staged",
+        "kind": "copied"
+       },
+       {
+        "path": "later.txt",
+        "area": "unstaged",
+        "kind": "renamed"
+       },
+       {
+        "path": "conflict.txt",
+        "area": "conflict",
+        "kind": "conflict",
+        "conflict": "both modified"
+       },
+       {
+        "path": "both added.txt",
+        "area": "conflict",
+        "kind": "conflict",
+        "conflict": "both added"
+       },
+       {
+        "path": "odd.txt",
+        "area": "conflict",
+        "kind": "conflict",
+        "conflict": "conflict"
+       },
+       {
+        "path": "quote\"d ü.txt",
+        "area": "untracked",
+        "kind": "untracked"
+       },
+       {
+        "path": "build/",
+        "area": "untracked",
+        "kind": "untracked"
+       }
+      ],
+      "stashes": [
+       {
+        "ref": "stash@{0}",
+        "hash": "0123456789abcdef0123456789abcdef01234567",
+        "time": 1700000100,
+        "message": "WIP on main: abc1234 subject"
+       },
+       {
+        "ref": "stash@{1}",
+        "hash": "fedcba9876543210fedcba9876543210fedcba98",
+        "time": 0,
+        "message": "On main: with\ta tab"
+       }
+      ],
+      "commits": [
+       {
+        "hash": "1234567890abcdef1234567890abcdef12345678",
+        "shortHash": "1234567",
+        "time": 1700000000,
+        "author": "Some One",
+        "refs": [
+         "HEAD -> main",
+         "origin/main",
+         "tag: v1.0"
+        ],
+        "subject": "subject with\ta tab"
+       },
+       {
+        "hash": "abcdef1234567890abcdef1234567890abcdef12",
+        "shortHash": "abcdef1",
+        "time": 1699990000,
+        "author": "",
+        "refs": [],
+        "subject": ""
+       },
+       {
+        "hash": "abcdef1",
+        "shortHash": "abcdef1",
+        "time": 0,
+        "author": "",
+        "refs": [],
+        "subject": ""
+       }
+      ],
+      "remotes": [
+       {
+        "name": "origin",
+        "url": "https://github.com/a/b.git"
+       },
+       {
+        "name": "fork",
+        "url": "git@github.com:me/b.git"
+       },
+       {
+        "name": "local",
+        "url": "/srv/git/b (fetch).git"
+       }
+      ],
+      "operation": "merge"
+     },
+     {
+      "root": "/srv/projects/one",
+      "folders": [
+       "/srv/projects"
+      ],
+      "head": {
+       "branch": "main"
+      },
+      "changes": [],
+      "stashes": [],
+      "commits": [],
+      "remotes": [],
+      "operation": "rebase"
+     }
+    ],
+    "problems": [
+     {
+      "folder": "/srv/projects",
+      "message": "More than 30 repositories are in this folder; the first 30 are listed."
+     },
+     {
+      "folder": "/srv/refused",
+      "message": "detected dubious ownership in repository at '/srv/refused'\nTo add an exception for this directory, call:\ngit config --global --add safe.directory /srv/refused"
+     },
+     {
+      "folder": "/srv/missing",
+      "message": "The folder cannot be opened."
+     }
+    ]
+   }
+  },
+  {
+   "output": "\r\n@@muxus-git:begin\r\n\r\n@@muxus-git:version\r\ngit version 2.43.0\r\n\r\n@@muxus-git:folder\r\n/srv/app/sub\r\n\r\n@@muxus-git:folder-root\r\n/srv/app\r\n\r\n@@muxus-git:repo\r\n/srv/app\r\n\r\n@@muxus-git:state\r\nMERGE_HEAD\r\nBISECT_LOG\r\n\r\n@@muxus-git:status\r\n# branch.oid 1234567890abcdef1234567890abcdef12345678\r\n# branch.head feature/with space\r\n# branch.upstream origin/feature/with space\r\n# branch.ab +12 -3\r\n1 M. N... 100644 100644 100644 aaa bbb src/a.ts\r\n1 MM N... 100644 100644 100644 aaa bbb src/both.ts\r\n1 .D N... 100644 100644 000000 aaa aaa gone.txt\r\n1 A. N... 000000 100644 100644 aaa aaa image.png\r\n1 .T N... 100644 100644 120000 aaa aaa link\r\n1 .M SC.. 160000 160000 160000 aaa aaa vendor/lib\r\n2 R. N... 100644 100644 100644 aaa aaa R100 new name.txt\told name.txt\r\n2 C. N... 100644 100644 100644 aaa aaa C75 copy.txt\tsource.txt\r\n2 .R N... 100644 100644 100644 aaa aaa R100 later.txt\tearlier.txt\r\n2 R. N... 100644 100644 100644 aaa aaa R100 no-tab\r\nu UU N... 100644 100644 100644 100644 a b c conflict.txt\r\nu AA N... 100644 100644 100644 100644 a b c both added.txt\r\nu XY N... 100644 100644 100644 100644 a b c odd.txt\r\n? \"quote\\\"d \\303\\274.txt\"\r\n? build/\r\n! ignored.txt\r\n1 short\r\n\r\n@@muxus-git:numstat-staged\r\n3\t1\tsrc/a.ts\r\n1\t0\tsrc/both.ts\r\n-\t-\timage.png\r\n5\t0\tnew name.txt\r\ngarbage\r\n\r\n@@muxus-git:numstat\r\n2\t2\tsrc/both.ts\r\n0\t7\tgone.txt\r\n1\t1\tvendor/lib\r\n\r\n@@muxus-git:stashes\r\nstash@{0}\t0123456789abcdef0123456789abcdef01234567\t1700000100\tWIP on main: abc1234 subject\r\nstash@{1}\tfedcba9876543210fedcba9876543210fedcba98\tnot-a-time\tOn main: with\ta tab\r\nstash@{2}\tnothex\t1\tskipped\r\n\tabcdef1\t1\tno ref\r\n\r\n@@muxus-git:log\r\n1234567890abcdef1234567890abcdef12345678\t1234567\t1700000000\tSome One\tHEAD -> main, origin/main, tag: v1.0\tsubject with\ta tab\r\nabcdef1234567890abcdef1234567890abcdef12\tabcdef1\t1699990000\t\t\t\r\nabcdef1\r\nnot a commit\tx\t1\ty\t\tz\r\n\r\n@@muxus-git:remotes\r\norigin\thttps://user:token@github.com/a/b.git (fetch)\r\norigin\thttps://user:token@github.com/a/b.git (push)\r\nfork\tgit@github.com:me/b.git (fetch)\r\nlocal\t/srv/git/b (fetch).git (fetch)\r\nbad name\thttps://example.com/x.git (fetch)\r\n\r\n@@muxus-git:folder\r\n/srv/app\r\n\r\n@@muxus-git:folder-root\r\n/srv/app\r\n\r\n@@muxus-git:folder\r\n/srv/projects\r\n\r\n@@muxus-git:folder-root\r\n/srv/projects/one\r\n\r\n@@muxus-git:repo\r\n/srv/projects/one\r\n\r\n@@muxus-git:state\r\nrebase-merge\r\nMERGE_HEAD\r\n\r\n@@muxus-git:status\r\n# branch.oid (initial)\r\n# branch.head main\r\n\r\n@@muxus-git:numstat-staged\r\n\r\n@@muxus-git:numstat\r\n\r\n@@muxus-git:stashes\r\n\r\n@@muxus-git:log\r\n\r\n@@muxus-git:remotes\r\n\r\n@@muxus-git:folder-root\r\n/srv/app\r\n\r\n@@muxus-git:children-truncated\r\n\r\n@@muxus-git:folder\r\n/srv/refused\r\n\r\n@@muxus-git:folder-error\r\nfatal: detected dubious ownership in repository at '/srv/refused'\r\nTo add an exception for this directory, call:\r\n\r\n\tgit config --global --add safe.directory /srv/refused\r\n\r\n@@muxus-git:folder\r\n/tmp\r\n\r\n@@muxus-git:folder-error\r\nfatal: not a git repository (or any of the parent directories): .git\r\n\r\n@@muxus-git:folder\r\n/srv/missing\r\n\r\n@@muxus-git:folder-error\r\nThe folder cannot be opened.\r\n\r\n@@muxus-git:end\r\n",
+   "status": {
+    "status": "ok",
+    "gitVersion": "2.43.0",
+    "repositories": [
+     {
+      "root": "/srv/app",
+      "folders": [
+       "/srv/app/sub",
+       "/srv/app",
+       "/srv/projects"
+      ],
+      "head": {
+       "oid": "1234567890abcdef1234567890abcdef12345678",
+       "branch": "feature/with space",
+       "upstream": "origin/feature/with space",
+       "ahead": 12,
+       "behind": 3
+      },
+      "changes": [
+       {
+        "path": "src/a.ts",
+        "area": "staged",
+        "kind": "modified",
+        "additions": 3,
+        "deletions": 1
+       },
+       {
+        "path": "src/both.ts",
+        "area": "staged",
+        "kind": "modified",
+        "additions": 1,
+        "deletions": 0
+       },
+       {
+        "path": "src/both.ts",
+        "area": "unstaged",
+        "kind": "modified",
+        "additions": 2,
+        "deletions": 2
+       },
+       {
+        "path": "gone.txt",
+        "area": "unstaged",
+        "kind": "deleted",
+        "additions": 0,
+        "deletions": 7
+       },
+       {
+        "path": "image.png",
+        "area": "staged",
+        "kind": "added",
+        "binary": true
+       },
+       {
+        "path": "link",
+        "area": "unstaged",
+        "kind": "type-changed"
+       },
+       {
+        "path": "vendor/lib",
+        "area": "unstaged",
+        "kind": "modified",
+        "submodule": true
+       },
+       {
+        "path": "new name.txt",
+        "origPath": "old name.txt",
+        "area": "staged",
+        "kind": "renamed"
+       },
+       {
+        "path": "copy.txt",
+        "origPath": "source.txt",
+        "area": "staged",
+        "kind": "copied"
+       },
+       {
+        "path": "later.txt",
+        "area": "unstaged",
+        "kind": "renamed"
+       },
+       {
+        "path": "conflict.txt",
+        "area": "conflict",
+        "kind": "conflict",
+        "conflict": "both modified"
+       },
+       {
+        "path": "both added.txt",
+        "area": "conflict",
+        "kind": "conflict",
+        "conflict": "both added"
+       },
+       {
+        "path": "odd.txt",
+        "area": "conflict",
+        "kind": "conflict",
+        "conflict": "conflict"
+       },
+       {
+        "path": "quote\"d ü.txt",
+        "area": "untracked",
+        "kind": "untracked"
+       },
+       {
+        "path": "build/",
+        "area": "untracked",
+        "kind": "untracked"
+       }
+      ],
+      "stashes": [
+       {
+        "ref": "stash@{0}",
+        "hash": "0123456789abcdef0123456789abcdef01234567",
+        "time": 1700000100,
+        "message": "WIP on main: abc1234 subject"
+       },
+       {
+        "ref": "stash@{1}",
+        "hash": "fedcba9876543210fedcba9876543210fedcba98",
+        "time": 0,
+        "message": "On main: with\ta tab"
+       }
+      ],
+      "commits": [
+       {
+        "hash": "1234567890abcdef1234567890abcdef12345678",
+        "shortHash": "1234567",
+        "time": 1700000000,
+        "author": "Some One",
+        "refs": [
+         "HEAD -> main",
+         "origin/main",
+         "tag: v1.0"
+        ],
+        "subject": "subject with\ta tab"
+       },
+       {
+        "hash": "abcdef1234567890abcdef1234567890abcdef12",
+        "shortHash": "abcdef1",
+        "time": 1699990000,
+        "author": "",
+        "refs": [],
+        "subject": ""
+       },
+       {
+        "hash": "abcdef1",
+        "shortHash": "abcdef1",
+        "time": 0,
+        "author": "",
+        "refs": [],
+        "subject": ""
+       }
+      ],
+      "remotes": [
+       {
+        "name": "origin",
+        "url": "https://github.com/a/b.git"
+       },
+       {
+        "name": "fork",
+        "url": "git@github.com:me/b.git"
+       },
+       {
+        "name": "local",
+        "url": "/srv/git/b (fetch).git"
+       }
+      ],
+      "operation": "merge"
+     },
+     {
+      "root": "/srv/projects/one",
+      "folders": [
+       "/srv/projects"
+      ],
+      "head": {
+       "branch": "main"
+      },
+      "changes": [],
+      "stashes": [],
+      "commits": [],
+      "remotes": [],
+      "operation": "rebase"
+     }
+    ],
+    "problems": [
+     {
+      "folder": "/srv/projects",
+      "message": "More than 30 repositories are in this folder; the first 30 are listed."
+     },
+     {
+      "folder": "/srv/refused",
+      "message": "detected dubious ownership in repository at '/srv/refused'\nTo add an exception for this directory, call:\ngit config --global --add safe.directory /srv/refused"
+     },
+     {
+      "folder": "/srv/missing",
+      "message": "The folder cannot be opened."
+     }
+    ]
+   }
+  },
+  {
+   "output": "Welcome!\n\n@@muxus-git:begin\n\n@@muxus-git:no-git\n\n@@muxus-git:end\n",
+   "status": {
+    "status": "no-git"
+   }
+  },
+  {
+   "output": "% Unknown command",
+   "status": {
+    "status": "unsupported",
+    "message": "The host did not run the git script."
+   }
+  },
+  {
+   "output": "",
+   "status": {
+    "status": "unsupported",
+    "message": "The host did not run the git script."
+   }
+  },
+  {
+   "output": "\n@@muxus-git:begin\n\n@@muxus-git:version\ngit version \n\n@@muxus-git:end\n",
+   "status": {
+    "status": "ok",
+    "repositories": [],
+    "problems": []
+   }
+  },
+  {
+   "output": "\n@@muxus-git:begin\n\n@@muxus-git:version\n1.8.3.1\n\n@@muxus-git:repo\n/no/folder\n\n@@muxus-git:status\n? a\n\n@@muxus-git:end\n",
+   "status": {
+    "status": "ok",
+    "gitVersion": "1.8.3.1",
+    "repositories": [
+     {
+      "root": "/no/folder",
+      "folders": [],
+      "head": {},
+      "changes": [
+       {
+        "path": "a",
+        "area": "untracked",
+        "kind": "untracked"
+       }
+      ],
+      "stashes": [],
+      "commits": [],
+      "remotes": []
+     }
+    ],
+    "problems": []
+   }
+  },
+  {
+   "output": "\n@@muxus-git:begin\n\n@@muxus-git:folder\n\n\n@@muxus-git:repo\n\n\n@@muxus-git:folder-root\n\n\n@@muxus-git:end\n",
+   "status": {
+    "status": "ok",
+    "repositories": [],
+    "problems": []
+   }
+  },
+  {
+   "output": "\n@@muxus-git:begin\n\n@@muxus-git:version\ngit version 2.39.5\n\n@@muxus-git:folder\n/srv/app\n\n@@muxus-git:folder-root\n/srv/app\n\n@@muxus-git:repo\n/srv/app\n\n@@muxus-git:status\n1 .M N... 100644 100644 100644 aaa bbb a.txt\n? new.txt\n\n@@muxus-git:end\n",
+   "status": {
+    "status": "ok",
+    "gitVersion": "2.39.5",
+    "repositories": [
+     {
+      "root": "/srv/app",
+      "folders": [
+       "/srv/app"
+      ],
+      "head": {},
+      "changes": [
+       {
+        "path": "a.txt",
+        "area": "unstaged",
+        "kind": "modified"
+       },
+       {
+        "path": "new.txt",
+        "area": "untracked",
+        "kind": "untracked"
+       }
+      ],
+      "stashes": [],
+      "commits": [],
+      "remotes": []
+     }
+    ],
+    "problems": []
+   }
+  },
+  {
+   "output": "@@muxus-git:begin\n@@muxus-git:NotAMarker\n@@muxus-git:folder \n/srv/trailing space\n@@muxus-git:folder-error\nerror:   spaced out  \nwarning: second line\n",
+   "status": {
+    "status": "ok",
+    "repositories": [],
+    "problems": [
+     {
+      "folder": "/srv/trailing space",
+      "message": "spaced out\nsecond line"
+     }
+    ]
+   }
+  }
+ ],
+ "actionResults": [
+  {
+   "output": "\n@@muxus-git:begin\n\n@@muxus-git:action-exit\n0\n\n@@muxus-git:action-output\n|\n\n@@muxus-git:version\ngit version 2.43.0\n\n@@muxus-git:end\n",
+   "timeoutMessage": "timed out",
+   "result": {
+    "ok": true,
+    "output": "",
+    "status": {
+     "status": "ok",
+     "gitVersion": "2.43.0",
+     "repositories": [],
+     "problems": []
+    }
+   }
+  },
+  {
+   "output": "\n@@muxus-git:begin\n\n@@muxus-git:action-exit\n1\n\n@@muxus-git:action-output\n|error: something\n|@@muxus-git:repo\n|/fake\nnot behind a bar\n|  \n\n@@muxus-git:end\n",
+   "timeoutMessage": "timed out",
+   "result": {
+    "ok": false,
+    "output": "error: something\n@@muxus-git:repo\n/fake",
+    "status": {
+     "status": "ok",
+     "repositories": [],
+     "problems": []
+    }
+   }
+  },
+  {
+   "output": "\n@@muxus-git:begin\n\n@@muxus-git:action-exit\n128\n\n@@muxus-git:action-output\n|fatal: no\n\n@@muxus-git:version\ngit version 2.43.0\n",
+   "timeoutMessage": "timed out",
+   "result": {
+    "ok": false,
+    "output": "fatal: no"
+   }
+  },
+  {
+   "output": "\n@@muxus-git:begin\n",
+   "timeoutMessage": "timed out",
+   "result": {
+    "ok": false,
+    "output": "timed out"
+   }
+  },
+  {
+   "output": "\n@@muxus-git:begin\n\n@@muxus-git:action-output\n|Enumerating objects\n|\n",
+   "timeoutMessage": "timed out",
+   "result": {
+    "ok": false,
+    "output": "Enumerating objects"
+   }
+  },
+  {
+   "output": "\n@@muxus-git:begin\n\n@@muxus-git:action-output\n|\n",
+   "timeoutMessage": "timed out",
+   "result": {
+    "ok": false,
+    "output": "timed out"
+   }
+  },
+  {
+   "output": "\n@@muxus-git:begin\n\n@@muxus-git:action-gone\n",
+   "timeoutMessage": "timed out",
+   "result": {
+    "ok": false,
+    "output": "The repository is no longer there.",
+    "status": {
+     "status": "ok",
+     "repositories": [],
+     "problems": []
+    }
+   }
+  },
+  {
+   "output": "\n@@muxus-git:begin\n\n@@muxus-git:no-git\n",
+   "timeoutMessage": "timed out",
+   "result": {
+    "ok": false,
+    "output": "git is not installed there.",
+    "status": {
+     "status": "no-git"
+    }
+   }
+  },
+  {
+   "output": "nothing at all",
+   "timeoutMessage": "timed out",
+   "result": {
+    "ok": false,
+    "output": "The host did not run the git script."
+   }
+  },
+  {
+   "output": "\n@@muxus-git:begin\n\n@@muxus-git:action-exit\n\n\n@@muxus-git:action-output\n|x\n\n@@muxus-git:end\n",
+   "timeoutMessage": "timed out",
+   "result": {
+    "ok": false,
+    "output": "x",
+    "status": {
+     "status": "ok",
+     "repositories": [],
+     "problems": []
+    }
+   }
+  },
+  {
+   "output": "\n@@muxus-git:begin\n\n@@muxus-git:action-exit\nzero\n\n@@muxus-git:action-output\n|x\n\n@@muxus-git:end\n",
+   "timeoutMessage": "timed out",
+   "result": {
+    "ok": false,
+    "output": "x",
+    "status": {
+     "status": "ok",
+     "repositories": [],
+     "problems": []
+    }
+   }
+  },
+  {
+   "output": "\n@@muxus-git:begin\n\n@@muxus-git:action-exit\n 0 \n\n@@muxus-git:end\n",
+   "timeoutMessage": "timed out",
+   "result": {
+    "ok": true,
+    "output": "",
+    "status": {
+     "status": "ok",
+     "repositories": [],
+     "problems": []
+    }
+   }
+  },
+  {
+   "output": "\n@@muxus-git:begin\n\n@@muxus-git:action-exit\n1\n\n@@muxus-git:action-exit\n0\n\n@@muxus-git:action-output\n|first\n\n@@muxus-git:action-output\n|last\n\n@@muxus-git:end\n",
+   "timeoutMessage": "timed out",
+   "result": {
+    "ok": true,
+    "output": "last",
+    "status": {
+     "status": "ok",
+     "repositories": [],
+     "problems": []
+    }
+   }
+  }
+ ],
+ "commits": [
+  {
+   "output": "\n@@muxus-git:begin\n\n@@muxus-git:meta\n1234567890abcdef1234567890abcdef12345678\t1700000000\tSome One\tfedcba9876543210fedcba9876543210fedcba98 abcdef1234567890abcdef1234567890abcdef12\n\n@@muxus-git:parent\nfedcba9876543210fedcba9876543210fedcba98\n\n@@muxus-git:files\nM\ta.txt\nA\timage.png\nR087\told name.txt\tnew name.txt\nC100\tsource.txt\tcopy.txt\nD\t\"quote\\\"d.txt\"\nT\tlink\nX\tunknown\nR100\tonly-one\nM\n\n@@muxus-git:numstat\n2\t1\ta.txt\n-\t-\timage.png\n9\t9\tnew name.txt\n0\t3\t\"quote\\\"d.txt\"\n\n@@muxus-git:message\n\n\nSubject line\n\nBody, with a trailing blank.\n  \n\n\n@@muxus-git:end\n",
+   "hash": "1234567",
+   "result": {
+    "ok": {
+     "hash": "1234567890abcdef1234567890abcdef12345678",
+     "message": "Subject line\n\nBody, with a trailing blank.",
+     "author": "Some One",
+     "time": 1700000000,
+     "parent": "fedcba9876543210fedcba9876543210fedcba98",
+     "files": [
+      {
+       "path": "a.txt",
+       "area": "staged",
+       "kind": "modified",
+       "additions": 2,
+       "deletions": 1
+      },
+      {
+       "path": "image.png",
+       "area": "staged",
+       "kind": "added",
+       "binary": true
+      },
+      {
+       "path": "new name.txt",
+       "origPath": "old name.txt",
+       "area": "staged",
+       "kind": "renamed"
+      },
+      {
+       "path": "copy.txt",
+       "origPath": "source.txt",
+       "area": "staged",
+       "kind": "copied"
+      },
+      {
+       "path": "quote\"d.txt",
+       "area": "staged",
+       "kind": "deleted",
+       "additions": 0,
+       "deletions": 3
+      },
+      {
+       "path": "link",
+       "area": "staged",
+       "kind": "type-changed"
+      },
+      {
+       "path": "only-one",
+       "area": "staged",
+       "kind": "renamed"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "output": "\n@@muxus-git:begin\n\n@@muxus-git:meta\n1234567890abcdef1234567890abcdef12345678\tnope\n\n@@muxus-git:files\n\n@@muxus-git:numstat\n\n@@muxus-git:message\n\n@@muxus-git:end\n",
+   "hash": "1234567",
+   "result": {
+    "ok": {
+     "hash": "1234567890abcdef1234567890abcdef12345678",
+     "message": "",
+     "author": "",
+     "time": 0,
+     "files": []
+    }
+   }
+  },
+  {
+   "output": "\n@@muxus-git:begin\n\n@@muxus-git:meta\n\n@@muxus-git:files\n\n@@muxus-git:message\n\n@@muxus-git:end\n",
+   "hash": "abcdef1",
+   "result": {
+    "error": "The commit abcdef1 is not in the repository."
+   }
+  },
+  {
+   "output": "\n@@muxus-git:begin\n\n@@muxus-git:gone\n",
+   "hash": "abcdef1",
+   "result": {
+    "error": "The repository is no longer there."
+   }
+  },
+  {
+   "output": "no markers",
+   "hash": "abcdef1",
+   "result": {
+    "error": "The host did not run the git script."
+   }
+  }
+ ],
+ "files": [
+  {
+   "output": "YmFubmVyCgpAQG11eHVzLWdpdDpiZWdpbgoKQEBtdXh1cy1naXQ6c2l6ZQo4CgpAQG11eHVzLWdpdDpjb250ZW50CmzDvG5lCgpAQG11eHVzLWdpdDpjb250ZW50CmFnYWluCg==",
+   "result": {
+    "ok": {
+     "status": "ok",
+     "text": "lüne\n\n@@muxus-git:content\nagain\n"
+    }
+   }
+  },
+  {
+   "output": "CkBAbXV4dXMtZ2l0OmJlZ2luCgpAQG11eHVzLWdpdDpzaXplCjQKCkBAbXV4dXMtZ2l0OmNvbnRlbnQK//5BCg==",
+   "result": {
+    "ok": {
+     "status": "ok",
+     "text": "��A\n"
+    }
+   }
+  },
+  {
+   "output": "CkBAbXV4dXMtZ2l0OmJlZ2luCgpAQG11eHVzLWdpdDpzaXplCjQKCkBAbXV4dXMtZ2l0OmNvbnRlbnQKYQBiCg==",
+   "result": {
+    "ok": {
+     "status": "binary"
+    }
+   }
+  },
+  {
+   "output": "CkBAbXV4dXMtZ2l0OmJlZ2luCgpAQG11eHVzLWdpdDpzaXplCjAKCkBAbXV4dXMtZ2l0OmNvbnRlbnQK",
+   "result": {
+    "ok": {
+     "status": "ok",
+     "text": ""
+    }
+   }
+  },
+  {
+   "output": "CkBAbXV4dXMtZ2l0OmJlZ2luCgpAQG11eHVzLWdpdDptaXNzaW5nCg==",
+   "result": {
+    "ok": {
+     "status": "missing"
+    }
+   }
+  },
+  {
+   "output": "CkBAbXV4dXMtZ2l0OmJlZ2luCgpAQG11eHVzLWdpdDpzaXplCjgzODg2MDkK",
+   "result": {
+    "ok": {
+     "status": "too-large",
+     "bytes": 8388609
+    }
+   }
+  },
+  {
+   "output": "CkBAbXV4dXMtZ2l0OmJlZ2luCgpAQG11eHVzLWdpdDpzaXplCjgzODg2MDgK",
+   "result": {
+    "ok": {
+     "status": "missing"
+    }
+   }
+  },
+  {
+   "output": "CkBAbXV4dXMtZ2l0OmJlZ2luCgpAQG11eHVzLWdpdDpzaXplCm1hbnkK",
+   "result": {
+    "ok": {
+     "status": "missing"
+    }
+   }
+  },
+  {
+   "output": "CkBAbXV4dXMtZ2l0OmJlZ2luCg==",
+   "result": {
+    "ok": {
+     "status": "missing"
+    }
+   }
+  },
+  {
+   "output": "CkBAbXV4dXMtZ2l0OmJlZ2luCgpAQG11eHVzLWdpdDpnb25lCg==",
+   "result": {
+    "error": "The repository is no longer there."
+   }
+  },
+  {
+   "output": "bm90aGluZw==",
+   "result": {
+    "error": "The host did not run the git script."
+   }
+  },
+  {
+   "output": "QEBtdXh1cy1naXQ6YmVnaW4KQEBtdXh1cy1naXQ6Y29udGVudApubyBsaW5lIGJlZm9yZSB0aGUgbWFya2VyCg==",
+   "result": {
+    "ok": {
+     "status": "ok",
+     "text": "no line before the marker\n"
+    }
+   }
+  }
+ ],
+ "quotedPaths": [
+  {
+   "quoted": "plain.txt",
+   "path": "plain.txt"
+  },
+  {
+   "quoted": "\"tab\\there.txt\"",
+   "path": "tab\there.txt"
+  },
+  {
+   "quoted": "\"\\303\\274mlaut.txt\"",
+   "path": "ümlaut.txt"
+  },
+  {
+   "quoted": "\"back\\\\slash\"",
+   "path": "back\\slash"
+  },
+  {
+   "quoted": "\"\"",
+   "path": ""
+  },
+  {
+   "quoted": "\"",
+   "path": "\""
+  },
+  {
+   "quoted": "\"odd\\q\"",
+   "path": "odd\\q"
+  },
+  {
+   "quoted": "\"\\777\"",
+   "path": "�"
+  },
+  {
+   "quoted": "\"a\\12\"",
+   "path": "a\\12"
+  },
+  {
+   "quoted": "\"\\a\\b\\t\\n\\v\\f\\r\\\"\\\\\"",
+   "path": "\u0007\b\t\n\u000b\f\r\"\\"
+  },
+  {
+   "quoted": "\"unterminated",
+   "path": "\"unterminated"
+  },
+  {
+   "quoted": "\"trailing\\\"",
+   "path": "trailing\\"
+  }
+ ],
+ "remoteUrls": [
+  {
+   "url": "https://user:token@github.com/a/b.git",
+   "shown": "https://github.com/a/b.git"
+  },
+  {
+   "url": "git@github.com:a/b.git",
+   "shown": "git@github.com:a/b.git"
+  },
+  {
+   "url": "ssh://git@example.com:2222/a.git",
+   "shown": "ssh://example.com:2222/a.git"
+  },
+  {
+   "url": "HTTPS://User@Example.com/a.git",
+   "shown": "HTTPS://Example.com/a.git"
+  },
+  {
+   "url": "https://example.com/a@b.git",
+   "shown": "https://example.com/a@b.git"
+  },
+  {
+   "url": "/srv/git/a.git",
+   "shown": "/srv/git/a.git"
+  },
+  {
+   "url": "file:///srv/git/a.git",
+   "shown": "file:///srv/git/a.git"
+  },
+  {
+   "url": "https://@example.com/x",
+   "shown": "https://example.com/x"
+  }
+ ]
+}

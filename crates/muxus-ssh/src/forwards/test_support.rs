@@ -2,7 +2,7 @@
 //! test can cut, loopback echo servers, saved tunnels a test can edit, and a connection layer
 //! whose dials a test scripts.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::io;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -96,24 +96,148 @@ impl Drop for Relay {
     }
 }
 
-/// A loopback TCP echo server.
+/// A loopback TCP echo server that counts the connections it took and the ones that ended.
 pub struct Echo {
     pub port: u16,
+    opened: Arc<AtomicUsize>,
+    closed: Arc<AtomicUsize>,
     task: JoinHandle<()>,
 }
 
 pub async fn echo_server() -> Echo {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
+    let opened = Arc::new(AtomicUsize::new(0));
+    let closed = Arc::new(AtomicUsize::new(0));
+    let (taken, ended) = (opened.clone(), closed.clone());
     let task = tokio::spawn(async move {
         while let Ok((mut socket, _)) = listener.accept().await {
+            taken.fetch_add(1, Ordering::SeqCst);
+            let ended = ended.clone();
             tokio::spawn(async move {
                 let (mut read, mut write) = socket.split();
                 let _ = tokio::io::copy(&mut read, &mut write).await;
+                ended.fetch_add(1, Ordering::SeqCst);
             });
         }
     });
-    Echo { port, task }
+    Echo {
+        port,
+        opened,
+        closed,
+        task,
+    }
+}
+
+impl Echo {
+    /// Connections taken so far.
+    pub fn opened(&self) -> usize {
+        self.opened.load(Ordering::SeqCst)
+    }
+
+    /// Connections whose other end is gone.
+    pub fn closed(&self) -> usize {
+        self.closed.load(Ordering::SeqCst)
+    }
+}
+
+/// Waits (up to ten seconds) until `reached` says so.
+pub async fn until(what: &str, reached: impl Fn() -> bool) {
+    let waiting = async {
+        while !reached() {
+            tokio::time::sleep(ms(10)).await;
+        }
+    };
+    if tokio::time::timeout(Duration::from_secs(10), waiting)
+        .await
+        .is_err()
+    {
+        panic!("timed out waiting for {what}");
+    }
+}
+
+/// End a connection with a reset instead of an orderly close, as a client does that is killed.
+pub fn reset(socket: TcpStream) {
+    // A linger of zero makes the close a reset; nothing waits on this socket afterwards.
+    #[allow(deprecated)]
+    socket.set_linger(Some(Duration::ZERO)).unwrap();
+    drop(socket);
+}
+
+/// One warning a forward logged: its message and its fields as they print.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Warning {
+    pub message: String,
+    pub fields: BTreeMap<String, String>,
+}
+
+/// The warnings logged on this thread while it lives (a test's own runtime runs on its thread).
+pub struct Warnings {
+    seen: Arc<Mutex<Vec<Warning>>>,
+    _collecting: tracing::subscriber::DefaultGuard,
+}
+
+impl Warnings {
+    pub fn collect() -> Self {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let collecting = tracing::subscriber::set_default(Collector(seen.clone()));
+        Self {
+            seen,
+            _collecting: collecting,
+        }
+    }
+
+    /// The fields of every warning with this message, in order.
+    pub fn of(&self, message: &str) -> Vec<BTreeMap<String, String>> {
+        lock(&self.seen)
+            .iter()
+            .filter(|warning| warning.message == message)
+            .map(|warning| warning.fields.clone())
+            .collect()
+    }
+}
+
+struct Collector(Arc<Mutex<Vec<Warning>>>);
+
+struct Fields(BTreeMap<String, String>);
+
+impl tracing::field::Visit for Fields {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        self.0
+            .insert(field.name().to_string(), format!("{value:?}"));
+    }
+
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        self.0.insert(field.name().to_string(), value.to_string());
+    }
+}
+
+impl tracing::Subscriber for Collector {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        *metadata.level() <= tracing::Level::WARN
+    }
+
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        let mut fields = Fields(BTreeMap::new());
+        event.record(&mut fields);
+        let message = fields.0.remove("message").unwrap_or_default();
+        lock(&self.0).push(Warning {
+            message,
+            fields: fields.0,
+        });
+    }
+
+    fn enter(&self, _: &tracing::span::Id) {}
+
+    fn exit(&self, _: &tracing::span::Id) {}
 }
 
 impl Drop for Echo {
