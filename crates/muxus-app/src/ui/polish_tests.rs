@@ -2477,3 +2477,109 @@ fn tab_walks_the_window_in_the_order_of_the_clients_document(cx: &mut TestAppCon
         [Part::Bar, Part::Rail, Part::Panel, Part::Terminal]
     );
 }
+
+/// MUI's `Menu` gives the focus back to what had it when it closes. The window has a body
+/// that takes the keyboard when what had it is no longer drawn, and the frame that no longer
+/// draws a menu is such a frame: the body took the keys, and the menu, whose turn comes
+/// after that frame, found them taken and left them there. After Escape in a menu no key
+/// reached what had the keyboard before (the arrows of the hosts' cards did nothing). A menu
+/// that is gone at once and one that fades out both give the keyboard back now, closed with
+/// Escape or by a press beside them.
+#[gpui::test]
+fn a_menu_that_closes_gives_the_keyboard_back_to_what_had_it(cx: &mut TestAppContext) {
+    use crate::ui::shell::ShellMenu;
+
+    let fx = Fixture::start(|_| {});
+    let (window, ids) = window_with(&fx, &["a"], cx);
+    window
+        .update(cx, |_, window, _| window.activate_window())
+        .unwrap();
+    cx.run_until_parked();
+    // A few frames, with the turn after each that a window's frame loop gives.
+    let settle = |cx: &mut TestAppContext| {
+        for _ in 0..4 {
+            window
+                .update(cx, |_, window, cx| {
+                    window.refresh();
+                    window.simulate_next_frame(cx);
+                })
+                .unwrap();
+            cx.run_until_parked();
+        }
+    };
+    let focused = |cx: &mut TestAppContext| {
+        window
+            .update(cx, |_, window, cx| window.focused(cx))
+            .unwrap()
+    };
+    let key = |key: &'static str, cx: &mut TestAppContext| {
+        let mut keys = VisualTestContext::from_window(window.into(), cx);
+        keys.simulate_keystrokes(key);
+        keys.simulate_event(muxus_ui::gpui_kit::KeyUpEvent {
+            keystroke: muxus_ui::gpui_kit::Keystroke::parse(key).unwrap(),
+        });
+    };
+
+    // The keyboard is on a control of the window: the first one Tab reaches from the body.
+    let body = window
+        .update(cx, |shell, window, cx| {
+            window.focus(&shell.body_focus, cx);
+            shell.body_focus.clone()
+        })
+        .unwrap();
+    settle(cx);
+    key("tab", cx);
+    settle(cx);
+    let thing = focused(cx).expect("a control has the keyboard");
+    assert_ne!(thing, body);
+
+    let position = point(px(300.), px(200.));
+    let menus = [
+        // Gone with the frame that closes it.
+        ShellMenu::Tab {
+            tab_id: ids[0].clone(),
+            position,
+        },
+        // Fades out over 120 ms.
+        ShellMenu::Terminal {
+            tab_id: ids[0].clone(),
+            position,
+            selection: String::new(),
+        },
+    ];
+    for menu in menus {
+        let open = |cx: &mut TestAppContext| {
+            window
+                .update(cx, |shell, _, cx| {
+                    shell.menu = Some(menu.clone());
+                    cx.notify();
+                })
+                .unwrap();
+            settle(cx);
+            let inside = focused(cx).expect("the menu has the keyboard");
+            assert!(inside != thing && inside != body);
+        };
+        let closed = |cx: &mut TestAppContext| {
+            window
+                .update(cx, |shell, _, _| shell.menu.is_none())
+                .unwrap()
+        };
+        open(cx);
+        key("escape", cx);
+        settle(cx);
+        assert!(closed(cx));
+        assert_eq!(focused(cx), Some(thing.clone()), "after Escape");
+        pass(&window, 200, cx);
+        settle(cx);
+        assert_eq!(focused(cx), Some(thing.clone()), "and once it has faded");
+
+        open(cx);
+        VisualTestContext::from_window(window.into(), cx)
+            .simulate_click(point(px(900.), px(600.)), Modifiers::default());
+        settle(cx);
+        assert!(closed(cx));
+        pass(&window, 200, cx);
+        settle(cx);
+        assert_eq!(focused(cx), Some(thing.clone()), "after a press beside it");
+    }
+}

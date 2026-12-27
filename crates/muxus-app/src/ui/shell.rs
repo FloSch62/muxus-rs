@@ -191,6 +191,7 @@ impl AppShell {
             sidebar.set_on_right(prefs.sidebar_position == Side::Right);
             sidebar.set_host_layout(prefs.sidebar_host_view, prefs.sidebar_host_grouping, cx);
         });
+        let body_focus = cx.focus_handle();
         let mut subscriptions = vec![
             cx.subscribe_in(&sidebar, window, Self::on_sidebar_event),
             cx.observe_window_appearance(window, |this, window, cx| {
@@ -229,10 +230,10 @@ impl AppShell {
             }),
             // What had the keyboard is no longer in the window (its tab went behind one with
             // nothing to take it, its pane or its panel was put away): the body takes it, as
-            // the document's body does, so that the window goes on hearing its shortcuts.
-            cx.on_focus_lost(window, |this, window, cx| {
-                window.focus(&this.body_focus, cx);
-            }),
+            // the document's body does, so that the window goes on hearing its shortcuts. A
+            // menu or a dialog that closes still gives the keyboard back to what had it
+            // before: the kit knows the body, and keys the body has are with nobody for it.
+            muxus_ui::widgets::focus::keys_fall_back_to(&body_focus, window, cx),
             // Folder collapse, order and styles live in the preferences.
             cx.observe(&sidebar, |this, sidebar, cx| {
                 let folders = sidebar.read(cx).folders.clone();
@@ -310,7 +311,7 @@ impl AppShell {
             program_status: Default::default(),
             tab_motion: Default::default(),
             strip: Default::default(),
-            body_focus: cx.focus_handle(),
+            body_focus,
             bars: Default::default(),
             rail: Default::default(),
             new_tab: Default::default(),
