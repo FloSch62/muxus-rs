@@ -9,6 +9,8 @@
 //!   `sidebar-list`, `sidebar-names`, `sidebar-kinds`, `sidebar-scope` and
 //!   `sidebar-active` are its other layouts.
 //! - `hosts-tab`: the hosts tab in front.
+//! - `rex`: build-01 connected, the sidebar 330 wide, with the sessions its Rex server keeps
+//!   beneath its row (`ui::rex_scenes`).
 //! - `panes`: web-01 split right (`tailaccess`) and down (`ll`).
 //! - `search`: web-01 after `tailaccess`, with Find open on "healthz" (`terminal-search`).
 //! - `graphics`: build-01 showing what the file `MUXUS_SCENE_FEED` names as its program's
@@ -44,6 +46,9 @@ enum Step {
     /// Show the bytes of the file `MUXUS_SCENE_FEED` names in the active terminal, as output
     /// of its program.
     Feed,
+    /// The shell of the active terminal says which folder it is in, as one with shell
+    /// integration does; the demo's shell says nothing.
+    Folder(&'static str),
     Split(PaneDirection),
     Wait(u64),
     /// A line in the performance log.
@@ -83,6 +88,16 @@ pub fn open_scene(shell: &mut AppShell, scene: &str, cx: &mut Context<AppShell>)
             shell.workspace_name = "Workspace 1".into();
             shell.prefs.sidebar_width = 300.;
             Vec::new()
+        }
+        // The documentation's picture of kept sessions: build-01 and what its Rex keeps.
+        "rex" => {
+            crate::ui::rex_scenes::set_up(shell, cx);
+            open_demo_host(shell, crate::ui::rex_scenes::HOST, cx);
+            shell.workspace_name = "Workspace 1".into();
+            shell.forwards.total = 1;
+            shell.forwards.active = 1;
+            shell.prefs.sidebar_width = 330.;
+            vec![Step::Prompt, Step::Folder(crate::ui::rex_scenes::FOLDER)]
         }
         "emptytab" => {
             open_demo_host(shell, "web-01", cx);
@@ -300,6 +315,14 @@ async fn run_steps(this: WeakEntity<AppShell>, steps: Vec<Step>, cx: &mut AsyncA
                 let _ = this.update(cx, |shell, cx| {
                     if let Some(view) = shell.active_terminal() {
                         view.update(cx, |view, cx| view.write_output(&bytes, cx));
+                    }
+                });
+            }
+            Step::Folder(folder) => {
+                let report = format!("\x1b]7;file://{folder}\x1b\\");
+                let _ = this.update(cx, |shell, cx| {
+                    if let Some(view) = shell.active_terminal() {
+                        view.update(cx, |view, cx| view.write_output(report.as_bytes(), cx));
                     }
                 });
             }
