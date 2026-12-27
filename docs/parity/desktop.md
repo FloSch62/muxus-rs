@@ -1,9 +1,10 @@
-# Parity: desktop shell (`features/desktop`, `muxus_session::{updater, links}`, `packaging/`)
+# Parity: desktop shell (`features/desktop`, `muxus_session::{updater, links}`)
 
 What `electron/src/main.ts` and its helpers did around the windows: one running instance and
 the launches later processes hand over, ssh:// and telnet:// link registration, the in-app
 updater (and its Microsoft Store variant), the shell's log file, windows that stay on top, the
-question about unsaved files before the app quits or restarts to update, and the Linux packages.
+question about unsaved files before the app quits or restarts to update, and the desktop entry
+the Linux packages install. The packages themselves are in [packaging.md](packaging.md).
 Windows, tabs, detaching and window placement belong to the app integration.
 
 ```bash
@@ -12,10 +13,6 @@ cargo test -p muxus-app --lib features::desktop        # 50 tests
 cargo test -p muxus-app --test it desktop_windows::    # 5 tests
 cargo test -p muxus-os                                 # 26 tests
 hack/cross-check.sh       # clippy for x86_64-pc-windows-gnu and x86_64-apple-darwin
-CARGO_TARGET_DIR=target-release cargo build --release -p muxus-app
-MUXUS_BINARY=target-release/release/muxus packaging/build-deb.sh
-MUXUS_BINARY=target-release/release/muxus packaging/build-appimage.sh
-MUXUS_BINARY=target-release/release/muxus packaging/release-feed.sh
 ```
 
 Nothing in the tests reaches the network, changes a real default application or installs
@@ -67,26 +64,7 @@ tests in scratch runtime folders, the window level against an Xvfb display of th
 | App menu on macOS: About, Hide, Quit; Window: Minimize, Zoom, Always on Top, Bring All to Front | `main.ts` (`buildMenu`) | partial (set through GPUI, never run on macOS) | `app_menu::{app_menu, window_menu}`; the item's tick and whether it can be chosen follow the app window used last (the menu bar is set anew when they change). Quit asks about unsaved files first. GPUI has no "bring all to front": the item activates the app. |
 | Login shell environment | `login-shell-environment.ts` | n/a here | `muxus-local::login_env`. |
 | Linux "Open with" applications | `linux-applications.ts` | n/a here | SFTP feature (`features/sftp/linux_apps.rs`). |
-| `.deb` package | electron-builder `deb` | done | `packaging/build-deb.sh`: `dpkg-deb --root-owner-group`, Electron's layout (`/opt/Muxus/muxus`), Depends from `dpkg-shlibdeps` plus the libraries loaded at run time (Wayland, Vulkan or EGL), Recommends xdg-utils. |
-| AppImage | electron-builder `AppImage` | done | `packaging/build-appimage.sh`: appimagetool when installed (it is not on this machine), else `mksquashfs` (zstd) appended to the AppImage type 2 runtime (downloaded once, magic checked, sha256 printed). |
-| Release feed for the packages | electron-builder publish, `hack/update-feeds.mjs` | done | `packaging/release-feed.sh` writes `latest-linux.yml` (AppImage first). The Windows feed merge (`merge_windows_feeds`, `to_yaml`) is ported with `update-feeds.test.mjs` in `updater::feed`. |
-| Third-party licenses in the packages | electron-builder `LICENSES.chromium.html` | done | `packaging/third_party_licenses.py`: every crate linked into the binary (cargo metadata, normal dependencies, this target), its declared license and shipped license files, identical texts once (839 crates, 1.3 MB). |
-| macOS Local Network usage description | electron-builder `mac.extendInfo` (189005c) | done | `NSLocalNetworkUsageDescription` in the Info.plist `packaging/build-dmg.sh` writes. |
-| Distribution build config, signing, Store manifest | `scripts/build-config.ts`, `dist-args.ts`, appx | missing | No Windows/macOS packaging for the Rust build yet (`distribution-config.test.ts`, `store-manifest.test.ts` not ported). |
-| `.rpm` package (58de6101) | electron-builder `rpm` | missing | Only `.deb` and AppImage are built for the Rust build; the `rpm` cases of `distribution-config.test.ts` go with the row above. An install from an RPM would have to count as a package-manager install for the updater (`updateDisabledReason`), as the `.deb` does. |
-
-## Packages built from the current release binary
-
-`target-release/release/muxus` (103,345,896 bytes, built 2026-10-12 19:56), version 0.11.1:
-
-| Artifact | Size | Checked with |
-|---|---|---|
-| `target-release/release/packages/muxus-0.11.1-linux-amd64.deb` | 20,168,092 bytes (19.2 MiB) | `dpkg-deb --info` (control above), `dpkg-deb --contents` (binary, desktop file, 9 icon sizes, licenses, copyright; root-owned, 0755 directories) |
-| `target-release/release/packages/muxus-0.11.1-linux-x86_64.AppImage` | 27,949,560 bytes (26.7 MiB) | `unsquashfs -o <runtime size>`: `AppRun`, `muxus.desktop`, `muxus.png`, `.DirIcon`, `usr/bin/muxus` byte-identical to the release binary, icons, licenses |
-| `target-release/release/packages/latest-linux.yml` | 537 bytes | read by `updater::feed` |
-
-Not installed on this machine. The binary needs glibc 2.39 (`libc6 (>= 2.39)`), because it
-is built on this system; an AppImage for older distributions needs an older build host.
+| Packages (`.deb`, `.rpm`, AppImage, disk image, Windows zip), their licenses, the release feed, distribution config and signing | electron-builder, `scripts/build-config.ts`, `dist-args.ts`, `hack/update-feeds.mjs` | see [packaging.md](packaging.md) | The Windows feed merge (`merge_windows_feeds`, `to_yaml`) is ported with `update-feeds.test.mjs` in `updater::feed`; everything else about what ships is tracked there. |
 
 ## Screenshots
 

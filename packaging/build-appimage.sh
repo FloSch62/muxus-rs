@@ -7,8 +7,10 @@
 # Like the other libraries Muxus links, WebKitGTK is not bundled: its helper processes live at
 # a path compiled into the library. A binary built with the `webview` feature (saved web pages
 # in Muxus windows) therefore runs where WebKitGTK 4.1 is installed (libwebkit2gtk-4.1-0 on
-# Debian and Ubuntu, webkit2gtk4.1 on Fedora, webkit2gtk-4.1 on Arch); AppRun says so when it
-# is missing.
+# Debian and Ubuntu, webkit2gtk4.1 on Fedora and, from EPEL, on RHEL and its clones,
+# libwebkit2gtk-4_1-0 on openSUSE, webkit2gtk-4.1 on Arch); AppRun says so when it is missing.
+# An AppImage brings no dependencies at all: what the Debian and RPM packages depend on
+# (build-deb.sh lists it and says why) has to be on the system.
 #
 # With appimagetool on PATH it is used. Otherwise the AppImage is assembled by hand, which
 # is all appimagetool does for us: a SquashFS of the AppDir (mksquashfs, from squashfs-tools)

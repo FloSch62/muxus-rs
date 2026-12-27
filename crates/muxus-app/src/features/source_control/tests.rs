@@ -439,8 +439,32 @@ fn splits_paths_and_joins_them_to_the_root() {
 fn says_how_long_ago_a_commit_was_made() {
     // Date.UTC(2026, 0, 10)
     let now = 1_768_003_200_000;
-    assert_eq!(commit_age(now / 1000 - 30, now), "now");
-    assert_eq!(commit_age(now / 1000 - 2 * 3600, now), "2 hr. ago");
+    assert_eq!(commit_age_in("en-US", now / 1000 - 30, now), "now");
+    assert_eq!(
+        commit_age_in("en-US", now / 1000 - 2 * 3600, now),
+        "2 hr. ago"
+    );
+    // In the locale of the system, as the page formats it: German says it in German.
+    assert_eq!(commit_age_in("de", now / 1000 - 30, now), "now");
+    assert_eq!(
+        commit_age_in("de", now / 1000 - 2 * 3600, now),
+        "vor 2 Std."
+    );
+    assert_eq!(
+        commit_age_in("de", now / 1000 - 2 * 24 * 3600, now),
+        "vorgestern"
+    );
+    // A commit of the year 1 was made two thousand years ago.
+    let year_one = -62_135_596_800;
+    assert_eq!(commit_age_in("en-US", year_one, now), "2,026 yr. ago");
+    assert_eq!(commit_age_in("de", year_one, now), "vor 2.026 Jahren");
+    assert_eq!(commit_age_in("es", year_one, now), "hace 2026 a");
+    // And one of the time to come was made now.
+    assert_eq!(commit_age_in("de", now / 1000 + 3600, now), "now");
+    assert_eq!(
+        commit_age(now / 1000 - 30, now),
+        commit_age_in(super::app_locale::system(), now / 1000 - 30, now)
+    );
 }
 
 // --- remotes -------------------------------------------------------------------------------
@@ -905,7 +929,7 @@ fn reads_text_and_time_as_the_typescript_does() {
     let now = golden["now"].as_i64().unwrap();
     for case in golden["commitAge"].as_array().unwrap() {
         let seconds = case[0].as_i64().unwrap();
-        assert_eq!(case[1], commit_age(seconds, now), "{seconds}");
+        assert_eq!(case[1], commit_age_in("en-US", seconds, now), "{seconds}");
     }
     for case in golden["outputs"].as_array().unwrap() {
         assert_eq!(

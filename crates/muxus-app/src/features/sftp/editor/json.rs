@@ -310,11 +310,31 @@ impl<'a> Scanner<'a> {
     }
 }
 
-/// A problem marker's severity.
+/// A problem marker's severity (Monaco's `MarkerSeverity`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Severity {
     Error,
     Warning,
+    Info,
+    Hint,
+}
+
+impl Severity {
+    /// The order the marker navigation visits severities in, the worst first
+    /// (`MarkerSeverity.compare`).
+    pub fn rank(self) -> u8 {
+        match self {
+            Severity::Error => 0,
+            Severity::Warning => 1,
+            Severity::Info => 2,
+            Severity::Hint => 3,
+        }
+    }
+
+    /// Whether F8 stops at it and the rulers mark it: a hint only shows where it is.
+    pub fn is_problem(self) -> bool {
+        self != Severity::Hint
+    }
 }
 
 /// A problem marker: where, what, how bad.

@@ -54,11 +54,36 @@ pub fn init(mode: theme::Mode, cx: &mut App) {
 /// [`init`] with one of the window themes (`theme::theme_for_mode` picks the one the
 /// preferences ask for).
 pub fn init_with_theme(theme: &'static theme::AppTheme, cx: &mut App) {
-    ::gpui_kit::init(cx);
-    keep_terminal_chords(cx);
     fonts::register(cx);
+    init_component_layer(cx);
+    keep_terminal_chords(cx);
     theme::Theme::install_theme(theme, cx);
     widgets::init(cx);
+}
+
+/// Start the component layer with the bundled families named on its theme.
+///
+/// Left to itself it looks for the platform's fonts while it starts (`DejaVu Sans Mono` on
+/// Linux) and for `.SystemUIFont` right after, and GPUI panics on a family it cannot find
+/// where the machine has none of the ten families it falls back to: a Linux without a single
+/// font package. A theme that names its families is not looked up, so one stands ready
+/// before the layer starts; afterwards it gets what the layer gives a theme of its own
+/// making.
+fn init_component_layer(cx: &mut App) {
+    use ::gpui_kit::component::{Theme, ThemeMode, ThemeRegistry};
+
+    let mut named = Theme::default();
+    named.font_family = theme::fonts::UI.into();
+    named.mono_font_family = theme::fonts::MONO.into();
+    cx.set_global(named);
+    ::gpui_kit::init(cx);
+    let registry = ThemeRegistry::global(cx);
+    let light = registry.default_light_theme().clone();
+    let dark = registry.default_dark_theme().clone();
+    let named = Theme::global_mut(cx);
+    named.light_theme = light;
+    named.dark_theme = dark;
+    Theme::change(ThemeMode::Light, None, cx);
 }
 
 /// The window theme a development run asks for with `MUXUS_THEME`: a theme's id

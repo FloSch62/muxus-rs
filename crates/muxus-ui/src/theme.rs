@@ -421,9 +421,17 @@ pub mod fonts {
     pub const UI: &str = "Inter";
     pub const MONO: &str = "JetBrains Mono";
     pub const SYMBOLS: &str = "Pure Nerd Font";
-    /// CSS `monospace`: what Chromium resolves it to through fontconfig on
-    /// the usual Linux desktops (the session history transcript).
-    pub const SYSTEM_MONO: &str = "DejaVu Sans Mono";
+    /// CSS `monospace` (the session history transcript): the family Chromium draws it in on
+    /// this machine, or the bundled monospace face where the machine has none of them.
+    pub fn system_mono() -> gpui_kit::SharedString {
+        crate::fonts::system_mono()
+    }
+
+    /// The desktop's own font, which Monaco writes its widgets in: the family this
+    /// machine has for it, or the bundled interface face.
+    pub fn system_ui() -> gpui_kit::SharedString {
+        crate::fonts::system_ui()
+    }
 }
 
 /// Font weights the client sets with `fontWeight` (Inter ships a static

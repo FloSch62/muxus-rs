@@ -1,0 +1,667 @@
+//! The comparison of two texts in a headless window: each text is an editor that cannot be
+//! changed, with a cursor, a selection and copying, the two scroll together, folded stretches
+//! open, and the sliders show under the pointer and scroll when they are dragged.
+
+use std::rc::Rc;
+use std::time::Duration;
+
+use gpui::{
+    Modifiers, MouseButton, Pixels, Point, TestAppContext, VisualTestContext, point, px, size,
+};
+use muxus_app::features::compare::diff_editor::{DiffEditor, DiffLook};
+use muxus_app::features::compare::diff_layout::DiffMode;
+use muxus_app::features::compare::diff_scroll::slider;
+use muxus_app::features::compare::sources::CompareText;
+use muxus_app::features::compare::view::{
+    CompareDialog, CompareEnv, CompareRemote, CompareTerminal, open_compare_dialog,
+};
+use muxus_session::{Backend, BackendOptions, RuntimeChoice};
+use muxus_ui::gpui_kit::base::input::EditorState;
+use muxus_ui::gpui_kit::{
+    App, AppContext, Context, Entity, IntoElement, ParentElement, Render, Styled, Window, div,
+};
+
+use crate::support::{allow_backend_threads, init_ui};
+
+const ORIGINAL: usize = 0;
+const MODIFIED: usize = 1;
+
+struct Scene {
+    diff: Entity<DiffEditor>,
+}
+
+impl Render for Scene {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div().size_full().child(self.diff.clone())
+    }
+}
+
+/// Eighty lines under a first one: the fifth is long and changed, the fortieth is changed.
+fn texts() -> (String, String) {
+    let (mut before, mut after) = (String::from("root:\n"), String::from("root:\n"));
+    let tail = "word ".repeat(60);
+    for n in 1..=80 {
+        let line = format!("  key{n:03}: value {}\n", n * 7);
+        match n {
+            5 => {
+                before.push_str(&format!(
+                    "  key005: value 35 with a tail {}\n",
+                    tail.trim_end()
+                ));
+                after.push_str(&format!(
+                    "  key005: value 36 with a tail {}\n",
+                    tail.trim_end()
+                ));
+            }
+            40 => {
+                before.push_str(&line);
+                after.push_str("  key040: other\n");
+            }
+            _ => {
+                before.push_str(&line);
+                after.push_str(&line);
+            }
+        }
+    }
+    (before, after)
+}
+
+struct Opened<'a> {
+    cx: VisualTestContext,
+    diff: Entity<DiffEditor>,
+    original: Entity<EditorState>,
+    modified: Entity<EditorState>,
+    _held: std::marker::PhantomData<&'a ()>,
+}
+
+impl Opened<'_> {
+    /// Draw what changed, and the frame after it.
+    fn frame(&mut self) {
+        self.cx.run_until_parked();
+        self.cx.update(|window, cx| {
+            window.refresh();
+            window.simulate_next_frame(cx);
+        });
+        self.cx.run_until_parked();
+    }
+
+    fn editor(&self, side: usize) -> &Entity<EditorState> {
+        if side == ORIGINAL {
+            &self.original
+        } else {
+            &self.modified
+        }
+    }
+
+    /// Where the text an editor shows has `needle`.
+    fn offset(&mut self, side: usize, needle: &str) -> usize {
+        let text = self
+            .editor(side)
+            .read_with(&self.cx, |state, _| state.value());
+        text.find(needle)
+            .unwrap_or_else(|| panic!("{needle:?} is shown"))
+    }
+
+    /// The middle of the row a character stands in, at the character's left edge.
+    fn place(&mut self, side: usize, offset: usize) -> Point<Pixels> {
+        self.editor(side).read_with(&self.cx, |state, _| {
+            let bounds = state
+                .range_to_bounds(&(offset..offset))
+                .expect("the character is laid out");
+            point(bounds.left() + px(1.), bounds.top() + px(9.))
+        })
+    }
+
+    fn click(&mut self, at: Point<Pixels>) {
+        self.cx.simulate_click(at, Modifiers::none());
+        self.frame();
+    }
+
+    fn keys(&mut self, keys: &str) {
+        self.cx.simulate_keystrokes(keys);
+        self.frame();
+    }
+
+    fn selection(&mut self, side: usize) -> (std::ops::Range<usize>, usize) {
+        self.editor(side).read_with(&self.cx, |state, _| {
+            (state.selected_range(), state.cursor())
+        })
+    }
+
+    fn scrolled(&mut self, side: usize) -> Point<Pixels> {
+        self.editor(side)
+            .read_with(&self.cx, |state, _| state.scroll_offset())
+    }
+
+    fn clipboard(&mut self) -> Option<String> {
+        self.cx.read_from_clipboard().and_then(|item| item.text())
+    }
+}
+
+fn open<'a>(
+    mode: DiffMode,
+    look: DiffLook,
+    (width, height): (f32, f32),
+    cx: &'a mut TestAppContext,
+) -> Opened<'a> {
+    cx.update(|cx| muxus_ui::init(muxus_ui::theme::Mode::Light, cx));
+    let (before, after) = texts();
+    let window = cx.add_window(move |_, cx| {
+        let diff = cx.new(|_| DiffEditor::computed(&before, &after, mode).with_look(look));
+        Scene { diff }
+    });
+    let diff = window.read_with(cx, |scene, _| scene.diff.clone()).unwrap();
+    let mut cx = VisualTestContext::from_window(window.into(), cx);
+    cx.simulate_resize(size(px(width), px(height)));
+    cx.run_until_parked();
+    // The editors are made when the comparison is first drawn, and laid out in the next frame.
+    for _ in 0..3 {
+        cx.update(|window, cx| {
+            window.refresh();
+            window.simulate_next_frame(cx);
+        });
+        cx.run_until_parked();
+    }
+    let (original, modified) = diff
+        .read_with(&cx, |diff, _| diff.editors())
+        .expect("the editors are there");
+    let mut opened = Opened {
+        cx,
+        diff,
+        original,
+        modified,
+        _held: std::marker::PhantomData,
+    };
+    opened.frame();
+    opened
+}
+
+#[gpui::test]
+fn a_text_of_a_comparison_has_a_cursor_and_a_selection_and_is_copied(cx: &mut TestAppContext) {
+    let (before, after) = texts();
+    let mut view = open(DiffMode::SideBySide, DiffLook::GIT, (1100., 600.), cx);
+    // Unchanged stretches are folded away: the editors hold fewer lines than the texts.
+    let shown = view.modified.read_with(&view.cx, |state, _| state.value());
+    assert!(shown.lines().count() < after.lines().count());
+    assert!(!shown.contains("key020"));
+
+    // A click puts the cursor of the changed text where it was made.
+    let word = view.offset(MODIFIED, "key003");
+    let at = view.place(MODIFIED, word);
+    view.click(at);
+    assert_eq!(view.selection(MODIFIED), (word..word, word));
+    // The keys of an editor move it and select; the text cannot be changed.
+    view.keys("shift-right shift-right shift-right shift-right shift-right shift-right");
+    assert_eq!(view.selection(MODIFIED).0, word..word + 6);
+    view.keys("x backspace delete enter");
+    assert_eq!(
+        view.modified.read_with(&view.cx, |state, _| state.value()),
+        shown
+    );
+    let copy = if cfg!(target_os = "macos") {
+        "cmd-c"
+    } else {
+        "ctrl-c"
+    };
+    let all = if cfg!(target_os = "macos") {
+        "cmd-a"
+    } else {
+        "ctrl-a"
+    };
+    view.keys(copy);
+    assert_eq!(view.clipboard().as_deref(), Some("key003"));
+    // Everything selected is the whole text, with the lines that are folded away.
+    view.keys(all);
+    view.keys(copy);
+    assert_eq!(view.clipboard().as_deref(), Some(after.as_str()));
+    // A selection over a folded stretch takes its lines along.
+    let (from, to) = (
+        view.offset(MODIFIED, "key008"),
+        view.offset(MODIFIED, "key037"),
+    );
+    let (from, to) = (view.place(MODIFIED, from), view.place(MODIFIED, to));
+    view.click(from);
+    view.cx
+        .simulate_mouse_down(to, MouseButton::Left, Modifiers::shift());
+    view.cx
+        .simulate_mouse_up(to, MouseButton::Left, Modifiers::shift());
+    view.frame();
+    view.keys(copy);
+    let copied = view.clipboard().expect("something was copied");
+    assert!(
+        copied.starts_with("key008: value 56\n  key009"),
+        "{copied:?}"
+    );
+    assert!(copied.contains("key020"));
+    assert!(copied.ends_with("  "), "{copied:?}");
+
+    // The original has a cursor of its own.
+    let word = view.offset(ORIGINAL, "key002");
+    let at = view.place(ORIGINAL, word);
+    view.click(at);
+    view.keys("shift-end");
+    view.keys(copy);
+    assert_eq!(view.clipboard().as_deref(), Some("key002: value 14"));
+    // Nothing selected, the cursor's line is copied with its end.
+    view.keys("home");
+    view.keys(copy);
+    assert_eq!(view.clipboard().as_deref(), Some("  key002: value 14\n"));
+    view.keys(all);
+    view.keys(copy);
+    assert_eq!(view.clipboard().as_deref(), Some(before.as_str()));
+
+    // F7 goes to the next change of the changed text and round, Shift+F7 back.
+    let first = view.offset(MODIFIED, "  key005");
+    let second = view.offset(MODIFIED, "  key040");
+    view.diff
+        .update_in(&mut view.cx, |diff, window, cx| diff.focus(window, cx));
+    view.frame();
+    view.keys("ctrl-home");
+    view.keys("f7");
+    assert_eq!(view.selection(MODIFIED).1, first);
+    view.keys("f7");
+    assert_eq!(view.selection(MODIFIED).1, second);
+    view.keys("f7");
+    assert_eq!(view.selection(MODIFIED).1, first);
+    view.keys("shift-f7");
+    assert_eq!(view.selection(MODIFIED).1, second);
+}
+
+#[gpui::test]
+fn the_texts_of_a_comparison_scroll_together_and_a_folded_stretch_opens(cx: &mut TestAppContext) {
+    let mut view = open(DiffMode::SideBySide, DiffLook::GIT, (1100., 240.), cx);
+    // Down in the changed text: the original follows.
+    view.modified.update(&mut view.cx, |state, cx| {
+        state.set_scroll_offset(point(px(0.), px(-72.)), cx)
+    });
+    view.frame();
+    view.frame();
+    assert_eq!(view.scrolled(MODIFIED).y, px(-72.));
+    assert_eq!(view.scrolled(ORIGINAL).y, px(-72.));
+    // Sideways in the original: the changed text follows.
+    view.original.update(&mut view.cx, |state, cx| {
+        state.set_scroll_offset(point(px(-150.), px(-36.)), cx)
+    });
+    view.frame();
+    view.frame();
+    assert_eq!(view.scrolled(ORIGINAL), point(px(-150.), px(-36.)));
+    assert_eq!(view.scrolled(MODIFIED), point(px(-150.), px(-36.)));
+    view.modified.update(&mut view.cx, |state, cx| {
+        state.set_scroll_offset(point(px(0.), px(0.)), cx)
+    });
+    view.frame();
+    view.frame();
+    assert_eq!(view.scrolled(ORIGINAL), point(px(0.), px(0.)));
+
+    // The bar of a folded stretch stands in the row above the line after it; a click on
+    // its arrows opens the stretch.
+    let rows = |view: &mut Opened| {
+        view.diff
+            .read_with(&view.cx, |diff, _| diff.row_count(DiffMode::SideBySide))
+            .unwrap()
+    };
+    let folded = rows(&mut view);
+    let after_fold = view.offset(MODIFIED, "  key037");
+    let below = view.place(MODIFIED, after_fold);
+    let left = view
+        .modified
+        .read_with(&view.cx, |state, _| state.input_bounds().left());
+    view.click(point(left + px(20.), below.y - px(18.)));
+    let unfolded = rows(&mut view);
+    assert!(unfolded > folded, "{folded} rows, then {unfolded}");
+    let shown = view.modified.read_with(&view.cx, |state, _| state.value());
+    assert!(shown.contains("key020"));
+}
+
+#[gpui::test]
+fn the_sliders_of_a_comparison_show_under_the_pointer_and_scroll_when_dragged(
+    cx: &mut TestAppContext,
+) {
+    let mut view = open(DiffMode::SideBySide, DiffLook::GIT, (1100., 240.), cx);
+    let shown = |view: &mut Opened, side: usize| {
+        view.diff
+            .read_with(&view.cx, |diff, _| diff.sliders_shown(side))
+    };
+    // Laid out, an editor shows its sliders for half a second.
+    assert!(shown(&mut view, MODIFIED));
+    std::thread::sleep(Duration::from_millis(600));
+    view.frame();
+    assert!(!shown(&mut view, MODIFIED));
+    assert!(!shown(&mut view, ORIGINAL));
+
+    // The pointer over the changed text brings its sliders, not the original's.
+    // Where the letters of the changed text start.
+    let text_left = view.place(MODIFIED, 0).x - px(1.);
+    // The changed text's editor is the right half of the window.
+    let (right, bottom) = (px(1100.), px(240.));
+    let bounds = view
+        .modified
+        .read_with(&view.cx, |state, _| state.input_bounds());
+    let inside = point(bounds.left() + px(200.), bounds.top() + px(100.));
+    view.cx.simulate_mouse_move(inside, None, Modifiers::none());
+    view.frame();
+    assert!(shown(&mut view, MODIFIED));
+    assert!(!shown(&mut view, ORIGINAL));
+
+    // The slider at the right edge is as high as the share of the text that shows; dragged
+    // down, it scrolls both texts by what it moved over.
+    let (content, viewport) = view
+        .diff
+        .read_with(&view.cx, |diff, _| diff.scroll_range(MODIFIED))
+        .expect("the editor told how far it scrolls");
+    let visible = f32::from(bottom);
+    let further = f32::from(content.height - viewport.height);
+    assert!(further > 0.);
+    let bar = slider(visible, 0., visible + further, 0.);
+    assert!(bar.needed);
+    let grip = point(right - px(7.), px(bar.size / 2.));
+    view.cx.simulate_mouse_move(grip, None, Modifiers::none());
+    view.cx
+        .simulate_mouse_down(grip, MouseButton::Left, Modifiers::none());
+    view.frame();
+    let to = point(grip.x, grip.y + px(30.));
+    view.cx
+        .simulate_mouse_move(to, Some(MouseButton::Left), Modifiers::none());
+    view.frame();
+    view.frame();
+    let expected = px(-bar.scrolled_for_drag(30.));
+    assert!(expected < px(0.));
+    assert_eq!(view.scrolled(MODIFIED).y, expected);
+    assert_eq!(view.scrolled(ORIGINAL).y, expected);
+    view.cx
+        .simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
+    view.frame();
+    // A press beside the slider brings its middle there.
+    let beside = point(grip.x, bottom - px(20.));
+    view.cx
+        .simulate_mouse_down(beside, MouseButton::Left, Modifiers::none());
+    view.frame();
+    view.cx
+        .simulate_mouse_up(beside, MouseButton::Left, Modifiers::none());
+    view.frame();
+    view.frame();
+    let expected = px(-bar.scrolled_for_middle(visible - 20.));
+    assert_eq!(view.scrolled(MODIFIED).y, expected);
+    assert_eq!(view.scrolled(ORIGINAL).y, expected);
+
+    // The slider under the text scrolls it sideways.
+    let wide = f32::from(content.width - viewport.width);
+    assert!(wide > 0.);
+    let room = f32::from(right - text_left);
+    let bar = slider(room, 14., room + wide, 0.);
+    assert!(bar.needed);
+    let grip = point(text_left + px(bar.size / 2.), bottom - px(6.));
+    view.cx.simulate_mouse_move(grip, None, Modifiers::none());
+    view.cx
+        .simulate_mouse_down(grip, MouseButton::Left, Modifiers::none());
+    view.frame();
+    let to = point(grip.x + px(40.), grip.y);
+    view.cx
+        .simulate_mouse_move(to, Some(MouseButton::Left), Modifiers::none());
+    view.frame();
+    view.frame();
+    view.cx
+        .simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
+    view.frame();
+    let expected = px(-bar.scrolled_for_drag(40.));
+    assert!(expected < px(0.));
+    assert_eq!(view.scrolled(MODIFIED).x, expected);
+    assert_eq!(view.scrolled(ORIGINAL).x, expected);
+}
+
+/// No terminal and no host to pick a second text from.
+struct Nothing;
+
+impl CompareEnv for Nothing {
+    fn terminals(&self, _: &App) -> Vec<CompareTerminal> {
+        Vec::new()
+    }
+
+    fn terminal_text(&self, _: &str, _: bool, _: &App) -> Option<String> {
+        None
+    }
+
+    fn remote_hosts(&self, _: &App) -> Vec<CompareRemote> {
+        Vec::new()
+    }
+}
+
+struct DialogScene {
+    dialog: Entity<CompareDialog>,
+}
+
+impl Render for DialogScene {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div().size_full().relative().child(self.dialog.clone())
+    }
+}
+
+/// Sixty lines: the third is indented further in the second text, the fiftieth is another.
+fn dialog_texts() -> (String, String) {
+    let (mut before, mut after) = (String::new(), String::new());
+    for n in 1..=60 {
+        let line = format!("key{n:03}: value {}\n", n * 7);
+        before.push_str(&line);
+        match n {
+            3 => after.push_str("    key003: value 21\n"),
+            50 => after.push_str("key050: other\n"),
+            _ => after.push_str(&line),
+        }
+    }
+    (before, after)
+}
+
+#[gpui::test]
+fn the_compare_dialog_shows_its_texts_in_two_editors_beside_an_overview_ruler(
+    cx: &mut TestAppContext,
+) {
+    allow_backend_threads(cx);
+    let scratch = tempfile::tempdir().unwrap();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let home = scratch.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let mut options = BackendOptions::sandbox(scratch.path().join("data"), &home);
+    options.runtime = RuntimeChoice::Handle(runtime.handle().clone());
+    let backend = runtime
+        .block_on(Backend::start(options))
+        .expect("the backend starts");
+    cx.update(|cx| {
+        init_ui(&backend, cx);
+    });
+    let (before, after) = dialog_texts();
+    let side = |label: &str, text: &str| CompareText {
+        label: label.into(),
+        text: text.into(),
+        remote: None,
+    };
+    let (first, second) = (side("one", &before), side("two", &after));
+    let window = cx.add_window(move |window, cx| {
+        let dialog = open_compare_dialog(backend, Rc::new(Nothing), first, window, cx);
+        dialog.update(cx, |dialog, cx| dialog.compare_with(second, cx));
+        DialogScene { dialog }
+    });
+    let dialog = window
+        .read_with(cx, |scene, _| scene.dialog.clone())
+        .unwrap();
+    let mut cx = VisualTestContext::from_window(window.into(), cx);
+    cx.simulate_resize(size(px(1280.), px(800.)));
+    // The texts are prepared off the window's thread; the editors come with the frame after.
+    let mut found = None;
+    for _ in 0..300 {
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.refresh();
+            window.simulate_next_frame(cx);
+        });
+        found = dialog
+            .read_with(&cx, |dialog, _| dialog.diff())
+            .and_then(|diff| {
+                let editors = diff.read_with(&cx, |diff, _| diff.editors())?;
+                Some((diff, editors))
+            });
+        if found.is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let (diff, (original, modified)) = found.expect("the dialog compares its two texts");
+    let mut view = Opened {
+        cx,
+        diff,
+        original,
+        modified,
+        _held: std::marker::PhantomData,
+    };
+    view.frame();
+    view.frame();
+
+    // Two editors side by side, and the ruler of the changes at the right of both.
+    let inline = |view: &mut Opened| view.diff.read_with(&view.cx, |diff, _| diff.is_inline());
+    let left_of = |view: &mut Opened, side: usize| {
+        view.editor(side)
+            .read_with(&view.cx, |state, _| state.input_bounds().left())
+    };
+    assert!(!inline(&mut view));
+    let ruler = view
+        .cx
+        .debug_bounds("diff-overview")
+        .expect("the overview ruler is drawn");
+    assert_eq!(ruler.size.width, px(30.));
+    let (first_left, second_left) = (left_of(&mut view, ORIGINAL), left_of(&mut view, MODIFIED));
+    assert!(first_left < second_left && second_left < ruler.left());
+    // The texts are the ones compared: the original's third line stands at the margin.
+    assert!(
+        view.original
+            .read_with(&view.cx, |state, _| state.value())
+            .contains("\nkey003: value 21\n")
+    );
+
+    // Both lines differ: from the top, F7 goes to the third, then to the fiftieth.
+    let line = view.offset(MODIFIED, "key048");
+    let at = view.place(MODIFIED, line);
+    view.click(at);
+    view.keys("ctrl-home");
+    view.keys("f7");
+    assert_eq!(
+        view.selection(MODIFIED).1,
+        view.offset(MODIFIED, "    key003")
+    );
+    view.keys("f7");
+    assert_eq!(
+        view.selection(MODIFIED).1,
+        view.offset(MODIFIED, "key050: other")
+    );
+
+    // "Inline" puts both texts into one column, with the ruler beside it.
+    let group = view
+        .cx
+        .debug_bounds("compare-view")
+        .expect("the two views are offered");
+    view.click(point(
+        group.left() + group.size.width * 0.75,
+        group.center().y,
+    ));
+    view.frame();
+    assert!(inline(&mut view));
+    assert!(left_of(&mut view, MODIFIED) < second_left);
+    assert!(view.cx.debug_bounds("diff-overview").is_some());
+
+    // "Ignore whitespace": the line that is only indented further is no change any more.
+    let switch = view
+        .cx
+        .debug_bounds("compare-ignore-whitespace")
+        .expect("the switch is drawn");
+    view.click(switch.center());
+    for _ in 0..5 {
+        std::thread::sleep(Duration::from_millis(10));
+        view.frame();
+    }
+    let shown = view.modified.read_with(&view.cx, |state, _| state.value());
+    assert!(
+        !shown.contains("key003"),
+        "the unchanged start is folded away"
+    );
+    let line = view.offset(MODIFIED, "key048");
+    let at = view.place(MODIFIED, line);
+    view.click(at);
+    view.keys("ctrl-home");
+    view.keys("f7");
+    let changed = view.offset(MODIFIED, "key050: other");
+    assert_eq!(view.selection(MODIFIED).1, changed);
+    view.keys("f7");
+    assert_eq!(view.selection(MODIFIED).1, changed);
+    drop(view);
+    drop(runtime);
+}
+
+#[gpui::test]
+fn f7_goes_from_change_to_change_in_a_comparison(cx: &mut TestAppContext) {
+    let mut view = open(DiffMode::SideBySide, DiffLook::GIT, (1100., 600.), cx);
+    let word = view.offset(MODIFIED, "key003");
+    let at = view.place(MODIFIED, word);
+    view.click(at);
+    // F7 goes to the next change and Shift+F7 back, around the ends.
+    let line_of = |view: &mut Opened, side: usize| {
+        let (_, cursor) = view.selection(side);
+        let text = view
+            .editor(side)
+            .read_with(&view.cx, |state, _| state.value());
+        text[..cursor].matches('\n').count()
+    };
+    let start = line_of(&mut view, MODIFIED);
+    view.keys("f7");
+    let first = line_of(&mut view, MODIFIED);
+    view.keys("f7");
+    let second = line_of(&mut view, MODIFIED);
+    assert!(start < first && first < second, "{start} {first} {second}");
+    view.keys("shift-f7");
+    assert_eq!(line_of(&mut view, MODIFIED), first);
+}
+
+#[gpui::test]
+fn ctrl_f_finds_a_text_in_a_comparison(cx: &mut TestAppContext) {
+    let mut view = open(DiffMode::SideBySide, DiffLook::GIT, (1100., 600.), cx);
+    let word = view.offset(MODIFIED, "key003");
+    let at = view.place(MODIFIED, word);
+    view.click(at);
+    let find = if cfg!(target_os = "macos") {
+        "cmd-f"
+    } else {
+        "ctrl-f"
+    };
+    view.keys(find);
+    // The bar opens over the text with the focus, looking for the word the cursor is on.
+    let open = |view: &mut Opened| view.diff.read_with(&view.cx, |diff, _| diff.find_open());
+    assert_eq!(open(&mut view), Some(MODIFIED));
+    assert_eq!(view.selection(MODIFIED).0, word..word + 6);
+    // What is typed replaces it, and the first match is selected; the case does not count.
+    view.cx.simulate_input("VALUE");
+    view.frame();
+    let text = view.modified.read_with(&view.cx, |state, _| state.value());
+    let matches: Vec<usize> = text.match_indices("value").map(|(at, _)| at).collect();
+    assert!(matches.len() > 3);
+    assert_eq!(view.selection(MODIFIED).0, matches[0]..matches[0] + 5);
+    // Enter and F3 go on, Shift with them goes back, around the ends.
+    view.keys("enter");
+    assert_eq!(view.selection(MODIFIED).0, matches[1]..matches[1] + 5);
+    view.keys("f3");
+    assert_eq!(view.selection(MODIFIED).0, matches[2]..matches[2] + 5);
+    view.keys("shift-enter");
+    view.keys("shift-f3");
+    assert_eq!(view.selection(MODIFIED).0, matches[0]..matches[0] + 5);
+    view.keys("shift-enter");
+    let last = matches[matches.len() - 1];
+    assert_eq!(view.selection(MODIFIED).0, last..last + 5);
+    // Escape closes the bar; the match stays selected and the text has the keys again.
+    view.keys("escape");
+    assert_eq!(open(&mut view), None);
+    view.keys("shift-right");
+    assert_eq!(view.selection(MODIFIED).0, last..last + 6);
+    // F3 still goes on with what was looked for.
+    view.keys("f3");
+    assert_eq!(view.selection(MODIFIED).0, matches[0]..matches[0] + 5);
+}

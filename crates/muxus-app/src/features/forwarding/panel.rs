@@ -789,7 +789,7 @@ fn target_line(target: &str, color: Hsla, theme: &Theme) -> Div {
         .max_w_full()
         .child(
             rule_text(arrow.to_owned(), color, theme)
-                .family(fonts::SYSTEM_MONO)
+                .family(fonts::system_mono())
                 .no_truncate(),
         )
         .child(rule_text(rest.to_owned(), color, theme))

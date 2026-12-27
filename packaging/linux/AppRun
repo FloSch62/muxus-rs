@@ -7,7 +7,7 @@ HERE="$(dirname "$(readlink -f "$0")")"
 if [ -e "$HERE/usr/share/muxus/requires-webkitgtk-4.1" ]; then
     LIBS="$( (/sbin/ldconfig -p || ldconfig -p) 2>/dev/null)"
     if [ -n "$LIBS" ] && ! printf '%s\n' "$LIBS" | grep -q 'libwebkit2gtk-4\.1\.so\.0'; then
-        echo "Muxus needs WebKitGTK 4.1: install libwebkit2gtk-4.1-0 (Debian, Ubuntu), webkit2gtk4.1 (Fedora) or webkit2gtk-4.1 (Arch)." >&2
+        echo "Muxus needs WebKitGTK 4.1: install libwebkit2gtk-4.1-0 (Debian, Ubuntu), webkit2gtk4.1 (Fedora; RHEL and its clones have it in EPEL), libwebkit2gtk-4_1-0 (openSUSE) or webkit2gtk-4.1 (Arch)." >&2
         exit 127
     fi
 fi

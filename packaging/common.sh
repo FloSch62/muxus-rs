@@ -1,4 +1,5 @@
-# Shared by build-deb.sh and build-appimage.sh. Source it; do not run it.
+# Shared by build-deb.sh, build-rpm.sh, build-appimage.sh and release-feed.sh. Source it; do
+# not run it.
 #
 # Inputs (environment):
 #   MUXUS_BINARY       the release binary (default: $CARGO_TARGET_DIR or target, release/muxus)
@@ -24,14 +25,29 @@ die() {
 
 [ -n "$VERSION" ] || die "could not read the version from $ROOT/Cargo.toml"
 [ -x "$BINARY" ] || die "no release binary at $BINARY (cargo build --release -p muxus-app)"
+# Absolute, both: dpkg-shlibdeps and rpmbuild work from folders of their own, and a relative
+# MUXUS_PACKAGE_DIR (the workflow's `dist`) would name nothing there.
+BINARY="$(cd "$(dirname "$BINARY")" && pwd)/$(basename "$BINARY")"
 mkdir -p "$OUT"
+OUT="$(cd "$OUT" && pwd)"
 
-# Node-style CPU name for file names (matches the release feeds), Debian architecture.
+# Node-style CPU name for file names (matches the release feeds), Debian and RPM architecture.
 case "$(uname -m)" in
-    x86_64) ARCH_FILE=x86_64; DEB_ARCH=amd64; RUST_TARGET=x86_64-unknown-linux-gnu ;;
-    aarch64) ARCH_FILE=arm64; DEB_ARCH=arm64; RUST_TARGET=aarch64-unknown-linux-gnu ;;
+    x86_64) ARCH_FILE=x86_64; DEB_ARCH=amd64; RPM_ARCH=x86_64; RUST_TARGET=x86_64-unknown-linux-gnu ;;
+    aarch64) ARCH_FILE=arm64; DEB_ARCH=arm64; RPM_ARCH=aarch64; RUST_TARGET=aarch64-unknown-linux-gnu ;;
     *) die "unsupported architecture $(uname -m)" ;;
 esac
+
+# What the packages say Muxus is.
+SUMMARY="SSH, Telnet & serial client"
+DESCRIPTION="Muxus desktop app: SSH, Telnet, serial, SFTP, RDP and VNC sessions in tabs and
+split panes, with saved hosts, tunnels, workspaces and session history."
+
+# Whether a binary was built with the `webview` feature: it then links WebKitGTK 4.1.
+links_webkit() {
+    command -v readelf >/dev/null 2>&1 || die "readelf is not installed (binutils)"
+    LC_ALL=C readelf -d "$1" | grep -q 'libwebkit2gtk-4\.1'
+}
 
 # The desktop file with its Exec line filled in.
 desktop_file() {
@@ -66,7 +82,7 @@ install_licenses() {
     done
     # A binary built with the `webview` feature also links wry, tao and the GTK bindings.
     local features="" list="$OUT/THIRD_PARTY_LICENSES.txt"
-    if LC_ALL=C readelf -d "$BINARY" 2>/dev/null | grep -q 'libwebkit2gtk-4\.1'; then
+    if links_webkit "$BINARY"; then
         features="muxus-app/webview"
         list="$OUT/THIRD_PARTY_LICENSES-webview.txt"
         # The containerlab viewer the topology window serves is built into such a binary.
@@ -77,6 +93,20 @@ install_licenses() {
         python3 -I "$PACKAGING/third_party_licenses.py" "$list" --target "$RUST_TARGET" --features "$features"
     fi
     install -m 0644 "$list" "$dir/THIRD_PARTY_LICENSES.txt"
+}
+
+# What the Debian and the RPM package install, laid out like the Electron packages so either
+# replaces the other: /opt/Muxus/muxus (linux/postinst links /usr/bin/muxus to it through
+# update-alternatives), muxus.desktop (also offered for ssh:// and telnet:// links), hicolor
+# icons, and beside the program its license, NOTICE and the licenses of what it bundles.
+install_package_tree() {
+    local root="$1"
+    rm -rf "$root"
+    mkdir -p "$root/opt/Muxus" "$root/usr/share/applications"
+    install -m 0755 "$BINARY" "$root/opt/Muxus/muxus"
+    desktop_file /opt/Muxus/muxus "$root/usr/share/applications/muxus.desktop"
+    install_icons "$root"
+    install_licenses "$root/opt/Muxus"
 }
 
 # Base64 SHA-512 and size of a file, as release feeds list them.
