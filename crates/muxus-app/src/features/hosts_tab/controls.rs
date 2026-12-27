@@ -27,7 +27,8 @@ pub(super) fn place<E: Styled>(element: E, rect: &Rect) -> E {
 }
 
 /// `KindChip`: a kind of host and how many there are of it; pressed while the list
-/// shows only that kind. `hot`: the pointer is over it.
+/// shows only that kind. `hot`: the pointer is over it. `keyed`: the keyboard reached it
+/// (`'&.Mui-focusVisible': { outline: 2, outlineColor: 'primary.main', outlineOffset: 1 }`).
 ///
 /// The client's chip is a `button` whose sx names no font family, so a browser draws it
 /// in its own font for controls, whichever that is on the computer. Here it is in the
@@ -38,6 +39,7 @@ pub(super) fn kind_filter(
     count: usize,
     checked: bool,
     hot: bool,
+    keyed: bool,
     theme: &Theme,
 ) -> Stateful<Div> {
     let p = theme.palette;
@@ -70,6 +72,20 @@ pub(super) fn kind_filter(
         .when(checked, |el| el.bg(p.action.selected))
         .child(words(text.into(), ink))
         .child(words(count.to_string().into(), p.text.secondary).tabular_nums())
+        .when(keyed, |el| {
+            // A pixel off the chip's border, which the place of this child starts inside.
+            el.relative().child(
+                div()
+                    .absolute()
+                    .top(px(-4.))
+                    .left(px(-4.))
+                    .right(px(-4.))
+                    .bottom(px(-4.))
+                    .rounded(px(15.))
+                    .border_2()
+                    .border_color(p.primary.main),
+            )
+        })
 }
 
 /// `LayoutToggle`: one of the two ways the hosts are laid out.

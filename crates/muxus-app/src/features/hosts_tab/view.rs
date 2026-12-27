@@ -26,6 +26,7 @@ use muxus_ui::icon::icon;
 use muxus_ui::label::label;
 use muxus_ui::theme::{ActiveTheme, Theme};
 use muxus_ui::widgets::button::{ButtonColor, ButtonTint};
+use muxus_ui::widgets::focus::focus_visible;
 use muxus_ui::widgets::{AnchorBounds, Button, IconButton, TextField, bounds_probe, scrollbar};
 use muxus_ui::zoom::unzoom;
 
@@ -329,6 +330,9 @@ pub struct HostsTab {
     /// What is kept for the hosts that keep sessions: a session in the air, and the clock
     /// of what their lines say.
     pub(super) kept: KeptTab,
+    /// The tab stops of the controls above the hosts and of the "Add host…" of an empty
+    /// folder (`HostListControls.tsx`: each a `ButtonBase`).
+    pub(super) stops: muxus_ui::widgets::focus::KeptStops,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -396,6 +400,7 @@ impl HostsTab {
             layout: ListLayout::default(),
             laid_out: None,
             kept: KeptTab::default(),
+            stops: muxus_ui::widgets::focus::KeptStops::default(),
             _subscriptions: vec![subscription],
         };
         tab.rebuild();
@@ -1045,7 +1050,9 @@ impl HostsTab {
         // listed like one, which the list leaves alone as it does the rows beneath a host.
         let on_button = self.keys_on_button(window);
         let press = KeyPress {
-            in_rows: self.keys_in_session_rows(window, cx) || on_button == Some(false),
+            in_rows: self.keys_in_session_rows(window, cx)
+                || self.keys_on_run_line(window, cx)
+                || on_button == Some(false),
             on_button: on_button == Some(true),
             ..key_press(event)
         };
@@ -1132,7 +1139,7 @@ impl HostsTab {
     }
 
     /// The search, the kinds, the layout and the way to add a host.
-    fn control_bar(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+    fn control_bar(&self, theme: &Theme, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let p = theme.palette;
         let mut field = TextField::new("hosts-tab-search", &self.search)
             .start_icon("Search")
@@ -1200,6 +1207,7 @@ impl HostsTab {
         }
         for (kind, text, count) in filters {
             let id: SharedString = format!("hosts-tab-kind-{text}").into();
+            let stop = self.stops.stop(id.clone(), true, cx);
             kinds = kinds.child(
                 kind_filter(
                     ElementId::Name(id.clone()),
@@ -1207,8 +1215,10 @@ impl HostsTab {
                     count,
                     self.kind == kind,
                     self.is_hot(&id),
+                    focus_visible(&stop, window),
                     theme,
                 )
+                .track_focus(&stop)
                 .on_hover(self.track_hover(&id, cx))
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     this.kind = pressed_kind(this.kind, kind);
@@ -1257,6 +1267,8 @@ impl HostsTab {
             (HostsTabView::Table, "Table", "TableRowsOutlined"),
         ] {
             let id: SharedString = format!("hosts-tab-layout-{text}").into();
+            let stop = self.stops.stop(id.clone(), true, cx);
+            let main = p.primary.main;
             layouts = layouts.child(
                 layout_toggle(
                     ElementId::Name(id.clone()),
@@ -1266,6 +1278,10 @@ impl HostsTab {
                     self.is_hot(&id),
                     theme,
                 )
+                // `'&.Mui-focusVisible': { outline: 2, outlineColor: 'primary.main',
+                // outlineOffset: -2 }`: inside the box, around the icon in its middle.
+                .track_focus(&stop)
+                .focus_visible(move |s| s.border_2().border_color(main))
                 // The frame's corners do not clip what is pressed: it is rounded with them.
                 .when(mode == HostsTabView::Cards, |el| el.rounded_l(px(6.)))
                 .when(mode == HostsTabView::Table, |el| el.rounded_r(px(6.)))
@@ -1371,7 +1387,12 @@ impl HostsTab {
                 EmptyFolder::AddHost => {
                     let id: SharedString = format!("hosts-tab-add-in-{}", section.key).into();
                     let group = section.path.clone();
-                    empty_folder_add(ElementId::Name(id.clone()), rect, self.is_hot(&id), theme)
+                    let stop = self.stops.stop(id.clone(), true, cx);
+                    // `'&:hover, &.Mui-focusVisible'`: reached with the keyboard it looks
+                    // as under the pointer.
+                    let hot = self.is_hot(&id) || focus_visible(&stop, window);
+                    empty_folder_add(ElementId::Name(id.clone()), rect, hot, theme)
+                        .track_focus(&stop)
                         .on_hover(self.track_hover(&id, cx))
                         .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
                             cx.stop_propagation();
@@ -1545,6 +1566,7 @@ impl Render for HostsTab {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.settle_drag(cx);
         self.settle_session_drag(cx);
+        self.stops.start_frame();
         let theme = *cx.theme();
         let p = theme.palette;
         let cards = self.cards();
@@ -1673,7 +1695,7 @@ impl Render for HostsTab {
             .flex_col()
             .size_full()
             .bg(p.background_default)
-            .child(self.control_bar(&theme, cx))
+            .child(self.control_bar(&theme, window, cx))
             .child(
                 div()
                     .relative()

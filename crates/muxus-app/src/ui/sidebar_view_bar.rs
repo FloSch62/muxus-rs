@@ -5,7 +5,7 @@
 use muxus_app::hosts::views::scope_crumbs;
 use muxus_store::prefs::state::{SidebarHostGrouping, SidebarHostView};
 use muxus_ui::gpui_kit::{
-    AnyElement, ClickEvent, Context, ElementId, Hsla, InteractiveElement, IntoElement,
+    AnyElement, ClickEvent, Context, ElementId, FocusHandle, Hsla, InteractiveElement, IntoElement,
     ParentElement, SharedString, StatefulInteractiveElement, Styled, div, px,
 };
 use muxus_ui::icon::icon;
@@ -14,6 +14,7 @@ use muxus_ui::theme::Theme;
 use muxus_ui::widgets::{IconButton, Tooltip};
 
 use crate::ui::sidebar::{SessionSidebar, SidebarAction, SidebarEvent};
+use crate::ui::sidebar_stops::bar_stop;
 
 const VIEWS: [(SidebarHostView, &str, &str); 3] = [
     (SidebarHostView::Tree, "Folder tree", "AccountTreeOutlined"),
@@ -46,10 +47,12 @@ fn bar_text(text: impl Into<SharedString>, color: Hsla, weight: f32) -> muxus_ui
         .color(color)
 }
 
-/// A flat text button of the bar: pressed, it is tinted like a selected row.
+/// A flat text button of the bar: pressed, it is tinted like a selected row. `focus` is
+/// its tab stop.
 fn bar_button(
     id: impl Into<ElementId>,
     pressed: bool,
+    focus: &FocusHandle,
     theme: &Theme,
 ) -> muxus_ui::gpui_kit::Stateful<muxus_ui::gpui_kit::Div> {
     let p = theme.palette;
@@ -71,7 +74,7 @@ fn bar_button(
     if pressed {
         button = button.bg(p.action.selected);
     }
-    button
+    bar_stop(button, focus, 4., theme)
 }
 
 impl SessionSidebar {
@@ -130,28 +133,24 @@ impl SessionSidebar {
                 let mut groups = div().flex().flex_1().min_w_0().overflow_hidden();
                 for (grouping, text) in GROUPINGS {
                     let checked = grouping == self.host_grouping;
+                    let name = format!("host-grouping-{text}");
+                    let stop = self.stop(&name, cx);
                     groups = groups.child(
-                        bar_button(
-                            ElementId::Name(format!("host-grouping-{text}").into()),
-                            checked,
-                            theme,
-                        )
-                        .min_w_0()
-                        .child(bar_text(
-                            text,
-                            if checked {
-                                p.text.primary
-                            } else {
-                                p.text.secondary
-                            },
-                            450.,
-                        ))
-                        .on_click(cx.listener(
-                            move |this, _: &ClickEvent, _, cx| {
+                        bar_button(ElementId::Name(name.into()), checked, &stop, theme)
+                            .min_w_0()
+                            .child(bar_text(
+                                text,
+                                if checked {
+                                    p.text.primary
+                                } else {
+                                    p.text.secondary
+                                },
+                                450.,
+                            ))
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                 cx.stop_propagation();
                                 this.set_host_grouping(grouping, cx);
-                            },
-                        )),
+                            })),
                     );
                 }
                 bar.child(groups)
@@ -183,28 +182,37 @@ impl SessionSidebar {
                         )));
                     }
                     // The deepest folder is the one that has to stay readable.
-                    let mut crumb = div()
-                        .id(ElementId::Name(format!("host-scope-{path}").into()))
-                        .flex()
-                        .items_center()
-                        .min_w_0()
-                        .h(px(22.))
-                        .px(px(3.))
-                        .rounded(px(4.))
-                        .cursor_pointer()
-                        .child(bar_text(
-                            text,
-                            if current {
-                                p.text.primary
-                            } else {
-                                p.text.secondary
-                            },
-                            if current { 550. } else { 450. },
-                        ))
-                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    let name = format!("host-scope-{path}");
+                    let stop = self.stop(&name, cx);
+                    let mut crumb = bar_stop(
+                        div()
+                            .id(ElementId::Name(name.into()))
+                            .flex()
+                            .items_center()
+                            .min_w_0()
+                            .h(px(22.))
+                            .px(px(3.))
+                            .rounded(px(4.))
+                            .cursor_pointer(),
+                        &stop,
+                        3.,
+                        theme,
+                    )
+                    .child(bar_text(
+                        text,
+                        if current {
+                            p.text.primary
+                        } else {
+                            p.text.secondary
+                        },
+                        if current { 550. } else { 450. },
+                    ))
+                    .on_click(cx.listener(
+                        move |this, _: &ClickEvent, _, cx| {
                             cx.stop_propagation();
                             this.set_scope_path(&path, cx);
-                        }));
+                        },
+                    ));
                     if current {
                         crumb = crumb.flex_none();
                     }
@@ -246,7 +254,8 @@ impl SessionSidebar {
             } else {
                 p.text.secondary
             };
-            let mut button = bar_button("hosts-active-only", only, theme).gap(px(5.));
+            let stop = self.stop("hosts-active-only", cx);
+            let mut button = bar_button("hosts-active-only", only, &stop, theme).gap(px(5.));
             if view != SidebarHostView::Tree {
                 button = button.child(icon("FilterAltOutlined", 13., ink));
             }
@@ -282,28 +291,35 @@ impl SessionSidebar {
             .overflow_hidden();
         for (entry, text, glyph) in VIEWS {
             let checked = entry == view;
-            let mut button = div()
-                .id(ElementId::Name(format!("host-view-{glyph}").into()))
-                .flex()
-                .items_center()
-                .justify_center()
-                .w(px(26.))
-                .h(px(22.))
-                .cursor_pointer()
-                .child(icon(
-                    glyph,
-                    15.,
-                    if checked {
-                        p.text.primary
-                    } else {
-                        p.text.secondary
-                    },
-                ))
-                .tooltip(Tooltip::text(text))
-                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    cx.stop_propagation();
-                    this.set_host_view(entry, cx);
-                }));
+            let name = format!("host-view-{glyph}");
+            let stop = self.stop(&name, cx);
+            let mut button = bar_stop(
+                div()
+                    .id(ElementId::Name(name.into()))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .w(px(26.))
+                    .h(px(22.))
+                    .cursor_pointer(),
+                &stop,
+                0.,
+                theme,
+            )
+            .child(icon(
+                glyph,
+                15.,
+                if checked {
+                    p.text.primary
+                } else {
+                    p.text.secondary
+                },
+            ))
+            .tooltip(Tooltip::text(text))
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                cx.stop_propagation();
+                this.set_host_view(entry, cx);
+            }));
             if checked {
                 button = button.bg(p.action.selected);
             }

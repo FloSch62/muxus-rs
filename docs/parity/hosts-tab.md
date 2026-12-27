@@ -122,8 +122,17 @@ pixels per px: **1.46%** (light) and **1.76%** (dark) of the pixels differ by mo
   panel's to draw again.
 - **The buttons of a host's line**: the three that show while the line is hovered take the keys
   when pressed (see the table). Not so the badge of what the host runs, the Rex mark and "Save
-  as host", and the box of a table row, which the client focuses with a press as well; and the
-  line of this computer is no tab stop of its own, as the client's `RunCard` head is. In the
+  as host", and the box of a table row, which the client focuses with a press as well; those are
+  no tab stops in the client either. The line of what is no saved host (this computer, a
+  host that is not saved) is a tab stop of its own, as the head of the client's `RunCard`
+  and its `RunTableRow` are: Tab reaches it, Enter and Space open it under either gesture,
+  a press leaves the keys with it, the list leaves its keys alone but for the selection's
+  (`[data-run-head]`), and reached with the keyboard its card shows the outline a pixel off
+  it and its row the one inside (`the_line_of_this_computer_is_a_tab_stop_of_its_own`). So
+  are the kinds, the two layouts and the "Add host…" of an empty folder, each with the
+  client's mark of the keyboard (`HostListControls.tsx`;
+  `the_controls_above_the_hosts_are_tab_stops`); all of it seen in both themes in the
+  running app. In the
   running window the keys are back with what had them once a menu or a dialog closes (tried on
   Xvfb in the window of 0.18: the menu of a card's button closed with Escape and opened again
   with Enter; a card's menu closed with Escape while the tab's search had the keys; a terminal

@@ -65,6 +65,20 @@ fn card_shell(id: ElementId, selected: bool, theme: &Theme) -> Stateful<Div> {
         .when(!selected, |el| el.hover(move |s| s.border_color(hover)))
 }
 
+/// The outline of the card that has the keys, a pixel off the card
+/// (`outline: 2px solid primary.main; outlineOffset: 1`).
+fn card_ring(theme: &Theme) -> Div {
+    div()
+        .absolute()
+        .top(px(-3.))
+        .left(px(-3.))
+        .right(px(-3.))
+        .bottom(px(-3.))
+        .rounded(px(11.))
+        .border_2()
+        .border_color(theme.palette.primary.main)
+}
+
 /// The line of a card (`cardHeadSx`). `spare`: what stays free at the line's end
 /// (`card_spare`).
 fn card_head(id: ElementId, group: &SharedString, spare: f32) -> Stateful<Div> {
@@ -541,28 +555,38 @@ impl HostsTab {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let (click_key, middle_key, menu_key) = (key.to_string(), key.to_string(), key.to_string());
-        line.on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
-            cx.stop_propagation();
-            if event.standard_click()
-                && click_opens_row(event.click_count() as u32, this.open_gesture)
-            {
-                this.open_run_item(&click_key, false, cx);
-            }
-        }))
-        .on_mouse_down(
-            MouseButton::Middle,
-            cx.listener(move |this, _, _, cx| {
+        // A tab stop of its own, as the client's `ButtonBase` is: a press leaves the keys
+        // with it, and Enter and Space are its click (`event.detail` 0, which opens under
+        // either gesture).
+        let focus = self.run_line_focus(key, cx);
+        let named = format!("hosts-tab-run-line-{key}");
+        line.debug_selector(move || named)
+            .track_focus(&focus)
+            .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
                 cx.stop_propagation();
-                this.open_run_item(&middle_key, true, cx);
-            }),
-        )
-        .on_mouse_down(
-            MouseButton::Right,
-            cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                cx.stop_propagation();
-                this.run_item_menu(&menu_key, event.position, cx);
-            }),
-        )
+                let clicks = if event.is_keyboard() {
+                    0
+                } else {
+                    event.click_count() as u32
+                };
+                if event.standard_click() && click_opens_row(clicks, this.open_gesture) {
+                    this.open_run_item(&click_key, false, cx);
+                }
+            }))
+            .on_mouse_down(
+                MouseButton::Middle,
+                cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.open_run_item(&middle_key, true, cx);
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.run_item_menu(&menu_key, event.position, cx);
+                }),
+            )
     }
 
     /// What a card leaves free at its end on this window's display (`card_spare`).
@@ -676,20 +700,7 @@ impl HostsTab {
         place(div(), &rect)
             .when(self.dragged(key), |el| el.opacity(0.4))
             .child(shell)
-            .when(ring, |el| {
-                // The outline of the host that has the keys, a pixel off the card.
-                el.child(
-                    div()
-                        .absolute()
-                        .top(px(-3.))
-                        .left(px(-3.))
-                        .right(px(-3.))
-                        .bottom(px(-3.))
-                        .rounded(px(11.))
-                        .border_2()
-                        .border_color(p.primary.main),
-                )
-            })
+            .when(ring, |el| el.child(card_ring(theme)))
             .into_any_element()
     }
 
@@ -758,6 +769,11 @@ impl HostsTab {
                 .child(head)
                 .children(self.card_rows(key, theme, window, cx)),
             )
+            // `'&:has(> .host-card-head.Mui-focusVisible)'`: the card of the line the
+            // keyboard reached.
+            .when(self.run_line_keyed(key, window), |el| {
+                el.child(card_ring(theme))
+            })
             .into_any_element()
     }
 }

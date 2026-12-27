@@ -26,7 +26,7 @@ use muxus_ui::color::try_hex;
 use muxus_ui::gpui_kit::prelude::FluentBuilder;
 use muxus_ui::gpui_kit::{
     AnyElement, App, ClickEvent, Context, Div, DragMoveEvent, ElementId, InteractiveElement,
-    IntoElement, MouseButton, MouseDownEvent, ParentElement, SharedString, Stateful,
+    IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, ParentElement, SharedString, Stateful,
     StatefulInteractiveElement, Styled, Task, Transformation, Window, div, px, radians,
 };
 use muxus_ui::icon::icon;
@@ -40,6 +40,7 @@ use crate::ui::sidebar::{
 };
 use crate::ui::sidebar_menus::{KeptAsk, NewOn, SidebarMenu};
 use crate::ui::sidebar_rows::{ROW_GAP, row_action, row_chevron, row_note};
+use crate::ui::sidebar_stops::{clicks_of, row_stop};
 
 /// What the panel keeps for the rows of the hosts that keep sessions.
 #[derive(Default)]
@@ -172,27 +173,31 @@ impl SessionSidebar {
             })),
         );
         let mut rows = vec![
-            row_shell("unsaved-kept-hosts".into(), 0, None, theme)
-                .gap(px(4.))
-                .cursor_pointer()
-                .child(chevron)
-                .child(div().flex_1().min_w_0().child(
-                    label_text("Session hosts not saved".into(), p.text.secondary, 550.).size(12.),
-                ))
-                .child(
-                    div().flex_none().min_w(px(14.)).flex().justify_end().child(
-                        label(hosts.len().to_string())
-                            .size(11.)
-                            .line_height(16.5)
-                            .color(p.text.disabled)
-                            .no_truncate(),
-                    ),
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    cx.stop_propagation();
-                    this.set_sessions_expanded(UNSAVED_KEPT_KEY, !open, cx);
-                }))
-                .into_any_element(),
+            row_stop(
+                row_shell("unsaved-kept-hosts".into(), 0, None, theme),
+                &self.stop("unsaved-kept-hosts", cx),
+                theme,
+            )
+            .gap(px(4.))
+            .cursor_pointer()
+            .child(chevron)
+            .child(div().flex_1().min_w_0().child(
+                label_text("Session hosts not saved".into(), p.text.secondary, 550.).size(12.),
+            ))
+            .child(
+                div().flex_none().min_w(px(14.)).flex().justify_end().child(
+                    label(hosts.len().to_string())
+                        .size(11.)
+                        .line_height(16.5)
+                        .color(p.text.disabled)
+                        .no_truncate(),
+                ),
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                this.set_sessions_expanded(UNSAVED_KEPT_KEY, !open, cx);
+            }))
+            .into_any_element(),
         ];
         if !open {
             return rows;
@@ -225,10 +230,15 @@ impl SessionSidebar {
         let group: SharedString = format!("unsaved-host-{key}").into();
         // A destination that was only typed is opened as it was typed.
         let target = typed_target(host);
-        let mut row = row_shell(
-            ElementId::Name(format!("unsaved-host-{key}").into()),
-            0,
-            None,
+        let stop = self.stop(&format!("unsaved-host-{key}"), cx);
+        let mut row = row_stop(
+            row_shell(
+                ElementId::Name(format!("unsaved-host-{key}").into()),
+                0,
+                None,
+                theme,
+            ),
+            &stop,
             theme,
         )
         .group(group.clone())
@@ -352,11 +362,23 @@ impl SessionSidebar {
         }
         row = row.children(self.kept_mark(key, kept, true, 0., theme, cx));
         if let Some(target) = target {
-            let middle = target.clone();
+            let (middle, shifted) = (target.clone(), target.clone());
             row = row
+                // Shift+Enter on the row opens another session (`onShiftEnter`).
+                .on_key_down(cx.listener(move |_, event: &KeyDownEvent, _, cx| {
+                    let keystroke = &event.keystroke;
+                    if keystroke.key != "enter" || !keystroke.modifiers.shift {
+                        return;
+                    }
+                    cx.stop_propagation();
+                    cx.emit(SidebarEvent::Action(SidebarAction::OpenTypedHost {
+                        target: shifted.clone(),
+                        new_session: true,
+                    }));
+                }))
                 .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
                     cx.stop_propagation();
-                    if !click_opens_row(event.click_count() as u32, this.open_gesture) {
+                    if !click_opens_row(clicks_of(event), this.open_gesture) {
                         return;
                     }
                     cx.emit(SidebarEvent::Action(SidebarAction::OpenTypedHost {

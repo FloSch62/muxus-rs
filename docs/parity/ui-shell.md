@@ -513,6 +513,19 @@ the cell metrics of the client's within one pixel.
 - **Wrapping:** a line keeps the word that fits without the space after it,
   as CSS lets that space hang (`label::wrap_text`); GPUI's own wrapper counts
   the space and breaks one word earlier.
+- **Tab stops of the Hosts panel:** the controls of its bar ("1 active", the
+  three layouts, the groupings of the flat list, the folders of the way back)
+  and the rows above the tree that are no session's ("Local terminal", the
+  shells beneath it, "Session hosts not saved" and its hosts) are tab stops,
+  as the client's `ButtonBase`s and `ListItemButton`s are
+  (`ui/sidebar_stops.rs`, over the kit's `focus::KeptStops`;
+  `the_bar_and_the_rows_above_the_tree_are_tab_stops`). Enter and Space press
+  what has the keys under either gesture, Shift+Enter on a host that is not
+  saved opens another session, and a press with the pointer leaves the keys
+  with what was pressed. Reached with the keyboard a control of the bar shows
+  the client's outline, two pixels of the primary colour inside its box (a
+  border here, which the control's padding gives way to), and a row
+  `action.focus`; seen in both themes in the running app.
 - **Fonts of raw buttons:** a `ButtonBase` whose `sx` names no font shows the
   platform's font for controls in the client (the rail's labels, "By host",
   "Detach console"); here they are in Inter like the rest.
@@ -538,7 +551,6 @@ Every open end once, a line each, with the file where it would be closed and who
 | On Wayland no Muxus window is found under the pointer, so a tab let go outside its window always gets a window of its own; a tab between two real windows is not tested | `ui/tab_drag.rs::window_under_pointer` |
 | The 120 ms changes of the canvas and the growing of a panel that fills the window are checked by their tests; neither was seen half-way in the running app | `ui/canvas.rs::on_its_way`, `ui/sidebar_panel.rs::render_sidebar` |
 | A change of the system's wish for less motion on macOS or Windows is picked up when the window next becomes the active one, not while it stays in front; what a system answers was not exercised | `ui/shell.rs`, `muxus_ui::follow_system_motion` |
-| In the Hosts panel the rows above the tree that are no session ("Local terminal", the shells beneath it, a host that is not saved) and the bar's own controls ("1 active", the three layouts, the groupings of the flat list, the folders of the way back) are no tab stops; the client's are. From the search Tab stops here at "Add" and "Open the hosts as a tab" and then at each session row; in the client at "Add", "1 active", the three layouts, "Open the hosts as a tab", "Local terminal" and then at each session row | `ui/sidebar.rs::local_terminal_rows`, `ui/sidebar_shells.rs`, `ui/sidebar_kept.rs`, `ui/sidebar_view_bar.rs` (`TabStop::tab_stop_with_ripple` of the kit) |
 | A scene's workspace menu lists nothing (no workspace store in a demo window) | `ui/scenes.rs`, `ui/top_bar.rs::workspace_menu` |
 | In the `strip-…` scenes a tool's tab keeps its progress ring (those scenes bring no files with them) | `ui/strip_scenes.rs` |
 | The page-in-a-tab branch of `a_saved_page_lands_where_it_is_let_go_and_its_tab_moves_like_any_other` runs only in a build with the `webview` feature; a page in a tab was not tried by hand | `ui/shell_tests.rs` |
