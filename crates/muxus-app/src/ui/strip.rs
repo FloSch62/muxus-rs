@@ -848,6 +848,8 @@ impl AppShell {
                     window.refresh();
                 },
                 list_all.clone(),
+                window,
+                cx,
             ));
         }
         if scroll_state.can_scroll_right {
@@ -862,6 +864,8 @@ impl AppShell {
                     window.refresh();
                 },
                 list_all,
+                window,
+                cx,
             ));
         }
         self.strip.rows.insert(ctx.key.clone(), row_layout);

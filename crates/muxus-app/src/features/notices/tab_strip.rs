@@ -30,6 +30,7 @@ use muxus_ui::widgets::dialog::{
     CloseHandler, DialogWidth, dialog_actions, dialog_content, dialog_paper, dialog_title,
 };
 use muxus_ui::widgets::form_field::helper_text;
+use muxus_ui::widgets::hover::{DiscPointer, on_disc};
 use muxus_ui::widgets::layer::modal_layer;
 use muxus_ui::widgets::{AnchorBounds, Button, IconButton, TextField};
 
@@ -137,6 +138,10 @@ pub fn list_position(control: Bounds<Pixels>) -> Point<Pixels> {
 
 /// One arrow: a small button on a disc in the row's color whose shadow fades the tabs
 /// beneath it. A right click lists every tab of the row, under the arrow.
+///
+/// The arrow lies over the tabs and takes the pointer on its disc only, as the client's
+/// round button does: in the corners of its square the tab beneath is hovered and pressed.
+#[allow(clippy::too_many_arguments)]
 fn arrow_button(
     theme: &Theme,
     id: String,
@@ -145,16 +150,37 @@ fn arrow_button(
     shadow_x: f32,
     on_click: impl Fn(&mut Window, &mut App) + 'static,
     on_list: impl Fn(Point<Pixels>, &mut Window, &mut App) + 'static,
+    window: &mut Window,
+    cx: &mut App,
 ) -> muxus_ui::gpui_kit::Div {
     let sidebar = theme.palette.sidebar;
+    let disc = alpha(sidebar, ARROW_DISC_ALPHA);
+    let hover = theme.palette.action.hover;
+    let pointer = DiscPointer::new(ElementId::Name(format!("{id}-disc").into()), window, cx);
+    // As the last frame saw the pointer, which is what the pointer is over when it rests or
+    // moves. A press that comes from nowhere is told apart where it lands.
+    let on_the_disc = pointer.on_disc(cx);
     let anchor = AnchorBounds::default();
-    let listed = anchor.clone();
+    let (pressed, listed, clicked) = (anchor.clone(), anchor.clone(), anchor.clone());
+    let lands_on = |anchor: &AnchorBounds, at: Point<Pixels>| {
+        anchor.get().is_some_and(|bounds| on_disc(bounds, at))
+    };
     let selector = id.clone();
-    div()
+    let mut button = IconButton::new(ElementId::Name(id.into()), glyph)
+        .background(disc, if on_the_disc { hover } else { disc })
+        .track_bounds(&anchor)
+        .on_click(move |event, window, cx| {
+            if lands_on(&clicked, event.position()) {
+                on_click(window, cx)
+            }
+        });
+    if on_the_disc {
+        button = button.tooltip(tooltip);
+    }
+    let mut arrow = div()
         .debug_selector(move || selector)
+        .relative()
         .rounded_full()
-        // Over the tabs: a click on the arrow is not one on the tab beneath it.
-        .occlude()
         .shadow(vec![BoxShadow {
             color: alpha(sidebar, ARROW_SHADOW_ALPHA),
             offset: point(px(shadow_x), px(0.)),
@@ -162,21 +188,31 @@ fn arrow_button(
             spread_radius: px(0.),
             inset: false,
         }])
-        .on_mouse_down(MouseButton::Right, move |_, window, cx| {
+        .child(pointer.watch())
+        // A press on the arrow is not one on the tab beneath it.
+        .on_mouse_down(MouseButton::Left, move |event, _, cx| {
+            if lands_on(&pressed, event.position) {
+                cx.stop_propagation();
+            }
+        })
+        .on_mouse_down(MouseButton::Right, move |event, window, cx| {
+            let Some(bounds) = listed
+                .get()
+                .filter(|bounds| on_disc(*bounds, event.position))
+            else {
+                return;
+            };
             // The list gives the keyboard back to where it was.
             window.prevent_default();
             cx.stop_propagation();
-            if let Some(bounds) = listed.get() {
-                on_list(list_position(bounds), window, cx);
-            }
+            on_list(list_position(bounds), window, cx);
         })
-        .child(
-            IconButton::new(ElementId::Name(id.into()), glyph)
-                .background(alpha(sidebar, ARROW_DISC_ALPHA), theme.palette.action.hover)
-                .track_bounds(&anchor)
-                .tooltip(tooltip)
-                .on_click(move |_, window, cx| on_click(window, cx)),
-        )
+        .child(button);
+    if on_the_disc {
+        // Nor is the tab beneath it hovered.
+        arrow = arrow.occlude();
+    }
+    arrow
 }
 
 /// "Show earlier tabs": at the left end of the row `row`, `height` px high, in its middle.
@@ -187,6 +223,8 @@ pub fn earlier_tabs_button(
     height: f32,
     on_click: impl Fn(&mut Window, &mut App) + 'static,
     on_list: impl Fn(Point<Pixels>, &mut Window, &mut App) + 'static,
+    window: &mut Window,
+    cx: &mut App,
 ) -> AnyElement {
     div()
         .absolute()
@@ -200,6 +238,8 @@ pub fn earlier_tabs_button(
             ARROW_SHADOW_X,
             on_click,
             on_list,
+            window,
+            cx,
         ))
         .into_any_element()
 }
@@ -212,6 +252,8 @@ pub fn later_tabs_button(
     height: f32,
     on_click: impl Fn(&mut Window, &mut App) + 'static,
     on_list: impl Fn(Point<Pixels>, &mut Window, &mut App) + 'static,
+    window: &mut Window,
+    cx: &mut App,
 ) -> AnyElement {
     div()
         .absolute()
@@ -225,6 +267,8 @@ pub fn later_tabs_button(
             -ARROW_SHADOW_X,
             on_click,
             on_list,
+            window,
+            cx,
         ))
         .into_any_element()
 }
