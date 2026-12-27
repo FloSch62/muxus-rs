@@ -122,7 +122,6 @@ impl RemoteEditorWorkspace {
         }
         if let Some(language) = wanted {
             let sr = SrDocument::open(doc, language, &document.editor, cx);
-            sr.set_indent(document.tab_size, document.hard_tabs);
             sr.color(&document.editor, styles, Duration::ZERO, cx);
             document.sr = Some(sr);
             self.sr_structure_load(path, Duration::ZERO, cx);
@@ -186,14 +185,9 @@ impl RemoteEditorWorkspace {
         cx.notify();
     }
 
-    /// The text of an SR config changed: the server hears of it, the cursor goes into a
-    /// block a completion just wrote, and highlighting and the tree follow.
-    pub(super) fn sr_text_changed(
-        &mut self,
-        path: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    /// The text of an SR config changed: the server hears of it, and highlighting and the
+    /// tree follow.
+    pub(super) fn sr_text_changed(&mut self, path: &str, cx: &mut Context<Self>) {
         let Some(document) = self.documents.get(path) else {
             return;
         };
@@ -201,18 +195,8 @@ impl RemoteEditorWorkspace {
             return;
         };
         let editor = document.editor.clone();
-        sr.set_indent(document.tab_size, document.hard_tabs);
-        let (text, cursor) = {
-            let state = editor.read(cx);
-            (state.text().clone(), state.cursor())
-        };
+        let text = editor.read(cx).text().clone();
         sr.text_changed(&text, cx);
-        if let Some(offset) = sr.snippet_cursor(&text, cursor) {
-            let position = text.offset_to_position(offset);
-            editor.update(cx, |state, cx| {
-                state.set_cursor_position(position, window, cx);
-            });
-        }
         let styles = MonacoTokens::for_theme(cx.theme().app, MONARCH_GENERAL_TEXT);
         sr.color(&editor, styles, TOKENS_DELAY, cx);
         self.sr_structure_load(path, STRUCTURE_DELAY, cx);

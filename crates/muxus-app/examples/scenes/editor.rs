@@ -288,11 +288,101 @@ fn sr_hover(position: SrPosition) -> Value {
     })
 }
 
+/// The config as the stand-in was last told it.
+static SR_TEXT: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+/// What the stand-in offers at `position`, as srpls words it for a port (the answer of
+/// srpls 0.1.8 there): each replaces the word before the cursor, a leaf by its name and a
+/// blank, a block by a snippet in braces that carries the line's indentation.
+fn sr_completion(position: SrPosition) -> Value {
+    const OFFERED: [(&str, bool, &str); 23] = [
+        ("access", true, "Enter the access context"),
+        ("admin-state", false, "Administrative state of the port"),
+        (
+            "apply-groups",
+            false,
+            "Apply a configuration group at this level",
+        ),
+        (
+            "apply-groups-exclude",
+            false,
+            "Exclude a configuration group at this level",
+        ),
+        ("connector", true, "Enter the connector context"),
+        (
+            "ddm-events",
+            false,
+            "Enable Digital Diagnostic Monitoring (DDM) events",
+        ),
+        ("description", false, "Text description"),
+        (
+            "dist-cpu-protection",
+            true,
+            "Enter the dist-cpu-protection context",
+        ),
+        ("dwdm", true, "Enter the dwdm context"),
+        ("ethernet", true, "Enter the ethernet context"),
+        ("gnss", true, "Enter the gnss context"),
+        (
+            "hybrid-buffer-allocation",
+            true,
+            "Enter the hybrid-buffer-allocation context",
+        ),
+        (
+            "modify-buffer-allocation",
+            true,
+            "Enter the modify-buffer-allocation context",
+        ),
+        (
+            "monitor-agg-egress-queue-stats",
+            false,
+            "Monitor aggregate queue statistics",
+        ),
+        ("monitor-oper-group", false, "Operational group to monitor"),
+        ("network", true, "Enter the network context"),
+        ("oper-group", false, "Operational group ID"),
+        ("otu", true, "Enable the otu context"),
+        ("port-id", false, "Port ID"),
+        ("scheduler", true, "Enter the scheduler context"),
+        ("sonet-sdh", true, "Enter the sonet-sdh context"),
+        ("tdm", true, "Enter the tdm context"),
+        ("transceiver", true, "Enter the transceiver context"),
+    ];
+    let text = SR_TEXT.lock().unwrap();
+    let line = text.lines().nth(position.line as usize).unwrap_or("");
+    let at = (position.character as usize).min(line.len());
+    let word = |c: char| c.is_ascii_alphanumeric() || "_./:@*-".contains(c);
+    let start = line[..at].rfind(|c| !word(c)).map_or(0, |i| i + 1);
+    let indent = &line[..line.len() - line.trim_start().len()];
+    let range = json!({"start": {"line": position.line, "character": start},
+                       "end": {"line": position.line, "character": at}});
+    Value::Array(
+        OFFERED
+            .iter()
+            .map(|(name, block, detail)| {
+                if *block {
+                    json!({"label": name, "kind": 9, "detail": detail, "insertTextFormat": 2,
+                           "textEdit": {"range": range, "newText":
+                               format!("{name} {{\n{indent}\t$0\n{indent}}}")}})
+                } else {
+                    json!({"label": name, "kind": 10, "detail": detail,
+                           "textEdit": {"range": range, "newText": format!("{name} ")}})
+                }
+            })
+            .collect(),
+    )
+}
+
 /// What a stand-in for srpls answers the editor: the file is checked against 25.10, one
 /// value is wrong, and the tree lists what the config sets.
 fn sr_answer(message: SrLanguageClientMessage) -> Vec<Value> {
     match message {
-        SrLanguageClientMessage::Open { doc, .. } => {
+        SrLanguageClientMessage::Change { text, .. } => {
+            *SR_TEXT.lock().unwrap() = text;
+            Vec::new()
+        }
+        SrLanguageClientMessage::Open { doc, text, .. } => {
+            *SR_TEXT.lock().unwrap() = text;
             vec![
                 json!({"op": "server", "language": "sros",
                        "state": {"status": "running", "serverVersion": "0.1.8"}}),
@@ -325,6 +415,7 @@ fn sr_answer(message: SrLanguageClientMessage) -> Vec<Value> {
                     {"line": sr_line("vprn \"red\""), "path": "/configure service vprn \"red\""}
                 ]),
                 SrLanguageCall::Hover { position, .. } => sr_hover(position),
+                SrLanguageCall::Completion { position, .. } => sr_completion(position),
                 SrLanguageCall::Symbols { .. } => sr_symbols(),
                 // srpls ends a block on the line of its closing brace.
                 SrLanguageCall::Folding { .. } => Value::Array(

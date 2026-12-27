@@ -19,7 +19,7 @@ use muxus_app::features::sftp::editor::markers::Severity;
 use muxus_app::features::sftp::editor::registry::{remote_editor_tabs, unsaved_files};
 use muxus_app::features::sftp::editor::tabs::EditorPosition;
 use muxus_app::features::sftp::editor::workspace::{
-    EditorSource, RemoteEditorEvent, RemoteEditorOptions, RemoteEditorWorkspace,
+    EditorSource, RemoteEditorEvent, RemoteEditorOptions, RemoteEditorWorkspace, SuggestView,
 };
 use muxus_app::features::sr_language::connection::SrLanguageStore;
 use muxus_app::features::sr_language::connection::testing::FakeLine;
@@ -1530,4 +1530,404 @@ fn go_to_path_offers_the_paths_of_the_config_under_its_field(cx: &mut TestAppCon
     cx.run_until_parked();
     assert_eq!(goto_state(window, cx), None);
     assert_eq!(cursor(window, cx), Some(CONFIG.find("port").unwrap()));
+}
+
+fn is_completion(call: &SrLanguageCall) -> bool {
+    matches!(call, SrLanguageCall::Completion { .. })
+}
+
+/// Where srpls was asked for suggestions since the last look: line and byte of the line.
+fn asked(line: &FakeLine) -> Vec<(u32, u32)> {
+    line.sent
+        .borrow()
+        .iter()
+        .filter_map(|message| match message {
+            SrLanguageClientMessage::Call {
+                call: SrLanguageCall::Completion { position, .. },
+                ..
+            } => Some((position.line, position.character)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn suggest_rows(
+    window: WindowHandle<Scene>,
+    cx: &mut TestAppContext,
+) -> Option<(Vec<String>, usize)> {
+    window
+        .update(cx, |scene, _, cx| scene.editor.read(cx).suggest_rows())
+        .unwrap()
+}
+
+fn suggest_view(window: WindowHandle<Scene>, cx: &mut TestAppContext) -> SuggestView {
+    window
+        .update(cx, |scene, _, cx| scene.editor.read(cx).suggest_view())
+        .unwrap()
+}
+
+fn place_cursor(window: WindowHandle<Scene>, offset: usize, cx: &mut TestAppContext) {
+    window
+        .update(cx, |scene, window, cx| {
+            scene
+                .editor
+                .update(cx, |editor, cx| editor.place_cursor(offset, window, cx))
+        })
+        .unwrap();
+    cx.run_until_parked();
+}
+
+/// What srpls offers in a port: leaves by their name and a blank, a block as a snippet in
+/// braces that carries the line's indentation, each over the bytes from `start` to `end`.
+fn port_suggestions(row: u32, start: u32, end: u32) -> serde_json::Value {
+    let range = serde_json::json!({"start": {"line": row, "character": start},
+                                   "end": {"line": row, "character": end}});
+    let leaf = |name: &str, detail: &str| {
+        serde_json::json!({"label": name, "kind": 10, "detail": detail,
+            "textEdit": {"range": range, "newText": format!("{name} ")}})
+    };
+    let block = |name: &str| {
+        serde_json::json!({"label": name, "kind": 9, "insertTextFormat": 2,
+            "detail": format!("Enter the {name} context"),
+            "textEdit": {"range": range,
+                         "newText": format!("{name} {{\n        \t$0\n        }}")}})
+    };
+    serde_json::json!([
+        leaf("description", "Text description"),
+        block("ethernet"),
+        block("access"),
+        leaf("apply-groups", "Apply a configuration group at this level"),
+        leaf("admin-state", "Administrative state of the port"),
+        block("connector"),
+    ])
+}
+
+/// Suggestions come as Monaco lists them. Enter in a block asks srpls by hand, what is
+/// typed narrows and ranks the answer without asking again, the arrow keys walk the rows
+/// round the ends, Enter and Tab put a row in over what was typed of it, a space after a
+/// leaf and a word begun ask by themselves, and Escape and a click close the list.
+#[gpui::test]
+fn suggestions_are_listed_narrowed_and_put_in_as_monaco_does(cx: &mut TestAppContext) {
+    const CONFIG: &str = "configure {\n    port 1/1/c1 {\n        admin-state enable\n    }\n}\n";
+    let fx = Fixture::start(|root| {
+        std::fs::write(root.join("pe1.sros.cfg"), CONFIG).unwrap();
+    });
+    let line = FakeLine::default();
+    let window = open_sr_config(&fx, &line, cx);
+    line.take_sent();
+    let named = |names: &[&str]| {
+        names
+            .iter()
+            .map(|name| name.to_string())
+            .collect::<Vec<_>>()
+    };
+    let key = |cx: &mut TestAppContext, keys: &str| {
+        cx.simulate_keystrokes(window.into(), keys);
+        cx.run_until_parked();
+    };
+    let typed = |cx: &mut TestAppContext, text: &str| {
+        cx.simulate_input(window.into(), text);
+        cx.run_until_parked();
+    };
+
+    // Enter at the end of a line of the port: the next keyword is asked for by hand.
+    place_cursor(window, CONFIG.find("enable").unwrap() + 6, cx);
+    assert_eq!(asked(&line), []);
+    key(cx, "enter");
+    let before = "configure {\n    port 1/1/c1 {\n        admin-state enable\n        ";
+    assert_eq!(
+        front_text(window, cx).as_deref(),
+        Some(&*format!("{before}\n    }}\n}}\n"))
+    );
+    assert_eq!(asked(&line), [(3, 8)]);
+    assert_eq!(suggest_view(window, cx), SuggestView::Hidden);
+    // An answer that takes its time says so.
+    pass(cx, 60);
+    assert_eq!(suggest_view(window, cx), SuggestView::Loading);
+    answer(&line, is_completion, port_suggestions(3, 8, 8));
+    cx.run_until_parked();
+    assert_eq!(suggest_view(window, cx), SuggestView::Open);
+    // By name, but a word the block holds already comes first (Monaco's locality bonus);
+    // the first row is under the keys.
+    let all = named(&[
+        "admin-state",
+        "access",
+        "apply-groups",
+        "connector",
+        "description",
+        "ethernet",
+    ]);
+    assert_eq!(suggest_rows(window, cx), Some((all.clone(), 0)));
+
+    // What is typed narrows the list: only a word that starts with it is left, and srpls
+    // is not asked again.
+    line.take_sent();
+    typed(cx, "a");
+    // (Rows that fit equally well stay in the order they had.)
+    let with_a = named(&["admin-state", "access", "apply-groups"]);
+    assert_eq!(suggest_rows(window, cx), Some((with_a.clone(), 0)));
+    key(cx, "down");
+    assert_eq!(suggest_rows(window, cx), Some((with_a.clone(), 1)));
+    key(cx, "down down");
+    assert_eq!(suggest_rows(window, cx), Some((with_a.clone(), 0)));
+    key(cx, "up");
+    assert_eq!(suggest_rows(window, cx), Some((with_a.clone(), 2)));
+    // The cursor stayed on its line: the arrows were the list's.
+    assert_eq!(cursor(window, cx), Some(before.len() + 1));
+    typed(cx, "g");
+    assert_eq!(
+        suggest_rows(window, cx),
+        Some((named(&["apply-groups"]), 0))
+    );
+    // Backspace widens it again from what srpls gave, in the order of that.
+    key(cx, "backspace");
+    let again = named(&["access", "admin-state", "apply-groups"]);
+    assert_eq!(suggest_rows(window, cx), Some((again, 0)));
+    typed(cx, "d");
+    assert_eq!(suggest_rows(window, cx), Some((named(&["admin-state"]), 0)));
+    assert_eq!(asked(&line), []);
+    // Enter puts the row in over what was typed of it.
+    key(cx, "enter");
+    assert_eq!(suggest_view(window, cx), SuggestView::Hidden);
+    assert_eq!(
+        front_text(window, cx).as_deref(),
+        Some(&*format!("{before}admin-state \n    }}\n}}\n"))
+    );
+    assert_eq!(cursor(window, cx), Some(before.len() + 12));
+    assert_eq!(asked(&line), []);
+
+    // A word begun asks by itself, a moment after the key.
+    typed(cx, "e");
+    assert_eq!(asked(&line), []);
+    pass(cx, 15);
+    assert_eq!(asked(&line), [(3, 21)]);
+    let values = |end: u32| {
+        let range = serde_json::json!({"start": {"line": 3, "character": 20},
+                                       "end": {"line": 3, "character": end}});
+        serde_json::json!([
+            {"label": "enable", "kind": 20, "textEdit": {"range": range, "newText": "enable"}},
+            {"label": "disable", "kind": 20, "textEdit": {"range": range, "newText": "disable"}},
+        ])
+    };
+    answer(&line, is_completion, values(21));
+    cx.run_until_parked();
+    // Asked for by typing, nothing says "Loading..."; "e" starts one of the two words.
+    assert_eq!(suggest_rows(window, cx), Some((named(&["enable"]), 0)));
+    // Tab puts it in as well.
+    key(cx, "tab");
+    assert_eq!(
+        front_text(window, cx).as_deref(),
+        Some(&*format!("{before}admin-state enable\n    }}\n}}\n"))
+    );
+    assert_eq!(suggest_view(window, cx), SuggestView::Hidden);
+
+    // A row that is typed out already is not Enter's: Enter breaks the line.
+    key(cx, "backspace");
+    line.take_sent();
+    typed(cx, "e");
+    pass(cx, 15);
+    answer(&line, is_completion, values(26));
+    cx.run_until_parked();
+    assert_eq!(suggest_rows(window, cx), Some((named(&["enable"]), 0)));
+    key(cx, "enter");
+    assert_eq!(
+        front_text(window, cx).as_deref(),
+        Some(&*format!(
+            "{before}admin-state enable\n        \n    }}\n}}\n"
+        ))
+    );
+    // On the new line the list is asked for again; Escape closes it.
+    assert_eq!(asked(&line).last(), Some(&(4, 8)));
+    answer(&line, is_completion, port_suggestions(4, 8, 8));
+    cx.run_until_parked();
+    assert_eq!(suggest_rows(window, cx), Some((all.clone(), 0)));
+    key(cx, "escape");
+    assert_eq!(suggest_view(window, cx), SuggestView::Hidden);
+
+    // A space is a trigger character; an answer of nothing shows nothing when the list
+    // came by typing, and "No suggestions." when it was asked for by hand.
+    line.take_sent();
+    typed(cx, "x");
+    pass(cx, 15);
+    answer(&line, is_completion, serde_json::json!([]));
+    cx.run_until_parked();
+    assert_eq!(suggest_view(window, cx), SuggestView::Hidden);
+    line.take_sent();
+    typed(cx, " ");
+    assert_eq!(asked(&line), [(4, 10)]);
+    answer(&line, is_completion, serde_json::json!([]));
+    cx.run_until_parked();
+    assert_eq!(suggest_view(window, cx), SuggestView::Hidden);
+    key(cx, "ctrl-space");
+    answer(&line, is_completion, serde_json::Value::Null);
+    cx.run_until_parked();
+    assert_eq!(suggest_view(window, cx), SuggestView::Empty);
+    key(cx, "escape");
+    assert_eq!(suggest_view(window, cx), SuggestView::Hidden);
+}
+
+fn snippet_stops(
+    window: WindowHandle<Scene>,
+    cx: &mut TestAppContext,
+) -> Vec<(std::ops::Range<usize>, bool)> {
+    let mut stops = window
+        .update(cx, |scene, _, cx| scene.editor.read(cx).snippet_stops())
+        .unwrap();
+    stops.sort_by_key(|(range, _)| range.start);
+    stops
+}
+
+/// A block of srpls goes in as the snippet it is, written as Monaco writes it, with the
+/// cursor at its stop. A snippet with several stops is walked with Tab and Shift+Tab: a
+/// stop that stands twice is typed in both places, a stop with a choice offers its options
+/// in the list, and the snippet is left at its last stop or with Escape.
+#[gpui::test]
+fn a_block_goes_in_as_a_snippet_and_tab_walks_its_stops(cx: &mut TestAppContext) {
+    const CONFIG: &str = "configure {\n    port 1/1/c1 {\n        admin-state enable\n    }\n}\n";
+    let fx = Fixture::start(|root| {
+        std::fs::write(root.join("pe1.sros.cfg"), CONFIG).unwrap();
+    });
+    let line = FakeLine::default();
+    let window = open_sr_config(&fx, &line, cx);
+    let named = |names: &[&str]| {
+        names
+            .iter()
+            .map(|name| name.to_string())
+            .collect::<Vec<_>>()
+    };
+    let key = |cx: &mut TestAppContext, keys: &str| {
+        cx.simulate_keystrokes(window.into(), keys);
+        cx.run_until_parked();
+    };
+    let typed = |cx: &mut TestAppContext, text: &str| {
+        cx.simulate_input(window.into(), text);
+        cx.run_until_parked();
+    };
+    let blanks = |count: usize| " ".repeat(count);
+
+    place_cursor(window, CONFIG.find("enable").unwrap() + 6, cx);
+    key(cx, "enter");
+    answer(&line, is_completion, port_suggestions(3, 8, 8));
+    cx.run_until_parked();
+    typed(cx, "e");
+    assert_eq!(suggest_rows(window, cx), Some((named(&["ethernet"]), 0)));
+    key(cx, "enter");
+    // srpls writes the line's indentation into its block and Monaco fits a snippet to the
+    // line it goes into, so the inside of the block stands twice as deep: as upstream.
+    let before = "configure {\n    port 1/1/c1 {\n        admin-state enable\n        ";
+    let block = format!("ethernet {{\n{}", blanks(20));
+    let after = format!("\n{}}}\n    }}\n}}\n", blanks(16));
+    assert_eq!(
+        front_text(window, cx).as_deref(),
+        Some(&*format!("{before}{block}{after}"))
+    );
+    // The cursor is at the block's stop, which was its last: the snippet is done.
+    assert_eq!(cursor(window, cx), Some(before.len() + block.len()));
+    assert_eq!(snippet_stops(window, cx), []);
+    assert_eq!(suggest_view(window, cx), SuggestView::Hidden);
+
+    // A snippet with stops, asked for by hand inside the block.
+    line.take_sent();
+    key(cx, "ctrl-space");
+    assert_eq!(asked(&line), [(4, 20)]);
+    answer(
+        &line,
+        is_completion,
+        serde_json::json!([{
+            "label": "interface", "kind": 9, "insertTextFormat": 2,
+            "textEdit": {
+                "range": {"start": {"line": 4, "character": 20},
+                          "end": {"line": 4, "character": 20}},
+                "newText": "interface \"${1:name}\" {\n\tadmin-state ${2|enable,disable|}\n\tdescription \"to $1\"\n\t$0\n}"
+            }
+        }]),
+    );
+    cx.run_until_parked();
+    assert_eq!(suggest_rows(window, cx), Some((named(&["interface"]), 0)));
+    key(cx, "enter");
+    let start = before.len() + block.len();
+    let inside = blanks(24);
+    let written = |name: &str, state: &str| {
+        format!(
+            "interface \"{name}\" {{\n{inside}admin-state {state}\n{inside}description \"to {name}\"\n{inside}\n{}}}",
+            blanks(20)
+        )
+    };
+    assert_eq!(
+        front_text(window, cx).as_deref(),
+        Some(&*format!(
+            "{before}{block}{}{after}",
+            written("name", "enable")
+        ))
+    );
+    // The first stop is selected where it stands, and every stop is marked: the name
+    // twice, the choice, and the last stop as a frame.
+    let name = start + "interface \"".len();
+    let state = start + format!("interface \"name\" {{\n{inside}admin-state ").len();
+    let again = state + format!("enable\n{inside}description \"to ").len();
+    let last = again + format!("name\"\n{inside}").len();
+    assert_eq!(
+        snippet_stops(window, cx),
+        [
+            (name..name + 4, false),
+            (state..state + 6, false),
+            (again..again + 4, false),
+            (last..last, true),
+        ]
+    );
+    // What is typed goes into both places of the stop, and the marks follow.
+    typed(cx, "lo0");
+    assert_eq!(
+        front_text(window, cx).as_deref(),
+        Some(&*format!(
+            "{before}{block}{}{after}",
+            written("lo0", "enable")
+        ))
+    );
+    assert_eq!(snippet_stops(window, cx)[0], (name..name + 3, false));
+    assert_eq!(snippet_stops(window, cx)[2], (again - 1..again + 2, false));
+
+    // Tab goes to the choice: its first option is selected and the list offers them all.
+    key(cx, "tab");
+    assert_eq!(
+        suggest_rows(window, cx),
+        Some((named(&["enable", "disable"]), 0))
+    );
+    assert_eq!(cursor(window, cx), Some(state - 1 + 6));
+    // Shift+Tab goes back to the name, Tab to the choice again.
+    key(cx, "shift-tab");
+    assert_eq!(suggest_view(window, cx), SuggestView::Hidden);
+    assert_eq!(cursor(window, cx), Some(name + 3));
+    key(cx, "tab");
+    assert_eq!(
+        suggest_rows(window, cx),
+        Some((named(&["enable", "disable"]), 0))
+    );
+    // The option that is picked takes the place of the one that stood there, and the
+    // cursor goes on to the last stop, which ends the snippet.
+    key(cx, "down enter");
+    assert_eq!(
+        front_text(window, cx).as_deref(),
+        Some(&*format!(
+            "{before}{block}{}{after}",
+            written("lo0", "disable")
+        ))
+    );
+    assert_eq!(cursor(window, cx), Some(last - 2 + 1));
+    assert_eq!(snippet_stops(window, cx), []);
+    assert_eq!(suggest_view(window, cx), SuggestView::Hidden);
+
+    // Escape leaves a snippet where it is.
+    key(cx, "ctrl-space");
+    answer(
+        &line,
+        is_completion,
+        serde_json::json!([{"label": "mtu", "insertTextFormat": 2, "insertText": "mtu ${1:9212} $0"}]),
+    );
+    cx.run_until_parked();
+    key(cx, "enter");
+    assert_eq!(snippet_stops(window, cx).len(), 2);
+    key(cx, "escape");
+    assert_eq!(snippet_stops(window, cx), []);
+    assert!(front_text(window, cx).unwrap().contains("mtu 9212 \n"));
 }

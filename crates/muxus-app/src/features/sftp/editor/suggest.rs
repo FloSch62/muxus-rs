@@ -278,8 +278,7 @@ pub struct CompletionModel {
 
 impl CompletionModel {
     /// The model of an answer asked with the cursor at `position`; its items are put in
-    /// Monaco's first order. Items that do not start on the cursor's line are left out, as
-    /// Monaco takes them for invalid.
+    /// Monaco's first order.
     pub fn new(items: Vec<SuggestItem>, position: usize) -> Self {
         Self {
             items: sorted(items),
@@ -292,6 +291,11 @@ impl CompletionModel {
     /// The cursor the items were asked at.
     pub fn position(&self) -> usize {
         self.position
+    }
+
+    /// The cursor the list was last narrowed for; none before the first time.
+    pub fn cursor(&self) -> Option<usize> {
+        self.entries.as_ref().map(|_| self.cursor)
     }
 
     pub fn items(&self) -> &[SuggestItem] {

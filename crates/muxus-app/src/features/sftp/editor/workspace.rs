@@ -18,8 +18,8 @@ use muxus_core::api::{EditorFileResponse, EditorFileSaveRequest, EditorFileSaveR
 use muxus_session::ApiError;
 use muxus_ui::color::alpha;
 use muxus_ui::gpui_kit::base::input::{
-    DiagnosticColors, Editor, EditorState, Input, InputEditorStyle, InputEvent, InputState,
-    Position, RopeExt as _, TabSize,
+    DiagnosticColors, Editor, EditorState, Input, InputEditorStyle, InputEditsEvent, InputEvent,
+    InputState, Position, RopeExt as _, TabSize,
 };
 use muxus_ui::gpui_kit::{
     AnyElement, App, AppContext, AsyncWindowContext, Bounds, ClickEvent, Context, Edges, ElementId,
@@ -188,6 +188,8 @@ struct Document {
     outline: Option<Rc<Vec<super::outline::Symbol>>>,
     /// The blocks sticky scroll goes by, as last built.
     sticky_model: RefCell<Option<structure::StickyModel>>,
+    /// The snippet whose stops the keys walk.
+    snippet: Option<suggesting::SnippetMode>,
     _events: Subscription,
 }
 
@@ -263,6 +265,8 @@ struct GotoLine {
 }
 
 mod hovering;
+mod suggesting;
+pub use suggesting::SuggestView;
 mod sr;
 mod structure;
 mod symbols;
@@ -418,6 +422,8 @@ pub struct RemoteEditorWorkspace {
     goto_symbol: Option<symbols::GotoSymbol>,
     /// What the pointer rests on, and the hover telling of it.
     hovering: hovering::Hovering,
+    /// The suggestions of the file in front.
+    suggesting: suggesting::Suggesting,
     sticky_ui: structure::StickyUi,
     _closer: Task<()>,
 }
@@ -629,6 +635,7 @@ impl RemoteEditorWorkspace {
             goto: None,
             goto_symbol: None,
             hovering: hovering::Hovering::default(),
+            suggesting: suggesting::Suggesting::default(),
             sticky_ui: structure::StickyUi::default(),
             _closer: closer,
         };
@@ -1137,7 +1144,10 @@ impl RemoteEditorWorkspace {
             state
         });
         let watched = path.to_string();
-        let events = cx.subscribe_in(&editor, window, move |this, editor, event, window, cx| {
+        let events = cx.subscribe_in(&editor, window, move |this, editor, event, _, cx| {
+            if let InputEvent::Blur = event {
+                this.suggest_blurred(&watched, cx);
+            }
             if let InputEvent::Change = event
                 && let Some(document) = this.documents.get_mut(&watched)
             {
@@ -1147,17 +1157,28 @@ impl RemoteEditorWorkspace {
                 this.unsaved_changed(cx);
                 this.hover_dismiss(cx);
                 this.text_changed(&watched, cx);
-                this.sr_text_changed(&watched, window, cx);
+                this.sr_text_changed(&watched, cx);
                 cx.notify();
             }
         });
+        // What changed where: a snippet's stops and the suggestions go by it.
+        let edited = path.to_string();
+        let edits = cx.subscribe_in(
+            &editor,
+            window,
+            move |this, _, event: &InputEditsEvent, window, cx| {
+                this.suggest_edited(&edited, event, window, cx);
+            },
+        );
+        let events = Subscription::join(events, edits);
         let observed = path.to_string();
-        cx.observe(&editor, move |this, editor, cx| {
+        cx.observe_in(&editor, window, move |this, editor, window, cx| {
             let app = cx.theme().app;
             if let Some(document) = this.documents.get_mut(&observed) {
                 document.features.cursor_moved(&editor, app, cx);
             }
             this.hover_editor_changed(&observed, cx);
+            this.suggest_look(&observed, window, cx);
             cx.notify();
         })
         .detach();
@@ -1280,6 +1301,7 @@ impl RemoteEditorWorkspace {
                     sr: None,
                     outline: None,
                     sticky_model: RefCell::new(None),
+                    snippet: None,
                     _events: events,
                 },
             );
@@ -1621,6 +1643,15 @@ impl RemoteEditorWorkspace {
         let key = keystroke.key.as_str();
         // A key takes the hover away.
         self.hover_dismiss(cx);
+        if modifiers.control
+            && !modifiers.shift
+            && !modifiers.alt
+            && key == "space"
+            && self.suggest_by_hand(window, cx)
+        {
+            cx.stop_propagation();
+            return;
+        }
         if self
             .options
             .active_path
@@ -3064,7 +3095,7 @@ impl Render for RemoteEditorWorkspace {
                 });
             }
         }
-        let mut root = div()
+        let root = div()
             .id("remote-editor")
             .key_context("RemoteEditor")
             .track_focus(&self.focus)
@@ -3084,6 +3115,7 @@ impl Render for RemoteEditorWorkspace {
             .font_family(fonts::UI)
             .text_color(p.text.primary)
             .child(self.render_strip(&theme, cx));
+        let mut root = Self::suggest_keys(root, cx);
         root = if terminal_shown {
             root.flex_none()
         } else {
@@ -3190,6 +3222,8 @@ impl Render for RemoteEditorWorkspace {
                 );
                 let problem_widget = self.render_problem_widget(frame, app, window, cx);
                 let hover = self.render_hover(app, cx);
+                let snippet_stops = self.snippet_layer(document, frame, overlay.line_count, app);
+                let suggestions = self.render_suggest(app, window, cx);
                 let sticky = structure::sticky_layer(cx.entity(), frame, app);
                 let hints = hint_layer(
                     document.editor.clone(),
@@ -3221,6 +3255,10 @@ impl Render for RemoteEditorWorkspace {
                                         this.hover_left(cx);
                                     }
                                 }))
+                                // A click in the text closes the suggestions.
+                                .capture_any_mouse_down(cx.listener(|this, _, _, cx| {
+                                    this.suggest_cancel(false, cx);
+                                }))
                                 .bg(colors.background)
                                 .font_family(fonts::MONO)
                                 .text_size(px(13.))
@@ -3235,6 +3273,7 @@ impl Render for RemoteEditorWorkspace {
                                     frame,
                                     app,
                                 ))
+                                .children(snippet_stops)
                                 .child(Editor::new(&document.editor))
                                 .child(gutter_layer(document.editor.clone(), overlay, frame, app))
                                 .child(hints)
@@ -3244,7 +3283,8 @@ impl Render for RemoteEditorWorkspace {
                                 .child(minimap)
                                 .children(hover)
                                 .children(self.render_goto_line(&theme))
-                                .children(self.render_goto_symbol(&theme, cx)),
+                                .children(self.render_goto_symbol(&theme, cx))
+                                .children(suggestions),
                         )
                         .children(sr_tree),
                 )
