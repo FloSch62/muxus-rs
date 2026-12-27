@@ -59,6 +59,61 @@ pub enum Segment {
     /// overline, the emulator does. The codes before it in the same sequence were passed on
     /// before this, those after it follow.
     Overline(bool),
+    /// A character without a width that has no character before it to join, taken out of the
+    /// bytes: xterm.js gives it a cell of its own, where the engine would add it to whatever
+    /// is before the cursor.
+    Unjoined(char),
+    /// REP (`CSI Ps b`) right after a character was printed, never passed on: xterm.js prints
+    /// the cell before the cursor again, with all that was joined to it.
+    Repeat(u16),
+    /// SL (`CSI Ps SP @`, `left`) or SR (`CSI Ps SP A`), never passed on: the engine has
+    /// neither.
+    ShiftColumns { count: u16, left: bool },
+    /// VPR (`CSI Ps e`), never passed on: the engine stops it at the end of the scroll
+    /// region, xterm.js at the end of the screen.
+    RowsDown(u16),
+    /// A run of text that held soft hyphens and nothing else. None of them is printed, and
+    /// xterm.js still does at the cursor what it does where a run starts and ends.
+    Touch,
+    /// A run of text ended before this, with a control character or a sequence. Only told
+    /// while the filter is asked to ([`StreamFilter::mind_runs`]).
+    RunEnds,
+}
+
+/// The C1 controls as one byte each in a write that was decoded. They come as two bytes of
+/// UTF-8, and xterm.js acts on them in every state; the bytes used here are none that UTF-8 has.
+mod c1 {
+    pub const CSI: u8 = 0xf5;
+    pub const DCS: u8 = 0xf6;
+    pub const OSC: u8 = 0xf7;
+    pub const SOS: u8 = 0xf8;
+    pub const PM: u8 = 0xf9;
+    pub const APC: u8 = 0xfa;
+    pub const ST: u8 = 0xfb;
+    pub const IND: u8 = 0xfc;
+    pub const NEL: u8 = 0xfd;
+    pub const HTS: u8 = 0xfe;
+    /// The others end what was begun and do nothing more.
+    pub const OTHER: u8 = 0xff;
+    /// The first of them.
+    pub const FIRST: u8 = CSI;
+
+    /// The byte for the control U+0080 to U+009F whose second UTF-8 byte this is.
+    pub fn of(second: u8) -> u8 {
+        match second {
+            0x9b => CSI,
+            0x90 => DCS,
+            0x9d => OSC,
+            0x98 => SOS,
+            0x9e => PM,
+            0x9f => APC,
+            0x9c => ST,
+            0x84 => IND,
+            0x85 => NEL,
+            0x88 => HTS,
+            _ => OTHER,
+        }
+    }
 }
 
 /// The strings of [`Segment::Picture`].
@@ -134,6 +189,8 @@ const ENGINE_PRIVATE_MODES: [u16; 4] = [5, 66, 1004, 1048];
 /// `CSI s` would set margins instead of saving the cursor) and grapheme clustering (2027: a
 /// character keeps the width `wcwidth` gives it, as in xterm.js with Unicode 11 widths).
 const WITHHELD_PRIVATE_MODES: [u16; 2] = [69, 2027];
+/// U+00AD in UTF-8.
+const SOFT_HYPHEN: [u8; 2] = [0xc2, 0xad];
 /// A DECRQSS or XTGETTCAP request longer than this is dropped.
 const MAX_DCS_QUERY: usize = 256;
 /// A CSI sequence longer than this passes through as is instead of being buffered further.
@@ -154,6 +211,13 @@ pub struct StreamFilter {
     /// character only then: xterm.js forgets it with every control character and every
     /// sequence, the engine keeps it.
     printed: bool,
+    /// The start of a UTF-8 sequence that the end of a write cut off.
+    partial: Vec<u8>,
+    /// The write being taken in is not plain ASCII: it was decoded, and its text is looked at
+    /// character by character.
+    decoded: bool,
+    /// Say where the runs of text end ([`Segment::RunEnds`]).
+    runs: bool,
     out: Vec<Segment>,
     bytes: Vec<u8>,
 }
@@ -166,6 +230,9 @@ impl Default for StreamFilter {
             osc_code: 0,
             picture: None,
             printed: false,
+            partial: Vec::new(),
+            decoded: false,
+            runs: false,
             out: Vec::new(),
             bytes: Vec::new(),
         }
@@ -198,13 +265,77 @@ impl StreamFilter {
     }
 
     /// Filter one read; returns the segments that are complete.
+    /// Whether the next write is to come out with the ends of its runs of text marked. The
+    /// emulator asks for it while autowrap may be off, where xterm.js treats the character a
+    /// run starts with differently from those inside it; the filter goes on by itself from
+    /// the sequence that switches autowrap off to the end of that write.
+    pub fn mind_runs(&mut self, on: bool) {
+        self.runs = on;
+    }
+
     pub fn feed(&mut self, input: &[u8]) -> Vec<Segment> {
+        if self.partial.is_empty() && input.is_ascii() {
+            self.take(input);
+        } else {
+            let text = self.decode(input);
+            self.decoded = true;
+            self.take(&text);
+            self.decoded = false;
+        }
+        // Bytes passed through so far go out now; a partial sequence stays pending.
+        self.flush_bytes();
+        std::mem::take(&mut self.out)
+    }
+
+    /// Read a write that is not plain ASCII as xterm.js reads UTF-8: bytes that are no UTF-8
+    /// are left out, a sequence the write ends in the middle of waits for the next write, and
+    /// a byte order mark is no character. The C1 controls become one byte each (see [`c1`]).
+    /// What comes back is UTF-8 but for those.
+    fn decode(&mut self, input: &[u8]) -> Vec<u8> {
+        let mut bytes = std::mem::take(&mut self.partial);
+        bytes.extend_from_slice(input);
+        let mut text = Vec::with_capacity(bytes.len());
+        let mut rest = &bytes[..];
+        loop {
+            match std::str::from_utf8(rest) {
+                Ok(valid) => {
+                    push_decoded(&mut text, valid.as_bytes());
+                    break;
+                }
+                Err(error) => {
+                    let (valid, after) = rest.split_at(error.valid_up_to());
+                    push_decoded(&mut text, valid);
+                    match error.error_len() {
+                        Some(length) => rest = &after[length..],
+                        None => {
+                            self.partial = after.to_vec();
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        text
+    }
+
+    fn take(&mut self, input: &[u8]) {
         let mut index = 0;
         while index < input.len() {
             // Text and the payloads of strings passed through are copied in runs up to the next
             // byte that can change the state; only those bytes go through `step`.
             let rest = &input[index..];
             let run = match self.state {
+                // Every control character ends a run of text, and so does DEL.
+                State::Ground if self.runs => Some(
+                    rest.iter()
+                        .position(|byte| *byte < 0x20 || *byte == 0x7f || *byte >= c1::FIRST)
+                        .unwrap_or(rest.len()),
+                ),
+                State::Ground if self.decoded => Some(
+                    rest.iter()
+                        .position(|byte| *byte == 0x1b || *byte >= c1::FIRST)
+                        .unwrap_or(rest.len()),
+                ),
                 State::Ground => Some(memchr::memchr(0x1b, rest).unwrap_or(rest.len())),
                 State::Csi => {
                     // Parameter and intermediate bytes only grow the sequence, up to its cap.
@@ -215,12 +346,17 @@ impl StreamFilter {
                             .unwrap_or(room.len()),
                     )
                 }
-                State::StringPass => {
+                State::StringPass if !self.decoded => {
                     Some(memchr::memchr3(0x1b, 0x18, 0x1a, rest).unwrap_or(rest.len()))
                 }
+                State::StringPass => Some(
+                    rest.iter()
+                        .position(|byte| matches!(byte, 0x1b | 0x18 | 0x1a | c1::FIRST..))
+                        .unwrap_or(rest.len()),
+                ),
                 State::OscPass | State::OscPayload => Some(
                     rest.iter()
-                        .position(|byte| matches!(byte, 0x07 | 0x1b | 0x18 | 0x1a))
+                        .position(|byte| matches!(byte, 0x07 | 0x1b | 0x18 | 0x1a | c1::FIRST..))
                         .unwrap_or(rest.len()),
                 ),
                 _ => None,
@@ -234,21 +370,19 @@ impl StreamFilter {
             }
             self.step(input[index]);
             index += 1;
+            if self.runs && self.state == State::Ground {
+                self.push(Segment::RunEnds);
+            }
         }
-        // Bytes passed through so far go out now; a partial sequence stays pending.
-        self.flush_bytes();
-        std::mem::take(&mut self.out)
     }
 
     /// Bytes that cannot change the state (see `feed`), as `step` would take them one by one.
     fn take_run(&mut self, run: &[u8]) {
         match self.state {
+            State::Ground if self.decoded => self.take_text(run),
             State::Ground => {
                 self.bytes.extend_from_slice(run);
-                // DEL is neither printed nor acted on.
-                if let Some(&last) = run.iter().rev().find(|byte| **byte != 0x7f) {
-                    self.printed = last >= 0x20;
-                }
+                self.printed_by(run);
             }
             State::StringPass | State::OscPass => self.bytes.extend_from_slice(run),
             State::Csi => self.pending.extend_from_slice(run),
@@ -260,10 +394,142 @@ impl StreamFilter {
         }
     }
 
+    /// Whether the last of these bytes of text was printed: DEL is neither printed nor acted
+    /// on, and after a control no character is the one before.
+    fn printed_by(&mut self, text: &[u8]) {
+        if let Some(&last) = text.iter().rev().find(|byte| **byte != 0x7f) {
+            self.printed = last >= 0x20;
+        }
+    }
+
+    /// Text of a decoded write, with no escape and no C1 control in it. A soft hyphen is no
+    /// character to xterm.js, and a character without a width joins the one printed right
+    /// before it or else stands alone, which the engine cannot tell: that one goes out by
+    /// itself.
+    fn take_text(&mut self, text: &[u8]) {
+        let mut passed = 0;
+        let mut index = 0;
+        while index < text.len() {
+            let Some(found) = text[index..].iter().position(|byte| *byte >= 0x80) else {
+                self.printed_by(&text[index..]);
+                break;
+            };
+            self.printed_by(&text[index..index + found]);
+            index += found;
+            let length = match text[index] {
+                ..0xe0 => 2,
+                0xe0..0xf0 => 3,
+                _ => 4,
+            };
+            let end = (index + length).min(text.len());
+            let character = &text[index..end];
+            if character == SOFT_HYPHEN {
+                self.bytes.extend_from_slice(&text[passed..index]);
+                passed = end;
+                // The first of a run that holds nothing else.
+                let ends =
+                    |byte: Option<&u8>| byte.is_none_or(|byte| *byte < 0x20 || *byte == 0x7f);
+                let after = text[end..]
+                    .chunks(2)
+                    .position(|pair| pair != SOFT_HYPHEN)
+                    .map_or(text.len(), |pairs| end + pairs * 2);
+                if ends(index.checked_sub(1).and_then(|before| text.get(before)))
+                    && ends(text.get(after))
+                {
+                    self.push(Segment::Touch);
+                }
+            } else if !self.printed {
+                let alone = std::str::from_utf8(character)
+                    .ok()
+                    .and_then(|character| character.chars().next())
+                    .filter(|character| crate::engine::zero_width(*character));
+                match alone {
+                    Some(character) => {
+                        self.bytes.extend_from_slice(&text[passed..index]);
+                        passed = end;
+                        self.push(Segment::Unjoined(character));
+                    }
+                    None => self.printed = true,
+                }
+            }
+            index = end;
+        }
+        self.bytes.extend_from_slice(&text[passed..]);
+    }
+
+    /// A C1 control. xterm.js acts on one in any state: what was begun is dropped, and the
+    /// control starts its sequence or string, or ends one, or is IND, NEL or HTS.
+    fn control(&mut self, control: u8) {
+        if control == c1::ST {
+            match self.state {
+                // Nothing to end, and nothing changes: not even which character is the one
+                // before.
+                State::Ground => {}
+                State::OscCode
+                | State::OscPayload
+                | State::OscPass
+                | State::StringPass
+                | State::DcsQuery => {
+                    self.step(0x1b);
+                    self.step(b'\\');
+                }
+                State::OscEscape | State::StringEscape | State::DcsQueryEscape => self.step(b'\\'),
+                _ => self.abandon(),
+            }
+            return;
+        }
+        self.abandon();
+        let start = |filter: &mut Self, byte| {
+            filter.state = State::Escape;
+            filter.pending.clear();
+            filter.pending.push(0x1b);
+            filter.step(byte);
+        };
+        match control {
+            c1::CSI => start(self, b'['),
+            c1::DCS => start(self, b'P'),
+            c1::OSC => start(self, b']'),
+            c1::SOS => start(self, b'X'),
+            c1::PM => start(self, b'^'),
+            c1::APC => start(self, b'_'),
+            c1::IND | c1::NEL | c1::HTS => {
+                self.printed = false;
+                self.bytes.push(0x1b);
+                self.bytes.push(match control {
+                    c1::IND => b'D',
+                    c1::NEL => b'E',
+                    _ => b'H',
+                });
+            }
+            _ => self.printed = false,
+        }
+    }
+
+    /// Drop a sequence or string that was begun. What the engine was given of it already, it
+    /// is told to drop as well.
+    fn abandon(&mut self) {
+        match self.state {
+            State::Ground => return,
+            State::EscapeIntermediate
+            | State::OscPass
+            | State::StringPass
+            | State::StringEscape => self.bytes.push(0x18),
+            _ => {}
+        }
+        self.pending.clear();
+        self.picture = None;
+        self.state = State::Ground;
+    }
+
     fn step(&mut self, byte: u8) {
-        if self.state == State::Escape && !matches!(byte, b'[' | 0x1b) {
+        if byte >= c1::FIRST {
+            // Only a decoded write has such bytes.
+            return self.control(byte);
+        }
+        if self.state == State::Escape && !matches!(byte, b'[' | 0x1b | 0x7f | b'X' | b'^') {
             // After any sequence no character is the last one printed. A control sequence
-            // says so where it ends, and a second ESC is no sequence yet.
+            // says so where it ends, a second ESC is no sequence yet, DEL is passed over, and
+            // SOS and PM strings say so where an escape ends them.
             self.printed = false;
         }
         match self.state {
@@ -280,6 +546,16 @@ impl StreamFilter {
                 }
             }
             State::Escape => match byte {
+                // DEL is passed over, and the escape goes on.
+                0x7f => {}
+                // A control acts at once, and the escape goes on; CAN and SUB end it.
+                0x00..=0x1a | 0x1c..=0x1f => {
+                    self.bytes.push(byte);
+                    if matches!(byte, 0x18 | 0x1a) {
+                        self.pending.clear();
+                        self.state = State::Ground;
+                    }
+                }
                 b'[' => {
                     self.pending.push(byte);
                     self.state = State::Csi;
@@ -437,8 +713,14 @@ impl StreamFilter {
             State::StringPass => {
                 self.bytes.push(byte);
                 match byte {
-                    0x1b => self.state = State::StringEscape,
-                    0x18 | 0x1a => self.end_string(),
+                    0x1b => {
+                        self.printed = false;
+                        self.state = State::StringEscape;
+                    }
+                    0x18 | 0x1a => {
+                        self.printed = false;
+                        self.end_string();
+                    }
                     _ => {}
                 }
             }
@@ -554,7 +836,26 @@ impl StreamFilter {
         let intermediates = body.iter().any(|b| (0x20..=0x2f).contains(b));
         match (private, intermediates, final_byte) {
             // REP with no character printed right before it repeats nothing.
-            (None, false, b'b') if !printed => {}
+            (None, false, b'b') => {
+                if printed {
+                    let count = parse_first_param(body).unwrap_or(1).clamp(1, 0xffff) as u16;
+                    self.push(Segment::Repeat(count));
+                }
+            }
+            (None, true, b'@' | b'A')
+                if body.last() == Some(&b' ')
+                    && !body[..body.len() - 1]
+                        .iter()
+                        .any(|b| (0x20..=0x2f).contains(b)) =>
+            {
+                let count = parse_first_param(&body[..body.len() - 1])
+                    .unwrap_or(1)
+                    .clamp(1, 0xffff) as u16;
+                self.push(Segment::ShiftColumns {
+                    count,
+                    left: final_byte == b'@',
+                });
+            }
             (None, false, b'm') => {
                 if sgr_needs_rewrite(body) {
                     for piece in rewrite_sgr(body) {
@@ -583,6 +884,10 @@ impl StreamFilter {
             (None, false, b'Z') => {
                 let count = parse_first_param(body).unwrap_or(1).clamp(1, 0xffff) as u16;
                 self.push(Segment::BackTab(count))
+            }
+            (None, false, b'e') => {
+                let count = parse_first_param(body).unwrap_or(1).clamp(1, 0xffff) as u16;
+                self.push(Segment::RowsDown(count))
             }
             (None, false, b'S' | b'M') => {
                 let count = parse_first_param(body).unwrap_or(1).clamp(1, 0xffff) as u16;
@@ -640,6 +945,10 @@ impl StreamFilter {
                     }
                 } else {
                     self.bytes.extend_from_slice(sequence);
+                }
+                if final_byte == b'l' && modes.contains(&7) {
+                    // Without autowrap the runs of text matter (see `mind_runs`).
+                    self.runs = true;
                 }
                 if modes.iter().any(tracked) {
                     self.push(Segment::PrivateModes {
@@ -699,13 +1008,43 @@ impl StreamFilter {
                     Segment::CursorRestored
                 });
             }
-            (None, true, b'p') if body == b"!" => {
-                self.bytes.extend_from_slice(sequence);
+            // DECSTR, which the engine does not have.
+            (None, true, b'p')
+                if body.last() == Some(&b'!')
+                    && !body[..body.len() - 1]
+                        .iter()
+                        .any(|b| (0x20..=0x2f).contains(b)) =>
+            {
                 self.push(Segment::Reset { hard: false });
             }
             _ => self.bytes.extend_from_slice(sequence),
         }
     }
+}
+
+/// Copy decoded text, with each C1 control as its one byte and without byte order marks.
+fn push_decoded(out: &mut Vec<u8>, text: &[u8]) {
+    let mut passed = 0;
+    let mut index = 0;
+    // Both are first bytes only: no second or later byte of a character is that high.
+    while let Some(found) = memchr::memchr2(0xc2, 0xef, &text[index..]) {
+        let at = index + found;
+        match text[at..] {
+            [0xc2, second @ 0x80..=0x9f, ..] => {
+                out.extend_from_slice(&text[passed..at]);
+                out.push(c1::of(second));
+                passed = at + 2;
+                index = passed;
+            }
+            [0xef, 0xbb, 0xbf, ..] => {
+                out.extend_from_slice(&text[passed..at]);
+                passed = at + 3;
+                index = passed;
+            }
+            _ => index = at + 1,
+        }
+    }
+    out.extend_from_slice(&text[passed..]);
 }
 
 fn parse_first_param(body: &[u8]) -> Option<u32> {
@@ -988,10 +1327,8 @@ mod tests {
             run(&[b"\x1bc"]),
             [bytes("\x1bc"), Segment::Reset { hard: true }]
         );
-        assert_eq!(
-            run(&[b"\x1b[!p"]),
-            [bytes("\x1b[!p"), Segment::Reset { hard: false }]
-        );
+        // DECSTR is the emulator's to do: the engine does not have it.
+        assert_eq!(run(&[b"\x1b[!p"]), [Segment::Reset { hard: false }]);
         assert_eq!(
             run(&[b"\x1b[5 q"]),
             [bytes("\x1b[5 q"), Segment::CursorStyle(5)]
@@ -1144,7 +1481,7 @@ mod tests {
     #[test]
     fn bulk_runs_match_stepping_byte_by_byte() {
         const ALPHABET: &[u8] =
-            b"\x1b\x1b\x1b[[]]??;;:0123457mhlJqtp!c P_X^\\\x07\x18\x1a\r\nab\xe3\x81\x82";
+            b"\x1b\x1b\x1b[[]]??;;:0123457mhlJqtp!c P_X^\\\x07\x18\x1a\r\nab\x7f";
         let mut seed = 0x2545_f491_4f6c_dd1du64;
         let mut next = |bound: usize| {
             seed ^= seed << 13;
@@ -1299,7 +1636,7 @@ mod tests {
         // DECSTR and DECSCL end in `p` as well and are not questions.
         assert_eq!(
             run(&[b"\x1b[62;1\"p\x1b[!p"]),
-            [bytes("\x1b[62;1\"p\x1b[!p"), Segment::Reset { hard: false }]
+            [bytes("\x1b[62;1\"p"), Segment::Reset { hard: false }]
         );
         // DECRQSS is answered, XTGETTCAP is not; both end at ST, in one read or several.
         assert_eq!(
@@ -1317,5 +1654,235 @@ mod tests {
             let (first, rest) = string.as_bytes().split_at(3);
             assert_eq!(run(&[first, rest]), segments);
         }
+    }
+
+    #[test]
+    fn a_write_cut_anywhere_reads_the_same() {
+        // Text of more than one byte, C1 controls, bytes that are no UTF-8, and sequences:
+        // whatever a write is cut into, plain ASCII pieces included, the same comes out.
+        const ALPHABET: &[&[u8]] = &[
+            b"\x1b",
+            b"\x1b",
+            b"[",
+            b"]",
+            b"?",
+            b";",
+            b"0",
+            b"1",
+            b"3",
+            b"7",
+            b"m",
+            b"h",
+            b"l",
+            b"J",
+            b"b",
+            b"e",
+            b" ",
+            b"@",
+            b"P",
+            b"X",
+            b"\\",
+            b"\x07",
+            b"\x18",
+            b"\r",
+            b"\n",
+            b"a",
+            b"\x7f",
+            "\u{e9}".as_bytes(),
+            "\u{4e2d}".as_bytes(),
+            "\u{1f600}".as_bytes(),
+            "\u{301}".as_bytes(),
+            "\u{9b}".as_bytes(),
+            "\u{9c}".as_bytes(),
+            "\u{9d}".as_bytes(),
+            "\u{84}".as_bytes(),
+            "\u{feff}".as_bytes(),
+            b"\xff",
+            b"\xc3",
+            b"\xe4\xb8",
+        ];
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = |bound: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % bound as u64) as usize
+        };
+        for _ in 0..3000 {
+            let input: Vec<u8> = (0..next(60))
+                .flat_map(|_| ALPHABET[next(ALPHABET.len())].iter().copied())
+                .collect();
+            let cut = next(input.len() + 1);
+            let (head, tail) = input.split_at(cut);
+            assert_eq!(
+                run(&[head, tail]),
+                run(&[&input]),
+                "{:?} cut at {cut}",
+                String::from_utf8_lossy(&input)
+            );
+        }
+    }
+
+    #[test]
+    fn reads_utf8_as_xterm_js_does() {
+        // Bytes that are no UTF-8 are left out, and so is a byte order mark.
+        assert_eq!(run(&[b"a\xffb\xc0\x80c"]), [bytes("abc")]);
+        assert_eq!(run(&["\u{feff}x\u{feff}".as_bytes()]), [bytes("x")]);
+        // A character cut by the end of a write waits for the rest of it, and is left out
+        // when what follows is no rest of it.
+        assert_eq!(run(&[b"a\xc3", b"\xa9b"]), [bytes("a\u{e9}b")]);
+        assert_eq!(run(&[b"\xe4\xb8", b"x"]), [bytes("x")]);
+        assert_eq!(run(&[b"\xf0\x9f", b"\x98", b"\x80"]), [bytes("\u{1f600}")]);
+    }
+
+    #[test]
+    fn takes_c1_controls_sent_as_utf8() {
+        assert_eq!(run(&["a\u{9b}31mb".as_bytes()]), [bytes("a\x1b[31mb")]);
+        assert_eq!(
+            run(&["\u{84}\u{85}\u{88}\u{81}".as_bytes()]),
+            [bytes("\x1bD\x1bE\x1bH")]
+        );
+        // ST ends a string, and is nothing where none is open.
+        assert_eq!(
+            run(&["\u{9d}0;t\u{9c}x\u{9c}y".as_bytes()]),
+            [bytes("\x1b]0;t\x1b\\xy")]
+        );
+        assert_eq!(
+            run(&["\u{9d}7;file://h/d\u{9c}".as_bytes()]),
+            [Segment::Osc {
+                code: 7,
+                data: "file://h/d".to_string()
+            }]
+        );
+        // One in the middle of a sequence drops what was begun.
+        assert_eq!(run(&["\x1b[3\u{9b}2Cx".as_bytes()]), [bytes("\x1b[2Cx")]);
+        // The questions are told apart as with ESC.
+        assert_eq!(
+            run(&["\u{9b}?6n".as_bytes()]),
+            [Segment::Query(Query::CursorPosition)]
+        );
+    }
+
+    #[test]
+    fn tells_characters_without_a_width_that_stand_alone() {
+        let mark = '\u{301}';
+        assert_eq!(run(&["\u{301}".as_bytes()]), [Segment::Unjoined(mark)]);
+        assert_eq!(
+            run(&["e\u{301}\u{301}".as_bytes()]),
+            [bytes("e\u{301}\u{301}")]
+        );
+        // After a control character or a sequence no character is the one before, and a
+        // second one that stands alone has none either.
+        assert_eq!(
+            run(&["e\r\u{301}\u{301}x\x1b[m\u{200d}".as_bytes()]),
+            [
+                bytes("e\r"),
+                Segment::Unjoined(mark),
+                Segment::Unjoined(mark),
+                bytes("x\x1b[m"),
+                Segment::Unjoined('\u{200d}'),
+            ]
+        );
+        // DEL is no character and ends nothing.
+        assert_eq!(run(&["e\x7f\u{301}".as_bytes()]), [bytes("e\x7f\u{301}")]);
+        // The next write goes on where the last one stopped.
+        assert_eq!(run(&[b"e", "\u{301}".as_bytes()]), [bytes("e\u{301}")]);
+        assert_eq!(
+            run(&[b"e\n", "\u{301}".as_bytes()]),
+            [bytes("e\n"), Segment::Unjoined(mark)]
+        );
+    }
+
+    #[test]
+    fn leaves_soft_hyphens_out_and_tells_a_run_of_them_alone() {
+        assert_eq!(run(&["a\u{ad}b\u{ad}".as_bytes()]), [bytes("ab")]);
+        assert_eq!(run(&["\u{ad}a".as_bytes()]), [bytes("a")]);
+        assert_eq!(run(&["\u{ad}".as_bytes()]), [Segment::Touch]);
+        assert_eq!(
+            run(&["a\r\u{ad}\u{ad}\nb\x1b[m\u{ad}".as_bytes()]),
+            [
+                bytes("a\r"),
+                Segment::Touch,
+                bytes("\nb\x1b[m"),
+                Segment::Touch
+            ]
+        );
+        // It is no character for what joins the one before it either.
+        assert_eq!(run(&["e\u{ad}\u{301}".as_bytes()]), [bytes("e\u{301}")]);
+    }
+
+    #[test]
+    fn takes_what_the_engine_does_differently_or_not_at_all() {
+        // REP only right after a character.
+        assert_eq!(run(&[b"a\x1b[3b"]), [bytes("a"), Segment::Repeat(3)]);
+        assert_eq!(run(&[b"a\x7f\x1b[b"]), [bytes("a\x7f"), Segment::Repeat(1)]);
+        assert_eq!(run(&[b"\x1b[3b"]), []);
+        assert_eq!(run(&[b"a\n\x1b[3b"]), [bytes("a\n")]);
+        assert_eq!(run(&[b"a\x1b[m\x1b[3b"]), [bytes("a\x1b[m")]);
+        assert_eq!(run(&[b"a\x1b[2b\x1b[2b"]), [bytes("a"), Segment::Repeat(2)]);
+        // SL and SR.
+        assert_eq!(
+            run(&[b"\x1b[2 @\x1b[ A"]),
+            [
+                Segment::ShiftColumns {
+                    count: 2,
+                    left: true
+                },
+                Segment::ShiftColumns {
+                    count: 1,
+                    left: false
+                },
+            ]
+        );
+        // VPR.
+        assert_eq!(
+            run(&[b"\x1b[3e\x1b[e\x1b[0e"]),
+            [
+                Segment::RowsDown(3),
+                Segment::RowsDown(1),
+                Segment::RowsDown(1)
+            ]
+        );
+    }
+
+    #[test]
+    fn says_where_runs_of_text_end_when_asked() {
+        let mut filter = StreamFilter::new();
+        assert_eq!(filter.feed(b"ab\0c\x1b[md"), [bytes("ab\0c\x1b[md")]);
+        filter.mind_runs(true);
+        assert_eq!(
+            filter.feed(b"ab\0c\x1b[md\x7fe"),
+            [
+                bytes("ab\0"),
+                Segment::RunEnds,
+                bytes("c\x1b[m"),
+                Segment::RunEnds,
+                bytes("d\x7f"),
+                Segment::RunEnds,
+                bytes("e"),
+            ]
+        );
+        // From the sequence that switches autowrap off, to the end of that write.
+        filter.mind_runs(false);
+        assert_eq!(
+            filter.feed(b"a\rb\x1b[?7lc\rd"),
+            [
+                bytes("a\rb\x1b[?7l"),
+                Segment::RunEnds,
+                bytes("c\r"),
+                Segment::RunEnds,
+                bytes("d"),
+            ]
+        );
+    }
+
+    #[test]
+    fn passes_over_what_xterm_js_passes_over_inside_an_escape() {
+        // DEL is not there, a control character is acted on and the sequence goes on.
+        assert_eq!(run(&[b"\x1b\x7f[C"]), [bytes("\x1b[C")]);
+        assert_eq!(run(&[b"\x1b\r[D"]), [bytes("\r\x1b[D")]);
+        // The escape that ends an SOS or PM string is a sequence as any other: no character
+        // is the one before after it.
+        assert_eq!(run(&[b"a\x1bXxy\x1b\\\x1b[2b"]), [bytes("a\x1bXxy\x1b\\")]);
     }
 }

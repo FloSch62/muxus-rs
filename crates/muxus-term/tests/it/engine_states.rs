@@ -94,7 +94,10 @@ fn dump(term: &Emulator, out: &mut String, full: bool) {
         let mut last_link = None;
         for (col, cell) in cells.iter().enumerate() {
             match cell.width {
-                0 => text.push('<'),
+                0 => {
+                    text.push('<');
+                    text.push_str(&cell.text);
+                }
                 _ if cell.text.is_empty() => text.push('.'),
                 _ => text.push_str(&cell.text.replace(' ', "_")),
             }
@@ -1102,6 +1105,179 @@ fn corpus() -> Vec<Case> {
                 w("#"),
             ],
         ),
+        // VPR goes down past the end of the scroll region, and in origin mode counts the row
+        // it comes to from the region's first.
+        case(
+            "vpr-leaves-the-region",
+            10,
+            6,
+            vec![
+                w("\x1b[2;3r\x1b[2;1Hab\x1b[3e#"),
+                w("\x1b[2;1H\x1b[1B\x1b[1B#"),
+                w("\x1b[2;4r\x1b[?6h\x1b[1e#\x1b[1e#\x1b[9e#"),
+            ],
+        ),
+        // A run of soft hyphens prints nothing and still mends the wide character the cursor
+        // is on; among other characters a soft hyphen is not there at all.
+        case(
+            "soft-hyphen-alone",
+            10,
+            3,
+            vec![
+                w("ab中cd中\x1b[4G"),
+                w("\u{ad}"),
+                w("x\u{ad}y\u{ad}\u{301}"),
+                w("\x1b[8G\u{ad}\u{ad}\rq\u{ad}"),
+            ],
+        ),
+        // DECRC brings back which character set was shifted in, and leaves the sets alone
+        // while the cursor was never saved.
+        case(
+            "shift-out-saved",
+            10,
+            3,
+            vec![
+                w("\x1b(0\x1b8q\x1b(B"),
+                w("\x1b)0\x0e\x1b7\x0fq\x1b8q"),
+                w("\x0f\x1b[!p\x1b8q\x1b[?1049h\x1b[?1049lq"),
+            ],
+        ),
+        // Without autowrap the last column is written over and over: a wide character before
+        // it keeps its left half, one that does not fit is left out, and what joins after
+        // that goes to the cell before the cursor, which is two columns wide from then on.
+        case(
+            "nowrap-edge",
+            6,
+            3,
+            vec![
+                w("\x1b[?7labcd中e"),
+                w("f"),
+                w("\r\nabcd中\x1b[6G中"),
+                w("\r\nabcd中中"),
+                w("g中h中\u{301}\u{301}\x1b[2b"),
+                w("\x1b[2;1Habcd中e\0f\x1b[2;5H中\x7f中"),
+                w("\x1b[1;1Habcd中e\x1b[?7h\x1b[1;5Hq"),
+                w("\x1b[?7l\x1b[3;1Habcd中e\x1b[?7h\x1b[3;4H中"),
+            ],
+        ),
+        // A cursor two past the last column, after a character without a width, comes back by
+        // one with a line feed and still wraps.
+        case(
+            "linefeed-past-the-edge",
+            5,
+            4,
+            vec![
+                w("=====\x1b[m\u{301}\npq"),
+                w("\r\n=====\x1b[m\u{301}\x1b[m\u{301}\x1b[6n"),
+                w("\r\n=====\npq"),
+            ],
+        ),
+        // A wide character that is inserted where it has no room wraps, and the row below the
+        // scroll region still continues the region's last.
+        case(
+            "insert-wraps-in-a-region",
+            8,
+            5,
+            vec![
+                w("abcdefghijklmnopqrstuvwxyzABCD"),
+                w("\x1b[2;3r\x1b[4h\x1b[3;1H1234567中"),
+                w("\x1b[4l\x1b[r\x1b[5;1H#"),
+            ],
+        ),
+        // A wide character that does not fit after the right half of another takes that one
+        // away as it wraps.
+        case(
+            "wide-wraps-off-a-right-half",
+            6,
+            3,
+            vec![w("abcd中\x1b[6G中"), w("\x1b[1;6H\x1b[4h中")],
+        ),
+        // In origin mode xterm.js counts the row a relative move comes to from the first row
+        // of the scroll region, as it does for an absolute one: every such move takes the
+        // cursor down by as many rows as are above the region, as far as the region's last.
+        case(
+            "origin-relative-moves",
+            10,
+            8,
+            vec![
+                w("\x1b[3;7r\x1b[?6h"),
+                w("\x1b[2Ca"),
+                w("\x1b[1;1H\x1b[1Db"),
+                w("\x1b[1;1H\x1b[2ac"),
+                w("\x1b[3;1H\x1b[1Ad"),
+                w("\x1b[1;1H\x1b[1Be"),
+                w("\x1b[3;1H\x1b[1Ff"),
+                w("\x1b[1;1H\x1b[1Eg"),
+                w("\x1b[1;1H\x1b[1eh"),
+                w("\x1b[2;1H\x1b[2Gi\x1b[2;1H\x1b[2`j\x1b[1;1H\x1b[2dk"),
+                w("\x1b[1;1H\tl\x1b[1;1H\x1b[1Im\x1b[1;5H\x1b[1Zn\x1b[1;5H\x08o"),
+            ],
+        ),
+        // RI, ED 2 and a line feed bring a cursor that is past the last column back onto it.
+        case(
+            "past-the-edge-and-back",
+            6,
+            4,
+            vec![
+                w("\x1b[2;1Habcdef\x1bMg"),
+                w("\x1b[1;1Habcdef\x1bMh"),
+                w("\r\nabcdef\x1b[m\u{301}\x1b[2J\x1b[6n"),
+                w("\x1b[1;1Habcdef\x1b[m\u{301}\x1b[J\x1b[6n"),
+            ],
+        ),
+        // Each screen has its tab stops, the alternate one the first ones whenever it is
+        // entered; DECST8C does nothing; a stop set while the cursor waits to wrap is past
+        // the row; and a resize sets stops again from the last one on.
+        case(
+            "tab-stops-of-each-screen",
+            20,
+            4,
+            vec![
+                w("\x1b[3g\x1b[5G\x1bH\r\ta\x1b[?1049h\r\tb\x1b[3G\x1bH\r\tc"),
+                w("\x1b[?1049l\r\n\td\x1b[?47h\r\n\te\x1b[?47l"),
+                w("\r\n\x1b[3g\x1b[?5W\tf"),
+                w("\r\n01234567890123456789\x1bH\x1b[3g\x1b[12G\x1bH\r\tg\th"),
+                r(26, 4),
+                w("\r\ti\tj\tk"),
+                w("\x1b[2J\x1b[3J\x1b[H\x1b[3g\x1b[4G\x1bH"),
+                r(10, 4),
+                w("\r\tl\tm\x1b[3g"),
+                r(10, 5),
+                w("\r\tn\to"),
+            ],
+        ),
+        // A cursor that waits past the last column keeps that column through a resize when
+        // the new width has it, and waits no more; the saved cursor likewise.
+        case(
+            "past-the-edge-through-a-resize",
+            10,
+            4,
+            vec![
+                w("0123456789"),
+                r(10, 5),
+                w("a\r\n0123456789\x1b7\x1b[H"),
+                r(14, 5),
+                w("\x1b8b\r\n0123456789abcd"),
+                r(16, 5),
+                w("e\r\n0123456789abcdef\x1b[s\x1b[?1049h\x1b[2;1H0123456789abcdef\x1b7"),
+                r(20, 4),
+                w("f\x1b8g\x1b[?1049l\x1b[uh"),
+            ],
+        ),
+        // DECALN in origin mode fills from the first row of the scroll region down, and its
+        // `E`s are the pen's: a selective erase leaves them where the pen protects, and
+        // SGR 0 ends the protection as a soft reset does.
+        case(
+            "decaln-with-the-pen",
+            8,
+            5,
+            vec![
+                w("abcdefghijkl\x1b[3;4r\x1b[?6h\x1b[1\"q\x1b#8x"),
+                w("\x1b[?2K\x1b[?6l\x1b[1;1H\x1b[?2K"),
+                w("\x1b[r\x1b[1\"q\x1b[mab\x1b[1\"qcd\x1b[!pef\x1b[?2K"),
+                w("\x1b[1\"q\x1b#8\x1b[0\"q\x1b[2;3H\x1b[?1J\x1b[?0J\x1b[2Jz"),
+            ],
+        ),
     ]
 }
 
@@ -1178,7 +1354,7 @@ fn random_marks(count: usize) -> Vec<Case> {
             for _ in 0..3 + below(4) {
                 let mut text = String::new();
                 for _ in 0..2 + below(6) {
-                    let op = below(60);
+                    let op = below(66);
                     let n = 1 + below(3);
                     match op {
                         // Text is most of it: a row and a half on average, a few wide.
@@ -1193,12 +1369,18 @@ fn random_marks(count: usize) -> Vec<Case> {
                             }
                         }
                         // Exactly to the end of the row.
-                        16 | 17 => text.push_str(&format!("\x1b[{}G{}", 1 + below(c), "=".repeat(cols as usize))),
+                        16 | 17 => text.push_str(&format!(
+                            "\x1b[{}G{}",
+                            1 + below(c),
+                            "=".repeat(cols as usize)
+                        )),
                         18 | 19 => text.push_str("\r\n"),
                         20 | 21 => text.push('\n'),
                         22 => text.push('\r'),
                         23 => text.push_str(&"\x08".repeat(1 + below(c + 2) as usize)),
-                        24..=26 => text.push_str(&format!("\x1b[{};{}H", 1 + below(r), 1 + below(c))),
+                        24..=26 => {
+                            text.push_str(&format!("\x1b[{};{}H", 1 + below(r), 1 + below(c)))
+                        }
                         27 => text.push_str(&format!("\x1b[{n}A")),
                         28 => text.push_str(&format!("\x1b[{n}B")),
                         29 => text.push_str(&format!("\x1b[{}K", below(3))),
@@ -1220,11 +1402,21 @@ fn random_marks(count: usize) -> Vec<Case> {
                                 text.push_str(&format!("\x1b[{top};{bottom}r"));
                             }
                         }
-                        40 => text.push_str(["\x1b[?7l", "\x1b[?7h", "\x1b[4h", "\x1b[4l"][below(4) as usize]),
-                        41 => text.push_str(["\x1b[?45h", "\x1b[?45l", "\x1b[?6h", "\x1b[?6l"][below(4) as usize]),
+                        40 => text.push_str(
+                            ["\x1b[?7l", "\x1b[?7h", "\x1b[4h", "\x1b[4l"][below(4) as usize],
+                        ),
+                        41 => text.push_str(
+                            ["\x1b[?45h", "\x1b[?45l", "\x1b[?6h", "\x1b[?6l"][below(4) as usize],
+                        ),
                         42 => text.push_str(
-                            ["\x1b[?1049h", "\x1b[?1049l", "\x1b[?47h", "\x1b[?47l", "\x1b[?1047h", "\x1b[?1047l"]
-                                [below(6) as usize],
+                            [
+                                "\x1b[?1049h",
+                                "\x1b[?1049l",
+                                "\x1b[?47h",
+                                "\x1b[?47l",
+                                "\x1b[?1047h",
+                                "\x1b[?1047l",
+                            ][below(6) as usize],
                         ),
                         43 => text.push_str(["\x1b7", "\x1b8"][below(2) as usize]),
                         44 => text.push_str(&format!("\x1b[{}b", 1 + below(c * 2))),
@@ -1232,8 +1424,12 @@ fn random_marks(count: usize) -> Vec<Case> {
                         46 => text.push_str(&format!("\x1b[{}G", 1 + below(c))),
                         47 => text.push_str(&format!("\x1b[{}d", 1 + below(r))),
                         // Characters of no width, and wide ones outside the first plane.
-                        48 => text.push_str(["e\u{301}", "\u{301}", "\u{200d}", "a\u{fe0f}"][below(4) as usize]),
-                        49 => text.push_str(["😀", "❤\u{fe0f}", "a b", "\u{a0}é"][below(4) as usize]),
+                        48 => text.push_str(
+                            ["e\u{301}", "\u{301}", "\u{200d}", "a\u{fe0f}"][below(4) as usize],
+                        ),
+                        49 => {
+                            text.push_str(["😀", "❤\u{fe0f}", "a b", "\u{a0}é"][below(4) as usize])
+                        }
                         50 => text.push_str(
                             &[
                                 "\x1bH".to_owned(),
@@ -1243,8 +1439,14 @@ fn random_marks(count: usize) -> Vec<Case> {
                                 format!("\x1b[{n}Z"),
                             ][below(5) as usize],
                         ),
-                        51 => text.push_str(&format!("\x1b[{n}{}", ["a", "e", "E", "F", "C", "D", "`"][below(7) as usize])),
-                        52 => text.push_str(&format!("\x1b[{n}{}", [" @", " A", "'}", "'~"][below(4) as usize])),
+                        51 => text.push_str(&format!(
+                            "\x1b[{n}{}",
+                            ["a", "e", "E", "F", "C", "D", "`"][below(7) as usize]
+                        )),
+                        52 => text.push_str(&format!(
+                            "\x1b[{n}{}",
+                            [" @", " A", "'}", "'~"][below(4) as usize]
+                        )),
                         53 => text.push_str(
                             &[
                                 format!("\x1b[?{}J", below(3)),
@@ -1253,10 +1455,26 @@ fn random_marks(count: usize) -> Vec<Case> {
                                 "\x1b[0\"q".to_owned(),
                             ][below(4) as usize],
                         ),
-                        54 => text.push_str(["\x1b(0qqx\x1b(B", "\x0e", "\x0f", "\x1b)0"][below(4) as usize]),
-                        55 => text.push_str(["\x1b[!p", "\x1b[!p", "\x1b[!p", "\x1bc"][below(4) as usize]),
-                        56 => text.push_str(["\x1b[41m", "\x1b[m", "\x1b[7m", "\x1b[1;4m"][below(4) as usize]),
-                        57 => text.push_str(["\x7f", "\0", "\x1b\x1b[C", "\x1b[3\x18", "\x0b", "\x0c"][below(6) as usize]),
+                        54 => text.push_str(
+                            ["\x1b(0qqx\x1b(B", "\x0e", "\x0f", "\x1b)0"][below(4) as usize],
+                        ),
+                        55 => text.push_str(
+                            ["\x1b[!p", "\x1b[!p", "\x1b[!p", "\x1bc"][below(4) as usize],
+                        ),
+                        56 => text.push_str(
+                            ["\x1b[41m", "\x1b[m", "\x1b[7m", "\x1b[1;4m"][below(4) as usize],
+                        ),
+                        57 => text.push_str(
+                            [
+                                "\x7f",
+                                "\0",
+                                "\x1b\x1b[C",
+                                "\x1b[3\x18",
+                                "\x0b",
+                                "\x0c",
+                                "\x1b[?5W",
+                            ][below(7) as usize],
+                        ),
                         58 => text.push_str(
                             &[
                                 format!("\x1b[{};{}f", 1 + below(r), 1 + below(c)),
@@ -1264,7 +1482,38 @@ fn random_marks(count: usize) -> Vec<Case> {
                                 "\x1b[u".to_owned(),
                             ][below(3) as usize],
                         ),
-                        _ => text.push_str(&format!("\x1b[{n}b")),
+                        59 => text.push_str(&format!("\x1b[{n}b")),
+                        // Where the cursor says it is.
+                        60 => text.push_str(["\x1b[6n", "\x1b[?6n"][below(2) as usize]),
+                        // Characters xterm.js gives another width than the engine, a soft
+                        // hyphen, a byte order mark.
+                        61 => text.push_str(
+                            [
+                                "\u{1ac0}",
+                                "\u{2630}",
+                                "\u{1734}",
+                                "\u{ad}",
+                                "\u{feff}",
+                                "1\u{fe0f}\u{20e3}",
+                            ][below(6) as usize],
+                        ),
+                        // C1 controls as UTF-8: CSI, IND, NEL, ST and one that does nothing.
+                        62 => text.push_str(
+                            &[
+                                format!("\u{9b}{n}C"),
+                                "\u{84}".to_owned(),
+                                "\u{85}".to_owned(),
+                                "\u{9c}".to_owned(),
+                                "\u{81}".to_owned(),
+                                format!("\u{9b}{n}b"),
+                            ][below(6) as usize],
+                        ),
+                        // What ends a run of text without being a sequence.
+                        63 => text.push_str(
+                            ["\x1b\x7f[C", "\x1b\r[D", "\x1bXab\x1b\\", "\x1b]0;t\x07"]
+                                [below(4) as usize],
+                        ),
+                        _ => text.push_str(&"\u{301}".repeat(1 + below(3) as usize)),
                     }
                 }
                 steps.push(w(&text));
@@ -1290,19 +1539,23 @@ fn cases() -> Vec<Case> {
 /// The scrollback the cases run with: 50 lines, or what `MUXUS_TERM_SCROLLBACK` says (the
 /// oracle reads the same variable).
 fn scrollback() -> usize {
-    std::env::var("MUXUS_TERM_SCROLLBACK").map_or(50, |lines| lines.parse().expect("a number of lines"))
+    std::env::var("MUXUS_TERM_SCROLLBACK")
+        .map_or(50, |lines| lines.parse().expect("a number of lines"))
 }
 
 /// The grid alone, in a form xterm.js can be dumped in too.
 fn grid(term: &Emulator, out: &mut String) {
     let cursor = term.cursor();
-    let _ = writeln!(out, "  cur {} {}", cursor.line, cursor.col);
+    let _ = writeln!(out, "  cur {} {}", cursor.line, term.cursor_x());
     for line in 0..term.scrollback_len() + term.rows() {
         let cells = term.styled_line(line).unwrap_or_default();
         let mut text = String::new();
         for cell in &cells {
             match cell.width {
-                0 => text.push('<'),
+                0 => {
+                    text.push('<');
+                    text.push_str(&cell.text);
+                }
                 _ if cell.text.is_empty() => text.push('.'),
                 _ => text.push_str(&cell.text.replace(' ', "_")),
             }

@@ -10,13 +10,16 @@
 mod hooks;
 mod images;
 mod resize;
+mod width;
+
+pub(crate) use width::zero_width;
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use rio_vt::ansi::CursorShape;
 use rio_vt::ansi::graphics::UpdateQueues;
-use rio_vt::config::colors::{AnsiColor, ColorRgb};
 use rio_vt::ansi::mode::{NamedPrivateMode, PrivateMode};
+use rio_vt::config::colors::{AnsiColor, ColorRgb};
 use rio_vt::crosswords::grid::Grid;
 use rio_vt::crosswords::grid::marks::Marks as CellMarks;
 use rio_vt::crosswords::pos::{Column, Cursor, Line, Pos};
@@ -37,9 +40,6 @@ pub(crate) use resize::LineMap;
 
 /// The kitty graphics placeholder character: its cell shows a piece of an image, not a glyph.
 const IMAGE_PLACEHOLDER: char = '\u{10EEEE}';
-/// COMBINING ENCLOSING KEYCAP, and the selector that makes the keycap an emoji.
-const KEYCAP: char = '\u{20E3}';
-const EMOJI_SELECTOR: char = '\u{FE0F}';
 
 /// What the engine told its owner since it was last asked.
 #[derive(Default)]
@@ -187,7 +187,7 @@ impl Core {
             saved_before_alt: None,
             saved_line: [Some(0); 2],
             images: images::Store::default(),
-            marks: Marks::new(rows, scrollback),
+            marks: Marks::new(cols, rows, scrollback),
         };
         core.hooks().keep_extra();
         core.settle();
@@ -423,6 +423,11 @@ impl Core {
         track_lines: bool,
     ) -> Resized {
         let old = self.size();
+        // xterm.js's `x`, which is past the last column where a wrap is pending.
+        let cursor = &self.term.grid.cursor;
+        let past = cursor
+            .should_wrap
+            .then(|| cursor.pos.col.0 + 1 + usize::from(self.marks.beyond));
         let resized = if self.is_alt_screen() {
             self.resize_behind(cols, rows, track_lines)
         } else {
@@ -436,6 +441,19 @@ impl Core {
             // Both screens scroll as a whole again, in xterm.js as in the engine.
             self.marks.region = (0, rows as i32 - 1);
             self.marks.other_region = None;
+            self.hooks().tabs_resized();
+            // The cursor keeps its column as far as the new width has it, and so does the
+            // saved one (`x = min(x, cols - 1)`): one that waited past the last column is in
+            // a column again and waits no more.
+            if let Some(x) = past {
+                let cursor = &mut self.term.grid.cursor;
+                cursor.pos.col = Column(x.min(cols - 1));
+                cursor.should_wrap = false;
+            }
+            self.marks.beyond = 0;
+            for saved in &mut self.marks.saved_past {
+                *saved = saved.map(|x| x.min(cols - 1));
+            }
         }
         self.marks.careful = true;
         self.term.mark_fully_damaged();
@@ -695,10 +713,19 @@ impl Core {
     /// in place. A screen without text stays as it is. The engine's own ED 2 scrolls by
     /// another count.
     pub fn erase_display(&mut self) {
+        // A cursor further past the last column than one that waits to wrap comes back to
+        // where that one is, as for any ED.
+        self.marks.beyond = 0;
         let rows = self.term.screen_lines() as i32;
+        // xterm.js measures a row to the end of its last character, and a character without
+        // a width that stands alone in the first column ends where the row starts.
         let text = (0..rows).rev().find(|row| {
             let row = self.term.grid.row(Line(*row));
-            row.iter().any(|square| has_content(*square))
+            let cells = row.cells();
+            cells
+                .iter()
+                .rposition(|square| has_content(*square))
+                .is_some_and(|last| last > 0 || !lone_mark(cells[0]))
         });
         let Some(last) = text else {
             return;
@@ -711,6 +738,60 @@ impl Core {
         self.term.grid.cursor = cursor;
     }
 
+    /// A character without a width that has no character before it to join.
+    pub fn unjoined(&mut self, c: char) {
+        self.hooks().unjoined(c);
+    }
+
+    /// A run of text is over: what is printed next starts another (see `Marks::run`).
+    pub fn end_run(&mut self) {
+        self.marks.run = false;
+    }
+
+    /// Whether the emulator is to say where the runs of text end: autowrap is off, or comes
+    /// back off with a cursor that was saved.
+    pub fn minds_runs(&self) -> bool {
+        !self.term.mode().contains(Mode::LINE_WRAP) || self.marks.saved_wrap != [true; 2]
+    }
+
+    /// A run of text with no character in it.
+    pub fn touch(&mut self) {
+        self.hooks().touch();
+    }
+
+    /// VPR.
+    pub fn rows_down(&mut self, count: u16) {
+        self.hooks().rows_down(usize::from(count));
+    }
+
+    /// REP, after a character was printed.
+    pub fn repeat(&mut self, count: u16) {
+        self.hooks().repeat(usize::from(count));
+    }
+
+    /// SL and SR: the rows of the scroll region move left or right by `count` columns.
+    pub fn shift_columns(&mut self, count: u16, left: bool) {
+        self.hooks().shift_columns(0, usize::from(count), left);
+    }
+
+    /// DECSTR.
+    pub fn soft_reset(&mut self) {
+        self.hooks().soft_reset();
+        let screen = usize::from(self.is_alt_screen());
+        self.saved_line[screen] = Some(self.scrollback_len() as i64);
+    }
+
+    /// The cursor's column as xterm.js counts it: one past the last column while the cursor
+    /// waits to wrap, and further after characters without a width were printed there.
+    pub fn cursor_x(&self) -> usize {
+        let cursor = &self.term.grid.cursor;
+        if cursor.should_wrap {
+            cursor.pos.col.0 + 1 + usize::from(self.marks.beyond)
+        } else {
+            cursor.pos.col.0
+        }
+    }
+
     /// ED 0, erase from the cursor to the end of the screen. A cursor waiting to wrap is past
     /// the last column in xterm.js, so its line keeps the character there; the engine would
     /// erase it.
@@ -721,6 +802,7 @@ impl Core {
         }
         let at = cursor.pos;
         self.marks.careful = true;
+        self.marks.beyond = 0;
         if at.row.0 + 1 < self.term.screen_lines() as i32 {
             self.term.grid.cursor.pos = pos(at.row.0 + 1, 0);
             self.term.grid.cursor.should_wrap = false;
@@ -777,7 +859,9 @@ impl Core {
         // The row that becomes the first one brings along whether it continued the last row
         // that leaves, and the row below the region still continues the region's last.
         let rows = self.term.screen_lines();
-        let wraps = |core: &Self, row: usize| core.term.grid[pos(row as i32, core.term.columns() - 1)].wrapline();
+        let wraps = |core: &Self, row: usize| {
+            core.term.grid[pos(row as i32, core.term.columns() - 1)].wrapline()
+        };
         let into = count <= bottom && wraps(self, count - 1);
         let below = bottom + 1 < rows && wraps(self, bottom);
         self.marks.careful = true;
@@ -891,10 +975,13 @@ impl Core {
         self.saved_line[usize::from(self.is_alt_screen())] = Some(line);
     }
 
-    /// After `?1049h`, which saved the primary screen's cursor: nothing scrolls there until
-    /// the program is back.
+    /// After `?1049h`, which saved the cursor of the screen it found: the line of that
+    /// screen's buffer the cursor was on, as for DECSC. The program may come back to the
+    /// primary screen another way (`?47l`) and scroll it before it restores the cursor.
     pub fn cursor_saved_for_alt(&mut self) {
-        self.saved_line[0] = None;
+        if let Some((alternate, line)) = self.marks.saved_line.take() {
+            self.saved_line[usize::from(alternate)] = Some(line);
+        }
     }
 
     /// After the engine restored the cursor (DECRC, SCORC, `?1049l`). xterm.js saves the
@@ -906,6 +993,9 @@ impl Core {
         self.marks.careful = true;
         self.term.grid.cursor.should_wrap = false;
         let screen = usize::from(self.is_alt_screen());
+        if let Some(x) = self.marks.saved_past[screen] {
+            self.term.grid.cursor.pos.col = Column(x.min(self.term.columns() - 1));
+        }
         let history = self.scrollback_len() as i64;
         match self.saved_line[screen] {
             Some(line) => {
@@ -925,23 +1015,6 @@ impl Core {
     pub fn scroll_region(&self) -> (usize, usize) {
         let (top, bottom) = self.marks.region;
         (top.max(0) as usize, bottom.max(0) as usize)
-    }
-
-    /// The scroll region as the engine has it, found by sending the cursor: in origin mode it
-    /// homes to the region's first row, and moving down stops at its last.
-    #[cfg(test)]
-    fn probed_scroll_region(&mut self) -> (usize, usize) {
-        let cursor = self.term.grid.cursor.clone();
-        let origin = self.mode(Mode::ORIGIN);
-        self.advance(b"\x1b[?6h");
-        let top = self.term.grid.cursor.pos.row.0.max(0) as usize;
-        self.advance(b"\x1b[9999B");
-        let bottom = self.term.grid.cursor.pos.row.0.max(0) as usize;
-        if !origin {
-            self.advance(b"\x1b[?6l");
-        }
-        self.term.grid.cursor = cursor;
-        (top, bottom)
     }
 
     /// Whether what is written now is protected from a selective erase (DECSCA).
@@ -1087,13 +1160,17 @@ impl Core {
         let row = self.term.grid.row(line);
         let marks = row.marks();
         let cells = row.cells();
-        let end = cells
-            .iter()
-            .rposition(|square| has_content(*square))
-            .map_or(0, |last| last + 1);
+        // xterm.js ends a line after its last cell with content, by that cell's width: a
+        // cell without a width that holds a character is not counted in.
+        let end = match cells.iter().rposition(|square| has_content(*square)) {
+            Some(last) if lone_mark(cells[last]) => last,
+            Some(last) => last + 1,
+            None => 0,
+        };
         let mut text = String::with_capacity(end);
         for (col, square) in cells[..end].iter().enumerate() {
-            if square.wide() == Wide::Spacer {
+            // The right half of a wide character; one without its left half is an empty cell.
+            if square.wide() == Wide::Spacer && col > 0 && cells[col - 1].wide() == Wide::Wide {
                 continue;
             }
             if !has_content(*square) {
@@ -1177,10 +1254,18 @@ fn has_content(square: Square) -> bool {
         && !matches!(square.wide(), Wide::Spacer | Wide::LeadingSpacer)
 }
 
+/// A character without a width in a cell of its own: one that had no character before it to
+/// join when it was printed.
+fn lone_mark(square: Square) -> bool {
+    square.wide() == Wide::Narrow && square.c() >= '\u{300}' && zero_width(square.c())
+}
+
 fn cell_text(marks: &CellMarks, col: usize, square: Square) -> CellText {
     let width = match square.wide() {
         Wide::Spacer => 0,
         Wide::Wide => 2,
+        // A cell of its own for a character without a width has none either, as in xterm.js.
+        Wide::Narrow if lone_mark(square) => 0,
         Wide::Narrow | Wide::LeadingSpacer => 1,
     };
     if !has_content(square) {
@@ -1189,13 +1274,7 @@ fn cell_text(marks: &CellMarks, col: usize, square: Square) -> CellText {
     if square.has_grapheme() {
         let mut text = String::with_capacity(8);
         text.push(square.c());
-        let marks = marks.get(col);
-        // A keycap (`1️⃣`): the engine drops the emoji selector after a digit, and without it
-        // the sequence is no emoji. xterm.js keeps what the program sent.
-        if matches!(marks.first(), Some(&KEYCAP)) && matches!(square.c(), '0'..='9' | '#' | '*') {
-            text.push(EMOJI_SELECTOR);
-        }
-        text.extend(marks);
+        text.extend(marks.get(col));
         CellText::new(text, width)
     } else {
         CellText::new(square.c(), width)

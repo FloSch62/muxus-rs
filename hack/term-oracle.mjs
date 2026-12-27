@@ -74,14 +74,14 @@ for (const line of readFileSync(join(dir, 'engine.txt.corpus'), 'utf8').split('\
     const buffer = term.buffer.active;
     out += ' step ' + index++ + '\n';
     // A pending wrap is the column past the last one in xterm.js and the last one in the engine.
-    out += '  cur ' + (buffer.baseY + buffer.cursorY) + ' ' + Math.min(buffer.cursorX, term.cols - 1) + '\n';
+    out += '  cur ' + (buffer.baseY + buffer.cursorY) + ' ' + buffer.cursorX + '\n';
     for (let y = 0; y < buffer.length; y++) {
       const row = buffer.getLine(y);
       let text = '';
       for (let x = 0; x < term.cols; x++) {
         const cell = row.getCell(x);
         const chars = cell ? cell.getChars() : '';
-        if (cell && cell.getWidth() === 0) text += '<';
+        if (cell && cell.getWidth() === 0) text += '<' + chars;
         else if (chars === '') text += '.';
         else text += chars.replaceAll(' ', '_');
       }

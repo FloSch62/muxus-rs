@@ -427,16 +427,31 @@ impl Emulator {
     /// Process program output.
     pub fn write(&mut self, data: &[u8]) {
         let before = self.lines_trimmed() + self.scrollback_len() as u64;
+        // A run of text does not go on from one write to the next.
+        self.core.end_run();
+        self.filter.mind_runs(self.core.minds_runs());
         let segments = self.filter.feed(data);
         for segment in segments {
             match segment {
                 Segment::Bytes(bytes) => self.core.process(&bytes),
+                Segment::RunEnds => self.core.end_run(),
+                Segment::Touch => self.core.touch(),
+                Segment::RowsDown(count) => self.core.rows_down(count),
                 Segment::Osc { code, data } => self.handle_osc(code, &data),
                 // ED 2. On the normal screen the screen's lines scroll into the scrollback
                 // instead of being blanked (xterm.js's `scrollOnEraseInDisplay`), so a shell
                 // that clears on login cannot destroy restored history.
                 Segment::EraseDisplay => self.core.erase_display(),
+                Segment::Unjoined(character) => self.core.unjoined(character),
+                Segment::Repeat(count) => self.core.repeat(count),
+                Segment::ShiftColumns { count, left } => self.core.shift_columns(count, left),
                 Segment::Reset { hard } => {
+                    if !hard {
+                        // DECSTR: the cursor's style is the configured one again.
+                        self.core.soft_reset();
+                        self.cursor_shape = None;
+                        self.cursor_blink = None;
+                    }
                     if hard && self.implicit_cr {
                         // The option outlives a reset, as xterm.js's does.
                         self.apply_implicit_cr();
@@ -747,8 +762,8 @@ impl Emulator {
             Query::SecondaryAttributes => "\x1b[>0;276;0c".to_string(),
             Query::Version => format!("\x1bP>|xterm.js({XTERM_VERSION})\x1b\\"),
             Query::CursorPosition => {
-                let cursor = self.core.cursor();
-                format!("\x1b[?{};{}R", cursor.row + 1, cursor.col + 1)
+                let row = self.core.cursor().row;
+                format!("\x1b[?{};{}R", row + 1, self.core.cursor_x() + 1)
             }
             Query::Mode { private, mode } => {
                 let value = self.mode_report(private, mode);
@@ -920,6 +935,13 @@ impl Emulator {
             shape: self.cursor_shape,
             blink: self.cursor_blink,
         }
+    }
+
+    /// The cursor's column as xterm.js counts it (`buffer.cursorX`): the number of columns
+    /// while the cursor waits at the end of a row to wrap, where [`Emulator::cursor`] has the
+    /// last column.
+    pub fn cursor_x(&self) -> usize {
+        self.core.cursor_x()
     }
 
     // ---- lines and scrolling -------------------------------------------------------------
@@ -2265,7 +2287,7 @@ mod tests {
                 (9, 2),
                 (12, 1),
                 (25, 1),
-                (45, 0),
+                (45, 2),
                 (47, 2),
                 (66, 2),
                 (67, 4),
