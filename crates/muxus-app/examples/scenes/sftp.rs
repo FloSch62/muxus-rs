@@ -17,7 +17,8 @@
 //! beside web-01) and `local` (this computer's files, in the sidebar).
 //! `MUXUS_SCENE=preview` shows a file as itself or the page that stands in for it, by
 //! `MUXUS_PREVIEW=picture|font|pdf|binary`, or the file `MUXUS_PREVIEW_FILE` names;
-//! `MUXUS_PDF` works the reader of a PDF (see there).
+//! `MUXUS_PDF` works the reader of a PDF and `MUXUS_AUDIO` the player of a sound file (see
+//! there).
 //! `MUXUS_SFTP_VIEW=details|tree|icons|large-icons` picks the view (the tree opens `conf` and
 //! `logs`), `MUXUS_SFTP_SELECT=a,b` selects entries, `MUXUS_SFTP_SECOND=local` shows this
 //! computer's files on the second side, and `MUXUS_SFTP_SECOND=host:<alias>` a host of the
@@ -43,6 +44,9 @@ use muxus_app::features::sftp::preview_page::{
     FilePreviewPage, FilePreviewRequest, PreviewHooks, Refused,
 };
 use muxus_app::features::sftp::selection::SftpSelectGesture;
+use muxus_app::features::sftp::sound::controls::Part;
+use muxus_app::features::sftp::sound::sink::{ClockSink, SinkProbe};
+use muxus_app::features::sftp::sound_view::SoundOutput;
 use muxus_app::features::sftp::view::FileBrowserView;
 use muxus_app::features::sftp::window::{SftpWindow, SftpWindowLaunch};
 use muxus_app::features::sftp::{self, services};
@@ -601,7 +605,80 @@ pub fn main() {
                             ..PreviewHooks::default()
                         },
                     };
+                    // `MUXUS_AUDIO`: what is done in the player of a sound file once the file is
+                    // read, in order: `play` (or pause), `seek:<seconds>`, `run:<milliseconds>`
+                    // (so much of the sound is heard), `volume:<0 to 1>`, `mute`,
+                    // `rate:<speed>`, `menu`, `speeds`, `over:<play|timeline|volume|slider|more|none>`
+                    // (the pointer is there). The sound plays to nobody, against a clock that
+                    // only `run` moves, so a picture of it is the same each time.
+                    let audio = std::env::var("MUXUS_AUDIO").ok();
+                    let clock = std::sync::Arc::new(std::sync::Mutex::new(None::<SinkProbe>));
+                    if audio.is_some() {
+                        let clock = clock.clone();
+                        cx.set_global(SoundOutput(std::sync::Arc::new(move |format| {
+                            let (sink, probe) = ClockSink::manual(format);
+                            *clock.lock().unwrap() = Some(probe);
+                            Box::new(sink)
+                        })));
+                    }
                     let page = cx.new(|cx| FilePreviewPage::new(request, cx));
+                    if let Some(steps) = audio {
+                        let page = page.clone();
+                        cx.spawn(async move |cx| {
+                            let pause = async |cx: &mut muxus_ui::gpui_kit::AsyncApp, ms: u64| {
+                                cx.background_executor()
+                                    .timer(std::time::Duration::from_millis(ms))
+                                    .await;
+                            };
+                            let player = loop {
+                                pause(cx, 100).await;
+                                let player = cx.update(|cx| page.read(cx).player());
+                                if let Some(player) = player
+                                    && cx.update(|cx| player.read(cx).is_ready())
+                                {
+                                    break player;
+                                }
+                            };
+                            for step in steps.split(',') {
+                                pause(cx, 400).await;
+                                let (step, value) = step.split_once(':').unwrap_or((step, ""));
+                                if step == "run" {
+                                    // In small steps: the player's thread feeds the sink as
+                                    // the sink's clock goes on.
+                                    let total = value.parse::<u64>().unwrap_or_default();
+                                    for _ in 0..total / 20 {
+                                        if let Some(probe) = clock.lock().unwrap().as_ref() {
+                                            probe.advance(std::time::Duration::from_millis(20));
+                                        }
+                                        pause(cx, 25).await;
+                                    }
+                                    continue;
+                                }
+                                player.update(cx, |player, cx| match step {
+                                    "play" => player.toggle_play(cx),
+                                    "seek" => player.seek(value.parse().unwrap_or_default(), cx),
+                                    "volume" => player.set_volume(value.parse().unwrap_or(1.), cx),
+                                    "mute" => player.toggle_mute(cx),
+                                    "rate" => player.set_rate(value.parse().unwrap_or(1.), cx),
+                                    "menu" => player.toggle_menu(cx),
+                                    "speeds" => player.show_speeds(false, cx),
+                                    "over" => player.point_at(
+                                        match value {
+                                            "play" => Some(Part::Play),
+                                            "timeline" => Some(Part::Timeline),
+                                            "volume" => Some(Part::Mute),
+                                            "slider" => Some(Part::Volume),
+                                            "more" => Some(Part::More),
+                                            _ => None,
+                                        },
+                                        cx,
+                                    ),
+                                    _ => {}
+                                });
+                            }
+                        })
+                        .detach();
+                    }
                     // `MUXUS_PDF`: what is done in the reader once it is there, in order:
                     // `menu`, `fit`, `sidebar`, `two`, `rotate`, `zoom-in`, `zoom-out`,
                     // `page:<number>`, `properties`, `password:<typed>`, `submit`.
