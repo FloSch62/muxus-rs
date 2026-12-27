@@ -2600,10 +2600,13 @@ enum Random {
     Options,
     /// Nothing; the writes have bytes in them that are no UTF-8 (`MUXUS_TERM_BYTES`).
     Bytes,
+    /// Nothing; the writes have sequences in them that are put together at random, most of
+    /// which mean nothing (`MUXUS_TERM_SEQUENCES`).
+    Sequences,
 }
 
 fn random_marks(count: usize, kind: Random) -> Vec<Case> {
-    let resized = !matches!(kind, Random::Marks | Random::Bytes);
+    let resized = !matches!(kind, Random::Marks | Random::Bytes | Random::Sequences);
     let mut state = 0xD1B5_4A32_D192_ED03_u64;
     let mut below = move |limit: u64| {
         state ^= state << 13;
@@ -2783,6 +2786,70 @@ fn random_marks(count: usize, kind: Random) -> Vec<Case> {
                         _ => text.push_str(&"\u{301}".repeat(1 + below(3) as usize)),
                     }
                 }
+                if kind == Random::Sequences {
+                    // Escapes, control sequences and strings of any make, anywhere, and the
+                    // characters a character set stands in for.
+                    let mut bytes = text.into_bytes();
+                    for _ in 0..1 + below(4) {
+                        let mut sequence = Vec::new();
+                        match below(8) {
+                            0 | 1 => {
+                                sequence.push(0x1b);
+                                for _ in 0..[0, 0, 1, 1, 1, 2][below(6) as usize] {
+                                    sequence.push(b" #%()*+-./"[below(10) as usize]);
+                                }
+                                sequence.push(if below(4) == 0 {
+                                    0x30 + below(0x4f) as u8
+                                } else {
+                                    b"0456789ABCDEFGHKMQRYZ=><cno|}~@G\\"[below(33) as usize]
+                                });
+                            }
+                            2..=4 => {
+                                sequence.extend_from_slice(b"\x1b[");
+                                sequence.extend_from_slice(
+                                    [&b""[..], b"", b"", b"", b"?", b"?", b">", b"<", b"="]
+                                        [below(9) as usize],
+                                );
+                                let params = [
+                                    "", "0", "1", "2", "3", "4", "5", "6", "7", "12", "20", "25",
+                                    "45", "47", "66", "1048", "1049", "2:3", "38;5;1",
+                                ];
+                                for index in 0..below(4) {
+                                    if index > 0 {
+                                        sequence.push(b';');
+                                    }
+                                    sequence.extend_from_slice(
+                                        params[below(params.len() as u64) as usize].as_bytes(),
+                                    );
+                                }
+                                if below(4) == 0 {
+                                    sequence.push(b" !\"$'#*+&"[below(9) as usize]);
+                                }
+                                sequence.push(0x40 + below(0x3f) as u8);
+                            }
+                            5 => sequence.push([0x0e, 0x0f][below(2) as usize]),
+                            6 => {
+                                sequence.push(0x1b);
+                                sequence.push(b"P_^X]"[below(5) as usize]);
+                                for _ in 0..below(5) {
+                                    sequence.push(b"0;1$q+qabm \x07"[below(12) as usize]);
+                                }
+                                sequence.extend_from_slice(
+                                    [&b"\x1b\\"[..], b"\x07", b"\x18", b""][below(4) as usize],
+                                );
+                            }
+                            _ => {
+                                for _ in 0..1 + below(4) {
+                                    sequence.push(b"#[]{}|~_`@^\\ajqx"[below(16) as usize]);
+                                }
+                            }
+                        }
+                        let at = below(bytes.len() as u64 + 1) as usize;
+                        bytes.splice(at..at, sequence);
+                    }
+                    steps.push(Step::Write(bytes));
+                    continue;
+                }
                 if kind == Random::Bytes {
                     // Bytes that are no UTF-8, anywhere: in the text, in a character, in a
                     // sequence. And a byte gone from somewhere.
@@ -2828,6 +2895,7 @@ fn random_marks(count: usize, kind: Random) -> Vec<Case> {
             let kind = match kind {
                 Random::Marks => "marks",
                 Random::Bytes => "bytes",
+                Random::Sequences => "sequences",
                 Random::Mixed => "mixed",
                 Random::Options => "options",
             };
@@ -2859,6 +2927,10 @@ fn cases() -> Vec<Case> {
     if let Ok(count) = std::env::var("MUXUS_TERM_BYTES") {
         let count = count.parse().expect("a number of cases");
         cases.extend(random_marks(count, Random::Bytes));
+    }
+    if let Ok(count) = std::env::var("MUXUS_TERM_SEQUENCES") {
+        let count = count.parse().expect("a number of cases");
+        cases.extend(random_marks(count, Random::Sequences));
     }
     cases
 }

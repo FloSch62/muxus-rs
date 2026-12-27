@@ -178,6 +178,25 @@ enum State {
     DcsQueryEscape,
 }
 
+/// How a control sequence began, which decides one thing: whether a private marker (`?`, `>`,
+/// `<`, `=`) still counts after a control character or DEL that came first. xterm.js reads
+/// `ESC [` and what follows in one go where it has them and one more character in the same
+/// write, and from there on it is past the place of the marker, whatever it has read; where
+/// it has not (the write ends there, a control stands between the two, or the sequence
+/// begins with the one byte of CSI or right after a string) it goes by its table, in which a
+/// control leaves the place as it was.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Entry {
+    /// By the table.
+    Table,
+    /// In one go, with nothing read after `ESC [` yet.
+    Fast,
+    /// In one go, and past the place of the marker.
+    Past,
+    /// A marker came where none counts: nothing comes of the sequence.
+    Dead,
+}
+
 /// How far a string that is passed on has come. xterm.js takes a character that is not ASCII
 /// for data only once the string has begun in earnest: an APC after its first byte, a DCS
 /// after the byte that ends its parameters. Before that, and anywhere in SOS and PM, such a
@@ -293,6 +312,13 @@ pub struct StreamFilter {
     partial: Vec<u8>,
     /// Where a string that is passed on stands (see [`Opening`]).
     opening: Opening,
+    /// How the control sequence under way began (see [`Entry`]).
+    entry: Entry,
+    /// Whether a character was the one printed last when the OSC under way began.
+    before_osc: bool,
+    /// The escape read last can begin a control sequence the short way (see [`Entry`]): it
+    /// came in this write, outside an OSC, DCS or APC string, and nothing came after it.
+    escaped: bool,
     /// The write being taken in is not plain ASCII: it was decoded, and its text is looked at
     /// character by character.
     decoded: bool,
@@ -313,6 +339,9 @@ impl Default for StreamFilter {
             printed: false,
             partial: Vec::new(),
             opening: Opening::Data,
+            entry: Entry::Table,
+            before_osc: false,
+            escaped: false,
             decoded: false,
             runs: false,
             out: Vec::new(),
@@ -398,6 +427,11 @@ impl StreamFilter {
     }
 
     pub fn feed(&mut self, input: &[u8]) -> Vec<Segment> {
+        // What xterm.js reads in one go, it reads within one write.
+        self.escaped = false;
+        if self.entry == Entry::Fast {
+            self.entry = Entry::Table;
+        }
         let mut begun = 0;
         if !self.partial.is_empty() {
             // The character the write before ended in the middle of, with what can continue it.
@@ -590,7 +624,9 @@ impl StreamFilter {
                 self.printed_by(run);
             }
             State::StringPass | State::OscPass => self.bytes.extend_from_slice(run),
-            State::Csi => self.pending.extend_from_slice(run),
+            State::Csi if self.entry == Entry::Table && self.pending.len() > 2 => {
+                self.pending.extend_from_slice(run);
+            }
             State::OscPayload => {
                 let room = MAX_OSC_PAYLOAD.saturating_sub(self.pending.len());
                 self.pending.extend_from_slice(&run[..run.len().min(room)]);
@@ -697,8 +733,16 @@ impl StreamFilter {
             }
             return;
         }
+        let dropped = matches!(
+            self.state,
+            State::OscCode | State::OscPayload | State::OscPass
+        );
         self.abandon();
+        if dropped {
+            self.printed = self.before_osc;
+        }
         let start = |filter: &mut Self, byte| {
+            filter.escaped = false;
             filter.state = State::Escape;
             filter.pending.clear();
             filter.pending.push(0x1b);
@@ -757,7 +801,7 @@ impl StreamFilter {
                 bytes.iter().for_each(|&byte| self.step(byte));
             }
             State::StringPass if self.opening == Opening::DcsIgnore => {}
-            State::Csi if csi_ignored(&self.pending[2..]) => {}
+            State::Csi if self.entry == Entry::Dead || csi_ignored(&self.pending[2..]) => {}
             // The escape before it has ended the string.
             State::OscEscape => self.finish_osc(),
             State::DcsQueryEscape => self.finish_dcs_query(),
@@ -773,6 +817,24 @@ impl StreamFilter {
         if byte >= c1::FIRST {
             // Only a decoded write has such bytes.
             return self.control(byte);
+        }
+        if byte == 0x1b {
+            self.escaped = match self.state {
+                State::Ground | State::Escape | State::EscapeIntermediate | State::Csi => true,
+                State::StringPass => self.opening == Opening::SosPm,
+                _ => false,
+            };
+        } else if self.state == State::Escape && byte != b'[' {
+            self.escaped = false;
+        }
+        if self.state == State::Csi && self.entry == Entry::Fast {
+            // Whatever this byte is, xterm.js has read past the place of the marker with it;
+            // the marker itself is read below as the first byte it is.
+            self.entry = Entry::Past;
+            if matches!(byte, 0x3c..=0x3f) && self.pending.len() == 2 {
+                self.pending.push(byte);
+                return;
+            }
         }
         match self.state {
             State::Ground => {
@@ -804,8 +866,16 @@ impl StreamFilter {
                 b'[' => {
                     self.pending.push(byte);
                     self.state = State::Csi;
+                    self.entry = if self.escaped {
+                        Entry::Fast
+                    } else {
+                        Entry::Table
+                    };
                 }
                 b']' => {
+                    // Where the string ends, no character is the last one printed any more.
+                    // It need not end: the one byte of CSI and its like drop it as it is.
+                    self.before_osc = self.printed;
                     self.printed = false;
                     self.pending.push(byte);
                     self.osc_code = 0;
@@ -816,13 +886,16 @@ impl StreamFilter {
                     self.state = State::DcsStart;
                 }
                 b'_' | b'^' | b'X' => {
+                    // Nothing comes of an SOS or PM string in xterm.js, whatever is in it,
+                    // and it ends where an escape or CAN or SUB does: so it stops here, and
+                    // the engine, to which BEL ends one, is given none of it.
                     self.opening = Opening::SosPm;
                     if byte == b'_' {
                         self.opening = Opening::Apc;
                         self.begin_picture(Picture::Kitty);
+                        self.bytes.extend_from_slice(&self.pending);
+                        self.bytes.push(byte);
                     }
-                    self.bytes.extend_from_slice(&self.pending);
-                    self.bytes.push(byte);
                     self.pending.clear();
                     self.state = State::StringPass;
                 }
@@ -924,10 +997,15 @@ impl StreamFilter {
             },
             State::Csi => match byte {
                 0x40..=0x7e => {
+                    self.state = State::Ground;
+                    if self.entry == Entry::Dead {
+                        // And the character printed last is still that.
+                        self.pending.clear();
+                        return;
+                    }
                     self.pending.push(byte);
                     // The buffer goes back afterwards, so its capacity is reused.
                     let sequence = std::mem::take(&mut self.pending);
-                    self.state = State::Ground;
                     self.finish_csi(&sequence);
                     self.pending = sequence;
                     self.pending.clear();
@@ -937,6 +1015,11 @@ impl StreamFilter {
                     self.pending.clear();
                     self.pending.push(0x1b);
                     self.state = State::Escape;
+                }
+                // A private marker has its place right after `ESC [`. After a control or
+                // DEL it still has it where xterm.js goes by its table (see `Entry`).
+                0x3c..=0x3f if self.pending.len() == 2 && self.entry == Entry::Past => {
+                    self.entry = Entry::Dead;
                 }
                 // A control acts at once, and the sequence goes on; CAN and SUB end it.
                 0x00..=0x1f => {
@@ -1021,7 +1104,9 @@ impl StreamFilter {
             }
             State::OscPass => self.step_osc_pass(byte),
             State::StringPass => {
-                self.bytes.push(byte);
+                if self.opening != Opening::SosPm {
+                    self.bytes.push(byte);
+                }
                 if self.opening != Opening::Data {
                     self.opening = self.opening.after(byte);
                 }
@@ -1042,14 +1127,19 @@ impl StreamFilter {
                 }
             }
             State::StringEscape => {
+                let passed = self.opening != Opening::SosPm;
                 if byte == b'\\' {
                     self.printed = false;
-                    self.bytes.push(byte);
+                    if passed {
+                        self.bytes.push(byte);
+                    }
                     self.end_string();
                 } else {
                     // ESC ends the string and starts a new sequence, which the engine is
                     // given whole or not at all: so it is told to drop the escape it has.
-                    self.bytes.push(0x18);
+                    if passed {
+                        self.bytes.push(0x18);
+                    }
                     self.end_string();
                     self.state = State::Escape;
                     self.pending.clear();
@@ -1365,9 +1455,61 @@ impl StreamFilter {
             {
                 self.push(Segment::Reset { hard: false });
             }
-            _ => self.bytes.extend_from_slice(sequence),
+            // SD by its other name, which the engine does not know.
+            (None, false, b'^') => {
+                self.bytes
+                    .extend_from_slice(&sequence[..sequence.len() - 1]);
+                self.bytes.push(b'T');
+            }
+            _ => {
+                // The engine knows sequences xterm.js has no handler for; nothing comes of
+                // those.
+                if csi_known(private, intermediates, body, final_byte) {
+                    self.bytes.extend_from_slice(sequence);
+                }
+            }
         }
     }
+}
+
+/// Whether xterm.js has a handler for a control sequence with this private marker, these
+/// intermediate bytes and this final byte (the handlers `InputHandler` registers, and the
+/// color stack this terminal has besides).
+fn csi_known(private: Option<u8>, intermediates: bool, body: &[u8], final_byte: u8) -> bool {
+    if !intermediates {
+        return match private {
+            None => matches!(
+                final_byte,
+                b'@'..=b'M'
+                    | b'P'
+                    | b'S'
+                    | b'T'
+                    | b'X'
+                    | b'Z'
+                    | b'`'..=b'h'
+                    | b'l'
+                    | b'm'
+                    | b'n'
+                    | b'r'..=b'u'
+            ),
+            Some(b'?') => matches!(final_byte, b'J' | b'K' | b'S' | b'h' | b'l' | b'n' | b'u'),
+            Some(b'>') => matches!(final_byte, b'c' | b'q' | b'u'),
+            Some(_) => final_byte == b'u',
+        };
+    }
+    let from = body
+        .iter()
+        .position(|byte| (0x20..=0x2f).contains(byte))
+        .unwrap_or(body.len());
+    matches!(
+        (private, &body[from..], final_byte),
+        (None, b" ", b'@' | b'A' | b'q')
+            | (None, b"!", b'p')
+            | (None, b"'", b'}' | b'~')
+            | (None, b"\"", b'q')
+            | (None | Some(b'?'), b"$", b'p')
+            | (None, b"#", b'P' | b'Q' | b'R')
+    )
 }
 
 /// Copy decoded text, with each C1 control as its one byte and without byte order marks.
@@ -1440,7 +1582,8 @@ fn push_decoded(out: &mut Vec<u8>, text: &[u8]) {
 }
 
 fn parse_first_param(body: &[u8]) -> Option<u32> {
-    let first = body.split(|b| *b == b';').next()?;
+    // What follows a colon belongs to the parameter without being its value.
+    let first = body.split(|b| matches!(b, b';' | b':')).next()?;
     if first.is_empty() {
         return Some(0);
     }
@@ -1668,9 +1811,9 @@ mod tests {
             let (head, tail) = sent.as_bytes().split_at(file.len() - 1);
             assert_eq!(run(&[head, tail]), string_then(file, Picture::Iterm, "y"));
         }
-        // A privacy message and a start of string carry none.
-        let other = "\x1b^note\x1b\\\x1bXnote\x1b\\y";
-        assert_eq!(run(&[other.as_bytes()]), [bytes(other)]);
+        // Nothing comes of a privacy message or a start of string, and BEL does not end one.
+        let other = "\x1b^note\x1b\\\x1bXno\x07te\x1b\\y";
+        assert_eq!(run(&[other.as_bytes()]), [bytes("y")]);
         let hyperlink = "\x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\";
         assert_eq!(run(&[hyperlink.as_bytes()]), [bytes(hyperlink)]);
     }
@@ -1701,14 +1844,11 @@ mod tests {
             [bytes("\x1b[1;4:2;38;5;21;48;2;21;21;21;58;5;21;4:2m")]
         );
         // ANSI white and black are the engine's own colors 7 and 0.
-        for kept in [
-            "\x1b[1;37;40m",
-            "\x1b[38;5;7m\x1b[48:5:0m",
-            "\x1b[38:5:21m",
-            "\x1b[>4;1m",
-        ] {
+        for kept in ["\x1b[1;37;40m", "\x1b[38;5;7m\x1b[48:5:0m", "\x1b[38:5:21m"] {
             assert_eq!(run(&[kept.as_bytes()]), [bytes(kept)]);
         }
+        // XTMODKEYS is no SGR, and xterm.js has no handler for it: nothing comes of it.
+        assert_eq!(run(&[b"\x1b[>4;1m"]), []);
     }
 
     #[test]
@@ -1735,15 +1875,16 @@ mod tests {
             run(&[b"\x1b[14t\x1b[21t"]),
             [Segment::WindowOp(vec![14]), Segment::WindowOp(vec![21])]
         );
-        // The color stack is handled here and never reaches the engine; `CSI P` (DCH) and
-        // other `#` sequences (XTPUSHSGR) pass on.
+        // The color stack is handled here and never reaches the engine; `CSI P` (DCH)
+        // passes on, and nothing comes of other `#` sequences (XTPUSHSGR), which xterm.js
+        // does not have.
         assert_eq!(
             run(&[b"\x1b[#P\x1b[2;3#Q\x1b[#R\x1b[2P\x1b[#{"]),
             [
                 Segment::PushColors(vec![]),
                 Segment::PopColors(vec![2, 3]),
                 Segment::ReportColors,
-                bytes("\x1b[2P\x1b[#{"),
+                bytes("\x1b[2P"),
             ]
         );
         assert_eq!(
@@ -2016,7 +2157,6 @@ mod tests {
                 query(Query::PrimaryAttributes),
                 query(Query::SecondaryAttributes),
                 query(Query::Version),
-                bytes("\x1b[=c"),
             ]
         );
         // A request with another parameter has no answer in xterm.js, and none from the engine.
@@ -2044,10 +2184,11 @@ mod tests {
                 }),
             ]
         );
-        // DECSTR and DECSCL end in `p` as well and are not questions.
+        // DECSTR and DECSCL end in `p` as well and are not questions; xterm.js does not have
+        // the second.
         assert_eq!(
             run(&[b"\x1b[62;1\"p\x1b[!p"]),
-            [bytes("\x1b[62;1\"p"), Segment::Reset { hard: false }]
+            [Segment::Reset { hard: false }]
         );
         // DECRQSS is answered, XTGETTCAP is not; both end at ST, in one read or several.
         assert_eq!(
@@ -2294,6 +2435,6 @@ mod tests {
         assert_eq!(run(&[b"\x1b\r[D"]), [bytes("\r\x1b[D")]);
         // The escape that ends an SOS or PM string is a sequence as any other: no character
         // is the one before after it.
-        assert_eq!(run(&[b"a\x1bXxy\x1b\\\x1b[2b"]), [bytes("a\x1bXxy\x1b\\")]);
+        assert_eq!(run(&[b"a\x1bXxy\x1b\\\x1b[2b"]), [bytes("a")]);
     }
 }

@@ -1886,6 +1886,11 @@ impl Handler for Hooks<'_> {
             self.marks.reverse_wrap = true;
             return;
         }
+        if mode == PrivateMode::Named(NamedPrivateMode::ColumnMode) {
+            // DECCOLM, which xterm.js has only for a host that lets programs size the
+            // window, and Muxus does not.
+            return;
+        }
         if mode == PrivateMode::Unknown(2) {
             // DECANM, of which xterm.js has this much: the four sets are ASCII.
             for slot in 0..4 {
@@ -1924,6 +1929,9 @@ impl Handler for Hooks<'_> {
     fn unset_private_mode(&mut self, mode: PrivateMode) {
         if mode == PrivateMode::Unknown(45) {
             self.marks.reverse_wrap = false;
+            return;
+        }
+        if mode == PrivateMode::Named(NamedPrivateMode::ColumnMode) {
             return;
         }
         self.take_care();

@@ -204,6 +204,11 @@ impl std::fmt::Debug for Emulator {
     }
 }
 
+/// xterm.js reads a write in pieces of this many bytes (its `MAX_PARSEBUFFER_LENGTH`), and a
+/// few things go by where a piece ends: a control sequence that begins right there is read by
+/// the table of its parser and not in one go (see the stream filter's `Entry`).
+const MAX_READ: usize = 131_072;
+
 impl Emulator {
     pub fn new(config: EmulatorConfig, theme: &TerminalTheme) -> Self {
         let cell_size = (8.0, 17.0);
@@ -464,6 +469,15 @@ impl Emulator {
 
     /// Process program output.
     pub fn write(&mut self, data: &[u8]) {
+        if data.len() <= MAX_READ {
+            return self.write_piece(data);
+        }
+        data.chunks(MAX_READ)
+            .for_each(|piece| self.write_piece(piece));
+    }
+
+    /// One write, as long as xterm.js reads at once.
+    fn write_piece(&mut self, data: &[u8]) {
         let before = self.lines_trimmed() + self.scrollback_len() as u64;
         // A run of text does not go on from one write to the next.
         self.core.end_run();
