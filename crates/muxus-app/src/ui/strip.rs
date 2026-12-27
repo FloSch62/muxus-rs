@@ -28,9 +28,9 @@ use muxus_ui::color::{alpha, try_hex};
 use muxus_ui::gpui_kit::prelude::FluentBuilder;
 use muxus_ui::gpui_kit::{
     Animation, AnimationExt, AnyElement, AnyView, App, AppContext, BoxShadow, ClickEvent, Context,
-    CursorStyle, Div, DragMoveEvent, ElementId, Hsla, InteractiveElement, IntoElement,
-    KeyDownEvent, MouseButton, MouseDownEvent, ParentElement, Pixels, Point, Render, SharedString,
-    StatefulInteractiveElement, Styled, Window, canvas, div, img, point, px,
+    CursorStyle, Div, ElementId, Hsla, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
+    MouseDownEvent, ParentElement, Pixels, Point, Render, SharedString, StatefulInteractiveElement,
+    Styled, Window, canvas, div, img, point, px,
 };
 use muxus_ui::host_icon::{host_icon, host_icon_asset};
 use muxus_ui::host_name::host_name;
@@ -50,9 +50,7 @@ use crate::ui::group_controls::GroupLook;
 use crate::ui::paste_progress::tab_paste_progress;
 use crate::ui::prefs::TabNumberVisibility;
 use crate::ui::shell::{AppShell, ShellMenu};
-use crate::ui::sidebar_dnd::DraggedTreeRow;
 use crate::ui::tab_drag::viewport_width;
-use muxus_app::features::hosts_tab::DraggedHosts;
 
 /// A tab being dragged within or between rows of tabs.
 #[derive(Clone, Debug)]
@@ -719,38 +717,9 @@ impl AppShell {
                 }),
             );
         }
-        // A dragged tab over the row: live resorting in its own row, the insertion line in
-        // another; a drop past the last tab goes last.
-        {
-            let pane = ctx.pane_id.clone();
-            let drop_pane = ctx.pane_id.clone();
-            strip = strip
-                .on_drag_move(
-                    cx.listener(move |this, event: &DragMoveEvent<DraggedTab>, _, cx| {
-                        let dragged = event.drag(cx).tab_id.clone();
-                        this.tab_dragged_over(
-                            &pane,
-                            &dragged,
-                            event.event.position,
-                            event.bounds,
-                            cx,
-                        );
-                    }),
-                )
-                .on_drop(cx.listener(move |this, dragged: &DraggedTab, _, cx| {
-                    this.drop_tab(&dragged.tab_id, &drop_pane, None, Edge::After, cx);
-                }));
-            // Hosts dragged out of the Hosts panel or the hosts tab open in this pane.
-            let hosts_pane = ctx.pane_id.clone();
-            let tab_hosts_pane = ctx.pane_id.clone();
-            strip = strip
-                .on_drop(cx.listener(move |this, _: &DraggedTreeRow, _, cx| {
-                    this.drop_sidebar_hosts(&hosts_pane, None, cx);
-                }))
-                .on_drop(cx.listener(move |this, dragged: &DraggedHosts, _, cx| {
-                    this.drop_tab_hosts(dragged, &tab_hosts_pane, None, cx);
-                }));
-        }
+        // What the row takes of a drag is the drops' (`ui::tab_drag`): a tab, hosts, a listed
+        // session and the tools of the rail.
+        strip = self.strip_drops(strip, &ctx.pane_id, cx);
         let drop = self
             .tab_motion
             .drop
@@ -853,6 +822,8 @@ impl AppShell {
             ));
         }
         self.strip.rows.insert(ctx.key.clone(), row_layout);
+        // A tab of a split can be let go over the buttons to leave it.
+        let actions = actions.children(self.separate_hint(&ctx, actions_width, &theme));
         strip.child(tabs_area).child(actions).into_any_element()
     }
 
@@ -1430,6 +1401,8 @@ impl AppShell {
                 Edge::After => line.right_0(),
             });
         }
+        // What letting go on the middle of the tab would do, named over it.
+        el = el.children(self.strip_hint_on(&tab.id, false, theme));
         // The strip copy stays in place, dimmed, while its drag image follows the pointer, the
         // way browser tabs behave.
         if self.tab_motion.dragging.as_deref() == Some(tab.id.as_str()) {
@@ -1445,8 +1418,6 @@ impl AppShell {
         let (click_id, middle_id, menu_id, key_id, drop_id) =
             (id.clone(), id.clone(), id.clone(), id.clone(), id.clone());
         let drop_pane = ctx.pane_id.clone();
-        let (hosts_target, tab_hosts_target) = (id.clone(), id.clone());
-        let (hosts_pane, tab_hosts_pane) = (ctx.pane_id.clone(), ctx.pane_id.clone());
         el.on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                 this.show_tab(&click_id, window, cx);
@@ -1487,16 +1458,6 @@ impl AppShell {
                 cx.stop_propagation();
                 let edge = geometry_edge(&this.geometry, &drop_id, window);
                 this.drop_tab(&dragged.tab_id, &drop_pane, Some(&drop_id), edge, cx);
-            }))
-            // Hosts dragged out of the Hosts panel or the hosts tab are shown beside the tab
-            // they land on.
-            .on_drop(cx.listener(move |this, _: &DraggedTreeRow, _, cx| {
-                cx.stop_propagation();
-                this.drop_sidebar_hosts(&hosts_pane, Some(&hosts_target), cx);
-            }))
-            .on_drop(cx.listener(move |this, dragged: &DraggedHosts, _, cx| {
-                cx.stop_propagation();
-                this.drop_tab_hosts(dragged, &tab_hosts_pane, Some(&tab_hosts_target), cx);
             }))
             .into_any_element()
     }

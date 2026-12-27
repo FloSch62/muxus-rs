@@ -127,7 +127,7 @@ impl AppShell {
         let menu = self
             .sidebar
             .update(cx, |sidebar, cx| sidebar.render_outside_menu(cx));
-        let (over, dropped) = (view.clone(), view.clone());
+        let (over, dropped, own) = (view.clone(), view.clone(), view.clone());
         Some(
             div()
                 .id("hosts-tab")
@@ -137,7 +137,8 @@ impl AppShell {
                         let position = event.event.position;
                         let drag = HostDragState {
                             source: this.sidebar.read(cx).drag.source.clone(),
-                            over_canvas: false,
+                            // Where the canvas takes the hosts, the tab shows no place.
+                            over_canvas: this.tab_motion.canvas.aim.is_some(),
                         };
                         over.update(cx, |tab, cx| {
                             tab.set_host_drag(drag, cx);
@@ -158,6 +159,16 @@ impl AppShell {
                         sidebar.take_drag(cx);
                     });
                 }))
+                // Hosts that set out from the tab itself: it hears where the canvas takes them.
+                .on_drag_move(
+                    cx.listener(move |this, _: &DragMoveEvent<DraggedHosts>, _, cx| {
+                        let drag = HostDragState {
+                            source: this.sidebar.read(cx).drag.source.clone(),
+                            over_canvas: this.tab_motion.canvas.aim.is_some(),
+                        };
+                        own.update(cx, |tab, cx| tab.set_host_drag(drag, cx));
+                    }),
+                )
                 .child(view)
                 .children(menu)
                 .into_any_element(),
@@ -323,5 +334,15 @@ impl AppShell {
         cx: &mut Context<Self>,
     ) {
         self.drop_sidebar_hosts(pane_id, beside, cx);
+    }
+
+    /// The hosts in the air were let go where no hosts tab hears of it (the canvas took
+    /// them): none shows a place for them any more.
+    pub(crate) fn end_hosts_tab_drag(&mut self, cx: &mut Context<Self>) {
+        for tab in self.hosts_tabs.views.values() {
+            tab.view.update(cx, |tab, cx| {
+                tab.set_host_drag(HostDragState::default(), cx);
+            });
+        }
     }
 }

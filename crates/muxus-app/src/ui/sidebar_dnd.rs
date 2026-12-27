@@ -182,6 +182,14 @@ impl SessionSidebar {
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> Stateful<muxus_ui::gpui_kit::Div> {
+        // The row of a session leaves the list for a row of tabs or a pane, whatever the
+        // order of the hosts (`ui::canvas_drop`).
+        let element = match self.rows.get(index).map(|row| &row.node) {
+            Some(RowNode::Session(node)) => {
+                crate::ui::canvas_drop::session_row_drag(element, node, cx)
+            }
+            _ => element,
+        };
         if !self.reorder_enabled() {
             return element;
         }

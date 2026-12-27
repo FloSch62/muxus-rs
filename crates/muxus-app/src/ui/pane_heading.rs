@@ -306,7 +306,9 @@ impl AppShell {
             }))
             // A tab and its pane's heading are handles for the same live view.
             .on_drag(dragged, move |dragged, _, _, cx| {
-                let _ = shell.update(cx, |shell, cx| shell.tab_drag_started(&dragged.tab_id, cx));
+                let _ = shell.update(cx, |shell, cx| {
+                    shell.heading_drag_started(&dragged.tab_id, cx);
+                });
                 cx.new(|_| DraggedHeading(dragged.clone()))
             })
             .into_any_element()

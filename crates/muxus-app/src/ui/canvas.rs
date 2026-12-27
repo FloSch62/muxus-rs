@@ -256,6 +256,8 @@ impl AppShell {
                 .absolute()
                 .size_full(),
             );
+        // What is dragged over the canvas lands by the drops' rules (`ui::canvas_drop`).
+        surface = self.canvas_drops(surface, cx);
         // A pane that fills its tab view lies over the others of that view: they are not
         // drawn, and it is drawn last.
         let (above, under): (Vec<&PaneBox>, Vec<&PaneBox>) = plan
@@ -271,10 +273,11 @@ impl AppShell {
                 .and_then(|id| labels.get(id));
             surface = surface.child(self.render_pane(pane, label, &frame, window, cx));
         }
-        surface = surface.children(self.render_drop_aim(&plan, cx));
         for divider in &plan.dividers {
             surface = surface.child(self.render_divider(divider, hide_chrome, window, cx));
         }
+        // Where what is dragged would land, over the sheets and the dividers.
+        surface = surface.children(self.render_canvas_aim(window, cx));
         surface = surface.children(self.render_split_drag(window, cx));
         column.child(surface).into_any_element()
     }
@@ -516,15 +519,6 @@ impl AppShell {
             surfaces.set(&tab.id, Some(&background));
         }
         self.canvas.surfaces = surfaces;
-    }
-
-    /// Where something dragged over the canvas would land, drawn as the room it would take
-    /// (`aim` in `PaneCanvas`: the box with the accent's hairline and wash, and its label).
-    /// Drops on the canvas are not built yet, so nothing is drawn: what builds them returns
-    /// the box from here, placed by `gutter_insets` of the aimed zone's share of the canvas.
-    /// It is drawn above the sheets and under the dividers.
-    fn render_drop_aim(&self, _plan: &CanvasPlan, _cx: &mut Context<Self>) -> Option<AnyElement> {
-        None
     }
 
     /// `SplitDivider`: the gap between two sheets is the handle that resizes their split. It

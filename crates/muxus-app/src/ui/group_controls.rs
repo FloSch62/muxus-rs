@@ -459,6 +459,8 @@ impl AppShell {
                 }
             }));
         }
+        // What letting go on the middle of the name would do, named over it.
+        header = header.children(self.strip_hint_on(&front, true, theme));
         // The name lies over what is under it: a tab let go on it lands where the line shows.
         let drop_pane = ctx.pane_id.clone();
         header = header.on_drop(cx.listener(move |this, dragged: &DraggedTab, _, cx| {

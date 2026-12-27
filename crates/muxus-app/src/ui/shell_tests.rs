@@ -579,14 +579,13 @@ fn a_tab_from_another_window_lands_beside_the_tab_under_the_pointer(cx: &mut Tes
     window
         .update(cx, |shell, _, cx| {
             let mut moved = shell.tabs.tab(&ids[1]).unwrap().clone();
+            moved.id = "tab-of-another-window".into();
             moved.title = "router".into();
             moved.color = Some(muxus_ui::theme::TAB_FLAG_COLORS[0].into());
-            shell.adopt_tab(
-                moved,
-                None,
-                point(first.right() - px(4.), first.center().y),
-                cx,
-            );
+            let place = point(first.right() - px(4.), first.center().y);
+            assert!(shell.adopt_tab(moved.clone(), None, place, cx));
+            // It arrives as it is, and a window holds a tab once.
+            assert!(!shell.adopt_tab(moved, None, place, cx));
         })
         .unwrap();
     assert_eq!(strip_titles(&window, cx), ["t0", "router", "t1"]);
