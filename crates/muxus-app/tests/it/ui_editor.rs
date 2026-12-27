@@ -1989,10 +1989,11 @@ fn a_block_goes_in_as_a_snippet_and_tab_walks_its_stops(cx: &mut TestAppContext)
 }
 
 /// Tab at the end of a word asks srpls and puts its best suggestion in without showing a
-/// list (`tabCompletion`); when there is nothing to put in, the tab is typed.
+/// list (`tabCompletion`), Tab again the next one in its place; when there is nothing to
+/// put in, the tab is typed.
 #[gpui::test]
 fn tab_at_the_end_of_a_word_puts_the_best_suggestion_in(cx: &mut TestAppContext) {
-    const CONFIG: &str = "configure {\n    port 1/1/c1 {\n        adm\n    }\n}\n";
+    const CONFIG: &str = "configure {\n    port 1/1/c1 {\n        adm\n        a\n    }\n}\n";
     let fx = Fixture::start(|root| {
         std::fs::write(root.join("pe1.sros.cfg"), CONFIG).unwrap();
     });
@@ -2016,9 +2017,42 @@ fn tab_at_the_end_of_a_word_puts_the_best_suggestion_in(cx: &mut TestAppContext)
     assert_eq!(suggest_view(window, cx), SuggestView::Hidden);
     assert_eq!(
         front_text(window, cx).as_deref(),
-        Some("configure {\n    port 1/1/c1 {\n        admin-state \n    }\n}\n")
+        Some("configure {\n    port 1/1/c1 {\n        admin-state \n        a\n    }\n}\n")
     );
     assert_eq!(cursor(window, cx), Some(word_end + 9));
+
+    // Tab again, with the cursor where that left it, puts the next row of that list in
+    // its place, and Shift+Tab the one before; elsewhere Tab asks anew. (The word that
+    // stands in the block already is the best, as in the list.)
+    let now = front_text(window, cx).unwrap();
+    let at = now.find("        a\n").unwrap() + 9;
+    let with = |word: &str| Some(now.replace("        a\n", &format!("        {word}\n")));
+    place_cursor(window, at, cx);
+    line.take_sent();
+    key(cx, "tab");
+    assert_eq!(asked(&line), [(3, 9)]);
+    answer(&line, is_completion, port_suggestions(3, 8, 9));
+    cx.run_until_parked();
+    assert_eq!(front_text(window, cx), with("admin-state "));
+    key(cx, "tab");
+    let block = format!("access {{\n{}\n{}}}", " ".repeat(20), " ".repeat(16));
+    assert_eq!(front_text(window, cx), with(&block));
+    assert_eq!(cursor(window, cx), Some(at - 1 + "access {\n".len() + 20));
+    key(cx, "tab");
+    assert_eq!(front_text(window, cx), with("apply-groups "));
+    key(cx, "tab");
+    assert_eq!(front_text(window, cx), with("admin-state "));
+    key(cx, "shift-tab");
+    assert_eq!(front_text(window, cx), with("apply-groups "));
+    assert_eq!(cursor(window, cx), Some(at + 12));
+    assert_eq!(asked(&line), [(3, 9)]);
+    line.take_sent();
+    key(cx, "left");
+    key(cx, "tab");
+    assert_eq!(asked(&line), [(3, 20)]);
+    answer(&line, is_completion, serde_json::json!([]));
+    cx.run_until_parked();
+    assert_eq!(front_text(window, cx), with("apply-groups     "));
 
     // srpls has nothing for the word: Tab is the editor's.
     let end = CONFIG.find("c1 {").unwrap() + 2;

@@ -112,6 +112,21 @@ pub(super) struct Suggesting {
     tab: Option<usize>,
     /// The next Tab is the editor's own.
     passing: bool,
+    /// The list a suggestion was put in from, while Tab can put in another of it.
+    alternatives: Option<Alternatives>,
+}
+
+/// `SuggestAlternatives`: the rows of the list a suggestion came from, and the text as it
+/// was before and is since.
+struct Alternatives {
+    path: String,
+    model: CompletionModel,
+    suffix: Option<usize>,
+    index: usize,
+    before: Rope,
+    selections: Vec<(Range<usize>, bool)>,
+    after: Rope,
+    cursor: usize,
 }
 
 /// A snippet whose stops the keys walk.
@@ -292,6 +307,15 @@ impl RemoteEditorWorkspace {
                 document.editor.focus_handle(cx).is_focused(window),
             )
         };
+        // The other rows of a suggestion are at hand while the cursor stays where it left it.
+        if self
+            .suggesting
+            .alternatives
+            .as_ref()
+            .is_some_and(|kept| kept.path == path && kept.cursor != cursor)
+        {
+            self.suggesting.alternatives = None;
+        }
         if in_front && document.sr.is_some() {
             let previous = self.suggesting.selection.replace(selection.clone());
             let active = self.suggesting.trigger.is_some();
@@ -585,7 +609,7 @@ impl RemoteEditorWorkspace {
                 .as_ref()
                 .is_some_and(|item| self.suggest_makes_edit(path, item, cx));
             if makes {
-                self.suggest_accept(0, window, cx);
+                self.suggest_put_in(0, true, window, cx);
             } else {
                 self.suggest_cancel(false, cx);
                 self.suggest_tab_typed(path, at, window, cx);
@@ -743,7 +767,7 @@ impl RemoteEditorWorkspace {
             return;
         }
         cx.stop_propagation();
-        self.suggest_accept(focused, window, cx);
+        self.suggest_put_in(focused, !action.shift, window, cx);
     }
 
     fn suggest_enter_accepts(&self, path: &str, row: usize, cx: &App) -> bool {
@@ -753,9 +777,10 @@ impl RemoteEditorWorkspace {
         item.is_some_and(|item| !auto || self.suggest_makes_edit(path, item, cx))
     }
 
-    /// Tab puts the row under the keys in, else goes to the snippet's next stop, else at
-    /// the end of a word asks for the best suggestion (`tabCompletion`). Shift+Tab goes
-    /// to the stop before, or puts the row in.
+    /// Tab puts the row under the keys in, else goes to the snippet's next stop, else puts
+    /// the next row in the place of the one that just went in, else at the end of a word
+    /// asks for the best suggestion (`tabCompletion`). Shift+Tab goes to the stop before,
+    /// or puts the row in, or the row before the one that just went in.
     fn suggest_tab_key(&mut self, back: bool, window: &mut Window, cx: &mut Context<Self>) {
         if std::mem::take(&mut self.suggesting.passing) {
             return;
@@ -783,16 +808,24 @@ impl RemoteEditorWorkspace {
             } else if let Some(row) = listed {
                 cx.stop_propagation();
                 self.suggest_accept(row, window, cx);
+            } else if stops.is_none() && self.suggest_alternative(&path, false, window, cx) {
+                cx.stop_propagation();
             }
             return;
         }
         if let Some(row) = listed {
             cx.stop_propagation();
-            self.suggest_accept(row, window, cx);
+            self.suggest_put_in(row, true, window, cx);
         } else if let Some((_, true, _)) = stops {
             cx.stop_propagation();
             self.snippet_step(&path, Some(true), window, cx);
-        } else if stops.is_none() && document.sr.is_some() && self.options.source.available() {
+        } else if stops.is_none() && self.suggest_alternative(&path, true, window, cx) {
+            cx.stop_propagation();
+        } else if let Some(document) = self.documents.get(&path)
+            && stops.is_none()
+            && document.sr.is_some()
+            && self.options.source.available()
+        {
             let state = document.editor.read(cx);
             let (selection, cursor) = (state.selected_range(), state.cursor());
             let (_, line, _, column) = line_at(state.text(), cursor);
@@ -882,21 +915,67 @@ impl RemoteEditorWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let suggesting = &self.suggesting;
-        let (Some(path), Some(model)) = (suggesting.path.clone(), suggesting.model.as_ref()) else {
-            return;
-        };
-        let (Some(item), anchor) = (model.item(row).cloned(), model.position()) else {
+        self.suggest_put_in(row, false, window, cx);
+    }
+
+    /// The same, and with `keep` the other rows stay at hand: Tab then puts the next one
+    /// in its place, Shift+Tab the one before (`SuggestAlternatives`), until the cursor
+    /// goes elsewhere.
+    fn suggest_put_in(
+        &mut self,
+        row: usize,
+        keep: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let suggesting = &mut self.suggesting;
+        let (Some(path), Some(model)) = (suggesting.path.clone(), suggesting.model.take()) else {
             return;
         };
         let suffix = suggesting.asked.as_ref().map(|asked| asked.suffix);
         self.suggest_cancel(false, cx);
-        let Some(document) = self.documents.get(&path) else {
+        let (Some(item), Some(document)) = (model.item(row).cloned(), self.documents.get(&path))
+        else {
             return;
         };
         if !self.options.source.available() {
             return;
         }
+        let editor = document.editor.clone();
+        let (before, selections) = {
+            let state = editor.read(cx);
+            (state.text().clone(), state.selections())
+        };
+        self.suggest_insert(&path, &item, model.position(), suffix, window, cx);
+        self.suggesting.alternatives = (keep && model.entries().len() > 1).then(|| {
+            let state = editor.read(cx);
+            Alternatives {
+                path,
+                model,
+                suffix,
+                index: row,
+                before,
+                selections,
+                after: state.text().clone(),
+                cursor: state.cursor(),
+            }
+        });
+    }
+
+    /// Write a suggestion at the cursor of a list that was asked for at `anchor`, with
+    /// `suffix` bytes of the line after it.
+    fn suggest_insert(
+        &mut self,
+        path: &str,
+        item: &SuggestItem,
+        anchor: usize,
+        suffix: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(document) = self.documents.get(path) else {
+            return;
+        };
         let (cursor, after_now) = {
             let state = document.editor.read(cx);
             let cursor = state.cursor();
@@ -913,10 +992,78 @@ impl RemoteEditorWorkspace {
             snippet::escape(&item.insert_text)
         };
         let fit = !item.keep_whitespace;
-        self.snippet_insert(&path, &template, (before, after), fit, window, cx);
+        self.snippet_insert(path, &template, (before, after), fit, window, cx);
         if item.next_stop {
-            self.snippet_step(&path, Some(true), window, cx);
+            self.snippet_step(path, Some(true), window, cx);
         }
+    }
+
+    /// Tab and Shift+Tab after a suggestion went in: the text is as it was before, and
+    /// the next row of that list, or the one before, goes in instead. False when no
+    /// other row is at hand.
+    fn suggest_alternative(
+        &mut self,
+        path: &str,
+        forward: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(mut kept) = self.suggesting.alternatives.take() else {
+            return false;
+        };
+        let Some(document) = self.documents.get(path).filter(|_| kept.path == path) else {
+            return false;
+        };
+        let editor = document.editor.clone();
+        let untouched = {
+            let state = editor.read(cx);
+            state.cursor() == kept.cursor && *state.text() == kept.after
+        };
+        let count = kept.model.entries().len();
+        if !untouched || count < 2 || !self.options.source.available() {
+            return false;
+        }
+        let index = (kept.index + count + if forward { 1 } else { count - 1 }) % count;
+        let Some(item) = kept.model.item(index).cloned() else {
+            return false;
+        };
+        // A suggestion changes the lines its cursors are on, and no other.
+        let first = kept.selections.iter().map(|(range, _)| range.start).min();
+        let last = kept.selections.iter().map(|(range, _)| range.end).max();
+        let (Some(first), Some(last)) = (first, last) else {
+            return false;
+        };
+        let start = line_at(&kept.before, first).2;
+        let end = {
+            let (_, line, start, _) = line_at(&kept.before, last);
+            start + line.len()
+        };
+        let tail = kept.before.len() - end;
+        let was = kept.before.slice(start..end).to_string();
+        replace_ranges(
+            &editor,
+            &[(start..kept.after.len() - tail, was)],
+            window,
+            cx,
+        );
+        editor.update(cx, |state, cx| {
+            state.set_selections(kept.selections.clone(), cx)
+        });
+        self.suggest_insert(path, &item, kept.model.position(), kept.suffix, window, cx);
+        // Its stops know the text as it is now: the step back is not theirs to follow.
+        if let Some(mode) = self
+            .documents
+            .get_mut(path)
+            .and_then(|document| document.snippet.as_mut())
+        {
+            mode.own.insert(0, kept.before.len());
+        }
+        let state = editor.read(cx);
+        kept.index = index;
+        kept.after = state.text().clone();
+        kept.cursor = state.cursor();
+        self.suggesting.alternatives = Some(kept);
+        true
     }
 
     /// `SnippetController2.insert`: write a snippet at every cursor, over `before` and
