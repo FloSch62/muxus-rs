@@ -261,6 +261,11 @@ impl Host {
         }
         #[cfg(not(target_os = "linux"))]
         tracked.shows(&webview);
+        // A view asked for out of sight, as for a tab that is not in front, stays there
+        // until it is placed: what was built for it may have been put on the screen.
+        if window.is_none() && !spec.visible {
+            let _ = webview.set_visible(false);
+        }
         Ok(View {
             webview,
             window,
