@@ -6,6 +6,7 @@
 //! lines up with the Electron app at the pixel level.
 
 pub mod assets;
+pub mod clock;
 pub mod color;
 pub mod composition;
 pub mod fonts;
