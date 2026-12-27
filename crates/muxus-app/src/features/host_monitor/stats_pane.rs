@@ -15,12 +15,14 @@ use muxus_session::stats::view::{
 };
 use muxus_session::{ApiError, Backend};
 use muxus_ui::gpui_kit::{
-    AnyElement, Context, InteractiveElement, IntoElement, ParentElement, Render,
+    AnyElement, App, Context, InteractiveElement, IntoElement, ParentElement, Render,
     StatefulInteractiveElement, Styled, Task, Window, div, px,
 };
 use muxus_ui::label::{label, paragraph};
 use muxus_ui::theme::{ActiveTheme, Theme};
+use muxus_ui::widgets::meter::{clamped, meter_fill};
 use muxus_ui::widgets::pane_notice::pane_notice;
+use muxus_ui::widgets::transition::Eased;
 use muxus_ui::widgets::typography;
 use muxus_ui::widgets::usage_meter;
 
@@ -303,6 +305,9 @@ pub struct HostStatsPane {
     focused: bool,
     /// The last readings of every source this pane has shown.
     readings: HashMap<String, HostStatsReadings>,
+    /// How full each meter is drawn, by the name of its reading: a meter stays where it
+    /// is while readings are shown, and moves to each new value over 300 ms.
+    fills: HashMap<&'static str, Eased>,
     task: Option<Task<()>>,
 }
 
@@ -313,6 +318,7 @@ impl HostStatsPane {
             source: None,
             focused: true,
             readings: HashMap::new(),
+            fills: HashMap::new(),
             task: None,
         }
     }
@@ -378,9 +384,65 @@ impl HostStatsPane {
         let key = self.source.as_ref()?.key();
         self.readings.get(&key).map(|readings| &readings.state)
     }
+
+    /// How full the meter of a reading ("CPU", "Memory", "Disk") is drawn at this
+    /// moment: 0 to 1.
+    pub fn meter_fill(&self, reading: &str, cx: &App) -> Option<f32> {
+        let now = cx.background_executor().now();
+        Some(self.fills.get(reading)?.value_at(now))
+    }
+
+    /// How full each of these readings' meters is drawn in this frame. A meter that was
+    /// not drawn before starts where it belongs; one that was moves there
+    /// (`transition: transform 300ms ease-out`).
+    fn eased(
+        &mut self,
+        readings: &[StatsReading],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<Option<f32>> {
+        let now = cx.background_executor().now();
+        let at_once = cx.reduce_motion();
+        let mut moving = false;
+        let mut drawn = Vec::new();
+        let fills = readings
+            .iter()
+            .map(|reading| {
+                let to = clamped(reading.meter? as f32);
+                let slot = meter_slot(&reading.label);
+                let fill = self.fills.entry(slot).or_insert_with(|| meter_fill(to));
+                if at_once {
+                    fill.set(to);
+                } else {
+                    fill.aim(to, now);
+                }
+                moving |= !fill.settled_at(now);
+                drawn.push(slot);
+                Some(fill.value_at(now))
+            })
+            .collect();
+        self.fills.retain(|slot, _| drawn.contains(slot));
+        if moving {
+            window.request_animation_frame();
+        }
+        fills
+    }
 }
 
-fn reading(reading: StatsReading, theme: &Theme) -> AnyElement {
+/// Which of the pane's meters a reading has: the list keeps each in its place, whatever
+/// the host calls its root filesystem.
+fn meter_slot(label: &str) -> &'static str {
+    if label.starts_with("Disk") {
+        "Disk"
+    } else if label == "Memory" {
+        "Memory"
+    } else {
+        "CPU"
+    }
+}
+
+/// One reading; `fill` is how full its meter is drawn.
+fn reading(reading: StatsReading, fill: Option<f32>, theme: &Theme) -> AnyElement {
     let p = theme.palette;
     let body = theme.typography.body2;
     let value = match reading.value {
@@ -433,11 +495,11 @@ fn reading(reading: StatsReading, theme: &Theme) -> AnyElement {
                 )
                 .child(div().flex_none().child(value)),
         )
-        .children(
-            reading.meter.map(|fraction| {
-                usage_meter(theme, fraction as f32, usage_level(fraction)).w_full()
-            }),
-        )
+        .children(reading.meter.map(|fraction| {
+            // The colour is the reading's own at once; the length follows it.
+            let drawn = fill.unwrap_or(fraction as f32);
+            usage_meter(theme, drawn, usage_level(fraction)).w_full()
+        }))
         .children(reading.detail.map(|detail| {
             paragraph(detail)
                 .variant(typography::caption())
@@ -447,7 +509,7 @@ fn reading(reading: StatsReading, theme: &Theme) -> AnyElement {
 }
 
 impl Render for HostStatsPane {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = *cx.theme();
         let p = theme.palette;
         let view = match self.state() {
@@ -458,10 +520,14 @@ impl Render for HostStatsPane {
                     Some(HostStatsState::Error(message)) => message.clone(),
                     _ => "Reading statistics…".to_string(),
                 };
+                // The meters are gone with the readings; they come back at their values.
+                self.fills.clear();
                 return pane_notice(&theme, message, None).into_any_element();
             }
         };
-        let heading = stats_heading(&view.sample).map(|(title, runs)| {
+        let (heading, readings) = (stats_heading(&view.sample), stats_readings(view));
+        let fills = self.eased(&readings, window, cx);
+        let heading = heading.map(|(title, runs)| {
             div()
                 .mb(px(16.))
                 .child(
@@ -482,9 +548,10 @@ impl Render for HostStatsPane {
             .child(
                 div().p(px(16.)).max_w(px(420.)).children(heading).child(
                     div().flex().flex_col().gap(px(14.)).children(
-                        stats_readings(view)
+                        readings
                             .into_iter()
-                            .map(|item| reading(item, &theme)),
+                            .zip(fills)
+                            .map(|(item, fill)| reading(item, fill, &theme)),
                     ),
                 ),
             )

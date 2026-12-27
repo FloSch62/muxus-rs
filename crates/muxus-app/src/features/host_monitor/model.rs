@@ -23,7 +23,7 @@ pub trait MonitorColumnText {
     /// What the column shows, for the column menu (`MONITOR_COLUMN_HINTS`).
     fn hint(self) -> &'static str;
     /// Numbers line up on the right; text reads from the left (`MONITOR_TEXT_COLUMNS`).
-    fn is_text(self) -> bool;
+    fn is_text(&self) -> bool;
 }
 
 impl MonitorColumnText for MonitorColumn {
@@ -63,7 +63,7 @@ impl MonitorColumnText for MonitorColumn {
         }
     }
 
-    fn is_text(self) -> bool {
+    fn is_text(&self) -> bool {
         matches!(self, Self::Os | Self::Kernel | Self::Users)
     }
 }
