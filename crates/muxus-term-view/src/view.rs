@@ -2326,11 +2326,8 @@ impl TerminalView {
     fn placeholder_sprite(&mut self, cell: (f64, f64)) -> Option<PictureSprite> {
         let size = placeholder_size(self.emulator.canvas_size().0, cell.1);
         if self.placeholder.as_ref().map(|cached| cached.size) != Some(size) {
-            let mut pixels = placeholder_pixels(size.0, size.1);
-            // GPUI's sprites are BGRA.
-            for pixel in pixels.chunks_exact_mut(4) {
-                pixel.swap(0, 2);
-            }
+            // Black and white: the same bytes in the BGRA of GPUI's sprites.
+            let pixels = placeholder_pixels(size.0, size.1);
             let sprite = image::RgbaImage::from_raw(size.0, size.1, pixels)?;
             let cached = CachedImage {
                 pixels: Arc::default(),

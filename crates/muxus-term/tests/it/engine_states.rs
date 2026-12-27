@@ -1515,8 +1515,13 @@ fn picture_cases() -> Vec<Case> {
     cases
 }
 
+/// Adds a case of writes: its name, the size of the screen and what is written, step by step.
+type AddCase<'a> = dyn FnMut(&str, u16, u16, &[&str]) + 'a;
+/// Makes a case of its name, the size of the screen and its steps.
+type MakeCase<'a> = dyn Fn(&str, u16, u16, Vec<Step>) -> Case + 'a;
+
 /// The cases of [`picture_cases`] whose every step is a write, each given to `add`.
-fn written_pictures(add: &mut dyn FnMut(&str, u16, u16, &[&str])) {
+fn written_pictures(add: &mut AddCase<'_>) {
     // The cursor after a picture: in the middle of the screen, at its right edge, on its
     // last row.
     type Picture = fn(u32, u32) -> String;
@@ -1906,7 +1911,7 @@ fn iip_parts(file: &[u8], arguments: &str, pieces: usize) -> String {
 
 /// More of [`picture_cases`]: what the three protocols refuse and answer, the other screen,
 /// resets, and text in the cells of a picture.
-fn picture_cases_more(add: &mut dyn FnMut(&str, u16, u16, &[&str])) {
+fn picture_cases_more(add: &mut AddCase<'_>) {
     let small = |keys: &str| kitty_rgba(2, 2, keys);
     // Sixel strings that are no picture, end early or say another size than they have.
     add(
@@ -2337,7 +2342,7 @@ fn picture_cases_more(add: &mut dyn FnMut(&str, u16, u16, &[&str])) {
 }
 
 /// Pictures that need the room of others, and ones too large to take.
-fn large_pictures(add: &mut dyn FnMut(&str, u16, u16, &[&str])) {
+fn large_pictures(add: &mut AddCase<'_>) {
     add(
         "storage-room",
         20,
@@ -2363,7 +2368,7 @@ fn large_pictures(add: &mut dyn FnMut(&str, u16, u16, &[&str])) {
 }
 
 /// The cases of [`picture_cases`] with a resize.
-fn resized_pictures(resized: &dyn Fn(&str, u16, u16, Vec<Step>) -> Case) -> Vec<Case> {
+fn resized_pictures(resized: &MakeCase<'_>) -> Vec<Case> {
     vec![
         resized(
             "resize-narrow-wide",

@@ -99,13 +99,13 @@ fn hls(h: i32, l: i32, s: i32) -> u32 {
             lower + ((upper - lower) * 6.0) * at
         } else if at < 0.5 {
             upper
-        } else if !(at < 0.666_666_7) {
-            lower
-        } else {
+        } else if at < 0.666_666_7 {
             lower + (upper - lower) * ((at * -6.0) + 4.0)
+        } else {
+            lower
         };
         let scaled = value * 255.0 + 0.5;
-        if scaled < 4_294_967_296.0 && scaled >= 0.0 {
+        if (0.0..4_294_967_296.0).contains(&scaled) {
             scaled as u32
         } else {
             0

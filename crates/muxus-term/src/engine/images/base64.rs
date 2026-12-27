@@ -58,7 +58,7 @@ impl Decoder {
     /// Decode the whole groups of four, all but the last one.
     fn decode(&mut self) -> Result<(), Refused> {
         let upto = (self.encoded.len() - 1) & !3;
-        for group in self.encoded[self.taken..upto].chunks_exact(4) {
+        for group in self.encoded[self.taken..upto].as_chunks::<4>().0 {
             let mut bits = 0;
             for &byte in group {
                 bits = bits << 6 | digit(byte).ok_or(Refused::Malformed)?;

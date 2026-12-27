@@ -452,7 +452,7 @@ fn bitmap_of(image: &Stored) -> Option<Bitmap> {
         bytes[..pixels * 4].to_vec()
     } else {
         let mut rgba = Vec::with_capacity(pixels * 4);
-        for pixel in bytes[..pixels * 3].chunks_exact(3) {
+        for pixel in bytes[..pixels * 3].as_chunks::<3>().0 {
             rgba.extend_from_slice(&[pixel[0], pixel[1], pixel[2], 0xff]);
         }
         rgba
