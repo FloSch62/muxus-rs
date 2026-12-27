@@ -46,6 +46,7 @@ use crate::features::launcher::sessions::{open_default_local_terminal, open_loca
 use crate::features::tmux::names::server_name;
 use crate::features::tmux::plan::{self, TmuxCanvas};
 use crate::features::tmux::records::{ListedHost, TmuxHostRecord};
+use crate::features::web_hosts::web_tabs_available;
 use crate::hosts::managed::{
     ManagedHost, group_managed_hosts, managed_host_display_name, managed_host_key,
     managed_host_supports_sftp,
@@ -314,12 +315,6 @@ pub fn host_kind_label(kind: ProfileKind) -> &'static str {
         ProfileKind::Netconf => "NETCONF",
         ProfileKind::Web => "Web",
     }
-}
-
-/// Whether a tab can show a web page (`webTabsAvailable`). Pages open in a window of their
-/// own so far, so a saved page is a row that opens it there, and no pane.
-pub fn web_tabs_available() -> bool {
-    false
 }
 
 /// The servers whose sessions the page offers to start, of those a host can have. Rex's
@@ -711,8 +706,8 @@ pub fn page(input: &PageInput<'_>) -> Page {
         for host in folder.hosts {
             let profile = match environment_host_for_managed(&host).and_then(|ssh| ssh.profile) {
                 Some(ssh) => Some(SessionProfile::Ssh(ssh)),
-                // A page is a pane only where a tab can show it; elsewhere it opens in a
-                // window of its own.
+                // A page is a pane only where a tab can show it (`webTabsAvailable`);
+                // elsewhere its row opens it in a browser, and it is no pane.
                 None if host.kind() != ProfileKind::Web || web_tabs_available() => {
                     session_set_entry(&host).map(|entry| entry.profile)
                 }
