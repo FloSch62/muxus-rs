@@ -54,7 +54,7 @@ python3 hack/compare.py out.png ../muxus/docs/assets/screenshots/hosts-tab.png c
 | What runs on a host beneath it: tabs, kept sessions and their terminals, status, where, the server's mark, fold, close, menu; a session moved before or after another of its host; a row dragged onto the panes and the rows of tabs; a host found by its rows stays listed | `CardRows`, `TableRunningRows`, `SessionRow.tsx`, `SidebarPinnedRows.tsx` (`SessionRows`), `layout/PaneCanvas.tsx` | done (0.18) | `rows.rs`; `session_mark` of `features::rex::host_mark`, the ring of "Working 31%" on its track; a row too narrow for the name and the report drops the report whole. Each row is a tab stop (`session_row_focus`), and Alt+Up and Alt+Down move the row of a Rex or tmux session (`model.rs::session_row_key`, `kept.rs::move_session`, `PlaceSession`): `alt_and_an_arrow_move_the_row_of_a_session`. A row is picked up as the panel's are (`kept.rs` `with_session_drag`, `DraggedSession`, one drag for the panel and the tab): where the canvas aims it takes the row (`set_session_drag_over_canvas`), elsewhere the rows of its host do; `a_session_is_dragged_among_the_sessions_of_its_host`, `the_row_of_a_session_in_a_hosts_tab_opens_where_it_is_let_go` |
 | The + and × of a host that runs something | `RunningActions`, `NewOnHost.tsx` | done | `new_on_host`: opens what new terminals are set to be, or `NewSessionMenu` where that is asked, under the button's left corner. It reads what was found on the host, listed or not (`HostsTabFeed::unlisted`), so a host that keeps nothing yet is offered its first session: `the_plus_of_a_host_that_keeps_nothing_yet_offers_a_first_session` |
 | Clicks: open or select by the sidebar's gesture, Ctrl/Cmd toggles, Shift selects a range, middle click another session, right click and ⋮ the menu (the selection's when the host is in it) | `HostsViewImpl.tsx` | done | `HostSelection::activate`, `menu_moves` |
-| Keys: arrows over the cards as they wrap or the rows, Shift extends, Home/End, Enter, Shift+Enter, Space, Ctrl+A, Escape, Delete; one tab stop for the hosts, and the rows beneath a host have keys of their own | `HostsViewImpl.tsx`, `host-navigation.ts` | done | `list_key`, `key_activation`, `tab_stop`; the focused host scrolls into view under the header. With the keyboard on a row beneath a host only Ctrl+A and Escape are the list's (`KeyPress::in_rows`): `the_rows_beneath_a_host_have_keys_of_their_own` |
+| Keys: arrows over the cards as they wrap or the rows, Shift extends, Home/End, Enter, Shift+Enter, Space, Ctrl+A, Escape, Delete; one tab stop for the hosts, and the rows beneath a host have keys of their own | `HostsViewImpl.tsx`, `host-navigation.ts` | done | `list_key`, `key_activation`, `tab_stop`; the focused host scrolls into view under the header. With the keyboard on a row beneath a host only Ctrl+A and Escape are the list's (`KeyPress::in_rows`): `the_rows_beneath_a_host_have_keys_of_their_own`. A button at the end of a host's line (its menu, one more session, closing its tabs) is no tab stop, and a press gives it the keys (`card.rs::holding_keys`, `HeldButton`): the list goes on from its host, Delete asks for it, and Enter and Space are the button's click, not the host's (`KeyPress::on_button`); on the line of this computer or of a host that is not saved only Ctrl+A and Escape stay the list's. Checked in the client with the menu button of a card: `a_pressed_button_of_a_hosts_line_keeps_the_keys` (cards and table), `a_button_of_a_hosts_line_keeps_enter_and_space_and_leaves_the_rest_to_the_list` |
 | Selection bar: count, Edit…, move, run a script, delete, clear | `SelectionBar` | done | `EditHosts`, `MoveHosts`, `RunScript`, `DeleteHosts` |
 | Empty states: "No saved hosts yet." with its two actions, nothing matching with "Add …" | `EmptyState` | done | `empty_list` |
 | Environment marks on a host | `EnvironmentBadges` | done | `set_environment_marks`, `Environments` |
@@ -113,7 +113,21 @@ pixels per px: **1.46%** (light) and **1.76%** (dark) of the pixels differ by mo
   (`SessionSidebar::open_menu_outside`), so they show with the panel folded away too. The
   folder's menu acts on the whole folder, not on what a search left of it; the + of a host asks
   which kind where new terminals are set to be asked for (`SidebarMenu::NewOnHost`, under the
-  button's left corner); "Move up" and "Move down" follow the panel's order.
+  button's left corner). "Move up" and "Move down" of a row's menu are settled against the rows
+  of the tab that asked (`SessionSidebar::outside_tab`, `MenuCommand::MoveSession`), as the
+  client's `SessionRowMenu` is given the tab's own `sessions`: the tab's search can leave out a
+  session the panel lists between two others
+  (`the_menu_of_a_row_of_the_hosts_tab_moves_a_session_among_the_rows_listed_there`). What a
+  menu was told of where it was asked for goes with the menu, so the panel's next menu is the
+  panel's to draw again.
+- **The buttons of a host's line**: the three that show while the line is hovered take the keys
+  when pressed (see the table). Not so the badge of what the host runs, the Rex mark and "Save
+  as host", and the box of a table row, which the client focuses with a press as well; and the
+  line of this computer is no tab stop of its own, as the client's `RunCard` head is. In the
+  running window a menu that is closed with Escape leaves the keys with the window, not with
+  what had them (`ui-shell.md`, "Open"), so after the menu of a line's button closes the keys
+  are with its button only once that is repaired; without a menu in between they stay (tried by
+  hand: a press on the button, then End and Enter).
 - **Drags across the tab's edge**: hosts picked up in the tab are filed by a drop on the panel's
   folders and open on the tab strip they are dropped on (`DraggedHosts`, `DragStarted`); hosts
   picked up in the panel are filed where they are dropped in the tab (`set_host_drag`,
