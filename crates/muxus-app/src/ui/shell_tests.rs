@@ -6777,16 +6777,18 @@ mod polish {
 /// made beside a tab's own opens.
 mod rex {
     use muxus_app::data_source::DataSource;
-    use muxus_app::features::rex::sessions::KeptAction;
+    use muxus_app::features::rex::actions::RexQuestion;
+    use muxus_app::features::rex::sessions::{KeptAction, KeptReading};
     use muxus_app::session::{BoxFuture, SessionLink};
     use muxus_app::state::tab_groups::kept_session;
-    use muxus_app::state::tab_menu::TabMenuAction;
+    use muxus_app::state::tab_menu::{TabMenuAction, TabMenuItem, TabMenuRow, tab_menu};
     use muxus_app::state::tabs::{TabPatch, TabStatus};
     use muxus_app::state::workspace_layout::PaneDirection;
     use muxus_core::protocol::{TerminalClientMessage, TerminalProfile};
     use muxus_core::rex::{KeptActionResponse, KeptMade};
     use muxus_session::environments::EnvironmentSource;
     use muxus_store::prefs::PrefsState;
+    use muxus_store::prefs::state::KeptTabCloseAction;
     use muxus_ui::theme::Status;
     use serde_json::{Value, json};
 
@@ -7164,6 +7166,16 @@ mod rex {
         use muxus_store::prefs::state::NewTerminalKind;
         let fx = Fixture::start(|_| {});
         let (window, _stood_in) = kept_window(&fx, cx);
+        // Whenever this computer is read, its Rex is found again.
+        stand_in::with(|servers| {
+            servers.keeps = Some(KeptReading {
+                rex: muxus_core::rex::RexReadingResponse {
+                    environment: Some(rex_with(&[])),
+                    problem: None,
+                },
+                ..KeptReading::default()
+            });
+        });
         hub_holding(&window, cx, |hosts| {
             let found = KeptFound {
                 rex: Found::Read(rex_with(&[])),
@@ -7612,6 +7624,808 @@ mod rex {
 
     fn over(user: &str) -> EnvironmentSource {
         EnvironmentSource::ssh(format!("connection-{user}"))
+    }
+
+    // Closing and ending through the window: the cases of `rex-session-flows.test.ts` as
+    // the × of a tab, the × of a pane's heading, the rows of the menus and the keys of the
+    // question reach them. The hub's own tests have every branch of what an answer does.
+
+    /// A few frames: the question that waits is drawn in one, what its answer changed in
+    /// the next.
+    fn drawn(window: &WindowHandle<AppShell>, cx: &mut TestAppContext) {
+        for _ in 0..3 {
+            window.update(cx, |_, window, _| window.refresh()).unwrap();
+            cx.run_until_parked();
+        }
+    }
+
+    fn painted(
+        window: &WindowHandle<AppShell>,
+        selector: impl Into<String>,
+        cx: &mut TestAppContext,
+    ) -> Option<PxBounds> {
+        let selector: &'static str = Box::leak(selector.into().into_boxed_str());
+        gpui::VisualTestContext::from_window((*window).into(), cx).debug_bounds(selector)
+    }
+
+    /// A click on what is painted under `selector`.
+    fn click(
+        window: &WindowHandle<AppShell>,
+        selector: impl Into<String>,
+        cx: &mut TestAppContext,
+    ) {
+        let selector = selector.into();
+        let Some(bounds) = painted(window, selector.clone(), cx) else {
+            panic!("{selector} is not on screen");
+        };
+        click_at(window, bounds.center(), cx);
+    }
+
+    fn click_at(
+        window: &WindowHandle<AppShell>,
+        at: gpui::Point<gpui::Pixels>,
+        cx: &mut TestAppContext,
+    ) {
+        gpui::VisualTestContext::from_window((*window).into(), cx)
+            .simulate_click(at, gpui::Modifiers::none());
+        drawn(window, cx);
+    }
+
+    fn press(window: &WindowHandle<AppShell>, keys: &str, cx: &mut TestAppContext) {
+        cx.simulate_keystrokes((*window).into(), keys);
+        drawn(window, cx);
+    }
+
+    /// The × of a tab in its row of tabs: the button at the tab's end.
+    fn press_strip_close(window: &WindowHandle<AppShell>, id: &str, cx: &mut TestAppContext) {
+        let tab = tab_bounds(window, id, cx);
+        let at = gpui::point(tab.right() - gpui::px(15.), tab.center().y);
+        click_at(window, at, cx);
+    }
+
+    /// The question of the hub that is on screen.
+    fn question(window: &WindowHandle<AppShell>, cx: &mut TestAppContext) -> Option<RexQuestion> {
+        window
+            .update(cx, |shell, _, cx| shell.rex_question_shown(cx))
+            .unwrap()
+    }
+
+    fn set_close(
+        window: &WindowHandle<AppShell>,
+        action: KeptTabCloseAction,
+        confirm: bool,
+        cx: &mut TestAppContext,
+    ) {
+        window
+            .update(cx, |shell, _, _| {
+                shell.prefs.kept_tab_close_action = action;
+                shell.prefs.confirm_rex_end = confirm;
+            })
+            .unwrap();
+    }
+
+    fn close_terminal(block: &str) -> Value {
+        json!({ "kind": "tmux", "action": "close-terminal", "session": "same-id", "block": block })
+    }
+
+    /// "offers detach on × even with end confirmations disabled" and "ends only the selected
+    /// terminal over the exact SSH login": the × of a tab in the row of tabs and the × of a
+    /// pane's heading ask the same question, which is drawn; Escape keeps the tab, Enter is
+    /// Detach, the button in focus, and "End terminal" ends that terminal and no other.
+    #[gpui::test]
+    fn the_close_buttons_of_a_kept_tab_ask_and_the_keys_answer(cx: &mut TestAppContext) {
+        let fx = Fixture::start(|_| {});
+        let (window, _stood_in) = kept_window(&fx, cx);
+        cx.simulate_window_resize(window.into(), gpui::size(gpui::px(1200.), gpui::px(800.)));
+        set_close(&window, KeptTabCloseAction::Ask, false, cx);
+        let (first, second) = window
+            .update(cx, |shell, _, cx| {
+                let tabs = (attach(shell, "1", None), attach(shell, "2", None));
+                shell.tabs_changed(cx);
+                tabs
+            })
+            .unwrap();
+        settle(&window, cx);
+        requests();
+
+        press_strip_close(&window, &second, cx);
+        let Some(RexQuestion::Close(asked)) = question(&window, cx) else {
+            panic!("the choice between detaching and ending");
+        };
+        assert_eq!(asked.title, "Close “Terminal 2”?");
+        assert_eq!(asked.session, "tmux session “work” on this computer");
+        for control in ["rex-close-detach", "rex-close-end", "rex-close-cancel"] {
+            assert!(painted(&window, control, cx).is_some(), "{control}");
+        }
+        press(&window, "escape", cx);
+        assert_eq!(question(&window, cx), None);
+        assert!(painted(&window, "rex-close-detach", cx).is_none());
+        assert_eq!(ids(&window, cx), [first.clone(), second.clone()]);
+
+        // Detached: the tab closes, and the server hears nothing.
+        press_strip_close(&window, &second, cx);
+        assert!(question(&window, cx).is_some());
+        press(&window, "enter", cx);
+        assert_eq!(ids(&window, cx), std::slice::from_ref(&first));
+        assert!(requests().is_empty());
+
+        // Two terminals of alice's login side by side, and the same terminal over bob's.
+        let (bob, alice, beside) = window
+            .update(cx, |shell, _, cx| {
+                shell.tabs.close(&first);
+                let bob = attach(shell, "1", Some("bob"));
+                let alice = attach(shell, "1", Some("alice"));
+                let beside = attach(shell, "2", Some("alice"));
+                shell
+                    .tabs
+                    .show_beside(&beside, PaneDirection::Right, Some(&alice), None);
+                shell.tabs_changed(cx);
+                (bob, alice, beside)
+            })
+            .unwrap();
+        settle(&window, cx);
+        requests();
+        click(&window, format!("pane-close-{alice}"), cx);
+        let Some(RexQuestion::Close(asked)) = question(&window, cx) else {
+            panic!("the choice between detaching and ending");
+        };
+        assert!(
+            asked.session.ends_with("“work” on build-01"),
+            "{}",
+            asked.session
+        );
+        assert!(requests().is_empty());
+        // Choosing End here already confirms it: no second question.
+        answers([KeptActionResponse::done(None)]);
+        click(&window, "rex-close-end", cx);
+        assert_eq!(question(&window, cx), None);
+        assert_eq!(requests(), [(over("alice"), close_terminal("1"))]);
+        assert_eq!(ids(&window, cx), [bob, beside]);
+    }
+
+    fn menu_items(rows: &[TabMenuRow]) -> Vec<TabMenuItem> {
+        let mut items = Vec::new();
+        for row in rows {
+            match row {
+                TabMenuRow::Item(item) => items.push(item.clone()),
+                TabMenuRow::Submenu { rows, .. } => items.extend(menu_items(rows)),
+                _ => {}
+            }
+        }
+        items
+    }
+
+    /// The row called `label` of a tab's menu as the window would open it now, chosen.
+    fn choose_of_tab_menu(
+        window: &WindowHandle<AppShell>,
+        tab: &str,
+        label: &str,
+        cx: &mut TestAppContext,
+    ) {
+        window
+            .update(cx, |shell, window, cx| {
+                let facts = shell.tab_menu_facts(tab, cx);
+                let rows = tab_menu(&shell.tabs, tab, &facts);
+                let items = menu_items(&rows);
+                let Some(item) = items.iter().find(|item| item.label == label) else {
+                    let labels: Vec<&str> = items.iter().map(|item| item.label.as_str()).collect();
+                    panic!("no row {label} among {labels:?}");
+                };
+                assert!(!item.disabled, "{label}");
+                shell.run_tab_menu_action(tab, item.action.clone(), window, cx);
+            })
+            .unwrap();
+        drawn(window, cx);
+    }
+
+    /// "detaches immediately when selected in settings and still offers an explicit End from
+    /// the menu", "keeps the normal terminal confirmation separate from one-click detach" and
+    /// "respects confirmation settings, a changed connection and server refusal when × means
+    /// End", from the × of the row of tabs and the rows of the tab's menu.
+    #[gpui::test]
+    fn the_close_button_does_what_it_is_set_to_and_the_menu_still_ends(cx: &mut TestAppContext) {
+        let fx = Fixture::start(|_| {});
+        let (window, _stood_in) = kept_window(&fx, cx);
+        cx.simulate_window_resize(window.into(), gpui::size(gpui::px(1200.), gpui::px(800.)));
+        set_close(&window, KeptTabCloseAction::Detach, true, cx);
+        let (plain, other, tab) = window
+            .update(cx, |shell, _, cx| {
+                let plain = shell.tabs.open(
+                    serde_json::from_value(json!({ "kind": "local" })).unwrap(),
+                    "zsh",
+                );
+                let connected = TabPatch {
+                    status: Some(TabStatus::Connected),
+                    ..TabPatch::default()
+                };
+                shell.tabs.update(&plain, connected);
+                let tabs = (plain, attach(shell, "2", None), attach(shell, "1", None));
+                shell.tabs_changed(cx);
+                tabs
+            })
+            .unwrap();
+        settle(&window, cx);
+        requests();
+        // Set to detach: the × asks nothing, and the server hears nothing.
+        press_strip_close(&window, &tab, cx);
+        assert_eq!(question(&window, cx), None);
+        assert_eq!(ids(&window, cx), [plain.clone(), other.clone()]);
+        assert!(requests().is_empty());
+
+        // "End terminal…" of the tab's menu asks first, and Escape keeps the terminal.
+        choose_of_tab_menu(&window, &other, "End terminal…", cx);
+        let Some(RexQuestion::End(asked)) = question(&window, cx) else {
+            panic!("the question before a terminal ends");
+        };
+        assert_eq!(asked.title, "End terminal “Terminal”?");
+        assert_eq!(
+            asked.description,
+            "This stops the program in this terminal of the tmux session “work” on this computer for everyone. Other terminals keep running."
+        );
+        assert_eq!(asked.confirm_label, "End terminal");
+        assert_eq!(asked.checkbox, "Don’t ask again");
+        assert!(asked.destructive && asked.compact);
+        for control in ["rex-end-confirm", "rex-end-cancel", "rex-end-check"] {
+            assert!(painted(&window, control, cx).is_some(), "{control}");
+        }
+        press(&window, "escape", cx);
+        assert_eq!(question(&window, cx), None);
+        assert_eq!(ids(&window, cx).len(), 2);
+        assert!(requests().is_empty());
+
+        // A shell that is no kept terminal keeps the window's own question.
+        window
+            .update(cx, |shell, _, cx| {
+                shell.tabs.activate(&plain);
+                shell.tabs_changed(cx);
+            })
+            .unwrap();
+        drawn(&window, cx);
+        press_strip_close(&window, &plain, cx);
+        assert_eq!(question(&window, cx), None);
+        let own = window
+            .update(cx, |shell, _, cx| {
+                let (dialog, _) = shell.confirm.as_ref().expect("the window's question");
+                let title = dialog.read(cx).request.title.clone();
+                dialog.clone().update(cx, |_, cx| {
+                    cx.emit(crate::ui::confirm::ConfirmEvent::Cancelled)
+                });
+                title
+            })
+            .unwrap();
+        assert_eq!(own, "Close this tab?");
+        drawn(&window, cx);
+        assert_eq!(ids(&window, cx).len(), 2);
+
+        // Set to end, with the question: the × asks it, and Enter ends the terminal.
+        set_close(&window, KeptTabCloseAction::End, true, cx);
+        window
+            .update(cx, |shell, _, cx| {
+                shell.tabs.activate(&other);
+                shell.tabs_changed(cx);
+            })
+            .unwrap();
+        drawn(&window, cx);
+        press_strip_close(&window, &other, cx);
+        let Some(RexQuestion::End(asked)) = question(&window, cx) else {
+            panic!("the question before a terminal ends");
+        };
+        assert_eq!(asked.confirm_label, "End terminal");
+        press(&window, "escape", cx);
+        assert_eq!(ids(&window, cx).len(), 2);
+        // The terminal ended by itself while the question was open: the server is asked
+        // nothing, and the window says that the tab changed.
+        press_strip_close(&window, &other, cx);
+        window
+            .update(cx, |shell, _, _| {
+                let closed = TabPatch {
+                    status: Some(TabStatus::Closed),
+                    ..TabPatch::default()
+                };
+                shell.tabs.update(&other, closed);
+            })
+            .unwrap();
+        press(&window, "enter", cx);
+        let (status, _) = said(&window, cx).expect("what happened is said");
+        assert_eq!(status, Status::Warning);
+        assert!(requests().is_empty());
+        assert_eq!(ids(&window, cx), [plain.clone(), other.clone()]);
+
+        // Without the question, and a server that refuses: the tab stays, and why is said.
+        set_close(&window, KeptTabCloseAction::End, false, cx);
+        let live = window
+            .update(cx, |shell, _, cx| {
+                shell.tabs.close(&other);
+                let live = attach(shell, "1", None);
+                shell.tabs_changed(cx);
+                live
+            })
+            .unwrap();
+        settle(&window, cx);
+        answers([refused("session not found")]);
+        press_strip_close(&window, &live, cx);
+        assert_eq!(question(&window, cx), None);
+        assert_eq!(
+            said(&window, cx),
+            Some((Status::Error, "session not found".to_owned()))
+        );
+        assert_eq!(
+            requests(),
+            [(EnvironmentSource::Local, close_terminal("1"))]
+        );
+        assert_eq!(ids(&window, cx), [plain.clone(), live.clone()]);
+        // The server ends it: the tab goes.
+        answers([KeptActionResponse::done(None)]);
+        press_strip_close(&window, &live, cx);
+        assert_eq!(ids(&window, cx), [plain]);
+    }
+
+    /// "ends a whole group over the selected login only" and "leaves the group open on
+    /// cancel, changed login or server refusal": what "End session…" of a group's menu asks
+    /// (`askEndGroupSession`), drawn and answered, with the box that stops the question;
+    /// and "Detach all 2 tabs in this session" of a tab's menu, which the server never hears
+    /// of.
+    #[gpui::test]
+    fn a_group_ends_its_session_for_one_login_or_only_detaches(cx: &mut TestAppContext) {
+        use muxus_app::features::rex::RexPrefs;
+        use muxus_app::features::rex::actions::ask_end_group_session;
+        let fx = Fixture::start(|_| {});
+        let (window, _stood_in) = kept_window(&fx, cx);
+        cx.simulate_window_resize(window.into(), gpui::size(gpui::px(1200.), gpui::px(800.)));
+        set_close(&window, KeptTabCloseAction::Ask, true, cx);
+        let (other_login, other_session, selected, sibling) = window
+            .update(cx, |shell, _, cx| {
+                let other_login = attach(shell, "1", Some("bob"));
+                let other_session = attach(shell, "3", Some("alice"));
+                shell
+                    .tabs
+                    .set_rex_terminal(&other_session, "other", "3", None);
+                let selected = attach(shell, "1", Some("alice"));
+                let sibling = attach(shell, "2", Some("alice"));
+                shell.tabs_changed(cx);
+                (other_login, other_session, selected, sibling)
+            })
+            .unwrap();
+        settle(&window, cx);
+        requests();
+        // The row of the group's menu: the hub is asked, which asks the person first.
+        let end = |cx: &mut TestAppContext| {
+            window
+                .update(cx, |shell, _, cx| {
+                    let tab = shell.tabs.tab(&selected).cloned().expect("the tab");
+                    let prefs = RexPrefs::from(&shell.prefs);
+                    shell.rex_asked(ask_end_group_session(&tab, &prefs), cx);
+                })
+                .unwrap();
+            drawn(&window, cx);
+        };
+        end(cx);
+        let Some(RexQuestion::End(asked)) = question(&window, cx) else {
+            panic!("the question before a session ends");
+        };
+        assert_eq!(asked.title, "End tmux session “work”?");
+        assert_eq!(
+            asked.description,
+            "All terminals in this session on alice@build-01 will stop for everyone."
+        );
+        assert_eq!(asked.confirm_label, "End session");
+        assert!(requests().is_empty());
+        // Escape: the group stays open.
+        press(&window, "escape", cx);
+        assert_eq!(ids(&window, cx).len(), 4);
+        assert!(requests().is_empty());
+
+        // A server that refuses: the group stays, and why is said.
+        end(cx);
+        answers([refused("session not found")]);
+        press(&window, "enter", cx);
+        assert_eq!(
+            said(&window, cx),
+            Some((Status::Error, "session not found".to_owned()))
+        );
+        let wire = json!({ "kind": "tmux", "action": "end-session", "session": "same-id" });
+        assert_eq!(requests(), [(over("alice"), wire.clone())]);
+        assert_eq!(ids(&window, cx).len(), 4);
+
+        // Yes, with the box ticked: the session ends for the tabs of that login, and the
+        // setting stops the question.
+        end(cx);
+        click(&window, "rex-end-check", cx);
+        answers([KeptActionResponse::done(None)]);
+        click(&window, "rex-end-confirm", cx);
+        assert_eq!(requests(), [(over("alice"), wire)]);
+        assert_eq!(
+            ids(&window, cx),
+            [other_login.clone(), other_session.clone()]
+        );
+        let confirm = window
+            .update(cx, |shell, _, _| shell.prefs.confirm_rex_end)
+            .unwrap();
+        assert!(!confirm);
+        let _ = sibling;
+
+        // "Detach all tabs in this session": the tabs of the session close, in this window
+        // only; nothing is asked of the server and nothing ends.
+        let (first, second) = window
+            .update(cx, |shell, _, cx| {
+                let tabs = (
+                    attach(shell, "1", Some("alice")),
+                    attach(shell, "2", Some("alice")),
+                );
+                shell.tabs_changed(cx);
+                tabs
+            })
+            .unwrap();
+        settle(&window, cx);
+        requests();
+        choose_of_tab_menu(&window, &first, "Detach all 2 tabs in this session", cx);
+        assert_eq!(question(&window, cx), None);
+        assert_eq!(ids(&window, cx), [other_login, other_session]);
+        assert!(requests().is_empty());
+        let _ = second;
+    }
+
+    /// The menu of a row's + where new terminals are asked for (`NewOnHost.tsx`): its rows,
+    /// the ordinary terminal its first row opens, and "New tmux session…", which asks for a
+    /// name in the hub's dialog and has tmux start the session under it.
+    #[gpui::test]
+    fn the_menu_of_a_rows_plus_opens_a_terminal_or_asks_for_a_sessions_name(
+        cx: &mut TestAppContext,
+    ) {
+        use muxus_app::features::environments::model::EnvironmentHost;
+        use muxus_app::features::rex::hosts::{Found, KeptFound};
+        use muxus_core::rex::SessionServer;
+        use muxus_core::tmux::TmuxEnvironment;
+        use muxus_store::prefs::state::NewTerminalKind;
+
+        use crate::ui::sidebar::{SidebarAction, SidebarEvent};
+        use crate::ui::sidebar_menus::{KeptAsk, MenuCommand, MenuRow, NewOn, new_on_host_rows};
+        let fx = Fixture::start(|_| {});
+        let (window, _stood_in) = kept_window(&fx, cx);
+        cx.simulate_window_resize(window.into(), gpui::size(gpui::px(1200.), gpui::px(800.)));
+        let tmux = TmuxEnvironment {
+            version: None,
+            sessions: Vec::new(),
+            unsupported: None,
+        };
+        // Whenever this computer is read, its tmux is found again.
+        stand_in::with(|servers| {
+            servers.keeps = Some(KeptReading {
+                tmux: muxus_core::tmux::TmuxReadingResponse {
+                    environment: Some(tmux.clone()),
+                    ..Default::default()
+                },
+                ..KeptReading::default()
+            });
+        });
+        hub_holding(&window, cx, |hosts| {
+            let found = KeptFound {
+                tmux: Found::Read(tmux),
+                ..KeptFound::default()
+            };
+            hosts.remember(&EnvironmentHost::local(), &found, 1_796_724_000_000);
+        });
+        window
+            .update(cx, |shell, _, _| {
+                shell.prefs.new_terminals = NewTerminalKind::Ask
+            })
+            .unwrap();
+        let rows = new_on_host_rows(&NewOn::Local, &[SessionServer::Rex, SessionServer::Tmux]);
+        let rows: Vec<(String, SidebarAction)> = rows
+            .iter()
+            .map(|row| {
+                let MenuRow::Item(entry) = row else {
+                    panic!("a row");
+                };
+                let MenuCommand::Emit(SidebarEvent::Action(action)) = &entry.command else {
+                    panic!("a row that asks the window");
+                };
+                (entry.label.to_string(), action.clone())
+            })
+            .collect();
+        let labels: Vec<&str> = rows.iter().map(|(label, _)| label.as_str()).collect();
+        assert_eq!(
+            labels,
+            ["New terminal", "New Rex session…", "New tmux session…"]
+        );
+        let run = |action: &SidebarAction, cx: &mut TestAppContext| {
+            window
+                .update(cx, |shell, window, cx| {
+                    shell.on_sidebar_action(action, window, cx)
+                })
+                .unwrap();
+            drawn(&window, cx);
+        };
+        // The ordinary terminal: the shell of this computer.
+        run(&rows[0].1, cx);
+        let plain = window
+            .update(cx, |shell, _, _| {
+                let tab = shell.tabs.tabs.last().expect("a tab");
+                kept_session(tab.profile.as_ref())
+            })
+            .unwrap();
+        assert_eq!(plain, None);
+        assert!(matches!(
+            &rows[2].1,
+            SidebarAction::KeptSessions { key, ask: KeptAsk::NewSession(SessionServer::Tmux) }
+                if key == "local"
+        ));
+
+        // "New tmux session…" asks for the name; Escape asks nothing of tmux.
+        requests();
+        run(&rows[2].1, cx);
+        let Some(RexQuestion::Name(asked)) = question(&window, cx) else {
+            panic!("the question for a name");
+        };
+        assert_eq!(asked.title, "New tmux session");
+        assert_eq!(asked.server, SessionServer::Tmux);
+        press(&window, "escape", cx);
+        assert_eq!(question(&window, cx), None);
+        assert!(requests().is_empty());
+        // A name and Enter: tmux starts the session under it, and its terminal opens.
+        run(&rows[2].1, cx);
+        answers([made("9")]);
+        cx.simulate_input(window.into(), "lab");
+        press(&window, "enter", cx);
+        assert_eq!(question(&window, cx), None);
+        let wire = json!({ "kind": "tmux", "action": "new-session", "name": "lab" });
+        assert_eq!(requests(), [(EnvironmentSource::Local, wire)]);
+        let open = ids(&window, cx);
+        let (session, block, _) = kept_of(&window, open.last().expect("a tab"), cx);
+        assert_eq!((session.as_str(), block.as_str()), ("same-id", "9"));
+    }
+
+    /// tmux inside a WSL distribution (`environmentSource`, `refreshRex` and the WSL effect
+    /// of `useEnvironmentDiscovery`): what it keeps is read through WSL once the window lists
+    /// the distribution as running, a stopped one is not started to look into it, and what
+    /// the row's menu asks goes to the tmux inside the distribution, whose terminal opens in
+    /// the shell that enters it.
+    #[gpui::test]
+    fn tmux_in_a_distribution_is_read_while_it_runs_and_asked_through_wsl(cx: &mut TestAppContext) {
+        use muxus_app::features::wsl::WslFeed;
+        use muxus_app::model::SessionProfile;
+        use muxus_core::api::WslDistribution;
+        use muxus_core::rex::SessionServer;
+        use muxus_core::tmux::{TmuxEnvironment, TmuxSession};
+
+        use crate::ui::sidebar_menus::KeptAsk;
+        let fx = Fixture::start(|_| {});
+        let (window, _stood_in) = kept_window(&fx, cx);
+        cx.simulate_window_resize(window.into(), gpui::size(gpui::px(1200.), gpui::px(800.)));
+        let deploy: TmuxSession = serde_json::from_value(json!({
+            "id": "$0", "label": "deploy", "server": "tmux",
+            "windows": [{
+                "id": "@0", "label": "w",
+                "terminals": [{ "id": "%0", "label": "shell" }],
+                "layout": { "terminal": "%0" },
+            }],
+        }))
+        .expect("a session");
+        stand_in::with(|servers| {
+            servers.keeps = Some(KeptReading {
+                tmux: muxus_core::tmux::TmuxReadingResponse {
+                    environment: Some(TmuxEnvironment {
+                        version: None,
+                        sessions: vec![deploy],
+                        unsupported: None,
+                    }),
+                    ..Default::default()
+                },
+                ..KeptReading::default()
+            });
+        });
+        hub_holding(&window, cx, |_| {});
+        let listed = [("Ubuntu", true), ("Debian", false)].map(|(name, running)| WslDistribution {
+            name: name.to_owned(),
+            is_default: false,
+            running: Some(running),
+            kept: None,
+            sessions: None,
+            icon: None,
+        });
+        window
+            .update(cx, |shell, _, cx| {
+                shell.prefs.discover_environments = false;
+                let listed = listed.to_vec();
+                match WslFeed::global(cx) {
+                    Some(feed) => feed.update(cx, |feed, cx| feed.publish(listed, cx)),
+                    None => {
+                        shell
+                            .sidebar
+                            .update(cx, |sidebar, cx| sidebar.set_wsl_distributions(listed, cx));
+                        shell.follow_wsl(cx);
+                    }
+                }
+            })
+            .unwrap();
+        let ubuntu = EnvironmentSource::wsl("Ubuntu");
+        wait_until(
+            cx,
+            Duration::from_secs(10),
+            "the distribution is read",
+            |cx| {
+                drawn(&window, cx);
+                stand_in::with(|servers| servers.read.contains(&ubuntu))
+            },
+        );
+        let read = stand_in::with(|servers| servers.read.clone());
+        assert!(
+            read.iter()
+                .all(|source| *source != EnvironmentSource::wsl("Debian")),
+            "{read:?}"
+        );
+        // What was read is listed beneath the distribution's row.
+        let beneath = |cx: &mut TestAppContext| {
+            window
+                .update(cx, |shell, _, cx| {
+                    let (listings, _) = shell.kept_listings(cx);
+                    listings
+                        .iter()
+                        .map(|listing| {
+                            let sessions = listing.record.tmux_sessions();
+                            let labels = sessions.iter().map(|session| session.label.clone());
+                            (listing.host.key.clone(), labels.collect::<Vec<_>>())
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .unwrap()
+        };
+        let deploy = [("wsl:ubuntu".to_owned(), vec!["deploy".to_owned()])];
+        wait_until(cx, Duration::from_secs(10), "its session is listed", |cx| {
+            drawn(&window, cx);
+            beneath(cx) == deploy
+        });
+
+        // "New tmux session…" of the distribution's row.
+        requests();
+        window
+            .update(cx, |shell, _, cx| {
+                shell.on_kept_ask("wsl:ubuntu", KeptAsk::NewSession(SessionServer::Tmux), cx)
+            })
+            .unwrap();
+        drawn(&window, cx);
+        let Some(RexQuestion::Name(asked)) = question(&window, cx) else {
+            panic!("the question for a name");
+        };
+        assert_eq!(asked.title, "New tmux session");
+        answers([made("%3")]);
+        cx.simulate_input(window.into(), "lab");
+        press(&window, "enter", cx);
+        let wire = json!({ "kind": "tmux", "action": "new-session", "name": "lab" });
+        assert_eq!(requests(), [(ubuntu, wire)]);
+        let opened = window
+            .update(cx, |shell, _, _| {
+                let tab = shell.tabs.tabs.last().expect("a tab");
+                let Some(SessionProfile::Local(local)) = &tab.profile else {
+                    panic!("a shell of this computer: {:?}", tab.profile);
+                };
+                let kept = kept_session(tab.profile.as_ref()).expect("a kept terminal");
+                (
+                    local.shell.clone(),
+                    local.args.clone(),
+                    kept.kind,
+                    kept.block,
+                )
+            })
+            .unwrap();
+        let entered = vec!["-d".to_owned(), "Ubuntu".to_owned()];
+        assert_eq!(
+            opened,
+            (
+                Some("wsl.exe".into()),
+                Some(entered),
+                SessionServer::Tmux,
+                Some("%3".into())
+            )
+        );
+    }
+
+    /// A test of the window starts and asks no server of whoever sits at the machine.
+    /// Programs called `tmux` and `rex` stand first on the PATH of this test's backend and
+    /// write every call down. With nothing stood in for the servers, the window reads this
+    /// computer and ends a terminal: tmux is asked on sockets under the sandbox's own home
+    /// and nowhere else, no `rex` of the PATH is run, and no terminal is started.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn a_test_of_the_window_reaches_no_real_server(cx: &mut TestAppContext) {
+        use std::os::unix::fs::PermissionsExt;
+
+        use muxus_app::features::environments::model::EnvironmentHost;
+        use muxus_core::rex::SessionServer;
+        let fx = Fixture::start_adjusted(
+            |_| {},
+            |spec| spec,
+            |options, scratch| {
+                let guard = scratch.join("guard");
+                std::fs::create_dir_all(&guard).unwrap();
+                let log = guard.join("calls");
+                for (program, exit) in [("tmux", 1), ("rex", 127)] {
+                    let script = format!(
+                        "#!/bin/sh\nprintf '%s\\t%s\\t%s\\n' {program} \"${{TMUX_TMPDIR:-}}\" \"$*\" >> '{}'\nexit {exit}\n",
+                        log.display()
+                    );
+                    let path = guard.join(program);
+                    std::fs::write(&path, script).unwrap();
+                    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+                        .unwrap();
+                }
+                let environment = options.local_environment.as_mut();
+                let vars = &mut environment.expect("a sandbox has its environment").vars;
+                let path = vars.get("PATH").cloned().unwrap_or_default();
+                vars.insert("PATH".into(), format!("{}:{path}", guard.display()));
+            },
+        );
+        let calls = || {
+            let written = std::fs::read_to_string(fx.scratch.path().join("guard/calls"));
+            let written = written.unwrap_or_default();
+            let lines = written.lines().map(|line| {
+                let mut parts = line.splitn(3, '\t').map(str::to_owned);
+                let mut next = || parts.next().unwrap_or_default();
+                (next(), next(), next())
+            });
+            lines.collect::<Vec<(String, String, String)>>()
+        };
+        // The servers are the backend's own from here on: nothing answers in their place.
+        let (window, stood_in) = kept_window(&fx, cx);
+        drop(stood_in);
+        let hub = hub_holding(&window, cx, |_| {});
+        hub.update(cx, |hub, cx| {
+            let _ = hub.refresh_rex(&EnvironmentHost::local(), true, cx);
+        });
+        wait_until(cx, Duration::from_secs(20), "this computer is read", |cx| {
+            cx.run_until_parked();
+            calls().iter().any(|(program, _, _)| program == "tmux")
+        });
+        // The × of a tab set to end its terminal: the backend asks tmux, which is the guard.
+        let tab = window
+            .update(cx, |shell, _, cx| {
+                shell.prefs.kept_tab_close_action = KeptTabCloseAction::End;
+                shell.prefs.confirm_rex_end = false;
+                let tab = attach(shell, "1", None);
+                shell.tabs_changed(cx);
+                tab
+            })
+            .unwrap();
+        settle(&window, cx);
+        let before = calls().len();
+        window
+            .update(cx, |shell, window, cx| {
+                shell.request_close_tab_terminal(&tab, window, cx)
+            })
+            .unwrap();
+        // No such terminal is in what the guard listed: the window says so and keeps the tab.
+        let mut told = Vec::new();
+        wait_until(cx, Duration::from_secs(20), "what came of it", |cx| {
+            told.extend(said(&window, cx));
+            !told.is_empty()
+        });
+        assert_eq!(told[0].0, Status::Warning, "{told:?}");
+        // A session asked for by name: tmux is asked to start it, which is the guard again.
+        hub.update(cx, |hub, cx| {
+            let local = EnvironmentHost::local();
+            let _ = hub.new_rex_session(&local, Some("lab".into()), SessionServer::Tmux, cx);
+        });
+        wait_until(
+            cx,
+            Duration::from_secs(20),
+            "a session is asked for",
+            |cx| {
+                cx.run_until_parked();
+                let asked = calls();
+                let mut since = asked[before..].iter().map(|(_, _, arguments)| arguments);
+                since.any(|arguments| arguments.contains("new-session"))
+            },
+        );
+        assert_eq!(ids(&window, cx), [tab]);
+
+        let home = fx.home.to_string_lossy().into_owned();
+        for (program, sockets, arguments) in calls() {
+            assert_eq!(program, "tmux", "a rex of the PATH was run: {arguments}");
+            assert_eq!(
+                sockets, home,
+                "tmux was asked outside the sandbox: {arguments}"
+            );
+        }
     }
 
     /// "is what duplicating a Rex tab opens" and "shows why there is none", from the tab's

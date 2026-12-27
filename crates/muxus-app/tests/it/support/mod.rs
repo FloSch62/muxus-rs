@@ -40,6 +40,16 @@ impl Fixture {
         seed: impl FnOnce(&Path),
         spec: impl FnOnce(ServerSpec) -> ServerSpec,
     ) -> Self {
+        Self::start_adjusted(seed, spec, |_, _| {})
+    }
+
+    /// The same, with the backend's options as `adjust` leaves them; it is given the
+    /// fixture's scratch folder to put what it needs in.
+    pub fn start_adjusted(
+        seed: impl FnOnce(&Path),
+        spec: impl FnOnce(ServerSpec) -> ServerSpec,
+        adjust: impl FnOnce(&mut BackendOptions, &Path),
+    ) -> Self {
         let scratch = tempfile::tempdir().unwrap();
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -74,6 +84,7 @@ impl Fixture {
         .unwrap();
         let mut options = BackendOptions::sandbox(scratch.path().join("data"), &home);
         options.runtime = RuntimeChoice::Handle(runtime.handle().clone());
+        adjust(&mut options, scratch.path());
         let backend = runtime
             .block_on(Backend::start(options))
             .expect("the backend starts");

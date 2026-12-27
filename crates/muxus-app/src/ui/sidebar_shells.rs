@@ -195,6 +195,16 @@ fn to_local(profile: &LocalShellProfileConfig) -> muxus_local::profile::LocalShe
 
 /// `LiveDot`: the mark on the icon of something that runs. A 7px dot at right -3 / bottom
 /// -2 of a 15px icon, inside a 2px ring in the sidebar's colour (the `box-shadow` ring).
+/// The distributions that run (`wslRunning`), by name: an installed one runs unless WSL said
+/// that it does not.
+pub(crate) fn running_distributions(listing: &WslListing) -> Vec<String> {
+    let distributions = listing.distributions.iter();
+    distributions
+        .filter(|distribution| distribution.running != Some(false))
+        .map(|distribution| distribution.name.clone())
+        .collect()
+}
+
 pub(crate) fn live_dot(theme: &Theme) -> impl IntoElement {
     let p = theme.palette;
     div()
@@ -540,6 +550,7 @@ impl AppShell {
         let listing = sidebar.wsl_listing();
         let distributions = listing.distributions.clone();
         let listed: Vec<_> = listing.launcher_hosts.values().cloned().collect();
+        let running = running_distributions(listing);
         let discover = self.prefs.discover_environments;
         let Some(hub) = self.environments_hub(cx) else {
             return;
@@ -551,6 +562,10 @@ impl AppShell {
             return;
         };
         rex.update(cx, |rex, cx| {
+            // The hub reads a distribution only while it knows it to run, and hears of the
+            // window on the window's next frame: it is told of the distributions first, or
+            // one first seen to run would be taken for stopped.
+            rex.set_wsl_running(running, cx);
             for key in &followed.stopped {
                 // Nothing it kept running is left, and nothing of it can be read.
                 rex.wsl_stopped(key, cx);

@@ -76,6 +76,7 @@ use muxus_ui::theme::Status;
 use crate::ui::prompts::{PromptReply, SessionPrompt};
 use crate::ui::shell::AppShell;
 use crate::ui::sidebar_menus::{KeptAsk, KeptRowAsk, NewOn};
+use crate::ui::sidebar_shells::running_distributions;
 
 /// The dialog a question of the hub is shown in.
 const QUESTION: &str = "rex-question";
@@ -484,16 +485,7 @@ impl AppShell {
             keepalive: self.prefs.ssh_keepalive_interval_seconds,
             visible: self.window_visible,
             active: self.window_active,
-            // An installed distribution runs unless WSL said that it does not.
-            wsl: self
-                .sidebar
-                .read(cx)
-                .wsl_listing()
-                .distributions
-                .iter()
-                .filter(|distribution| distribution.running != Some(false))
-                .map(|distribution| distribution.name.clone())
-                .collect(),
+            wsl: running_distributions(self.sidebar.read(cx).wsl_listing()),
         };
         let before = slot(cx, id)
             .map(|slot| slot.told.clone())
@@ -840,6 +832,18 @@ impl AppShell {
         };
         if let Some(ask) = hub.update(cx, |hub, cx| hub.request(request, cx)) {
             self.ask_rex(Question::Rex(ask), cx);
+        }
+    }
+
+    /// The question of the hub that is on screen.
+    #[cfg(test)]
+    pub(crate) fn rex_question_shown(
+        &self,
+        cx: &Context<Self>,
+    ) -> Option<muxus_app::features::rex::actions::RexQuestion> {
+        match slot(cx, cx.entity_id())?.asking.as_ref()? {
+            Question::Rex(ask) => Some(ask.question.clone()),
+            Question::Link { .. } => None,
         }
     }
 
