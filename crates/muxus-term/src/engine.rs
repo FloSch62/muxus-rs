@@ -781,9 +781,23 @@ impl Core {
         self.mode(Mode::ALT_SCREEN)
     }
 
-    #[cfg(test)]
     pub fn application_keypad(&self) -> bool {
         self.mode(Mode::APP_KEYPAD)
+    }
+
+    /// DECOM: the cursor is addressed inside the scroll region.
+    pub fn origin_mode(&self) -> bool {
+        self.mode(Mode::ORIGIN)
+    }
+
+    /// DECAWM: a line that reaches the last column goes on in the next row.
+    pub fn line_wrap(&self) -> bool {
+        self.mode(Mode::LINE_WRAP)
+    }
+
+    /// IRM: characters are inserted, not written over what is there.
+    pub fn insert_mode(&self) -> bool {
+        self.mode(Mode::INSERT)
     }
 
     pub fn application_cursor(&self) -> bool {

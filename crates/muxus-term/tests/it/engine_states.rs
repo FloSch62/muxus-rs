@@ -537,6 +537,20 @@ fn corpus() -> Vec<Case> {
                 w("\x1b]10;?\x07\x1b]11;?\x07\x1b]12;?\x07\x1b]4;1;?\x07\x1b]52;c;?\x07\x1b[#R"),
             ],
         ),
+        // Without mode 12 (the cursor's blinking), which xterm.js answers from an option.
+        case(
+            "decrqm",
+            30,
+            6,
+            vec![
+                w(
+                    "\x1b[?1$p\x1b[?3$p\x1b[?6$p\x1b[?7$p\x1b[?8$p\x1b[?9$p\x1b[?25$p\x1b[?47$p\x1b[?66$p\x1b[?67$p\x1b[?69$p\x1b[?1000$p\x1b[?1002$p\x1b[?1003$p\x1b[?1004$p\x1b[?1005$p\x1b[?1006$p\x1b[?1007$p\x1b[?1015$p\x1b[?1016$p\x1b[?1042$p\x1b[?1047$p\x1b[?1048$p\x1b[?1049$p\x1b[?2004$p\x1b[?2026$p\x1b[?2027$p\x1b[?9001$p\x1b[?70000$p\x1b[2$p\x1b[4$p\x1b[12$p\x1b[20$p\x1b[99$p",
+                ),
+                w(
+                    "\x1b[?1;6;66;2004h\x1b[?7;25l\x1b[4h\x1b[?1003h\x1b[?1016h\x1b[?1049h\x1b[?1$p\x1b[?6$p\x1b[?7$p\x1b[?9$p\x1b[?25$p\x1b[?47$p\x1b[?66$p\x1b[?1000$p\x1b[?1003$p\x1b[?1006$p\x1b[?1016$p\x1b[?1047$p\x1b[?1049$p\x1b[?2004$p\x1b[4$p",
+                ),
+            ],
+        ),
         case(
             "kitty-keyboard",
             30,

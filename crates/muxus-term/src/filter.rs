@@ -83,8 +83,8 @@ pub enum Query {
     Version,
     /// DECXCPR (`CSI ? 6 n`): where the cursor is.
     CursorPosition,
-    /// DECRQM (`CSI ? Ps $ p`) for a private mode xterm.js does not know.
-    UnknownMode(u16),
+    /// DECRQM (`CSI ? Ps $ p`, or `CSI Ps $ p` for an ANSI mode): the state of a mode.
+    Mode { private: bool, mode: u32 },
     /// DECRQSS (`DCS $ q Pt ST`): the setting `Pt` names.
     Status(String),
 }
@@ -123,11 +123,12 @@ const BARE_OSC: [u32; 5] = [104, 105, 110, 111, 112];
 /// toggle others (the cursor, 25) on every redraw; those stay in the byte stream.
 pub const TRACKED_PRIVATE_MODES: [u16; 9] = [9, 1000, 1002, 1003, 1006, 1016, 47, 1047, 1049];
 /// The private modes the emulator follows because the engine does them differently from xterm.js
-/// or not at all: reverse video (5) and the saved cursor (1048). The alternate screens without a
-/// saved cursor (47, 1047), which the engine lacks too, are among the tracked ones.
-const ENGINE_PRIVATE_MODES: [u16; 2] = [5, 1048];
+/// or not at all: reverse video (5), the application keypad (66) and the saved cursor (1048).
+/// The alternate screens without a saved cursor (47, 1047), which the engine lacks too, are
+/// among the tracked ones.
+const ENGINE_PRIVATE_MODES: [u16; 3] = [5, 66, 1048];
 /// Private modes the engine has and xterm.js does not, which the engine is never told to switch
-/// on and which are reported as unknown: DECLRMM (69, left and right margins: with it on,
+/// on (the emulator answers DECRQM itself, and reports them as unknown): DECLRMM (69, left and right margins: with it on,
 /// `CSI s` would set margins instead of saving the cursor) and grapheme clustering (2027: a
 /// character keeps the width `wcwidth` gives it, as in xterm.js with Unicode 11 widths).
 const WITHHELD_PRIVATE_MODES: [u16; 2] = [69, 2027];
@@ -555,14 +556,19 @@ impl StreamFilter {
             (Some(b'?'), false, b'n') if parse_first_param(&body[1..]) == Some(6) => {
                 self.push(Segment::Query(Query::CursorPosition))
             }
-            (Some(b'?'), true, b'p')
-                if body.last() == Some(&b'$')
-                    && parse_first_param(&body[1..body.len() - 1]).is_some_and(|mode| {
-                        WITHHELD_PRIVATE_MODES.iter().any(|m| u32::from(*m) == mode)
-                    }) =>
-            {
-                let mode = parse_first_param(&body[1..body.len() - 1]).unwrap_or(0) as u16;
-                self.push(Segment::Query(Query::UnknownMode(mode)))
+            (Some(b'?'), true, b'p') if body.last() == Some(&b'$') => {
+                let mode = parse_first_param(&body[1..body.len() - 1]).unwrap_or(0);
+                self.push(Segment::Query(Query::Mode {
+                    private: true,
+                    mode,
+                }))
+            }
+            (None, true, b'p') if body.last() == Some(&b'$') => {
+                let mode = parse_first_param(&body[..body.len() - 1]).unwrap_or(0);
+                self.push(Segment::Query(Query::Mode {
+                    private: false,
+                    mode,
+                }))
             }
             (Some(b'?'), false, b'h' | b'l') => {
                 let modes: Vec<u16> = body[1..]
@@ -1222,10 +1228,28 @@ mod tests {
             [
                 query(Query::CursorPosition),
                 bytes("\x1b[6n"),
-                query(Query::UnknownMode(2027)),
-                query(Query::UnknownMode(69)),
-                bytes("\x1b[?25$p\x1b[4$p"),
+                query(Query::Mode {
+                    private: true,
+                    mode: 2027,
+                }),
+                query(Query::Mode {
+                    private: true,
+                    mode: 69,
+                }),
+                query(Query::Mode {
+                    private: true,
+                    mode: 25,
+                }),
+                query(Query::Mode {
+                    private: false,
+                    mode: 4,
+                }),
             ]
+        );
+        // DECSTR and DECSCL end in `p` as well and are not questions.
+        assert_eq!(
+            run(&[b"\x1b[62;1\"p\x1b[!p"]),
+            [bytes("\x1b[62;1\"p\x1b[!p"), Segment::Reset { hard: false }]
         );
         // DECRQSS is answered, XTGETTCAP is not; both end at ST, in one read or several.
         assert_eq!(

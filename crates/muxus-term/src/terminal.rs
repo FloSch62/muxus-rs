@@ -715,6 +715,9 @@ impl Emulator {
                     self.core.cursor_restored();
                 }
                 (5, _) => self.reverse_video = set,
+                // DECNKM, which the engine has as DECKPAM and DECKPNM alone.
+                (66, true) => self.core.process(b"\x1b="),
+                (66, false) => self.core.process(b"\x1b>"),
                 _ => {}
             }
         }
@@ -732,7 +735,10 @@ impl Emulator {
                 let cursor = self.core.cursor();
                 format!("\x1b[?{};{}R", cursor.row + 1, cursor.col + 1)
             }
-            Query::UnknownMode(mode) => format!("\x1b[?{mode};0$y"),
+            Query::Mode { private, mode } => {
+                let value = self.mode_report(private, mode);
+                format!("\x1b[{}{mode};{value}$y", if private { "?" } else { "" })
+            }
             // `InputHandler.requestStatusString`.
             Query::Status(setting) => {
                 let value = match setting.as_str() {
@@ -761,6 +767,48 @@ impl Emulator {
             }
         };
         self.reply(reply);
+    }
+
+    /// DECRQM as xterm.js answers it (`InputHandler.requestMode`): 0 for a mode it does not
+    /// know, 1 set, 2 reset, 3 and 4 set and reset for good. The engine knows other modes than
+    /// xterm.js does, and the mouse modes and the screens are the emulator's.
+    fn mode_report(&self, private: bool, mode: u32) -> u8 {
+        let state = |set: bool| if set { 1 } else { 2 };
+        if !private {
+            return match mode {
+                2 => 4,
+                4 => state(self.core.insert_mode()),
+                12 => 3,
+                20 => state(self.core.line_feed_new_line()),
+                _ => 0,
+            };
+        }
+        match mode {
+            1 => state(self.core.application_cursor()),
+            6 => state(self.core.origin_mode()),
+            7 => state(self.core.line_wrap()),
+            8 => 3,
+            9 => state(self.mouse_protocol == MouseProtocol::X10),
+            // The program's choice, or a cursor that blinks: the user's preference is the
+            // view's.
+            12 => state(self.cursor_blink.unwrap_or(true)),
+            25 => state(self.core.cursor().visible),
+            66 => state(self.core.application_keypad()),
+            67 | 1005 | 1015 => 4,
+            1000 => state(self.mouse_protocol == MouseProtocol::Vt200),
+            1002 => state(self.mouse_protocol == MouseProtocol::Drag),
+            1003 => state(self.mouse_protocol == MouseProtocol::Any),
+            1004 => state(self.core.focus_reporting()),
+            1006 => state(self.mouse_encoding == MouseEncoding::Sgr),
+            1016 => state(self.mouse_encoding == MouseEncoding::SgrPixels),
+            47 | 1047 | 1049 => state(self.core.is_alt_screen()),
+            1048 => 1,
+            2004 => state(self.core.bracketed_paste()),
+            2026 => state(self.core.synchronized_update()),
+            // 3 (132 columns) and 9001 (win32 input) are switched off in Muxus; 45 (reverse
+            // wraparound) is not done here.
+            _ => 0,
+        }
     }
 
     fn cursor_style(&mut self, style: u16) {
@@ -2135,6 +2183,88 @@ mod tests {
         assert_eq!(term.cursor().col, 5);
         term.write(b"\r\x1b[2Kab\x1b[s\r\ncd\x1b[uX");
         assert_eq!(screen(&term)[..2], ["abX", "cd"]);
+    }
+
+    /// DECRQM, mode by mode what xterm.js's `requestMode` answers.
+    #[test]
+    fn a_mode_is_reported_as_xterm_js_reports_it() {
+        let ask = |term: &mut Emulator, private: bool, modes: &[u32]| -> Vec<(u32, u8)> {
+            let mark = if private { "?" } else { "" };
+            modes
+                .iter()
+                .map(|mode| {
+                    term.write(format!("\x1b[{mark}{mode}$p").as_bytes());
+                    let reply = replies(term);
+                    let value = reply
+                        .strip_prefix(&format!("\x1b[{mark}{mode};"))
+                        .and_then(|rest| rest.strip_suffix("$y"))
+                        .unwrap_or_else(|| panic!("mode {mode} was answered {reply:?}"));
+                    (*mode, value.parse().unwrap())
+                })
+                .collect()
+        };
+        let private = [
+            1, 3, 6, 7, 8, 9, 12, 25, 45, 47, 66, 67, 69, 1000, 1002, 1003, 1004, 1005, 1006, 1007,
+            1015, 1016, 1042, 1047, 1048, 1049, 2004, 2026, 2027, 9001, 70000,
+        ];
+        let mut term = emulator(20, 4);
+        assert_eq!(
+            ask(&mut term, true, &private),
+            [
+                (1, 2),
+                (3, 0),
+                (6, 2),
+                (7, 1),
+                (8, 3),
+                (9, 2),
+                (12, 1),
+                (25, 1),
+                (45, 0),
+                (47, 2),
+                (66, 2),
+                (67, 4),
+                (69, 0),
+                (1000, 2),
+                (1002, 2),
+                (1003, 2),
+                (1004, 2),
+                (1005, 4),
+                (1006, 2),
+                (1007, 0),
+                (1015, 4),
+                (1016, 2),
+                (1042, 0),
+                (1047, 2),
+                (1048, 1),
+                (1049, 2),
+                (2004, 2),
+                (2026, 2),
+                (2027, 0),
+                (9001, 0),
+                (70000, 0),
+            ]
+        );
+        assert_eq!(
+            ask(&mut term, false, &[2, 4, 12, 20, 99]),
+            [(2, 4), (4, 2), (12, 3), (20, 2), (99, 0)]
+        );
+        // Each as the program set it.
+        term.write(b"\x1b[?1;6;66;1004;2004;2026h\x1b[?7;25l\x1b[4;20h\x1b[2 q");
+        term.write(b"\x1b[?1003h\x1b[?1016h\x1b[?47h");
+        let set: Vec<u32> = ask(&mut term, true, &private)
+            .into_iter()
+            .filter_map(|(mode, value)| (value == 1).then_some(mode))
+            .collect();
+        assert_eq!(
+            set,
+            [1, 6, 47, 66, 1003, 1004, 1016, 1047, 1048, 1049, 2004, 2026]
+        );
+        let reset: Vec<u32> = ask(&mut term, true, &[7, 12, 25, 9, 1000, 1002, 1006])
+            .into_iter()
+            .filter_map(|(mode, value)| (value == 2).then_some(mode))
+            .collect();
+        assert_eq!(reset, [7, 12, 25, 9, 1000, 1002, 1006]);
+        assert_eq!(ask(&mut term, false, &[4, 20]), [(4, 1), (20, 1)]);
     }
 
     #[test]
