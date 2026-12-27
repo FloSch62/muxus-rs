@@ -136,6 +136,8 @@ pub struct TabMotion {
     /// The drag started on the heading of a pane: let go outside the layout, the pane leaves
     /// its split (`PaneExitDrop`).
     pub heading: bool,
+    /// The drag started on the row of a session in a list, which stands for the tab.
+    pub(crate) listed: bool,
     /// The insertion line: where the dragged tab would land.
     pub drop: Option<TabDropIndicator>,
     /// The insertion line as it was when the button was let go, for the row that takes the drop.
@@ -160,6 +162,15 @@ pub struct TabMotion {
     pub settle_until: Option<Instant>,
     /// What each strip last scrolled into view: its active tab and order.
     revealed: HashMap<String, String>,
+}
+
+impl TabMotion {
+    /// Whether the tab is in the air by itself or by the heading of its pane. It keeps what the
+    /// pointer on it shows, its close button among it, for as long as the drag lasts: a
+    /// page's `:hover` stays where the button went down until it is let go.
+    pub(crate) fn holds(&self, tab_id: &str) -> bool {
+        !self.group && !self.listed && self.dragging.as_deref() == Some(tab_id)
+    }
 }
 
 /// The window's width in CSS px, without the frame's shadow margin.
@@ -251,6 +262,7 @@ impl AppShell {
         self.tab_motion.dragging = Some(tab_id.to_string());
         self.tab_motion.group = false;
         self.tab_motion.heading = false;
+        self.tab_motion.listed = false;
         self.tab_motion.landing = None;
         self.tab_motion.landing_hint = None;
         self.tab_motion.let_go = None;

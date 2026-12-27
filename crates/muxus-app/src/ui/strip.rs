@@ -1241,8 +1241,10 @@ impl AppShell {
                 cx.notify();
             }
         }));
-        // The pointer is on the tab, or on the heading of its pane (`StripState::hover`).
-        let pointed = self.strip.is_hovered(&tab.id);
+        // The pointer is on the tab, or on the heading of its pane (`StripState::hover`), or
+        // was when it took the tab along (`TabMotion::holds`).
+        let held = self.tab_motion.holds(&tab.id);
+        let pointed = held || self.strip.is_hovered(&tab.id);
         // Its menu is open (`aria-expanded`), or (`tabLinksSx`) it is the tab of a pane on
         // screen and the pointer is on either of the two: the pane's sheet is outlined with it.
         let menu_open =
@@ -1254,7 +1256,11 @@ impl AppShell {
             el = el.shadow(shadows.clone());
         }
         if let Some(bg) = hover_bg {
-            el = el.hover(move |s| s.bg(bg));
+            el = if held {
+                el.bg(bg)
+            } else {
+                el.hover(move |s| s.bg(bg))
+            };
         }
         el = el.focus_visible({
             let focus = alpha(p.text.primary, 0.5);

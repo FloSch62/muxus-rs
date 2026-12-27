@@ -249,7 +249,10 @@ impl AppShell {
             .filter(|id| state.tab(id).is_some())
             .cloned();
         match tab {
-            Some(tab) => self.tab_drag_started(&tab, cx),
+            Some(tab) => {
+                self.tab_drag_started(&tab, cx);
+                self.tab_motion.listed = true;
+            }
             None => {
                 self.tab_motion.dragging = None;
                 self.tab_motion.let_go = None;
