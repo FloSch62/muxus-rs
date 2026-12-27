@@ -933,7 +933,7 @@ fn the_pointer_says_what_an_aim_does_and_the_aim_stays_put_where_less_motion_is_
     assert_eq!(pointer(cx), Some(CursorStyle::ClosedHand));
 
     // Back over the tab's own place in the row: no aim, and the pointer the drag began with.
-    assert_eq!(hold_over(from, cx).0, false);
+    assert!(!hold_over(from, cx).0);
     frames(&window, cx);
     assert_eq!(pointer(cx), own.or(Some(CursorStyle::Arrow)));
 
