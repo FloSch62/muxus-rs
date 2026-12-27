@@ -69,8 +69,9 @@ EOF
   chmod +x "$tools/c++-$rust_target"
   name="${rust_target//-/_}"
   export "CXX_$name=$tools/c++-$rust_target" "AR_$name=$tools/ar"
-  # clang before 21 (zig before 0.16) refuses simdutf's AVX-512 code as the library sets it
-  # up; with such a zig that part of the library is left out, which changes nothing in Rust.
+  # An older zig refuses simdutf's AVX-512 code as the library sets it up (0.15.2 with clang
+  # 20 does, 0.17.1 with clang 22 compiles it); with such a zig that part of the library is
+  # left out, which changes nothing in Rust.
   cat > "$tools/probe.cpp" <<'EOF'
 #include <immintrin.h>
 __attribute__((target("avx512f,avx512bw"))) __m512i probe(void) { return _mm512_set1_epi16(1); }
