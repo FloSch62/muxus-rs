@@ -656,6 +656,10 @@ impl AppShell {
         let settings = self.terminal_settings(&info.id, &info.profile, dark);
         let (channels, ends) = TransportChannels::pair(256);
         let view = new_terminal_view(channels, settings, window, cx);
+        // Tab walks into a terminal as it does into xterm's text area, a tab stop of the
+        // client's page, and stays: there the key is the shell's. The mark is the handle's,
+        // kept wherever the view tracks it.
+        let _ = view.read(cx).focus_handle().clone().tab_stop(true);
         // A terminal a server keeps leaves what programs ask of it unanswered: the server
         // has answered already.
         let muted = mutes_replies(Some(&info.profile));

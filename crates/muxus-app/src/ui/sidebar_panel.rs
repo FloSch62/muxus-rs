@@ -25,7 +25,7 @@ use muxus_ui::widgets::{PanelEdge, PanelHeader, PanelResizeHandle};
 
 use crate::ui::panels::{headed_panel, title_row};
 use crate::ui::rail::paint_card;
-use crate::ui::shell::{AppShell, ShellMenu};
+use crate::ui::shell::{AppShell, ShellMenu, WindowPart};
 
 /// What the sidebar puts into the row between the bars.
 pub struct SidebarParts {
@@ -140,9 +140,10 @@ impl AppShell {
                     } else {
                         RevealFrom::Left
                     };
-                    over.push(reveal(overlay, from, px(width), grown).into_any_element());
+                    let growing = reveal(overlay, from, px(width), grown);
+                    over.push(self.in_tab_order(WindowPart::Panel, growing, cx));
                 } else {
-                    over.push(overlay.into_any_element());
+                    over.push(self.in_tab_order(WindowPart::Panel, overlay, cx));
                 }
             } else {
                 let shell = cx.entity().downgrade();
@@ -191,9 +192,12 @@ impl AppShell {
                     .child(surface.flex_1())
                     .child(grip);
             }
-            frame = Some(holder.into_any_element());
+            frame = Some(self.in_tab_order(WindowPart::Panel, holder, cx));
         }
-        over.push(self.render_rail(window, cx));
+        // The rail lies over the row and is painted after the panes; Tab walks it where the
+        // client's document has it.
+        let rail = self.render_rail(window, cx);
+        over.push(self.in_tab_order(WindowPart::Rail, rail, cx));
         SidebarParts {
             spacer,
             frame,

@@ -14,8 +14,8 @@ use muxus_app::state::session_actions::LaunchGuard;
 use muxus_app::state::sidebar_rail::canvas_gaps;
 use muxus_app::state::tabs::{TabStatus, TabsState};
 use muxus_ui::gpui_kit::{
-    AnyWindowHandle, AppContext, Context, Entity, InteractiveElement, IntoElement, ParentElement,
-    Pixels, Point, Render, Styled, Subscription, Window, WindowAppearance, div, px,
+    AnyElement, AnyWindowHandle, App, AppContext, Context, Entity, InteractiveElement, IntoElement,
+    ParentElement, Pixels, Point, Render, Styled, Subscription, Window, WindowAppearance, div, px,
 };
 use muxus_ui::theme::{ActiveTheme, Mode, Status, Theme};
 
@@ -585,6 +585,54 @@ impl AppShell {
     }
 }
 
+/// The parts of the window that Tab walks one after the other.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WindowPart {
+    TopBar,
+    CommandBar,
+    Rail,
+    Panel,
+    Panes,
+    StatusBar,
+}
+
+impl WindowPart {
+    /// Its place among the others for `tab_region`: the order of the client's document,
+    /// which Tab walks there (`AppShell.tsx`, `Sidebar.tsx`; measured in the client with Tab
+    /// and Shift+Tab). The top bar, the command bar at the top, the sidebar on its side of
+    /// the panes with its rail at the window's edge, the command bar at the bottom, the
+    /// status bar. Here the rail is painted over the row, after the panes. Negative: what is
+    /// painted over the window (menus, dialogs, notices) is walked after all of it.
+    pub(crate) fn place(self, sidebar_on_right: bool, command_bar_at_bottom: bool) -> isize {
+        use WindowPart::*;
+        let [first, second, third] = if sidebar_on_right {
+            [Panes, Panel, Rail]
+        } else {
+            [Rail, Panel, Panes]
+        };
+        let order = if command_bar_at_bottom {
+            [TopBar, first, second, third, CommandBar, StatusBar]
+        } else {
+            [TopBar, CommandBar, first, second, third, StatusBar]
+        };
+        let at = order.iter().position(|part| *part == self).unwrap_or(0);
+        at as isize - order.len() as isize
+    }
+}
+
+impl AppShell {
+    /// `part` with its tab stops in their place among the window's ([`WindowPart::place`]).
+    pub(crate) fn in_tab_order(
+        &self,
+        part: WindowPart,
+        element: impl IntoElement,
+        cx: &App,
+    ) -> AnyElement {
+        let place = part.place(self.sidebar_on_right(), self.command_bar_at_bottom(cx));
+        muxus_ui::widgets::focus::tab_region(place, element).into_any_element()
+    }
+}
+
 impl Render for AppShell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         muxus_ui::zoom::apply_to_window(window);
@@ -638,6 +686,7 @@ impl Render for AppShell {
                     .min_h_0()
                     .child(self.render_pane_canvas(window, cx)),
             );
+        let canvas = self.in_tab_order(WindowPart::Panes, canvas, cx);
         // The sidebar on its side of the panes. Its rail, and a panel that fills the window,
         // are drawn over the row: a label carved out of the rail lies over panel and panes.
         let mut middle = div().relative().flex().flex_1().min_h_0();
@@ -700,16 +749,24 @@ impl Render for AppShell {
                     .size_0()
                     .track_focus(&self.body_focus),
             )
-            .child(self.render_top_bar(window, cx));
+            .child({
+                let bar = self.render_top_bar(window, cx);
+                self.in_tab_order(WindowPart::TopBar, bar, cx)
+            });
+        let command_bar = |this: &mut Self, cx: &mut Context<Self>| {
+            let bar = this.render_action_bar(cx)?;
+            Some(this.in_tab_order(WindowPart::CommandBar, bar, cx))
+        };
         if !self.focus_mode && !command_bar_bottom {
-            root = root.children(self.render_action_bar(cx));
+            root = root.children(command_bar(self, cx));
         }
         root = root.child(middle);
         if !self.focus_mode && command_bar_bottom {
-            root = root.children(self.render_action_bar(cx));
+            root = root.children(command_bar(self, cx));
         }
         if !self.focus_mode && self.prefs.show_status_bar {
-            root = root.child(self.render_status_bar(window, cx));
+            let bar = self.render_status_bar(window, cx);
+            root = root.child(self.in_tab_order(WindowPart::StatusBar, bar, cx));
         }
         if let Some((menu, left)) = self.follow_menu() {
             // Drawn anew for every frame until nothing of it is left.

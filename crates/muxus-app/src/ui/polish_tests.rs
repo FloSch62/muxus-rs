@@ -2053,3 +2053,102 @@ fn workloads_that_closes_takes_its_questions_with_it(cx: &mut TestAppContext) {
         .update(cx, |shell, _, _| assert!(shell.prompt_dialog.is_none()))
         .unwrap();
 }
+
+/// The part of the window that has the keyboard, as far as a test can tell them apart.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Part {
+    /// The top bar, the row of tabs or the status bar: no test can ask which.
+    Bar,
+    Rail,
+    Panel,
+    Terminal,
+}
+
+/// Press `key` from where nothing has the keyboard until the walk is in the terminal, which
+/// keeps Tab to itself, and name the part of each stop; the same part again is left out.
+fn walk_parts(
+    window: &WindowHandle<AppShell>,
+    key: &str,
+    tab: &str,
+    cx: &mut TestAppContext,
+) -> Vec<Part> {
+    window
+        .update(cx, |shell, window, cx| {
+            let body = shell.body_focus.clone();
+            window.focus(&body, cx);
+        })
+        .unwrap();
+    frames(window, cx);
+    let mut parts: Vec<Part> = Vec::new();
+    for _ in 0..80 {
+        cx.simulate_keystrokes((*window).into(), key);
+        frames(window, cx);
+        let part = window
+            .update(cx, |shell, window, cx| {
+                let terminal = shell.terminal_of(tab).expect("the terminal");
+                if terminal.read(cx).focus_handle().is_focused(window) {
+                    Part::Terminal
+                } else if shell.rail.rail_scope(cx).contains_focused(window, cx) {
+                    Part::Rail
+                } else if shell.rail.panel_scope(cx).contains_focused(window, cx) {
+                    Part::Panel
+                } else {
+                    Part::Bar
+                }
+            })
+            .unwrap();
+        if parts.last() != Some(&part) {
+            parts.push(part);
+        }
+        if part == Part::Terminal {
+            break;
+        }
+    }
+    parts
+}
+
+/// Tab walks the client's window in the order of its document, measured there with Tab and
+/// with Shift+Tab: the top bar, the rail, the panel and its grip, the row of tabs, the
+/// terminal (which keeps Tab), the status bar; with the sidebar on the right the panes come
+/// before the panel and the rail is last of the three (`Sidebar.tsx`: "the rail keeps the
+/// window edge on either side"). Here the rail is painted over the row, after the panes,
+/// and Tab reached it after them.
+#[gpui::test]
+fn tab_walks_the_window_in_the_order_of_the_clients_document(cx: &mut TestAppContext) {
+    use crate::ui::prefs::Side;
+
+    let fx = Fixture::start(|_| {});
+    let (window, ids) = window_with(&fx, &["a"], cx);
+    let tab = ids[0].clone();
+    assert_eq!(
+        walk_parts(&window, "tab", &tab, cx),
+        [
+            Part::Bar,
+            Part::Rail,
+            Part::Panel,
+            Part::Bar,
+            Part::Terminal
+        ]
+    );
+    // Backwards from the end of the window: the status bar, and the terminal before it.
+    assert_eq!(
+        walk_parts(&window, "shift-tab", &tab, cx),
+        [Part::Bar, Part::Terminal]
+    );
+
+    window
+        .update(cx, |shell, _, cx| {
+            shell.prefs.sidebar_position = Side::Right;
+            cx.notify();
+        })
+        .unwrap();
+    frames(&window, cx);
+    assert_eq!(
+        walk_parts(&window, "tab", &tab, cx),
+        [Part::Bar, Part::Terminal]
+    );
+    assert_eq!(
+        walk_parts(&window, "shift-tab", &tab, cx),
+        [Part::Bar, Part::Rail, Part::Panel, Part::Terminal]
+    );
+}
