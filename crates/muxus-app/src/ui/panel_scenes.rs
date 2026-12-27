@@ -84,12 +84,6 @@ pub fn set_up(shell: &mut AppShell, cx: &mut Context<AppShell>) {
     if let Some(hub) = shell.source_control_hub(cx) {
         hub.update(cx, |hub, _| hub.freeze());
     }
-    // web-01's reading is there before its tab connects.
-    if let (Some(hub), Some(host)) = (shell.environments_hub(cx), web_host(shell)) {
-        hub.update(cx, |hub, cx| {
-            hub.show_reading(host, web_containers(), now_ms(), cx)
-        });
-    }
 }
 
 fn now_ms() -> u64 {
@@ -215,9 +209,14 @@ fn web_forward(conn_id: &str) -> ForwardInfo {
 }
 
 /// `environments`: a click on the rail's Workloads item, with web-01 the host it shows.
+/// The host's reading is there first, as it is once a tab has connected with discovery on:
+/// a host nothing is known of would be asked, and the sandbox has no connection to it.
 pub fn open_workloads(shell: &mut AppShell, cx: &mut Context<AppShell>) {
     if let (Some(hub), Some(host)) = (shell.environments_hub(cx), web_host(shell)) {
-        hub.update(cx, |hub, cx| hub.show_host(host, cx));
+        hub.update(cx, |hub, cx| {
+            hub.show_reading(host.clone(), web_containers(), now_ms(), cx);
+            hub.show_host(host, cx);
+        });
     }
     leave_the_terminal(cx);
     cx.notify();
