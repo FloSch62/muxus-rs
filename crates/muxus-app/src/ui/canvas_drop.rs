@@ -271,6 +271,7 @@ impl AppShell {
         surface
             .on_drag_move(
                 cx.listener(|this, event: &DragMoveEvent<DraggedTab>, window, cx| {
+                    this.tab_took_keyboard(window, cx);
                     let tab_id = event.drag(cx).tab_id.clone();
                     let drag = CanvasDrag::Tab {
                         transfer_id: tab_id.clone(),
@@ -314,6 +315,16 @@ impl AppShell {
                     this.dragged_to(Some(drag), session, position, window, cx);
                 }),
             )
+    }
+
+    /// "The press that began the drag took the keyboard along" (`tabDragHandlers`): a tab, the
+    /// name of a group and the heading of a pane can be dragged, and what can "needs the press
+    /// of the main mouse button" (`keepFocusOnPress`). The caret of the terminal is hollow for
+    /// as long as the tab is in the air, and the tab in front has the keyboard again after.
+    fn tab_took_keyboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !std::mem::replace(&mut self.tab_motion.canvas.live, true) {
+            window.blur(cx);
+        }
     }
 
     /// What is dragged moved to `position` of the window: the canvas aims where it would
@@ -529,7 +540,7 @@ impl AppShell {
                 }
                 cx.stop_active_drag(window);
                 cx.stop_propagation();
-                let _ = called_off.update(cx, |shell, cx| shell.drag_over(cx));
+                let _ = called_off.update(cx, |shell, cx| shell.drag_ended(window, cx));
             });
             self.tab_motion.escape = Some(keys);
         }
@@ -538,8 +549,8 @@ impl AppShell {
             move |_, _, window, _| {
                 if gone {
                     let ended = shell.clone();
-                    window.on_next_frame(move |_, cx| {
-                        let _ = ended.update(cx, |shell, cx| shell.drag_over(cx));
+                    window.on_next_frame(move |window, cx| {
+                        let _ = ended.update(cx, |shell, cx| shell.drag_ended(window, cx));
                     });
                 }
                 let let_go = shell.clone();
@@ -580,6 +591,15 @@ impl AppShell {
         motion.canvas = DropState::default();
         self.clear_strip_aim(cx);
         cx.notify();
+    }
+
+    /// A drag ended with nothing let go: Escape called it off, or it ended where the window
+    /// did not hear of it (`onDragEnd` of `tabDragHandlers`, which a page hears either way).
+    fn drag_ended(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tab_motion.dragging.is_some() {
+            self.give_keyboard_back(window, cx);
+        }
+        self.drag_over(cx);
     }
 
     /// The press that began the drag of a tab took the keyboard along: the tab in front has

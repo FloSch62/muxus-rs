@@ -118,8 +118,10 @@ impl AppShell {
         let group = heading_group(&tab.id);
         // `TabMark`: under a group's name the icon says what the pane holds.
         let glyph = self.tab_glyph(tab, headers);
-        // The buttons show while the pointer is over the heading. A press on one is the
-        // button's alone: it neither drags the pane nor counts as a click on the heading.
+        // The buttons show while the pointer is over the heading, and while the pane is in the
+        // air by it (`TabMotion::holds`). A press on one is the button's alone: it neither
+        // drags the pane nor counts as a click on the heading.
+        let held = self.tab_motion.heading && self.tab_motion.holds(&tab.id);
         let reveal = |name: &str, button: IconButton| {
             let group = group.clone();
             let selector = format!("pane-{name}-{}", tab.id);
@@ -129,7 +131,7 @@ impl AppShell {
                 ))
                 .debug_selector(|| selector)
                 .flex_none()
-                .opacity(0.)
+                .opacity(if held { 1. } else { 0. })
                 .group_hover(group, |style| style.opacity(1.))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(|_, _, cx| cx.stop_propagation())

@@ -432,7 +432,8 @@ impl AppShell {
                 p.sidebar,
             ));
             // `tabLinksSx`: a pane of a layout wears the accent's hairline while the pointer
-            // is over its heading or over its tab in the row of tabs. Both tell the strip's
+            // is over its heading or over its tab in the row of tabs, and while either is in
+            // the air by it (`TabMotion::holds`). Both tell the strip's
             // state (`StripState::hover`): a hover group reaches no further than what the
             // element that names it holds, and neither holds the sheet.
             if pane.header == PaneHeader::Heading
@@ -440,7 +441,7 @@ impl AppShell {
                 && label
                     .and_then(|label| label.tile.as_ref())
                     .is_some_and(|tile| tile.visible)
-                && self.strip.is_hovered(&tab.id)
+                && (self.strip.is_hovered(&tab.id) || self.tab_motion.holds(&tab.id))
             {
                 sheet = sheet.child(
                     linked_hairline(p.primary.main)

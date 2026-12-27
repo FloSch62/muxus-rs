@@ -5661,11 +5661,11 @@ mod drops {
         assert_eq!(in_view(&window, cx).len(), 1);
         assert_eq!(typing_in(cx), Some(b.clone()));
 
-        // And where the canvas takes it.
-        window.update(cx, |_, window, cx| window.blur(cx)).unwrap();
-        frames(&window, cx);
+        // And where the canvas takes it. The press that picks a tab up takes the keyboard
+        // itself: the terminal has it no more while the tab is in the air.
         let right = canvas_at(&window, 0.9, 0.5, cx);
         carry(&window, tab_bounds(&window, &a, cx).center(), right, cx);
+        assert_eq!(typing_in(cx), None, "the press took the keyboard");
         release(&window, right, cx);
         assert_eq!(in_view(&window, cx).len(), 2);
         let front = window
@@ -5678,6 +5678,7 @@ mod drops {
         let below = canvas_at(&window, 0.25, 0.9, cx);
         carry(&window, tab_bounds(&window, &a, cx).center(), below, cx);
         assert!(aim(&window, cx).is_some());
+        assert_eq!(typing_in(cx), None);
         VisualTestContext::from_window(window.into(), cx).simulate_keystrokes("escape");
         frames(&window, cx);
         let (dragging, active) = window
@@ -5688,6 +5689,7 @@ mod drops {
         assert_eq!((dragging, active), (None, false));
         assert_eq!(aim(&window, cx), None);
         assert!(painted(&window, "drop-aim", cx).is_none());
+        assert_eq!(typing_in(cx), front, "the keyboard is back");
         let before = in_view(&window, cx);
         release(&window, below, cx);
         assert_eq!(in_view(&window, cx), before);
