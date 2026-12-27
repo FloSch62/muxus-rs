@@ -14,6 +14,8 @@
 pub enum Segment {
     /// Bytes for the emulator.
     Bytes(Vec<u8>),
+    /// A character set is designated or shifted in, in a way the engine has no call for.
+    Charset(CharsetChange),
     /// An OSC sequence Muxus handles: its number and payload (after `<number>;`).
     Osc { code: u32, data: String },
     /// `CSI 2 J`: clear the screen (scrolled into scrollback by the caller when it can).
@@ -176,6 +178,69 @@ enum State {
     DcsQueryEscape,
 }
 
+/// How far a string that is passed on has come. xterm.js takes a character that is not ASCII
+/// for data only once the string has begun in earnest: an APC after its first byte, a DCS
+/// after the byte that ends its parameters. Before that, and anywhere in SOS and PM, such a
+/// character is an error that ends the string; in a DCS whose parameters are out of order
+/// it is passed over as the rest of that string is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Opening {
+    /// Past its start: every character is data.
+    Data,
+    SosPm,
+    Apc,
+    DcsEntry,
+    DcsParam,
+    DcsIntermediate,
+    DcsIgnore,
+}
+
+impl Opening {
+    /// Where the string stands after this byte (the states of xterm.js's parser).
+    fn after(self, byte: u8) -> Self {
+        match (self, byte) {
+            (Self::Apc, 0x30..=0x7e) => Self::Data,
+            (Self::DcsEntry | Self::DcsParam | Self::DcsIntermediate, 0x40..=0x7e) => Self::Data,
+            (Self::DcsEntry | Self::DcsParam | Self::DcsIntermediate, 0x20..=0x2f) => {
+                Self::DcsIntermediate
+            }
+            (Self::DcsEntry, 0x30..=0x3f) | (Self::DcsParam, 0x30..=0x3b) => Self::DcsParam,
+            (Self::DcsParam, 0x3c..=0x3f) | (Self::DcsIntermediate, 0x30..=0x3f) => Self::DcsIgnore,
+            (stands, _) => stands,
+        }
+    }
+}
+
+/// Whether xterm.js passes over the rest of a control sequence with these parameter and
+/// intermediate bytes (its state CSI_IGNORE): a private marker after the first byte, or a
+/// parameter after an intermediate.
+fn csi_ignored(body: &[u8]) -> bool {
+    let mut intermediate = false;
+    for (at, byte) in body.iter().enumerate() {
+        match byte {
+            0x20..=0x2f => intermediate = true,
+            0x30..=0x3b if intermediate => return true,
+            0x3c..=0x3f if intermediate || at > 0 => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// The final bytes that name a character set to xterm.js.
+const CHARSET_FLAGS: &[u8] = b"04567ABCRQKYEZH=";
+
+/// What a program does to its character sets that the engine has no call for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CharsetChange {
+    /// `ESC ( A` and the like: the set `set` names is G0 to G3 (`slot`) from now on.
+    Designate { slot: u8, set: u8 },
+    /// LS2 and its kin: G1, G2 or G3 is the set that text goes through.
+    Shift(u8),
+    /// `ESC % @` and `ESC % G`: G0 is ASCII, and is the set that text goes through.
+    Default,
+}
+
 const HANDLED_OSC: [u32; 15] = [
     4, 5, 7, 10, 11, 12, 52, 104, 105, 110, 111, 112, 133, 633, 7501,
 ];
@@ -226,6 +291,8 @@ pub struct StreamFilter {
     printed: bool,
     /// The start of a UTF-8 sequence that the end of a write cut off.
     partial: Vec<u8>,
+    /// Where a string that is passed on stands (see [`Opening`]).
+    opening: Opening,
     /// The write being taken in is not plain ASCII: it was decoded, and its text is looked at
     /// character by character.
     decoded: bool,
@@ -245,6 +312,7 @@ impl Default for StreamFilter {
             own: false,
             printed: false,
             partial: Vec::new(),
+            opening: Opening::Data,
             decoded: false,
             runs: false,
             out: Vec::new(),
@@ -292,6 +360,7 @@ impl StreamFilter {
     /// A string that was passed on is over.
     fn end_string(&mut self) {
         self.state = State::Ground;
+        self.opening = Opening::Data;
         if let Some(picture) = self.picture.take() {
             self.push(Segment::Picture(picture));
         }
@@ -436,6 +505,8 @@ impl StreamFilter {
                             .unwrap_or(room.len()),
                     )
                 }
+                // Byte by byte until the string has begun in earnest.
+                State::StringPass if self.opening != Opening::Data => None,
                 State::StringPass if !self.decoded => {
                     Some(memchr::memchr3(0x1b, 0x18, 0x1a, rest).unwrap_or(rest.len()))
                 }
@@ -490,8 +561,20 @@ impl StreamFilter {
                 high = next_high(input, index);
                 continue;
             }
-            self.step(input[index]);
-            index += 1;
+            let byte = input[index];
+            if self.decoded && (0x80..c1::FIRST).contains(&byte) {
+                let length = match byte {
+                    ..0xe0 => 2,
+                    0xe0..0xf0 => 3,
+                    _ => 4,
+                };
+                let end = (index + length).min(input.len());
+                self.character(&input[index..end]);
+                index = end;
+            } else {
+                self.step(byte);
+                index += 1;
+            }
             if self.runs && self.state == State::Ground {
                 self.push(Segment::RunEnds);
             }
@@ -587,15 +670,29 @@ impl StreamFilter {
                 // Nothing to end, and nothing changes: not even which character is the one
                 // before.
                 State::Ground => {}
-                State::OscCode
-                | State::OscPayload
-                | State::OscPass
-                | State::StringPass
-                | State::DcsQuery => {
+                State::OscCode | State::OscPayload | State::OscPass => {
                     self.step(0x1b);
                     self.step(b'\\');
                 }
-                State::OscEscape | State::StringEscape | State::DcsQueryEscape => self.step(b'\\'),
+                State::StringPass | State::DcsQuery => {
+                    // Only a string that had begun says, where it ends, that no character
+                    // is the one printed last.
+                    let begun = match self.state {
+                        State::StringPass => self.opening == Opening::Data,
+                        _ => self.pending.len() > 1,
+                    };
+                    let printed = self.printed && !begun;
+                    self.step(0x1b);
+                    self.step(b'\\');
+                    self.printed = printed;
+                }
+                State::OscEscape => self.step(b'\\'),
+                // The escape has ended the string, and ST after it is passed over.
+                State::StringEscape | State::DcsQueryEscape => {
+                    let printed = self.printed;
+                    self.step(b'\\');
+                    self.printed = printed;
+                }
                 _ => self.abandon(),
             }
             return;
@@ -632,28 +729,50 @@ impl StreamFilter {
     fn abandon(&mut self) {
         match self.state {
             State::Ground => return,
-            State::EscapeIntermediate
-            | State::OscPass
-            | State::StringPass
-            | State::StringEscape => self.bytes.push(0x18),
+            State::OscPass | State::StringPass | State::StringEscape => self.bytes.push(0x18),
             _ => {}
         }
         self.pending.clear();
         self.picture = None;
         self.end_picture();
         self.state = State::Ground;
+        self.opening = Opening::Data;
+    }
+
+    /// A character that is not ASCII where it is neither text nor the data of a string. To
+    /// xterm.js's parser that is an error: the character is dropped, and with it the
+    /// sequence or the string it came in the middle of, and nothing else changes (the
+    /// character printed last is still that). In a sequence or string that is being passed
+    /// over it is passed over too; in an OSC, and in a string past its start, it is data.
+    fn character(&mut self, bytes: &[u8]) {
+        match self.state {
+            State::Ground | State::OscCode | State::OscPayload | State::OscPass => {
+                bytes.iter().for_each(|&byte| self.step(byte));
+            }
+            State::StringPass if self.opening == Opening::Data => {
+                self.bytes.extend_from_slice(bytes);
+            }
+            // A request past its `q`.
+            State::DcsQuery if self.pending.len() > 1 => {
+                bytes.iter().for_each(|&byte| self.step(byte));
+            }
+            State::StringPass if self.opening == Opening::DcsIgnore => {}
+            State::Csi if csi_ignored(&self.pending[2..]) => {}
+            // The escape before it has ended the string.
+            State::OscEscape => self.finish_osc(),
+            State::DcsQueryEscape => self.finish_dcs_query(),
+            State::StringEscape => {
+                self.end_string();
+                self.bytes.push(0x18);
+            }
+            _ => self.abandon(),
+        }
     }
 
     fn step(&mut self, byte: u8) {
         if byte >= c1::FIRST {
             // Only a decoded write has such bytes.
             return self.control(byte);
-        }
-        if self.state == State::Escape && !matches!(byte, b'[' | 0x1b | 0x7f | b'X' | b'^') {
-            // After any sequence no character is the last one printed. A control sequence
-            // says so where it ends, a second ESC is no sequence yet, DEL is passed over, and
-            // SOS and PM strings say so where an escape ends them.
-            self.printed = false;
         }
         match self.state {
             State::Ground => {
@@ -673,17 +792,21 @@ impl StreamFilter {
                 0x7f => {}
                 // A control acts at once, and the escape goes on; CAN and SUB end it.
                 0x00..=0x1a | 0x1c..=0x1f => {
+                    self.printed = false;
                     self.bytes.push(byte);
                     if matches!(byte, 0x18 | 0x1a) {
                         self.pending.clear();
                         self.state = State::Ground;
                     }
                 }
+                // ESC ESC: the escape starts again.
+                0x1b => {}
                 b'[' => {
                     self.pending.push(byte);
                     self.state = State::Csi;
                 }
                 b']' => {
+                    self.printed = false;
                     self.pending.push(byte);
                     self.osc_code = 0;
                     self.state = State::OscCode;
@@ -693,7 +816,9 @@ impl StreamFilter {
                     self.state = State::DcsStart;
                 }
                 b'_' | b'^' | b'X' => {
+                    self.opening = Opening::SosPm;
                     if byte == b'_' {
+                        self.opening = Opening::Apc;
                         self.begin_picture(Picture::Kitty);
                     }
                     self.bytes.extend_from_slice(&self.pending);
@@ -701,77 +826,139 @@ impl StreamFilter {
                     self.pending.clear();
                     self.state = State::StringPass;
                 }
-                b'c' => {
-                    self.bytes.extend_from_slice(b"\x1bc");
-                    self.pending.clear();
-                    self.state = State::Ground;
-                    self.push(Segment::Reset { hard: true });
-                }
-                b'7' | b'8' => {
-                    self.bytes.push(0x1b);
-                    self.bytes.push(byte);
-                    self.pending.clear();
-                    self.state = State::Ground;
-                    self.push(if byte == b'7' {
-                        Segment::CursorSaved
-                    } else {
-                        Segment::CursorRestored
-                    });
-                }
-                0x1b => {
-                    // ESC ESC: the first one stands alone.
-                    self.bytes.push(0x1b);
+                // Intermediates (ESC ( B, ESC # 8, …) take a final byte.
+                0x20..=0x2f => {
+                    self.pending.push(byte);
+                    self.state = State::EscapeIntermediate;
                 }
                 _ => {
-                    self.bytes.extend_from_slice(&self.pending);
-                    self.bytes.push(byte);
+                    // After any sequence no character is the last one printed.
+                    self.printed = false;
                     self.pending.clear();
-                    // Intermediates (ESC ( B, ESC # 8, …) take a final byte, which is no
-                    // character that was printed.
-                    self.state = if (0x20..=0x2f).contains(&byte) {
-                        State::EscapeIntermediate
-                    } else {
-                        State::Ground
-                    };
+                    self.state = State::Ground;
+                    match byte {
+                        b'c' => {
+                            self.bytes.extend_from_slice(b"\x1bc");
+                            self.push(Segment::Reset { hard: true });
+                        }
+                        b'7' | b'8' => {
+                            self.bytes.push(0x1b);
+                            self.bytes.push(byte);
+                            self.push(if byte == b'7' {
+                                Segment::CursorSaved
+                            } else {
+                                Segment::CursorRestored
+                            });
+                        }
+                        // IND, NEL, HTS, RI and the keypad's two modes are the engine's.
+                        b'D' | b'E' | b'H' | b'M' | b'=' | b'>' => {
+                            self.bytes.push(0x1b);
+                            self.bytes.push(byte);
+                        }
+                        // LS2, LS3 and the three that shift a set in on the right, which
+                        // xterm.js takes for the same.
+                        b'n' | b'}' => self.push(Segment::Charset(CharsetChange::Shift(2))),
+                        b'o' | b'|' => self.push(Segment::Charset(CharsetChange::Shift(3))),
+                        b'~' => self.push(Segment::Charset(CharsetChange::Shift(1))),
+                        // xterm.js has no other, whatever the engine would do with one
+                        // (DECBI, DECFI, SPA, EPA, DECID).
+                        _ => {}
+                    }
                 }
             },
             State::EscapeIntermediate => match byte {
+                0x7f => {}
                 0x1b => {
                     self.state = State::Escape;
                     self.pending.clear();
                     self.pending.push(byte);
                 }
-                // More intermediates, and controls, which act and leave the sequence open.
-                0x20..=0x2f | 0x00..=0x17 | 0x19 | 0x1c..=0x1f => self.bytes.push(byte),
-                _ => {
+                // Controls act at once and leave the sequence open; CAN and SUB end it.
+                0x00..=0x1f => {
+                    self.printed = false;
                     self.bytes.push(byte);
+                    if matches!(byte, 0x18 | 0x1a) {
+                        self.pending.clear();
+                        self.state = State::Ground;
+                    }
+                }
+                // More intermediates: no sequence xterm.js knows has two, so the third byte
+                // is as good as any number of them.
+                0x20..=0x2f => {
+                    if self.pending.len() < 3 {
+                        self.pending.push(byte);
+                    }
+                }
+                _ => {
+                    self.printed = false;
+                    let intermediate = (self.pending.len() == 2).then(|| self.pending[1]);
+                    self.pending.clear();
                     self.state = State::Ground;
+                    match (intermediate, byte) {
+                        // DECALN, and the two sets the engine knows in the four places it
+                        // knows.
+                        (Some(b'#'), b'8') | (Some(b'(' | b')' | b'*' | b'+'), b'B' | b'0') => {
+                            self.bytes.extend_from_slice(&[
+                                0x1b,
+                                intermediate.unwrap_or(b'('),
+                                byte,
+                            ]);
+                        }
+                        (Some(b'%'), b'@' | b'G') => {
+                            self.push(Segment::Charset(CharsetChange::Default));
+                        }
+                        (Some(place @ (b'(' | b')' | b'*' | b'+' | b'-' | b'.')), set)
+                            if CHARSET_FLAGS.contains(&set) =>
+                        {
+                            let slot = match place {
+                                b'(' => 0,
+                                b')' | b'-' => 1,
+                                b'*' | b'.' => 2,
+                                _ => 3,
+                            };
+                            self.push(Segment::Charset(CharsetChange::Designate { slot, set }));
+                        }
+                        _ => {}
+                    }
                 }
             },
-            State::Csi => {
-                self.pending.push(byte);
-                if (0x40..=0x7e).contains(&byte) {
+            State::Csi => match byte {
+                0x40..=0x7e => {
+                    self.pending.push(byte);
                     // The buffer goes back afterwards, so its capacity is reused.
                     let sequence = std::mem::take(&mut self.pending);
                     self.state = State::Ground;
                     self.finish_csi(&sequence);
                     self.pending = sequence;
                     self.pending.clear();
-                } else if byte == 0x18 || byte == 0x1a || self.pending.len() > MAX_CSI {
-                    // CAN/SUB abort the sequence; an absurdly long one passes through as is.
-                    self.printed = false;
-                    let sequence = std::mem::take(&mut self.pending);
-                    self.bytes.extend_from_slice(&sequence);
-                    self.state = State::Ground;
-                } else if byte == 0x1b {
-                    // A new escape starts; pass the broken sequence on.
-                    self.pending.pop();
-                    let sequence = std::mem::take(&mut self.pending);
-                    self.bytes.extend_from_slice(&sequence);
+                }
+                // A new escape starts, and nothing comes of this sequence.
+                0x1b => {
+                    self.pending.clear();
                     self.pending.push(0x1b);
                     self.state = State::Escape;
                 }
-            }
+                // A control acts at once, and the sequence goes on; CAN and SUB end it.
+                0x00..=0x1f => {
+                    self.printed = false;
+                    self.bytes.push(byte);
+                    if matches!(byte, 0x18 | 0x1a) {
+                        self.pending.clear();
+                        self.state = State::Ground;
+                    }
+                }
+                0x7f => {}
+                _ => {
+                    self.pending.push(byte);
+                    if self.pending.len() > MAX_CSI {
+                        // An absurdly long one passes through as is.
+                        self.printed = false;
+                        let sequence = std::mem::take(&mut self.pending);
+                        self.bytes.extend_from_slice(&sequence);
+                        self.state = State::Ground;
+                    }
+                }
+            },
             State::OscCode => {
                 if byte.is_ascii_digit() && self.pending.len() < 12 {
                     self.pending.push(byte);
@@ -835,9 +1022,16 @@ impl StreamFilter {
             State::OscPass => self.step_osc_pass(byte),
             State::StringPass => {
                 self.bytes.push(byte);
+                if self.opening != Opening::Data {
+                    self.opening = self.opening.after(byte);
+                }
                 match byte {
                     0x1b => {
-                        self.printed = false;
+                        // The end of a string that had begun; of one that had not, or of
+                        // SOS and PM, nothing comes but the escape.
+                        if self.opening == Opening::Data {
+                            self.printed = false;
+                        }
                         self.state = State::StringEscape;
                     }
                     0x18 | 0x1a => {
@@ -848,11 +1042,19 @@ impl StreamFilter {
                 }
             }
             State::StringEscape => {
-                self.bytes.push(byte);
                 if byte == b'\\' {
+                    self.printed = false;
+                    self.bytes.push(byte);
                     self.end_string();
                 } else {
-                    self.state = State::StringPass;
+                    // ESC ends the string and starts a new sequence, which the engine is
+                    // given whole or not at all: so it is told to drop the escape it has.
+                    self.bytes.push(0x18);
+                    self.end_string();
+                    self.state = State::Escape;
+                    self.pending.clear();
+                    self.pending.push(0x1b);
+                    self.step(byte);
                 }
             }
             State::DcsStart => {
@@ -866,12 +1068,19 @@ impl StreamFilter {
                     self.bytes.extend_from_slice(&self.pending);
                     self.pending.clear();
                     self.state = State::StringPass;
+                    self.opening = Opening::DcsEntry;
                     self.step(byte);
                 }
             }
             State::DcsQuery => match byte {
-                0x1b => self.state = State::DcsQueryEscape,
+                0x1b => {
+                    if self.pending.len() > 1 {
+                        self.printed = false;
+                    }
+                    self.state = State::DcsQueryEscape;
+                }
                 0x18 | 0x1a => {
+                    self.printed = false;
                     self.pending.clear();
                     self.state = State::Ground;
                 }
@@ -882,6 +1091,8 @@ impl StreamFilter {
                     self.bytes.extend_from_slice(&self.pending);
                     self.pending.clear();
                     self.state = State::StringPass;
+                    // After the `$` or `+`.
+                    self.opening = Opening::DcsIntermediate;
                     self.step(byte);
                 }
                 _ => {
@@ -892,7 +1103,9 @@ impl StreamFilter {
             },
             State::DcsQueryEscape => {
                 self.finish_dcs_query();
-                if byte != b'\\' {
+                if byte == b'\\' {
+                    self.printed = false;
+                } else {
                     // ESC ends the string and starts a new sequence.
                     self.state = State::Escape;
                     self.pending.push(0x1b);
@@ -940,18 +1153,11 @@ impl StreamFilter {
         // sequence = ESC [ params… final
         let body = &sequence[2..sequence.len() - 1];
         let final_byte = *sequence.last().expect("final byte");
-        let printed = std::mem::take(&mut self.printed);
-        if body.iter().any(|b| *b < 0x20) {
-            if final_byte == b'b' {
-                // The controls are acted on as they come, and a REP after them has nothing
-                // to repeat.
-                self.bytes.extend(body.iter().filter(|b| **b < 0x20));
-                return;
-            }
-            // Embedded controls: leave the sequence to the emulator.
-            self.bytes.extend_from_slice(sequence);
+        if csi_ignored(body) {
+            // Nothing comes of it, and the character printed last is still that.
             return;
         }
+        let printed = std::mem::take(&mut self.printed);
         let private = body
             .first()
             .copied()

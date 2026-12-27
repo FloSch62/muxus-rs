@@ -2598,10 +2598,12 @@ enum Random {
     Mixed,
     /// Resizes, another scrollback setting, "Clear scrollback".
     Options,
+    /// Nothing; the writes have bytes in them that are no UTF-8 (`MUXUS_TERM_BYTES`).
+    Bytes,
 }
 
 fn random_marks(count: usize, kind: Random) -> Vec<Case> {
-    let resized = kind != Random::Marks;
+    let resized = !matches!(kind, Random::Marks | Random::Bytes);
     let mut state = 0xD1B5_4A32_D192_ED03_u64;
     let mut below = move |limit: u64| {
         state ^= state << 13;
@@ -2781,6 +2783,34 @@ fn random_marks(count: usize, kind: Random) -> Vec<Case> {
                         _ => text.push_str(&"\u{301}".repeat(1 + below(3) as usize)),
                     }
                 }
+                if kind == Random::Bytes {
+                    // Bytes that are no UTF-8, anywhere: in the text, in a character, in a
+                    // sequence. And a byte gone from somewhere.
+                    let mut bytes = text.into_bytes();
+                    for _ in 0..1 + below(4) {
+                        let fragment: &[u8] = [
+                            &[0xff][..],
+                            &[0x80],
+                            &[0x9b],
+                            &[0xc2],
+                            &[0xc0, 0xaf],
+                            &[0xe2, 0x82],
+                            &[0xe4, 0xb8],
+                            &[0xf0, 0x9f, 0x98],
+                            &[0xed, 0xa0, 0x80],
+                            &[0xf5, 0x80, 0x80, 0x80],
+                            &[0xc2, 0xad],
+                            &[0xef, 0xbb],
+                        ][below(12) as usize];
+                        let at = below(bytes.len() as u64 + 1) as usize;
+                        bytes.splice(at..at, fragment.iter().copied());
+                    }
+                    if below(3) == 0 {
+                        bytes.remove(below(bytes.len() as u64) as usize);
+                    }
+                    steps.push(Step::Write(bytes));
+                    continue;
+                }
                 steps.push(w(&text));
                 if kind == Random::Options {
                     // The window, the scrollback setting and "Clear scrollback" between the
@@ -2797,6 +2827,7 @@ fn random_marks(count: usize, kind: Random) -> Vec<Case> {
             }
             let kind = match kind {
                 Random::Marks => "marks",
+                Random::Bytes => "bytes",
                 Random::Mixed => "mixed",
                 Random::Options => "options",
             };
@@ -2824,6 +2855,10 @@ fn cases() -> Vec<Case> {
     if let Ok(count) = std::env::var("MUXUS_TERM_OPTIONS") {
         let count = count.parse().expect("a number of cases");
         cases.extend(random_marks(count, Random::Options));
+    }
+    if let Ok(count) = std::env::var("MUXUS_TERM_BYTES") {
+        let count = count.parse().expect("a number of cases");
+        cases.extend(random_marks(count, Random::Bytes));
     }
     cases
 }

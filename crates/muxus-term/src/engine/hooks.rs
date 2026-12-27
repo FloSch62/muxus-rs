@@ -34,6 +34,7 @@ use rio_vt::crosswords::{Crosswords, Mode as TermMode};
 use rio_vt::performer::handler::{Handler, ScpCharPath, ScpUpdateMode};
 use rio_vt::performer::parser::Params;
 
+use super::charsets::{Set, Sets};
 use super::hidden::{self, Cell, Hidden, Whole};
 use super::images::{Pictures, Rows, text_marks};
 use super::width::{self, widths};
@@ -71,10 +72,14 @@ pub(super) struct Marks {
     /// The character printed last was a wide one that had no room without autowrap and was
     /// left out: REP and a joining character still go by its width.
     pub dropped: bool,
-    /// The character set that is shifted in (SO, SI), which the engine does not save with the
-    /// cursor, and what DECSC saved of it on each screen.
-    pub charset: CharsetIndex,
-    pub saved_charset: [CharsetIndex; 2],
+    /// The character sets, which are kept here and not in the engine (see `charsets`), and
+    /// what DECSC saved of them on each screen.
+    pub sets: Sets,
+    pub saved_sets: [Sets; 2],
+    /// The set text goes through, where that is not ASCII. Writing takes care while it is.
+    pub mapped: Option<Set>,
+    /// SO and SI change nothing about how text is printed: G0 and G1 are both ASCII.
+    pub shifts_plain: bool,
     /// The tab stops of each screen. xterm.js keeps them for each of its two buffers, where
     /// the engine has one row of stops for both. A stop can be one column past the row's
     /// end, set while the cursor waited to wrap there, and the stops past the end of a row
@@ -132,8 +137,10 @@ impl Marks {
             saved_wrap: [true; 2],
             run: false,
             dropped: false,
-            charset: CharsetIndex::G0,
-            saved_charset: [CharsetIndex::G0; 2],
+            sets: Sets::default(),
+            saved_sets: [Sets::default(); 2],
+            mapped: None,
+            shifts_plain: true,
             saved: [false; 2],
             saved_line: None,
             tabs: [default_tabs(cols), default_tabs(cols)],
@@ -224,8 +231,19 @@ impl Handler for Plain<'_> {
         self.term.substitute()
     }
     fn set_active_charset(&mut self, index: CharsetIndex) {
-        self.marks.charset = index;
-        self.term.set_active_charset(index)
+        // Both are ASCII while text goes this way (see `Marks::shifts_plain`).
+        self.marks.sets.shift(index as usize);
+    }
+}
+
+impl Marks {
+    /// A set was designated or shifted in: what text goes through from now on.
+    pub fn charsets_changed(&mut self) {
+        self.mapped = self.sets.active();
+        self.shifts_plain = self.sets.plain();
+        if self.mapped.is_some() {
+            self.careful = true;
+        }
     }
 }
 
@@ -486,6 +504,7 @@ impl Hooks<'_> {
         self.marks.careful = self.marks.orphans
             || self.marks.last_width.is_some()
             || self.marks.beyond > 0
+            || self.marks.mapped.is_some()
             || self.marks.region != (0, rows - 1)
             || self.term.mode().contains(TermMode::INSERT)
             || !self.term.mode().contains(TermMode::LINE_WRAP)
@@ -1132,7 +1151,8 @@ impl Hooks<'_> {
             }
         } else {
             for _ in 0..count {
-                text.chars().for_each(|c| self.print_char(c));
+                // Through the character set again, as xterm.js prints them again.
+                text.chars().for_each(|c| self.input(c));
             }
         }
     }
@@ -1279,16 +1299,33 @@ impl Hooks<'_> {
     }
 
     /// What DECRC brings back that the engine does not keep with the cursor: the character
-    /// set that is shifted in and autowrap, and the character sets themselves stay as they
-    /// are (`kept`) while the cursor was never saved.
-    fn restore_saved(&mut self, kept: Option<rio_vt::crosswords::pos::Charsets>) {
-        if let Some(kept) = kept {
-            self.term.grid.cursor.charsets = kept;
-        }
-        let level = self.marks.saved_charset[usize::from(self.alternate())];
-        self.marks.charset = level;
-        self.term.set_active_charset(level);
+    /// sets and autowrap.
+    fn restore_saved(&mut self) {
+        let saved = self.marks.saved_sets[usize::from(self.alternate())];
+        self.marks.sets.restore(&saved);
+        self.marks.charsets_changed();
         self.restore_wrap();
+    }
+
+    /// `ESC ( A` and the like, for the sets and places the engine has no call for.
+    pub fn designate_charset(&mut self, slot: u8, set: u8) {
+        if let Some(set) = Set::named(set) {
+            self.marks.sets.designate(usize::from(slot), set);
+            self.marks.charsets_changed();
+        }
+    }
+
+    /// LS2 and its kin.
+    pub fn shift_charset(&mut self, level: u8) {
+        self.marks.sets.shift(usize::from(level));
+        self.marks.charsets_changed();
+    }
+
+    /// `ESC % @` and `ESC % G`: G0 is shifted in and is ASCII.
+    pub fn default_charset(&mut self) {
+        self.marks.sets.shift(0);
+        self.marks.sets.designate(0, Set::Us);
+        self.marks.charsets_changed();
     }
 
     /// xterm.js's `x` where the cursor waits past the last column.
@@ -1297,11 +1334,6 @@ impl Hooks<'_> {
         cursor
             .should_wrap
             .then(|| cursor.pos.col.0 + 1 + usize::from(self.marks.beyond))
-    }
-
-    /// The character sets, where DECRC is to leave them as they are on this screen.
-    fn kept_charsets(&self, alternate: bool) -> Option<rio_vt::crosswords::pos::Charsets> {
-        (!self.marks.saved[usize::from(alternate)]).then_some(self.term.grid.cursor.charsets)
     }
 
     /// An empty cell in the pen's background, as an erased one.
@@ -1381,6 +1413,11 @@ impl Hooks<'_> {
     /// [`Handler::input_ascii_str`] where something may be in the way of the text.
     #[inline(never)]
     fn input_ascii_str_with_care(&mut self, text: &str) {
+        if let Some(set) = self.marks.mapped {
+            // One by one: a set stands in for a few characters, in the few places that have
+            // text go through one.
+            return text.chars().for_each(|c| self.print_char(set.map(c)));
+        }
         // Half a wide character anywhere on the row is in the way too.
         if self.marks.orphans || self.marks.last_width.is_some() || !self.clear_of_marks(text.len())
         {
@@ -1414,6 +1451,10 @@ impl Handler for Hooks<'_> {
 
     #[inline]
     fn input(&mut self, c: char) {
+        let c = match self.marks.mapped {
+            Some(set) => set.map(c),
+            None => c,
+        };
         self.print_char(c);
     }
 
@@ -1436,6 +1477,12 @@ impl Handler for Hooks<'_> {
 
     #[inline]
     fn input_codepoints(&mut self, codepoints: &[u32]) {
+        if self.marks.mapped.is_some() {
+            for &codepoint in codepoints {
+                self.input(char::from_u32(codepoint).unwrap_or('\u{FFFD}'));
+            }
+            return;
+        }
         // No character takes more than two cells. Wide ones go one by one unless all of
         // them fit on the row with room to spare.
         let wide = codepoints.iter().any(|codepoint| *codepoint >= WIDE as u32);
@@ -1498,7 +1545,7 @@ impl Handler for Hooks<'_> {
     fn save_cursor_position(&mut self) {
         let screen = usize::from(self.alternate());
         self.marks.saved_wrap[screen] = self.term.mode().contains(TermMode::LINE_WRAP);
-        self.marks.saved_charset[screen] = self.marks.charset;
+        self.marks.saved_sets[screen] = self.marks.sets;
         self.marks.saved[screen] = true;
         self.marks.saved_past[screen] = self.past();
         self.term.save_cursor_position();
@@ -1506,9 +1553,8 @@ impl Handler for Hooks<'_> {
 
     fn restore_cursor_position(&mut self) {
         self.take_care();
-        let kept = self.kept_charsets(self.alternate());
         self.term.restore_cursor_position();
-        self.restore_saved(kept);
+        self.restore_saved();
     }
 
     /// Backspace, which with reverse wraparound goes back over a wrap: from the first column of
@@ -1840,6 +1886,14 @@ impl Handler for Hooks<'_> {
             self.marks.reverse_wrap = true;
             return;
         }
+        if mode == PrivateMode::Unknown(2) {
+            // DECANM, of which xterm.js has this much: the four sets are ASCII.
+            for slot in 0..4 {
+                self.marks.sets.designate(slot, Set::Us);
+            }
+            self.marks.charsets_changed();
+            return;
+        }
         self.take_care();
         self.sync_start();
         let alternate = self.alternate();
@@ -1848,7 +1902,7 @@ impl Handler for Hooks<'_> {
             // shifted in.
             let screen = usize::from(alternate);
             self.marks.saved_wrap[screen] = self.term.mode().contains(TermMode::LINE_WRAP);
-            self.marks.saved_charset[screen] = self.marks.charset;
+            self.marks.saved_sets[screen] = self.marks.sets;
             self.marks.saved[screen] = true;
             self.marks.saved_past[screen] = self.past();
             let row = i64::from(self.term.grid.cursor.pos.row.0);
@@ -1879,7 +1933,6 @@ impl Handler for Hooks<'_> {
             self.drop_extra();
         }
         // The cursor comes back as the primary screen saved it.
-        let kept = (mode == swaps).then(|| self.kept_charsets(false)).flatten();
         self.term.unset_private_mode(mode);
         self.region_follows_screen(alternate);
         if mode == swaps {
@@ -1888,7 +1941,7 @@ impl Handler for Hooks<'_> {
             if !alternate {
                 self.term.restore_cursor_position();
             }
-            self.restore_saved(kept);
+            self.restore_saved();
         }
     }
 
@@ -1923,8 +1976,9 @@ impl Handler for Hooks<'_> {
         self.marks.reverse_wrap = false;
         self.marks.first = [false; 2];
         self.marks.saved_wrap = [true; 2];
-        self.marks.charset = CharsetIndex::G0;
-        self.marks.saved_charset = [CharsetIndex::G0; 2];
+        self.marks.sets = Sets::default();
+        self.marks.saved_sets = [Sets::default(); 2];
+        self.marks.charsets_changed();
         self.marks.saved = [false; 2];
         self.marks.saved_past = [None; 2];
         self.marks.saved_line = None;
@@ -2131,12 +2185,17 @@ impl Handler for Hooks<'_> {
     }
     #[inline]
     fn set_active_charset(&mut self, a: CharsetIndex) {
-        self.marks.charset = a;
-        self.term.set_active_charset(a)
+        self.marks.sets.shift(a as usize);
+        self.marks.charsets_changed();
     }
     #[inline]
     fn configure_charset(&mut self, a: CharsetIndex, b: StandardCharset) {
-        self.term.configure_charset(a, b)
+        let set = match b {
+            StandardCharset::Ascii => Set::Us,
+            StandardCharset::SpecialCharacterAndLineDrawing => Set::Special,
+        };
+        self.marks.sets.designate(a as usize, set);
+        self.marks.charsets_changed();
     }
     #[inline]
     fn set_color(&mut self, a: usize, b: ColorRgb) {
@@ -2460,16 +2519,8 @@ impl Hooks<'_> {
         self.term.unset_keypad_application_mode();
         self.term.terminal_attribute(Attr::Reset);
         self.term.grid.cursor.template.set_protected(false);
-        for index in [
-            CharsetIndex::G0,
-            CharsetIndex::G1,
-            CharsetIndex::G2,
-            CharsetIndex::G3,
-        ] {
-            self.term.configure_charset(index, StandardCharset::Ascii);
-        }
-        self.term.set_active_charset(CharsetIndex::G0);
-        self.marks.charset = CharsetIndex::G0;
+        self.marks.sets = Sets::default();
+        self.marks.charsets_changed();
         self.reset_keyboard();
         self.marks.keyboard_reset = true;
         self.marks.reverse_wrap = false;
@@ -2482,7 +2533,6 @@ impl Hooks<'_> {
         let mut saved = self.term.grid.cursor.clone();
         saved.pos = pos(0, 0);
         saved.should_wrap = false;
-        saved.charsets = self.term.grid.saved_cursor.charsets;
         self.term.grid.saved_cursor = saved;
         self.marks.saved_past[usize::from(self.alternate())] = None;
         (self.term.grid.cursor.pos, self.term.grid.cursor.should_wrap) = cursor;

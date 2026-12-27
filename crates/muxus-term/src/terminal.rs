@@ -14,7 +14,7 @@ use crate::buffer::{CellText, TextBuffer};
 use crate::color::{Rgba, parse_css_color};
 use crate::color_stack::ColorStack;
 use crate::engine::{CELL_BYTES, Colors, Core, LineMap, js_fixed};
-use crate::filter::{Query, Segment, StreamFilter};
+use crate::filter::{CharsetChange, Query, Segment, StreamFilter};
 use crate::mouse::{MouseEncoding, MouseProtocol};
 use crate::osc52::{Osc52Action, handle_osc52};
 use crate::palette::{ResolvedPalette, TerminalTheme};
@@ -487,6 +487,11 @@ impl Emulator {
                 Segment::EraseDisplay => self.core.erase_display(),
                 Segment::Unjoined(character) => self.core.unjoined(character),
                 Segment::Repeat(count) => self.core.repeat(count),
+                Segment::Charset(CharsetChange::Designate { slot, set }) => {
+                    self.core.designate_charset(slot, set);
+                }
+                Segment::Charset(CharsetChange::Shift(level)) => self.core.shift_charset(level),
+                Segment::Charset(CharsetChange::Default) => self.core.default_charset(),
                 Segment::ShiftColumns { count, left } => self.core.shift_columns(count, left),
                 Segment::Reset { hard } => {
                     if !hard {

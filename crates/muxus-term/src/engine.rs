@@ -7,6 +7,7 @@
 //! is done between its parser and its terminal ([`hooks`]): the wrap marks where xterm.js has
 //! them, reverse wraparound.
 
+mod charsets;
 mod hidden;
 mod hooks;
 mod images;
@@ -196,7 +197,11 @@ impl Core {
     /// no row has a mark to keep, the hooks hand all of that straight to the engine: then
     /// the write goes there without them.
     pub fn process_plain(&mut self, bytes: &[u8]) {
-        if self.marks.careful || self.marks.reverse_wrap || !self.parser.is_ground() {
+        if self.marks.careful
+            || self.marks.reverse_wrap
+            || !self.marks.shifts_plain
+            || !self.parser.is_ground()
+        {
             return self.process(bytes);
         }
         if self.term.synchronized_output()
@@ -914,6 +919,21 @@ impl Core {
     /// REP, after a character was printed.
     pub fn repeat(&mut self, count: u16) {
         self.hooks().repeat(usize::from(count));
+    }
+
+    /// `ESC ( A` and the like: the set a final byte names is G0 to G3 from now on.
+    pub fn designate_charset(&mut self, slot: u8, set: u8) {
+        self.hooks().designate_charset(slot, set);
+    }
+
+    /// LS2 and its kin: G1, G2 or G3 is the set that text goes through.
+    pub fn shift_charset(&mut self, level: u8) {
+        self.hooks().shift_charset(level);
+    }
+
+    /// `ESC % @` and `ESC % G`.
+    pub fn default_charset(&mut self) {
+        self.hooks().default_charset();
     }
 
     /// SL and SR: the rows of the scroll region move left or right by `count` columns.
