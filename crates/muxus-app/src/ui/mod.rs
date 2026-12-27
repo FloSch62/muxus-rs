@@ -60,6 +60,7 @@ mod sidebar_rows;
 mod sidebar_scenes;
 mod sidebar_selection;
 mod sidebar_shells;
+mod sidebar_stops;
 #[cfg(test)]
 mod sidebar_tests;
 mod sidebar_view_bar;

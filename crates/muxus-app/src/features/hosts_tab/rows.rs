@@ -10,14 +10,12 @@ use std::sync::Arc;
 
 use muxus_ui::gpui_kit::prelude::FluentBuilder;
 use muxus_ui::gpui_kit::{
-    AnyElement, App, ClickEvent, Context, Div, ElementId, Hsla, InteractiveElement, IntoElement,
+    AnyElement, App, ClickEvent, Context, Div, ElementId, InteractiveElement, IntoElement,
     KeyDownEvent, MouseButton, MouseDownEvent, ParentElement, SharedString, Stateful,
-    StatefulInteractiveElement, StyleRefinement, Styled, Transformation, Window, div, px, radians,
+    StatefulInteractiveElement, Styled, Window, div, px,
 };
-use muxus_ui::icon::icon;
-use muxus_ui::label::{Label, label};
-use muxus_ui::theme::{Status, Theme};
-use muxus_ui::widgets::{IconButton, Tooltip, WorkingRing};
+use muxus_ui::theme::Theme;
+use muxus_ui::widgets::Tooltip;
 
 use super::model::session_row_key;
 use super::view::{HostsTab, HostsTabEvent, key_press};
@@ -26,58 +24,17 @@ use crate::features::tmux::names::whereabouts;
 use crate::hosts::sidebar_sessions::{HostSessionRow, SessionNode, read_ago};
 use crate::hosts::{RowNode, VisibleNode};
 use crate::sidebar::row_clicks::click_opens_row;
-use crate::sidebar::row_style::{
-    TREE_CHEVRON_SLOT, TREE_ROW_END, TREE_ROW_GAP, TREE_ROW_HEIGHT, indent_px,
-};
-use crate::sidebar::session_row_status::{
-    SessionStatus, StatusColor, StatusIcon, session_row_status,
-};
+use crate::sidebar::row_style::{TREE_ROW_END, TREE_ROW_GAP, TREE_ROW_HEIGHT, indent_px};
+use crate::sidebar::session_row_status::session_row_status;
 use crate::state::tab_state::TabStatus;
 
-/// The gap the rows keep between their parts.
-pub(super) const ROW_GAP: f32 = 6.;
-/// Width of the chevron itself; with the row's gap it fills the slot a folder's chevron takes.
-const CHEVRON_WIDTH: f32 = TREE_CHEVRON_SLOT - ROW_GAP;
-/// The height the quiet text of a row is held to.
-const DETAIL_LINE: f32 = 18.;
-/// How far a name is cut for the sake of what a program reports, before the report goes
-/// instead (`NAME_FLOOR`).
-const NAME_FLOOR: f32 = 84.;
+use crate::sidebar::row_parts::{
+    NAME_FLOOR, plural, row_filling_detail, status_color, status_icon,
+};
+pub(super) use crate::sidebar::row_parts::{ROW_GAP, label_text, row_note, unfolded};
 
-/// `treeLabelSx`: 13px, -0.1px tracking, one line.
-pub(super) fn label_text(text: impl Into<SharedString>, ink: Hsla, weight: f32) -> Label {
-    // Electron draws these rows' text one device pixel below the line model's baseline;
-    // the nudge follows it.
-    label(text)
-        .size(13.)
-        .weight(weight)
-        .line_height(19.5)
-        .tracking(-0.1)
-        .color(ink)
-        .nudge(0.5)
-}
-
-/// `rowNoteTextSx`: the quiet text of a row, on one line.
-pub(super) fn row_note(text: impl Into<SharedString>, color: Hsla) -> Label {
-    label(text)
-        .size(11.5)
-        .tracking(-0.1)
-        .line_height(DETAIL_LINE)
-        .color(color)
-}
-
-/// `RowFillingDetail`: what fills the row after its name, and is the first to give way.
-fn row_filling_detail(text: impl Into<SharedString>, theme: &Theme) -> Div {
-    div()
-        .flex_1()
-        .min_w_0()
-        .h(px(DETAIL_LINE))
-        .overflow_hidden()
-        .child(row_note(text, theme.palette.text.secondary))
-}
-
-/// `RowChevron`: the chevron of a row that lists something beneath it, a target of its
-/// own. `hidden` keeps its place, so names stay in one column.
+/// `RowChevron` of a line of the hosts tab: always a target of its own, which says what it
+/// does.
 fn row_chevron(
     id: ElementId,
     open: bool,
@@ -85,46 +42,23 @@ fn row_chevron(
     theme: &Theme,
     on_toggle: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
-    let p = theme.palette;
-    let chevron = div()
-        .id(id)
-        .flex()
-        .flex_none()
-        .items_center()
-        .justify_center()
-        .size(px(CHEVRON_WIDTH))
-        .rounded(px(4.));
-    if hidden {
-        return chevron.into_any_element();
-    }
-    chevron
-        .child(
-            icon("ChevronRight", 14., p.text.secondary).with_transformation(
-                Transformation::rotate(radians(if open {
-                    std::f32::consts::FRAC_PI_2
-                } else {
-                    0.
-                })),
-            ),
-        )
-        .cursor_pointer()
-        .hover(move |s| s.bg(p.action.selected))
-        // The row beneath must not take the press for itself.
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_click(move |event, window, cx| {
-            cx.stop_propagation();
-            on_toggle(event, window, cx);
-        })
-        .tooltip(Tooltip::text(if open {
-            "Hide its terminals"
-        } else {
-            "Show its terminals"
-        }))
-        .into_any_element()
+    let tooltip = if open {
+        "Hide its terminals"
+    } else {
+        "Show its terminals"
+    };
+    crate::sidebar::row_parts::row_chevron(
+        id,
+        open,
+        hidden,
+        theme,
+        Some(Box::new(on_toggle)),
+        Some(tooltip),
+    )
 }
 
-/// `RowAction`: a button of a row or of a card's line that only shows while that is
-/// hovered. Until then it takes no width (nor the gap before it), which goes to the name.
+/// `RowAction` of a row or of a card's line: neither the line beneath nor a drag of it
+/// starts from the button.
 pub(super) fn row_action(
     group: &SharedString,
     id: ElementId,
@@ -132,93 +66,8 @@ pub(super) fn row_action(
     tooltip: impl Into<SharedString>,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
-    // Where the row is hovered is known only once it is painted, and a width has to be
-    // known before that. So the width follows what the last frame found, which only an
-    // element with an id remembers, and only one that is painted hears of the pointer: it
-    // is clipped to no width instead of being hidden.
-    let name = match &id {
-        ElementId::Name(name) => name.clone(),
-        _ => SharedString::default(),
-    };
-    div()
-        .id(id.clone())
-        .debug_selector(move || format!("row-action-{name}"))
-        .flex_none()
-        .w(px(0.))
-        .ml(px(-ROW_GAP))
-        .overflow_hidden()
-        .group_hover(group.clone(), unfolded)
-        // Neither the line beneath nor a drag of it starts from the button.
+    crate::sidebar::row_parts::row_action(group, id, glyph, tooltip, on_click)
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .child(
-            IconButton::new(id, glyph)
-                .icon_size(15.)
-                .padding(1.)
-                .skip_tab()
-                .tooltip(tooltip)
-                .on_click(move |event, window, cx| {
-                    cx.stop_propagation();
-                    on_click(event, window, cx);
-                }),
-        )
-}
-
-/// A `RowAction` as it shows (`width: 'auto', ml: 0` of `revealRowActionsSx`).
-pub(super) fn unfolded(style: StyleRefinement) -> StyleRefinement {
-    style.w_auto().ml(px(0.))
-}
-
-fn plural(count: usize, noun: &str) -> String {
-    format!("{count} {noun}{}", if count == 1 { "" } else { "s" })
-}
-
-/// `sessionStatusColor`.
-fn status_color(status: &SessionStatus, theme: &Theme) -> Hsla {
-    match status.color {
-        Some(StatusColor::Warning) => theme.status_text_color(Status::Warning),
-        Some(StatusColor::Info) => theme.status_text_color(Status::Info),
-        Some(StatusColor::Success) => theme.status_text_color(Status::Success),
-        Some(StatusColor::Error) => theme.status_text_color(Status::Error),
-        None => theme.palette.text.secondary,
-    }
-}
-
-/// `SessionStatusIcon`: the icon stays visible when the row runs out of space for the
-/// label. `open` stands for a session with nothing to report: what its tab shows, where
-/// that is not a terminal.
-fn status_icon(status: &SessionStatus, open: &'static str, theme: &Theme) -> Div {
-    let color = status_color(status, theme);
-    let glyph = match status.icon {
-        StatusIcon::Terminal => open,
-        StatusIcon::Connecting => "Sync",
-        StatusIcon::Offline => "CloudOffOutlined",
-        StatusIcon::Unlinked => "LinkOffOutlined",
-        StatusIcon::Clock => "AccessTimeOutlined",
-        StatusIcon::Permission => "ShieldOutlined",
-        StatusIcon::Question => "HelpOutlined",
-        StatusIcon::Auth => "LockOutlined",
-        StatusIcon::Waiting => "HourglassEmpty",
-        StatusIcon::Done => "Check",
-        StatusIcon::Failed => "ErrorOutlineOutlined",
-        StatusIcon::Working => "",
-    };
-    let mark = div()
-        .flex()
-        .flex_none()
-        .items_center()
-        .justify_center()
-        .size(px(14.));
-    if status.icon == StatusIcon::Working {
-        mark.child(
-            WorkingRing::new(12., color)
-                .thickness(6.)
-                .progress(status.progress.map(|value| value as f32))
-                // A share of the whole is only read against the whole.
-                .track(status.progress.is_some()),
-        )
-    } else {
-        mark.child(icon(glyph, 14., color))
-    }
 }
 
 impl HostsTab {

@@ -392,6 +392,37 @@ async fn answers_404_for_a_connection_that_is_gone() {
     );
 }
 
+/// Muxus fix: a runtime that is shutting down drops a task where it is started. The reader
+/// started its readings with its list locked, and what a dropped reading leaves behind takes
+/// that list: the thread waited on itself, and everyone after it on the thread.
+#[test]
+fn answers_a_reading_asked_for_while_the_runtime_shuts_down() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let stopped = runtime.handle().clone();
+    drop(runtime);
+
+    let (answer, answered) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _entered = stopped.enter();
+        let reader = reader_for(&[]);
+        let first = reader.local(HostStatsDetail::default());
+        // The list is free for the next reading.
+        let second = reader.local(HostStatsDetail::default());
+        let _ = answer.send((
+            futures_lite::future::block_on(first),
+            futures_lite::future::block_on(second),
+        ));
+    });
+    let (first, second) = answered
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("the reader does not wait on itself");
+    assert_eq!(first.unwrap_err().status, 500);
+    assert_eq!(second.unwrap_err().status, 500);
+}
+
 #[tokio::test]
 async fn reads_this_computer_with_the_script_the_viewer_asked_for() {
     let scripts = Arc::new(Mutex::new(Vec::new()));

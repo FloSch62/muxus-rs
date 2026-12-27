@@ -525,6 +525,10 @@ pub struct HopTransport {
     /// Completes when post-authentication work (saving a password) is done.
     pub(crate) post_auth: Mutex<Option<tokio::task::JoinHandle<()>>>,
     closed_rx: watch::Receiver<bool>,
+    /// The runtime the connection was dialed on. A lease is let go from wherever its holder
+    /// is, a window's thread or a destructor among them, where no runtime is entered: what
+    /// ending the connection starts runs here.
+    runtime: tokio::runtime::Handle,
 }
 
 impl std::fmt::Debug for HopTransport {
@@ -555,10 +559,15 @@ impl HopTransport {
         self.shared.set_close_reason(reason);
     }
 
-    /// Ends the session; idempotent.
+    /// The runtime this connection lives on, for work started from a thread that has none.
+    pub(crate) fn runtime(&self) -> &tokio::runtime::Handle {
+        &self.runtime
+    }
+
+    /// Ends the session; idempotent. May be called from any thread.
     pub fn close(self: &Arc<Self>) {
         let this = self.clone();
-        tokio::spawn(async move {
+        self.runtime.spawn(async move {
             let _ = this
                 .handle
                 .disconnect(Disconnect::ByApplication, "", "en")
@@ -973,6 +982,7 @@ pub(crate) async fn dial_hop(
         agent_socket,
         post_auth: Mutex::new(post_auth),
         closed_rx,
+        runtime: tokio::runtime::Handle::current(),
     }))
 }
 

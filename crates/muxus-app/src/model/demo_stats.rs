@@ -141,10 +141,32 @@ const MACHINES: [Machine; 7] = [
     },
 ];
 
+/// `MUXUS_THEME=dark`: the documentation's dark pictures are of another run of the capture
+/// than the light ones, four minutes later, with other readings and another host key.
+pub fn dark_run() -> bool {
+    std::env::var("MUXUS_THEME").as_deref() == Ok("dark")
+}
+
+/// How far the moment a picture caught was from a host's usual readings: the capture's
+/// wobble within 15% of them.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Moment {
+    /// Its busy share, of the usual one.
+    pub busy: f64,
+    /// What it sent, of the usual rate.
+    pub sending: f64,
+}
+
+impl Moment {
+    pub const USUAL: Moment = Moment {
+        busy: 1.,
+        sending: 1.,
+    };
+}
+
 /// The reading of the host `name` at `now_ms` (`sampleFor`); a host the table does not
-/// know reads as web-02, as the capture has it. `busy` scales the host's busy share: the
-/// capture's wobbles within 15% of it, and each picture caught another moment of that.
-pub fn demo_sample(name: &str, now_ms: i64, busy: f64) -> HostStatsSample {
+/// know reads as web-02, as the capture has it. `moment` is the one a picture caught.
+pub fn demo_sample(name: &str, now_ms: i64, moment: Moment) -> HostStatsSample {
     let machine = MACHINES
         .iter()
         .find(|machine| machine.name == name)
@@ -152,7 +174,7 @@ pub fn demo_sample(name: &str, now_ms: i64, busy: f64) -> HostStatsSample {
     let seconds = now_ms as f64 / 1000.;
     // Counters only ever grow.
     let ticks = seconds * 100. * f64::from(machine.cores);
-    let share = (machine.cpu * busy).clamp(0., 1.);
+    let share = (machine.cpu * moment.busy).clamp(0., 1.);
     let bytes = |gib: f64| (gib * GIB).round() as u64;
     HostStatsSample {
         hostname: Some(if name == "local" { "workstation" } else { name }.to_string()),
@@ -176,7 +198,7 @@ pub fn demo_sample(name: &str, now_ms: i64, busy: f64) -> HostStatsSample {
         network: Some(NetworkStats {
             interface: "eth0".into(),
             received_bytes: (seconds * machine.received).round() as u64,
-            sent_bytes: (seconds * machine.sent).round() as u64,
+            sent_bytes: (seconds * machine.sent * moment.sending).round() as u64,
         }),
         users: Some(machine.users.iter().map(|user| user.to_string()).collect()),
         disk: Some(DiskStats {
@@ -194,22 +216,29 @@ pub fn demo_sample(name: &str, now_ms: i64, busy: f64) -> HostStatsSample {
 }
 
 /// [`demo_sample`] as the answer of the statistics route.
-pub fn demo_stats(name: &str, now_ms: i64, busy: f64) -> HostStatsResponse {
+pub fn demo_stats(name: &str, now_ms: i64, moment: Moment) -> HostStatsResponse {
     HostStatsResponse::Ok {
         sampled_at: now_ms,
-        sample: demo_sample(name, now_ms, busy),
+        sample: demo_sample(name, now_ms, moment),
     }
 }
 
-/// How busy web-01 was when each picture was taken, as a share of its usual 21%: the
-/// capture's readings wobble, and its status bars show 24% (`overview`), 20% (`panes`) and
-/// 23% (`sidebar`).
-pub fn scene_busy(scene: &str) -> f64 {
-    match scene {
-        "overview" => 24. / 21.,
-        "panes" => 20. / 21.,
-        "sidebar" => 23. / 21.,
-        _ => 1.,
+/// The moment of web-01 each picture caught, its busy share against its usual 21%: the status
+/// bars of the light pictures show 24% (`overview`), 20% (`panes`) and 23% (`sidebar`), those
+/// of the dark ones 19%, 24% and 18%, and the dark `overview` a host that sends 2.6 MB/s.
+pub fn scene_moment(scene: &str, dark: bool) -> Moment {
+    let (busy, sending) = match (scene, dark) {
+        ("overview", false) => (24., 1.),
+        ("panes", false) => (20., 1.),
+        ("sidebar", false) => (23., 1.),
+        ("overview", true) => (19., 1.04),
+        ("panes", true) => (24., 1.),
+        ("sidebar", true) => (18., 1.),
+        _ => (21., 1.),
+    };
+    Moment {
+        busy: busy / 21.,
+        sending,
     }
 }
 
@@ -224,17 +253,17 @@ mod tests {
 
     /// What the status bar shows of `name` once its second reading is in, a second after
     /// the first (`hostStatsView`).
-    fn demo_view(name: &str, busy: f64) -> HostStatsView {
+    fn demo_view(name: &str, moment: Moment) -> HostStatsView {
         let later = DEMO_CLOCK_MS + 1_000;
-        let first = timed_sample(demo_sample(name, DEMO_CLOCK_MS, busy), DEMO_CLOCK_MS);
-        let second = timed_sample(demo_sample(name, later, busy), later);
+        let first = timed_sample(demo_sample(name, DEMO_CLOCK_MS, moment), DEMO_CLOCK_MS);
+        let second = timed_sample(demo_sample(name, later, moment), later);
         host_stats_view(&second, Some(&first))
     }
 
     /// The status bar of the documentation's overview.
     #[test]
     fn web_01_reads_as_the_documented_status_bar() {
-        let view = demo_view("web-01", scene_busy("overview"));
+        let view = demo_view("web-01", scene_moment("overview", false));
         let sample = &view.sample;
         assert_eq!(sample.hostname.as_deref(), Some("web-01"));
         assert_eq!(sample.os.as_deref(), Some("Debian GNU/Linux 12 (bookworm)"));
@@ -258,22 +287,33 @@ mod tests {
         assert_eq!(format_uptime(sample.uptime_seconds.unwrap()), "13d");
         assert_eq!(sample.users.as_ref().map(Vec::len), Some(1));
         // The other pictures of web-01 caught other moments.
-        for (scene, cpu) in [("panes", "20%"), ("sidebar", "23%"), ("tab-menu", "21%")] {
-            let view = demo_view("web-01", scene_busy(scene));
+        for (scene, dark, cpu, sent) in [
+            ("panes", false, "20%", "2.5 MB/s"),
+            ("sidebar", false, "23%", "2.5 MB/s"),
+            ("tab-menu", false, "21%", "2.5 MB/s"),
+            ("overview", true, "19%", "2.6 MB/s"),
+            ("panes", true, "24%", "2.5 MB/s"),
+            ("sidebar", true, "18%", "2.5 MB/s"),
+        ] {
+            let view = demo_view("web-01", scene_moment(scene, dark));
             assert_eq!(format_percent(view.cpu.unwrap()), cpu, "{scene}");
+            assert_eq!(format_rate(view.send_rate.unwrap()), sent, "{scene}");
+            assert_eq!(format_rate(view.receive_rate.unwrap()), "1.8 MB/s");
         }
     }
 
     #[test]
     fn a_host_the_table_does_not_know_reads_as_web_02_under_its_own_name() {
-        let sample = demo_sample("lab-leaf-01", DEMO_CLOCK_MS, 1.);
+        let sample = demo_sample("lab-leaf-01", DEMO_CLOCK_MS, Moment::USUAL);
         assert_eq!(sample.hostname.as_deref(), Some("lab-leaf-01"));
         assert_eq!(
             sample.memory,
-            demo_sample("web-02", DEMO_CLOCK_MS, 1.).memory
+            demo_sample("web-02", DEMO_CLOCK_MS, Moment::USUAL).memory
         );
         assert_eq!(
-            demo_sample("local", DEMO_CLOCK_MS, 1.).hostname.as_deref(),
+            demo_sample("local", DEMO_CLOCK_MS, Moment::USUAL)
+                .hostname
+                .as_deref(),
             Some("workstation")
         );
     }

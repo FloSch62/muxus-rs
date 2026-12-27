@@ -16,6 +16,10 @@ import sys
 # Codicon name -> file name. The names are those of vs/base/common/codiconsLibrary.js.
 ICONS = {
     "info": "CodiconInfo",
+    "add": "CodiconAdd",
+    "remove": "CodiconRemove",
+    "case-sensitive": "CodiconCaseSensitive",
+    "whole-word": "CodiconWholeWord",
     "chevron-right": "CodiconChevronRight",
     "chevron-down": "CodiconChevronDown",
     "symbol-method": "CodiconSymbolMethod",

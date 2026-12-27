@@ -121,7 +121,8 @@ impl JumpHop {
         }
         let me = self.me.clone();
         let idle = self.idle;
-        let task = tokio::spawn(async move {
+        // The last chain may be let go from a thread without a runtime.
+        let task = self.transport.runtime().spawn(async move {
             tokio::time::sleep(idle).await;
             if let Some(hop) = me.upgrade() {
                 let expired = {

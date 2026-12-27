@@ -17,7 +17,7 @@
 pub mod certificates;
 mod clipboard;
 pub mod errors;
-pub mod framebuffer;
+pub use muxus_core::framebuffer;
 pub mod input;
 pub mod params;
 pub mod passwords;

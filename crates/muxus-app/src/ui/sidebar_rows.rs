@@ -11,60 +11,27 @@ use muxus_app::hosts::VisibleNode;
 use muxus_app::hosts::session_row_actions::{SessionPlacement, move_session_row};
 use muxus_app::hosts::sidebar_sessions::{HostSessionRow, SessionNode, SessionStep};
 use muxus_app::sidebar::row_clicks::click_opens_row;
-use muxus_app::sidebar::row_style::TREE_CHEVRON_SLOT;
-use muxus_app::sidebar::session_row_status::{
-    SessionStatus, StatusColor, StatusIcon, session_row_status,
-};
+use muxus_app::sidebar::session_row_status::session_row_status;
 use muxus_app::state::tab_state::TabStatus;
 use muxus_ui::gpui_kit::prelude::FluentBuilder;
 use muxus_ui::gpui_kit::{
-    AnyElement, App, ClickEvent, Context, Div, ElementId, Hsla, InteractiveElement, IntoElement,
+    AnyElement, App, ClickEvent, Context, Div, ElementId, InteractiveElement, IntoElement,
     MouseButton, MouseDownEvent, ParentElement, Pixels, Point, SharedString, Stateful,
-    StatefulInteractiveElement, Styled, Transformation, Window, div, px, radians,
+    StatefulInteractiveElement, Styled, Window, div, px,
 };
-use muxus_ui::icon::icon;
-use muxus_ui::label::{Label, label};
-use muxus_ui::theme::{ActiveTheme, Status, Theme};
-use muxus_ui::widgets::{IconButton, Tooltip, WorkingRing};
+use muxus_ui::theme::{ActiveTheme, Theme};
+use muxus_ui::widgets::Tooltip;
 
 use crate::ui::sidebar::{SessionSidebar, SidebarAction, SidebarEvent, label_text};
 use crate::ui::sidebar_menus::SidebarMenu;
 
-/// The gap the rows keep between their parts.
-pub(crate) const ROW_GAP: f32 = 6.;
-/// Width of the chevron itself; with the row's gap it fills the slot a folder's chevron takes.
-const CHEVRON_WIDTH: f32 = TREE_CHEVRON_SLOT - ROW_GAP;
-/// The height the quiet text of a row is held to.
-const DETAIL_LINE: f32 = 18.;
-/// How far a name is cut for the sake of what a program reports, before the report goes
-/// instead (`NAME_FLOOR`).
-const NAME_FLOOR: f32 = 84.;
+use muxus_app::sidebar::row_parts::RowClick;
+pub(crate) use muxus_app::sidebar::row_parts::{
+    NAME_FLOOR, ROW_GAP, plural, row_action, row_filling_detail, row_note, status_color,
+    status_icon,
+};
 
-/// `rowNoteTextSx`: the quiet text of a row, on one line.
-pub(crate) fn row_note(text: impl Into<SharedString>, color: Hsla) -> Label {
-    label(text)
-        .size(11.5)
-        .tracking(-0.1)
-        .line_height(DETAIL_LINE)
-        .color(color)
-}
-
-/// `RowFillingDetail`: what fills the row after its name, and is the first to give way.
-pub(crate) fn row_filling_detail(text: impl Into<SharedString>, theme: &Theme) -> Div {
-    div()
-        .flex_1()
-        .min_w_0()
-        .h(px(DETAIL_LINE))
-        .overflow_hidden()
-        .child(row_note(text, theme.palette.text.secondary))
-}
-
-/// What a click on a part of a row does.
-pub(crate) type RowClick = Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
-
-/// `RowChevron`: the chevron of a row that lists something beneath it. With `on_toggle`
-/// it is a target of its own, for a row whose click does something else; `hidden` keeps its
-/// place, so names stay in one column.
+/// `RowChevron` of a row of the panel: a target of its own where `on_toggle` is given.
 pub(crate) fn row_chevron(
     id: ElementId,
     open: bool,
@@ -72,131 +39,7 @@ pub(crate) fn row_chevron(
     theme: &Theme,
     on_toggle: Option<RowClick>,
 ) -> AnyElement {
-    let p = theme.palette;
-    let mut chevron = div()
-        .id(id)
-        .flex()
-        .flex_none()
-        .items_center()
-        .justify_center()
-        .size(px(CHEVRON_WIDTH))
-        .rounded(px(4.));
-    if hidden {
-        return chevron.into_any_element();
-    }
-    chevron = chevron.child(
-        icon("ChevronRight", 14., p.text.secondary).with_transformation(Transformation::rotate(
-            radians(if open {
-                std::f32::consts::FRAC_PI_2
-            } else {
-                0.
-            }),
-        )),
-    );
-    if let Some(on_toggle) = on_toggle {
-        chevron = chevron
-            .cursor_pointer()
-            .hover(move |s| s.bg(p.action.selected))
-            // The row beneath must neither take the focus nor start a drag for it.
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(move |event, window, cx| {
-                cx.stop_propagation();
-                on_toggle(event, window, cx);
-            });
-    }
-    chevron.into_any_element()
-}
-
-/// `RowAction`: a row's button that only shows while the row is hovered. Until then it
-/// takes no width (nor the row's gap), which goes to the name.
-pub(crate) fn row_action(
-    group: &SharedString,
-    id: ElementId,
-    glyph: &'static str,
-    tooltip: impl Into<SharedString>,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> Stateful<Div> {
-    // An element of its own, with what it keeps between frames: where the row is hovered is
-    // known only once the row is painted, and a width has to be known before that. So the
-    // width follows what the last frame found, which only an element with an id remembers,
-    // and only one that is painted hears of the pointer: it is clipped to no width instead
-    // of being hidden.
-    let name = match &id {
-        ElementId::Name(name) => name.clone(),
-        _ => SharedString::default(),
-    };
-    div()
-        .id(id.clone())
-        .debug_selector(move || format!("row-action-{name}"))
-        .flex_none()
-        .w(px(0.))
-        .ml(px(-ROW_GAP))
-        .overflow_hidden()
-        .group_hover(group.clone(), |s| s.w_auto().ml(px(0.)))
-        .child(
-            IconButton::new(id, glyph)
-                .icon_size(15.)
-                .padding(1.)
-                .skip_tab()
-                .tooltip(tooltip)
-                .on_click(move |event, window, cx| {
-                    cx.stop_propagation();
-                    on_click(event, window, cx);
-                }),
-        )
-}
-
-fn plural(count: usize, noun: &str) -> String {
-    format!("{count} {noun}{}", if count == 1 { "" } else { "s" })
-}
-
-/// `sessionStatusColor`.
-fn status_color(status: &SessionStatus, theme: &Theme) -> Hsla {
-    match status.color {
-        Some(StatusColor::Warning) => theme.status_text_color(Status::Warning),
-        Some(StatusColor::Info) => theme.status_text_color(Status::Info),
-        Some(StatusColor::Success) => theme.status_text_color(Status::Success),
-        Some(StatusColor::Error) => theme.status_text_color(Status::Error),
-        None => theme.palette.text.secondary,
-    }
-}
-
-/// `SessionStatusIcon`: the icon stays visible when the row runs out of space for the
-/// label. `open` stands for a session with nothing to report: what its tab shows, where
-/// that is not a terminal.
-fn status_icon(status: &SessionStatus, open: &'static str, theme: &Theme) -> Div {
-    let color = status_color(status, theme);
-    let glyph = match status.icon {
-        StatusIcon::Terminal => open,
-        StatusIcon::Connecting => "Sync",
-        StatusIcon::Offline => "CloudOffOutlined",
-        StatusIcon::Unlinked => "LinkOffOutlined",
-        StatusIcon::Clock => "AccessTimeOutlined",
-        StatusIcon::Permission => "ShieldOutlined",
-        StatusIcon::Question => "HelpOutlined",
-        StatusIcon::Auth => "LockOutlined",
-        StatusIcon::Waiting => "HourglassEmpty",
-        StatusIcon::Done => "Check",
-        StatusIcon::Failed => "ErrorOutlineOutlined",
-        StatusIcon::Working => "",
-    };
-    let mark = div()
-        .flex()
-        .flex_none()
-        .items_center()
-        .justify_center()
-        .size(px(14.));
-    if status.icon == StatusIcon::Working {
-        mark.child(
-            // The whole circle shows beneath an arc that says how far the program is.
-            WorkingRing::new(12., color)
-                .thickness(6.)
-                .track(status.progress.is_some())
-                .progress(status.progress.map(|value| value as f32)),
-        )
-    } else {
-        mark.child(icon(glyph, 14., color))
-    }
+    muxus_app::sidebar::row_parts::row_chevron(id, open, hidden, theme, on_toggle, None)
 }
 
 /// Where a row beneath a host is drawn, and how deep: its place in the tree, less what a

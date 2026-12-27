@@ -29,7 +29,7 @@ use muxus_local::{LocalEnvironment, spawn_local_pty};
 use crate::data_source::{DataSource, LoginEnvironment, connect_size, open_local_shell};
 use crate::model::Catalog;
 use crate::model::demo::demo_catalog;
-use crate::model::demo_stats::{DEMO_CLOCK_MS, demo_stats, scene_busy};
+use crate::model::demo_stats::{DEMO_CLOCK_MS, Moment, dark_run, demo_stats, scene_moment};
 use crate::session::{BoxFuture, LinkEvent, LinkInput, LinkReader, LinkWriter, SessionLink};
 
 /// `DEMO_HOSTS`: alias, user and prompt.
@@ -204,10 +204,16 @@ http {
 }
 
 /// The moment the documentation's demo files carry (Dec 22 16:06, shown in
-/// UTC by the demo shell), so `ll` lists the same dates.
-fn demo_mtime() -> SystemTime {
+/// UTC by the demo shell), so `ll` lists the same dates. The dark pictures are of a run
+/// four minutes later.
+fn demo_mtime(dark: bool) -> SystemTime {
     // 2026-12-22T16:06:00Z
-    SystemTime::UNIX_EPOCH + Duration::from_secs(1_797_955_560)
+    let light = SystemTime::UNIX_EPOCH + Duration::from_secs(1_797_955_560);
+    if dark {
+        light + Duration::from_secs(240)
+    } else {
+        light
+    }
 }
 
 /// The modes `ll` lists in the documentation, whose files were written with a umask of 002:
@@ -278,7 +284,7 @@ pub fn build_demo_home(base: &Path, alias: &str) -> io::Result<Option<PathBuf>> 
     #[cfg(unix)]
     let root = fs::canonicalize(&root)?;
     // The listing the screenshots show carries the capture's dates.
-    let mtime = demo_mtime();
+    let mtime = demo_mtime(dark_run());
     for dir in directories(&root) {
         if let Ok(entries) = fs::read_dir(&dir) {
             for entry in entries.flatten() {
@@ -352,8 +358,14 @@ impl DemoQuestion {
             host: hostname.into(),
             port: 22,
             key_type: "ssh-ed25519".into(),
-            // The sandbox makes a new key every run; this is the one in the light picture.
-            fingerprint: "SHA256:WPwiIBIT6e66UZKnGKsk/Tm4HgyQpzzKxIQynX/xnHs".into(),
+            // The sandbox makes a new key every run, and the two pictures are of two runs:
+            // each shows the key of its own.
+            fingerprint: if dark_run() {
+                "SHA256:pqP7LDg5G5xLkDlJz8rAHi2M0WXN1rmNlnKXyxuySFY"
+            } else {
+                "SHA256:WPwiIBIT6e66UZKnGKsk/Tm4HgyQpzzKxIQynX/xnHs"
+            }
+            .into(),
             state: TrustState::New,
             previous: None,
             hop: None,
@@ -611,8 +623,8 @@ pub struct DemoSource {
     catalog: Catalog,
     /// The host that asks before its shell starts, and what it asks.
     question: Option<(&'static str, DemoQuestion)>,
-    /// See [`scene_busy`].
-    busy: f64,
+    /// See [`scene_moment`].
+    moment: Moment,
     /// The demo's clock runs on from [`DEMO_CLOCK_MS`] since the source was made.
     started: Instant,
 }
@@ -625,7 +637,7 @@ impl DemoSource {
             login,
             catalog: demo_catalog(),
             question: None,
-            busy: 1.,
+            moment: Moment::USUAL,
             started: Instant::now(),
         }
     }
@@ -640,7 +652,7 @@ impl DemoSource {
     /// asks before its shell starts, and the readings the picture caught.
     pub fn for_scene(mut self, scene: &str) -> Self {
         self.question = scene_question(scene);
-        self.busy = scene_busy(scene);
+        self.moment = scene_moment(scene, dark_run());
         self
     }
 
@@ -735,7 +747,7 @@ impl DataSource for DemoSource {
             None => "local",
             Some(conn_id) => conn_alias(conn_id)?,
         };
-        Some(demo_stats(name, self.now_ms(), self.busy))
+        Some(demo_stats(name, self.now_ms(), self.moment))
     }
 }
 
@@ -774,7 +786,7 @@ mod tests {
                 .unwrap()
                 .modified()
                 .unwrap(),
-            demo_mtime()
+            demo_mtime(false)
         );
         assert_eq!(
             fs::metadata(root.join("conf/nginx.conf")).unwrap().len(),
@@ -798,18 +810,21 @@ mod tests {
             assert_eq!(mode(folder), 0o775, "{folder}");
             assert_eq!(
                 fs::metadata(root.join(folder)).unwrap().modified().unwrap(),
-                demo_mtime(),
+                demo_mtime(false),
                 "{folder}"
             );
         }
         assert_eq!(mode("bin/status"), 0o755);
-        let seconds = demo_mtime()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
-        // 2026-12-22, 16:06.
-        assert_eq!(seconds / 86_400, 20_809);
-        assert_eq!(seconds % 86_400, 16 * 3600 + 6 * 60);
+        let seconds = |dark| {
+            demo_mtime(dark)
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+        };
+        // 2026-12-22, 16:06, and 16:10 in the dark pictures.
+        assert_eq!(seconds(false) / 86_400, 20_809);
+        assert_eq!(seconds(false) % 86_400, 16 * 3600 + 6 * 60);
+        assert_eq!(seconds(true) % 86_400, 16 * 3600 + 10 * 60);
     }
 
     #[test]

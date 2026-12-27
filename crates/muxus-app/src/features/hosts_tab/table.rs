@@ -102,6 +102,19 @@ fn table_icon(glyph: impl IntoElement, live: Option<LiveDot>, theme: &Theme) -> 
     mark
 }
 
+/// The outline of the row that has the keys, inside the row
+/// (`outline: 2px solid primary.main; outlineOffset: -2`).
+fn row_ring(theme: &Theme) -> Div {
+    div()
+        .absolute()
+        .top_0()
+        .left_0()
+        .right_0()
+        .bottom_0()
+        .border_2()
+        .border_color(theme.palette.primary.main)
+}
+
 /// A row of the table: a host's, or that of something else that opens like one
 /// (`tableRowSx`).
 fn row_line(id: ElementId, group: &SharedString, selected: bool, theme: &Theme) -> Stateful<Div> {
@@ -365,19 +378,7 @@ impl HostsTab {
                     .children(self.running_actions(key, &group, "New session", cx))
                     .child(self.menu_handle(key, &title, &group, 15., 4., cx)),
             )
-            .when(ring, |el| {
-                // The outline of the host that has the keys, inside the row.
-                el.child(
-                    div()
-                        .absolute()
-                        .top_0()
-                        .left_0()
-                        .right_0()
-                        .bottom_0()
-                        .border_2()
-                        .border_color(p.primary.main),
-                )
-            });
+            .when(ring, |el| el.child(row_ring(theme)));
         place(div(), &rect)
             .flex()
             .flex_col()
@@ -470,7 +471,10 @@ impl HostsTab {
                     .w(px(columns[6]))
                     .children(self.running_actions(key, &group, item.plain_label, cx))
                     .child(self.menu_handle(key, &item.title, &group, 15., 4., cx)),
-            );
+            )
+            .when(self.run_line_keyed(key, window), |el| {
+                el.child(row_ring(theme))
+            });
         place(div(), &rect)
             .flex()
             .flex_col()

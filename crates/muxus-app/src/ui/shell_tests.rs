@@ -3354,6 +3354,84 @@ mod rail {
         assert!(!full(cx));
     }
 
+    /// "Fill the window" of the file browser with a session that has files: a local session
+    /// that is connected shows this computer's. Without one there is nothing to fill the
+    /// window with; with one the browser fills it, Escape gives the room back, and so does
+    /// the session when it leaves.
+    #[gpui::test]
+    fn the_file_browser_fills_the_window_while_its_session_has_files(cx: &mut TestAppContext) {
+        use muxus_app::state::tabs::{TabPatch, TabStatus};
+
+        let fx = Fixture::start(|_| {});
+        let window = rail_window(&fx, cx);
+        let folder = tempfile::tempdir().unwrap();
+        std::fs::write(folder.path().join("notes.txt"), "kept").unwrap();
+        click(&window, cx, RailItemId::View(SidebarView::Files));
+        let fill = |cx: &mut TestAppContext| {
+            window
+                .update(cx, |shell, window, cx| {
+                    shell.set_sidebar_full(true, cx);
+                    let panel = shell.rail.panel_scope(cx);
+                    window.focus(&panel, cx);
+                })
+                .unwrap();
+            frames(&window, cx);
+        };
+        // Whether the browser fills the window, and whether it has files to show.
+        let state = |cx: &mut TestAppContext| {
+            window
+                .update(cx, |shell, _, cx| {
+                    let files = shell
+                        .docked_file_browser()
+                        .is_some_and(|docked| docked.read(cx).has_files());
+                    (shell.sidebar_full(), files)
+                })
+                .unwrap()
+        };
+        fill(cx);
+        assert_eq!(state(cx), (false, false));
+
+        // The session's folder is a scratch one: the browser follows the terminal there.
+        let cwd = folder.path().to_string_lossy().into_owned();
+        let tab = window
+            .update(cx, |shell, _, cx| {
+                let local = serde_json::from_value(serde_json::json!({ "kind": "local" }));
+                let id = shell.tabs.open(local.unwrap(), "shell");
+                shell.tabs.update(
+                    &id,
+                    TabPatch {
+                        status: Some(TabStatus::Connected),
+                        terminal_cwd: Some(Some(cwd.clone())),
+                        ..TabPatch::default()
+                    },
+                );
+                shell.tabs_changed(cx);
+                id
+            })
+            .unwrap();
+        frames(&window, cx);
+        assert_eq!(state(cx), (false, true));
+        fill(cx);
+        assert_eq!(state(cx), (true, true));
+        // Drawn again with the same session in front, it stays.
+        frames(&window, cx);
+        assert_eq!(state(cx), (true, true));
+        cx.simulate_keystrokes(window.into(), "escape");
+        frames(&window, cx);
+        assert_eq!(state(cx), (false, true));
+
+        fill(cx);
+        assert_eq!(state(cx), (true, true));
+        window
+            .update(cx, |shell, _, cx| {
+                shell.tabs.close(&tab);
+                shell.tabs_changed(cx);
+            })
+            .unwrap();
+        frames(&window, cx);
+        assert_eq!(state(cx), (false, false));
+    }
+
     #[gpui::test]
     fn a_theme_of_the_appearance_menu_chooses_its_mode_and_leaves_the_other_modes_theme(
         cx: &mut TestAppContext,
@@ -3553,6 +3631,47 @@ mod tab_rows {
         click(&window, arrow.center(), MouseButton::Left, cx);
         assert_eq!(front(&window, cx).as_ref(), Some(&ids[0]));
         assert!(tab_bounds(&window, &ids[0], cx).left() < before);
+
+        // The arrow is round, as the client's button is: in a corner of its square the
+        // pointer is on the tab beneath, and a press there brings that tab to the front.
+        let arrow = painted(&window, later.clone(), cx).expect("the arrow to later tabs");
+        let corners = [
+            arrow.origin + point(px(1.), px(1.)),
+            point(arrow.left() + px(1.), arrow.bottom() - px(1.)),
+        ];
+        let (corner, beneath) = window
+            .update(cx, |shell, _, _| {
+                let tabs = shell.geometry.tabs.borrow();
+                corners.iter().find_map(|corner| {
+                    ids.iter()
+                        .find(|id| {
+                            tabs.get(id.as_str())
+                                .is_some_and(|tab| tab.contains(corner))
+                        })
+                        .map(|id| (*corner, id.clone()))
+                })
+            })
+            .unwrap()
+            .expect("a tab lies under a corner of the arrow");
+        VisualTestContext::from_window(*window, cx).simulate_mouse_move(
+            corner,
+            None,
+            Modifiers::none(),
+        );
+        frames(&window, cx);
+        click(&window, corner, MouseButton::Left, cx);
+        assert_eq!(front(&window, cx), Some(beneath.clone()));
+        // On its disc the press is the arrow's again.
+        if let Some(arrow) = painted(&window, later, cx) {
+            VisualTestContext::from_window(*window, cx).simulate_mouse_move(
+                arrow.center(),
+                None,
+                Modifiers::none(),
+            );
+            frames(&window, cx);
+            click(&window, arrow.center(), MouseButton::Left, cx);
+            assert_eq!(front(&window, cx), Some(beneath));
+        }
 
         let arrow = painted(&window, earlier, cx).expect("the arrow to earlier tabs");
         click(&window, arrow.center(), MouseButton::Right, cx);

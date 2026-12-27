@@ -71,7 +71,7 @@ use muxus_ui::gpui_kit::{
     div, img, px, radians,
 };
 use muxus_ui::icon::icon;
-use muxus_ui::label::{Label, label, paragraph};
+use muxus_ui::label::{Label, paragraph};
 use muxus_ui::text::TextStyleExt;
 use muxus_ui::theme::{ActiveTheme, Theme, layout};
 use muxus_ui::widgets::form_field::FormField;
@@ -85,6 +85,7 @@ use crate::ui::sidebar_rows::{
     ROW_GAP, SessionRowPlace, row_action, row_chevron, row_filling_detail, row_note,
 };
 use crate::ui::sidebar_shells::LocalShells;
+use crate::ui::sidebar_stops::{clicks_of, row_stop};
 
 /// The key the group of hosts with kept sessions that are not saved folds by
 /// (`UNSAVED_REX_KEY`).
@@ -350,6 +351,8 @@ pub struct SessionSidebar {
     /// The tab stops of the rows listed above the tree beneath their host (`SessionRows`),
     /// by the key of the row.
     pub(crate) pinned_focus: RefCell<HashMap<String, FocusHandle>>,
+    /// The tab stops that are no session's: the bar's controls and the rows above the tree.
+    pub(crate) stops: muxus_ui::widgets::focus::KeptStops,
     /// What has been typed at the tree (`useTreeKeyboard`).
     pub(crate) type_ahead: TypeAhead,
     /// The local shell profiles and WSL distributions under "Local terminal".
@@ -447,6 +450,7 @@ impl SessionSidebar {
             saved_match: false,
             local_rows: Vec::new(),
             pinned_focus: RefCell::default(),
+            stops: muxus_ui::widgets::focus::KeptStops::default(),
             type_ahead: TypeAhead::default(),
             local_shells: LocalShells::default(),
             writes: 0,
@@ -1258,6 +1262,7 @@ impl Render for SessionSidebar {
         self.settle_drag(cx);
         self.settle_session_drag(cx);
         self.sync_window();
+        self.stops.start_frame();
         let theme = *cx.theme();
         let p = theme.palette;
         let search_focus = self.search.read(cx).focus_handle(cx);
@@ -1763,7 +1768,8 @@ impl SessionSidebar {
                 },
             ));
         }
-        let row = row
+        let stop = self.stop("local-terminal", cx);
+        let row = row_stop(row, &stop, theme)
             .children(self.environment_mark(LOCAL_ENVIRONMENT_KEY, window, cx))
             .children(kept.and_then(|kept| {
                 self.kept_mark(LOCAL_ENVIRONMENT_KEY, kept, noted.is_some(), 0., theme, cx)
@@ -1771,7 +1777,7 @@ impl SessionSidebar {
             .on_click(
                 cx.listener(|this, event: &muxus_ui::gpui_kit::ClickEvent, _, cx| {
                     cx.stop_propagation();
-                    if click_opens_row(event.click_count() as u32, this.open_gesture) {
+                    if click_opens_row(clicks_of(event), this.open_gesture) {
                         cx.emit(SidebarEvent::OpenLocalTerminal);
                     }
                 }),
@@ -2529,15 +2535,7 @@ pub(crate) fn row_shell_at(
 
 /// `treeLabelSx`: 13px, weight 450 (folders 550), -0.1px tracking, sidebar ink, one line.
 pub(crate) fn label_text(text: SharedString, ink: Hsla, weight: f32) -> Label {
-    // Electron draws these rows' text one device pixel below the line
-    // model's baseline; the nudge follows it.
-    label(text)
-        .size(13.)
-        .weight(weight)
-        .line_height(19.5)
-        .tracking(-0.1)
-        .color(ink)
-        .nudge(0.5)
+    muxus_app::sidebar::row_parts::label_text(text, ink, weight)
 }
 
 /// A host's name on its row: cut in its middle where it does not fit (`HostName` with

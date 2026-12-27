@@ -13,6 +13,7 @@ pub mod kind_icon;
 pub mod live_counts;
 pub mod open_host;
 pub mod row_clicks;
+pub mod row_parts;
 pub mod row_style;
 pub mod session_drag;
 pub mod session_row_status;

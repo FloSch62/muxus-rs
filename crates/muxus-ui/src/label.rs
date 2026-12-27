@@ -20,6 +20,17 @@ use gpui_kit::{
 
 use crate::theme::fonts;
 
+/// The height of measured lines on the device's grid, to the nearest pixel. GPUI rounds what
+/// a leaf measures up to the next device pixel: left to that, every line of 18.59px is a part
+/// of a pixel taller than Chromium's, which keeps the fraction, and a column of them (a
+/// dialog's paper, a button in a row of a panel) half a pixel to two taller. The nearest
+/// pixel is half of one off at most, and as often under as over.
+fn line_box(height: f32, window: &Window) -> Pixels {
+    let scale = window.scale_factor();
+    // A hair under the pixel: the rounding up that follows lands on it at any scale.
+    layout_px((((height * scale).round() - 0.01) / scale).max(0.))
+}
+
 /// `label(text)`: a one-line label in the UI font.
 pub fn label(text: impl Into<SharedString>) -> Label {
     Label {
@@ -448,7 +459,7 @@ impl Element for Label {
             let chars = text.chars().count() as f32;
             Size {
                 width: layout_px(f32::from(layout.width) + tracking * chars),
-                height: layout_px(height),
+                height: line_box(height, window),
             }
         });
         let _ = cx;
@@ -685,19 +696,69 @@ fn wrap_text(
     width: Option<Pixels>,
     window: &Window,
 ) -> Option<gpui_kit::WrappedLine> {
-    let run = TextRun {
-        len: text.len(),
-        font: font.clone(),
-        color,
-        background_color: None,
-        underline: None,
-        strikethrough: None,
+    let shape = |text: &SharedString, width: Option<Pixels>| {
+        let run = TextRun {
+            len: text.len(),
+            font: font.clone(),
+            color,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        window
+            .text_system()
+            .shape_text(text.clone(), px(size), &[run], width, None)
+            .ok()
+            .and_then(|mut lines| (!lines.is_empty()).then(|| lines.remove(0)))
     };
-    window
-        .text_system()
-        .shape_text(text.clone(), px(size), &[run], width, None)
-        .ok()
-        .and_then(|mut lines| (!lines.is_empty()).then(|| lines.remove(0)))
+    let Some(room) = width else {
+        return shape(text, None);
+    };
+    // CSS lets the space a line ends with hang over the edge. GPUI's wrapper counts it, and
+    // sends a word that just fits to the next line with the space after it. With the room of
+    // one more space it breaks where Chromium does, as long as nothing else reaches into
+    // that room: a word broken in its middle would, and so could the text's last word.
+    let space = shape(&SharedString::new_static(" "), None)
+        .map_or(0., |line| f32::from(line.unwrapped_layout.width));
+    if space > 0.
+        && let Some(line) = shape(text, Some(room + layout_px(space)))
+    {
+        let layout = &line.unwrapped_layout;
+        let starts: Option<Vec<(f32, usize)>> = line
+            .wrap_boundaries
+            .iter()
+            .map(|boundary| {
+                let glyph = layout
+                    .runs
+                    .get(boundary.run_ix)?
+                    .glyphs
+                    .get(boundary.glyph_ix)?;
+                let before = &text.as_bytes()[..glyph.index.min(text.len())];
+                let hanging = before.iter().rev().take_while(|b| **b == b' ').count();
+                Some((f32::from(glyph.position.x), hanging))
+            })
+            .collect();
+        if starts.is_some_and(|starts| {
+            lines_fit(&starts, f32::from(layout.width), f32::from(room), space)
+        }) {
+            return Some(line);
+        }
+    }
+    shape(text, Some(room))
+}
+
+/// Whether every line stays within `room`, the spaces it ends with aside. `starts`: where
+/// each line after the first starts in the unwrapped text, and how many spaces stand before
+/// it; `total`: where the text ends.
+fn lines_fit(starts: &[(f32, usize)], total: f32, room: f32, space: f32) -> bool {
+    let mut from = 0.;
+    for &(start, hanging) in starts {
+        if start - hanging as f32 * space - from > room + 0.01 {
+            return false;
+        }
+        from = start;
+    }
+    total - from <= room + 0.01
 }
 
 impl Element for Paragraph {
@@ -740,7 +801,7 @@ impl Element for Paragraph {
                 let Some(wrapped) = wrap_text(&text, &font, size, color, width, window) else {
                     return Size {
                         width: px(0.),
-                        height: layout_px(line_height),
+                        height: line_box(line_height, window),
                     };
                 };
                 let lines = wrapped.wrap_boundaries.len() + 1;
@@ -751,7 +812,7 @@ impl Element for Paragraph {
                     } else {
                         natural
                     },
-                    height: layout_px(line_height * lines as f32),
+                    height: line_box(line_height * lines as f32, window),
                 }
             });
         (layout_id, ())
@@ -856,6 +917,47 @@ impl Element for Paragraph {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A line of 394px ends with the word that ends at 393.3, though the space after it
+    /// does not fit ("…when the tab closes" in the question for a new session's name); a
+    /// word that reaches past the edge by itself does not stay.
+    #[test]
+    fn a_line_keeps_the_word_that_fits_without_the_space_after_it() {
+        let space = 3.64;
+        // "… closes " then "or the connection drops."
+        assert!(lines_fit(&[(396.95, 1)], 547.6, 394., space));
+        // The last word of the text has no space to hang.
+        assert!(!lines_fit(&[(396.95, 1)], 396.95 + 395., 394., space));
+        // A word broken in its middle has none either.
+        assert!(!lines_fit(&[(396., 0)], 500., 394., space));
+        assert!(lines_fit(&[], 394., 394., space));
+        assert!(!lines_fit(&[], 395., 394., space));
+    }
+
+    /// In a window: "aaa bbb ccc ddd" in the room of "aaa bbb" is two lines of two words.
+    /// GPUI's wrapper alone made it four lines of one, each for the space after its word.
+    #[gpui::test]
+    fn wrapped_text_breaks_where_the_words_stop_fitting(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| crate::init(crate::theme::Mode::Light, cx));
+        let cx = cx.add_empty_window();
+        cx.update(|window, _| {
+            let font = paragraph("").font();
+            let shaped = |text: &'static str, width: Option<Pixels>| {
+                wrap_text(&text.into(), &font, 13., Hsla::black(), width, window)
+                    .expect("shaped text")
+            };
+            let room = shaped("aaa bbb", None).unwrapped_layout.width + layout_px(0.5);
+            let wrapped = shaped("aaa bbb ccc ddd", Some(room));
+            let starts: Vec<usize> = wrapped
+                .wrap_boundaries
+                .iter()
+                .map(|b| wrapped.unwrapped_layout.runs[b.run_ix].glyphs[b.glyph_ix].index)
+                .collect();
+            assert_eq!(starts, [8]);
+            // Text of one line is left alone.
+            assert!(shaped("aaa bbb", Some(room)).wrap_boundaries.is_empty());
+        });
+    }
 
     /// "customer-east-prod-web-01" in a font whose every character is 7px
     /// wide: 25 characters, the end "-web-01" from the 18th on.

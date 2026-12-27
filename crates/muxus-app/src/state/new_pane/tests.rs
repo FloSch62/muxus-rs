@@ -900,6 +900,35 @@ fn the_sessions_a_host_keeps_are_listed_and_come_back_in_the_tabs_place() {
     assert_eq!(page.sessions[1].hint.as_deref(), Some("open"));
 }
 
+/// The page lists what a host keeps as it was read. The order a person gave the sessions in
+/// the Hosts panel (Alt+Up there, `sessionOrder` of the record) is the panel's alone:
+/// `EmptyPane.tsx` walks `record.sessions`, and only `sidebar-sessions.ts` asks
+/// `orderRexSessions`.
+#[test]
+fn a_session_moved_in_the_hosts_panel_keeps_its_place_on_the_page() {
+    use crate::features::rex::hosts::order_rex_sessions;
+
+    let mut world = World::demo();
+    let mut record = build_record(&[
+        session("$0", "deploy", &["%0"]),
+        session("$1", "logs", &["%5"]),
+    ]);
+    record.session_order = Some(vec!["$1".into(), "$0".into()]);
+    let panel: Vec<&str> = order_rex_sessions(&record.sessions, record.session_order.as_deref())
+        .into_iter()
+        .map(|session| session.label.as_str())
+        .collect();
+    assert_eq!(panel, ["logs", "deploy"]);
+    world.records = vec![record];
+    let mut state = grouped();
+    let place = new_tab(&mut state);
+
+    assert_eq!(
+        labels(&world.page(&state, &place, "").sessions),
+        ["deploy", "logs"]
+    );
+}
+
 /// A session of Rex with one terminal, as its server lists it.
 fn rex_session(name: &str) -> TmuxSession {
     serde_json::from_value(json!({

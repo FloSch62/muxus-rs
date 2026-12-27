@@ -39,6 +39,7 @@ use crate::ui::shell::AppShell;
 use crate::ui::sidebar::{SessionSidebar, SidebarAction, SidebarEvent, label_text, row_shell};
 use crate::ui::sidebar_menus::SidebarMenu;
 use crate::ui::sidebar_rows::row_action;
+use crate::ui::sidebar_stops::{clicks_of, row_stop};
 
 /// A row under "Local terminal": a saved profile, or a distribution listed automatically.
 #[derive(Clone, Debug, PartialEq)]
@@ -400,10 +401,15 @@ impl SessionSidebar {
         let open = profile.clone();
         let menu = entry.clone();
         // Beneath this computer's row, one step in, where a host's icon would be.
-        row_shell(
-            ElementId::Name(format!("local-shell-{}", profile.id).into()),
-            1,
-            None,
+        let stop = self.stop(&format!("local-shell-{}", profile.id), cx);
+        row_stop(
+            row_shell(
+                ElementId::Name(format!("local-shell-{}", profile.id).into()),
+                1,
+                None,
+                theme,
+            ),
+            &stop,
             theme,
         )
         .group(group.clone())
@@ -430,7 +436,7 @@ impl SessionSidebar {
         .on_click(
             cx.listener(move |this, event: &muxus_ui::gpui_kit::ClickEvent, _, cx| {
                 cx.stop_propagation();
-                if click_opens_row(event.click_count() as u32, this.open_gesture) {
+                if click_opens_row(clicks_of(event), this.open_gesture) {
                     cx.emit(SidebarEvent::OpenLocalShell(open.clone()));
                 }
             }),

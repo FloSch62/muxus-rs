@@ -29,6 +29,7 @@ use super::dnd::HostsDragPreview;
 use super::layout::{PlacedSection, Rect};
 use super::rows::ROW_GAP;
 use super::view::{HostsTab, HostsTabEvent, now_ms};
+use crate::features::environments::model::LOCAL_ENVIRONMENT_KEY;
 use crate::features::rex::host_mark::{
     AGO_TICK_MS, MarkLink, host_mark, host_mark_element, host_mark_speaks, host_notes,
     host_notes_element, listing_stale, mark_link,
@@ -85,6 +86,9 @@ pub(super) struct KeptTab {
     /// The keyboard focus of the rows beneath the hosts, by row: each is a tab stop of its
     /// own (`SessionRows`).
     row_focus: RefCell<HashMap<String, FocusHandle>>,
+    /// The keyboard focus of the lines of what is no saved host, by its key: the head of a
+    /// `RunCard` and a `RunTableRow` are tab stops of their own.
+    run_focus: RefCell<HashMap<String, FocusHandle>>,
     /// Writes "read 5 min ago" again while a line says it.
     ago_tick: Option<Task<()>>,
 }
@@ -544,6 +548,45 @@ impl HostsTab {
             .clone()
     }
 
+    /// The tab stop of the line of what is no saved host: this computer, or a host that
+    /// keeps sessions and is not saved.
+    pub(super) fn run_line_focus(&self, key: &str, cx: &mut Context<Self>) -> FocusHandle {
+        self.kept
+            .run_focus
+            .borrow_mut()
+            .entry(key.to_owned())
+            .or_insert_with(|| cx.focus_handle().tab_stop(true))
+            .clone()
+    }
+
+    /// Whether that line was reached with the keyboard (`.Mui-focusVisible`).
+    pub(super) fn run_line_keyed(&self, key: &str, window: &Window) -> bool {
+        window.last_input_was_keyboard()
+            && self
+                .kept
+                .run_focus
+                .borrow()
+                .get(key)
+                .is_some_and(|focus| focus.is_focused(window))
+    }
+
+    /// Whether the keys are with such a line or something in it (`[data-run-head]`), which
+    /// the list leaves alone as it does the rows beneath a host.
+    pub(super) fn keys_on_run_line(&self, window: &Window, cx: &App) -> bool {
+        let lines = self.kept.run_focus.borrow();
+        lines.values().any(|line| line.contains_focused(window, cx))
+    }
+
+    /// The key of the line that has the keys.
+    #[cfg(test)]
+    pub(crate) fn run_line_with_keys(&self, window: &Window) -> Option<String> {
+        let lines = self.kept.run_focus.borrow();
+        lines
+            .iter()
+            .find(|(_, focus)| focus.is_focused(window))
+            .map(|(key, _)| key.clone())
+    }
+
     /// Whether the keys are with what a host lists beneath it (`[data-running-rows]`): a row
     /// or a button of one.
     pub(super) fn keys_in_session_rows(&self, window: &Window, cx: &App) -> bool {
@@ -559,6 +602,10 @@ impl HostsTab {
                 .values()
                 .any(|rows| rows.iter().any(|row| row.key == *key))
         });
+        // Nor is the line of a host that is listed no longer.
+        let mut lines = std::mem::take(self.kept.run_focus.get_mut());
+        lines.retain(|key, _| key == LOCAL_ENVIRONMENT_KEY || self.unsaved_item(key).is_some());
+        *self.kept.run_focus.get_mut() = lines;
     }
 
     /// Alt+Up and Alt+Down on the row of a session (`onMove`): it trades places with its
@@ -1226,6 +1273,157 @@ mod tests {
             h.cx.simulate_keystrokes("escape");
             h.tab
                 .read_with(h.cx, |tab, _| assert!(tab.selection.keys.is_empty()));
+        }
+    }
+
+    /// The line of this computer is a tab stop of its own, as the head of the client's
+    /// `RunCard` and its `RunTableRow` are (a `ButtonBase`): Tab reaches it, Enter and
+    /// Space open a terminal there under either gesture, and a press leaves the keys with
+    /// it without opening anything where hosts open on a double click.
+    #[gpui::test]
+    fn the_line_of_this_computer_is_a_tab_stop_of_its_own(cx: &mut TestAppContext) {
+        use crate::sidebar::row_clicks::SidebarOpenGesture;
+        use gpui::{KeyUpEvent, Keystroke};
+
+        fn keyed(h: &mut Harness<'_>) -> Option<String> {
+            h.tab
+                .update_in(h.cx, |tab, window, _| tab.run_line_with_keys(window))
+        }
+        for (view, line) in [
+            (HostsTabView::Cards, "hosts-tab-run-line-local"),
+            (HostsTabView::Table, "hosts-tab-run-line-local"),
+        ] {
+            let mut h = harness(view, cx);
+            h.tab.update(h.cx, |tab, cx| {
+                tab.open_gesture = SidebarOpenGesture::DoubleClick;
+                cx.notify();
+            });
+            h.redraw();
+            assert_eq!(keyed(&mut h), None);
+
+            // Tab reaches the line.
+            let mut reached = false;
+            for _ in 0..24 {
+                h.cx.update(|window, cx| window.focus_next(cx));
+                h.redraw();
+                if keyed(&mut h).as_deref() == Some(LOCAL_ENVIRONMENT_KEY) {
+                    reached = true;
+                    break;
+                }
+            }
+            assert!(reached, "Tab does not reach the line of this computer");
+
+            // Enter and Space are its click, which opens under either gesture.
+            h.asked();
+            for key in ["enter", "space"] {
+                h.cx.simulate_keystrokes(key);
+                h.cx.simulate_event(KeyUpEvent {
+                    keystroke: Keystroke::parse(key).expect("a key"),
+                });
+                h.redraw();
+                match h.asked().as_slice() {
+                    [HostsTabEvent::OpenLocalTerminal { plain: false }] => {}
+                    other => panic!("unexpected {other:?} on {key}"),
+                }
+            }
+
+            // A press gives it the keys; one click opens nothing here.
+            h.cx.update(|window, cx| window.blur(cx));
+            h.redraw();
+            assert_eq!(keyed(&mut h), None);
+            h.click(line);
+            assert_eq!(keyed(&mut h).as_deref(), Some(LOCAL_ENVIRONMENT_KEY));
+            assert!(h.asked().is_empty());
+        }
+    }
+
+    /// The kinds and the two layouts above the hosts are tab stops, as the client's are
+    /// (`HostListControls.tsx`: each a `ButtonBase`): Tab goes over them in their order
+    /// ahead of the hosts, and Enter and Space press what has the keys.
+    #[gpui::test]
+    fn the_controls_above_the_hosts_are_tab_stops(cx: &mut TestAppContext) {
+        use gpui::{KeyUpEvent, Keystroke};
+
+        fn keyed(h: &mut Harness<'_>) -> Option<String> {
+            h.tab.update_in(h.cx, |tab, window, _| {
+                tab.stops.focused(window).map(|name| name.to_string())
+            })
+        }
+        fn tap(h: &mut Harness<'_>, key: &'static str) {
+            h.cx.simulate_keystrokes(key);
+            h.cx.simulate_event(KeyUpEvent {
+                keystroke: Keystroke::parse(key).expect("a key"),
+            });
+            h.redraw();
+        }
+        fn reach(h: &mut Harness<'_>, name: &str) {
+            for _ in 0..40 {
+                if keyed(h).as_deref() == Some(name) {
+                    return;
+                }
+                h.cx.update(|window, cx| window.focus_next(cx));
+                h.redraw();
+            }
+            panic!("Tab does not reach {name}");
+        }
+
+        let mut h = harness(HostsTabView::Cards, cx);
+        let hosts = ["ant", "box"].map(|alias| ssh_host(alias, None));
+        h.tab.update(h.cx, |tab, cx| {
+            let catalog = Catalog {
+                ssh: SshConfig {
+                    path: ROOT.into(),
+                    files: vec![ROOT.into()],
+                    hosts: hosts.to_vec(),
+                    error: None,
+                },
+                profiles: Vec::new(),
+            };
+            tab.set_catalog(catalog, cx)
+        });
+        h.redraw();
+        let mut walked: Vec<String> = Vec::new();
+        for _ in 0..40 {
+            h.cx.update(|window, cx| window.focus_next(cx));
+            h.redraw();
+            if let Some(name) = keyed(&mut h) {
+                if walked.contains(&name) {
+                    break;
+                }
+                walked.push(name);
+            }
+        }
+        let kinds = walked
+            .iter()
+            .take_while(|name| name.starts_with("hosts-tab-kind-"))
+            .count();
+        assert!(kinds >= 2, "{walked:?}");
+        assert_eq!(walked[0], "hosts-tab-kind-All");
+        let layouts = &walked[kinds..];
+        assert_eq!(layouts.len(), 2, "{walked:?}");
+        assert!(
+            layouts
+                .iter()
+                .all(|name| name.starts_with("hosts-tab-layout-")),
+            "{walked:?}"
+        );
+
+        // A kind narrows the list under the keys, and widens it again.
+        let all = h.tab.read_with(h.cx, |tab, _| tab.kind);
+        reach(&mut h, &walked[1]);
+        tap(&mut h, "enter");
+        assert!(h.tab.read_with(h.cx, |tab, _| tab.kind != all));
+        tap(&mut h, "space");
+        assert!(h.tab.read_with(h.cx, |tab, _| tab.kind == all));
+        assert_eq!(keyed(&mut h).as_deref(), Some(walked[1].as_str()));
+
+        // The other layout is asked for.
+        h.asked();
+        reach(&mut h, &layouts[1]);
+        tap(&mut h, "enter");
+        match h.asked().as_slice() {
+            [HostsTabEvent::SetView(HostsTabView::Table)] => {}
+            other => panic!("unexpected {other:?}"),
         }
     }
 

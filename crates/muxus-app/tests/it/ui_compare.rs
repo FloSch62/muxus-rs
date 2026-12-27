@@ -141,11 +141,20 @@ impl Opened<'_> {
 fn open<'a>(
     mode: DiffMode,
     look: DiffLook,
+    size: (f32, f32),
+    cx: &'a mut TestAppContext,
+) -> Opened<'a> {
+    open_texts(texts(), mode, look, size, cx)
+}
+
+fn open_texts<'a>(
+    (before, after): (String, String),
+    mode: DiffMode,
+    look: DiffLook,
     (width, height): (f32, f32),
     cx: &'a mut TestAppContext,
 ) -> Opened<'a> {
     cx.update(|cx| muxus_ui::init(muxus_ui::theme::Mode::Light, cx));
-    let (before, after) = texts();
     let window = cx.add_window(move |_, cx| {
         let diff = cx.new(|_| DiffEditor::computed(&before, &after, mode).with_look(look));
         Scene { diff }
@@ -249,22 +258,6 @@ fn a_text_of_a_comparison_has_a_cursor_and_a_selection_and_is_copied(cx: &mut Te
     view.keys(all);
     view.keys(copy);
     assert_eq!(view.clipboard().as_deref(), Some(before.as_str()));
-
-    // F7 goes to the next change of the changed text and round, Shift+F7 back.
-    let first = view.offset(MODIFIED, "  key005");
-    let second = view.offset(MODIFIED, "  key040");
-    view.diff
-        .update_in(&mut view.cx, |diff, window, cx| diff.focus(window, cx));
-    view.frame();
-    view.keys("ctrl-home");
-    view.keys("f7");
-    assert_eq!(view.selection(MODIFIED).1, first);
-    view.keys("f7");
-    assert_eq!(view.selection(MODIFIED).1, second);
-    view.keys("f7");
-    assert_eq!(view.selection(MODIFIED).1, first);
-    view.keys("shift-f7");
-    assert_eq!(view.selection(MODIFIED).1, second);
 }
 
 #[gpui::test]
@@ -540,20 +533,25 @@ fn the_compare_dialog_shows_its_texts_in_two_editors_beside_an_overview_ruler(
             .contains("\nkey003: value 21\n")
     );
 
-    // Both lines differ: from the top, F7 goes to the third, then to the fiftieth.
+    // Both lines differ: F7 lays the list of the first change over the texts, Escape takes
+    // it away again.
     let line = view.offset(MODIFIED, "key048");
     let at = view.place(MODIFIED, line);
     view.click(at);
     view.keys("ctrl-home");
     view.keys("f7");
     assert_eq!(
-        view.selection(MODIFIED).1,
-        view.offset(MODIFIED, "    key003")
+        view.diff.read_with(&view.cx, |diff, _| diff.review_at()),
+        Some((0, 0))
     );
-    view.keys("f7");
+    view.keys("escape");
     assert_eq!(
-        view.selection(MODIFIED).1,
-        view.offset(MODIFIED, "key050: other")
+        view.diff.read_with(&view.cx, |diff, _| diff.review_at()),
+        None
+    );
+    assert!(
+        view.cx.debug_bounds("compare-view").is_some(),
+        "the dialog stays"
     );
 
     // "Inline" puts both texts into one column, with the ruler beside it.
@@ -585,41 +583,80 @@ fn the_compare_dialog_shows_its_texts_in_two_editors_beside_an_overview_ruler(
         !shown.contains("key003"),
         "the unchanged start is folded away"
     );
+    // The one change left is the one group of the list.
     let line = view.offset(MODIFIED, "key048");
     let at = view.place(MODIFIED, line);
     view.click(at);
-    view.keys("ctrl-home");
     view.keys("f7");
-    let changed = view.offset(MODIFIED, "key050: other");
-    assert_eq!(view.selection(MODIFIED).1, changed);
+    let header = view
+        .diff
+        .read_with(&view.cx, |diff, _| diff.review_header());
+    assert_eq!(header.as_deref(), Some("1/1: @@ -50,1 +50,1 @@"));
     view.keys("f7");
-    assert_eq!(view.selection(MODIFIED).1, changed);
+    assert_eq!(
+        view.diff.read_with(&view.cx, |diff, _| diff.review_at()),
+        Some((0, 0)),
+        "one group has no next"
+    );
     drop(view);
     drop(runtime);
 }
 
+/// F7 opens the Accessible Diff Viewer at the group of changes the cursor is in or before
+/// and goes on to the next one, Shift+F7 goes back; the arrows walk its lines, Enter shows
+/// the line walked to in its text, and Escape closes it.
 #[gpui::test]
-fn f7_goes_from_change_to_change_in_a_comparison(cx: &mut TestAppContext) {
+fn f7_opens_the_accessible_diff_viewer_of_a_comparison(cx: &mut TestAppContext) {
     let mut view = open(DiffMode::SideBySide, DiffLook::GIT, (1100., 600.), cx);
     let word = view.offset(MODIFIED, "key003");
     let at = view.place(MODIFIED, word);
     view.click(at);
-    // F7 goes to the next change and Shift+F7 back, around the ends.
-    let line_of = |view: &mut Opened, side: usize| {
-        let (_, cursor) = view.selection(side);
-        let text = view
-            .editor(side)
-            .read_with(&view.cx, |state, _| state.value());
-        text[..cursor].matches('\n').count()
+    let shown = |view: &mut Opened| {
+        view.diff
+            .read_with(&view.cx, |diff, _| (diff.review_at(), diff.review_header()))
     };
-    let start = line_of(&mut view, MODIFIED);
+    assert_eq!(shown(&mut view), (None, None));
     view.keys("f7");
-    let first = line_of(&mut view, MODIFIED);
+    assert_eq!(
+        shown(&mut view),
+        (Some((0, 0)), Some("1/2: @@ -6,1 +6,1 @@".to_owned()))
+    );
+    assert!(view.cx.debug_bounds("diff-review").is_some());
     view.keys("f7");
-    let second = line_of(&mut view, MODIFIED);
-    assert!(start < first && first < second, "{start} {first} {second}");
+    assert_eq!(
+        shown(&mut view),
+        (Some((1, 0)), Some("2/2: @@ -41,1 +41,1 @@".to_owned()))
+    );
+    // Around the ends, forwards and back.
+    view.keys("f7");
+    assert_eq!(shown(&mut view).0, Some((0, 0)));
     view.keys("shift-f7");
-    assert_eq!(line_of(&mut view, MODIFIED), first);
+    assert_eq!(shown(&mut view).0, Some((1, 0)));
+    // The lines of the group: its header, three unchanged ones, the one taken out, the
+    // one put in, three more. The cursor of the changed text goes along.
+    view.keys("down down down down");
+    assert_eq!(shown(&mut view).0, Some((1, 4)));
+    let changed = view.offset(MODIFIED, "  key040: other");
+    assert_eq!(view.selection(MODIFIED).1, changed);
+    view.keys("down down down down down down down down down");
+    assert_eq!(shown(&mut view).0, Some((1, 8)), "the last line is the end");
+    view.keys("up up up up");
+    assert_eq!(shown(&mut view).0, Some((1, 4)));
+    // Enter: the line taken out is shown in the original, which has the keys.
+    view.keys("enter");
+    assert_eq!(shown(&mut view).0, None);
+    let taken = view.offset(ORIGINAL, "  key040: value");
+    assert_eq!(view.selection(ORIGINAL).1, taken);
+    view.keys("shift-right");
+    assert_eq!(view.selection(ORIGINAL).0, taken..taken + 1);
+    // Shift+F7 opens it one group before the one of the cursor; Escape closes it, and the
+    // changed text has the keys.
+    view.keys("shift-f7");
+    assert_eq!(shown(&mut view).0, Some((0, 0)));
+    view.keys("escape");
+    assert_eq!(shown(&mut view).0, None);
+    view.keys("shift-right");
+    assert_eq!(view.selection(MODIFIED).0, changed..changed + 1);
 }
 
 #[gpui::test]
@@ -664,4 +701,251 @@ fn ctrl_f_finds_a_text_in_a_comparison(cx: &mut TestAppContext) {
     // F3 still goes on with what was looked for.
     view.keys("f3");
     assert_eq!(view.selection(MODIFIED).0, matches[0]..matches[0] + 5);
+}
+
+/// The switches of the find: Alt+C looks for the letters as they are typed, Alt+W for whole
+/// words, and the two buttons in the field do the same.
+#[gpui::test]
+fn the_switches_of_the_find_narrow_what_a_comparison_finds(cx: &mut TestAppContext) {
+    let mut view = open(DiffMode::SideBySide, DiffLook::GIT, (1100., 600.), cx);
+    let word = view.offset(MODIFIED, "key003");
+    let at = view.place(MODIFIED, word);
+    view.click(at);
+    let mac = cfg!(target_os = "macos");
+    view.keys(if mac { "cmd-f" } else { "ctrl-f" });
+    view.cx.simulate_input("KEY");
+    view.frame();
+    let found = |view: &mut Opened| {
+        view.modified
+            .read_with(&view.cx, |state, _| state.search_session().matcher.len())
+    };
+    let switches = |view: &mut Opened| {
+        view.diff
+            .read_with(&view.cx, |diff, _| diff.find_switches(MODIFIED))
+    };
+    let all = found(&mut view);
+    assert!(all > 3, "the case does not count until it is asked for");
+    let (case, whole) = if mac {
+        ("ctrl-cmd-c", "ctrl-cmd-w")
+    } else {
+        ("alt-c", "alt-w")
+    };
+    view.keys(case);
+    assert!(switches(&mut view).match_case);
+    assert_eq!(found(&mut view), 0, "no line holds KEY in capitals");
+    view.keys(case);
+    assert!(!switches(&mut view).match_case);
+    assert_eq!(found(&mut view), all);
+    // "key" is a part of a word in every line, and a word of its own in none.
+    view.keys(whole);
+    assert!(switches(&mut view).whole_word);
+    assert_eq!(found(&mut view), 0);
+    let button = |view: &mut Opened, name: &'static str| {
+        view.cx
+            .debug_bounds(name)
+            .unwrap_or_else(|| panic!("{name} is drawn"))
+            .center()
+    };
+    let word_button = button(&mut view, "diff-find-word");
+    view.click(word_button);
+    assert!(!switches(&mut view).whole_word);
+    assert_eq!(found(&mut view), all);
+    let case_button = button(&mut view, "diff-find-case");
+    view.click(case_button);
+    assert!(switches(&mut view).match_case);
+    assert_eq!(found(&mut view), 0);
+    // The switches belong to the text: the original's are its own.
+    let other = view
+        .diff
+        .read_with(&view.cx, |diff, _| diff.find_switches(ORIGINAL));
+    assert!(!other.match_case && !other.whole_word);
+}
+
+/// Ctrl+Shift+\ goes from a bracket to the one it is paired with, and from inside a pair to
+/// the bracket that closes it.
+#[gpui::test]
+fn ctrl_shift_backslash_jumps_to_the_bracket_in_a_comparison(cx: &mut TestAppContext) {
+    let before = "fn a(b: [u8; 2]) {\n    c(d)\n}\n".to_owned();
+    let after = "fn a(b: [u8; 2]) {\n    c(eee)\n}\n".to_owned();
+    let mut view = open_texts(
+        (before, after),
+        DiffMode::SideBySide,
+        DiffLook::GIT,
+        (1100., 600.),
+        cx,
+    );
+    let jump = if cfg!(target_os = "macos") {
+        "cmd-shift-\\"
+    } else {
+        "ctrl-shift-\\"
+    };
+    let (open, close) = (view.offset(MODIFIED, "{"), view.offset(MODIFIED, "}"));
+    let start = view.place(MODIFIED, 0);
+    view.click(start);
+    // After the bracket that ends the first line: to the one that closes it, and back.
+    view.keys("end");
+    assert_eq!(view.selection(MODIFIED).1, open + 1);
+    view.keys(jump);
+    assert_eq!(view.selection(MODIFIED).1, close);
+    view.keys(jump);
+    assert_eq!(view.selection(MODIFIED).1, open);
+    // After the bracket that ends the second line: to the one it closes.
+    let (inner_open, inner_close) = (
+        view.offset(MODIFIED, "(eee"),
+        view.offset(MODIFIED, "eee") + 3,
+    );
+    view.keys("down");
+    assert_eq!(view.selection(MODIFIED).1, inner_close + 1);
+    view.keys(jump);
+    assert_eq!(view.selection(MODIFIED).1, inner_open);
+    // Inside a pair, at none of its brackets: to the bracket that closes it.
+    view.keys("right right");
+    assert_eq!(view.selection(MODIFIED).1, inner_open + 2);
+    view.keys(jump);
+    assert_eq!(view.selection(MODIFIED).1, inner_close);
+    // The original text has brackets of its own.
+    let start = view.place(ORIGINAL, 0);
+    view.click(start);
+    view.keys("home right right right right right right right right right right");
+    assert_eq!(view.selection(ORIGINAL).1, view.offset(ORIGINAL, "u8") + 1);
+    view.keys(jump);
+    assert_eq!(view.selection(ORIGINAL).1, view.offset(ORIGINAL, "]"));
+}
+
+/// Ctrl+G opens Go to Line over the text with the keyboard: the line typed is shown while
+/// one types, Enter goes there, and Escape leaves the text where it was.
+#[gpui::test]
+fn ctrl_g_goes_to_a_line_of_a_comparison(cx: &mut TestAppContext) {
+    // A low window: the lines shown do not all fit in it.
+    let mut view = open(DiffMode::SideBySide, DiffLook::GIT, (1100., 220.), cx);
+    let word = view.offset(MODIFIED, "key003");
+    let at = view.place(MODIFIED, word);
+    view.click(at);
+    let says = |view: &mut Opened| {
+        view.diff.read_with(&view.cx, |diff, _| {
+            diff.goto_line_open()
+                .map(|(side, says)| (side, says.to_owned()))
+        })
+    };
+    assert_eq!(says(&mut view), None);
+    let before = view.scrolled(MODIFIED);
+    view.keys("ctrl-g");
+    let (side, said) = says(&mut view).expect("Go to Line is open");
+    assert_eq!(side, MODIFIED);
+    assert!(said.contains("82"), "the text has 82 lines: {said}");
+    // Line 41 is the changed line: it comes into the middle of the view while one types.
+    view.cx.simulate_input("41");
+    view.frame();
+    let (_, said) = says(&mut view).expect("Go to Line is open");
+    assert!(said.contains("line 41"), "{said}");
+    let shown = view.scrolled(MODIFIED);
+    assert!(shown.y < before.y, "the line was scrolled to");
+    assert_eq!(view.scrolled(ORIGINAL), shown, "and the other text with it");
+    assert_eq!(
+        view.selection(MODIFIED).1,
+        word,
+        "the cursor waits for Enter"
+    );
+    // Escape: back where the text was.
+    view.keys("escape");
+    assert_eq!(says(&mut view), None);
+    assert_eq!(view.scrolled(MODIFIED), before);
+    assert_eq!(view.selection(MODIFIED).1, word);
+    // Enter: the cursor goes to the line, at the column typed, and the text has the keys.
+    view.keys("ctrl-g");
+    view.cx.simulate_input("41:3");
+    view.frame();
+    view.keys("enter");
+    assert_eq!(says(&mut view), None);
+    let line = view.offset(MODIFIED, "  key040: other");
+    assert_eq!(view.selection(MODIFIED).1, line + 2);
+    view.keys("shift-right");
+    assert_eq!(view.selection(MODIFIED).0, line + 2..line + 3);
+    // A line that is folded away: the cursor lands at the end of the last line before it.
+    view.keys("ctrl-g");
+    view.cx.simulate_input("20");
+    view.frame();
+    view.keys("enter");
+    let text = view.modified.read_with(&view.cx, |state, _| state.value());
+    let cursor = view.selection(MODIFIED).1;
+    assert!(!text.contains("key019"), "line 20 is folded away");
+    assert_eq!(text[cursor..].chars().next(), Some('\n'));
+    let landed = text[..cursor].rsplit('\n').next().unwrap_or_default();
+    let number: usize = landed
+        .trim_start()
+        .strip_prefix("key")
+        .and_then(|rest| rest.get(..3))
+        .and_then(|digits| digits.parse().ok())
+        .expect("a line of the text");
+    assert!(number < 19, "{landed}");
+}
+
+/// Typing in a text of a comparison, and deleting, cutting and pasting, change nothing; the
+/// editor says so beside the cursor until the cursor moves, Escape is pressed or the text
+/// loses the keyboard.
+#[gpui::test]
+fn typing_in_a_comparison_says_that_the_text_is_read_only(cx: &mut TestAppContext) {
+    let mut view = open(DiffMode::SideBySide, DiffLook::GIT, (1100., 600.), cx);
+    let word = view.offset(MODIFIED, "key003");
+    let at = view.place(MODIFIED, word);
+    view.click(at);
+    let said = |view: &mut Opened| {
+        view.diff
+            .read_with(&view.cx, |diff, _| diff.read_only_message())
+    };
+    let text = view.modified.read_with(&view.cx, |state, _| state.value());
+    assert_eq!(said(&mut view), None);
+    view.cx.simulate_input("x");
+    view.frame();
+    assert_eq!(said(&mut view), Some(MODIFIED));
+    // It stands over the cursor's row, its left edge at the cursor.
+    let message = view
+        .cx
+        .debug_bounds("diff-read-only-message")
+        .expect("the message is drawn");
+    assert!(
+        (message.left() - (at.x - px(1.))).abs() < px(1.5),
+        "{message:?}"
+    );
+    assert!(
+        (message.bottom() - (at.y - px(9.))).abs() < px(2.5),
+        "{message:?}"
+    );
+    // The cursor moves: it goes.
+    view.keys("right");
+    assert_eq!(said(&mut view), None);
+    let paste = if cfg!(target_os = "macos") {
+        "cmd-v"
+    } else {
+        "ctrl-v"
+    };
+    let cut = if cfg!(target_os = "macos") {
+        "cmd-x"
+    } else {
+        "ctrl-x"
+    };
+    for keys in ["backspace", "delete", "enter", "space", paste, cut] {
+        view.keys(keys);
+        assert_eq!(said(&mut view), Some(MODIFIED), "{keys}");
+        view.keys("escape");
+        assert_eq!(said(&mut view), None, "Escape after {keys}");
+    }
+    // Keys that put nothing in say nothing.
+    for keys in ["down", "shift-left", "f3"] {
+        view.keys(keys);
+        assert_eq!(said(&mut view), None, "{keys}");
+    }
+    // The text loses the keyboard: it goes.
+    view.keys("backspace");
+    assert_eq!(said(&mut view), Some(MODIFIED));
+    view.keys(if cfg!(target_os = "macos") {
+        "cmd-f"
+    } else {
+        "ctrl-f"
+    });
+    assert_eq!(said(&mut view), None);
+    assert_eq!(
+        view.modified.read_with(&view.cx, |state, _| state.value()),
+        text
+    );
 }

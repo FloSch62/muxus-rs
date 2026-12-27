@@ -148,6 +148,15 @@ impl KeptStops {
             .clone()
     }
 
+    /// The control whose place has the keyboard.
+    pub fn focused(&self, window: &Window) -> Option<SharedString> {
+        self.stops
+            .borrow()
+            .iter()
+            .find(|(_, stop)| stop.is_focused(window))
+            .map(|(id, _)| id.clone())
+    }
+
     /// Whether `focus` is the place of a control the owner's last frame drew and that can
     /// be pressed.
     pub fn drawn(&self, focus: &FocusHandle) -> bool {

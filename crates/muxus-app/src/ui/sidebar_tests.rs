@@ -2839,6 +2839,187 @@ mod kept {
         assert_eq!(left, [keys[0].clone()]);
     }
 
+    /// The controls of the bar and the rows above the tree that are no session's are tab
+    /// stops, as the client's are (`HostViewBar.tsx`: raw `ButtonBase`s;
+    /// `SidebarPinnedRows.tsx`: `ListItemButton`s). From the search Tab goes over "Add" to
+    /// "1 active", the three layouts, "Open the hosts as a tab", "Local terminal" and the
+    /// rows beneath it, then to the hosts that are not saved; Enter and Space press what
+    /// has the keys under either gesture.
+    #[gpui::test]
+    fn the_bar_and_the_rows_above_the_tree_are_tab_stops(cx: &mut TestAppContext) {
+        use gpui::{KeyUpEvent, Keystroke};
+        use muxus_app::sidebar::row_clicks::SidebarOpenGesture;
+        use muxus_store::prefs::state::{SidebarHostGrouping, SidebarHostView};
+
+        const KEY: &str = "target:ops@build-01";
+        fn keyed(h: &mut Harness<'_>) -> Option<String> {
+            h.sidebar
+                .update_in(h.cx, |sidebar, window, _| sidebar.stop_with_keys(window))
+        }
+        /// The stops Tab reaches from the search, in their order.
+        fn walk(h: &mut Harness<'_>) -> Vec<String> {
+            h.sidebar.update_in(h.cx, |sidebar, window, cx| {
+                let search = sidebar.search_focus(cx);
+                window.focus(&search, cx);
+            });
+            h.redraw();
+            let mut walked = Vec::new();
+            for _ in 0..32 {
+                h.cx.update(|window, cx| window.focus_next(cx));
+                h.redraw();
+                if let Some(name) = keyed(h) {
+                    if walked.contains(&name) {
+                        break;
+                    }
+                    walked.push(name);
+                }
+            }
+            walked
+        }
+        fn tap(h: &mut Harness<'_>, key: &'static str) {
+            h.cx.simulate_keystrokes(key);
+            h.cx.simulate_event(KeyUpEvent {
+                keystroke: Keystroke::parse(key).expect("a key"),
+            });
+            h.redraw();
+        }
+        /// Tab until the stop `name` has the keys.
+        fn reach(h: &mut Harness<'_>, name: &str) {
+            for _ in 0..40 {
+                if keyed(h).as_deref() == Some(name) {
+                    return;
+                }
+                h.cx.update(|window, cx| window.focus_next(cx));
+                h.redraw();
+            }
+            panic!("Tab does not reach {name}");
+        }
+
+        let mut h = harness(cx);
+        let typed = ListedHost::remote(
+            KEY,
+            "ops@build-01",
+            json!({ "kind": "ssh", "target": "ops@build-01" }),
+        );
+        let unsaved = format!("unsaved-host-{KEY}");
+        feed(
+            &mut h,
+            vec![
+                listing(
+                    ListedHost::local(),
+                    &["main"],
+                    KeptLink::of(KeptLinkState::Live),
+                ),
+                listing(typed, &["build"], KeptLink::of(KeptLinkState::Live)),
+            ],
+        );
+        h.sidebar.update(h.cx, |sidebar, cx| {
+            sidebar.open_gesture = SidebarOpenGesture::DoubleClick;
+            cx.notify();
+        });
+        h.redraw();
+        assert_eq!(
+            walk(&mut h),
+            [
+                "hosts-active-only",
+                "host-view-AccountTreeOutlined",
+                "host-view-FormatListBulleted",
+                "host-view-KeyboardDoubleArrowRight",
+                "local-terminal",
+                "unsaved-kept-hosts",
+                unsaved.as_str(),
+            ]
+        );
+
+        // Enter and Space on a row are the click a button makes of them: they open under
+        // either gesture.
+        reach(&mut h, "local-terminal");
+        h.events.borrow_mut().clear();
+        for key in ["enter", "space"] {
+            tap(&mut h, key);
+            let events: Vec<SidebarEvent> = h.events.borrow_mut().drain(..).collect();
+            assert!(
+                matches!(events.as_slice(), [SidebarEvent::OpenLocalTerminal]),
+                "{key}: {events:?}"
+            );
+        }
+        reach(&mut h, &unsaved);
+        tap(&mut h, "enter");
+        match h.actions().as_slice() {
+            [
+                SidebarAction::OpenTypedHost {
+                    target,
+                    new_session,
+                },
+            ] => {
+                assert_eq!((target.as_str(), *new_session), ("ops@build-01", false));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        // Shift+Enter opens another session there (`onShiftEnter`).
+        h.cx.simulate_keystrokes("shift-enter");
+        match h.actions().as_slice() {
+            [
+                SidebarAction::OpenTypedHost {
+                    target,
+                    new_session,
+                },
+            ] => {
+                assert_eq!((target.as_str(), *new_session), ("ops@build-01", true));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        // The group folds under the keys, and Tab finds its hosts no more.
+        reach(&mut h, "unsaved-kept-hosts");
+        tap(&mut h, "space");
+        h.redraw();
+        let walked = walk(&mut h);
+        assert!(!walked.contains(&unsaved), "{walked:?}");
+
+        // "1 active" narrows the list and widens it again, the keys staying with it.
+        reach(&mut h, "hosts-active-only");
+        tap(&mut h, "enter");
+        assert!(h.sidebar.read_with(h.cx, |sidebar, _| sidebar.active_only));
+        tap(&mut h, "space");
+        assert!(!h.sidebar.read_with(h.cx, |sidebar, _| sidebar.active_only));
+        assert_eq!(keyed(&mut h).as_deref(), Some("hosts-active-only"));
+
+        // The flat list: what it is grouped by is three stops ahead of the others.
+        reach(&mut h, "host-view-FormatListBulleted");
+        tap(&mut h, "enter");
+        assert_eq!(
+            h.sidebar.read_with(h.cx, |sidebar, _| sidebar.host_view),
+            SidebarHostView::List
+        );
+        let walked = walk(&mut h);
+        assert_eq!(
+            walked[..3],
+            [
+                "host-grouping-Recent",
+                "host-grouping-A–Z",
+                "host-grouping-Kind"
+            ]
+        );
+        reach(&mut h, "host-grouping-Kind");
+        tap(&mut h, "enter");
+        assert_eq!(
+            h.sidebar
+                .read_with(h.cx, |sidebar, _| sidebar.host_grouping),
+            SidebarHostGrouping::Kind
+        );
+
+        // One folder at a time: the way back begins with "All hosts".
+        reach(&mut h, "host-view-KeyboardDoubleArrowRight");
+        tap(&mut h, "enter");
+        let walked = walk(&mut h);
+        assert_eq!(walked[0], "host-scope-");
+        // What is drawn no longer is no stop.
+        assert!(
+            !walked.iter().any(|name| name.starts_with("host-grouping-")),
+            "{walked:?}"
+        );
+    }
+
     /// A destination that was only typed is listed above the tree with what it keeps,
     /// where it is saved as a host, and has a menu of its own.
     #[gpui::test]
