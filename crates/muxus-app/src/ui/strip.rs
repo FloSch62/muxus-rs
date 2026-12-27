@@ -402,6 +402,77 @@ pub(crate) fn ui_mode(mode: StripMode) -> TabStripMode {
     }
 }
 
+/// The surface of the copy a dragged tab leaves in its row, in pieces that do not lie over one
+/// another (each is dimmed by itself): the surface `fill` inside the outline, and the outline
+/// alone where the tab is `ringed`. `sides` says whether a tab of a split has a border on its
+/// left and on its right (it has one above and below), `seam` that a line parts it from the
+/// tab it is joined to on its right. The pieces go into the tab's box, which is the room
+/// inside its borders.
+fn copy_surface(
+    tab_id: &str,
+    fill: Option<Hsla>,
+    ringed: Option<Hsla>,
+    radii: [f32; 4],
+    sides: Option<(bool, bool)>,
+    seam: bool,
+) -> (Option<Div>, Option<Div>) {
+    // The borders of the tab, which lie outside what its pieces are laid out in.
+    let (above, left, right) = match sides {
+        Some((left, right)) => (true, left, right),
+        None => (false, false, false),
+    };
+    let width = |on: bool| if on { 1. } else { 0. };
+    let rounded = |piece: Div, [tl, tr, br, bl]: [f32; 4]| {
+        piece
+            .rounded_tl(px(tl))
+            .rounded_tr(px(tr))
+            .rounded_br(px(br))
+            .rounded_bl(px(bl))
+    };
+    // The surface ends where a line begins: a border, the outline, or the line on the right.
+    let lined = |border: bool| width(ringed.is_some() && !border);
+    let inner = radii.map(|radius| {
+        if above || ringed.is_some() {
+            (radius - 1.).max(0.)
+        } else {
+            radius
+        }
+    });
+    let fill = fill.map(|fill| {
+        let (surface, outline) = (
+            format!("tab-copy-surface-{tab_id}"),
+            ringed.is_some() || seam,
+        );
+        let piece = div()
+            .debug_selector(move || surface)
+            .absolute()
+            .top(px(lined(above)))
+            .bottom(px(lined(above)))
+            .left(px(lined(left)))
+            .right(px(if outline {
+                lined(right).max(width(seam))
+            } else {
+                0.
+            }))
+            .bg(fill);
+        rounded(piece, inner)
+    });
+    let ring = ringed.map(|color| {
+        let outline = format!("tab-copy-outline-{tab_id}");
+        let piece = div()
+            .debug_selector(move || outline)
+            .absolute()
+            .top(px(-width(above)))
+            .bottom(px(-width(above)))
+            .left(px(-width(left)))
+            .right(px(-width(right)))
+            .border_1()
+            .border_color(color);
+        rounded(piece, radii)
+    });
+    (fill, ring)
+}
+
 /// A 1px line inside the edge of a tab (`outline: 1px solid; outline-offset: -1px`).
 pub(crate) fn ring(color: Hsla) -> BoxShadow {
     BoxShadow {
@@ -1218,6 +1289,53 @@ impl AppShell {
             Some((left, right)) => (over(true), over(left), over(right)),
             None => (over(false), over(false), over(false)),
         };
+        let hover_bg = surface.hover_bg.map(rest);
+        // The pointer is on the tab, or on the heading of its pane (`StripState::hover`), or
+        // was when it took the tab along (`TabMotion::holds`).
+        let held = self.tab_motion.holds(&tab.id);
+        let pointed = held || self.strip.is_hovered(&tab.id);
+        // Its menu is open (`aria-expanded`), or (`tabLinksSx`) it is the tab of a pane on
+        // screen and the pointer is on either of the two: the pane's sheet is outlined with it.
+        let menu_open =
+            matches!(&self.menu, Some(ShellMenu::Tab { tab_id, .. }) if *tab_id == tab.id);
+        let ringed = menu_open || (on_screen && pointed);
+        // The copy a dragged tab leaves in its row is dimmed as one picture in the client
+        // (`opacity: 0.4` of the tab). Here everything drawn is dimmed by itself, and what
+        // lies under something else shows through it: the outline over the border over the
+        // surface came out darker than the client's. So the copy's surface is drawn in
+        // pieces that do not lie over one another: the surface inside the outline, and the
+        // outline alone.
+        let copy = self.tab_motion.dragging.as_deref() == Some(tab.id.as_str());
+        let copy_pieces = copy.then(|| {
+            let fill = match hover_bg {
+                Some(bg) if held => Some(bg),
+                _ => surface.paints_bg.then(|| rest(surface.bg)),
+            };
+            let (radii, sides, seam) = match &look.tile {
+                Some(tile) => {
+                    let outline = tile_outline(
+                        theme,
+                        tile.index,
+                        tile.visible,
+                        tile.joined_left,
+                        tile.joined_right,
+                        flat,
+                    );
+                    let sides = (outline.left_edge, outline.right_edge);
+                    (outline.radii, Some(sides), outline.seam.is_some())
+                }
+                None => ([surface.radius.unwrap_or(0.); 4], None, false),
+            };
+            copy_surface(
+                &tab.id,
+                fill,
+                ringed.then_some(p.primary.main),
+                radii,
+                sides,
+                seam,
+            )
+        });
+        let (copy_fill, copy_ring) = copy_pieces.unwrap_or((None, None));
         let mut el = div()
             .id(ElementId::Name(format!("tab-{}", tab.id).into()))
             .group(group.clone())
@@ -1236,6 +1354,7 @@ impl AppShell {
             // keyboard where it was.
             .tab_stop(true)
             .focusable()
+            .children(copy_fill)
             .child(
                 canvas(
                     {
@@ -1261,10 +1380,9 @@ impl AppShell {
         } else {
             el.h(px(SHARED_TAB_HEIGHT)).mt(px(4.)).mr(px(look.margin))
         };
-        if surface.paints_bg {
+        if surface.paints_bg && !copy {
             el = el.bg(rest(surface.bg));
         }
-        let hover_bg = surface.hover_bg.map(rest);
 
         let mut shadows = Vec::new();
         match &look.tile {
@@ -1284,6 +1402,12 @@ impl AppShell {
                 } else {
                     outline.edge
                 };
+                // The outline of the copy of a dragged tab is a piece of its own.
+                let edge = if copy_ring.is_some() {
+                    alpha(edge, 0.)
+                } else {
+                    edge
+                };
                 let [top_left, top_right, bottom_right, bottom_left] = outline.radii;
                 el = el
                     .border_t_1()
@@ -1295,7 +1419,7 @@ impl AppShell {
                     .rounded_tr(px(top_right))
                     .rounded_br(px(bottom_right))
                     .rounded_bl(px(bottom_left));
-                if let Some(seam) = outline.seam {
+                if let Some(seam) = outline.seam.filter(|_| copy_ring.is_none()) {
                     el = el.child(
                         div()
                             .absolute()
@@ -1311,7 +1435,9 @@ impl AppShell {
                 if let Some(radius) = surface.radius {
                     el = el.rounded(px(radius));
                 }
-                if let Some(color) = surface.shadow {
+                // A shadow is drawn under the whole of its box here, and would show through
+                // the dimmed copy of a dragged tab.
+                if let Some(color) = surface.shadow.filter(|_| !copy) {
                     shadows.push(BoxShadow {
                         color,
                         offset: point(px(0.), px(1.)),
@@ -1331,21 +1457,13 @@ impl AppShell {
                 cx.notify();
             }
         }));
-        // The pointer is on the tab, or on the heading of its pane (`StripState::hover`), or
-        // was when it took the tab along (`TabMotion::holds`).
-        let held = self.tab_motion.holds(&tab.id);
-        let pointed = held || self.strip.is_hovered(&tab.id);
-        // Its menu is open (`aria-expanded`), or (`tabLinksSx`) it is the tab of a pane on
-        // screen and the pointer is on either of the two: the pane's sheet is outlined with it.
-        let menu_open =
-            matches!(&self.menu, Some(ShellMenu::Tab { tab_id, .. }) if *tab_id == tab.id);
-        if menu_open || (on_screen && pointed) {
+        if ringed && !copy {
             shadows.push(ring(p.primary.main));
         }
         if !shadows.is_empty() {
             el = el.shadow(shadows.clone());
         }
-        if let Some(bg) = hover_bg {
+        if let Some(bg) = hover_bg.filter(|_| !copy) {
             el = if held {
                 el.bg(bg)
             } else {
@@ -1499,8 +1617,8 @@ impl AppShell {
         el = el.children(self.strip_hint_on(&tab.id, false, theme));
         // The strip copy stays in place, dimmed, while its drag image follows the pointer, the
         // way browser tabs behave.
-        if self.tab_motion.dragging.as_deref() == Some(tab.id.as_str()) {
-            el = el.opacity(0.4);
+        if copy {
+            el = el.children(copy_ring).opacity(0.4);
         }
 
         let dragged = DraggedTab {

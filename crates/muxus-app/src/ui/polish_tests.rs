@@ -670,3 +670,78 @@ fn the_drawings_of_the_layout_menu_are_walked_and_chosen_with_the_keyboard(
     // The first item itself: the tab in front has the window alone.
     assert_eq!(choose("right", "enter", cx), (false, tabs));
 }
+
+/// The copy a dragged tab leaves in its row is dimmed as one picture in the client
+/// (`opacity: 0.4`): its outline shows at four tenths over what is behind the row. Here
+/// everything drawn is dimmed by itself, and the outline lay over the tab's border, which
+/// lay over its surface: it came out darker than the client's (115, 144, 231 where the
+/// client shows 167, 185, 244). The copy's surface and its outline are pieces now that do
+/// not lie over one another.
+#[gpui::test]
+fn the_copy_of_a_dragged_tab_is_drawn_in_pieces_that_do_not_lie_over_one_another(
+    cx: &mut TestAppContext,
+) {
+    use muxus_app::state::tab_menu::TabMenuAction;
+    use muxus_app::state::workspace_layout::PaneDirection;
+
+    let fx = Fixture::start(|_| {});
+    let (window, ids) = window_with(&fx, &["web-01", "db-01"], cx);
+    // Two tabs of one split, both on screen, and a tab behind them.
+    window
+        .update(cx, |shell, window, cx| {
+            let split = TabMenuAction::Split(PaneDirection::Right);
+            shell.run_tab_menu_action(&ids[0], split, window, cx);
+            for tab in &mut shell.tabs.tabs {
+                tab.connect_on_mount = false;
+            }
+        })
+        .unwrap();
+    frames(&window, cx);
+    let (tiled, behind): (Vec<String>, Vec<String>) = window
+        .update(cx, |shell, _, _| {
+            let tabs = shell.tabs.tabs.iter().map(|tab| tab.id.clone());
+            tabs.partition(|id| *id != ids[1])
+        })
+        .unwrap();
+    assert_eq!((tiled.len(), behind.len()), (2, 1));
+    let piece = |name: &str, id: &str, cx: &mut TestAppContext| {
+        let selector: &'static str = Box::leak(format!("tab-copy-{name}-{id}").into_boxed_str());
+        VisualTestContext::from_window(window.into(), cx).debug_bounds(selector)
+    };
+    let drag = |id: Option<&str>, cx: &mut TestAppContext| {
+        window
+            .update(cx, |shell, _, cx| {
+                shell.tab_motion.dragging = id.map(str::to_owned);
+                cx.notify();
+            })
+            .unwrap();
+        frames(&window, cx);
+    };
+    // A tab at rest is one box.
+    for id in tiled.iter().chain(&behind) {
+        assert!(piece("surface", id, cx).is_none());
+        assert!(piece("outline", id, cx).is_none());
+    }
+    // A tab of the split in the air: the outline is the tab's box, and the surface what is
+    // inside its line, whether the side has a border of its own (the split's ends) or
+    // none (where the two tabs join).
+    for id in &tiled {
+        drag(Some(id), cx);
+        let tab = tab_bounds(&window, id, cx);
+        let outline = piece("outline", id, cx).expect("the outline");
+        let surface = piece("surface", id, cx).expect("the surface");
+        assert_eq!(outline, tab);
+        assert_eq!(surface.left(), outline.left() + px(1.));
+        assert_eq!(surface.right(), outline.right() - px(1.));
+        assert_eq!(surface.top(), outline.top() + px(1.));
+        assert_eq!(surface.bottom(), outline.bottom() - px(1.));
+    }
+    // The tab behind them has no outline: its surface is its box.
+    drag(Some(&behind[0]), cx);
+    assert!(piece("outline", &behind[0], cx).is_none());
+    if let Some(surface) = piece("surface", &behind[0], cx) {
+        assert_eq!(surface, tab_bounds(&window, &behind[0], cx));
+    }
+    drag(None, cx);
+    assert!(piece("surface", &tiled[0], cx).is_none());
+}
