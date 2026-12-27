@@ -185,10 +185,16 @@ fn emulator(options: &Options, data: &[u8]) -> f64 {
     took
 }
 
-/// The process's resident memory in bytes (`VmRSS`), where `/proc` tells it.
+/// The process's resident memory in bytes, where `/proc` tells it: the memory it asked for
+/// (`RssAnon`), which is what an emulator holds. The whole of it (`VmRSS`) would count the
+/// pages of the program's own code that a first run through the emulator reads in as well, a
+/// few hundred kB that change with every build.
 fn resident_bytes() -> Option<u64> {
     let status = std::fs::read_to_string("/proc/self/status").ok()?;
-    let line = status.lines().find(|line| line.starts_with("VmRSS:"))?;
+    let line = status
+        .lines()
+        .find(|line| line.starts_with("RssAnon:"))
+        .or_else(|| status.lines().find(|line| line.starts_with("VmRSS:")))?;
     let kb: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
     Some(kb * 1024)
 }
