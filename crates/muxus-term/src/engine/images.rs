@@ -1759,7 +1759,7 @@ mod tests {
         core.picture_bytes(b"\x1bPq#0;2;100;0;0#0!48~-#0!48~\x1b\\", &colors);
         let counted = |core: &Core| core.picture(1).map(|picture| picture.tiles);
         assert_eq!(counted(&core), Some(6));
-        let mut wider = |core: &mut Core| {
+        let wider = |core: &mut Core| {
             // The screen was four columns wide, as the pictures knew it.
             core.pictures.fitted_columns = 4;
             let before = core.hooks().pictures_resize(3);
