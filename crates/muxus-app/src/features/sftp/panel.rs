@@ -541,6 +541,15 @@ impl SftpPanel {
         cx.notify();
     }
 
+    /// Whether a heading above the browser takes its title row's place (`headless`). A tool
+    /// pane without a heading, alone under its tab, leaves the row to the browser.
+    pub fn set_headless(&mut self, headless: bool, cx: &mut Context<Self>) {
+        if self.options.headless != headless {
+            self.options.headless = headless;
+            cx.notify();
+        }
+    }
+
     pub fn set_width(&mut self, width: f32, cx: &mut Context<Self>) {
         self.options.width = width;
         cx.notify();
