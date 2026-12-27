@@ -26,7 +26,7 @@
 use std::path::Path;
 use std::time::Duration;
 
-use muxus_app::features::forwarding::panel::{ForwardingPanel, ForwardingPanelEvent};
+use muxus_app::features::forwarding::panel::{ForwardingPanel, ForwardingPanelEvent, TITLE};
 use muxus_app::features::forwarding::rule::{ForwardDraft, forward_draft};
 use muxus_app::features::forwarding::rule_form::ForwardRuleForm;
 use muxus_app::features::forwarding::tunnel_draft::ConnectionMode;
@@ -162,7 +162,13 @@ impl Render for Scene {
         let p = cx.theme().palette;
         let window = div().relative().size_full();
         match &self.shown {
-            Shown::Sidebar(panel) => window.bg(p.sidebar).child(
+            Shown::Sidebar(panel) => window.bg(p.sidebar).child({
+                // The sidebar draws the title row of its panels.
+                let actions = panel.update(cx, |panel, cx| panel.header_actions(cx));
+                let header = actions.into_iter().fold(
+                    muxus_ui::widgets::PanelHeader::new("SwapHorizOutlined", TITLE),
+                    |header, action| header.action(action),
+                );
                 div()
                     .absolute()
                     .left(px(SHEET_LEFT))
@@ -177,8 +183,9 @@ impl Render for Scene {
                     .border_1()
                     .border_color(p.sidebar_edge)
                     .bg(p.sidebar_sheet)
-                    .child(panel.clone()),
-            ),
+                    .child(header)
+                    .child(panel.clone())
+            }),
             Shown::Tool(panel) => window.bg(p.sidebar).child(
                 div()
                     .absolute()

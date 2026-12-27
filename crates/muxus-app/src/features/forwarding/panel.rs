@@ -5,7 +5,9 @@
 //! (each running tunnel holds its own lease on its transport), and under them the live
 //! forwards of every open SSH connection, which can be saved as a tunnel or into the
 //! host's ssh config. As a tool pane ([`ForwardingPanel::new`] with a connection's ID) it
-//! is that connection's forwards alone, without the title row and the tunnels.
+//! is that connection's forwards alone, without the title row and the tunnels. The title
+//! row is the sidebar's to draw, as every panel's is: it is named [`TITLE`] and its
+//! button is [`ForwardingPanel::header_actions`].
 //!
 //! The address of a forward that is up is a link to the page behind it, and its menu
 //! (the button at the end of the row, or a right-click) opens it or copies it.
@@ -33,13 +35,13 @@ use muxus_ui::gpui_kit::{
 };
 use muxus_ui::icon::{SMALL, icon};
 use muxus_ui::label::{Label, label};
-use muxus_ui::theme::{ActiveTheme, Status, Theme, fonts, layout, sizes, weight};
+use muxus_ui::theme::{ActiveTheme, Status, Theme, fonts, sizes, weight};
 use muxus_ui::widgets::display::divider;
 use muxus_ui::widgets::layer::{DIALOG_LAYER, window_layer};
 use muxus_ui::widgets::menu::{self, MenuItem, menu_divider};
 use muxus_ui::widgets::progress::CircularProgress;
 use muxus_ui::widgets::tooltip::{AnchorBounds, Tooltip, bounds_probe};
-use muxus_ui::widgets::typography::{VariantExt, body2, caption, para, subtitle2, text};
+use muxus_ui::widgets::typography::{VariantExt, body2, caption, para, text};
 use muxus_ui::widgets::{Button, ButtonColor, Chip, IconButton};
 use muxus_ui::zoom::{css, unzoom};
 
@@ -724,11 +726,6 @@ const TUNNEL_DOT: f32 = 8.;
 const CONNECTION_DOT: f32 = 7.;
 const CONFIG_CHIP_HEIGHT: f32 = 18.;
 const SPINNER_SIZE: f32 = 18.;
-/// The header's icon and what it keeps from the title (`fontSize: 18`, `mr: 0.75`), and
-/// the gap between the header's parts (`gap: 0.25`).
-const HEADER_ICON: f32 = 18.;
-const HEADER_ICON_GAP: f32 = 6.;
-const HEADER_GAP: f32 = 2.;
 /// A section's label: `fontSize: 12, fontWeight: 550, letterSpacing: -0.1`.
 const SECTION_SIZE: f32 = 12.;
 const SECTION_TRACKING: f32 = -0.1;
@@ -1482,33 +1479,17 @@ impl ForwardingPanel {
         )
     }
 
-    /// `PanelHeader`: the title row a sidebar panel opens with, as tall as a pane's tab
-    /// strip and ending on the same hairline.
-    fn render_header(&self, theme: &Theme, cx: &mut Context<Self>) -> Div {
-        let p = theme.palette;
-        div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(px(HEADER_GAP))
-            .h(px(layout::TAB_STRIP_HEIGHT))
-            .pl(Theme::spacing(1.5))
-            .pr(Theme::spacing(0.75))
-            .border_b_1()
-            .border_color(p.divider)
-            .child(div().flex().flex_none().mr(px(HEADER_ICON_GAP)).child(icon(
-                "SwapHorizOutlined",
-                HEADER_ICON,
-                p.primary.main,
-            )))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .child(text(TITLE, subtitle2(), p.text.primary)),
-            )
-            .child(
-                div().flex_none().mr(Theme::spacing(0.5)).child(
+    /// What the sidebar's panel has at the end of its title row (the children of
+    /// `PanelHeader`): the button that adds a tunnel. A tool pane's panel has none.
+    pub fn header_actions(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        if self.conn_id.is_some() {
+            return Vec::new();
+        }
+        vec![
+            div()
+                .flex_none()
+                .mr(Theme::spacing(0.5))
+                .child(
                     Button::new("forwarding-add-tunnel", "Tunnel")
                         .outlined()
                         .start_icon("Add")
@@ -1516,8 +1497,9 @@ impl ForwardingPanel {
                         .on_click(
                             cx.listener(|this, _, window, cx| this.edit_tunnel(None, window, cx)),
                         ),
-                ),
-            )
+                )
+                .into_any_element(),
+        ]
     }
 }
 
@@ -1600,7 +1582,7 @@ impl Render for ForwardingPanel {
         let dialogs = self
             .dialogs
             .render(|this: &mut Self| &mut this.dialogs, window, cx);
-        let mut panel = div()
+        let panel = div()
             .id("forwarding-panel")
             .flex_1()
             .w_full()
@@ -1612,9 +1594,6 @@ impl Render for ForwardingPanel {
             // The sidebar's sheet; as a tool of a tab the panel lies on the frame's colour.
             .bg(if whole { p.sidebar_sheet } else { p.sidebar })
             .font_family(fonts::UI);
-        if whole {
-            panel = panel.child(self.render_header(&theme, cx));
-        }
         panel
             .child(
                 div()
