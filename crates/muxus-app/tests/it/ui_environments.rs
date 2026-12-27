@@ -499,7 +499,7 @@ fn lists_kept_sessions_and_hands_what_a_line_asks_for_to_the_window(cx: &mut Tes
     for _ in 0..2 {
         cx.executor().advance_clock(Duration::from_secs(3));
         cx.run_until_parked();
-        assert_eq!(take(), [refresh.clone()]);
+        assert_eq!(take(), std::slice::from_ref(&refresh));
     }
     // A search keeps what it finds, and still reads.
     panel.update_in(cx, |panel, window, cx| panel.search("vitest", window, cx));
