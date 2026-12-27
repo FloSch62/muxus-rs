@@ -25,11 +25,11 @@ use muxus_ui::color::alpha;
 use muxus_ui::gpui_kit::base::input::{InputEvent, InputState};
 use muxus_ui::gpui_kit::{
     AnyElement, App, AppContext, AsyncApp, AsyncWindowContext, Bounds, ClickEvent, ClipboardItem,
-    Context, CursorStyle, ElementId, Entity, EventEmitter, ExternalDragPayload, ExternalPaths,
-    FileDragPaths, FocusHandle, Focusable, InteractiveElement, IntoElement, KeyDownEvent,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, PathPromptOptions,
-    Pixels, Point, Render, SharedString, StatefulInteractiveElement, Styled, Subscription, Task,
-    WeakEntity, Window, canvas, div, px, relative, uniform_list,
+    Context, CursorStyle, DragMoveEvent, ElementId, Entity, EventEmitter, ExternalDragPayload,
+    ExternalPaths, FileDragPaths, FocusHandle, Focusable, InteractiveElement, IntoElement,
+    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement,
+    PathPromptOptions, Pixels, Point, Render, SharedString, StatefulInteractiveElement, Styled,
+    Subscription, Task, WeakEntity, Window, canvas, div, px, relative, uniform_list,
 };
 use muxus_ui::icon::icon;
 use muxus_ui::label::label;
@@ -429,6 +429,16 @@ impl SftpPanel {
     /// What the question on screen holds in its field, and the part of it that is selected.
     pub fn prompt_selection(&self, cx: &App) -> Option<(String, std::ops::Range<usize>)> {
         self.dialogs.prompt_selection(cx)
+    }
+
+    /// The folder a drop would go into while something is dragged over one of the rows.
+    pub fn drop_folder(&self) -> Option<&str> {
+        let key = self.list.drop_key.as_deref()?;
+        self.list
+            .rows
+            .iter()
+            .find(|row| row.key == key)
+            .map(|row| row.path.as_str())
     }
 
     /// The selected names, in listing order.
@@ -1360,7 +1370,13 @@ impl SftpPanel {
     }
 
     /// `upload`: a drop or a pick of local files into the folder on screen.
-    fn upload(&mut self, payload: DropPayload, window: &mut Window, cx: &mut Context<Self>) {
+    fn upload(
+        &mut self,
+        payload: DropPayload,
+        directory: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.is_busy(cx) || payload.is_empty() {
             return;
         }
@@ -1399,7 +1415,7 @@ impl SftpPanel {
             backend, listings, ..
         } = services(cx);
         let conn = self.options.conn_id.clone();
-        let directory = self.current_path();
+        let directory = directory.unwrap_or_else(|| self.current_path());
         let place = self.place();
         let (panel, window) = (cx.entity().downgrade(), window.to_async(cx));
         let (progress_tx, progress_rx) = async_channel::unbounded::<UploadProgress>();
@@ -1615,7 +1631,15 @@ impl SftpPanel {
         .detach();
     }
 
-    fn upload_paths(&mut self, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+    /// Upload files and folders of this computer into `directory`, or into the folder on
+    /// show.
+    pub fn upload_paths(
+        &mut self,
+        paths: Vec<PathBuf>,
+        directory: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.is_busy(cx) {
             Self::warn_busy(cx);
             return;
@@ -1626,7 +1650,7 @@ impl SftpPanel {
         cx.spawn_in(window, async move |this, cx| {
             let payload = task.await;
             let _ = this.update_in(cx, |this, window, cx| match payload {
-                Ok(payload) => this.upload(payload, window, cx),
+                Ok(payload) => this.upload(payload, directory, window, cx),
                 Err(error) => notify(Status::Error, error.to_string(), cx),
             });
         })
@@ -1647,7 +1671,9 @@ impl SftpPanel {
             if let Some(paths) = picked.await
                 && !paths.is_empty()
             {
-                let _ = this.update_in(cx, |this, window, cx| this.upload_paths(paths, window, cx));
+                let _ = this.update_in(cx, |this, window, cx| {
+                    this.upload_paths(paths, None, window, cx)
+                });
             }
         })
         .detach();
@@ -1977,17 +2003,40 @@ impl SftpPanel {
 
     // --- events --------------------------------------------------------------------------
 
+    /// Files of this computer are dropped here: they go into `directory`, the folder row
+    /// under the pointer, or into the folder on show.
     fn on_drop_paths(
         &mut self,
         paths: &ExternalPaths,
+        directory: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.list.drop_key = None;
         if self.is_busy(cx) {
             Self::warn_busy(cx);
             return;
         }
-        self.upload_paths(paths.paths().to_vec(), window, cx);
+        self.upload_paths(paths.paths().to_vec(), directory, window, cx);
+    }
+
+    /// Something is dragged across the pane and has moved. The folder row under the pointer
+    /// is the one a drop goes into (`folderUnder`): the pane hears of the move before its
+    /// rows do, forgets the folder it had, and the row under the pointer names itself with
+    /// [`Self::drag_over_folder`]. Once all of them have heard, the pane is drawn again if
+    /// the folder is another one.
+    fn drag_moved(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let before = self.list.drop_key.take();
+        cx.defer_in(window, move |this, _, cx| {
+            if this.list.drop_key != before {
+                cx.notify();
+            }
+        });
+    }
+
+    /// The drag is over the folder row `key`.
+    pub(super) fn drag_over_folder(&mut self, key: &str) {
+        self.list.drop_key = Some(key.to_string());
     }
 
     /// A drag starts on `row`: a row outside the selection is dragged alone, and selected.
@@ -2028,6 +2077,7 @@ impl SftpPanel {
         let Some(source) = dragged.source.upgrade() else {
             return;
         };
+        self.list.drop_key = None;
         if source == cx.entity() {
             return;
         }
@@ -2558,16 +2608,30 @@ impl SftpPanel {
         )
     }
 
+    /// What the pane says a drop would do: one of files of this computer, and one of entries
+    /// of the other side. They go into the folder under the pointer, or into the one on show.
+    pub fn drop_captions(&self) -> (String, String) {
+        let into = self
+            .drop_folder()
+            .map_or_else(|| self.current_path(), str::to_string);
+        let from = self
+            .peer
+            .as_ref()
+            .map_or_else(|| "the other side".to_string(), |peer| peer.from.clone());
+        let files = if self.is_local() {
+            format!("Copy into {into}")
+        } else {
+            format!("Upload into {into}")
+        };
+        (files, format!("Copy from {from} into {into}"))
+    }
+
     /// What a drop here would do, while something is dragged over the pane: a frame and a
     /// line of text, so the folders a drop can go into stay in view.
     fn render_drop_overlay(&self, theme: &Theme, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let p = theme.palette;
         let caption = theme.typography.caption;
-        let into = self.current_path();
-        let from = self
-            .peer
-            .as_ref()
-            .map_or_else(|| "the other side".to_string(), |peer| peer.from.clone());
+        let (files, rows) = self.drop_captions();
         let frame = |text: String| {
             div()
                 .absolute()
@@ -2606,14 +2670,10 @@ impl SftpPanel {
                 )
         };
         vec![
-            frame(if self.is_local() {
-                format!("Copy into {into}")
-            } else {
-                format!("Upload into {into}")
-            })
-            .group_drag_over::<ExternalPaths>("sftp-drop", |s| s.visible())
-            .into_any_element(),
-            frame(format!("Copy from {from} into {into}"))
+            frame(files)
+                .group_drag_over::<ExternalPaths>("sftp-drop", |s| s.visible())
+                .into_any_element(),
+            frame(rows)
                 .can_drop(self.takes_drop(cx))
                 .group_drag_over::<DraggedRows>("sftp-drop", |s| s.visible())
                 .into_any_element(),
@@ -3074,6 +3134,10 @@ impl Render for SftpPanel {
                 .update(cx, |input, cx| input.set_value(value, window, cx));
         }
         self.sync_sides(window, cx);
+        if !cx.has_active_drag() {
+            // A drag that left the window without a drop.
+            self.list.drop_key = None;
+        }
         let theme = self.theme(cx);
         let p = theme.palette;
         let pane = self.options.pane;
@@ -3148,8 +3212,18 @@ impl Render for SftpPanel {
             .min_w_0()
             .min_h_0()
             .can_drop(self.takes_drop(cx))
+            .on_drag_move(
+                cx.listener(|this, _: &DragMoveEvent<ExternalPaths>, window, cx| {
+                    this.drag_moved(window, cx)
+                }),
+            )
+            .on_drag_move(
+                cx.listener(|this, _: &DragMoveEvent<DraggedRows>, window, cx| {
+                    this.drag_moved(window, cx)
+                }),
+            )
             .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
-                this.on_drop_paths(paths, window, cx)
+                this.on_drop_paths(paths, None, window, cx)
             }))
             .on_drop(cx.listener(|this, dragged: &DraggedRows, window, cx| {
                 this.on_drop_rows(dragged, None, window, cx)

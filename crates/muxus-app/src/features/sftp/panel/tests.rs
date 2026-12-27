@@ -717,3 +717,138 @@ fn a_prompt_selects_all_of_its_value_or_the_part_asked_for() {
     assert_eq!(options(Some("übung".len())).selected(), 0..6);
     assert_eq!(options(Some(99)).selected(), 0.."übung.txt".len());
 }
+
+/// `directory = folderUnder(event)?.path ?? currentPath`, for files dragged in from the
+/// desktop as for the entries of the other side.
+#[gpui::test]
+fn files_dropped_on_a_folder_row_go_into_that_folder(cx: &mut TestAppContext) {
+    use gpui::{FileDropEvent, VisualTestContext};
+
+    let panel = local_panel(cx);
+    let home = panel.update(cx, |panel, _, _| panel.current_path());
+    let outside = tempfile::tempdir().unwrap();
+    for name in ["dropped.txt", "beside.txt"] {
+        std::fs::write(outside.path().join(name), name).unwrap();
+    }
+    let dragged = |name: &str| ExternalPaths([outside.path().join(name)].into_iter().collect());
+    let mut visual = VisualTestContext::from_window(panel.window.into(), cx);
+    visual.run_until_parked();
+    let bounds = |selector: &'static str, visual: &mut VisualTestContext| {
+        visual
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("{selector} is drawn"))
+    };
+    let (logs, notes) = (
+        bounds("sftp-row-logs", &mut visual),
+        bounds("sftp-row-notes.txt", &mut visual),
+    );
+    let captions = |visual: &mut VisualTestContext| {
+        visual.run_until_parked();
+        panel
+            .window
+            .update(visual, |panel, _, _| panel.drop_captions())
+            .unwrap()
+    };
+
+    // Over a file the drop would go into the folder on show.
+    visual.simulate_event(FileDropEvent::Entered {
+        position: notes.center(),
+        paths: dragged("dropped.txt"),
+    });
+    assert_eq!(captions(&mut visual).0, format!("Copy into {home}"));
+    // Over a folder it would go into that one, and the pane says so.
+    visual.simulate_event(FileDropEvent::Pending {
+        position: logs.center(),
+    });
+    assert_eq!(
+        captions(&mut visual),
+        (
+            format!("Copy into {home}/logs"),
+            format!("Copy from the other side into {home}/logs")
+        )
+    );
+    visual.simulate_event(FileDropEvent::Pending {
+        position: notes.center(),
+    });
+    assert_eq!(captions(&mut visual).0, format!("Copy into {home}"));
+    visual.simulate_event(FileDropEvent::Pending {
+        position: logs.center(),
+    });
+    visual.simulate_event(FileDropEvent::Submit {
+        position: logs.center(),
+    });
+    let arrived = |path: String| {
+        let path = std::path::PathBuf::from(path);
+        for _ in 0..500 {
+            if path.exists() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("{} did not arrive", path.display());
+    };
+    arrived(format!("{home}/logs/dropped.txt"));
+    assert!(!std::path::Path::new(&format!("{home}/dropped.txt")).exists());
+    assert_eq!(captions(&mut visual).0, format!("Copy into {home}"));
+    for _ in 0..500 {
+        visual.run_until_parked();
+        if !panel
+            .window
+            .update(&mut visual, |panel, _, cx| panel.is_busy(cx))
+            .unwrap()
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // Dropped beside the folders, a file goes into the folder on show.
+    visual.simulate_event(FileDropEvent::Entered {
+        position: notes.center(),
+        paths: dragged("beside.txt"),
+    });
+    visual.simulate_event(FileDropEvent::Submit {
+        position: notes.center(),
+    });
+    arrived(format!("{home}/beside.txt"));
+    assert!(!std::path::Path::new(&format!("{home}/logs/beside.txt")).exists());
+}
+
+/// A drag that leaves the window without a drop leaves no folder marked.
+#[gpui::test]
+fn a_drag_that_leaves_marks_no_folder(cx: &mut TestAppContext) {
+    use gpui::{FileDropEvent, VisualTestContext};
+
+    let panel = local_panel(cx);
+    let mut visual = VisualTestContext::from_window(panel.window.into(), cx);
+    visual.run_until_parked();
+    let logs = visual
+        .debug_bounds("sftp-row-logs")
+        .expect("the row of logs");
+    visual.simulate_event(FileDropEvent::Entered {
+        position: logs.center(),
+        paths: ExternalPaths(
+            [std::path::PathBuf::from("/nowhere/a.txt")]
+                .into_iter()
+                .collect(),
+        ),
+    });
+    visual.run_until_parked();
+    let marked = |visual: &mut VisualTestContext| {
+        panel
+            .window
+            .update(visual, |panel, _, _| {
+                panel.drop_folder().map(str::to_string)
+            })
+            .unwrap()
+    };
+    assert!(marked(&mut visual).is_some_and(|folder| folder.ends_with("/logs")));
+    visual.simulate_event(FileDropEvent::Exited);
+    visual.run_until_parked();
+    panel
+        .window
+        .update(&mut visual, |_, _, cx| cx.notify())
+        .unwrap();
+    visual.run_until_parked();
+    assert_eq!(marked(&mut visual), None);
+}
