@@ -398,6 +398,17 @@ impl SftpPanel {
         &self.options.conn_id
     }
 
+    /// Give the keyboard to the list of files (`[data-file-listing]`, which `focusTab` looks
+    /// for in a tab that has no terminal): its arrows and its shortcuts work from then on.
+    pub fn focus_listing(&self, window: &mut Window, cx: &mut App) {
+        window.focus(&self.listing_focus, cx);
+    }
+
+    /// Whether the list of files has the keyboard.
+    pub fn listing_focused(&self, window: &Window) -> bool {
+        self.listing_focus.is_focused(window)
+    }
+
     /// The names on screen, in their order.
     pub fn entry_names(&self) -> Vec<String> {
         self.list.rows.iter().map(|row| row.key.clone()).collect()
