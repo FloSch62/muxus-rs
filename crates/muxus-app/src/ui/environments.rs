@@ -366,7 +366,19 @@ impl AppShell {
             return Vec::new();
         };
         let entries = hub.read(cx).ready_entries();
-        muxus_app::features::environments::launcher::environment_launch_items(&entries)
+        let mut items =
+            muxus_app::features::environments::launcher::environment_launch_items(&entries);
+        // What hosts nothing has read in this run were last known to keep: opening one
+        // connects.
+        if let Some(rex) = self.rex_hub(cx) {
+            items.extend(
+                muxus_app::features::environments::launcher::remembered_rex_launch_items(
+                    rex.read(cx).hosts().hosts.values(),
+                    &entries,
+                ),
+            );
+        }
+        items
     }
 
     /// The top bar's Workloads control.
