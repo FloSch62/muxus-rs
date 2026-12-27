@@ -1322,7 +1322,7 @@ impl Hooks<'_> {
     }
 
     /// Set the engine's scroll region and leave the cursor where it is.
-    fn set_region(&mut self, (top, bottom): (i32, i32)) {
+    pub fn set_region(&mut self, (top, bottom): (i32, i32)) {
         let cursor = (self.term.grid.cursor.pos, self.term.grid.cursor.should_wrap);
         self.term
             .set_scrolling_region(top as usize + 1, Some(bottom as usize + 1));
@@ -1683,7 +1683,7 @@ impl Handler for Hooks<'_> {
 
     /// DECALN as xterm.js does it: the cursor home, and from its row down every row full of
     /// `E` and continuing nothing. In origin mode home is the first row of the scroll
-    /// region, and the rows above it stay as they are. The `E`s are written with the pen,
+    /// region, and the rows above it stay as they are while the buffer has room left. The `E`s are written with the pen,
     /// its colours and attributes, and protected where it protects; the scroll region and
     /// origin mode are left alone (the engine resets both, as xterm does, and writes plain
     /// `E`s on every row).
@@ -1702,13 +1702,27 @@ impl Handler for Hooks<'_> {
         cell.set_cell_flags(template.cell_flags());
         cell.set_c('E');
         let whole_cell = Cell::take(&self.term.grid, cell, &[]);
-        for row in first..rows {
+        // xterm.js fills as many lines as the screen has rows, from that row on, and looks
+        // the ones past the last row up in its ring of lines: in a buffer with no room left
+        // those are its first lines again, the oldest of the scrollback.
+        let limit = self.limit();
+        let above = self.term.history_size().min(limit);
+        let again = (first as usize).saturating_sub(limit - above) as i32;
+        if again > 0 && above > 0 {
+            self.term.grid.raw.decompress_all();
+        }
+        let top = -(above as i32);
+        for row in (first..rows).chain(top..top + again) {
             for col in 0..cols {
                 self.term.grid[pos(row, col)] = cell;
             }
             // The engine is told of the pen's style in these cells.
             self.term.grid.row_mut(Line(row)).or_has_styles(true);
-            self.set_continues(row, false);
+            if row > -(self.term.history_size() as i32) {
+                self.set_wraps(row - 1, false);
+            } else {
+                self.marks.first[usize::from(self.alternate())] = false;
+            }
             if self.marks.hidden.is_some() {
                 self.shadow(row, |whole, _| whole.fill(&whole_cell, false));
             }

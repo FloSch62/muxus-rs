@@ -166,6 +166,10 @@ struct Case {
 enum Step {
     Write(Vec<u8>),
     Resize(u16, u16),
+    /// The setting "Scrollback lines" changes (xterm.js's `options.scrollback`).
+    Scrollback(usize),
+    /// "Clear scrollback" (xterm.js's `clear()`).
+    Clear,
 }
 
 fn w(text: &str) -> Step {
@@ -174,6 +178,10 @@ fn w(text: &str) -> Step {
 
 fn r(cols: u16, rows: u16) -> Step {
     Step::Resize(cols, rows)
+}
+
+fn s(lines: usize) -> Step {
+    Step::Scrollback(lines)
 }
 
 fn case(name: &'static str, cols: u16, rows: u16, steps: Vec<Step>) -> Case {
@@ -1349,7 +1357,19 @@ fn random_resizes(count: usize) -> Vec<Case> {
 /// within margins, the other screen, a saved cursor. `MUXUS_TERM_MARKS` says how many to add to
 /// the corpus; `MUXUS_TERM_MIXED` adds cases of the same kind with changes of size between the
 /// pieces, down to the narrowest and lowest screen xterm.js has.
-fn random_marks(count: usize, resized: bool) -> Vec<Case> {
+/// What comes between the writes of a random case.
+#[derive(Clone, Copy, PartialEq)]
+enum Random {
+    /// Nothing.
+    Marks,
+    /// Resizes.
+    Mixed,
+    /// Resizes, another scrollback setting, "Clear scrollback".
+    Options,
+}
+
+fn random_marks(count: usize, kind: Random) -> Vec<Case> {
+    let resized = kind != Random::Marks;
     let mut state = 0xD1B5_4A32_D192_ED03_u64;
     let mut below = move |limit: u64| {
         state ^= state << 13;
@@ -1530,11 +1550,24 @@ fn random_marks(count: usize, resized: bool) -> Vec<Case> {
                     }
                 }
                 steps.push(w(&text));
-                if resized && below(2) == 0 {
+                if kind == Random::Options {
+                    // The window, the scrollback setting and "Clear scrollback" between the
+                    // writes.
+                    match below(5) {
+                        0 | 1 => steps.push(self::r(2 + below(14) as u16, 1 + below(8) as u16)),
+                        2 => steps.push(s([0, 1, 2, 3, 5, 8, 20, 50, 1000][below(9) as usize])),
+                        3 => steps.push(Step::Clear),
+                        _ => {}
+                    }
+                } else if resized && below(2) == 0 {
                     steps.push(self::r(2 + below(14) as u16, 1 + below(8) as u16));
                 }
             }
-            let kind = if resized { "mixed" } else { "marks" };
+            let kind = match kind {
+                Random::Marks => "marks",
+                Random::Mixed => "mixed",
+                Random::Options => "options",
+            };
             let name = Box::leak(format!("random-{kind}-{index}").into_boxed_str());
             case(name, cols, rows, steps)
         })
@@ -1548,16 +1581,16 @@ fn cases() -> Vec<Case> {
         cases.extend(random_resizes(count.parse().expect("a number of cases")));
     }
     if let Ok(count) = std::env::var("MUXUS_TERM_MARKS") {
-        cases.extend(random_marks(
-            count.parse().expect("a number of cases"),
-            false,
-        ));
+        let count = count.parse().expect("a number of cases");
+        cases.extend(random_marks(count, Random::Marks));
     }
     if let Ok(count) = std::env::var("MUXUS_TERM_MIXED") {
-        cases.extend(random_marks(
-            count.parse().expect("a number of cases"),
-            true,
-        ));
+        let count = count.parse().expect("a number of cases");
+        cases.extend(random_marks(count, Random::Mixed));
+    }
+    if let Ok(count) = std::env::var("MUXUS_TERM_OPTIONS") {
+        let count = count.parse().expect("a number of cases");
+        cases.extend(random_marks(count, Random::Options));
     }
     cases
 }
@@ -1598,13 +1631,23 @@ fn grid(term: &Emulator, out: &mut String) {
     }
 }
 
+/// A step that is no write.
+fn apply(term: &mut Emulator, step: &Step) {
+    match step {
+        Step::Write(bytes) => term.write(bytes),
+        Step::Resize(cols, rows) => term.resize(*cols, *rows),
+        Step::Scrollback(lines) => term.set_scrollback_limit(*lines),
+        Step::Clear => term.clear(),
+    }
+}
+
 /// The grid after every step, and what the terminal answered in it (as hex).
 fn run_grid(case: &Case, out: &mut String, replies: &mut String) {
     let mut term = emulator(case.cols, case.rows, scrollback());
     for (index, step) in case.steps.iter().enumerate() {
         match step {
             Step::Write(bytes) => term.write(bytes),
-            Step::Resize(cols, rows) => term.resize(*cols, *rows),
+            step => apply(&mut term, step),
         }
         let answered: String = term
             .take_events()
@@ -1641,6 +1684,14 @@ fn run(case: &Case, split: bool, out: &mut String, full: bool) {
             Step::Resize(cols, rows) => {
                 term.resize(*cols, *rows);
                 let _ = writeln!(out, " step {index} resize {cols}x{rows}");
+            }
+            Step::Scrollback(lines) => {
+                term.set_scrollback_limit(*lines);
+                let _ = writeln!(out, " step {index} scrollback {lines}");
+            }
+            Step::Clear => {
+                term.clear();
+                let _ = writeln!(out, " step {index} clear");
             }
         }
         events(&mut term, out);
@@ -1765,8 +1816,8 @@ fn the_rows_named_as_changed_are_all_that_changed() {
                         kept.follow(&mut term, case.name);
                     }
                 }
-                Step::Resize(cols, rows) => {
-                    term.resize(*cols, *rows);
+                step => {
+                    apply(&mut term, step);
                     kept.follow(&mut term, case.name);
                 }
             }
@@ -1861,6 +1912,8 @@ fn write_the_states() {
                     )
                 }
                 Step::Resize(cols, rows) => format!("r:{cols}x{rows}"),
+                Step::Scrollback(lines) => format!("s:{lines}"),
+                Step::Clear => "c:".to_owned(),
             })
             .collect();
         let _ = writeln!(

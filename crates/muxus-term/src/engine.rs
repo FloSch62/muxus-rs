@@ -21,6 +21,7 @@ use rio_vt::ansi::CursorShape;
 use rio_vt::ansi::graphics::UpdateQueues;
 use rio_vt::ansi::mode::{NamedPrivateMode, PrivateMode};
 use rio_vt::config::colors::{AnsiColor, ColorRgb};
+use rio_vt::crosswords::grid::Dimensions;
 use rio_vt::crosswords::grid::Grid;
 use rio_vt::crosswords::grid::marks::Marks as CellMarks;
 use rio_vt::crosswords::pos::{Column, Cursor, Line, Pos};
@@ -121,8 +122,6 @@ pub(crate) struct Core {
     history: (usize, u64),
     /// How many lines the scrollback keeps.
     scrollback_limit: usize,
-    /// The scrollback size asked for while the alternate screen hid the primary one.
-    pending_scrollback: Option<usize>,
     /// What DECSC had saved on the primary screen when `?47h` or `?1047h` left it, see
     /// [`Core::enter_alt_screen`].
     saved_before_alt: Option<Cursor<Square>>,
@@ -184,7 +183,6 @@ impl Core {
             changed_all: true,
             history: (0, 0),
             scrollback_limit: scrollback,
-            pending_scrollback: None,
             saved_before_alt: None,
             saved_line: [Some(0); 2],
             images: images::Store::default(),
@@ -257,11 +255,6 @@ impl Core {
         if std::mem::take(&mut self.pictures_changed) {
             changed = true;
             self.changed_all = true;
-        }
-        if !self.is_alt_screen()
-            && let Some(lines) = self.pending_scrollback.take()
-        {
-            self.apply_scrollback_limit(lines);
         }
         // The scrollback has no damage of its own: it changed when lines came or went.
         let history = (self.term.history_size(), self.term.lines_evicted());
@@ -429,11 +422,7 @@ impl Core {
         if self.marks.last_width.is_none() {
             self.marks.last_width = Some(self.hooks().printed_width() as u8);
         }
-        // xterm.js's `x`, which is past the last column where a wrap is pending.
-        let cursor = &self.term.grid.cursor;
-        let past = cursor
-            .should_wrap
-            .then(|| cursor.pos.col.0 + 1 + usize::from(self.marks.beyond));
+        let past = self.past();
         let resized = if self.is_alt_screen() {
             self.resize_behind(cols, rows, track_lines)
         } else {
@@ -446,22 +435,7 @@ impl Core {
             resized
         };
         if (cols, rows) != old {
-            // Both screens scroll as a whole again, in xterm.js as in the engine.
-            self.marks.region = (0, rows as i32 - 1);
-            self.marks.other_region = None;
-            self.hooks().tabs_resized();
-            // The cursor keeps its column as far as the new width has it, and so does the
-            // saved one (`x = min(x, cols - 1)`): one that waited past the last column is in
-            // a column again and waits no more.
-            if let Some(x) = past {
-                let cursor = &mut self.term.grid.cursor;
-                cursor.pos.col = Column(x.min(cols - 1));
-                cursor.should_wrap = false;
-            }
-            self.marks.beyond = 0;
-            for saved in &mut self.marks.saved_past {
-                *saved = saved.map(|x| x.min(cols - 1));
-            }
+            self.buffers_resized(past);
         }
         self.marks.careful = true;
         self.term.mark_fully_damaged();
@@ -475,7 +449,12 @@ impl Core {
     /// The engine's own resize. It may trim lines off the top of the scrollback; the last of
     /// them says whether the line that is the first one now continued it.
     fn resize_grid(&mut self, cols: usize, rows: usize) {
-        self.hooks().keep_extra();
+        // The engine brings the rows of a taller screen in above the others and moves those
+        // up through its scrollback, and what the scrollback has no room for it counts as
+        // lines that left its top. So it is given the room, which it gives back.
+        let taller = rows.saturating_sub(self.term.screen_lines());
+        let lines = self.limit() + 1 + taller;
+        self.term.grid.update_history(lines);
         self.term.resize(size(cols, rows, self.cell));
         self.hooks().drop_extra();
     }
@@ -658,10 +637,44 @@ impl Core {
         if rows <= old_rows || cursor + 1 < old_rows {
             alternate.update_history(0);
         }
+        // A taller screen with lines above it and the cursor above the last row: xterm.js
+        // puts in the new rows at the end of a buffer that may be full, where each takes a
+        // line off the top instead, and leaves the screen where it was in the buffer. Its
+        // screen reaches past the end of its buffer then, by as many rows as lines went that
+        // way (see `resize::smaller` for the same after a rewrap). The engine's screen shows
+        // the lines xterm.js has for its rows: what was on the screen moves up by that
+        // many rows, and the cursor stays in its row as far as there are lines.
+        let pushed_out = if rows > old_rows && cursor + 1 < old_rows {
+            (above + rows)
+                .saturating_sub(self.marks.alt_max.max(rows))
+                .min(old_rows)
+        } else {
+            0
+        };
+        if pushed_out > 0 {
+            alternate.scroll_up(&(Line(0)..Line(old_rows as i32)), pushed_out);
+            for row in old_rows - pushed_out..old_rows {
+                alternate
+                    .raw
+                    .row_mut_discard(Line(row as i32))
+                    .reset(&Square::default());
+            }
+        }
+        // Room for the rows of a taller screen on their way (see `resize_grid`).
+        let room = Dimensions::history_size(&alternate) + rows.saturating_sub(old_rows);
+        alternate.update_history(room);
         alternate.resize(false, rows, cols);
         alternate.update_history(0);
+        if pushed_out > 0 {
+            let last = rows.saturating_sub(pushed_out + 1);
+            alternate.cursor.pos.row = Line(cursor.min(last) as i32);
+        }
         // How many lines left the top.
-        let left = (above + cursor).saturating_sub(alternate.cursor.pos.row.0.max(0) as usize);
+        let left = if pushed_out > 0 {
+            above + pushed_out
+        } else {
+            (above + cursor).saturating_sub(alternate.cursor.pos.row.0.max(0) as usize)
+        };
         // A wider screen shows what was out of sight as far as it reaches, and every line
         // ends with the screen then. Otherwise the rows that are left carry their rests on.
         let mut keeper = hidden::Hidden::default();
@@ -686,7 +699,10 @@ impl Core {
         }
         self.term.grid = alternate;
         self.marks.alt_max = rows;
-        self.saved_line[1] = self.saved_line[1].map(|line| (line - left as i64).max(0));
+        // xterm.js counts the saved cursor's line from the top of its buffer, which holds
+        // on to the lines above a screen that reaches past its end.
+        let gone = (left - pushed_out) as i64;
+        self.saved_line[1] = self.saved_line[1].map(|line| (line - gone).max(0));
         let mut hooks = self.hooks();
         for row in 0..rows {
             let was = continues.get(row + left).copied().unwrap_or(false);
@@ -763,13 +779,52 @@ impl Core {
 
     /// Change how many lines of scrollback are kept; the oldest go first.
     pub fn set_scrollback_limit(&mut self, lines: usize) {
-        if self.is_alt_screen() {
-            // The primary screen is out of reach until the program leaves the alternate one.
-            self.pending_scrollback = Some(lines);
-            return;
+        if self.marks.last_width.is_none() {
+            self.marks.last_width = Some(self.hooks().printed_width() as u8);
         }
-        self.apply_scrollback_limit(lines);
+        let past = self.past();
+        if self.is_alt_screen() {
+            self.limit_behind(lines);
+        } else {
+            self.apply_scrollback_limit(lines);
+        }
+        let whole = (0, self.term.screen_lines() as i32 - 1);
+        if self.marks.region != whole {
+            self.hooks().set_region(whole);
+        }
+        self.buffers_resized(past);
+        self.marks.careful = true;
+        self.term.mark_fully_damaged();
         self.settle();
+    }
+
+    /// xterm.js's `x` where it is past the last column: a wrap is pending.
+    fn past(&self) -> Option<usize> {
+        let cursor = &self.term.grid.cursor;
+        cursor
+            .should_wrap
+            .then(|| cursor.pos.col.0 + 1 + usize::from(self.marks.beyond))
+    }
+
+    /// What xterm.js's `Buffer.resize` does to both buffers besides moving lines: they
+    /// scroll as a whole again, the tab stops are set up from the last one on, and the
+    /// cursor keeps its column as far as the width has it, as does the saved one
+    /// (`x = min(x, cols - 1)`): one that waited past the last column is in a column again
+    /// and waits no more. The engine's own region is the whole screen already.
+    fn buffers_resized(&mut self, past: Option<usize>) {
+        let (cols, rows) = self.size();
+        self.marks.region = (0, rows as i32 - 1);
+        self.marks.other_region = None;
+        self.hooks().tabs_resized();
+        if let Some(x) = past {
+            let cursor = &mut self.term.grid.cursor;
+            cursor.pos.col = Column(x.min(cols - 1));
+            cursor.should_wrap = false;
+        }
+        self.marks.beyond = 0;
+        for saved in &mut self.marks.saved_past {
+            *saved = saved.map(|x| x.min(cols - 1));
+        }
     }
 
     /// On the primary screen. Lines beyond a smaller limit leave the top, and a larger one
@@ -777,6 +832,7 @@ impl Core {
     fn apply_scrollback_limit(&mut self, lines: usize) {
         self.hooks().sync_start();
         self.hooks().drop_extra();
+        let before = self.scrollback_len();
         if lines != self.scrollback_limit {
             // xterm.js's ring of lines starts at nought again with its new length.
             self.marks.start = 0;
@@ -784,8 +840,38 @@ impl Core {
         self.scrollback_limit = lines;
         self.marks.scrollback = lines;
         self.hooks().keep_extra();
+        // The saved cursor's line is counted from the top of the buffer.
+        let left = before.saturating_sub(self.scrollback_len()) as i64;
+        self.saved_line[0] = self.saved_line[0].map(|line| (line - left).max(0));
         self.marks.start_at = self.lines_trimmed();
         self.marks.careful = true;
+    }
+
+    /// The same while the alternate screen shows: xterm.js cuts both of its buffers at once,
+    /// the alternate screen's to the screen. The primary screen is brought in reach as for a
+    /// resize (see `resize_behind`).
+    fn limit_behind(&mut self, lines: usize) {
+        let (cols, rows) = self.size();
+        self.hooks().drop_extra();
+        let above = self.scrollback_len();
+        if above > 0 {
+            self.marks.first[1] = self.continues(above);
+            self.term.grid.update_history(0);
+            self.saved_line[1] = self.saved_line[1].map(|line| (line - above as i64).max(0));
+        }
+        self.marks.alt_max = rows;
+        let stand_in = Grid::new(rows, cols, 0);
+        let alternate = std::mem::replace(&mut self.term.grid, stand_in);
+        self.term.swap_alt();
+        self.apply_scrollback_limit(lines);
+        // The screen that is out of reach has no extra line.
+        self.hooks().drop_extra();
+        if self.saved_before_alt.is_none() {
+            self.saved_before_alt = Some(self.term.grid.saved_cursor.clone());
+        }
+        self.term.swap_alt();
+        self.term.grid = alternate;
+        self.hooks().keep_extra();
     }
 
     /// xterm.js's `clear()`: the line the cursor is on becomes the first line, and everything

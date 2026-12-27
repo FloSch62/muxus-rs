@@ -765,13 +765,30 @@ fn smaller<L: EventListener>(
         wrapped.truncate(wrapped.len() - below);
         book.len -= below;
     } else if book.ybase > history {
+        // xterm.js's screen reaches past the end of its buffer here: it counts one line too
+        // few for a buffer that is full when the cursor is above its last line, and names
+        // the fault itself ("the cursor position invariant ... can be violated during
+        // reflow"). It keeps the cursor on a line it has, and so does the engine, whose
+        // screen shows the lines xterm.js has for its rows and nothing in the rows below
+        // them. What does not fit above the screen leaves the top.
         let short = book.ybase - history;
+        book.y = book.y.min(book.len.saturating_sub(book.ybase + 1));
+        let lost = short - limit.saturating_sub(history).min(short);
         push(term, short, limit);
-        for index in 0..short {
-            blank(term, book.len + index);
-            wrapped.push(false);
+        let rows = book.rows;
+        for row in rows.saturating_sub(short)..rows {
+            term.grid
+                .raw
+                .row_mut_discard(Line(row as i32))
+                .reset(&Square::default());
         }
-        book.len += short;
+        wrapped.drain(..lost.min(wrapped.len()));
+        wrapped.resize(wrapped.len() + short, false);
+        book.len = book.len + short - lost;
+        book.ybase -= lost;
+        book.ydisp = book.ydisp.saturating_sub(lost);
+        book.saved = book.saved.saturating_sub(lost);
+        lines.trim += lost;
         term.grid.update_history(limit);
     }
 }
