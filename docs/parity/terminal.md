@@ -12,7 +12,7 @@ Crates:
 - `muxus-term-view` (L5, GPUI): `TerminalView`, which paints an emulator on the cell grid and
   drives it from any `muxus_core::stream::TransportChannels`.
 
-Tests: `hack/cargo-gate.sh test -p muxus-term -p muxus-term-view --lib --tests` (479 in muxus-term, 7 in its `tests/it`, 44 in the view; the view's pointer, IME and settings tests run in GPUI's headless windows). Example:
+Tests: `hack/cargo-gate.sh test -p muxus-term -p muxus-term-view --lib --tests` (481 in muxus-term, 7 in its `tests/it`, 44 in the view; the view's pointer, IME and settings tests run in GPUI's headless windows). Example:
 `MUXUS_TERM_FONTS=<dir with ttf> cargo run -p muxus-term-view --example shell`.
 
 ## Emulator decisions
@@ -174,7 +174,7 @@ batch takes 4 to 9 ms while a tab's scrollback fills for the first time.
 | Option key on macOS | `terminal/mac-option-key.ts` (0.16) | done | `muxus_term::mac_option_key` (tests ported), `muxus_os::keys` tells the left from the right Option key; Option types the layout's characters unless `macOptionAsMeta` names the key held. Compiled for macOS, not run on a Mac. |
 | Middle-click paste | `terminal/middle-click.ts` (0.18) | done | `muxus_term::middle_click` (tests ported): pastes on every platform through the question for several lines, the primary selection on Linux (which the terminal's selection now is), unless `middleClickAction` turns it off; only a click that began and ended in the terminal counts. |
 | Links to a port of the far host | `terminal/host-links.ts` (0.17) | done | `muxus_term::host_links` (tests ported): the port is forwarded first and the link opens where the forward answers; a forward that fails says so and the link opens as it is. `samePort` is not in `EnvironmentPortRequest` yet. |
-| Pinned size note | `terminal/pinned-size.ts` | done | `muxus_term::pinned_size` (tests ported); nothing pins a size until tmux and Rex tabs exist. |
+| Pinned size note | `terminal/pinned-size.ts` | done | `muxus_term::pinned_size` (tests ported). The window receives `terminal-size` for a tab of a kept terminal and does not hold the view to it yet: `TerminalView` has no call that pins a size. |
 | Name of the far end from a program's title | `terminal/program-title.ts` (0.17) | done (data) | `muxus_term::program_title::{plain_program_title, name_from_title, ProgramTitles}` with program-title.test.ts; the view emits `TitleChanged`. Putting the name on the tab (`programTitle`, `takesProgramTitle` of `tab-titles.ts`) is the shell's, where the tab fields are. |
 | Colors a server that keeps the terminal is told | `terminal/terminal-colors.ts` | done (data) | `muxus_term::terminal_colors::{hex_color, theme_colors}` (the `themeColors` tests of rex-replies.test.ts); sent as `colors` by the Rex side. |
 | A terminal that leaves questions unanswered | `terminal/rex-replies.ts` | done (replaced) | `Emulator::set_replies_muted` / `TerminalView::set_replies_muted`: the engine and the emulator answer by themselves, so their answers are held back in place of the questions, the answer to a picture included (`isGraphicsReply` has nothing to tell apart: answers never come as input here). Turned on by the Rex and tmux side for a kept target. |

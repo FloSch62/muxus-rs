@@ -104,16 +104,15 @@ const fn only(entry: SettingsSearchEntry, only: Only) -> SettingsSearchEntry {
 }
 
 use SettingsSection::{
-    About, Appearance, Data, Highlighting, Input, Keyboard, LocalShells, Logging, Passwords,
+    About, Appearance, Data, Highlighting, Input, Keyboard, LocalShells, Logging, Passwords, Rex,
     Sidebar, Ssh, Tabs, Terminal,
 };
 
 /// `SETTINGS_SEARCH_INDEX`, in Settings order. The Theme row is also found by the names of
 /// the window themes (`ALL_APP_THEMES`).
 ///
-/// Two differences from the TypeScript index, both because the page differs: Display has no
-/// "GPU renderer (WebGL)" row (its group is "Buffer"), and the rows of Rex & tmux come with
-/// that page.
+/// One difference from the TypeScript index, because the page differs: Display has no
+/// "GPU renderer (WebGL)" row (its group is "Buffer").
 pub static SETTINGS_SEARCH_INDEX: &[SettingsSearchEntry] = &[
     // Appearance
     row(
@@ -628,6 +627,78 @@ pub static SETTINGS_SEARCH_INDEX: &[SettingsSearchEntry] = &[
             &["telnet://", "url handler", "default app", "protocol"],
         ),
         Only::Desktop,
+    ),
+    // Rex & tmux
+    row(
+        Rex,
+        "Sessions",
+        "Monitor Rex and tmux on all listed hosts",
+        &[
+            "rex",
+            "tmux",
+            "background",
+            "connect",
+            "sidebar",
+            "stay connected",
+            "multiplexer",
+        ],
+    ),
+    row(
+        Rex,
+        "Sessions",
+        "New terminals",
+        &[
+            "rex",
+            "tmux",
+            "default",
+            "normal",
+            "ask",
+            "plus",
+            "new session",
+            "new terminal",
+            "local terminal",
+            "persistent",
+            "multiplexer",
+        ],
+    ),
+    row(
+        Rex,
+        "Sessions",
+        "Close button on tabs and panes",
+        &[
+            "rex",
+            "tmux",
+            "detach",
+            "end terminal",
+            "close tab",
+            "close pane",
+            "ask every time",
+            "×",
+        ],
+    ),
+    row(
+        Rex,
+        "Sessions",
+        "Confirm before ending a Rex or tmux session or terminal",
+        &[
+            "rex",
+            "tmux",
+            "confirm",
+            "ask",
+            "end session",
+            "close terminal",
+            "don’t ask again",
+            "warning",
+        ],
+    ),
+    row(
+        Rex,
+        "Opening links",
+        "Links programs ask to open",
+        &[
+            "rex", "rex open", "browser", "url", "link", "sign in", "login", "oauth", "forward",
+            "port", "ask",
+        ],
     ),
     // Passwords
     row(

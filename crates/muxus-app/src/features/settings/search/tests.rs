@@ -78,8 +78,7 @@ fn finds_every_setting_of_a_section_or_a_group_by_its_name() {
         x11.iter()
             .all(|entry| entry.section == SettingsSection::Ssh)
     );
-    // The rows of Rex & tmux come with that page; until then its words find what names it.
-    assert!(labels("rex tmux").contains(&"Use one tab strip for all panes"));
+    assert!(labels("rex tmux").contains(&"New terminals"));
     let zoom = search_entries("zoom pane", &linux(), all_settings_search_entries());
     assert!(
         zoom.iter()
@@ -188,6 +187,7 @@ const FILE_SECTIONS: &[(&str, SettingsSection)] = &[
     ("../desktop/links_view.rs", SettingsSection::Ssh),
     ("view/local_shells.rs", SettingsSection::LocalShells),
     ("view/passwords.rs", SettingsSection::Passwords),
+    ("view/rex.rs", SettingsSection::Rex),
     ("view/shared_sessions.rs", SettingsSection::Data),
     ("view/shortcuts.rs", SettingsSection::Keyboard),
     ("view/troubleshooting.rs", SettingsSection::About),

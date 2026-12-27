@@ -8,7 +8,6 @@ use muxus_app::hosts::managed::editable_managed_host_for_profile;
 use muxus_app::keymap::bindings::KeybindingOverrides;
 use muxus_app::keymap::hints::chord_label;
 use muxus_app::session::LinkInput;
-use muxus_app::state::kept_tabs::kept_session_tabs;
 use muxus_app::state::pane_actions::choose_pane;
 use muxus_app::state::tab_menu::{
     FLAGS, REMOVE_FLAG, TabMenuAction, TabMenuFacts, TabMenuItem, TabMenuRow, flag_choice,
@@ -483,17 +482,15 @@ impl AppShell {
             // `closeRexSessionTabs`: the session keeps running on its server, so nothing is asked
             // but what becomes of files that are not saved.
             Do::DetachSessionTabs => {
-                let ids: Vec<String> = kept_session_tabs(&self.tabs.tabs, &tab)
-                    .into_iter()
-                    .map(|member| member.id.clone())
-                    .collect();
-                return self.after_unsaved_files(ids.clone(), window, cx, move |this, _, cx| {
-                    this.close_tabs_now(&ids, cx)
-                });
+                self.detach_session_tabs(tab_id, cx);
+                return cx.notify();
             }
             Do::CloseTabs(ids) => return self.request_close_tabs(ids, window, cx),
             // `closeKeptTab(tab, memberName(tab, allTabs), 'end')`.
-            Do::EndTerminal => return self.end_tab_terminal(tab_id, window, cx),
+            Do::EndTerminal => {
+                self.end_tab_terminal(tab_id, cx);
+                return cx.notify();
+            }
         }
         self.tabs_changed(cx);
     }

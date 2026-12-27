@@ -104,6 +104,10 @@ pub struct BackendOptions {
     /// Put before every other argument of the `ssh` a host set to "Use system OpenSSH" runs;
     /// tests point it at a config of their own (`-F`).
     pub system_openssh_args: Vec<String>,
+    /// The `rex` this computer's Rex server is asked with, in place of the one found on the
+    /// PATH; `None` looks it up there. A sandbox names the one under its home, so that a test
+    /// never asks the Rex server of whoever sits at the machine.
+    pub rex_program: Option<PathBuf>,
     /// Changes how the SR language service runs before it is built: tests give it a stand-in
     /// srpls and a network of their own. `None` leaves it as the backend sets it up: its data
     /// in the folder `srpls` beside the database, the models under `home`.
@@ -169,14 +173,15 @@ impl BackendOptions {
             autostart_tunnels: true,
             diagnostic_probes: None,
             system_openssh_args: Vec::new(),
+            rex_program: None,
             sr_language: None,
             wsl: crate::wsl::WslOptions::default(),
         }
     }
 
     /// A backend that touches nothing outside `data_dir` and `home`: an in-memory vault key
-    /// store, no SSH agent, local shells started with `HOME=home` and no shell integration, and
-    /// a cheap vault KDF. For tests and sandboxed runs.
+    /// store, no SSH agent, local shells started with `HOME=home` and no shell integration, a
+    /// `rex` looked for in `home` alone, and a cheap vault KDF. For tests and sandboxed runs.
     pub fn sandbox(data_dir: impl Into<PathBuf>, home: impl Into<PathBuf>) -> Self {
         let home = home.into();
         let mut vars: std::collections::HashMap<String, String> = std::collections::HashMap::new();
@@ -190,6 +195,7 @@ impl BackendOptions {
             }
         }
         vars.insert("SHELL".into(), "/bin/sh".into());
+        let rex_program = home.join(".local").join("bin").join("rex");
         Self {
             data: DataLocation {
                 paths: muxus_store::paths::AppPaths::at(data_dir),
@@ -222,6 +228,7 @@ impl BackendOptions {
             autostart_tunnels: true,
             diagnostic_probes: None,
             system_openssh_args: Vec::new(),
+            rex_program: Some(rex_program),
             sr_language: None,
             wsl: crate::wsl::WslOptions::default(),
         }
@@ -239,6 +246,8 @@ pub(crate) struct Config {
     pub reattach_grace: Duration,
     pub app_version: String,
     pub update_manifest_url: String,
+    /// The `rex` asked in place of the one on the PATH (`BackendOptions::rex_program`).
+    pub rex_program: Option<PathBuf>,
 }
 
 /// The state every backend clone shares (`AppContext`).
@@ -268,6 +277,8 @@ pub(crate) struct Shared {
     pub host_stats: HostStatsReader,
     /// Container and VM discoveries in progress (`routes/environments.ts`'s `inFlight`).
     pub environments: crate::environments::InFlight,
+    /// The Rex servers of this computer and of the connected hosts.
+    pub rex: Arc<crate::rex::RexService>,
     /// The tmux of this computer and of the connected hosts (`ctx.tmux`).
     pub tmux: crate::tmux::TmuxSessions,
     /// The WSL distributions of this computer (`ctx.wsl`), and what reaches into them.
@@ -427,6 +438,7 @@ impl Backend {
             // What a person had kept running is let go; what sessions keep running stays.
             shared.wsl.close();
             shared.script_runs.stop_all();
+            shared.rex.close();
             shared.sr_language.close().await;
             shared.forwards.stop_all();
             shared.connections.close_all();
@@ -575,6 +587,15 @@ impl Parts {
             .map_or_else(muxus_core::platform::Platform::current, |environment| {
                 environment.platform
             });
+        let rex = Arc::new(crate::rex::RexService::new(&self.config.app_version));
+        let wsl = Arc::new(crate::wsl::WslHosts::new(self.wsl));
+        {
+            // The connection a distribution's Rex sessions are read over would keep it
+            // running by itself: it goes when the distribution stopped, or when nothing of
+            // Muxus keeps it running.
+            let rex = rex.clone();
+            wsl.on_let_go(move |key| rex.hosts.forget(key));
+        }
         Shared {
             sr_language: crate::sr_language::SrLanguageService::new(
                 self.sr_language,
@@ -597,6 +618,7 @@ impl Parts {
                     },
                 ),
             ),
+            rex,
             script_runs: crate::scripts::runs::ScriptRuns::new(self.connections.clone()),
             config: self.config,
             local_env: self.local_env,
@@ -616,7 +638,7 @@ impl Parts {
             host_stats,
             environments: Default::default(),
             tmux: crate::tmux::TmuxSessions::new(),
-            wsl: Arc::new(crate::wsl::WslHosts::new(self.wsl)),
+            wsl,
             platform,
             source_control: Arc::default(),
             diagnostic_probes: self.diagnostic_probes,
@@ -653,6 +675,7 @@ async fn initialize(options: BackendOptions, runtime: Handle) -> ApiResult<Parts
         autostart_tunnels,
         diagnostic_probes,
         system_openssh_args,
+        rex_program,
         sr_language,
         wsl,
         runtime: _,
@@ -796,6 +819,7 @@ async fn initialize(options: BackendOptions, runtime: Handle) -> ApiResult<Parts
             reattach_grace,
             app_version,
             update_manifest_url,
+            rex_program,
         },
         local_env,
         env_lookup,

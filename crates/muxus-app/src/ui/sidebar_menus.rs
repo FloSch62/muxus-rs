@@ -13,6 +13,8 @@ use muxus_app::features::environments::model::{
 use muxus_app::features::host_editor::logic::management_prefill::management_host_prefill;
 use muxus_app::features::host_editor::view::NewHost;
 use muxus_app::features::hosts_tab::model::{NewOnHost, new_on_host};
+use muxus_app::features::rex::actions::can_rename_rex_terminal;
+use muxus_app::features::rex::save_host::typed_target;
 use muxus_app::features::settings::SettingsPrefs;
 use muxus_app::features::shared_sessions::store::{is_reading, link_for_folder};
 use muxus_app::features::tmux::names::server_name;
@@ -35,7 +37,6 @@ use muxus_app::hosts::system_openssh::{
 use muxus_app::hosts::tree::{
     ContainerRef, TreeChild, all_containers, folder_hosts, folder_siblings, sibling_host_keys,
 };
-use muxus_app::sidebar::open_host::OpenableHost;
 use muxus_app::state::tabs::TabStatus;
 use muxus_core::api::{SavedHostProfile, WslDistribution};
 use muxus_core::protocol::{SavedHostSessionProfile, WebProfile};
@@ -48,8 +49,8 @@ use muxus_ui::gpui_kit::{
 };
 use muxus_ui::icon::icon;
 use muxus_ui::theme::Theme;
+use muxus_ui::widgets::Submenu;
 use muxus_ui::widgets::menu::{self, MenuItem, menu_divider};
-use muxus_ui::widgets::{AnchorBounds, Submenu, bounds_probe};
 
 use crate::ui::environments::EnvironmentsRequest;
 use crate::ui::sidebar::{SessionSidebar, SidebarAction, SidebarEvent};
@@ -93,16 +94,51 @@ pub enum SidebarMenu {
         node: Arc<SessionNode>,
         position: Point<Pixels>,
     },
-    /// What the + of a row asks where new terminals are set to be asked for
-    /// (`NewOnHost.tsx`): an ordinary one, or a session one of `servers` keeps. `host` is
-    /// absent for this computer, and `key` is what the host's sessions are kept under.
+    /// The + of a row where new terminals are asked for: an ordinary one, or a session one
+    /// of `servers` keeps (the menu of `NewOnHost.tsx`).
     NewOnHost {
-        position: Point<Pixels>,
-        plain_label: &'static str,
-        host: Option<OpenableHost>,
-        key: String,
+        on: NewOn,
         servers: Vec<SessionServer>,
+        position: Point<Pixels>,
     },
+    /// Right-click on a host with kept sessions that is no host of the sidebar, or its
+    /// options button; `key` is its row's (`RexHostMenu` of `SessionRowMenu.tsx`).
+    KeptHost {
+        key: String,
+        position: Point<Pixels>,
+    },
+}
+
+/// Where the + of a row opens one more terminal.
+#[derive(Clone, Debug)]
+pub enum NewOn {
+    /// This computer.
+    Local,
+    /// A host of the list.
+    Host(ManagedHost),
+    /// A host that was typed and is listed for what it keeps running; `key` is its row's.
+    Typed { key: String, target: String },
+}
+
+impl NewOn {
+    /// The key the host's sessions are kept under.
+    pub(crate) fn key(&self) -> String {
+        match self {
+            NewOn::Local => LOCAL_ENVIRONMENT_KEY.to_string(),
+            NewOn::Host(host) => host.key(),
+            NewOn::Typed { key, .. } => key.clone(),
+        }
+    }
+
+    /// What an ordinary tab there is called: a session, or a terminal on this computer.
+    pub(crate) fn plain_label(&self) -> &'static str {
+        match self {
+            NewOn::Local => "New terminal",
+            // A distribution is entered by a shell of this computer.
+            NewOn::Host(host) if host.wsl_entry().is_some() => "New terminal",
+            NewOn::Host(_) | NewOn::Typed { .. } => "New session",
+        }
+    }
 }
 
 impl SidebarMenu {
@@ -114,7 +150,8 @@ impl SidebarMenu {
             | SidebarMenu::Add { position }
             | SidebarMenu::LocalShell { position, .. }
             | SidebarMenu::Session { position, .. }
-            | SidebarMenu::NewOnHost { position, .. } => *position,
+            | SidebarMenu::NewOnHost { position, .. }
+            | SidebarMenu::KeptHost { position, .. } => *position,
         }
     }
 }
@@ -142,6 +179,25 @@ pub enum KeptAsk {
     /// "Hide its tmux sessions", or "Show its tmux sessions" to put them back
     /// (`setHidden`).
     Hide(bool),
+    /// "Start the Rex server" (`rexAct` with `start-server`).
+    StartServer,
+    /// "Disconnect from tmux": let go of the connection kept for reading its sessions
+    /// (`disconnectRexHost`).
+    Disconnect,
+}
+
+/// What the menu of a session a server keeps, or of one terminal of it, asks of the server
+/// (`SessionRowMenu.tsx`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeptRowAsk {
+    /// "New terminal" of a session (`newRexTerminal`).
+    NewTerminal,
+    /// "Rename…" of a session or of a terminal (`askRenameRexSession`,
+    /// `askRenameRexTerminal`).
+    Rename,
+    /// "End session…" of a session, "Close terminal…" of a terminal (`askEndRexSession`,
+    /// `askCloseRexTerminal`).
+    End,
 }
 
 /// What a click on a row does.
@@ -290,6 +346,8 @@ fn web_browser_offer(page: &WebProfile, browsers: Option<&WebPageBrowsers>) -> O
 pub(crate) struct KeptFacts<'a> {
     pub record: Option<&'a TmuxHostRecord>,
     pub link: Option<&'a KeptLink>,
+    /// A connection is kept open for reading its sessions (`rexConnectionKept`).
+    pub connection_kept: bool,
 }
 
 impl KeptFacts<'_> {
@@ -344,13 +402,16 @@ pub(crate) fn host_menu_rows(input: &HostMenuInput<'_>) -> Vec<MenuRow> {
     // connected.
     let kept_host = environment_host_for_managed(host);
     // The servers found on it that a tab can be a session of. A tmux too old to attach to
-    // is not one. Rex has not landed in this build, so only tmux is offered.
-    let kept_servers: Vec<SessionServer> = [SessionServer::Tmux]
+    // is not one.
+    let kept_servers: Vec<SessionServer> = [SessionServer::Rex, SessionServer::Tmux]
         .into_iter()
-        .filter(|server| record_has_server(record, *server) && !input.kept.tmux_unsupported())
+        .filter(|server| {
+            record_has_server(record, *server)
+                && !(*server == SessionServer::Tmux && input.kept.tmux_unsupported())
+        })
         .collect();
-    // Connecting starts a session tmux keeps here, as new terminals are set to: the menu
-    // then names the way to an ordinary session, which nothing else does.
+    // Connecting starts a session Rex or tmux keeps here, as new terminals are set to: the
+    // menu then names the way to an ordinary session, which nothing else does.
     let plain_ssh = match host {
         ManagedHost::Ssh(_) => true,
         ManagedHost::Profile(entry) => matches!(
@@ -360,8 +421,9 @@ pub(crate) fn host_menu_rows(input: &HostMenuInput<'_>) -> Vec<MenuRow> {
         ManagedHost::Wsl(_) => false,
     };
     let connects_in = match input.new_terminals {
+        NewTerminalKind::Rex => Some(SessionServer::Rex),
         NewTerminalKind::Tmux => Some(SessionServer::Tmux),
-        _ => None,
+        NewTerminalKind::Normal | NewTerminalKind::Ask => None,
     }
     .filter(|server| session_servers_of(record).contains(server) && plain_ssh);
 
@@ -458,6 +520,7 @@ pub(crate) fn host_menu_rows(input: &HostMenuInput<'_>) -> Vec<MenuRow> {
                 system_open_ssh: system_host,
                 compact: true,
                 stay_connected: input.stay_connected,
+                connection_kept: input.kept.connection_kept,
             }));
         }
         // Its sessions were taken out of the sidebar: the menu puts them back.
@@ -766,16 +829,15 @@ pub(crate) struct KeptHostInput<'a> {
     /// read every few seconds anyway.
     pub compact: bool,
     pub stay_connected: bool,
+    /// A connection is kept open for reading its sessions (`rexConnectionKept`).
+    pub connection_kept: bool,
 }
 
 /// What a host's menu offers for what keeps sessions on it (`rexHostMenuItems` of
-/// `SessionRowMenu.tsx`): start a session, bring the list up to date in whatever way its
-/// state calls for, and take its sessions out of the sidebar. Rows, not a menu: a sidebar
-/// host shows them among its own, and so does this computer's row.
-///
-/// Rex has not landed in this build, so "Start the Rex server" and "New Rex session…" are
-/// left out. So is "Disconnect from tmux": no connection is kept open for reading sessions
-/// yet (`rexConnectionKept`).
+/// `SessionRowMenu.tsx`): start the server or a session, bring the list up to date in
+/// whatever way its state calls for, let go of the connection that reads it, and take its
+/// sessions out of the sidebar. Rows, not a menu: a sidebar host shows them among its own,
+/// and so does this computer's row.
 pub(crate) fn kept_host_rows(input: &KeptHostInput<'_>) -> Vec<MenuRow> {
     let KeptHostInput {
         key,
@@ -785,6 +847,7 @@ pub(crate) fn kept_host_rows(input: &KeptHostInput<'_>) -> Vec<MenuRow> {
         system_open_ssh,
         compact,
         stay_connected,
+        connection_kept,
     } = *input;
     // `Rex`, `tmux`, or both: what the host's sessions are.
     let kept = kept_servers_label(Some(record));
@@ -805,11 +868,23 @@ pub(crate) fn kept_host_rows(input: &KeptHostInput<'_>) -> Vec<MenuRow> {
         })
     };
     let mut rows: Vec<MenuRow> = Vec::new();
+    // Rex is there and its server is not running.
+    let stopped = record_has_server(Some(record), SessionServer::Rex)
+        && state == KeptLinkState::Live
+        && !record.running;
+    if stopped {
+        rows.push(
+            entry(
+                "kept-start-server",
+                "Start the Rex server",
+                "PlayCircleOutlined",
+                ask(KeptAsk::StartServer),
+            )
+            .into(),
+        );
+    }
     let startable = startable_servers_of(Some(record), state == KeptLinkState::Live);
-    for server in startable
-        .into_iter()
-        .filter(|server| *server == SessionServer::Tmux)
-    {
+    for server in startable {
         rows.push(
             entry(
                 format!("kept-new-{}", server.as_str()),
@@ -868,6 +943,17 @@ pub(crate) fn kept_host_rows(input: &KeptHostInput<'_>) -> Vec<MenuRow> {
             .into(),
         );
     }
+    if remote && connection_kept {
+        rows.push(
+            entry(
+                "kept-disconnect",
+                format!("Disconnect from {kept}"),
+                "LinkOffOutlined",
+                ask(KeptAsk::Disconnect),
+            )
+            .into(),
+        );
+    }
     rows.push(
         entry(
             "kept-hide",
@@ -877,6 +963,112 @@ pub(crate) fn kept_host_rows(input: &KeptHostInput<'_>) -> Vec<MenuRow> {
         )
         .into(),
     );
+    rows
+}
+
+/// What the menu of a host with kept sessions that is no sidebar host reads (`RexHostMenu`).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct KeptHostMenuInput<'a> {
+    /// The key of the host's row.
+    pub key: &'a str,
+    pub kept: &'a KeptListing,
+    /// The tabs of this window open to the host.
+    pub open_tabs: &'a [String],
+    /// What new terminals are (`newTerminals` of the preferences).
+    pub new_terminals: NewTerminalKind,
+    pub stay_connected: bool,
+    pub connection_kept: bool,
+}
+
+/// The menu of a host with kept sessions that is no sidebar host: a destination that was
+/// only typed. It has no row in the tree to carry these, so it gets a menu of its own
+/// (`RexHostMenu` of `SessionRowMenu.tsx`).
+pub(crate) fn kept_host_menu_rows(input: &KeptHostMenuInput<'_>) -> Vec<MenuRow> {
+    let KeptHostMenuInput {
+        key,
+        kept,
+        open_tabs,
+        new_terminals,
+        stay_connected,
+        connection_kept,
+    } = *input;
+    let mut rows = kept_host_rows(&KeptHostInput {
+        key,
+        record: &kept.record,
+        link: Some(&kept.link),
+        remote: kept.host.is_remote(),
+        system_open_ssh: kept.host.system_open_ssh,
+        compact: false,
+        stay_connected,
+        connection_kept,
+    });
+    // The rows of this menu have no icons, but for the box of what is ticked.
+    for row in &mut rows {
+        if let MenuRow::Item(entry) = row
+            && entry.id != "kept-monitor"
+        {
+            entry.icon = None;
+        }
+    }
+    // The last of them takes the host out of the sidebar, and ends the menu.
+    let mut remove = rows.pop();
+    if let Some(MenuRow::Item(entry)) = &mut remove {
+        entry.label = "Remove from the sidebar".into();
+    }
+    // Where a click on the host starts a session Rex or tmux keeps, the menu names the way
+    // to an ordinary one.
+    let server = match new_terminals {
+        NewTerminalKind::Rex => Some(SessionServer::Rex),
+        NewTerminalKind::Tmux => Some(SessionServer::Tmux),
+        NewTerminalKind::Normal | NewTerminalKind::Ask => None,
+    }
+    .filter(|server| session_servers_of(Some(&kept.record)).contains(server));
+    if let Some(server) = server
+        && let Some(target) = typed_target(&kept.host)
+    {
+        rows.push(
+            plain_entry(
+                "kept-host-plain",
+                format!("Connect without {}", server_name(server)),
+                act(SidebarAction::PlainTerminal(NewOn::Typed {
+                    key: key.to_owned(),
+                    target,
+                })),
+            )
+            .into(),
+        );
+    }
+    rows.push(
+        plain_entry(
+            "kept-host-close-tabs",
+            close_tabs_label(open_tabs.len()),
+            act(SidebarAction::CloseTabs(open_tabs.to_vec())),
+        )
+        .disabled(open_tabs.is_empty())
+        .into(),
+    );
+    rows.push(MenuRow::Divider);
+    rows.push(
+        plain_entry(
+            "kept-host-save",
+            "Save as host…",
+            act(SidebarAction::SaveKeptHost {
+                key: key.to_owned(),
+            }),
+        )
+        .into(),
+    );
+    rows.push(
+        plain_entry(
+            "kept-host-environments",
+            format!("Show in {ENVIRONMENTS_PANEL_LABEL}"),
+            act(SidebarAction::ShowKeptHost {
+                key: key.to_owned(),
+            }),
+        )
+        .into(),
+    );
+    rows.extend(remove);
     rows
 }
 
@@ -1129,6 +1321,32 @@ pub(crate) fn add_menu_rows(folder_edits: bool) -> Vec<MenuRow> {
     add_rows("add", folder_edits)
 }
 
+/// The menu of a row's + where new terminals are asked for (`NewOnHost.tsx`): an ordinary
+/// one, which ends with its tab, or a session one of `servers` keeps, which runs on.
+pub(crate) fn new_on_host_rows(on: &NewOn, servers: &[SessionServer]) -> Vec<MenuRow> {
+    let key = on.key();
+    let mut rows: Vec<MenuRow> = vec![
+        plain_entry(
+            "new-on-plain",
+            on.plain_label(),
+            act(SidebarAction::PlainTerminal(on.clone())),
+        )
+        .into(),
+    ];
+    rows.extend(servers.iter().map(|server| {
+        plain_entry(
+            format!("new-on-{}", server.as_str()),
+            format!("New {} session…", server_name(*server)),
+            act(SidebarAction::KeptSessions {
+                key: key.clone(),
+                ask: KeptAsk::NewSession(*server),
+            }),
+        )
+        .into()
+    }));
+    rows
+}
+
 /// What the panel's menu reads (`PanelContextMenu.tsx`).
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct PanelMenuInput<'a> {
@@ -1200,7 +1418,8 @@ pub(crate) struct LocalShellMenuInput<'a> {
 /// Right-click on Local terminal, a saved shell profile or a WSL distribution.
 pub(crate) fn local_shell_menu_rows(input: &LocalShellMenuInput<'_>) -> Vec<MenuRow> {
     let mut rows: Vec<MenuRow> = vec![
-        // Beside "New tmux session" the row's own entry says which kind it opens.
+        // Beside "New Rex session" the row's own entry says which kind it opens: this one
+        // is the ordinary terminal, whatever new terminals are set to be.
         entry(
             "shell-open",
             if input.profile.is_none() {
@@ -1209,16 +1428,9 @@ pub(crate) fn local_shell_menu_rows(input: &LocalShellMenuInput<'_>) -> Vec<Menu
                 "Open"
             },
             "Terminal",
-            // Named beside "New tmux session", this one is the ordinary terminal.
-            MenuCommand::Emit(match input.profile {
-                Some(profile) => SidebarEvent::OpenLocalShell {
-                    profile: profile.clone(),
-                    plain: true,
-                },
-                None => SidebarEvent::Action(SidebarAction::NewOnHost {
-                    host: None,
-                    plain: true,
-                }),
+            act(match input.profile {
+                Some(profile) => SidebarAction::PlainShell(profile.clone()),
+                None => SidebarAction::PlainTerminal(NewOn::Local),
             }),
         )
         .into(),
@@ -1236,11 +1448,11 @@ pub(crate) fn local_shell_menu_rows(input: &LocalShellMenuInput<'_>) -> Vec<Menu
             system_open_ssh: false,
             compact: false,
             stay_connected: input.stay_connected,
+            connection_kept: false,
         }));
     }
     // A running distribution that keeps nothing yet is not listed with its servers, and
-    // can still take a first session. Rex has not landed in this build, so only tmux is
-    // offered.
+    // can still take a first session.
     let running = input
         .distribution
         .is_some_and(|distribution| distribution.running == Some(true));
@@ -1249,10 +1461,7 @@ pub(crate) fn local_shell_menu_rows(input: &LocalShellMenuInput<'_>) -> Vec<Menu
             .kept
             .link
             .is_some_and(|link| link.state == KeptLinkState::Live);
-        for server in startable_servers_of(input.kept.record, live)
-            .into_iter()
-            .filter(|server| *server == SessionServer::Tmux)
-        {
+        for server in startable_servers_of(input.kept.record, live) {
             rows.push(
                 entry(
                     format!("shell-new-{}", server.as_str()),
@@ -1371,31 +1580,6 @@ pub(crate) fn local_shell_menu_rows(input: &LocalShellMenuInput<'_>) -> Vec<Menu
     rows
 }
 
-/// What the + of a row asks (`NewOnHost.tsx`): an ordinary terminal, which ends with its
-/// tab, or a session that one of the host's servers keeps, which runs on.
-pub(crate) fn new_on_host_menu_rows(
-    plain_label: &str,
-    host: Option<&OpenableHost>,
-    key: &str,
-    servers: &[SessionServer],
-) -> Vec<MenuRow> {
-    let plain = SidebarAction::NewOnHost {
-        host: host.cloned(),
-        plain: true,
-    };
-    let mut rows = vec![plain_entry("new-on-host-plain", plain_label, act(plain)).into()];
-    rows.extend(servers.iter().map(|server| {
-        let called = server_name(*server);
-        let ask = SidebarAction::KeptSessions {
-            key: key.to_owned(),
-            ask: KeptAsk::NewSession(*server),
-        };
-        let label = format!("New {called} session…");
-        plain_entry(format!("new-on-host-{called}"), label, act(ask)).into()
-    }));
-    rows
-}
-
 /// Right-click on a row beneath a host (`SessionRowMenu.tsx`), as far as the window has an
 /// answer: showing what the row stands for, closing its tabs, and moving a session among
 /// the sessions of its host. What is asked of the server that keeps a session ("New
@@ -1405,22 +1589,48 @@ pub(crate) fn new_on_host_menu_rows(
 pub(crate) fn session_menu_rows(node: &Arc<SessionNode>, can_move: (bool, bool)) -> Vec<MenuRow> {
     let open = || act(SidebarAction::OpenSession(node.clone()));
     let close = || act(SidebarAction::CloseSession(node.clone()));
+    let kept = |ask: KeptRowAsk| {
+        act(SidebarAction::KeptRow {
+            node: node.clone(),
+            ask,
+        })
+    };
     match &node.row {
-        HostSessionRow::KeptTerminal { tab_id, .. } => vec![
-            plain_entry(
-                "session-attach",
-                if tab_id.is_some() {
-                    "Show its tab"
-                } else {
-                    "Attach in a tab"
-                },
-                open(),
-            )
-            .into(),
-            plain_entry("session-close-tab", "Close its tab", close())
-                .disabled(tab_id.is_none())
+        HostSessionRow::KeptTerminal {
+            tab_id,
+            session,
+            terminal,
+            ..
+        } => {
+            let mut rows: Vec<MenuRow> = vec![
+                plain_entry(
+                    "session-attach",
+                    if tab_id.is_some() {
+                        "Show its tab"
+                    } else {
+                        "Attach in a tab"
+                    },
+                    open(),
+                )
                 .into(),
-        ],
+            ];
+            // tmux names windows, not the panes that share one.
+            if can_rename_rex_terminal(session, terminal) {
+                rows.push(
+                    plain_entry("session-rename", "Rename…", kept(KeptRowAsk::Rename)).into(),
+                );
+            }
+            rows.extend([
+                plain_entry("session-close-tab", "Close its tab", close())
+                    .disabled(tab_id.is_none())
+                    .into(),
+                MenuRow::Divider,
+                plain_entry("session-end", "Close terminal…", kept(KeptRowAsk::End))
+                    .destructive()
+                    .into(),
+            ]);
+            rows
+        }
         HostSessionRow::KeptSession { tab_ids, .. } => {
             let (up, down) = can_move;
             let mut rows: Vec<MenuRow> = vec![
@@ -1434,6 +1644,13 @@ pub(crate) fn session_menu_rows(node: &Arc<SessionNode>, can_move: (bool, bool))
                     open(),
                 )
                 .into(),
+                plain_entry(
+                    "session-new-terminal",
+                    "New terminal",
+                    kept(KeptRowAsk::NewTerminal),
+                )
+                .into(),
+                plain_entry("session-rename", "Rename…", kept(KeptRowAsk::Rename)).into(),
             ];
             if up || down {
                 rows.push(MenuRow::Divider);
@@ -1464,6 +1681,11 @@ pub(crate) fn session_menu_rows(node: &Arc<SessionNode>, can_move: (bool, bool))
                 )
                 .disabled(tab_ids.is_empty())
                 .into(),
+            );
+            rows.push(
+                plain_entry("session-end", "End session…", kept(KeptRowAsk::End))
+                    .destructive()
+                    .into(),
             );
             rows
         }
@@ -1565,18 +1787,24 @@ impl SessionSidebar {
         cx.notify();
     }
 
-    /// What is known of what keeps sessions on the host of a row. The panel is told of the
-    /// hosts whose sessions it lists; a host that lists nothing, or whose sessions were
-    /// hidden, is not among them.
+    /// What is known of what keeps sessions on the host of a row: of a host whose sessions
+    /// the panel lists, or else of one that lists nothing or whose sessions were hidden,
+    /// which its menu puts back.
     fn kept_facts(&self, key: &str) -> KeptFacts<'_> {
         let kept = self
             .sessions
             .by_key
             .get(key)
             .and_then(|sessions| sessions.kept.as_ref());
+        let unlisted = self.feed.unlisted.get(key);
         KeptFacts {
-            record: kept.map(|kept| &kept.record),
-            link: kept.map(|kept| &kept.link),
+            record: kept
+                .map(|kept| &kept.record)
+                .or(unlisted.map(|unlisted| &unlisted.record)),
+            link: kept
+                .map(|kept| &kept.link)
+                .or(unlisted.and_then(|unlisted| unlisted.link.as_ref())),
+            connection_kept: self.kept_connections.contains(key),
         }
     }
 
@@ -1586,6 +1814,44 @@ impl SessionSidebar {
             .by_key
             .get(key)
             .map_or(&[], |sessions| sessions.tab_ids.as_slice())
+    }
+
+    /// The + of a row that something runs on (`NewOnHost.tsx`): one more terminal there, of
+    /// the kind new terminals are set to be. Only where they are set to be asked for does
+    /// it ask, and only where a server can take a session; `open` is what it does else.
+    pub(crate) fn new_on_row(
+        &self,
+        group: &SharedString,
+        id: ElementId,
+        on: NewOn,
+        kept: Option<&KeptListing>,
+        open: SidebarEvent,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let kind = SettingsPrefs::global(cx)
+            .map(|prefs| prefs.read(cx).prefs().new_terminals)
+            .unwrap_or_default();
+        let (label, servers) = match new_on_host(on.plain_label(), kind, kept) {
+            NewOnHost::Open { label } => (label, None),
+            NewOnHost::Ask { label, servers } => (label, Some(servers)),
+        };
+        let entity = cx.entity().downgrade();
+        row_action(group, id, "Add", label, move |event, _, cx| {
+            let (on, servers, open) = (on.clone(), servers.clone(), open.clone());
+            // The button folds away when the pointer leaves the row: the menu keeps the spot.
+            let position = event.position();
+            let _ = entity.update(cx, |this, cx| match servers {
+                Some(servers) => {
+                    this.menu = Some(SidebarMenu::NewOnHost {
+                        on,
+                        servers,
+                        position,
+                    });
+                    cx.notify();
+                }
+                None => cx.emit(open),
+            });
+        })
     }
 
     /// The rows of a menu as it would open now.
@@ -1692,6 +1958,21 @@ impl SessionSidebar {
                 on_right: self.on_right,
             }),
             SidebarMenu::Add { .. } => add_menu_rows(self.reorder_enabled()),
+            SidebarMenu::NewOnHost { on, servers, .. } => new_on_host_rows(on, servers),
+            SidebarMenu::KeptHost { key, .. } => {
+                let entry = self.sessions.by_key.get(key);
+                let Some(kept) = entry.and_then(|entry| entry.kept.as_ref()) else {
+                    return Vec::new();
+                };
+                kept_host_menu_rows(&KeptHostMenuInput {
+                    key,
+                    kept,
+                    open_tabs: self.open_tabs(key),
+                    new_terminals,
+                    stay_connected,
+                    connection_kept: self.kept_connections.contains(key),
+                })
+            }
             SidebarMenu::LocalShell { profile, wsl, .. } => {
                 // Of the row the menu is for: this computer's row lists what runs here, and
                 // the row that stands for a WSL distribution what runs in it. Any other
@@ -1733,67 +2014,7 @@ impl SessionSidebar {
                     can_move_session_row(&self.sessions, node, SessionStep::Down),
                 ),
             ),
-            SidebarMenu::NewOnHost {
-                plain_label,
-                host,
-                key,
-                servers,
-                ..
-            } => new_on_host_menu_rows(plain_label, host.as_ref(), key, servers),
         }
-    }
-
-    /// The + of a row that something runs on (`NewOnHost`): one more terminal there, of the
-    /// kind new terminals are set to be. Only where they are set to be asked for does it
-    /// ask, and only where a server can take a session. `host` is absent for this computer.
-    pub(crate) fn new_on_host_action(
-        &self,
-        group: &SharedString,
-        id: ElementId,
-        plain_label: &'static str,
-        kept: Option<&KeptListing>,
-        host: Option<OpenableHost>,
-        cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
-        let kind = SettingsPrefs::global(cx)
-            .map(|prefs| prefs.read(cx).prefs().new_terminals)
-            .unwrap_or_default();
-        let sidebar = cx.entity().downgrade();
-        let (label, servers) = match new_on_host(plain_label, kind, kept) {
-            NewOnHost::Ask { label, servers } => (label, servers),
-            NewOnHost::Open { label } => {
-                return row_action(group, id, "Add", label, move |_, _, cx| {
-                    let new = SidebarAction::NewOnHost {
-                        host: host.clone(),
-                        plain: false,
-                    };
-                    let _ = sidebar.update(cx, |_, cx| cx.emit(SidebarEvent::Action(new)));
-                });
-            }
-        };
-        let key = kept.map(|kept| kept.record.key.clone()).unwrap_or_default();
-        let button = AnchorBounds::default();
-        let at = button.clone();
-        row_action(group, id, "Add", label, move |event, _, cx| {
-            // The button folds away when the pointer leaves the row: the menu keeps the spot,
-            // under the button's left corner.
-            let position = match at.get() {
-                Some(bounds) => bounds.bottom_left(),
-                None => event.position(),
-            };
-            let menu = SidebarMenu::NewOnHost {
-                position,
-                plain_label,
-                host: host.clone(),
-                key: key.clone(),
-                servers: servers.clone(),
-            };
-            let _ = sidebar.update(cx, |this, cx| {
-                this.menu = Some(menu);
-                cx.notify();
-            });
-        })
-        .child(bounds_probe(&button))
     }
 
     /// Every row closes the menu, then does what it says.

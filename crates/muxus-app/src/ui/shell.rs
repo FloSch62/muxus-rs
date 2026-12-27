@@ -161,9 +161,6 @@ pub struct AppShell {
     pub rail: crate::ui::rail::RailState,
     /// The pages of the tabs and panes that are still to be filled (`ui::new_tab`).
     pub new_tab: crate::ui::new_tab::NewTabState,
-    /// The sessions servers keep: their questions, and what is read of the hosts
-    /// (`ui::kept_sessions`).
-    pub kept: crate::ui::kept_sessions::KeptState,
     /// What the panels of other packages keep in this window (`ui::panels`).
     pub panels: crate::ui::panels::WindowPanels,
     _subscriptions: Vec<Subscription>,
@@ -293,7 +290,6 @@ impl AppShell {
             bars: Default::default(),
             rail: Default::default(),
             new_tab: Default::default(),
-            kept: Default::default(),
             panels: Default::default(),
             _subscriptions: subscriptions,
         };
@@ -302,7 +298,6 @@ impl AppShell {
         shell.load_catalog(cx);
         shell.sync_sidebar_shells(cx);
         shell.load_wsl_distributions(cx);
-        shell.start_kept_sessions(cx);
         if crate::ui::perf::perf().is_some() {
             // The heartbeat: a timer on the UI thread that notes how late it wakes.
             cx.spawn(async move |_, cx| {
@@ -476,11 +471,13 @@ impl AppShell {
                 repeat,
                 anchor,
             } => self.open_sidebar_host(host, *new_session, *repeat, *anchor, window, cx),
-            SidebarEvent::OpenLocalTerminal => self.new_on_host(None, false, cx),
-            SidebarEvent::OpenLocalShell { profile, plain } => {
-                self.open_saved_shell(profile, *plain, cx);
+            SidebarEvent::OpenLocalTerminal => self.open_local(None, cx),
+            SidebarEvent::OpenLocalShell(profile) => {
+                self.open_shell_profile(profile, None, false, cx);
             }
-            SidebarEvent::QuickConnect(target) => self.connect_typed(target, cx),
+            SidebarEvent::QuickConnect(target) => {
+                self.connect_to_target(target, target, None, cx);
+            }
             SidebarEvent::AddHost { prefill } => self.add_host(prefill.clone(), window, cx),
             SidebarEvent::Copied(text) => {
                 self.show_toast(Status::Success, format!("Copied \"{text}\""), cx)
@@ -552,6 +549,7 @@ impl AppShell {
             self.workspace_name = "Workspace 1".into();
         }
         self.publish_layout(cx);
+        self.sync_rex_tabs(cx);
         cx.notify();
     }
 
@@ -581,6 +579,7 @@ impl Render for AppShell {
         self.sync_sftp(window, cx);
         self.sync_prompt_dialog(window, cx);
         self.sync_environments(cx);
+        self.sync_rex(window, cx);
         self.sync_source_control(cx);
         self.sync_program_status();
         self.feed_sidebar(window, cx);
@@ -702,7 +701,6 @@ impl Render for AppShell {
         if let Some((dialog, _)) = &self.confirm {
             root = root.child(dialog.clone());
         }
-        root = root.children(self.render_kept_dialogs());
         root = root.children(self.feature_layers());
         root = root.children(self.overlays.iter().map(|overlay| overlay.view.clone()));
         root = root.children(self.question_layer());

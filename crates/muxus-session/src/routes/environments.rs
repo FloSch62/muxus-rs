@@ -9,7 +9,7 @@
 //! asks to exec. A system OpenSSH session is read over the login its terminal shares, once the
 //! host has shown it runs commands.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use muxus_core::api::{ForwardRequest, ForwardStatus, ForwardType};
 use muxus_core::environments::{
@@ -21,7 +21,9 @@ use muxus_core::environments::{
     PROXMOX_MAX_VMID, PROXMOX_MIN_VMID, ProxmoxGuestType, is_kube_context, is_kube_name,
     is_libvirt_domain,
 };
+use muxus_core::rex::RexReadingResponse;
 use muxus_core::validate::Validate;
+use muxus_rex::RexHost;
 use muxus_ssh::connection::ConnectionLeaseOwner;
 use muxus_ssh::connection::manager::ConnectionLease;
 use muxus_ssh::system_openssh::SystemOpenSshLease;
@@ -29,13 +31,11 @@ use muxus_ssh::system_openssh::SystemOpenSshLease;
 use crate::adapters::ConnectionCommand;
 use crate::backend::{Backend, Shared};
 use crate::environments::discovery::{
-    containerlab_topology, discover_environments, kubernetes_namespaces, kubernetes_pods,
-    libvirt_addresses, libvirt_display, proxmox_addresses, run_environment_action,
+    RexReader, containerlab_topology, discover_environments_with, kubernetes_namespaces,
+    kubernetes_pods, libvirt_addresses, libvirt_display, proxmox_addresses, run_environment_action,
 };
 use crate::environments::ports::listening_ports;
-use crate::environments::probe::{
-    ProbeRunner, local_probe_runner, remote_probe_runner, script_probe_runner,
-};
+use crate::environments::probe::{ProbeRunner, remote_probe_runner, script_probe_runner};
 use crate::environments::{EnvironmentSource, kubus_available};
 use crate::error::{ApiError, ApiResult};
 use crate::wsl::{WslKept, WslReached};
@@ -65,6 +65,22 @@ impl Runner {
         }
     }
 
+    /// The host's Rex server, reached the way its commands are run: its socket is opened on
+    /// this computer, or through a channel of Muxus's own SSH connection, which a system
+    /// OpenSSH session does not have.
+    fn rex_host(&self, shared: &Shared, source: &EnvironmentSource) -> RexHost {
+        match (&self.lease, source) {
+            (Some(RunnerLease::Ssh(lease)), _) => {
+                shared.rex.watch(lease.connection());
+                crate::rex::ssh_rex_host(lease.connection())
+            }
+            (Some(RunnerLease::System(_)), EnvironmentSource::Ssh { conn_id }) => {
+                crate::rex::command_rex_host(conn_id, self.run.clone())
+            }
+            _ => crate::rex::local_rex_host(shared),
+        }
+    }
+
     fn release(self) {
         match self.lease {
             None => {}
@@ -77,7 +93,7 @@ impl Runner {
 fn runner(shared: &Shared, source: &EnvironmentSource) -> ApiResult<Runner> {
     match source {
         EnvironmentSource::Local => Ok(Runner {
-            run: local_probe_runner(Some(shared.local_environment().vars)),
+            run: crate::rex::local_probes(shared),
             lease: None,
         }),
         // A distribution is asked through `crate::wsl::WslHosts`, which first sees that it runs.
@@ -153,9 +169,42 @@ fn tmux_sessions_found(
 /// What a WSL distribution runs, and word to its keeper of the sessions found in it.
 async fn discover_in_wsl(shared: &Shared, reached: WslReached) -> ApiResult<EnvironmentsResponse> {
     let run = shared.wsl.probe_runner(&reached.target);
-    let found = discover_environments(&run)
+    // Rex is read with the rest, as on any host: over a relay to its socket.
+    let rex = crate::rex::wsl_rex_host(&shared.wsl, &reached.target);
+    let hosts = shared.rex.hosts.clone();
+    let rex_read: Arc<Mutex<Option<RexReadingResponse>>> = Arc::default();
+    let read_rex: RexReader = {
+        let rex_read = rex_read.clone();
+        Box::new(move |status| {
+            Box::pin(async move {
+                let status = crate::rex::command_result(status);
+                let reading = hosts
+                    .read(&rex, Some(&status))
+                    .await
+                    .map_err(|error| error.message)?;
+                *rex_read.lock().unwrap_or_else(|held| held.into_inner()) = Some(reading.clone());
+                Ok(reading)
+            })
+        })
+    };
+    let found = discover_environments_with(&run, Some(read_rex))
         .await
         .map_err(ApiError::internal)?;
+    let rex_read = rex_read
+        .lock()
+        .unwrap_or_else(|held| held.into_inner())
+        .take();
+    shared
+        .wsl
+        .note_kept(
+            &reached,
+            WslKept::Rex,
+            // A distribution without Rex keeps no session of it.
+            rex_read
+                .as_ref()
+                .map_or(Some(0), crate::rex::rex_sessions_found),
+        )
+        .await;
     shared
         .wsl
         .note_kept(
@@ -248,7 +297,20 @@ impl Backend {
                             message: "The host does not run commands.".into(),
                         });
                     }
-                    let result = discover_environments(&runner.run).await;
+                    // Rex is read with the rest: the batch has asked the host's `rex` where
+                    // its server listens, and the sessions come over that socket.
+                    let rex = runner.rex_host(&shared, &source);
+                    let hosts = shared.rex.hosts.clone();
+                    let read_rex: RexReader = Box::new(move |status| {
+                        Box::pin(async move {
+                            let status = crate::rex::command_result(status);
+                            hosts
+                                .read(&rex, Some(&status))
+                                .await
+                                .map_err(|error| error.message)
+                        })
+                    });
+                    let result = discover_environments_with(&runner.run, Some(read_rex)).await;
                     runner.release();
                     let found = result.map_err(ApiError::internal)?;
                     Ok(EnvironmentsResponse::Ok {

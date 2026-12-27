@@ -19,6 +19,7 @@ muxus-passwords.workspace = true
 muxus-telnet.workspace = true
 muxus-tmux.workspace = true
 muxus-serial.workspace = true
+muxus-rex.workspace = true
 muxus-rdp.workspace = true
 muxus-vnc.workspace = true
 async-channel = "2"
@@ -54,6 +55,7 @@ libc = "0.2"
 
 [dev-dependencies]
 muxus-ssh = { workspace = true, features = ["testing"] }
+muxus-rex = { workspace = true, features = ["testing"] }
 muxus-tmux = { workspace = true, features = ["testing"] }
 russh = "0.67.1"
 serialport = { version = "4.7", default-features = false }

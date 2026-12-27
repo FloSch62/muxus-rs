@@ -23,7 +23,8 @@ pub const LOCAL_ENVIRONMENT_KEY: &str = "local";
 pub struct EnvironmentHost {
     pub key: String,
     pub label: String,
-    /// How sessions on this host connect; `None` for this computer.
+    /// How sessions on this host connect; `None` for this computer and for a WSL distribution
+    /// on it.
     pub profile: Option<SshProfile>,
     pub color: Option<String>,
     /// The host's own choice to be read on connect; `None` follows Settings.

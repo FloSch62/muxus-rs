@@ -1,12 +1,11 @@
 //! The heading of a pane in a split (`PaneHeading` in `components/GroupControls.tsx`): the
 //! bar on top of each pane of a layout, with what the pane holds and the pane's own actions.
 
-use muxus_app::state::pane_actions::{choose_pane, close_button_label, group_name, member_name};
+use muxus_app::state::pane_actions::{choose_pane, group_name, member_name};
 use muxus_app::state::pane_canvas::HEADING_HEIGHT;
 use muxus_app::state::tab_groups::TabLabel;
 use muxus_app::state::tab_titles::tab_title_hint;
 use muxus_app::state::tabs::{TabStatus, TerminalTab};
-use muxus_app::state::window_prefs::kept_tab_close_action;
 use muxus_app::state::workspace_layout::{PaneDirection, PaneTool};
 use muxus_ui::color::{mix_srgb, try_hex};
 use muxus_ui::gpui_kit::{
@@ -97,8 +96,7 @@ impl AppShell {
             String::new()
         };
         let owner = if owner == title { String::new() } else { owner };
-        let close_label =
-            close_button_label(tab, kept_tab_close_action(&self.prefs), &self.tabs.tabs);
+        let close_label = self.tab_close_label(tab);
         let focused = self.tabs.active_id.as_deref() == Some(tab.id.as_str());
         let ink = if focused {
             p.text.primary

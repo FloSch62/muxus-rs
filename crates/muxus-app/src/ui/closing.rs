@@ -417,7 +417,6 @@ impl AppShell {
                 ConfirmAction::DeleteFolder { key, path, label } => {
                     self.delete_folder_now(&key, &path, &label, cx)
                 }
-                ConfirmAction::EndKept => self.end_kept_confirmed(window, cx),
             }
         }
         cx.notify();

@@ -10,7 +10,6 @@ use indexmap::IndexMap;
 use muxus_app::features::wsl::{
     WslChanged, WslFeed, distribution_pictures, refresh_wsl_distributions,
 };
-use muxus_app::hosts::sidebar_sessions::{KeptLink, KeptLinkState};
 use muxus_app::hosts::wsl::{
     WslHostPlacementChange, WslListing, is_wsl_host_key, launcher_tooltip, place_wsl_hosts,
     wsl_folder_changes, wsl_order_changes, wsl_run_label, wsl_session_ready, wsl_shell_launchers,
@@ -37,10 +36,7 @@ use muxus_app::sidebar::row_clicks::click_opens_row;
 
 use crate::ui::confirm::{ConfirmAction, ConfirmDialog, ConfirmEvent, ConfirmRequest};
 use crate::ui::shell::AppShell;
-use crate::ui::sidebar::{
-    SessionSidebar, SidebarAction, SidebarEvent, label_text, now_ms, row_shell,
-};
-use crate::ui::sidebar_feed::kept_hosts;
+use crate::ui::sidebar::{SessionSidebar, SidebarAction, SidebarEvent, label_text, row_shell};
 use crate::ui::sidebar_menus::SidebarMenu;
 use crate::ui::sidebar_rows::row_action;
 
@@ -425,10 +421,7 @@ impl SessionSidebar {
             cx.listener(move |this, event: &muxus_ui::gpui_kit::ClickEvent, _, cx| {
                 cx.stop_propagation();
                 if click_opens_row(event.click_count() as u32, this.open_gesture) {
-                    cx.emit(SidebarEvent::OpenLocalShell {
-                        profile: open.clone(),
-                        plain: false,
-                    });
+                    cx.emit(SidebarEvent::OpenLocalShell(open.clone()));
                 }
             }),
         )
@@ -554,27 +547,32 @@ impl AppShell {
         let followed = hub.update(cx, |hub, cx| {
             hub.follow_wsl(&distributions, &listed, discover, cx)
         });
-        let kept = kept_hosts(cx);
-        let now = now_ms();
-        let mut changed = false;
-        for key in &followed.stopped {
-            // Nothing it kept running is left, and nothing of it can be read.
-            changed |= kept.stopped(key, now);
-            if kept.hosts.contains_key(key) {
-                changed |= kept.set_link(key, KeptLink::of(KeptLinkState::Offline));
+        let Some(rex) = self.rex_hub(cx) else {
+            return;
+        };
+        rex.update(cx, |rex, cx| {
+            for key in &followed.stopped {
+                // Nothing it kept running is left, and nothing of it can be read.
+                rex.wsl_stopped(key, cx);
             }
-        }
-        for key in kept.order.clone() {
-            if is_wsl_host_key(&key) && !followed.installed.contains(&key) {
-                changed |= kept.forget(&key);
+            // A distribution that was removed or has no row any more takes what was known
+            // of it along.
+            let gone: Vec<String> = rex
+                .hosts()
+                .order
+                .iter()
+                .filter(|key| is_wsl_host_key(key) && !followed.installed.contains(*key))
+                .cloned()
+                .collect();
+            for key in gone {
+                rex.forget_host(&key, cx);
             }
-        }
-        if changed {
-            cx.notify();
-        }
-        // Those first seen to run while workloads are not looked for: only their sessions
-        // are read (`refreshRex`).
-        self.read_kept_of(&followed.read, cx);
+            // First seen to run while workloads are not looked for: only its sessions are
+            // read (`refreshRex`).
+            for host in &followed.read {
+                let _ = rex.refresh_rex(host, false, cx);
+            }
+        });
     }
 
     /// Every host the lists show: the saved ones, and the WSL distributions

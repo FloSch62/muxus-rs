@@ -5,7 +5,8 @@
 
 use std::sync::Arc;
 
-use muxus_app::features::tmux::names::{server_name, whereabouts};
+use muxus_app::features::rex::host_mark::session_mark;
+use muxus_app::features::tmux::names::whereabouts;
 use muxus_app::hosts::VisibleNode;
 use muxus_app::hosts::session_row_actions::{SessionPlacement, move_session_row};
 use muxus_app::hosts::sidebar_sessions::{HostSessionRow, SessionNode, SessionStep};
@@ -23,7 +24,7 @@ use muxus_ui::gpui_kit::{
 };
 use muxus_ui::icon::icon;
 use muxus_ui::label::{Label, label};
-use muxus_ui::theme::{Status, Theme};
+use muxus_ui::theme::{ActiveTheme, Status, Theme};
 use muxus_ui::widgets::{IconButton, Tooltip, WorkingRing};
 
 use crate::ui::sidebar::{SessionSidebar, SidebarAction, SidebarEvent, label_text};
@@ -35,6 +36,9 @@ pub(crate) const ROW_GAP: f32 = 6.;
 const CHEVRON_WIDTH: f32 = TREE_CHEVRON_SLOT - ROW_GAP;
 /// The height the quiet text of a row is held to.
 const DETAIL_LINE: f32 = 18.;
+/// How far a name is cut for the sake of what a program reports, before the report goes
+/// instead (`NAME_FLOOR`).
+const NAME_FLOOR: f32 = 84.;
 
 /// `rowNoteTextSx`: the quiet text of a row, on one line.
 pub(crate) fn row_note(text: impl Into<SharedString>, color: Hsla) -> Label {
@@ -179,8 +183,10 @@ fn status_icon(status: &SessionStatus, open: &'static str, theme: &Theme) -> Div
         .size(px(14.));
     if status.icon == StatusIcon::Working {
         mark.child(
+            // The whole circle shows beneath an arc that says how far the program is.
             WorkingRing::new(12., color)
                 .thickness(6.)
+                .track(status.progress.is_some())
                 .progress(status.progress.map(|value| value as f32)),
         )
     } else {
@@ -188,13 +194,30 @@ fn status_icon(status: &SessionStatus, open: &'static str, theme: &Theme) -> Div
     }
 }
 
-/// Where a row beneath a host is drawn.
+/// Where a row beneath a host is drawn, and how deep: its place in the tree, less what a
+/// flat list drops.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SessionRowPlace {
     /// Part of the host tree: it takes the tree's focus and keys.
-    Tree,
+    Tree(usize),
     /// Above the tree, beneath this computer's row or a host that is not saved.
-    Pinned,
+    Pinned(usize),
+}
+
+impl SessionRowPlace {
+    /// Tells the parts of a row here from those of the same row drawn in the other place.
+    fn name(self) -> &'static str {
+        match self {
+            SessionRowPlace::Tree(_) => "Tree",
+            SessionRowPlace::Pinned(_) => "Pinned",
+        }
+    }
+
+    fn depth(self) -> usize {
+        match self {
+            SessionRowPlace::Tree(depth) | SessionRowPlace::Pinned(depth) => depth,
+        }
+    }
 }
 
 impl SessionSidebar {
@@ -208,15 +231,21 @@ impl SessionSidebar {
         node: &Arc<SessionNode>,
         place: SessionRowPlace,
         shell: Stateful<Div>,
-        theme: &Theme,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let theme = *cx.theme();
+        let theme = &theme;
         let p = theme.palette;
         let data = &node.row;
         let foldable = row.expanded.is_some();
         let expanded = row.expanded.unwrap_or(false);
         let key = row.key.clone();
-        let group: SharedString = format!("session-row-{place:?}-{key}").into();
+        let (place, depth) = (place.name(), place.depth());
+        let group: SharedString = format!("session-row-{place}-{key}").into();
+        // A session is dragged among the sessions of its host, and its row says where one
+        // would land.
+        let shell = self.with_session_drag(shell, row, node, depth, theme, cx);
 
         let stale = match data {
             HostSessionRow::KeptSession { live, .. }
@@ -293,7 +322,7 @@ impl SessionSidebar {
 
         let toggle_key = key.clone();
         let chevron = row_chevron(
-            ElementId::Name(format!("session-chevron-{place:?}-{key}").into()),
+            ElementId::Name(format!("session-chevron-{place}-{key}").into()),
             expanded,
             !foldable,
             theme,
@@ -322,31 +351,45 @@ impl SessionSidebar {
         if stale {
             name = name.color(muxus_ui::color::alpha(p.sidebar_ink, 0.72));
         }
+        // Around the name and what a program reports (`rowTextSx`). Too narrow for both,
+        // the row first cuts its name, down to a width that still tells it from its
+        // neighbours; narrower still the report goes, whole, and the name has the row: it
+        // wraps onto a second line, which the box does not show.
+        let mut lead = div()
+            .flex()
+            .flex_grow(1.)
+            .flex_shrink(1.)
+            .flex_basis(px(NAME_FLOOR))
+            .min_w_0()
+            .h(px(20.))
+            .items_center()
+            .gap(px(ROW_GAP))
+            .child(div().flex_shrink(1.).min_w(px(28.)).child(name));
+        if status_label.is_none() && !detail.is_empty() {
+            lead = lead.child(row_filling_detail(detail.clone(), theme));
+        }
         let mut text = div()
             .flex()
+            .flex_wrap()
             .flex_1()
             .min_w_0()
             .items_center()
             .gap(px(ROW_GAP))
             .h(px(20.))
             .overflow_hidden()
-            .child(div().flex_shrink(1.).min_w(px(28.)).child(name));
-        match (&status_label, detail.is_empty()) {
-            (None, false) => text = text.child(row_filling_detail(detail.clone(), theme)),
-            (None, true) => {}
-            (Some(said), _) => {
-                let status = status.as_ref().expect("a label comes with its status");
-                let said = if stale {
-                    self.last_seen(&node.host_key)
-                } else {
-                    said.clone()
-                };
-                text = text.child(div().flex_1().min_w_0()).child(
-                    div()
-                        .flex_none()
-                        .child(row_note(said, status_color(status, theme))),
-                );
-            }
+            .child(lead);
+        if let Some(said) = &status_label {
+            let status = status.as_ref().expect("a label comes with its status");
+            let said = if stale {
+                self.last_seen(&node.host_key)
+            } else {
+                said.clone()
+            };
+            text = text.child(
+                div()
+                    .flex_none()
+                    .child(row_note(said, status_color(status, theme)).no_truncate()),
+            );
         }
 
         let open_node = node.clone();
@@ -384,7 +427,7 @@ impl SessionSidebar {
             let entity = cx.entity().downgrade();
             el = el.child(row_action(
                 &group,
-                ElementId::Name(format!("session-close-{place:?}-{key}").into()),
+                ElementId::Name(format!("session-close-{place}-{key}").into()),
                 "Close",
                 close_label,
                 move |_, _, cx| {
@@ -400,7 +443,7 @@ impl SessionSidebar {
             let entity = cx.entity().downgrade();
             el = el.child(row_action(
                 &group,
-                ElementId::Name(format!("session-menu-{place:?}-{key}").into()),
+                ElementId::Name(format!("session-menu-{place}-{key}").into()),
                 "MoreVert",
                 format!("Options for {}", node.label),
                 move |event, _, cx| {
@@ -415,25 +458,13 @@ impl SessionSidebar {
         if let HostSessionRow::KeptSession { session, .. } = data {
             // The mark that says a row is a session a server keeps: it goes on running when
             // its tab closes.
-            let server = server_name(session.server());
-            el = el.child(
-                div()
-                    .id(ElementId::Name(
-                        format!("session-mark-{place:?}-{key}").into(),
-                    ))
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .child(
-                        label(server)
-                            .size(11.)
-                            .line_height(16.5)
-                            .color(p.text.secondary),
-                    )
-                    .tooltip(Tooltip::text(format!(
-                        "{server} session: it keeps running when its tab closes"
-                    ))),
-            );
+            el = el.child(session_mark(
+                &format!("{place}-{key}"),
+                session.server(),
+                theme,
+                window,
+                cx,
+            ));
         }
         if let Some(status) = &status
             && let Some(hint) = status.hint.clone().or_else(|| status.label.clone())

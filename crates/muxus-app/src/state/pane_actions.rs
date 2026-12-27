@@ -137,6 +137,27 @@ pub fn can_end_tab_terminal(tab: &TerminalTab) -> bool {
             .is_some_and(|block| !block.is_empty())
 }
 
+/// The row of a group's menu that ends the session its tabs show, and what it says where no
+/// tab of the group can ask the server (`GroupControls.tsx`).
+pub const END_SESSION_ROW: &str = "End session…";
+pub const RECONNECT_TO_END: &str = "Reconnect to end this session";
+
+/// The tab of a group that can end the group's session: the tab itself, else the first of
+/// its mates that can (`sessionTab` of `GroupControls.tsx`).
+pub fn session_tab<'a>(
+    tab: &'a TerminalTab,
+    members: &[&'a TerminalTab],
+) -> Option<&'a TerminalTab> {
+    kept_session(tab.profile.as_ref())?;
+    if can_end_tab_session(tab) {
+        return Some(tab);
+    }
+    members
+        .iter()
+        .copied()
+        .find(|member| can_end_tab_session(member))
+}
+
 pub fn close_button_label(
     tab: &TerminalTab,
     action: KeptTabCloseAction,

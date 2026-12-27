@@ -14,12 +14,12 @@ use muxus_ui::icon::icon;
 use muxus_ui::label::{Label, label};
 use muxus_ui::theme::Theme;
 
+use super::card::RunItem;
 use super::controls::{place, select_mark};
 use super::layout::{HOST_CARD_HEIGHT, ListLayout, Rect, TABLE_ROW_HEIGHT, table_columns};
 use super::model::{LiveDot, last_used_label, live_dot};
 use super::rows::ROW_GAP;
 use super::view::{HostsTab, HostsTabEvent};
-use crate::features::environments::model::LOCAL_ENVIRONMENT_KEY;
 use crate::hosts::managed::ManagedHost;
 use crate::hosts::table::{HOST_KIND_LABELS, HostsTableColumn, HostsTableRow};
 use muxus_store::prefs::hosts_table_sort::next_hosts_table_sort;
@@ -214,8 +214,14 @@ impl HostsTab {
     }
 
     /// `TableRunningRows`: what runs on the host of a row, beneath the host's name.
-    fn table_running_rows(&self, key: &str, theme: &Theme, cx: &mut Context<Self>) -> Option<Div> {
-        let rows = self.session_rows(key, theme, cx)?;
+    fn table_running_rows(
+        &self,
+        key: &str,
+        theme: &Theme,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        let rows = self.session_rows(key, theme, window, cx)?;
         Some(
             div()
                 .flex_none()
@@ -318,7 +324,24 @@ impl HostsTab {
                     )
                     .children(self.environment_mark(key, window, cx)),
             )
-            .child(cell(row.address.clone(), columns[2], theme))
+            .child(if self.kept_of(key).is_some() {
+                // What its servers have to say follows where it lives.
+                div()
+                    .flex_none()
+                    .w(px(columns[2]))
+                    .pr(px(12.))
+                    .overflow_hidden()
+                    .child(self.running_line(
+                        key,
+                        cell_text(row.address.clone(), p.text.secondary),
+                        None,
+                        &group,
+                        theme,
+                        cx,
+                    ))
+            } else {
+                cell(row.address.clone(), columns[2], theme)
+            })
             .child(cell(row.folder.clone(), columns[3], theme))
             .child(cell(row.via.clone(), columns[4], theme))
             .child(cell(kind, columns[5], theme))
@@ -360,31 +383,38 @@ impl HostsTab {
             .flex_col()
             .when(self.dragged(key), |el| el.opacity(0.4))
             .child(line)
-            .children(self.table_running_rows(key, theme, cx))
+            .children(self.table_running_rows(key, theme, window, cx))
             .into_any_element()
     }
 
-    /// `RunTableRow` for this computer.
-    pub(super) fn local_row(
+    /// `RunTableRow`: a row of the table for what is no saved host but has things running
+    /// all the same.
+    pub(super) fn run_row(
         &self,
+        item: &RunItem,
         rect: Rect,
         theme: &Theme,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let p = theme.palette;
-        let key = LOCAL_ENVIRONMENT_KEY;
+        let key = item.key.as_str();
         let columns = table_columns(rect.width);
-        let title: SharedString = "Local terminal".into();
-        let group: SharedString = "hosts-tab-host-local".into();
+        let group: SharedString = format!("hosts-tab-host-{key}").into();
         let live_tabs = self
             .sessions
             .by_key
             .get(key)
             .map_or(0, |sessions| sessions.live_tabs);
         let line = self
-            .local_gestures(
-                row_line("hosts-tab-row-local".into(), &group, false, theme),
+            .run_gestures(
+                row_line(
+                    ElementId::Name(format!("hosts-tab-row-{key}").into()),
+                    &group,
+                    false,
+                    theme,
+                ),
+                key,
                 cx,
             )
             .child(div().flex_none().w(px(columns[0])))
@@ -397,13 +427,13 @@ impl HostsTab {
                     .w(px(columns[1]))
                     .pr(px(12.))
                     .child(table_icon(
-                        icon("Terminal", 16., p.text.secondary),
+                        icon(item.glyph, 16., item.color.unwrap_or(p.text.secondary)),
                         (live_tabs > 0).then_some(LiveDot::Connected),
                         theme,
                     ))
                     .child(
                         div().flex_initial().min_w_0().child(
-                            host_name(title.clone())
+                            host_name(item.title.clone())
                                 .size(13.)
                                 .weight(450.)
                                 .tracking(-0.1)
@@ -414,12 +444,22 @@ impl HostsTab {
                     .children(self.environment_mark(key, window, cx)),
             )
             // Where it lives takes the columns a host fills with its address, folder, way
-            // in and kind.
-            .child(cell(
-                "Shell on this computer",
-                columns[2..6].iter().sum(),
-                theme,
-            ))
+            // in and kind; what its servers have to say follows it there.
+            .child(
+                div()
+                    .flex_none()
+                    .w(px(columns[2..6].iter().sum()))
+                    .pr(px(12.))
+                    .overflow_hidden()
+                    .child(self.running_line(
+                        key,
+                        cell_text(item.subtitle, p.text.secondary),
+                        self.save_link(item, theme, cx),
+                        &group,
+                        theme,
+                        cx,
+                    )),
+            )
             .child(
                 div()
                     .flex()
@@ -428,14 +468,14 @@ impl HostsTab {
                     .justify_end()
                     .gap(px(ROW_GAP))
                     .w(px(columns[6]))
-                    .children(self.running_actions(key, &group, "New terminal", cx))
-                    .child(self.menu_handle(key, &title, &group, 15., 4., cx)),
+                    .children(self.running_actions(key, &group, item.plain_label, cx))
+                    .child(self.menu_handle(key, &item.title, &group, 15., 4., cx)),
             );
         place(div(), &rect)
             .flex()
             .flex_col()
             .child(line)
-            .children(self.table_running_rows(key, theme, cx))
+            .children(self.table_running_rows(key, theme, window, cx))
             .into_any_element()
     }
 }
@@ -459,7 +499,7 @@ mod tests {
                 }],
             }],
             sorted: Vec::new(),
-            dragging: false,
+            ..ListShape::default()
         })
     }
 

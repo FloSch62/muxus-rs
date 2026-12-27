@@ -206,7 +206,9 @@ impl AppShell {
     pub fn perform_launch(&mut self, planned: PlannedLaunch, cx: &mut Context<Self>) {
         let mut failed = false;
         match planned.action {
-            PlannedAction::ConnectTarget { target } => self.connect_typed(&target, cx),
+            PlannedAction::ConnectTarget { target } => {
+                self.connect_to_target(&target, &target, None, cx);
+            }
             PlannedAction::OpenProfile {
                 profile,
                 title,
@@ -224,7 +226,9 @@ impl AppShell {
                 }
             }
             PlannedAction::ConnectHost { host } => match self.launch_host(&host) {
-                Some(host) => self.connect_saved(&host, cx),
+                Some(host) => {
+                    self.connect_host(&host, None, cx);
+                }
                 None => failed = true,
             },
             PlannedAction::LaunchFolder { hosts, .. } => {
@@ -233,7 +237,7 @@ impl AppShell {
                     .filter_map(|host| self.launch_host(host))
                     .collect();
                 for host in hosts {
-                    self.connect_saved(&host, cx);
+                    self.connect_host(&host, None, cx);
                 }
             }
             PlannedAction::OpenWorkspace { workspace } => {

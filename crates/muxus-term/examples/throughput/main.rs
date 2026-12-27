@@ -2,7 +2,8 @@
 //!
 //! ```text
 //! cargo run --release -p muxus-term --example throughput [-- [STREAM…] [--engine|--emulator]
-//!     [--chunk BYTES] [--size COLSxROWS] [--scrollback LINES] [--runs N] [--resize|--frames]]
+//!     [--chunk BYTES] [--size COLSxROWS] [--scrollback LINES] [--runs N]
+//!     [--resize|--frames|--fill]]
 //! ```
 //!
 //! Feeds each stream in 16 KiB pieces (what the app's output pump hands the emulator) into a
@@ -24,6 +25,13 @@
 //! screen the emulator names as changed ([`Emulator::take_changed_rows`]) and the time to read
 //! their cells, beside the time to read every row of the screen.
 
+//!
+//! `--fill` reports what the first rows of a scrollback cost, with the lines of `seq`: into an
+//! empty scrollback, into the full one, after it was packed and after a clear, each with the
+//! page faults of the thread, the resident memory it added, the time and the longest single
+//! write. Twice: in pieces of `--chunk` bytes, and with every piece ended after the line feeds
+//! the emulator names ([`Emulator::new_rows_per_write`]), as the app's output pump ends them.
+
 mod streams;
 
 use std::time::Instant;
@@ -42,6 +50,7 @@ struct Options {
     runs: usize,
     resize: bool,
     frames: bool,
+    fill: bool,
 }
 
 fn options() -> Options {
@@ -56,6 +65,7 @@ fn options() -> Options {
         runs: 1,
         resize: false,
         frames: false,
+        fill: false,
     };
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -73,6 +83,7 @@ fn options() -> Options {
             "--runs" => options.runs = value("--runs").parse().expect("--runs N"),
             "--resize" => options.resize = true,
             "--frames" => options.frames = true,
+            "--fill" => options.fill = true,
             "--size" => {
                 let size = value("--size");
                 let (cols, rows) = size.split_once('x').expect("--size COLSxROWS");
@@ -83,7 +94,7 @@ fn options() -> Options {
                 println!(
                     "throughput [seq|log|ansi-log|ls|htop|vim …] [--engine|--emulator] \
                      [--chunk BYTES] [--size COLSxROWS] [--scrollback LINES] [--runs N] \
-                     [--resize|--frames]"
+                     [--resize|--frames|--fill]"
                 );
                 std::process::exit(0);
             }
@@ -174,12 +185,108 @@ fn emulator(options: &Options, data: &[u8]) -> f64 {
     took
 }
 
-/// The process's resident memory in bytes (`VmRSS`), where `/proc` tells it.
+/// The process's resident memory in bytes, where `/proc` tells it: the memory it asked for
+/// (`RssAnon`), which is what an emulator holds. The whole of it (`VmRSS`) would count the
+/// pages of the program's own code that a first run through the emulator reads in as well, a
+/// few hundred kB that change with every build.
 fn resident_bytes() -> Option<u64> {
     let status = std::fs::read_to_string("/proc/self/status").ok()?;
-    let line = status.lines().find(|line| line.starts_with("VmRSS:"))?;
+    let line = status
+        .lines()
+        .find(|line| line.starts_with("RssAnon:"))
+        .or_else(|| status.lines().find(|line| line.starts_with("VmRSS:")))?;
     let kb: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
     Some(kb * 1024)
+}
+
+/// Minor page faults of this thread so far, where `/proc` tells them.
+fn page_faults() -> Option<u64> {
+    let stat = std::fs::read_to_string("/proc/thread-self/stat").ok()?;
+    let fields = stat.rsplit_once(") ")?.1;
+    fields.split_whitespace().nth(7)?.parse().ok()
+}
+
+/// What writing some lines cost an emulator.
+struct Written {
+    writes: usize,
+    faults: Option<u64>,
+    /// Resident KiB the process added (or gave back).
+    resident: Option<i64>,
+    /// Milliseconds for all the writes, and for the longest of them.
+    took: f64,
+    longest: f64,
+}
+
+/// Write `data` in pieces of `chunk` bytes; with `cut`, a piece also ends after the line feeds
+/// the emulator names for it.
+fn write_pieces(emulator: &mut Emulator, data: &[u8], chunk: usize, cut: bool) -> Written {
+    let (faults, resident) = (page_faults(), resident_bytes());
+    let (mut writes, mut longest) = (0, 0.0f64);
+    let started = Instant::now();
+    let mut rest = data;
+    while !rest.is_empty() {
+        let mut end = rest.len().min(chunk);
+        if cut && let Some(rows) = emulator.new_rows_per_write() {
+            let last = rest[..end]
+                .iter()
+                .enumerate()
+                .filter(|(_, byte)| **byte == b'\n')
+                .nth(rows.saturating_sub(1));
+            if let Some((at, _)) = last {
+                end = at + 1;
+            }
+        }
+        let (piece, tail) = rest.split_at(end);
+        let write = Instant::now();
+        emulator.write(piece);
+        let _ = emulator.take_events();
+        longest = longest.max(write.elapsed().as_secs_f64() * 1e3);
+        writes += 1;
+        rest = tail;
+    }
+    Written {
+        writes,
+        faults: faults
+            .zip(page_faults())
+            .map(|(before, after)| after - before),
+        resident: resident
+            .zip(resident_bytes())
+            .map(|(before, after)| (after as i64 - before as i64) / 1024),
+        took: started.elapsed().as_secs_f64() * 1e3,
+        longest,
+    }
+}
+
+/// The steps of `--fill`: the lines written in each, and what they cost.
+fn fill(options: &Options, cut: bool) -> Vec<(&'static str, usize, Written)> {
+    let data = streams::seq();
+    let mut lines = data.split_inclusive(|byte| *byte == b'\n');
+    let mut next =
+        |count: usize| -> Vec<u8> { lines.by_ref().take(count).flatten().copied().collect() };
+    let theme = terminal_scheme(None, &[]).theme.clone();
+    let mut emulator = Emulator::new(
+        EmulatorConfig {
+            cols: options.cols as u16,
+            rows: options.rows as u16,
+            scrollback: options.scrollback,
+        },
+        &theme,
+    );
+    let (full, first) = (options.scrollback, options.scrollback + options.rows);
+    let mut steps = Vec::new();
+    let mut step = |name: &'static str, emulator: &mut Emulator, count: usize| {
+        let written = write_pieces(emulator, &next(count), options.chunk, cut);
+        steps.push((name, count, written));
+    };
+    step("an empty scrollback", &mut emulator, first);
+    step("the full scrollback", &mut emulator, full);
+    while emulator.compact_scrollback(1) {}
+    step("after packing it", &mut emulator, full);
+    step("full again", &mut emulator, full);
+    emulator.clear();
+    step("after a clear", &mut emulator, first);
+    std::hint::black_box(emulator.content_generation());
+    steps
 }
 
 /// What an emulator filled with a stream holds and what a resize costs it.
@@ -304,6 +411,39 @@ fn best(runs: usize, mut run: impl FnMut() -> f64) -> f64 {
 
 fn main() {
     let options = options();
+    if options.fill {
+        for cut in [false, true] {
+            println!(
+                "{}x{}, {} lines of scrollback, lines of seq in {} byte pieces{}",
+                options.cols,
+                options.rows,
+                options.scrollback,
+                options.chunk,
+                if cut {
+                    ", ended after the line feeds the emulator names"
+                } else {
+                    ""
+                }
+            );
+            println!(
+                "{:<22} {:>7} {:>7} {:>12} {:>13} {:>8} {:>17}",
+                "into", "lines", "writes", "page faults", "resident KiB", "ms", "longest write ms"
+            );
+            for (name, lines, written) in fill(&options, cut) {
+                let count =
+                    |value: Option<i64>| value.map_or("-".to_string(), |value| value.to_string());
+                println!(
+                    "{name:<22} {lines:>7} {:>7} {:>12} {:>13} {:>8.2} {:>17.3}",
+                    written.writes,
+                    count(written.faults.map(|faults| faults as i64)),
+                    count(written.resident),
+                    written.took,
+                    written.longest,
+                );
+            }
+        }
+        return;
+    }
     if options.frames {
         println!(
             "{}x{}, {} lines of scrollback, a frame after every {} bytes",

@@ -35,6 +35,8 @@
 //! - `new-pane`: the same web-01 with a pane added to its right that still asks what to show.
 //! - `new-tab-sessions`: the page of `new-tab` once build-01 was found to keep two tmux
 //!   sessions: its "Sessions" list.
+//! - `rex`: build-01 connected, the sidebar 330 wide, with the sessions its Rex server keeps
+//!   beneath its row (`ui::rex_scenes`).
 //! - `search`: web-01 after `tailaccess`, with Find open on "healthz" (`terminal-search`).
 //! - `graphics`: build-01 showing what the file `MUXUS_SCENE_FEED` names as its program's
 //!   output: a picture, for comparing where it lands with `kitty-graphics`.
@@ -81,6 +83,9 @@ enum Step {
     /// Show the bytes of the file `MUXUS_SCENE_FEED` names in the active terminal, as output
     /// of its program.
     Feed,
+    /// The shell of the active terminal says which folder it is in, as one with shell
+    /// integration does; the demo's shell says nothing.
+    Folder(&'static str),
     Split(PaneDirection),
     Wait(u64),
     /// A line in the performance log.
@@ -156,6 +161,16 @@ pub fn open_scene(shell: &mut AppShell, scene: &str, cx: &mut Context<AppShell>)
             reference_window(shell);
             shell.tabs.open_hosts();
             Vec::new()
+        }
+        // The documentation's picture of kept sessions: build-01 and what its Rex keeps.
+        "rex" => {
+            crate::ui::rex_scenes::set_up(shell, cx);
+            open_demo_host(shell, crate::ui::rex_scenes::HOST, cx);
+            shell.workspace_name = "Workspace 1".into();
+            shell.forwards.total = 1;
+            shell.forwards.active = 1;
+            shell.prefs.sidebar_width = 330.;
+            vec![Step::Prompt, Step::Folder(crate::ui::rex_scenes::FOLDER)]
         }
         // The sidebar on the other side of the window: its rail, its labels and the edge
         // of its panel mirrored.
@@ -327,13 +342,14 @@ pub fn open_scene(shell: &mut AppShell, scene: &str, cx: &mut Context<AppShell>)
                 Step::Do(open_new_tab),
             ]
         }
-        // The page with sessions to come back to. Nothing in the window reads the servers
-        // yet, so the scene puts what a reading of build-01 would leave in the store.
+        // The page with sessions to come back to: the scene puts what a reading of build-01
+        // leaves in the store the page lists from.
         "new-tab-sessions" => {
             reference_window(shell);
             open_demo_host(shell, "web-01", cx);
             if let Some(record) = demo_kept_host() {
-                crate::ui::sidebar_feed::kept_hosts(cx).keep(record);
+                let window = cx.entity_id();
+                crate::ui::sidebar_feed::kept_hosts(cx, window).keep(record);
             }
             vec![
                 Step::Run("status", 900),
@@ -725,6 +741,14 @@ async fn run_steps(this: WeakEntity<AppShell>, steps: Vec<Step>, cx: &mut AsyncA
                 let _ = this.update(cx, |shell, cx| {
                     if let Some(view) = shell.active_terminal() {
                         view.update(cx, |view, cx| view.write_output(&bytes, cx));
+                    }
+                });
+            }
+            Step::Folder(folder) => {
+                let report = format!("\x1b]7;file://{folder}\x1b\\");
+                let _ = this.update(cx, |shell, cx| {
+                    if let Some(view) = shell.active_terminal() {
+                        view.update(cx, |view, cx| view.write_output(report.as_bytes(), cx));
                     }
                 });
             }

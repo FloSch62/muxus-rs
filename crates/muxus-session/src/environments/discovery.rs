@@ -1,6 +1,8 @@
 //! What a host runs, read with its own tools (`server/src/environments/discovery.ts`).
 
 use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::LazyLock;
 
 use muxus_core::environments::{
@@ -11,6 +13,8 @@ use muxus_core::environments::{
     LibvirtUri, ProxmoxAction, ProxmoxEnvironment, ProxmoxGuestType, VncEndpoint,
     is_container_name,
 };
+use muxus_core::rex::RexReadingResponse;
+use muxus_rex::REX_STATUS_COMMAND;
 use regex::Regex;
 
 use super::parse::{
@@ -32,6 +36,13 @@ pub struct DiscoveryResult {
     pub environments: Vec<HostEnvironment>,
     pub problems: Vec<EnvironmentProblem>,
 }
+
+/// A reading of a host's Rex server under way; `Err` says why the host could not be asked.
+pub type RexRead = Pin<Box<dyn Future<Output = Result<RexReadingResponse, String>> + Send>>;
+
+/// Reads a host's Rex server from what its `rex` said about itself. Rex is read over its own
+/// protocol, which only the caller knows how to reach.
+pub type RexReader = Box<dyn FnOnce(ProbeResult) -> RexRead + Send>;
 
 fn discovery_probes() -> Vec<Probe> {
     vec![
@@ -74,6 +85,7 @@ fn discovery_probes() -> Vec<Probe> {
         Probe::new("virsh-version", &["virsh", "--version"]),
         virsh_list_probe("virsh-system", LibvirtUri::System),
         virsh_list_probe("virsh-session", LibvirtUri::Session),
+        Probe::new(REX_STATUS_COMMAND.id, REX_STATUS_COMMAND.argv),
     ]
     .into_iter()
     .chain(crate::tmux::discovery_probes())
@@ -154,8 +166,18 @@ async fn run(run: &ProbeRunner, probes: Vec<Probe>) -> Result<ProbeResults, Stri
     run(probes).await
 }
 
-/// Everything a host runs that Muxus can enter: one batch, plus one for lab addresses.
+/// Everything a host runs that Muxus can enter: one batch, plus one for lab addresses. A
+/// Rex server is not among it: only [`discover_environments_with`] is told how to read one.
 pub async fn discover_environments(runner: &ProbeRunner) -> Result<DiscoveryResult, String> {
+    discover_environments_with(runner, None).await
+}
+
+/// [`discover_environments`], with the host's Rex server read by `read_rex` from what the
+/// batch's status command answered (`discoverEnvironments(run, readRex)`).
+pub async fn discover_environments_with(
+    runner: &ProbeRunner,
+    read_rex: Option<RexReader>,
+) -> Result<DiscoveryResult, String> {
     let results = run(runner, discovery_probes()).await?;
     let mut environments = Vec::new();
     let mut problems = Vec::new();
@@ -271,6 +293,22 @@ pub async fn discover_environments(runner: &ProbeRunner) -> Result<DiscoveryResu
 
     environments.extend(libvirt_environments(&results, &mut problems));
 
+    if let Some(read_rex) = read_rex
+        && let Some(status) = results.get(REX_STATUS_COMMAND.id)
+        && *status != ProbeResult::Missing
+    {
+        let rex = read_rex(status.clone())
+            .await
+            .unwrap_or_else(|problem| RexReadingResponse {
+                environment: None,
+                problem: Some(problem),
+            });
+        environments.extend(rex.environment.map(HostEnvironment::Rex));
+        problems.extend(rex.problem.map(|message| EnvironmentProblem {
+            provider: EnvironmentProvider::Rex,
+            message,
+        }));
+    }
     // tmux answers on its command line: what it keeps running is in the batch already.
     let tmux = crate::tmux::discovered(&results);
     environments.extend(tmux.environment.map(HostEnvironment::Tmux));

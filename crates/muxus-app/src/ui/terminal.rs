@@ -67,7 +67,9 @@ use muxus_term_view::{
 use muxus_ui::gpui_kit::{AppContext, ClipboardItem, Context, Entity, Subscription, Task, Window};
 use muxus_ui::theme::{ActiveTheme, Status};
 
+use crate::ui::rex::connects_unattended;
 use crate::ui::shell::{AppShell, ShellMenu};
+use muxus_app::features::rex::replies::{is_graphics_reply, mutes_replies};
 
 #[path = "terminal_typing.rs"]
 mod typing;
@@ -471,6 +473,8 @@ impl AppShell {
                 }
             });
         }
+        // The servers that answer for the colors hear of the new ones.
+        self.send_rex_colors(cx);
     }
 
     /// Automatic reconnecting was turned off while a tab waits for its next attempt: the wait
@@ -641,7 +645,13 @@ impl AppShell {
         let settings = self.terminal_settings(&info.id, &info.profile, dark);
         let (channels, ends) = TransportChannels::pair(256);
         let view = new_terminal_view(channels, settings, window, cx);
-        view.update(cx, |view, _| view.set_app_pastes(true));
+        // A terminal a server keeps leaves what programs ask of it unanswered: the server
+        // has answered already.
+        let muted = mutes_replies(Some(&info.profile));
+        view.update(cx, |view, _| {
+            view.set_app_pastes(true);
+            view.set_replies_muted(muted);
+        });
         let replayed = carry.is_some();
         if let Some((buffer, zoom_steps)) = carry {
             view.update(cx, |view, cx| {
@@ -951,6 +961,7 @@ impl AppShell {
             && tab.reconnect_mode.is_none())
         .then(|| tab.terminal_cwd.clone())
         .flatten();
+        let muted = mutes_replies(tab.profile.as_ref());
         let carried_logging = terminal.carried_logging.take();
         terminal.logging = carried_logging.clone();
         // A tab moved from another window takes over the live session there.
@@ -970,14 +981,15 @@ impl AppShell {
                     cols: u32::from(size.cols),
                     rows: u32::from(size.rows),
                     logging: carried_logging,
-                    unattended: None,
+                    // A connect the window makes by itself asks the person nothing.
+                    unattended: connects_unattended(&tab).then_some(true),
                 };
                 debug_assert_eq!(connect_size(&connect).cols, size.cols.max(1));
                 connect
             }
         };
         let fresh_session = matches!(connect, TerminalClientMessage::Connect { .. });
-        let link = crate::ui::kept_sessions::start_session(self.data.as_ref(), connect);
+        let link = self.data.open_terminal(connect);
         let generation = terminal.generation;
         let gate = Arc::new(Mutex::new(InputGate::default()));
         let writer = link.writer.clone();
@@ -1034,22 +1046,19 @@ impl AppShell {
                 // the emulator a few microseconds per line, so pieces keep each
                 // turn on the UI thread short.
                 while !queue.is_empty() {
-                    let mut part = Vec::new();
-                    let mut part_bytes = 0;
-                    while let Some(event) = queue.front() {
-                        let len = match event {
-                            LinkEvent::Data(data) => data.len(),
-                            _ => 0,
-                        };
-                        if !part.is_empty() && part_bytes + len > OUTPUT_PIECE {
-                            break;
-                        }
-                        part_bytes += len;
-                        part.extend(queue.pop_front());
-                    }
+                    // While a row that scrolls away costs the terminal new memory, a piece
+                    // is cut by its line feeds too: thousands of short lines in one update
+                    // held the thread for milliseconds.
+                    let rows = this
+                        .read_with(cx, |this, cx| this.new_rows_per_write(&tab, cx))
+                        .ok()
+                        .flatten();
+                    let (part, part_bytes) = take_piece(&mut queue, rows);
                     let closed = part
                         .iter()
                         .any(|event| matches!(event, LinkEvent::Closed { .. }));
+                    let perf = crate::ui::perf::perf();
+                    let before = perf.and_then(|_| crate::ui::perf::thread_use());
                     let started = Instant::now();
                     let updated = this
                         .update(cx, |this, cx| {
@@ -1057,8 +1066,12 @@ impl AppShell {
                         })
                         .is_ok();
                     last_update = Some(Instant::now());
-                    if let Some(perf) = crate::ui::perf::perf() {
-                        perf.batch(part_bytes, started.elapsed());
+                    if let Some(perf) = perf {
+                        let took = started.elapsed();
+                        let used = before
+                            .zip(crate::ui::perf::thread_use())
+                            .map(|(before, after)| after.since(before));
+                        perf.batch(part_bytes, took, used);
                     }
                     if !updated || closed {
                         ended = true;
@@ -1086,6 +1099,12 @@ impl AppShell {
         let inputs = cx.background_spawn(async move {
             while let Ok(message) = input.recv().await {
                 let input = match message {
+                    // The answer to a picture a program sent: the server gave it already.
+                    TransportInput::Data(data)
+                        if muted && std::str::from_utf8(&data).is_ok_and(is_graphics_reply) =>
+                    {
+                        continue;
+                    }
                     TransportInput::Data(data) => {
                         let held = {
                             let mut gate = input_gate.lock().unwrap_or_else(|p| p.into_inner());
@@ -1173,6 +1192,13 @@ impl AppShell {
         if let Some(view) = self.terminal_of(tab_id) {
             view.update(cx, |view, cx| view.write_output(text.as_bytes(), cx));
         }
+    }
+
+    /// The most line feeds the next piece of a tab's output should carry, while its terminal
+    /// names a number (`Emulator::new_rows_per_write`).
+    fn new_rows_per_write(&self, tab_id: &str, cx: &muxus_ui::gpui_kit::App) -> Option<usize> {
+        let terminal = self.terminals.get(tab_id)?;
+        terminal.view.read(cx).emulator().new_rows_per_write()
     }
 
     /// The session pump's batch: output into the view, control messages into the tab.
@@ -1328,30 +1354,35 @@ impl AppShell {
                 true
             }
             TerminalServerMessage::TransferReady => false,
-            // The server of a kept terminal (Rex, tmux) said that its session changed
-            // (`rexTabNews`): renamed, the tab asks for it by the new name from now on. Where
-            // the host's sessions are remembered the host is read again right away
-            // (`readForNews`), and that reading names the tab.
+            // The server said so itself: the tab and the lists follow now, not at the next
+            // look.
             TerminalServerMessage::KeptSession { name } => {
-                let host = self.kept_news_host(tab_id, cx);
-                if let Some(host) = &host {
-                    self.read_kept_for_news(host, cx);
-                }
-                muxus_app::state::kept_tabs::kept_session_news(
-                    &mut self.tabs,
-                    tab_id,
-                    name.as_deref(),
-                    host.is_some(),
-                )
+                self.rex_tab_news(tab_id, name.as_deref(), cx);
+                false
             }
             // A shell in a tmux pane seldom reports its folder; tmux knows it all the same.
             TerminalServerMessage::TerminalCwd { cwd } => {
-                muxus_app::state::kept_tabs::follow_kept_cwd(&mut self.tabs, tab_id, &cwd)
+                let follows = cwd.starts_with('/')
+                    && self
+                        .tabs
+                        .tab(tab_id)
+                        .is_some_and(|tab| tab.terminal_cwd.as_deref() != Some(cwd.as_str()));
+                if follows {
+                    self.tabs.update(
+                        tab_id,
+                        TabPatch {
+                            terminal_cwd: Some(Some(cwd)),
+                            ..Default::default()
+                        },
+                    );
+                }
+                follows
             }
-            // The size a pane has on its server: `kept_tabs::pinned_size` says whether the
-            // terminal is drawn at it, which the terminal view cannot do yet (it fits its
-            // grid to its pane). `rex-open` is Rex's.
-            TerminalServerMessage::TerminalSize { .. } | TerminalServerMessage::RexOpen { .. } => {
+            // The size its server gives the terminal (`applyServerSize`): the view draws at
+            // the size of its pane and cannot be held to another yet.
+            TerminalServerMessage::TerminalSize { .. } => false,
+            TerminalServerMessage::RexOpen { id, url } => {
+                self.rex_open_asked(tab_id, &id, &url, cx);
                 false
             }
             TerminalServerMessage::Status { message, transient } => {
@@ -1467,11 +1498,15 @@ impl AppShell {
                         ..Default::default()
                     },
                 );
-                // Reconnecting or restoring the tab returns to this very terminal.
-                if let Some(kept) = &kept {
-                    muxus_app::state::kept_tabs::kept_tab_attached(&mut self.tabs, tab_id, kept);
+                let changed =
+                    self.on_session_ready(tab_id, kind, conn_id, sftp_available, summary, cx);
+                match kept {
+                    Some(kept) => {
+                        self.rex_tab_ready(tab_id, &kept, cx);
+                        true
+                    }
+                    None => changed,
                 }
-                self.on_session_ready(tab_id, kind, conn_id, sftp_available, summary, cx)
             }
             TerminalServerMessage::LoginSequence {
                 state,
@@ -2691,6 +2726,66 @@ fn push_split(queue: &mut VecDeque<LinkEvent>, event: LinkEvent) {
     }
 }
 
+/// The next piece of the queue, for one update: events up to [`OUTPUT_PIECE`] bytes of output
+/// and, when `rows` names a number, up to that many line feeds (output past the last of them
+/// stays queued). Returns the piece and the bytes of output in it.
+fn take_piece(queue: &mut VecDeque<LinkEvent>, rows: Option<usize>) -> (Vec<LinkEvent>, usize) {
+    let mut piece = Vec::new();
+    let mut bytes = 0;
+    let mut rows = rows.map(|rows| rows.max(1));
+    while let Some(event) = queue.front_mut() {
+        let LinkEvent::Data(data) = event else {
+            piece.extend(queue.pop_front());
+            continue;
+        };
+        if !piece.is_empty() && bytes + data.len() > OUTPUT_PIECE {
+            break;
+        }
+        let cut = match rows.as_mut() {
+            Some(left) => match line_feed_cut(data, *left) {
+                Ok(cut) => Some(cut),
+                Err(seen) => {
+                    *left -= seen;
+                    None
+                }
+            },
+            None => None,
+        };
+        match cut {
+            Some(cut) if cut < data.len() => {
+                let rest = data.split_off(cut);
+                bytes += cut;
+                piece.push(LinkEvent::Data(std::mem::replace(data, rest)));
+                break;
+            }
+            Some(_) => {
+                bytes += data.len();
+                piece.extend(queue.pop_front());
+                break;
+            }
+            None => {
+                bytes += data.len();
+                piece.extend(queue.pop_front());
+            }
+        }
+    }
+    (piece, bytes)
+}
+
+/// Where `data` is past its `count`th line feed, or how many line feeds it has when fewer.
+fn line_feed_cut(data: &[u8], count: usize) -> Result<usize, usize> {
+    let mut seen = 0;
+    for (at, byte) in data.iter().enumerate() {
+        if *byte == b'\n' {
+            seen += 1;
+            if seen == count {
+                return Ok(at + 1);
+            }
+        }
+    }
+    Err(seen)
+}
+
 fn queued_bytes(queue: &VecDeque<LinkEvent>) -> usize {
     queue
         .iter()
@@ -2844,5 +2939,71 @@ mod tests {
             screen(&term)[6..],
             ["program row 10", "[connection lost]", PROMPT, ""]
         );
+    }
+
+    /// What `take_piece` hands out of `events`, piece by piece: the output of each as text,
+    /// with a `!` where the channel ends.
+    fn pieces(events: Vec<LinkEvent>, rows: Option<usize>) -> Vec<String> {
+        let mut queue: VecDeque<LinkEvent> = events.into();
+        let mut out = Vec::new();
+        while !queue.is_empty() {
+            let (piece, bytes) = take_piece(&mut queue, rows);
+            let mut text = String::new();
+            let mut counted = 0;
+            for event in piece {
+                match event {
+                    LinkEvent::Data(data) => {
+                        counted += data.len();
+                        text.push_str(&String::from_utf8_lossy(&data));
+                    }
+                    LinkEvent::Closed { .. } => text.push('!'),
+                    LinkEvent::Message(_) => text.push('?'),
+                }
+            }
+            assert_eq!(bytes, counted);
+            out.push(text);
+        }
+        out
+    }
+
+    #[test]
+    fn a_piece_of_output_ends_after_the_line_feeds_the_terminal_names() {
+        let data = |text: &str| LinkEvent::Data(text.as_bytes().to_vec());
+        // No number: the events as they come, up to the size of a piece.
+        assert_eq!(
+            pieces(vec![data("1\n2\n3\n"), data("4\n")], None),
+            ["1\n2\n3\n4\n"]
+        );
+        // Two line feeds a piece: cut inside an event and counted across events, nothing lost.
+        assert_eq!(
+            pieces(vec![data("1\n2\n3\n"), data("4\n5"), data("\n6")], Some(2)),
+            ["1\n2\n", "3\n4\n", "5\n6"]
+        );
+        // An event that ends with the last line feed goes whole, and ends the piece.
+        assert_eq!(
+            pieces(vec![data("1\n2\n"), data("3\n")], Some(2)),
+            ["1\n2\n", "3\n"]
+        );
+        // The end of the channel stays behind the output before it.
+        assert_eq!(
+            pieces(
+                vec![data("1\n2\n3"), LinkEvent::Closed { reason: None }],
+                Some(1)
+            ),
+            ["1\n", "2\n", "3!"]
+        );
+        assert_eq!(pieces(vec![data("1\n2\n")], Some(0)), ["1\n", "2\n"]);
+        // The size of a piece holds either way.
+        let big = vec![b'x'; OUTPUT_PIECE - 1];
+        for rows in [None, Some(5)] {
+            let sizes: Vec<usize> = pieces(
+                vec![LinkEvent::Data(big.clone()), data("ab"), data("c")],
+                rows,
+            )
+            .iter()
+            .map(String::len)
+            .collect();
+            assert_eq!(sizes, [OUTPUT_PIECE - 1, 3]);
+        }
     }
 }

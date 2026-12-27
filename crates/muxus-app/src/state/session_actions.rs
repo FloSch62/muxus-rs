@@ -96,7 +96,27 @@ pub fn open_or_replace(
         .unwrap_or_else(|| tabs.open(profile, title))
 }
 
-/// `connectTarget`: an ssh_config alias or an ad-hoc `[user@]host[:port]`.
+/// What a launcher opens where new terminals are sessions a Rex server or tmux keeps: given
+/// the profile of an ordinary tab, and the id of the saved host it is of (nothing for an SSH
+/// destination), the profile to open (`newTerminalsServer` in `connectTarget`,
+/// `savedHostSessionProfile`). The caller's, which knows the hosts servers were found on.
+pub type AsNewTerminal<'a> = &'a dyn Fn(SessionProfile, Option<&str>) -> SessionProfile;
+
+/// The server a profile asks for a session of its own, as the launchers tell one launch from
+/// another by it: a click that starts a kept session is not a repeat of one that did not.
+fn kept_server(profile: &SessionProfile) -> &'static str {
+    let environment = match profile {
+        SessionProfile::Ssh(profile) => profile.environment.as_ref(),
+        SessionProfile::Local(profile) => profile.environment.as_ref(),
+        _ => None,
+    };
+    environment
+        .and_then(|environment| environment.session_server())
+        .map_or("", |server| server.as_str())
+}
+
+/// `connectTarget`: an ssh_config alias or an ad-hoc `[user@]host[:port]`, as an ordinary
+/// session (`plain`).
 pub fn connect_target(
     tabs: &mut TabsState,
     guard: &mut LaunchGuard,
@@ -105,8 +125,27 @@ pub fn connect_target(
     replace: Option<&str>,
     now: Instant,
 ) -> String {
-    let profile = crate::model::ssh_profile(target);
-    let key = format!("ssh:{target}:{}", replace.unwrap_or(""));
+    connect_target_as(tabs, guard, target, title, replace, now, &|profile, _| {
+        profile
+    })
+}
+
+/// `connectTarget` where new terminals may be sessions a server keeps.
+pub fn connect_target_as(
+    tabs: &mut TabsState,
+    guard: &mut LaunchGuard,
+    target: &str,
+    title: &str,
+    replace: Option<&str>,
+    now: Instant,
+    as_new: AsNewTerminal<'_>,
+) -> String {
+    let profile = as_new(crate::model::ssh_profile(target), None);
+    let key = format!(
+        "ssh:{target}:{}:{}",
+        kept_server(&profile),
+        replace.unwrap_or("")
+    );
     guard.launch_once(tabs, key, now, |tabs| {
         open_or_replace(tabs, profile, title, replace)
     })
@@ -173,7 +212,8 @@ fn open_web_tab(tabs: &TabsState, host_id: &str) -> Option<String> {
 }
 
 /// `connectManagedHost`: connect a listed host with its display name and color
-/// carried into the tab, preserving the visual cue after the sidebar is hidden.
+/// carried into the tab, preserving the visual cue after the sidebar is hidden. An ordinary
+/// session (`plain`).
 ///
 /// A saved page that opens in a browser instead has no tab: the answer is empty, and the
 /// window hands the page over.
@@ -196,6 +236,21 @@ pub fn connect_managed_host_with(
     options: OpenOptions,
     now: Instant,
 ) -> String {
+    connect_managed_host_as(tabs, guard, host, replace, options, now, &|profile, _| {
+        profile
+    })
+}
+
+/// `connectManagedHost` where new terminals may be sessions a server keeps.
+pub fn connect_managed_host_as(
+    tabs: &mut TabsState,
+    guard: &mut LaunchGuard,
+    host: &ManagedHost,
+    replace: Option<&str>,
+    options: OpenOptions,
+    now: Instant,
+    as_new: AsNewTerminal<'_>,
+) -> String {
     let color = host.metadata().and_then(|metadata| metadata.color.clone());
     let id = match host {
         ManagedHost::Ssh(entry) => {
@@ -204,12 +259,12 @@ pub fn connect_managed_host_with(
                 .as_ref()
                 .and_then(|metadata| metadata.display_name.clone())
                 .unwrap_or_else(|| entry.alias.clone());
-            connect_target(tabs, guard, &entry.alias, &title, replace, now)
+            connect_target_as(tabs, guard, &entry.alias, &title, replace, now, as_new)
         }
         // A distribution is entered by the shell that stands for it.
         ManagedHost::Wsl(entry) => {
             let (profile, title) =
-                crate::features::launcher::sessions::local_shell_launch(&entry.launcher);
+                crate::features::launcher::sessions::local_shell_session(&entry.launcher, as_new);
             open_local_terminal(tabs, guard, profile, &title, replace, now)
         }
         ManagedHost::Profile(entry) => {
@@ -236,9 +291,17 @@ pub fn connect_managed_host_with(
                     return open;
                 }
             }
-            let profile = with_profile_id(entry.profile.to_session_profile(), &entry.id);
+            let profile = as_new(
+                with_profile_id(entry.profile.to_session_profile(), &entry.id),
+                Some(&entry.id),
+            );
             let title = host.display_name().to_string();
-            let key = format!("saved:{}:{}", entry.id, replace.unwrap_or(""));
+            let key = format!(
+                "saved:{}:{}:{}",
+                entry.id,
+                kept_server(&profile),
+                replace.unwrap_or("")
+            );
             guard.launch_once(tabs, key, now, |tabs| {
                 open_or_replace(tabs, profile, &title, replace)
             })
@@ -271,12 +334,20 @@ pub fn close_picked_empty_tab(tabs: &mut TabsState, picked: Option<&str>) -> boo
 
 /// One host of `launchManagedHostGroup`: its profile, title and color for
 /// [`TabsState::launch_set`]. A saved page is one of them where it opens in a tab; the
-/// pages a browser shows are taken out by the window before.
+/// pages a browser shows are taken out by the window before. Ordinary sessions.
 pub fn session_set_entry(host: &ManagedHost) -> Option<crate::state::tabs::SessionSetEntry> {
+    session_set_entry_as(host, &|profile, _| profile)
+}
+
+/// [`session_set_entry`] where new terminals may be sessions a server keeps.
+pub fn session_set_entry_as(
+    host: &ManagedHost,
+    as_new: AsNewTerminal<'_>,
+) -> Option<crate::state::tabs::SessionSetEntry> {
     let color = host.metadata().and_then(|metadata| metadata.color.clone());
     Some(match host {
         ManagedHost::Ssh(entry) => crate::state::tabs::SessionSetEntry {
-            profile: crate::model::ssh_profile(entry.alias.clone()),
+            profile: as_new(crate::model::ssh_profile(entry.alias.clone()), None),
             title: entry
                 .metadata
                 .as_ref()
@@ -285,13 +356,16 @@ pub fn session_set_entry(host: &ManagedHost) -> Option<crate::state::tabs::Sessi
             color,
         },
         ManagedHost::Profile(entry) => crate::state::tabs::SessionSetEntry {
-            profile: with_profile_id(entry.profile.to_session_profile(), &entry.id),
+            profile: as_new(
+                with_profile_id(entry.profile.to_session_profile(), &entry.id),
+                Some(&entry.id),
+            ),
             title: host.display_name().to_string(),
             color,
         },
         ManagedHost::Wsl(entry) => {
             let (profile, title) =
-                crate::features::launcher::sessions::local_shell_launch(&entry.launcher);
+                crate::features::launcher::sessions::local_shell_session(&entry.launcher, as_new);
             crate::state::tabs::SessionSetEntry {
                 profile,
                 title,
@@ -427,20 +501,30 @@ pub fn open_hosts_question(
 
 /// `openManagedHosts`, once it was confirmed: open several hosts, each in a tab of its own,
 /// with the first of them in front. A host with a tab keeps to it, and one whose session ended
-/// connects there again. The tab in front afterwards, if any opened.
+/// connects there again; one without a tab opens what new terminals are set to be
+/// (`as_new`). The tab in front afterwards, if any opened.
 pub fn open_managed_hosts(
     tabs: &mut TabsState,
     guard: &mut LaunchGuard,
     hosts: &[ManagedHost],
     host_key_of: &dyn Fn(&TerminalTab) -> Option<String>,
     now: Instant,
+    as_new: AsNewTerminal<'_>,
 ) -> Option<String> {
     let mut ids = Vec::with_capacity(hosts.len());
     for host in hosts {
         let tab = tab_of_host(&tabs.tabs, host, host_key_of)
             .map(|tab| (tab.id.clone(), tab.status == TabStatus::Closed));
         ids.push(match tab {
-            None => connect_managed_host(tabs, guard, host, None, now),
+            None => connect_managed_host_as(
+                tabs,
+                guard,
+                host,
+                None,
+                OpenOptions::default(),
+                now,
+                as_new,
+            ),
             Some((id, closed)) => {
                 if closed {
                     tabs.reconnect(&[id.as_str()], None);

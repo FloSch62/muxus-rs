@@ -1301,6 +1301,8 @@ impl AppShell {
                 &[],
                 &mut self.launch_guard,
                 Instant::now(),
+                // No host is dropped here: a tab of another window is taken in.
+                &|profile, _| profile,
             );
             if let DropOutcome::Receive { pane_id, .. } = outcome {
                 return (pane_id, None, placement);

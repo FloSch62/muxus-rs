@@ -1152,6 +1152,18 @@ mod tests {
             parse_value::<EnvironmentPortRequest>(serde_json::json!({ "host": host, "port": port }))
         };
         assert!(port("127.0.0.1", 8080).is_ok());
+        // The same number here is asked for by name, and not said when it is not asked.
+        let same: EnvironmentPortRequest = parse_value(serde_json::json!({
+            "host": "127.0.0.1", "port": 8080, "samePort": true
+        }))
+        .unwrap();
+        assert_eq!(same.same_port, Some(true));
+        let plain = port("127.0.0.1", 8080).unwrap();
+        assert_eq!(plain.same_port, None);
+        assert_eq!(
+            serde_json::to_value(&plain).unwrap(),
+            serde_json::json!({ "host": "127.0.0.1", "port": 8080 })
+        );
         assert!(port("fd00::1", 22).is_ok());
         assert!(port("web_1.lab", 443).is_ok());
         assert!(port("", 80).is_err());

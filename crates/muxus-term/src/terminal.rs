@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use crate::buffer::{CellText, TextBuffer};
 use crate::color::{Rgba, parse_css_color};
 use crate::color_stack::ColorStack;
-use crate::engine::{Core, LineMap};
+use crate::engine::{CELL_BYTES, Core, LineMap};
 use crate::filter::{Query, Segment, StreamFilter};
 use crate::mouse::{MouseEncoding, MouseProtocol};
 use crate::osc52::{Osc52Action, handle_osc52};
@@ -91,6 +91,11 @@ const XTERM_VERSION: &str = "6.1.0-beta.340";
 pub const ACTIVE_IMAGE_STORAGE_MB: f64 = 64.0;
 /// The image storage of a tab in the background, in MB.
 pub const BACKGROUND_IMAGE_STORAGE_MB: f64 = 16.0;
+/// Memory for rows new to the scrollback that one write should make the engine take at most
+/// (see [`Emulator::new_rows_per_write`]): 32 pages of 4 KiB.
+const NEW_ROW_BYTES: usize = 128 * 1024;
+/// The fewest rows [`Emulator::new_rows_per_write`] names, however wide the terminal.
+const MIN_NEW_ROWS: usize = 16;
 
 /// Pixels a storage limit in MB holds (4 bytes a pixel; the addon accepts 0.5 MB to 1 GB).
 fn image_pixel_limit(megabytes: f64) -> usize {
@@ -184,6 +189,9 @@ pub struct Emulator {
     /// Whether the terminal has the keyboard focus, as its owner said last.
     focused: bool,
     scrollback_limit: usize,
+    /// How many lines will have been trimmed once none of the rows the scrollback held when
+    /// it was last packed is left (see `new_rows_per_write`).
+    packed_until: u64,
     /// A received LF also returns to the start of the line (a host's implicit CR).
     implicit_cr: bool,
     /// Pixels the stored images may hold (the image addon's `storageLimit`).
@@ -236,6 +244,7 @@ impl Emulator {
             reverse_video: false,
             focused: false,
             scrollback_limit: config.scrollback,
+            packed_until: 0,
             implicit_cr: false,
             image_pixel_limit: image_pixel_limit(ACTIVE_IMAGE_STORAGE_MB),
             markers: HashMap::new(),
@@ -925,7 +934,32 @@ impl Emulator {
     /// block; whoever owns the terminal calls this once it has rested, until it returns
     /// `false` (nothing left to pack). What can be read stays the same.
     pub fn compact_scrollback(&mut self, blocks: usize) -> bool {
+        // Any row of the scrollback may be a packed one from here on.
+        self.packed_until = self.lines_trimmed() + self.scrollback_len() as u64;
         self.core.compact_scrollback(blocks)
+    }
+
+    /// How many line feeds one write should carry at most while a row that scrolls into the
+    /// scrollback costs the engine new memory; `None` while it costs none.
+    ///
+    /// rio-vt keeps a row as wide as the terminal, eight bytes a cell, in pages of 256 rows
+    /// that it maps from the system, and the first write to each 4 KiB of them waits for the
+    /// kernel to hand the memory over. That is the case while the scrollback fills (after the
+    /// start and after a clear: two page faults per 4 KiB) and while the rows trimmed to make
+    /// room are packed ones (after [`Emulator::compact_scrollback`], which gave their memory
+    /// back: one page fault per 4 KiB). A full scrollback of rows as they were written hands
+    /// the oldest row's memory to the newest and maps nothing. Short lines bring thousands of
+    /// rows in one piece of output: 16 KiB of `seq` are 2 700 rows, which at 137 columns took
+    /// 1 640 page faults and 4 to 9 ms in one write, where the same write into a full
+    /// scrollback takes 0.3 ms. Whoever feeds the terminal cuts its writes after this many
+    /// line feeds, which keeps the new rows of each to [`NEW_ROW_BYTES`].
+    pub fn new_rows_per_write(&self) -> Option<usize> {
+        if self.scrollback_limit == 0 || self.is_alt_screen() {
+            return None;
+        }
+        let filling = self.scrollback_len() < self.scrollback_limit;
+        let packed = self.lines_trimmed() < self.packed_until;
+        (filling || packed).then(|| (NEW_ROW_BYTES / (self.cols() * CELL_BYTES)).max(MIN_NEW_ROWS))
     }
 
     /// Lines dropped from the top of the scrollback since the terminal started.
@@ -2781,5 +2815,59 @@ mod tests {
         pieces.write(b"\r\nafter");
         assert_eq!(screen(&pieces), screen(&term));
         assert_eq!(pieces.cursor(), term.cursor());
+    }
+    #[test]
+    fn a_write_is_told_how_many_new_rows_it_may_bring() {
+        let rows = |cols: u16| NEW_ROW_BYTES / (usize::from(cols) * CELL_BYTES);
+        let mut term = emulator(137, 4);
+        // An empty scrollback takes new memory for every row that scrolls into it.
+        assert_eq!(term.new_rows_per_write(), Some(rows(137)));
+        assert_eq!(rows(137), 119);
+        let lines = |term: &mut Emulator, count: usize| {
+            for n in 0..count {
+                term.write(format!("{n}\r\n").as_bytes());
+            }
+        };
+        lines(&mut term, 50);
+        assert_eq!(term.scrollback_len(), 47);
+        assert_eq!(term.new_rows_per_write(), Some(119));
+        // Full: the oldest row's memory goes to the newest.
+        lines(&mut term, 60);
+        assert_eq!(term.scrollback_len(), 100);
+        assert_eq!(term.new_rows_per_write(), None);
+        // Packed rows gave their memory back: until the last of them is trimmed, a new row
+        // needs its own.
+        while term.compact_scrollback(1) {}
+        assert_eq!(term.new_rows_per_write(), Some(119));
+        lines(&mut term, 99);
+        assert_eq!(term.new_rows_per_write(), Some(119));
+        lines(&mut term, 1);
+        assert_eq!(term.new_rows_per_write(), None);
+        // A full-screen program scrolls nothing into the scrollback.
+        while term.compact_scrollback(1) {}
+        term.write(b"\x1b[?1049h");
+        assert_eq!(term.new_rows_per_write(), None);
+        term.write(b"\x1b[?1049l");
+        assert_eq!(term.new_rows_per_write(), Some(119));
+        // A cleared scrollback fills again; the number follows the width.
+        lines(&mut term, 100);
+        assert_eq!(term.new_rows_per_write(), None);
+        term.clear();
+        assert_eq!(term.new_rows_per_write(), Some(119));
+        term.resize(80, 4);
+        assert_eq!(term.new_rows_per_write(), Some(rows(80)));
+        term.resize(4000, 4);
+        assert_eq!(term.new_rows_per_write(), Some(MIN_NEW_ROWS));
+        // Without a scrollback there is nothing to fill.
+        let mut none = Emulator::new(
+            EmulatorConfig {
+                cols: 80,
+                rows: 4,
+                scrollback: 0,
+            },
+            &terminal_scheme(None, &[]).theme,
+        );
+        lines(&mut none, 10);
+        assert_eq!(none.new_rows_per_write(), None);
     }
 }

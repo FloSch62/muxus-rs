@@ -4,11 +4,13 @@
 //! its name, what the name and the buttons beside it do, "New", "Pane layout", the splits, and
 //! the switch that shows the groups or hides them.
 
+use muxus_app::features::rex::RexPrefs;
+use muxus_app::features::rex::actions::ask_end_group_session;
 use muxus_app::keymap::hints::chord_label;
 use muxus_app::model::SessionProfile;
-use muxus_app::state::kept_actions::{END_SESSION_ROW, RECONNECT_TO_END, session_tab};
 use muxus_app::state::pane_actions::{
-    choose_in_tab_view, choose_pane, group_name, is_kept_tab, member_name,
+    END_SESSION_ROW, RECONNECT_TO_END, choose_in_tab_view, choose_pane, group_name, is_kept_tab,
+    member_name, session_tab,
 };
 use muxus_app::state::tab_groups::{
     Placement, StripGroup, TabGroup, arrange_panes, compose_groups, groups_in_strip,
@@ -1034,9 +1036,13 @@ impl AppShell {
             .destructive()
             .disabled(ender.is_none());
         end = match ender {
-            Some(tab) => end.on_click(cx.listener(move |this, _, window, cx| {
+            Some(tab) => end.on_click(cx.listener(move |this, _, _, cx| {
                 this.menu = None;
-                this.ask_end_group_session(&tab, window, cx);
+                // `askEndGroupSession`: the hub asks first, where ending is asked about.
+                if let Some(tab) = this.tabs.tab(&tab).cloned() {
+                    let prefs = RexPrefs::from(&this.prefs);
+                    this.rex_asked(ask_end_group_session(&tab, &prefs), cx);
+                }
             })),
             None => end.secondary(RECONNECT_TO_END),
         };

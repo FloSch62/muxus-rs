@@ -42,7 +42,7 @@ impl WslKeeper for Keeper {
 
 /// The WSL of a computer with two distributions, running or not.
 #[derive(Default)]
-struct FakeWsl {
+pub(crate) struct FakeWsl {
     running: Mutex<Vec<String>>,
     /// How often a distribution was started and asked where a shell lands.
     prepared: AtomicUsize,
@@ -50,15 +50,15 @@ struct FakeWsl {
     refuses: Mutex<Option<String>>,
     held: Mutex<Vec<String>>,
     keepers: Mutex<Vec<Arc<Keeper>>>,
-    watched: Mutex<Vec<String>>,
+    pub(crate) watched: Mutex<Vec<String>>,
 }
 
 impl FakeWsl {
-    fn runs(&self, names: &[&str]) {
+    pub(crate) fn runs(&self, names: &[&str]) {
         *self.running.lock().unwrap() = names.iter().map(|name| name.to_string()).collect();
     }
 
-    fn prepared(&self) -> usize {
+    pub(crate) fn prepared(&self) -> usize {
         self.prepared.load(Ordering::SeqCst)
     }
 }
@@ -123,11 +123,11 @@ fn installed() -> Vec<WslDistribution> {
 }
 
 /// A computer with WSL, as far as the backend can tell.
-struct Lab {
-    sandbox: Sandbox,
-    wsl: Arc<FakeWsl>,
+pub(crate) struct Lab {
+    pub(crate) sandbox: Sandbox,
+    pub(crate) wsl: Arc<FakeWsl>,
     /// The program in the place of `wsl.exe`.
-    program: String,
+    pub(crate) program: String,
     /// What it was asked to run in a distribution, a line each.
     calls: PathBuf,
 }
@@ -155,7 +155,7 @@ fn write_program(program: &Path, script: &str) {
 impl Lab {
     /// `runs` is what the program does with a command for a distribution, as lines of `sh`
     /// after the arguments that choose the distribution are gone.
-    async fn with(runs: &str) -> Lab {
+    pub(crate) async fn with(runs: &str) -> Lab {
         let dir = tempfile::tempdir().expect("a folder");
         let calls = dir.path().join("calls");
         let program = dir.path().join("wsl.exe");
@@ -223,7 +223,7 @@ impl Lab {
         ))
     }
 
-    async fn listed(&self) -> Vec<WslDistribution> {
+    pub(crate) async fn listed(&self) -> Vec<WslDistribution> {
         self.sandbox
             .backend
             .wsl_distributions()
@@ -233,7 +233,7 @@ impl Lab {
     }
 }
 
-fn connect(profile: serde_json::Value, unattended: bool) -> TerminalClientMessage {
+pub(crate) fn connect(profile: serde_json::Value, unattended: bool) -> TerminalClientMessage {
     body(json!({
         "op": "connect", "profile": profile, "cols": 80, "rows": 24, "unattended": unattended,
     }))
@@ -247,7 +247,7 @@ fn message(event: &SessionEvent) -> Option<&TerminalServerMessage> {
 }
 
 /// What the tab was told until it was ready, or over.
-async fn opened(handle: &SessionHandle) -> Vec<TerminalServerMessage> {
+pub(crate) async fn opened(handle: &SessionHandle) -> Vec<TerminalServerMessage> {
     events_until(handle, |event| {
         matches!(
             message(event),
@@ -261,7 +261,7 @@ async fn opened(handle: &SessionHandle) -> Vec<TerminalServerMessage> {
     .collect()
 }
 
-fn ready_wsl(told: &[TerminalServerMessage]) -> Option<Option<WslSessionInfo>> {
+pub(crate) fn ready_wsl(told: &[TerminalServerMessage]) -> Option<Option<WslSessionInfo>> {
     told.iter().find_map(|message| match message {
         TerminalServerMessage::Ready { wsl, .. } => Some(wsl.clone()),
         _ => None,
@@ -273,7 +273,7 @@ fn exit(told: &[TerminalServerMessage]) -> Option<&TerminalServerMessage> {
         .find(|message| matches!(message, TerminalServerMessage::Exit { .. }))
 }
 
-async fn closed(handle: &SessionHandle) {
+pub(crate) async fn closed(handle: &SessionHandle) {
     handle.close();
     loop {
         if let SessionEvent::Closed { .. } = next_event(handle).await {

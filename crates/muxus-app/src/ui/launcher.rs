@@ -72,9 +72,15 @@ impl AppShell {
                 self.tabs.activate(&tab_id);
                 self.tabs.activate_editor(&tab_id, &path);
             }
-            LauncherEvent::ConnectHost(host) => self.connect_saved(&host, cx),
-            LauncherEvent::ConnectTarget(target) => self.connect_typed(&target, cx),
-            LauncherEvent::OpenLocalShell(profile) => self.open_saved_shell(&profile, false, cx),
+            LauncherEvent::ConnectHost(host) => {
+                self.connect_host(&host, None, cx);
+            }
+            LauncherEvent::ConnectTarget(target) => {
+                self.connect_to_target(&target, &target, None, cx);
+            }
+            LauncherEvent::OpenLocalShell(profile) => {
+                self.open_shell_profile(&profile, None, false, cx);
+            }
             LauncherEvent::OpenHistory { query, selected_id } => {
                 self.open_history(&query, Some(selected_id), window, cx);
             }
@@ -97,7 +103,7 @@ impl AppShell {
     ) {
         self.close_overlay("launcher", window, cx);
         match action {
-            LauncherAction::NewLocal => self.new_on_host(None, false, cx),
+            LauncherAction::NewLocal => self.open_local(None, cx),
             LauncherAction::NewHost => self.add_host(None, window, cx),
             LauncherAction::SharedSessions => self.open_shared_sessions_link(None, window, cx),
             LauncherAction::Settings => self.open_settings(None, cx),
@@ -189,6 +195,12 @@ impl AppShell {
 
     /// `openLocalTerminal`: the default local shell (in place of a blank tab).
     pub fn open_local(&mut self, replace: Option<&str>, cx: &mut Context<Self>) {
+        // Where new terminals are Rex or tmux sessions and that server is here, it is one
+        // of those.
+        if self.open_kept_local(replace, cx).is_some() {
+            self.tabs_changed(cx);
+            return;
+        }
         open_default_local_terminal(
             &mut self.tabs,
             &mut self.launch_guard,

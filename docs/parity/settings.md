@@ -76,7 +76,7 @@ Their ids (`behavior`, `x11`, `debug`) no longer name a section, as in the clien
 | History & logging: Terminal history (restore terminal history), default and local policies, log files, storage and retention, save bars, drafts that follow refetches | SessionLoggingSection.tsx, SessionLoggingPolicyFields.tsx, settings-draft.ts, session-logging-policy.ts | done | `view/logging.rs`, `draft.rs` (tests). The host editor's copy of the policy fields still carries the wording of 0.16 ("normalized transcript", "Rotate part at"): it belongs to the host editor. |
 | Highlighting: global rules, reusable profiles (new, built-in add/reset, import, export, rename, delete), rule editor (colors popover, flags, move, delete, JSON editor with Ctrl+Enter) | HighlightProfilesSection.tsx, KeywordHighlightRulesEditor.tsx | done | slow-pattern notifications are not subscribed (the error shows on the next render) |
 | SSH: New hosts (where they are saved), Connecting (the summary, keepalive), Staying connected (automatic reconnect), X11 forwarding, Links (the system handler for ssh:// and telnet://) | SshSection.tsx, X11Settings.tsx, LinkHandlerSettings.tsx | done | `view/ssh.rs`, `view/x11.rs` (a group now: its three rows, the status alert, a skeleton while the status loads). The Links group is backed by `muxus_session::links` (`Backend::link_handlers`, `register_link_handler`); see `desktop.md`. |
-| Rex & tmux | RexSection.tsx | not here | The section is in the list with the client's title and description and no rows (`view/rex.rs`, `SettingsSection::Rex`): its settings and their index entries come with the Rex package. |
+| Rex & tmux | RexSection.tsx | done | `view/rex.rs`: new terminals, what the close button does on a kept terminal, monitoring every listed host, the question before ending, and what happens to links programs ask to open, with their entries in the search index. The window hands the values to its Rex hub. |
 | Keyboard: the page is the shortcut editor (filter, Restore defaults, a group of rows for each kind of command, then the gestures and editor keys that cannot be changed); on a Mac, Terminal input → Option key first | KeyboardSection.tsx, ShortcutEditor.tsx | done | `view/keyboard.rs`, `view/shortcuts.rs::settings_parts` (dense rows: the chords as chips, + and the reset arrow while the pointer is on the row). The notice while recording stands above the groups and does not stick to the top of the page when they scroll. |
 | Keyboard shortcuts editor: search, record (add/replace), remove, reset one, restore defaults, conflict warning with the commands a chord is shared with, gestures (following the settings that make them work) and editor keys | ShortcutEditor.tsx, ShortcutsDialog.tsx | done | One entity for the sheet and for the Keyboard page (`ShortcutsDialog::{new, inline}`, `EditorModel`); uses `crate::keymap::keystroke::chord_event`; the chip delete icon is drawn (MUI's `Cancel` glyph is not bundled). Command buttons with a shortcut follow in a section of their own, one chord each, checked with `command_button_shortcut_conflict`. |
 | The command table and the chord rules: every command of v0.18.0 with its defaults per platform, chords the shell owns, Alt over a character key on macOS, special keys that run once per press, what a search field and a web page keep | keymap/commands.ts, bindings.ts, chords.ts, command-button-shortcuts.ts, shortcuts.ts | done | `crate::keymap::{commands, bindings, chords, command_buttons, hints, dispatch, run}` with keymap.test.ts and the pure cases of command-button-shortcuts.test.ts ported (the cases on DOM focus and keyup bookkeeping have no counterpart: GPUI delivers a key press once, to one dispatcher). "Toggle always on top" (`app.always-on-top`) is in the table where the window's system can be asked (`keymap::commands::can_stay_on_top()`: Windows, macOS, X11; see `desktop.md`) and left out under Wayland, as the client leaves it out there and in a browser. |
@@ -116,7 +116,7 @@ by more than 24/255:
 | Local shells | 2.09% | 2.26% |
 | SSH | 4.22% | 4.76% |
 | SSH, scrolled to X11 forwarding | 4.42% | 4.40% |
-| Rex & tmux (the client shows its rows) | 3.75% | 4.86% |
+| Rex & tmux (measured before the page had its rows) | 3.75% | 4.86% |
 | Passwords | 2.71% | 2.86% |
 | History & logging | 2.89% | 2.80% |
 | Backup & import | 3.99% | 4.43% |
@@ -144,8 +144,7 @@ What remains:
 
 - Desktop app behaviour is the reference where the browser differs (font list, installation facts).
 - "Toggle always on top" is offered everywhere but under Wayland (unbound by default, as in the
-  client), the "GPU renderer (WebGL)" switch is not shown, and Rex & tmux has no rows yet (see
-  the table).
+  client), the "GPU renderer (WebGL)" switch is not shown.
 - The WSL distributions are read when the page is first drawn, every 30 s and when the main
   window comes to the front; the client reads them again when the settings come to the front.
 - The Keyboard page's notice while a shortcut is recorded scrolls with the page.

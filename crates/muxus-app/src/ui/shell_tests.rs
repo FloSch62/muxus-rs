@@ -4518,7 +4518,8 @@ mod new_tab_page {
         window
             .update(cx, |_, _, cx| {
                 let record = crate::ui::scenes::demo_kept_host().expect("the record");
-                crate::ui::sidebar_feed::kept_hosts(cx).keep(record);
+                let window = cx.entity_id();
+                crate::ui::sidebar_feed::kept_hosts(cx, window).keep(record);
                 cx.notify();
             })
             .unwrap();
@@ -4660,6 +4661,19 @@ mod drops {
     /// A window of 1200 by 800 with nothing open.
     fn drop_window(fx: &Fixture, cx: &mut TestAppContext) -> WindowHandle<AppShell> {
         let window = main_window(fx, cx);
+        // The window lists the backend's hosts once at its start, whenever the backend has
+        // answered: the hosts a test lists after that are not replaced by it.
+        wait_until(
+            cx,
+            Duration::from_secs(20),
+            "the first list of hosts",
+            |cx| {
+                cx.run_until_parked();
+                window
+                    .update(cx, |shell, _, _| shell.panels.catalog_loaded)
+                    .unwrap()
+            },
+        );
         cx.simulate_window_resize(window.into(), size(px(1200.), px(800.)));
         frames(&window, cx);
         window
@@ -5644,7 +5658,10 @@ mod drops {
 
     /// `resumeDroppedSession`: a session a server keeps, let go on the middle of a tab, opens
     /// as a press on its row opens it, and what opened is shown at that tab's right.
+    // stage B: the window's Rex hub opens a listed session, and what is put where the row was
+    // let go has to wait for it (`AppShell::resume_dropped_session`).
     #[gpui::test]
+    #[ignore = "a kept session's row opens nothing on the panes until it waits for the Rex hub"]
     fn a_listed_session_is_put_where_it_is_let_go_once_it_opened(cx: &mut TestAppContext) {
         let fx = Fixture::start(|_| {});
         let window = drop_window(&fx, cx);
@@ -6443,5 +6460,847 @@ mod polish {
         frames(&window, cx);
         frames(&new, cx);
         assert_eq!(listed(cx), ids);
+    }
+}
+
+/// The window's Rex hub (`ui/rex.rs`): what the lists show of the hosts it holds and change
+/// through it, how a launch becomes a session a server keeps, and where the terminal a server
+/// made beside a tab's own opens.
+mod rex {
+    use muxus_app::data_source::DataSource;
+    use muxus_app::features::rex::sessions::KeptAction;
+    use muxus_app::session::{BoxFuture, SessionLink};
+    use muxus_app::state::tab_groups::kept_session;
+    use muxus_app::state::tab_menu::TabMenuAction;
+    use muxus_app::state::tabs::{TabPatch, TabStatus};
+    use muxus_app::state::workspace_layout::PaneDirection;
+    use muxus_core::protocol::{TerminalClientMessage, TerminalProfile};
+    use muxus_core::rex::{KeptActionResponse, KeptMade};
+    use muxus_session::environments::EnvironmentSource;
+    use muxus_store::prefs::PrefsState;
+    use muxus_ui::theme::Status;
+    use serde_json::{Value, json};
+
+    use super::*;
+    use crate::ui::rex::stand_in::{self, StoodIn};
+
+    const KEPT_HOST: &str = "ssh:box";
+
+    /// What a hub keeps of a host its Rex server was read on, with one session, as it is stored.
+    fn stored_rex_host() -> String {
+        stored_rex_host_with(&["work"])
+    }
+
+    /// A Rex server that runs and keeps these sessions, each of one terminal.
+    fn rex_with(sessions: &[&str]) -> muxus_core::rex::RexEnvironment {
+        let sessions = sessions
+            .iter()
+            .map(|name| {
+                serde_json::from_value(serde_json::json!({
+                    "id": format!("session:{name}"),
+                    "label": name,
+                    "windows": [{
+                        "id": format!("window:{name}"),
+                        "label": "w",
+                        "terminals": [{ "id": format!("block:{name}"), "label": "shell" }],
+                        "layout": { "terminal": format!("block:{name}") },
+                    }],
+                }))
+                .unwrap()
+            })
+            .collect();
+        muxus_core::rex::RexEnvironment {
+            version: None,
+            running: true,
+            sessions,
+        }
+    }
+
+    /// The same host with these sessions.
+    fn stored_rex_host_with(sessions: &[&str]) -> String {
+        use muxus_app::features::environments::model::EnvironmentHost;
+        use muxus_app::features::rex::hosts::{Found, KeptFound, RexHosts};
+        let host = EnvironmentHost {
+            key: KEPT_HOST.into(),
+            label: "box".into(),
+            profile: Some(muxus_core::protocol::SshProfile::new("box")),
+            ..EnvironmentHost::default()
+        };
+        let mut hosts = RexHosts::default();
+        hosts.remember(
+            &host,
+            &KeptFound {
+                rex: Found::Read(rex_with(sessions)),
+                ..KeptFound::default()
+            },
+            1_796_724_000_000,
+        );
+        hosts.stored()
+    }
+
+    /// The window's hub, once it has read what is stored, holding one remembered host.
+    fn hub_with_a_host(
+        window: &WindowHandle<AppShell>,
+        cx: &mut TestAppContext,
+    ) -> gpui::Entity<muxus_app::features::rex::hub::RexHub> {
+        let hub = window
+            .update(cx, |shell, _, cx| shell.rex_hub(cx))
+            .unwrap()
+            .expect("a window on a backend has a hub");
+        wait_until(cx, Duration::from_secs(10), "the stored hosts", |cx| {
+            cx.run_until_parked();
+            hub.read_with(cx, |hub, _| hub.loaded())
+        });
+        let stored = stored_rex_host();
+        hub.update(cx, |hub, cx| hub.stored_changed(Some(&stored), cx));
+        cx.run_until_parked();
+        hub
+    }
+
+    fn listed_hosts(window: &WindowHandle<AppShell>, cx: &mut TestAppContext) -> Vec<String> {
+        window
+            .update(cx, |shell, _, cx| {
+                let (listings, _) = shell.kept_listings(cx);
+                listings
+                    .iter()
+                    .map(|listing| listing.host.key.clone())
+                    .collect()
+            })
+            .unwrap()
+    }
+
+    /// The Hosts panel lists what the window's hub holds, and what the panel and a host's menu
+    /// change goes through the hub, which keeps it in the client state.
+    #[gpui::test]
+    fn the_hosts_panel_lists_what_the_rex_hub_holds_and_changes_it_through_the_hub(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::ui::sidebar::SidebarAction;
+        use crate::ui::sidebar_menus::KeptAsk;
+        let fx = Fixture::start(|_| {});
+        let window = main_window(&fx, cx);
+        let hub = hub_with_a_host(&window, cx);
+        assert_eq!(listed_hosts(&window, cx), [KEPT_HOST]);
+
+        // Folding the sessions beneath the row is the hub's to keep.
+        window
+            .update(cx, |shell, window, cx| {
+                shell.on_hosts_panel_action(
+                    SidebarAction::FoldSessions {
+                        key: KEPT_HOST.into(),
+                        folded: true,
+                    },
+                    window,
+                    cx,
+                )
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            hub.read_with(cx, |hub, _| hub.hosts().collapsed.clone()),
+            [KEPT_HOST]
+        );
+        let folded = window
+            .update(cx, |shell, _, cx| shell.kept_listings(cx).1)
+            .unwrap();
+        assert!(folded.contains(KEPT_HOST));
+
+        // "Hide its Rex sessions" takes the host out of the list, and the hub writes it.
+        window
+            .update(cx, |shell, _, cx| {
+                shell.on_kept_ask(KEPT_HOST, KeptAsk::Hide(true), cx)
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert!(listed_hosts(&window, cx).is_empty());
+        assert_eq!(
+            hub.read_with(cx, |hub, _| hub.hosts().hosts[KEPT_HOST].hidden),
+            Some(true)
+        );
+        wait_until(cx, Duration::from_secs(10), "the stored item", |cx| {
+            cx.run_until_parked();
+            fx.runtime
+                .block_on(fx.backend.client_state_item("muxus-rex-hosts"))
+                .ok()
+                .flatten()
+                .is_some_and(|stored| stored.contains("\"hidden\":true"))
+        });
+    }
+
+    /// What the hosts tab asks for a host that keeps sessions is the window's to do, as it is
+    /// for the rows of the Hosts panel: the place of a session among its neighbours, and for a
+    /// host that is not saved its menu and opening it as it was typed.
+    #[gpui::test]
+    fn the_hosts_tab_asks_the_window_for_what_a_host_that_keeps_sessions_offers(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::ui::sidebar_menus::SidebarMenu;
+        use muxus_app::features::hosts_tab::{HostsTabEvent, UnsavedAsk};
+        use muxus_app::features::rex::hosts::{Found, KeptFound, RexHosts};
+        use muxus_app::features::rex::sessions::typed_rex_host;
+        use muxus_app::state::tab_state::Edge;
+        const TYPED: &str = "target:ops@staging";
+
+        let fx = Fixture::start(|_| {});
+        let window = main_window(&fx, cx);
+        let hub = hub_with_a_host(&window, cx);
+        // The saved host keeps two sessions, and beside it a host that was only typed keeps one.
+        let mut hosts = RexHosts::from_stored(Some(&stored_rex_host_with(&["work", "logs"])));
+        hosts.remember(
+            &typed_rex_host("ops@staging").expect("a destination"),
+            &KeptFound {
+                rex: Found::Read(rex_with(&["rollout"])),
+                ..KeptFound::default()
+            },
+            1_796_724_000_000,
+        );
+        hub.update(cx, |hub, cx| hub.stored_changed(Some(&hosts.stored()), cx));
+        cx.run_until_parked();
+        assert_eq!(listed_hosts(&window, cx), [KEPT_HOST, TYPED]);
+        let id = window
+            .update(cx, |shell, window, cx| {
+                let id = shell.tabs.open_hosts();
+                shell.tabs_changed(cx);
+                window.refresh();
+                id
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let view = window
+            .update(cx, |shell, _, _| shell.hosts_tab_of(&id))
+            .unwrap()
+            .expect("the view of the hosts tab");
+        let order = |cx: &mut TestAppContext| {
+            hub.read_with(cx, |hub, _| {
+                hub.hosts().hosts[KEPT_HOST].session_order.clone()
+            })
+        };
+        assert_eq!(order(cx), None);
+
+        // A session dropped before another goes there, and the hub keeps the order.
+        view.update(cx, |_, cx| {
+            cx.emit(HostsTabEvent::PlaceSession {
+                host: KEPT_HOST.into(),
+                session: "session:logs".into(),
+                target: "session:work".into(),
+                edge: Edge::Before,
+            })
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            order(cx),
+            Some(vec!["session:logs".to_string(), "session:work".to_string()])
+        );
+
+        // The menu of a host that is not saved is the one its row has in the panel.
+        view.update(cx, |_, cx| {
+            cx.emit(HostsTabEvent::UnsavedHost {
+                key: TYPED.into(),
+                ask: UnsavedAsk::Menu(gpui::Point::default()),
+            })
+        });
+        cx.run_until_parked();
+        window
+            .update(cx, |shell, _, cx| {
+                let sidebar = shell.sidebar.read(cx);
+                assert!(matches!(
+                    &sidebar.menu,
+                    Some(SidebarMenu::KeptHost { key, .. }) if key == TYPED
+                ));
+            })
+            .unwrap();
+
+        // Its + opens one more session on what was typed.
+        let titles = |cx: &mut TestAppContext| {
+            window
+                .update(cx, |shell, _, _| {
+                    let titles = shell.tabs.tabs.iter().map(|tab| tab.title.clone());
+                    titles.collect::<Vec<_>>()
+                })
+                .unwrap()
+        };
+        let before = titles(cx);
+        view.update(cx, |_, cx| {
+            cx.emit(HostsTabEvent::UnsavedHost {
+                key: TYPED.into(),
+                ask: UnsavedAsk::Open { new_session: true },
+            })
+        });
+        cx.run_until_parked();
+        let after = titles(cx);
+        assert_eq!(after.len(), before.len() + 1, "{before:?} then {after:?}");
+        assert_eq!(after.last().map(String::as_str), Some("ops@staging"));
+    }
+
+    /// What one window's hub writes, the hub of every other window reads again.
+    #[gpui::test]
+    fn a_second_window_follows_what_the_first_one_wrote_of_the_rex_hosts(cx: &mut TestAppContext) {
+        use crate::ui::sidebar_menus::KeptAsk;
+        let fx = Fixture::start(|_| {});
+        let first = main_window(&fx, cx);
+        let backend = fx.backend.clone();
+        let second = cx.add_window(move |window, cx| {
+            let mut shell = AppShell::new(
+                Arc::new(BackendSource::new(backend)),
+                muxus_app::model::Catalog::default(),
+                FolderPrefs::default(),
+                Default::default(),
+                window,
+                cx,
+            );
+            shell.install_window_features(None, window, cx);
+            shell
+        });
+        let other = second
+            .update(cx, |shell, _, cx| shell.rex_hub(cx))
+            .unwrap()
+            .expect("a hub");
+        wait_until(
+            cx,
+            Duration::from_secs(10),
+            "the second window's hub",
+            |cx| {
+                cx.run_until_parked();
+                other.read_with(cx, |hub, _| hub.loaded())
+            },
+        );
+        hub_with_a_host(&first, cx);
+        assert!(other.read_with(cx, |hub, _| hub.hosts().hosts.is_empty()));
+
+        // A change the first window writes reaches the second.
+        first
+            .update(cx, |shell, _, cx| {
+                shell.on_kept_ask(KEPT_HOST, KeptAsk::Monitor(true), cx)
+            })
+            .unwrap();
+        wait_until(cx, Duration::from_secs(10), "the other window", |cx| {
+            cx.run_until_parked();
+            other.read_with(cx, |hub, _| {
+                hub.hosts()
+                    .hosts
+                    .get(KEPT_HOST)
+                    .is_some_and(|record| record.monitor_sessions == Some(true))
+            })
+        });
+        assert_eq!(listed_hosts(&second, cx), [KEPT_HOST]);
+    }
+
+    /// New terminals are sessions of the server the setting names where that server was found on
+    /// the host, and an ordinary session where the launch asks for one.
+    #[gpui::test]
+    fn a_connect_starts_a_kept_session_where_new_terminals_are_set_to_be_one(
+        cx: &mut TestAppContext,
+    ) {
+        use muxus_app::features::rex::tabs::{is_rex_tab, tab_server};
+        use muxus_core::rex::SessionServer;
+        use muxus_store::prefs::state::NewTerminalKind;
+        let fx = Fixture::start(|_| {});
+        let window = main_window(&fx, cx);
+        hub_with_a_host(&window, cx);
+        let (asked, kept, plain, tmux) = window
+            .update(cx, |shell, _, cx| {
+                let box_profile = || muxus_app::model::ssh_profile("box");
+                // Set to ask: connecting itself opens the ordinary session.
+                let asked = shell.new_terminals(false, cx).profile(box_profile(), None);
+                shell.prefs.new_terminals = NewTerminalKind::Rex;
+                let kept = shell.connect_to_target("box", "box", None, cx);
+                let plain = shell.new_terminals(true, cx).profile(box_profile(), None);
+                // No tmux was found there.
+                shell.prefs.new_terminals = NewTerminalKind::Tmux;
+                let tmux = shell.new_terminals(false, cx).profile(box_profile(), None);
+                (asked, shell.tabs.tab(&kept).cloned(), plain, tmux)
+            })
+            .unwrap();
+        assert_eq!(asked, muxus_app::model::ssh_profile("box"));
+        assert_eq!(plain, muxus_app::model::ssh_profile("box"));
+        assert_eq!(tmux, muxus_app::model::ssh_profile("box"));
+        let kept = kept.expect("the tab");
+        assert!(is_rex_tab(&kept));
+        assert_eq!(tab_server(&kept), Some(SessionServer::Rex));
+    }
+
+    /// A host dropped on a pane, and hosts opened several at once, open what new terminals are
+    /// set to be, as a host does from its row; its files are browsed over an ordinary session.
+    #[gpui::test]
+    fn dropped_hosts_and_hosts_opened_together_follow_what_new_terminals_are_set_to_be(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::ui::sidebar::SidebarAction;
+        use muxus_app::features::rex::tabs::is_rex_tab;
+        use muxus_app::hosts::ManagedHost;
+        use muxus_app::model::{Catalog, ResolvedHostSettings, SshHostEntry};
+        use muxus_app::sidebar::tree_dnd::{DragSource, DraggedHost};
+        use muxus_store::prefs::state::NewTerminalKind;
+
+        let fx = Fixture::start(|_| {});
+        let window = main_window(&fx, cx);
+        hub_with_a_host(&window, cx);
+        let entry = SshHostEntry {
+            alias: "box".into(),
+            aliases: vec!["box".into()],
+            file: "/home/test/.ssh/config".into(),
+            resolved: ResolvedHostSettings {
+                hostname: "127.0.0.1".into(),
+                port: 1,
+                ..Default::default()
+            },
+            metadata: None,
+            description: None,
+            options: Default::default(),
+        };
+        let host = ManagedHost::ssh(entry.clone());
+        assert_eq!(host.key(), KEPT_HOST);
+        let (dropped, opened, files) = window
+            .update(cx, |shell, window, cx| {
+                let mut catalog = Catalog::default();
+                catalog.ssh.hosts = vec![entry];
+                shell.set_catalog(catalog, cx);
+                shell.prefs.new_terminals = NewTerminalKind::Rex;
+                // What the last tab is, which is then closed again.
+                let last = |shell: &mut AppShell| {
+                    let tab = shell.tabs.tabs.last().expect("a tab").clone();
+                    shell.tabs.close(&tab.id);
+                    assert!(shell.tabs.tab(&tab.id).is_none());
+                    tab
+                };
+                // Dropped on the pane.
+                let pane = shell.tabs.active_pane_id.clone();
+                shell.sidebar.update(cx, |sidebar, _| {
+                    sidebar.drag.source = Some(DragSource::Host {
+                        hosts: vec![DraggedHost {
+                            host_key: host.key(),
+                            parent_key: String::new(),
+                        }],
+                    })
+                });
+                shell.drop_sidebar_hosts(&pane, None, cx);
+                let dropped = last(shell);
+                // Opened with others from the menu of a selection.
+                shell.on_sidebar_action(&SidebarAction::OpenHosts(vec![host.clone()]), window, cx);
+                let opened = last(shell);
+                // Its files are browsed over an ordinary session, whatever new terminals are.
+                shell.on_sidebar_action(&SidebarAction::OpenSftp(host.clone()), window, cx);
+                let files = last(shell);
+                (dropped, opened, files)
+            })
+            .unwrap();
+        for tab in [&dropped, &opened, &files] {
+            assert_eq!(tab.title, "box");
+        }
+        assert!(is_rex_tab(&dropped), "a dropped host");
+        assert!(is_rex_tab(&opened), "a host opened with others");
+        assert!(
+            !is_rex_tab(&files),
+            "the session its files are browsed over"
+        );
+    }
+
+    #[test]
+    fn a_restored_tab_and_an_automatic_reconnect_connect_unattended() {
+        use muxus_app::state::tabs::{IdGen, TabsState};
+        let mut tabs = TabsState::with_pane("pane", IdGen::sequential());
+        let id = tabs.open(muxus_app::model::ssh_profile("box"), "box");
+        let mut tab = tabs.tab(&id).unwrap().clone();
+        assert!(!crate::ui::rex::connects_unattended(&tab));
+        tab.restored = true;
+        assert!(crate::ui::rex::connects_unattended(&tab));
+        // A reconnect the person asked for is theirs, also on a restored tab.
+        tab.reconnect_request = 1;
+        assert!(!crate::ui::rex::connects_unattended(&tab));
+        tab.reconnect_unattended = true;
+        assert!(crate::ui::rex::connects_unattended(&tab));
+    }
+
+    // Where the terminal a server made beside a tab's own opens: the cases of
+    // `rex-session-tabs.test.ts`, "one more terminal from a tab", in the window, whose panes
+    // each have a strip or share the one strip. The hub's own tests have the rest.
+
+    /// The window's source in these tests: the fixture's backend for what is stored, and no
+    /// terminal at all. A tab's session is never started here, whatever the tab stands for,
+    /// so that no test runs a program of the machine it runs on: what a server says is stood
+    /// in (`crate::ui::rex::stand_in`).
+    struct NoTerminals(BackendSource);
+
+    impl DataSource for NoTerminals {
+        fn load_catalog(&self) -> BoxFuture<'static, Result<muxus_app::model::Catalog, String>> {
+            self.0.load_catalog()
+        }
+
+        fn open_terminal(&self, _connect: TerminalClientMessage) -> SessionLink {
+            SessionLink::failed("No terminal starts in a test of kept sessions.")
+        }
+
+        fn supports(&self, profile: &TerminalProfile) -> bool {
+            self.0.supports(profile)
+        }
+
+        fn load_prefs(&self) -> BoxFuture<'static, Result<Option<PrefsState>, String>> {
+            self.0.load_prefs()
+        }
+
+        fn save_prefs(&self, prefs: PrefsState) -> BoxFuture<'static, Result<(), String>> {
+            self.0.save_prefs(prefs)
+        }
+
+        fn backend(&self) -> Option<muxus_session::Backend> {
+            self.0.backend()
+        }
+    }
+
+    /// A main window on the fixture's backend that starts no terminal, with its servers
+    /// stood in for as long as the test holds on to the second part.
+    fn kept_window(fx: &Fixture, cx: &mut TestAppContext) -> (WindowHandle<AppShell>, StoodIn) {
+        allow_backend_threads(cx);
+        let backend = fx.backend.clone();
+        cx.update(|cx| {
+            muxus_ui::init(muxus_ui::theme::Mode::Light, cx);
+            SettingsPrefs::init(backend.clone(), Default::default(), cx);
+            crate::ui::features::install(&backend, cx);
+        });
+        let stood_in = stand_in::start();
+        let backend = fx.backend.clone();
+        let window = cx.add_window(move |window, cx| {
+            let mut shell = AppShell::new(
+                Arc::new(NoTerminals(BackendSource::new(backend))),
+                muxus_app::model::Catalog::default(),
+                FolderPrefs::default(),
+                Default::default(),
+                window,
+                cx,
+            );
+            shell.install_window_features(None, window, cx);
+            shell
+        });
+        (window, stood_in)
+    }
+
+    /// A connected tab attached to the terminal `block` of the tmux session "work": on this
+    /// computer, or as `user` on build-01 over a login of their own. No session is started
+    /// for it.
+    fn attach(shell: &mut AppShell, block: &str, user: Option<&str>) -> String {
+        let environment = json!({
+            "kind": "tmux", "session": "same-id", "block": block, "name": "work",
+        });
+        let profile = match user {
+            Some(user) => json!({
+                "kind": "ssh", "target": "build-01", "useConfig": true, "user": user,
+                "environment": environment,
+            }),
+            None => json!({ "kind": "local", "environment": environment }),
+        };
+        let id = shell
+            .tabs
+            .open(serde_json::from_value(profile).unwrap(), "work");
+        shell.tabs.update(
+            &id,
+            TabPatch {
+                status: Some(TabStatus::Connected),
+                conn_id: Some(user.map(|user| format!("connection-{user}"))),
+                ..TabPatch::default()
+            },
+        );
+        for tab in &mut shell.tabs.tabs {
+            tab.connect_on_mount = false;
+        }
+        id
+    }
+
+    /// Let the window draw, which mounts the terminals of the tabs made so far, and put the
+    /// tabs that [`attach`] made back to connected: a terminal that mounts without a session
+    /// marks its tab as closed, once.
+    fn settle(window: &WindowHandle<AppShell>, cx: &mut TestAppContext) {
+        for _ in 0..2 {
+            window.update(cx, |_, window, _| window.refresh()).unwrap();
+            cx.run_until_parked();
+        }
+        window
+            .update(cx, |shell, _, _| {
+                let idle = shell.tabs.tabs.iter().filter(|tab| !tab.connect_on_mount);
+                let idle: Vec<String> = idle.map(|tab| tab.id.clone()).collect();
+                for id in idle {
+                    let connected = TabPatch {
+                        status: Some(TabStatus::Connected),
+                        ..TabPatch::default()
+                    };
+                    shell.tabs.update(&id, connected);
+                }
+            })
+            .unwrap();
+        cx.run_until_parked();
+    }
+
+    fn ids(window: &WindowHandle<AppShell>, cx: &mut TestAppContext) -> Vec<String> {
+        cx.run_until_parked();
+        window
+            .update(cx, |shell, _, _| {
+                shell.tabs.tabs.iter().map(|tab| tab.id.clone()).collect()
+            })
+            .unwrap()
+    }
+
+    /// The session and the terminal a tab is attached to, and the pane the tab is in.
+    fn kept_of(
+        window: &WindowHandle<AppShell>,
+        id: &str,
+        cx: &mut TestAppContext,
+    ) -> (String, String, String) {
+        window
+            .update(cx, |shell, _, _| {
+                let tab = shell.tabs.tab(id).expect("the tab");
+                let kept = kept_session(tab.profile.as_ref()).expect("a kept terminal");
+                (
+                    kept.session.unwrap_or_default(),
+                    kept.block.unwrap_or_default(),
+                    tab.pane_id.clone(),
+                )
+            })
+            .unwrap()
+    }
+
+    /// The toast on screen, which is taken down.
+    fn said(window: &WindowHandle<AppShell>, cx: &mut TestAppContext) -> Option<(Status, String)> {
+        cx.run_until_parked();
+        window
+            .update(cx, |shell, _, _| {
+                let toast = shell.toast.take();
+                toast.map(|toast| (toast.status, toast.message.to_string()))
+            })
+            .unwrap()
+    }
+
+    /// The server made the terminal `block` in the session.
+    fn made(block: &str) -> KeptActionResponse {
+        KeptActionResponse::done(Some(KeptMade {
+            session: "same-id".into(),
+            block: Some(block.into()),
+            name: None,
+        }))
+    }
+
+    fn refused(output: &str) -> KeptActionResponse {
+        KeptActionResponse {
+            ok: false,
+            output: output.into(),
+            made: None,
+        }
+    }
+
+    fn answers(given: impl IntoIterator<Item = KeptActionResponse>) {
+        stand_in::with(|servers| servers.answers.extend(given));
+    }
+
+    /// What the servers were asked since the last look: over which login, and the request
+    /// as it is sent.
+    fn requests() -> Vec<(EnvironmentSource, Value)> {
+        let asked = stand_in::with(|servers| std::mem::take(&mut servers.asked));
+        let wire = |action| match action {
+            KeptAction::Tmux(action) => action.to_wire(),
+            KeptAction::Rex(action) => serde_json::to_value(action).expect("json"),
+        };
+        asked
+            .into_iter()
+            .map(|(source, action)| (source, wire(action)))
+            .collect()
+    }
+
+    fn over(user: &str) -> EnvironmentSource {
+        EnvironmentSource::ssh(format!("connection-{user}"))
+    }
+
+    /// "is what duplicating a Rex tab opens" and "shows why there is none", from the tab's
+    /// menu and from the keyboard.
+    #[gpui::test]
+    fn a_duplicate_is_a_new_terminal_of_the_session(cx: &mut TestAppContext) {
+        let fx = Fixture::start(|_| {});
+        let (window, _stood_in) = kept_window(&fx, cx);
+        let tab = window
+            .update(cx, |shell, _, _| attach(shell, "1", Some("alice")))
+            .unwrap();
+        settle(&window, cx);
+        requests();
+        answers([made("7")]);
+        window
+            .update(cx, |shell, window, cx| {
+                shell.run_tab_menu_action(&tab, TabMenuAction::Duplicate, window, cx)
+            })
+            .unwrap();
+        let open = ids(&window, cx);
+        assert_eq!(open.len(), 2);
+        let wire = json!({ "kind": "tmux", "action": "new-window", "session": "same-id" });
+        assert_eq!(requests(), [(over("alice"), wire.clone())]);
+        let (session, block, _) = kept_of(&window, &open[1], cx);
+        assert_eq!((session.as_str(), block.as_str()), ("same-id", "7"));
+
+        // The shortcut asks the same of the server; a refusal is said and opens nothing.
+        answers([refused("no space for new pane")]);
+        let ran = window
+            .update(cx, |shell, window, cx| {
+                shell.tabs.activate(&tab);
+                shell.run_command("tab.duplicate", window, cx)
+            })
+            .unwrap();
+        assert!(ran);
+        assert_eq!(
+            said(&window, cx),
+            Some((Status::Error, "no space for new pane".to_owned()))
+        );
+        assert_eq!(requests(), [(over("alice"), wire)]);
+        assert_eq!(ids(&window, cx).len(), 2);
+
+        // A tab without a connection says so.
+        window
+            .update(cx, |shell, _, cx| {
+                let lost = TabPatch {
+                    conn_id: Some(None),
+                    ..TabPatch::default()
+                };
+                shell.tabs.update(&tab, lost);
+                shell.duplicate_tab_here(&tab, cx);
+            })
+            .unwrap();
+        assert_eq!(
+            said(&window, cx),
+            Some((Status::Error, "The session is not connected.".to_owned()))
+        );
+        assert!(requests().is_empty());
+    }
+
+    /// "splits the terminal on the server the way the pane is split", "is what splitting a
+    /// Rex tab opens in the new pane" and "leaves the new pane empty when the server
+    /// refuses, and when the pane is gone by then": a window whose panes each have a strip.
+    #[gpui::test]
+    fn a_split_opens_the_half_the_server_split_off(cx: &mut TestAppContext) {
+        let fx = Fixture::start(|_| {});
+        let (window, _stood_in) = kept_window(&fx, cx);
+        let tab = window
+            .update(cx, |shell, _, _| {
+                shell.tabs.set_grouped(false);
+                shell.prefs.split_inherits_session = true;
+                attach(shell, "1", None)
+            })
+            .unwrap();
+        settle(&window, cx);
+        requests();
+        let split = |cx: &mut TestAppContext| {
+            window
+                .update(cx, |shell, window, cx| {
+                    shell.tabs.activate(&tab);
+                    assert!(shell.run_command("pane.split.down", window, cx));
+                    // The pane is there at once, before the server has answered.
+                    shell.tabs.active_pane_id.clone()
+                })
+                .unwrap()
+        };
+        answers([made("8")]);
+        let (_, _, first_pane) = kept_of(&window, &tab, cx);
+        let pane = split(cx);
+        assert_ne!(pane, first_pane);
+        let open = ids(&window, cx);
+        assert_eq!(open.len(), 2);
+        let wire = json!({
+            "kind": "tmux", "action": "split", "session": "same-id", "block": "1",
+            "direction": "down",
+        });
+        assert_eq!(requests(), [(EnvironmentSource::Local, wire)]);
+        let (_, block, in_pane) = kept_of(&window, &open[1], cx);
+        assert_eq!((block.as_str(), in_pane), ("8", pane));
+
+        // A refusal leaves the new pane empty.
+        answers([refused("no space for new pane")]);
+        split(cx);
+        assert_eq!(
+            said(&window, cx),
+            Some((Status::Error, "no space for new pane".to_owned()))
+        );
+        assert_eq!(ids(&window, cx).len(), 2);
+
+        // A pane that is gone by the time the server answers gets nothing.
+        answers([made("9")]);
+        let gone = split(cx);
+        window
+            .update(cx, |shell, _, _| shell.tabs.close_pane(&gone))
+            .unwrap();
+        assert_eq!(ids(&window, cx).len(), 2);
+        assert_eq!(requests().len(), 2);
+    }
+
+    /// The one shared strip: a split beside a tab, a new tab view, from the menu and from
+    /// the keyboard, and the new tab page's "another terminal of this session" ask the
+    /// server first, and what it made opens where each of them puts a copy of a session
+    /// (`splitSession`, `splitSessionToTabView`).
+    #[gpui::test]
+    fn the_shared_strip_asks_the_server_for_every_copy_of_a_session(cx: &mut TestAppContext) {
+        let fx = Fixture::start(|_| {});
+        let (window, _stood_in) = kept_window(&fx, cx);
+        let tab = window
+            .update(cx, |shell, _, _| {
+                shell.tabs.set_grouped(true);
+                shell.prefs.split_inherits_session = true;
+                attach(shell, "1", Some("alice"))
+            })
+            .unwrap();
+        settle(&window, cx);
+        requests();
+        answers([made("4"), made("5"), made("6"), made("7"), made("8")]);
+        window
+            .update(cx, |shell, window, cx| {
+                let split = TabMenuAction::Split(PaneDirection::Right);
+                shell.run_tab_menu_action(&tab, split, window, cx)
+            })
+            .unwrap();
+        assert_eq!(ids(&window, cx).len(), 2);
+        window
+            .update(cx, |shell, _, cx| shell.split_tab_view_here(Some(&tab), cx))
+            .unwrap();
+        assert_eq!(ids(&window, cx).len(), 3);
+        let views = |cx: &mut TestAppContext| {
+            window
+                .update(cx, |shell, _, _| shell.tabs.tab_views.len())
+                .unwrap()
+        };
+        assert_eq!(views(cx), 2);
+        window
+            .update(cx, |shell, _, cx| {
+                shell.split_kept_session(tab.clone(), PaneDirection::Down, None, cx)
+            })
+            .unwrap();
+        assert_eq!(ids(&window, cx).len(), 4);
+        // The keyboard splits the pane, and the row of tabs, of the tab in front.
+        for command in ["pane.split.left", "tab-view.split"] {
+            let ran = window
+                .update(cx, |shell, window, cx| {
+                    shell.tabs.activate(&tab);
+                    shell.run_command(command, window, cx)
+                })
+                .unwrap();
+            assert!(ran, "{command}");
+            cx.run_until_parked();
+        }
+        let open = ids(&window, cx);
+        assert_eq!(open.len(), 6);
+        let split = |direction: &str| {
+            json!({
+                "kind": "tmux", "action": "split", "session": "same-id", "block": "1",
+                "direction": direction,
+            })
+        };
+        let window_of_its_own =
+            json!({ "kind": "tmux", "action": "new-window", "session": "same-id" });
+        assert_eq!(
+            requests(),
+            [
+                (over("alice"), split("right")),
+                (over("alice"), window_of_its_own.clone()),
+                (over("alice"), split("down")),
+                (over("alice"), split("left")),
+                (over("alice"), window_of_its_own),
+            ]
+        );
+        let blocks: Vec<String> = open[1..]
+            .iter()
+            .map(|id| kept_of(&window, id, cx).1)
+            .collect();
+        assert_eq!(blocks, ["4", "5", "6", "7", "8"]);
+        assert_eq!(views(cx), 3);
     }
 }

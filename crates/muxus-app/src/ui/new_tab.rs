@@ -39,7 +39,7 @@ use muxus_ui::widgets::focus::KeepFocus;
 use muxus_ui::widgets::search_field::input_base;
 use muxus_ui::zoom::unzoom;
 
-use crate::ui::kept_sessions::SiblingUse;
+use crate::ui::rex::SiblingUse;
 use crate::ui::shell::AppShell;
 use crate::ui::sidebar_feed::kept_hosts;
 use crate::ui::strip::tip_below;
@@ -258,12 +258,11 @@ impl AppShell {
 
     /// The hosts on which something keeps sessions running, with their sessions as they were
     /// last read, in the order they were found (`useRexHostsStore((s) => s.hosts)`): the
-    /// store the Hosts panel lists from. Nothing in the window reads the servers yet
-    /// (`features::tmux::actions::look_for_sessions`, then `KeptHosts::remember`), so until
-    /// something does the store is empty: the page lists no "Sessions" and offers tmux
-    /// only where a host was not read.
-    pub(crate) fn kept_host_records(&self, cx: &mut App) -> Vec<TmuxHostRecord> {
-        let kept = kept_hosts(cx);
+    /// store the Hosts panel lists from, which holds what the window's Rex hub holds
+    /// (`AppShell::set_kept_hosts`).
+    pub(crate) fn kept_host_records(&self, cx: &mut Context<Self>) -> Vec<TmuxHostRecord> {
+        let window = cx.entity_id();
+        let kept = kept_hosts(cx, window);
         let found = kept.order.iter();
         found
             .filter_map(|key| kept.hosts.get(key).cloned())
@@ -1030,7 +1029,7 @@ impl AppShell {
     /// Another terminal of the session a tab shows, which a server keeps
     /// (`rexSiblingProfile` and `splitSession`): the server makes the terminal first, beside
     /// the tab's own, and the tab that shows it takes the place of `replace`
-    /// (`ui::kept_sessions`).
+    /// (`ui::rex`).
     pub(crate) fn split_kept_session(
         &mut self,
         tab_id: String,
@@ -1039,7 +1038,9 @@ impl AppShell {
         cx: &mut Context<Self>,
     ) {
         let then = SiblingUse::Beside { direction, replace };
-        self.kept_sibling(&tab_id, Some(direction), then, cx);
+        if let Some(tab) = self.tabs.tab(&tab_id).cloned() {
+            self.open_rex_sibling_as(&tab, Some(direction), then, cx);
+        }
     }
 }
 

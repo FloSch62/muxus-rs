@@ -11,6 +11,7 @@
 use std::f32::consts::TAU;
 use std::time::Duration;
 
+use crate::theme::ActiveTheme;
 use crate::zoom::px;
 use gpui_kit::{
     Animation, AnimationExt, App, ElementId, Hsla, IntoElement, ParentElement, PathBuilder, Pixels,
@@ -126,6 +127,7 @@ pub struct WorkingRing {
     color: Hsla,
     thickness: f32,
     progress: Option<f32>,
+    track: bool,
 }
 
 impl WorkingRing {
@@ -135,12 +137,20 @@ impl WorkingRing {
             color,
             thickness: 3.6,
             progress: None,
+            track: false,
         }
     }
 
     /// The stroke width in the 44-unit box (`thickness={6}`).
     pub fn thickness(mut self, thickness: f32) -> Self {
         self.thickness = thickness;
+        self
+    }
+
+    /// `enableTrackSlot`: the whole circle beneath the arc, in the ring's color at MUI's
+    /// `action.activatedOpacity`, so that an arc says how much of the way is left.
+    pub fn track(mut self, track: bool) -> Self {
+        self.track = track;
         self
     }
 
@@ -161,6 +171,15 @@ pub fn working_arc(turn: f32, thickness: f32) -> (f32, f32) {
 impl RenderOnce for WorkingRing {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let (size, color, thickness) = (self.size, self.color, self.thickness);
+        // MUI's `action.activatedOpacity`.
+        let track = self.track.then(|| {
+            let opacity = if cx.theme().mode.is_dark() {
+                0.24
+            } else {
+                0.12
+            };
+            crate::color::alpha(color, opacity)
+        });
         let (start, sweep) = match self.progress {
             // `determinate`: from the top, clockwise.
             Some(value) => (-TAU / 4., value / 100. * TAU),
@@ -177,6 +196,9 @@ impl RenderOnce for WorkingRing {
                 |_, _, _| (),
                 move |bounds, _, window, _| {
                     let (radius, stroke) = ring(size, thickness);
+                    if let Some(track) = track {
+                        paint_ring_arc(bounds.origin, size, radius, stroke, 0., TAU, track, window);
+                    }
                     if sweep > 0. {
                         paint_ring_arc(
                             bounds.origin,

@@ -18,7 +18,7 @@ use muxus_app::features::notices::tab_strip::{ScreenRect, should_detach_tab_drag
 use muxus_app::hosts::ManagedHost;
 use muxus_app::hosts::drop::left_to_hosts_tab;
 use muxus_app::hosts::session_row_actions::close_session_row;
-use muxus_app::hosts::sidebar_sessions::SessionNode;
+use muxus_app::hosts::sidebar_sessions::{HostSessionRow, SessionNode};
 use muxus_app::sidebar::tree_dnd::DragSource;
 use muxus_app::state::canvas_drop::{
     CanvasAim, CanvasDrag, DropOutcome, aim_canvas_drop, canvas_zone_at, drop_on_canvas,
@@ -705,6 +705,9 @@ impl AppShell {
             CanvasDrag::Hosts => self.take_dragged_hosts(cx),
             _ => Vec::new(),
         };
+        // Each host opens what a press on its row opens: a session a server keeps, where
+        // new terminals are those.
+        let new = self.new_terminals(false, cx);
         let outcome = drop_on_canvas(
             &mut self.tabs,
             drag,
@@ -712,6 +715,7 @@ impl AppShell {
             &hosts,
             &mut self.launch_guard,
             Instant::now(),
+            &|profile, saved| new.profile(profile, saved),
         );
         match (outcome, session) {
             (resume @ DropOutcome::Resume { .. }, Some(session)) => {
@@ -740,6 +744,15 @@ impl AppShell {
         else {
             return;
         };
+        // stage B: a session a server keeps is opened by the window's Rex hub, which may
+        // read its host first, so what opened is known only once the hub is done. Until
+        // what is put here waits for that, such a row opens nothing where it is let go.
+        if !matches!(session.node.row, HostSessionRow::Tab { .. }) {
+            if let Some(holder) = &holder {
+                settle_new_view(&mut self.tabs, holder);
+            }
+            return self.tabs_changed(cx);
+        }
         let before: HashSet<String> = self.tabs.tabs.iter().map(|tab| tab.id.clone()).collect();
         let shows = close_session_row(&session.node);
         let open = SidebarAction::OpenSession(session.node.clone());

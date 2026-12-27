@@ -7,6 +7,7 @@
 use std::time::{Duration, Instant};
 
 use muxus_app::hosts::RowNode;
+use muxus_app::hosts::sidebar_sessions::HostSessionRow;
 use muxus_app::sidebar::row_clicks::HostActivation;
 use muxus_app::sidebar::tree_navigation::{
     TreeNavAction, TreeNavKey, tree_nav_action, type_ahead_index,
@@ -230,6 +231,18 @@ impl SessionSidebar {
     /// the folder next to it. Only against the full, unfiltered list; whether the
     /// row took the key.
     fn move_row(&mut self, index: usize, delta: isize, cx: &mut Context<Self>) -> bool {
+        // A session a server keeps moves among the sessions of its host, whatever the list
+        // of hosts is narrowed to (`SessionRow`'s own Alt+Arrow).
+        if let Some(RowNode::Session(node)) = self.rows.get(index).map(|row| &row.node) {
+            if !matches!(node.row, HostSessionRow::KeptSession { .. }) {
+                return false;
+            }
+            cx.emit(SidebarEvent::Action(SidebarAction::MoveSession {
+                node: node.clone(),
+                up: delta < 0,
+            }));
+            return true;
+        }
         if !self.tree_reorder_enabled() {
             return false;
         }

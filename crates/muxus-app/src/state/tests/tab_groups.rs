@@ -22,7 +22,7 @@ use crate::model::SessionProfile;
 use crate::state::pane_actions::{
     KeptTabCloseAction, PaneSessionOptions, ToolSource, can_end_tab_terminal, choose_pane,
     close_button_label, connection_protocol, member_name, open_pane_targets, open_tool,
-    pane_session_options, split_session,
+    pane_session_options, session_tab, split_session,
 };
 use crate::state::session_actions::{
     DontAskAgain, LaunchGuard, Question, close_tabs_title, ending_live_sessions,
@@ -762,6 +762,43 @@ fn distinguishes_login_targets_and_kept_sessions_even_when_labels_and_session_id
         .collect();
     assert_eq!(sizes, [2, 2, 1, 2, 1, 2, 1]);
     assert_eq!(state.groups.as_ref().map(Vec::len), Some(11));
+}
+
+/// `sessionTab` of `GroupControls.tsx`: "End session…" asks through the tab the menu is of,
+/// or through the first of its mates that is connected.
+#[test]
+fn ends_the_session_of_a_group_through_a_tab_of_it_that_is_connected() {
+    let mut state = grouped();
+    let mut open = |block: &str| {
+        let id = state.open(
+            profile(json!({
+                "kind": "local",
+                "environment": {"kind": "tmux", "session": "same", "block": block},
+            })),
+            "work",
+        );
+        state.update(&id, connected());
+        id
+    };
+    let (first, second) = (open("one"), open("two"));
+    state.update(
+        &first,
+        TabPatch {
+            status: Some(TabStatus::Closed),
+            ..TabPatch::default()
+        },
+    );
+    let (first, second) = (tab(&state, &first), tab(&state, &second));
+    let members = [first, second];
+    let ender = |of, members: &[&_]| session_tab(of, members).map(|tab| tab.id.clone());
+    assert_eq!(ender(first, &members), Some(second.id.clone()));
+    assert_eq!(ender(second, &members), Some(second.id.clone()));
+    assert_eq!(ender(first, &[first]), None);
+    // A tab that shows no session a server keeps has none to end, whatever its mates show.
+    let mut other = grouped();
+    let shell = other.open(local(), "zsh");
+    other.update(&shell, connected());
+    assert_eq!(ender(tab(&other, &shell), &[second]), None);
 }
 
 #[test]

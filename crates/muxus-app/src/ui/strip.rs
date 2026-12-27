@@ -14,7 +14,7 @@ use muxus_app::features::notices::tab_strip::{
 };
 use muxus_app::features::wsl::{local_shell_picture, picture_icon};
 use muxus_app::model::SessionProfile;
-use muxus_app::state::pane_actions::{close_button_label, named_by_host};
+use muxus_app::state::pane_actions::named_by_host;
 use muxus_app::state::tab_groups::{
     TabGroup, TabLabel, groups_in_strip, tab_labels, tabs_in_strip,
 };
@@ -25,7 +25,6 @@ use muxus_app::state::tab_strip::{
 };
 use muxus_app::state::tab_views::view_labels;
 use muxus_app::state::tabs::{Edge, TabStatus, TerminalTab, tabs_in_order};
-use muxus_app::state::window_prefs::kept_tab_close_action;
 use muxus_app::state::workspace_layout::{PaneDirection, PaneNode, flatten_pane_layout};
 use muxus_ui::color::{alpha, try_hex};
 use muxus_ui::gpui_kit::prelude::FluentBuilder;
@@ -1411,8 +1410,7 @@ impl AppShell {
 
         // Unread output shows where the close button appears, and makes way for it.
         let close_id = tab.id.clone();
-        let close_label =
-            close_button_label(tab, kept_tab_close_action(&self.prefs), &self.tabs.tabs);
+        let close_label = self.tab_close_label(tab);
         let close = IconButton::new(
             ElementId::Name(format!("close-tab-{}", tab.id).into()),
             "Close",

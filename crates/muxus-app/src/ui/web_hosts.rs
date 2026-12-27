@@ -8,7 +8,6 @@
 //! proxy and a profile of its own when it goes through a gateway.
 
 use std::future::Future;
-use std::time::Instant;
 
 use muxus_app::features::forwarding::start::{DialAnswer, DialPrompt};
 use muxus_app::features::host_editor::logic::web_draft::WebBrowsers;
@@ -23,9 +22,7 @@ use muxus_app::features::web_hosts::{
 use muxus_app::hosts::ManagedHost;
 use muxus_app::hosts::saved::saved_host_display_name;
 use muxus_app::model::SessionProfile;
-use muxus_app::state::session_actions::{
-    OpenOptions, close_picked_empty_tab, connect_managed_host_with,
-};
+use muxus_app::state::session_actions::{OpenOptions, close_picked_empty_tab};
 use muxus_core::api::SavedHostProfile;
 use muxus_core::protocol::{SavedHostSessionProfile, SshGateway, WebProfile};
 use muxus_core::web_pages::{WebPageBrowserRequest, WebPageBrowserResult, WebPageBrowsers};
@@ -148,7 +145,13 @@ impl AppShell {
         replace: Option<&str>,
         cx: &mut Context<Self>,
     ) -> String {
-        self.connect_host_with(host, replace, OpenOptions::default(), cx)
+        self.connect_host_with(host, replace, OpenOptions::default(), false, cx)
+    }
+
+    /// `connectManagedHost(host, undefined, { plain: true })`: an ordinary session, also
+    /// where new terminals are sessions a server keeps.
+    pub fn connect_host_plain(&mut self, host: &ManagedHost, cx: &mut Context<Self>) -> String {
+        self.connect_host_with(host, None, OpenOptions::default(), true, cx)
     }
 
     /// The same for a host that was given a place in the window (`inTab`): a page takes it
@@ -159,7 +162,7 @@ impl AppShell {
         replace: Option<&str>,
         cx: &mut Context<Self>,
     ) -> String {
-        self.connect_host_with(host, replace, OpenOptions::in_tab(), cx)
+        self.connect_host_with(host, replace, OpenOptions::in_tab(), false, cx)
     }
 
     fn connect_host_with(
@@ -167,16 +170,10 @@ impl AppShell {
         host: &ManagedHost,
         replace: Option<&str>,
         options: OpenOptions,
+        plain: bool,
         cx: &mut Context<Self>,
     ) -> String {
-        let id = connect_managed_host_with(
-            &mut self.tabs,
-            &mut self.launch_guard,
-            host,
-            replace,
-            options,
-            Instant::now(),
-        );
+        let id = self.connect_managed(host, replace, options, plain, cx);
         if id.is_empty()
             && let Some(page) = saved_page(host)
         {

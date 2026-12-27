@@ -26,7 +26,7 @@ use muxus_app::hosts::managed::alphabetize_managed_hosts;
 use muxus_app::hosts::tree::{all_containers, is_descendant_path, is_same_path, sibling_host_keys};
 use muxus_app::sidebar::folder_mutations::{delete_folder_plan, move_hosts_plan};
 use muxus_app::state::session_actions::{
-    connect_managed_host, open_hosts_question, open_managed_hosts, session_set_entry,
+    connect_managed_host, open_hosts_question, open_managed_hosts, session_set_entry_as,
 };
 use muxus_app::state::tabs::{TabStatus, TerminalTab};
 use muxus_core::api::HostOrderRequest;
@@ -129,9 +129,11 @@ impl AppShell {
                     this.load_catalog(cx);
                     this.close_overlay("host-editor", window, cx);
                     match connect {
-                        Some(ConnectTarget::Alias(alias)) => this.connect_typed(alias, cx),
+                        Some(ConnectTarget::Alias(alias)) => {
+                            this.connect_to_target(alias, alias, None, cx);
+                        }
                         Some(ConnectTarget::SavedHost(profile)) => {
-                            this.connect_saved(&ManagedHost::profile((**profile).clone()), cx);
+                            this.connect_host(&ManagedHost::profile((**profile).clone()), None, cx);
                         }
                         None => {}
                     }
@@ -257,7 +259,17 @@ impl AppShell {
                     // the rest replaces the tabs, so a group of such pages alone leaves them
                     // untouched.
                     let rest = this.open_browser_pages_of(hosts, cx);
-                    let entries: Vec<_> = rest.iter().filter_map(session_set_entry).collect();
+                    // Host by host as a click on it would open it: a session a server
+                    // keeps, where new terminals are those.
+                    let new = this.new_terminals(false, cx);
+                    let entries: Vec<_> = rest
+                        .iter()
+                        .filter_map(|host| {
+                            session_set_entry_as(host, &|profile, saved| {
+                                new.profile(profile, saved)
+                            })
+                        })
+                        .collect();
                     let started = if entries.is_empty() {
                         Vec::new()
                     } else {
@@ -564,12 +576,14 @@ impl AppShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let new = self.new_terminals(false, cx);
         let first = open_managed_hosts(
             &mut self.tabs,
             &mut self.launch_guard,
             hosts,
             &tab_host_key,
             Instant::now(),
+            &|profile, saved| new.profile(profile, saved),
         );
         // A page that opens in the browser has no tab: it goes there now.
         self.pages_without_tab_to_browser(hosts, cx);
@@ -618,15 +632,24 @@ impl AppShell {
             }
             SidebarAction::OpenSftp(host) => self.open_host_sftp(&host, cx),
             SidebarAction::OpenHosts(hosts) => self.open_hosts(hosts, window, cx),
-            // An ordinary session, whatever new terminals are set to be.
             SidebarAction::ConnectPlain(host) => {
-                self.connect_host(&host, None, cx);
+                self.connect_host_plain(&host, cx);
             }
+            SidebarAction::PlainTerminal(on) => self.open_plain_terminal(&on, cx),
+            SidebarAction::PlainShell(profile) => {
+                self.open_shell_profile(&profile, None, true, cx);
+            }
+            SidebarAction::SaveKeptHost { key } => self.save_kept_host(&key, window, cx),
+            SidebarAction::ShowKeptHost { key } => self.show_kept_host(&key, cx),
+            SidebarAction::PlaceSession {
+                host,
+                session,
+                target,
+                edge,
+            } => self.place_kept_session(&host, &session, &target, edge, cx),
             SidebarAction::OpenPage { host, in_browser } => self.open_page(&host, in_browser, cx),
-            // What keeps sessions on the host is asked where they are read
-            // (`ui::kept_sessions`).
-            SidebarAction::KeptSessions { key, ask } => self.on_kept_ask(&key, ask, window, cx),
-            SidebarAction::NewOnHost { host, plain } => self.new_on_host(host.as_ref(), plain, cx),
+            SidebarAction::KeptSessions { key, ask } => self.on_kept_ask(&key, ask, cx),
+            SidebarAction::KeptRow { node, ask } => self.on_kept_row_ask(&node, ask, cx),
             // Start a distribution and keep it running, or stop it after asking
             // (`ui::sidebar_shells`).
             SidebarAction::Wsl { name, start } => self.wsl_action(&name, start, window, cx),

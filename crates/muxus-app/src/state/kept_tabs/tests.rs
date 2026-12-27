@@ -1,9 +1,7 @@
 //! The tab store under the rules of tmux: the cases of
 //! `tests/unit/client/tmux-sessions.test.ts` that open tabs, run over the store itself (the
-//! plan's own tests run them over a stand-in), the cases of `new-terminals.test.ts` ("a tab
-//! that started its session") and of `rex-session-tabs.test.ts` ("tabs that follow what is
-//! read", "what a session's server says while a tab shows it") for a tab of tmux, and what
-//! this module adds: the one shared strip, which tabs are a host's, the folder and the size.
+//! plan's own tests run them over a stand-in), and what this module adds: the one shared
+//! strip, and which tabs are a host's.
 
 use muxus_core::tmux::{
     LayoutDirection, SessionLayout, SessionServer, SplitSide, TmuxMade, TmuxPane, TmuxSession,
@@ -13,12 +11,10 @@ use serde_json::{Value, json};
 
 use super::*;
 use crate::features::tmux::plan::{
-    connect_in_tmux, ended_tabs, new_session_target, open_session, open_split, open_terminal,
-    sibling_action, sibling_target,
+    ended_tabs, open_session, open_split, open_terminal, sibling_action, sibling_target,
 };
 use crate::state::tab_groups::kept_session;
-use crate::state::tab_state::{IdGen, WslHome};
-use crate::state::tab_titles::rename_patch;
+use crate::state::tab_state::IdGen;
 use crate::state::workspace_layout::{PaneNode, SplitDirection};
 
 /// A window with a strip on every pane and the one empty pane `pane-test`.
@@ -113,17 +109,6 @@ fn deploy() -> TmuxSession {
     }
 }
 
-/// A session of one window with one shell, as `single()` of `rex-session-tabs.test.ts`.
-fn single() -> TmuxSession {
-    TmuxSession {
-        id: id("$1"),
-        label: "deploys".into(),
-        server: Some(SessionServer::Tmux),
-        active_window: Some(id("@5")),
-        windows: vec![window("@5", "bash", vec![pane("%5", "bash")], one("%5"))],
-    }
-}
-
 fn tab<'a>(state: &'a TabsState, id: &str) -> &'a TerminalTab {
     state.tab(id).expect("the tab")
 }
@@ -150,11 +135,6 @@ fn front(state: &TabsState) -> Value {
 
 fn titles(state: &TabsState) -> Vec<&str> {
     state.tabs.iter().map(|tab| tab.title.as_str()).collect()
-}
-
-fn rename(state: &mut TabsState, id: &str, name: &str) {
-    let patch = rename_patch(tab(state, id), name).expect("another name");
-    state.update(id, patch);
 }
 
 #[derive(Debug, PartialEq)]
@@ -446,19 +426,6 @@ fn is_split_in_tmux_the_way_the_pane_is_split_here_so_tmux_keeps_the_arrangement
         kept_session(tab(&state, &tab_id).profile.as_ref()).map(|kept| kept.kind),
         Some(SessionServer::Tmux)
     );
-    // A tab that is not connected has nobody to ask.
-    assert_eq!(tmux_source(tab(&state, &tab_id)), None);
-    state.update(
-        &tab_id,
-        TabPatch {
-            conn_id: Some(Some("conn-7".into())),
-            ..TabPatch::default()
-        },
-    );
-    assert_eq!(
-        tmux_source(tab(&state, &tab_id)),
-        Some(EnvironmentSource::ssh("conn-7"))
-    );
     let wanted = tmux_target(tab(&state, &tab_id), &build()).expect("a pane of tmux");
     let action = sibling_action(&wanted, Some(SplitSide::Down)).expect("an action");
     assert_eq!(
@@ -492,11 +459,7 @@ fn is_put_beside_the_tab_it_was_split_from_when_the_list_asks_for_it() {
     let (host, session) = (local(), deploy());
     let source = session.windows[0].terminals[0].clone();
     let mut state = store();
-    let from = open_terminal(&mut state, &host, &session, &source);
-    assert_eq!(
-        tmux_source(tab(&state, &from)),
-        Some(EnvironmentSource::Local)
-    );
+    open_terminal(&mut state, &host, &session, &source);
     let made = TmuxMade {
         session: session.id.clone(),
         block: Some(id("%7")),
@@ -603,7 +566,7 @@ fn tells_the_tabs_of_a_host_by_its_profile_and_of_a_distribution_by_its_launch()
             Some(&wanted)
         );
     }
-    // A distribution's tab starts its shell as its rows do, and is asked where WSL says.
+    // A distribution's tab starts its shell as its rows do.
     assert_eq!(
         profile(&state, &ids[2]),
         json!({
@@ -613,7 +576,6 @@ fn tells_the_tabs_of_a_host_by_its_profile_and_of_a_distribution_by_its_launch()
             "environment": { "kind": "tmux", "session": id("$0"), "block": id("%0"), "name": "deploy" },
         })
     );
-    assert_eq!(tmux_source(tab(&state, &ids[2])), None);
     ubuntu.rest.insert("wsl".into(), json!("ubuntu"));
     assert_eq!(TmuxCanvas::tmux_tabs(&state, &ubuntu).len(), 1);
     // A terminal Rex keeps on the host, and an ordinary shell there, are none of tmux.
@@ -630,481 +592,4 @@ fn tells_the_tabs_of_a_host_by_its_profile_and_of_a_distribution_by_its_launch()
         "lab",
     );
     assert_eq!(TmuxCanvas::tmux_tabs(&state, &by_address).len(), 1);
-}
-
-/// `rex-session-tabs.test.ts`, "are told apart by host, and found from one of them".
-#[test]
-fn finds_the_tabs_of_a_session_from_one_of_them_on_its_host_and_server_only() {
-    let saved = ListedHost::remote(
-        "profile:lab",
-        "saved",
-        json!({ "kind": "ssh", "target": "lab.example.test", "profileId": "lab", "useConfig": false }),
-    );
-    let mut state = store();
-    open_session(&mut state, &build(), &deploy());
-    open_session(&mut state, &build(), &single());
-    open_session(&mut state, &local(), &deploy());
-    open_session(&mut state, &saved, &deploy());
-    let plain = TabsState::open(
-        &mut state,
-        crate::model::ssh_profile("build-01"),
-        "build-01",
-    );
-    // What Rex keeps under the same id on the same host is another session.
-    let rex: SessionProfile = serde_json::from_value(json!({
-        "kind": "ssh",
-        "target": "build-01",
-        "useConfig": true,
-        "environment": { "kind": "rex", "session": id("$0"), "block": "block:a" },
-    }))
-    .expect("a profile");
-    let of_rex = TabsState::open(&mut state, rex, "work · build-01");
-    let of = |state: &TabsState, tab_id: &str| -> Vec<String> {
-        kept_session_tabs(&state.tabs, tab(state, tab_id))
-            .into_iter()
-            .map(|tab| tab.title.clone())
-            .collect()
-    };
-    // From one of its tabs: the others of the same session on the same host.
-    let logs = state.tabs[2].id.clone();
-    assert_eq!(
-        of(&state, &logs),
-        [
-            "deploy · bash · build-01",
-            "deploy · tail · build-01",
-            "deploy · less · build-01"
-        ]
-    );
-    let here = TmuxCanvas::tmux_tabs(&state, &local())[0].id.clone();
-    assert_eq!(
-        of(&state, &here),
-        ["deploy · bash", "deploy · tail", "deploy · less"]
-    );
-    let there = TmuxCanvas::tmux_tabs(&state, &saved)[0].id.clone();
-    assert_eq!(of(&state, &there).len(), 3);
-    assert!(
-        of(&state, &there)
-            .iter()
-            .all(|title| title.ends_with("saved"))
-    );
-    assert_eq!(of(&state, &of_rex), ["work · build-01"]);
-    // A tab that shows no session a server keeps has none, nor one that has not attached.
-    assert!(of(&state, &plain).is_empty());
-    let straight = connect_in_tmux(&mut state, &build());
-    assert!(of(&state, &straight).is_empty());
-}
-
-// a tab that started its session (`new-terminals.test.ts`)
-
-fn attachment(session: &str, block: &str, name: &str) -> KeptAttachment {
-    KeptAttachment {
-        session: session.into(),
-        block: block.into(),
-        name: Some(name.into()),
-    }
-}
-
-#[test]
-fn comes_back_to_that_session_from_then_on_and_is_named_after_it() {
-    let mut state = store();
-    let tab_id = TmuxCanvas::open(
-        &mut state,
-        &build(),
-        new_session_target(),
-        "Build box".into(),
-    );
-    assert_eq!(
-        target(&state, &tab_id),
-        json!({ "kind": "tmux", "startNew": true })
-    );
-    kept_tab_attached(
-        &mut state,
-        &tab_id,
-        &attachment("session:7", "block:7", "session-3"),
-    );
-    assert_eq!(
-        profile(&state, &tab_id),
-        json!({
-            "kind": "ssh",
-            "target": "build-01",
-            "useConfig": true,
-            "environment": { "kind": "tmux", "session": "session:7", "block": "block:7", "name": "session-3" },
-        })
-    );
-    assert_eq!(tab(&state, &tab_id).title, "session-3 · Build box");
-}
-
-#[test]
-fn is_named_after_the_session_alone_on_this_computer() {
-    let mut state = store();
-    let tab_id = TmuxCanvas::open(
-        &mut state,
-        &local(),
-        new_session_target(),
-        "Terminal".into(),
-    );
-    kept_tab_attached(
-        &mut state,
-        &tab_id,
-        &attachment("session:7", "block:7", "session-3"),
-    );
-    assert_eq!(
-        profile(&state, &tab_id),
-        json!({
-            "kind": "local",
-            "environment": { "kind": "tmux", "session": "session:7", "block": "block:7", "name": "session-3" },
-        })
-    );
-    assert_eq!(tab(&state, &tab_id).title, "session-3");
-}
-
-#[test]
-fn keeps_its_title_when_it_attached_to_a_session_it_was_opened_for() {
-    let mut state = store();
-    let wanted = TmuxTarget {
-        name: Some("work".into()),
-        ..TmuxTarget::default()
-    };
-    let tab_id = TmuxCanvas::open(&mut state, &build(), wanted, "work · build-01".into());
-    kept_tab_attached(
-        &mut state,
-        &tab_id,
-        &attachment("session:1", "block:1", "work"),
-    );
-    assert_eq!(tab(&state, &tab_id).title, "work · build-01");
-    // Attached again after a reconnect: still its own title, and the pane it shows now.
-    kept_tab_attached(
-        &mut state,
-        &tab_id,
-        &attachment("session:1", "block:2", "work"),
-    );
-    assert_eq!(tab(&state, &tab_id).title, "work · build-01");
-    assert_eq!(target(&state, &tab_id)["block"], json!("block:2"));
-    // Connected straight into tmux, the tab is called after tmux and its host and stays so.
-    let straight = connect_in_tmux(&mut state, &build());
-    assert_eq!(target(&state, &straight), json!({ "kind": "tmux" }));
-    kept_tab_attached(
-        &mut state,
-        &straight,
-        &attachment("session:1", "block:3", "work"),
-    );
-    assert_eq!(tab(&state, &straight).title, "tmux · build-01");
-    assert_eq!(
-        target(&state, &straight),
-        json!({ "kind": "tmux", "session": "session:1", "block": "block:3", "name": "work" })
-    );
-}
-
-#[test]
-fn does_not_rename_itself_a_second_time_after_reconnecting() {
-    let mut state = store();
-    let tab_id = TmuxCanvas::open(
-        &mut state,
-        &build(),
-        new_session_target(),
-        "build-01".into(),
-    );
-    kept_tab_attached(
-        &mut state,
-        &tab_id,
-        &attachment("session:7", "block:7", "session-3"),
-    );
-    kept_tab_attached(
-        &mut state,
-        &tab_id,
-        &attachment("session:7", "block:8", "session-3"),
-    );
-    assert_eq!(tab(&state, &tab_id).title, "session-3 · build-01");
-    // A name the person gave the tab before it attached stays, over the one it would have.
-    let named = TmuxCanvas::open(
-        &mut state,
-        &build(),
-        new_session_target(),
-        "build-01".into(),
-    );
-    rename(&mut state, &named, "mine");
-    kept_tab_attached(
-        &mut state,
-        &named,
-        &attachment("session:8", "block:9", "session-4"),
-    );
-    assert_eq!(tab(&state, &named).title, "mine");
-    assert_eq!(
-        tab(&state, &named).auto_title.as_deref(),
-        Some("session-4 · build-01")
-    );
-    // A tab that is gone, and one that shows no kept terminal, are left alone.
-    let plain = TabsState::open(
-        &mut state,
-        crate::model::ssh_profile("build-01"),
-        "build-01",
-    );
-    let before = state.tabs.clone();
-    kept_tab_attached(
-        &mut state,
-        &plain,
-        &attachment("session:7", "block:7", "session-3"),
-    );
-    kept_tab_attached(
-        &mut state,
-        "no-such-tab",
-        &attachment("session:7", "block:7", "x"),
-    );
-    assert_eq!(state.tabs, before);
-}
-
-// tabs that follow what is read (`rex-session-tabs.test.ts`)
-
-#[test]
-fn follow_the_name_of_their_session_and_the_program_in_their_pane() {
-    let (host, session) = (build(), deploy());
-    let mut state = store();
-    open_session(&mut state, &host, &session);
-    // Nothing new: nothing changes.
-    let before = state.tabs.clone();
-    assert!(!follow_tmux_reading(
-        &mut state,
-        &host,
-        std::slice::from_ref(&session)
-    ));
-    assert_eq!(state.tabs, before);
-    let mut later = session.clone();
-    later.windows[1].terminals[1] = pane("%2", "make");
-    assert!(follow_tmux_reading(
-        &mut state,
-        &host,
-        std::slice::from_ref(&later)
-    ));
-    assert_eq!(
-        titles(&state),
-        [
-            "deploy · bash · build-01",
-            "deploy · tail · build-01",
-            "deploy · make · build-01"
-        ]
-    );
-    // Renamed on the server: asked for by its new name from then on, and called by it.
-    later.label = "rollouts".into();
-    assert!(follow_tmux_reading(&mut state, &host, &[later]));
-    assert_eq!(
-        titles(&state),
-        [
-            "rollouts · bash · build-01",
-            "rollouts · tail · build-01",
-            "rollouts · make · build-01"
-        ]
-    );
-    for tab in &state.tabs {
-        assert_eq!(target(&state, &tab.id)["name"], json!("rollouts"));
-    }
-}
-
-#[test]
-fn keep_a_title_the_person_gave_them_and_still_learn_the_new_name() {
-    let host = build();
-    let mut state = store();
-    open_session(&mut state, &host, &single());
-    assert_eq!(titles(&state), ["deploys · build-01"]);
-    let tab_id = state.tabs[0].id.clone();
-    rename(&mut state, &tab_id, "my deploys");
-    let mut renamed = single();
-    renamed.label = "rollouts".into();
-    assert!(follow_tmux_reading(&mut state, &host, &[renamed]));
-    assert_eq!(tab(&state, &tab_id).title, "my deploys");
-    assert_eq!(target(&state, &tab_id)["name"], json!("rollouts"));
-    rename(&mut state, &tab_id, "");
-    assert_eq!(tab(&state, &tab_id).title, "rollouts · build-01");
-}
-
-#[test]
-fn leave_the_tabs_of_other_hosts_and_of_sessions_that_are_gone_alone() {
-    let mut state = store();
-    open_session(&mut state, &build(), &single());
-    open_session(&mut state, &local(), &single());
-    let before = state.tabs.clone();
-    assert!(!follow_tmux_reading(&mut state, &build(), &[]));
-    let mut other = single();
-    other.id = id("$9");
-    other.label = "rollouts".into();
-    assert!(!follow_tmux_reading(&mut state, &build(), &[other]));
-    assert_eq!(state.tabs, before);
-    // A reading of one host renames its own tab only.
-    let mut renamed = single();
-    renamed.label = "rollouts".into();
-    assert!(follow_tmux_reading(&mut state, &build(), &[renamed]));
-    assert_eq!(titles(&state), ["rollouts · build-01", "deploys"]);
-}
-
-// what a session's server says while a tab shows it (`rex-session-tabs.test.ts`)
-
-#[test]
-fn renames_a_tab_of_a_host_whose_sessions_are_not_listed_from_the_name_alone() {
-    let mut state = store();
-    let wanted = TmuxTarget {
-        session: Some("session:one".into()),
-        block: Some("block:x".into()),
-        name: Some("deploys".into()),
-        start_new: false,
-    };
-    let tab_id = TmuxCanvas::open(&mut state, &build(), wanted, "deploys · build-01".into());
-    assert!(kept_session_news(
-        &mut state,
-        &tab_id,
-        Some("rollouts"),
-        false
-    ));
-    assert_eq!(tab(&state, &tab_id).title, "rollouts · build-01");
-    assert_eq!(target(&state, &tab_id)["name"], json!("rollouts"));
-    // A title of the person's own stays.
-    rename(&mut state, &tab_id, "prod");
-    assert!(kept_session_news(
-        &mut state,
-        &tab_id,
-        Some("releases"),
-        false
-    ));
-    assert_eq!(tab(&state, &tab_id).title, "prod");
-    // Taken away again, the tab is called what the session is called by now.
-    rename(&mut state, &tab_id, "");
-    assert_eq!(tab(&state, &tab_id).title, "releases · build-01");
-}
-
-#[test]
-fn asks_for_a_listed_session_by_its_new_name_at_once_and_is_renamed_by_the_reading() {
-    let host = local();
-    let mut state = store();
-    open_session(&mut state, &host, &single());
-    let tab_id = state.tabs[0].id.clone();
-    assert_eq!(tab(&state, &tab_id).title, "deploys");
-    // The tab asks for the session by its new name before anything was read.
-    assert!(kept_session_news(
-        &mut state,
-        &tab_id,
-        Some("fix-login-redirect"),
-        true
-    ));
-    assert_eq!(
-        target(&state, &tab_id),
-        json!({ "kind": "tmux", "session": id("$1"), "block": id("%5"), "name": "fix-login-redirect" })
-    );
-    assert_eq!(tab(&state, &tab_id).title, "deploys");
-    let mut renamed = single();
-    renamed.label = "fix-login-redirect".into();
-    assert!(follow_tmux_reading(&mut state, &host, &[renamed]));
-    assert_eq!(tab(&state, &tab_id).title, "fix-login-redirect");
-}
-
-#[test]
-fn leaves_tabs_that_show_no_kept_terminal_alone() {
-    let mut state = store();
-    let plain = TabsState::open(
-        &mut state,
-        crate::model::ssh_profile("build-01"),
-        "build-01",
-    );
-    // One that has not attached yet has no session to be renamed.
-    let waiting = TmuxCanvas::open(
-        &mut state,
-        &build(),
-        new_session_target(),
-        "build-01".into(),
-    );
-    let shown = attached(&mut state);
-    let before = state.tabs.clone();
-    assert!(!kept_session_news(
-        &mut state,
-        &plain,
-        Some("rollouts"),
-        false
-    ));
-    assert!(!kept_session_news(
-        &mut state,
-        &waiting,
-        Some("rollouts"),
-        false
-    ));
-    assert!(!kept_session_news(
-        &mut state,
-        "no-such-tab",
-        Some("rollouts"),
-        false
-    ));
-    // Something else of the session changed, or its name is the one the tab knows.
-    assert!(!kept_session_news(&mut state, &shown, None, false));
-    assert!(!kept_session_news(
-        &mut state,
-        &shown,
-        Some("deploy"),
-        false
-    ));
-    assert_eq!(state.tabs, before);
-}
-
-// the folder and the size a pane has on its server
-
-#[test]
-fn takes_the_folder_tmux_tells_as_it_takes_a_shells_own_report() {
-    let mut state = store();
-    let tab_id = attached(&mut state);
-    assert!(follow_kept_cwd(&mut state, &tab_id, "/srv/app"));
-    assert_eq!(
-        tab(&state, &tab_id).terminal_cwd.as_deref(),
-        Some("/srv/app")
-    );
-    // Told again, nothing changes; and only a full path is a folder.
-    assert!(!follow_kept_cwd(&mut state, &tab_id, "/srv/app"));
-    assert!(!follow_kept_cwd(&mut state, &tab_id, "app"));
-    assert!(!follow_kept_cwd(&mut state, &tab_id, ""));
-    assert!(!follow_kept_cwd(&mut state, "no-such-tab", "/srv"));
-    assert_eq!(
-        tab(&state, &tab_id).terminal_cwd.as_deref(),
-        Some("/srv/app")
-    );
-    // This computer knows the files of a distribution by their Windows paths.
-    state.update(
-        &tab_id,
-        TabPatch {
-            wsl: Some(Some(WslHome {
-                distribution: "Ubuntu".into(),
-                home: "/home/me".into(),
-            })),
-            ..TabPatch::default()
-        },
-    );
-    assert!(follow_kept_cwd(&mut state, &tab_id, "/home/me/app"));
-    assert_eq!(
-        tab(&state, &tab_id).terminal_cwd.as_deref(),
-        Some(r"\\wsl.localhost\Ubuntu\home\me\app")
-    );
-}
-
-#[test]
-fn is_drawn_at_the_size_its_server_gives_it_until_its_pane_fits_that() {
-    let cells = |cols, rows| TerminalCells { cols, rows };
-    // What fits the pane is the terminal's own size.
-    assert_eq!(pinned_size(cells(120, 40), Some(cells(120, 40))), None);
-    // Larger than its pane, part of it is beyond the edge: said.
-    assert_eq!(
-        pinned_size(cells(132, 40), Some(cells(120, 40))),
-        Some(PinnedSize {
-            cells: cells(132, 40),
-            noted: true
-        })
-    );
-    // A few cells short, as a pane beside two stacked ones is: kept, not said.
-    assert_eq!(
-        pinned_size(cells(120, 38), Some(cells(120, 40))),
-        Some(PinnedSize {
-            cells: cells(120, 38),
-            noted: false
-        })
-    );
-    // Before the pane was measured there is nothing to compare with.
-    assert_eq!(
-        pinned_size(cells(80, 24), None),
-        Some(PinnedSize {
-            cells: cells(80, 24),
-            noted: true
-        })
-    );
 }

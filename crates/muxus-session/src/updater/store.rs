@@ -638,10 +638,17 @@ mod tests {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let record = seen.clone();
         let progress = move |percent: u8| record.lock().unwrap().push(percent);
-        assert_eq!(
-            bridge.run(StoreCommand::Check, &progress).await,
-            Ok(StoreResult::Available)
-        );
+        // A child another test forks at this moment holds the script open for writing until
+        // it execs, and the kernel refuses to run a file someone can still write.
+        let mut checked = bridge.run(StoreCommand::Check, &progress).await;
+        for _ in 0..100 {
+            if !matches!(&checked, Err(error) if error.contains("Text file busy")) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            checked = bridge.run(StoreCommand::Check, &progress).await;
+        }
+        assert_eq!(checked, Ok(StoreResult::Available));
         assert_eq!(
             bridge.run(StoreCommand::Install, &progress).await,
             Ok(StoreResult::Updated)

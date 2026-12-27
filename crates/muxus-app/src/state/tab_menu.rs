@@ -17,9 +17,9 @@ use super::tab_views::{TabViewPlace, can_move_to_new_view};
 use super::tabs::{can_reopen, is_multi_exec_target, is_remote_session_tab};
 use super::workspace_layout::{PaneDirection, PaneNode, PaneTool, ViewSide, panes_in_order};
 use crate::features::remote_desktop::{SEND_CTRL_ALT_DEL, SEND_CTRL_ALT_DEL_ICON};
+use crate::features::rex::tabs::rex_session_tabs;
 use crate::features::tmux::names::server_name;
 use crate::model::{ProfileKind, SessionProfile};
-use crate::state::kept_tabs::kept_session_tabs;
 use muxus_core::js::{js_trim, utf16_len};
 
 /// What the window knows about a tab that the model of the tabs does not hold.
@@ -435,7 +435,7 @@ pub fn tab_menu(state: &TabsState, tab_id: &str, facts: &TabMenuFacts) -> Vec<Ta
         .filter(|_| tab.tool.is_none())
         .map(|kept| kept.kind);
     let session_tabs: Vec<String> = match server {
-        Some(_) => kept_session_tabs(&state.tabs, tab)
+        Some(_) => rex_session_tabs(&state.tabs, tab)
             .into_iter()
             .map(|member| member.id.clone())
             .collect(),

@@ -39,6 +39,7 @@ fn layers() -> BTreeMap<&'static str, u8> {
         ("muxus-telnet", 2),
         ("muxus-tmux", 2),
         ("muxus-serial", 2),
+        ("muxus-rex", 2),
         ("muxus-rdp", 2),
         ("muxus-vnc", 2),
         ("muxus-mgmt", 2),
