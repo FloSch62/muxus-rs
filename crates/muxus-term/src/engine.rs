@@ -1048,14 +1048,24 @@ impl Core {
     /// keeps them in the scrollback when the region starts on the first row.
     pub fn scroll_up(&mut self, count: u16) {
         if !self.drop_from_top(usize::from(count)) {
-            self.process(format!("\x1b[{count}S").as_bytes());
+            self.taken_out(|core| core.process(format!("\x1b[{count}S").as_bytes()));
+        }
+    }
+
+    /// Lines xterm.js takes out of its buffer where the engine scrolls them off the top of
+    /// its own: the ring of lines does not turn for them (see `Marks::start`).
+    fn taken_out(&mut self, change: impl FnOnce(&mut Self)) {
+        self.hooks().sync_start();
+        change(self);
+        if !self.is_alt_screen() {
+            self.marks.start_at = self.lines_trimmed();
         }
     }
 
     /// DL, delete lines at the cursor: on the first row it is the same scroll.
     pub fn delete_lines(&mut self, count: u16) {
         if self.term.grid.cursor.pos.row.0 != 0 || !self.drop_from_top(usize::from(count)) {
-            return self.process(format!("\x1b[{count}M").as_bytes());
+            return self.taken_out(|core| core.process(format!("\x1b[{count}M").as_bytes()));
         }
         // As after any DL: the first column, and no wrap pending.
         self.term.grid.cursor.pos.col = Column(0);
