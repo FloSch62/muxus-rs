@@ -25,12 +25,9 @@ use muxus_session::routes::workspaces::WorkspacePatch;
 use muxus_session::{ApiError, Backend};
 use muxus_ui::gpui_kit::{App, AsyncApp, Context, Task, WeakEntity};
 
-use super::layout::{WorkspaceSnapshot, layout_to_core, serialize};
+use super::layout::{WorkspaceSnapshot, serialize};
 use super::list::next_workspace_name;
 use super::sync::{HEARTBEAT, SyncEvent, WorkspaceBus, WorkspaceWindowSync};
-use crate::features::command_buttons::multi_exec::MultiExecState;
-use crate::state::tabs::TabsState;
-use crate::state::workspace_snapshot::window_layout;
 
 /// The autosave waits this long after the last change.
 pub const SAVE_DELAY: Duration = Duration::from_millis(350);
@@ -143,22 +140,6 @@ fn merge_summary(
             .cloned(),
     );
     merged
-}
-
-/// `currentSnapshot(tabId)`: the split a tab is tiled in, alone, as one row of tabs, with the
-/// multi-exec groups that still name two of its sessions. The error is what the client says
-/// of a split that is gone, or one with a pane that still asks what to show.
-pub fn split_snapshot(
-    tabs: &TabsState,
-    multi_exec: &MultiExecState,
-    tab_id: &str,
-) -> Result<WorkspaceSnapshot, &'static str> {
-    let split = window_layout(tabs, Some(tab_id))?;
-    let ids = split.session_tab_ids.iter().map(String::as_str).collect();
-    Ok(WorkspaceSnapshot::new(
-        layout_to_core(&split.layout),
-        multi_exec.persistable_groups(&ids),
-    ))
 }
 
 fn startup_of(workspaces: &[WorkspaceSummary]) -> Option<String> {
@@ -765,36 +746,6 @@ impl Workspaces {
         });
     }
 
-    /// Save one split of the window as a workspace of its own (`saveSplitAs`); `split` is
-    /// [`split_snapshot`] of the tab the split is asked for at. A split is a copy: the
-    /// autosave stays attached to the full window, which keeps the workspace it shows.
-    pub fn save_split_as(
-        &mut self,
-        name: &str,
-        split: Result<WorkspaceSnapshot, &'static str>,
-        cx: &mut Context<Self>,
-    ) -> Task<Result<WorkspaceRecord, String>> {
-        let name = js_trim(name).to_owned();
-        let backend = self.backend.clone();
-        self.with_busy(cx, async move |this, cx| {
-            let split = split.map_err(str::to_owned)?;
-            let saved = backend
-                .save_workspace(WorkspaceSaveRequest {
-                    id: None,
-                    name,
-                    layout: split.layout,
-                    overwrite_locked: false,
-                    create_if_missing: false,
-                    allocate_default_name: false,
-                    multi_exec_groups: split.multi_exec_groups,
-                })
-                .await
-                .map_err(|e| message(&e))?;
-            let _ = this.update(cx, |this, cx| this.record_workspace(&saved, cx));
-            Ok(saved)
-        })
-    }
-
     /// Save the window's layout under a new name and make it the active
     /// workspace (`saveAs`).
     pub fn save_as(
@@ -836,6 +787,34 @@ impl Workspaces {
             .await;
             Self::resume_autosave(&this, was_paused, cx);
             result
+        })
+    }
+
+    /// Save a split of the window as a workspace of its own (`saveSplitAs`). A split is a
+    /// copy: the autosave stays on the whole window, and the window on its workspace.
+    pub fn save_split_as(
+        &mut self,
+        name: &str,
+        split: WorkspaceSnapshot,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<WorkspaceRecord, String>> {
+        let name = js_trim(name).to_owned();
+        let backend = self.backend.clone();
+        self.with_busy(cx, async move |this, cx| {
+            let saved = backend
+                .save_workspace(WorkspaceSaveRequest {
+                    id: None,
+                    name,
+                    layout: split.layout,
+                    overwrite_locked: false,
+                    create_if_missing: false,
+                    allocate_default_name: false,
+                    multi_exec_groups: split.multi_exec_groups,
+                })
+                .await
+                .map_err(|e| message(&e))?;
+            let _ = this.update(cx, |this, cx| this.record_workspace(&saved, cx));
+            Ok(saved)
         })
     }
 

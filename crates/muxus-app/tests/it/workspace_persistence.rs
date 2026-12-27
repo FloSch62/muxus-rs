@@ -10,8 +10,8 @@ use std::time::Duration;
 
 use gpui::{App, AppContext, Entity, TestAppContext};
 use muxus_app::features::command_buttons::multi_exec::MultiExecState;
+use muxus_app::features::workspaces::layout::split_snapshot;
 use muxus_app::features::workspaces::layout::{WorkspaceSnapshot, window_snapshot};
-use muxus_app::features::workspaces::model::split_snapshot;
 use muxus_app::features::workspaces::{
     WorkspaceBus, WorkspaceInitialSelection, WorkspaceLayoutHost, Workspaces,
 };
@@ -178,7 +178,8 @@ fn saves_just_the_requested_split_with_its_sizes_focus_and_input_groups_without_
     )
     .expect("the window is saved");
 
-    let split = split_snapshot(&host.tabs.borrow(), &host.multi.borrow(), &b);
+    let split =
+        split_snapshot(&host.tabs.borrow(), &host.multi.borrow(), &b).expect("the split of b");
     let saved: WorkspaceRecord = done(
         workspaces.update(cx, |workspaces, cx| {
             workspaces.save_split_as("  Logs and build  ", split, cx)
@@ -228,16 +229,12 @@ fn saves_just_the_requested_split_with_its_sizes_focus_and_input_groups_without_
     );
     assert_eq!(host.tab_ids().len(), 3);
 
-    // A tab that is in no split has none to save, and nothing is written.
+    // A tab that is in no split has none to save: the window says so and writes nothing.
     let gone = split_snapshot(&host.tabs.borrow(), &host.multi.borrow(), &outside);
-    let error = done(
-        workspaces.update(cx, |workspaces, cx| {
-            workspaces.save_split_as("Missing", gone, cx)
-        }),
-        cx,
-    )
-    .expect_err("a split that is gone is not saved");
-    assert_eq!(error, "This split is no longer available.");
+    assert_eq!(
+        gone.map(|split| split.layout).err(),
+        Some("This split is no longer available.")
+    );
     let stored = sandbox
         .runtime
         .block_on(sandbox.backend.workspaces())
