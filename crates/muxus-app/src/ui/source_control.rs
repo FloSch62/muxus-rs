@@ -39,7 +39,8 @@ impl AppShell {
         let backend = self.panels_backend()?;
         let hub = cx.new(|_| SourceControlHub::new(backend));
         let subscriptions = vec![
-            // The rail's item counts the changed files (`useSourceControlCount`).
+            // The rail's item counts the changed files (`useSourceControlCount`): a reading
+            // that arrives draws the window again.
             cx.observe(&hub, |this, hub, cx| {
                 let count = hub.read(cx).count();
                 if this.panels.source_control_count != count {
@@ -84,6 +85,9 @@ impl AppShell {
             focused: self.window_active,
         };
         hub.update(cx, |hub, cx| hub.sync(input, cx));
+        // What the hub says while the window is drawn reaches no observer, so the count of
+        // the session it follows now is read here, before the rail is drawn with it.
+        self.panels.source_control_count = hub.read(cx).count();
         // `shown={panelOpen && view === 'source-control'}`: behind another view, in a closed
         // panel or in a sidebar that is put away, the view reads nothing.
         let shown = self.source_control_in_front();
