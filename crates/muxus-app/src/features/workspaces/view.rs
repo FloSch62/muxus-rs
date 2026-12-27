@@ -278,7 +278,8 @@ impl WorkspaceDialog {
         cx.notify();
     }
 
-    fn begin_save_as(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// "Save a copy as…": the field for the copy's name.
+    pub fn begin_save_as(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let name = format!("{} copy", self.state(cx).active_name);
         self.begin_name_action(NameAction::SaveAs, name, window, cx);
     }
@@ -1255,6 +1256,14 @@ impl WorkspaceDialog {
 
 impl Render for WorkspaceDialog {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // The name field went while it had the keyboard (saved, renamed or given up): the
+        // dialog has it again, where the client's dialog keeps it inside itself, so that
+        // Escape goes on closing the dialog.
+        if self.name_action.is_none()
+            && self.name_input.read(cx).focus_handle(cx).is_focused(window)
+        {
+            window.focus(&self.focus, cx);
+        }
         let theme = *cx.theme();
         let p = theme.palette;
         let t = theme.typography;

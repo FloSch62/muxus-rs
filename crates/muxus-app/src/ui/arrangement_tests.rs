@@ -5,7 +5,8 @@
 //! shortcuts of a window in which what had the keyboard is no longer shown, the question
 //! about unsaved files before the workspace dialog opens a workspace, the terminals of a
 //! workspace that is opened over tabs of its own ids, the keyboard of a terminal chosen on a
-//! New tab page, and the special keys that the tab of a tool pane does not send.
+//! New tab page, the special keys that the tab of a tool pane does not send, and the Escape
+//! that closes the workspace dialog after its name field went.
 
 // The fixture of the window's tests (`ui/shell_tests.rs` brings it in the same way): a
 // second module of one file, which the tests of a file of their own cannot avoid.
@@ -780,4 +781,51 @@ fn the_tab_of_a_tool_pane_sends_no_special_keys(cx: &mut TestAppContext) {
         !sends(&tool, cx),
         "a tool pane has no terminal to take them"
     );
+}
+
+/// The client's dialog keeps the keyboard inside itself: when the field for a workspace's name
+/// goes (the name was saved, or given up with Escape), the next Escape closes the dialog. Here
+/// the keyboard stayed with the field that was no longer shown, so the dialog heard no key
+/// until it was clicked, and under a dialog the window's shortcuts stand down.
+#[gpui::test]
+fn the_workspace_dialog_hears_escape_after_its_name_field_went(cx: &mut TestAppContext) {
+    let fx = Fixture::start(|_| {});
+    let window = window(&fx, cx);
+    cx.simulate_window_resize(window.into(), size(px(1200.), px(800.)));
+    let [_a] = idle_tabs(&window, cx);
+    frames(&window, cx);
+    wait_stored(&fx, "the workspace the window saves by itself", cx, |_| {
+        true
+    });
+    window
+        .update(cx, |shell, window, cx| shell.open_workspaces(window, cx))
+        .unwrap();
+    frames(&window, cx);
+    let dialog = |cx: &mut TestAppContext| {
+        window
+            .update(cx, |shell, _, _| {
+                let overlay = shell
+                    .overlays
+                    .iter()
+                    .find(|overlay| overlay.key == "workspaces");
+                overlay.and_then(|overlay| overlay.view.clone().downcast::<WorkspaceDialog>().ok())
+            })
+            .unwrap()
+    };
+    // "Save a copy as…": the field for the name has the keyboard.
+    let open = dialog(cx).expect("the workspace dialog");
+    window
+        .update(cx, |_, window, cx| {
+            open.update(cx, |dialog, cx| dialog.begin_save_as(window, cx));
+        })
+        .unwrap();
+    frames(&window, cx);
+    // Escape gives the name up and leaves the dialog open.
+    cx.simulate_keystrokes(window.into(), "escape");
+    frames(&window, cx);
+    assert!(dialog(cx).is_some(), "the first Escape is the field's");
+    // The next one closes the dialog.
+    cx.simulate_keystrokes(window.into(), "escape");
+    frames(&window, cx);
+    assert!(dialog(cx).is_none(), "the dialog hears the next Escape");
 }
