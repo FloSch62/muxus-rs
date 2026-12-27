@@ -5737,4 +5737,159 @@ mod drops {
         assert!(arrived);
         assert!(tiled(&window, &a, "onto-a-tab", cx));
     }
+
+    /// Change the window's tabs and draw them.
+    fn change(
+        window: &WindowHandle<AppShell>,
+        cx: &mut TestAppContext,
+        change: impl FnOnce(&mut AppShell),
+    ) {
+        window
+            .update(cx, |shell, _, cx| {
+                change(shell);
+                shell.tabs_changed(cx);
+            })
+            .unwrap();
+        frames(window, cx);
+    }
+
+    /// A saved web page among the hosts.
+    fn saved_page() -> muxus_core::api::SavedHostProfile {
+        serde_json::from_value(serde_json::json!({
+            "id": "wiki",
+            "kind": "web",
+            "name": "wiki",
+            "profile": { "kind": "web", "url": "https://wiki.example.test/" },
+            "metadata": { "profileId": "wiki", "connectCount": 0 },
+            "createdAt": "2026-01-01T00:00:00Z",
+            "updatedAt": "2026-01-01T00:00:00Z",
+        }))
+        .expect("a saved page")
+    }
+
+    /// `connectManagedHost(host, undefined, { inTab: true })` of `dropOnCanvas`, and a page in
+    /// a tab among the others: a saved web page out of the Hosts panel belongs where it is let
+    /// go, and its tab is picked up by itself and by the heading of its pane like any other.
+    /// Nothing of a drag stays over the canvas once it ended, where the page would cover it.
+    /// A build that shows no pages in tabs has no tab to place: a browser shows the page.
+    #[gpui::test]
+    fn a_saved_page_lands_where_it_is_let_go_and_its_tab_moves_like_any_other(
+        cx: &mut TestAppContext,
+    ) {
+        use muxus_app::features::web_hosts::web_tabs_available;
+        use muxus_app::model::SessionProfile;
+
+        let fx = Fixture::start(|_| {});
+        let window = drop_window(&fx, cx);
+        let [a] = idle_tabs(&window, cx);
+        let key = window
+            .update(cx, |shell, _, cx| {
+                let mut catalog = Catalog::default();
+                catalog.profiles = vec![saved_page()];
+                shell.set_catalog(catalog, cx);
+                ManagedHost::profile(saved_page()).key()
+            })
+            .unwrap();
+        frames(&window, cx);
+        let page_tab = |cx: &mut TestAppContext| {
+            window
+                .update(cx, |shell, _, _| {
+                    let mut tabs = shell.tabs.tabs.iter();
+                    tabs.find(|tab| matches!(&tab.profile, Some(SessionProfile::Web(_))))
+                        .map(|tab| tab.id.clone())
+                })
+                .unwrap()
+        };
+        let over_the_canvas = |cx: &mut TestAppContext| {
+            let drawn = ["drop-aim", "pane-exit-badge"]
+                .into_iter()
+                .any(|name| painted(&window, name, cx).is_some());
+            let held = window
+                .update(cx, |shell, _, cx| {
+                    let motion = &shell.tab_motion;
+                    motion.dragging.is_some()
+                        || motion.canvas.aim.is_some()
+                        || motion.canvas.exit.is_some()
+                        || cx.has_active_drag()
+                })
+                .unwrap();
+            drawn || held
+        };
+
+        // Out of the panel on a side of a pane.
+        let right = canvas_at(&window, 0.9, 0.5, cx);
+        carry(&window, tree_row(&window, &key, cx), right, cx);
+        let (zone, _) = aim(&window, cx).expect("an aim");
+        assert!(
+            matches!(
+                zone,
+                DropZone::Side {
+                    direction: PaneDirection::Right,
+                    ..
+                }
+            ),
+            "{zone:?}"
+        );
+        release(&window, right, cx);
+        frames(&window, cx);
+        assert!(!over_the_canvas(cx));
+        if web_tabs_available() {
+            let page = page_tab(cx).expect("a tab of the page");
+            assert_eq!(
+                in_view(&window, cx),
+                [(a.clone(), 0., 0.), (page.clone(), 0.5, 0.)]
+            );
+            // By itself again, for what follows.
+            change(&window, cx, |shell| shell.tabs.separate_tab(&page));
+        } else {
+            assert_eq!(page_tab(cx), None, "a browser shows the page");
+            change(&window, cx, |shell| {
+                let page = saved_page().profile.to_session_profile();
+                shell.tabs.open(page, "wiki");
+            });
+        }
+        let page = page_tab(cx).expect("a tab of the page");
+        change(&window, cx, |shell| shell.tabs.activate(&a));
+        assert_eq!(in_view(&window, cx), [(a.clone(), 0., 0.)]);
+
+        // By its tab, to the side of the pane in view.
+        carry(&window, tab_bounds(&window, &page, cx).center(), right, cx);
+        assert_eq!(
+            aim(&window, cx).and_then(|(_, label)| label).as_deref(),
+            Some("Place right")
+        );
+        release(&window, right, cx);
+        frames(&window, cx);
+        assert!(!over_the_canvas(cx));
+        assert_eq!(
+            in_view(&window, cx),
+            [(a.clone(), 0., 0.), (page.clone(), 0.5, 0.)]
+        );
+
+        // By the heading of its pane: over the other pane the two trade places, and let go
+        // outside the layout the page leaves the split.
+        let heading = painted(&window, format!("pane-heading-{page}"), cx).expect("the heading");
+        let other = canvas_at(&window, 0.25, 0.5, cx);
+        carry(&window, heading.center(), other, cx);
+        assert_eq!(
+            aim(&window, cx).and_then(|(_, label)| label).as_deref(),
+            Some("Swap panes")
+        );
+        release(&window, other, cx);
+        frames(&window, cx);
+        assert!(!over_the_canvas(cx));
+        assert_eq!(
+            in_view(&window, cx),
+            [(page.clone(), 0., 0.), (a.clone(), 0.5, 0.)]
+        );
+        let heading = painted(&window, format!("pane-heading-{page}"), cx).expect("the heading");
+        let outside = point(px(20.), px(400.));
+        carry(&window, heading.center(), outside, cx);
+        assert!(painted(&window, "pane-exit-badge", cx).is_some());
+        release(&window, outside, cx);
+        frames(&window, cx);
+        assert!(!over_the_canvas(cx));
+        assert!(!tiled(&window, &a, &page, cx));
+        assert_eq!(in_view(&window, cx).len(), 1);
+    }
 }
