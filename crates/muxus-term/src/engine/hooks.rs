@@ -271,11 +271,14 @@ impl Hooks<'_> {
     }
 
     fn set_wraps(&mut self, row: i32, on: bool) {
-        let last = self.term.columns() - 1;
-        let square = &mut self.term.grid[pos(row, last)];
-        if square.wrapline() != on {
-            square.set_wrapline(on);
+        // Only where the mark changes: a row that is reached for to be written counts as
+        // written up to there, and one written up to its last cell keeps its full width in
+        // the scrollback.
+        if self.wraps(row) == on {
+            return;
         }
+        let last = self.term.columns() - 1;
+        self.term.grid[pos(row, last)].set_wrapline(on);
     }
 
     /// Whether a row of the screen continues the one above: xterm.js's `isWrapped`.

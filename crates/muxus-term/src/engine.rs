@@ -145,14 +145,22 @@ impl Core {
     pub fn new(cols: usize, rows: usize, scrollback: usize, cell_px: (f64, f64)) -> Self {
         let cell = whole_cell(cell_px);
         let listener = Listener(Arc::new(Mutex::new(Outbox::default())));
+        // The engine's ring of rows grows by a thousand at a time and keeps what it grew by,
+        // and the rows in it that are no lines yet get their cells as the ring turns. A
+        // scrollback of a round number of lines fills the ring to the last row, but not with
+        // the one line more that is kept here (`Hooks::keep_extra`): that would leave the
+        // ring a thousand rows short of full, and those a megabyte and more of cells once
+        // the scrollback has filled. So the screen starts a row taller and is cut back, which
+        // leaves the ring the one row the extra line takes.
         let mut term = Crosswords::new(
-            size(cols, rows, cell),
+            size(cols, rows + 1, cell),
             CursorShape::Block,
             listener.clone(),
             WindowId::from(0),
             0,
             scrollback,
         );
+        term.resize(size(cols, rows, cell));
         // Every character keeps its own width (`❤️` is 1 column, `👨‍💻` 4), as `wcwidth` counts
         // and xterm.js with Unicode 11 widths draws, so the cursor stays where the program puts it.
         term.set_grapheme_clustering(false);
