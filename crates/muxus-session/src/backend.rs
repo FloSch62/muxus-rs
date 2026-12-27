@@ -181,6 +181,9 @@ impl BackendOptions {
         let home = home.into();
         let mut vars: std::collections::HashMap<String, String> = std::collections::HashMap::new();
         vars.insert("HOME".into(), home.to_string_lossy().into_owned());
+        // tmux keeps its sockets under the sandbox's home as well: without this every tmux a
+        // sandboxed backend starts or asks talks to the user's own server in /tmp/tmux-UID.
+        vars.insert("TMUX_TMPDIR".into(), home.to_string_lossy().into_owned());
         for key in ["PATH", "LANG", "TERM", "USER", "LOGNAME"] {
             if let Ok(value) = std::env::var(key) {
                 vars.insert(key.into(), value);
