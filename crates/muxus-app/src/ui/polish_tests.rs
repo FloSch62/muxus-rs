@@ -17,8 +17,8 @@ use muxus_app::data_source::BackendSource;
 use muxus_app::features::settings::SettingsPrefs;
 use muxus_app::sidebar::folder_prefs::FolderPrefs;
 use muxus_ui::gpui_kit::{
-    Bounds, Modifiers, Pixels, Point, ScrollDelta, ScrollEvent, ScrollHandle, VisualTestContext,
-    point, px, size,
+    Bounds, Modifiers, MouseButton, Pixels, Point, ScrollDelta, ScrollEvent, ScrollHandle,
+    VisualTestContext, point, px, size,
 };
 use support::{Fixture, allow_backend_threads, wait_until};
 
@@ -844,4 +844,104 @@ fn a_management_view_takes_no_keyboard_when_its_tab_comes_to_the_front(cx: &mut 
         .update(cx, |_, window, _| elsewhere.is_focused(window))
         .unwrap();
     assert!(kept, "whoever types elsewhere goes on typing there");
+}
+
+/// Where something that names itself is painted.
+fn painted(
+    window: &WindowHandle<AppShell>,
+    selector: &'static str,
+    cx: &mut TestAppContext,
+) -> Option<PxBounds> {
+    VisualTestContext::from_window((*window).into(), cx).debug_bounds(selector)
+}
+
+/// `event.dataTransfer.dropEffect = found.aim.effect` and the aim's
+/// `'@media (prefers-reduced-motion: reduce)': { transition: 'none' }` of `PaneCanvas.tsx`:
+/// over an aim the pointer says what letting go does, away from one it is the drag's own
+/// again; and the box of the aim travels to its next place unless less motion was asked for.
+/// Here the pointer kept the shape the drag began with, and the box always travelled.
+#[gpui::test]
+fn the_pointer_says_what_an_aim_does_and_the_aim_stays_put_where_less_motion_is_asked(
+    cx: &mut TestAppContext,
+) {
+    use muxus_app::state::canvas_drop::DropKind;
+    use muxus_ui::gpui_kit::CursorStyle;
+
+    use crate::ui::canvas_drop::aim_cursor;
+
+    assert_eq!(aim_cursor(DropKind::Move), CursorStyle::ClosedHand);
+    assert_eq!(aim_cursor(DropKind::Copy), CursorStyle::DragCopy);
+
+    let fx = Fixture::start(|_| {});
+    let (window, ids) = window_with(&fx, &["a", "b"], cx);
+    let canvas_at = |x: f32, y: f32, cx: &mut TestAppContext| {
+        let canvas = window
+            .update(cx, |shell, _, _| shell.geometry.canvas.get())
+            .unwrap();
+        point(
+            canvas.origin.x + canvas.size.width * x,
+            canvas.origin.y + canvas.size.height * y,
+        )
+    };
+    // A move of what is held, and what the window made of it before anything is drawn.
+    let hold_over = |at: Point<Pixels>, cx: &mut TestAppContext| {
+        VisualTestContext::from_window(window.into(), cx).simulate_mouse_move(
+            at,
+            MouseButton::Left,
+            Modifiers::none(),
+        );
+        window
+            .update(cx, |shell, _, _| {
+                let canvas = &shell.tab_motion.canvas;
+                (canvas.aim.is_some(), canvas.travels())
+            })
+            .unwrap()
+    };
+    let pointer = |cx: &mut TestAppContext| cx.update(|cx| cx.active_drag_cursor_style());
+
+    // The tab behind is picked up: the pointer is the drag's own.
+    let from = tab_bounds(&window, &ids[0], cx).center();
+    VisualTestContext::from_window(window.into(), cx).simulate_mouse_down(
+        from,
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    frames(&window, cx);
+    hold_over(from + point(px(6.), px(0.)), cx);
+    frames(&window, cx);
+    let own = pointer(cx);
+    assert_ne!(own, Some(CursorStyle::ClosedHand));
+
+    // Over the right of the pane in view: letting go there moves the tab.
+    let (right, left) = (canvas_at(0.9, 0.5, cx), canvas_at(0.1, 0.5, cx));
+    assert_eq!(
+        hold_over(right, cx),
+        (true, false),
+        "an aim that appears is there"
+    );
+    frames(&window, cx);
+    assert_eq!(pointer(cx), Some(CursorStyle::ClosedHand));
+    // To the other side: the box travels there.
+    assert_eq!(hold_over(left, cx), (true, true));
+    frames(&window, cx);
+    assert_eq!(pointer(cx), Some(CursorStyle::ClosedHand));
+
+    // Back over the tab's own place in the row: no aim, and the pointer the drag began with.
+    assert_eq!(hold_over(from, cx).0, false);
+    frames(&window, cx);
+    assert_eq!(pointer(cx), own.or(Some(CursorStyle::Arrow)));
+
+    // Less motion asked for: the box is at its next place at once.
+    cx.update(|cx| cx.set_reduce_motion(true));
+    assert_eq!(hold_over(right, cx), (true, false));
+    frames(&window, cx);
+    assert_eq!(hold_over(left, cx), (true, false));
+    frames(&window, cx);
+    assert_eq!(pointer(cx), Some(CursorStyle::ClosedHand));
+    VisualTestContext::from_window(window.into(), cx).simulate_mouse_up(
+        left,
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    frames(&window, cx);
 }

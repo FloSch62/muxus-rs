@@ -23,7 +23,7 @@ use muxus_app::hosts::session_row_actions::close_session_row;
 use muxus_app::hosts::sidebar_sessions::{HostSessionRow, SessionNode};
 use muxus_app::sidebar::tree_dnd::DragSource;
 use muxus_app::state::canvas_drop::{
-    CanvasAim, CanvasDrag, DropOutcome, NewViewHolder, aim_canvas_drop, canvas_zone_at,
+    CanvasAim, CanvasDrag, DropKind, DropOutcome, NewViewHolder, aim_canvas_drop, canvas_zone_at,
     drop_on_canvas, offers_tab_view, settle_new_view,
 };
 use muxus_app::state::pane_canvas::{EDGE_BAND, Insets, SheetPart, gutter_insets, plan_canvas};
@@ -34,7 +34,7 @@ use muxus_app::state::workspace_layout::{
 use muxus_core::rex::RexSession;
 use muxus_ui::color::alpha;
 use muxus_ui::gpui_kit::{
-    AnyElement, App, AppContext, Bounds, Context, DispatchPhase, Div, DragMoveEvent,
+    AnyElement, App, AppContext, Bounds, Context, CursorStyle, DispatchPhase, Div, DragMoveEvent,
     InteractiveElement, IntoElement, MouseButton, MouseUpEvent, ParentElement, Pixels, Point,
     Render, SharedString, Stateful, StatefulInteractiveElement, Styled, Window, anchored, canvas,
     deferred, div, point, px, relative,
@@ -168,6 +168,15 @@ struct AimTravel {
     started: Instant,
 }
 
+/// The pointer over an aim: a hand that holds what a drop there moves, and the mark of a copy
+/// for what it leaves where it was (`dropEffect` of `move` and of `copy`).
+pub(crate) fn aim_cursor(effect: DropKind) -> CursorStyle {
+    match effect {
+        DropKind::Move => CursorStyle::ClosedHand,
+        DropKind::Copy => CursorStyle::DragCopy,
+    }
+}
+
 /// CSS `ease`, which a transition without a timing function runs on:
 /// `cubic-bezier(0.25, 0.1, 0.25, 1)` at `x` of its time.
 fn ease(x: f32) -> f32 {
@@ -202,6 +211,9 @@ pub struct DropState {
     session: Option<DraggedSession>,
     /// The box of the aim on its way from where it was shown last.
     travel: Option<AimTravel>,
+    /// What the pointer says letting go does, while the canvas aims, and the shape the
+    /// pointer had of the drag before that.
+    pointer: Option<(DropKind, Option<CursorStyle>)>,
     /// Where the pointer is while the heading of a pane is dragged outside the layout: the
     /// badge that says what letting go does there stands beside it (`PaneExitDrop`).
     pub exit: Option<Point<Pixels>>,
@@ -213,6 +225,12 @@ pub struct DropState {
 }
 
 impl DropState {
+    /// Whether the box of the aim is on its way to a new place.
+    #[cfg(test)]
+    pub(crate) fn travels(&self) -> bool {
+        self.travel.is_some()
+    }
+
     /// A row of tabs says where it is, as what is dragged moves.
     pub(crate) fn note_strip(&mut self, pane_id: &str, bounds: Bounds<Pixels>) {
         self.strips.insert(pane_id.to_owned(), bounds);
@@ -386,6 +404,8 @@ impl AppShell {
         }
         let now = Instant::now();
         let travel = match (&state.aim, &aim) {
+            // `'@media (prefers-reduced-motion: reduce)': { transition: 'none' }`.
+            _ if cx.reduce_motion() => None,
             (Some((_, was)), Some((_, next))) if AimBox::of(was) != AimBox::of(next) => state
                 .shown(now)
                 .map(|from| AimTravel { from, started: now }),
@@ -458,6 +478,27 @@ impl AppShell {
         aim_canvas_drop(&self.tabs, drag, zone.as_ref())
     }
 
+    /// `event.dataTransfer.dropEffect = found.aim.effect`: while the canvas aims, the pointer
+    /// says whether letting go moves what is dragged or leaves it where it was; away from an
+    /// aim it has the shape the drag gave it.
+    fn show_aim_in_pointer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let state = &mut self.tab_motion.canvas;
+        let effect = state.aim.as_ref().map(|(_, aim)| aim.effect);
+        if state.pointer.map(|(shown, _)| shown) == effect || !cx.has_active_drag() {
+            return;
+        }
+        let own = match state.pointer {
+            Some((_, own)) => own,
+            None => cx.active_drag_cursor_style(),
+        };
+        let shape = match effect {
+            Some(effect) => aim_cursor(effect),
+            None => own.unwrap_or(CursorStyle::Arrow),
+        };
+        state.pointer = effect.map(|effect| (effect, own));
+        cx.set_active_drag_cursor_style(shape, window);
+    }
+
     /// The aim on the canvas (`aim` of `PaneCanvas`): the sheet that lands there, drawn where
     /// it will be, with the accent's hairline and wash and, where the place alone does not say
     /// it, the name of what letting go does. It lies over the sheets and the dividers.
@@ -466,6 +507,7 @@ impl AppShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
+        self.show_aim_in_pointer(window, cx);
         let now = Instant::now();
         let state = &mut self.tab_motion.canvas;
         let shown = state.shown(now)?;
