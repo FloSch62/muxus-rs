@@ -429,9 +429,9 @@ impl Emulator {
         }
         let before = self.lines_trimmed();
         let alternate = self.core.is_alt_screen();
-        let resized = self
-            .core
-            .resize(cols, rows, self.viewport_top(), !alternate);
+        // The screen behind a full-screen program is rewrapped as well, and what is marked
+        // on its lines follows them there too, as xterm.js's markers do.
+        let resized = self.core.resize(cols, rows, self.viewport_top(), true);
         if let Some(lines) = &resized.lines {
             self.follow_reflow(lines);
         }
@@ -2091,6 +2091,31 @@ mod tests {
         assert_eq!(term.scrollback_len(), 0);
         assert_eq!(screen(&term), ["one", "two", "three", "four", "$ "]);
         assert_eq!((term.cursor().line, term.cursor().col), (4, 2));
+    }
+
+    #[test]
+    fn marks_follow_their_lines_through_a_resize_behind_a_full_screen_program() {
+        let mut term = emulator(10, 4);
+        term.write(b"0123456789abcdef\r\n");
+        term.write(b"\x1b]133;C\x07false\r\n\x1b]133;D;1\x07$ ");
+        let failed = term.failed_command_lines();
+        assert_eq!(line_text(&term, failed[0]).unwrap(), "false");
+        term.write(b"\x1b[?1049hfull screen");
+        // Wider: the wrapped line above joins behind the program, and the mark moves up.
+        term.resize(20, 4);
+        term.write(b"\x1b[?1049l");
+        assert_eq!(line_text(&term, 0).unwrap(), "0123456789abcdef");
+        let failed = term.failed_command_lines();
+        assert_eq!(failed, [1]);
+        assert_eq!(line_text(&term, failed[0]).unwrap(), "false");
+        // Narrower, and seen while the program still runs: the scrollbar's marks are the
+        // primary screen's.
+        term.write(b"\x1b[?1049h");
+        term.resize(4, 4);
+        term.write(b"\x1b[?1049l");
+        let failed = term.failed_command_lines();
+        assert_eq!(line_text(&term, failed[0]).unwrap(), "fals");
+        assert_eq!(line_text(&term, failed[0] + 1).unwrap(), "e");
     }
 
     #[test]
