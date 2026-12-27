@@ -3,6 +3,9 @@
 //! (`useTabsStore.subscribe` in `workspace-persistence.ts`). And what a walk through the
 //! window beside the client's showed to be different: the temporary tab of a file.
 
+// The fixture of the window's tests (`ui/shell_tests.rs` brings it in the same way): a
+// second module of one file, which the tests of a file of their own cannot avoid.
+#[allow(clippy::duplicate_mod)]
 #[path = "../../tests/it/support/mod.rs"]
 mod support;
 
