@@ -498,20 +498,30 @@ pub fn open_hosts_question(
 
 /// `openManagedHosts`, once it was confirmed: open several hosts, each in a tab of its own,
 /// with the first of them in front. A host with a tab keeps to it, and one whose session ended
-/// connects there again. The tab in front afterwards, if any opened.
+/// connects there again; one without a tab opens what new terminals are set to be
+/// (`as_new`). The tab in front afterwards, if any opened.
 pub fn open_managed_hosts(
     tabs: &mut TabsState,
     guard: &mut LaunchGuard,
     hosts: &[ManagedHost],
     host_key_of: &dyn Fn(&TerminalTab) -> Option<String>,
     now: Instant,
+    as_new: AsNewTerminal<'_>,
 ) -> Option<String> {
     let mut ids = Vec::with_capacity(hosts.len());
     for host in hosts {
         let tab = tab_of_host(&tabs.tabs, host, host_key_of)
             .map(|tab| (tab.id.clone(), tab.status == TabStatus::Closed));
         ids.push(match tab {
-            None => connect_managed_host(tabs, guard, host, None, now),
+            None => connect_managed_host_as(
+                tabs,
+                guard,
+                host,
+                None,
+                OpenOptions::default(),
+                now,
+                as_new,
+            ),
             Some((id, closed)) => {
                 if closed {
                     tabs.reconnect(&[id.as_str()], None);

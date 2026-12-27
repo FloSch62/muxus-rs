@@ -591,12 +591,14 @@ impl AppShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let new = self.new_terminals(false, cx);
         let first = open_managed_hosts(
             &mut self.tabs,
             &mut self.launch_guard,
             hosts,
             &tab_host_key,
             Instant::now(),
+            &|profile, saved| new.profile(profile, saved),
         );
         // A page that opens in the browser has no tab: it goes there now.
         self.pages_without_tab_to_browser(hosts, cx);

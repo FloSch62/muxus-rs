@@ -1234,6 +1234,82 @@ fn a_connect_starts_a_kept_session_where_new_terminals_are_set_to_be_one(cx: &mu
     assert_eq!(tab_server(&kept), Some(SessionServer::Rex));
 }
 
+/// A host dropped on a pane, and hosts opened several at once, open what new terminals are
+/// set to be, as a host does from its row; its files are browsed over an ordinary session.
+#[gpui::test]
+fn dropped_hosts_and_hosts_opened_together_follow_what_new_terminals_are_set_to_be(
+    cx: &mut TestAppContext,
+) {
+    use super::sidebar::SidebarAction;
+    use muxus_app::features::rex::tabs::is_rex_tab;
+    use muxus_app::hosts::ManagedHost;
+    use muxus_app::model::{Catalog, ResolvedHostSettings, SshHostEntry};
+    use muxus_app::sidebar::tree_dnd::{DragSource, DraggedHost};
+    use muxus_store::prefs::state::NewTerminalKind;
+
+    let fx = Fixture::start(|_| {});
+    let window = main_window(&fx, cx);
+    hub_with_a_host(&window, cx);
+    let entry = SshHostEntry {
+        alias: "box".into(),
+        aliases: vec!["box".into()],
+        file: "/home/test/.ssh/config".into(),
+        resolved: ResolvedHostSettings {
+            hostname: "127.0.0.1".into(),
+            port: 1,
+            ..Default::default()
+        },
+        metadata: None,
+        description: None,
+        options: Default::default(),
+    };
+    let host = ManagedHost::ssh(entry.clone());
+    assert_eq!(host.key(), KEPT_HOST);
+    let (dropped, opened, files) = window
+        .update(cx, |shell, window, cx| {
+            let mut catalog = Catalog::default();
+            catalog.ssh.hosts = vec![entry];
+            shell.set_catalog(catalog, cx);
+            shell.prefs.new_terminals = NewTerminalKind::Rex;
+            // What the last tab is, which is then closed again.
+            let last = |shell: &mut AppShell| {
+                let tab = shell.tabs.tabs.last().expect("a tab").clone();
+                shell.tabs.close(&tab.id);
+                assert!(shell.tabs.tab(&tab.id).is_none());
+                tab
+            };
+            // Dropped on the pane.
+            let pane = shell.tabs.active_pane_id.clone();
+            shell.sidebar.update(cx, |sidebar, _| {
+                sidebar.drag.source = Some(DragSource::Host {
+                    hosts: vec![DraggedHost {
+                        host_key: host.key(),
+                        parent_key: String::new(),
+                    }],
+                })
+            });
+            shell.drop_sidebar_hosts(&pane, None, cx);
+            let dropped = last(shell);
+            // Opened with others from the menu of a selection.
+            shell.on_sidebar_action(&SidebarAction::OpenHosts(vec![host.clone()]), window, cx);
+            let opened = last(shell);
+            // Its files are browsed over an ordinary session, whatever new terminals are.
+            shell.on_sidebar_action(&SidebarAction::OpenSftp(host.clone()), window, cx);
+            let files = last(shell);
+            (dropped, opened, files)
+        })
+        .unwrap();
+    for tab in [&dropped, &opened, &files] {
+        assert_eq!(tab.title, "box");
+    }
+    assert!(is_rex_tab(&dropped), "a dropped host");
+    assert!(is_rex_tab(&opened), "a host opened with others");
+    assert!(
+        !is_rex_tab(&files),
+        "the session its files are browsed over"
+    );
+}
+
 #[test]
 fn a_restored_tab_and_an_automatic_reconnect_connect_unattended() {
     use muxus_app::state::tabs::{IdGen, TabsState};

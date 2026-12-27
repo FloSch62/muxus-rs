@@ -363,6 +363,7 @@ fn drop_tab(state: &mut TabsState, id: &str, zone: &DropZone) {
         &[],
         &mut LaunchGuard::default(),
         Instant::now(),
+        &|profile, _| profile,
     );
 }
 

@@ -56,12 +56,56 @@ fn open_hosts(
 ) -> Option<Question> {
     let question = open_hosts_question(state, hosts, &tab_host_key);
     if question.is_none() {
-        open_managed_hosts(state, guard, hosts, &tab_host_key, Instant::now());
+        open_managed_hosts(
+            state,
+            guard,
+            hosts,
+            &tab_host_key,
+            Instant::now(),
+            &|profile, _| profile,
+        );
     }
     question
 }
 
 // describe: openManagedHosts
+
+/// A host that has no tab yet opens what new terminals are set to be, as it does from its
+/// row (`connectManagedHost(host)`); one that has a tab keeps to it as it is.
+#[test]
+fn opens_a_host_without_a_tab_as_new_terminals_are_set_to_be() {
+    use crate::features::rex::tabs::{is_rex_tab, new_kept_session};
+    use crate::hosts::test_support::ssh_host;
+    use muxus_core::protocol::SessionProfile;
+    use muxus_core::rex::SessionServer;
+
+    let (mut state, mut guard) = (store(), LaunchGuard::default());
+    let hosts = [
+        ManagedHost::ssh(ssh_host("web", None)),
+        ManagedHost::ssh(ssh_host("db", None)),
+    ];
+    let ordinary = |profile: SessionProfile, _: Option<&str>| profile;
+    let kept = |profile: SessionProfile, _: Option<&str>| match profile {
+        SessionProfile::Ssh(mut ssh) => {
+            ssh.environment = Some(new_kept_session(SessionServer::Rex));
+            SessionProfile::Ssh(ssh)
+        }
+        other => other,
+    };
+    let now = Instant::now();
+    open_managed_hosts(
+        &mut state,
+        &mut guard,
+        &hosts[..1],
+        &tab_host_key,
+        now,
+        &ordinary,
+    );
+    open_managed_hosts(&mut state, &mut guard, &hosts, &tab_host_key, now, &kept);
+    assert_eq!(titles(&state), ["web", "db"]);
+    let rex: Vec<bool> = state.tabs.iter().map(is_rex_tab).collect();
+    assert_eq!(rex, [false, true]);
+}
 
 #[test]
 fn gives_each_host_a_tab_with_the_first_in_front() {
