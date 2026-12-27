@@ -368,18 +368,18 @@ python3 hack/compare.py shots/new-tab-dark.png reference.png shots/new-tab-dark-
 
 `../muxus/docs/assets/screenshots/<scene>.png` and `<scene>-dark.png` (1420x880 at 2x),
 taken for 0.18 by `hack/capture.mjs` of Muxus. Share of device pixels that differ, taken
-with `hack/app-shots.sh` on the tree at fb2e11d; a clip is in CSS pixels of the window.
+with `hack/app-shots.sh` on the finished tree of 0.18 (after the merge of Rex); a clip is in CSS pixels of the window.
 
 | Scene | What it shows | Clip | Light | Dark | What still differs |
 |---|---|---|---|---|---|
-| `overview` | web-01 after `status` and `ll conf/` | the whole window | 1.25 % | 1.22 % | in the window's parts (rail, bars, row of tabs) the edges of glyphs and icons, and in the status bar the names of host and system up to one CSS pixel wider |
-| `panes` | a strip on every pane (`groupTabs` off): web-01 split to the right (`tailaccess`) and down (`ll`) | the whole window | 2.48 % | 2.29 % | nearly all of it is the text of the terminals: glyph edges, and rows that sit one device pixel apart from xterm.js's |
-| `grouped-panes` | web-02 and web-01 with the tab groups shown; web-01 with its file browser in a pane on the right | 333,58 1087x490 | 3.28 % | 3.61 % | the text of the terminals. The File browser pane lists the demo host's home as the reference does: the scene brings the folder along (`ui/panel_scenes.rs::show_host_files`; `the_file_browser_of_the_scene_shows_the_folder_the_scene_brings`); the numbers here are from before that. In the pane the digits of the Modified column are narrower than the client's |
+| `overview` | web-01 after `status` and `ll conf/` | the whole window | 1.22 % | 1.18 % | in the window's parts (rail, bars, row of tabs) the edges of glyphs and icons, and in the status bar the names of host and system up to one CSS pixel wider |
+| `panes` | a strip on every pane (`groupTabs` off): web-01 split to the right (`tailaccess`) and down (`ll`) | the whole window | 2.44 % | 2.26 % | nearly all of it is the text of the terminals: glyph edges, and every second row one device pixel off the reference's (see "Rows of a terminal" below) |
+| `grouped-panes` | web-02 and web-01 with the tab groups shown; web-01 with its file browser in a pane on the right | 333,58 1087x490 | 2.99 % | 2.88 % | the text of the terminals. The File browser pane lists the demo host's home as the reference does: the scene brings the folder along (`ui/panel_scenes.rs::show_host_files`; `the_file_browser_of_the_scene_shows_the_folder_the_scene_brings`). In the pane the digits of the Modified column are narrower than the client's |
 | `tab-views` | web-01 after `tailaccess` in a tab view of its own on the left, widened; web-02 and cache-01 in the one on the right; the sidebar 240 wide | 287,58 1133x350 | 4.98 % | 4.31 % | the text of the terminals |
 | `tab-menu` | web-01 with its tab's menu open, the pointer on "Send special key" | 330,54 810x610 of a 1140x700 window | 1.29 % | 1.22 % | the edges of glyphs and icons, a mono advance about 0.1px a letter wider, the arrow of "Ctrl+Shift+→" from another fallback font |
-| `sidebar` | web-01 after `status`, the sidebar 300 wide, the pointer on the row of db-primary | 0,0 620x880 | 2.43 % | 2.35 % | in the rail anti-aliasing on the icons and the connector's curve; the Hosts panel is the hosts package's part |
-| `auth-prompt` | the bastion asking for its one-time code | the whole window | 0.65 % (the dialog alone 2.35 %) | 0.64 % (2.23 %) | the dialog's paper is 1 to 1.5px taller than the reference's |
-| `host-key` | build-01 asking whether to trust its key | the whole window | 0.81 % (the dialog alone 3.09 %) | 0.85 % (3.46 %) | the paper's height; the dark reference shows another fingerprint |
+| `sidebar` | web-01 after `status`, the sidebar 300 wide, the pointer on the row of db-primary | 0,0 620x880 | 2.35 % | 2.27 % | in the rail anti-aliasing on the icons and the connector's curve; the Hosts panel is the hosts package's part |
+| `auth-prompt` | the bastion asking for its one-time code | the whole window | 0.62 % (the dialog alone 2.35 %) | 0.61 % (2.23 %) | the dialog's paper is 1 to 1.5px taller than the reference's |
+| `host-key` | build-01 asking whether to trust its key | the whole window | 0.78 % (the dialog alone 3.09 %) | 0.82 % (3.46 %) | the paper's height; the dark reference shows another fingerprint |
 
 The rows of tabs match the reference to the device pixel but for glyph edges. The dark
 references come from a later run of the capture than the light ones (`overview-dark` reads
