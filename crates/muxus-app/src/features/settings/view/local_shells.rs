@@ -9,8 +9,8 @@ use muxus_local::profile::{
 use muxus_store::prefs::state::LocalShellProfileConfig;
 use muxus_ui::gpui_kit::prelude::FluentBuilder;
 use muxus_ui::gpui_kit::{
-    AnyElement, Context, Hsla, InteractiveElement, IntoElement, ObjectFit, ParentElement,
-    SharedString, Styled, StyledImage, Window, div, img, px,
+    AnyElement, Context, Hsla, InteractiveElement, IntoElement, ParentElement, SharedString,
+    Styled, Window, div, px,
 };
 use muxus_ui::icon::{SMALL, icon};
 use muxus_ui::label::{label, paragraph};
@@ -22,7 +22,7 @@ use super::super::texts;
 use super::fields::field;
 use super::kit::{BODY2, CAPTION, group, page, row, secondary_text, snap};
 use super::window::SettingsWindow;
-use crate::features::wsl::{WslFeed, WslReading};
+use crate::features::wsl::{WslFeed, WslReading, picture_icon};
 use crate::hosts::wsl::wsl_stop_question;
 
 /// `fontFamily: 'monospace'` as Chrome resolves it on Linux.
@@ -599,11 +599,7 @@ impl SettingsWindow {
             });
             // The distribution's own picture where it ships one (`LocalShellIcon`).
             let glyph = match pictures.get(&distribution.name) {
-                Some(picture) => img(picture.clone())
-                    .size(px(20.))
-                    .flex_none()
-                    .object_fit(ObjectFit::Contain)
-                    .into_any_element(),
+                Some(picture) => picture_icon(picture.clone(), 20.).into_any_element(),
                 None => icon("Terminal", 20., p.text.secondary).into_any_element(),
             };
             let highlighted = self.state.highlighted.as_deref() == Some(launch.id.as_str());

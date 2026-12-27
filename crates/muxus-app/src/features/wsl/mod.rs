@@ -15,7 +15,8 @@ use muxus_core::api::WslDistribution;
 use muxus_local::profile::opens_wsl_distribution;
 use muxus_session::Backend;
 use muxus_ui::gpui_kit::{
-    App, AppContext, Context, Entity, EventEmitter, Global, Image, ImageFormat, Task,
+    App, AppContext, Context, Entity, EventEmitter, Global, Image, ImageFormat, Img, ObjectFit,
+    Styled, StyledImage, Task, img, px,
 };
 
 /// The list is read again this often (`refetchInterval`): a distribution started or
@@ -76,6 +77,15 @@ pub fn local_shell_picture(
     cx: &App,
 ) -> Option<Arc<Image>> {
     WslFeed::global(cx)?.read(cx).picture_of_launch(shell, args)
+}
+
+/// A distribution's picture as it is drawn in the place of an icon (the `<img>` of
+/// `LocalShellIcon`): whole, in a square of `size`.
+pub fn picture_icon(picture: Arc<Image>, size: f32) -> Img {
+    img(picture)
+        .size(px(size))
+        .flex_none()
+        .object_fit(ObjectFit::Contain)
 }
 
 /// The picture of a distribution listed as a host, by its name in any case
