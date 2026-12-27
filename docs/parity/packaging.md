@@ -57,11 +57,11 @@ Upstream sources are `electron/electron-builder.yml`, `hack/`, `docs/install.*` 
 | Linked when built with `webview`: WebKitGTK 4.1, JavaScriptCore, GTK 3, libsoup 3, GLib, cairo, gdk-pixbuf | the same (`libwebkit2gtk-4.1-0`, …) | the same (`libwebkit2gtk-4.1.so.0()(64bit)`, …). RHEL 10 and its clones have WebKitGTK 4.1 in EPEL only: `dnf install epel-release` first |
 | The renderer asks for Vulkan first (`libvulkan.so.1`) and draws with OpenGL ES through EGL (`libEGL.so.1`) where no Vulkan driver answers. EGL brings Mesa and its software renderer along on all five systems, so a window opens without any driver installed | `libegl1`; recommends `libvulkan1` | `libEGL.so.1()(64bit)`; recommends `libvulkan.so.1()(64bit)` |
 | Loaded on a Wayland session | `libwayland-client0`, `libwayland-egl1` | `libwayland-client.so.0()(64bit)`, `libwayland-egl.so.1()(64bit)` |
-| DejaVu Sans Mono is what the window draws CSS `monospace` with, and DejaVu Sans is one of the fonts GPUI falls back to. With neither and none of the other fallbacks installed the program panics when it starts (`failed to resolve font`) | `fonts-dejavu-core` | `(dejavu-sans-mono-fonts or dejavu-fonts)`, `(dejavu-sans-fonts or dejavu-fonts)`: two packages on Fedora and RHEL, one on openSUSE |
+| Recommended, not needed: the program carries its fonts (Inter, JetBrains Mono, the symbols, as upstream ships them) and starts on a system without a single font (`hack/nofonts.sh` runs it on one). CSS `monospace` texts and the signs the bundled fonts lack are drawn with DejaVu where it is installed, as Chromium draws them on a Debian or Fedora desktop; without it the bundled monospace font stands in and such a sign is a missing glyph, as it would be in upstream | `Recommends: fonts-dejavu-core` | `Recommends: (dejavu-sans-mono-fonts or dejavu-fonts)`, `(dejavu-sans-fonts or dejavu-fonts)`: two packages on Fedora and RHEL, one on openSUSE |
 | Opens files and links, registers for ssh:// and telnet:// | `xdg-utils` | `xdg-utils` |
 
 Before 0.18 the `.deb` depended on `libvulkan1 | libegl1`, which gave a minimal system the
-Vulkan loader, no driver and no window, and on no font. The keyring (Secret Service over
+Vulkan loader, no driver and no window. The keyring (Secret Service over
 D-Bus) and serial ports need no library of their own.
 
 ## Built and checked on this machine
@@ -97,10 +97,12 @@ Windows or macOS.
 
 ## Known differences
 
-- The packages need a font and a renderer of the system; Electron brings Chromium's. The
-  AppImage cannot depend on anything: on a system without DejaVu Sans Mono it draws
-  `monospace` texts with the fallback font, and without any of GPUI's fallback fonts it does
-  not start.
+- The packages need a renderer of the system; Electron brings Chromium's. They need no font:
+  the program starts with its own on a system that has none (the AppImage too), where upstream
+  and it draw the same texts with the same bundled faces and neither has the signs outside
+  them. Until 0.18.0 the Linux packages depended on DejaVu, because the component layer
+  looked for a system font while it started and GPUI panics on a family it cannot find where
+  none of its ten fallback families is installed.
 - `xdg-utils` and the Vulkan loader: upstream depends on the first too; the second has no
   counterpart there.
 - The Linux packages are built with web page windows and therefore need WebKitGTK 4.1, which

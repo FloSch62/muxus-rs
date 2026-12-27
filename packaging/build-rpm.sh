@@ -51,18 +51,18 @@ AutoProv: no
 #                       where no Vulkan driver answers
 #   libwayland-client, libwayland-egl
 #                       loaded on a Wayland session
-#   DejaVu Sans Mono    the monospace font of the window's own texts, and DejaVu Sans, one of
-#                       the fonts GPUI falls back to: with none of those installed the program
-#                       stops when it starts. One package on openSUSE, two elsewhere.
 #   xdg-utils           opens files and links, and registers Muxus for ssh:// and telnet://
 # The Vulkan loader is recommended: the renderer of choice where a Vulkan driver is installed.
+# DejaVu is recommended (one package on openSUSE, two elsewhere): the program carries its
+# fonts and starts without any of the system's, and draws CSS `monospace` texts and the signs
+# its own fonts lack with DejaVu where that is installed.
 Requires: libEGL.so.1()(64bit)
 Requires: libwayland-client.so.0()(64bit)
 Requires: libwayland-egl.so.1()(64bit)
-Requires: (dejavu-sans-mono-fonts or dejavu-fonts)
-Requires: (dejavu-sans-fonts or dejavu-fonts)
 Requires: xdg-utils
 Recommends: libvulkan.so.1()(64bit)
+Recommends: (dejavu-sans-mono-fonts or dejavu-fonts)
+Recommends: (dejavu-sans-fonts or dejavu-fonts)
 
 %description
 $DESCRIPTION

@@ -3,7 +3,6 @@
 //! whitespace and leading timestamps optionally ignored, and exports the
 //! comparison as a unified diff.
 
-use std::collections::HashSet;
 use std::path::PathBuf;
 use std::rc::Rc;
 
@@ -13,9 +12,8 @@ use muxus_store::history::SessionHistoryQuery;
 use muxus_ui::gpui_kit::prelude::FluentBuilder;
 use muxus_ui::gpui_kit::{
     AnyElement, App, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable,
-    HighlightStyle, InteractiveElement, IntoElement, KeyDownEvent, ParentElement,
-    PathPromptOptions, Render, SharedString, StatefulInteractiveElement, Styled, StyledText, Task,
-    UniformListScrollHandle, Window, div, px, uniform_list,
+    InteractiveElement, IntoElement, KeyDownEvent, ParentElement, PathPromptOptions, Render,
+    SharedString, StatefulInteractiveElement, Styled, Task, Window, div, px,
 };
 use muxus_ui::theme::{ActiveTheme, Status, Theme, fonts};
 use muxus_ui::widgets::dialog::{
@@ -29,7 +27,8 @@ use muxus_ui::widgets::toggle_button::{ToggleButton, ToggleButtonGroup};
 use muxus_ui::widgets::typography::{body2, text};
 use muxus_ui::widgets::{Alert, AnchorBounds, Button, IconButton, bounds_probe};
 
-use super::rows::{DiffModel, InlineRow, Line, SideRow, Visible, diff_model, visible_rows};
+use super::diff_editor::{DiffEditor, DiffLook};
+use super::diff_layout::DiffMode;
 use super::sources::{
     CompareText, comparable, history_compare_label, history_compare_text, local_file_compare_text,
     remote_file_compare_text, terminal_compare_text,
@@ -39,13 +38,7 @@ use super::text::{
 };
 use crate::export::export_filename;
 use crate::features::launcher::kit::{AskAnswer, AskDialog, AskRequest, PromptField, show_toast};
-use crate::features::management::palette::diff_colors;
 
-/// One line of the diff (Monaco's line height at 12.5px).
-const LINE: f32 = 19.;
-/// Below this width the side-by-side view turns inline
-/// (`renderSideBySideInlineBreakpoint`).
-const INLINE_BREAKPOINT: f32 = 700.;
 /// Session history records offered in the menu.
 const HISTORY_LIMIT: u32 = 50;
 
@@ -85,11 +78,7 @@ struct Computed {
     original: String,
     modified: String,
     same: bool,
-    model: Rc<DiffModel>,
 }
-
-/// The diff, the view (inline or not) and how many stretches each view unfolded.
-type VisibleKey = (DiffKey, bool, usize, usize);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct DiffKey {
@@ -116,13 +105,9 @@ pub struct CompareDialog {
     latest_pick: u64,
     computed: Option<Computed>,
     computing: Option<(DiffKey, Task<()>)>,
-    /// The rows laid out last, and what they were made for.
-    visible: Option<(VisibleKey, Rc<Vec<Visible>>)>,
-    /// Folded stretches the user opened, per view.
-    expanded_side: HashSet<usize>,
-    expanded_inline: HashSet<usize>,
+    /// The two texts in two editors (Monaco's diff editor), once there are two.
+    diff: Option<Entity<DiffEditor>>,
     ask: Option<(Entity<AskDialog>, CompareRemote)>,
-    scroll: UniformListScrollHandle,
     focus: FocusHandle,
 }
 
@@ -171,11 +156,8 @@ impl CompareDialog {
             latest_pick: 0,
             computed: None,
             computing: None,
-            visible: None,
-            expanded_side: HashSet::new(),
-            expanded_inline: HashSet::new(),
+            diff: None,
             ask: None,
-            scroll: UniformListScrollHandle::new(),
             focus,
         }
     }
@@ -190,6 +172,34 @@ impl CompareDialog {
             (Some(second), true) => (second, Some(&self.source)),
             (second, _) => (&self.source, second.as_ref()),
         }
+    }
+
+    fn mode(&self) -> DiffMode {
+        if self.inline {
+            DiffMode::Inline
+        } else {
+            DiffMode::SideBySide
+        }
+    }
+
+    /// The second text, when what opens the dialog has it already.
+    pub fn compare_with(&mut self, second: CompareText, cx: &mut Context<Self>) {
+        self.pick(async move { Ok(second) }, cx);
+    }
+
+    /// One column or two, as the buttons say; too narrow a view is one column anyway.
+    pub fn set_inline(&mut self, inline: bool, cx: &mut Context<Self>) {
+        self.inline = inline;
+        let mode = self.mode();
+        if let Some(diff) = &self.diff {
+            diff.update(cx, |diff, cx| diff.set_mode(mode, cx));
+        }
+        cx.notify();
+    }
+
+    /// The two editors, once two texts are compared.
+    pub fn diff(&self) -> Option<Entity<DiffEditor>> {
+        self.diff.clone()
     }
 
     fn diff_key(&self) -> Option<DiffKey> {
@@ -222,24 +232,37 @@ impl CompareDialog {
             let modified = prepare_compare_text(&right, options);
             // "No differences" is a line check; the unified diff is only built for an export.
             let same = texts_match(&original, &modified, options.ignore_whitespace);
-            let model = diff_model(&original, &modified, options.ignore_whitespace);
-            (original, modified, same, model)
+            (original, modified, same)
         });
         let task = cx.spawn(async move |this, cx| {
-            let (original, modified, same, model) = work.await;
+            let (original, modified, same) = work.await;
             let _ = this.update(cx, |this, cx| {
                 if this.diff_key() != Some(key) {
                     return;
                 }
                 this.computing = None;
-                this.expanded_side.clear();
-                this.expanded_inline.clear();
+                let ignore = options.ignore_whitespace;
+                match &this.diff {
+                    Some(diff) => diff.update(cx, |diff, cx| {
+                        diff.set_ignore_whitespace(ignore, cx);
+                        diff.set_texts(original.clone(), modified.clone(), cx);
+                    }),
+                    None => {
+                        let mode = this.mode();
+                        let (original, modified) = (original.clone(), modified.clone());
+                        this.diff = Some(cx.new(|cx| {
+                            let mut diff = DiffEditor::new(original, modified, mode, cx)
+                                .with_look(DiffLook::COMPARE);
+                            diff.set_ignore_whitespace(ignore, cx);
+                            diff
+                        }));
+                    }
+                }
                 this.computed = Some(Computed {
                     key,
                     original,
                     modified,
                     same,
-                    model: Rc::new(model),
                 });
                 cx.notify();
             });
@@ -540,18 +563,10 @@ impl CompareDialog {
     fn render_options(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let inline = self.inline;
         let view = ToggleButtonGroup::new(vec![
-            ToggleButton::new("compare-side-by-side", "Side by side", !inline).on_click(
-                cx.listener(|this, _, _, cx| {
-                    this.inline = false;
-                    cx.notify();
-                }),
-            ),
-            ToggleButton::new("compare-inline", "Inline", inline).on_click(cx.listener(
-                |this, _, _, cx| {
-                    this.inline = true;
-                    cx.notify();
-                },
-            )),
+            ToggleButton::new("compare-side-by-side", "Side by side", !inline)
+                .on_click(cx.listener(|this, _, _, cx| this.set_inline(false, cx))),
+            ToggleButton::new("compare-inline", "Inline", inline)
+                .on_click(cx.listener(|this, _, _, cx| this.set_inline(true, cx))),
         ])
         .inline(2., 11., 13.);
         let whitespace = self.options.ignore_whitespace;
@@ -561,20 +576,24 @@ impl CompareDialog {
             .flex_wrap()
             .items_center()
             .gap(px(16.))
-            .child(view)
+            .child(div().debug_selector(|| "compare-view".into()).child(view))
             .child(
-                FormControlLabel::new(
-                    "compare-ignore-whitespace",
-                    FormControl::Switch(whitespace),
-                    "Ignore whitespace",
-                )
-                .small()
-                .flush()
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.options.ignore_whitespace = !whitespace;
-                    this.ensure_computed(cx);
-                    cx.notify();
-                })),
+                div()
+                    .debug_selector(|| "compare-ignore-whitespace".into())
+                    .child(
+                        FormControlLabel::new(
+                            "compare-ignore-whitespace",
+                            FormControl::Switch(whitespace),
+                            "Ignore whitespace",
+                        )
+                        .small()
+                        .flush()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.options.ignore_whitespace = !whitespace;
+                            this.ensure_computed(cx);
+                            cx.notify();
+                        })),
+                    ),
             )
             .child(
                 FormControlLabel::new(
@@ -683,25 +702,13 @@ impl CompareDialog {
         )
     }
 
-    fn render_diff(
-        &mut self,
-        theme: &Theme,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    fn render_diff(&mut self, theme: &Theme) -> AnyElement {
         let p = theme.palette;
-        let frame = div()
-            .flex_1()
-            .min_h(px(200.))
-            .min_w_0()
-            .flex()
-            .flex_col()
-            .border_1()
-            .border_color(p.divider)
-            .rounded(px(theme.radius))
-            .overflow_hidden()
-            .bg(theme.components.code_surface);
-        let Some(computed) = self.computed.as_ref().filter(|_| self.second.is_some()) else {
+        let diff = self
+            .diff
+            .clone()
+            .filter(|_| self.computed.is_some() && self.second.is_some());
+        let Some(diff) = diff else {
             let content = if self.second.is_none() {
                 text(
                     "Use Compare with… to pick a terminal\u{2019}s output, a session history record or a file.",
@@ -718,206 +725,22 @@ impl CompareDialog {
                 .child(content)
                 .into_any_element();
         };
-        // `useInlineViewWhenSpaceIsLimited`.
-        let width = muxus_ui::zoom::unzoom(window.viewport_size().width) - 64. - 48.;
-        let inline = self.inline || width.min(1200. - 48.) < INLINE_BREAKPOINT;
-        let model = computed.model.clone();
-        // The rows on offer change only with the diff, the view and an unfolded stretch.
-        let cache_key = (
-            computed.key,
-            inline,
-            self.expanded_side.len(),
-            self.expanded_inline.len(),
-        );
-        let visible = match &self.visible {
-            Some((key, rows)) if *key == cache_key => rows.clone(),
-            _ => {
-                let rows = Rc::new(if inline {
-                    visible_rows(
-                        model.inline.len(),
-                        &model.inline_folds,
-                        &self.expanded_inline,
-                    )
-                } else {
-                    visible_rows(model.side.len(), &model.side_folds, &self.expanded_side)
-                });
-                self.visible = Some((cache_key, rows.clone()));
-                rows
-            }
-        };
-        let count = visible.len();
-        let theme = *theme;
-        let list = uniform_list(
-            "compare-diff-rows",
-            count,
-            cx.processor(move |_, range: std::ops::Range<usize>, _, cx| {
-                range
-                    .filter_map(|index| visible.get(index).copied())
-                    .map(|row| match row {
-                        Visible::Fold { fold, count } => fold_row(fold, count, inline, &theme, cx),
-                        Visible::Row(index) if inline => inline_row(&model.inline[index], &theme),
-                        Visible::Row(index) => side_row(&model.side[index], &theme),
-                    })
-                    .collect::<Vec<_>>()
-            }),
-        )
-        .track_scroll(&self.scroll)
-        .flex_1()
-        .font_family(fonts::MONO)
-        .text_size(px(12.5))
-        .line_height(px(LINE))
-        .text_color(p.text.primary);
-        let base = self.scroll.0.borrow().base_handle.clone();
-        frame
-            .child(
-                div()
-                    .relative()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_h_0()
-                    .py(px(6.))
-                    .child(list)
-                    .child(muxus_ui::widgets::scrollbar::vertical(&base, &theme)),
-            )
+        // Monaco's diff editor in its frame; it turns to one column by itself where room
+        // is short (`useInlineViewWhenSpaceIsLimited`).
+        div()
+            .flex_1()
+            .min_h(px(200.))
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .border_1()
+            .border_color(p.divider)
+            .rounded(px(theme.radius))
+            .overflow_hidden()
+            .bg(theme.components.code_surface)
+            .child(diff)
             .into_any_element()
     }
-}
-
-/// The gutter: a line number, right-aligned.
-fn gutter(number: Option<usize>, color: muxus_ui::gpui_kit::Hsla) -> impl IntoElement {
-    div()
-        .w(px(44.))
-        .flex_none()
-        .pr(px(10.))
-        .flex()
-        .justify_end()
-        .text_color(color)
-        .child(number.map(|n| n.to_string()).unwrap_or_default())
-}
-
-/// A line's text with its changed characters tinted.
-fn marked(line: &Line, tint: muxus_ui::gpui_kit::Hsla) -> AnyElement {
-    let styled = StyledText::new(SharedString::from(line.text.clone())).with_highlights(
-        line.marks.iter().map(|range| {
-            (
-                range.clone(),
-                HighlightStyle {
-                    background_color: Some(tint),
-                    ..Default::default()
-                },
-            )
-        }),
-    );
-    div().whitespace_nowrap().child(styled).into_any_element()
-}
-
-fn cell() -> muxus_ui::gpui_kit::Div {
-    div()
-        .flex()
-        .flex_1()
-        .min_w_0()
-        .h(px(LINE))
-        .overflow_hidden()
-}
-
-fn plain(text: &str) -> AnyElement {
-    div()
-        .whitespace_nowrap()
-        .child(SharedString::from(text.to_owned()))
-        .into_any_element()
-}
-
-fn side_row(row: &SideRow, theme: &Theme) -> AnyElement {
-    let colors = diff_colors(theme.mode.is_dark());
-    let divider = theme.palette.divider;
-    let (left, right) = match row {
-        SideRow::Same {
-            left,
-            right,
-            text,
-            right_text,
-        } => (
-            cell()
-                .child(gutter(Some(*left), colors.line_number))
-                .child(plain(text)),
-            cell()
-                .child(gutter(Some(*right), colors.line_number))
-                .child(plain(right_text.as_deref().unwrap_or(text))),
-        ),
-        SideRow::Changed { left, right } => {
-            let side = |line: &Option<Line>, row_tint, mark_tint| match line {
-                Some(line) => cell()
-                    .bg(row_tint)
-                    .child(gutter(Some(line.number), colors.line_number))
-                    .child(marked(line, mark_tint)),
-                None => cell().bg(colors.filler),
-            };
-            (
-                side(left, colors.removed_line, colors.removed_text),
-                side(right, colors.inserted_line, colors.inserted_text),
-            )
-        }
-    };
-    div()
-        .flex()
-        .w_full()
-        .child(left.border_r_1().border_color(divider))
-        .child(right)
-        .into_any_element()
-}
-
-fn inline_row(row: &InlineRow, theme: &Theme) -> AnyElement {
-    let colors = diff_colors(theme.mode.is_dark());
-    let line = |left: Option<usize>, right: Option<usize>| {
-        cell()
-            .w_full()
-            .child(gutter(left, colors.line_number))
-            .child(gutter(right, colors.line_number))
-    };
-    match row {
-        InlineRow::Same { left, right, text } => line(Some(*left), Some(*right)).child(plain(text)),
-        InlineRow::Removed(removed) => line(Some(removed.number), None)
-            .bg(colors.removed_line)
-            .child(marked(removed, colors.removed_text)),
-        InlineRow::Added(added) => line(None, Some(added.number))
-            .bg(colors.inserted_line)
-            .child(marked(added, colors.inserted_text)),
-    }
-    .into_any_element()
-}
-
-/// Unchanged lines folded away; a click shows them.
-fn fold_row(
-    fold: usize,
-    count: usize,
-    inline: bool,
-    theme: &Theme,
-    cx: &mut Context<CompareDialog>,
-) -> AnyElement {
-    let colors = diff_colors(theme.mode.is_dark());
-    div()
-        .id(("compare-fold", fold))
-        .w_full()
-        .h(px(LINE))
-        .flex()
-        .items_center()
-        .justify_center()
-        .bg(colors.hidden_lines)
-        .text_color(theme.palette.text.secondary)
-        .font_family(fonts::UI)
-        .text_size(px(12.))
-        .cursor_pointer()
-        .child(format!("{count} hidden lines"))
-        .on_click(cx.listener(move |this, _, _, cx| {
-            if inline {
-                this.expanded_inline.insert(fold);
-            } else {
-                this.expanded_side.insert(fold);
-            }
-            cx.notify();
-        }))
-        .into_any_element()
 }
 
 impl Render for CompareDialog {
@@ -929,7 +752,7 @@ impl Render for CompareDialog {
         let vh = muxus_ui::zoom::unzoom(window.viewport_size().height);
         let header = self.render_header(&theme, cx);
         let options = self.render_options(cx);
-        let diff = self.render_diff(&theme, window, cx);
+        let diff = self.render_diff(&theme);
         let current = self.current().map(|computed| computed.same);
         let same = current == Some(true);
         let exportable = current == Some(false);

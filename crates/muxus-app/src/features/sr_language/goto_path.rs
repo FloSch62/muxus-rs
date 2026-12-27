@@ -2,6 +2,7 @@
 //! written flat, as `/configure router "Base" interface "system"`, in a file written in
 //! braces: the way large configs are read.
 
+use muxus_ui::widgets::autocomplete::fold;
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -27,12 +28,13 @@ pub fn unique_paths(answer: Option<Value>) -> Vec<PathEntry> {
         .collect()
 }
 
-/// The first paths that hold what was typed, whatever its case.
+/// The first paths that hold what was typed, whatever its case and its accents (MUI's
+/// `createFilterOptions` with a limit; it does not trim).
 pub fn matching<'a>(paths: &'a [PathEntry], input: &str) -> Vec<&'a PathEntry> {
-    let needle = input.to_lowercase();
+    let needle = fold(input);
     paths
         .iter()
-        .filter(|entry| entry.path.to_lowercase().contains(&needle))
+        .filter(|entry| fold(&entry.path).contains(&needle))
         .take(MATCH_LIMIT)
         .collect()
 }

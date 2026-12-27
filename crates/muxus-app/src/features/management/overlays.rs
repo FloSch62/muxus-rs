@@ -1449,15 +1449,17 @@ fn diff_cell(
         ),
         (Some(side), None) => {
             let styled = muxus_ui::gpui_kit::StyledText::new(SharedString::from(side.text.clone()))
-                .with_highlights(side.marks.iter().map(|range| {
-                    (
-                        range.clone(),
-                        muxus_ui::gpui_kit::HighlightStyle {
-                            background_color: Some(mark_tint),
-                            ..Default::default()
-                        },
-                    )
-                }));
+                .with_highlights(side.marks.iter().filter(|range| !range.is_empty()).map(
+                    |range| {
+                        (
+                            range.clone(),
+                            muxus_ui::gpui_kit::HighlightStyle {
+                                background_color: Some(mark_tint),
+                                ..Default::default()
+                            },
+                        )
+                    },
+                ));
             cell.bg(row_tint)
                 .child(gutter(Some(side.number)))
                 .child(div().whitespace_nowrap().child(styled))

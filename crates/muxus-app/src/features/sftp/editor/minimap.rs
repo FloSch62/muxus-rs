@@ -528,18 +528,20 @@ pub fn minimap_decorations(
             z_index: 0,
         })
         .collect();
-    decorations.extend(markers.iter().map(|marker| match marker.severity {
-        // `minimap.errorHighlight`, `minimap.warningHighlight`.
-        Severity::Error => MinimapDecoration {
+    // `minimap.errorHighlight`, `minimap.warningHighlight`, `minimap.infoHighlight`; a hint
+    // is not in the minimap.
+    decorations.extend(markers.iter().filter_map(|marker| {
+        let (color, z_index) = match marker.severity {
+            Severity::Error => (colors.overview_ruler_error, 30),
+            Severity::Warning => (colors.warning, 20),
+            Severity::Info => (super::palette::WidgetColors::for_theme(app).info, 10),
+            Severity::Hint => return None,
+        };
+        Some(MinimapDecoration {
             range: marker.range.clone(),
-            color: colors.overview_ruler_error,
-            z_index: 30,
-        },
-        Severity::Warning => MinimapDecoration {
-            range: marker.range.clone(),
-            color: colors.warning,
-            z_index: 20,
-        },
+            color,
+            z_index,
+        })
     }));
     if !selection.is_empty() {
         // `minimap.selectionHighlight` is the selection's color; drawn last.
