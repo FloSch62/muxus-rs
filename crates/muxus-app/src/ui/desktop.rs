@@ -1,19 +1,92 @@
 //! Launches handed over by later processes and the command line this one started with
-//! (`deliverCommandLineLaunch` in `electron/src/main.ts`, `CommandLineLaunchHandler.tsx`).
+//! (`deliverCommandLineLaunch` in `electron/src/main.ts`, `CommandLineLaunchHandler.tsx`),
+//! and what the desktop shell follows of the main windows: which stay on top, and which are
+//! asked about files with unsaved edits before the app quits or restarts to update.
 
+use std::rc::Rc;
 use std::time::Instant;
 
 use muxus_app::features::desktop::events::{DesktopEvent, DesktopEvents};
 use muxus_app::features::desktop::launch::{LaunchHost, PlannedAction, PlannedLaunch, plan_launch};
+use muxus_app::features::desktop::unsaved_files::{WindowKey, WindowQuestions};
+use muxus_app::features::desktop::{always_on_top, unsaved_files};
+use muxus_app::features::sftp::editor::registry::confirm_discard_all_remote_editors;
 use muxus_app::hosts::ManagedHost;
 use muxus_app::state::session_actions::connect_target;
 use muxus_app::state::tabs::TabPatch;
 use muxus_core::api::{CommandLineLaunch, ManagedHostRef};
-use muxus_ui::gpui_kit::{App, AsyncApp, Context};
+use muxus_ui::gpui_kit::{App, AsyncApp, Context, Entity, Task, Window};
 use muxus_ui::theme::Status;
 
-use crate::ui::features::{active_shell, focus_shell_window};
+use crate::ui::features::{active_shell, focus_shell_window, shells};
 use crate::ui::shell::AppShell;
+
+/// Start what the desktop shell follows through the whole run, before the first window
+/// opens: every main window gets its switch to stay on top (a new one starts on top when
+/// the one used last is), and quitting or a restart to update asks each of them about its
+/// files with unsaved edits. A window's own close asks through its shell.
+pub fn install(cx: &mut App) {
+    muxus_app::features::desktop::install(cx);
+    unsaved_files::set_window_questions(
+        WindowQuestions {
+            app_windows: Rc::new(|cx| {
+                shells(cx)
+                    .iter()
+                    .filter_map(|shell| shell.read(cx).window_handle)
+                    .map(|window| window.window_id().as_u64())
+                    .collect()
+            }),
+            focus: Rc::new(|window, cx| {
+                if let Some(shell) = shell_of_window(window, cx) {
+                    focus_shell_window(&shell, cx);
+                }
+            }),
+            ask: Rc::new(|window, cx| {
+                let asked = shell_of_window(window, cx).and_then(|shell| {
+                    let handle = shell.read(cx).window_handle?;
+                    handle
+                        .update(cx, |_, window, cx| {
+                            shell.update(cx, |shell, cx| shell.ask_about_unsaved_files(window, cx))
+                        })
+                        .ok()
+                });
+                // A window that cannot be asked has nothing to keep.
+                asked.unwrap_or_else(|| Task::ready(true))
+            }),
+        },
+        cx,
+    );
+    cx.observe_new::<AppShell>(|_, window, cx| {
+        let Some(window) = window else {
+            return;
+        };
+        always_on_top::watch(window, cx);
+        if window.is_window_active() {
+            always_on_top::used(window, cx);
+        }
+        cx.observe_window_activation(window, |_, window, cx| {
+            if window.is_window_active() {
+                always_on_top::used(window, cx);
+            } else {
+                // Another window came forward, perhaps one that just opened: one without a
+                // switch of its own is on top while any main window is.
+                always_on_top::settle_now(cx);
+            }
+        })
+        .detach();
+    })
+    .detach();
+}
+
+/// The shell of the main window with this number.
+fn shell_of_window(window: WindowKey, cx: &App) -> Option<Entity<AppShell>> {
+    shells(cx).into_iter().find(|shell| {
+        shell
+            .read(cx)
+            .window_handle
+            .is_some_and(|handle| handle.window_id().as_u64() == window)
+    })
+}
 
 /// Handle the desktop events of the whole run.
 pub fn listen(events: DesktopEvents, cx: &mut App) {
@@ -43,6 +116,22 @@ pub fn deliver(event: DesktopEvent, cx: &mut App) {
 }
 
 impl AppShell {
+    /// The question closing a tab asks, for every file of this window with unsaved edits
+    /// (`muxus:unsaved-files-question`): true once their text may go.
+    fn ask_about_unsaved_files(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<bool> {
+        let key = window.window_handle().window_id().as_u64();
+        let Some(context) = self.closing_context(cx) else {
+            return Task::ready(true);
+        };
+        cx.spawn_in(window, async move |_, _| {
+            confirm_discard_all_remote_editors(Some(key), context).await
+        })
+    }
+
     /// What a further main window was opened for.
     pub fn start_window_launch(
         &mut self,

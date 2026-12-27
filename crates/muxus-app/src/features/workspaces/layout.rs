@@ -99,6 +99,22 @@ pub fn window_snapshot(tabs: &TabsState, multi_exec: &MultiExecState) -> Workspa
     WorkspaceSnapshot::new(layout_to_core(&layout), multi_exec.persistable_groups(&ids))
 }
 
+/// `currentSnapshot(onlySplitOf)`: the split a tab is tiled in, as a workspace of its own,
+/// with the multi-exec groups that still name two of its sessions. The error is what to say:
+/// the split is gone, or a pane of it still asks what to show.
+pub fn split_snapshot(
+    tabs: &TabsState,
+    multi_exec: &MultiExecState,
+    tab_id: &str,
+) -> Result<WorkspaceSnapshot, &'static str> {
+    let split = window_layout(tabs, Some(tab_id))?;
+    let ids = split.session_tab_ids.iter().map(String::as_str).collect();
+    Ok(WorkspaceSnapshot::new(
+        layout_to_core(&split.layout),
+        multi_exec.persistable_groups(&ids),
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use muxus_core::protocol::{SessionProfile, SshProfile};

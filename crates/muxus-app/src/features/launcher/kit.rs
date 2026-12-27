@@ -100,7 +100,7 @@ pub fn show_toast_with_details(
     let message = message.into();
     match cx.try_global::<ToastHook>().cloned() {
         Some(hook) => (hook.0)(status, message, details, cx),
-        None => eprintln!("[{status:?}] {message}"),
+        None => muxus_os::console_error!("[{status:?}] {message}"),
     }
 }
 

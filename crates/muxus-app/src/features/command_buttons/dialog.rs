@@ -21,7 +21,7 @@ use muxus_ui::gpui_kit::base::input::{InputEvent, InputState, Textarea, Textarea
 use muxus_ui::gpui_kit::{
     AnyElement, App, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable,
     InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render, ScrollHandle,
-    StatefulInteractiveElement, Styled, Subscription, Window, div, px,
+    StatefulInteractiveElement, Styled, Subscription, Window, div, point, px,
 };
 use muxus_ui::icon::{SMALL, icon};
 use muxus_ui::theme::Status;
@@ -84,6 +84,10 @@ pub struct CommandButtonsDialog {
     ask: Option<(Entity<AskDialog>, Pending)>,
     adding_secret: Option<(Entity<VaultSecretDialog>, String)>,
     scroll: ScrollHandle,
+    /// The command to bring to the middle of the list (`scrollIntoView({ block: 'center' })`),
+    /// and where its card was drawn.
+    reveal: Option<String>,
+    reveal_anchor: AnchorBounds,
     focus: FocusHandle,
     subscriptions: Vec<Subscription>,
     /// The button whose shortcut is being recorded; one card at a time.
@@ -100,8 +104,13 @@ impl Focusable for CommandButtonsDialog {
     }
 }
 
+/// Below this width (the `md` breakpoint of the theme, in CSS pixels) a card gives the
+/// command a line of its own.
+const NARROW_WINDOW: f32 = 900.;
+
 /// Open the editor on the group the bar shows (so "Manage" edits what you
-/// were looking at).
+/// were looking at), or at the saved command the bar asked to edit
+/// ([`CommandButtons::edit_button`]).
 pub fn open_command_buttons(
     model: Entity<CommandButtons>,
     window: &mut Window,
@@ -160,7 +169,31 @@ fn group_label(group: &CommandButtonGroup) -> String {
 
 impl CommandButtonsDialog {
     pub fn new(model: Entity<CommandButtons>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let selected_group = model.read(cx).active_group(cx).shown_id;
+        let mut selected_group = model.read(cx).active_group(cx).shown_id;
+        // Opened from a button of the bar: at that command, its name ready to be typed over.
+        let to_edit = model.update(cx, |model, _| model.take_button_to_edit());
+        if let Some(id) = to_edit {
+            let prefs = prefs(cx);
+            if let Some(button) = prefs.command_buttons.iter().find(|button| button.id == id) {
+                selected_group =
+                    command_button_group_of(button, &prefs.command_button_groups).to_owned();
+            }
+            let key = format!("label:{id}");
+            let this = cx.weak_entity();
+            // Render once so the field exists, then select its name.
+            window.on_next_frame(move |window, cx| {
+                let _ = this.update(cx, |this, cx| {
+                    this.select_field(&key, window, cx);
+                    this.reveal = Some(id);
+                    cx.notify();
+                });
+                // Its card is drawn with the next frame, and brought into view after it.
+                let this = this.clone();
+                window.on_next_frame(move |_, cx| {
+                    let _ = this.update(cx, |this, cx| this.reveal_card(cx));
+                });
+            });
+        }
         let mut subscriptions = vec![cx.observe(&model, |_, _, cx| cx.notify())];
         if let Some(prefs) = crate::features::settings::SettingsPrefs::global(cx) {
             subscriptions.push(cx.observe(&prefs, |_, _, cx| cx.notify()));
@@ -177,6 +210,8 @@ impl CommandButtonsDialog {
             ask: None,
             adding_secret: None,
             scroll: ScrollHandle::new(),
+            reveal: None,
+            reveal_anchor: AnchorBounds::default(),
             focus,
             subscriptions,
             recording_shortcut: None,
@@ -316,6 +351,36 @@ impl CommandButtonsDialog {
         );
         self.textareas.insert(key, input.clone());
         input
+    }
+
+    /// The group the dialog shows.
+    pub fn selected_group(&self) -> &str {
+        &self.selected_group
+    }
+
+    /// The field that has the keyboard, by its key: `label:` and a saved command's id for
+    /// its name, `group:` and a group's id for a group's name.
+    pub fn focused_field(&self, window: &Window, cx: &App) -> Option<String> {
+        self.inputs
+            .iter()
+            .find(|(_, input)| input.read(cx).focus_handle(cx).is_focused(window))
+            .map(|(key, _)| key.clone())
+    }
+
+    /// Bring the card that was asked for to the middle of the list
+    /// (`scrollIntoView({ block: 'center' })`), as far as the list scrolls.
+    fn reveal_card(&mut self, cx: &mut Context<Self>) {
+        self.reveal = None;
+        let Some(card) = self.reveal_anchor.take() else {
+            return;
+        };
+        let list = self.scroll.bounds();
+        let offset = self.scroll.offset();
+        let furthest = -self.scroll.max_offset().y;
+        let centred = offset.y - (card.center().y - list.center().y);
+        self.scroll
+            .set_offset(point(offset.x, centred.max(furthest).min(px(0.))));
+        cx.notify();
     }
 
     /// Focus a field with its text selected (`useSelectWhen`): a name the
@@ -1191,7 +1256,24 @@ impl CommandButtonsDialog {
                     }),
             );
         }
+        // In a narrow window the command has a line of its own, below the label and the buttons.
+        let narrow = muxus_ui::zoom::unzoom(window.viewport_size().width) < NARROW_WINDOW;
+        let first = div().flex().items_start().gap(Theme::spacing(1.));
+        let first = if narrow {
+            first
+                .flex_wrap()
+                .child(label_field)
+                .child(tools.ml_auto())
+                .child(div().flex().w_full().min_w_0().child(value_field))
+        } else {
+            first
+                .child(label_field)
+                .child(value_field)
+                .child(tools.ml_auto())
+        };
+        let revealed = self.reveal.as_deref() == Some(id.as_str());
         div()
+            .relative()
             .flex()
             .flex_col()
             .gap(Theme::spacing(1.25))
@@ -1199,17 +1281,10 @@ impl CommandButtonsDialog {
             .rounded(px(theme.radius))
             .border_1()
             .border_color(p.divider)
-            .child(
-                div()
-                    .flex()
-                    .items_start()
-                    .gap(Theme::spacing(1.))
-                    .child(label_field)
-                    .child(value_field)
-                    .child(tools),
-            )
+            .child(first)
             .child(second)
             .children(shortcut_note)
+            .children(revealed.then(|| bounds_probe(&self.reveal_anchor)))
             .into_any_element()
     }
 
@@ -1317,11 +1392,12 @@ impl CommandButtonsDialog {
                     .clone();
                 let current =
                     command_button_group_of(&button, &prefs.command_button_groups).to_owned();
-                let mut items = menu::paper(theme).min_w(bounds.size.width);
+                let mut items = menu::select_paper(theme).min_w(bounds.size.width);
                 for (index, group) in prefs.command_button_groups.iter().enumerate() {
                     let (id, group_id, weak) = (id.clone(), group.id.clone(), weak.clone());
                     items = items.child(
                         MenuItem::new(("command-group-option", index), group_label(group))
+                            .option()
                             .selected(group.id == current)
                             .on_click(move |_, _, cx| {
                                 let (id, group_id) = (id.clone(), group_id.clone());
@@ -1349,7 +1425,7 @@ impl CommandButtonsDialog {
                     .find(|button| button.id == id)?
                     .clone();
                 let selected = button.secret_id.clone().unwrap_or_default();
-                let mut items = menu::paper(theme).min_w(bounds.size.width);
+                let mut items = menu::select_paper(theme).min_w(bounds.size.width);
                 for (index, secret) in vault
                     .iter()
                     .flat_map(|vault| vault.secrets.iter())
@@ -1358,6 +1434,7 @@ impl CommandButtonsDialog {
                     let (id, secret_id, weak) = (id.clone(), secret.id.clone(), weak.clone());
                     let mut item =
                         MenuItem::new(("command-secret-option", index), secret.name.clone())
+                            .option()
                             .selected(secret.id == selected)
                             .on_click(move |_, _, cx| {
                                 let (id, secret_id) = (id.clone(), secret_id.clone());
@@ -1381,6 +1458,7 @@ impl CommandButtonsDialog {
                 let (new_id, new_weak) = (id.clone(), weak.clone());
                 items = items.child(
                     MenuItem::new("command-secret-new", "New secret…")
+                        .option()
                         .icon("Add")
                         .on_click(move |_, window, cx| {
                             let id = new_id.clone();

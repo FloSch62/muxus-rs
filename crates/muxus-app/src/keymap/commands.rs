@@ -13,10 +13,40 @@ use muxus_term::special_keys::{SPECIAL_KEYS, SpecialKey, special_key};
 use super::chords::IS_MAC;
 use crate::state::workspace_layout::PaneDirection;
 
-/// True where the windowing system lets a program keep its window on top (CAN_STAY_ON_TOP).
-/// GPUI has no call that changes the level of an open window, so the command is left out, as
-/// the client leaves it out on Wayland and in a browser.
-pub const CAN_STAY_ON_TOP: bool = false;
+/// True where the windowing system lets a program keep its window on top (CAN_STAY_ON_TOP):
+/// on Windows, on macOS and under X11. Wayland has no request for it, so there the command
+/// is left out, as the client leaves it out. Decided once, for the display GPUI shows the
+/// windows of this process through.
+pub fn can_stay_on_top() -> bool {
+    static CAN: LazyLock<bool> = LazyLock::new(|| {
+        can_stay_on_top_on(
+            cfg!(any(target_os = "linux", target_os = "freebsd")),
+            &display_backend(),
+        )
+    });
+    *CAN
+}
+
+/// [`can_stay_on_top`] for a system and its display backend (`canStayOnTop` of
+/// `electron/src/always-on-top.ts`). A Linux process without a display has no window to
+/// keep anywhere.
+pub fn can_stay_on_top_on(linux: bool, display_backend: &str) -> bool {
+    muxus_os::window_level::can_stay_on_top(linux, display_backend)
+        && (!linux || display_backend == "x11")
+}
+
+/// The display backend GPUI chooses on Linux, in the words Electron has for it (`wayland`,
+/// `x11`); `headless` without a display, and nothing on the other systems.
+fn display_backend() -> String {
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    {
+        muxus_ui::gpui_kit::guess_compositor().to_ascii_lowercase()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+    {
+        String::new()
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CommandCategory {
@@ -245,12 +275,8 @@ fn special_key_command(key: &SpecialKey) -> KeyCommand {
     }
 }
 
-/// The catalog as one platform sees it: Mod and the macOS-only chords follow is_mac.
-pub(crate) fn build_commands_for(is_mac: bool) -> Vec<KeyCommand> {
-    build_commands_on(is_mac, CAN_STAY_ON_TOP)
-}
-
-/// The catalog of a platform whose windows can, or cannot, stay on top.
+/// The catalog as one platform sees it: Mod and the macOS-only chords follow is_mac, and
+/// the windows of the platform can, or cannot, stay on top.
 pub(crate) fn build_commands_on(is_mac: bool, can_stay_on_top: bool) -> Vec<KeyCommand> {
     use CommandCategory::{App, Panes, Tabs, Terminal};
     use PaneDirection::{Down, Left, Right, Up};
@@ -771,7 +797,8 @@ pub(crate) fn build_commands_on(is_mac: bool, can_stay_on_top: bool) -> Vec<KeyC
 }
 
 /// Every command, in catalog order.
-pub static KEY_COMMANDS: LazyLock<Vec<KeyCommand>> = LazyLock::new(|| build_commands_for(IS_MAC));
+pub static KEY_COMMANDS: LazyLock<Vec<KeyCommand>> =
+    LazyLock::new(|| build_commands_on(IS_MAC, can_stay_on_top()));
 
 static BY_ID: LazyLock<HashMap<&'static str, &'static KeyCommand>> = LazyLock::new(|| {
     KEY_COMMANDS
@@ -799,7 +826,7 @@ mod tests {
 
     #[test]
     fn catalog_matches_the_typescript_table() {
-        let commands = build_commands_for(false);
+        let commands = build_commands_on(false, false);
         assert_eq!(commands.len(), 75);
         let first = &commands[0];
         assert_eq!(first.id, "pane.split.right");
@@ -831,7 +858,7 @@ mod tests {
 
     #[test]
     fn special_keys_are_commands_that_type_into_the_session() {
-        let commands = build_commands_for(false);
+        let commands = build_commands_on(false, false);
         let interrupt = commands
             .iter()
             .find(|command| command.id == "terminal.send-ctrl-c")
@@ -850,6 +877,21 @@ mod tests {
             .unwrap();
         assert!(send_break.special_key().is_none());
         assert_eq!(send_break.keywords[0], "send special key");
+    }
+
+    /// tests/unit/electron/always-on-top.test.ts: where a window can stay on top.
+    #[test]
+    fn a_window_can_stay_on_top_everywhere_but_on_wayland() {
+        assert!(can_stay_on_top_on(false, ""));
+        assert!(can_stay_on_top_on(true, "x11"));
+        assert!(!can_stay_on_top_on(true, "wayland"));
+        // Not in the TypeScript: without a display there is no window at all.
+        assert!(!can_stay_on_top_on(true, "headless"));
+        // The table follows the display of this process.
+        assert_eq!(
+            key_command("app.always-on-top").is_some(),
+            can_stay_on_top()
+        );
     }
 
     /// tests/unit/client/always-on-top.test.ts: the command half.

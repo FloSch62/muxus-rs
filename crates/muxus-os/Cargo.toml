@@ -9,6 +9,16 @@ rust-version.workspace = true
 
 [dependencies]
 muxus-core.workspace = true
+# The handle every GPUI window gives out; in the tree through gpui.
+raw-window-handle = "0.6"
+
+[target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]
+# Pure Rust, and in the tree through gpui's X11 backend: the window manager is asked to keep
+# a window on top over a connection of its own.
+x11rb = "0.13"
+
+[target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dev-dependencies]
+x11rb-protocol = "0.13"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 libc = "0.2"
@@ -25,6 +35,7 @@ windows-sys = { version = "0.101", features = [
     "Win32_System_Registry",
     "Win32_System_SystemInformation",
     "Win32_System_WindowsProgramming",
+    "Win32_UI_WindowsAndMessaging",
 ] }
 windows = { version = "0.62", features = [
     "Win32_Foundation",
