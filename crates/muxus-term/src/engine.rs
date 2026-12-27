@@ -879,6 +879,8 @@ impl Core {
     pub fn clear(&mut self) {
         self.marks.careful = true;
         self.hooks().sync_start();
+        // The cursor keeps its column, one past the last included.
+        let beyond = self.marks.beyond;
         let rows = self.term.screen_lines();
         let cursor = self.term.grid.cursor.clone();
         let row = cursor.pos.row.0.max(0) as usize;
@@ -895,6 +897,7 @@ impl Core {
         self.advance(b"\x1b[3J");
         self.term.grid.cursor = cursor;
         self.term.grid.cursor.pos.row = Line(0);
+        self.marks.beyond = beyond;
         if !self.is_alt_screen() {
             // xterm.js sets its list of lines to the one line: nothing leaves its top.
             self.marks.start_at = self.lines_trimmed();

@@ -1349,13 +1349,16 @@ impl Handler for Hooks<'_> {
 
     #[inline]
     fn input_ascii_str(&mut self, text: &str) {
-        // Half a wide character anywhere on the row is in the way too.
-        if self.marks.careful
-            && (self.marks.orphans
+        if self.marks.careful {
+            // Half a wide character anywhere on the row is in the way too.
+            if self.marks.orphans
                 || self.marks.last_width.is_some()
-                || !self.clear_of_marks(text.len()))
-        {
-            return self.print_ascii_with_care(text);
+                || !self.clear_of_marks(text.len())
+            {
+                return self.print_ascii_with_care(text);
+            }
+            // The character printed last is one of these now.
+            self.marks.dropped = false;
         }
         self.term.input_ascii_str(text);
     }
@@ -1376,6 +1379,9 @@ impl Handler for Hooks<'_> {
                 self.print_char(char::from_u32(codepoint).unwrap_or('\u{FFFD}'));
             }
             return;
+        }
+        if self.marks.careful {
+            self.marks.dropped = false;
         }
         let from = self.term.grid.cursor.pos.col.0;
         self.term.input_codepoints(codepoints);

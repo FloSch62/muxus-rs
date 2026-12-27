@@ -1127,12 +1127,13 @@ impl Emulator {
     /// xterm's `clear()`: the cursor's line becomes the first line and everything else, the
     /// scrollback included, is cleared.
     pub fn clear(&mut self) {
-        if self.core.is_alt_screen() {
-            return;
-        }
+        // xterm.js clears the buffer that shows, and the markers of that buffer with it.
+        let shows = self.core.is_alt_screen();
         self.core.clear();
-        self.failed_commands.clear();
-        self.markers.retain(|_, (_, alternate)| *alternate);
+        if !shows {
+            self.failed_commands.clear();
+        }
+        self.markers.retain(|_, (_, alternate)| *alternate != shows);
         self.display_offset = 0;
         self.collect_core_events();
     }
