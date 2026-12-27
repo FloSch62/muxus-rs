@@ -5965,7 +5965,9 @@ mod drops {
 mod polish {
     use muxus_app::state::tab_menu::TabMenuAction;
     use muxus_app::state::workspace_layout::PaneDirection;
-    use muxus_ui::gpui_kit::{Pixels, Point, point, px, size};
+    use muxus_ui::gpui_kit::{
+        KeyUpEvent, Keystroke, Pixels, Point, VisualTestContext, point, px, size,
+    };
 
     use super::*;
     use crate::ui::shell::ShellMenu;
@@ -6086,5 +6088,117 @@ mod polish {
                 point(pointer.x, under)
             );
         }
+    }
+
+    /// `TabFlags`: the flags in the menu of a tab are items of the menu. In the client Down
+    /// from "Pin tab" lands on the first flag and the next Down on the row under the flags;
+    /// Up from that row lands on "Remove tab flag", the last choice, and the next Up on "Pin
+    /// tab"; Left and Right go round the nine choices; Enter and Space choose. Here the row
+    /// took the pointer alone and the arrows walked past it.
+    #[gpui::test]
+    fn the_flags_in_the_menu_of_a_tab_are_walked_and_chosen_with_the_keyboard(
+        cx: &mut TestAppContext,
+    ) {
+        use muxus_app::state::tab_menu::{FLAGS, TabMenuRow, tab_menu};
+
+        let fx = Fixture::start(|_| {});
+        let (window, ids) = window_with(&fx, &["web-01"], cx);
+        let web = ids[0].clone();
+        // The rows the arrows stop at ahead of the flags, the last of them "Pin tab".
+        let ahead = window
+            .update(cx, |shell, _, cx| {
+                let facts = shell.tab_menu_facts(&web, cx);
+                let rows = tab_menu(&shell.tabs, &web, &facts);
+                let ahead: Vec<String> = rows
+                    .iter()
+                    .take_while(|row| !matches!(row, TabMenuRow::Flags { .. }))
+                    .filter_map(|row| match row {
+                        TabMenuRow::Item(item) if !item.disabled => Some(item.label.clone()),
+                        TabMenuRow::Submenu { label, .. } => Some((*label).to_owned()),
+                        _ => None,
+                    })
+                    .collect();
+                assert!(rows.len() > ahead.len() + 2, "rows follow the flags");
+                ahead
+            })
+            .unwrap();
+        assert_eq!(ahead.last().map(String::as_str), Some("Pin tab"));
+        // The menu opened with the menu key, then the keys of `walk` from the first flag on,
+        // then `press` pressed and let go: a key presses an item when it is let go.
+        let from_first_flag = |walk: &str, press: Option<&'static str>, cx: &mut TestAppContext| {
+            window
+                .update(cx, |shell, _, cx| {
+                    shell.open_tab_menu(&web, None, cx);
+                    cx.notify();
+                })
+                .unwrap();
+            frames(&window, cx);
+            // Tests have no frame loop: the frame after the one that drew the menu, in
+            // which the menu takes the keyboard.
+            window
+                .update(cx, |_, window, cx| window.simulate_next_frame(cx))
+                .unwrap();
+            cx.run_until_parked();
+            cx.simulate_keystrokes(window.into(), "home");
+            for _ in 0..ahead.len() {
+                cx.simulate_keystrokes(window.into(), "down");
+            }
+            cx.simulate_keystrokes(window.into(), walk);
+            if let Some(press) = press {
+                cx.simulate_keystrokes(window.into(), press);
+                VisualTestContext::from_window(window.into(), cx).simulate_event(KeyUpEvent {
+                    keystroke: Keystroke::parse(press).unwrap(),
+                });
+            }
+            frames(&window, cx);
+            window
+                .update(cx, |shell, _, _| {
+                    let tab = shell.tabs.tab(&web).expect("the tab");
+                    let state = (shell.menu.is_some(), tab.color.clone(), tab.pinned);
+                    shell.menu = None;
+                    state
+                })
+                .unwrap()
+        };
+        let flag = |index: usize| Some(FLAGS[index].1.to_owned());
+        let last = FLAGS.len() - 1;
+
+        // Enter and Space choose the flag under the keyboard, and the menu closes.
+        let (enter, space) = (Some("enter"), Some("space"));
+        assert_eq!(from_first_flag("", enter, cx), (false, flag(0), false));
+        assert_eq!(
+            from_first_flag("right right", space, cx),
+            (false, flag(2), false)
+        );
+        // Left of the first choice is the last, which takes the flag off; left of that,
+        // the last color.
+        assert_eq!(from_first_flag("left", enter, cx), (false, None, false));
+        assert_eq!(
+            from_first_flag("left left", enter, cx),
+            (false, flag(last), false)
+        );
+        // Right of the last choice is the first again.
+        let round = "right ".repeat(FLAGS.len() + 2);
+        assert_eq!(from_first_flag(&round, enter, cx), (false, flag(1), false));
+        // Down leaves the row in one step from wherever in it, and Up comes back to its
+        // last choice; one Up more is "Pin tab".
+        assert_eq!(
+            from_first_flag("right right down up left", enter, cx),
+            (false, flag(last), false)
+        );
+        assert_eq!(
+            from_first_flag("right right right up", enter, cx),
+            (false, flag(last), true)
+        );
+        // Home is the first row of the menu, not of the flags.
+        let again = "down ".repeat(ahead.len());
+        assert_eq!(
+            from_first_flag(&format!("right home {again}right"), enter, cx),
+            (false, flag(1), true)
+        );
+        // The arrows alone choose nothing.
+        let (open, color, _) = from_first_flag("right left down up", None, cx);
+        assert!(open);
+        assert_eq!(color, flag(1));
     }
 }

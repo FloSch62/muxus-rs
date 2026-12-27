@@ -25,7 +25,7 @@ use muxus_ui::gpui_kit::{
 use muxus_ui::icon::icon;
 use muxus_ui::label::label;
 use muxus_ui::theme::{ActiveTheme, Theme};
-use muxus_ui::widgets::menu::{self, MenuItem, menu_divider};
+use muxus_ui::widgets::menu::{self, MenuChoice, MenuItem, menu_divider};
 use muxus_ui::widgets::{AnchorBounds, Placement, Submenu, Tooltip, bounds_probe};
 
 use crate::ui::session_views::SessionView;
@@ -41,6 +41,8 @@ const FLAG_DOT: f32 = 16.;
 const FLAG_CHECK: f32 = 13.;
 const FLAG_ICON: f32 = 17.;
 const FLAG_CELL: f32 = 24.;
+/// The name the flags share as the choices of one row.
+const FLAG_ROW: &str = "tab-flags";
 /// The text on a flag is black where black reads on it (`getContrastRatio(color, '#000') >= 4.5`).
 const FLAG_CONTRAST: f32 = 4.5;
 
@@ -73,7 +75,7 @@ fn rows_height(rows: &[TabMenuRow], look: &MenuLook) -> f32 {
 
 impl AppShell {
     /// What the window knows about a tab that the model of the tabs does not hold.
-    fn tab_menu_facts(&self, tab_id: &str, cx: &App) -> TabMenuFacts {
+    pub(crate) fn tab_menu_facts(&self, tab_id: &str, cx: &App) -> TabMenuFacts {
         let editable_host = self
             .tabs
             .tab(tab_id)
@@ -319,25 +321,44 @@ impl AppShell {
             };
             let anchor = AnchorBounds::default();
             let (id, next) = (tab_id.to_owned(), flag_choice(current, color));
+            let (hover, under_keys, ring) = (p.action.hover, p.action.selected, p.primary.main);
+            // Each flag is an item of the menu (`MenuItem`, `role="menuitemradio"`): Up and
+            // Down take the row as one stop, Left and Right go round it, Enter and Space
+            // choose, and the flag under the keyboard wears a ring inside its box
+            // (`outline: 2px solid`, `outlineOffset: -2px`).
             row = row.child(
-                div()
-                    .id(("tab-flag", index))
-                    .flex()
-                    .flex_1()
-                    .min_w(px(FLAG_CELL))
-                    .h(px(height))
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(menu::ITEM_RADIUS))
-                    .cursor_pointer()
-                    .hover(|cell| cell.bg(p.action.hover))
-                    .child(bounds_probe(&anchor))
-                    .child(mark)
-                    .tooltip(Tooltip::anchored(hint, anchor, Placement::Bottom))
+                MenuChoice::new(("tab-flag", index))
+                    .in_row(FLAG_ROW)
                     .on_click(cx.listener(move |this, _, window, cx| {
                         let action = TabMenuAction::SetColor(next.clone());
                         this.run_tab_menu_action(&id, action, window, cx);
-                    })),
+                    }))
+                    .content(move |cell, focused| {
+                        let cell = cell
+                            .relative()
+                            .flex()
+                            .flex_1()
+                            .min_w(px(FLAG_CELL))
+                            .h(px(height))
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(menu::ITEM_RADIUS))
+                            .hover(move |cell| cell.bg(hover))
+                            .child(bounds_probe(&anchor))
+                            .child(mark)
+                            .tooltip(Tooltip::anchored(hint, anchor, Placement::Bottom));
+                        if !focused {
+                            return cell;
+                        }
+                        cell.bg(under_keys).child(
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .rounded(px(menu::ITEM_RADIUS))
+                                .border_2()
+                                .border_color(ring),
+                        )
+                    }),
             );
         }
         row
