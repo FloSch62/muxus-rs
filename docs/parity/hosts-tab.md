@@ -94,11 +94,13 @@ pixels per px: **1.46%** (light) and **1.76%** (dark) of the pixels differ by mo
   The menus of a host, a folder, this computer and a row are the panel's, drawn over the tab
   (`SessionSidebar::open_menu_outside`), so they show with the panel folded away too. The
   folder's menu acts on the whole folder, not on what a search left of it; the + of a host
-  starts a session without asking which kind; "Move up" and "Move down" follow the panel's order.
+  opens what new terminals are set to be and offers the kinds in the panel's own menu where a
+  server on the host can take a session (`AppShell::new_on_host`); "Move up" and "Move down" follow the panel's order.
 - **Drags across the tab's edge**: hosts picked up in the tab are filed by a drop on the panel's
   folders and open on the tab strip they are dropped on (`DraggedHosts`, `DragStarted`); hosts
   picked up in the panel are filed where they are dropped in the tab (`set_host_drag`,
   `drag_moved`, `drag_left`, `drop_dragged`). These paths have no test that presses, moves and
-  lets go: the screenshot harness cannot. The panes and the sides of the window take no hosts
-  yet (see `ui-shell.md`).
+  lets go: the screenshot harness cannot. Hosts picked up in the tab open in the
+  panes and at the sides of the window as those of the panel do (see `ui-shell.md`, "Drags and
+  drops"); the tab's session rows start no drag.
 - `OpenGesture::position` of a click on a table row is given in the window's coordinates.

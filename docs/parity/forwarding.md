@@ -138,11 +138,14 @@ save buttons, a SOCKS proxy whose words wrap and an error on a second line), `fo
   **Tunnel** and **Edit tunnel…**, and `ForwardingPanel::open_editor(state, window, cx)` does
   for a tunnel that starts from a host.
 
-Left to the window (`ui/shell.rs`, `ui/window_features.rs`, `ui/launcher.rs`): the panel is
-made for every connection and stands in a 380 px column of its own beside the canvas; it is not
-yet inside the sidebar's sheet, and no tab offers it as a tool. `connections_changed` is not
-called; the panel follows the backend's list of forwards either way. The quick launcher still
-starts tunnels through `start_tunnel`, which words a cancelled sign-in as an error.
+In the window (`ui/window_features.rs`, `ui/sidebar_panel.rs`, `ui/tool_pane.rs`, `ui/launcher.rs`):
+the panel for every connection is the sidebar's Port forwarding view, in the sidebar's card
+under the window's title row with "+ Tunnel" (`sync_forwarding_panel`, `render_forwarding_panel`),
+and the Ports tool of a tab is a panel for that tab's connection (`sync_ports_panes`,
+`render_ports_tool`). The 380 px column beside the canvas is gone. `connections_changed` is
+called whenever the tabs' live connections change. The quick launcher starts tunnels through
+`start_tunnel`, which goes through `start::start` with the window's sign-in questions and says
+nothing after a sign-in that was cancelled. See `ui-shell.md`.
 
 ## Known differences
 

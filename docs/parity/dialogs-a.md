@@ -38,7 +38,7 @@ workspaces. Every example takes `MUXUS_THEME=light|dark`, `MUXUS_WINDOW=fullscre
 | API | What it does |
 |---|---|
 | `launcher::open_quick_launcher(backend, LauncherContext { tabs, active_id, shown_command_group, wsl_shell_profiles, workspaces }, window, cx)` | The Ctrl+K launcher as an overlay entity. `LauncherContext` also carries `recent_tab_ids` (the tabs in the order they were used: the one in front before comes first), `editing_host` (a host editor is open: its commands are not offered), `always_on_top` (the window's switch, for the mark on "Toggle always on top") and `environments` (the containers and VMs read on the hosts). `set_context` refreshes the tabs while open, `set_query` pre-fills it. It emits `LauncherEvent::{Close, ActivateTab { tab_id, reconnect }, ActivateEditor, ConnectHost(ManagedHost), ConnectTarget(String), OpenLocalShell(profile), OpenHistory { query, selected_id }, Action(LauncherAction), RunKeyCommand(id), StartTunnel(record), OpenEnvironment(launch)}`; workspaces open through the passed `Workspaces` entity, command buttons run through `CommandHooks`, tunnels stop through the backend. |
-| `launcher::open_host_picker(backend, position, replace_tab_id, window, cx)` | The empty pane's "Saved host" popover; `HostPickerEvent::{Close, Connect { host, replace_tab_id }, AddHost}`. |
+| `launcher::open_host_picker(backend, position, replace_tab_id, window, cx)` | The "Saved host" popover of the empty pane before 0.18; `HostPickerEvent::{Close, Connect { host, replace_tab_id }, AddHost}`. The window of 0.18 does not open it: its new tab page lists the hosts itself (`ui-shell.md`). |
 | `launcher::sessions::{host_session_tabs, open_local_shell_profile, open_default_local_terminal, local_shell_launch}` | Which tabs belong to a host, and opening local shells into `TabsState` (ports of host-sessions / session-launch-guard; the guard itself is core's `LaunchGuard`). |
 | `workspaces::Workspaces::new(backend, &WorkspaceBus, Rc<dyn WorkspaceLayoutHost>, initial)` then `start(cx)` | One per window (`useWorkspacesStore` + `workspace-persistence.ts`). The window calls `layout_changed(cx)` after every layout change (350 ms debounced autosave, retry, locked/404 handling), `window_focused()`, `flush_on_unload(cx)` and `stop(cx)` on close. `save_as / save / rename / open / set_startup / set_locked / delete / refresh_catalog / focus_open_workspace / request_presence` return tasks. `preload_startup(cx)` reads what the window restores while it still opens (`start` takes it once), `drop_preloaded()` when the restore has to wait for the user. `save_split_as(name, split, cx)` saves `layout::split_snapshot(&tabs, &multi_exec_state, tab_id)` as a workspace of its own and leaves the window on the one it shows: the tab menu's "Save split as workspace…" calls it (the window package), and shows the snapshot's error when the split is gone. |
 | `WorkspaceLayoutHost` (the window implements it) | `snapshot` (use `workspaces::layout::window_snapshot(&tabs, &multi_exec_state)`), `is_blank`, `restore(layout, groups, connect_remote, cx)` (restore synchronously, including `MultiExec::set_groups`), `active_workspace_changed`, `focus_window`, `connect_remote_on_restore`. `layout::{layout_to_core, layout_from_core}` convert layouts. |
@@ -60,7 +60,7 @@ workspaces. Every example takes `MUXUS_THEME=light|dark`, `MUXUS_WINDOW=fullscre
 | Feature | TypeScript source | Status | Note |
 |---|---|---|---|
 | Quick launcher: catalog (tabs, editors, hosts, ad-hoc `user@host`, workspaces, local shells and WSL, commands of the shown group, tunnels, actions, shortcuts), ranking and the 40-result limit, suggestions when empty, history hits (≥2 chars, 250 ms), keyboard (search ↔ list, Enter, Esc), busy states, unsaved-workspace alert | QuickLauncherDialog.tsx, quick-launcher.ts | done | `search.rs`, `catalog.rs`, `view.rs` |
-| Host picker of an empty pane | HostPickerPopover.tsx | done | |
+| Host picker of an empty pane | HostPickerPopover.tsx | done | the popover itself; nothing in the window opens it since the new tab page of 0.18 |
 | Launch guard, host sessions, local shell launch | session-launch-guard.ts, host-sessions.ts | done | |
 | Workspaces dialog: current workspace actions, new / save / save as / lock / rename / restore, startup, delete (confirm), search, sort, open, open in new window, other-window presence, reconnect list | WorkspaceDialog.tsx | done | discarding open remote editors on open (`confirmDiscardRemoteEditors`) is not asked yet |
 | Workspace persistence: autosave, catalog, presence and focus across windows | state/workspaces.ts, workspace-persistence.ts, workspace-sync.ts | done | the model is unit tested; the GPUI entity is exercised by the examples only |
@@ -163,7 +163,7 @@ for the history search's accent folding.
 
 ## Integration pass
 
-The launcher, host picker, workspaces, history and command buttons are wired into the window
+The launcher, workspaces, history and command buttons are wired into the window
 (`app.md`). `launcher::kit::follow_anchor` moved into `muxus_ui::widgets::tooltip` (re-exported
 for compatibility), and `bounds_probe` now pins itself to its parent's top-left corner, which
 fixes the bounds recorded inside a parent that is not a flex container.

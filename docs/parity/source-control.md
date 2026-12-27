@@ -101,7 +101,8 @@ python3 hack/compare.py out.png ../muxus/docs/assets/screenshots/source-control.
    no cursor, so no selection or copying, no current-line box and no word highlight; no
    overview ruler; long lines are cut, not scrolled sideways. The `↔` of the heading comes
    from the system's fallback font, as in the browser, so its width differs by machine.
-9. The panel draws its own header with the shell's geometry until the shell mounts it.
+9. The window draws the title row of the sidebar's view and of the Git tool (`ui/panels.rs`:
+   `headed_panel`, `headed_tool`); the panel says its buttons (`header_actions`).
 10. Row tooltips are the kit's card and lines tooltips.
 11. Row buttons show under the pointer, not on keyboard focus; the chevron turns at once.
 12. The contained buttons of the commit box are drawn here, flat, as `disableElevation` asks.

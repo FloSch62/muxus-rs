@@ -54,7 +54,7 @@ panel shows the demo host name), `logs`,
 | Update snackbar (release and in-app updater variants, mute link) | UpdateNotification.tsx | done | `notices::update_view::UpdateNotification`; desktop actions through `SettingsHooks::desktop_update` (Store install uses its `download` hook) |
 | Rename tab dialog, overflow arrows | TabStrip.tsx | done | `notices::tab_strip` |
 | Connection diagnosis in the terminal | TerminalViewImpl.tsx | done (text) | `notices::diagnostics::diagnose_connection`; writing it into the terminal is the window's |
-| Empty pane variants | EmptyPane.tsx | n/a | the shell draws it; its host picker is the launcher feature's |
+| Empty pane variants | EmptyPane.tsx | n/a | the window draws the new tab page of 0.18 (`ui/new_tab.rs`, see `ui-shell.md`), which lists the hosts itself and opens no host picker |
 
 ## Screenshots
 
