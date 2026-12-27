@@ -1153,7 +1153,7 @@ fn rule_line(rule: &str, color: Hsla) -> Div {
     for word in rule.split(' ').filter(|word| !word.is_empty()) {
         let piece = mono(word.to_owned(), RULE_SIZE, RULE_LINE, color);
         line = line.child(if word == "→" {
-            piece.family(fonts::SYSTEM_MONO).no_truncate()
+            piece.family(fonts::system_mono()).no_truncate()
         } else {
             piece
         });

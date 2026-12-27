@@ -28,8 +28,10 @@ use super::kit::{
 use super::window::SettingsWindow;
 
 const MIB: u64 = 1024 * 1024;
-/// `fontFamily: 'monospace'` as Chrome resolves it on Linux.
-const MONOSPACE: &str = "DejaVu Sans Mono";
+/// `fontFamily: 'monospace'` as Chrome resolves it on this machine.
+fn monospace() -> muxus_ui::gpui_kit::SharedString {
+    muxus_ui::theme::fonts::system_mono()
+}
 
 /// Which policy form a control belongs to.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -514,7 +516,7 @@ impl SettingsWindow {
                         field("settings-log-folder", &folder)
                             .label("Log folder", paper)
                             .helper("Leave blank for the default folder.")
-                            .font(MONOSPACE, BODY1)
+                            .font(monospace(), BODY1)
                             .render(theme, window, cx),
                     )
                     .child(
@@ -522,7 +524,7 @@ impl SettingsWindow {
                             .label("File name", paper)
                             .helper(helper)
                             .error(pattern_error)
-                            .font(MONOSPACE, BODY1)
+                            .font(monospace(), BODY1)
                             .render(theme, window, cx),
                     ),
             )
@@ -600,7 +602,7 @@ impl SettingsWindow {
                 )
                 .child(
                     label(status.active_storage_location.clone())
-                        .family(MONOSPACE)
+                        .family(monospace())
                         .size(CAPTION)
                         .line_height(snap(CAPTION * 1.5))
                         .color(p.text.secondary),
@@ -706,7 +708,7 @@ impl SettingsWindow {
                         field("settings-history-location", &location)
                             .label("History location", paper)
                             .helper("Leave blank for the platform default. Takes effect after a restart; existing history stays at its old location.")
-                            .font(MONOSPACE, BODY1)
+                            .font(monospace(), BODY1)
                             .render(theme, window, cx),
                     )
                     .child(grid)

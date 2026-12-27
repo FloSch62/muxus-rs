@@ -32,6 +32,7 @@ pub mod text_field;
 pub mod toggle_button;
 pub mod tooltip;
 pub mod tooltip_lines;
+pub mod transition;
 pub mod typography;
 pub mod window_frame;
 

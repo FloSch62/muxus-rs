@@ -25,8 +25,10 @@ use super::window::SettingsWindow;
 use crate::features::wsl::{WslFeed, WslReading, picture_icon};
 use crate::hosts::wsl::wsl_stop_question;
 
-/// `fontFamily: 'monospace'` as Chrome resolves it on Linux.
-const MONOSPACE: &str = "DejaVu Sans Mono";
+/// `fontFamily: 'monospace'` as Chrome resolves it on this machine.
+fn monospace() -> muxus_ui::gpui_kit::SharedString {
+    muxus_ui::theme::fonts::system_mono()
+}
 
 /// A button whose request is under way (`loading` of MUI's `Button`): it takes no click, its
 /// label keeps its place unseen, and a spinner turns in the middle of it.
@@ -156,7 +158,7 @@ impl SettingsWindow {
                     .control(
                         field("settings-automatic-shell", &automatic)
                             .width(260.)
-                            .font(MONOSPACE, super::kit::BODY1)
+                            .font(monospace(), super::kit::BODY1)
                             .render(&theme, window, cx),
                     )
                     .render(),
@@ -392,7 +394,7 @@ impl SettingsWindow {
                 field(SharedString::from(key("shell-field")), &shell)
                     .label("Executable", paper)
                     .helper("Executable name or absolute path; blank uses the system default")
-                    .font(MONOSPACE, super::kit::BODY1)
+                    .font(monospace(), super::kit::BODY1)
                     .render(theme, window, cx),
             )
             .child(

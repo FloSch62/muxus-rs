@@ -158,7 +158,8 @@ impl Label {
         self
     }
 
-    /// `font-style: italic`: the slanted face of the family, where it has one.
+    /// `font-style: italic`. Inter is slanted as Chromium slants it (the client has no italic
+    /// Inter either, see `crate::fonts`); JetBrains Mono has italic faces at 400 and 700.
     pub fn italic(mut self) -> Self {
         self.italic = true;
         self

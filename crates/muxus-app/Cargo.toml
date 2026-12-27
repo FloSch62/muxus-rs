@@ -48,6 +48,9 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 # Lookarounds of the compare dialog's timestamp pattern (already in the tree via muxus-term).
 fancy-regex = "0.22"
 futures-lite = "2"
+# How Chromium finds the locale a page formats in: ICU4X's fallback of locales (already in the
+# tree via icu_collator) and its replacing of outdated subtags.
+icu_locale = "2.4"
 regex = "1"
 # Anchored multi-pattern matching for the General Text tokenizer (already in the tree via regex).
 regex-automata = "0.4"
@@ -59,6 +62,8 @@ tree-sitter = "0.27.2"
 serde = "1"
 serde_json = "1"
 similar = "3"
+# The languages the user prefers on Windows and macOS (already in the tree via muxus-local).
+sys-locale = "0.3"
 base64 = "0.23"
 tokio = { version = "1", features = ["rt", "sync", "time"] }
 unicode-normalization = "0.1"

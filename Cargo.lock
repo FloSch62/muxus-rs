@@ -5227,6 +5227,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "icu_locale"
+version = "2.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0493e48731671e9a251b8d5555e337c451088dfb08e179543e45bd28d6983d4d"
+dependencies = [
+ "icu_collections",
+ "icu_locale_core",
+ "icu_locale_data",
+ "icu_locale_fallback",
+ "icu_provider",
+ "tinystr",
+ "zerovec",
+]
+
+[[package]]
 name = "icu_locale_core"
 version = "2.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5239,6 +5254,12 @@ dependencies = [
  "writeable",
  "zerovec",
 ]
+
+[[package]]
+name = "icu_locale_data"
+version = "2.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "52956d2a1d20a9ce7777efbadbc199782dae77bac8638597fee58a4e50382f1d"
 
 [[package]]
 name = "icu_locale_fallback"
@@ -6936,7 +6957,7 @@ checksum = "743fb55ba31b18fb1ecef6bdc9aa2743314978ac084044301a7eee33fb99a20d"
 
 [[package]]
 name = "muxus-app"
-version = "0.16.0"
+version = "0.18.0"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -6953,6 +6974,7 @@ dependencies = [
  "h2",
  "hayro",
  "http",
+ "icu_locale",
  "image",
  "indexmap 2.15.0",
  "ironrdp-server",
@@ -6988,6 +7010,7 @@ dependencies = [
  "similar 3.3.0",
  "symphonia",
  "symphonia-opus",
+ "sys-locale",
  "tempfile",
  "tokio",
  "tokio-rustls",
@@ -7002,7 +7025,7 @@ dependencies = [
 
 [[package]]
 name = "muxus-core"
-version = "0.16.0"
+version = "0.18.0"
 dependencies = [
  "async-channel",
  "chrono",
@@ -7020,7 +7043,7 @@ dependencies = [
 
 [[package]]
 name = "muxus-import"
-version = "0.16.0"
+version = "0.18.0"
 dependencies = [
  "base64 0.23.1",
  "muxus-core",
@@ -7037,7 +7060,7 @@ dependencies = [
 
 [[package]]
 name = "muxus-local"
-version = "0.16.0"
+version = "0.18.0"
 dependencies = [
  "async-channel",
  "base64 0.23.1",
@@ -7054,7 +7077,7 @@ dependencies = [
 
 [[package]]
 name = "muxus-mgmt"
-version = "0.16.0"
+version = "0.18.0"
 dependencies = [
  "async-channel",
  "base64 0.23.1",
@@ -7100,7 +7123,7 @@ dependencies = [
 
 [[package]]
 name = "muxus-os"
-version = "0.16.0"
+version = "0.18.0"
 dependencies = [
  "libc",
  "muxus-core",
@@ -7113,7 +7136,7 @@ dependencies = [
 
 [[package]]
 name = "muxus-passwords"
-version = "0.16.0"
+version = "0.18.0"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -7130,7 +7153,7 @@ dependencies = [
 
 [[package]]
 name = "muxus-rdp"
-version = "0.16.0"
+version = "0.18.0"
 dependencies = [
  "async-channel",
  "async-trait",
@@ -7152,7 +7175,7 @@ dependencies = [
 
 [[package]]
 name = "muxus-rex"
-version = "0.16.0"
+version = "0.18.0"
 dependencies = [
  "async-channel",
  "base64 0.23.1",
@@ -7169,7 +7192,7 @@ dependencies = [
 
 [[package]]
 name = "muxus-serial"
-version = "0.16.0"
+version = "0.18.0"
 dependencies = [
  "async-channel",
  "libc",
@@ -7182,7 +7205,7 @@ dependencies = [
 
 [[package]]
 name = "muxus-session"
-version = "0.16.0"
+version = "0.18.0"
 dependencies = [
  "async-channel",
  "async-trait",
@@ -7233,7 +7256,7 @@ dependencies = [
 
 [[package]]
 name = "muxus-ssh"
-version = "0.16.0"
+version = "0.18.0"
 dependencies = [
  "aes",
  "async-channel",
@@ -7262,7 +7285,7 @@ dependencies = [
 
 [[package]]
 name = "muxus-store"
-version = "0.16.0"
+version = "0.18.0"
 dependencies = [
  "aes-gcm",
  "apple-native-keyring-store",
@@ -7295,7 +7318,7 @@ dependencies = [
 
 [[package]]
 name = "muxus-telnet"
-version = "0.16.0"
+version = "0.18.0"
 dependencies = [
  "async-channel",
  "muxus-core",
@@ -7305,7 +7328,7 @@ dependencies = [
 
 [[package]]
 name = "muxus-term"
-version = "0.16.0"
+version = "0.18.0"
 dependencies = [
  "async-channel",
  "base64 0.23.1",
@@ -7326,7 +7349,7 @@ dependencies = [
 
 [[package]]
 name = "muxus-term-view"
-version = "0.16.0"
+version = "0.18.0"
 dependencies = [
  "async-channel",
  "gpui",
@@ -7341,7 +7364,7 @@ dependencies = [
 
 [[package]]
 name = "muxus-tmux"
-version = "0.16.0"
+version = "0.18.0"
 dependencies = [
  "muxus-core",
  "serde_json",
@@ -7351,7 +7374,7 @@ dependencies = [
 
 [[package]]
 name = "muxus-ui"
-version = "0.16.0"
+version = "0.18.0"
 dependencies = [
  "gpui",
  "gpui-kit",
@@ -7362,7 +7385,7 @@ dependencies = [
 
 [[package]]
 name = "muxus-vnc"
-version = "0.16.0"
+version = "0.18.0"
 dependencies = [
  "aes",
  "async-channel",
@@ -7385,7 +7408,7 @@ dependencies = [
 
 [[package]]
 name = "muxus-webview"
-version = "0.16.0"
+version = "0.18.0"
 dependencies = [
  "async-channel",
  "gdkx11",
@@ -14769,7 +14792,7 @@ checksum = "ec7a2a501ed189703dba8b08142f057e887dfc4b2cc4db2d343ac6376ba3e0b9"
 
 [[package]]
 name = "xtask"
-version = "0.16.0"
+version = "0.18.0"
 dependencies = [
  "sha2 0.11.3",
 ]
