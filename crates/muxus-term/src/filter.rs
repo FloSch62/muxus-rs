@@ -269,6 +269,12 @@ impl StreamFilter {
     /// emulator asks for it while autowrap may be off, where xterm.js treats the character a
     /// run starts with differently from those inside it; the filter goes on by itself from
     /// the sequence that switches autowrap off to the end of that write.
+    /// Whether a character is the one printed last still: REP repeats it, and one without a
+    /// width joins it.
+    pub fn joins(&self) -> bool {
+        self.printed
+    }
+
     pub fn mind_runs(&mut self, on: bool) {
         self.runs = on;
     }

@@ -36,6 +36,13 @@ const { Unicode11Addon } = await import(
 let out = '';
 // What xterm.js answered in each step, as the engine's file has it: case, step, the bytes in hex.
 let replies = '';
+// Cases in which xterm.js's screen came to reach past the end of its own buffer, and the step in
+// which it did: a taller window while the alternate screen had lines above it (it has room for
+// some after a window got shorter) and the cursor was not on the last row puts in rows where the
+// buffer is full, which push lines off its top and leave the screen's place as it was. From then
+// on a row has no line: xterm.js draws nothing for it and throws when a program writes there. There
+// is nothing to compare such a case with from that step on.
+const broken = new Map();
 for (const line of readFileSync(join(dir, 'engine.txt.corpus'), 'utf8').split('\n')) {
   if (!line) continue;
   const [name, cols, rows, steps] = line.split('\t');
@@ -71,6 +78,11 @@ for (const line of readFileSync(join(dir, 'engine.txt.corpus'), 'utf8').split('\
       replies += name + '\t' + index + '\t' + Buffer.from(answered, 'utf8').toString('hex') + '\n';
       answered = '';
     }
+    const inner = term._core.buffer;
+    if (inner.ybase + term.rows > inner.lines.length) {
+      broken.set(name, index);
+      break;
+    }
     const buffer = term.buffer.active;
     out += ' step ' + index++ + '\n';
     // A pending wrap is the column past the last one in xterm.js and the last one in the engine.
@@ -103,9 +115,22 @@ const cases = (text) => {
   return found;
 };
 const engine = cases(readFileSync(join(dir, 'engine.txt.grid'), 'utf8'));
-const differing = [...cases(out)].filter(([name, grid]) => engine.get(name) !== grid).map(([name]) => name);
+// A case xterm.js broke its buffer in is compared up to the step before.
+const upTo = (name, grid) => {
+  const end = broken.has(name) ? grid.indexOf(' step ' + broken.get(name) + '\n') : -1;
+  return end < 0 ? grid : grid.slice(0, end);
+};
+const differing = [...cases(out)]
+  .filter(([name, grid]) => upTo(name, engine.get(name) ?? '') !== grid)
+  .map(([name]) => name);
 console.log(engine.size - differing.length + ' of ' + engine.size + ' cases read as in xterm.js');
 console.log('differing: ' + differing.join(' '));
+if (broken.size) {
+  console.log(
+    broken.size + ' of them only up to where the screen of xterm.js reaches past its own buffer: ' + [...broken.keys()].join(' '),
+  );
+  writeFileSync(join(dir, 'xterm.broken'), [...broken].map(([name, step]) => name + '\t' + step + '\n').join(''));
+}
 
 // The answers, sequence by sequence. This xterm.js has no renderer, no theme and no image addon, so
 // it has no answer where the app's has one: the sizes in pixels (CSI 14 t, CSI 16 t), the colors
@@ -129,7 +154,13 @@ try {
 }
 if (engineReplies) {
   const xtermReplies = answers(replies);
-  const steps = [...new Set([...engineReplies.keys(), ...xtermReplies.keys()])];
+  // Not what was answered from the step on in which xterm.js broke its buffer.
+  const past = (key) => {
+    const at = key.lastIndexOf(' step ');
+    const name = key.slice(0, at);
+    return broken.has(name) && Number(key.slice(at + 6)) >= broken.get(name);
+  };
+  const steps = [...new Set([...engineReplies.keys(), ...xtermReplies.keys()])].filter((key) => !past(key));
   let same = 0;
   const lines = [];
   const show = (list) => list.map((sequence) => JSON.stringify(sequence)).join(' ');

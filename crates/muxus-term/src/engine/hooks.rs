@@ -34,6 +34,7 @@ use rio_vt::crosswords::{Crosswords, Mode as TermMode};
 use rio_vt::performer::handler::{Handler, ScpCharPath, ScpUpdateMode};
 use rio_vt::performer::parser::Params;
 
+use super::hidden::{self, Cell, Hidden, Whole};
 use super::width::{self, widths};
 use super::{Listener, has_content, pos};
 
@@ -97,6 +98,25 @@ pub(super) struct Marks {
     /// ICH left the right half of a wide character on the screen without its left half:
     /// writing looks out for it until it is gone.
     pub orphans: bool,
+    /// How wide the character printed last was, kept through a resize: REP and a joining
+    /// character go by it in xterm.js (`precedingJoinState`), where the engine looks at the
+    /// cell before the cursor, which a resize may have made another one. Gone with the next
+    /// character that is printed.
+    pub last_width: Option<u8>,
+    /// xterm.js's `CircularList._startIndex` of the primary screen's buffer: where in its
+    /// ring the first line is. Every line that leaves the top moves it on, and a new height
+    /// or scrollback starts it at nought. A rewrap that puts in more rows than the buffer
+    /// holds writes the surplus to places counted from it (`resize::smaller`).
+    pub start: u64,
+    /// The lines that had left the top when `start` was last brought up to date.
+    pub start_at: u64,
+    /// How many lines xterm.js's buffer of the alternate screen may hold
+    /// (`lines.maxLength`): the most rows the screen had since that buffer was last cleared,
+    /// since a shorter screen takes nothing from it while the buffer is empty. Rows it holds
+    /// beyond the screen's are a scrollback of the alternate screen.
+    pub alt_max: usize,
+    /// What is right of the alternate screen's rows since it got narrower (see `hidden`).
+    pub hidden: Option<Box<Hidden>>,
 }
 
 impl Marks {
@@ -120,6 +140,11 @@ impl Marks {
             saved_past: [None; 2],
             keyboard_reset: false,
             orphans: false,
+            last_width: None,
+            start: 0,
+            start_at: 0,
+            alt_max: rows,
+            hidden: None,
         }
     }
 }
@@ -210,9 +235,171 @@ impl Hooks<'_> {
     /// Lines of scrollback the screen that shows keeps.
     fn limit(&self) -> usize {
         if self.alternate() {
-            0
+            self.marks.alt_max.saturating_sub(self.term.screen_lines())
         } else {
             self.marks.scrollback
+        }
+    }
+
+    /// Bring `Marks::start` up to date with the lines that left the top of the primary
+    /// screen's buffer since. xterm.js counts round its ring where a line is pushed onto a
+    /// full buffer, and straight on where one is put in above the last row (a scroll region
+    /// that ends before it), so this is called before the region changes.
+    pub fn sync_start(&mut self) {
+        if self.alternate() {
+            return;
+        }
+        let limit = self.marks.scrollback;
+        let now = self.term.lines_evicted() + u64::from(self.term.history_size() > limit);
+        let left = now.saturating_sub(self.marks.start_at);
+        self.marks.start_at = now;
+        if left == 0 {
+            return;
+        }
+        let rows = self.term.screen_lines();
+        self.marks.start += left;
+        if self.marks.region.1 + 1 == rows as i32 {
+            self.marks.start %= (limit + rows) as u64;
+        }
+    }
+
+    /// The whole line a row of the screen starts, where more of it is kept than the screen
+    /// shows (see `hidden`), and the number the row carries.
+    fn whole(&self, row: i32) -> Option<(u32, Whole)> {
+        self.marks.hidden.as_ref()?.whole(&self.term.grid, row)
+    }
+
+    /// Write a whole line back. Whether the row goes on in the next one is not the cells' to
+    /// say.
+    fn store_whole(&mut self, row: i32, number: u32, whole: Whole) {
+        let wraps = self.wraps(row);
+        if let Some(hidden) = &mut self.marks.hidden {
+            hidden.store(&mut self.term.grid, row, number, whole);
+        }
+        self.set_wraps(row, wraps);
+        // Half a wide character may be at the edge of the screen now.
+        self.marks.orphans = true;
+        self.marks.careful = true;
+        self.term.mark_line_damaged(Line(row));
+    }
+
+    /// An empty cell as an erase leaves it, for a whole line.
+    fn fill(&mut self) -> Cell {
+        Cell::plain(self.blank())
+    }
+
+    /// What an erase does right of the screen: it is done to the whole line, of which only
+    /// what is out of sight is kept. The row itself is the engine's to erase.
+    fn shadow(&mut self, row: i32, change: impl FnOnce(&mut Whole, &Cell)) {
+        let Some((number, mut whole)) = self.whole(row) else {
+            return;
+        };
+        let fill = self.fill();
+        change(&mut whole, &fill);
+        let cols = self.term.columns();
+        if let Some(hidden) = &mut self.marks.hidden {
+            hidden.set_rest(number, whole.cells.split_off(cols));
+        }
+    }
+
+    /// The numbers the rows of the screen carry, before something that erases rows where they
+    /// are: the engine may make such a row anew, and xterm.js's line is still the same one.
+    fn numbers(&self) -> Vec<Option<u32>> {
+        if self.marks.hidden.is_none() {
+            return Vec::new();
+        }
+        (0..self.rows())
+            .map(|row| hidden::number(&self.term.grid, Line(row)))
+            .collect()
+    }
+
+    fn carry_again(&mut self, numbers: &[Option<u32>]) {
+        for (row, number) in numbers.iter().enumerate() {
+            let line = Line(row as i32);
+            if let Some(number) = number
+                && hidden::number(&self.term.grid, line).is_none()
+            {
+                hidden::carry(&mut self.term.grid, line, *number);
+            }
+        }
+    }
+
+    /// Before a character is printed in insert mode: the cells it shifts off the row it comes
+    /// to, where that row's line goes on right of the screen, and the number of the row.
+    fn before_shift(&self, width: usize) -> Option<(u32, Vec<Cell>)> {
+        let cols = self.term.columns();
+        let cursor = &self.term.grid.cursor;
+        let (row, x) = (
+            cursor.pos.row.0,
+            cursor.pos.col.0 + usize::from(cursor.should_wrap),
+        );
+        let landing = if x + width <= cols {
+            row
+        } else if !self.term.mode().contains(TermMode::LINE_WRAP) {
+            if width == 2 {
+                return None;
+            }
+            row
+        } else if row == self.marks.region.1 {
+            // A new row.
+            return None;
+        } else {
+            (row + 1).min(self.rows() - 1)
+        };
+        let grid = &self.term.grid;
+        let number = hidden::number(grid, Line(landing))?;
+        let source = grid.row(Line(landing));
+        let cells = (cols - width..cols)
+            .map(|col| Cell::take(grid, source.cells()[col], source.marks().get(col)))
+            .collect();
+        Some((number, cells))
+    }
+
+    /// After that character was printed: the cells it shifted out are the first ones right
+    /// of the screen, and what they shifted past the end of the line is gone.
+    fn after_shift(&mut self, number: u32, cells: Vec<Cell>) {
+        let fill = self.fill();
+        if let Some(hidden) = &mut self.marks.hidden {
+            hidden.shift_in(number, cells, &fill);
+        }
+    }
+
+    /// ED 0 with a cursor that waits to wrap is done as one from the first column of the row
+    /// below, which is no row that xterm.js erases in part: it is erased to the end of its
+    /// line.
+    pub fn shadow_row_below(&mut self) {
+        if self.marks.hidden.is_some() {
+            let row = self.term.grid.cursor.pos.row.0;
+            self.shadow(row, |whole, fill| whole.fill(fill, false));
+        }
+    }
+
+    /// What ED does right of the screen: the rows it erases whole are erased to the end of
+    /// their lines, and the cursor's row as EL erases it.
+    fn shadow_display(&mut self, cleared: Cleared, selective: bool) {
+        let (rows, cols) = (self.rows(), self.term.columns());
+        let cursor = &self.term.grid.cursor;
+        let (row, x) = (
+            cursor.pos.row.0,
+            cursor.pos.col.0 + usize::from(cursor.should_wrap),
+        );
+        let whole_rows = match cleared {
+            Cleared::Below => row + 1..rows,
+            Cleared::Above => 0..row,
+            Cleared::All => 0..rows,
+            Cleared::Saved => 0..0,
+        };
+        for row in whole_rows {
+            self.shadow(row, |whole, fill| whole.fill(fill, selective));
+        }
+        match cleared {
+            Cleared::Below => {
+                self.shadow(row, |whole, fill| whole.replace(x, cols, fill, selective))
+            }
+            Cleared::Above => {
+                self.shadow(row, |whole, fill| whole.replace(0, x + 1, fill, selective))
+            }
+            Cleared::All | Cleared::Saved => {}
         }
     }
 
@@ -252,6 +439,7 @@ impl Hooks<'_> {
             self.marks.beyond = 0;
         }
         self.marks.careful = self.marks.orphans
+            || self.marks.last_width.is_some()
             || self.marks.beyond > 0
             || self.marks.region != (0, rows - 1)
             || self.term.mode().contains(TermMode::INSERT)
@@ -350,11 +538,21 @@ impl Hooks<'_> {
     ) {
         self.marks.beyond = 0;
         self.marks.dropped = false;
+        self.marks.last_width = None;
         if self.marks.orphans {
             self.mend_before(width, cells);
         }
         self.marks.run = true;
+        let shifted = if self.marks.hidden.is_some() && self.term.mode().contains(TermMode::INSERT)
+        {
+            self.before_shift(width)
+        } else {
+            None
+        };
         self.print_piece_marked(width, print);
+        if let Some((number, cells)) = shifted {
+            self.after_shift(number, cells);
+        }
     }
 
     /// Before a print while half a wide character may be about (see [`Marks::orphans`]).
@@ -467,11 +665,18 @@ impl Hooks<'_> {
             // Below the region on the last row there is nowhere to go: xterm.js writes on
             // from the first column and marks the row as its own continuation.
             print(self.term);
+            if self.term.mode().contains(TermMode::INSERT) {
+                self.mend_edge(row);
+            }
             self.set_wraps(row, false);
             self.set_continues(row, true);
         } else {
             let next = self.wraps(row + 1);
             print(self.term);
+            if self.term.mode().contains(TermMode::INSERT) {
+                // The row it wrapped to is the one it shifted.
+                self.mend_edge(row + 1);
+            }
             if next {
                 self.set_wraps(row + 1, true);
             }
@@ -652,6 +857,9 @@ impl Hooks<'_> {
     fn attach(&mut self, c: char) {
         /// As many as the engine lets one cell hold.
         const MOST: usize = 64;
+        if let Some(width) = self.marks.last_width {
+            return self.attach_displaced(c, usize::from(width));
+        }
         self.marks.run = true;
         let dropped = self.marks.dropped;
         let cursor = &self.term.grid.cursor;
@@ -708,6 +916,22 @@ impl Hooks<'_> {
         if self.term.grid.cursor.should_wrap && self.marks.beyond == 0 {
             self.marks.beyond = 1;
             self.marks.careful = true;
+            if self.marks.hidden.is_some() {
+                // A line that goes on right of the screen has a cell there.
+                self.term.grid.sync_template_style();
+                let template = self.term.grid.cursor.template;
+                let mut own = Square::default();
+                own.set_style_id(template.style_id());
+                own.set_cell_flags(template.cell_flags());
+                own.set_c(c);
+                let own = Cell::take(&self.term.grid, own, &[]);
+                let (row, cols) = (self.term.grid.cursor.pos.row.0, self.term.columns());
+                self.shadow(row, |whole, _| {
+                    if let Some(first) = whole.cells.get_mut(cols) {
+                        *first = own;
+                    }
+                });
+            }
             return;
         }
         let insert = Mode::Named(NamedMode::Insert);
@@ -729,6 +953,105 @@ impl Hooks<'_> {
         }
     }
 
+    /// How wide the character printed last was: what a resize kept of it, or else what the
+    /// cell before the cursor says.
+    pub fn printed_width(&self) -> usize {
+        if let Some(width) = self.marks.last_width {
+            return usize::from(width);
+        }
+        let cursor = &self.term.grid.cursor;
+        let end = cursor.pos.col.0 + usize::from(cursor.should_wrap);
+        let line = self.term.grid.row(cursor.pos.row);
+        let half = |col: usize| line.cells().get(col).map(|square| square.wide());
+        if self.marks.dropped
+            || (end >= 2
+                && half(end - 1) == Some(Wide::Spacer)
+                && half(end - 2) == Some(Wide::Wide))
+        {
+            2
+        } else {
+            1
+        }
+    }
+
+    /// Join a character without a width after a resize, which may have taken the cursor away
+    /// from the character printed last. xterm.js joins to the cell before the cursor all the
+    /// same (`InputHandler.print`), whatever that is now: where a run of characters starts,
+    /// a wide character whose left half is right before the cursor goes first; a cell with
+    /// nothing in it takes the character as its own; the cell is as wide afterwards as the
+    /// character printed last; and the right half of a wide character under the cursor is an
+    /// empty cell when the run ends.
+    #[cold]
+    fn attach_displaced(&mut self, c: char, width: usize) {
+        /// As many as the engine lets one cell hold.
+        const MOST: usize = 64;
+        let cols = self.term.columns();
+        let cursor = &self.term.grid.cursor;
+        let (row, x) = (
+            cursor.pos.row.0,
+            cursor.pos.col.0 + usize::from(cursor.should_wrap),
+        );
+        let starts = !std::mem::replace(&mut self.marks.run, true);
+        let wraps = self.wraps(row);
+        let blank = self.blank();
+        if starts && x > 0 && self.term.grid[pos(row, x - 1)].wide() == Wide::Wide {
+            self.term.grid[pos(row, x - 1)] = blank;
+        }
+        let target = x.checked_sub(1).and_then(|before| {
+            let back = if super::cell_width(self.term.grid[pos(row, before)]) == 0 {
+                2
+            } else {
+                1
+            };
+            x.checked_sub(back)
+        });
+        if let Some(col) = target {
+            let cell = self.term.grid[pos(row, col)];
+            if has_content(cell) {
+                let fresh = !cell.has_grapheme();
+                let mut line = self.term.grid.row_mut(Line(row));
+                let marks = line.marks();
+                if fresh || marks.get(col).len() < MOST {
+                    marks.push(col, c, fresh);
+                }
+            } else {
+                // A cell that holds a color and no character has no room for one: it is
+                // written anew with a pen of that color.
+                let style = self.term.grid.style_of(&cell);
+                let cursor = &mut self.term.grid.cursor;
+                let pen = (cursor.pending_style, cursor.style_dirty, cursor.template);
+                cursor.pending_style = style;
+                cursor.style_dirty = true;
+                self.term.grid.sync_template_style();
+                let mut own = Square::default();
+                own.set_style_id(self.term.grid.cursor.template.style_id());
+                own.set_c(c);
+                let cursor = &mut self.term.grid.cursor;
+                (cursor.pending_style, cursor.style_dirty, cursor.template) = pen;
+                let mut line = self.term.grid.row_mut(Line(row));
+                line.marks().remove(col);
+                line[Column(col)] = own;
+                line.or_has_styles(true);
+            }
+            // The mark says that the cell is none a character without a width has to itself:
+            // those have no width, and this one has.
+            let square = &mut self.term.grid[pos(row, col)];
+            square.insert_cell_flag(CellFlags::GRAPHEME);
+            square.set_wide(if width == 2 { Wide::Wide } else { Wide::Narrow });
+        }
+        if x < cols {
+            let under = self.term.grid[pos(row, x)];
+            if under.wide() == Wide::Spacer && !has_content(under) {
+                self.term.grid[pos(row, x)] = blank;
+            }
+        }
+        self.set_wraps(row, wraps);
+        // Half a wide character may be left where the cell's width changed.
+        self.marks.orphans = true;
+        self.marks.careful = true;
+        self.term.mark_line_damaged(Line(row));
+    }
+
     /// REP: print again what is in the cell before the cursor, `count` times, as xterm.js
     /// does: the cell is the one as many columns back as the character printed last is wide.
     pub fn repeat(&mut self, count: usize) {
@@ -737,17 +1060,8 @@ impl Hooks<'_> {
         let cursor = &self.term.grid.cursor;
         let (row, col) = (cursor.pos.row, cursor.pos.col.0);
         let end = col + usize::from(cursor.should_wrap);
+        let width = self.printed_width();
         let line = self.term.grid.row(row);
-        let half = |col: usize| line.cells().get(col).map(|square| square.wide());
-        let width = if self.marks.dropped
-            || (end >= 2
-                && half(end - 1) == Some(Wide::Spacer)
-                && half(end - 2) == Some(Wide::Wide))
-        {
-            2
-        } else {
-            1
-        };
         let Some(square) = end
             .checked_sub(width)
             .and_then(|col| line.cells().get(col).map(|square| (col, *square)))
@@ -979,15 +1293,24 @@ impl Hooks<'_> {
             self.reset_keyboard();
         }
         self.take_care();
+        // The alternate screen's lines are new ones when it is entered, and gone when left.
+        self.marks.hidden = None;
         let rows = self.rows();
         let whole = (0, rows - 1);
         let region = if alternate {
             self.marks.first[1] = false;
             self.marks.other_region = Some(self.marks.region);
+            // Nothing is above a screen that starts out anew.
+            self.term.grid.update_history(0);
             whole
         } else {
             // The alternate screen starts out anew whenever it is left.
             self.marks.tabs[1] = default_tabs(self.term.columns());
+            self.marks.alt_max = self.term.screen_lines();
+            // Nothing left the primary screen's buffer meanwhile.
+            let limit = self.marks.scrollback;
+            self.marks.start_at =
+                self.term.lines_evicted() + u64::from(self.term.history_size() > limit);
             self.marks.other_region.take().unwrap_or(whole)
         };
         self.apply_tabs();
@@ -1027,7 +1350,11 @@ impl Handler for Hooks<'_> {
     #[inline]
     fn input_ascii_str(&mut self, text: &str) {
         // Half a wide character anywhere on the row is in the way too.
-        if self.marks.careful && (self.marks.orphans || !self.clear_of_marks(text.len())) {
+        if self.marks.careful
+            && (self.marks.orphans
+                || self.marks.last_width.is_some()
+                || !self.clear_of_marks(text.len()))
+        {
             return self.print_ascii_with_care(text);
         }
         self.term.input_ascii_str(text);
@@ -1041,7 +1368,9 @@ impl Handler for Hooks<'_> {
         let unusual = codepoints
             .iter()
             .any(|codepoint| width::unusual(*codepoint));
-        let clear = !self.marks.orphans && self.clear_of_marks(codepoints.len() * 2);
+        let clear = !self.marks.orphans
+            && self.marks.last_width.is_none()
+            && self.clear_of_marks(codepoints.len() * 2);
         if unusual || (!clear && (wide || self.marks.careful)) {
             for &codepoint in codepoints {
                 self.print_char(char::from_u32(codepoint).unwrap_or('\u{FFFD}'));
@@ -1257,6 +1586,14 @@ impl Handler for Hooks<'_> {
     fn insert_blank(&mut self, count: usize) {
         let cursor = &self.term.grid.cursor;
         let (row, col) = (cursor.pos.row.0, cursor.pos.col.0);
+        if let Some((number, mut whole)) = self.whole(row) {
+            // A line that goes on right of the screen takes the cells there.
+            self.term.grid.cursor.should_wrap = false;
+            self.marks.beyond = 0;
+            let fill = self.fill();
+            whole.insert(col, count, &fill);
+            return self.store_whole(row, number, whole);
+        }
         let here = self.wraps(row);
         let half = self.term.grid[pos(row, col)].wide() == Wide::Spacer;
         self.term.insert_blank(count);
@@ -1278,7 +1615,15 @@ impl Handler for Hooks<'_> {
     /// erased there does not end the wrap.
     fn erase_chars(&mut self, count: Column) {
         self.term.grid.cursor.should_wrap = false;
-        let row = self.term.grid.cursor.pos.row.0;
+        let (row, col) = (
+            self.term.grid.cursor.pos.row.0,
+            self.term.grid.cursor.pos.col.0,
+        );
+        if self.marks.hidden.is_some() {
+            self.shadow(row, |whole, fill| {
+                whole.replace(col, col + count.0, fill, false)
+            });
+        }
         let here = self.wraps(row);
         self.term.erase_chars(count);
         self.set_wraps(row, here);
@@ -1287,6 +1632,14 @@ impl Handler for Hooks<'_> {
     /// DCH. The row's last cell is a new one and marks what the old one did.
     fn delete_chars(&mut self, count: usize) {
         let row = self.term.grid.cursor.pos.row.0;
+        if let Some((number, mut whole)) = self.whole(row) {
+            // What is right of the screen comes into it.
+            self.term.grid.cursor.should_wrap = false;
+            self.marks.beyond = 0;
+            let fill = self.fill();
+            whole.delete(self.term.grid.cursor.pos.col.0, count, &fill);
+            return self.store_whole(row, number, whole);
+        }
         let here = self.wraps(row);
         self.term.delete_chars(count);
         if here {
@@ -1313,19 +1666,19 @@ impl Handler for Hooks<'_> {
     /// EL. Erasing a row from its first column ends the wrap into it. A cursor that waits to
     /// wrap is past the last column, with nothing to its right to erase.
     fn clear_line(&mut self, mode: LineClearMode) {
-        self.erase_in_line(mode, |term, mode| term.clear_line(mode));
+        self.erase_in_line(mode, false, |term, mode| term.clear_line(mode));
     }
 
     fn selective_clear_line(&mut self, mode: LineClearMode) {
-        self.erase_in_line(mode, |term, mode| term.selective_clear_line(mode));
+        self.erase_in_line(mode, true, |term, mode| term.selective_clear_line(mode));
     }
 
     fn clear_screen(&mut self, mode: ClearMode) {
-        self.erase_in_display(mode, |term, mode| term.clear_screen(mode));
+        self.erase_in_display(mode, false, |term, mode| term.clear_screen(mode));
     }
 
     fn selective_clear_screen(&mut self, mode: ClearMode) {
-        self.erase_in_display(mode, |term, mode| term.selective_clear_screen(mode));
+        self.erase_in_display(mode, true, |term, mode| term.selective_clear_screen(mode));
     }
 
     /// DECALN as xterm.js does it: the cursor home, and from its row down every row full of
@@ -1348,11 +1701,17 @@ impl Handler for Hooks<'_> {
         cell.set_style_id(template.style_id());
         cell.set_cell_flags(template.cell_flags());
         cell.set_c('E');
+        let whole_cell = Cell::take(&self.term.grid, cell, &[]);
         for row in first..rows {
             for col in 0..cols {
                 self.term.grid[pos(row, col)] = cell;
             }
+            // The engine is told of the pen's style in these cells.
+            self.term.grid.row_mut(Line(row)).or_has_styles(true);
             self.set_continues(row, false);
+            if self.marks.hidden.is_some() {
+                self.shadow(row, |whole, _| whole.fill(&whole_cell, false));
+            }
         }
         self.term.grid.cursor.pos = pos(first, 0);
         self.term.grid.cursor.should_wrap = false;
@@ -1368,6 +1727,7 @@ impl Handler for Hooks<'_> {
             return;
         }
         self.take_care();
+        self.sync_start();
         let alternate = self.alternate();
         if mode == PrivateMode::Named(NamedPrivateMode::SwapScreenAndSetRestoreCursor) {
             // `?1049h` saves the cursor, and with it autowrap and which character set is
@@ -1378,13 +1738,13 @@ impl Handler for Hooks<'_> {
             self.marks.saved[screen] = true;
             self.marks.saved_past[screen] = self.past();
             let row = i64::from(self.term.grid.cursor.pos.row.0);
+            let history = self.term.history_size().min(self.limit()) as i64;
             if alternate {
                 // The engine saves the cursor only when it changes screens.
                 self.term.save_cursor_position();
-                self.marks.saved_line = Some((true, row));
+                self.marks.saved_line = Some((true, history + row));
             } else {
-                let history = self.term.history_size().min(self.limit());
-                self.marks.saved_line = Some((false, history as i64 + row));
+                self.marks.saved_line = Some((false, history + row));
                 self.drop_extra();
             }
         }
@@ -1419,19 +1779,30 @@ impl Handler for Hooks<'_> {
 
     /// DECSTBM, kept here as the engine keeps it to itself.
     fn set_scrolling_region(&mut self, top: usize, bottom: Option<usize>) {
-        self.take_care();
+        // xterm.js takes a last row past the screen for the screen's last, and then does
+        // nothing unless the region has two rows.
         let rows = self.term.screen_lines();
-        let last = bottom.unwrap_or(rows);
-        if top < last {
-            let rows = rows as i32;
-            self.marks.region = ((top as i32 - 1).min(rows), (last as i32).min(rows) - 1);
+        let last = bottom
+            .filter(|last| (1..=rows).contains(last))
+            .unwrap_or(rows);
+        if top >= last {
+            return;
         }
-        self.term.set_scrolling_region(top, bottom);
+        self.take_care();
+        self.sync_start();
+        self.marks.region = (top as i32 - 1, last as i32 - 1);
+        self.term.set_scrolling_region(top, Some(last));
     }
 
     fn reset_state(&mut self) {
         self.term.reset_state();
         self.whole_region();
+        // xterm.js makes its buffers anew.
+        self.marks.start = 0;
+        self.marks.start_at = self.term.lines_evicted();
+        self.marks.alt_max = self.term.screen_lines();
+        self.marks.last_width = None;
+        self.marks.hidden = None;
         self.marks.other_region = None;
         self.marks.reverse_wrap = false;
         self.marks.first = [false; 2];
@@ -1824,6 +2195,7 @@ impl Hooks<'_> {
     fn erase_in_line(
         &mut self,
         mode: LineClearMode,
+        selective: bool,
         erase: impl FnOnce(&mut Crosswords<Listener>, LineClearMode),
     ) {
         self.marks.beyond = 0;
@@ -1835,8 +2207,21 @@ impl Hooks<'_> {
             LineClearMode::Left => false,
             LineClearMode::All => true,
         };
+        let numbers = self.numbers();
+        if self.marks.hidden.is_some() {
+            let cols = self.term.columns();
+            let (start, end) = match mode {
+                LineClearMode::Right => (col, cols),
+                LineClearMode::Left => (0, col + usize::from(waiting) + 1),
+                LineClearMode::All => (0, cols),
+            };
+            self.shadow(row, |whole, fill| {
+                whole.replace(start, end, fill, selective)
+            });
+        }
         let here = self.wraps(row);
         erase(self.term, mode);
+        self.carry_again(&numbers);
         self.set_wraps(row, here);
         if ends {
             self.set_continues(row, false);
@@ -1844,11 +2229,11 @@ impl Hooks<'_> {
     }
 
     /// The column the cursor is on where cells are shifted: one that waits to wrap is past the
-    /// last column, and xterm.js counts on from the first.
+    /// last column, and xterm.js counts on from the first where the line ends there.
     fn shift_column(&self) -> usize {
         let cursor = &self.term.grid.cursor;
         if cursor.should_wrap {
-            (cursor.pos.col.0 + 1 + usize::from(self.marks.beyond)) % self.term.columns()
+            cursor.pos.col.0 + 1 + usize::from(self.marks.beyond)
         } else {
             cursor.pos.col.0
         }
@@ -1868,6 +2253,20 @@ impl Hooks<'_> {
         let cols = self.term.columns();
         let blank = self.blank();
         for row in top..=bottom {
+            if let Some((number, mut whole)) = self.whole(row) {
+                // A line that goes on right of the screen is shifted as a whole.
+                let fill = self.fill();
+                let at = at % whole.cells.len();
+                if delete {
+                    whole.delete(at, count, &fill);
+                } else {
+                    whole.insert(at, count, &fill);
+                }
+                self.store_whole(row, number, whole);
+                self.set_continues(row, false);
+                continue;
+            }
+            let at = at % cols;
             let here = self.wraps(row);
             let wide = |hooks: &Self, col: usize| hooks.term.grid[pos(row, col)].wide();
             if delete {
@@ -1984,6 +2383,7 @@ impl Hooks<'_> {
     fn erase_in_display(
         &mut self,
         mode: ClearMode,
+        selective: bool,
         erase: fn(&mut Crosswords<Listener>, ClearMode),
     ) {
         self.marks.beyond = 0;
@@ -1993,7 +2393,8 @@ impl Hooks<'_> {
             if at.row.0 + 1 < rows {
                 self.term.grid.cursor.pos = pos(at.row.0 + 1, 0);
                 self.term.grid.cursor.should_wrap = false;
-                self.erase_in_display(ClearMode::Below, erase);
+                self.shadow_row_below();
+                self.erase_in_display(ClearMode::Below, selective, erase);
                 self.term.grid.cursor.pos = at;
                 self.term.grid.cursor.should_wrap = true;
             }
@@ -2001,7 +2402,24 @@ impl Hooks<'_> {
         }
         let cleared = Cleared::from(&mode);
         let before = self.before_clear(cleared);
+        let numbers = self.numbers();
+        if self.marks.hidden.is_some() {
+            self.shadow_display(cleared, selective);
+        }
+        // ED 3 takes the scrollback's lines off the top of xterm.js's ring.
+        let scrollback = matches!(cleared, Cleared::Saved) && !self.alternate();
+        let above = self.term.history_size().min(self.limit());
+        if scrollback {
+            self.sync_start();
+        }
         erase(self.term, mode);
+        if scrollback {
+            self.marks.start += above as u64;
+            let limit = self.marks.scrollback;
+            self.marks.start_at =
+                self.term.lines_evicted() + u64::from(self.term.history_size() > limit);
+        }
+        self.carry_again(&numbers);
         self.after_clear(cleared, before);
     }
 

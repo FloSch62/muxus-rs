@@ -7,6 +7,7 @@
 //! is done between its parser and its terminal ([`hooks`]): the wrap marks where xterm.js has
 //! them, reverse wraparound.
 
+mod hidden;
 mod hooks;
 mod images;
 mod resize;
@@ -423,6 +424,11 @@ impl Core {
         track_lines: bool,
     ) -> Resized {
         let old = self.size();
+        // The cursor may come away from the character printed last: REP and a joining
+        // character still go by its width.
+        if self.marks.last_width.is_none() {
+            self.marks.last_width = Some(self.hooks().printed_width() as u8);
+        }
         // xterm.js's `x`, which is past the last column where a wrap is pending.
         let cursor = &self.term.grid.cursor;
         let past = cursor
@@ -435,6 +441,8 @@ impl Core {
             self.hooks().drop_extra();
             let resized = self.resize_primary(cols, rows, viewport_top, track_lines);
             self.hooks().keep_extra();
+            // The alternate screen's buffer is empty, and only ever gets more room.
+            self.marks.alt_max = self.marks.alt_max.max(rows);
             resized
         };
         if (cols, rows) != old {
@@ -483,9 +491,12 @@ impl Core {
         let (old_cols, old_rows) = self.size();
         let at_bottom = viewport_top >= self.scrollback_len();
         let mut top = viewport_top;
+        // xterm.js's ring of lines starts at nought again whenever its length changes.
+        self.hooks().sync_start();
+        if rows != old_rows {
+            self.marks.start = 0;
+        }
         // Only a rewrap moves lines: a taller or shorter screen keeps their numbers.
-        let before =
-            (track_lines && cols != old_cols).then(|| resize::Positions::capture(&self.term));
         let mut lines = None;
         if rows != old_rows {
             let (history, evicted) = (self.scrollback_len(), self.lines_trimmed());
@@ -517,32 +528,62 @@ impl Core {
             top = top.saturating_sub(trimmed);
         }
         if cols != old_cols {
-            let own = cols > old_cols
-                || resize::keeps_cursor_line(&self.term, cols, self.scrollback_limit);
-            // What a narrower screen cuts off the cursor's line is gone before the rows of
-            // text are counted.
-            let kept = own.then(|| resize::detach_cursor_line(&mut self.term, cols));
-            resize::keep_cursor_in(&mut self.term, cols);
-            let layout = resize::Layout::capture(&self.term, self.saved_line[0], own);
-            let evicted = self.lines_trimmed();
-            self.resize_grid(cols, rows);
-            if let Some(kept) = kept {
-                resize::attach_cursor_line(&mut self.term, kept);
-            }
-            // The lines are counted from the cursor's, which is still on its text here.
-            lines = before.map(|before| before.follow(&self.term));
-            let (saved, first) = layout.settle(&mut self.term, self.scrollback_limit);
-            self.saved_line[0] = Some(saved);
-            self.first_line_continues(first);
-            // The index stays through a rewrap; only what was trimmed moves it.
-            top = top.saturating_sub((self.lines_trimmed() - evicted) as usize);
+            let engine =
+                self.scrollback_len() as i64 + i64::from(self.term.grid.saved_cursor.pos.row.0);
+            let buffer = resize::Buffer {
+                first: self.marks.first[0],
+                saved: self.saved_line[0].unwrap_or(engine).max(0) as usize,
+                top,
+                limit: self.scrollback_limit,
+                start: self.marks.start,
+            };
+            let cell = self.cell;
+            let done = resize::columns(&mut self.term, cols, buffer, |term| {
+                term.resize(size(cols, rows, cell));
+            });
+            self.marks.first[0] = done.first;
+            self.saved_line[0] = Some(done.saved as i64);
+            top = done.top;
+            self.pictures_follow(&done.lines);
+            lines = track_lines.then_some(done.lines);
         }
         if at_bottom {
             top = self.scrollback_len();
         }
+        // What a rewrap pushed off the top did not move the ring on.
+        self.marks.start_at = self.lines_trimmed();
         Resized {
             viewport_top: top,
             lines,
+        }
+    }
+
+    /// The images of the screen in reach go where their lines went in a rewrap. The engine
+    /// moves them by its own rewrap, which is kept from doing anything. An image whose line
+    /// went away goes with it, as its cells do; one a program placed over the text (kitty)
+    /// stays where it was.
+    fn pictures_follow(&mut self, lines: &LineMap) {
+        let graphics = &mut self.term.graphics;
+        for placement in graphics.kitty_placements.values_mut() {
+            let line = u64::try_from(placement.dest_row).ok();
+            if let Some(line) = line.and_then(|line| lines.follow(line)) {
+                placement.dest_row = line as i64;
+            }
+        }
+        let before = graphics.atlas_placements.len();
+        graphics.atlas_placements.retain_mut(|placement| {
+            let line = u64::try_from(placement.abs_row).ok();
+            match line.and_then(|line| lines.follow(line)) {
+                Some(line) => {
+                    placement.abs_row = line as i64;
+                    true
+                }
+                None => false,
+            }
+        });
+        if graphics.atlas_placements.len() != before {
+            graphics.recount_atlas_keys();
+            self.term.send_graphics_updates();
         }
     }
 
@@ -561,11 +602,15 @@ impl Core {
     /// alternate screen waits outside the engine, where going back in does not clear it.
     fn resize_behind(&mut self, cols: usize, rows: usize, track_lines: bool) -> Resized {
         let (old_cols, old_rows) = self.size();
-        // The alternate screen is not rewrapped, and its rows keep their wrap marks, which
-        // the engine has in the last column.
-        let continues: Vec<bool> = (0..old_rows).map(|row| self.continues(row)).collect();
-        let origin = self.mode(Mode::ORIGIN);
         self.hooks().drop_extra();
+        // The alternate screen is not rewrapped, and its lines keep their wrap marks, which
+        // the engine has in the last column: the rows of the screen, and the lines above it
+        // where its buffer had room for some (`Marks::alt_max`).
+        let above = self.scrollback_len();
+        let continues: Vec<bool> = (0..above + old_rows)
+            .map(|line| self.continues(line))
+            .collect();
+        let origin = self.mode(Mode::ORIGIN);
         let stand_in = Grid::new(old_rows, old_cols, 0);
         let mut alternate = std::mem::replace(&mut self.term.grid, stand_in);
         self.term.swap_alt();
@@ -577,17 +622,74 @@ impl Core {
             self.saved_before_alt = Some(self.term.grid.saved_cursor.clone());
         }
         self.term.swap_alt();
+        let cursor = alternate.cursor.pos.row.0.max(0) as usize;
+        // What is right of the screen (see `hidden`): xterm.js cuts no line of this screen,
+        // so what a narrower screen takes off the rows is kept with what was kept before.
+        let mut kept = self.marks.hidden.take();
+        let mut rests: Vec<Option<Vec<hidden::Cell>>> = Vec::new();
+        if kept.is_some() || cols < old_cols {
+            for line in 0..above + old_rows {
+                let at = Line(line as i32 - above as i32);
+                let mut rest = kept.as_mut().and_then(|kept| kept.take(&alternate, at));
+                if cols < old_cols {
+                    let source = alternate.row(at);
+                    let mut cut: Vec<hidden::Cell> = (cols..old_cols)
+                        .map(|col| {
+                            hidden::Cell::take(
+                                &alternate,
+                                source.cells()[col],
+                                source.marks().get(col),
+                            )
+                        })
+                        .collect();
+                    cut.extend(rest.unwrap_or_default());
+                    rest = Some(cut);
+                }
+                rests.push(rest);
+            }
+        }
+        for line in 0..above + old_rows {
+            alternate[pos(line as i32 - above as i32, old_cols - 1)].set_wrapline(false);
+        }
         // Rows leave the top of a shorter screen while the cursor would be below its last.
-        let scrolled = (alternate.cursor.pos.row.0.max(0) as usize + 1).saturating_sub(rows);
-        for row in 0..old_rows {
-            alternate[pos(row as i32, old_cols - 1)].set_wrapline(false);
+        // A taller one takes lines back from above only while the cursor is on the last
+        // row, and whatever is above the screen afterwards goes: xterm.js cuts the buffer to
+        // the screen at every resize.
+        if rows <= old_rows || cursor + 1 < old_rows {
+            alternate.update_history(0);
         }
         alternate.resize(false, rows, cols);
+        alternate.update_history(0);
+        // How many lines left the top.
+        let left = (above + cursor).saturating_sub(alternate.cursor.pos.row.0.max(0) as usize);
+        // A wider screen shows what was out of sight as far as it reaches, and every line
+        // ends with the screen then. Otherwise the rows that are left carry their rests on.
+        let mut keeper = hidden::Hidden::default();
+        let mut keeps = false;
+        for row in 0..rows {
+            let Some(rest) = rests.get_mut(row + left).and_then(Option::take) else {
+                continue;
+            };
+            let at = Line(row as i32);
+            if cols > old_cols {
+                let shown = rest.len().min(cols - old_cols);
+                hidden::write(&mut alternate, at, old_cols, &rest[..shown]);
+            } else {
+                keeper.keep(&mut alternate, at, rest);
+                keeps = true;
+            }
+        }
+        if keeps {
+            self.marks.hidden = Some(Box::new(keeper));
+            // Half a wide character may be at the edge of the screen.
+            self.marks.orphans = true;
+        }
         self.term.grid = alternate;
-        self.saved_line[1] = self.saved_line[1].map(|line| (line - scrolled as i64).max(0));
+        self.marks.alt_max = rows;
+        self.saved_line[1] = self.saved_line[1].map(|line| (line - left as i64).max(0));
         let mut hooks = self.hooks();
         for row in 0..rows {
-            let was = continues.get(row + scrolled).copied().unwrap_or(false);
+            let was = continues.get(row + left).copied().unwrap_or(false);
             if row == 0 {
                 hooks.marks.first[1] = was;
             } else if was {
@@ -629,7 +731,8 @@ impl Core {
     /// no line of the buffer: nothing outside the engine sees it.
     fn limit(&self) -> usize {
         if self.is_alt_screen() {
-            0
+            // Rows xterm.js's buffer of the alternate screen has room for beyond the screen's.
+            self.marks.alt_max.saturating_sub(self.term.screen_lines())
         } else {
             self.scrollback_limit
         }
@@ -672,10 +775,16 @@ impl Core {
     /// On the primary screen. Lines beyond a smaller limit leave the top, and a larger one
     /// brings none back.
     fn apply_scrollback_limit(&mut self, lines: usize) {
+        self.hooks().sync_start();
         self.hooks().drop_extra();
+        if lines != self.scrollback_limit {
+            // xterm.js's ring of lines starts at nought again with its new length.
+            self.marks.start = 0;
+        }
         self.scrollback_limit = lines;
         self.marks.scrollback = lines;
         self.hooks().keep_extra();
+        self.marks.start_at = self.lines_trimmed();
         self.marks.careful = true;
     }
 
@@ -683,6 +792,7 @@ impl Core {
     /// else, the scrollback included, goes. The pen stays as the program left it.
     pub fn clear(&mut self) {
         self.marks.careful = true;
+        self.hooks().sync_start();
         let rows = self.term.screen_lines();
         let cursor = self.term.grid.cursor.clone();
         let row = cursor.pos.row.0.max(0) as usize;
@@ -699,6 +809,10 @@ impl Core {
         self.advance(b"\x1b[3J");
         self.term.grid.cursor = cursor;
         self.term.grid.cursor.pos.row = Line(0);
+        if !self.is_alt_screen() {
+            // xterm.js sets its list of lines to the one line: nothing leaves its top.
+            self.marks.start_at = self.lines_trimmed();
+        }
         // The pen's style is looked up again: the table it pointed into may have been swept.
         self.term.grid.cursor.style_dirty = true;
         self.term.mark_fully_damaged();
@@ -720,6 +834,11 @@ impl Core {
         // xterm.js measures a row to the end of its last character, and a character without
         // a width that stands alone in the first column ends where the row starts.
         let text = (0..rows).rev().find(|row| {
+            // What is right of the screen is text of the row's line too.
+            let hidden = self.marks.hidden.as_ref();
+            if hidden.is_some_and(|hidden| hidden.has_text(&self.term.grid, *row)) {
+                return true;
+            }
             let row = self.term.grid.row(Line(*row));
             let cells = row.cells();
             cells
@@ -751,7 +870,14 @@ impl Core {
     /// Whether the emulator is to say where the runs of text end: autowrap is off, or comes
     /// back off with a cursor that was saved.
     pub fn minds_runs(&self) -> bool {
-        !self.term.mode().contains(Mode::LINE_WRAP) || self.marks.saved_wrap != [true; 2]
+        !self.term.mode().contains(Mode::LINE_WRAP)
+            || self.marks.saved_wrap != [true; 2]
+            || self.marks.last_width.is_some()
+    }
+
+    /// No character is the one printed last any more: what a resize kept of it is of no use.
+    pub fn forget_printed(&mut self) {
+        self.marks.last_width = None;
     }
 
     /// A run of text with no character in it.
@@ -806,6 +932,7 @@ impl Core {
         if at.row.0 + 1 < self.term.screen_lines() as i32 {
             self.term.grid.cursor.pos = pos(at.row.0 + 1, 0);
             self.term.grid.cursor.should_wrap = false;
+            self.hooks().shadow_row_below();
             self.process(b"\x1b[J");
             self.term.grid.cursor.pos = at;
             self.term.grid.cursor.should_wrap = true;
@@ -821,7 +948,12 @@ impl Core {
         self.process(b"\x1b[1J");
         let row = self.term.grid.cursor.pos.row.0;
         if row == 1 {
+            // The row is still the start of the line it was (see `hidden`).
+            let number = hidden::number(&self.term.grid, Line(0));
             self.term.grid.reset_region(..Line(1));
+            if let Some(number) = number.filter(|_| self.marks.hidden.is_some()) {
+                hidden::carry(&mut self.term.grid, Line(0), number);
+            }
             self.term.mark_line_damaged(Line(0));
         }
     }
@@ -912,6 +1044,7 @@ impl Core {
             return;
         }
         let saved = self.term.grid.saved_cursor.clone();
+        self.hooks().sync_start();
         self.hooks().drop_extra();
         self.term.swap_alt();
         self.hooks().region_follows_screen(false);
@@ -1257,17 +1390,25 @@ fn has_content(square: Square) -> bool {
 /// A character without a width in a cell of its own: one that had no character before it to
 /// join when it was printed.
 fn lone_mark(square: Square) -> bool {
-    square.wide() == Wide::Narrow && square.c() >= '\u{300}' && zero_width(square.c())
+    square.wide() == Wide::Narrow
+        && square.c() >= '\u{300}'
+        && !square.has_grapheme()
+        && zero_width(square.c())
+}
+
+/// What a cell is wide in xterm.js: two for a wide character, none for the cell it covers
+/// and for a character without a width that has a cell of its own.
+fn cell_width(square: Square) -> usize {
+    match square.wide() {
+        Wide::Wide => 2,
+        Wide::Spacer => 0,
+        Wide::Narrow if lone_mark(square) => 0,
+        Wide::Narrow | Wide::LeadingSpacer => 1,
+    }
 }
 
 fn cell_text(marks: &CellMarks, col: usize, square: Square) -> CellText {
-    let width = match square.wide() {
-        Wide::Spacer => 0,
-        Wide::Wide => 2,
-        // A cell of its own for a character without a width has none either, as in xterm.js.
-        Wide::Narrow if lone_mark(square) => 0,
-        Wide::Narrow | Wide::LeadingSpacer => 1,
-    };
+    let width = cell_width(square) as u8;
     if !has_content(square) {
         return CellText::new("", width);
     }

@@ -494,6 +494,9 @@ impl Emulator {
                 Segment::Query(query) => self.answer(query),
             }
         }
+        if !self.filter.joins() {
+            self.core.forget_printed();
+        }
         self.collect_core_events();
         // A viewport scrolled back stays on its lines while output arrives (xterm's
         // isUserScrolling); at the bottom it follows the output.

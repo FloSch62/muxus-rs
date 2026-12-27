@@ -1278,6 +1278,18 @@ fn corpus() -> Vec<Case> {
                 w("\x1b[1\"q\x1b#8\x1b[0\"q\x1b[2;3H\x1b[?1J\x1b[?0J\x1b[2Jz"),
             ],
         ),
+        // A character inserted where the line wraps shifts the next row, and half a wide
+        // character it shifts to the edge there is an empty cell.
+        case(
+            "insert-wraps-onto-a-wide-character",
+            2,
+            5,
+            vec![
+                w("\x1b[5;1H\u{4e2d}\x1b[4;1Hhi\x1b[4hj"),
+                w("k"),
+                w("\x1b[2;1H\u{4e2d}\x1b[1;1Hab\u{4e2d}"),
+            ],
+        ),
     ]
 }
 
@@ -1335,8 +1347,9 @@ fn random_resizes(count: usize) -> Vec<Case> {
 /// wraps on it, and between the pieces of text everything that moves rows or the cursor or
 /// erases: line feeds, cursor moves, erasing, inserted and deleted cells and lines, scrolls
 /// within margins, the other screen, a saved cursor. `MUXUS_TERM_MARKS` says how many to add to
-/// the corpus.
-fn random_marks(count: usize) -> Vec<Case> {
+/// the corpus; `MUXUS_TERM_MIXED` adds cases of the same kind with changes of size between the
+/// pieces, down to the narrowest and lowest screen xterm.js has.
+fn random_marks(count: usize, resized: bool) -> Vec<Case> {
     let mut state = 0xD1B5_4A32_D192_ED03_u64;
     let mut below = move |limit: u64| {
         state ^= state << 13;
@@ -1517,8 +1530,12 @@ fn random_marks(count: usize) -> Vec<Case> {
                     }
                 }
                 steps.push(w(&text));
+                if resized && below(2) == 0 {
+                    steps.push(self::r(2 + below(14) as u16, 1 + below(8) as u16));
+                }
             }
-            let name = Box::leak(format!("random-marks-{index}").into_boxed_str());
+            let kind = if resized { "mixed" } else { "marks" };
+            let name = Box::leak(format!("random-{kind}-{index}").into_boxed_str());
             case(name, cols, rows, steps)
         })
         .collect()
@@ -1531,7 +1548,16 @@ fn cases() -> Vec<Case> {
         cases.extend(random_resizes(count.parse().expect("a number of cases")));
     }
     if let Ok(count) = std::env::var("MUXUS_TERM_MARKS") {
-        cases.extend(random_marks(count.parse().expect("a number of cases")));
+        cases.extend(random_marks(
+            count.parse().expect("a number of cases"),
+            false,
+        ));
+    }
+    if let Ok(count) = std::env::var("MUXUS_TERM_MIXED") {
+        cases.extend(random_marks(
+            count.parse().expect("a number of cases"),
+            true,
+        ));
     }
     cases
 }
