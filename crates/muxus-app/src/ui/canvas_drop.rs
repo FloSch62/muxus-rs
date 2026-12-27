@@ -26,7 +26,9 @@ use muxus_app::state::canvas_drop::{
 };
 use muxus_app::state::pane_canvas::{EDGE_BAND, Insets, SheetPart, gutter_insets, plan_canvas};
 use muxus_app::state::tab_canvas::is_on_screen;
-use muxus_app::state::workspace_layout::{DropMargin, DropZone, LayoutRect, ViewKind, ViewSide};
+use muxus_app::state::workspace_layout::{
+    DropMargin, DropZone, LayoutRect, PaneDirection, ViewKind, ViewSide,
+};
 use muxus_ui::color::alpha;
 use muxus_ui::gpui_kit::{
     AnyElement, App, AppContext, Bounds, Context, DispatchPhase, Div, DragMoveEvent,
@@ -46,7 +48,7 @@ use crate::ui::shell::AppShell;
 use crate::ui::sidebar::{SessionSidebar, SidebarAction};
 use crate::ui::sidebar_dnd::DraggedTreeRow;
 use crate::ui::strip::DraggedTab;
-use crate::ui::tab_drag::window_under_pointer;
+use crate::ui::tab_drag::{StripAction, StripHint, window_under_pointer};
 
 /// How long the box of the aim takes to its new room (`transition: left 90ms, top 90ms, width
 /// 90ms, height 90ms`).
@@ -732,6 +734,62 @@ impl AppShell {
             self.tabs.fill_pane(&opened, &target, direction, edge);
         }
         self.tabs_changed(cx);
+    }
+}
+
+impl AppShell {
+    /// `MUXUS_SCENE=drop-…`: the first tab held in the air over the window, each the way the
+    /// same drag is held in the demo sandbox of the original, for comparing the two side by
+    /// side (`ui/scenes.rs` opens web-01, runs `status` there and brings web-02 in front).
+    ///
+    /// - `drop-side`: over the right side of the pane.
+    /// - `drop-view`: over the left border of the window.
+    /// - `drop-hint`: over the middle of the tab in front.
+    /// - `drop-exit`: shown at the right of the tab in front, and the heading of its pane
+    ///   held outside the layout, over the Hosts panel.
+    pub(crate) fn hold_in_the_air(&mut self, scene: &str, cx: &mut Context<Self>) {
+        let (Some(dragged), Some(front)) = (
+            self.tabs.tabs.first().map(|tab| tab.id.clone()),
+            self.tabs.active_id.clone(),
+        ) else {
+            return;
+        };
+        self.tab_motion.dragging = Some(dragged.clone());
+        match scene {
+            "drop-hint" => {
+                let Some(pane_id) = self.tabs.tab(&front).map(|tab| tab.pane_id.clone()) else {
+                    return;
+                };
+                self.tab_motion.hint = Some(StripHint {
+                    pane_id,
+                    target: Some(front),
+                    group: false,
+                    action: StripAction::Join,
+                });
+            }
+            "drop-exit" => {
+                self.tabs
+                    .show_beside(&dragged, PaneDirection::Right, Some(&front), None);
+                self.tab_motion.heading = true;
+                self.tab_motion.canvas.exit = Some(point(px(151.), px(520.)));
+                self.tabs_changed(cx);
+            }
+            _ => {
+                let canvas = self.geometry.canvas.get();
+                let x = if scene == "drop-view" {
+                    canvas.left() + px(9.)
+                } else {
+                    canvas.left() + canvas.size.width * 0.9
+                };
+                let drag = CanvasDrag::Tab {
+                    transfer_id: dragged.clone(),
+                    tab_id: dragged,
+                };
+                let aim = self.canvas_aim_at(&drag, point(x, canvas.center().y));
+                self.set_canvas_aim(aim.map(|aim| (drag, aim)), cx);
+            }
+        }
+        cx.notify();
     }
 }
 

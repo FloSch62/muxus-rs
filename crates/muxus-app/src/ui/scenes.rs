@@ -41,6 +41,8 @@
 //! - `many`: the demo plus 800 generated hosts.
 //! - `tabs:N`: N local shells in one pane.
 //! - `strip-…`: the rows of tabs in other states, listed in `ui/strip_scenes.rs`.
+//! - `drop-…`: a tab held in the air over the window, listed at `hold_in_the_air` of
+//!   `ui/canvas_drop.rs`.
 //!
 //! Commands are typed once the terminal shows a prompt, the way the capture
 //! script waits for `$ ` before typing. A scene changes the window through the
@@ -206,6 +208,19 @@ pub fn open_scene(shell: &mut AppShell, scene: &str, cx: &mut Context<AppShell>)
             steps.extend(hosts[1..].iter().copied().map(Step::Connect));
             steps.push(Step::Do(crate::ui::strip_scenes::arrange));
             steps
+        }
+        // A tab held in the air over the window, as the same drag is held in the sandbox:
+        // the tab of web-01 with web-02 in front (`ui/canvas_drop.rs`).
+        scene if scene.starts_with("drop-") => {
+            reference_window(shell);
+            open_demo_host(shell, "web-01", cx);
+            vec![
+                Step::Run("status", 900),
+                Step::Connect("web-02"),
+                Step::Wait(400),
+                Step::Do(caret_between_blinks),
+                Step::Do(hold_in_the_air),
+            ]
         }
         "tab-menu" => {
             reference_window(shell);
@@ -413,6 +428,12 @@ fn caret_between_blinks(shell: &mut AppShell, cx: &mut Context<AppShell>) {
     if let Some(view) = shell.active_terminal() {
         view.update(cx, |view, cx| view.write_output(b"\x1b[?25l", cx));
     }
+}
+
+/// What the scene `MUXUS_SCENE` names holds in the air over the window.
+fn hold_in_the_air(shell: &mut AppShell, cx: &mut Context<AppShell>) {
+    let scene = std::env::var("MUXUS_SCENE").unwrap_or_default();
+    shell.hold_in_the_air(&scene, cx);
 }
 
 /// "Show tab groups", the switch at the end of the row of tabs.
