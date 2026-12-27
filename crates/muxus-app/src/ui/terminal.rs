@@ -1007,6 +1007,8 @@ impl AppShell {
                     let closed = part
                         .iter()
                         .any(|event| matches!(event, LinkEvent::Closed { .. }));
+                    let perf = crate::ui::perf::perf();
+                    let cpu = perf.and_then(|_| crate::ui::perf::thread_cpu());
                     let started = Instant::now();
                     let updated = this
                         .update(cx, |this, cx| {
@@ -1014,8 +1016,12 @@ impl AppShell {
                         })
                         .is_ok();
                     last_update = Some(Instant::now());
-                    if let Some(perf) = crate::ui::perf::perf() {
-                        perf.batch(part_bytes, started.elapsed());
+                    if let Some(perf) = perf {
+                        let took = started.elapsed();
+                        let ran = cpu
+                            .zip(crate::ui::perf::thread_cpu())
+                            .map(|(before, after)| after.saturating_sub(before));
+                        perf.batch(part_bytes, took, ran);
                     }
                     if !updated || closed {
                         ended = true;

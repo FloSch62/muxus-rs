@@ -2,7 +2,8 @@
 //!
 //! Once a second the log gets one line: frames painted, the largest and the
 //! 95th-percentile gap between frames, terminal output bytes handled, the
-//! longest single output batch on the UI thread, the longest the UI thread was
+//! longest single output batch on the UI thread and how much of it the thread was
+//! running (the rest it waited for a core that something else had), the longest the UI thread was
 //! busy in one go (a 4 ms heartbeat's lateness, measured for two seconds while
 //! tabs open), and the resident memory.
 //! Scenes add `mark` lines around what they measure. Nothing is recorded
@@ -19,6 +20,8 @@ struct Window {
     bytes: u64,
     batches: u32,
     max_batch: Duration,
+    /// The CPU time of that longest batch, where the system tells it.
+    max_batch_cpu: Option<Duration>,
     /// The longest the UI thread kept a 4 ms heartbeat waiting: how long it was busy
     /// in one go. Frame gaps also count idle time, when nothing needed painting.
     max_block: Duration,
@@ -68,6 +71,25 @@ pub fn rss_kib() -> Option<u64> {
         .and_then(|value| value.parse().ok())
 }
 
+/// CPU time the calling thread has used so far, its own and the kernel's on its behalf (a page
+/// fault counts, waiting for a core does not), where the system tells it.
+pub fn thread_cpu() -> Option<Duration> {
+    #[cfg(unix)]
+    {
+        let mut time = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: `time` is a valid timespec for the call to fill.
+        let status = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut time) };
+        (status == 0).then(|| Duration::new(time.tv_sec as u64, time.tv_nsec as u32))
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
+}
+
 impl PerfLog {
     fn write_line(&self, line: &str) {
         let elapsed = self.start.elapsed().as_secs_f64();
@@ -87,12 +109,16 @@ impl PerfLog {
         lock(&self.window).frames.push(now);
     }
 
-    /// One batch of terminal output went through the UI thread.
-    pub fn batch(&self, bytes: usize, took: Duration) {
+    /// One batch of terminal output went through the UI thread in `took`, of which the thread
+    /// was running for `cpu` ([`thread_cpu`] before and after).
+    pub fn batch(&self, bytes: usize, took: Duration, cpu: Option<Duration>) {
         let mut window = lock(&self.window);
         window.bytes += bytes as u64;
         window.batches += 1;
-        window.max_batch = window.max_batch.max(took);
+        if took > window.max_batch {
+            window.max_batch = took;
+            window.max_batch_cpu = cpu;
+        }
     }
 
     /// The UI heartbeat woke `late` after it was due.
@@ -134,8 +160,14 @@ impl PerfLog {
         } else {
             gaps[((gaps.len() as f64 * 0.95).ceil() as usize).min(gaps.len()) - 1]
         };
+        // The longest batch can be none of the app's doing on a busy machine: beside it, the
+        // time the thread ran in it (as long as the batch when nothing took the core away).
+        let batch_cpu = window
+            .max_batch_cpu
+            .map(|cpu| format!(" max_batch_cpu_ms={:.1}", cpu.as_secs_f64() * 1000.0))
+            .unwrap_or_default();
         self.write_line(&format!(
-            "tick frames={} max_gap_ms={max_gap:.1} p95_gap_ms={p95:.1} bytes={} batches={} max_batch_ms={:.1} max_block_ms={:.1} rss_kib={}",
+            "tick frames={} max_gap_ms={max_gap:.1} p95_gap_ms={p95:.1} bytes={} batches={} max_batch_ms={:.1}{batch_cpu} max_block_ms={:.1} rss_kib={}",
             window.frames.len(),
             window.bytes,
             window.batches,
