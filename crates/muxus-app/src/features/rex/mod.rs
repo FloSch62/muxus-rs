@@ -70,6 +70,7 @@ use muxus_store::prefs::PrefsState;
 use muxus_store::prefs::state::{KeptTabCloseAction, NewTerminalKind, RexOpenLinks};
 
 pub mod actions;
+pub mod demo;
 pub mod dialogs;
 pub mod host_mark;
 pub mod hosts;
