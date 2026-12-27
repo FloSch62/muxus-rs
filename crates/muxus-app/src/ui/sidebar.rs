@@ -38,6 +38,7 @@ use muxus_app::sidebar::folder_prefs::FolderPrefs;
 use muxus_app::sidebar::host_details::host_detail_lines;
 use muxus_app::sidebar::kind_icon::host_kind_icon_name;
 use muxus_app::sidebar::live_counts::LiveCounts;
+use muxus_app::sidebar::open_host::{saved_host, typed_host};
 use muxus_app::sidebar::row_clicks::{
     HostActivation, HostClickOutcome, SidebarOpenGesture, click_opens_row, host_click_outcome,
 };
@@ -160,6 +161,13 @@ pub enum SidebarAction {
     OpenPage {
         host: ManagedHost,
         in_browser: bool,
+    },
+    /// One more terminal on a host, as the + of its row asks for it (`NewOnHost`): of the
+    /// kind new terminals are set to be, or an ordinary one whatever they are (`plain`).
+    /// `host` is absent for this computer.
+    NewOnHost {
+        host: Option<muxus_app::sidebar::open_host::OpenableHost>,
+        plain: bool,
     },
     /// What a host's menu asks of what keeps sessions on the host; `key` is its row's.
     KeptSessions {
@@ -1620,16 +1628,8 @@ impl SessionSidebar {
             );
         }
         if kept.is_some() || open_tabs > 0 {
-            let entity = cx.entity().downgrade();
-            row = row.child(row_action(
-                &group,
-                "local-terminal-new".into(),
-                "Add",
-                "New terminal",
-                move |_, _, cx| {
-                    let _ = entity.update(cx, |_, cx| cx.emit(SidebarEvent::OpenLocalTerminal));
-                },
-            ));
+            let id = "local-terminal-new".into();
+            row = row.child(self.new_on_host_action(&group, id, "New terminal", kept, None, cx));
         }
         if open_tabs > 0 {
             let ids = sessions
@@ -1819,21 +1819,15 @@ impl SessionSidebar {
                 )));
             }
             if let Some(target) = target.clone() {
-                let entity = cx.entity().downgrade();
-                row = row.child(row_action(
+                let id = ElementId::Name(format!("unsaved-new-{key}").into());
+                let typed = Some(typed_host(target));
+                row = row.child(self.new_on_host_action(
                     &group,
-                    ElementId::Name(format!("unsaved-new-{key}").into()),
-                    "Add",
+                    id,
                     "New session",
-                    move |_, _, cx| {
-                        let target = target.clone();
-                        let _ = entity.update(cx, |_, cx| {
-                            cx.emit(SidebarEvent::Action(SidebarAction::OpenTypedHost {
-                                target,
-                                new_session: true,
-                            }));
-                        });
-                    },
+                    Some(kept),
+                    typed,
+                    cx,
                 ));
             }
             if open_tabs > 0 {
@@ -2109,24 +2103,15 @@ impl SessionSidebar {
                 }
                 if kept.is_some() || open_tabs > 0 {
                     // The + of a row that something runs on: one more session there.
-                    let host = host.clone();
-                    let entity = cx.entity().downgrade();
-                    el = el.child(row_action(
+                    let id = ElementId::Name(format!("host-new-{key}").into());
+                    let saved = Some(saved_host(host.clone()));
+                    el = el.child(self.new_on_host_action(
                         &group_name,
-                        ElementId::Name(format!("host-new-{key}").into()),
-                        "Add",
+                        id,
                         "New session",
-                        move |_, _, cx| {
-                            let host = host.clone();
-                            let _ = entity.update(cx, |_, cx| {
-                                cx.emit(SidebarEvent::OpenHost {
-                                    host,
-                                    new_session: true,
-                                    repeat: false,
-                                    anchor: None,
-                                });
-                            });
-                        },
+                        kept,
+                        saved,
+                        cx,
                     ));
                 }
                 if open_tabs > 0 {

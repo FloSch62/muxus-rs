@@ -18,10 +18,10 @@ use muxus_app::hosts::sidebar_sessions::{
 };
 use muxus_app::model::SessionProfile;
 use muxus_app::sidebar::kind_icon::{environment_tab_icon, host_kind_icon_name};
-use muxus_app::sidebar::open_host::{HostOpening, OpenGesture, open_host, typed_host};
+use muxus_app::sidebar::open_host::{HostOpening, OpenGesture, open_host, saved_host, typed_host};
 use muxus_app::sidebar::tree_dnd::DragSource;
 use muxus_app::state::pane_actions::shows_kept_terminal;
-use muxus_app::state::session_actions::{connect_managed_host, connect_target};
+use muxus_app::state::session_actions::connect_managed_host;
 use muxus_app::state::tab_canvas::tabs_in_order;
 use muxus_app::state::tab_focus::go_to_tab;
 use muxus_app::state::tab_state::TerminalTab;
@@ -176,8 +176,8 @@ impl AppShell {
                 cx.notify();
                 false
             }
-            HostOpening::Connect { .. } => {
-                self.connect_host(host, None, cx);
+            HostOpening::Connect { plain } => {
+                self.new_on_host(Some(&saved_host(host.clone())), plain, cx);
                 true
             }
             HostOpening::Nothing => false,
@@ -293,16 +293,7 @@ impl AppShell {
                 };
                 match open_host(self.tabs.tabs.iter(), &host.key(), gesture) {
                     HostOpening::GoToTab(tab) => go_to_tab(&mut self.tabs, &tab),
-                    HostOpening::Connect { .. } => {
-                        connect_target(
-                            &mut self.tabs,
-                            &mut self.launch_guard,
-                            &target,
-                            &target,
-                            None,
-                            Instant::now(),
-                        );
-                    }
+                    HostOpening::Connect { plain } => self.new_on_host(Some(&host), plain, cx),
                     // Its tabs are listed beneath its row: there is no second list to open.
                     HostOpening::ListSessions | HostOpening::Nothing => {}
                 }

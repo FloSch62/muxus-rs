@@ -12,6 +12,7 @@ use muxus_app::features::environments::model::{
 };
 use muxus_app::features::host_editor::logic::management_prefill::management_host_prefill;
 use muxus_app::features::host_editor::view::NewHost;
+use muxus_app::features::hosts_tab::model::{NewOnHost, new_on_host};
 use muxus_app::features::settings::SettingsPrefs;
 use muxus_app::features::shared_sessions::store::{is_reading, link_for_folder};
 use muxus_app::features::tmux::names::server_name;
@@ -25,7 +26,7 @@ use muxus_app::hosts::managed::{
 };
 use muxus_app::hosts::session_row_actions::can_move_session_row;
 use muxus_app::hosts::sidebar_sessions::{
-    HostSessionRow, KeptLink, KeptLinkReason, KeptLinkState, SessionNode, SessionStep,
+    HostSessionRow, KeptLink, KeptLinkReason, KeptLinkState, KeptListing, SessionNode, SessionStep,
 };
 use muxus_app::hosts::system_openssh::{
     SYSTEM_OPENSSH_UNAVAILABLE, SYSTEM_OPENSSH_WINDOWS_UNAVAILABLE,
@@ -34,22 +35,24 @@ use muxus_app::hosts::system_openssh::{
 use muxus_app::hosts::tree::{
     ContainerRef, TreeChild, all_containers, folder_hosts, folder_siblings, sibling_host_keys,
 };
+use muxus_app::sidebar::open_host::OpenableHost;
 use muxus_app::state::tabs::TabStatus;
 use muxus_core::api::{SavedHostProfile, WslDistribution};
 use muxus_core::protocol::{SavedHostSessionProfile, WebProfile};
 use muxus_core::tmux::SessionServer;
 use muxus_store::prefs::state::{LocalShellProfileConfig, NewTerminalKind};
 use muxus_ui::gpui_kit::{
-    AnyElement, App, ClickEvent, ClipboardItem, Context, IntoElement, ParentElement, Pixels, Point,
-    SharedString, Styled, Transformation, Window, px, size,
+    AnyElement, App, ClickEvent, ClipboardItem, Context, Div, ElementId, IntoElement,
+    ParentElement, Pixels, Point, SharedString, Stateful, Styled, Transformation, Window, px, size,
 };
 use muxus_ui::icon::icon;
 use muxus_ui::theme::Theme;
-use muxus_ui::widgets::Submenu;
 use muxus_ui::widgets::menu::{self, MenuItem, menu_divider};
+use muxus_ui::widgets::{AnchorBounds, Submenu, bounds_probe};
 
 use crate::ui::environments::EnvironmentsRequest;
 use crate::ui::sidebar::{SessionSidebar, SidebarAction, SidebarEvent};
+use crate::ui::sidebar_rows::row_action;
 
 /// What the panel of what hosts run is called (`ENVIRONMENTS_PANEL_LABEL` of `panel-names.ts`).
 const ENVIRONMENTS_PANEL_LABEL: &str = "Workloads";
@@ -89,6 +92,16 @@ pub enum SidebarMenu {
         node: Arc<SessionNode>,
         position: Point<Pixels>,
     },
+    /// What the + of a row asks where new terminals are set to be asked for
+    /// (`NewOnHost.tsx`): an ordinary one, or a session one of `servers` keeps. `host` is
+    /// absent for this computer, and `key` is what the host's sessions are kept under.
+    NewOnHost {
+        position: Point<Pixels>,
+        plain_label: &'static str,
+        host: Option<OpenableHost>,
+        key: String,
+        servers: Vec<SessionServer>,
+    },
 }
 
 impl SidebarMenu {
@@ -99,7 +112,8 @@ impl SidebarMenu {
             | SidebarMenu::Panel { position }
             | SidebarMenu::Add { position }
             | SidebarMenu::LocalShell { position, .. }
-            | SidebarMenu::Session { position, .. } => *position,
+            | SidebarMenu::Session { position, .. }
+            | SidebarMenu::NewOnHost { position, .. } => *position,
         }
     }
 }
@@ -1297,6 +1311,31 @@ pub(crate) fn local_shell_menu_rows(input: &LocalShellMenuInput<'_>) -> Vec<Menu
     rows
 }
 
+/// What the + of a row asks (`NewOnHost.tsx`): an ordinary terminal, which ends with its
+/// tab, or a session that one of the host's servers keeps, which runs on.
+pub(crate) fn new_on_host_menu_rows(
+    plain_label: &str,
+    host: Option<&OpenableHost>,
+    key: &str,
+    servers: &[SessionServer],
+) -> Vec<MenuRow> {
+    let plain = SidebarAction::NewOnHost {
+        host: host.cloned(),
+        plain: true,
+    };
+    let mut rows = vec![plain_entry("new-on-host-plain", plain_label, act(plain)).into()];
+    rows.extend(servers.iter().map(|server| {
+        let called = server_name(*server);
+        let ask = SidebarAction::KeptSessions {
+            key: key.to_owned(),
+            ask: KeptAsk::NewSession(*server),
+        };
+        let label = format!("New {called} session…");
+        plain_entry(format!("new-on-host-{called}"), label, act(ask)).into()
+    }));
+    rows
+}
+
 /// Right-click on a row beneath a host (`SessionRowMenu.tsx`), as far as the window has an
 /// answer: showing what the row stands for, closing its tabs, and moving a session among
 /// the sessions of its host. What is asked of the server that keeps a session ("New
@@ -1606,7 +1645,67 @@ impl SessionSidebar {
                     can_move_session_row(&self.sessions, node, SessionStep::Down),
                 ),
             ),
+            SidebarMenu::NewOnHost {
+                plain_label,
+                host,
+                key,
+                servers,
+                ..
+            } => new_on_host_menu_rows(plain_label, host.as_ref(), key, servers),
         }
+    }
+
+    /// The + of a row that something runs on (`NewOnHost`): one more terminal there, of the
+    /// kind new terminals are set to be. Only where they are set to be asked for does it
+    /// ask, and only where a server can take a session. `host` is absent for this computer.
+    pub(crate) fn new_on_host_action(
+        &self,
+        group: &SharedString,
+        id: ElementId,
+        plain_label: &'static str,
+        kept: Option<&KeptListing>,
+        host: Option<OpenableHost>,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let kind = SettingsPrefs::global(cx)
+            .map(|prefs| prefs.read(cx).prefs().new_terminals)
+            .unwrap_or_default();
+        let sidebar = cx.entity().downgrade();
+        let (label, servers) = match new_on_host(plain_label, kind, kept) {
+            NewOnHost::Ask { label, servers } => (label, servers),
+            NewOnHost::Open { label } => {
+                return row_action(group, id, "Add", label, move |_, _, cx| {
+                    let new = SidebarAction::NewOnHost {
+                        host: host.clone(),
+                        plain: false,
+                    };
+                    let _ = sidebar.update(cx, |_, cx| cx.emit(SidebarEvent::Action(new)));
+                });
+            }
+        };
+        let key = kept.map(|kept| kept.record.key.clone()).unwrap_or_default();
+        let button = AnchorBounds::default();
+        let at = button.clone();
+        row_action(group, id, "Add", label, move |event, _, cx| {
+            // The button folds away when the pointer leaves the row: the menu keeps the spot,
+            // under the button's left corner.
+            let position = match at.get() {
+                Some(bounds) => bounds.bottom_left(),
+                None => event.position(),
+            };
+            let menu = SidebarMenu::NewOnHost {
+                position,
+                plain_label,
+                host: host.clone(),
+                key: key.clone(),
+                servers: servers.clone(),
+            };
+            let _ = sidebar.update(cx, |this, cx| {
+                this.menu = Some(menu);
+                cx.notify();
+            });
+        })
+        .child(bounds_probe(&button))
     }
 
     /// Every row closes the menu, then does what it says.

@@ -606,8 +606,7 @@ impl AppShell {
             }
             SidebarAction::OpenSftp(host) => self.open_host_sftp(&host, cx),
             SidebarAction::OpenHosts(hosts) => self.open_hosts(hosts, window, cx),
-            // Connecting does not start a session tmux keeps yet, so the ordinary session
-            // the row asks for is what connecting gives.
+            // An ordinary session, whatever new terminals are set to be.
             SidebarAction::ConnectPlain(host) => {
                 self.connect_host(&host, None, cx);
             }
@@ -615,6 +614,7 @@ impl AppShell {
             // What keeps sessions on the host is asked where they are read
             // (`ui::kept_sessions`).
             SidebarAction::KeptSessions { key, ask } => self.on_kept_ask(&key, ask, window, cx),
+            SidebarAction::NewOnHost { host, plain } => self.new_on_host(host.as_ref(), plain, cx),
             // The backend lists the distributions and does not start or stop one yet
             // (`/api/local-shells/wsl/start`, `/api/local-shells/wsl/stop`).
             SidebarAction::Wsl { name, start } => self.show_toast(

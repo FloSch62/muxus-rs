@@ -4,11 +4,13 @@
 
 use std::collections::HashMap;
 
+use muxus_app::features::environments::model::LOCAL_ENVIRONMENT_KEY;
 use muxus_app::features::host_editor::view::NewHost;
 use muxus_app::features::hosts_tab::{
     DraggedHosts, HostsTab, HostsTabEvent, HostsTabFeed, HostsTabInput,
 };
 use muxus_app::sidebar::host_drag::HostDragState;
+use muxus_app::sidebar::open_host::saved_host;
 use muxus_app::state::workspace_layout::ViewKind;
 use muxus_ui::gpui_kit::prelude::*;
 use muxus_ui::gpui_kit::{AnyElement, Context, DragMoveEvent, Entity, Subscription, Window, div};
@@ -212,7 +214,7 @@ impl AppShell {
                     view.update(cx, |tab, cx| tab.clear_search(window, cx));
                 }
             }
-            HostsTabEvent::OpenLocalTerminal { .. } => self.open_local(None, cx),
+            HostsTabEvent::OpenLocalTerminal { plain } => self.new_on_host(None, plain, cx),
             HostsTabEvent::QuickConnect(target) => self.on_hosts_panel_action(
                 SidebarAction::OpenTypedHost {
                     target,
@@ -236,14 +238,27 @@ impl AppShell {
             HostsTabEvent::ImportHosts => {
                 self.on_hosts_panel_action(SidebarAction::ImportHosts, window, cx)
             }
-            // Nothing in the window starts a session a server keeps yet, so the + starts
-            // the ordinary one without asking which.
-            HostsTabEvent::NewSessionMenu { host, .. } => match host {
-                Some(host) => {
-                    self.connect_host(&host, None, cx);
-                }
-                None => self.open_local(None, cx),
-            },
+            // The menu is the sidebar's own (`NewOnHost.tsx`), drawn where the tab asked.
+            HostsTabEvent::NewSessionMenu {
+                host,
+                position,
+                servers,
+            } => {
+                let asked = SidebarMenu::NewOnHost {
+                    position,
+                    plain_label: if host.is_some() {
+                        "New session"
+                    } else {
+                        "New terminal"
+                    },
+                    key: host
+                        .as_ref()
+                        .map_or_else(|| LOCAL_ENVIRONMENT_KEY.to_owned(), |host| host.key()),
+                    host: host.map(saved_host),
+                    servers,
+                };
+                menu(self, asked, Vec::new(), cx)
+            }
             HostsTabEvent::HostMenu {
                 host,
                 position,
