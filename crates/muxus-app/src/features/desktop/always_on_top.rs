@@ -137,8 +137,11 @@ pub struct AlwaysOnTop {
     item: Option<MenuItemState>,
     set_level: SetLevel,
     /// Told when the menu item's state changed (the macOS menu is set anew).
-    on_item_changed: Option<Rc<dyn Fn(&mut App)>>,
+    on_item_changed: Option<ItemChanged>,
 }
+
+/// What is told when the menu item's state changed.
+type ItemChanged = Rc<dyn Fn(&mut App)>;
 
 impl Global for AlwaysOnTop {}
 

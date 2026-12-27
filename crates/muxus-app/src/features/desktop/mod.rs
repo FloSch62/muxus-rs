@@ -22,11 +22,11 @@
 //!    installs from its own `on_app_quit` handler.
 //! 5. Windows set the Wayland app id / X11 class to [`APP_ID`], so the desktop file and its
 //!    icon belong to them.
-//! 4a. Before the first window: [`install`] (windows that stay on top, the question about
+//! 6. Before the first window: [`install`] (windows that stay on top, the question about
 //!    files with unsaved edits before the app quits or restarts to update). The windows'
 //!    shell then calls [`always_on_top::watch`] for each app window and registers how its
 //!    windows are asked with [`unsaved_files::set_window_questions`].
-//! 6. On Windows and macOS ([`launch_menu_os::launch_menu_kind`]): before the first window,
+//! 7. On Windows and macOS ([`launch_menu_os::launch_menu_kind`]): before the first window,
 //!    [`launch_menu_os::set_app_user_model_id`]; once the backend runs,
 //!    [`launch_menu_os::start_launch_menu`] keeps the taskbar jump list or the Dock menu up to
 //!    date, its Dock entries delivered like the launches of step 3.

@@ -245,16 +245,20 @@ impl UnsavedFiles {
     }
 }
 
+/// The app windows, oldest first.
+pub type ListWindows = Rc<dyn Fn(&App) -> Vec<WindowKey>>;
+/// Bring a window forward.
+pub type FocusWindow = Rc<dyn Fn(WindowKey, &mut App)>;
+/// The question closing a tab asks, for every file of the window: true once its text may go
+/// (it was saved, or the person let it go).
+pub type AskWindow = Rc<dyn Fn(WindowKey, &mut App) -> Task<bool>>;
+
 /// What the questions need of the windows that hold tabs; their shell provides it.
 #[derive(Clone)]
 pub struct WindowQuestions {
-    /// The app windows, oldest first.
-    pub app_windows: Rc<dyn Fn(&App) -> Vec<WindowKey>>,
-    /// Bring a window forward.
-    pub focus: Rc<dyn Fn(WindowKey, &mut App)>,
-    /// The question closing a tab asks, for every file of the window: true once its text
-    /// may go (it was saved, or the person let it go).
-    pub ask: Rc<dyn Fn(WindowKey, &mut App) -> Task<bool>>,
+    pub app_windows: ListWindows,
+    pub focus: FocusWindow,
+    pub ask: AskWindow,
 }
 
 struct Desktop {
