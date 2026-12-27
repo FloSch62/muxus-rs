@@ -70,6 +70,12 @@ fn keep_monitor_prefs(prefs: &mut PrefsState, monitor: &MonitorPrefs) {
     prefs.monitor_kept_hosts = monitor.kept_hosts.clone();
 }
 
+/// The sign-in questions of the monitor of tab `tab_id` are queued under keys that begin
+/// with this.
+fn monitor_prompts(tab_id: &str) -> String {
+    format!("monitor:{tab_id}:")
+}
+
 fn monitor_catalog(catalog: &Catalog) -> MonitorCatalog {
     MonitorCatalog {
         ssh_hosts: catalog.ssh.hosts.clone(),
@@ -96,11 +102,20 @@ impl AppShell {
             .filter(|tab| tab.view == Some(ViewKind::Monitor))
             .map(|tab| tab.id.clone())
             .collect();
-        // A monitor that goes lets go of the connections it kept.
-        self.canvas
+        // A monitor that goes lets go of the connections it kept, and takes the sign-in
+        // questions it still waits on with it (`useDialPrompts` in `HostMonitorViewImpl`).
+        let gone: Vec<String> = self
+            .canvas
             .monitor
             .views
-            .retain(|tab_id, _| monitors.contains(tab_id));
+            .keys()
+            .filter(|tab_id| !monitors.contains(tab_id))
+            .cloned()
+            .collect();
+        for tab_id in gone {
+            self.canvas.monitor.views.remove(&tab_id);
+            self.close_prompts_under(&monitor_prompts(&tab_id), cx);
+        }
         if monitors.is_empty() {
             return;
         }
@@ -139,7 +154,9 @@ impl AppShell {
                     let subscription = cx.subscribe_in(
                         &view,
                         window,
-                        |this, _, event: &HostMonitorEvent, _, cx| this.on_monitor_event(event, cx),
+                        |this, view, event: &HostMonitorEvent, _, cx| {
+                            this.on_monitor_event(view, event, cx)
+                        },
                     );
                     self.canvas
                         .monitor
@@ -181,7 +198,12 @@ impl AppShell {
     }
 
     /// What the monitor asks of its window.
-    fn on_monitor_event(&mut self, event: &HostMonitorEvent, cx: &mut Context<Self>) {
+    fn on_monitor_event(
+        &mut self,
+        view: &Entity<HostMonitorView>,
+        event: &HostMonitorEvent,
+        cx: &mut Context<Self>,
+    ) {
         match event {
             // The view shows the change already; the window keeps it.
             HostMonitorEvent::PrefsChanged(prefs) => {
@@ -215,10 +237,21 @@ impl AppShell {
                     hub.update(cx, |hub, cx| hub.show_host(host.clone(), cx));
                 }
             }
-            // A connection the user started from the monitor asks in this window.
+            // A connection the user started from the monitor asks in this window, under a
+            // name that says which monitor's question it is.
             HostMonitorEvent::Prompt { prompt, reply } => {
+                let monitors = &self.canvas.monitor.views;
+                let tab_id = monitors
+                    .iter()
+                    .find(|(_, kept)| kept.view == *view)
+                    .map(|(tab_id, _)| tab_id.clone())
+                    .unwrap_or_default();
                 self.canvas.monitor.questions += 1;
-                let key = format!("monitor:{}", self.canvas.monitor.questions);
+                let key = format!(
+                    "{}{}",
+                    monitor_prompts(&tab_id),
+                    self.canvas.monitor.questions
+                );
                 let prompt = match prompt.clone() {
                     DialPrompt::Auth(info) => SessionPrompt::Auth(info),
                     DialPrompt::HostKey(challenge) => SessionPrompt::HostKey(challenge),

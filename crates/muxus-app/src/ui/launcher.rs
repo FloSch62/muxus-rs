@@ -6,15 +6,21 @@ use muxus_app::features::desktop::always_on_top;
 use muxus_app::features::forwarding::start::{self as tunnels, DialAnswer, DialPrompt};
 use muxus_app::features::launcher::catalog::LauncherAction;
 use muxus_app::features::launcher::sessions::open_default_local_terminal;
-use muxus_app::features::launcher::{LauncherContext, LauncherEvent, open_quick_launcher};
+use muxus_app::features::launcher::{
+    LauncherContext, LauncherEvent, QuickLauncher, open_quick_launcher,
+};
 use muxus_app::model::SessionProfile;
 use muxus_app::state::ui::SidebarView;
 use muxus_core::api::TunnelRecord;
-use muxus_ui::gpui_kit::{Context, Window};
+use muxus_ui::gpui_kit::{Context, Entity, Window};
 use muxus_ui::theme::Status;
 
 use crate::ui::prompts::{PromptReply, SessionPrompt};
 use crate::ui::shell::AppShell;
+
+/// The sign-in questions of the tunnels the quick launcher starts are queued under keys that
+/// begin with this, and go with the launcher (`useDialPrompts` in `QuickLauncherDialog`).
+pub(crate) const LAUNCHER_TUNNEL_PROMPTS: &str = "launcher-tunnel:";
 
 impl AppShell {
     /// What the launcher needs to know about this window.
@@ -145,6 +151,8 @@ impl AppShell {
 
     /// `toggleTunnel` of the quick launcher: `startTunnel` with its sign-in questions going
     /// through this window's prompt dialogs. A sign-in the person cancelled says nothing.
+    /// The launcher waits for the outcome, and a launcher that goes meanwhile takes the
+    /// questions still waiting with it (`AppShell::overlay_gone`).
     pub fn start_tunnel(&mut self, tunnel: TunnelRecord, cx: &mut Context<Self>) {
         let Some(backend) = self.data.backend() else {
             return;
@@ -154,7 +162,7 @@ impl AppShell {
         let async_cx = cx.to_async();
         cx.spawn(async move |weak, cx| {
             let name = tunnel.name.clone().unwrap_or_else(|| tunnel.target.clone());
-            let key = format!("tunnel:{}", tunnel.id);
+            let key = format!("{LAUNCHER_TUNNEL_PROMPTS}{}", tunnel.id);
             let result = tunnels::start(
                 &backend,
                 &tunnel,
@@ -180,6 +188,7 @@ impl AppShell {
             .await;
             let _ = weak.update(cx, |this, cx| {
                 this.refresh_forwards(cx);
+                this.launcher_tunnel_settled(&tunnel.id, result.is_ok(), cx);
                 match result {
                     Ok(_) => {
                         this.show_toast(Status::Success, format!("Started tunnel “{name}”."), cx)
@@ -191,6 +200,29 @@ impl AppShell {
             });
         })
         .detach();
+    }
+
+    /// The launcher that waits for a tunnel hears how its start went: it goes with a tunnel
+    /// that started and stays for one that did not.
+    pub(crate) fn launcher_tunnel_settled(
+        &mut self,
+        tunnel_id: &str,
+        started: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(launcher) = self.launcher() {
+            launcher.update(cx, |launcher, cx| {
+                launcher.tunnel_settled(tunnel_id, started, cx)
+            });
+        }
+    }
+
+    /// The quick launcher while it is open.
+    pub(crate) fn launcher(&self) -> Option<Entity<QuickLauncher>> {
+        self.overlays
+            .iter()
+            .find(|overlay| overlay.key == "launcher")
+            .and_then(|overlay| overlay.view.clone().downcast::<QuickLauncher>().ok())
     }
 
     /// `openLocalTerminal`: the default local shell (in place of a blank tab).

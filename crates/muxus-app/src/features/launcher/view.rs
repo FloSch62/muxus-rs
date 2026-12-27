@@ -108,7 +108,8 @@ pub enum LauncherEvent {
     Action(LauncherAction),
     /// Run a keyboard command by id (`command.run()`).
     RunKeyCommand(String),
-    /// Start a saved tunnel (dialing it may ask for credentials).
+    /// Start a saved tunnel (dialing it may ask for credentials). Not followed by `Close`:
+    /// the launcher waits, the tunnel's row busy, for [`QuickLauncher::tunnel_settled`].
     StartTunnel(TunnelRecord),
     /// Open what was found on a host, or show the host in the containers and VMs panel.
     OpenEnvironment(Box<crate::features::environments::launcher::EnvironmentLaunch>),
@@ -513,6 +514,28 @@ impl QuickLauncher {
         .detach();
     }
 
+    /// Whether a result is at work: nothing else is run and the launcher does not close
+    /// meanwhile (`busyResultId`).
+    pub fn busy(&self) -> bool {
+        self.busy_result.is_some()
+    }
+
+    /// The tunnel of [`LauncherEvent::StartTunnel`] started, or it did not (`toggleTunnel`
+    /// after `startTunnel`): the row is no longer busy, the forwards are read again, and a
+    /// tunnel that started takes the launcher with it. One that did not leaves it open.
+    pub fn tunnel_settled(&mut self, tunnel_id: &str, started: bool, cx: &mut Context<Self>) {
+        if self.busy_result.as_deref() != Some(format!("tunnel:{tunnel_id}").as_str()) {
+            return;
+        }
+        self.busy_result = None;
+        if started {
+            self.close(cx);
+        } else {
+            self.load(cx);
+        }
+        cx.notify();
+    }
+
     fn stop_tunnel(&mut self, tunnel: TunnelRecord, running: ForwardInfo, cx: &mut Context<Self>) {
         self.busy_result = Some(format!("tunnel:{}", tunnel.id));
         cx.notify();
@@ -594,8 +617,11 @@ impl QuickLauncher {
                 Some(running) if running.status != ForwardStatus::Error => {
                     self.stop_tunnel(tunnel, running, cx)
                 }
+                // The launcher stays, its row busy, while the tunnel starts and asks what it
+                // has to ask (`toggleTunnel` awaits `startTunnel` before it closes).
                 _ => {
-                    self.close(cx);
+                    self.busy_result = Some(format!("tunnel:{}", tunnel.id));
+                    cx.notify();
                     cx.emit(LauncherEvent::StartTunnel(tunnel));
                 }
             },

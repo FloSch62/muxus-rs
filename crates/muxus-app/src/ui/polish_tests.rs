@@ -1741,3 +1741,315 @@ fn a_tab_kept_at_the_question_no_longer_closes_by_itself(cx: &mut TestAppContext
         .unwrap();
     assert!(!marked(cx));
 }
+
+/// A host key nobody has seen, as a dial asks about it.
+fn host_key_question(host: &str) -> muxus_app::features::forwarding::start::DialPrompt {
+    let key = serde_json::json!({
+        "host": host,
+        "port": 22,
+        "fingerprint": "SHA256:test",
+        "keyType": "ed25519",
+        "state": "new",
+    });
+    muxus_app::features::forwarding::start::DialPrompt::HostKey(
+        serde_json::from_value(key).unwrap(),
+    )
+}
+
+/// The keys the window's sign-in questions wait under.
+fn questions(window: &WindowHandle<AppShell>, cx: &mut TestAppContext) -> Vec<String> {
+    window
+        .update(cx, |shell, _, _| {
+            shell.prompts.iter().map(|(key, _)| key.clone()).collect()
+        })
+        .unwrap()
+}
+
+/// `toggleTunnel` of `QuickLauncherDialog` awaits `startTunnel` before it closes, with the
+/// questions of `useDialPrompts`: the launcher stays, the tunnel's row at work, behind the
+/// sign-in; a sign-in given up leaves it open, a tunnel that started closes it, and a
+/// launcher that goes takes the question still waiting with it. Here the launcher closed
+/// before the tunnel was dialed and its question stayed whatever happened.
+#[gpui::test]
+fn the_launcher_waits_for_its_tunnel_and_takes_its_question_with_it(cx: &mut TestAppContext) {
+    use crate::ui::prompts::{PromptAnswer, SessionPrompt};
+    use muxus_core::api::{ForwardType, TunnelInput, TunnelSshOptions};
+
+    let fx = Fixture::start(|_| {});
+    let (window, _) = window_with(&fx, &["a"], cx);
+    let free = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let tunnel = fx
+        .runtime
+        .block_on(fx.backend.save_tunnel(TunnelInput {
+            id: None,
+            name: Some("qzx tunnel".into()),
+            target: "127.0.0.1".into(),
+            ssh_options: Some(TunnelSshOptions {
+                // Not the fixture's own user, whose connection a tunnel would share.
+                user: Some("someone".into()),
+                port: Some(fx.server.port()),
+                password_only: Some(true),
+                ..Default::default()
+            }),
+            kind: ForwardType::Dynamic,
+            bind_port: free,
+            target_host: None,
+            target_port: None,
+            auto_start: None,
+            auto_reconnect: None,
+        }))
+        .unwrap();
+    let open = |cx: &mut TestAppContext| {
+        window
+            .update(cx, |shell, _, _| shell.launcher().is_some())
+            .unwrap()
+    };
+    let busy = |cx: &mut TestAppContext| {
+        window
+            .update(cx, |shell, _, cx| {
+                shell
+                    .launcher()
+                    .is_some_and(|launcher| launcher.read(cx).busy())
+            })
+            .unwrap()
+    };
+    let toast = |cx: &mut TestAppContext| {
+        window
+            .update(cx, |shell, _, _| {
+                shell.toast.as_ref().map(|toast| toast.status)
+            })
+            .unwrap()
+    };
+    // The launcher, the tunnel found by its name, Enter: until its sign-in asks for the
+    // password (a host key before it is accepted).
+    let start = |cx: &mut TestAppContext| {
+        window
+            .update(cx, |shell, window, cx| {
+                shell.open_launcher(window, cx);
+                let launcher = shell.launcher().expect("the launcher");
+                launcher.update(cx, |launcher, cx| {
+                    launcher.set_query("qzx tunnel", window, cx)
+                });
+            })
+            .unwrap();
+        wait_until(
+            cx,
+            Duration::from_secs(30),
+            "the tunnel's row at work",
+            |cx| {
+                cx.executor().advance_clock(Duration::from_millis(10));
+                frames(&window, cx);
+                if !busy(cx) {
+                    cx.simulate_keystrokes(window.into(), "enter");
+                }
+                busy(cx)
+            },
+        );
+        wait_until(
+            cx,
+            Duration::from_secs(30),
+            "the password's question",
+            |cx| {
+                cx.executor().advance_clock(Duration::from_millis(10));
+                cx.run_until_parked();
+                window
+                    .update(cx, |shell, window, cx| {
+                        window.refresh();
+                        match shell.prompts.first().map(|(_, prompt)| prompt) {
+                            Some(SessionPrompt::HostKey(_)) => {
+                                shell.sync_prompt_dialog(window, cx);
+                                if let Some((dialog, _)) = shell.prompt_dialog.as_ref() {
+                                    dialog
+                                        .clone()
+                                        .update(cx, |_, cx| cx.emit(PromptAnswer::HostKey(true)));
+                                }
+                                false
+                            }
+                            Some(SessionPrompt::Auth(_)) => true,
+                            _ => false,
+                        }
+                    })
+                    .unwrap()
+            },
+        );
+        frames(&window, cx);
+    };
+
+    // The question is on screen and the launcher behind it, its row at work.
+    start(cx);
+    assert!(open(cx) && busy(cx));
+    assert_eq!(questions(&window, cx).len(), 1);
+    // The sign-in given up: nothing is said, and the launcher is there to try again.
+    window
+        .update(cx, |shell, window, cx| {
+            shell.sync_prompt_dialog(window, cx);
+            let (dialog, _) = shell.prompt_dialog.as_ref().expect("the question");
+            dialog
+                .clone()
+                .update(cx, |_, cx| cx.emit(PromptAnswer::Auth(None)));
+        })
+        .unwrap();
+    wait_until(cx, Duration::from_secs(30), "the start to give up", |cx| {
+        cx.executor().advance_clock(Duration::from_millis(10));
+        frames(&window, cx);
+        !busy(cx)
+    });
+    assert!(open(cx), "a tunnel that did not start leaves the launcher");
+    assert_eq!(toast(cx), None);
+
+    // The launcher goes while the question waits: the question goes with it, answered as
+    // given up.
+    start(cx);
+    window
+        .update(cx, |shell, window, cx| {
+            shell.close_overlay("launcher", window, cx)
+        })
+        .unwrap();
+    frames(&window, cx);
+    assert!(!open(cx));
+    assert!(questions(&window, cx).is_empty());
+    window
+        .update(cx, |shell, _, _| assert!(shell.prompt_dialog.is_none()))
+        .unwrap();
+    support::settle(cx, Duration::from_millis(500));
+    assert_eq!(toast(cx), None);
+
+    // A tunnel that started takes the launcher with it.
+    start(cx);
+    window
+        .update(cx, |shell, _, cx| {
+            shell.launcher_tunnel_settled(&tunnel.id, true, cx)
+        })
+        .unwrap();
+    frames(&window, cx);
+    assert!(!open(cx));
+    assert!(questions(&window, cx).is_empty());
+}
+
+/// `useDialPrompts` of `HostMonitorViewImpl`: a host monitor that closes takes the sign-in
+/// questions of the connections it started with it, and no others.
+#[gpui::test]
+fn a_host_monitor_that_closes_takes_its_questions_and_no_others(cx: &mut TestAppContext) {
+    use crate::ui::prompts::{PromptReply, SessionPrompt};
+    use async_channel::TryRecvError;
+    use muxus_app::features::forwarding::start::{DialAnswer, DialPrompt};
+    use muxus_app::features::host_monitor::view::HostMonitorEvent;
+
+    let fx = Fixture::start(|_| {});
+    let (window, _) = window_with(&fx, &["a"], cx);
+    let monitor = |cx: &mut TestAppContext| {
+        let id = window
+            .update(cx, |shell, _, cx| {
+                shell.tabs.open_monitor();
+                shell.tabs_changed(cx);
+                shell.tabs.active_id.clone().expect("the monitor's tab")
+            })
+            .unwrap();
+        frames(&window, cx);
+        id
+    };
+    let ask = |tab: &str, host: &str, cx: &mut TestAppContext| {
+        let view = window
+            .update(cx, |shell, _, _| shell.monitor_of(tab))
+            .unwrap()
+            .expect("the monitor");
+        let (reply, answer) = async_channel::bounded::<DialAnswer>(1);
+        let prompt = host_key_question(host);
+        view.update(cx, |_, cx| {
+            cx.emit(HostMonitorEvent::Prompt { prompt, reply })
+        });
+        cx.run_until_parked();
+        answer
+    };
+    let tab = monitor(cx);
+    let asked = ask(&tab, "b", cx);
+    let waiting = ask(&tab, "c", cx);
+    // A question from elsewhere in the window waits between them.
+    let (reply, other) = async_channel::bounded::<DialAnswer>(1);
+    window
+        .update(cx, |shell, _, cx| {
+            let prompt = match host_key_question("d") {
+                DialPrompt::HostKey(challenge) => SessionPrompt::HostKey(challenge),
+                DialPrompt::Auth(info) => SessionPrompt::Auth(info),
+            };
+            let reply = Some(PromptReply::Tunnel(reply));
+            shell.queue_prompt("tunnel-prompt:9".into(), prompt, reply, cx);
+        })
+        .unwrap();
+    frames(&window, cx);
+    assert_eq!(questions(&window, cx).len(), 3);
+    window
+        .update(cx, |shell, _, _| assert!(shell.prompt_dialog.is_some()))
+        .unwrap();
+
+    window
+        .update(cx, |shell, _, cx| {
+            shell.close_tabs_now(std::slice::from_ref(&tab), cx)
+        })
+        .unwrap();
+    frames(&window, cx);
+    assert_eq!(asked.try_recv(), Err(TryRecvError::Closed));
+    assert_eq!(waiting.try_recv(), Err(TryRecvError::Closed));
+    assert_eq!(other.try_recv(), Err(TryRecvError::Empty));
+    assert_eq!(questions(&window, cx), ["tunnel-prompt:9"]);
+}
+
+/// `EnvironmentsPanel` shows the sign-in questions of the hosts it dials in dialogs of its
+/// own and lets go of those hosts when it is unmounted: Workloads that closes takes the
+/// questions still waiting with it. Shown for another host, it is the same panel.
+#[gpui::test]
+fn workloads_that_closes_takes_its_questions_with_it(cx: &mut TestAppContext) {
+    use async_channel::TryRecvError;
+    use muxus_app::features::environments::hub::{EnvironmentsHubEvent, PanelScope};
+    use muxus_app::features::forwarding::start::DialAnswer;
+    use muxus_app::state::ui::SidebarView;
+
+    let fx = Fixture::start(|_| {});
+    let (window, _) = window_with(&fx, &["a"], cx);
+    let show = |view: SidebarView, cx: &mut TestAppContext| {
+        window
+            .update(cx, |shell, _, cx| shell.set_sidebar_view(view, cx))
+            .unwrap();
+        frames(&window, cx);
+    };
+    let hub = window
+        .update(cx, |shell, _, cx| shell.environments_hub(cx))
+        .unwrap()
+        .expect("the hub");
+    let ask = |host: &str, cx: &mut TestAppContext| {
+        let (reply, answer) = async_channel::bounded::<DialAnswer>(1);
+        let prompt = host_key_question(host);
+        hub.update(cx, |_, cx| {
+            cx.emit(EnvironmentsHubEvent::Prompt { prompt, reply })
+        });
+        frames(&window, cx);
+        answer
+    };
+    show(SidebarView::Environments, cx);
+    assert!(hub.read_with(cx, |hub, _| hub.panel().is_open()));
+    let asked = ask("b", cx);
+    let waiting = ask("c", cx);
+    assert_eq!(questions(&window, cx).len(), 2);
+
+    // The same panel on one host: nothing is withdrawn.
+    hub.update(cx, |hub, cx| {
+        hub.set_panel(PanelScope::Host("ssh:a".into()), cx)
+    });
+    frames(&window, cx);
+    assert_eq!(questions(&window, cx).len(), 2);
+    assert_eq!(asked.try_recv(), Err(TryRecvError::Empty));
+
+    // Another view takes its place: the panel is gone, and its questions with it.
+    show(SidebarView::Hosts, cx);
+    assert!(!hub.read_with(cx, |hub, _| hub.panel().is_open()));
+    assert!(questions(&window, cx).is_empty());
+    assert_eq!(asked.try_recv(), Err(TryRecvError::Closed));
+    assert_eq!(waiting.try_recv(), Err(TryRecvError::Closed));
+    window
+        .update(cx, |shell, _, _| assert!(shell.prompt_dialog.is_none()))
+        .unwrap();
+}

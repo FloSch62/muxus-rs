@@ -470,6 +470,7 @@ impl AppShell {
         // The workloads hub reads its hosts while its panel is open, and the hosts' rows, their
         // menu and the launcher open it there: it follows the model, and the model follows it.
         if let Some(hub) = self.environments_hub(cx) {
+            let was_open = self.rail.hub_scope.is_open();
             let seen = hub.read(cx).panel().clone();
             if seen != self.rail.hub_scope {
                 let shows = self.rail.sidebar.set_environments_panel(model_scope(&seen));
@@ -483,6 +484,11 @@ impl AppShell {
             if wanted != self.rail.hub_scope {
                 self.rail.hub_scope = wanted.clone();
                 hub.update(cx, |hub, cx| hub.set_panel(wanted, cx));
+            }
+            // Closed, the panel lets go of the hosts it dialed (`release_dials`) and of what
+            // they still ask.
+            if was_open && !self.rail.hub_scope.is_open() {
+                self.close_prompts_under(crate::ui::environments::ENVIRONMENT_PROMPTS, cx);
             }
         }
         self.sync_forwarding_panel(cx);

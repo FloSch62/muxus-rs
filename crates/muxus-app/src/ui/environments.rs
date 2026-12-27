@@ -62,6 +62,11 @@ pub enum EnvironmentsRequest {
     Show(ManagedHost),
 }
 
+/// The sign-in questions of the hosts Workloads dials are queued under keys that begin with
+/// this. The panel answers them while it is open and takes those still waiting with it
+/// when it closes (`EnvironmentsPanel`'s own dialogs, unmounted with it).
+pub(crate) const ENVIRONMENT_PROMPTS: &str = "environment-prompt:";
+
 impl AppShell {
     /// This window's hub, created on first use (`None` without the backend).
     pub fn environments_hub(&mut self, cx: &mut Context<Self>) -> Option<Entity<EnvironmentsHub>> {
@@ -91,7 +96,7 @@ impl AppShell {
                             }
                         };
                         this.prompt_seq += 1;
-                        let key = format!("environment-prompt:{}", this.prompt_seq);
+                        let key = format!("{ENVIRONMENT_PROMPTS}{}", this.prompt_seq);
                         this.queue_prompt(
                             key,
                             prompt,
