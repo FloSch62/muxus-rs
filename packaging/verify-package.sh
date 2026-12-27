@@ -18,6 +18,10 @@
 #      those dependencies;
 #   4. the package is removed and leaves neither /usr/bin/muxus nor the program.
 #
+# With MUXUS_VERIFY_RECOMMENDS=1 the recommended packages are installed too, as a desktop's
+# package manager does: the Vulkan loader then, and with it whatever Vulkan driver the
+# distribution recommends in turn.
+#
 # Needs docker. The display is an Xvfb in a container beside the tested ones (the image in
 # MUXUS_VERIFY_DISPLAY_IMAGE, a Debian), so that the tested systems hold the package only.
 
@@ -59,6 +63,7 @@ set -euo pipefail
 PATH="$PATH:/usr/sbin:/sbin"
 state=/tmp/muxus-verify
 mkdir -p "$state"
+recommends="${MUXUS_VERIFY_RECOMMENDS:-}"
 
 # Names the program asks the loader for and does without: the Vulkan loader, which the
 # package only recommends, and the second name it tries for a library it has.
@@ -86,15 +91,22 @@ install)
         apt)
             export DEBIAN_FRONTEND=noninteractive
             retry apt-get update
-            retry apt-get install --yes --no-install-recommends /verify/muxus.deb
+            retry apt-get install --yes $([ -n "$recommends" ] || echo --no-install-recommends) /verify/muxus.deb
             version="$(dpkg-query -W -f '${Version}' muxus)"
             ;;
         dnf)
-            retry dnf install -y --nogpgcheck --setopt=install_weak_deps=False /verify/muxus.rpm
+            # RHEL and its clones have WebKitGTK 4.1 in EPEL only; a package built with the
+            # `webview` feature needs it, and whoever installs that package there needs EPEL.
+            if grep -q '^ID_LIKE=.*rhel' /etc/os-release \
+                && rpm -qp --requires /verify/muxus.rpm 2>/dev/null | grep -q 'libwebkit2gtk-4\.1'; then
+                retry dnf install -y epel-release
+                echo "EPEL enabled: WebKitGTK 4.1 comes from there"
+            fi
+            retry dnf install -y --nogpgcheck --setopt=install_weak_deps="$([ -n "$recommends" ] && echo True || echo False)" /verify/muxus.rpm
             version="$(rpm -q --qf '%{VERSION}' muxus)"
             ;;
         zypper)
-            retry zypper --non-interactive install --no-recommends --allow-unsigned-rpm /verify/muxus.rpm
+            retry zypper --non-interactive install "$([ -n "$recommends" ] && echo --recommends || echo --no-recommends)" --allow-unsigned-rpm /verify/muxus.rpm
             version="$(rpm -q --qf '%{VERSION}' muxus)"
             ;;
     esac
@@ -199,7 +211,7 @@ verify() {
     local index="$1" image="$2" name="$id-$1" display=":$(($1 + 1))" waited colours
     docker run --detach --name "$name" --ipc "container:$id-display" \
         --volume "$id-x11:/tmp/.X11-unix" --volume "$work:/verify:ro,z" "$image" sleep infinity >/dev/null
-    docker exec "$name" bash /verify/steps.sh install
+    docker exec --env "MUXUS_VERIFY_RECOMMENDS=${MUXUS_VERIFY_RECOMMENDS:-}" "$name" bash /verify/steps.sh install
 
     docker exec --detach --env "DISPLAY=$display" "$name" bash /verify/steps.sh start
     waited=0
