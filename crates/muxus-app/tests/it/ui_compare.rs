@@ -258,22 +258,6 @@ fn a_text_of_a_comparison_has_a_cursor_and_a_selection_and_is_copied(cx: &mut Te
     view.keys(all);
     view.keys(copy);
     assert_eq!(view.clipboard().as_deref(), Some(before.as_str()));
-
-    // F7 goes to the next change of the changed text and round, Shift+F7 back.
-    let first = view.offset(MODIFIED, "  key005");
-    let second = view.offset(MODIFIED, "  key040");
-    view.diff
-        .update_in(&mut view.cx, |diff, window, cx| diff.focus(window, cx));
-    view.frame();
-    view.keys("ctrl-home");
-    view.keys("f7");
-    assert_eq!(view.selection(MODIFIED).1, first);
-    view.keys("f7");
-    assert_eq!(view.selection(MODIFIED).1, second);
-    view.keys("f7");
-    assert_eq!(view.selection(MODIFIED).1, first);
-    view.keys("shift-f7");
-    assert_eq!(view.selection(MODIFIED).1, second);
 }
 
 #[gpui::test]
@@ -549,20 +533,25 @@ fn the_compare_dialog_shows_its_texts_in_two_editors_beside_an_overview_ruler(
             .contains("\nkey003: value 21\n")
     );
 
-    // Both lines differ: from the top, F7 goes to the third, then to the fiftieth.
+    // Both lines differ: F7 lays the list of the first change over the texts, Escape takes
+    // it away again.
     let line = view.offset(MODIFIED, "key048");
     let at = view.place(MODIFIED, line);
     view.click(at);
     view.keys("ctrl-home");
     view.keys("f7");
     assert_eq!(
-        view.selection(MODIFIED).1,
-        view.offset(MODIFIED, "    key003")
+        view.diff.read_with(&view.cx, |diff, _| diff.review_at()),
+        Some((0, 0))
     );
-    view.keys("f7");
+    view.keys("escape");
     assert_eq!(
-        view.selection(MODIFIED).1,
-        view.offset(MODIFIED, "key050: other")
+        view.diff.read_with(&view.cx, |diff, _| diff.review_at()),
+        None
+    );
+    assert!(
+        view.cx.debug_bounds("compare-view").is_some(),
+        "the dialog stays"
     );
 
     // "Inline" puts both texts into one column, with the ruler beside it.
@@ -594,41 +583,80 @@ fn the_compare_dialog_shows_its_texts_in_two_editors_beside_an_overview_ruler(
         !shown.contains("key003"),
         "the unchanged start is folded away"
     );
+    // The one change left is the one group of the list.
     let line = view.offset(MODIFIED, "key048");
     let at = view.place(MODIFIED, line);
     view.click(at);
-    view.keys("ctrl-home");
     view.keys("f7");
-    let changed = view.offset(MODIFIED, "key050: other");
-    assert_eq!(view.selection(MODIFIED).1, changed);
+    let header = view
+        .diff
+        .read_with(&view.cx, |diff, _| diff.review_header());
+    assert_eq!(header.as_deref(), Some("1/1: @@ -50,1 +50,1 @@"));
     view.keys("f7");
-    assert_eq!(view.selection(MODIFIED).1, changed);
+    assert_eq!(
+        view.diff.read_with(&view.cx, |diff, _| diff.review_at()),
+        Some((0, 0)),
+        "one group has no next"
+    );
     drop(view);
     drop(runtime);
 }
 
+/// F7 opens the Accessible Diff Viewer at the group of changes the cursor is in or before
+/// and goes on to the next one, Shift+F7 goes back; the arrows walk its lines, Enter shows
+/// the line walked to in its text, and Escape closes it.
 #[gpui::test]
-fn f7_goes_from_change_to_change_in_a_comparison(cx: &mut TestAppContext) {
+fn f7_opens_the_accessible_diff_viewer_of_a_comparison(cx: &mut TestAppContext) {
     let mut view = open(DiffMode::SideBySide, DiffLook::GIT, (1100., 600.), cx);
     let word = view.offset(MODIFIED, "key003");
     let at = view.place(MODIFIED, word);
     view.click(at);
-    // F7 goes to the next change and Shift+F7 back, around the ends.
-    let line_of = |view: &mut Opened, side: usize| {
-        let (_, cursor) = view.selection(side);
-        let text = view
-            .editor(side)
-            .read_with(&view.cx, |state, _| state.value());
-        text[..cursor].matches('\n').count()
+    let shown = |view: &mut Opened| {
+        view.diff
+            .read_with(&view.cx, |diff, _| (diff.review_at(), diff.review_header()))
     };
-    let start = line_of(&mut view, MODIFIED);
+    assert_eq!(shown(&mut view), (None, None));
     view.keys("f7");
-    let first = line_of(&mut view, MODIFIED);
+    assert_eq!(
+        shown(&mut view),
+        (Some((0, 0)), Some("1/2: @@ -6,1 +6,1 @@".to_owned()))
+    );
+    assert!(view.cx.debug_bounds("diff-review").is_some());
     view.keys("f7");
-    let second = line_of(&mut view, MODIFIED);
-    assert!(start < first && first < second, "{start} {first} {second}");
+    assert_eq!(
+        shown(&mut view),
+        (Some((1, 0)), Some("2/2: @@ -41,1 +41,1 @@".to_owned()))
+    );
+    // Around the ends, forwards and back.
+    view.keys("f7");
+    assert_eq!(shown(&mut view).0, Some((0, 0)));
     view.keys("shift-f7");
-    assert_eq!(line_of(&mut view, MODIFIED), first);
+    assert_eq!(shown(&mut view).0, Some((1, 0)));
+    // The lines of the group: its header, three unchanged ones, the one taken out, the
+    // one put in, three more. The cursor of the changed text goes along.
+    view.keys("down down down down");
+    assert_eq!(shown(&mut view).0, Some((1, 4)));
+    let changed = view.offset(MODIFIED, "  key040: other");
+    assert_eq!(view.selection(MODIFIED).1, changed);
+    view.keys("down down down down down down down down down");
+    assert_eq!(shown(&mut view).0, Some((1, 8)), "the last line is the end");
+    view.keys("up up up up");
+    assert_eq!(shown(&mut view).0, Some((1, 4)));
+    // Enter: the line taken out is shown in the original, which has the keys.
+    view.keys("enter");
+    assert_eq!(shown(&mut view).0, None);
+    let taken = view.offset(ORIGINAL, "  key040: value");
+    assert_eq!(view.selection(ORIGINAL).1, taken);
+    view.keys("shift-right");
+    assert_eq!(view.selection(ORIGINAL).0, taken..taken + 1);
+    // Shift+F7 opens it one group before the one of the cursor; Escape closes it, and the
+    // changed text has the keys.
+    view.keys("shift-f7");
+    assert_eq!(shown(&mut view).0, Some((0, 0)));
+    view.keys("escape");
+    assert_eq!(shown(&mut view).0, None);
+    view.keys("shift-right");
+    assert_eq!(view.selection(MODIFIED).0, changed..changed + 1);
 }
 
 #[gpui::test]
@@ -903,7 +931,7 @@ fn typing_in_a_comparison_says_that_the_text_is_read_only(cx: &mut TestAppContex
         assert_eq!(said(&mut view), None, "Escape after {keys}");
     }
     // Keys that put nothing in say nothing.
-    for keys in ["down", "shift-left", "f7"] {
+    for keys in ["down", "shift-left", "f3"] {
         view.keys(keys);
         assert_eq!(said(&mut view), None, "{keys}");
     }

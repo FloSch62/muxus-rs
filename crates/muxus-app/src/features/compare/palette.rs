@@ -84,3 +84,8 @@ pub fn find_switch(dark: bool) -> [Hsla; 4] {
 pub fn message_edge() -> Hsla {
     hex("#007acc")
 }
+
+/// The ring of what has the keyboard (`focusBorder`).
+pub fn focus_edge(dark: bool) -> Hsla {
+    hex(if dark { "#007fd4" } else { "#0090f1" })
+}

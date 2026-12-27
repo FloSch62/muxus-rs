@@ -26,7 +26,7 @@ use muxus_ui::gpui_kit::base::input::{
     Backspace, Copy as CopyText, Cut, DefinitionProvider, Delete, Editor, EditorLineNumberRenderer,
     EditorState, Enter, Escape, FoldRange, HighlightStyleResolver, Input, InputEdit,
     InputEditorStyle, InputEvent, InputHighlighter, InputHighlighterFactory, InputState, Paste,
-    Position, Rope, RopeExt as _, Search, SelectAll, Spacer, SpacerProvider, TabSize,
+    Rope, RopeExt as _, Search, SelectAll, Spacer, SpacerProvider, TabSize,
 };
 use muxus_ui::gpui_kit::{
     AnyElement, App, AppContext, Bounds, ClipboardItem, ContentMask, Context, Corners, CursorStyle,
@@ -42,8 +42,8 @@ use muxus_ui::widgets::{AnchorBounds, bounds_probe};
 use muxus_ui::zoom::{layout_px, unzoom};
 
 use super::diff_layout::{
-    Change, Computed, DiffMode, Gap, PaneLine, PanePlan, Reach, Syntax, TAB_SIZE, change_starts,
-    drawn_marks, effective_mode, inline_plan, line_starts, monaco_breaks, side_plans,
+    Change, Computed, DiffMode, Gap, PaneLine, PanePlan, Reach, Syntax, TAB_SIZE, drawn_marks,
+    effective_mode, inline_plan, line_starts, monaco_breaks, side_plans,
 };
 use super::diff_scroll::{DRAG_RESET, Reveal, Thumb, overview_zone, slider};
 use super::palette::{
@@ -59,7 +59,9 @@ use crate::features::sftp::editor::overlays::{Lane, Mark, RulerMap, lane_extent,
 use crate::util::code_editor::{BracketPools, highlighter_factory};
 
 mod keys;
+mod review;
 pub use keys::{FindSwitches, READ_ONLY};
+pub use review::{Lines, ReviewGroup, ReviewLine, changes, review_groups};
 
 /// The column of the mark of a line taken out or put in, between its number and its text
 /// (`lineDecorationsWidth`).
@@ -679,6 +681,8 @@ pub struct DiffEditor {
     goto: Option<keys::GotoLine>,
     /// "Cannot edit in read-only editor", while it stands beside a cursor.
     message: Option<keys::Message>,
+    /// The Accessible Diff Viewer, while it lies over the texts.
+    review: Option<review::Review>,
     /// How many letters fit in a row of the one column, where long lines go on in the
     /// next row: told by the editor once it is laid out.
     columns: Option<usize>,
@@ -730,6 +734,7 @@ impl DiffEditor {
             switches: [FindSwitches::default(); 2],
             goto: None,
             message: None,
+            review: None,
             columns: None,
             filled: None,
             inline: mode == DiffMode::Inline,
@@ -957,51 +962,13 @@ impl DiffEditor {
         }
     }
 
-    /// Put the cursor of the changed text on the change after the one it is on, or before
-    /// it, going round at the ends (`goToDiff`).
-    pub fn go_to_change(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(panes) = &self.panes else {
-            return;
-        };
-        let pane = &panes[MODIFIED];
-        let plan = pane.shared.plan.borrow().clone();
-        let starts = change_starts(&plan);
-        let current = plan.line_at(pane.editor.read(cx).cursor());
-        let target = if forward {
-            starts
-                .iter()
-                .find(|&&line| line > current)
-                .or(starts.first())
-        } else {
-            starts
-                .iter()
-                .rev()
-                .find(|&&line| line < current)
-                .or(starts.last())
-        };
-        let Some(&line) = target else {
-            return;
-        };
-        pane.editor.clone().update(cx, |state, cx| {
-            state.set_cursor_position(
-                Position {
-                    line: line as u32,
-                    character: 0,
-                },
-                window,
-                cx,
-            );
-            state.focus(window, cx);
-        });
-    }
-
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let modifiers = event.keystroke.modifiers;
         let plain = !(modifiers.control || modifiers.alt || modifiers.platform);
         match event.keystroke.key.as_str() {
             "f7" if plain => {
                 cx.stop_propagation();
-                self.go_to_change(!modifiers.shift, window, cx);
+                self.review_step(!modifiers.shift, window, cx);
             }
             // The next match and the one before, with the find bar open or closed.
             "f3" if plain => {
@@ -1040,7 +1007,10 @@ impl DiffEditor {
 
     fn on_escape(&mut self, _: &Escape, window: &mut Window, cx: &mut Context<Self>) {
         // Monaco's Escape closes the message before anything else, then the quick input.
-        if self.read_only_message().is_some() {
+        if self.review_open() {
+            cx.stop_propagation();
+            self.close_review(window, cx);
+        } else if self.read_only_message().is_some() {
             cx.stop_propagation();
             self.close_message(cx);
         } else if self.goto_line_open().is_some() {
@@ -3130,6 +3100,7 @@ impl Render for DiffEditor {
                 .as_ref()
                 .map(|find| self.find_bar(find, &colors, dark, cx)),
         );
+        let review = self.review_box(&colors, dark, theme.app, cx);
         let pane = |side: usize| {
             let pane = &panes[side];
             let layer = layer_of(side);
@@ -3179,7 +3150,10 @@ impl Render for DiffEditor {
             })
         };
         if inline {
-            return frame.child(pane(MODIFIED)).children(overview(None));
+            return frame
+                .child(pane(MODIFIED))
+                .children(overview(None))
+                .children(review);
         }
         // The changed text's side lies over the original's and casts a shadow on its edge.
         let ink = sash_shadow(dark);
@@ -3218,5 +3192,6 @@ impl Render for DiffEditor {
             .child(pane(ORIGINAL).child(shadow))
             .child(pane(MODIFIED))
             .children(overview(Some(layer_of(ORIGINAL))))
+            .children(review)
     }
 }

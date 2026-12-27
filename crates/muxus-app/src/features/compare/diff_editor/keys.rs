@@ -75,7 +75,12 @@ fn in_text(
 
 /// Where an offset of the whole text is among the lines shown. In a line that is folded
 /// away it is the end of the last line shown before it, where Monaco's cursor lands.
-fn in_plan(plan: &PanePlan, starts: &[usize], offset: usize, foreign: Option<Change>) -> usize {
+pub(super) fn in_plan(
+    plan: &PanePlan,
+    starts: &[usize],
+    offset: usize,
+    foreign: Option<Change>,
+) -> usize {
     let number = starts.partition_point(|&start| start <= offset).max(1);
     let column = offset - starts.get(number - 1).copied().unwrap_or(0);
     let own = |line: &PaneLine| Some(line.change) != foreign;
@@ -120,7 +125,7 @@ fn reveal_in_center(pane: &Pane, line: usize, cx: &mut App) {
 impl DiffEditor {
     /// The lines of the other text an editor shows among its own: those taken out, in the
     /// one column.
-    fn foreign(&self) -> Option<Change> {
+    pub(super) fn foreign(&self) -> Option<Change> {
         self.inline.then_some(Change::Removed)
     }
 

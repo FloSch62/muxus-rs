@@ -629,33 +629,6 @@ pub fn inline_plan(computed: &Computed, visible: &[Visible], columns: Option<usi
     plan
 }
 
-/// The lines (as the editors number them, from 0) where a change starts, in a plan: the
-/// first line of each run of changed lines, and a line that has rows of the other side or
-/// lines taken out above it.
-pub fn change_starts(plan: &PanePlan) -> Vec<usize> {
-    let mut starts = Vec::new();
-    let mut inside = false;
-    for (index, line) in plan.lines.iter().enumerate() {
-        let gap = line
-            .above
-            .iter()
-            .any(|gap| matches!(gap, Gap::Filler | Gap::Removed { .. }));
-        let changed = line.change != Change::Same;
-        let hidden = line
-            .above
-            .iter()
-            .any(|gap| matches!(gap, Gap::Hidden { .. }));
-        if hidden {
-            inside = false;
-        }
-        if (changed || gap) && !inside {
-            starts.push(index);
-        }
-        inside = changed;
-    }
-    starts
-}
-
 #[cfg(test)]
 #[allow(clippy::single_range_in_vec_init)]
 mod tests {
@@ -941,20 +914,6 @@ mod tests {
             assert_eq!(plan.lines[0].change, Change::Same);
             assert!(plan.lines[0].above.is_empty() && plan.below.is_empty());
         }
-    }
-
-    #[test]
-    fn a_change_starts_on_its_first_line() {
-        let ([left, right], inline) = plans(BEFORE, AFTER);
-        // The image, and the interval with the line added under it.
-        assert_eq!(change_starts(&right), [2, 4]);
-        assert_eq!(change_starts(&left), [2, 4]);
-        assert_eq!(change_starts(&inline), [2, 4]);
-        let ([left, _], _) = plans("a\nb\nc", "a\nc");
-        // A line the other side does not have, between two unchanged ones.
-        assert_eq!(change_starts(&left), [1]);
-        let ([_, right], _) = plans("a\nb\nc", "a\nc");
-        assert_eq!(change_starts(&right), [1]);
     }
 
     #[test]

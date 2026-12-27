@@ -16,7 +16,8 @@
 //! view), `scrolled` (the same scrolled sideways, with a selection), `mixed` (lines only
 //! one side has), `find` (the find bar open over the changed text), `find-case` (the same with Match
 //! Case on), `goto` (Go to Line open over it), `read-only` (the message beside its cursor
-//! that the text cannot be edited), `hunks` (changes with lines put in between them, lines taken out, and
+//! that the text cannot be edited), `review` (the Accessible Diff Viewer over the texts),
+//! `hunks` (changes with lines put in between them, lines taken out, and
 //! a line that differs in the whitespace at its end only); `folds-inline`, `mixed-inline`
 //! and `hunks-inline` show them as one column.
 //! `MUXUS_THEME=dark` for the dark variant.
@@ -495,7 +496,7 @@ pub fn main() {
                             cx,
                         );
                     });
-                    if matches!(which.as_str(), "find" | "find-case" | "goto" | "read-only") {
+                    if matches!(which.as_str(), "find" | "find-case" | "goto" | "read-only" | "review") {
                         // What lies over the changed text, once the editors are there.
                         let (tab, which) = (tab.downgrade(), which.clone());
                         cx.spawn(async move |cx| {
@@ -512,6 +513,7 @@ pub fn main() {
                                             match which.as_str() {
                                                 "goto" => diff.open_goto_line(1, window, cx),
                                                 "read-only" => diff.say_read_only(1, cx),
+                                                "review" => diff.review_step(true, window, cx),
                                                 _ => diff.open_find(window, cx),
                                             }
                                             if which == "find-case" {
