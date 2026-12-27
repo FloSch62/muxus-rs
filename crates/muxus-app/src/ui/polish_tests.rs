@@ -1,5 +1,5 @@
 //! Open ends of the window, closed one by one beside the client: what the wheel does over a
-//! row of tabs.
+//! row of tabs, and where the keyboard is in a tab that shows files.
 
 // The fixture of the window's tests (`ui/arrangement_tests.rs` brings it in the same way): a
 // second module of one file, which the tests of a file of their own cannot avoid.
@@ -193,4 +193,94 @@ fn the_wheel_scrolls_a_row_of_tabs_wherever_on_the_row_it_turns(cx: &mut TestApp
     let row = scroll.bounds();
     let buttons = point(row.right() + px(60.), middle);
     assert_eq!(wheel_at(&window, buttons, cx), 100., "the buttons");
+}
+
+/// `focusTab` of `tab-focus.ts`: a tab that comes to the front has the keyboard in what it
+/// shows. A terminal takes it; in a tab without one it goes to the list of files
+/// (`[data-file-listing]`), unless something in the tab has it already. Here a files pane
+/// that came to the front left the keyboard with the terminal of the tab before, and the
+/// arrows went on typing there.
+#[gpui::test]
+fn a_tab_that_shows_files_has_the_keyboard_in_their_list(cx: &mut TestAppContext) {
+    use muxus_app::state::pane_actions;
+    use muxus_app::state::workspace_layout::PaneTool;
+    use muxus_ui::gpui_kit::Focusable;
+
+    let fx = Fixture::start(|_| {});
+    let (window, ids) = window_with(&fx, &["box"], cx);
+    let terminal = ids[0].clone();
+    // The files of this computer in a tab of their own, in front.
+    let files = window
+        .update(cx, |shell, _, cx| {
+            let files = pane_actions::open_tool(
+                &mut shell.tabs,
+                &muxus_app::model::local_profile(),
+                PaneTool::Files,
+                "This computer",
+                None,
+                None,
+                None,
+            )
+            .expect("the files' tab");
+            shell.tabs_changed(cx);
+            files
+        })
+        .unwrap();
+    frames(&window, cx);
+    let panel = window
+        .update(cx, |shell, _, _| shell.files_pane(&files))
+        .unwrap()
+        .expect("the file browser of the tab");
+    let in_list = |cx: &mut TestAppContext| {
+        window
+            .update(cx, |_, window, cx| panel.read(cx).listing_focused(window))
+            .unwrap()
+    };
+    let in_terminal = |cx: &mut TestAppContext| {
+        window
+            .update(cx, |shell, window, cx| {
+                let view = shell.terminal_of(&terminal).expect("the terminal");
+                view.read(cx).focus_handle().is_focused(window)
+            })
+            .unwrap()
+    };
+    assert!(in_list(cx), "the tab came to the front when it opened");
+
+    // The terminal's tab comes to the front, and then the files' again: by a shortcut, which
+    // changes the tab in front and nothing else.
+    let go_to = |id: &str, cx: &mut TestAppContext| {
+        window
+            .update(cx, |shell, _, cx| {
+                shell.tabs.activate(id);
+                shell.tabs_changed(cx);
+            })
+            .unwrap();
+        frames(&window, cx);
+    };
+    go_to(&terminal, cx);
+    assert!(in_terminal(cx));
+    go_to(&files, cx);
+    assert!(in_list(cx), "the keyboard followed the tab to its files");
+    assert!(!in_terminal(cx));
+
+    // A press on the tab that is in front already gives the keyboard back to the list.
+    window.update(cx, |_, window, cx| window.blur(cx)).unwrap();
+    assert!(!in_list(cx));
+    window
+        .update(cx, |shell, window, cx| shell.show_tab(&files, window, cx))
+        .unwrap();
+    frames(&window, cx);
+    assert!(in_list(cx));
+
+    // What has the keyboard in the tab keeps it: a field that was pressed is not left for
+    // the list.
+    window
+        .update(cx, |shell, window, cx| {
+            let whole = panel.focus_handle(cx);
+            window.focus(&whole, cx);
+            shell.show_tab(&files, window, cx);
+        })
+        .unwrap();
+    frames(&window, cx);
+    assert!(!in_list(cx));
 }

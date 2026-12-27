@@ -627,7 +627,18 @@ impl AppShell {
                         });
                     }
                 }
-                None => self.focused_tab = self.tabs.active_id.clone(),
+                None => {
+                    self.focused_tab = self.tabs.active_id.clone();
+                    // A tab without a terminal has the keyboard in the list of its files,
+                    // where it shows files (`focusTab`).
+                    if let Some(id) = self.focused_tab.clone()
+                        && !self.leaves_keyboard(window, cx)
+                    {
+                        cx.defer_in(window, move |this, window, cx| {
+                            this.focus_files_pane(&id, window, cx);
+                        });
+                    }
+                }
             }
         }
     }

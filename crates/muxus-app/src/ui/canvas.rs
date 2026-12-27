@@ -927,8 +927,8 @@ impl AppShell {
         }
     }
 
-    /// Give the keyboard to what a tab shows (`focusTab`): its terminal, where it has one, or
-    /// the search field of a tab that is still to be filled.
+    /// Give the keyboard to what a tab shows (`focusTab`): its terminal, where it has one,
+    /// the search field of a tab that is still to be filled, or the list of its files.
     pub(crate) fn focus_tab_content(
         &mut self,
         tab_id: &str,
@@ -938,9 +938,11 @@ impl AppShell {
         if self.focus_web_page(tab_id, window, cx) {
             return;
         }
-        if !self.focus_new_tab_page(tab_id, window, cx) {
-            self.focus_terminal(tab_id, window, cx);
+        if self.focus_new_tab_page(tab_id, window, cx) || self.focus_files_pane(tab_id, window, cx)
+        {
+            return;
         }
+        self.focus_terminal(tab_id, window, cx);
     }
 }
 

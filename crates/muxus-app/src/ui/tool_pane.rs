@@ -34,8 +34,8 @@ use muxus_core::protocol::{TerminalClientMessage, TerminalServerMessage};
 use muxus_session::{Backend, SessionEvent, SessionHandle};
 use muxus_ssh::sftp::local::local_native_path;
 use muxus_ui::gpui_kit::{
-    AnyElement, AppContext, Context, Div, Entity, IntoElement, ParentElement, Styled, Subscription,
-    Task, Window, div,
+    AnyElement, AppContext, Context, Div, Entity, Focusable, IntoElement, ParentElement, Styled,
+    Subscription, Task, Window, div,
 };
 use muxus_ui::theme::ActiveTheme;
 use muxus_ui::widgets::{Button, ButtonColor, pane_notice};
@@ -445,6 +445,29 @@ impl AppShell {
         };
         let preview = matches!(event, SftpPanelEvent::PreviewFile(_));
         self.open_editor_file(tab_id, &path, preview, None, cx);
+    }
+
+    /// `focusTab` for a tab that shows files in place of a terminal: the keyboard goes to the
+    /// list of the files, unless something in the pane has it already (a field that was
+    /// pressed keeps it). False where the tab has no files on screen: none yet, or an open
+    /// file over them.
+    pub(crate) fn focus_files_pane(
+        &mut self,
+        tab_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.tabs.tab(tab_id).is_none_or(editor_shown) {
+            return false;
+        }
+        let Some(pane) = self.canvas.tools.files.get(tab_id) else {
+            return false;
+        };
+        let panel = pane.panel.clone();
+        if !panel.focus_handle(cx).contains_focused(window, cx) {
+            panel.update(cx, |panel, cx| panel.focus_listing(window, cx));
+        }
+        true
     }
 
     /// `keepPlace`: where the browser of a files pane is, is kept on its tab, so the pane
