@@ -24,7 +24,8 @@
 //! computer's files on the second side, and `MUXUS_SFTP_SECOND=host:<alias>` a host of the
 //! scene's SSH configuration the window connects to by itself: `host:db-01` is not there
 //! (the reason and "Reconnect"), `host:web-01` asks for a password nobody gives (still
-//! connecting). `MUXUS_SFTP_PICKER=1` opens "Show beside" with the saved hosts.
+//! connecting). `MUXUS_SFTP_PICKER=1` opens "Show beside" with the saved hosts, and
+//! `MUXUS_SFTP_RENAME=1` the prompt that renames the selected entry.
 //!
 //! `MUXUS_EDITOR_FILE=<local file>` copies that file into the remote home and
 //! opens it in the `remote-editor` scene instead of `docker-compose.yml`.
@@ -771,6 +772,21 @@ pub fn main() {
                         }
                     }
                 });
+                // `MUXUS_SFTP_RENAME=1`: the prompt that renames the selected entry, once the
+                // folder is listed.
+                if std::env::var("MUXUS_SFTP_RENAME").is_ok() {
+                    let panel = panel.clone();
+                    let handle = window.window_handle();
+                    cx.spawn(async move |cx| {
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_millis(1500))
+                            .await;
+                        let _ = handle.update(cx, |_, window, cx| {
+                            panel.update(cx, |panel, cx| panel.rename_selected(window, cx));
+                        });
+                    })
+                    .detach();
+                }
                 let beside = std::env::var("MUXUS_SFTP_SECOND").ok();
                 if let Some(alias) = beside
                     .as_deref()
