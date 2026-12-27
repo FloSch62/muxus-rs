@@ -1077,7 +1077,7 @@ impl SessionHistoryDialog {
                 .border_1()
                 .border_color(p.divider)
                 .bg(p.background_default)
-                .font_family(fonts::SYSTEM_MONO)
+                .font_family(fonts::system_mono())
                 .text_size(px(t.code.size))
                 .line_height(px(t.code.line_height))
                 .text_color(p.text.primary)

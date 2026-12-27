@@ -516,7 +516,8 @@ pub fn toggle_group(
             .color(ink)
             .no_truncate();
         button = button.child(if style.mono {
-            text.family("DejaVu Sans Mono").weight(700.)
+            text.family(muxus_ui::theme::fonts::system_mono())
+                .weight(700.)
         } else {
             text
         });

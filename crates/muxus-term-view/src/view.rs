@@ -1016,10 +1016,13 @@ impl TerminalView {
         if self.metrics_key.as_ref() == Some(&key) {
             return;
         }
-        let stack = terminal_font_stack(&self.settings.font_family);
+        // The first family of the list that the machine has draws the text, as with a CSS
+        // `font-family`; the others stand in for the glyphs it lacks.
+        let stack =
+            muxus_ui::fonts::installed_stack(&terminal_font_stack(&self.settings.font_family));
         let fonts = FontSet {
-            family: stack[0].clone().into(),
-            fallbacks: stack[1..].to_vec(),
+            family: stack[0].clone(),
+            fallbacks: stack[1..].iter().map(ToString::to_string).collect(),
             size: px(size),
         };
         let text_system = window.text_system();
