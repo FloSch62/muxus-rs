@@ -9,7 +9,7 @@ use muxus_app::features::settings::section::{SettingsSection, SettingsTarget};
 use muxus_app::features::tmux::records::ListedHost;
 use muxus_app::hosts::ManagedHost;
 use muxus_app::hosts::drop::open_dragged_hosts;
-use muxus_app::hosts::kept_hosts::{KeptHosts, listed_host_for_managed};
+use muxus_app::hosts::kept_hosts::KeptHosts;
 use muxus_app::hosts::session_row_actions::{
     SessionRowOpening, close_session_row, open_session_row,
 };
@@ -72,14 +72,8 @@ impl AppShell {
         if kept.order.is_empty() {
             return (Vec::new(), folded);
         }
-        let hosts: HashMap<String, ListedHost> = self
-            .sidebar
-            .read(cx)
-            .all_hosts()
-            .iter()
-            .filter_map(listed_host_for_managed)
-            .map(|host| (host.key.clone(), host))
-            .collect();
+        // A WSL distribution listed as a host has a row as well: what it keeps is beneath it.
+        let hosts = self.kept_rows(cx);
         let kept = kept_hosts(cx);
         let listings = list_kept_hosts(KeptHostsInput {
             order: &kept.order,

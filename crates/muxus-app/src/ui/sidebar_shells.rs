@@ -566,12 +566,12 @@ impl AppShell {
                 changed |= kept.forget(&key);
             }
         }
-        // `followed.read`: the distributions first seen to run while workloads are not
-        // looked for. Their sessions are read by whoever reads the sessions hosts keep
-        // (`refreshRex`), which this window does not do yet.
         if changed {
             cx.notify();
         }
+        // Those first seen to run while workloads are not looked for: only their sessions
+        // are read (`refreshRex`).
+        self.read_kept_of(&followed.read, cx);
     }
 
     /// Every host the lists show: the saved ones, and the WSL distributions
