@@ -19,9 +19,9 @@ use muxus_ui::gpui_kit::{
 };
 use muxus_ui::label::{label, paragraph};
 use muxus_ui::theme::{ActiveTheme, Theme};
+use muxus_ui::widgets::UsageMeter;
 use muxus_ui::widgets::pane_notice::pane_notice;
 use muxus_ui::widgets::typography;
-use muxus_ui::widgets::usage_meter;
 
 use super::view::usage_level;
 
@@ -385,6 +385,8 @@ impl HostStatsPane {
 fn reading(reading: StatsReading, theme: &Theme) -> AnyElement {
     let p = theme.palette;
     let body = theme.typography.body2;
+    // The meter is named by its reading, so its fill follows that reading's values.
+    let meter_id = muxus_ui::gpui_kit::SharedString::from(format!("meter-{}", reading.label));
     let value = match reading.value {
         StatsValue::Text(text) => label(text)
             .variant(body)
@@ -435,11 +437,9 @@ fn reading(reading: StatsReading, theme: &Theme) -> AnyElement {
                 )
                 .child(div().flex_none().child(value)),
         )
-        .children(
-            reading.meter.map(|fraction| {
-                usage_meter(theme, fraction as f32, usage_level(fraction)).w_full()
-            }),
-        )
+        .children(reading.meter.map(|fraction| {
+            UsageMeter::new(meter_id, fraction as f32, usage_level(fraction)).w_full()
+        }))
         .children(reading.detail.map(|detail| {
             paragraph(detail)
                 .variant(typography::caption())

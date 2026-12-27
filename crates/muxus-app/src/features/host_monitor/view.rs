@@ -35,7 +35,7 @@ use muxus_ui::widgets::tooltip::{AnchorBounds, Tooltip, bounds_probe};
 use muxus_ui::widgets::tooltip_lines::LinesTooltip;
 use muxus_ui::widgets::typography::{self, VariantExt};
 use muxus_ui::widgets::{
-    Button, ButtonColor, Checkbox, CircularProgress, IconButton, UsageLevel, usage_meter,
+    Button, ButtonColor, Checkbox, CircularProgress, IconButton, UsageLevel, UsageMeter,
 };
 use muxus_ui::zoom::unzoom;
 
@@ -1024,9 +1024,14 @@ impl HostMonitorView {
                 let digit = measure_text(window, "0", fonts::MONO, CELL_TEXT, 400.);
                 element
                     .child(
-                        usage_meter(theme, *fraction as f32, usage_level(*fraction))
-                            .w(px(METER_WIDTH))
-                            .mt(in_row(METER_HEIGHT)),
+                        // Named by its host, so a row that moves takes its meter along.
+                        UsageMeter::new(
+                            SharedString::from(format!("meter-{}-{column:?}", row.id)),
+                            *fraction as f32,
+                            usage_level(*fraction),
+                        )
+                        .w(px(METER_WIDTH))
+                        .mt(in_row(METER_HEIGHT)),
                     )
                     .child(
                         div()
