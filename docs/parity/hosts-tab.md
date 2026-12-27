@@ -51,10 +51,10 @@ python3 hack/compare.py out.png ../muxus/docs/assets/screenshots/hosts-tab.png c
 | A host that keeps sessions: after its address "Unreachable ·" and "read 5 min ago" while the listing is not current, then the way out ("Sign in", "retry", "Start Rex", the ring that stops connecting, the mark that reads its sessions) | `RunningLine`, `RexHostNotes`, `RexHostMark` | done (0.18) | `kept.rs` `running_line` over `features::rex::host_mark`; `KeptMark { key, ask }`. In the table the line is the address cell |
 | "Session hosts not saved": the hosts with kept sessions that are no saved host, after the hosts in no folder and before the folders (a sorted table lists them first), each with "Not saved", "Save as host", its sessions, its + and its menu; none while a kind is picked | `UnsavedRexHost`, `HostsViewImpl.tsx` | done (0.18) | `ListShape::unsaved`, `ListLayout::unsaved`, `unsaved_group`; `UnsavedHost { key, ask }` with `UnsavedAsk::{Open, NewSessionMenu, Menu, Save}`. They are no part of the sections: the arrow keys and a drag of hosts pass them by |
 | Table: sticky header, select-all box, six columns that sort, rows with box, icon, dot, cells, "Open" in green or when it was last used | `HostTable.tsx` | done | Columns sized like the CSS grid (`table_columns`); least width 860px, then it scrolls sideways |
-| What runs on a host beneath it: tabs, kept sessions and their terminals, status, where, the server's mark, fold, close, menu; a session dragged before or after another of its host; a host found by its rows stays listed | `CardRows`, `TableRunningRows`, `SessionRow.tsx` | done (0.18) | `rows.rs`; `session_mark` of `features::rex::host_mark`, the ring of "Working 31%" on its track; a row too narrow for the name and the report drops the report whole. `kept.rs` `with_session_drag`, `PlaceSession` |
-| The + and × of a host that runs something | `RunningActions`, `NewOnHost.tsx` | done | `new_on_host`: opens what new terminals are set to be, or `NewSessionMenu` where that is asked |
+| What runs on a host beneath it: tabs, kept sessions and their terminals, status, where, the server's mark, fold, close, menu; a session moved before or after another of its host; a row dragged onto the panes and the rows of tabs; a host found by its rows stays listed | `CardRows`, `TableRunningRows`, `SessionRow.tsx`, `SidebarPinnedRows.tsx` (`SessionRows`), `layout/PaneCanvas.tsx` | done (0.18) | `rows.rs`; `session_mark` of `features::rex::host_mark`, the ring of "Working 31%" on its track; a row too narrow for the name and the report drops the report whole. Each row is a tab stop (`session_row_focus`), and Alt+Up and Alt+Down move the row of a Rex or tmux session (`model.rs::session_row_key`, `kept.rs::move_session`, `PlaceSession`): `alt_and_an_arrow_move_the_row_of_a_session`. A row is picked up as the panel's are (`kept.rs` `with_session_drag`, `DraggedSession`, one drag for the panel and the tab): where the canvas aims it takes the row (`set_session_drag_over_canvas`), elsewhere the rows of its host do; `a_session_is_dragged_among_the_sessions_of_its_host`, `the_row_of_a_session_in_a_hosts_tab_opens_where_it_is_let_go` |
+| The + and × of a host that runs something | `RunningActions`, `NewOnHost.tsx` | done | `new_on_host`: opens what new terminals are set to be, or `NewSessionMenu` where that is asked, under the button's left corner. It reads what was found on the host, listed or not (`HostsTabFeed::unlisted`), so a host that keeps nothing yet is offered its first session: `the_plus_of_a_host_that_keeps_nothing_yet_offers_a_first_session` |
 | Clicks: open or select by the sidebar's gesture, Ctrl/Cmd toggles, Shift selects a range, middle click another session, right click and ⋮ the menu (the selection's when the host is in it) | `HostsViewImpl.tsx` | done | `HostSelection::activate`, `menu_moves` |
-| Keys: arrows over the cards as they wrap or the rows, Shift extends, Home/End, Enter, Shift+Enter, Space, Ctrl+A, Escape, Delete; one tab stop | `HostsViewImpl.tsx`, `host-navigation.ts` | done | `list_key`, `key_activation`, `tab_stop`; the focused host scrolls into view under the header |
+| Keys: arrows over the cards as they wrap or the rows, Shift extends, Home/End, Enter, Shift+Enter, Space, Ctrl+A, Escape, Delete; one tab stop for the hosts, and the rows beneath a host have keys of their own | `HostsViewImpl.tsx`, `host-navigation.ts` | done | `list_key`, `key_activation`, `tab_stop`; the focused host scrolls into view under the header. With the keyboard on a row beneath a host only Ctrl+A and Escape are the list's (`KeyPress::in_rows`): `the_rows_beneath_a_host_have_keys_of_their_own` |
 | Selection bar: count, Edit…, move, run a script, delete, clear | `SelectionBar` | done | `EditHosts`, `MoveHosts`, `RunScript`, `DeleteHosts` |
 | Empty states: "No saved hosts yet." with its two actions, nothing matching with "Add …" | `EmptyState` | done | `empty_list` |
 | Environment marks on a host | `EnvironmentBadges` | done | `set_environment_marks`, `Environments` |
@@ -94,10 +94,16 @@ pixels per px: **1.46%** (light) and **1.76%** (dark) of the pixels differ by mo
   state beside each other (build-01 with the sessions of the documentation's `rex.png`, hosts as
   they were last seen, one connecting, one whose server does not run, two that are not saved;
   captured for a look as `rex-hosts-tab-kept-light.png` and `rex-hosts-tab-kept-table-dark.png`).
-  Left: Alt+Arrow does not move a session here, since its row is no keyboard stop (next point):
-  the pointer and the row's menu do; and a session's row is not dragged out of the tab onto a
-  pane.
-- The rows beneath a host are no keyboard stops of their own; they are reached with the pointer.
+- **The rows beneath a host** are tab stops of their own, as the client's `SessionRows` are: a
+  press on a row or Tab puts the keyboard there (a row reached with Tab shows
+  `action.focus`), and Alt+Up and Alt+Down move the row of a session among those of its host.
+  A row is dragged as in the Hosts panel, and the two share the drag: an open row acts as its
+  tab, another is opened where it is let go. As in the client, the canvas takes a dragged
+  session ahead of the tab's own rows wherever it aims (`PaneCanvas` stops the event in its
+  capture phase and leaves only dragged hosts to the hosts tab), so with one row of tabs for
+  all panes a session is not put before or after a sibling by dragging it inside the tab: on
+  the client, a row let go on a sibling opened beside the tab and the order stayed. Alt+Arrow,
+  the row's menu and the panel's rows reorder.
 - While a drag scrolls the list near an edge, it scrolls as the pointer moves, not on a timer.
 - **In the window** (`ui/hosts_tab.rs`): a tab of the hosts gets its view when the window is next
   drawn (`AppShell::sync_hosts_tabs`, called with what the Hosts panel is fed), and
@@ -106,13 +112,14 @@ pixels per px: **1.46%** (light) and **1.76%** (dark) of the pixels differ by mo
   The menus of a host, a folder, this computer and a row are the panel's, drawn over the tab
   (`SessionSidebar::open_menu_outside`), so they show with the panel folded away too. The
   folder's menu acts on the whole folder, not on what a search left of it; the + of a host asks
-  which kind where new terminals are set to be asked for (`SidebarMenu::NewOnHost`, at the
-  pointer); "Move up" and "Move down" follow the panel's order.
+  which kind where new terminals are set to be asked for (`SidebarMenu::NewOnHost`, under the
+  button's left corner); "Move up" and "Move down" follow the panel's order.
 - **Drags across the tab's edge**: hosts picked up in the tab are filed by a drop on the panel's
   folders and open on the tab strip they are dropped on (`DraggedHosts`, `DragStarted`); hosts
   picked up in the panel are filed where they are dropped in the tab (`set_host_drag`,
   `drag_moved`, `drag_left`, `drop_dragged`). These paths have no test that presses, moves and
   lets go: the screenshot harness cannot. Hosts picked up in the tab open in the
   panes and at the sides of the window as those of the panel do (see `ui-shell.md`, "Drags and
-  drops"); the tab's session rows start no drag.
+  drops"), and so do the tab's session rows (`HostsTabEvent::SessionDragStarted`,
+  `AppShell::hosts_tabs_hear_of_session_drag`).
 - `OpenGesture::position` of a click on a table row is given in the window's coordinates.
