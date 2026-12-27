@@ -356,7 +356,6 @@ impl RexDialog {
         let theme = *cx.theme();
         let p = theme.palette;
         let body2 = theme.typography.body2;
-        let tall = tall_button(&theme);
         let actions = compact_actions()
             .flex_wrap()
             .child(
@@ -390,7 +389,7 @@ impl RexDialog {
                             cx,
                         )
                         .color(ButtonColor::Inherit)
-                        .padding_y(tall),
+                        .min_height(TALL_BUTTON),
                     )
                     .child(
                         self.button(
@@ -410,7 +409,7 @@ impl RexDialog {
                         } else {
                             ButtonColor::Primary
                         })
-                        .padding_y(tall),
+                        .min_height(TALL_BUTTON),
                     ),
             );
         let paper = self
@@ -438,7 +437,6 @@ impl RexDialog {
         let theme = *cx.theme();
         let p = theme.palette;
         let body2 = theme.typography.body2;
-        let tall = tall_button(&theme);
         let heading = div()
             .flex()
             .items_center()
@@ -478,7 +476,7 @@ impl RexDialog {
                 hover_background: Some(alpha(p.error.main, p.action.hover_opacity)),
             })
             .padding_x(10.)
-            .padding_y(tall)
+            .min_height(TALL_BUTTON)
             .tooltip(asked.end_hint);
         let actions = compact_actions()
             .child(div().mr_auto().child(end))
@@ -490,7 +488,7 @@ impl RexDialog {
                     cx,
                 )
                 .color(ButtonColor::Inherit)
-                .padding_y(tall),
+                .min_height(TALL_BUTTON),
             )
             .child(
                 self.button(
@@ -502,7 +500,7 @@ impl RexDialog {
                 .contained()
                 .disable_elevation()
                 .padding_x(16.)
-                .padding_y(tall)
+                .min_height(TALL_BUTTON)
                 .tooltip(asked.detach_hint),
             );
         let paper = self
@@ -552,11 +550,15 @@ impl RexDialog {
             )
         };
         let sentence =
+            // The lines share the height the type gives them together: a line rounded to
+            // whole pixels on its own would add up to less.
             div()
                 .flex()
                 .flex_col()
+                .h(px(sentence.len() as f32 * body2.line_height))
                 .children(sentence.into_iter().map(|(line, space)| {
-                    div().flex().children(line.into_iter().map(|run| {
+                    let row = div().flex_1().min_h_0().flex().items_center();
+                    row.children(line.into_iter().map(|run| {
                         div().flex_none().when_spaced(run.spaced, space).child(
                             label(run.text)
                                 .size(body2.size)
@@ -578,13 +580,22 @@ impl RexDialog {
                     .p(px(8.))
                     .rounded(px(8.))
                     .bg(p.action.hover)
-                    .children(link.into_iter().map(|line| {
-                        label(line)
-                            .family(fonts::MONO)
-                            .size(LINK_SIZE)
-                            .line_height(LINK_LINE)
-                            .color(p.text.primary)
-                    })),
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_none()
+                            .h(px(link.len() as f32 * LINK_LINE))
+                            .children(link.into_iter().map(|line| {
+                                div().flex_1().min_h_0().flex().items_center().child(
+                                    label(line)
+                                        .family(fonts::MONO)
+                                        .size(LINK_SIZE)
+                                        .line_height(LINK_LINE)
+                                        .color(p.text.primary),
+                                )
+                            })),
+                    ),
             )
             .child(scrollbar::vertical(&self.link_scroll, &theme));
         let content = div()
@@ -647,14 +658,18 @@ impl RexDialog {
                 dialog_paper(&theme)
                     .w(relative(1.))
                     .child(
-                        div().px(px(24.)).py(px(16.)).child(
-                            label(asked.title)
-                                .size(h6.size)
-                                .weight(h6.weight)
-                                .line_height(h6.line_height)
-                                .tracking(-0.2)
-                                .color(p.text.primary),
-                        ),
+                        div()
+                            .px(px(24.))
+                            .py(px(16.))
+                            .h(px(32. + h6.line_height))
+                            .child(
+                                label(asked.title)
+                                    .size(h6.size)
+                                    .weight(h6.weight)
+                                    .line_height(h6.line_height)
+                                    .tracking(-0.2)
+                                    .color(p.text.primary),
+                            ),
                     )
                     .child(content)
                     .child(actions),
@@ -663,11 +678,8 @@ impl RexDialog {
     }
 }
 
-/// `'& button': { minHeight: 32 }` of `closeActions`, as the padding above and below a small
-/// button's line.
-fn tall_button(theme: &Theme) -> f32 {
-    (32. - theme.typography.px_to_rem(13.) * 1.75) / 2.
-}
+/// `'& button': { minHeight: 32 }` of `closeActions`.
+const TALL_BUTTON: f32 = 32.;
 
 /// `closePaper`: 360px wide with 20px around what it holds.
 fn compact_paper(theme: &Theme) -> Div {
