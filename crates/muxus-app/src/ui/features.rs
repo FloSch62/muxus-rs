@@ -158,6 +158,7 @@ pub fn install(backend: &Backend, cx: &mut App) {
         }),
         cx,
     );
+    crate::ui::sftp::install_sign_in_dialog(cx);
     muxus_app::features::remote_desktop::init(cx);
     crate::ui::compare::install(backend, cx);
     // A `git-diff:` path opens as a comparison in the editor's tab strip.

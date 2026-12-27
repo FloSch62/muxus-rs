@@ -6,21 +6,24 @@ use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
+use muxus_app::features::forwarding::start::{DialAnswer, DialPrompt};
+use muxus_app::features::settings::SettingsPrefs;
 use muxus_app::features::sftp::background_transfers::background_transfer_cards;
 use muxus_app::features::sftp::docked::{DockedEvent, DockedFileBrowser, DockedTab, sidebar_rail};
 use muxus_app::features::sftp::editor::workspace::{
     EditorSource, RemoteEditorEvent, RemoteEditorOptions, RemoteEditorWorkspace,
 };
-use muxus_app::features::sftp::file_side::SideTab;
+use muxus_app::features::sftp::file_side::{FileSideEvent, SideTab, side_store};
 use muxus_app::features::sftp::panel::SftpPanelEvent;
 use muxus_app::features::sftp::placement::{
     self, BrowserTabFacts, FileBrowserPlacement, SidebarView,
 };
-use muxus_app::features::sftp::services::services;
 use muxus_app::features::sftp::terminal_drop::{
     TerminalDropTab, drop_intent, handle_terminal_drop, terminal_drop_overlay,
 };
-use muxus_app::features::sftp::window::{SftpWindowLaunch, open_sftp_window};
+use muxus_app::features::sftp::window::{
+    SftpWindowLaunch, SignInDialog, open_sftp_window, set_sign_in_dialog,
+};
 use muxus_app::keymap::bindings::KeybindingOverrides;
 use muxus_app::keymap::hints::chord_label;
 use muxus_app::model::SessionProfile;
@@ -38,7 +41,42 @@ use muxus_ui::theme::ActiveTheme;
 
 use crate::ui::paste_progress::paste_progress_overlay;
 use crate::ui::prefs::Side;
+use crate::ui::prompts::{PromptAnswer, PromptDialog, PromptReply, SessionPrompt};
 use crate::ui::shell::AppShell;
+
+fn session_prompt(prompt: DialPrompt) -> SessionPrompt {
+    match prompt {
+        DialPrompt::Auth(info) => SessionPrompt::Auth(info),
+        DialPrompt::HostKey(challenge) => SessionPrompt::HostKey(challenge),
+    }
+}
+
+/// The sign-in questions of a file browser window are asked in the dialogs of this window
+/// (`WindowDialPrompts`, which every window of the client mounts).
+pub fn install_sign_in_dialog(cx: &mut muxus_ui::gpui_kit::App) {
+    let show =
+        |prompt, reply: async_channel::Sender<DialAnswer>, window: &mut Window, cx: &mut _| {
+            let remember = SettingsPrefs::global(cx)
+                .is_some_and(|prefs| prefs.read(cx).prefs().remember_passwords_by_default);
+            let prompt = session_prompt(prompt);
+            let dialog =
+                cx.new(|cx| PromptDialog::new(String::new(), prompt, remember, window, cx));
+            let answers = cx.subscribe(&dialog, move |_, answer: &PromptAnswer, _| {
+                let answer = match answer.clone() {
+                    PromptAnswer::Auth(response) => DialAnswer::Auth(response),
+                    PromptAnswer::HostKey(accept) | PromptAnswer::Certificate(accept) => {
+                        DialAnswer::HostKey(accept)
+                    }
+                };
+                let _ = reply.try_send(answer);
+            });
+            SignInDialog {
+                view: dialog.into(),
+                answers,
+            }
+        };
+    set_sign_in_dialog(Rc::new(show), cx);
+}
 
 /// The window's file browsers and editors.
 #[derive(Default)]
@@ -54,6 +92,8 @@ pub struct SftpState {
     pub full: bool,
     /// Where the sidebar's panel is in the window, to spread the browser from there.
     full_room: Rc<Cell<Option<FullRoom>>>,
+    /// Hears the sign-in questions of the window's second side.
+    side_events: Option<Subscription>,
 }
 
 /// Where the sidebar's panel is, and how wide the window.
@@ -350,7 +390,18 @@ impl AppShell {
                 profile: tab.profile.clone(),
             })
             .collect();
-        let side = services(cx).side;
+        let side = side_store(window, cx);
+        if self.sftp.side_events.is_none() {
+            // A host the second side connects to signs in through this window's questions.
+            let events = cx.subscribe(&side, |this, _, event: &FileSideEvent, cx| match event {
+                FileSideEvent::Prompt { key, prompt, reply } => {
+                    let reply = Some(PromptReply::Tunnel(reply.clone()));
+                    this.queue_prompt(key.clone(), session_prompt(prompt.clone()), reply, cx);
+                }
+                FileSideEvent::Withdraw { key } => this.close_prompts_of(key, cx),
+            });
+            self.sftp.side_events = Some(events);
+        }
         if side.read(cx).tabs() != side_tabs.as_slice() {
             side.update(cx, |side, cx| side.set_tabs(side_tabs, cx));
         }
