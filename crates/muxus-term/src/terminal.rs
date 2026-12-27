@@ -469,7 +469,7 @@ impl Emulator {
         self.core.end_run();
         self.filter.mind_runs(self.core.minds_runs());
         let segments = if self.filter.passes(data) {
-            self.core.process(data);
+            self.core.process_plain(data);
             Vec::new()
         } else {
             self.filter.feed(data)

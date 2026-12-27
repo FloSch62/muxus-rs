@@ -187,6 +187,48 @@ pub(super) struct Hooks<'a> {
     pub pictures: &'a mut Pictures,
 }
 
+/// The terminal for a write of plain text (see `Core::process_plain`): what [`Hooks`] does with
+/// text and the controls of one byte while nothing is in the way of them, without asking each
+/// time whether something is. That is most of what a terminal is sent in bulk.
+pub(super) struct Plain<'a> {
+    pub term: &'a mut Crosswords<Listener>,
+    pub marks: &'a mut Marks,
+}
+
+impl Handler for Plain<'_> {
+    #[inline]
+    fn input_ascii_str(&mut self, text: &str) {
+        self.term.input_ascii_str(text);
+    }
+    #[inline]
+    fn carriage_return(&mut self) {
+        self.term.carriage_return()
+    }
+    #[inline]
+    fn linefeed(&mut self) {
+        self.term.linefeed()
+    }
+    fn backspace(&mut self) {
+        self.term.backspace()
+    }
+    fn put_tab(&mut self, count: u16) {
+        // As [`Hooks::put_tab`].
+        if !self.term.grid.cursor.should_wrap {
+            self.term.put_tab(count)
+        }
+    }
+    fn bell(&mut self) {
+        self.term.bell()
+    }
+    fn substitute(&mut self) {
+        self.term.substitute()
+    }
+    fn set_active_charset(&mut self, index: CharsetIndex) {
+        self.marks.charset = index;
+        self.term.set_active_charset(index)
+    }
+}
+
 /// A tab stop every eight columns, as a screen starts out.
 fn default_tabs(cols: usize) -> Vec<bool> {
     (0..cols).map(|col| col % 8 == 0).collect()

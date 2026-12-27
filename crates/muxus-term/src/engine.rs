@@ -190,6 +190,27 @@ impl Core {
         self.advance(bytes);
     }
 
+    /// A write that is ASCII text and controls of one byte, with no escape in it (see
+    /// `StreamFilter::passes`). Between sequences the parser can only print it and act on
+    /// those controls, and while nothing is in the way of text, backspace is the engine's and
+    /// no row has a mark to keep, the hooks hand all of that straight to the engine: then
+    /// the write goes there without them.
+    pub fn process_plain(&mut self, bytes: &[u8]) {
+        if self.marks.careful || self.marks.reverse_wrap || !self.parser.is_ground() {
+            return self.process(bytes);
+        }
+        if self.term.synchronized_output()
+            && self.term.sync_update_expired(rio_vt::time::Instant::now())
+        {
+            self.term.end_sync_update();
+        }
+        let mut plain = hooks::Plain {
+            term: &mut self.term,
+            marks: &mut self.marks,
+        };
+        self.parser.advance(&mut plain, bytes);
+    }
+
     /// The terminal with the hooks that stand between it and the parser.
     fn hooks(&mut self) -> Hooks<'_> {
         Hooks {

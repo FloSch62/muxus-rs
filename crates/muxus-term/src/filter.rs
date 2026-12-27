@@ -320,7 +320,7 @@ impl StreamFilter {
         let plain = self.state == State::Ground
             && !self.runs
             && self.partial.is_empty()
-            && input.is_ascii()
+            && ascii(input)
             && memchr::memchr(0x1b, input).is_none();
         if plain {
             self.printed_by(input);
@@ -1190,6 +1190,23 @@ fn rewritten(text: &[u8]) -> bool {
         index = at + 1;
     }
     false
+}
+
+/// Whether all of these bytes are ASCII. Every write is asked, so it is asked in the fewest
+/// steps: eight words at a time, with no way out before the end, which a write that is not
+/// ASCII does not need to be fast.
+fn ascii(bytes: &[u8]) -> bool {
+    let (blocks, rest) = bytes.as_chunks::<64>();
+    let mut high = [0u64; 8];
+    for block in blocks {
+        let (words, _) = block.as_chunks::<8>();
+        for (high, word) in high.iter_mut().zip(words) {
+            *high |= u64::from_ne_bytes(*word);
+        }
+    }
+    let rest = rest.iter().fold(0u8, |all, byte| all | byte);
+    let high = high.iter().fold(0, |all, word| all | word);
+    high & 0x8080_8080_8080_8080 == 0 && rest < 0x80
 }
 
 fn push_decoded(out: &mut Vec<u8>, text: &[u8]) {
