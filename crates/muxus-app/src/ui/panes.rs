@@ -1144,6 +1144,7 @@ impl AppShell {
         )
         .icon_size(14.)
         .padding(2.)
+        .tooltip(self.tab_close_label(tab))
         .on_click(cx.listener(move |this, _, window, cx| {
             cx.stop_propagation();
             this.request_close_tab_terminal(&close_id, window, cx);

@@ -1047,6 +1047,17 @@ impl AppShell {
         }
     }
 
+    /// What the × of a tab says it does (`closeButtonLabel`).
+    pub(crate) fn tab_close_label(&self, tab: &TerminalTab) -> String {
+        use muxus_app::state::pane_actions::KeptTabCloseAction as Close;
+        let action = match self.prefs.kept_tab_close_action {
+            KeptTabCloseAction::Ask => Close::Ask,
+            KeptTabCloseAction::Detach => Close::Detach,
+            KeptTabCloseAction::End => Close::End,
+        };
+        muxus_app::state::pane_actions::close_button_label(tab, action, &self.tabs.tabs)
+    }
+
     /// "End terminal…" of a tab's menu.
     pub(crate) fn end_tab_terminal(&mut self, tab_id: &str, cx: &mut Context<Self>) {
         self.close_kept_tab_as(tab_id, KeptTabCloseAction::End, cx);
