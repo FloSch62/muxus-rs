@@ -47,6 +47,21 @@ pub mod media_controls {
     /// The room around a film, and the shade at the foot of its picture: how far down the
     /// shade (of 1) it is how dark.
     pub const FILM_ROOM: &str = "#000000";
+    /// What a film that plays in its small window says where it was, and that window: the
+    /// shade under its controls and what more of it lies at the window's head and foot,
+    /// the disc of a film that waits with its sign and that of one that plays, what is
+    /// played of the timeline with its thumb, and the rest of it and all of it while the
+    /// film waits, the time.
+    pub const PIP_MESSAGE: (&str, f32) = ("#ffffff", 0.8);
+    pub const PIP_INK: &str = "#ffffff";
+    pub const PIP_SCRIM: f32 = 0.758;
+    pub const PIP_EDGE: f32 = 0.5;
+    pub const PIP_DISC: &str = "#004a77";
+    pub const PIP_DISC_SIGN: &str = "#c2e7ff";
+    pub const PIP_DISC_PLAYING: f32 = 0.2;
+    pub const PIP_PLAYED: &str = "#a8c7fa";
+    pub const PIP_TRACK: f32 = 0.32;
+    pub const PIP_TIME: f32 = 0.8;
     pub const FILM_SHADE: [(f32, f32); 16] = [
         (0., 0.),
         (0.081, 0.01),

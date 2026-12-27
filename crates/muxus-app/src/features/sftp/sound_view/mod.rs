@@ -216,6 +216,8 @@ struct Film {
     fullscreen: bool,
     /// The window was not on the whole screen before the film took it.
     took_screen: bool,
+    /// The film plays in its small window.
+    small: bool,
     _hiding: Option<Task<()>>,
 }
 
@@ -349,6 +351,7 @@ impl SoundView {
                 full_focus: cx.focus_handle().tab_stop(true),
                 fullscreen: false,
                 took_screen: false,
+                small: false,
                 _hiding: None,
             }),
             _opening: Some(opening),
@@ -607,6 +610,20 @@ impl SoundView {
         cx.notify();
     }
 
+    /// The film plays in its small window, or no longer: the menu says the other.
+    pub fn set_picture_in_picture(&mut self, on: bool, cx: &mut Context<Self>) {
+        if let Some(film) = &mut self.film
+            && film.small != on
+        {
+            film.small = on;
+            cx.notify();
+        }
+    }
+
+    pub fn in_picture_in_picture(&self) -> bool {
+        self.film.as_ref().is_some_and(|film| film.small)
+    }
+
     /// The size of a film's controls.
     pub fn film_size(&self) -> Option<FilmSize> {
         self.film.as_ref().map(|film| film.size)
@@ -635,7 +652,8 @@ impl SoundView {
         cx.notify();
     }
 
-    fn picture_in_picture(&mut self, cx: &mut Context<Self>) {
+    /// The menu's "Picture in picture", or "Exit picture-in-picture".
+    pub fn picture_in_picture(&mut self, cx: &mut Context<Self>) {
         self.menu = None;
         cx.emit(SoundViewEvent::PictureInPicture);
         cx.notify();
@@ -1185,13 +1203,19 @@ impl SoundView {
                         entry(1, "sound-speed", "SlowMotionVideo", "Playback speed")
                             .on_click(cx.listener(|this, _, _, cx| this.show_speeds(false, cx))),
                     );
+                // The row that moves a film into its small window brings it back from there.
+                let small = match self.in_picture_in_picture() {
+                    true => ("PictureInPictureExit", "Exit picture-in-picture"),
+                    false => ("PictureInPictureAlt", "Picture in picture"),
+                };
                 if self.film.is_some() {
                     menu.child(
-                        entry(2, "sound-pip", "PictureInPictureAlt", "Picture in picture")
-                            .on_click(cx.listener(|this, _, window, cx| {
+                        entry(2, "sound-pip", small.0, small.1).on_click(cx.listener(
+                            |this, _, window, cx| {
                                 this.picture_in_picture(cx);
                                 window.blur(cx);
-                            })),
+                            },
+                        )),
                     )
                 } else {
                     menu

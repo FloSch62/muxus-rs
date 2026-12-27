@@ -608,7 +608,7 @@ pub fn main() {
                     // `MUXUS_AUDIO`: what is done in the player of a sound file once the file is
                     // read, in order: `play` (or pause), `seek:<seconds>`, `run:<milliseconds>`
                     // (so much of the sound is heard), `volume:<0 to 1>`, `mute`,
-                    // `rate:<speed>`, `menu`, `speeds`, `over:<play|timeline|volume|slider|more|none>`
+                    // `rate:<speed>`, `menu`, `speeds`, `pip` (a film's small window), `over:<play|timeline|volume|slider|more|none>`
                     // (the pointer is there). The sound plays to nobody, against a clock that
                     // only `run` moves, so a picture of it is the same each time.
                     let audio = std::env::var("MUXUS_AUDIO").ok();
@@ -661,6 +661,7 @@ pub fn main() {
                                     "mute" => player.toggle_mute(cx),
                                     "rate" => player.set_rate(value.parse().unwrap_or(1.), cx),
                                     "menu" => player.toggle_menu(cx),
+                                    "pip" => player.picture_in_picture(cx),
                                     "speeds" => player.show_speeds(false, cx),
                                     "over" => player.point_at(
                                         match value {

@@ -425,6 +425,102 @@ fn the_large_controls_are_where_the_engine_has_them(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn picture_in_picture_is_a_small_window_of_the_films_own(cx: &mut TestAppContext) {
+    let (video, mut cx, _clock, _seen) = open(FILM, "film.mp4", cx);
+    let cx = &mut cx;
+    let controls = opened(&video, cx);
+    let small = |cx: &mut VisualTestContext| video.read_with(cx, |video, _| video.small_window());
+
+    // The menu's third row opens it; where the film was it says so, and the row is the
+    // way back.
+    controls.update(cx, |controls, cx| controls.toggle_menu(cx));
+    cx.run_until_parked();
+    let row = cx.debug_bounds("sound-pip").expect("the row");
+    cx.simulate_click(row.center(), Modifiers::none());
+    until(&video, cx, "the small window", |cx| small(cx).is_some());
+    redraw(&video, &controls, cx);
+    assert_eq!(cx.windows().len(), 2);
+    assert!(controls.read_with(cx, |controls, _| controls.in_picture_in_picture()));
+    assert!(
+        controls
+            .read_with(cx, |controls, _| controls.menu())
+            .is_none()
+    );
+    let (x, y) = ((ROOM.0 - 640.) / 2., (ROOM.1 - 360.) / 2.);
+    let away = rect(cx, "video-away");
+    assert!(
+        (away.0 - (x + 16.)).abs() < 0.02 && (away.1 - (y + 8.)).abs() < 0.02,
+        "{away:?}"
+    );
+    assert!((away.3 - 20.).abs() < 0.02, "{away:?}");
+
+    // The window: the film's picture, and under the pointer its controls.
+    let window = small(cx).expect("the small window");
+    let mut there = VisualTestContext::from_window(window, cx);
+    there.run_until_parked();
+    let whole = there
+        .debug_bounds("pip-window")
+        .expect("the window's picture");
+    // The pointer is somewhere else: the picture alone.
+    there.simulate_mouse_move(
+        point(whole.size.width + px(40.), whole.size.height + px(40.)),
+        None,
+        Modifiers::none(),
+    );
+    there.run_until_parked();
+    assert!(there.debug_bounds("pip-play").is_none());
+    there.simulate_mouse_move(whole.center(), None, Modifiers::none());
+    there.run_until_parked();
+    let (wide, high) = (f32::from(whole.size.width), f32::from(whole.size.height));
+    // The disc of 48 in the middle of what is above the last 30, the icons at the head.
+    near(
+        rect(&mut there, "pip-play"),
+        ((wide - 48.) / 2., (high - 30.) / 2. - 24., 48., 48.),
+    );
+    near(rect(&mut there, "pip-close"), (wide - 28., 5., 24., 24.));
+    near(rect(&mut there, "pip-back"), (wide - 52., 5., 24., 24.));
+    near(
+        rect(&mut there, "pip-timeline"),
+        (20., high - 54.5, wide - 40., 16.),
+    );
+
+    // Its disc plays the film, ten seconds on is the film's end, the sound's sign mutes.
+    let press = |there: &mut VisualTestContext, name: &'static str| {
+        let place = there
+            .debug_bounds(name)
+            .unwrap_or_else(|| panic!("{name} is drawn"));
+        there.simulate_click(place.center(), Modifiers::none());
+        there.run_until_parked();
+    };
+    press(&mut there, "pip-play");
+    until(&video, cx, "the film to play", |cx| {
+        !controls.read_with(cx, |controls, _| controls.sound().paused)
+    });
+    press(&mut there, "pip-mute");
+    assert!(controls.read_with(cx, |controls, _| controls.sound().muted));
+
+    // Its cross closes it and stops the film, which is where it was again.
+    press(&mut there, "pip-close");
+    until(&video, cx, "the film to stop", |cx| {
+        controls.read_with(cx, |controls, _| controls.sound().paused)
+    });
+    assert!(small(cx).is_none());
+    assert_eq!(cx.windows().len(), 1);
+    assert!(!controls.read_with(cx, |controls, _| controls.in_picture_in_picture()));
+    redraw(&video, &controls, cx);
+    assert!(cx.debug_bounds("video-away").is_none());
+
+    // The row again, and then the row's other word: the film comes back and plays on.
+    for on in [true, false] {
+        controls.update(cx, |controls, cx| controls.picture_in_picture(cx));
+        until(&video, cx, "the small window to follow", |cx| {
+            small(cx).is_some() == on
+        });
+        assert_eq!(cx.windows().len(), 1 + usize::from(on));
+    }
+}
+
+#[gpui::test]
 fn a_film_whose_pictures_nothing_decodes_plays_its_sound(cx: &mut TestAppContext) {
     let (video, mut cx, _clock, seen) = open(HEVC, "clip.mp4", cx);
     let cx = &mut cx;
