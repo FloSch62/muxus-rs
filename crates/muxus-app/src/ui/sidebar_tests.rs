@@ -153,6 +153,20 @@ impl Harness<'_> {
     }
 }
 
+/// `layout/Sidebar.tsx` makes the fields of a panel 30px tall, whatever their own `sx`
+/// asks for, and the search field's `sx` starts its glass 10px in (`pl: 1.25`).
+#[gpui::test]
+fn the_search_field_is_as_dense_as_the_fields_of_a_panel(cx: &mut TestAppContext) {
+    let h = harness(cx);
+    let field = h.cx.debug_bounds("sidebar-search").expect("the field");
+    let glass =
+        h.cx.debug_bounds("sidebar-search-glass")
+            .expect("its glass");
+    assert_eq!(field.size.height, px(30.));
+    assert_eq!(glass.left() - field.left(), px(10.));
+    assert_eq!(glass.size.width, px(17.));
+}
+
 /// The drag was never wired: rows only reordered from their menus. A host dragged onto a
 /// folder's middle moves into it.
 #[gpui::test]

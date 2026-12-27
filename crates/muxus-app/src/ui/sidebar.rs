@@ -89,6 +89,9 @@ use crate::ui::sidebar_shells::LocalShells;
 pub(crate) const UNSAVED_KEPT_KEY: &str = "rex-unsaved";
 /// How far the button or mark at a host row's end reaches past the padding of other rows.
 const ROW_END_REACH: f32 = 3.;
+/// `'& .MuiOutlinedInput-root.MuiInputBase-sizeSmall:not(.MuiInputBase-multiline)': { height: 30 }`
+/// of `layout/Sidebar.tsx`: fields in a panel are as dense as the rows under them.
+const PANEL_FIELD_HEIGHT: f32 = 30.;
 
 /// Now, in milliseconds since the epoch.
 pub(crate) fn now_ms() -> i64 {
@@ -1250,11 +1253,19 @@ impl Render for SessionSidebar {
         let search_focus = self.search.read(cx).focus_handle(cx);
 
         // As tall as the other panels' title rows and the tab strip beside them, so search,
-        // titles and tabs share one line.
+        // titles and tabs share one line. The field itself is as dense as every field of a
+        // panel: `Sidebar.tsx` sets its small inputs to 30px, which outweighs the
+        // `tabStripHeight - 6` of the input's own `sx`; that `sx` starts it 10px in (`pl: 1.25`).
         let mut search = FormField::input("sidebar-search", &self.search)
-            .compact(layout::TAB_STRIP_HEIGHT - 6., 13.)
+            .compact(PANEL_FIELD_HEIGHT, 13.)
+            .padding_left(10.)
             .keep_placeholder()
-            .start(icon("Search", 17., p.action.active));
+            .start(
+                div()
+                    .flex()
+                    .debug_selector(|| "sidebar-search-glass".into())
+                    .child(icon("Search", 17., p.action.active)),
+            );
         if !self.filter.is_empty() {
             search = search.end_edge().end(
                 IconButton::new("sidebar-clear-search", "Clear")
@@ -1280,6 +1291,7 @@ impl Render for SessionSidebar {
                 div()
                     .flex_1()
                     .min_w_0()
+                    .debug_selector(|| "sidebar-search".into())
                     .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
                         match event.keystroke.key.as_str() {
                             "escape" => {
