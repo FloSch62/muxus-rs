@@ -7,15 +7,19 @@ use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use indexmap::IndexMap;
-use muxus_app::features::wsl::{WslChanged, WslFeed, distribution_pictures};
+use muxus_app::features::wsl::{
+    WslChanged, WslFeed, distribution_pictures, refresh_wsl_distributions,
+};
 use muxus_app::hosts::sidebar_sessions::{KeptLink, KeptLinkState};
 use muxus_app::hosts::wsl::{
     WslHostPlacementChange, WslListing, is_wsl_host_key, launcher_tooltip, place_wsl_hosts,
-    wsl_folder_changes, wsl_order_changes, wsl_run_label, wsl_shell_launchers, wsl_stop_question,
+    wsl_folder_changes, wsl_order_changes, wsl_run_label, wsl_session_ready, wsl_shell_launchers,
+    wsl_stop_question,
 };
 use muxus_app::hosts::{ManagedHost, managed::managed_host_ref};
 use muxus_app::sidebar::folder_mutations::FolderMove;
 use muxus_core::api::WslDistribution;
+use muxus_core::protocol::TerminalServerMessage;
 use muxus_local::profile::{opens_wsl_distribution, saved_wsl_shell_profile};
 use muxus_store::prefs::state::{LocalShellProfileConfig, WslHostPlacement};
 use muxus_ui::gpui_kit::prelude::FluentBuilder;
@@ -468,6 +472,27 @@ impl AppShell {
         if muxus_core::platform::Platform::current() == muxus_core::platform::Platform::Windows {
             feed.update(cx, |feed, cx| feed.watch(cx));
         }
+    }
+
+    /// What a terminal's session says that concerns WSL (`terminal-session.ts`): a shell
+    /// that is ready in a distribution tells which one and where it starts, and since a
+    /// terminal that opens starts its distribution and one that ends may let it stop, the
+    /// list is read again on both.
+    pub(crate) fn wsl_session_news(
+        &mut self,
+        tab_id: &str,
+        message: &TerminalServerMessage,
+        cx: &mut Context<Self>,
+    ) {
+        match message {
+            TerminalServerMessage::Ready { wsl: Some(wsl), .. } => {
+                wsl_session_ready(&mut self.tabs, tab_id, wsl);
+            }
+            TerminalServerMessage::Exit { .. }
+                if self.tabs.tab(tab_id).is_some_and(|tab| tab.wsl.is_some()) => {}
+            _ => return,
+        }
+        refresh_wsl_distributions(cx);
     }
 
     /// Read the installed WSL distributions, unless they were read a moment ago.

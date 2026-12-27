@@ -84,6 +84,15 @@ pub fn wsl_host_picture(name: &str, cx: &App) -> Option<Arc<Image>> {
     WslFeed::global(cx)?.read(cx).picture_of(name)
 }
 
+/// Ask which distributions run now, without waiting for the list to be read again by itself
+/// (`refreshWslDistributions`): something was just started in one, a terminal in one opened
+/// or ended, or one turned out to have stopped.
+pub fn refresh_wsl_distributions(cx: &mut App) {
+    if let Some(feed) = WslFeed::global(cx) {
+        feed.update(cx, |feed, cx| feed.read(cx));
+    }
+}
+
 /// The shared list of distributions (see the module docs).
 pub struct WslFeed {
     backend: Backend,

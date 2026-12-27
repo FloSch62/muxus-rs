@@ -7,7 +7,9 @@ use std::collections::{BTreeSet, HashSet};
 
 use indexmap::IndexMap;
 use muxus_core::api::WslDistribution;
-use muxus_core::wsl::wsl_distribution_of;
+use muxus_core::environments::is_kept_target;
+use muxus_core::protocol::WslSessionInfo;
+use muxus_core::wsl::{wsl_distribution_of, wsl_windows_path};
 use muxus_local::profile::{opens_wsl_distribution, wsl_shell_profile};
 use muxus_session::environments::EnvironmentSource;
 use muxus_store::prefs::state::{LocalShellProfileConfig, WslHostPlacement};
@@ -15,7 +17,9 @@ use muxus_store::prefs::state::{LocalShellProfileConfig, WslHostPlacement};
 use crate::features::environments::model::EnvironmentHost;
 use crate::features::settings::texts::wsl_state_label;
 use crate::hosts::managed::{ManagedHost, wsl_managed_hosts};
+use crate::model::SessionProfile;
 use crate::sidebar::folder_mutations::FolderMove;
+use crate::state::tabs::{TabPatch, TabsState, TerminalTab, WslHome};
 
 pub use crate::hosts::host_sessions::{is_wsl_host_key, wsl_host_key};
 
@@ -82,6 +86,42 @@ pub fn wsl_source(
 ) -> Option<EnvironmentSource> {
     (interactive || wsl_running(distributions, distribution))
         .then(|| EnvironmentSource::wsl(distribution))
+}
+
+/// What a tab learns when its shell is ready in a WSL distribution (`ready.wsl` in
+/// `terminal-session.ts`): which distribution it is in and the home folder there, and the
+/// folder it starts in until its shell reports one; some never do. A terminal a server keeps
+/// is wherever it was left, which its server tells. Returns whether the tab changed.
+pub fn wsl_session_ready(tabs: &mut TabsState, tab_id: &str, wsl: &WslSessionInfo) -> bool {
+    let Some(tab) = tabs.tab(tab_id) else {
+        return false;
+    };
+    let kept = matches!(
+        &tab.profile,
+        Some(SessionProfile::Local(profile)) if is_kept_target(profile.environment.as_ref())
+    );
+    let nowhere = tab.terminal_cwd.as_deref().is_none_or(str::is_empty);
+    let cwd = (nowhere && !kept).then(|| wsl_windows_path(&wsl.cwd, &wsl.distribution));
+    tabs.update(
+        tab_id,
+        TabPatch {
+            wsl: Some(Some(WslHome {
+                distribution: wsl.distribution.clone(),
+                home: wsl.home.clone(),
+            })),
+            terminal_cwd: cwd.map(Some),
+            ..Default::default()
+        },
+    )
+}
+
+/// The folder a terminal reports, as the window keeps it (`followCwd`): this computer's
+/// files are known by their Windows paths, those in WSL too.
+pub fn followed_cwd(tab: &TerminalTab, reported: &str) -> String {
+    match &tab.wsl {
+        Some(wsl) if reported.starts_with('/') => wsl_windows_path(reported, &wsl.distribution),
+        _ => reported.to_string(),
+    }
 }
 
 /// Whether a distribution runs, in a few words; none when WSL did not say.
@@ -1219,6 +1259,81 @@ pub(crate) mod tests {
             unfiled
         ));
         assert_eq!(unfiled.path.as_deref(), Some(""));
+    }
+
+    #[test]
+    fn a_tab_learns_its_distribution_and_where_its_shell_starts() {
+        let local = |shell: &str, args: &[&str], environment: Option<serde_json::Value>| {
+            SessionProfile::Local(crate::model::LocalProfile {
+                shell: Some(shell.into()),
+                args: Some(args.iter().map(|arg| (*arg).to_owned()).collect()),
+                environment: environment
+                    .map(|target| serde_json::from_value(target).expect("a target")),
+                ..Default::default()
+            })
+        };
+        let said = WslSessionInfo {
+            distribution: "Ubuntu".into(),
+            home: "/home/me".into(),
+            cwd: "/home/me/work".into(),
+        };
+        let mut tabs = TabsState::with_pane("pane-test", IdGen::sequential());
+        let plain = tabs.open(local("wsl.exe", &[], None), "WSL");
+        assert!(wsl_session_ready(&mut tabs, &plain, &said));
+        let tab = tabs.tab(&plain).expect("the tab");
+        assert_eq!(
+            tab.wsl,
+            Some(WslHome {
+                distribution: "Ubuntu".into(),
+                home: "/home/me".into(),
+            })
+        );
+        assert_eq!(
+            tab.terminal_cwd.as_deref(),
+            Some(r"\\wsl.localhost\Ubuntu\home\me\work")
+        );
+        // What its shell reports from then on is kept by the Windows path too; the folders
+        // of Windows it is in already have one.
+        assert_eq!(
+            followed_cwd(tab, "/home/me/src"),
+            r"\\wsl.localhost\Ubuntu\home\me\src"
+        );
+        assert_eq!(followed_cwd(tab, "/mnt/c/Users/me"), r"C:\Users\me");
+        assert_eq!(followed_cwd(tab, r"C:\Users\me"), r"C:\Users\me");
+        // The same news again changes nothing, and a folder the shell reported stays.
+        assert!(!wsl_session_ready(&mut tabs, &plain, &said));
+        tabs.update(
+            &plain,
+            TabPatch {
+                terminal_cwd: Some(Some(r"\\wsl.localhost\Ubuntu\srv".into())),
+                ..Default::default()
+            },
+        );
+        wsl_session_ready(&mut tabs, &plain, &said);
+        assert_eq!(
+            tabs.tab(&plain).and_then(|tab| tab.terminal_cwd.as_deref()),
+            Some(r"\\wsl.localhost\Ubuntu\srv")
+        );
+
+        // A terminal a server keeps is wherever it was left, which its server tells.
+        let kept = tabs.open(
+            local(
+                "wsl.exe",
+                &["-d", "Ubuntu"],
+                Some(serde_json::json!({"kind": "tmux", "session": "main"})),
+            ),
+            "main",
+        );
+        assert!(wsl_session_ready(&mut tabs, &kept, &said));
+        let tab = tabs.tab(&kept).expect("the tab");
+        assert!(tab.wsl.is_some());
+        assert_eq!(tab.terminal_cwd, None);
+
+        // A shell of this computer reports its folders as they are.
+        let cmd = tabs.open(local("cmd.exe", &[], None), "cmd");
+        let tab = tabs.tab(&cmd).expect("the tab");
+        assert_eq!(followed_cwd(tab, "/home/me"), "/home/me");
+        assert!(!wsl_session_ready(&mut tabs, "gone", &said));
     }
 
     #[test]
