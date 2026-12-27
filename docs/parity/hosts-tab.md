@@ -9,12 +9,12 @@ before it and are tracked elsewhere (`hosts::{sections,table,navigation,drop,sid
 `sidebar::{open_host,row_clicks,host_drag}`).
 
 ```bash
-cargo test -p muxus-app --lib -- features::hosts_tab        # 50 tests
+cargo test -p muxus-app --lib -- features::hosts_tab        # 54 tests
 cargo build -p muxus-app --example scenes
 # The tab where the window's pane shows it in the `hosts-tab` screenshot (hack/capture.mjs):
 hack/shot.sh --env MUXUS_WINDOW=fullscreen out.png -- target/debug/examples/scenes hosts_tab
 python3 hack/compare.py out.png ../muxus/docs/assets/screenshots/hosts-tab.png cmp --crop 334,97,1079,750
-# MUXUS_THEME=dark; MUXUS_HOSTS_TAB_SCENE=table | running | table-running | empty
+# MUXUS_THEME=dark; MUXUS_HOSTS_TAB_SCENE=table | running | table-running | empty | kept | table-kept
 ```
 
 ## Design
@@ -29,7 +29,8 @@ python3 hack/compare.py out.png ../muxus/docs/assets/screenshots/hosts-tab.png c
   mounts a card when it scrolls near and draws an outline before; here only the boxes within
   600px of what shows are drawn at all, and nothing has to be measured afterwards.
 - `view.rs` is the view (`HostsTab`), `controls.rs`, `card.rs`, `table.rs` and `rows.rs` draw
-  its parts, `dnd.rs` is the drag. The view owns the search, the kind filter, the selection, the
+  its parts, `dnd.rs` is the drag, `kept.rs` what a host's line says of the servers that keep
+  its sessions, the hosts that are not saved and the drag of a session. The view owns the search, the kind filter, the selection, the
   keyboard focus and the scroll position; the catalog, the folders' styles and order, the
   window's tabs and kept sessions, the live counts and the preferences are set from outside.
 - Menus, dialogs, opening and writing are the window's: the tab emits `HostsTabEvent`s (open a
@@ -46,9 +47,11 @@ python3 hack/compare.py out.png ../muxus/docs/assets/screenshots/hosts-tab.png c
 | Cards / table toggle, "Arrange by folder", "Add host…" | `HostsViewImpl.tsx`, `LayoutToggle` | done | `SetView`, `SetSort`, `AddHost` |
 | Sections: the hosts in no folder first and without a heading, a folder's icon in its colour, its path and count, the menu of a folder on its heading, empty folders ("Add host…", "Drop here" during a drag) | `HostListControls.tsx` | done | `shown_sections`, `section_rendered`; `FolderMenu` with the hosts a search leaves |
 | Cards: icon tile with the live dot, name (cut in its middle), ×n, address, hover border, selected look, focus outline, the menu button | `HostCard.tsx` | done | On whole pixels like the client's grid (`card_slot`); the text keeps the track's width (`card_spare`) |
-| This computer's card and row ("Local terminal", "Shell on this computer") | `RunCard`, `RunTableRow` | done | `OpenLocalTerminal`, `LocalMenu` |
+| This computer's card and row ("Local terminal", "Shell on this computer") | `RunCard`, `RunTableRow` | done | `RunItem::local`, `run_card`, `run_row`; `OpenLocalTerminal`, `LocalMenu` |
+| A host that keeps sessions: after its address "Unreachable ·" and "read 5 min ago" while the listing is not current, then the way out ("Sign in", "retry", "Start Rex", the ring that stops connecting, the mark that reads its sessions) | `RunningLine`, `RexHostNotes`, `RexHostMark` | done (0.18) | `kept.rs` `running_line` over `features::rex::host_mark`; `KeptMark { key, ask }`. In the table the line is the address cell |
+| "Session hosts not saved": the hosts with kept sessions that are no saved host, after the hosts in no folder and before the folders (a sorted table lists them first), each with "Not saved", "Save as host", its sessions, its + and its menu; none while a kind is picked | `UnsavedRexHost`, `HostsViewImpl.tsx` | done (0.18) | `ListShape::unsaved`, `ListLayout::unsaved`, `unsaved_group`; `UnsavedHost { key, ask }` with `UnsavedAsk::{Open, NewSessionMenu, Menu, Save}`. They are no part of the sections: the arrow keys and a drag of hosts pass them by |
 | Table: sticky header, select-all box, six columns that sort, rows with box, icon, dot, cells, "Open" in green or when it was last used | `HostTable.tsx` | done | Columns sized like the CSS grid (`table_columns`); least width 860px, then it scrolls sideways |
-| What runs on a host beneath it: tabs, kept sessions and their terminals, status, where, fold, close, menu; a host found by its rows stays listed | `CardRows`, `TableRunningRows`, `SessionRow.tsx` | done | Rows of tmux sessions and of tabs; see below for Rex |
+| What runs on a host beneath it: tabs, kept sessions and their terminals, status, where, the server's mark, fold, close, menu; a session dragged before or after another of its host; a host found by its rows stays listed | `CardRows`, `TableRunningRows`, `SessionRow.tsx` | done (0.18) | `rows.rs`; `session_mark` of `features::rex::host_mark`, the ring of "Working 31%" on its track; a row too narrow for the name and the report drops the report whole. `kept.rs` `with_session_drag`, `PlaceSession` |
 | The + and × of a host that runs something | `RunningActions`, `NewOnHost.tsx` | done | `new_on_host`: opens what new terminals are set to be, or `NewSessionMenu` where that is asked |
 | Clicks: open or select by the sidebar's gesture, Ctrl/Cmd toggles, Shift selects a range, middle click another session, right click and ⋮ the menu (the selection's when the host is in it) | `HostsViewImpl.tsx` | done | `HostSelection::activate`, `menu_moves` |
 | Keys: arrows over the cards as they wrap or the rows, Shift extends, Home/End, Enter, Shift+Enter, Space, Ctrl+A, Escape, Delete; one tab stop | `HostsViewImpl.tsx`, `host-navigation.ts` | done | `list_key`, `key_activation`, `tab_stop`; the focused host scrolls into view under the header |
@@ -81,10 +84,19 @@ pixels per px: **1.46%** (light) and **1.76%** (dark) of the pixels differ by mo
   "Kept running for its 2 sessions"), the distribution's picture, the kind filter "WSL" and the
   shell menu (`HostsTab::set_wsl`; “WSL distributions as hosts” in `transports.md`). Scene:
   the window with `MUXUS_SCENE=hosts-tab MUXUS_SCENE_WSL=1`.
-- **Rex**: the Rex mark and notes of a host (`RexHostMark`, `RexHostNotes`, a stale listing in
-  `RunningLine`), the group "Session hosts not saved" with "Save as host", and moving a Rex
-  session among its neighbours. The place is kept: a card's line ends with its actions, its marks
-  and its menu, and `empty_list` takes the number of unsaved hosts.
+- **Rex**: ported (see the table): the mark and the notes of a host in its line, the group
+  "Session hosts not saved" with "Save as host", and a session dragged among its neighbours.
+  What they ask is the window's to do, as for the rows of the Hosts panel
+  (`ui/hosts_tab.rs`): `KeptMark` is `SidebarAction::KeptSessions`, `UnsavedHost` opens what
+  was typed (`OpenTypedHost`), the + menu (`NewOn::Typed`), the panel's menu of such a host
+  (`SidebarMenu::KeptHost`) or the editor (`SaveKeptHost`), and `PlaceSession` goes to the hub.
+  The client has no picture of these; `MUXUS_HOSTS_TAB_SCENE=kept` and `table-kept` show every
+  state beside each other (build-01 with the sessions of the documentation's `rex.png`, hosts as
+  they were last seen, one connecting, one whose server does not run, two that are not saved;
+  captured for a look as `rex-hosts-tab-kept-light.png` and `rex-hosts-tab-kept-table-dark.png`).
+  Left: Alt+Arrow does not move a session here, since its row is no keyboard stop (next point):
+  the pointer and the row's menu do; and a session's row is not dragged out of the tab onto a
+  pane.
 - The rows beneath a host are no keyboard stops of their own; they are reached with the pointer.
 - While a drag scrolls the list near an edge, it scrolls as the pointer moves, not on a timer.
 - **In the window** (`ui/hosts_tab.rs`): a tab of the hosts gets its view when the window is next
@@ -93,8 +105,9 @@ pixels per px: **1.46%** (light) and **1.76%** (dark) of the pixels differ by mo
   beneath a host, the editors, the deletes, the script dialog, `hostsTabView` and `hostsTabSort`.
   The menus of a host, a folder, this computer and a row are the panel's, drawn over the tab
   (`SessionSidebar::open_menu_outside`), so they show with the panel folded away too. The
-  folder's menu acts on the whole folder, not on what a search left of it; the + of a host
-  starts a session without asking which kind; "Move up" and "Move down" follow the panel's order.
+  folder's menu acts on the whole folder, not on what a search left of it; the + of a host asks
+  which kind where new terminals are set to be asked for (`SidebarMenu::NewOnHost`, at the
+  pointer); "Move up" and "Move down" follow the panel's order.
 - **Drags across the tab's edge**: hosts picked up in the tab are filed by a drop on the panel's
   folders and open on the tab strip they are dropped on (`DraggedHosts`, `DragStarted`); hosts
   picked up in the panel are filed where they are dropped in the tab (`set_host_drag`,
