@@ -6201,4 +6201,100 @@ mod polish {
         assert!(open);
         assert_eq!(color, flag(1));
     }
+
+    /// The window that `open_main_window` opened since `known` were listed.
+    fn opened_window(
+        known: &mut Vec<gpui::WindowId>,
+        cx: &mut TestAppContext,
+    ) -> WindowHandle<AppShell> {
+        cx.run_until_parked();
+        let new = cx
+            .windows()
+            .into_iter()
+            .filter_map(|window| window.downcast::<AppShell>())
+            .find(|window| !known.contains(&window.window_id()))
+            .expect("a window of its own");
+        known.push(new.window_id());
+        new
+    }
+
+    /// Further windows open on the backend of the first, as `ui::run` sets them up.
+    fn allow_further_windows(fx: &Fixture, cx: &mut TestAppContext) {
+        let backend = fx.backend.clone();
+        cx.update(|cx| cx.set_global(crate::ui::MainWindowEnv { backend }));
+    }
+
+    /// The sessions the second side of a file browser offers are one list for the whole
+    /// program, and every window handed its own over whenever it was drawn and found
+    /// another's there: two windows with different tabs drew each other again without end.
+    /// A window hands its sessions over when they change, or when it comes into focus.
+    #[gpui::test]
+    fn two_windows_with_different_tabs_come_to_rest(cx: &mut TestAppContext) {
+        use muxus_app::features::sftp::services::services;
+
+        let fx = Fixture::start(|_| {});
+        let (window, ids) = window_with(&fx, &["web-01", "db-01"], cx);
+        allow_further_windows(&fx, cx);
+        // The list is handed over a few times while a window opens, not for ever: the count
+        // stops this test where the windows would not stop.
+        let handed = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let counted = handed.clone();
+        let _watch = cx.update(|cx| {
+            let side = services(cx).side;
+            cx.observe(&side, move |_, _| {
+                counted.set(counted.get() + 1);
+                assert!(
+                    counted.get() < 40,
+                    "the windows keep taking the list of sessions from each other"
+                );
+            })
+        });
+        let listed = |cx: &mut TestAppContext| -> Vec<String> {
+            cx.update(|cx| {
+                let side = services(cx).side;
+                side.read(cx)
+                    .tabs()
+                    .iter()
+                    .map(|tab| tab.id.clone())
+                    .collect()
+            })
+        };
+        assert_eq!(listed(cx), ids);
+
+        let mut known = vec![window.window_id()];
+        window
+            .update(cx, |shell, window, cx| {
+                let tab = shell.tabs.tab(&ids[0]).cloned().expect("the tab");
+                shell.open_tab_in_new_window(&tab, false, cx);
+                window.refresh();
+            })
+            .unwrap();
+        let new = opened_window(&mut known, cx);
+        frames(&window, cx);
+        frames(&new, cx);
+        let others: Vec<String> = new
+            .update(cx, |shell, _, _| {
+                shell.tabs.tabs.iter().map(|tab| tab.id.clone()).collect()
+            })
+            .unwrap();
+        assert_eq!(others.len(), 1);
+        assert!(!ids.contains(&others[0]));
+        // The window that opened last handed its sessions over last.
+        assert_eq!(listed(cx), others);
+        let at_rest = handed.get();
+        frames(&window, cx);
+        frames(&new, cx);
+        assert_eq!(handed.get(), at_rest);
+        // The first window comes into focus again: the list is its own.
+        window
+            .update(cx, |shell, window, cx| {
+                shell.sftp.window_in_focus();
+                cx.notify();
+                window.refresh();
+            })
+            .unwrap();
+        frames(&window, cx);
+        frames(&new, cx);
+        assert_eq!(listed(cx), ids);
+    }
 }

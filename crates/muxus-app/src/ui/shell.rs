@@ -207,6 +207,9 @@ impl AppShell {
                 // A page in a tab that holds the keyboard takes it from the window as the
                 // display server sees it; the window is the active one all the same.
                 this.window_active = window.is_window_active() || this.web_page_has_keyboard(cx);
+                if this.window_active {
+                    this.sftp.window_in_focus();
+                }
                 cx.notify();
             }),
             // What had the keyboard is no longer in the window (its tab went behind one with

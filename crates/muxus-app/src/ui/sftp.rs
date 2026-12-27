@@ -41,6 +41,19 @@ pub struct SftpState {
     editors: HashMap<String, (Entity<RemoteEditorWorkspace>, Subscription)>,
     /// The browser of the sidebar's File browser view.
     docked: Option<(Entity<DockedFileBrowser>, Subscription)>,
+    /// The sessions this window handed last to the second side of the file browsers. That
+    /// list is one for the whole program (`SftpServices::side`), so a window hands its own
+    /// over when they change or when it comes into focus, and not whenever another window's
+    /// are there: two windows with different tabs took the list from each other with every
+    /// frame, and neither came to rest.
+    side_tabs: Option<Vec<SideTab>>,
+}
+
+impl SftpState {
+    /// The window came into focus: its sessions are the ones the second side offers.
+    pub(crate) fn window_in_focus(&mut self) {
+        self.side_tabs = None;
+    }
 }
 
 fn status_name(status: TabStatus) -> &'static str {
@@ -343,6 +356,10 @@ impl AppShell {
                 profile: tab.profile.clone(),
             })
             .collect();
+        if self.sftp.side_tabs.as_deref() == Some(side_tabs.as_slice()) {
+            return;
+        }
+        self.sftp.side_tabs = Some(side_tabs.clone());
         let side = services(cx).side;
         if side.read(cx).tabs() != side_tabs.as_slice() {
             side.update(cx, |side, cx| side.set_tabs(side_tabs, cx));
