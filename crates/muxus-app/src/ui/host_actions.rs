@@ -26,8 +26,7 @@ use muxus_app::hosts::managed::alphabetize_managed_hosts;
 use muxus_app::hosts::tree::{all_containers, is_descendant_path, is_same_path, sibling_host_keys};
 use muxus_app::sidebar::folder_mutations::{delete_folder_plan, move_hosts_plan};
 use muxus_app::state::session_actions::{
-    connect_managed_host, connect_target, open_hosts_question, open_managed_hosts,
-    session_set_entry,
+    connect_managed_host, open_hosts_question, open_managed_hosts, session_set_entry,
 };
 use muxus_app::state::tabs::{TabStatus, TerminalTab};
 use muxus_core::api::HostOrderRequest;
@@ -129,20 +128,10 @@ impl AppShell {
                 HostEditorEvent::Saved { connect } => {
                     this.load_catalog(cx);
                     this.close_overlay("host-editor", window, cx);
-                    let now = Instant::now();
                     match connect {
-                        Some(ConnectTarget::Alias(alias)) => {
-                            connect_target(
-                                &mut this.tabs,
-                                &mut this.launch_guard,
-                                alias,
-                                alias,
-                                None,
-                                now,
-                            );
-                        }
+                        Some(ConnectTarget::Alias(alias)) => this.connect_typed(alias, cx),
                         Some(ConnectTarget::SavedHost(profile)) => {
-                            this.connect_host(&ManagedHost::profile((**profile).clone()), None, cx);
+                            this.connect_saved(&ManagedHost::profile((**profile).clone()), cx);
                         }
                         None => {}
                     }

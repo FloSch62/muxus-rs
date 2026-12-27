@@ -4,7 +4,6 @@
 //! asked about files with unsaved edits before the app quits or restarts to update.
 
 use std::rc::Rc;
-use std::time::Instant;
 
 use muxus_app::features::desktop::events::{DesktopEvent, DesktopEvents};
 use muxus_app::features::desktop::launch::{LaunchHost, PlannedAction, PlannedLaunch, plan_launch};
@@ -12,7 +11,6 @@ use muxus_app::features::desktop::unsaved_files::{WindowKey, WindowQuestions};
 use muxus_app::features::desktop::{always_on_top, unsaved_files};
 use muxus_app::features::sftp::editor::registry::confirm_discard_all_remote_editors;
 use muxus_app::hosts::ManagedHost;
-use muxus_app::state::session_actions::connect_target;
 use muxus_app::state::tabs::TabPatch;
 use muxus_core::api::{CommandLineLaunch, ManagedHostRef};
 use muxus_ui::gpui_kit::{App, AsyncApp, Context, Entity, Task, Window};
@@ -203,19 +201,9 @@ impl AppShell {
     }
 
     pub fn perform_launch(&mut self, planned: PlannedLaunch, cx: &mut Context<Self>) {
-        let now = Instant::now();
         let mut failed = false;
         match planned.action {
-            PlannedAction::ConnectTarget { target } => {
-                connect_target(
-                    &mut self.tabs,
-                    &mut self.launch_guard,
-                    &target,
-                    &target,
-                    None,
-                    now,
-                );
-            }
+            PlannedAction::ConnectTarget { target } => self.connect_typed(&target, cx),
             PlannedAction::OpenProfile {
                 profile,
                 title,
@@ -233,9 +221,7 @@ impl AppShell {
                 }
             }
             PlannedAction::ConnectHost { host } => match self.launch_host(&host) {
-                Some(host) => {
-                    self.connect_host(&host, None, cx);
-                }
+                Some(host) => self.connect_saved(&host, cx),
                 None => failed = true,
             },
             PlannedAction::LaunchFolder { hosts, .. } => {
@@ -244,7 +230,7 @@ impl AppShell {
                     .filter_map(|host| self.launch_host(host))
                     .collect();
                 for host in hosts {
-                    self.connect_host(&host, None, cx);
+                    self.connect_saved(&host, cx);
                 }
             }
             PlannedAction::OpenWorkspace { workspace } => {

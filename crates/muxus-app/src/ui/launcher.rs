@@ -8,7 +8,6 @@ use muxus_app::features::launcher::catalog::LauncherAction;
 use muxus_app::features::launcher::sessions::open_default_local_terminal;
 use muxus_app::features::launcher::{LauncherContext, LauncherEvent, open_quick_launcher};
 use muxus_app::model::SessionProfile;
-use muxus_app::state::session_actions::connect_target;
 use muxus_app::state::ui::SidebarView;
 use muxus_core::api::TunnelRecord;
 use muxus_ui::gpui_kit::{Context, Window};
@@ -58,7 +57,6 @@ impl AppShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let now = Instant::now();
         match event.clone() {
             LauncherEvent::Close => {
                 self.close_overlay("launcher", window, cx);
@@ -74,19 +72,8 @@ impl AppShell {
                 self.tabs.activate(&tab_id);
                 self.tabs.activate_editor(&tab_id, &path);
             }
-            LauncherEvent::ConnectHost(host) => {
-                self.connect_host(&host, None, cx);
-            }
-            LauncherEvent::ConnectTarget(target) => {
-                connect_target(
-                    &mut self.tabs,
-                    &mut self.launch_guard,
-                    &target,
-                    &target,
-                    None,
-                    now,
-                );
-            }
+            LauncherEvent::ConnectHost(host) => self.connect_saved(&host, cx),
+            LauncherEvent::ConnectTarget(target) => self.connect_typed(&target, cx),
             LauncherEvent::OpenLocalShell(profile) => self.open_saved_shell(&profile, false, cx),
             LauncherEvent::OpenHistory { query, selected_id } => {
                 self.open_history(&query, Some(selected_id), window, cx);

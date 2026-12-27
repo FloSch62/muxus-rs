@@ -1779,6 +1779,17 @@ impl AppShell {
         self.tabs_changed(cx);
     }
 
+    /// A saved host connected from somewhere other than its row, as a click on the row
+    /// connects it (`connectManagedHost`).
+    pub(crate) fn connect_saved(&mut self, host: &ManagedHost, cx: &mut Context<Self>) {
+        self.new_on_host(Some(&OpenableHost::Saved(host.clone())), false, cx);
+    }
+
+    /// A destination that was typed or named by a launch (`connectTarget`).
+    pub(crate) fn connect_typed(&mut self, target: &str, cx: &mut Context<Self>) {
+        self.new_on_host(Some(&OpenableHost::Typed(target.to_owned())), false, cx);
+    }
+
     /// What a host's menu asks of what keeps sessions on it (`SidebarAction::KeptSessions`).
     pub(crate) fn on_kept_ask(
         &mut self,

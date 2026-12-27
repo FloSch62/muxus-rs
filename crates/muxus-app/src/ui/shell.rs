@@ -3,7 +3,6 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Instant;
 
 use muxus_app::data_source::DataSource;
 use muxus_app::features::settings::{PrefsChanged, SettingsPrefs};
@@ -11,7 +10,7 @@ use muxus_app::hosts::ManagedHost;
 use muxus_app::model::Catalog;
 use muxus_app::sidebar::folder_prefs::FolderPrefs;
 use muxus_app::sidebar::live_counts::{LiveStatus, live_host_counts};
-use muxus_app::state::session_actions::{LaunchGuard, connect_target};
+use muxus_app::state::session_actions::LaunchGuard;
 use muxus_app::state::sidebar_rail::canvas_gaps;
 use muxus_app::state::tabs::{TabStatus, TabsState};
 use muxus_ui::gpui_kit::{
@@ -467,7 +466,6 @@ impl AppShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let now = Instant::now();
         match event {
             SidebarEvent::OpenHost {
                 host,
@@ -479,16 +477,7 @@ impl AppShell {
             SidebarEvent::OpenLocalShell { profile, plain } => {
                 self.open_saved_shell(profile, *plain, cx);
             }
-            SidebarEvent::QuickConnect(target) => {
-                connect_target(
-                    &mut self.tabs,
-                    &mut self.launch_guard,
-                    target,
-                    target,
-                    None,
-                    now,
-                );
-            }
+            SidebarEvent::QuickConnect(target) => self.connect_typed(target, cx),
             SidebarEvent::AddHost { prefill } => self.add_host(prefill.clone(), window, cx),
             SidebarEvent::Copied(text) => {
                 self.show_toast(Status::Success, format!("Copied \"{text}\""), cx)
