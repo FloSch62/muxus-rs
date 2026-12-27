@@ -3,20 +3,32 @@
 //! What a tool pane shows is decided in `muxus_app::state::pane_canvas` (`tool_pane_shows`);
 //! here are the connection each remote tool pane holds, the frame, and one function for each
 //! tool, which is where the package of that tool plugs its panel in.
+//!
+//! A tool's view is made once for its tab and kept. Its panel's title row is not drawn in a
+//! pane with a heading: the heading says what the pane shows and takes the row's buttons
+//! (`PanelActionsSlotContext`, [`AppShell::tool_pane_actions`]). A pane without a heading,
+//! alone under its tab, has the row above the tool.
 
 use std::collections::{HashMap, HashSet};
 
+use muxus_app::features::environments::hub::EnvironmentsHub;
+use muxus_app::features::environments::model::{EnvironmentHost, environment_host_for_profile};
+use muxus_app::features::environments::panel::{EnvironmentsPanel, PanelPlacement, workloads_view};
+use muxus_app::features::forwarding::panel::{ForwardingPanel, forwarding_panel};
 use muxus_app::features::forwarding::start::{DialAnswer, DialPrompt, dial_connection};
 use muxus_app::features::host_monitor::stats_pane::HostStatsPane;
 use muxus_app::features::sftp::panel::{SftpPanel, SftpPanelEvent};
 use muxus_app::features::sftp::placement::SftpPlace as BrowserPlace;
 use muxus_app::features::sftp::tool_pane::{FilesToolPane, files_tool_pane};
+use muxus_app::features::source_control::panel::{self as source_control, SourceControlPanel};
 use muxus_app::model::SessionProfile;
 use muxus_app::state::pane_canvas::{
-    ToolConnection, ToolPaneShows, editor_shown, tool_connection, tool_pane_shows,
+    ToolConnection, ToolPaneShows, editor_shown, headed_panes, tool_connection, tool_pane_shows,
 };
+use muxus_app::state::sidebar_rail::view_meta;
 use muxus_app::state::tab_state::{SftpPlace, TabPatch};
 use muxus_app::state::tabs::{TabStatus, TerminalTab};
+use muxus_app::state::ui::SidebarView;
 use muxus_app::state::workspace_layout::PaneTool;
 use muxus_core::protocol::{TerminalClientMessage, TerminalServerMessage};
 use muxus_session::{Backend, SessionEvent, SessionHandle};
@@ -29,6 +41,7 @@ use muxus_ui::theme::ActiveTheme;
 use muxus_ui::widgets::{Button, ButtonColor, pane_notice};
 
 use crate::ui::canvas::TabShown;
+use crate::ui::panels::{headed_panel, title_row};
 use crate::ui::prompts::{PromptReply, SessionPrompt};
 use crate::ui::shell::AppShell;
 
@@ -42,6 +55,50 @@ pub struct ToolPanes {
     /// The readings of the statistics panes, by tab. A pane keeps its last readings while
     /// its tab is behind another or has lost its connection.
     stats: HashMap<String, Entity<HostStatsPane>>,
+    /// The forwards of one connection, by tab (`ForwardingPanel connId`).
+    ports: HashMap<String, PortsPane>,
+    /// The workloads of one host, by tab (`HostWorkloads`).
+    workloads: HashMap<String, WorkloadsPane>,
+    /// Source control of one session, by tab (`SourceControlPanel tabId`).
+    git: HashMap<String, GitPane>,
+}
+
+impl ToolPanes {
+    /// The forwarding panels of the tool panes.
+    pub(crate) fn forwarding_panels(&self) -> impl Iterator<Item = Entity<ForwardingPanel>> + '_ {
+        self.ports.values().map(|pane| pane.panel.clone())
+    }
+}
+
+/// The forwards of a tab's connection. The panel is kept while its tab is a ports tool and
+/// follows the tab to the connection it is on.
+struct PortsPane {
+    conn_id: String,
+    panel: Entity<ForwardingPanel>,
+    /// The sign-in questions of what the panel starts.
+    _prompts: Subscription,
+}
+
+/// The workloads of a tab's host, on the window's hub.
+struct WorkloadsPane {
+    host_key: String,
+    /// The connection the host was last read over: it is read again when the tab is on
+    /// another (`[host, tab.connId]` of `HostWorkloads`).
+    read_over: Option<String>,
+    panel: Entity<EnvironmentsPanel>,
+    /// What the view asks of the window: sessions, the host editor.
+    _events: Subscription,
+}
+
+/// Source control of a tab's session, on the window's hub.
+struct GitPane {
+    panel: Entity<SourceControlPanel>,
+    shown: bool,
+}
+
+/// The keys of the sign-in questions a ports pane's panel asks start with this.
+fn ports_prompts(tab_id: &str) -> String {
+    format!("tool-tunnel:{tab_id}:")
 }
 
 /// A tool pane's own lease on an SSH connection without a shell (`useToolConnection`).
@@ -153,6 +210,9 @@ impl AppShell {
             self.sync_file_panes(in_view, window, cx);
             self.sync_stats_panes(in_view, &backend, cx);
         }
+        self.sync_ports_panes(cx);
+        self.sync_workloads_panes(window, cx);
+        self.sync_git_panes(in_view, cx);
         if changed {
             self.tabs_changed(cx);
         }
@@ -447,6 +507,228 @@ impl AppShell {
         }
     }
 
+    /// Keep a forwarding panel for every ports pane, on the connection its tab is on
+    /// (`Forwarding connId` of `ToolPane`). The panel outlives a lost connection: the pane
+    /// says so in its place, and the panel follows the tab to the next one.
+    fn sync_ports_panes(&mut self, cx: &mut Context<Self>) {
+        let mut wanted: HashMap<String, Option<String>> = HashMap::new();
+        for tab in &self.tabs.tabs {
+            if tab.tool != Some(PaneTool::Ports) {
+                continue;
+            }
+            let conn_id = match tool_pane_shows(tab) {
+                ToolPaneShows::Tool { conn_id, .. } => Some(conn_id),
+                _ => None,
+            };
+            wanted.insert(tab.id.clone(), conn_id);
+        }
+        // `useDialPrompts`: the questions a panel started leave the window with it.
+        let gone: Vec<String> = self
+            .canvas
+            .tools
+            .ports
+            .keys()
+            .filter(|tab_id| !wanted.contains_key(*tab_id))
+            .cloned()
+            .collect();
+        for tab_id in gone {
+            self.canvas.tools.ports.remove(&tab_id);
+            self.close_prompts_under(&ports_prompts(&tab_id), cx);
+        }
+        let Some(backend) = self.panels_backend() else {
+            return;
+        };
+        for (tab_id, conn_id) in wanted {
+            let Some(conn_id) = conn_id else {
+                continue;
+            };
+            if let Some(pane) = self.canvas.tools.ports.get_mut(&tab_id) {
+                if pane.conn_id != conn_id {
+                    pane.conn_id = conn_id.clone();
+                    pane.panel
+                        .update(cx, |panel, cx| panel.set_connection(Some(conn_id), cx));
+                }
+                continue;
+            }
+            let panel = forwarding_panel(backend.clone(), Some(conn_id.clone()), cx);
+            let prefix = ports_prompts(&tab_id);
+            let prompts = cx.subscribe(&panel, move |this, _, event, cx| {
+                this.on_forwarding_panel_event(&prefix, event, cx)
+            });
+            self.canvas.tools.ports.insert(
+                tab_id,
+                PortsPane {
+                    conn_id,
+                    panel,
+                    _prompts: prompts,
+                },
+            );
+        }
+    }
+
+    /// The host whose workloads a tab's pane shows (`host` of `HostWorkloads`): this
+    /// computer for a local session, else the sidebar's host of the session's profile, or
+    /// the address it was typed as. `None` for a session the hosts say nothing of yet.
+    fn workloads_host(&self, tab: &TerminalTab) -> Option<EnvironmentHost> {
+        match tab.profile.as_ref()? {
+            SessionProfile::Local(_) => Some(EnvironmentHost::local()),
+            profile => environment_host_for_profile(
+                profile,
+                &self.catalog.ssh.hosts,
+                &self.catalog.profiles,
+            ),
+        }
+    }
+
+    /// Keep a workloads view for every workloads pane that has a connection, bound to its
+    /// tab's host on the window's hub, and read the host when the pane opens and when its
+    /// tab is on another connection (`discoverHost(host, { automatic: false, interactive:
+    /// false })` of `HostWorkloads`): over the connection the pane holds, never dialing.
+    fn sync_workloads_panes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut wanted: HashMap<String, (EnvironmentHost, Option<String>)> = HashMap::new();
+        for tab in &self.tabs.tabs {
+            if tab.tool != Some(PaneTool::Workloads)
+                || !matches!(tool_pane_shows(tab), ToolPaneShows::Tool { .. })
+            {
+                continue;
+            }
+            if let Some(host) = self.workloads_host(tab) {
+                wanted.insert(tab.id.clone(), (host, tab.conn_id.clone()));
+            }
+        }
+        self.canvas.tools.workloads.retain(|tab_id, pane| {
+            wanted
+                .get(tab_id)
+                .is_some_and(|(host, _)| host.key == pane.host_key)
+        });
+        if wanted.is_empty() {
+            return;
+        }
+        let Some(hub) = self.environments_hub(cx) else {
+            return;
+        };
+        for (tab_id, (host, conn_id)) in wanted {
+            if let Some(pane) = self.canvas.tools.workloads.get_mut(&tab_id) {
+                if pane.read_over != conn_id {
+                    pane.read_over = conn_id;
+                    hub.update(cx, |hub, cx| hub.read_connected_host(host, cx));
+                }
+                continue;
+            }
+            let pane = self.open_workloads_pane(&hub, host, conn_id, window, cx);
+            self.canvas.tools.workloads.insert(tab_id, pane);
+        }
+    }
+
+    fn open_workloads_pane(
+        &mut self,
+        hub: &Entity<EnvironmentsHub>,
+        host: EnvironmentHost,
+        conn_id: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> WorkloadsPane {
+        let host_key = host.key.clone();
+        hub.update(cx, |hub, cx| hub.read_connected_host(host, cx));
+        let placement = PanelPlacement::Pane {
+            host_key: host_key.clone(),
+        };
+        let panel = workloads_view(hub.clone(), placement, window, cx);
+        let events = cx.subscribe_in(&panel, window, |this, _, event, window, cx| {
+            this.on_environments_panel_event(event, window, cx)
+        });
+        WorkloadsPane {
+            host_key,
+            read_over: conn_id,
+            panel,
+            _events: events,
+        }
+    }
+
+    /// Keep a source control view for every git pane that has a session to read, on the
+    /// window's hub, and tell each whether it is looked at (`Git tabId shown`): behind
+    /// another tab or under an open file it reads nothing.
+    fn sync_git_panes(&mut self, in_view: &HashSet<String>, cx: &mut Context<Self>) {
+        let mut wanted: HashMap<String, bool> = HashMap::new();
+        for tab in &self.tabs.tabs {
+            if tab.tool != Some(PaneTool::Git)
+                || !matches!(tool_pane_shows(tab), ToolPaneShows::Tool { .. })
+            {
+                continue;
+            }
+            let shown = self.window_visible && in_view.contains(&tab.id) && !editor_shown(tab);
+            wanted.insert(tab.id.clone(), shown);
+        }
+        self.canvas
+            .tools
+            .git
+            .retain(|tab_id, _| wanted.contains_key(tab_id));
+        if wanted.is_empty() {
+            return;
+        }
+        let Some(hub) = self.source_control_hub(cx) else {
+            return;
+        };
+        for (tab_id, shown) in wanted {
+            let pane = self
+                .canvas
+                .tools
+                .git
+                .entry(tab_id.clone())
+                .or_insert_with(|| GitPane {
+                    panel: source_control::source_control_pane(hub.clone(), tab_id, cx),
+                    shown: false,
+                });
+            if pane.shown != shown {
+                pane.shown = shown;
+                pane.panel
+                    .update(cx, |panel, cx| panel.set_shown(shown, cx));
+            }
+        }
+    }
+
+    /// Whether a tab's pane has a heading (`headed` of `PaneCanvas`): the heading takes the
+    /// buttons of the tool's title row, and the row itself is left out.
+    fn tool_pane_headed(&self, tab: &TerminalTab) -> bool {
+        !self.focus_mode
+            && headed_panes(
+                &self.tabs.root,
+                self.tabs.is_grouped(),
+                self.tabs.zoomed_pane_id.as_deref(),
+            )
+            .contains(&tab.pane_id)
+    }
+
+    /// The forwarding panel of a ports pane, once it is made.
+    #[cfg(test)]
+    pub(crate) fn ports_pane(&self, tab_id: &str) -> Option<Entity<ForwardingPanel>> {
+        self.canvas
+            .tools
+            .ports
+            .get(tab_id)
+            .map(|pane| pane.panel.clone())
+    }
+
+    /// The workloads view of a workloads pane, once it is made.
+    #[cfg(test)]
+    pub(crate) fn workloads_pane(&self, tab_id: &str) -> Option<Entity<EnvironmentsPanel>> {
+        self.canvas
+            .tools
+            .workloads
+            .get(tab_id)
+            .map(|pane| pane.panel.clone())
+    }
+
+    /// The source control view of a git pane, once it is made.
+    #[cfg(test)]
+    pub(crate) fn git_pane(&self, tab_id: &str) -> Option<Entity<SourceControlPanel>> {
+        self.canvas
+            .tools
+            .git
+            .get(tab_id)
+            .map(|pane| pane.panel.clone())
+    }
+
     /// The file browser of a files pane, once it has files to show.
     #[cfg(test)]
     pub(crate) fn files_pane(&self, tab_id: &str) -> Option<Entity<SftpPanel>> {
@@ -465,16 +747,42 @@ impl AppShell {
 
     /// What a tool puts in the heading of its pane (`PanelActionsSlotContext`: the buttons
     /// of its panel's title row, which the pane does not draw): the file browser's few
-    /// actions.
+    /// actions, "Read again" of the workloads, "Refresh" of source control. Port forwarding
+    /// of one connection has no title row and so nothing to put there, and neither have the
+    /// statistics.
     pub(crate) fn tool_pane_actions(
         &mut self,
         tab: &TerminalTab,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
-        match self.canvas.tools.files.get(&tab.id) {
-            Some(pane) => pane.panel.update(cx, |panel, cx| panel.header_actions(cx)),
-            None => Vec::new(),
+        // Only a tool that is shown has buttons: a pane that waits for its connection says so
+        // in the tool's place.
+        if !matches!(tool_pane_shows(tab), ToolPaneShows::Tool { .. }) {
+            return Vec::new();
         }
+        let tools = &self.canvas.tools;
+        match tab.tool {
+            Some(PaneTool::Files) => tools.files.get(&tab.id).map(|pane| {
+                pane.panel.update(cx, |panel, cx| {
+                    panel.set_headless(true, cx);
+                    panel.header_actions(cx)
+                })
+            }),
+            Some(PaneTool::Workloads) => tools.workloads.get(&tab.id).map(|pane| {
+                pane.panel.update(cx, |panel, cx| {
+                    panel.set_actions_in_heading(true, cx);
+                    panel.header_actions(cx)
+                })
+            }),
+            Some(PaneTool::Git) => tools.git.get(&tab.id).map(|pane| {
+                pane.panel.update(cx, |panel, cx| {
+                    panel.set_actions_in_heading(true, cx);
+                    panel.header_actions(cx)
+                })
+            }),
+            _ => None,
+        }
+        .unwrap_or_default()
     }
 
     /// `ToolPane`: the tool of a tab, or what the pane says while it has nothing to show.
@@ -507,11 +815,13 @@ impl AppShell {
             ToolPaneShows::Nothing => return tool_sheet(cx).into_any_element(),
             ToolPaneShows::Tool { tool, conn_id } => (tool, conn_id),
         };
+        // Without a heading above the pane, the tool has its panel's title row.
+        let headed = self.tool_pane_headed(tab);
         let panel = match tool {
-            PaneTool::Files => self.render_files_tool(tab, &conn_id, shown, window, cx),
+            PaneTool::Files => self.render_files_tool(tab, &conn_id, headed, shown, window, cx),
             PaneTool::Ports => self.render_ports_tool(tab, &conn_id, visible, cx),
-            PaneTool::Git => self.render_git_tool(tab, visible, cx),
-            PaneTool::Workloads => self.render_workloads_tool(tab, &conn_id, visible, cx),
+            PaneTool::Git => self.render_git_tool(tab, headed, visible, cx),
+            PaneTool::Workloads => self.render_workloads_tool(tab, &conn_id, headed, visible, cx),
             PaneTool::Stats => self.render_stats_tool(tab, &conn_id, cx),
             PaneTool::New => None,
         };
@@ -523,15 +833,20 @@ impl AppShell {
     /// connection or, for a local session, on this computer's files. It is kept by
     /// `sync_file_panes`, which hands it the place the tab kept (`tab.sftp_place`) and the
     /// folder to start in (`tab.terminal_cwd`), and keeps its place and opens its files.
+    /// Under a heading the browser leaves its title row out (`headed`); alone under its tab
+    /// it draws the row itself, as it does in the sidebar.
     fn render_files_tool(
         &mut self,
         tab: &TerminalTab,
         _conn_id: &str,
+        headed: bool,
         _shown: TabShown,
         _window: &mut Window,
-        _cx: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let pane = self.canvas.tools.files.get(&tab.id)?;
+        pane.panel
+            .update(cx, |panel, cx| panel.set_headless(headed, cx));
         Some(
             div()
                 .size_full()
@@ -542,44 +857,78 @@ impl AppShell {
     }
 
     /// Port forwarding of one connection (`ForwardingPanel connId` of a tab with `tool:
-    /// ports`). The panel of `features::forwarding` lists the tunnels of the whole window
-    /// beside the canvas and cannot be told a connection, so nothing is shown yet: the panel
-    /// for one connection plugs in here.
+    /// ports`): the panel of `features::forwarding` for the connection the pane holds, that
+    /// connection's forwards alone. It has no title row, in a pane with a heading or
+    /// without. `sync_ports_panes` keeps it.
     fn render_ports_tool(
         &mut self,
-        _tab: &TerminalTab,
+        tab: &TerminalTab,
         _conn_id: &str,
         _visible: bool,
         _cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        None
+        let pane = self.canvas.tools.ports.get(&tab.id)?;
+        Some(
+            div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .child(pane.panel.clone())
+                .into_any_element(),
+        )
     }
 
-    /// Source control of the folder a session is in (`SourceControlPanel tabId shown` of a
-    /// tab with `tool: git`). There is no source control on this branch yet: its panel plugs
-    /// in here, for `tab.id`.
+    /// Source control of the folders a session is in (`SourceControlPanel tabId shown` of a
+    /// tab with `tool: git`): the view of `features::source_control` for `tab.id`, which
+    /// `sync_git_panes` keeps and tells whether it is looked at.
     fn render_git_tool(
         &mut self,
-        _tab: &TerminalTab,
-        _visible: bool,
-        _cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
-        None
-    }
-
-    /// The containers and virtual machines of one host (`HostWorkloads`: `EnvironmentsPanel
-    /// fixedHostKey` of a tab with `tool: workloads`). The panel of `features::environments`
-    /// shows what the window's hub is set to and cannot be fixed to a host, so the pane says
-    /// what upstream says until the host is found: the panel for one host plugs in here, for
-    /// the host `tab.profile` names.
-    fn render_workloads_tool(
-        &mut self,
-        _tab: &TerminalTab,
-        _conn_id: &str,
+        tab: &TerminalTab,
+        headed: bool,
         _visible: bool,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        Some(pane_notice(cx.theme(), "Looking up host…", None).into_any_element())
+        let panel = self.canvas.tools.git.get(&tab.id)?.panel.clone();
+        if headed {
+            return Some(tool_view(panel));
+        }
+        let actions = panel.update(cx, |panel, cx| {
+            panel.set_actions_in_heading(false, cx);
+            panel.header_actions(cx)
+        });
+        let icon = view_meta(SidebarView::SourceControl).icon;
+        Some(headed_panel(
+            title_row(icon, source_control::TITLE, actions),
+            panel,
+        ))
+    }
+
+    /// The containers and virtual machines of one host (`HostWorkloads`: `EnvironmentsPanel
+    /// fixedHostKey` of a tab with `tool: workloads`): the view of `features::environments`
+    /// bound to the host `tab.profile` names, which `sync_workloads_panes` keeps. Until the
+    /// hosts say which host that is, the pane says what upstream says.
+    fn render_workloads_tool(
+        &mut self,
+        tab: &TerminalTab,
+        _conn_id: &str,
+        headed: bool,
+        _visible: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let Some(pane) = self.canvas.tools.workloads.get(&tab.id) else {
+            return Some(pane_notice(cx.theme(), "Looking up host…", None).into_any_element());
+        };
+        let panel = pane.panel.clone();
+        if headed {
+            return Some(tool_view(panel));
+        }
+        // "Workloads · web-01", with "Read again" at the row's end.
+        let (title, actions) = panel.update(cx, |panel, cx| {
+            panel.set_actions_in_heading(false, cx);
+            (panel.title(cx), panel.header_actions(cx))
+        });
+        let icon = view_meta(SidebarView::Environments).icon;
+        Some(headed_panel(title_row(icon, title, actions), panel))
     }
 
     /// The readings of one host (`HostStatsPane connId visible` of a tab with `tool: stats`):
@@ -602,6 +951,17 @@ impl AppShell {
             None => pane_notice(cx.theme(), "Reading statistics…", None).into_any_element(),
         })
     }
+}
+
+/// A tool's view filling its pane.
+fn tool_view(view: impl IntoElement) -> AnyElement {
+    div()
+        .size_full()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .child(view)
+        .into_any_element()
 }
 
 /// The frame of a tool (`Stack` of `ToolPane`): the pane's height, on the sheet's color.

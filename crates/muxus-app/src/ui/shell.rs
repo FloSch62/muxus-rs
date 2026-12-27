@@ -160,6 +160,8 @@ pub struct AppShell {
     pub rail: crate::ui::rail::RailState,
     /// The pages of the tabs and panes that are still to be filled (`ui::new_tab`).
     pub new_tab: crate::ui::new_tab::NewTabState,
+    /// What the panels of other packages keep in this window (`ui::panels`).
+    pub panels: crate::ui::panels::WindowPanels,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -275,6 +277,7 @@ impl AppShell {
             bars: Default::default(),
             rail: Default::default(),
             new_tab: Default::default(),
+            panels: Default::default(),
             _subscriptions: subscriptions,
         };
         shell.sync_tab_grouping(cx);
@@ -406,6 +409,7 @@ impl AppShell {
 
     pub fn set_catalog(&mut self, catalog: Catalog, cx: &mut Context<Self>) {
         self.environments_catalog_loaded(&catalog, cx);
+        self.source_control_catalog_loaded(&catalog, cx);
         if self.catalog == catalog {
             return;
         }
@@ -572,6 +576,7 @@ impl Render for AppShell {
         self.sync_sftp(window, cx);
         self.sync_prompt_dialog(window, cx);
         self.sync_environments(cx);
+        self.sync_source_control(cx);
         self.sync_program_status();
         self.feed_sidebar(window, cx);
         let theme = *cx.theme();

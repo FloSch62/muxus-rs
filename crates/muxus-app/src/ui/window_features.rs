@@ -16,6 +16,8 @@ use muxus_app::features::forwarding::model::ForwardsSummary;
 use muxus_app::features::forwarding::panel::{
     ForwardingPanel, ForwardingPanelEvent, forwarding_panel,
 };
+use muxus_app::features::forwarding::refresh::live_connections_key;
+use muxus_app::features::forwarding::start::DialPrompt;
 use muxus_app::features::history::view::{HistoryEvent, open_history};
 use muxus_app::features::notices::update_view::{
     UpdateNoticeEvent, UpdateNotification, update_notification,
@@ -136,14 +138,17 @@ impl WorkspaceLayoutHost for ShellLayoutHost {
     }
 }
 
+/// The keys of the sign-in questions the sidebar's forwarding panel asks start with this.
+const SIDEBAR_TUNNEL_PROMPTS: &str = "tunnel-prompt:";
+
 /// The window's feature state.
 pub struct WindowFeatures {
     pub layout_mirror: Rc<RefCell<LayoutMirror>>,
     pub command_buttons: Option<Entity<CommandButtons>>,
     pub action_bar: Option<Entity<ActionBar>>,
     pub multi_exec_control: Option<Entity<MultiExecControl>>,
+    /// The sidebar's Port forwarding view, made when it first comes to the front.
     pub forwarding: Option<Entity<ForwardingPanel>>,
-    pub forwarding_open: bool,
     pub dialog_host: Option<Entity<DialogHost>>,
     pub update_notice: Option<Entity<UpdateNotification>>,
     pub secret_sender: Option<Entity<SecretSender>>,
@@ -172,7 +177,6 @@ impl Default for WindowFeatures {
             action_bar: None,
             multi_exec_control: None,
             forwarding: None,
-            forwarding_open: false,
             dialog_host: None,
             update_notice: None,
             secret_sender: None,
@@ -654,52 +658,75 @@ impl AppShell {
     }
 
     /// The forwarding panel is made when its view first comes to the front; whether it is
-    /// in front is the sidebar's to say (`forwardingOpen`).
+    /// in front is the sidebar's to say (`forwardingOpen`). It and the panels of the tool
+    /// panes hear when a connection of this window comes or goes.
     pub fn sync_forwarding_panel(&mut self, cx: &mut Context<Self>) {
         let open = self.rail.sidebar.forwarding_open;
         // `useDialPrompts`: the questions the panel started leave the window with it.
-        if self.features.forwarding_open && !open {
-            self.close_prompts_under("tunnel-prompt:", cx);
+        if self.panels.forwarding_front && !open {
+            self.close_prompts_under(SIDEBAR_TUNNEL_PROMPTS, cx);
         }
-        self.features.forwarding_open = open;
-        if open && self.features.forwarding.is_none() {
-            let Some(backend) = self.data.backend() else {
-                return;
-            };
+        self.panels.forwarding_front = open;
+        if open
+            && self.features.forwarding.is_none()
+            && let Some(backend) = self.panels_backend()
+        {
             let panel = forwarding_panel(backend, None, cx);
-            let subscription =
-                cx.subscribe(
-                    &panel,
-                    |this, _, event: &ForwardingPanelEvent, cx| match event {
-                        ForwardingPanelEvent::Prompt { prompt, reply } => {
-                            use muxus_app::features::forwarding::start::DialPrompt;
-                            let prompt = match prompt.clone() {
-                                DialPrompt::Auth(info) => {
-                                    crate::ui::prompts::SessionPrompt::Auth(info)
-                                }
-                                DialPrompt::HostKey(challenge) => {
-                                    crate::ui::prompts::SessionPrompt::HostKey(challenge)
-                                }
-                            };
-                            this.prompt_seq += 1;
-                            let key = format!("tunnel-prompt:{}", this.prompt_seq);
-                            this.queue_prompt(
-                                key,
-                                prompt,
-                                Some(crate::ui::prompts::PromptReply::Tunnel(reply.clone())),
-                                cx,
-                            );
-                        }
-                    },
-                );
+            let subscription = cx.subscribe(&panel, |this, _, event, cx| {
+                this.on_forwarding_panel_event(SIDEBAR_TUNNEL_PROMPTS, event, cx)
+            });
             self.features._subscriptions.push(subscription);
             self.features.forwarding = Some(panel);
         }
+        // `useForwardingRefresh`: a session's own forwards start while it connects and end
+        // with it, so the lists are read again the moment a connection comes or goes.
+        let connections =
+            live_connections_key(self.tabs.tabs.iter().map(|tab| tab.conn_id.as_deref()));
+        if self.panels.connections.as_ref() != Some(&connections) {
+            self.panels.connections = Some(connections);
+            for panel in self.forwarding_panels() {
+                panel.update(cx, |panel, cx| panel.connections_changed(cx));
+            }
+        }
+    }
+
+    /// Every forwarding panel of the window: the sidebar's and the tool panes'.
+    fn forwarding_panels(&self) -> Vec<Entity<ForwardingPanel>> {
+        self.features
+            .forwarding
+            .iter()
+            .cloned()
+            .chain(self.canvas.tools.forwarding_panels())
+            .collect()
+    }
+
+    /// A forwarding panel's dial asks a sign-in question: it is one of the window's
+    /// questions, under a key that starts with the panel's own `prefix`, so the panel's
+    /// questions can be taken back with it.
+    pub(crate) fn on_forwarding_panel_event(
+        &mut self,
+        prefix: &str,
+        event: &ForwardingPanelEvent,
+        cx: &mut Context<Self>,
+    ) {
+        let ForwardingPanelEvent::Prompt { prompt, reply } = event;
+        let prompt = match prompt.clone() {
+            DialPrompt::Auth(info) => crate::ui::prompts::SessionPrompt::Auth(info),
+            DialPrompt::HostKey(challenge) => crate::ui::prompts::SessionPrompt::HostKey(challenge),
+        };
+        self.prompt_seq += 1;
+        let key = format!("{prefix}{}", self.prompt_seq);
+        self.queue_prompt(
+            key,
+            prompt,
+            Some(crate::ui::prompts::PromptReply::Tunnel(reply.clone())),
+            cx,
+        );
     }
 
     /// Forwards changed elsewhere (a tunnel started from the launcher).
     pub fn refresh_forwards(&mut self, cx: &mut Context<Self>) {
-        if let Some(panel) = &self.features.forwarding {
+        for panel in self.forwarding_panels() {
             panel.update(cx, |panel, cx| panel.refresh(cx));
         }
     }

@@ -23,8 +23,8 @@ use muxus_app::state::rail_outline::{Outline, Seg, carve_half, connector};
 use muxus_app::state::sidebar_rail::{
     CONNECTOR_SLIDE_MS, RAIL_LABEL_OFFSET, RailAction, RailCarveEnd, RailEntry, RailItemId,
     appearance_label, badge_text, forwarding_label, pin_label, rail_ease, rail_entries,
-    rail_items_left_out, rail_key_target, revealed_width, roving_view, shown_view, transition,
-    view_meta, view_order,
+    rail_items_left_out, rail_key_target, revealed_width, roving_view, shown_view,
+    source_control_label, transition, view_meta, view_order,
 };
 use muxus_app::state::ui::{EnvironmentsScope, ShowsSidebar, SidebarState, SidebarView};
 use muxus_app::state::window_prefs;
@@ -489,6 +489,19 @@ impl AppShell {
                             }
                         }),
                     ),
+                    // The changed files of the session the window follows
+                    // (`useSourceControlCount`).
+                    SidebarView::SourceControl => {
+                        let changes = self.source_control_count();
+                        (
+                            source_control_label(changes),
+                            badge_text(changes).map(|text| CornerCount {
+                                text,
+                                bg: p.primary.main,
+                                ink: p.primary.contrast_text,
+                            }),
+                        )
+                    }
                     _ => (meta.label.to_string(), None),
                 };
                 Item {

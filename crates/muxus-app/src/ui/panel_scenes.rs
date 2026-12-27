@@ -1,0 +1,337 @@
+//! `MUXUS_SCENE=environments`, `tunnels` and `source-control`: the windows of the reference
+//! pictures of those names (`hack/capture.mjs`), with the sidebar's panel that other packages
+//! bring in front of web-01's terminal.
+//!
+//! A scene has no backend of the app's, and the panels' views are made on one. So these
+//! scenes start a sandbox of their own, as the packages' own scenes do
+//! (`examples/scenes/`): the documentation's demo hosts and tunnels in a scratch folder under
+//! the temporary directory, never the real home directory. Nothing is read from a host: what
+//! the capture's invented readings (`hack/capture-fakes.mjs`) say is handed to the views.
+//!
+//! - `environments`: web-01 after `status`; Workloads on web-01, 560 wide, with the ports the
+//!   host listens on, one of them forwarded.
+//! - `tunnels`: web-01; Port forwarding with the demo's three tunnels and the forward of
+//!   web-01's ssh_config.
+//! - `source-control`: web-01; Source control 450 wide on the repository of the capture. The
+//!   capture also opens a changed file's comparison above the terminal; that is the editor's,
+//!   which is made on the app's backend, and is not part of this scene.
+
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use muxus_app::features::environments::model::{EnvironmentHost, environment_host_for_managed};
+use muxus_app::features::host_editor::demo::{DemoSandbox, seed};
+use muxus_app::hosts::ManagedHost;
+use muxus_app::state::tabs::{TabPatch, TerminalTab};
+use muxus_app::state::ui::SidebarView;
+use muxus_core::api::{
+    ConnectionInfo, ForwardInfo, ForwardLifecycle, ForwardOrigin, ForwardStatus, ForwardType,
+};
+use muxus_core::environments::{
+    ContainerInfo, ContainerPort, ContainerRuntime, ContainerRuntimeEnvironment, HostEnvironment,
+    ListeningPort,
+};
+use muxus_core::source_control::{
+    GitChangeArea, GitChangeKind, GitFileChange, GitHead, GitRemote, GitRepository,
+    SourceControlStatusResponse,
+};
+use muxus_ui::gpui_kit::Context;
+
+use crate::ui::prefs::Prefs;
+use crate::ui::shell::AppShell;
+
+/// The host every one of these scenes is about.
+const HOST: &str = "web-01";
+
+/// Whether `scene` is one of this file's.
+pub fn is_panel_scene(scene: &str) -> bool {
+    matches!(scene, "environments" | "tunnels" | "source-control")
+}
+
+/// What these scenes need of the preferences: the widths the capture opens them with, and
+/// nothing read behind the scene's back (the sandbox has none of the demo's connections).
+pub fn prefs(scene: &str, prefs: &mut Prefs) {
+    if !is_panel_scene(scene) {
+        return;
+    }
+    prefs.discover_environments = false;
+    prefs.environment_refresh_seconds = 0.;
+    match scene {
+        "environments" => prefs.environments_panel_width = 560.,
+        "source-control" => prefs.sidebar_width = 450.,
+        _ => {}
+    }
+}
+
+/// Before the window's first frame: the sandbox the panels are made on, and what is known
+/// before a panel opens, so that nothing is asked of a host that is not there.
+pub fn set_up(shell: &mut AppShell, cx: &mut Context<AppShell>) {
+    let root = std::env::temp_dir().join(format!("muxus-panels-{}", std::process::id()));
+    let backend = DemoSandbox::create(&root)
+        .map_err(|error| error.to_string())
+        .and_then(|sandbox| sandbox.backend());
+    let backend = match backend {
+        Ok(backend) => backend,
+        Err(message) => {
+            eprintln!("the scene's sandbox did not start: {message}");
+            return;
+        }
+    };
+    if let Err(message) = futures_lite::future::block_on(seed(&backend)) {
+        eprintln!("the scene's sandbox was not seeded: {message}");
+    }
+    shell.panels.scene_backend = Some(backend);
+    // Source control shows what it is given.
+    if let Some(hub) = shell.source_control_hub(cx) {
+        hub.update(cx, |hub, _| hub.freeze());
+    }
+    // web-01's reading is there before its tab connects.
+    if let (Some(hub), Some(host)) = (shell.environments_hub(cx), web_host(shell)) {
+        hub.update(cx, |hub, cx| {
+            hub.show_reading(host, web_containers(), now_ms(), cx)
+        });
+    }
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as u64)
+        .unwrap_or_default()
+}
+
+/// web-01 as the workloads know the sidebar's host.
+fn web_host(shell: &AppShell) -> Option<EnvironmentHost> {
+    let host = shell
+        .catalog
+        .ssh
+        .hosts
+        .iter()
+        .find(|host| host.alias == HOST)
+        .cloned()
+        .map(ManagedHost::ssh)?;
+    environment_host_for_managed(&host)
+}
+
+/// web-01's tab.
+fn web_tab(shell: &AppShell) -> Option<TerminalTab> {
+    shell.tabs.active_tab().cloned()
+}
+
+/// The keyboard is no longer the terminal's once a panel was clicked: its caret is an
+/// outline in the pictures.
+fn leave_the_terminal(cx: &mut Context<AppShell>) {
+    cx.defer(|cx| {
+        for window in cx.windows() {
+            let _ = window.update(cx, |_, window, cx| window.blur(cx));
+        }
+    });
+}
+
+fn published(host_ip: &str, port: u16) -> ContainerPort {
+    ContainerPort {
+        host_ip: Some(host_ip.into()),
+        host_port: Some(port),
+        container_port: port,
+        protocol: "tcp".into(),
+    }
+}
+
+fn container(id: &str, name: &str, image: &str, ports: Vec<ContainerPort>) -> ContainerInfo {
+    ContainerInfo {
+        id: format!("{HOST}{id}"),
+        name: name.into(),
+        image: image.into(),
+        state: "running".into(),
+        status: "Up 12 days".into(),
+        ports,
+        compose_project: Some("edge".into()),
+        containerlab: None,
+    }
+}
+
+/// The Compose project the demo web servers run (`WEB_CONTAINERS`).
+fn web_containers() -> Vec<HostEnvironment> {
+    vec![HostEnvironment::Containers(ContainerRuntimeEnvironment {
+        runtime: ContainerRuntime::Docker,
+        version: Some("27.3.1".into()),
+        containers: vec![
+            container(
+                "a1",
+                "edge",
+                "registry.internal/edge:2.14.1",
+                vec![published("127.0.0.1", 8080)],
+            ),
+            container(
+                "b2",
+                "nginx",
+                "nginx:1.27-alpine",
+                vec![published("0.0.0.0", 443), published("0.0.0.0", 80)],
+            ),
+            container(
+                "c3",
+                "node-exporter",
+                "prom/node-exporter:v1.8.2",
+                vec![published("0.0.0.0", 9100)],
+            ),
+        ],
+    })]
+}
+
+fn listening(port: u16, addresses: &[&str], process: &str) -> ListeningPort {
+    ListeningPort {
+        port,
+        addresses: addresses.iter().map(|address| (*address).into()).collect(),
+        process: Some(process.into()),
+        pid: None,
+    }
+}
+
+/// What web-01 listens on (`PORTS`).
+fn web_ports() -> Vec<ListeningPort> {
+    vec![
+        listening(22, &["0.0.0.0", "::"], "sshd"),
+        listening(80, &["0.0.0.0"], "docker-proxy"),
+        listening(443, &["0.0.0.0"], "docker-proxy"),
+        listening(8080, &["127.0.0.1"], "docker-proxy"),
+        listening(9100, &["0.0.0.0"], "docker-proxy"),
+    ]
+}
+
+/// The `LocalForward 8080 127.0.0.1:8080` of web-01's ssh_config, running on `conn_id`.
+fn web_forward(conn_id: &str) -> ForwardInfo {
+    ForwardInfo {
+        id: "demo-forward".into(),
+        conn_id: conn_id.into(),
+        kind: ForwardType::Local,
+        bind_port: 8080,
+        target_host: Some("127.0.0.1".into()),
+        target_port: Some(8080),
+        origin: ForwardOrigin::Config,
+        lifecycle: ForwardLifecycle::Session,
+        status: ForwardStatus::Active,
+        error: None,
+        tunnel_id: None,
+    }
+}
+
+/// `environments`: a click on the rail's Workloads item, with web-01 the host it shows.
+pub fn open_workloads(shell: &mut AppShell, cx: &mut Context<AppShell>) {
+    if let (Some(hub), Some(host)) = (shell.environments_hub(cx), web_host(shell)) {
+        hub.update(cx, |hub, cx| hub.show_host(host, cx));
+    }
+    leave_the_terminal(cx);
+    cx.notify();
+}
+
+/// `environments`: a click on "Listening ports", answered with the capture's reading.
+pub fn show_listening_ports(shell: &mut AppShell, cx: &mut Context<AppShell>) {
+    let (Some(view), Some(host)) = (shell.environments_view(cx), web_host(shell)) else {
+        return;
+    };
+    let conn_id = web_tab(shell).and_then(|tab| tab.conn_id);
+    let forwards = conn_id.iter().map(|id| web_forward(id)).collect();
+    view.update(cx, |view, cx| {
+        view.show_ports(&host.key, web_ports(), conn_id, forwards, cx)
+    });
+}
+
+/// `tunnels`: a click on the rail's Port forwarding item.
+pub fn open_forwarding(shell: &mut AppShell, cx: &mut Context<AppShell>) {
+    shell.set_forwarding_open(true, cx);
+    leave_the_terminal(cx);
+}
+
+/// `tunnels`: the sandbox's tunnels as the panel read them, with web-01's connection and the
+/// forward its ssh_config starts, which the sandbox does not have.
+pub fn show_forwards(shell: &mut AppShell, cx: &mut Context<AppShell>) {
+    let (Some(panel), Some(tab)) = (shell.features.forwarding.clone(), web_tab(shell)) else {
+        return;
+    };
+    let Some(conn_id) = tab.conn_id else {
+        return;
+    };
+    let connection = ConnectionInfo {
+        id: conn_id.clone(),
+        target: HOST.into(),
+        host: "web-01.prod.internal".into(),
+        port: 22,
+        user: "deploy".into(),
+        metadata_alias: Some(HOST.into()),
+        profile_id: None,
+        use_config: Some(true),
+        sftp_available: true,
+    };
+    panel.update(cx, |panel, cx| {
+        let tunnels = panel.tunnels().to_vec();
+        panel.set_lists(tunnels, vec![web_forward(&conn_id)], vec![connection], cx)
+    });
+}
+
+fn change(path: &str, area: GitChangeArea, lines: (u32, u32)) -> GitFileChange {
+    let mut change = GitFileChange::new(path, area, GitChangeKind::Modified);
+    change.additions = Some(lines.0);
+    change.deletions = Some(lines.1);
+    change
+}
+
+/// The repository of the reference capture (`fakeSourceControl`).
+fn edge() -> GitRepository {
+    GitRepository {
+        root: "/home/deploy/edge".into(),
+        folders: vec!["/home/deploy".into()],
+        head: GitHead {
+            branch: Some("rollout".into()),
+            oid: Some("4f9d2c1a".repeat(5)),
+            upstream: Some("origin/rollout".into()),
+            ahead: Some(1),
+            behind: Some(0),
+        },
+        changes: vec![
+            change("deploy.sh", GitChangeArea::Staged, (4, 1)),
+            change("docker-compose.yml", GitChangeArea::Unstaged, (3, 2)),
+            change("README.md", GitChangeArea::Unstaged, (2, 0)),
+        ],
+        remotes: vec![GitRemote {
+            name: "origin".into(),
+            url: "https://git.example.net/ops/edge.git".into(),
+        }],
+        ..GitRepository::default()
+    }
+}
+
+/// `source-control`: a click on the rail's Source control item, with the session in the
+/// folder the capture's repository is found from.
+pub fn open_source_control(shell: &mut AppShell, cx: &mut Context<AppShell>) {
+    let Some(tab) = web_tab(shell) else {
+        return;
+    };
+    shell.tabs.update(
+        &tab.id,
+        TabPatch {
+            terminal_cwd: Some(Some("/home/deploy".into())),
+            ..Default::default()
+        },
+    );
+    shell.set_sidebar_view(SidebarView::SourceControl, cx);
+    // The hub follows the session from here on.
+    shell.sync_source_control(cx);
+    if let Some(hub) = shell.source_control_hub(cx) {
+        hub.update(cx, |hub, cx| {
+            let view = hub.scope_view(hub.followed());
+            let Some(scope) = view.scope else {
+                return;
+            };
+            hub.show_reading(
+                &scope,
+                SourceControlStatusResponse::Ok {
+                    git_version: Some("2.43.0".into()),
+                    repositories: vec![edge()],
+                    problems: Vec::new(),
+                },
+                cx,
+            );
+        });
+    }
+    leave_the_terminal(cx);
+    shell.tabs_changed(cx);
+}

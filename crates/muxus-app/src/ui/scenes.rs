@@ -20,6 +20,8 @@
 //!   called as a workspace of its own.
 //! - `host-key`: build-01 asking whether to trust its key.
 //! - `auth-prompt`: the bastion asking for its one-time code.
+//! - `environments`, `tunnels`, `source-control`: web-01 with Workloads, Port forwarding
+//!   or Source control in the sidebar's panel (`ui/panel_scenes.rs`).
 //!
 //! Others:
 //!
@@ -109,6 +111,7 @@ pub fn scene_prefs(scene: &str, prefs: &mut Prefs) {
     if scene.starts_with("strip-") {
         crate::ui::strip_scenes::prefs(scene, prefs);
     }
+    crate::ui::panel_scenes::prefs(scene, prefs);
 }
 
 /// What every reference picture has around its tabs: the workspace's name, the one port
@@ -234,6 +237,42 @@ pub fn open_scene(shell: &mut AppShell, scene: &str, cx: &mut Context<AppShell>)
             reference_window(shell);
             open_demo_host(shell, "bastion", cx);
             Vec::new()
+        }
+        // The sidebar's panels that other packages bring, each on a sandbox of the scene's
+        // own with the readings of the capture (`ui/panel_scenes.rs`).
+        "environments" => {
+            reference_window(shell);
+            crate::ui::panel_scenes::set_up(shell, cx);
+            open_demo_host(shell, "web-01", cx);
+            vec![
+                Step::Run("status", 600),
+                Step::Do(crate::ui::panel_scenes::open_workloads),
+                Step::Wait(600),
+                Step::Do(crate::ui::panel_scenes::show_listening_ports),
+            ]
+        }
+        "tunnels" => {
+            reference_window(shell);
+            crate::ui::panel_scenes::set_up(shell, cx);
+            open_demo_host(shell, "web-01", cx);
+            vec![
+                Step::Prompt,
+                Step::Wait(700),
+                Step::Do(crate::ui::panel_scenes::open_forwarding),
+                // The panel reads the sandbox's tunnels and hosts first.
+                Step::Wait(1500),
+                Step::Do(crate::ui::panel_scenes::show_forwards),
+            ]
+        }
+        "source-control" => {
+            reference_window(shell);
+            crate::ui::panel_scenes::set_up(shell, cx);
+            open_demo_host(shell, "web-01", cx);
+            vec![
+                Step::Prompt,
+                Step::Wait(700),
+                Step::Do(crate::ui::panel_scenes::open_source_control),
+            ]
         }
         "emptytab" => {
             open_demo_host(shell, "web-01", cx);

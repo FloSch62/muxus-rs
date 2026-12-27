@@ -3,6 +3,7 @@
 //! theme inside), the views it holds and the grip that resizes it
 //! (`components/PanelResizeHandle.tsx`). A view can fill the window beside the rail.
 
+use muxus_app::features::forwarding::panel as forwarding;
 use muxus_app::sidebar_width::{DEFAULT_SIDEBAR_WIDTH, clamp_sidebar_width};
 use muxus_app::state::flow_geometry::{CARD_INSET, CARD_RADIUS, rail_width};
 use muxus_app::state::sidebar_rail::{
@@ -21,6 +22,7 @@ use muxus_ui::theme::ActiveTheme;
 use muxus_ui::theme::sheet_scope::sheet_scope;
 use muxus_ui::widgets::{PanelEdge, PanelHeader, PanelResizeHandle};
 
+use crate::ui::panels::{headed_panel, title_row};
 use crate::ui::rail::paint_card;
 use crate::ui::shell::{AppShell, ShellMenu};
 
@@ -217,18 +219,28 @@ impl AppShell {
         } else if view == SidebarView::Files {
             views = views.child(placeholder_panel(view));
         }
-        views = match view {
-            SidebarView::Hosts | SidebarView::Files => views,
-            SidebarView::SourceControl => views.child(self.render_source_control_panel(window, cx)),
-            SidebarView::Environments => match self.render_environments_panel(window, cx) {
-                Some(panel) => views.child(panel),
-                None => views.child(placeholder_panel(view)),
-            },
-            SidebarView::Forwarding => match self.features.forwarding.clone() {
-                Some(panel) => views.child(panel),
-                None => views.child(placeholder_panel(view)),
-            },
+        // Source control is mounted when it first comes to the front and stays behind the
+        // others from then on (`sourceControlOpened`), while the rail has it.
+        let source_control = view == SidebarView::SourceControl;
+        if source_control
+            || (self.rail.source_control_opened
+                && self.rail_views().contains(&SidebarView::SourceControl))
+        {
+            views = match self.render_source_control_panel(cx) {
+                Some(panel) => views.child(behind(source_control, panel)),
+                None if source_control => views.child(placeholder_panel(view)),
+                None => views,
+            };
+        }
+        // Workloads and Port forwarding are in the card only while they are in front.
+        let front = match view {
+            SidebarView::Hosts | SidebarView::Files | SidebarView::SourceControl => None,
+            SidebarView::Environments => Some(self.render_environments_panel(window, cx)),
+            SidebarView::Forwarding => Some(self.render_forwarding_panel(cx)),
         };
+        if let Some(panel) = front {
+            views = views.child(panel.unwrap_or_else(|| placeholder_panel(view)));
+        }
 
         // Coming to the front, a view settles in: it fades in over the last pixels of its
         // way from the left (`muxus-sidebar-view`).
@@ -276,20 +288,25 @@ impl AppShell {
             .into_any_element()
     }
 
-    /// The Source control view: the Git repository of the folder the active session is in
-    /// (`components/source-control/SourceControlPanel.tsx`). The panel is not built yet:
-    /// this is where it mounts, under the sheet's theme, filling the card.
-    pub fn render_source_control_panel(
-        &mut self,
-        _: &mut Window,
-        _: &mut Context<Self>,
-    ) -> AnyElement {
-        placeholder_panel(SidebarView::SourceControl)
+    /// The Port forwarding view (`ForwardingPanel` without a connection in `Sidebar.tsx`):
+    /// the saved tunnels and the forwards of every connection, under the panel's title row
+    /// with the button that adds a tunnel. `None` in a window without a backend.
+    fn render_forwarding_panel(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let panel = self.features.forwarding.clone()?;
+        let actions = panel.update(cx, |panel, cx| panel.header_actions(cx));
+        Some(headed_panel(
+            title_row(
+                view_meta(SidebarView::Forwarding).icon,
+                forwarding::TITLE,
+                actions,
+            ),
+            panel,
+        ))
     }
 }
 
-/// A view that has nothing to mount (no backend, or a panel that is not built yet): its
-/// header, as every panel starts.
+/// A view that has nothing to mount (a window without a backend): its header, as every
+/// panel starts.
 fn placeholder_panel(view: SidebarView) -> AnyElement {
     let (icon, title) = match view {
         SidebarView::Files => ("FolderOpenOutlined", view_meta(view).label),

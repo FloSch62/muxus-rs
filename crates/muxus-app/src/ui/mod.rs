@@ -9,6 +9,7 @@
 //!   hosts' shells run locally.
 
 mod canvas;
+mod canvas_drop;
 mod closing;
 mod compare;
 mod confirm;
@@ -23,6 +24,8 @@ mod monitor_tab;
 mod new_tab;
 mod overlays;
 mod pane_heading;
+mod panel_scenes;
+mod panels;
 mod paste_dialog;
 mod paste_progress;
 mod perf;
@@ -53,6 +56,7 @@ mod sidebar_shells;
 #[cfg(test)]
 mod sidebar_tests;
 mod sidebar_view_bar;
+mod source_control;
 mod status_bar;
 mod strip;
 mod strip_actions;

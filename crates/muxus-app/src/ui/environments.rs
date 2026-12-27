@@ -1,7 +1,8 @@
 //! The window's containers and VMs (`AppShell.tsx`'s `useEnvironmentDiscovery` and
 //! `EnvironmentsPanel` placement): the hub that reads
-//! hosts as this window's tabs connect, the panel between the sidebar and the panes, and what
-//! they ask of the window (sessions, the host editor, sign-in questions).
+//! hosts as this window's tabs connect, the Workloads view in the sidebar's panel, and what
+//! they ask of the window (sessions, the host editor, sign-in questions). A tab's tool pane
+//! has a view of its own on the same hub (`ui::tool_pane`).
 //!
 //! Each window's hub and panel live in a global keyed by the window's shell, so the shell's own
 //! state stays as it was.
@@ -19,12 +20,14 @@ use muxus_app::features::environments::panel::{
 };
 use muxus_app::features::host_editor::view::{HostEditorTarget, NewHost};
 use muxus_app::hosts::ManagedHost;
+use muxus_app::state::sidebar_rail::view_meta;
 use muxus_app::state::tabs::{SessionSetEntry, TabPatch, TabStatus};
+use muxus_app::state::ui::SidebarView;
 use muxus_ui::gpui_kit::{
-    AnyElement, App, AppContext, Context, Entity, EntityId, Global, IntoElement, Subscription,
-    Window,
+    AnyElement, App, AppContext, Context, Entity, EntityId, Global, Subscription, Window,
 };
 
+use crate::ui::panels::{headed_panel, title_row};
 use crate::ui::shell::AppShell;
 
 /// One window's hub and panel.
@@ -69,7 +72,7 @@ impl AppShell {
         {
             return Some(slot.hub.clone());
         }
-        let backend = self.data.backend()?;
+        let backend = self.panels_backend()?;
         let hub = cx.new(|_| EnvironmentsHub::new(backend));
         let subscriptions = vec![
             cx.observe(&hub, |this, _, cx| {
@@ -160,6 +163,26 @@ impl AppShell {
             focused: self.window_active,
         };
         hub.update(cx, |hub, cx| hub.sync(input, cx));
+        self.shrink_workloads_for_a_new_tab(cx);
+    }
+
+    /// Workloads gives the window back when another tab comes to the front while it fills
+    /// the window: what was opened from it is not left behind it (`EnvironmentsPanel`'s
+    /// subscription to the tabs while `full`).
+    fn shrink_workloads_for_a_new_tab(&mut self, cx: &mut Context<Self>) {
+        if !(self.sidebar_full() && self.sidebar_view() == SidebarView::Environments) {
+            self.panels.filled_over = None;
+            return;
+        }
+        let front = self.tabs.active_id.clone().unwrap_or_default();
+        match &self.panels.filled_over {
+            Some(over) if *over != front => {
+                self.panels.filled_over = None;
+                self.set_sidebar_full(false, cx);
+            }
+            Some(_) => {}
+            None => self.panels.filled_over = Some(front),
+        }
     }
 
     /// The sidebar's hosts were (re)loaded.
@@ -196,6 +219,15 @@ impl AppShell {
             .update(cx, |sidebar, cx| sidebar.set_environment_marks(marks, cx));
     }
 
+    /// The sidebar's Workloads view, once it is made.
+    pub(crate) fn environments_view(
+        &self,
+        cx: &Context<Self>,
+    ) -> Option<Entity<EnvironmentsPanel>> {
+        self.environments_slot(cx, cx.entity_id())
+            .and_then(|slot| slot.panel.clone())
+    }
+
     /// A sidebar row's request.
     pub fn on_environments_request(
         &mut self,
@@ -215,7 +247,9 @@ impl AppShell {
         }
     }
 
-    /// The panel while it is open (not in focus mode), created on first use.
+    /// The Workloads view of the sidebar while it is open (not in focus mode), created on
+    /// first use: under the title row every panel opens with, which names it and has its
+    /// actions (`PanelHeader` of `EnvironmentsPanel.tsx`).
     pub fn render_environments_panel(
         &mut self,
         window: &mut Window,
@@ -253,11 +287,17 @@ impl AppShell {
         };
         // Its fill button shows whether the sidebar lets it fill the window.
         let fills = self.sidebar_full();
-        panel.update(cx, |panel, cx| panel.set_full(fills, cx));
-        Some(panel.into_any_element())
+        let (title, actions) = panel.update(cx, |panel, cx| {
+            panel.set_full(fills, cx);
+            (panel.title(cx), panel.header_actions(cx))
+        });
+        Some(headed_panel(
+            title_row(view_meta(SidebarView::Environments).icon, title, actions),
+            panel,
+        ))
     }
 
-    fn on_environments_panel_event(
+    pub(crate) fn on_environments_panel_event(
         &mut self,
         event: &EnvironmentsPanelEvent,
         window: &mut Window,
