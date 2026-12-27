@@ -1,8 +1,9 @@
 //! What the window's workspace saves of its arrangement, with the window on a backend: the
 //! runtime hears of every change to the tabs, as upstream's does of every change to its store
 //! (`useTabsStore.subscribe` in `workspace-persistence.ts`). And what a walk through the
-//! window beside the client's showed to be different: the temporary tab of a file, and the
-//! shortcuts of a window in which what had the keyboard is no longer shown.
+//! window beside the client's showed to be different: the temporary tab of a file, the
+//! shortcuts of a window in which what had the keyboard is no longer shown, and the question
+//! about unsaved files before the workspace dialog opens a workspace.
 
 // The fixture of the window's tests (`ui/shell_tests.rs` brings it in the same way): a
 // second module of one file, which the tests of a file of their own cannot avoid.
@@ -10,6 +11,7 @@
 #[path = "../../tests/it/support/mod.rs"]
 mod support;
 
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -17,7 +19,11 @@ use gpui::{TestAppContext, VisualTestContext, WindowHandle, px, size};
 use muxus_app::data_source::BackendSource;
 use muxus_app::features::settings::SettingsPrefs;
 use muxus_app::features::sftp::docked::DockedEvent;
+use muxus_app::features::sftp::editor::registry::{
+    RemoteEditorHandle, UnsavedFile, register_remote_editor_in,
+};
 use muxus_app::features::sftp::panel::SftpPanelEvent;
+use muxus_app::features::workspaces::WorkspaceDialog;
 use muxus_app::features::workspaces::model::SAVE_DELAY;
 use muxus_app::sidebar::folder_prefs::FolderPrefs;
 use muxus_app::state::pane_actions;
@@ -487,4 +493,119 @@ fn a_tab_that_comes_to_the_front_by_itself_takes_the_keyboard_from_the_body(
         on_terminal,
         "the tab that came to the front has the keyboard"
     );
+}
+
+/// The editor of a tab with one file nobody saved.
+struct EditedFile;
+
+impl RemoteEditorHandle for EditedFile {
+    fn unsaved(&self) -> Vec<UnsavedFile> {
+        vec![UnsavedFile::new("notes.txt", "/srv")]
+    }
+
+    fn close_active(&self) -> bool {
+        false
+    }
+}
+
+/// `openWorkspaceHere`: a workspace opened in the workspace dialog takes the place of the
+/// window's tabs, so their files with unsaved changes are asked about first, as they are when
+/// the top bar's menu opens it. The dialog opened the workspace without asking, and the
+/// question, where one was asked, was drawn under the dialog.
+#[gpui::test]
+fn the_workspace_dialog_asks_about_unsaved_files_before_a_workspace_opens(cx: &mut TestAppContext) {
+    let fx = Fixture::start(|_| {});
+    let window = window(&fx, cx);
+    cx.simulate_window_resize(window.into(), size(px(1200.), px(800.)));
+    let [a] = idle_tabs(&window, cx);
+    frames(&window, cx);
+    wait_stored(&fx, "the workspace the window saves by itself", cx, |_| {
+        true
+    });
+    let workspaces = window
+        .update(cx, |shell, _, _| shell.workspaces.clone())
+        .unwrap()
+        .expect("a workspace runtime");
+    // A copy is the workspace that is open; the first one is the one to go to.
+    workspaces.update(cx, |workspaces, cx| workspaces.save_as("Lab", cx).detach());
+    let open = |cx: &mut TestAppContext| {
+        workspaces.read_with(cx, |workspaces, _| workspaces.state().active_name.clone())
+    };
+    wait_until(cx, Duration::from_secs(20), "the copy", |cx| {
+        open(cx) == "Lab"
+    });
+
+    // A file of the tab has changes nobody saved.
+    let key = window
+        .update(cx, |_, window, _| {
+            window.window_handle().window_id().as_u64()
+        })
+        .unwrap();
+    let edited = register_remote_editor_in(Some(key), &a, Rc::new(EditedFile));
+    window
+        .update(cx, |shell, window, cx| shell.open_workspaces(window, cx))
+        .unwrap();
+    frames(&window, cx);
+    let dialog = |cx: &mut TestAppContext| {
+        window
+            .update(cx, |shell, _, _| {
+                let overlay = shell
+                    .overlays
+                    .iter()
+                    .find(|overlay| overlay.key == "workspaces");
+                overlay.and_then(|overlay| overlay.view.clone().downcast::<WorkspaceDialog>().ok())
+            })
+            .unwrap()
+    };
+    let other = |cx: &mut TestAppContext| {
+        workspaces.read_with(cx, |workspaces, _| {
+            let saved = workspaces.state().workspaces.iter();
+            saved
+                .clone()
+                .find(|workspace| workspace.name != "Lab")
+                .cloned()
+        })
+    };
+    wait_until(cx, Duration::from_secs(20), "the saved workspaces", |cx| {
+        other(cx).is_some()
+    });
+    let first = other(cx).expect("the first workspace");
+    let question = |cx: &mut TestAppContext| {
+        window
+            .update(cx, |shell, _, cx| {
+                let host = shell.features.dialog_host.as_ref()?;
+                host.read(cx).title().map(str::to_owned)
+            })
+            .unwrap()
+    };
+    let click_its_row = |cx: &mut TestAppContext| {
+        let dialog = dialog(cx).expect("the workspace dialog");
+        dialog.update(cx, |dialog, cx| dialog.request_open(&first.id, cx));
+        frames(&window, cx);
+    };
+
+    click_its_row(cx);
+    wait_until(cx, Duration::from_secs(5), "the question", |cx| {
+        frames(&window, cx);
+        question(cx).is_some()
+    });
+    assert_eq!(
+        question(cx).as_deref(),
+        Some("Discard changes to notes.txt?")
+    );
+    assert_eq!(open(cx), "Lab", "nothing is opened while the question is");
+    // Escape keeps the file, the workspace and the dialog.
+    cx.simulate_keystrokes(window.into(), "escape");
+    frames(&window, cx);
+    assert_eq!(question(cx), None);
+    assert_eq!(open(cx), "Lab");
+    assert!(dialog(cx).is_some());
+
+    // With nothing unsaved the workspace opens.
+    drop(edited);
+    click_its_row(cx);
+    wait_until(cx, Duration::from_secs(20), "the workspace", |cx| {
+        open(cx) == first.name
+    });
+    assert_eq!(question(cx), None);
 }

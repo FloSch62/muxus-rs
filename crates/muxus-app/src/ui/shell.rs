@@ -719,6 +719,7 @@ impl Render for AppShell {
         root = root.children(self.render_kept_dialogs());
         root = root.children(self.feature_layers());
         root = root.children(self.overlays.iter().map(|overlay| overlay.view.clone()));
+        root = root.children(self.question_layer());
         // Questions draw over feature dialogs: a script's hosts ask while Scripts is open.
         if let Some((dialog, _)) = &self.prompt_dialog {
             root = root.child(dialog.clone());

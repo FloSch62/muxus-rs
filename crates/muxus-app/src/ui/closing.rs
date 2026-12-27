@@ -16,7 +16,7 @@ use muxus_app::state::session_actions::{
 };
 use muxus_app::state::tab_titles::tab_title;
 use muxus_app::state::tabs::is_remote_session_tab;
-use muxus_ui::gpui_kit::{AppContext, Context, Entity, Task, Window};
+use muxus_ui::gpui_kit::{App, AppContext, Context, Entity, Task, Window};
 use muxus_ui::widgets::window_frame::request_close;
 
 use crate::ui::confirm::{ConfirmAction, ConfirmDialog, ConfirmEvent, ConfirmRequest};
@@ -150,6 +150,34 @@ impl AppShell {
             }
         })
         .detach();
+    }
+
+    /// [`AppShell::after_unsaved_files`] over every tab of the window, for a dialog that is
+    /// about to put a workspace in their place (`openWorkspaceHere` of the workspace dialog):
+    /// asked when the dialog calls it, it resolves to whether none stands in the way.
+    pub(crate) fn unsaved_files_question(
+        &self,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Rc<dyn Fn(&mut App) -> Task<bool>> {
+        let shell = cx.weak_entity();
+        let handle = window.window_handle();
+        Rc::new(move |cx: &mut App| {
+            let shell = shell.clone();
+            // Once what the dialog is doing is done: the window is busy with it until then.
+            cx.spawn(async move |cx| {
+                let (given_up, answer) = async_channel::bounded::<()>(1);
+                let asked = handle.update(cx, |_, window, cx| {
+                    shell.update(cx, |shell, cx| {
+                        let tabs = shell.tabs.tabs.iter().map(|tab| tab.id.clone()).collect();
+                        shell.after_unsaved_files(tabs, window, cx, move |_, _, _| {
+                            let _ = given_up.try_send(());
+                        });
+                    })
+                });
+                matches!(asked, Ok(Ok(()))) && answer.recv().await.is_ok()
+            })
+        })
     }
 
     /// `requestCloseTabs`: close tabs, asking first when any of them still has unsaved files

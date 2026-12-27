@@ -481,6 +481,9 @@ impl AppShell {
             window,
             cx,
         );
+        // A workspace that takes the place of the tabs asks about their unsaved files first.
+        let question = self.unsaved_files_question(window, cx);
+        dialog.update(cx, |dialog, _| dialog.ask_about_unsaved_files(question));
         self.mount_overlay(
             "workspaces",
             dialog,
@@ -777,13 +780,17 @@ impl AppShell {
             .is_some_and(|unlock| !unlock.read(cx).ready());
     }
 
-    /// The window-wide layers: the question host, the secret sender's prompt, the vault's
-    /// startup unlock, the update notice and the progress of background transfers.
+    /// The question host, which draws over the feature dialogs: one of them may be what asks
+    /// (the workspace dialog, about files with unsaved changes).
+    pub fn question_layer(&self) -> Option<AnyElement> {
+        let host = self.features.dialog_host.as_ref()?;
+        Some(host.clone().into_any_element())
+    }
+
+    /// The window-wide layers under the feature dialogs: the secret sender's prompt, the
+    /// vault's startup unlock, the update notice and the progress of background transfers.
     pub fn feature_layers(&self) -> Vec<AnyElement> {
         let mut layers = Vec::new();
-        if let Some(host) = &self.features.dialog_host {
-            layers.push(host.clone().into_any_element());
-        }
         if let Some(sender) = &self.features.secret_sender {
             layers.push(sender.clone().into_any_element());
         }
