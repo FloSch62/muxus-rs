@@ -6,7 +6,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::{Modifiers, MouseButton, TestAppContext, VisualTestContext};
 use muxus_app::features::sftp::sound::controls::{self, Part};
@@ -121,17 +121,34 @@ impl Output {
         });
     }
 
-    fn probe(&self) -> SinkProbe {
-        self.probe.lock().unwrap().clone().expect("the sink")
+    /// The sink's probe, once the sound's thread has opened its sink.
+    fn probe(&self) -> Option<SinkProbe> {
+        self.probe.lock().unwrap().clone()
+    }
+
+    fn running(&self) -> Option<bool> {
+        self.probe().map(|probe| probe.seen().running)
+    }
+
+    fn volume(&self) -> Option<f32> {
+        self.probe().map(|probe| probe.seen().volume)
     }
 
     /// Lets so much of the sound be heard, a little at a time as the player's thread feeds
     /// its sink, and has the controls told of it.
     fn run(&self, milliseconds: u64, cx: &mut VisualTestContext) {
-        let probe = self.probe();
+        let probe = self.probe().expect("the sink");
         for _ in 0..milliseconds / 25 {
+            let written = probe.seen().samples.len();
             probe.advance(Duration::from_millis(25));
-            std::thread::sleep(Duration::from_millis(14));
+            // The thread writes what the sink has room for again; where it has no more to
+            // write (paused, or at the end) there is nothing to wait for.
+            let waited = Instant::now();
+            while probe.seen().samples.len() == written
+                && waited.elapsed() < Duration::from_millis(120)
+            {
+                std::thread::sleep(Duration::from_millis(2));
+            }
         }
         std::thread::sleep(Duration::from_millis(40));
         told(cx);
@@ -345,7 +362,7 @@ fn a_press_plays_and_pauses_and_the_sound_ends_and_starts_over(cx: &mut TestAppC
     press(cx, "sound-play");
     assert!(!state(&player, cx).paused);
     wait_until(cx, WAIT, "the sink to run", |_| {
-        output.probe().seen().running
+        output.running() == Some(true)
     });
     output.run(400, cx);
     let playing = state(&player, cx);
@@ -362,7 +379,7 @@ fn a_press_plays_and_pauses_and_the_sound_ends_and_starts_over(cx: &mut TestAppC
     assert!(paused.paused && !paused.ended);
     assert!((paused.position - playing.position).abs() < 0.08);
     wait_until(cx, WAIT, "the sink to halt", |_| {
-        !output.probe().seen().running
+        output.running() == Some(false)
     });
     // Paused, time stands still.
     output.run(200, cx);
@@ -424,7 +441,7 @@ fn the_timeline_takes_the_pointer_and_the_keys(cx: &mut TestAppContext) {
     // A sound that plays is paused while it is held and goes on when it is let go.
     player.update(cx, |player, cx| player.toggle_play(cx));
     wait_until(cx, WAIT, "the sink to run", |_| {
-        output.probe().seen().running
+        output.running() == Some(true)
     });
     cx.simulate_mouse_down(
         point(px(x(0.5)), px(middle)),
@@ -522,7 +539,7 @@ fn the_volume_opens_beside_its_button_and_mutes(cx: &mut TestAppContext) {
     assert_eq!(state(&player, cx).volume, 0.5);
     assert_eq!(rect(cx, "sound-volume-filled").2, 26.);
     wait_until(cx, WAIT, "the sink's volume", |_| {
-        output.probe().seen().volume == 0.5
+        output.volume() == Some(0.5)
     });
     // The slider's keys: a hundredth, a tenth, nothing and all.
     assert!(has_focus(&player, Part::Volume, cx));
@@ -546,7 +563,7 @@ fn the_volume_opens_beside_its_button_and_mutes(cx: &mut TestAppContext) {
     assert!(muted.muted && muted.volume == 0.9);
     assert_eq!(rect(cx, "sound-volume-filled").2, 0.);
     wait_until(cx, WAIT, "the sink's silence", |_| {
-        output.probe().seen().volume == 0.
+        output.volume() == Some(0.)
     });
     assert!(has_focus(&player, Part::Mute, cx));
     cx.simulate_keystrokes("space");
@@ -760,7 +777,7 @@ fn a_player_that_is_closed_while_it_plays_leaves_nothing(cx: &mut TestAppContext
     ready(&player, cx);
     press(cx, "sound-play");
     wait_until(cx, WAIT, "the sink to run", |_| {
-        output.probe().seen().running
+        output.running() == Some(true)
     });
     assert!(!output.gone.load(Ordering::SeqCst));
     // The tab is closed: the page lets go of the player.
