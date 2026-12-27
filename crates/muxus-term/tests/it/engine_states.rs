@@ -11,13 +11,18 @@
 //! `random_resizes`), for a new engine release or a change to the resize, and
 //! `MUXUS_TERM_MARKS=500` as many for the wrap marks (`random_marks`).
 //! `MUXUS_TERM_SCROLLBACK=0` runs the cases with that scrollback instead of 50 lines; the oracle
-//! reads the same variable.
+//! reads the same variable. `MUXUS_TERM_CELL=8x18.4` and `MUXUS_TERM_DPR=1.25` give the cell in
+//! CSS pixels and the pixels of the display for one of them, which the rows and columns of a
+//! picture depend on: what the header of the browser oracle's files says it measured
+//! (`hack/term-oracle-browser.mjs`, which runs xterm.js with its image addon, and
+//! `hack/term-oracle-compare.mjs`, which compares its files with these).
 //!
 //! `engine.txt` holds every step of every case in full (cells with their styles and wrap flags,
 //! cursor, modes, replies, events, images), and the hash of the lines after a tenth of each
 //! `throughput` stream and two resizes: diff the files of two engine versions. `engine.txt.grid`
 //! is the text grid alone, `engine.txt.replies` what the terminal answered in each step and
-//! `engine.txt.corpus` the streams, all three for the oracle.
+//! `engine.txt.corpus` the streams, all three for the oracle. `engine.txt.images` is what the
+//! terminal holds of pictures and where, in the lines the browser oracle writes.
 
 #[path = "../../examples/throughput/streams.rs"]
 mod streams;
@@ -29,7 +34,21 @@ use base64::Engine as _;
 use muxus_term::buffer::TextBuffer;
 use muxus_term::palette::terminal_scheme;
 use muxus_term::style::{CellStyle, StyledCell};
-use muxus_term::terminal::{ChangedRows, Emulator, EmulatorConfig, EmulatorEvent};
+use muxus_term::terminal::{
+    ChangedRows, Emulator, EmulatorConfig, EmulatorEvent, PictureProtocol, PictureTile,
+};
+
+/// The cell the cases run with, in CSS pixels, and the pixels of the display for one of them:
+/// 8 by 16 at 1, or what `MUXUS_TERM_CELL` and `MUXUS_TERM_DPR` say.
+fn cell() -> ((f64, f64), f64) {
+    let number = |text: &str| text.parse::<f64>().expect("a number of pixels");
+    let cell = std::env::var("MUXUS_TERM_CELL").map_or((8.0, 16.0), |cell| {
+        let (width, height) = cell.split_once('x').expect("a cell as WIDTHxHEIGHT");
+        (number(width), number(height))
+    });
+    let ratio = std::env::var("MUXUS_TERM_DPR").map_or(1.0, |ratio| number(&ratio));
+    (cell, ratio)
+}
 
 fn emulator(cols: u16, rows: u16, scrollback: usize) -> Emulator {
     let mut term = Emulator::new(
@@ -40,8 +59,125 @@ fn emulator(cols: u16, rows: u16, scrollback: usize) -> Emulator {
         },
         &terminal_scheme(None, &[]).theme,
     );
-    term.set_cell_size(8.0, 16.0);
+    let ((width, height), ratio) = cell();
+    term.set_pixel_ratio(ratio);
+    term.set_cell_size(width, height);
     term
+}
+
+/// What the terminal holds of pictures and where, in the lines `hack/term-oracle-browser.mjs`
+/// writes for xterm.js's image addon (its header has the format): the two files compare line
+/// for line, but for what the addon wrote to the console.
+fn pictures(term: &Emulator, out: &mut String) {
+    const LETTERS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+    let size = |(width, height): (f64, f64)| format!("{width}x{height}");
+    let _ = writeln!(
+        out,
+        "  view cell={} canvas={} buffer={}",
+        size(term.cell_size()),
+        size(term.canvas_size()),
+        if term.is_alt_screen() {
+            "alternate"
+        } else {
+            "normal"
+        }
+    );
+    let pictures = term.pictures();
+    let letter = |id: u64| {
+        let at = pictures.iter().position(|picture| picture.id == id)?;
+        Some(LETTERS.get(at).map_or('+', |letter| char::from(*letter)))
+    };
+    for picture in &pictures {
+        let bitmap = format!("{}x{}", picture.width, picture.height);
+        let cell = size(picture.cell);
+        let _ = write!(
+            out,
+            "  img {} id={} proto={} buf={} layer={} z={} cols={} rows={} tiles={} marker={} orig={bitmap} origcell={cell} actual={bitmap} actualcell={cell}",
+            letter(picture.id).unwrap_or('?'),
+            picture.id,
+            match picture.protocol {
+                PictureProtocol::Sixel => "sixel",
+                PictureProtocol::Iterm => "iterm",
+                PictureProtocol::Kitty => "kitty",
+            },
+            if picture.alternate {
+                "alternate"
+            } else {
+                "normal"
+            },
+            if picture.bottom { "bottom" } else { "top" },
+            picture.z,
+            picture.columns,
+            picture.rows,
+            picture.tiles,
+            picture.line,
+        );
+        if let Some((id, current)) = picture.kitty {
+            let _ = write!(out, " kitty={id} current={}", u8::from(current));
+        }
+        out.push('\n');
+    }
+    for image in term.kitty_pictures() {
+        let _ = writeln!(
+            out,
+            "  kimg i={} format={} size={}x{} bytes={} o={} shown={}",
+            image.id,
+            image.format,
+            image.width,
+            image.height,
+            image.bytes,
+            if image.compression.is_empty() {
+                "-"
+            } else {
+                &image.compression
+            },
+            image
+                .shown
+                .map_or_else(|| "-".to_string(), |id| id.to_string()),
+        );
+    }
+    let mut rows = |lines: &[(usize, Vec<PictureTile>)], keyword: &str| {
+        for (line, tiles) in lines {
+            let mut mask = vec!['.'; term.cols()];
+            // The stretches of one picture with tiles that follow one another: where each
+            // starts, its mark, its first tile and its cells.
+            let mut runs: Vec<(usize, char, u32, u32)> = Vec::new();
+            let mut last: Option<(usize, Option<u64>)> = None;
+            for tile in tiles.iter().filter(|tile| tile.col < term.cols()) {
+                let mark = match tile.picture {
+                    None => '~',
+                    Some(id) => letter(id).unwrap_or('?'),
+                };
+                mask[tile.col] = mark;
+                let follows = last == Some((tile.col.wrapping_sub(1), tile.picture))
+                    && runs
+                        .last()
+                        .is_some_and(|(_, _, first, count)| first + count == tile.tile);
+                match runs.last_mut() {
+                    Some(run) if follows => run.3 += 1,
+                    _ => runs.push((tile.col, mark, tile.tile, 1)),
+                }
+                last = Some((tile.col, tile.picture));
+            }
+            let (Some(first), Some(end)) = (runs.first(), runs.last()) else {
+                continue;
+            };
+            let runs: Vec<String> = runs
+                .iter()
+                .map(|(col, mark, tile, count)| format!("{col}:{mark}{tile}+{count}"))
+                .collect();
+            let _ = writeln!(
+                out,
+                "  {keyword} {line} |{}| first={} last={} runs={}",
+                mask.iter().collect::<String>(),
+                first.2,
+                end.2 + end.3 - 1,
+                runs.join(",")
+            );
+        }
+    };
+    rows(&term.picture_lines(), "row");
+    rows(term.hidden_picture_lines(), "other");
 }
 
 fn events(term: &mut Emulator, out: &mut String) {
@@ -133,24 +269,8 @@ fn dump(term: &Emulator, out: &mut String, full: bool) {
         }
     }
     let _ = writeln!(out, "  lines-hash {:016x}", hasher.finish());
-    let mut images: Vec<_> = term
-        .images()
-        .iter()
-        .map(|image| {
-            (
-                image.line,
-                image.col,
-                image.width,
-                image.height,
-                image.cells,
-                image.z_index,
-                image.pixels.len(),
-            )
-        })
-        .collect();
-    images.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    if !images.is_empty() {
-        let _ = writeln!(out, "  images {images:?}");
+    if term.has_pictures() {
+        pictures(term, out);
     }
     let _ = writeln!(out, "  failed {:?}", term.failed_command_lines());
 }
@@ -1301,6 +1421,1118 @@ fn corpus() -> Vec<Case> {
     ]
 }
 
+/// A PNG of one colour, half transparent, as a browser and the engine both read it.
+fn png(width: u32, height: u32) -> Vec<u8> {
+    use std::io::Write as _;
+    let chunk = |out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]| {
+        out.extend((data.len() as u32).to_be_bytes());
+        let mut crc = flate2::Crc::new();
+        crc.update(kind);
+        crc.update(data);
+        out.extend(kind);
+        out.extend(data);
+        out.extend(crc.sum().to_be_bytes());
+    };
+    let mut header = Vec::new();
+    header.extend(width.to_be_bytes());
+    header.extend(height.to_be_bytes());
+    // Eight bits a channel, RGBA.
+    header.extend([8, 6, 0, 0, 0]);
+    let mut row = vec![0x80; width as usize * 4 + 1];
+    row[0] = 0;
+    let mut packed = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+    for _ in 0..height {
+        packed.write_all(&row).unwrap();
+    }
+    let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+    chunk(&mut out, b"IHDR", &header);
+    chunk(&mut out, b"IDAT", &packed.finish().unwrap());
+    chunk(&mut out, b"IEND", &[]);
+    out
+}
+
+fn base64(data: &[u8]) -> String {
+    base64::engine::general_purpose::STANDARD.encode(data)
+}
+
+/// A PNG through iTerm2's OSC 1337, with more arguments if there are any.
+fn iip(width: u32, height: u32, arguments: &str) -> String {
+    let file = png(width, height);
+    let more = if arguments.is_empty() {
+        String::new()
+    } else {
+        format!(";{arguments}")
+    };
+    format!(
+        "\x1b]1337;File=inline=1;size={}{more}:{}\x07",
+        file.len(),
+        base64(&file)
+    )
+}
+
+/// A red Sixel picture of that many pixels.
+fn sixel(width: u32, height: u32) -> String {
+    let bands = vec![format!("!{width}~"); height.div_ceil(6) as usize];
+    format!("\x1bPq#0;2;100;0;0#0{}\x1b\\", bands.join("-"))
+}
+
+/// A Sixel string with other data.
+fn sixel_of(params: &str, data: &str) -> String {
+    format!("\x1bP{params}q{data}\x1b\\")
+}
+
+/// RGBA pixels through kitty's protocol.
+fn kitty_rgba(width: u32, height: u32, keys: &str) -> String {
+    let pixels = base64(&vec![0xc8; (width * height * 4) as usize]);
+    format!("\x1b_G{keys},f=32,s={width},v={height};{pixels}\x1b\\")
+}
+
+/// A PNG through kitty's protocol.
+fn kitty_file(width: u32, height: u32, keys: &str) -> String {
+    format!("\x1b_G{keys},f=100;{}\x1b\\", base64(&png(width, height)))
+}
+
+fn kitty_command(keys: &str) -> String {
+    format!("\x1b_G{keys}\x1b\\")
+}
+
+fn cup(row: u16, col: u16) -> String {
+    format!("\x1b[{row};{col}H")
+}
+
+/// A case whose every step is a write.
+fn written(name: &str, cols: u16, rows: u16, steps: &[&str]) -> Case {
+    stepped(name, cols, rows, steps.iter().map(|step| w(step)).collect())
+}
+
+/// A case with a name that is made up.
+fn stepped(name: &str, cols: u16, rows: u16, steps: Vec<Step>) -> Case {
+    case(
+        Box::leak(name.to_string().into_boxed_str()),
+        cols,
+        rows,
+        steps,
+    )
+}
+
+/// Pictures as xterm.js's image addon shows them: where they go and what they leave of the
+/// text, where the cursor is after one, what erasing, scrolling, a resize and the other screen
+/// do to them, and what the three protocols take. The browser oracle runs these with the addon
+/// (`hack/term-oracle-browser.mjs`), at cells of whole pixels and of others.
+fn picture_cases() -> Vec<Case> {
+    let mut cases = Vec::new();
+    let mut add = |name: &str, cols: u16, rows: u16, steps: &[&str]| {
+        cases.push(written(&format!("pic-{name}"), cols, rows, steps));
+    };
+    written_pictures(&mut add);
+    picture_cases_more(&mut add);
+    large_pictures(&mut add);
+    // A resize with pictures on the screen.
+    let resized = |name: &str, cols: u16, rows: u16, steps: Vec<Step>| {
+        stepped(&format!("pic-{name}"), cols, rows, steps)
+    };
+    cases.extend(resized_pictures(&resized));
+    cases
+}
+
+/// Adds a case of writes: its name, the size of the screen and what is written, step by step.
+type AddCase<'a> = dyn FnMut(&str, u16, u16, &[&str]) + 'a;
+/// Makes a case of its name, the size of the screen and its steps.
+type MakeCase<'a> = dyn Fn(&str, u16, u16, Vec<Step>) -> Case + 'a;
+
+/// The cases of [`picture_cases`] whose every step is a write, each given to `add`.
+fn written_pictures(add: &mut AddCase<'_>) {
+    // The cursor after a picture: in the middle of the screen, at its right edge, on its
+    // last row.
+    type Picture = fn(u32, u32) -> String;
+    let protocols: [(&str, Picture); 3] = [
+        ("sixel", sixel),
+        ("iterm", |width, height| iip(width, height, "")),
+        ("kitty", |width, height| kitty_rgba(width, height, "a=T")),
+    ];
+    for (protocol, picture) in protocols {
+        add(
+            &format!("{protocol}-cursor-mid"),
+            20,
+            6,
+            &[&format!("ab{}", picture(20, 30)), "X"],
+        );
+        add(
+            &format!("{protocol}-right-edge"),
+            20,
+            6,
+            &[&format!("{}{}", cup(1, 19), picture(40, 30)), "X"],
+        );
+        add(
+            &format!("{protocol}-last-col-fit"),
+            20,
+            6,
+            &[&format!("{}{}", cup(1, 18), picture(24, 18)), "X"],
+        );
+        add(
+            &format!("{protocol}-bottom"),
+            20,
+            6,
+            &[&format!("top\r\n{}{}", cup(6, 3), picture(20, 48)), "X"],
+        );
+    }
+    add(
+        "sixel-decset80",
+        20,
+        6,
+        &[
+            &format!("{}\x1b[?80h{}", cup(3, 5), sixel(20, 30)),
+            "X",
+            &format!("\x1b[?80l{}", sixel(8, 6)),
+            "Y",
+        ],
+    );
+    add(
+        "kitty-c1-mid",
+        20,
+        6,
+        &[&format!("ab{}", kitty_rgba(20, 30, "a=T,C=1")), "X"],
+    );
+    add(
+        "kitty-c1-bottom",
+        20,
+        6,
+        &[
+            &format!("top\r\n{}{}", cup(6, 3), kitty_rgba(20, 48, "a=T,C=1")),
+            "X",
+        ],
+    );
+    // Text and erasing over the cells of a picture.
+    add(
+        "text-over",
+        20,
+        6,
+        &[
+            &format!("{}{}XY", sixel(40, 36), cup(2, 3)),
+            &format!("{}\x1b[K", cup(1, 2)),
+            &format!("{}\x1b[1X", cup(2, 1)),
+            &format!("{} ", cup(2, 5)),
+        ],
+    );
+    add(
+        "erase-ed0",
+        20,
+        6,
+        &[
+            &format!("ab\r\n{}", sixel(40, 36)),
+            &format!("{}\x1b[J", cup(2, 3)),
+        ],
+    );
+    add(
+        "erase-ed1",
+        20,
+        6,
+        &[
+            &format!("ab\r\n{}", sixel(40, 36)),
+            &format!("{}\x1b[1J", cup(2, 3)),
+        ],
+    );
+    add(
+        "erase-ed2-text",
+        20,
+        6,
+        &[&format!("ab\r\n{}\r\ncd", sixel(40, 36)), "\x1b[2J"],
+    );
+    add(
+        "erase-ed2-only-picture",
+        20,
+        6,
+        &[&sixel(40, 36), "\x1b[2J", "x\x1b[2J"],
+    );
+    add(
+        "erase-el2",
+        20,
+        6,
+        &[&sixel(40, 36), &format!("{}\x1b[2K", cup(1, 1))],
+    );
+    add(
+        "ich-dch",
+        20,
+        6,
+        &[
+            &sixel(40, 18),
+            &format!("{}\x1b[2@", cup(1, 1)),
+            &format!("{}\x1b[2P", cup(1, 4)),
+            &format!("{}\x1b[18@", cup(1, 1)),
+        ],
+    );
+    add(
+        "il-dl",
+        20,
+        6,
+        &[
+            &format!("a\r\n{}", sixel(24, 36)),
+            &format!("{}\x1b[L", cup(1, 1)),
+            &format!("{}\x1b[M", cup(3, 1)),
+            &format!("{}\x1b[M", cup(3, 1)),
+        ],
+    );
+    add(
+        "dl-marker-row",
+        20,
+        6,
+        &[
+            &format!("a\r\n{}", sixel(24, 54)),
+            &format!("{}\x1b[M", cup(4, 1)),
+            &format!("{}{}", cup(6, 1), sixel(8, 6)),
+        ],
+    );
+    add(
+        "su-sd",
+        20,
+        6,
+        &[
+            &format!("a\r\n\r\n{}", sixel(24, 36)),
+            "\x1b[S",
+            "\x1b[T",
+            "\x1b[2S",
+            "\x1b[S",
+        ],
+    );
+    add(
+        "ri-top",
+        20,
+        6,
+        &[&sixel(24, 36), &format!("{}\x1bM", cup(1, 1))],
+    );
+    add(
+        "region-scroll",
+        20,
+        6,
+        &[
+            &format!("a\r\n{}\x1b[2;5r", sixel(24, 36)),
+            &format!("{}\n", cup(5, 1)),
+            "\n",
+            "\x1b[r",
+        ],
+    );
+    add(
+        "scroll-trim",
+        20,
+        6,
+        &[&sixel(24, 54), &"\n".repeat(53), "\n", "\n", "\n", "\n"],
+    );
+    add(
+        "scroll-trim-kitty",
+        20,
+        6,
+        &[&kitty_rgba(24, 36, "a=T,i=4"), &"\n".repeat(54), "\n", "\n"],
+    );
+    // kitty's ids and placements.
+    let small = |keys: &str| kitty_rgba(2, 2, keys);
+    add(
+        "kitty-resend-same-id",
+        20,
+        6,
+        &[
+            &small("a=T,i=1"),
+            &format!("\r\n\r\n{}", small("a=T,i=1")),
+            &format!("\r\n\r\n{}", small("a=t,i=1")),
+        ],
+    );
+    add(
+        "kitty-place-twice",
+        20,
+        6,
+        &[
+            &small("a=t,i=5"),
+            &kitty_command("a=p,i=5"),
+            &format!("\r\n\r\n{}", kitty_command("a=p,i=5,p=7")),
+            &kitty_command("a=d,d=i,i=5"),
+            &format!("{}{}", kitty_command("a=p,i=5"), kitty_command("a=d,d=a")),
+            &format!("{}{}", kitty_command("a=p,i=5"), kitty_command("a=d,d=A")),
+            &kitty_command("a=p,i=5"),
+        ],
+    );
+    add(
+        "kitty-no-id",
+        20,
+        6,
+        &[
+            &small("a=T"),
+            &format!("\r\n{}", small("a=T")),
+            &kitty_command("a=d,d=i,i=1"),
+        ],
+    );
+    add(
+        "kitty-number",
+        20,
+        6,
+        &[&small("a=T,I=3"), &small("a=T,i=2,I=3")],
+    );
+    add("kitty-c-only", 20, 6, &[&small("a=T,c=4")]);
+    add("kitty-r-only", 20, 6, &[&small("a=T,r=2")]);
+    add("kitty-cr", 20, 6, &[&small("a=T,c=5,r=3")]);
+    add(
+        "kitty-offset",
+        20,
+        6,
+        &[
+            &kitty_rgba(8, 18, "a=T,X=1,Y=1"),
+            &format!("\r\n\r\n{}", kitty_rgba(8, 18, "a=T,X=20,Y=40,c=2,r=1")),
+        ],
+    );
+    add(
+        "kitty-crop",
+        20,
+        6,
+        &[&kitty_rgba(40, 40, "a=T,x=4,y=4,w=10,h=20")],
+    );
+    add(
+        "kitty-frac",
+        20,
+        8,
+        &[
+            &kitty_rgba(8, 55, "a=T"),
+            &format!("{}{}", cup(1, 5), kitty_rgba(8, 37, "a=T")),
+            &format!("{}{}", cup(1, 10), kitty_rgba(8, 92, "a=T")),
+        ],
+    );
+    add(
+        "kitty-quiet",
+        20,
+        6,
+        &[
+            &small("a=T,i=3,q=1"),
+            &small("a=T,i=4,q=2"),
+            &kitty_command("a=p,i=99"),
+            &kitty_command("a=p,i=99,q=2"),
+        ],
+    );
+    add(
+        "picture-over-picture",
+        20,
+        6,
+        &[
+            &sixel(24, 36),
+            &format!("{}{}", cup(1, 1), sixel(16, 18)),
+            &format!("{}{}", cup(2, 1), sixel(24, 18)),
+            &format!("{}{}", cup(4, 1), sixel(8, 6)),
+        ],
+    );
+    add(
+        "kitty-auto-id-collision",
+        20,
+        6,
+        &[&small("a=T"), &format!("\r\n\r\n{}", small("a=T,i=1"))],
+    );
+    // The sizes iTerm2's protocol takes.
+    for (name, arguments) in [
+        ("auto", ""),
+        ("w3", "width=3"),
+        ("h2", "height=2"),
+        ("w3h2", "width=3;height=2"),
+        ("w3h2-stretch", "width=3;height=2;preserveAspectRatio=0"),
+        ("w50pct", "width=50%"),
+        ("h50pct", "height=50%"),
+        ("w30px", "width=30px"),
+        ("h30px", "height=30px"),
+        (
+            "w100pct-h100pct-stretch",
+            "width=100%;height=100%;preserveAspectRatio=0",
+        ),
+        ("h5", "height=5"),
+        ("h3", "height=3"),
+        ("w3-auto", "width=3;height=auto"),
+    ] {
+        add(
+            &format!("iterm-{name}"),
+            20,
+            8,
+            &[&format!("i{}", iip(16, 16, arguments)), "X"],
+        );
+    }
+    add("iterm-big-wide", 20, 6, &[&iip(400, 50, ""), "X"]);
+    add("iterm-big-tall", 20, 6, &[&iip(50, 400, ""), "X"]);
+    add(
+        "iterm-frac",
+        20,
+        8,
+        &[
+            &iip(8, 55, ""),
+            &format!("{}{}", cup(1, 5), iip(8, 37, "")),
+            &format!("{}{}", cup(1, 10), iip(8, 92, "")),
+        ],
+    );
+    add(
+        "iterm-not-inline",
+        20,
+        6,
+        &[&iip(16, 16, "").replace("inline=1", "inline=0"), "X"],
+    );
+    let no_size = format!("\x1b]1337;File=inline=1:{}\x07", base64(&png(16, 16)));
+    add("iterm-no-size", 20, 6, &[&no_size, "X"]);
+    add(
+        "iterm-row-exact",
+        20,
+        8,
+        &[&iip(8, 36, ""), &format!("{}{}", cup(1, 5), iip(8, 37, ""))],
+    );
+    add(
+        "sixel-frac",
+        20,
+        20,
+        &[&sixel(8, 276), &format!("{}{}", cup(1, 5), sixel(8, 54))],
+    );
+    add(
+        "sixel-raster",
+        20,
+        6,
+        &[&sixel_of("", "\"1;1;20;40#0;2;0;100;0#0!10~"), "X"],
+    );
+    add(
+        "sixel-transparent",
+        20,
+        6,
+        &[&sixel_of("0;1;0", "#0;2;0;100;0#0!10~"), "X"],
+    );
+    add(
+        "sixel-bg-fill",
+        20,
+        6,
+        &[
+            &format!("\x1b[41m{}", sixel_of("", "#1;2;0;100;0#1!3~")),
+            "X",
+        ],
+    );
+}
+
+/// RGBA pixels through kitty's protocol, packed with zlib.
+fn kitty_packed(width: u32, height: u32, keys: &str) -> String {
+    use std::io::Write as _;
+    let mut packed = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+    packed
+        .write_all(&vec![0xc8; (width * height * 4) as usize])
+        .unwrap();
+    let data = base64(&packed.finish().unwrap());
+    format!("\x1b_G{keys},f=32,o=z,s={width},v={height};{data}\x1b\\")
+}
+
+/// A file through iTerm2's protocol in pieces.
+fn iip_parts(file: &[u8], arguments: &str, pieces: usize) -> String {
+    let encoded = base64(file);
+    let mut out = format!(
+        "\x1b]1337;MultipartFile=inline=1;size={}{arguments}\x07",
+        file.len()
+    );
+    for part in encoded.as_bytes().chunks(encoded.len().div_ceil(pieces)) {
+        out += &format!(
+            "\x1b]1337;FilePart={}\x07",
+            std::str::from_utf8(part).unwrap()
+        );
+    }
+    out + "\x1b]1337;FileEnd\x07"
+}
+
+/// More of [`picture_cases`]: what the three protocols refuse and answer, the other screen,
+/// resets, and text in the cells of a picture.
+fn picture_cases_more(add: &mut AddCase<'_>) {
+    let small = |keys: &str| kitty_rgba(2, 2, keys);
+    // Sixel strings that are no picture, end early or say another size than they have.
+    add(
+        "sixel-empty",
+        20,
+        6,
+        &[
+            &format!("a{}X", sixel_of("", "")),
+            &format!("\r\nb{}Y", sixel_of("", "--")),
+            &format!("\r\nc{}Z", sixel_of("", "\"1;1;16;18")),
+        ],
+    );
+    add(
+        "sixel-cancel",
+        20,
+        6,
+        &[
+            "a\x1bPq#0;2;100;0;0#0!8~\x18X",
+            "\r\nb\x1bPq#0;2;100;0;0#0!8~\x1aY",
+            "\r\nc\x1bPq#0;2;100;0;0#0!8~\x1b[4mZ",
+            "\r\nd\x1bPq#0;2;100;0;0#0!8~\x07\x1b\\W",
+        ],
+    );
+    add(
+        "sixel-raster-clip",
+        20,
+        6,
+        &[
+            &format!("{}X", sixel_of("", "\"1;1;16;6#0!40~")),
+            &format!("\r\n{}Y", sixel_of("", "\"1;1;40;40#0!3~")),
+            &format!("\r\n{}Z", sixel_of("", "\"1;1;0;0#0!30~-!30~")),
+        ],
+    );
+    add(
+        "sixel-decset80-big",
+        20,
+        6,
+        &[
+            &format!("a\r\nb\x1b[?80h{}X", sixel(400, 300)),
+            &format!("\x1b[4;4H{}Y", sixel(16, 90)),
+            &format!("\x1b[?80l{}Z", sixel(16, 90)),
+        ],
+    );
+    add(
+        "sixel-in-region",
+        20,
+        8,
+        &[
+            &format!(
+                "0\r\n1\r\n2\r\n3\r\n4\r\n5\x1b[2;5r\x1b[5;3H{}X",
+                sixel(16, 60)
+            ),
+            &format!("\x1b[?6h\x1b[3;1H{}Y", sixel(16, 90)),
+            "\x1b[?6l\x1b[r",
+        ],
+    );
+    add(
+        "picture-after-full-row",
+        10,
+        6,
+        &[
+            &format!("0123456789{}X", sixel(16, 18)),
+            &format!("\r\n0123456789{}Y", iip(16, 18, "")),
+            &format!("\r\n0123456789{}Z", kitty_rgba(16, 18, "a=T")),
+        ],
+    );
+    add(
+        "picture-modes",
+        10,
+        8,
+        &[
+            &format!("\x1b[?7lab{}X", sixel(160, 18)),
+            &format!("\r\ncd{}Y", iip(160, 18, "")),
+            &format!("\x1b[?7h\x1b[20h\r\nef{}Z", sixel(16, 36)),
+            &format!("gh{}W", iip(16, 36, "")),
+            &format!("\x1b[20l\x1b[4hij\x1b[1;1H{}V", kitty_rgba(16, 18, "a=T")),
+        ],
+    );
+    add(
+        "xtsmgraphics",
+        20,
+        4,
+        &[
+            "\x1b[?1;1S",
+            "\x1b[?1;2S",
+            "\x1b[?1;3;16S",
+            "\x1b[?1;1S",
+            "\x1b[?1;4S",
+            "\x1b[?1;3;0S",
+            "\x1b[?1;3;5000S",
+            "\x1b[?1;1S\x1b[?1;2S\x1b[?1;1S",
+            "\x1b[?2;1S",
+            "\x1b[?2;4S",
+            "\x1b[?2;3;100;100S",
+            "\x1b[?2;2S",
+            "\x1b[?3;1S",
+            "\x1b[?1S",
+            "\x1b[?S",
+            "\x1b[?1;5S",
+            "\x1b[?1;3S",
+            "\x1b[!p\x1b[?1;1S",
+        ],
+    );
+    add(
+        "answers-with-pictures",
+        20,
+        4,
+        &[
+            "\x1b[c",
+            "\x1b[14t",
+            "\x1b[14;2t",
+            "\x1b[16t",
+            "\x1b[18t",
+            "\x1b[?80$p",
+            "\x1b[?80h\x1b[?80$p",
+            "\x1b[?80l\x1b[?80$p",
+            "\x1b[?1070$p\x1b[?8452$p",
+            "\x1b]1337;ReportCellSize\x07",
+            "\x1b]1337;ReportCellSize\x1b\\",
+        ],
+    );
+    // The answers xterm.js takes from its options and from the theme.
+    add(
+        "answers-cursor",
+        20,
+        4,
+        &[
+            "\x1b[?12$p\x1bP$q q\x1b\\",
+            "\x1b[4 q\x1b[?12$p\x1bP$q q\x1b\\",
+            "\x1b[?12l\x1b[?12$p\x1bP$q q\x1b\\",
+            "\x1b[0 q\x1b[?12$p\x1bP$q q\x1b\\",
+            "\x1b[?12h\x1b[?12$p\x1bP$q q\x1b\\",
+            "\x1b[?12l\x1b[!p\x1b[?12$p",
+            "\x1bc\x1b[?12$p\x1bP$q q\x1b\\",
+        ],
+    );
+    add(
+        "answers-colors",
+        20,
+        4,
+        &[
+            "\x1b[?996n\x1b[?2031$p",
+            "\x1b]11;#ffffff\x07\x1b[?996n",
+            "\x1b[?2031h\x1b]111\x07",
+            "\x1b]10;#000000;#ffffff;#ff0000\x07",
+            "\x1b]4;1;#123456;2;?;3;#654321\x07",
+            "\x1b]104;1;3\x07",
+            "\x1b]104\x07",
+            "\x1b]110\x07\x1b]112\x07",
+            "\x1b]10;?\x07\x1b]11;?\x07\x1b]12;?\x07",
+            "\x1b[!p\x1b]111\x07",
+            "\x1b[?2031l\x1b]11;#000000\x07",
+            "\x1b[?2031h\x1bc\x1b]11;#ffffff\x07\x1b[?996n",
+        ],
+    );
+    // What kitty's protocol refuses, and what it answers.
+    add(
+        "kitty-refused",
+        20,
+        6,
+        &[
+            &kitty_command("a=T,i=1,f=32,s=1,v=1"),
+            "\x1b_Ga=T,i=2,f=32,s=1,v=1;!!!!\x1b\\",
+            "\x1b_Ga=T,i=3,f=32,s=2,v=2;AAAAAA==\x1b\\",
+            "\x1b_Ga=T,i=4,f=7,s=1,v=1;AAAAAA==\x1b\\",
+            "\x1b_Ga=T,i=5,f=24,s=1,v=1;AAAA\x1b\\X",
+            "\x1b_Ga=T,i=6,f=32;AAAAAA==\x1b\\",
+            "\x1b_Ga=T,i=7,f=100;AAAAAA==\x1b\\",
+            "\x1b_Ga=x,i=8\x1b\\",
+            &small("a=T,i=9,I=9"),
+            &small("a=T,i=0"),
+            "\x1b_Ga=T,i=10,f=32,s=1,v=1,t=f;L3RtcC94\x1b\\",
+            "\x1b_Ga=T,i=11,f=32,s=1,v=1,o=z;AAAAAA==\x1b\\",
+            "\x1b_Ga=q,i=12,f=32,s=1,v=1;AAAAAA==\x1b\\",
+            "\x1b_Ga=q,i=13,f=32,s=1,v=1;AAAA\x1b\\",
+            "\x1b_Gi=14,f=32,s=1,v=1;AAAAAA==\x1b\\",
+            "\x1b_G\x1b\\\x1b_G;\x1b\\\x1b_Ga\x1b\\\x1b_Ga=T,i=15,s=x;AAAA\x1b\\",
+        ],
+    );
+    add(
+        "kitty-files",
+        20,
+        8,
+        &[
+            &format!("{}X", kitty_file(16, 18, "a=T,i=1")),
+            &format!("\r\n{}Y", kitty_file(16, 18, "a=T,i=2,c=3,r=2")),
+            &format!("\r\n{}Z", kitty_packed(16, 18, "a=T,i=3")),
+            &kitty_file(16, 18, "a=q,i=4"),
+            &kitty_file(16, 18, "a=t,i=5,s=3,v=3"),
+            &kitty_command("a=p,i=5,c=1"),
+        ],
+    );
+    add(
+        "kitty-chunks",
+        20,
+        6,
+        &[
+            "\x1b_Ga=T,i=1,f=32,s=1,v=1,m=1;AAAA\x1b\\",
+            "a",
+            "\x1b_Gm=0;AA==\x1b\\b",
+            "\x1b_Ga=T,i=2,f=32,s=1,v=1,m=1;AAAA\x1b\\\x1b_Ga=d,d=a\x1b\\\x1b_Gm=0;AA==\x1b\\c",
+            "\x1b_Ga=T,i=3,f=32,s=1,v=2,m=1;AAAA\x1b\\\x1b_Gm=1;AAAA\x1b\\\x1b_Gm=0;AAA=\x1b\\d",
+            "\x1b_Ga=T,i=4,f=32,s=1,v=1,m=1;AAAA\x1b\\",
+            &format!("{}e", small("a=T,i=5")),
+            "\x1b_Gm=0;AA==\x1b\\f",
+            "\x1b_Ga=T,i=6,f=32,s=1,v=1,m=1;AAAAAA==\x1b\\\x1b_Gm=0;\x1b\\g",
+        ],
+    );
+    add(
+        "kitty-layers",
+        20,
+        6,
+        &[
+            &format!("abcdef\x1b[1;1H{}", kitty_rgba(16, 18, "a=T,i=1,z=-1,C=1")),
+            &kitty_rgba(24, 18, "a=T,i=2,z=3,C=1"),
+            &kitty_rgba(8, 18, "a=T,i=3,z=-1073741825,C=1"),
+            "\x1b[1;2HXY",
+            &kitty_command("a=d,d=z,z=3"),
+            &kitty_command("a=d,d=c"),
+            &kitty_command("a=d,d=n,i=1"),
+            &kitty_command("a=d,d=r,x=1,y=3"),
+            &kitty_command("a=d"),
+        ],
+    );
+    add(
+        "kitty-placements",
+        20,
+        6,
+        &[
+            &small("a=t,i=1"),
+            &kitty_command("a=p,i=1,p=1"),
+            &format!("\r\n{}", kitty_command("a=p,i=1,p=2,c=3")),
+            &kitty_command("a=d,d=i,i=1,p=1"),
+            &kitty_command("a=p,i=1,p=2"),
+            &kitty_command("a=p,I=1"),
+            &kitty_command("a=p,i=1,U=1"),
+            &kitty_command("a=p,i=1,P=1,Q=2"),
+            &kitty_command("a=p,i=1,x=1,y=1,w=1,h=1,z=2"),
+        ],
+    );
+    // What iTerm2's protocol takes besides a PNG in one piece.
+    let file = png(16, 18);
+    add(
+        "iterm-multipart",
+        20,
+        6,
+        &[
+            &format!("{}X", iip_parts(&file, "", 3)),
+            &format!("\r\n{}Y", iip_parts(&file, ";width=3", 1)),
+            "\x1b]1337;FilePart=AAAA\x07\x1b]1337;FileEnd\x07Z",
+            &format!(
+                "\x1b]1337;MultipartFile=inline=1;size={}\x07\x1b]1337;FileEnd\x07W",
+                file.len()
+            ),
+        ],
+    );
+    let encoded = base64(&file);
+    add(
+        "iterm-refused",
+        20,
+        6,
+        &[
+            &format!("\x1b]1337;File=inline=1;size=5:{encoded}\x07X"),
+            &format!(
+                "\x1b]1337;File=inline=1:{}!{}\x07Y",
+                &encoded[..8],
+                &encoded[8..]
+            ),
+            "\x1b]1337;File=inline=1:aGVsbG8gd29ybGQ=\x07Z",
+            &format!("\x1b]1337;File=:{encoded}\x07W"),
+            &format!("\x1b]1337;File:{encoded}\x07V"),
+            &format!("\x1b]1337;File=inline=1;width=0:{encoded}\x07U"),
+            &format!("\x1b]1337;File=inline=1;width=x:{encoded}\x07T"),
+            &format!("\x1b]1337;Fill=inline=1:{encoded}\x07S"),
+            "\x1b]1337;File=inline=1:\x07R",
+            "\x1b]1337\x07Q\x1b]1337;\x07P",
+        ],
+    );
+    add(
+        "iterm-arguments",
+        20,
+        8,
+        &[
+            &format!("\x1b]1337;File=name=eC5wbmc=;inline=1;unknown=7:{encoded}\x07X"),
+            &format!("\r\n\x1b]1337;File=inline=1;width=auto;height=auto:{encoded}\x1b\\Y"),
+            &format!("\r\n\x1b]1337;File=inline=1;width=5;preserveAspectRatio=0:{encoded}\x07Z"),
+            &format!("\r\n\x1b]1337;File=inline=1;doNotMoveCursor=1:{encoded}\x07W"),
+            &format!("\r\n\x1b]1337;File=inline=1;width=150%:{encoded}\x07V"),
+            &format!("\r\n\x1b]1337;File=inline=1:{encoded}\x18U"),
+        ],
+    );
+    let other = |format| {
+        let picture = image::RgbImage::from_pixel(20, 30, image::Rgb([200, 100, 50]));
+        let mut file = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(picture)
+            .write_to(&mut file, format)
+            .unwrap();
+        base64(&file.into_inner())
+    };
+    let (gif, webp, jpeg) = (
+        other(image::ImageFormat::Gif),
+        other(image::ImageFormat::WebP),
+        other(image::ImageFormat::Jpeg),
+    );
+    add(
+        "iterm-other-files",
+        20,
+        8,
+        &[
+            &format!("\x1b]1337;File=inline=1:{gif}\x07X"),
+            &format!("\x1b]1337;File=inline=1:{webp}\x07Y"),
+            &format!("\x1b]1337;File=inline=1:{jpeg}\x07Z"),
+            "\x1b]1337;File=inline=1:Qk0=\x07W",
+        ],
+    );
+    add(
+        "kitty-other-files",
+        20,
+        8,
+        &[
+            &format!("\x1b_Ga=T,f=100;{gif}\x1b\\X"),
+            &format!("\x1b_Ga=T,f=100;{webp}\x1b\\Y"),
+            &format!("\x1b_Ga=T,f=100;{jpeg}\x1b\\Z"),
+        ],
+    );
+    // Erasing the scrollback, the resets, and the other screen.
+    add(
+        "erase-scrollback",
+        20,
+        6,
+        &[
+            &format!("{}{}", sixel(24, 36), "\r\n".repeat(7)),
+            &sixel(16, 18),
+            "\x1b[3J",
+            &format!("\r\n{}", sixel(8, 18)),
+            &format!("{}\x1b[3J", "\r\n".repeat(8)),
+        ],
+    );
+    add(
+        "resets",
+        20,
+        6,
+        &[
+            &format!("{}\r\n{}", sixel(24, 18), small("a=T,i=7")),
+            "\x1b[!p",
+            &format!("\r\n{}", sixel(8, 18)),
+            &kitty_command("a=p,i=7"),
+            "\x1bc",
+            &format!("{}{}", sixel(8, 18), kitty_command("a=p,i=7")),
+            &format!("\x1b[?80h\x1b[!p\x1b[3;3H{}X", sixel(8, 18)),
+        ],
+    );
+    add(
+        "other-screen",
+        20,
+        6,
+        &[
+            &format!("p\r\n{}", sixel(24, 36)),
+            &format!("\x1b[?1049h{}", sixel(16, 54)),
+            "\x1b[6;1H\n\n",
+            "\n",
+            &format!("\x1b[1;5H{}", iip(16, 18, "")),
+            "\x1b[2J",
+            "\x1b[?1049l",
+            &format!("\x1b[?47h\x1b[2;2H{}", sixel(8, 18)),
+            "\x1b[?47l",
+            &format!("\x1b[?1047h{}\x1b[?1047l", sixel(8, 18)),
+            "\x1b[?1049h",
+        ],
+    );
+    // Text in the cells of a picture, and what moves or fills them.
+    add(
+        "text-in-tiles",
+        20,
+        6,
+        &[
+            &format!("{}\x1b[1;2H\u{4e16}", sixel(64, 36)),
+            "\x1b[2;2H\u{301}",
+            "\x1b[2;4Ha\u{301}",
+            "\x1b[1;7H\x1b[4:3mU\x1b[m",
+            "\x1b[2;7H\x1b[41m\x1b[K\x1b[m",
+            "\x1b[1;1H\x1b[2b",
+            "\x1b[2;1H\x1b[4hin\x1b[4l",
+            "\x1b[1;8H\t|",
+        ],
+    );
+    add(
+        "fills-over-tiles",
+        20,
+        6,
+        &[
+            &sixel(80, 54),
+            "\x1b[1;2H\x1b[3X",
+            "\x1b[2;5H\x1b[1K",
+            "\x1b[3;1H\x1b[?2K",
+            "\x1b[1;1H\x1b[?J",
+            "\x1b#8",
+        ],
+    );
+    add(
+        "rectangles-over-tiles",
+        20,
+        6,
+        &[
+            &sixel(80, 54),
+            "\x1b[2;2;2;4$z",
+            "\x1b[88;1;6;3;8$x",
+            "\x1b[1;1;1;3;1;3;8;1$v",
+        ],
+    );
+    add(
+        "colored-cells",
+        20,
+        6,
+        &[
+            &format!("\x1b[44m\x1b[2J\x1b[1;1H{}\x1b[m", sixel(24, 36)),
+            "\x1b[1;2H\x1b[1X",
+            &format!(
+                "\x1b[3;1H\x1b[7m{}\x1b[m",
+                sixel_of("", "#1;2;0;100;0#1!3~")
+            ),
+            &format!(
+                "\x1b[4;1H\x1b[38;5;196;48;2;1;2;3m{}\x1b[m",
+                sixel_of("", "#1;2;0;100;0#1!3~")
+            ),
+        ],
+    );
+}
+
+/// Pictures that need the room of others, and ones too large to take.
+fn large_pictures(add: &mut AddCase<'_>) {
+    add(
+        "storage-room",
+        20,
+        6,
+        &[
+            &kitty_file(2500, 2500, "a=T,i=1,C=1"),
+            &kitty_file(2500, 2500, "a=T,i=2,C=1"),
+            &kitty_file(2500, 2500, "a=T,i=3,C=1"),
+            &kitty_command("a=p,i=1,C=1"),
+        ],
+    );
+    add(
+        "too-large",
+        20,
+        6,
+        &[
+            &kitty_file(5000, 4000, "a=T,i=1"),
+            &format!("{}X", iip(5000, 4000, "")),
+            &format!("{}Y", sixel_of("", "\"1;1;5000;5000#0~")),
+            &kitty_file(4096, 4096, "a=T,i=2,C=1"),
+        ],
+    );
+}
+
+/// The cases of [`picture_cases`] with a resize.
+fn resized_pictures(resized: &MakeCase<'_>) -> Vec<Case> {
+    vec![
+        resized(
+            "resize-narrow-wide",
+            20,
+            6,
+            vec![w(&sixel(48, 36)), r(4, 6), r(20, 6)],
+        ),
+        resized(
+            "resize-clipped-wider",
+            20,
+            6,
+            vec![
+                w(&format!("{}{}", cup(1, 18), sixel(48, 36))),
+                r(30, 6),
+                r(10, 6),
+            ],
+        ),
+        resized(
+            "resize-rows",
+            20,
+            6,
+            vec![
+                w(&format!("a\r\nb\r\nc\r\n{}", sixel(24, 36))),
+                r(20, 3),
+                r(20, 6),
+            ],
+        ),
+        resized(
+            "resize-reflow",
+            20,
+            6,
+            vec![
+                w(&format!("abcdefghij{}kl", sixel(32, 18))),
+                r(12, 6),
+                r(20, 6),
+            ],
+        ),
+        resized(
+            "resize-reflow-wrapped",
+            10,
+            6,
+            vec![
+                w(&format!("abcdefghijklmn{}", sixel(24, 18))),
+                r(8, 6),
+                r(20, 6),
+            ],
+        ),
+        resized(
+            "reflow-other-line",
+            10,
+            6,
+            vec![
+                w(&format!("abcdefgh{}ijklmnop\r\n\r\nz", iip(24, 18, ""))),
+                r(6, 6),
+                r(20, 6),
+            ],
+        ),
+        // A wider screen takes rows away above a picture, a narrower one adds some.
+        resized(
+            "resize-rows-above",
+            10,
+            8,
+            vec![
+                w(&format!(
+                    "abcdefghijklmnopqrstuvwxy\r\n{}\r\nz",
+                    sixel(16, 18)
+                )),
+                r(30, 8),
+                w("\x1b[3;1H\x1b[J"),
+                r(10, 8),
+                r(4, 8),
+                w(&sixel(8, 18)),
+                r(30, 8),
+            ],
+        ),
+        // The cells after the text of a wrapped line that takes no more rows when narrower.
+        resized(
+            "resize-tiles-after-text",
+            20,
+            6,
+            vec![
+                w(&format!(
+                    "{}\x1b[2;12H{}\x1b[4;1Hz",
+                    "a".repeat(22),
+                    sixel(32, 18)
+                )),
+                r(12, 6),
+                r(20, 6),
+                r(30, 6),
+            ],
+        ),
+        // The cells of a picture that is gone.
+        resized(
+            "resize-without-picture",
+            20,
+            6,
+            vec![
+                w(&format!("a\r\n{}\x1b[4;1H\x1b[M", sixel(48, 54))),
+                r(4, 6),
+                r(20, 6),
+            ],
+        ),
+        resized(
+            "resize-other-screen",
+            20,
+            6,
+            vec![
+                w(&format!("p{}\x1b[?1049h{}", sixel(48, 36), sixel(48, 36))),
+                r(4, 6),
+                r(20, 3),
+                r(30, 8),
+                w(&format!("\x1b[8;1H{}", sixel(8, 18))),
+                r(30, 4),
+                w("\x1b[?1049l"),
+            ],
+        ),
+        resized(
+            "resize-no-scrollback-screen",
+            20,
+            6,
+            vec![
+                w(&format!(
+                    "{}\x1b[5;1H{}",
+                    sixel(48, 36),
+                    kitty_rgba(48, 36, "a=T")
+                )),
+                r(20, 4),
+                r(20, 8),
+                r(12, 8),
+            ],
+        ),
+        resized(
+            "reflow-picture-mid",
+            10,
+            6,
+            vec![
+                w(&format!("abcd{}efghijkl\r\n\r\nz", iip(16, 18, ""))),
+                r(6, 6),
+                r(20, 6),
+            ],
+        ),
+    ]
+}
+
 /// Resize cases made up by a fixed sequence of numbers, the same on every run: lines of every
 /// length, now and then a cleared screen, a cursor moved off the last line or a saved cursor,
 /// then a few changes of size with a mark written after each. `MUXUS_TERM_RESIZES` says how many
@@ -1577,6 +2809,7 @@ fn random_marks(count: usize, kind: Random) -> Vec<Case> {
 /// The corpus, and the random cases asked for.
 fn cases() -> Vec<Case> {
     let mut cases = corpus();
+    cases.extend(picture_cases());
     if let Ok(count) = std::env::var("MUXUS_TERM_RESIZES") {
         cases.extend(random_resizes(count.parse().expect("a number of cases")));
     }
@@ -1641,8 +2874,8 @@ fn apply(term: &mut Emulator, step: &Step) {
     }
 }
 
-/// The grid after every step, and what the terminal answered in it (as hex).
-fn run_grid(case: &Case, out: &mut String, replies: &mut String) {
+/// The grid after every step, what the terminal answered in it (as hex), and its pictures.
+fn run_grid(case: &Case, out: &mut String, replies: &mut String, images: &mut String) {
     let mut term = emulator(case.cols, case.rows, scrollback());
     for (index, step) in case.steps.iter().enumerate() {
         match step {
@@ -1664,6 +2897,8 @@ fn run_grid(case: &Case, out: &mut String, replies: &mut String) {
         }
         let _ = writeln!(out, " step {index}");
         grid(&term, out);
+        let _ = writeln!(images, " step {index}");
+        pictures(&term, images);
     }
 }
 
@@ -1898,9 +3133,11 @@ fn write_the_states() {
     let mut grids = String::new();
     let mut replies = String::new();
     let mut list = String::new();
+    let mut images = String::new();
     for case in cases() {
         let _ = writeln!(grids, "== {}", case.name);
-        run_grid(&case, &mut grids, &mut replies);
+        let _ = writeln!(images, "== {}", case.name);
+        run_grid(&case, &mut grids, &mut replies, &mut images);
         let steps: Vec<String> = case
             .steps
             .iter()
@@ -1928,4 +3165,5 @@ fn write_the_states() {
     std::fs::write(format!("{path}.grid"), grids).unwrap();
     std::fs::write(format!("{path}.replies"), replies).unwrap();
     std::fs::write(format!("{path}.corpus"), list).unwrap();
+    std::fs::write(format!("{path}.images"), images).unwrap();
 }

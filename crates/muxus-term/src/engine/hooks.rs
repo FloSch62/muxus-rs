@@ -35,6 +35,7 @@ use rio_vt::performer::handler::{Handler, ScpCharPath, ScpUpdateMode};
 use rio_vt::performer::parser::Params;
 
 use super::hidden::{self, Cell, Hidden, Whole};
+use super::images::{Pictures, Rows, text_marks};
 use super::width::{self, widths};
 use super::{Listener, has_content, pos};
 
@@ -182,6 +183,8 @@ pub(super) struct Hooks<'a> {
     pub term: &'a mut Crosswords<Listener>,
     pub marks: &'a mut Marks,
     pub listener: &'a Listener,
+    /// The pictures, which follow the rows they are on (see `images`).
+    pub pictures: &'a mut Pictures,
 }
 
 /// A tab stop every eight columns, as a screen starts out.
@@ -1074,7 +1077,7 @@ impl Hooks<'_> {
         }
         let mut text = String::from(square.c());
         if square.has_grapheme() {
-            text.extend(line.marks().get(col));
+            text.extend(text_marks(line.marks().get(col)));
         }
         if text.is_ascii() {
             // Long runs of one character, in pieces the engine prints at once.
@@ -1319,6 +1322,7 @@ impl Hooks<'_> {
         if region != self.marks.region {
             self.set_region(region);
         }
+        self.screens_changed();
     }
 
     /// Set the engine's scroll region and leave the cursor where it is.
@@ -1539,9 +1543,16 @@ impl Handler for Hooks<'_> {
     }
 
     fn scroll_up(&mut self, rows: usize) {
-        let (top, _) = self.marks.region;
+        let (top, bottom) = self.marks.region;
         let seams = self.before_rows_leave(top, rows);
+        let pictures = self.rows_move();
         self.term.scroll_up(rows);
+        let gone = Rows::Deleted {
+            at: top,
+            count: rows,
+            last: bottom,
+        };
+        self.rows_moved(pictures, gone);
         // A row that left the first row of the screen is above it still, in the scrollback
         // or as the engine's extra line, and has the mark of the row that follows it.
         self.set_continues(top, seams.into);
@@ -1550,9 +1561,16 @@ impl Handler for Hooks<'_> {
 
     fn scroll_down(&mut self, rows: usize) {
         self.take_care();
-        let (top, _) = self.marks.region;
+        let (top, bottom) = self.marks.region;
         let seams = self.before_rows_arrive(top);
+        let pictures = self.rows_move();
         self.term.scroll_down(rows);
+        let came = Rows::Inserted {
+            at: top,
+            count: rows,
+            last: bottom,
+        };
+        self.rows_moved(pictures, came);
         self.after_rows_arrived(top, rows, seams);
     }
 
@@ -1567,7 +1585,14 @@ impl Handler for Hooks<'_> {
             return self.term.insert_blank_lines(rows);
         }
         let seams = self.before_rows_arrive(row);
+        let pictures = self.rows_move();
         self.term.insert_blank_lines(rows);
+        let came = Rows::Inserted {
+            at: row,
+            count: rows,
+            last: bottom,
+        };
+        self.rows_moved(pictures, came);
         self.after_rows_arrived(row, rows, seams);
     }
 
@@ -1581,7 +1606,14 @@ impl Handler for Hooks<'_> {
             return self.term.delete_lines(rows);
         }
         let seams = self.before_rows_leave(row, rows);
+        let pictures = self.rows_move();
         self.term.delete_lines(rows);
+        let gone = Rows::Deleted {
+            at: row,
+            count: rows,
+            last: bottom,
+        };
+        self.rows_moved(pictures, gone);
         self.after_rows_left(row, rows, seams);
     }
 
@@ -1771,6 +1803,7 @@ impl Handler for Hooks<'_> {
                 self.marks.saved_line = Some((true, history + row));
             } else {
                 self.marks.saved_line = Some((false, history + row));
+                self.pictures_hide();
                 self.drop_extra();
             }
         }
@@ -1815,6 +1848,7 @@ impl Handler for Hooks<'_> {
             return;
         }
         self.take_care();
+        self.region_changes();
         self.sync_start();
         self.marks.region = (top as i32 - 1, last as i32 - 1);
         self.term.set_scrolling_region(top, Some(last));
@@ -1848,6 +1882,7 @@ impl Handler for Hooks<'_> {
         self.take_care();
         // The engine is on the primary screen again, whichever it was on.
         self.keep_extra();
+        self.reset_pictures();
     }
 
     // ---- everything else goes on as it came ------------------------------------------------
@@ -2396,6 +2431,7 @@ impl Hooks<'_> {
         self.marks.saved_past[usize::from(self.alternate())] = None;
         (self.term.grid.cursor.pos, self.term.grid.cursor.should_wrap) = cursor;
         self.take_care();
+        self.reset_pictures();
     }
 
     /// The keyboard protocol of the screen that shows, as it starts out.
@@ -2412,6 +2448,7 @@ impl Hooks<'_> {
         selective: bool,
         erase: fn(&mut Crosswords<Listener>, ClearMode),
     ) {
+        self.display_erased(&mode);
         self.marks.beyond = 0;
         let cursor = &self.term.grid.cursor;
         if matches!(mode, ClearMode::Below) && cursor.should_wrap {

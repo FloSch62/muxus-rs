@@ -17,9 +17,8 @@ pub(crate) use width::zero_width;
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use rio_vt::ansi::CursorShape;
-use rio_vt::ansi::graphics::UpdateQueues;
 use rio_vt::ansi::mode::{NamedPrivateMode, PrivateMode};
+use rio_vt::ansi::{ClearMode, CursorShape};
 use rio_vt::config::colors::{AnsiColor, ColorRgb};
 use rio_vt::crosswords::grid::Dimensions;
 use rio_vt::crosswords::grid::Grid;
@@ -34,14 +33,10 @@ use rio_vt::performer::handler::{Handler, Processor};
 use crate::buffer::CellText;
 use crate::style::{CellColor, CellStyle, StyledCell, UnderlineStyle};
 
-use crate::filter::Picture;
-
 use hooks::{Hooks, Marks};
-pub(crate) use images::ImageData;
+pub(crate) use images::{Colors, js_fixed};
+pub use images::{KittyData, PictureData, Protocol, TileData};
 pub(crate) use resize::LineMap;
-
-/// The kitty graphics placeholder character: its cell shows a piece of an image, not a glyph.
-const IMAGE_PLACEHOLDER: char = '\u{10EEEE}';
 
 /// What the engine told its owner since it was last asked.
 #[derive(Default)]
@@ -49,7 +44,6 @@ struct Outbox {
     /// What goes back to the program, in the order it asked.
     replies: Vec<u8>,
     bell: bool,
-    graphics: Vec<UpdateQueues>,
 }
 
 /// The engine's event sink. Events arrive while the parser runs; the emulator reads them after.
@@ -67,7 +61,6 @@ impl EventListener for Listener {
         match event {
             RioEvent::PtyWrite(_, text) => self.outbox().replies.extend_from_slice(text.as_bytes()),
             RioEvent::Bell(_) => self.outbox().bell = true,
-            RioEvent::UpdateGraphics { queues, .. } => self.outbox().graphics.push(queues),
             // The title is read from the terminal. What the engine would ask its owner (a
             // color, the size of the text area, the clipboard) never gets here: the stream
             // filter answers those sequences itself. The rest is Rio's own (its window, its
@@ -102,16 +95,10 @@ pub(crate) struct Core {
     term: Crosswords<Listener>,
     parser: Processor,
     listener: Listener,
-    /// Cell size in pixels as the engine counts it, in whole pixels, for image placement and
-    /// the engine's own size reports.
+    /// Cell size in pixels as the engine counts it, in whole pixels, for the engine's own
+    /// size reports. The size as it is drawn, which need not be whole pixels, is with the
+    /// pictures.
     cell: (u32, u32),
-    /// The cell size as it is drawn, which need not be whole pixels.
-    cell_px: (f32, f32),
-    /// The last Sixel or iTerm2 image [`Core::picture_placed`] looked at, by the engine's
-    /// count of them.
-    pictures_seen: u64,
-    /// Image data came in since [`Core::settle`].
-    pictures_changed: bool,
     /// Grows whenever cells changed, see [`Core::generation`].
     generation: u64,
     /// The rows of the screen that changed since [`Core::take_changed_rows`], and whether
@@ -130,14 +117,15 @@ pub(crate) struct Core {
     /// first line of the buffer; `None` is one saved or moved while its screen was hidden,
     /// which is on the row the engine keeps it on.
     saved_line: [Option<i64>; 2],
-    images: images::Store,
+    /// The pictures and what reads them from the stream, see [`images`].
+    pictures: images::Pictures,
     /// What the hooks between the parser and the terminal keep, see [`hooks`].
     marks: Marks,
 }
 
 /// The cell size the engine gets: whole pixels, and never fewer than the cell has, so that it
 /// never counts more rows for an image than the image covers.
-fn whole_cell(cell: (f32, f32)) -> (u32, u32) {
+fn whole_cell(cell: (f64, f64)) -> (u32, u32) {
     (cell.0.max(1.0).ceil() as u32, cell.1.max(1.0).ceil() as u32)
 }
 
@@ -153,7 +141,7 @@ fn size(cols: usize, rows: usize, cell: (u32, u32)) -> CrosswordsSize {
 }
 
 impl Core {
-    pub fn new(cols: usize, rows: usize, scrollback: usize, cell_px: (f32, f32)) -> Self {
+    pub fn new(cols: usize, rows: usize, scrollback: usize, cell_px: (f64, f64)) -> Self {
         let cell = whole_cell(cell_px);
         let listener = Listener(Arc::new(Mutex::new(Outbox::default())));
         let mut term = Crosswords::new(
@@ -167,17 +155,11 @@ impl Core {
         // Every character keeps its own width (`❤️` is 1 column, `👨‍💻` 4), as `wcwidth` counts
         // and xterm.js with Unicode 11 widths draws, so the cursor stays where the program puts it.
         term.set_grapheme_clustering(false);
-        // The emulator bounds image storage itself, oldest first as xterm.js's image addon
-        // does; the engine's own limit spares images that are on screen.
-        term.graphics.total_limit = usize::MAX / 2;
         let mut core = Self {
             term,
             parser: Processor::default(),
             listener,
             cell,
-            cell_px,
-            pictures_seen: 0,
-            pictures_changed: false,
             generation: 0,
             changed: Vec::new(),
             changed_all: true,
@@ -185,7 +167,7 @@ impl Core {
             scrollback_limit: scrollback,
             saved_before_alt: None,
             saved_line: [Some(0); 2],
-            images: images::Store::default(),
+            pictures: images::Pictures::new(cols, cell_px),
             marks: Marks::new(cols, rows, scrollback),
         };
         core.hooks().keep_extra();
@@ -214,6 +196,7 @@ impl Core {
             term: &mut self.term,
             marks: &mut self.marks,
             listener: &self.listener,
+            pictures: &mut self.pictures,
         }
     }
 
@@ -223,6 +206,7 @@ impl Core {
             term: &mut self.term,
             marks: &mut self.marks,
             listener: &self.listener,
+            pictures: &mut self.pictures,
         };
         self.parser.advance(&mut hooks, bytes);
     }
@@ -251,8 +235,10 @@ impl Core {
             }
         };
         self.term.reset_damage();
-        self.take_pictures();
-        if std::mem::take(&mut self.pictures_changed) {
+        if self.pictures.tracked() {
+            self.hooks().sync_pictures();
+        }
+        if std::mem::take(&mut self.pictures.changed) {
             changed = true;
             self.changed_all = true;
         }
@@ -266,84 +252,6 @@ impl Core {
             self.history = history;
             self.generation += 1;
         }
-    }
-
-    /// Image data: what the engine sent its frontend while it worked, and what it holds.
-    /// Whether there was any.
-    fn take_pictures(&mut self) -> bool {
-        let mut graphics = std::mem::take(&mut self.listener.outbox().graphics);
-        graphics.extend(self.term.graphics.take_queues());
-        let placed = std::mem::take(&mut self.term.graphics.kitty_graphics_dirty);
-        if graphics.is_empty() && !placed {
-            return false;
-        }
-        for queues in graphics {
-            self.images.update(queues);
-        }
-        self.images.sync(&mut self.term);
-        self.pictures_changed = true;
-        true
-    }
-
-    /// A string that can carry an image has ended, and the engine has taken it in. An image
-    /// painted at the size of its pixels covers `ceil(pixels / cell)` rows and columns, and
-    /// xterm.js's image addon counts them with the cell size as it is drawn
-    /// (`ImageStorage.addImage`), which on a scaled display is often not whole pixels. The
-    /// engine counts in whole pixels and so comes out rows short for a tall image: the text
-    /// after the image would be written over its last rows. This moves the cursor on to where
-    /// the addon leaves it: the last row the image reaches into, and for iTerm2 and kitty images
-    /// the first column after it.
-    pub fn picture_placed(&mut self, kind: Picture) {
-        let changed = self.take_pictures();
-        let newest = self.term.graphics.last_id;
-        let new = std::mem::replace(&mut self.pictures_seen, newest) != newest;
-        if (self.cell.0 as f32, self.cell.1 as f32) == self.cell_px {
-            return;
-        }
-        let cursor = self.term.grid.cursor.pos;
-        let line = self.term.lines_evicted() as i64
-            + self.term.history_size() as i64
-            + i64::from(cursor.row.0);
-        let last_column = self.term.columns() - 1;
-        let image = match kind {
-            // Drawn from the top-left corner of the screen (DECSDM), an image leaves the cursor
-            // alone.
-            Picture::Sixel if self.term.mode().contains(Mode::SIXEL_DISPLAY) => None,
-            Picture::Sixel | Picture::Iterm if new => self.images.natural(&self.term, newest),
-            Picture::Kitty if changed => {
-                images::natural_kitty(&self.term, line, cursor.col.0, self.cell_px)
-            }
-            _ => None,
-        };
-        let Some(image) = image else {
-            return;
-        };
-        // Only where the engine left the cursor for this image: a program can ask for it to
-        // stay where it was.
-        let after = (image.col + image.columns).min(last_column);
-        let left_at = match kind {
-            Picture::Sixel => image.col,
-            Picture::Iterm | Picture::Kitty => after,
-        };
-        if image.rows == 0 || line != image.line + image.rows as i64 - 1 || cursor.col.0 != left_at
-        {
-            return;
-        }
-        // A cell size like 58/3 does not divide evenly; a hair over a whole number of rows is
-        // that number.
-        let cells = |pixels: u32, cell: f32| ((pixels as f32 / cell) - 1e-3).ceil().max(1.0);
-        let rows = cells(image.height, self.cell_px.1) as usize;
-        let columns = cells(image.width, self.cell_px.0) as usize;
-        for _ in image.rows..rows {
-            // IND: down a row, scrolling at the bottom as the rows of the image did.
-            self.process(b"\x1bD");
-        }
-        let col = match kind {
-            Picture::Sixel => image.col,
-            Picture::Iterm | Picture::Kitty => (image.col + columns).min(last_column),
-        };
-        self.term.grid.cursor.pos.col = Column(col);
-        self.term.grid.cursor.should_wrap = false;
     }
 
     /// The rows of the screen whose cells changed since this was last asked, first row 0;
@@ -384,13 +292,14 @@ impl Core {
         (self.term.columns(), self.term.screen_lines())
     }
 
-    /// The cell size in pixels as it is drawn: where images go and how many cells they cover.
-    pub fn set_cell_size(&mut self, width: f32, height: f32) {
+    /// The cell size in pixels as it is drawn, which need not be whole ones: how many cells a
+    /// picture covers.
+    pub fn set_cell_size(&mut self, width: f64, height: f64) {
         let cell_px = (width.max(1.0), height.max(1.0));
-        if cell_px == self.cell_px {
+        if cell_px == self.pictures.cell {
             return;
         }
-        self.cell_px = cell_px;
+        self.pictures.cell = cell_px;
         let cell = whole_cell(cell_px);
         if cell != self.cell {
             self.cell = cell;
@@ -422,6 +331,10 @@ impl Core {
         if self.marks.last_width.is_none() {
             self.marks.last_width = Some(self.hooks().printed_width() as u8);
         }
+        // The lines the pictures are on are followed through a rewrap, asked for or not.
+        let pictures = self.hooks().pictures_resize(rows);
+        let wanted = track_lines;
+        let track_lines = wanted || pictures.is_some();
         let past = self.past();
         let resized = if self.is_alt_screen() {
             self.resize_behind(cols, rows, track_lines)
@@ -438,11 +351,13 @@ impl Core {
             self.buffers_resized(past);
         }
         self.marks.careful = true;
+        self.hooks()
+            .pictures_resized(pictures, resized.lines.as_ref());
         self.term.mark_fully_damaged();
         self.settle();
         Resized {
             viewport_top: resized.viewport_top.min(self.scrollback_len()),
-            lines: resized.lines,
+            lines: resized.lines.filter(|_| wanted),
         }
     }
 
@@ -526,7 +441,6 @@ impl Core {
             self.marks.first[0] = done.first;
             self.saved_line[0] = Some(done.saved);
             top = done.top;
-            self.pictures_follow(&done.lines);
             lines = track_lines.then_some(done.lines);
         }
         if at_bottom {
@@ -537,35 +451,6 @@ impl Core {
         Resized {
             viewport_top: top,
             lines,
-        }
-    }
-
-    /// The images of the screen in reach go where their lines went in a rewrap. The engine
-    /// moves them by its own rewrap, which is kept from doing anything. An image whose line
-    /// went away goes with it, as its cells do; one a program placed over the text (kitty)
-    /// stays where it was.
-    fn pictures_follow(&mut self, lines: &LineMap) {
-        let graphics = &mut self.term.graphics;
-        for placement in graphics.kitty_placements.values_mut() {
-            let line = u64::try_from(placement.dest_row).ok();
-            if let Some(line) = line.and_then(|line| lines.follow(line)) {
-                placement.dest_row = line as i64;
-            }
-        }
-        let before = graphics.atlas_placements.len();
-        graphics.atlas_placements.retain_mut(|placement| {
-            let line = u64::try_from(placement.abs_row).ok();
-            match line.and_then(|line| lines.follow(line)) {
-                Some(line) => {
-                    placement.abs_row = line as i64;
-                    true
-                }
-                None => false,
-            }
-        });
-        if graphics.atlas_placements.len() != before {
-            graphics.recount_atlas_keys();
-            self.term.send_graphics_updates();
         }
     }
 
@@ -599,6 +484,7 @@ impl Core {
         // Its viewport is at the bottom when the program leaves.
         let bottom = self.scrollback_len();
         let resized = self.resize_primary(cols, rows, bottom, track_lines);
+        self.hooks().pictures_noted();
         // Going back in, the engine saves the primary screen's cursor over the saved one.
         if self.saved_before_alt.is_none() {
             self.saved_before_alt = Some(self.term.grid.saved_cursor.clone());
@@ -899,6 +785,9 @@ impl Core {
         let rows = self.term.screen_lines();
         let cursor = self.term.grid.cursor.clone();
         let row = cursor.pos.row.0.max(0) as usize;
+        if row > 0 || self.scrollback_len() > 0 {
+            self.hooks().markers_cleared();
+        }
         if row + 1 < rows {
             // Erase below the line, with the default pen.
             self.term.grid.cursor.pos = pos(row as i32 + 1, 0);
@@ -1040,6 +929,7 @@ impl Core {
         let at = cursor.pos;
         self.marks.careful = true;
         self.marks.beyond = 0;
+        self.hooks().display_erased(&ClearMode::Below);
         if at.row.0 + 1 < self.term.screen_lines() as i32 {
             self.term.grid.cursor.pos = pos(at.row.0 + 1, 0);
             self.term.grid.cursor.should_wrap = false;
@@ -1118,6 +1008,13 @@ impl Core {
         let into = count <= bottom && wraps(self, count - 1);
         let below = bottom + 1 < rows && wraps(self, bottom);
         self.marks.careful = true;
+        let pictures = self.hooks().rows_move();
+        let gone = images::Rows::Deleted {
+            at: 0,
+            count,
+            last: bottom as i32,
+        };
+        self.hooks().rows_moved(pictures, gone);
         if count <= bottom {
             // The row that becomes the first one changes places with it. The rest is a
             // scroll of the rows below, which has no scrollback to feed.
@@ -1166,6 +1063,7 @@ impl Core {
         }
         let saved = self.term.grid.saved_cursor.clone();
         self.hooks().sync_start();
+        self.hooks().pictures_hide();
         self.hooks().drop_extra();
         self.term.swap_alt();
         self.hooks().region_follows_screen(false);
@@ -1433,7 +1331,7 @@ impl Core {
             }
             text.push(square.c());
             if square.has_grapheme() {
-                text.extend(marks.get(col));
+                text.extend(images::text_marks(marks.get(col)));
             }
         }
         Some(text)
@@ -1468,26 +1366,6 @@ impl Core {
         let link = self.term.grid.extras_table.get(id)?.hyperlink.as_ref()?;
         Some(link.uri().to_string())
     }
-
-    // ---- images --------------------------------------------------------------------------
-
-    /// The images on the active screen and its scrollback.
-    pub fn images(&self) -> Vec<ImageData> {
-        self.images.placements(&self.term, self.cell_px)
-    }
-
-    /// Pixels the stored images hold.
-    pub fn stored_image_pixels(&self) -> usize {
-        self.images.stored_pixels()
-    }
-
-    /// Drop the oldest images until the rest hold at most `limit` pixels; the newest stays.
-    pub fn enforce_image_limit(&mut self, limit: usize) {
-        if self.images.evict(&mut self.term, limit) {
-            self.term.mark_fully_damaged();
-            self.settle();
-        }
-    }
 }
 
 /// What tells the style of a cell apart from its neighbour's: its entry in the style table, or
@@ -1500,10 +1378,11 @@ fn style_key(square: Square) -> (bool, u64) {
 }
 
 /// Whether a program wrote the cell: erased cells and those never written hold no character,
-/// a tab leaves its character where it started, and an image placeholder is drawn as its image.
+/// a tab leaves its character where it started, and a cell that only shows a piece of a
+/// picture has none.
 fn has_content(square: Square) -> bool {
     square.content_tag() == ContentTag::Codepoint
-        && !matches!(square.c(), '\0' | '\t' | IMAGE_PLACEHOLDER)
+        && !matches!(square.c(), '\0' | '\t')
         // The cell a wide character covers, and the last cell of a line it did not fit in.
         && !matches!(square.wide(), Wide::Spacer | Wide::LeadingSpacer)
 }
@@ -1536,7 +1415,7 @@ fn cell_text(marks: &CellMarks, col: usize, square: Square) -> CellText {
     if square.has_grapheme() {
         let mut text = String::with_capacity(8);
         text.push(square.c());
-        text.extend(marks.get(col));
+        text.extend(images::text_marks(marks.get(col)));
         CellText::new(text, width)
     } else {
         CellText::new(square.c(), width)

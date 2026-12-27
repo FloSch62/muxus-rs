@@ -96,7 +96,9 @@
 //          it starts in, the letter, its first tile id, the number of cells.
 //   other  The same for the rows of the buffer that is not active (the normal buffer while the
 //          alternate one is shown).
-//   warn   What the addon wrote to the console in this step (a picture it refused, say).
+//   warn   What the addon wrote to the console in this step (a picture it refused, say). After
+//          the last step of a case, 'warn uncaught: ...' for every error the page did not catch
+//          while the case ran.
 //
 // An engine that keeps placements can print the same from each placement's picture, its first
 // buffer row and column, its columns and rows, and the cells it still covers.
@@ -738,10 +740,12 @@ try {
     grid += result.grid;
     replies += result.replies;
     images += result.images;
+    // What the page did not catch while the case ran, a rejected promise of the addon's say:
+    // the app would log it and go on, so it is noted with the case and the run goes on.
+    for (const error of pageErrors.splice(0)) images += '  warn uncaught: ' + error.replace(/\s+/g, ' ') + '\n';
     if (result.pictures) withPictures.push(one.name);
     if (result.contextLost || result.renderer !== measured.renderer) changed.push(one.name);
   }
-  if (pageErrors.length) throw new Error('the page reported: ' + pageErrors.join('; '));
   if (changed.length) throw new Error('the renderer changed while these cases ran, so their cell is not the one of the header: ' + changed.join(' '));
   writeFileSync(join(dir, options.out + '.grid'), grid);
   writeFileSync(join(dir, options.out + '.replies'), replies);

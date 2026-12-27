@@ -23,7 +23,7 @@ use muxus_term::find::{
     MATCH_BACKGROUND, MATCH_OVERVIEW_RULER, MAX_FIND_MATCHES, can_search_for,
 };
 use muxus_term::fit::{
-    FontMetrics, cell_metrics, chromium_font_height, fit_grid, should_fit_terminal,
+    FontMetrics, cell_metrics, chromium_font_height, css_cell, fit_grid, should_fit_terminal,
 };
 use muxus_term::font_catalog::terminal_font_stack;
 use muxus_term::keyboard::{KeyAction, KeyEncodeContext, key_down};
@@ -49,7 +49,7 @@ use muxus_term::shell_integration::ERROR_MARK_COLOR;
 use muxus_term::style::{CellContext, EffectiveColors, resolve_cell};
 use muxus_term::terminal::{
     ACTIVE_IMAGE_STORAGE_MB, BACKGROUND_IMAGE_STORAGE_MB, ChangedRows, Emulator, EmulatorConfig,
-    EmulatorEvent,
+    EmulatorEvent, Picture,
 };
 use muxus_ui::zoom::{css, layout_px, px};
 
@@ -69,6 +69,9 @@ use crate::keys::keyboard_event;
 use crate::paint::{
     CellSize, FontSet, Frame, FrameCursor, FrameImage, FramePreedit, FrameRows, ImageLayer,
     PaintCell, RulerLane, RulerMark, Scrollbar, hsla, padding, paint_frame, scrollbar_width,
+};
+use crate::pictures::{
+    RunBox, drawn_size, placeholder_box, placeholder_pixels, placeholder_size, run_box, tile_runs,
 };
 use crate::scrollbar::{
     MINIMUM_SLIDER_SIZE, POINTER_DRAG_RESET_DISTANCE, ScrollbarState, line_for_position,
@@ -235,6 +238,8 @@ pub struct TerminalView {
     left_at: Option<Instant>,
     scroll_remainder: f32,
     images: HashMap<u64, CachedImage>,
+    /// The pattern shown where a picture was that the terminal holds no more.
+    placeholder: Option<CachedImage>,
     /// Images replaced or gone since the last frame; they leave the atlas at the next one,
     /// once no painted frame shows them.
     retired_images: Vec<Arc<RenderImage>>,
@@ -263,9 +268,19 @@ pub struct TerminalView {
     _subscriptions: Vec<gpui_kit::Subscription>,
 }
 
-/// An image placement as the atlas holds it.
+/// A picture's sprite for a frame.
+struct PictureSprite {
+    image: Arc<RenderImage>,
+    /// The size the whole picture is drawn in, in logical pixels.
+    size: (f64, f64),
+    /// The sprite's border outside that size on each side.
+    border: (f32, f32),
+    layer: ImageLayer,
+}
+
+/// A picture as the atlas holds it.
 struct CachedImage {
-    /// The pixels it was made from: a frame of an animation hands the placement new ones.
+    /// The pixels it was made from.
     pixels: Arc<Vec<u8>>,
     /// Its size in device pixels.
     size: (u32, u32),
@@ -319,6 +334,7 @@ impl TerminalView {
             emulator.set_allow_osc52_write(settings.allow_osc52_write);
             emulator.set_implicit_cr(settings.input_modes.implicit_cr);
             emulator.set_program_status(settings.program_status);
+            emulator.set_cursor_options(settings.cursor_style, settings.cursor_blink);
             emulator
         };
         let focus = cx.focus_handle();
@@ -356,7 +372,8 @@ impl TerminalView {
             cx.on_blur(&focus, window, |view, _, cx| view.set_focused(false, cx)),
             cx.on_release(|view, cx| {
                 let cached = view.images.drain().map(|(_, cached)| cached.image);
-                for image in view.retired_images.drain(..).chain(cached) {
+                let pattern = view.placeholder.take().map(|cached| cached.image);
+                for image in view.retired_images.drain(..).chain(cached).chain(pattern) {
                     cx.drop_image(image, None);
                 }
             }),
@@ -421,6 +438,7 @@ impl TerminalView {
             left_at: None,
             scroll_remainder: 0.0,
             images: HashMap::new(),
+            placeholder: None,
             retired_images: Vec::new(),
             scale_factor: 1.0,
             preedit: Composition::default(),
@@ -453,6 +471,10 @@ impl TerminalView {
     /// Apply new settings; they take effect on the running terminal.
     pub fn set_settings(&mut self, settings: TerminalSettings, cx: &mut Context<Self>) {
         self.emulator.set_theme(&settings.theme);
+        self.emulator
+            .set_cursor_options(settings.cursor_style, settings.cursor_blink);
+        // A program that asked to hear of changed colors (`CSI ? 2031 h`) is told of the theme.
+        self.feed(&[], cx);
         self.emulator
             .set_allow_osc52_write(settings.allow_osc52_write);
         // Implicit CR follows the host live, like its keys.
@@ -1047,7 +1069,10 @@ impl TerminalView {
             height: metrics.height,
             baseline_shift,
         };
-        self.emulator.set_cell_size(metrics.width, metrics.height);
+        // The cell in CSS pixels as JavaScript has it, for pictures and size reports.
+        let (width, height, ratio) = css_cell(metrics, window.scale_factor());
+        self.emulator.set_pixel_ratio(ratio);
+        self.emulator.set_cell_size(width, height);
         self.fonts = fonts;
         self.metrics_key = Some(key);
         self.scale_factor = window.scale_factor();
@@ -2218,6 +2243,110 @@ impl TerminalView {
         Some((image, stretched))
     }
 
+    /// The pictures in the rows of the viewport, run by run as xterm.js's image addon draws them
+    /// (`ImageStorage.render`): the pattern first where a picture was that the terminal holds
+    /// no more, then the pictures, those with the lower z-index first.
+    fn frame_pictures(&mut self, top: usize, rows: usize) -> Vec<FrameImage> {
+        let cell = self.emulator.cell_size();
+        let logical = |(x, y): (f64, f64)| (x as f32, y as f32);
+        let frame_image = |at: RunBox, sprite: &PictureSprite| FrameImage {
+            origin: logical(at.origin),
+            corner: logical(at.corner),
+            shown: logical(at.size),
+            image: sprite.image.clone(),
+            width: sprite.size.0 as f32,
+            height: sprite.size.1 as f32,
+            border: sprite.border,
+            layer: sprite.layer,
+        };
+        // `None` for a picture that is gone, and for one no sprite can be made of.
+        let mut sprites: HashMap<u64, Option<PictureSprite>> = HashMap::new();
+        let mut pattern = None;
+        let mut patterns = Vec::new();
+        let mut pictures: Vec<(f64, FrameImage)> = Vec::new();
+        for row in 0..rows {
+            let tiles = self.emulator.picture_tiles(top + row);
+            for run in tile_runs(&tiles) {
+                let Some(picture) = self.emulator.picture(run.picture) else {
+                    if pattern.is_none() {
+                        pattern = self.placeholder_sprite(cell);
+                    }
+                    if let Some(sprite) = &pattern {
+                        patterns.push(frame_image(placeholder_box(cell, &run, row), sprite));
+                    }
+                    continue;
+                };
+                let sprite = sprites
+                    .entry(run.picture)
+                    .or_insert_with(|| self.picture_sprite(&picture, cell));
+                if let Some(sprite) = sprite
+                    && let Some(at) = run_box(cell, sprite.size, picture.columns, &run, row)
+                {
+                    pictures.push((picture.z, frame_image(at, sprite)));
+                }
+            }
+        }
+        pictures.sort_by(|(a, _), (b, _)| a.total_cmp(b));
+        patterns
+            .into_iter()
+            .chain(pictures.into_iter().map(|(_, image)| image))
+            .collect()
+    }
+
+    /// The sprite of a picture at the size the addon draws it in at this cell size.
+    fn picture_sprite(&mut self, picture: &Picture, cell: (f64, f64)) -> Option<PictureSprite> {
+        let size = drawn_size(picture, cell);
+        let scale = f64::from(self.scale_factor);
+        let target = (
+            (size.0 * scale).round() as u32,
+            (size.1 * scale).round() as u32,
+        );
+        let (width, height) = (picture.width as usize, picture.height as usize);
+        let (image, bordered) =
+            self.render_image(picture.id, &picture.pixels, width, height, target)?;
+        // The border is one of the picture's pixels wide, as stretched.
+        let border = if bordered {
+            (
+                (size.0 / f64::from(picture.width)) as f32,
+                (size.1 / f64::from(picture.height)) as f32,
+            )
+        } else {
+            (0.0, 0.0)
+        };
+        Some(PictureSprite {
+            image,
+            size,
+            border,
+            layer: ImageLayer::of(picture.z as i32),
+        })
+    }
+
+    /// The addon's pattern for pictures that are gone, as wide as the text area. The GPU
+    /// stretches it to the display's pixels, as the browser does the addon's canvas.
+    fn placeholder_sprite(&mut self, cell: (f64, f64)) -> Option<PictureSprite> {
+        let size = placeholder_size(self.emulator.canvas_size().0, cell.1);
+        if self.placeholder.as_ref().map(|cached| cached.size) != Some(size) {
+            // Black and white: the same bytes in the BGRA of GPUI's sprites.
+            let pixels = placeholder_pixels(size.0, size.1);
+            let sprite = image::RgbaImage::from_raw(size.0, size.1, pixels)?;
+            let cached = CachedImage {
+                pixels: Arc::default(),
+                size,
+                image: Arc::new(RenderImage::new(vec![image::Frame::new(sprite)])),
+            };
+            if let Some(old) = self.placeholder.replace(cached) {
+                self.retired_images.push(old.image);
+            }
+        }
+        let cached = self.placeholder.as_ref()?;
+        Some(PictureSprite {
+            image: cached.image.clone(),
+            size: (f64::from(size.0), f64::from(size.1)),
+            border: (0.0, 0.0),
+            layer: ImageLayer::OverText,
+        })
+    }
+
     /// The "Find in terminal" box: an elevated Paper at the top right with the query field (search
     /// icon, "3/12", "1000+", "No matches" or "Invalid pattern"), the case/word/regex toggles and
     /// the older/newer/close buttons.
@@ -2709,56 +2838,15 @@ impl TerminalView {
                 },
             );
 
-        let mut images = Vec::new();
-        let mut live = std::collections::HashSet::new();
-        for placement in self.emulator.images() {
-            live.insert(placement.id);
-            let row = placement.line - top as isize;
-            let (width, height) = match placement.cells {
-                Some((c, r)) => (c * self.cell.width, r * self.cell.height),
-                None => (placement.width as f32, placement.height as f32),
-            };
-            if row + ((height / self.cell.height).ceil() as isize) < 0 || row > rows as isize {
-                continue;
-            }
-            let target = (
-                (width * self.scale_factor).round() as u32,
-                (height * self.scale_factor).round() as u32,
-            );
-            if let Some((image, bordered)) = self.render_image(
-                placement.id,
-                &placement.pixels,
-                placement.width,
-                placement.height,
-                target,
-            ) {
-                // The border is one of the image's pixels wide, as stretched.
-                let border = if bordered {
-                    (
-                        width / placement.width as f32,
-                        height / placement.height as f32,
-                    )
-                } else {
-                    (0.0, 0.0)
-                };
-                images.push(FrameImage {
-                    row,
-                    col: placement.col,
-                    offset: (
-                        placement.offset.0 * self.cell.width,
-                        placement.offset.1 * self.cell.height,
-                    ),
-                    image,
-                    width,
-                    height,
-                    border,
-                    layer: ImageLayer::of(placement.z_index),
-                });
-            }
-        }
-        let retired = &mut self.retired_images;
+        let images = if self.emulator.has_pictures() {
+            self.frame_pictures(top, rows)
+        } else {
+            Vec::new()
+        };
+        // The sprites of pictures the terminal holds no more leave the atlas.
+        let (emulator, retired) = (&self.emulator, &mut self.retired_images);
         self.images.retain(|id, cached| {
-            let keep = live.contains(id);
+            let keep = emulator.picture(*id).is_some();
             if !keep {
                 retired.push(cached.image.clone());
             }
@@ -4120,9 +4208,9 @@ mod tests {
         assert_eq!(cols, 30);
     }
 
-    /// New pixels for an image (sent again under its number, for the placement it has) make a
-    /// new sprite and retire the one they replaced, to leave the atlas; unchanged pixels keep
-    /// their sprite. A sprite the GPU stretches carries a border one image pixel wide.
+    /// New pixels for a picture (sent again under its number) are a new picture: it gets a
+    /// sprite of its own, and the sprite of the one it replaced leaves the atlas. A sprite the
+    /// GPU stretches carries a border one of the picture's pixels wide.
     #[gpui::test]
     fn new_pixels_for_an_image_replace_its_sprite_and_retire_the_old_one(cx: &mut TestAppContext) {
         const ST: &str = "\x1b\\";
@@ -4130,7 +4218,7 @@ mod tests {
         const ONES: &str = "AQEBAQEBAQEBAQEB";
         const TWOS: &str = "AgICAgICAgICAgIC";
         let (view, _ends, cx) = terminal(cx, TerminalSettings::default(), 40, 10);
-        // Stretched over 4×2 cells (40×40 px).
+        // Over 4×2 cells: the picture the terminal keeps is as large as they are.
         write(
             &view,
             cx,
@@ -4138,28 +4226,42 @@ mod tests {
         );
         let sprite = |view: &Entity<TerminalView>, cx: &mut VisualTestContext| {
             view.update(cx, |view, _| {
+                view.scale_factor = 2.0;
+                let (width, height) = view.emulator.cell_size();
                 let frame = view.build_frame();
-                assert_eq!(frame.images.len(), 1);
-                (frame.images[0].image.clone(), frame.images[0].border)
+                // A run for each of its two rows, of one sprite.
+                assert_eq!(frame.images.len(), 2);
+                assert!(Arc::ptr_eq(&frame.images[0].image, &frame.images[1].image));
+                let size = ((4.0 * width) as f32, (2.0 * height) as f32);
+                for (row, image) in frame.images.iter().enumerate() {
+                    assert_eq!((image.width, image.height), size);
+                    assert_eq!(image.origin, (0.0, 0.0));
+                    assert_eq!(image.corner, (0.0, (row as f64 * height) as f32));
+                    assert_eq!(image.shown, (size.0, height as f32));
+                }
+                (frame.images[0].image.clone(), frame.images[0].border, size)
             })
         };
-        let (first, border) = sprite(&view, cx);
-        assert_eq!(border, (20.0, 20.0));
+        let (first, border, size) = sprite(&view, cx);
+        assert_eq!(border, (1.0, 1.0));
         assert_eq!(
             first.size(0),
-            gpui::size(gpui::DevicePixels(4), gpui::DevicePixels(4)),
-            "the image's own 2×2 pixels and their border"
+            gpui::size(
+                gpui::DevicePixels(size.0 as i32 + 2),
+                gpui::DevicePixels(size.1 as i32 + 2)
+            ),
+            "the picture's own pixels and their border"
         );
-        let (again, _) = sprite(&view, cx);
+        let (again, ..) = sprite(&view, cx);
         assert!(Arc::ptr_eq(&first, &again));
         view.read_with(cx, |view, _| assert!(view.retired_images.is_empty()));
 
         write(
             &view,
             cx,
-            &format!("\x1b_Ga=T,i=3,p=1,f=24,s=2,v=2,q=2,c=4,r=2,C=1;{TWOS}{ST}"),
+            &format!("\x1b[H\x1b_Ga=T,i=3,p=1,f=24,s=2,v=2,q=2,c=4,r=2,C=1;{TWOS}{ST}"),
         );
-        let (second, _) = sprite(&view, cx);
+        let (second, ..) = sprite(&view, cx);
         assert!(!Arc::ptr_eq(&first, &second));
         view.read_with(cx, |view, _| {
             assert_eq!(view.images.len(), 1);
@@ -4192,25 +4294,25 @@ mod tests {
                 );
                 view.update(cx, |view, _| {
                     view.scale_factor = 1.25;
-                    let cell = view.cell;
+                    let (width, height) = view.emulator.cell_size();
                     let frame = view.build_frame();
+                    // A run for each row, 60 cells from the third column.
                     let shown: Vec<_> = frame
                         .images
                         .iter()
-                        .map(|image| (image.row, image.col, image.width, image.height))
+                        .map(|image| (image.corner, image.shown))
                         .collect();
-                    let expected: Vec<_> = (rows > 0)
-                        .then_some((
-                            top as isize,
-                            2,
-                            60.0 * cell.width,
-                            rows as f32 * cell.height,
-                        ))
-                        .into_iter()
+                    let expected: Vec<_> = (top..top + rows)
+                        .map(|row| {
+                            (
+                                ((2.0 * width) as f32, (row as f64 * height) as f32),
+                                ((60.0 * width) as f32, height as f32),
+                            )
+                        })
                         .collect();
                     assert_eq!(shown, expected, "{name}");
                     // Only the picture that is shown keeps a sprite.
-                    assert_eq!(view.images.len(), expected.len(), "{name}");
+                    assert_eq!(view.images.len(), usize::from(rows > 0), "{name}");
                 });
             };
         frame(
@@ -4224,6 +4326,112 @@ mod tests {
         frame(cx, "move down", 4, 14, remove("i") + &place(14, false));
         frame(cx, "move up", 1, 14, remove("a") + &place(14, false));
         frame(cx, "release", 0, 0, remove("I") + &place(14, false));
+    }
+
+    /// At 125 % a cell is 18.4 CSS pixels high. The rows and columns a picture takes are the
+    /// image addon's at that cell, and its rows are drawn as the addon rounds them, each for
+    /// itself. Text written into one of its cells takes that cell from it, and where a picture
+    /// was that the terminal holds no more the addon's pattern shows.
+    #[gpui::test]
+    fn a_picture_is_drawn_as_the_image_addon_draws_it_where_a_cell_is_not_whole_pixels(
+        cx: &mut TestAppContext,
+    ) {
+        let (view, _ends, cx) = terminal(cx, TerminalSettings::default(), 200, 30);
+        view.update(cx, |view, _| {
+            view.emulator.set_pixel_ratio(1.25);
+            view.emulator.set_cell_size(8.0, 23.0 / 1.25);
+        });
+        // 16 by 40 pixels, from the second row: 2 columns, and 3 rows of 18.4 pixels.
+        let sixel = format!(
+            "\r\n\x1bPq\"1;1;16;40#0;2;100;0;0{}#0!16N\x1b\\",
+            "#0!16~-".repeat(6)
+        );
+        write(&view, cx, &sixel);
+        let runs = |view: &mut TerminalView| -> Vec<_> {
+            view.scale_factor = 1.25;
+            view.build_frame()
+                .images
+                .iter()
+                .map(|image| (image.origin, image.corner, image.shown))
+                .collect()
+        };
+        view.update(cx, |view, _| {
+            let picture = &view.emulator.pictures()[0];
+            assert_eq!((picture.columns, picture.rows), (2, 3));
+            assert_eq!(
+                runs(view),
+                [
+                    ((0.0, 18.0), (0.0, 18.0), (16.0, 19.0)),
+                    ((0.0, 18.0), (0.0, 36.0), (16.0, 19.0)),
+                    // A pixel further down than the rows before, with the 3.2 that are left.
+                    ((0.0, 19.0), (0.0, 55.0), (16.0, 4.0)),
+                ]
+            );
+            let frame = view.build_frame();
+            let image = &frame.images[0];
+            assert_eq!((image.width, image.height), (16.0, 40.0));
+            assert_eq!(image.layer, ImageLayer::OverText);
+            // Stretched to the display's pixels by the GPU, with a border to sample.
+            assert_eq!(image.border, (1.0, 1.0));
+            assert_eq!(
+                image.image.size(0),
+                gpui::size(gpui::DevicePixels(18), gpui::DevicePixels(42))
+            );
+        });
+        // Text in the second cell of its second row.
+        write(&view, cx, "\x1b[3;2HX");
+        view.update(cx, |view, _| {
+            assert_eq!(runs(view)[1], ((0.0, 18.0), (0.0, 36.0), (8.0, 19.0)));
+            view.emulator.set_image_storage_limit(0.5);
+        });
+        // A picture of 1600 by 80 pixels further down needs all the room there is: the first
+        // one goes, and the cells that keep naming it show the pattern, which is drawn first.
+        let large = format!(
+            "\x1b[8;1H\x1bPq\"1;1;1600;80#0;2;0;100;0{}#0!1600B\x1b\\",
+            "#0!1600~-".repeat(13)
+        );
+        write(&view, cx, &large);
+        view.update(cx, |view, _| {
+            view.scale_factor = 1.25;
+            let frame = view.build_frame();
+            let pattern = view.placeholder.as_ref().unwrap().image.clone();
+            assert_eq!(
+                pattern.size(0),
+                gpui::size(gpui::DevicePixels(1600), gpui::DevicePixels(24))
+            );
+            assert_eq!(frame.images.len(), 3 + 5);
+            for (at, image) in frame.images.iter().enumerate() {
+                assert_eq!(Arc::ptr_eq(&image.image, &pattern), at < 3);
+                assert_eq!(image.layer, ImageLayer::OverText);
+            }
+            let row = |row: f64| (row * (23.0 / 1.25)) as f32;
+            assert_eq!(frame.images[1].corner, (0.0, row(2.0)));
+            assert_eq!(frame.images[1].shown, (8.0, row(1.0)));
+            assert_eq!(frame.images[2].shown, (16.0, row(1.0)));
+            assert_eq!(view.images.len(), 1);
+            assert_eq!(view.retired_images.len(), 1);
+        });
+    }
+
+    /// xterm.js answers for the cursor with its options, the cursor the user chose, and tells
+    /// a program that asked (`CSI ? 2031 h`) of a theme that turns the colors light or dark.
+    #[gpui::test]
+    fn programs_are_answered_with_the_cursor_and_the_theme_the_user_chose(cx: &mut TestAppContext) {
+        let settings = TerminalSettings {
+            cursor_style: muxus_term::terminal::CursorShape::Bar,
+            cursor_blink: false,
+            ..TerminalSettings::default()
+        };
+        let (view, ends, cx) = terminal(cx, settings.clone(), 40, 10);
+        sent(&ends, cx);
+        write(&view, cx, "\x1b[?12$p\x1bP$q q\x1b\\\x1b[?2031h");
+        assert_eq!(sent(&ends, cx), "\x1b[?12;2$y\x1bP1$r6 q\x1b\\");
+        let mut light = settings;
+        light.cursor_blink = true;
+        (light.theme.background, light.theme.foreground) = ("#ffffff".into(), "#000000".into());
+        view.update(cx, |view, cx| view.set_settings(light, cx));
+        write(&view, cx, "\x1b[?12$p");
+        assert_eq!(sent(&ends, cx), "\x1b[?997;2n\x1b[?12;1$y");
     }
 
     #[test]
