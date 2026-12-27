@@ -15,6 +15,9 @@ use std::time::{Duration, Instant};
 
 use muxus_app::features::environments::model::EnvironmentHost;
 use muxus_app::features::hosts_tab::DraggedHosts;
+// The row of a session out of a list, the Hosts panel's or a hosts tab's: the canvas and the
+// rows of tabs take the one as they take the other.
+pub use muxus_app::features::hosts_tab::DraggedSession;
 use muxus_app::features::notices::tab_strip::{ScreenRect, should_detach_tab_drag};
 use muxus_app::features::rex::tabs::rex_tabs;
 use muxus_app::hosts::ManagedHost;
@@ -59,16 +62,6 @@ const AIM_MOVE: Duration = Duration::from_millis(90);
 
 /// Above everything else of the window, as a tooltip is (`zIndex: 'tooltip'`).
 const BADGE_LAYER: usize = TOAST_LAYER + 1;
-
-/// The row of a session out of a list, on its way to a pane or to a row of tabs. One that has
-/// a tab in this window acts as that tab once it leaves the list (`tabDragHandlers(tab)` in
-/// `sidebar/SessionRow.tsx`); one that has none is a listed session (`beginSessionDrag` and
-/// `draggedSession` of `canvas-drop.ts`): where it is let go it opens as a press on its row
-/// opens it, and what opened is put there.
-#[derive(Clone, Debug, PartialEq)]
-pub struct DraggedSession {
-    pub node: Arc<SessionNode>,
-}
 
 /// The row of a session starts a drag (`onDragStart` of `sidebar/SessionRow.tsx`): what a
 /// list of sessions puts on each of its rows. It is the row's one drag: the list hears of
@@ -265,6 +258,9 @@ impl AppShell {
     /// The drag of the row of a session started. An open row acts as its tab: the one in
     /// front, else one on screen, else the first of those that show it.
     pub(crate) fn session_drag_started(&mut self, node: &SessionNode, cx: &mut Context<Self>) {
+        // What is dragged among the sessions of a host is kept once for every list
+        // (`useSessionDragStore`): the hosts tabs take it as the list it left does.
+        self.hosts_tabs_hear_of_session_drag(node, cx);
         let shows = close_session_row(node);
         let state = &self.tabs;
         let tab = shows

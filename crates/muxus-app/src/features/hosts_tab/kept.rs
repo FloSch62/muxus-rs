@@ -59,14 +59,16 @@ pub enum UnsavedAsk {
     Save,
 }
 
-/// What travels with a session dragged among the sessions of its host; the drag itself is
-/// kept by the tab from the moment it starts.
-#[derive(Clone, Debug)]
+/// The row of a session out of a list of the window, the Hosts panel's or a hosts tab's, on
+/// its way to another place among the sessions of its host, to a pane or to a row of tabs.
+/// It is the row's one drag (`draggable` of `sidebar/SessionRow.tsx`), and what it is let go
+/// on says what it was. A row that has a tab in the window acts as that tab once it leaves
+/// the list (`tabDragHandlers(tab)`); one that has none is a listed session
+/// (`beginSessionDrag` and `draggedSession` of `canvas-drop.ts`): where it is let go it
+/// opens as a press on its row opens it, and what opened is put there.
+#[derive(Clone, Debug, PartialEq)]
 pub struct DraggedSession {
-    /// The key of the host's record.
-    pub host: String,
-    pub session: String,
-    label: String,
+    pub node: Arc<SessionNode>,
 }
 
 /// What the tab keeps for the hosts that keep sessions.
@@ -77,6 +79,9 @@ pub(super) struct KeptTab {
     pub(super) drag: SessionDrag,
     /// The row the pointer was last over while it aimed.
     aimed_row: Option<String>,
+    /// The canvas aims at a place for the session in the air: it takes what is let go
+    /// there, ahead of every row.
+    canvas_aims: bool,
     /// The keyboard focus of the rows beneath the hosts, by row: each is a tab stop of its
     /// own (`SessionRows`).
     row_focus: RefCell<HashMap<String, FocusHandle>>,
@@ -349,6 +354,19 @@ impl HostsTab {
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
+        // The one drag of the row (`draggable` of `SessionRow.tsx`): where it is let go says
+        // what it was. On a row of the same host the session goes there among its
+        // neighbours; on a pane or a row of tabs it leaves the list, which is the window's
+        // to do.
+        let tab = cx.entity().downgrade();
+        let dragged = DraggedSession { node: node.clone() };
+        shell = shell.on_drag(dragged, move |dragged, _, _, cx: &mut App| {
+            let _ = tab.update(cx, |this, cx| {
+                this.session_drag_begun(&dragged.node, cx);
+                cx.emit(HostsTabEvent::SessionDragStarted(dragged.node.clone()));
+            });
+            cx.new(|_| HostsDragPreview::new(dragged.node.label.clone()))
+        });
         let (host, session, is_session) = match &node.row {
             HostSessionRow::KeptSession { host, session, .. } => {
                 (host.key.clone(), session.id.clone(), true)
@@ -358,27 +376,6 @@ impl HostsTab {
             }
             HostSessionRow::Tab { .. } => return shell,
         };
-        if is_session {
-            let tab = cx.entity().downgrade();
-            let dragged = DraggedSession {
-                host: host.clone(),
-                session: session.clone(),
-                label: node.label.clone(),
-            };
-            shell = shell.on_drag(dragged, move |dragged, _, _, cx: &mut App| {
-                let source = SessionDragSource {
-                    host: dragged.host.clone(),
-                    session: dragged.session.clone(),
-                };
-                let _ = tab.update(cx, |this, cx| {
-                    this.kept.aimed_row = None;
-                    if this.kept.drag.start(source) {
-                        cx.notify();
-                    }
-                });
-                cx.new(|_| HostsDragPreview::new(dragged.label.clone()))
-            });
-        }
         let drag = &self.kept.drag;
         if drag.drags(&host, &session) {
             shell = shell.opacity(0.4);
@@ -433,6 +430,48 @@ impl HostsTab {
             }))
     }
 
+    /// The row of a session was picked up, in this tab or in another list of the window
+    /// (`onDragStart` of `SessionRow.tsx`; `useSessionDragStore` is one for all of them): a
+    /// session a server keeps can go to another place among the sessions of its host from
+    /// now on (`movable`), and nothing else is dragged among them.
+    pub fn session_drag_begun(&mut self, node: &SessionNode, cx: &mut Context<Self>) {
+        self.kept.aimed_row = None;
+        self.kept.canvas_aims = false;
+        let changed = match &node.row {
+            HostSessionRow::KeptSession { host, session, .. } => {
+                self.kept.drag.start(SessionDragSource {
+                    host: host.key.clone(),
+                    session: session.id.clone(),
+                })
+            }
+            _ => self.kept.drag.end(),
+        };
+        if changed {
+            cx.notify();
+        }
+    }
+
+    /// Whether the canvas aims at a place for the session in the air. It takes what is let
+    /// go there ahead of every row (`onDragOverCapture` of `PaneCanvas`, which a hosts tab
+    /// is a part of), so no row says where the session would go among its neighbours.
+    pub fn set_session_drag_over_canvas(&mut self, aims: bool, cx: &mut Context<Self>) {
+        if self.kept.canvas_aims == aims {
+            return;
+        }
+        self.kept.canvas_aims = aims;
+        if aims {
+            self.kept.aimed_row = None;
+            if self.kept.drag.aim(None) {
+                cx.notify();
+            }
+        }
+    }
+
+    /// The session in the air and where it would land among the sessions of its host.
+    pub fn session_drag(&self) -> &SessionDrag {
+        &self.kept.drag
+    }
+
     /// The pointer moved during the drag of a session: over the upper or the lower half of
     /// a row of the same host, or (`None`) not over that row.
     fn session_drag_over(
@@ -441,6 +480,9 @@ impl HostsTab {
         upper: Option<bool>,
         cx: &mut Context<Self>,
     ) {
+        if self.kept.canvas_aims {
+            return;
+        }
         let Some(source) = self.kept.drag.source.clone() else {
             return;
         };
@@ -883,15 +925,20 @@ mod tests {
                 &["main", "logs", "notes"],
                 KeptLink::of(KeptLinkState::Live),
             )]);
+            // The window hears of the row that was picked up, and then of where it went.
             let placed = |h: &mut Harness<'_>| match h.asked().as_slice() {
                 [
+                    HostsTabEvent::SessionDragStarted(picked),
                     HostsTabEvent::PlaceSession {
                         host,
                         session,
                         target,
                         edge,
                     },
-                ] => (host.clone(), session.clone(), target.clone(), *edge),
+                ] => {
+                    assert_eq!(picked.host_key, *host);
+                    (host.clone(), session.clone(), target.clone(), *edge)
+                }
                 other => panic!("unexpected {other:?}"),
             };
             // Onto the lower half of another session: after it.
@@ -930,10 +977,44 @@ mod tests {
                 h.row_point(&key, "logs", 0.7),
             );
             h.drag(from, to);
-            assert!(h.asked().is_empty());
+            assert!(matches!(
+                h.asked().as_slice(),
+                [HostsTabEvent::SessionDragStarted(_)]
+            ));
             h.tab.read_with(h.cx, |tab, _| {
                 assert!(tab.kept.drag.source.is_none() && tab.kept.drag.target.is_none());
             });
+            // Where the canvas aims it takes the session: no row says where it would go.
+            let (from, to) = (
+                h.row_point(&key, "main", 0.5),
+                h.row_point(&key, "notes", 0.8),
+            );
+            let none = Modifiers::none();
+            h.cx.simulate_mouse_down(from, MouseButton::Left, none);
+            h.cx.simulate_mouse_move(from + point(px(0.), px(6.)), MouseButton::Left, none);
+            h.redraw();
+            h.tab
+                .update(h.cx, |tab, cx| tab.set_session_drag_over_canvas(true, cx));
+            h.cx.simulate_mouse_move(to, MouseButton::Left, none);
+            h.redraw();
+            h.tab.read_with(h.cx, |tab, _| {
+                assert!(tab.kept.drag.source.is_some() && tab.kept.drag.target.is_none());
+            });
+            // Away from its aim the rows have it again.
+            h.tab
+                .update(h.cx, |tab, cx| tab.set_session_drag_over_canvas(false, cx));
+            h.cx.simulate_mouse_move(to, MouseButton::Left, none);
+            h.cx.simulate_mouse_up(to, MouseButton::Left, none);
+            h.redraw();
+            assert_eq!(
+                placed(&mut h),
+                (
+                    key.clone(),
+                    "session:main".into(),
+                    "session:notes".into(),
+                    Edge::After
+                )
+            );
         }
     }
 

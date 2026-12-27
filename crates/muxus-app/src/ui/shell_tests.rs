@@ -6016,6 +6016,129 @@ mod drops {
         );
     }
 
+    /// The rows beneath a host of a hosts tab have the same one drag. The tab is a part of
+    /// the canvas, which takes what is in the air ahead of the tab's rows wherever it aims
+    /// (`onDragOverCapture` of `PaneCanvas`); a row with a tab here acts as that tab, and a
+    /// row of tabs takes a session as it takes one out of the Hosts panel.
+    #[gpui::test]
+    fn the_row_of_a_session_in_a_hosts_tab_opens_where_it_is_let_go(cx: &mut TestAppContext) {
+        let fx = Fixture::start(|_| {});
+        let (window, _stood_in, [_, c]) = kept_drop_window(&fx, cx);
+        let stored = super::rex::stored_rex_host_with(&["work", "play"]);
+        let hub = window
+            .update(cx, |shell, _, cx| shell.rex_hub(cx))
+            .unwrap()
+            .expect("a hub");
+        wait_until(cx, Duration::from_secs(10), "the stored hosts", |cx| {
+            cx.run_until_parked();
+            hub.read_with(cx, |hub, _| hub.loaded())
+        });
+        hub.update(cx, |hub, cx| hub.stored_changed(Some(&stored), cx));
+        let hosts = window
+            .update(cx, |shell, _, cx| {
+                shell.tabs.open_hosts();
+                shell.tabs_changed(cx);
+                shell.tabs.active_id.clone()
+            })
+            .unwrap()
+            .expect("the hosts tab");
+        frames(&window, cx);
+        let view = window
+            .update(cx, |shell, _, _| shell.hosts_tab_of(&hosts))
+            .unwrap()
+            .expect("the view of the hosts tab");
+        // The middle of the row of a kept session in the tab, by the session's name.
+        let row = |name: &str, cx: &mut TestAppContext| {
+            frames(&window, cx);
+            let key = view.read_with(cx, |tab, _| {
+                let sessions = tab.sessions().by_key.values();
+                sessions
+                    .flat_map(|entry| entry.rows.iter())
+                    .find(|node| {
+                        node.label == name && matches!(node.row, HostSessionRow::KeptSession { .. })
+                    })
+                    .map(|node| node.key.clone())
+            });
+            let key = key.unwrap_or_else(|| panic!("no row {name}"));
+            painted(&window, format!("hosts-tab-session-row-{key}"), cx)
+                .unwrap_or_else(|| panic!("the row of {name} is not painted"))
+                .center()
+        };
+
+        // Over a row of the same host the canvas still aims, as over anything a pane shows:
+        // the tab's rows show no place among them, and the panel's would take it too.
+        let (work, play) = (row("work", cx), row("play", cx));
+        carry(&window, work, play + point(px(0.), px(6.)), cx);
+        assert!(aim(&window, cx).is_some());
+        let in_tab = view.read_with(cx, |tab, _| tab.session_drag().clone());
+        assert_eq!(
+            in_tab.source.as_ref().map(|source| source.session.as_str()),
+            Some("session:work")
+        );
+        assert_eq!(in_tab.target, None);
+        let in_panel = window
+            .update(cx, |shell, _, cx| shell.sidebar.read(cx).kept.drag.clone())
+            .unwrap();
+        assert_eq!(in_panel.source, in_tab.source);
+        // On the middle of the pane: at its right.
+        let middle = canvas_at(&window, 0.5, 0.5, cx);
+        drag_to(&window, middle, cx);
+        drag_to(&window, middle, cx);
+        let (_, label) = aim(&window, cx).expect("an aim");
+        assert_eq!(label.as_deref(), Some("Place right"));
+        release(&window, middle, cx);
+        let opened = kept_tabs(&window, cx);
+        assert_eq!(opened.len(), 1, "{opened:?}");
+        let (session, work_tab) = opened[0].clone();
+        assert_eq!(session, "session:work");
+        assert_eq!(
+            in_view(&window, cx),
+            [(hosts.clone(), 0., 0.), (work_tab.clone(), 0.5, 0.)]
+        );
+        // The order of the sessions is as it was, and nothing of the drag is left.
+        let names: Vec<String> = kept_rows(&window, cx)
+            .into_iter()
+            .map(|(_, name)| name)
+            .collect();
+        assert_eq!(names, ["work", "play"]);
+        assert_eq!(
+            view.read_with(cx, |tab, _| tab.session_drag().clone()),
+            Default::default()
+        );
+
+        // The row of the session that is open now acts as its tab.
+        let left = canvas_at(&window, 0.25, 0.5, cx);
+        let work = row("work", cx);
+        carry(&window, work, left, cx);
+        let dragging = window
+            .update(cx, |shell, _, _| shell.tab_motion.dragging.clone())
+            .unwrap();
+        assert_eq!(dragging, Some(work_tab.clone()));
+        let (_, label) = aim(&window, cx).expect("an aim");
+        assert_eq!(label.as_deref(), Some("Swap panes"));
+        release(&window, left, cx);
+        assert_eq!(
+            in_view(&window, cx),
+            [(work_tab.clone(), 0., 0.), (hosts.clone(), 0.5, 0.)]
+        );
+
+        // Onto the middle of a tab in the row of tabs: the session opens at that tab's right.
+        let onto = tab_bounds(&window, &c, cx).center();
+        let play = row("play", cx);
+        carry(&window, play, onto, cx);
+        assert_eq!(aim(&window, cx), None, "a row of tabs is not the canvas");
+        release(&window, onto, cx);
+        let opened = kept_tabs(&window, cx);
+        assert_eq!(opened.len(), 2, "{opened:?}");
+        let play_tab = opened
+            .iter()
+            .find(|(session, _)| session == "session:play")
+            .expect("the tab of the other session")
+            .1
+            .clone();
+        assert_eq!(in_view(&window, cx), [(c, 0., 0.), (play_tab, 0.5, 0.)]);
+    }
+
     /// `focusActiveTab` and the end of a drag: the press that picked a tab up took the
     /// keyboard, and the tab in front has it again once the tab is let go; Escape calls a
     /// drag off, and nothing of it stays on screen.

@@ -6,9 +6,10 @@ use std::collections::HashMap;
 
 use muxus_app::features::host_editor::view::NewHost;
 use muxus_app::features::hosts_tab::{
-    DraggedHosts, HostsTab, HostsTabEvent, HostsTabFeed, HostsTabInput, UnsavedAsk,
+    DraggedHosts, DraggedSession, HostsTab, HostsTabEvent, HostsTabFeed, HostsTabInput, UnsavedAsk,
 };
 use muxus_app::features::rex::host_mark::HostMarkAsk;
+use muxus_app::hosts::sidebar_sessions::SessionNode;
 use muxus_app::sidebar::host_drag::HostDragState;
 use muxus_app::state::workspace_layout::ViewKind;
 use muxus_ui::gpui_kit::prelude::*;
@@ -131,6 +132,7 @@ impl AppShell {
             .sidebar
             .update(cx, |sidebar, cx| sidebar.render_outside_menu(cx));
         let (over, dropped, own) = (view.clone(), view.clone(), view.clone());
+        let sessions = view.clone();
         Some(
             div()
                 .id("hosts-tab")
@@ -170,6 +172,14 @@ impl AppShell {
                             over_canvas: this.tab_motion.canvas.aim.is_some(),
                         };
                         own.update(cx, |tab, cx| tab.set_host_drag(drag, cx));
+                    }),
+                )
+                // The row of a session in the air, whichever list it left: where the canvas
+                // aims it takes what is let go there, and the tab's rows show no place.
+                .on_drag_move(
+                    cx.listener(move |this, _: &DragMoveEvent<DraggedSession>, _, cx| {
+                        let aims = this.tab_motion.canvas.aim.is_some();
+                        sessions.update(cx, |tab, cx| tab.set_session_drag_over_canvas(aims, cx));
                     }),
                 )
                 .child(view)
@@ -331,6 +341,14 @@ impl AppShell {
             HostsTabEvent::DragEnded => self.sidebar.update(cx, |sidebar, cx| {
                 sidebar.take_drag(cx);
             }),
+            // The row's one drag (`onDragStart` of `SessionRow.tsx`): the panel's rows of
+            // the same host take the session among them, and the window takes it on its
+            // panes and rows of tabs, as it takes a row of the panel.
+            HostsTabEvent::SessionDragStarted(node) => {
+                self.sidebar
+                    .update(cx, |sidebar, cx| sidebar.session_row_picked_up(&node, cx));
+                self.session_drag_started(&node, cx);
+            }
             HostsTabEvent::Environments(key) => self.on_sidebar_action(
                 &SidebarAction::Environments(EnvironmentsRequest::Toggle(key)),
                 window,
@@ -411,6 +429,19 @@ impl AppShell {
         cx: &mut Context<Self>,
     ) {
         self.drop_sidebar_hosts(pane_id, beside, cx);
+    }
+
+    /// The row of a session was picked up in a list of the window: each hosts tab takes it
+    /// among the sessions of its host from now on.
+    pub(crate) fn hosts_tabs_hear_of_session_drag(
+        &mut self,
+        node: &SessionNode,
+        cx: &mut Context<Self>,
+    ) {
+        for tab in self.hosts_tabs.views.values() {
+            tab.view
+                .update(cx, |tab, cx| tab.session_drag_begun(node, cx));
+        }
     }
 
     /// The hosts in the air were let go where no hosts tab hears of it (the canvas took

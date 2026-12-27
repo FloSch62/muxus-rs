@@ -244,6 +244,10 @@ pub enum HostsTabEvent {
         key: String,
         ask: UnsavedAsk,
     },
+    /// The row of a session was picked up (`onDragStart` of `SessionRow.tsx`): the window
+    /// hears of it for where else than among its neighbours it may land, a pane or a row
+    /// of tabs, and for the other lists of sessions it shows.
+    SessionDragStarted(Arc<SessionNode>),
     /// A session was dragged to another place among the sessions of its host
     /// (`placeSession`): before or after `target`.
     PlaceSession {
