@@ -23,13 +23,38 @@ pub fn sash_shadow(dark: bool) -> Hsla {
     hex(if dark { "#000000" } else { "#dddddd" })
 }
 
-/// The bar that stands for unchanged lines folded away: what it is filled with
-/// (`diffEditor.unchangedRegionBackground`, the side bar's) and what is written on it
-/// (`diffEditor.unchangedRegionForeground`).
+/// The bar that stands for unchanged lines folded away: what is written on it
+/// (`diffEditor.unchangedRegionForeground`) and the shadow along its upper and lower edge
+/// (`diffEditor.unchangedRegionShadow`). It is filled as the editor is.
 pub fn hidden_lines(dark: bool) -> (Hsla, Hsla) {
     if dark {
-        (hex("#252526"), hex("#cccccc"))
+        (hex("#cccccc"), hex("#000000"))
     } else {
-        (hex("#f3f3f3"), hex("#616161"))
+        (hex("#616161"), hex("#737373bf"))
     }
+}
+
+/// A scrollbar's slider: at rest, under the pointer and while it is dragged
+/// (`scrollbarSlider.background`, `.hoverBackground`, `.activeBackground`).
+pub fn scrollbar_slider(dark: bool) -> [Hsla; 3] {
+    if dark {
+        [hex("#79797966"), hex("#646464b3"), hex("#bfbfbf66")]
+    } else {
+        [hex("#64646466"), hex("#646464b3"), hex("#00000099")]
+    }
+}
+
+/// The marks of the overview ruler beside two texts: lines taken out, lines put in
+/// (`diffEditor.removedTextBackground` and `.insertedTextBackground`, twice as opaque).
+pub fn overview_marks(dark: bool) -> (Hsla, Hsla) {
+    if dark {
+        (hex("#ff000066"), hex("#9ccc2c66"))
+    } else {
+        (hex("#ff000066"), hex("#9ccc2c80"))
+    }
+}
+
+/// Blanks inside a selection, drawn as dots (`editorWhitespace.foreground`).
+pub fn whitespace(dark: bool) -> Hsla {
+    hex(if dark { "#e3e4e229" } else { "#33333333" })
 }

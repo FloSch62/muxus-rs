@@ -176,6 +176,35 @@ fn stack_among<S: AsRef<str>>(
     found
 }
 
+/// What Chromium takes for the desktop's own font (`system-ui`, `-apple-system`,
+/// "Segoe UI"), which Monaco writes its own widgets in.
+const SYSTEM_UI_FAMILIES: &[&str] = if cfg!(target_os = "macos") {
+    &[".AppleSystemUIFont", "Helvetica Neue"]
+} else if cfg!(target_os = "windows") {
+    &["Segoe UI"]
+} else {
+    &[
+        "Ubuntu",
+        "Cantarell",
+        "Noto Sans",
+        "DejaVu Sans",
+        "Liberation Sans",
+    ]
+};
+
+/// The desktop's own font: the first family of the usual ones this machine has, or the
+/// bundled interface face where it has none. Before the fonts are registered (a test
+/// without a window) it is the bundled one.
+pub fn system_ui() -> SharedString {
+    if INSTALLED.with_borrow(|installed| installed.text_system.is_none()) {
+        return SharedString::new_static(UI);
+    }
+    SYSTEM_UI_FAMILIES
+        .iter()
+        .find_map(|family| installed(family))
+        .unwrap_or(SharedString::new_static(UI))
+}
+
 /// CSS `monospace`: the family Chromium draws it in on this machine, or the bundled monospace
 /// face where the machine has none of them. Before the fonts are registered (a test without
 /// a window) it is the first of them, unlooked for.

@@ -1,0 +1,12 @@
+services:
+  edge:
+    image: ghcr.io/acme/edge:2.8.1
+    restart: unless-stopped
+    ports:
+      - "80:8080"
+    environment:
+      LOG_LEVEL: info
+      UPSTREAM: http://cache-01:6379
+    healthcheck:
+      test: curl -fsS localhost:8080/healthz
+      interval: 10s

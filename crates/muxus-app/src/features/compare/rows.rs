@@ -30,7 +30,8 @@ pub struct Line {
     /// 1-based line number.
     pub number: usize,
     pub text: String,
-    /// Byte ranges of `text` that changed.
+    /// Byte ranges of `text` that changed. An empty one is a place where the other side
+    /// has letters this line lacks.
     pub marks: Vec<Range<usize>>,
 }
 
@@ -120,7 +121,9 @@ fn whole(text: &str) -> Vec<Range<usize>> {
     }
 }
 
-/// Character ranges that differ between two paired lines.
+/// Character ranges that differ between two paired lines. Where one line has letters the
+/// other lacks, the other gets an empty range at the place they are missing (Monaco marks
+/// it with a thin bar: `diff-range-empty`).
 fn inner_marks(left: &str, right: &str) -> (Vec<Range<usize>>, Vec<Range<usize>>) {
     if left.len() > MAX_MARKED_LINE || right.len() > MAX_MARKED_LINE {
         return (whole(left), whole(right));
@@ -128,7 +131,10 @@ fn inner_marks(left: &str, right: &str) -> (Vec<Range<usize>>, Vec<Range<usize>>
     let diff = TextDiff::from_chars(left, right);
     let (mut old, mut new) = (Vec::new(), Vec::new());
     let (mut old_at, mut new_at) = (0usize, 0usize);
-    for change in diff.iter_all_changes() {
+    // What the stretch of changes being read took out and put in.
+    let (mut took, mut put) = (false, false);
+    let mut changes = diff.iter_all_changes().peekable();
+    while let Some(change) = changes.next() {
         let len = change.value().len();
         match change.tag() {
             ChangeTag::Equal => {
@@ -138,11 +144,25 @@ fn inner_marks(left: &str, right: &str) -> (Vec<Range<usize>>, Vec<Range<usize>>
             ChangeTag::Delete => {
                 push_range(&mut old, old_at..old_at + len);
                 old_at += len;
+                took = true;
             }
             ChangeTag::Insert => {
                 push_range(&mut new, new_at..new_at + len);
                 new_at += len;
+                put = true;
             }
+        }
+        let goes_on = changes
+            .peek()
+            .is_some_and(|next| next.tag() != ChangeTag::Equal);
+        if !goes_on {
+            if took && !put {
+                push_range(&mut new, new_at..new_at);
+            }
+            if put && !took {
+                push_range(&mut old, old_at..old_at);
+            }
+            (took, put) = (false, false);
         }
     }
     (old, new)
@@ -330,7 +350,8 @@ mod tests {
             panic!("a changed row: {:?}", model.side[1]);
         };
         assert_eq!((left.number, right.number), (2, 2));
-        assert!(left.marks.is_empty());
+        // Where the letters were put in, the other side is marked at the place alone.
+        assert_eq!(left.marks, vec![0..0usize]);
         assert_eq!(right.marks, vec![0..3usize]);
         // Inline: the removed line above the added one.
         assert!(matches!(model.inline[1], InlineRow::Removed(_)));

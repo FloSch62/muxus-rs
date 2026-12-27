@@ -18,19 +18,22 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::ops::Range;
 use std::rc::Rc;
+use std::time::Instant;
 
 use muxus_ui::color::alpha;
+use muxus_ui::gpui_kit::base::ScrollbarHandle as _;
 use muxus_ui::gpui_kit::base::input::{
     Copy as CopyText, DefinitionProvider, Editor, EditorLineNumberRenderer, EditorState, FoldRange,
     HighlightStyleResolver, InputEdit, InputEditorStyle, InputEvent, InputHighlighter,
     InputHighlighterFactory, Position, Rope, RopeExt as _, Spacer, SpacerProvider, TabSize,
 };
 use muxus_ui::gpui_kit::{
-    App, AppContext, Bounds, ClipboardItem, ContentMask, Context, CursorStyle, DispatchPhase,
-    Edges, Entity, Focusable, HighlightStyle, Hitbox, HitboxBehavior, Hsla, InteractiveElement,
-    IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, ParentElement, PathBuilder, Pixels,
-    Point, Render, ShapedLine, SharedString, Styled, Subscription, Task, TextAlign, TextRun,
-    TextStyle, WeakEntity, Window, canvas, div, fill, point, px, size,
+    App, AppContext, Bounds, ClipboardItem, ContentMask, Context, Corners, CursorStyle,
+    DispatchPhase, Edges, Entity, Focusable, HighlightStyle, Hitbox, HitboxBehavior, Hsla,
+    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, ParentElement, PathBuilder, Pixels, Point, Render, ScrollEvent, ShapedLine,
+    SharedString, Size, Styled, Subscription, Task, TextAlign, TextRun, TextStyle, WeakEntity,
+    Window, canvas, div, fill, point, px, size,
 };
 use muxus_ui::syntax::{MonacoColors, MonacoTokens};
 use muxus_ui::theme::{ActiveTheme, AppTheme, ThemeId, fonts};
@@ -38,10 +41,14 @@ use muxus_ui::widgets::{AnchorBounds, bounds_probe};
 use muxus_ui::zoom::{layout_px, unzoom};
 
 use super::diff_layout::{
-    Change, Computed, DiffMode, Gap, PaneLine, PanePlan, Reach, Syntax, change_starts,
+    Change, Computed, DiffMode, Gap, PaneLine, PanePlan, Reach, Syntax, change_starts, drawn_marks,
     effective_mode, inline_plan, line_starts, side_plans,
 };
-use super::palette::{diagonal_fill, hidden_lines, indent_guide, sash_shadow};
+use super::diff_scroll::{DRAG_RESET, Reveal, Slider, overview_zone, slider};
+use super::palette::{
+    diagonal_fill, hidden_lines, indent_guide, overview_marks, sash_shadow, scrollbar_slider,
+    whitespace,
+};
 use super::rows::{InlineRow, Visible, visible_rows};
 use crate::features::management::palette::diff_colors;
 use crate::features::sftp::editor::language::{highlighter_language, language_for_path};
@@ -109,6 +116,10 @@ pub struct DiffLook {
     pub numbers: f32,
     /// `bracketPairColorization`.
     pub brackets: BracketPools,
+    /// How high the scrollbar under an editor is (`horizontalScrollbarSize`).
+    pub hbar: f32,
+    /// How wide the overview ruler beside both texts is (`renderOverviewRuler`); none at 0.
+    pub overview: f32,
 }
 
 impl DiffLook {
@@ -124,8 +135,76 @@ impl DiffLook {
         glyphs: (18., 0.),
         numbers: 39.,
         brackets: BracketPools::PerKind,
+        hbar: 12.,
+        overview: 0.,
+    };
+
+    /// The compare dialog's (`BASE_OPTIONS` of the management views' editor): long lines go
+    /// on in the next row, nothing marks the cursor's line, and one overview ruler stands
+    /// beside both texts.
+    pub const COMPARE: Self = Self {
+        font_size: 12.5,
+        line_height: 19.,
+        padding: 6.,
+        wrap: true,
+        line_box: false,
+        edge: Edge::Plain(10.),
+        glyphs: (19., 0.),
+        numbers: 38.,
+        brackets: BracketPools::Shared,
+        hbar: 10.,
+        overview: 30.,
     };
 }
+
+impl DiffLook {
+    /// The room around an editor's text: Monaco's `padding`, the scrollbar at the right
+    /// and, where long lines are scrolled to, four letters past the longest
+    /// (`scrollBeyondLastColumn`). Where they go on in the next row, `kept` is the room
+    /// that makes them do so at Monaco's letter.
+    fn paddings(&self, kept: Option<f32>) -> Edges<Pixels> {
+        let right = if self.wrap {
+            kept.unwrap_or(self.edge.width())
+        } else {
+            self.edge.width() + BEYOND_LAST_COLUMN * 0.6 * self.font_size
+        };
+        Edges {
+            top: px(self.padding - ROW_SHIFT),
+            right: px(right),
+            bottom: px(self.padding + ROW_SHIFT),
+            left: px(0.),
+        }
+    }
+
+    /// The room to keep free at the right of a text `content` wide so that the editor
+    /// breaks its lines at Monaco's column: as many letters as fit beside the scrollbar
+    /// and the two pixels of a cursor (`EditorLayoutInfoComputer`: `viewportColumn`).
+    /// The editor breaks a line ten pixels before that room (`RIGHT_MARGIN` of
+    /// `gpui-base`'s `input/base/element.rs`); half a letter keeps rounding out of it.
+    fn kept_for(&self, content: f32) -> f32 {
+        let letter = 0.6 * self.font_size;
+        let columns = ((content - self.edge.width() - 2.) / letter)
+            .floor()
+            .max(1.);
+        (content - (columns + 0.5) * letter - KIT_RIGHT_MARGIN).max(0.)
+    }
+}
+
+/// How far before its right padding the kit's editor breaks a line.
+const KIT_RIGHT_MARGIN: f32 = 10.;
+/// The corners of a selection (`roundedSelection`).
+const SELECTION_RADIUS: f32 = 3.;
+/// How deep the shadow under the top edge of a text scrolled down is, row by row
+/// (`.scroll-decoration`: `box-shadow: 0 6px 6px -6px inset`).
+const TOP_SHADOW: [f32; 6] = [0.45, 0.32, 0.22, 0.13, 0.07, 0.035];
+/// How deep the shadows along the two edges of a folded stretch's bar are, from the edge in
+/// (`inset 0 5px 5px -7px`).
+const BAR_SHADOW: [f32; 4] = [0.162, 0.076, 0.029, 0.010];
+/// Past its last letter a line can be scrolled this many letters further
+/// (`scrollBeyondLastColumn`).
+const BEYOND_LAST_COLUMN: f32 = 4.;
+/// No more blanks of a selection are drawn as dots in one frame.
+const MAX_DOTS: usize = 4000;
 
 /// The geometry of an editor as it was just laid out.
 #[derive(Clone, Copy)]
@@ -229,6 +308,34 @@ struct PaneShared {
     total: Cell<usize>,
     /// The columns before the line numbers and of the numbers themselves, in CSS pixels.
     lane: Cell<f32>,
+    /// How large the editor's text is with its paddings, and how much of it shows: what
+    /// the editor tells its scrollbar.
+    range: Cell<Option<(Size<Pixels>, Size<Pixels>)>>,
+    /// When the sliders show.
+    reveal: RefCell<Reveal>,
+    /// Where the editor was last drawn scrolled to.
+    drawn_at: Cell<Option<Point<Pixels>>>,
+    /// The slider that is dragged.
+    drag: RefCell<Option<Drag>>,
+    /// The room kept free at the right of the text, in CSS pixels: what makes long lines
+    /// go on in the next row at the letter Monaco breaks them at.
+    kept: Cell<Option<f32>>,
+}
+
+/// A slider being dragged: which one, where the pointer took it and where it stood then.
+#[derive(Clone, Copy)]
+struct Drag {
+    grip: GripKind,
+    pointer: Point<Pixels>,
+    slider: Slider,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GripKind {
+    Vertical,
+    Horizontal,
+    /// The overview ruler beside both texts, which scrolls as the vertical bar does.
+    Overview,
 }
 
 /// The rows that stand between an editor's lines.
@@ -458,11 +565,15 @@ impl EditorLineNumberRenderer for Numbers {
             return self.shape(String::new(), self.colors.line_number, body_style, window);
         };
         // The empty line after the last line break is numbered dimly (`renderFinalNewline`).
-        let dim = line.number == self.shared.total.get() && plan.line_range(index).is_empty();
-        let color = if is_active {
+        // Linux only, and the cursor's line too: the rule for it comes after the one for the
+        // cursor's line in Monaco's style sheets.
+        let dim = cfg!(target_os = "linux")
+            && line.number == self.shared.total.get()
+            && plan.line_range(index).is_empty();
+        let color = if dim {
+            alpha(self.colors.line_number, 0.4 * self.colors.line_number.a)
+        } else if is_active {
             self.colors.active_line_number
-        } else if dim {
-            alpha(self.colors.line_number, 0.5)
         } else {
             self.colors.line_number
         };
@@ -823,6 +934,11 @@ impl DiffEditor {
             wrap: look.wrap,
             total: Cell::new(1),
             lane: Cell::new(look.numbers),
+            range: Cell::new(None),
+            reveal: RefCell::default(),
+            drawn_at: Cell::new(None),
+            drag: RefCell::new(None),
+            kept: Cell::new(None),
         });
         let grammar = self.grammar.clone().unwrap_or_else(|| "text".into());
         let links = Rc::new(RefCell::new(Vec::new()));
@@ -842,6 +958,15 @@ impl DiffEditor {
             state.set_highlighter_factory(pane_highlighters(shared.clone(), look.brackets), cx);
             state.set_readonly(true, cx);
             state.set_spacer_provider(Some(Rc::new(PaneSpacers(shared.clone()))), cx);
+            // Monaco's sliders are drawn here; the editor only says how far it scrolls.
+            let told = shared.clone();
+            state.set_scrollbar_renderer(Some(Rc::new(move |context, _, _| {
+                told.range.set(Some((
+                    context.content_size(),
+                    context.viewport_bounds().size,
+                )));
+                div().into_any_element()
+            })));
             let lsp = state.lsp_mut();
             lsp.definition_provider = Some(opener);
             // Every address leaves the app: it opens with the desktop.
@@ -1021,26 +1146,18 @@ impl DiffEditor {
             let colors = MonacoColors::for_theme(app);
             let base = muxus_ui::syntax::code_editor_style_for(app, grammar.clone());
             let style = InputEditorStyle {
-                selection: if has_keyboard {
-                    colors.selection
-                } else {
-                    colors.inactive_selection
-                },
+                // The selection is drawn here, under the tints of changed lines.
+                selection: alpha(colors.selection, 0.),
                 editor_active_line: None,
                 // The cursor is drawn here: two pixels wide, as high as its line and never
                 // blinking, as Monaco's is in a text that cannot be changed.
                 caret: alpha(colors.cursor, 0.),
                 ..base
             };
-            let edge = px(look.edge.width());
+            let kept = pane.shared.kept.get();
             pane.editor.update(cx, |state, _| {
                 state.set_editor_style(style);
-                state.set_editor_paddings(Edges {
-                    top: px(look.padding - ROW_SHIFT),
-                    right: edge,
-                    bottom: px(look.padding + ROW_SHIFT),
-                    left: px(0.),
-                });
+                state.set_editor_paddings(look.paddings(kept));
             });
         }
     }
@@ -1093,6 +1210,7 @@ struct Frame {
     app: &'static AppTheme,
     found: Rc<Occurrences>,
     links: Rc<RefCell<Vec<DetectedLink>>>,
+    shared: Rc<PaneShared>,
     /// Whether this editor has the keyboard.
     focused: bool,
 }
@@ -1193,6 +1311,84 @@ fn underline_top(look: &DiffLook) -> f32 {
         (look.font_size * 0.3).round(),
     );
     ((look.line_height - ascent - descent) / 2.).floor() + ascent + descent - 1.
+}
+
+/// The lines an editor shows now, and one more at each end.
+fn lines_in_view(state: &EditorState, laid: &Laid) -> Range<usize> {
+    let map = state.display_map();
+    let above = ((laid.editor_top(laid.anchor.0) - laid.input.top()) / laid.line_height)
+        .ceil()
+        .max(0.) as usize
+        + 1;
+    let first = laid.anchor.0.saturating_sub(above);
+    let rows = (laid.input.size.height / laid.line_height).ceil().max(0.) as usize + 2;
+    let last = (first + above + rows).min(laid.rows.saturating_sub(1));
+    let lines = map.buffer_line_count();
+    map.display_row_to_buffer_line(first).min(lines)
+        ..(map.display_row_to_buffer_line(last) + 1).min(lines)
+}
+
+/// The selections as Monaco draws them: a row for each row of text, as wide as its letters
+/// and a letter wider where the line's end is selected too, the corners that stand out
+/// rounded (`selections.ts`; a corner that stands in is left square). With them the
+/// blanks they hold, which are drawn as dots (`renderWhitespace: 'selection'`).
+#[allow(clippy::type_complexity)]
+fn selection_rows(
+    state: &EditorState,
+    laid: &Laid,
+    plan: &PanePlan,
+    char_width: Pixels,
+) -> (
+    Vec<(Bounds<Pixels>, Corners<Pixels>)>,
+    Vec<(Point<Pixels>, bool)>,
+) {
+    let (mut shapes, mut blanks) = (Vec::new(), Vec::new());
+    let in_view = lines_in_view(state, laid);
+    for (range, _) in state.selections() {
+        if range.is_empty() || plan.lines.is_empty() {
+            continue;
+        }
+        let first = plan.line_at(range.start).max(in_view.start);
+        let last = plan.line_at(range.end).min(in_view.end.saturating_sub(1));
+        let mut rows: Vec<Bounds<Pixels>> = Vec::new();
+        for line in first..=last {
+            let shown = plan.line_range(line);
+            let part = range.start.max(shown.start)..range.end.min(shown.end);
+            if part.start > part.end {
+                continue;
+            }
+            let mut rects = text_rects(state, laid, &part);
+            if range.end > shown.end
+                && let Some(rect) = rects.last_mut()
+            {
+                rect.size.width += char_width;
+            }
+            rows.extend(rects);
+            for (at, byte) in plan.text.as_bytes()[part.clone()].iter().enumerate() {
+                if !matches!(byte, b' ' | b'\t') || blanks.len() >= MAX_DOTS {
+                    continue;
+                }
+                if let Some(place) = position(state, part.start + at) {
+                    blanks.push((place, *byte == b'\t'));
+                }
+            }
+        }
+        for (at, row) in rows.iter().enumerate() {
+            let before = at.checked_sub(1).map(|at| rows[at]);
+            let after = rows.get(at + 1);
+            let round = |out: bool| px(if out { SELECTION_RADIUS } else { 0. });
+            shapes.push((
+                *row,
+                Corners {
+                    top_left: round(before.is_none_or(|before| row.left() < before.left())),
+                    top_right: round(before.is_none_or(|before| row.right() > before.right())),
+                    bottom_right: round(after.is_none_or(|after| row.right() > after.right())),
+                    bottom_left: round(after.is_none_or(|after| row.left() < after.left())),
+                },
+            ));
+        }
+    }
+    (shapes, blanks)
 }
 
 /// The side a line is missing on: striped, as an editor fills it. The stripes lean to the
@@ -1325,6 +1521,10 @@ fn shape(text: String, color: Hsla, window: &Window) -> ShapedLine {
 /// What the layer under the text draws, read off the editor before anything is painted.
 #[derive(Default)]
 struct Under {
+    /// The rows of the selections, with the corners that are rounded.
+    selection: Vec<(Bounds<Pixels>, Corners<Pixels>)>,
+    /// The blanks inside the selections: where each stands, and whether it is a tab.
+    blanks: Vec<(Point<Pixels>, bool)>,
     quads: Vec<(Bounds<Pixels>, Hsla)>,
     fillers: Vec<Bounds<Pixels>>,
     /// A row, and the row of the inline view whose line was taken out.
@@ -1394,13 +1594,30 @@ fn read_under(frame: &Frame, state: &EditorState, laid: &Laid) -> Under {
                 under.quads.push((content, text_tint));
                 return;
             }
-            let mut marks = line.marks.clone();
-            let rest = line.reach == Reach::Rest && !marks.is_empty();
-            if rest && let Some(last) = marks.last_mut() {
-                // The last change goes on through the end of the line.
-                last.end = shown.len();
-            }
+            let marks = drawn_marks(&line.marks, line.reach, shown.len());
+            let rest = line.reach == Reach::Rest && marks.iter().any(|mark| !mark.is_empty());
             for mark in &marks {
+                if mark.is_empty() && line.reach != Reach::Text {
+                    // Letters only the other side has: a bar three pixels wide where they
+                    // are missing, a pixel further left where they were taken out
+                    // (`diff-range-empty`).
+                    let place = position(state, shown.start + mark.start.min(shown.len()));
+                    if let Some(place) = place {
+                        let shift = if line.change == Change::Removed {
+                            1.
+                        } else {
+                            0.
+                        };
+                        under.quads.push((
+                            Bounds::new(
+                                point(place.x - px(shift), place.y + px(ROW_SHIFT)),
+                                size(px(3.), laid.line_height),
+                            ),
+                            text_tint,
+                        ));
+                    }
+                    continue;
+                }
                 let range = shown.start + mark.start.min(shown.len())
                     ..shown.start + mark.end.min(shown.len());
                 for rect in text_rects(state, laid, &range) {
@@ -1429,6 +1646,8 @@ fn read_under(frame: &Frame, state: &EditorState, laid: &Laid) -> Under {
             }
         }
     }
+    let char_width = px(0.6 * frame.look.font_size);
+    (under.selection, under.blanks) = selection_rows(state, laid, plan, char_width);
     // The web addresses: a line under the letters, each stretch in the color of its text.
     let line_top = px(underline_top(&frame.look));
     let tokens = frame
@@ -1508,10 +1727,45 @@ fn under_layer(frame: Frame) -> impl IntoElement {
                 return;
             };
             let under = read_under(&frame, state, &laid);
+            if frame.look.wrap {
+                // The room at the right follows the width the text has now.
+                let kept = frame.look.kept_for(unzoom(bounds.right() - laid.text_left));
+                if frame.shared.kept.replace(Some(kept)) != Some(kept) {
+                    let (editor, look) = (frame.editor.clone(), frame.look);
+                    window.defer(cx, move |_, cx| {
+                        editor.update(cx, |state, cx| {
+                            state.set_editor_paddings(look.paddings(Some(kept)));
+                            cx.notify();
+                        });
+                    });
+                }
+            }
             let colors = MonacoColors::for_theme(frame.app);
             let text_x = laid.text_left + laid.scroll.x;
             let area = laid.text_area();
+            // Monaco's order: the box around the cursor's line, the selection, the indent
+            // guides and what marks the text, the blanks of the selection.
+            let selection = if frame.focused {
+                colors.selection
+            } else {
+                colors.inactive_selection
+            };
+            let blank = shape("\u{b7}".into(), whitespace(frame.dark), window);
+            let tab = shape("\u{2192}".into(), whitespace(frame.dark), window);
             window.with_content_mask(Some(ContentMask { bounds: area }), |window| {
+                if frame.look.line_box
+                    && let Some((rows, true)) = &under.cursor
+                {
+                    frame_rect(
+                        window,
+                        laid.content(rows.start, rows.len().max(1)),
+                        colors.line_highlight_border,
+                        [true; 4],
+                    );
+                }
+                for (bounds, corners) in &under.selection {
+                    window.paint_quad(fill(*bounds, selection).corner_radii(*corners));
+                }
                 for (bounds, color) in &under.quads {
                     if laid.shows(bounds) {
                         window.paint_quad(fill(*bounds, *color));
@@ -1524,15 +1778,9 @@ fn under_layer(frame: Frame) -> impl IntoElement {
                 for &(row, taken_out) in &under.removed {
                     paint_removed(&frame, &laid, row, taken_out, window, cx);
                 }
-                if frame.look.line_box
-                    && let Some((rows, true)) = &under.cursor
-                {
-                    frame_rect(
-                        window,
-                        laid.content(rows.start, rows.len().max(1)),
-                        colors.line_highlight_border,
-                        [true; 4],
-                    );
+                for &(place, is_tab) in &under.blanks {
+                    let sign = if is_tab { &tab } else { &blank };
+                    let _ = sign.paint(place, laid.line_height, TextAlign::Left, None, window, cx);
                 }
             });
             if let Edge::Ruler(width) = frame.look.edge {
@@ -1592,35 +1840,19 @@ fn paint_removed(
         .get(taken_out)
         .copied()
         .unwrap_or(Reach::Marks);
-    if reach == Reach::Whole {
-        window.paint_quad(fill(content, tints.removed_text));
-    } else {
-        let mut marks = line.marks.clone();
-        let rest = reach == Reach::Rest && !marks.is_empty();
-        if rest && let Some(last) = marks.last_mut() {
-            last.end = line.text.len();
-        }
-        let x = |byte: usize| text_x + shaped.x_for_index(at[byte.min(line.text.len())]);
-        for mark in &marks {
-            let (from, to) = (x(mark.start), x(mark.end));
-            window.paint_quad(fill(
-                Bounds::new(
-                    point(from, content.top()),
-                    size((to - from).max(px(0.)), content.size.height),
-                ),
-                tints.removed_text,
-            ));
-        }
-        if rest {
-            let from = x(line.text.len());
-            window.paint_quad(fill(
-                Bounds::new(
-                    point(from, content.top()),
-                    size((content.right() - from).max(px(0.)), content.size.height),
-                ),
-                tints.removed_text,
-            ));
-        }
+    // A line taken out is drawn as text of its own, so only its letters are marked: the
+    // mark does not go on to the edge as it does in an editor.
+    let marks = drawn_marks(&line.marks, reach, line.text.len());
+    let x = |byte: usize| text_x + shaped.x_for_index(at[byte.min(line.text.len())]);
+    for mark in &marks {
+        let (from, to) = (x(mark.start), x(mark.end));
+        window.paint_quad(fill(
+            Bounds::new(
+                point(from, content.top()),
+                size((to - from).max(px(0.)), content.size.height),
+            ),
+            tints.removed_text,
+        ));
     }
     let _ = shaped.paint(
         point(text_x, laid.editor_top(row)),
@@ -1690,6 +1922,185 @@ struct Over {
 /// is on, and what takes the pointer there.
 type Bars = Vec<(usize, usize, Bounds<Pixels>, Hitbox)>;
 
+/// What the layer over an editor takes the pointer with: the editor's own box, which only
+/// says whether the pointer is over it, the bars of folded stretches and the sliders.
+struct Held {
+    pane: Hitbox,
+    bars: Bars,
+    grips: Vec<Grip>,
+}
+
+/// A slider that scrolls an editor when it is pressed or dragged.
+#[derive(Clone)]
+struct Grip {
+    kind: GripKind,
+    /// What the slider moves on.
+    bar: Bounds<Pixels>,
+    slider: Slider,
+    hitbox: Hitbox,
+    editor: Entity<EditorState>,
+    shared: Rc<PaneShared>,
+}
+
+impl Grip {
+    fn rect(&self) -> Bounds<Pixels> {
+        let (at, long) = (px(self.slider.position), px(self.slider.size));
+        if self.kind == GripKind::Horizontal {
+            Bounds::new(
+                point(self.bar.left() + at, self.bar.top()),
+                size(long, self.bar.size.height),
+            )
+        } else {
+            Bounds::new(
+                point(self.bar.left(), self.bar.top() + at),
+                size(self.bar.size.width, long),
+            )
+        }
+    }
+
+    /// At rest, under the pointer, or dragged: the place of its color.
+    fn state(&self, window: &Window) -> usize {
+        let dragged = self
+            .shared
+            .drag
+            .borrow()
+            .is_some_and(|drag| drag.grip == self.kind);
+        if dragged {
+            2
+        } else if self.hitbox.is_hovered(window) && self.rect().contains(&window.mouse_position()) {
+            1
+        } else {
+            0
+        }
+    }
+
+    /// A place along the bar, and across it.
+    fn along(&self, place: Point<Pixels>) -> (Pixels, Pixels) {
+        if self.kind == GripKind::Horizontal {
+            (place.x, place.y)
+        } else {
+            (place.y, place.x)
+        }
+    }
+
+    fn scroll_to(&self, scrolled: f32, cx: &mut App) {
+        let horizontal = self.kind == GripKind::Horizontal;
+        self.editor.update(cx, |state, cx| {
+            let mut offset = state.scroll_offset();
+            if horizontal {
+                offset.x = -px(scrolled);
+            } else {
+                offset.y = -px(scrolled);
+            }
+            state.set_scroll_offset(offset, cx);
+        });
+    }
+
+    /// A press on the slider takes it; one beside it brings its middle there first. It
+    /// follows the pointer until the button is let go, wherever the pointer is then.
+    fn listen(self, window: &mut Window) {
+        let grip = self.clone();
+        window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
+            if phase != DispatchPhase::Bubble
+                || event.button != MouseButton::Left
+                || !grip.hitbox.is_hovered(window)
+            {
+                return;
+            }
+            cx.stop_propagation();
+            let mut slider = grip.slider;
+            if !grip.rect().contains(&event.position) {
+                let offset = grip.along(event.position).0 - grip.along(grip.bar.origin).0;
+                let scrolled = slider.scrolled_for_middle(unzoom(offset));
+                grip.scroll_to(scrolled, cx);
+                slider = slider.moved_to(scrolled);
+            }
+            *grip.shared.drag.borrow_mut() = Some(Drag {
+                grip: grip.kind,
+                pointer: event.position,
+                slider,
+            });
+            grip.shared
+                .reveal
+                .borrow_mut()
+                .dragging(true, Instant::now());
+            window.refresh();
+        });
+        let grip = self.clone();
+        window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+            if phase != DispatchPhase::Capture {
+                return;
+            }
+            let Some(drag) = *grip.shared.drag.borrow() else {
+                return;
+            };
+            if drag.grip != grip.kind {
+                return;
+            }
+            let (to, from) = (grip.along(event.position), grip.along(drag.pointer));
+            // Windows lets a slider go back when the pointer strays far off its bar.
+            let strayed = cfg!(target_os = "windows") && unzoom((to.1 - from.1).abs()) > DRAG_RESET;
+            let delta = if strayed { 0. } else { unzoom(to.0 - from.0) };
+            grip.scroll_to(drag.slider.scrolled_for_drag(delta), cx);
+        });
+        let grip = self;
+        window.on_mouse_event(move |event: &MouseUpEvent, phase, window, _| {
+            if phase != DispatchPhase::Capture || event.button != MouseButton::Left {
+                return;
+            }
+            let mut drag = grip.shared.drag.borrow_mut();
+            if drag.is_some_and(|drag| drag.grip == grip.kind) {
+                *drag = None;
+                grip.shared
+                    .reveal
+                    .borrow_mut()
+                    .dragging(false, Instant::now());
+                window.refresh();
+            }
+        });
+    }
+}
+
+/// The scrollbars an editor needs now (`ScrollableElement`): the one at its right edge, as
+/// high as the editor, and the one under its text, which leaves the first its corner.
+fn scrollbars(frame: &Frame, laid: &Laid) -> Vec<(GripKind, Bounds<Pixels>, Slider)> {
+    let Some((content, viewport)) = frame.shared.range.get() else {
+        return Vec::new();
+    };
+    let look = frame.look;
+    let (edge, input) = (look.edge.width(), laid.input);
+    let mut bars = Vec::new();
+    let visible = unzoom(input.size.height);
+    let further = unzoom(content.height - viewport.height).max(0.);
+    let down = slider(visible, 0., visible + further, unzoom(-laid.scroll.y));
+    if down.needed {
+        bars.push((
+            GripKind::Vertical,
+            Bounds::new(
+                point(input.right() - px(edge), input.top()),
+                size(px(edge), input.size.height),
+            ),
+            down,
+        ));
+    }
+    if !look.wrap {
+        let visible = unzoom(input.right() - laid.text_left);
+        let further = unzoom(content.width - viewport.width).max(0.);
+        let sideways = slider(visible, edge, visible + further, unzoom(-laid.scroll.x));
+        if sideways.needed {
+            bars.push((
+                GripKind::Horizontal,
+                Bounds::new(
+                    point(laid.text_left, input.bottom() - px(look.hbar)),
+                    size(px((visible - edge).max(0.)), px(look.hbar)),
+                ),
+                sideways,
+            ));
+        }
+    }
+    bars
+}
+
 /// The layer over an editor: the marks of lines taken out and put in, the original's numbers
 /// in the inline view, the bars of folded stretches, and the gutter's part of the box around
 /// the cursor's line (the gutter is painted over whatever lies under it).
@@ -1697,9 +2108,14 @@ fn over_layer(frame: Frame) -> impl IntoElement {
     let prepaint = frame.clone();
     canvas(
         move |bounds, window, cx| {
+            let pane = window.insert_hitbox(bounds, HitboxBehavior::Normal);
             let state = prepaint.editor.read(cx);
             let Some(laid) = Laid::of(state, bounds) else {
-                return Bars::new();
+                return Held {
+                    pane,
+                    bars: Bars::new(),
+                    grips: Vec::new(),
+                };
             };
             let mut bars = Vec::new();
             walk(state, &laid, &prepaint.plan, |item| {
@@ -1711,16 +2127,34 @@ fn over_layer(frame: Frame) -> impl IntoElement {
                     }
                 }
             });
-            bars.into_iter()
+            let bars = bars
+                .into_iter()
                 .filter(|(_, _, bounds)| laid.shows(bounds))
                 .map(|(fold, count, bounds)| {
                     let hitbox = window
                         .insert_hitbox(bounds.intersect(&laid.input), HitboxBehavior::BlockMouse);
                     (fold, count, bounds, hitbox)
                 })
-                .collect()
+                .collect();
+            // The sliders take the pointer only while they show.
+            let shown = prepaint.shared.reveal.borrow().shown();
+            let grips = scrollbars(&prepaint, &laid)
+                .into_iter()
+                .map(|(kind, bar, slider)| Grip {
+                    kind,
+                    bar,
+                    slider,
+                    hitbox: window.insert_hitbox(
+                        if shown { bar } else { Bounds::default() },
+                        HitboxBehavior::BlockMouse,
+                    ),
+                    editor: prepaint.editor.clone(),
+                    shared: prepaint.shared.clone(),
+                })
+                .collect();
+            Held { pane, bars, grips }
         },
-        move |bounds, bars, window, cx| paint_over(&frame, bounds, bars, window, cx),
+        move |bounds, held, window, cx| paint_over(&frame, bounds, held, window, cx),
     )
     .absolute()
     .top_0()
@@ -1731,10 +2165,23 @@ fn over_layer(frame: Frame) -> impl IntoElement {
 fn paint_over(
     frame: &Frame,
     bounds: Bounds<Pixels>,
-    bars: Bars,
+    held: Held,
     window: &mut Window,
     cx: &mut App,
 ) {
+    let Held { pane, bars, grips } = held;
+    // The sliders come when the pointer does.
+    let shared = frame.shared.clone();
+    window.on_mouse_event(move |_: &MouseMoveEvent, phase, window, _| {
+        if phase == DispatchPhase::Bubble
+            && shared
+                .reveal
+                .borrow_mut()
+                .pointer(pane.is_hovered(window), Instant::now())
+        {
+            window.refresh();
+        }
+    });
     let state = frame.editor.read(cx);
     let Some(laid) = Laid::of(state, bounds) else {
         return;
@@ -1753,10 +2200,13 @@ fn paint_over(
             }
         }
         Item::Line { line, rows, .. } => {
-            match line.change {
-                Change::Same => {}
-                Change::Removed => over.signs.push((rows.start, false)),
-                Change::Added => over.signs.push((rows.start, true)),
+            // Each row a long line is wrapped into has the mark.
+            for row in rows.clone() {
+                match line.change {
+                    Change::Same => {}
+                    Change::Removed => over.signs.push((row, false)),
+                    Change::Added => over.signs.push((row, true)),
+                }
             }
             if let Some(other) = line.other {
                 over.numbers.push((rows.start, other));
@@ -1862,7 +2312,40 @@ fn paint_over(
         for (_, count, bounds, hitbox) in &bars {
             paint_bar(frame, &laid, *count, *bounds, hitbox, window, cx);
         }
+        // A text scrolled down lies under a shadow along the top edge.
+        if laid.scroll.y < px(0.) {
+            let ink = sash_shadow(frame.dark);
+            for (row, depth) in TOP_SHADOW.iter().enumerate() {
+                window.paint_quad(fill(
+                    Bounds::new(
+                        point(laid.input.left(), laid.input.top() + px(1.) * row as f32),
+                        size(laid.input.size.width, px(1.)),
+                    ),
+                    alpha(ink, ink.a * depth),
+                ));
+            }
+        }
+        let now = Instant::now();
+        let (opacity, moving) = {
+            let mut reveal = frame.shared.reveal.borrow_mut();
+            let was = frame.shared.drawn_at.replace(Some(laid.scroll));
+            if was.is_some_and(|was| was != laid.scroll) {
+                reveal.scrolled(now);
+            }
+            reveal.step(now)
+        };
+        if moving {
+            window.request_animation_frame();
+        }
+        let tones = scrollbar_slider(frame.dark);
+        for grip in &grips {
+            let tone = tones[grip.state(window)];
+            window.paint_quad(fill(grip.rect(), alpha(tone, tone.a * opacity)));
+        }
     });
+    for grip in grips {
+        grip.listen(window);
+    }
     for (fold, _, _, hitbox) in bars {
         let view = frame.view.clone();
         let icon = Bounds::new(
@@ -1896,8 +2379,20 @@ fn paint_bar(
     window: &mut Window,
     cx: &mut App,
 ) {
-    let colors = hidden_lines(frame.dark);
-    window.paint_quad(fill(bounds, colors.0));
+    let (ink, shadow) = hidden_lines(frame.dark);
+    window.paint_quad(fill(bounds, MonacoColors::for_theme(frame.app).background));
+    for (row, depth) in BAR_SHADOW.iter().enumerate() {
+        let line = |top: Pixels| {
+            fill(
+                Bounds::new(point(bounds.left(), top), size(bounds.size.width, px(1.))),
+                alpha(shadow, shadow.a * depth),
+            )
+        };
+        let offset = px(1.) * row as f32;
+        window.paint_quad(line(bounds.top() + offset));
+        window.paint_quad(line(bounds.bottom() - offset - px(1.)));
+    }
+    let colors = (ink, ink);
     let gutter = laid.text_left - laid.input.left();
     let icon = Bounds::new(bounds.origin, size(gutter, bounds.size.height));
     let over_icon = hitbox.is_hovered(window) && icon.contains(&window.mouse_position());
@@ -1926,9 +2421,10 @@ fn paint_bar(
         }
     }
     let label = format!("{count} hidden lines");
+    // Monaco writes its own widgets in the desktop's font.
     let run = TextRun {
         len: label.len(),
-        font: muxus_ui::gpui_kit::font(fonts::UI),
+        font: muxus_ui::gpui_kit::font(fonts::system_ui()),
         color: colors.1,
         background_color: None,
         underline: None,
@@ -1945,6 +2441,111 @@ fn paint_bar(
         window,
         cx,
     );
+}
+
+/// The rows that are marked on the overview ruler: an editor's changed lines, or the lines
+/// the inline view shows as taken out, as stretches of rows.
+fn marked_rows(frame: &Frame, taken_out: bool, cx: &App) -> Vec<Range<usize>> {
+    let map = frame.editor.read(cx).display_map();
+    let mut found: Vec<Range<usize>> = Vec::new();
+    let mut mark = |rows: Range<usize>| match found.last_mut() {
+        Some(last) if last.end == rows.start => last.end = rows.end,
+        _ => found.push(rows),
+    };
+    for (index, line) in frame.plan.lines.iter().enumerate() {
+        let Some(rows) = map.buffer_line_to_display_row_range(index) else {
+            continue;
+        };
+        if taken_out {
+            let first = rows.start.saturating_sub(line.above.len());
+            for (at, gap) in line.above.iter().enumerate() {
+                if matches!(gap, Gap::Removed { .. }) {
+                    mark(first + at..first + at + 1);
+                }
+            }
+        } else if line.change != Change::Same {
+            mark(rows);
+        }
+    }
+    found
+}
+
+/// The overview ruler beside both texts (`OverviewRulerFeature`): the lines taken out are
+/// marked in its left half, the lines put in in its right one, and over them lies a slider
+/// as high as the share of the changed text that shows. It scrolls as a scrollbar does.
+fn overview_layer(original: Option<Frame>, modified: Frame) -> impl IntoElement {
+    canvas(
+        |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::BlockMouse),
+        move |bounds, hitbox, window, cx| {
+            let look = modified.look;
+            let scale = window.scale_factor();
+            let height = unzoom(bounds.size.height);
+            let half = bounds.size.width / 2.;
+            let (taken_out, put_in) = overview_marks(modified.dark);
+            // How high a side's text is with its paddings: never less than the ruler.
+            let outer = |frame: &Frame, cx: &App| {
+                let rows = frame.editor.read(cx).display_map().display_row_count();
+                (2. * look.padding + rows as f32 * look.line_height).max(height)
+            };
+            let sides = [
+                match &original {
+                    Some(original) => (marked_rows(original, false, cx), outer(original, cx)),
+                    None => (marked_rows(&modified, true, cx), outer(&modified, cx)),
+                },
+                (marked_rows(&modified, false, cx), outer(&modified, cx)),
+            ];
+            for (side, (rows, outer)) in sides.iter().enumerate() {
+                for rows in rows {
+                    let (from, to) = overview_zone(
+                        look.padding + rows.start as f32 * look.line_height,
+                        rows.len() as f32 * look.line_height,
+                        height,
+                        *outer,
+                        scale,
+                    );
+                    window.paint_quad(fill(
+                        Bounds::new(
+                            point(
+                                bounds.left() + half * side as f32,
+                                bounds.top() + layout_px(from),
+                            ),
+                            size(half, layout_px(to - from)),
+                        ),
+                        if side == ORIGINAL { taken_out } else { put_in },
+                    ));
+                }
+            }
+            let state = modified.editor.read(cx);
+            let scrolled = unzoom(-state.scroll_offset().y);
+            let line = state.line_height().unwrap_or(px(look.line_height));
+            let grip = Grip {
+                kind: GripKind::Overview,
+                bar: bounds,
+                slider: slider(height, 0., sides[MODIFIED].1, scrolled),
+                hitbox: hitbox.clone(),
+                editor: modified.editor.clone(),
+                shared: modified.shared.clone(),
+            };
+            let tone = scrollbar_slider(modified.dark)[grip.state(window)];
+            window.paint_quad(fill(grip.rect(), tone));
+            grip.listen(window);
+            // The wheel scrolls the texts from here too.
+            let editor = modified.editor.clone();
+            window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
+                if phase != DispatchPhase::Bubble || !hitbox.is_hovered(window) {
+                    return;
+                }
+                cx.stop_propagation();
+                let delta = event.delta.pixel_delta(line);
+                editor.update(cx, |state, cx| {
+                    let mut offset = state.scroll_offset();
+                    offset.y += delta.y;
+                    state.set_scroll_offset(offset, cx);
+                });
+            });
+        },
+    )
+    .size_full()
 }
 
 impl Render for DiffEditor {
@@ -1989,9 +2590,9 @@ impl Render for DiffEditor {
         let look = self.look;
         let view = cx.entity().downgrade();
         let focused = self.focused(window, cx);
-        let pane = |side: usize| {
+        let layer_of = |side: usize| {
             let pane = &panes[side];
-            let layer = Frame {
+            Frame {
                 view: view.clone(),
                 editor: pane.editor.clone(),
                 side,
@@ -2005,8 +2606,13 @@ impl Render for DiffEditor {
                 app: theme.app,
                 found: pane.found.clone(),
                 links: pane.links.clone(),
+                shared: pane.shared.clone(),
                 focused: focused == Some(side),
-            };
+            }
+        };
+        let pane = |side: usize| {
+            let pane = &panes[side];
+            let layer = layer_of(side);
             let numbers = Numbers {
                 shared: pane.shared.clone(),
                 colors,
@@ -2029,8 +2635,18 @@ impl Render for DiffEditor {
         let frame = frame
             .on_key_down(cx.listener(Self::on_key_down))
             .capture_action(cx.listener(Self::on_copy));
+        // One overview ruler stands beside both texts.
+        let overview = |original: Option<Frame>| {
+            (look.overview > 0.).then(|| {
+                div()
+                    .flex_none()
+                    .h_full()
+                    .w(px(look.overview))
+                    .child(overview_layer(original, layer_of(MODIFIED)))
+            })
+        };
         if inline {
-            return frame.child(pane(MODIFIED));
+            return frame.child(pane(MODIFIED)).children(overview(None));
         }
         // The changed text's side lies over the original's and casts a shadow on its edge.
         let ink = sash_shadow(dark);
@@ -2068,6 +2684,7 @@ impl Render for DiffEditor {
         frame
             .child(pane(ORIGINAL).child(shadow))
             .child(pane(MODIFIED))
+            .children(overview(Some(layer_of(ORIGINAL))))
     }
 }
 

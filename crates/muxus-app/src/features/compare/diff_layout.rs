@@ -45,12 +45,34 @@ pub enum Reach {
     Rest,
     /// The whole row: the line is on one side only.
     Whole,
+    /// The line's letters and no more of its row: the line is on one side only, and the
+    /// text ends with it, so no line break is part of the change.
+    Text,
+}
+
+/// The changed characters of a line as they are drawn: all of it where the line is on one
+/// side only, and the last change through the line's end where it goes on into the next.
+/// An empty range is a place where the other side has letters this one lacks.
+pub fn drawn_marks(marks: &[Range<usize>], reach: Reach, len: usize) -> Vec<Range<usize>> {
+    match reach {
+        Reach::Whole | Reach::Text => std::iter::once(0..len).collect(),
+        Reach::Marks => marks.to_vec(),
+        Reach::Rest => {
+            let mut marks = marks.to_vec();
+            if let Some(last) = marks.iter().rposition(|mark| !mark.is_empty()) {
+                marks[last].end = len;
+                marks.truncate(last + 1);
+            }
+            marks
+        }
+    }
 }
 
 /// Whether the last change of a line ends it, give or take a character: an editor joins
 /// changes that so little keeps apart, here the line's change and the line break after it.
 fn reaches_end(line: &Line) -> bool {
-    line.marks.last().is_some_and(|mark| {
+    let last = line.marks.iter().rev().find(|mark| !mark.is_empty());
+    last.is_some_and(|mark| {
         line.text
             .get(mark.end..)
             .is_some_and(|rest| rest.chars().count() <= 1)
@@ -68,6 +90,21 @@ fn paired_reach(line: &Line, runs_on: bool) -> Reach {
 /// The reach of the change on the left and on the right of each side-by-side row, as an
 /// editor draws it.
 pub fn side_reach(rows: &[SideRow]) -> Vec<(Reach, Reach)> {
+    let paired = |row: &SideRow| {
+        matches!(
+            row,
+            SideRow::Changed {
+                left: Some(_),
+                right: Some(_)
+            }
+        )
+    };
+    // The rows of the last change, when nothing follows it: there both texts end, and no
+    // line break stands after their last lines for a change to go on over.
+    let tail = rows
+        .iter()
+        .rposition(|row| matches!(row, SideRow::Same { .. }))
+        .map_or(0, |at| at + 1);
     rows.iter()
         .enumerate()
         .map(|(index, row)| match row {
@@ -75,13 +112,24 @@ pub fn side_reach(rows: &[SideRow]) -> Vec<(Reach, Reach)> {
                 left: Some(left),
                 right: Some(right),
             } => {
-                let runs_on = matches!(
-                    rows.get(index + 1),
-                    Some(SideRow::Changed { left, right }) if left.is_none() != right.is_none()
-                );
-                (paired_reach(left, runs_on), paired_reach(right, runs_on))
+                let (more_left, more_right) = match rows.get(index + 1) {
+                    Some(SideRow::Changed { left, right }) => (
+                        left.is_some() && right.is_none(),
+                        left.is_none() && right.is_some(),
+                    ),
+                    _ => (false, false),
+                };
+                let ends = index >= tail;
+                (
+                    paired_reach(left, more_left || (more_right && !ends)),
+                    paired_reach(right, more_right || (more_left && !ends)),
+                )
             }
-            SideRow::Changed { .. } => (Reach::Whole, Reach::Whole),
+            SideRow::Changed { .. } => {
+                let last = index + 1 == rows.len() && rows[tail..index].iter().any(paired);
+                let reach = if last { Reach::Text } else { Reach::Whole };
+                (reach, reach)
+            }
             SideRow::Same { .. } => (Reach::Marks, Reach::Marks),
         })
         .collect()
@@ -110,12 +158,21 @@ pub fn inline_reach(rows: &[InlineRow]) -> Vec<Reach> {
             continue;
         }
         let paired = removed.min(added);
+        // Nothing follows the last change: there both texts end.
+        let ends = at + removed + added == rows.len();
         for (start, count) in [(at, removed), (at + removed, added)] {
             for offset in 0..count {
                 reach[start + offset] = if offset >= paired {
-                    Reach::Whole
+                    if ends && paired > 0 && offset + 1 == count {
+                        Reach::Text
+                    } else {
+                        Reach::Whole
+                    }
                 } else {
-                    let runs_on = offset + 1 == paired && removed != added;
+                    // The side with fewer lines ends with its last one: no line break
+                    // stands after it for the change to go on over.
+                    let runs_on =
+                        offset + 1 == paired && removed != added && !(ends && count == paired);
                     line_of(&rows[start + offset])
                         .map_or(Reach::Marks, |line| paired_reach(&line, runs_on))
                 };
@@ -858,5 +915,48 @@ mod tests {
         assert_eq!(change_starts(&left), [1]);
         let ([_, right], _) = plans("a\nb\nc", "a\nc");
         assert_eq!(change_starts(&right), [1]);
+    }
+
+    #[test]
+    fn a_change_that_ends_both_texts_stops_where_they_end() {
+        // No line break stands after the last lines: the side with fewer lines is marked at
+        // its letters, and the last line only the other side has is marked as far as its
+        // letters go.
+        let computed = Computed::of("a\nx: 10s", "a\nx: 5s\nr: 3", false);
+        assert_eq!(
+            computed.side_reach[1..],
+            [(Reach::Marks, Reach::Rest), (Reach::Text, Reach::Text)]
+        );
+        assert_eq!(
+            computed.inline_reach[1..],
+            [Reach::Marks, Reach::Rest, Reach::Text]
+        );
+        // With a line after them the change goes on over the line breaks.
+        let computed = Computed::of("a\nx: 10s\n", "a\nx: 5s\nr: 3\n", false);
+        assert_eq!(
+            computed.side_reach[1..3],
+            [(Reach::Rest, Reach::Rest), (Reach::Whole, Reach::Whole)]
+        );
+        assert_eq!(
+            computed.inline_reach[1..4],
+            [Reach::Rest, Reach::Rest, Reach::Whole]
+        );
+        // Lines only one side has at the end of both texts are marked as wide as their rows.
+        let computed = Computed::of("a", "a\nb\nc", false);
+        assert_eq!(
+            computed.side_reach[1..],
+            [(Reach::Whole, Reach::Whole), (Reach::Whole, Reach::Whole)]
+        );
+    }
+
+    #[test]
+    fn marks_are_drawn_through_the_line_where_the_change_goes_on() {
+        let marks = [2..4, 6..6];
+        assert_eq!(drawn_marks(&marks, Reach::Marks, 9), marks);
+        assert_eq!(drawn_marks(&marks, Reach::Rest, 9), [2..9]);
+        assert_eq!(drawn_marks(&marks, Reach::Whole, 9), [0..9]);
+        assert_eq!(drawn_marks(&marks, Reach::Text, 9), [0..9]);
+        // A place alone is not a change that could go on.
+        assert_eq!(drawn_marks(&[3..3], Reach::Rest, 9), [3..3]);
     }
 }

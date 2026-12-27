@@ -11,7 +11,11 @@
 //! `states` (a merge under way with a conflict, a failed push, stashes and commits, one of
 //! them open), `clean` (nothing changed: the one button that syncs), `off` (a host source
 //! control is turned off for), `empty` (no session to follow), `pane` (the view as a tool
-//! pane has it, without its own header). `MUXUS_THEME=dark` for the dark variant.
+//! pane has it, without its own header). Other texts in the comparison: `folds` (two
+//! changes far apart, what lies between them folded away), `long` (lines longer than the
+//! view), `scrolled` (the same scrolled sideways, with a selection), `mixed` (lines only
+//! one side has); `folds-inline` and `mixed-inline` show them as one column.
+//! `MUXUS_THEME=dark` for the dark variant.
 
 use muxus_app::features::source_control::diff_view::{GitDiffTab, git_diff_tab};
 use muxus_app::features::source_control::hub::{HubInput, SourceControlHub};
@@ -447,18 +451,69 @@ pub fn main() {
                     });
                     let tab = git_diff_tab(&path, backend.clone(), cx)
                         .expect("the path names a comparison");
+                    let (original, modified) = match which.trim_end_matches("-inline") {
+                        "folds" => (
+                            include_str!("texts/folds.before.txt"),
+                            include_str!("texts/folds.after.txt"),
+                        ),
+                        "long" | "scrolled" => (
+                            include_str!("texts/long.before.txt"),
+                            include_str!("texts/long.after.txt"),
+                        ),
+                        "mixed" => (
+                            include_str!("texts/mixed.before.txt"),
+                            include_str!("texts/mixed.after.txt"),
+                        ),
+                        _ => (ORIGINAL, MODIFIED),
+                    };
                     tab.update(cx, |tab, cx| {
-                        tab.set_inline(which == "inline", cx);
+                        tab.set_inline(which.ends_with("inline"), cx);
                         tab.show(
                             SourceControlFileResponse::Ok {
-                                text: ORIGINAL.into(),
+                                text: original.into(),
                             },
                             SourceControlFileResponse::Ok {
-                                text: MODIFIED.into(),
+                                text: modified.into(),
                             },
                             cx,
                         );
                     });
+                    if which == "scrolled" {
+                        // From the third letter of the second line to the eighth of the
+                        // fourth, 150px to the right: once the editors are there.
+                        let offset = |line: usize, column: usize| {
+                            modified
+                                .split_inclusive('\n')
+                                .take(line - 1)
+                                .map(str::len)
+                                .sum::<usize>()
+                                + column
+                                - 1
+                        };
+                        let selection = offset(2, 3)..offset(4, 8);
+                        let tab = tab.downgrade();
+                        cx.spawn(async move |cx| {
+                            cx.background_executor()
+                                .timer(std::time::Duration::from_millis(400))
+                                .await;
+                            let _ = cx.update(|cx| {
+                                let editors = tab
+                                    .upgrade()
+                                    .and_then(|tab| tab.read(cx).view())
+                                    .and_then(|view| view.read(cx).editors());
+                                if let Some((_, changed)) = editors {
+                                    changed.update(cx, |state, cx| {
+                                        state.set_selected_range(selection, cx);
+                                        state.set_scroll_offset(
+                                            muxus_ui::gpui_kit::point(px(-150.), px(0.)),
+                                            cx,
+                                        );
+                                    });
+                                }
+                            });
+                        })
+                        .detach();
+                    }
                     // The tab in front has the keyboard, which goes to the changed file's editor.
                     let focus = muxus_ui::gpui_kit::Focusable::focus_handle(tab.read(cx), cx);
                     window.focus(&focus, cx);

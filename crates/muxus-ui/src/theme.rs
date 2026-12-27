@@ -426,6 +426,12 @@ pub mod fonts {
     pub fn system_mono() -> gpui_kit::SharedString {
         crate::fonts::system_mono()
     }
+
+    /// The desktop's own font, which Monaco writes its widgets in: the family this
+    /// machine has for it, or the bundled interface face.
+    pub fn system_ui() -> gpui_kit::SharedString {
+        crate::fonts::system_ui()
+    }
 }
 
 /// Font weights the client sets with `fontWeight` (Inter ships a static
