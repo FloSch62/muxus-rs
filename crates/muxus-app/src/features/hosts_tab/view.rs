@@ -75,6 +75,19 @@ use crate::sidebar::session_row_status::TabReports;
 use crate::sidebar::tree_dnd::DragSource;
 use crate::state::tab_state::Edge;
 
+/// A key as the list and the rows beneath a host read it.
+pub(super) fn key_press(event: &KeyDownEvent) -> KeyPress<'_> {
+    let keystroke = &event.keystroke;
+    let modifiers = keystroke.modifiers;
+    KeyPress {
+        key: keystroke.key.as_str(),
+        command: modifiers.control || modifiers.platform,
+        alt: modifiers.alt,
+        shift: modifiers.shift,
+        in_rows: false,
+    }
+}
+
 /// The list's padding at its sides and beneath it (`px: 2.5, pb: 2.5`).
 pub(super) const LIST_PAD: f32 = 20.;
 
@@ -726,6 +739,7 @@ impl HostsTab {
                 )
             })
             .collect();
+        self.forget_session_rows_gone();
         self.search_match = search_match(&self.all_hosts, self.kind, &self.query);
         self.laid_out = None;
     }
@@ -1015,13 +1029,9 @@ impl HostsTab {
 
     /// The keys of the list (`onListKeyDown`).
     fn on_list_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let keystroke = &event.keystroke;
-        let modifiers = keystroke.modifiers;
         let press = KeyPress {
-            key: keystroke.key.as_str(),
-            command: modifiers.control || modifiers.platform,
-            alt: modifiers.alt,
-            shift: modifiers.shift,
+            in_rows: self.keys_in_session_rows(window, cx),
+            ..key_press(event)
         };
         let layout = &self.layout;
         let pressed = list_key(

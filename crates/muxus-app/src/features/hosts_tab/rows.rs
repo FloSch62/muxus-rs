@@ -11,15 +11,16 @@ use std::sync::Arc;
 use muxus_ui::gpui_kit::prelude::FluentBuilder;
 use muxus_ui::gpui_kit::{
     AnyElement, App, ClickEvent, Context, Div, ElementId, Hsla, InteractiveElement, IntoElement,
-    MouseButton, MouseDownEvent, ParentElement, SharedString, Stateful, StatefulInteractiveElement,
-    Styled, Transformation, Window, div, px, radians,
+    KeyDownEvent, MouseButton, MouseDownEvent, ParentElement, SharedString, Stateful,
+    StatefulInteractiveElement, Styled, Transformation, Window, div, px, radians,
 };
 use muxus_ui::icon::icon;
 use muxus_ui::label::{Label, label};
 use muxus_ui::theme::{Status, Theme};
 use muxus_ui::widgets::{IconButton, Tooltip, WorkingRing};
 
-use super::view::{HostsTab, HostsTabEvent};
+use super::model::session_row_key;
+use super::view::{HostsTab, HostsTabEvent, key_press};
 use crate::features::rex::host_mark::session_mark;
 use crate::features::tmux::names::whereabouts;
 use crate::hosts::sidebar_sessions::{HostSessionRow, SessionNode, read_ago};
@@ -399,10 +400,18 @@ impl HostsTab {
 
         let open_node = node.clone();
         let menu_node = node.clone();
+        // Only a session moves among its neighbours (`movable`).
+        let moved = matches!(data, HostSessionRow::KeptSession { .. }).then(|| node.clone());
         let named = format!("hosts-tab-session-row-{key}");
+        // Each row is a tab stop of its own (`SessionRows`), marked as a list's button is
+        // while it has the keys from the keyboard (`.Mui-focusVisible`).
+        let focus = self.session_row_focus(&key, cx);
+        let focused = p.action.focus;
         let shell = div()
             .id(ElementId::Name(named.clone().into()))
-            .debug_selector(move || named);
+            .debug_selector(move || named)
+            .track_focus(&focus)
+            .focus_visible(move |s| s.bg(focused));
         // A session is dragged to another place among the sessions of its host.
         let mut el = self
             .with_session_drag(shell, row, node, theme, cx)
@@ -422,8 +431,25 @@ impl HostsTab {
             .hover(move |s| s.bg(hover))
             .when(is_current, |el| el.bg(p.action.selected))
             // A press on what a host lists is no press on the host: it neither takes the
-            // keys of the list to the host nor drags it.
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            // keys of the list to the host nor drags it. The row has the keys from then on,
+            // as a button that is pressed has; the buttons of the row leave them where
+            // they are.
+            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                if !window.default_prevented() {
+                    window.focus(&focus, cx);
+                }
+                cx.stop_propagation();
+            })
+            // `onKeyDown` of the row: Alt+Up and Alt+Down are the row's own, also where no
+            // neighbour is on that side.
+            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
+                if let Some(node) = &moved
+                    && let Some(step) = session_row_key(key_press(event))
+                {
+                    cx.stop_propagation();
+                    this.move_session(node, step, cx);
+                }
+            }))
             .child(chevron)
             .children(
                 status

@@ -16,7 +16,7 @@ use crate::hosts::managed::{ManagedHost, best_managed_host_match};
 use crate::hosts::navigation::{CardBounds, neighbour_key, range_of};
 use crate::hosts::sections::{HostSection, SectionKind};
 use crate::hosts::sidebar_sessions::{
-    KeptLinkState, KeptListing, SidebarSessions, is_session_row_key, local_row_matches,
+    KeptLinkState, KeptListing, SessionStep, SidebarSessions, is_session_row_key, local_row_matches,
 };
 use crate::hosts::table::{
     HOST_KIND_LABELS, HostKind, HostsTableRow, HostsTableSort, format_last_used, hosts_table_row,
@@ -426,6 +426,9 @@ pub struct KeyPress<'a> {
     pub command: bool,
     pub alt: bool,
     pub shift: bool,
+    /// Pressed on what a host lists beneath it (`[data-running-rows]`), which has keys of
+    /// its own.
+    pub in_rows: bool,
 }
 
 /// What a key pressed in the list does (`onListKeyDown`).
@@ -467,6 +470,10 @@ pub fn list_key(
             ListKey::ClearSelection
         };
     }
+    // What a host lists has keys of its own, and is no part of the walk through the hosts.
+    if press.in_rows {
+        return ListKey::Pass;
+    }
     let stop = tab_stop(focused, ordered);
     if press.key == "delete" && !press.command {
         let targets: Vec<String> = if selection.keys.is_empty() {
@@ -507,6 +514,20 @@ pub fn list_key(
             extend: press.shift,
         },
         None => ListKey::Pass,
+    }
+}
+
+/// What a key does on the row of a session a server keeps (`onKeyDown` of
+/// `SessionRow.tsx`): Alt+Up and Alt+Down move the session one place among the sessions of
+/// its host.
+pub fn session_row_key(press: KeyPress<'_>) -> Option<SessionStep> {
+    if !press.alt {
+        return None;
+    }
+    match press.key {
+        "up" => Some(SessionStep::Up),
+        "down" => Some(SessionStep::Down),
+        _ => None,
     }
 }
 
@@ -1436,6 +1457,48 @@ mod tests {
             ),
             ListKey::Pass
         );
+    }
+
+    /// `onListKeyDown` leaves what is pressed on the rows beneath a host alone, but for the
+    /// selection; the row of a session has Alt+Up and Alt+Down of its own.
+    #[test]
+    fn the_rows_beneath_a_host_have_keys_of_their_own() {
+        let ordered = keys(&["a", "b", "c"]);
+        let mut some = HostSelection::default();
+        some.toggle("c");
+        let on_row = |key: &'static str| KeyPress {
+            key,
+            in_rows: true,
+            ..Default::default()
+        };
+        let key = |press: KeyPress<'_>| {
+            list_key(
+                press,
+                &ordered,
+                &some,
+                Some("b"),
+                &|_| None,
+                HostsTabView::Table,
+            )
+        };
+        for pressed in ["down", "up", "home", "delete", "enter", "space"] {
+            assert_eq!(key(on_row(pressed)), ListKey::Pass, "{pressed}");
+        }
+        let all = KeyPress {
+            command: true,
+            ..on_row("a")
+        };
+        assert_eq!(key(all), ListKey::SelectAll);
+        assert_eq!(key(on_row("escape")), ListKey::ClearSelection);
+
+        let alt = |key: &'static str| KeyPress {
+            alt: true,
+            ..on_row(key)
+        };
+        assert_eq!(session_row_key(alt("up")), Some(SessionStep::Up));
+        assert_eq!(session_row_key(alt("down")), Some(SessionStep::Down));
+        assert_eq!(session_row_key(alt("left")), None);
+        assert_eq!(session_row_key(on_row("down")), None);
     }
 
     #[test]
