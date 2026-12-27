@@ -12,7 +12,10 @@ totals), all 0.17, and what later commits changed in these files. User guide:
   `Backend` methods).
 - App: `crates/muxus-app/src/features/source_control/` (`model.rs`, `activity.rs`, `hosts.rs`,
   `hub.rs`, `menus.rs`, `rows.rs`, `commit_box.rs`, `repository.rs`, `panel.rs`,
-  `diff_view.rs`, `palette.rs`).
+  `diff_view.rs`; `app_locale.rs` and `relative_time.rs` for the age of a commit), and the
+  comparison itself in `crates/muxus-app/src/features/compare/` (`diff_editor.rs`,
+  `diff_layout.rs`, `diff_scroll.rs`, `rows.rs`, `monaco_diff/`, `palette.rs`), which the
+  compare dialog shares.
 - Scene: `crates/muxus-app/examples/scenes/source_control.rs`.
 
 ```bash
@@ -57,8 +60,14 @@ python3 hack/compare.py out.png ../muxus/docs/assets/screenshots/source-control.
 
 | Feature | TypeScript source | Status | Note |
 |---|---|---|---|
-| Two texts side by side or inline, read-only, inline below 700 px, unchanged stretches folded | components/GitDiffView.tsx (Monaco's diff editor) | done | `DiffView::new(original, modified, mode, cx)` on the rows of `features::compare` |
-| Colors of the language, the tints of changed lines and characters, the stripes of the missing side, the shadow of the changed side, indent guides, underlined web addresses (Ctrl or Cmd with a click opens one) | Monaco | done | measured on the reference pictures; deviation 8 |
+| Two texts side by side or inline, read-only, inline below 700 px, unchanged stretches folded | components/GitDiffView.tsx (Monaco's diff editor) | done | `features::compare::diff_editor::DiffEditor` (`DiffLook::GIT`): two read-only code editors of the kit on the rows of `compare/rows.rs`. Which lines and letters changed is Monaco's own computation (`compare/monaco_diff`: its `DefaultLinesDiffComputer` ported, the same as Monaco's result for 7448 pairs of texts, `hack/monaco-diff-golden.mjs`), with `ignoreTrimWhitespace` on as upstream leaves it; the rows the two sides are level at are its `computeRangeAlignment`, the marks its `DiffEditorDecorations`, the folded stretches its `UnchangedRegion.fromDiffs` (3 lines kept, 5 hidden at least; a click opens one). A text breaks into lines at `\r\n`, `\r` and `\n` as Monaco's model does |
+| Colors of the language, the tints of changed lines and characters, the stripes of the missing side, the shadow of the changed side, indent guides, underlined web addresses (Ctrl or Cmd with a click opens one) | Monaco | done | measured on the reference pictures and on Monaco itself (Pictures, below); deviation 8 |
+| A cursor and a selection in each text, the keys of a read-only editor, copying (the cursor's line with nothing selected; Select All copies the whole text with what is folded away, and a selection over a folded stretch takes its lines along) | Monaco | done | the kit's editor; drawn here: the caret (2 px, Monaco's blink), the selection with its rounded corners under the tints, the dots of selected white space. Tests in a window: `tests/it/ui_compare.rs`. Keys: "Keys of the comparison", below |
+| The box around the cursor's line, the word under the cursor and its other places, what is selected elsewhere, bracket pairs by depth | Monaco (`renderLineHighlight: 'all'`, `occurrencesHighlight`, `selectionHighlight`, `bracketPairColorization`) | done | `diff_editor.rs` |
+| Scrolling: both texts together up and down, sideways each as far as its own lines go (Monaco gives the other text the same offset, cut at its own width), no scrolling past the last line; sliders that show under the pointer and while scrolling and can be dragged, the shadow under the top edge | Monaco | done | `diff_scroll.rs`; the other text follows where one was drawn scrolled to |
+| The overview ruler of each text (the cursor, the word under it, the selection); in the compare dialog the diff's ruler at the right edge with the changes and the part in view | Monaco (`renderOverviewRuler`: false in the Git comparison, true in the dialog) | done | `diff_editor.rs`, `diff_scroll.rs` |
+| Long lines: scrolled sideways in the Git comparison; in the compare dialog they go on in the next row (`wordWrap: 'on'`), a line taken out in the inline view in the rows Monaco breaks it into | Monaco | done | `diff_layout::monaco_breaks` is Monaco's `MonospaceLineBreaksComputer`, held against its own results (`compare/fixtures/line_breaks.json`, `hack/monaco-line-breaks-golden.mjs`); deviation 8 for the lines the kit breaks itself |
+| The age of a commit | `commitAge` in source-control-view.ts (`Intl.RelativeTimeFormat(undefined, { numeric: 'auto', style: 'short' })`) | done | `model::commit_age` says it in the locale the Electron app formats in: `app_locale.rs` finds that locale as Chromium 156 does (the languages of `LANGUAGE`, `LC_ALL`, `LC_MESSAGES`, `LANG` in that order on Linux, read as language tags and matched to the 55 locales Electron ships through ICU4X's fallback chains; the same answer as Electron 45.8.2 for 566 settings and for every language code and every region of each shipped language, 22,562 more), `relative_time.rs` says the age with the words, plural rules, digits and grouping of that locale (`relative_time.json`, taken from Electron's own ICU by `hack/relative-time-golden.cjs`, which checks its model against the engine for every count up to 20,000 in each unit; golden ages for all 55 locales in `tests/fixtures/source-control/relative-time.json`). Deviation 6 |
 | Reading both versions, the working tree and the index again when the tab comes to the front and after an action, why a side is not text | GitDiffView.tsx | done | `GitDiffTab` |
 | The heading: file icon, the two versions by name, Side by side / Inline for the editor's comparisons, Open file, Close comparison | components/RemoteEditorWorkspace.tsx | done | drawn by the comparison, hosted by the editor as a foreign tab |
 
@@ -93,14 +102,34 @@ python3 hack/compare.py out.png ../muxus/docs/assets/screenshots/source-control.
    run. Whether a distribution runs is asked of the backend's WSL (`WslHosts::is_running`), and
    its `git` runs through the `wsl.exe` the backend was given.
 5. `parse_diff_tab_path` refuses a path whose JSON is not a comparison; the TypeScript casts.
-6. `commit_age` writes English only (the TypeScript uses the browser's locale).
+6. `commit_age` follows the system's languages as the Electron app does. On Linux this was held
+   against Electron itself; on Windows and macOS the preferred languages of the system
+   (`sys-locale`) go through the same matching, where Chromium asks the system's own APIs:
+   that was not run. The other dates of the app are still written in English
+   (`launcher/time_format.rs` and others, not part of this view).
 7. A hub per window replaces the query cache: the views tell it when they show; a commit whose
    reading failed is read again when it is opened again.
-8. The comparison is not Monaco: syntax colors come from the editor's tree-sitter grammars; how
-   far a change reaches in a line follows a rule measured on Monaco, not its algorithm; there is
-   no cursor, so no selection or copying, no current-line box and no word highlight; no
-   overview ruler; long lines are cut, not scrolled sideways. The `↔` of the heading comes
-   from the system's fallback font, as in the browser, so its width differs by machine.
+8. The comparison is the kit's code editor twice, drawn to look like Monaco's diff editor, and
+   computed as Monaco computes it. What the kit's editor cannot do stays different:
+   - A row for folded lines is one line high (18 px, 19 px in the compare dialog), Monaco's is
+     24 px: a spacer of the kit takes whole rows (`Spacer { rows: usize }`,
+     `gpui-base-1.1.0/src/input/editor/spacers.rs:14-19`). Everything under such a row stands
+     5 or 6 px higher than in Monaco.
+   - In the compare dialog a line too long for its row goes on at the indentation of its start
+     (the kit's `WrappingIndent::Same`) where Monaco indents once more
+     (`wrappingIndent: 'indent'`): the kit has `None` and `Same` only
+     (`gpui-base-1.1.0/src/input/base/text_wrapper.rs:52-58`, `208-216`), and it breaks where
+     Unicode's line breaking allows (`unicode_linebreak`), Monaco at its own character
+     classes. The lines taken out in the inline view are drawn here and break as Monaco's do.
+   - The kit keeps 10 px free right of the longest line (`RIGHT_MARGIN`,
+     `gpui-base-1.1.0/src/input/base/element.rs:108`), so a text scrolls sideways a few pixels
+     less far than in Monaco.
+   - Syntax colors come from the editor's tree-sitter grammars, not Monaco's tokenizers.
+   - The edges of a folded stretch cannot be dragged to show a few lines more ("Click or drag
+     to show more"): a click opens the stretch. The inner corners of a selection that gets
+     narrower from one line to the next are square.
+   The `↔` of the heading comes from the system's fallback font, as in the browser, so its
+   width differs by machine.
 9. The panel draws its own header with the shell's geometry until the shell mounts it.
 10. Row tooltips are the kit's card and lines tooltips.
 11. Row buttons show under the pointer, not on keyboard focus; the chevron turns at once.
@@ -111,14 +140,37 @@ python3 hack/compare.py out.png ../muxus/docs/assets/screenshots/source-control.
 
 Scene `panel` against `source-control.png` and `source-control-dark.png` (1420×570, 1x,
 threshold 24). The scene draws the panel and the comparison; the top bar, the rail and the tab
-strips of the reference are the shell's and count as differences in the whole picture.
+strips of the reference are the shell's and count as differences in the whole picture, as does
+the line the scene draws along the window's bottom edge (0.2 % of each region).
 
 | Region | Light | Dark |
 |---|---|---|
-| Whole picture | 2.90 % | 2.68 % |
+| Whole picture | 2.61 % | 2.42 % |
 | Panel (`47,58,444,512`) | 1.39 % | 1.22 % |
-| Comparison (`497,133,917,437`) | 2.55 % | 2.13 % |
+| Comparison (`497,133,917,437`) | 1.96 % | 1.61 % |
+| The two texts alone (`498,171,915,398`) | 1.29 % | 0.90 % |
 
-What remains in the two regions is glyph edges, Monaco's cursor line and overview ruler, and
-the heading's `↔`. The scenes `inline`, `states`, `clean`, `off`, `empty` and `pane` have no
-upstream picture and were checked by eye, `states` in both themes.
+What remains in the texts is glyph edges. The reference shows one state only, so the
+comparison was also held against Monaco itself: monaco-editor 0.58.0 in headless Chromium
+with upstream's options, fonts and themes, driven to the same states as the scenes (the same
+texts, the pointer and the scroll offset where a scene has them), 915×399 for the Git
+comparison and 1150×571 for the compare dialog.
+
+| Scene (`MUXUS_SCENE`) | State | Against Monaco |
+|---|---|---|
+| `panel` | side by side | 2.18 % light, 1.20 % dark |
+| `inline` | one column | 1.37 % |
+| `mixed`, `mixed-inline` | lines only one side has | 0.51 %, 0.33 % |
+| `hunks`, `hunks-inline` | lines put in between changed lines, lines taken out, a line that differs in the white space at its end only | 2.25 % light, 1.18 % dark; 1.41 % |
+| `long`, `scrolled` | long lines, scrolled sideways with a selection | 1.70 %, 1.48 % |
+| `long` with the pointer over the text | the sliders | 1.04 % light, 0.56 % dark |
+| `folds`, `folds-inline` | folded stretches | 6.87 % light, 6.29 % dark; 5.38 % |
+| compare dialog: `side`, `inline`, `mixed`, `hunks`, `hunks-inline` | | 2.60 % light, 2.28 % dark; 1.75 %; 0.76 %; 3.02 %; 2.47 % |
+| compare dialog: `long`, `long-inline` | lines that go on in the next row | 5.64 %, 4.05 % |
+| compare dialog: `folds`, `tall`, `tall-scrolled` with the pointer over the text | folded stretches, the overview ruler, the sliders | 4.97 %, 12.28 %, 15.10 % light and 14.51 % dark |
+
+Under 3 % the difference is glyph edges. The scenes with folded stretches differ by the
+height of their rows (deviation 8: what stands under such a row is 5 or 6 px higher, which
+counts every line of text below it), the compare dialog's long lines by the indent of the
+continued rows. The scenes `states`, `clean`, `off`, `empty` and `pane` have no upstream
+picture and were checked by eye, `states` in both themes.
