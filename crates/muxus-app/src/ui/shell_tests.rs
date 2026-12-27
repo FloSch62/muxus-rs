@@ -4558,3 +4558,1181 @@ mod new_tab_page {
         assert!(!asks);
     }
 }
+
+/// What is dragged lands where the pointer lets it go (`useTabDrop.ts`, `PaneCanvas.tsx`,
+/// `canvas-drop.ts`, `PaneExitDrop`): each test holds the button down on what is dragged,
+/// carries it, looks at what the window shows of it and lets go.
+mod drops {
+    use gpui::{Modifiers, MouseButton, VisualTestContext};
+    use muxus_app::features::tmux::records::ListedHost;
+    use muxus_app::hosts::ManagedHost;
+    use muxus_app::hosts::sidebar_sessions::{HostSessionRow, SessionNode};
+    use muxus_app::model::{Catalog, ResolvedHostSettings, SshHostEntry};
+    use muxus_app::sidebar::row_style::{TREE_ROW_HEIGHT, TREE_ROW_PITCH};
+    use muxus_app::state::pane_canvas::plan_canvas;
+    use muxus_app::state::sidebar_rail::{RailAction, RailItemId};
+    use muxus_app::state::tab_views::view_labels;
+    use muxus_app::state::tabs::Edge;
+    use muxus_app::state::ui::SidebarView;
+    use muxus_app::state::workspace_layout::{
+        DropZone, PaneDirection, PaneTool, ViewKind, ViewSide,
+    };
+    use muxus_core::tmux::TmuxSession;
+    use muxus_ui::gpui_kit::{Pixels, Point, point, px, size};
+
+    use super::*;
+    use crate::ui::canvas_drop::DraggedSession;
+    use crate::ui::tab_drag::StripAction;
+
+    /// Two frames: one lays the window out, the next is drawn with what the first measured.
+    fn frames(window: &WindowHandle<AppShell>, cx: &mut TestAppContext) {
+        for _ in 0..2 {
+            window.update(cx, |_, window, _| window.refresh()).unwrap();
+            cx.run_until_parked();
+        }
+    }
+
+    /// A window of 1200 by 800 with nothing open.
+    fn drop_window(fx: &Fixture, cx: &mut TestAppContext) -> WindowHandle<AppShell> {
+        let window = main_window(fx, cx);
+        cx.simulate_window_resize(window.into(), size(px(1200.), px(800.)));
+        frames(&window, cx);
+        window
+    }
+
+    /// Tabs "a", "b"... of the host "box" that do not connect, each alone on the canvas until
+    /// it is shown beside another. The last one is in front.
+    fn idle_tabs<const N: usize>(
+        window: &WindowHandle<AppShell>,
+        cx: &mut TestAppContext,
+    ) -> [String; N] {
+        let ids = window
+            .update(cx, |shell, _, cx| {
+                let ids = std::array::from_fn(|index| {
+                    let title = char::from(b'a' + index as u8).to_string();
+                    let id = shell.tabs.open(muxus_app::model::ssh_profile("box"), title);
+                    if let Some(tab) = shell.tabs.tabs.iter_mut().find(|tab| tab.id == id) {
+                        tab.connect_on_mount = false;
+                    }
+                    id
+                });
+                shell.tabs_changed(cx);
+                ids
+            })
+            .unwrap();
+        frames(window, cx);
+        ids
+    }
+
+    /// Where the element named `selector` was painted in the last frame, if it was.
+    fn painted(
+        window: &WindowHandle<AppShell>,
+        selector: impl Into<String>,
+        cx: &mut TestAppContext,
+    ) -> Option<PxBounds> {
+        let selector: &'static str = Box::leak(selector.into().into_boxed_str());
+        VisualTestContext::from_window((*window).into(), cx).debug_bounds(selector)
+    }
+
+    fn press(window: &WindowHandle<AppShell>, at: Point<Pixels>, cx: &mut TestAppContext) {
+        VisualTestContext::from_window((*window).into(), cx).simulate_mouse_down(
+            at,
+            MouseButton::Left,
+            Modifiers::none(),
+        );
+        frames(window, cx);
+    }
+
+    fn drag_to(window: &WindowHandle<AppShell>, at: Point<Pixels>, cx: &mut TestAppContext) {
+        VisualTestContext::from_window((*window).into(), cx).simulate_mouse_move(
+            at,
+            MouseButton::Left,
+            Modifiers::none(),
+        );
+        frames(window, cx);
+    }
+
+    fn release(window: &WindowHandle<AppShell>, at: Point<Pixels>, cx: &mut TestAppContext) {
+        VisualTestContext::from_window((*window).into(), cx).simulate_mouse_up(
+            at,
+            MouseButton::Left,
+            Modifiers::none(),
+        );
+        frames(window, cx);
+    }
+
+    /// Pick up what is at `from` and hold it over `to`: the press, the move that makes it a
+    /// drag, and the moves that take it there. The last one is made twice, as a hand that
+    /// rests does: what the first one changed on screen is what the second one is over.
+    fn carry(
+        window: &WindowHandle<AppShell>,
+        from: Point<Pixels>,
+        to: Point<Pixels>,
+        cx: &mut TestAppContext,
+    ) {
+        press(window, from, cx);
+        drag_to(window, from + point(px(6.), px(0.)), cx);
+        drag_to(window, to, cx);
+        drag_to(window, to, cx);
+    }
+
+    /// The canvas, and the point at the shares `x` and `y` of it.
+    fn canvas_at(
+        window: &WindowHandle<AppShell>,
+        x: f32,
+        y: f32,
+        cx: &mut TestAppContext,
+    ) -> Point<Pixels> {
+        let canvas = window
+            .update(cx, |shell, _, _| shell.geometry.canvas.get())
+            .unwrap();
+        point(
+            canvas.origin.x + canvas.size.width * x,
+            canvas.origin.y + canvas.size.height * y,
+        )
+    }
+
+    /// The place the canvas aims at, and what it calls letting go there.
+    fn aim(
+        window: &WindowHandle<AppShell>,
+        cx: &mut TestAppContext,
+    ) -> Option<(DropZone, Option<String>)> {
+        window
+            .update(cx, |shell, _, _| {
+                let (_, aim) = shell.tab_motion.canvas.aim.as_ref()?;
+                Some((aim.zone.clone(), aim.label.clone()))
+            })
+            .unwrap()
+    }
+
+    /// What the row of tabs names over a tab: the tab and what letting go there does.
+    fn hint(
+        window: &WindowHandle<AppShell>,
+        cx: &mut TestAppContext,
+    ) -> Option<(Option<String>, StripAction)> {
+        window
+            .update(cx, |shell, _, _| {
+                let hint = shell.tab_motion.hint.as_ref()?;
+                Some((hint.target.clone(), hint.action))
+            })
+            .unwrap()
+    }
+
+    /// The panes in view, left to right and top to bottom, by the tab each shows.
+    fn in_view(
+        window: &WindowHandle<AppShell>,
+        cx: &mut TestAppContext,
+    ) -> Vec<(String, f64, f64)> {
+        window
+            .update(cx, |shell, _, _| {
+                let mut panes: Vec<(String, f64, f64)> =
+                    plan_canvas(&shell.tabs, None, shell.focus_mode)
+                        .panes
+                        .iter()
+                        .filter(|pane| pane.in_view)
+                        .filter_map(|pane| {
+                            let tab = pane.pane.active_tab_id.clone()?;
+                            Some((tab, pane.within.x, pane.within.y))
+                        })
+                        .collect();
+                panes.sort_by(|a, b| (a.1, a.2).partial_cmp(&(b.1, b.2)).unwrap());
+                panes
+            })
+            .unwrap()
+    }
+
+    /// Whether two tabs are in one split.
+    fn tiled(window: &WindowHandle<AppShell>, a: &str, b: &str, cx: &mut TestAppContext) -> bool {
+        window
+            .update(cx, |shell, _, _| {
+                let tabs = &shell.tabs;
+                let labels = view_labels(&tabs.tab_views, &tabs.tabs, tabs.group_headers);
+                let tile = |id: &str| labels.get(id).and_then(|label| label.tile.clone());
+                tile(a).is_some() && tile(a) == tile(b)
+            })
+            .unwrap()
+    }
+
+    /// The insertion line of a row: the tab it stands beside, and on which side.
+    fn line(
+        window: &WindowHandle<AppShell>,
+        cx: &mut TestAppContext,
+    ) -> Option<(Option<String>, Edge)> {
+        window
+            .update(cx, |shell, _, _| {
+                let line = shell.tab_motion.drop.as_ref()?;
+                Some((line.target.clone(), line.edge))
+            })
+            .unwrap()
+    }
+
+    /// The tabs of a row as they stand in it, left to right.
+    fn row_order(
+        window: &WindowHandle<AppShell>,
+        ids: &[&String],
+        cx: &mut TestAppContext,
+    ) -> Vec<String> {
+        let mut placed: Vec<(f32, String)> = ids
+            .iter()
+            .map(|id| (f32::from(tab_bounds(window, id, cx).left()), (*id).clone()))
+            .collect();
+        placed.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+        placed.into_iter().map(|(_, id)| id).collect()
+    }
+
+    /// The middle of the row `key` of the tree of hosts in the sidebar.
+    fn tree_row(
+        window: &WindowHandle<AppShell>,
+        key: &str,
+        cx: &mut TestAppContext,
+    ) -> Point<Pixels> {
+        let tree = painted(window, "host-tree", cx).expect("the tree of hosts");
+        let index = window
+            .update(cx, |shell, _, cx| {
+                let rows = &shell.sidebar.read(cx).rows;
+                rows.iter().position(|row| row.key == key)
+            })
+            .unwrap()
+            .unwrap_or_else(|| panic!("no row {key}"));
+        let top = index as f32 * TREE_ROW_PITCH + TREE_ROW_HEIGHT / 2.;
+        point(tree.left() + px(120.), tree.top() + px(top))
+    }
+
+    /// The middle of an item of the rail.
+    fn rail_item(
+        window: &WindowHandle<AppShell>,
+        id: RailItemId,
+        cx: &mut TestAppContext,
+    ) -> Point<Pixels> {
+        window
+            .update(cx, |shell, _, _| shell.rail.item_bounds(id))
+            .unwrap()
+            .expect("the item is drawn")
+            .center()
+    }
+
+    fn ssh_entry(alias: &str) -> SshHostEntry {
+        SshHostEntry {
+            alias: alias.into(),
+            aliases: vec![alias.into()],
+            file: "/home/test/.ssh/config".into(),
+            resolved: ResolvedHostSettings {
+                hostname: "127.0.0.1".into(),
+                port: 1,
+                ..Default::default()
+            },
+            metadata: None,
+            description: None,
+            options: Default::default(),
+        }
+    }
+
+    /// The hosts "alpha" and "beta" in the Hosts panel; the keys of their rows.
+    fn listed_hosts(window: &WindowHandle<AppShell>, cx: &mut TestAppContext) -> [String; 2] {
+        window
+            .update(cx, |shell, _, cx| {
+                let mut catalog = Catalog::default();
+                catalog.ssh.hosts = vec![ssh_entry("alpha"), ssh_entry("beta")];
+                shell.set_catalog(catalog, cx);
+            })
+            .unwrap();
+        frames(window, cx);
+        ["alpha", "beta"].map(|alias| ManagedHost::ssh(ssh_entry(alias)).key())
+    }
+
+    fn tab_titled(
+        window: &WindowHandle<AppShell>,
+        title: &str,
+        cx: &mut TestAppContext,
+    ) -> Option<String> {
+        window
+            .update(cx, |shell, _, _| {
+                let tab = shell.tabs.tabs.iter().find(|tab| tab.title == title)?;
+                Some(tab.id.clone())
+            })
+            .unwrap()
+    }
+
+    /// `stripDrop` and `dropTab`: the middle third of a tab is that tab's split, where a tab
+    /// stands at its right or trades places with it; the ends of a tab are places in the row.
+    #[gpui::test]
+    fn the_middle_of_a_tab_is_its_split_and_its_ends_are_places_in_the_row(
+        cx: &mut TestAppContext,
+    ) {
+        let fx = Fixture::start(|_| {});
+        let window = drop_window(&fx, cx);
+        let [a, b, c] = idle_tabs(&window, cx);
+        assert_eq!(
+            in_view(&window, cx).len(),
+            1,
+            "each tab is alone on the canvas"
+        );
+
+        // On the middle of another tab: at its right, in one split.
+        let onto = tab_bounds(&window, &b, cx).center();
+        carry(&window, tab_bounds(&window, &a, cx).center(), onto, cx);
+        assert_eq!(
+            hint(&window, cx),
+            Some((Some(b.clone()), StripAction::Join))
+        );
+        let named = painted(&window, "strip-hint-join", cx).expect("the hint over the tab");
+        assert!(named.contains(&onto), "the hint lies over the tab it names");
+        assert!(
+            line(&window, cx).is_none(),
+            "a hint and the line exclude each other"
+        );
+        release(&window, onto, cx);
+        assert_eq!(hint(&window, cx), None);
+        assert!(tiled(&window, &a, &b, cx));
+        let shown = in_view(&window, cx);
+        assert_eq!(shown, [(b.clone(), 0., 0.), (a.clone(), 0.5, 0.)]);
+
+        // On the middle of a tab of its own split: the two trade places.
+        let onto = tab_bounds(&window, &b, cx).center();
+        carry(&window, tab_bounds(&window, &a, cx).center(), onto, cx);
+        assert_eq!(
+            hint(&window, cx),
+            Some((Some(b.clone()), StripAction::Swap))
+        );
+        assert!(painted(&window, "strip-hint-swap", cx).is_some());
+        release(&window, onto, cx);
+        assert_eq!(
+            in_view(&window, cx),
+            [(a.clone(), 0., 0.), (b.clone(), 0.5, 0.)]
+        );
+
+        // On an end of a tab: a place in the row, shown by the line.
+        let first = row_order(&window, &[&a, &b, &c], cx)[0].clone();
+        let before = tab_bounds(&window, &first, cx);
+        let onto = point(before.left() + px(4.), before.center().y);
+        carry(&window, tab_bounds(&window, &c, cx).center(), onto, cx);
+        assert_eq!(hint(&window, cx), None);
+        assert_eq!(line(&window, cx), Some((Some(first.clone()), Edge::Before)));
+        release(&window, onto, cx);
+        assert_eq!(row_order(&window, &[&a, &b, &c], cx)[0], c);
+        assert!(tiled(&window, &a, &b, cx), "the split is as it was");
+    }
+
+    /// `canSeparate` and the `separate` of `stripDrop`: a tab of a split is offered the way out
+    /// of it over the buttons at the end of its row for as long as it is dragged, and takes it
+    /// where the row is empty; a tab that is in no split goes last there.
+    #[gpui::test]
+    fn the_empty_end_of_the_row_takes_a_tab_out_of_its_split(cx: &mut TestAppContext) {
+        let fx = Fixture::start(|_| {});
+        let window = drop_window(&fx, cx);
+        let [a, b, c] = idle_tabs(&window, cx);
+        window
+            .update(cx, |shell, _, cx| {
+                shell
+                    .tabs
+                    .show_beside(&a, PaneDirection::Right, Some(&b), None);
+                shell.tabs_changed(cx);
+            })
+            .unwrap();
+        frames(&window, cx);
+        assert!(tiled(&window, &a, &b, cx));
+
+        let last = row_order(&window, &[&a, &b, &c], cx)[2].clone();
+        let end = tab_bounds(&window, &last, cx);
+        let empty = point(end.right() + px(60.), end.center().y);
+        let from = tab_bounds(&window, &a, cx).center();
+        press(&window, from, cx);
+        drag_to(&window, from + point(px(6.), px(0.)), cx);
+        drag_to(&window, from + point(px(8.), px(0.)), cx);
+        let offer = painted(&window, "strip-hint-separate", cx).expect("the offer");
+        assert_ne!(
+            hint(&window, cx).map(|(_, action)| action),
+            Some(StripAction::Separate)
+        );
+        drag_to(&window, empty, cx);
+        drag_to(&window, empty, cx);
+        assert_eq!(hint(&window, cx), Some((None, StripAction::Separate)));
+        release(&window, empty, cx);
+        assert!(!tiled(&window, &a, &b, cx));
+        assert!(painted(&window, "strip-hint-separate", cx).is_none());
+        let kept = window
+            .update(cx, |shell, _, _| shell.tabs.tab(&a).is_some())
+            .unwrap();
+        assert!(kept, "the tab is kept");
+
+        // Over the buttons, where the offer stands, is the row's end as well.
+        window
+            .update(cx, |shell, _, cx| {
+                shell
+                    .tabs
+                    .show_beside(&a, PaneDirection::Right, Some(&b), None);
+                shell.tabs_changed(cx);
+            })
+            .unwrap();
+        frames(&window, cx);
+        carry(
+            &window,
+            tab_bounds(&window, &a, cx).center(),
+            offer.center(),
+            cx,
+        );
+        assert_eq!(hint(&window, cx), Some((None, StripAction::Separate)));
+        release(&window, offer.center(), cx);
+        assert!(!tiled(&window, &a, &b, cx));
+
+        // A tab that is in no split has nothing to leave: it goes last.
+        let order = row_order(&window, &[&a, &b, &c], cx);
+        let (first, last) = (order[0].clone(), order[2].clone());
+        let end = tab_bounds(&window, &last, cx);
+        let empty = point(end.right() + px(60.), end.center().y);
+        carry(&window, tab_bounds(&window, &first, cx).center(), empty, cx);
+        assert_eq!(hint(&window, cx), None);
+        assert_eq!(line(&window, cx), Some((None, Edge::After)));
+        release(&window, empty, cx);
+        assert_eq!(row_order(&window, &[&a, &b, &c], cx)[2], first);
+    }
+
+    /// `aimAt` and `dropOnCanvas` for a tab on a side of a pane: the two share the pane's room,
+    /// and the box of the aim is the room the tab would take.
+    #[gpui::test]
+    fn a_tab_on_a_side_of_a_pane_shares_its_room(cx: &mut TestAppContext) {
+        let fx = Fixture::start(|_| {});
+        let window = drop_window(&fx, cx);
+        let [a, b] = idle_tabs(&window, cx);
+        let pane = window
+            .update(cx, |shell, _, _| {
+                shell.tabs.tab(&b).unwrap().pane_id.clone()
+            })
+            .unwrap();
+
+        let right = canvas_at(&window, 0.9, 0.5, cx);
+        carry(&window, tab_bounds(&window, &a, cx).center(), right, cx);
+        let (zone, label) = aim(&window, cx).expect("an aim");
+        assert!(
+            matches!(&zone, DropZone::Side { pane_id, direction: PaneDirection::Right, .. } if *pane_id == pane),
+            "{zone:?}"
+        );
+        assert_eq!(label.as_deref(), Some("Place right"));
+        let room = painted(&window, "drop-aim", cx).expect("the box of the aim");
+        let middle = canvas_at(&window, 0.5, 0.5, cx);
+        assert!(room.left() > middle.x && room.contains(&right), "{room:?}");
+        assert!(painted(&window, "drop-aim-label", cx).is_some());
+        release(&window, right, cx);
+        assert_eq!(aim(&window, cx), None);
+        assert!(painted(&window, "drop-aim", cx).is_none());
+        assert_eq!(
+            in_view(&window, cx),
+            [(b.clone(), 0., 0.), (a.clone(), 0.5, 0.)]
+        );
+
+        // Under it, above it and at its left.
+        let below = canvas_at(&window, 0.25, 0.9, cx);
+        carry(&window, tab_bounds(&window, &a, cx).center(), below, cx);
+        let (zone, label) = aim(&window, cx).expect("an aim");
+        assert!(
+            matches!(
+                zone,
+                DropZone::Side {
+                    direction: PaneDirection::Down,
+                    ..
+                }
+            ),
+            "{zone:?}"
+        );
+        assert_eq!(label.as_deref(), Some("Place below"));
+        release(&window, below, cx);
+        assert_eq!(
+            in_view(&window, cx),
+            [(b.clone(), 0., 0.), (a.clone(), 0., 0.5)]
+        );
+
+        let above = canvas_at(&window, 0.5, 0.1, cx);
+        carry(&window, tab_bounds(&window, &a, cx).center(), above, cx);
+        let (zone, label) = aim(&window, cx).expect("an aim");
+        assert!(
+            matches!(
+                zone,
+                DropZone::Side {
+                    direction: PaneDirection::Up,
+                    ..
+                }
+            ),
+            "{zone:?}"
+        );
+        assert_eq!(label.as_deref(), Some("Place above"));
+        release(&window, above, cx);
+        assert_eq!(
+            in_view(&window, cx),
+            [(a.clone(), 0., 0.), (b.clone(), 0., 0.5)]
+        );
+
+        let left = canvas_at(&window, 0.1, 0.75, cx);
+        carry(&window, tab_bounds(&window, &a, cx).center(), left, cx);
+        let (zone, label) = aim(&window, cx).expect("an aim");
+        assert!(
+            matches!(
+                zone,
+                DropZone::Side {
+                    direction: PaneDirection::Left,
+                    ..
+                }
+            ),
+            "{zone:?}"
+        );
+        assert_eq!(label.as_deref(), Some("Place left"));
+        release(&window, left, cx);
+        assert_eq!(
+            in_view(&window, cx),
+            [(a.clone(), 0., 0.), (b.clone(), 0.5, 0.)]
+        );
+
+        // On its own pane a tab has nowhere to go.
+        let own = canvas_at(&window, 0.25, 0.5, cx);
+        carry(&window, tab_bounds(&window, &a, cx).center(), own, cx);
+        assert_eq!(aim(&window, cx), None);
+        release(&window, own, cx);
+        assert_eq!(in_view(&window, cx), [(a, 0., 0.), (b, 0.5, 0.)]);
+    }
+
+    /// The middle of a pane and its heading: a tab shown beside it trades places with it, one
+    /// from elsewhere takes its place; and the heading is that place even along the border of
+    /// the canvas, but for the narrow band at its very top.
+    #[gpui::test]
+    fn the_middle_and_the_heading_of_a_pane_take_a_tab_in_its_place(cx: &mut TestAppContext) {
+        let fx = Fixture::start(|_| {});
+        let window = drop_window(&fx, cx);
+        let [a, b, c] = idle_tabs(&window, cx);
+        window
+            .update(cx, |shell, _, cx| {
+                shell
+                    .tabs
+                    .show_beside(&a, PaneDirection::Right, Some(&b), None);
+                shell.tabs_changed(cx);
+            })
+            .unwrap();
+        frames(&window, cx);
+        assert_eq!(
+            in_view(&window, cx),
+            [(b.clone(), 0., 0.), (a.clone(), 0.5, 0.)]
+        );
+
+        // From elsewhere: in its place.
+        let middle = canvas_at(&window, 0.75, 0.5, cx);
+        carry(&window, tab_bounds(&window, &c, cx).center(), middle, cx);
+        let (zone, label) = aim(&window, cx).expect("an aim");
+        assert!(matches!(zone, DropZone::Center { .. }), "{zone:?}");
+        assert_eq!(label.as_deref(), Some("Replace pane"));
+        release(&window, middle, cx);
+        assert_eq!(
+            in_view(&window, cx),
+            [(b.clone(), 0., 0.), (c.clone(), 0.5, 0.)]
+        );
+
+        // Shown beside it: the two trade places, by the heading as well, which is that place
+        // also inside the band along the top of the tab view.
+        let heading = painted(&window, format!("pane-heading-{b}"), cx).expect("the heading");
+        let border = point(heading.center().x, heading.top() + px(12.));
+        carry(&window, tab_bounds(&window, &c, cx).center(), border, cx);
+        let (zone, label) = aim(&window, cx).expect("an aim");
+        assert!(matches!(zone, DropZone::Center { .. }), "{zone:?}");
+        assert_eq!(label.as_deref(), Some("Swap panes"));
+        release(&window, border, cx);
+        assert_eq!(
+            in_view(&window, cx),
+            [(c.clone(), 0., 0.), (b.clone(), 0.5, 0.)]
+        );
+
+        // The band at the very top of the canvas is the top of the tab view, over a heading
+        // too.
+        let heading = painted(&window, format!("pane-heading-{c}"), cx).expect("the heading");
+        let band = point(heading.center().x, heading.top() + px(2.));
+        carry(&window, tab_bounds(&window, &a, cx).center(), band, cx);
+        let (zone, _) = aim(&window, cx).expect("an aim");
+        assert!(
+            matches!(
+                zone,
+                DropZone::Edge {
+                    direction: PaneDirection::Up,
+                    ..
+                }
+            ),
+            "{zone:?}"
+        );
+        release(&window, band, cx);
+        let shown = in_view(&window, cx);
+        assert_eq!(shown.len(), 3);
+        assert!(shown.contains(&(a, 0., 0.)), "{shown:?}");
+    }
+
+    /// The top and the bottom of a tab view take a tab along the whole of it, and the left
+    /// and the right side of the window open one more tab view.
+    #[gpui::test]
+    fn the_edges_of_a_tab_view_and_the_sides_of_the_window_take_a_tab(cx: &mut TestAppContext) {
+        let fx = Fixture::start(|_| {});
+        let window = drop_window(&fx, cx);
+        let [a, b, c] = idle_tabs(&window, cx);
+        window
+            .update(cx, |shell, _, cx| {
+                shell
+                    .tabs
+                    .show_beside(&a, PaneDirection::Right, Some(&b), None);
+                shell.tabs_changed(cx);
+            })
+            .unwrap();
+        frames(&window, cx);
+
+        let bottom = canvas_at(&window, 0.5, 0.995, cx);
+        carry(&window, tab_bounds(&window, &c, cx).center(), bottom, cx);
+        let (zone, label) = aim(&window, cx).expect("an aim");
+        assert!(
+            matches!(
+                zone,
+                DropZone::Edge {
+                    direction: PaneDirection::Down,
+                    ..
+                }
+            ),
+            "{zone:?}"
+        );
+        assert_eq!(label.as_deref(), Some("Move to bottom edge"));
+        let room = painted(&window, "drop-aim", cx).expect("the box of the aim");
+        let (left, right) = (
+            canvas_at(&window, 0.02, 0.9, cx),
+            canvas_at(&window, 0.98, 0.9, cx),
+        );
+        assert!(
+            room.contains(&left) && room.contains(&right),
+            "the whole width: {room:?}"
+        );
+        release(&window, bottom, cx);
+        assert_eq!(
+            in_view(&window, cx),
+            [
+                (b.clone(), 0., 0.),
+                (c.clone(), 0., 0.5),
+                (a.clone(), 0.5, 0.)
+            ]
+        );
+
+        // The left side of the window: a tab view of its own.
+        let views = |cx: &mut TestAppContext| {
+            window
+                .update(cx, |shell, _, _| {
+                    let views = &shell.tabs.tab_views;
+                    views
+                        .iter()
+                        .map(|view| view.front.clone())
+                        .collect::<Vec<_>>()
+                })
+                .unwrap()
+        };
+        assert_eq!(views(cx).len(), 1);
+        let side = canvas_at(&window, 0.004, 0.5, cx);
+        carry(&window, tab_bounds(&window, &c, cx).center(), side, cx);
+        let (zone, label) = aim(&window, cx).expect("an aim");
+        assert!(
+            matches!(
+                zone,
+                DropZone::View {
+                    side: ViewSide::Left,
+                    ..
+                }
+            ),
+            "{zone:?}"
+        );
+        assert_eq!(label.as_deref(), Some("New tab view on the left"));
+        let room = painted(&window, "drop-aim", cx).expect("the box of the aim");
+        assert!(
+            room.right() < canvas_at(&window, 0.51, 0.5, cx).x,
+            "{room:?}"
+        );
+        release(&window, side, cx);
+        assert_eq!(
+            views(cx)[0],
+            c,
+            "the new tab view is the first, with the tab in it"
+        );
+        assert_eq!(views(cx).len(), 2);
+
+        // And the right side: the tab view of a tab that is alone in it moves there.
+        let side = canvas_at(&window, 0.996, 0.5, cx);
+        carry(&window, tab_bounds(&window, &c, cx).center(), side, cx);
+        let (zone, label) = aim(&window, cx).expect("an aim");
+        assert!(
+            matches!(
+                zone,
+                DropZone::View {
+                    side: ViewSide::Right,
+                    ..
+                }
+            ),
+            "{zone:?}"
+        );
+        assert_eq!(label.as_deref(), Some("Move tab view to the right"));
+        release(&window, side, cx);
+        assert_eq!(views(cx).len(), 2);
+        assert_eq!(views(cx)[1], c);
+    }
+
+    /// `PaneExitDrop`: the heading of a pane dragged outside the layout says what letting go
+    /// does there, and does it: the pane leaves its split and its tab is kept.
+    #[gpui::test]
+    fn the_heading_of_a_pane_let_go_outside_the_layout_leaves_its_split(cx: &mut TestAppContext) {
+        let fx = Fixture::start(|_| {});
+        let window = drop_window(&fx, cx);
+        let [a, b] = idle_tabs(&window, cx);
+        window
+            .update(cx, |shell, _, cx| {
+                shell
+                    .tabs
+                    .show_beside(&a, PaneDirection::Right, Some(&b), None);
+                shell.tabs_changed(cx);
+            })
+            .unwrap();
+        frames(&window, cx);
+        let exit = |cx: &mut TestAppContext| {
+            window
+                .update(cx, |shell, _, _| shell.tab_motion.canvas.exit)
+                .unwrap()
+        };
+
+        // A tab dragged by its tab is no pane leaving: no badge, and nothing happens.
+        let outside = point(px(20.), px(400.));
+        carry(&window, tab_bounds(&window, &a, cx).center(), outside, cx);
+        assert_eq!(exit(cx), None);
+        release(&window, outside, cx);
+        assert!(tiled(&window, &a, &b, cx));
+
+        let heading = painted(&window, format!("pane-heading-{a}"), cx).expect("the heading");
+        // Over the layout the heading is a tab like any other.
+        let other = canvas_at(&window, 0.25, 0.5, cx);
+        carry(&window, heading.center(), other, cx);
+        assert_eq!(
+            aim(&window, cx).and_then(|(_, label)| label).as_deref(),
+            Some("Swap panes")
+        );
+        assert_eq!(exit(cx), None);
+        assert!(painted(&window, "pane-exit-badge", cx).is_none());
+        // Outside of it, the badge stands beside the pointer.
+        drag_to(&window, outside, cx);
+        drag_to(&window, outside, cx);
+        assert_eq!(aim(&window, cx), None);
+        assert_eq!(exit(cx), Some(outside));
+        let badge = painted(&window, "pane-exit-badge", cx).expect("the badge");
+        assert!(
+            badge.left() >= outside.x && badge.bottom() <= outside.y,
+            "{badge:?}"
+        );
+        // A row of tabs is part of the layout.
+        let row = tab_bounds(&window, &b, cx);
+        let over_row = point(row.right() + px(300.), row.center().y);
+        drag_to(&window, over_row, cx);
+        drag_to(&window, over_row, cx);
+        assert_eq!(exit(cx), None);
+        drag_to(&window, outside, cx);
+        drag_to(&window, outside, cx);
+        release(&window, outside, cx);
+        assert_eq!(exit(cx), None);
+        assert!(painted(&window, "pane-exit-badge", cx).is_none());
+        assert!(!tiled(&window, &a, &b, cx));
+        assert_eq!(in_view(&window, cx).len(), 1);
+        let kept = window
+            .update(cx, |shell, _, _| {
+                shell.tabs.tab(&a).is_some() && shell.tabs.tab(&b).is_some()
+            })
+            .unwrap();
+        assert!(kept, "both tabs are kept");
+    }
+
+    /// `handleRailDrag` and the rail's part of `aimCanvasDrop`: a tool of the rail opens in a
+    /// tab for the host of the tab it is let go on, or in a pane where the canvas aims.
+    #[gpui::test]
+    fn a_tool_of_the_rail_opens_in_the_row_or_the_pane_it_is_let_go_on(cx: &mut TestAppContext) {
+        let fx = Fixture::start(|_| {});
+        let window = drop_window(&fx, cx);
+        let [a, b] = idle_tabs(&window, cx);
+        let files = RailItemId::View(SidebarView::Files);
+        let tools = |cx: &mut TestAppContext| {
+            window
+                .update(cx, |shell, _, _| {
+                    let tabs = &shell.tabs.tabs;
+                    tabs.iter()
+                        .filter(|tab| tab.tool == Some(PaneTool::Files))
+                        .count()
+                })
+                .unwrap()
+        };
+        let lit = |cx: &mut TestAppContext| {
+            window
+                .update(cx, |shell, _, _| shell.tab_motion.open_in.is_some())
+                .unwrap()
+        };
+
+        // The whole of a tab picks its host, also one in the background.
+        let tab = tab_bounds(&window, &a, cx);
+        let onto = point(tab.left() + px(6.), tab.center().y);
+        carry(&window, rail_item(&window, files, cx), onto, cx);
+        assert_eq!(
+            hint(&window, cx),
+            Some((Some(a.clone()), StripAction::Open))
+        );
+        assert!(painted(&window, "strip-hint-open", cx).is_some());
+        assert!(!lit(cx));
+        release(&window, onto, cx);
+        assert_eq!(hint(&window, cx), None);
+        assert_eq!(tools(cx), 1);
+
+        // The empty row stands for the tab its pane shows, and lights up.
+        let last = tab_bounds(&window, &b, cx);
+        let empty = point(last.right() + px(400.), last.center().y);
+        carry(
+            &window,
+            rail_item(&window, RailItemId::Button(RailAction::Monitor), cx),
+            empty,
+            cx,
+        );
+        assert_eq!(hint(&window, cx), None);
+        assert!(lit(cx));
+        assert!(painted(&window, "strip-open-in", cx).is_some());
+        release(&window, empty, cx);
+        assert!(!lit(cx));
+        let monitor = window
+            .update(cx, |shell, _, _| {
+                shell.tabs.active_tab().map(|tab| tab.view)
+            })
+            .unwrap();
+        assert_eq!(monitor, Some(Some(ViewKind::Monitor)));
+
+        // On the canvas: a pane beside the one of a session.
+        window
+            .update(cx, |shell, _, cx| {
+                shell.tabs.activate(&b);
+                shell.tabs_changed(cx);
+            })
+            .unwrap();
+        frames(&window, cx);
+        let right = canvas_at(&window, 0.9, 0.5, cx);
+        carry(&window, rail_item(&window, files, cx), right, cx);
+        let (zone, _) = aim(&window, cx).expect("an aim");
+        assert!(
+            matches!(
+                zone,
+                DropZone::Side {
+                    direction: PaneDirection::Right,
+                    ..
+                }
+            ),
+            "{zone:?}"
+        );
+        assert!(painted(&window, "drop-aim", cx).is_some());
+        release(&window, right, cx);
+        assert_eq!(tools(cx), 2);
+        assert_eq!(in_view(&window, cx).len(), 2);
+    }
+
+    /// `host-drop.ts` and the hosts of `useTabDrop.ts` and `PaneCanvas.tsx`: hosts dragged out
+    /// of the Hosts panel open where they are let go, on the canvas with the aim and the box
+    /// of a dragged tab, and in a row of tabs, which lights up.
+    #[gpui::test]
+    fn hosts_out_of_the_panel_open_where_they_are_let_go(cx: &mut TestAppContext) {
+        let fx = Fixture::start(|_| {});
+        let window = drop_window(&fx, cx);
+        let [a] = idle_tabs(&window, cx);
+        let [alpha, beta] = listed_hosts(&window, cx);
+        let in_the_air = |cx: &mut TestAppContext| {
+            window
+                .update(cx, |shell, _, cx| {
+                    shell.sidebar.read(cx).drag.source.is_some()
+                })
+                .unwrap()
+        };
+
+        // On a side of a pane: beside it.
+        let right = canvas_at(&window, 0.9, 0.5, cx);
+        carry(&window, tree_row(&window, &alpha, cx), right, cx);
+        assert!(in_the_air(cx));
+        let (zone, label) = aim(&window, cx).expect("an aim");
+        assert!(
+            matches!(
+                zone,
+                DropZone::Side {
+                    direction: PaneDirection::Right,
+                    ..
+                }
+            ),
+            "{zone:?}"
+        );
+        assert_eq!(label, None);
+        assert!(painted(&window, "drop-aim", cx).is_some());
+        release(&window, right, cx);
+        assert!(!in_the_air(cx), "the drag is over");
+        assert_eq!(aim(&window, cx), None);
+        let opened = tab_titled(&window, "alpha", cx).expect("a tab of the host");
+        assert_eq!(
+            in_view(&window, cx),
+            [(a.clone(), 0., 0.), (opened.clone(), 0.5, 0.)]
+        );
+
+        // In a row of tabs, off the middle of a tab: in the row's pane, and the row lights up.
+        let tab = tab_bounds(&window, &a, cx);
+        let end = point(tab.left() + px(6.), tab.center().y);
+        carry(&window, tree_row(&window, &beta, cx), end, cx);
+        assert_eq!(hint(&window, cx), None);
+        assert!(painted(&window, "strip-open-in", cx).is_some());
+        assert_eq!(aim(&window, cx), None, "a row of tabs is not the canvas");
+        // On the middle of a tab: at that tab's right.
+        let onto = tab_bounds(&window, &a, cx).center();
+        drag_to(&window, onto, cx);
+        drag_to(&window, onto, cx);
+        assert_eq!(
+            hint(&window, cx),
+            Some((Some(a.clone()), StripAction::Join))
+        );
+        assert!(painted(&window, "strip-open-in", cx).is_none());
+        release(&window, onto, cx);
+        assert!(!in_the_air(cx));
+        let second = tab_titled(&window, "beta", cx).expect("a tab of the host");
+        assert!(tiled(&window, &a, &second, cx));
+    }
+
+    /// `leftToHostsTab`: over a hosts tab the hosts in the air are that tab's, which files
+    /// them in its folders, but at the sides of the window, where one more tab view opens.
+    #[gpui::test]
+    fn hosts_over_a_hosts_tab_are_left_to_it_but_at_the_sides_of_the_window(
+        cx: &mut TestAppContext,
+    ) {
+        let fx = Fixture::start(|_| {});
+        let window = drop_window(&fx, cx);
+        let [alpha, _] = listed_hosts(&window, cx);
+        window
+            .update(cx, |shell, _, cx| {
+                shell.tabs.open_hosts();
+                shell.tabs_changed(cx);
+            })
+            .unwrap();
+        frames(&window, cx);
+
+        let over = canvas_at(&window, 0.5, 0.5, cx);
+        carry(&window, tree_row(&window, &alpha, cx), over, cx);
+        assert_eq!(aim(&window, cx), None);
+        let side = canvas_at(&window, 0.996, 0.5, cx);
+        drag_to(&window, side, cx);
+        drag_to(&window, side, cx);
+        let (zone, label) = aim(&window, cx).expect("an aim");
+        assert!(
+            matches!(
+                zone,
+                DropZone::View {
+                    side: ViewSide::Right,
+                    ..
+                }
+            ),
+            "{zone:?}"
+        );
+        assert_eq!(label.as_deref(), Some("New tab view on the right"));
+        release(&window, side, cx);
+        let views = window
+            .update(cx, |shell, _, _| shell.tabs.tab_views.len())
+            .unwrap();
+        assert_eq!(views, 2);
+        assert!(tab_titled(&window, "alpha", cx).is_some());
+    }
+
+    /// `sidebar/SessionRow.tsx`: the row of a session that has a tab here acts as that tab
+    /// once it leaves the list, on the canvas and in a row of tabs.
+    #[gpui::test]
+    fn the_row_of_a_session_acts_as_its_tab(cx: &mut TestAppContext) {
+        let fx = Fixture::start(|_| {});
+        let window = drop_window(&fx, cx);
+        let [a, b] = idle_tabs(&window, cx);
+        let row = format!("tab:{a}");
+
+        let right = canvas_at(&window, 0.9, 0.5, cx);
+        carry(&window, tree_row(&window, &row, cx), right, cx);
+        let dragging = window
+            .update(cx, |shell, _, _| shell.tab_motion.dragging.clone())
+            .unwrap();
+        assert_eq!(dragging, Some(a.clone()));
+        let (zone, label) = aim(&window, cx).expect("an aim");
+        assert!(
+            matches!(
+                zone,
+                DropZone::Side {
+                    direction: PaneDirection::Right,
+                    ..
+                }
+            ),
+            "{zone:?}"
+        );
+        assert_eq!(label.as_deref(), Some("Place right"));
+        release(&window, right, cx);
+        assert_eq!(
+            in_view(&window, cx),
+            [(b.clone(), 0., 0.), (a.clone(), 0.5, 0.)]
+        );
+
+        // In the row of tabs: on the middle of the other tab of its split, the two trade places.
+        let onto = tab_bounds(&window, &b, cx).center();
+        carry(&window, tree_row(&window, &row, cx), onto, cx);
+        assert_eq!(
+            hint(&window, cx),
+            Some((Some(b.clone()), StripAction::Swap))
+        );
+        release(&window, onto, cx);
+        assert_eq!(in_view(&window, cx), [(a, 0., 0.), (b, 0.5, 0.)]);
+    }
+
+    /// `resumeDroppedSession`: a session a server keeps, let go on the middle of a tab, opens
+    /// as a press on its row opens it, and what opened is shown at that tab's right.
+    #[gpui::test]
+    fn a_listed_session_is_put_where_it_is_let_go_once_it_opened(cx: &mut TestAppContext) {
+        let fx = Fixture::start(|_| {});
+        let window = drop_window(&fx, cx);
+        let [a, b, c] = idle_tabs(&window, cx);
+        // The session is shown by the tab "a" here, so opening it goes to that tab.
+        let node = Arc::new(SessionNode {
+            key: "kept".into(),
+            host_key: "ssh:box".into(),
+            label: "work".into(),
+            row: HostSessionRow::KeptSession {
+                host: ListedHost::default(),
+                session: TmuxSession {
+                    id: "work".into(),
+                    label: "work".into(),
+                    server: None,
+                    active_window: None,
+                    windows: Vec::new(),
+                },
+                terminals: Vec::new(),
+                tab_ids: vec![a.clone()],
+                fallback_tab_ids: Vec::new(),
+                live: true,
+                current: false,
+            },
+            children: Vec::new(),
+        });
+        let onto = tab_bounds(&window, &b, cx).center();
+        window
+            .update(cx, |shell, window, cx| {
+                let pane = shell.tabs.tab(&c).unwrap().pane_id.clone();
+                let session = DraggedSession { node };
+                shell.drop_session_on_strip(&pane, &session, onto, window, cx);
+            })
+            .unwrap();
+        frames(&window, cx);
+        // What opened is the tab in front: the one that shows the session, or one that
+        // attached to it.
+        let opened = window
+            .update(cx, |shell, _, _| shell.tabs.active_id.clone())
+            .unwrap()
+            .expect("a tab in front");
+        assert!(opened != b && opened != c, "a tab of the session");
+        assert_eq!(in_view(&window, cx), [(b, 0., 0.), (opened, 0.5, 0.)]);
+    }
+
+    /// `focusActiveTab` and the end of a drag: the press that picked a tab up took the
+    /// keyboard, and the tab in front has it again once the tab is let go; Escape calls a
+    /// drag off, and nothing of it stays on screen.
+    #[gpui::test]
+    fn the_tab_in_front_has_the_keyboard_again_and_escape_calls_a_drag_off(
+        cx: &mut TestAppContext,
+    ) {
+        let fx = Fixture::start(|_| {});
+        let window = drop_window(&fx, cx);
+        let [a, b] = idle_tabs(&window, cx);
+        let typing_in = |cx: &mut TestAppContext| {
+            window
+                .update(cx, |shell, window, cx| {
+                    let tab = shell.tabs.active_id.clone()?;
+                    let terminal = shell.terminal_of(&tab)?;
+                    terminal
+                        .read(cx)
+                        .focus_handle()
+                        .is_focused(window)
+                        .then_some(tab)
+                })
+                .unwrap()
+        };
+        assert_eq!(typing_in(cx), Some(b.clone()));
+
+        // The keyboard is elsewhere, as after a press on the heading of a pane or in a list.
+        // Let go where nothing takes the tab, the tab in front has it again all the same.
+        window.update(cx, |_, window, cx| window.blur(cx)).unwrap();
+        frames(&window, cx);
+        assert_eq!(typing_in(cx), None);
+        let nowhere = point(px(20.), px(400.));
+        carry(&window, tab_bounds(&window, &a, cx).center(), nowhere, cx);
+        release(&window, nowhere, cx);
+        assert_eq!(in_view(&window, cx).len(), 1);
+        assert_eq!(typing_in(cx), Some(b.clone()));
+
+        // And where the canvas takes it.
+        window.update(cx, |_, window, cx| window.blur(cx)).unwrap();
+        frames(&window, cx);
+        let right = canvas_at(&window, 0.9, 0.5, cx);
+        carry(&window, tab_bounds(&window, &a, cx).center(), right, cx);
+        release(&window, right, cx);
+        assert_eq!(in_view(&window, cx).len(), 2);
+        let front = window
+            .update(cx, |shell, _, _| shell.tabs.active_id.clone())
+            .unwrap();
+        assert!(front.is_some());
+        assert_eq!(typing_in(cx), front);
+
+        // Escape: no aim, no tab in the air, and letting go does nothing.
+        let below = canvas_at(&window, 0.25, 0.9, cx);
+        carry(&window, tab_bounds(&window, &a, cx).center(), below, cx);
+        assert!(aim(&window, cx).is_some());
+        VisualTestContext::from_window(window.into(), cx).simulate_keystrokes("escape");
+        frames(&window, cx);
+        let (dragging, active) = window
+            .update(cx, |shell, _, cx| {
+                (shell.tab_motion.dragging.clone(), cx.has_active_drag())
+            })
+            .unwrap();
+        assert_eq!((dragging, active), (None, false));
+        assert_eq!(aim(&window, cx), None);
+        assert!(painted(&window, "drop-aim", cx).is_none());
+        let before = in_view(&window, cx);
+        release(&window, below, cx);
+        assert_eq!(in_view(&window, cx), before);
+    }
+
+    /// `receiveTabTransfer`: a tab of another window arrives where it is let go, by the rules
+    /// of the row or of the canvas it is let go on, and stays in its window where this one
+    /// has no place for it.
+    #[gpui::test]
+    fn a_tab_of_another_window_arrives_where_it_is_let_go_or_stays(cx: &mut TestAppContext) {
+        let fx = Fixture::start(|_| {});
+        let window = drop_window(&fx, cx);
+        let [a, b] = idle_tabs(&window, cx);
+        let foreign = |id: &str, cx: &mut TestAppContext| {
+            window
+                .update(cx, |shell, _, _| {
+                    let mut tab = shell.tabs.tab(&a).unwrap().clone();
+                    tab.id = id.into();
+                    tab.title = id.into();
+                    tab
+                })
+                .unwrap()
+        };
+
+        // On a side of a pane.
+        let right = canvas_at(&window, 0.9, 0.5, cx);
+        let first = foreign("from-the-right", cx);
+        let arrived = window
+            .update(cx, |shell, _, cx| shell.adopt_tab(first, None, right, cx))
+            .unwrap();
+        frames(&window, cx);
+        assert!(arrived);
+        assert_eq!(
+            in_view(&window, cx),
+            [(b.clone(), 0., 0.), ("from-the-right".to_owned(), 0.5, 0.)]
+        );
+
+        // On the middle of a tab in the row: at that tab's right.
+        let onto = tab_bounds(&window, &a, cx).center();
+        let second = foreign("onto-a-tab", cx);
+        let arrived = window
+            .update(cx, |shell, _, cx| shell.adopt_tab(second, None, onto, cx))
+            .unwrap();
+        frames(&window, cx);
+        assert!(arrived);
+        assert!(tiled(&window, &a, "onto-a-tab", cx));
+    }
+}

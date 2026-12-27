@@ -30,9 +30,9 @@ use muxus_app::state::workspace_layout::{DropMargin, DropZone, LayoutRect, ViewK
 use muxus_ui::color::alpha;
 use muxus_ui::gpui_kit::{
     AnyElement, App, AppContext, Bounds, Context, DispatchPhase, Div, DragMoveEvent,
-    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseUpEvent, ParentElement,
-    Pixels, Point, Render, SharedString, Stateful, StatefulInteractiveElement, Styled, Window,
-    anchored, canvas, deferred, div, point, px, relative,
+    InteractiveElement, IntoElement, MouseButton, MouseUpEvent, ParentElement, Pixels, Point,
+    Render, SharedString, Stateful, StatefulInteractiveElement, Styled, Window, anchored, canvas,
+    deferred, div, point, px, relative,
 };
 use muxus_ui::label::label;
 use muxus_ui::theme::{ActiveTheme, Theme, layout, sheet};
@@ -514,6 +514,20 @@ impl AppShell {
         // A drag that ended where the window did not hear of it leaves nothing behind.
         let gone = self.tab_motion.canvas.live && !cx.has_active_drag();
         let shell = cx.entity().downgrade();
+        // Escape is heard ahead of whatever has the keyboard, a terminal as a rule, which
+        // would take the key for its program.
+        if self.tab_motion.escape.is_none() {
+            let called_off = shell.clone();
+            let keys = cx.intercept_keystrokes(move |event, window, cx| {
+                if event.keystroke.key != "escape" || !cx.has_active_drag() {
+                    return;
+                }
+                cx.stop_active_drag(window);
+                cx.stop_propagation();
+                let _ = called_off.update(cx, |shell, cx| shell.drag_over(cx));
+            });
+            self.tab_motion.escape = Some(keys);
+        }
         let listeners = canvas(
             |_, _, _| {},
             move |_, _, window, _| {
@@ -530,18 +544,6 @@ impl AppShell {
                     }
                     let position = event.position;
                     let _ = let_go.update(cx, |shell, cx| shell.drag_let_go(position, window, cx));
-                });
-                let called_off = shell;
-                window.on_key_event(move |event: &KeyDownEvent, phase, window, cx| {
-                    if phase != DispatchPhase::Capture
-                        || event.keystroke.key != "escape"
-                        || !cx.has_active_drag()
-                    {
-                        return;
-                    }
-                    cx.stop_active_drag(window);
-                    cx.stop_propagation();
-                    let _ = called_off.update(cx, |shell, cx| shell.drag_over(cx));
                 });
             },
         )

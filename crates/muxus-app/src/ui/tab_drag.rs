@@ -33,7 +33,8 @@ use muxus_app::state::workspace_layout::{DropZone, PaneDirection};
 use muxus_ui::color::alpha;
 use muxus_ui::gpui_kit::{
     AnyElement, Bounds, Context, Div, DragMoveEvent, Entity, InteractiveElement, IntoElement,
-    ParentElement, Pixels, Point, ScrollHandle, Stateful, Styled, Window, div, point, px,
+    ParentElement, Pixels, Point, ScrollHandle, Stateful, Styled, Subscription, Window, div, point,
+    px,
 };
 use muxus_ui::icon::icon;
 use muxus_ui::label::label;
@@ -151,6 +152,8 @@ pub struct TabMotion {
     pub open_in: Option<String>,
     /// What the canvas under the rows shows of the drag (`ui::canvas_drop`).
     pub canvas: DropState,
+    /// Escape calls a drag off: the window listens for it from its first frame on.
+    pub(crate) escape: Option<Subscription>,
     /// Each pane's slides (FLIP).
     pub slides: HashMap<String, TabSlides>,
     /// Live resorting waits for the slides to settle until then.
