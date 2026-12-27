@@ -622,6 +622,7 @@ impl AppShell {
             SidebarAction::ConnectPlain(host) => {
                 self.connect_host_plain(&host, cx);
             }
+            SidebarAction::PlainTerminal(on) => self.open_plain_terminal(&on, cx),
             SidebarAction::OpenPage { host, in_browser } => self.open_page(&host, in_browser, cx),
             SidebarAction::KeptSessions { key, ask } => self.on_kept_ask(&key, ask, cx),
             // The backend lists the distributions and does not start or stop one yet

@@ -17,7 +17,7 @@ use crate::ui::environments::EnvironmentsRequest;
 use crate::ui::shell::AppShell;
 use crate::ui::sidebar::{SidebarAction, SidebarFeed};
 use crate::ui::sidebar_dnd::{DraggedTreeRow, HostDrop};
-use crate::ui::sidebar_menus::SidebarMenu;
+use crate::ui::sidebar_menus::{NewOn, SidebarMenu};
 
 /// The view of one hosts tab.
 struct KeptTab {
@@ -227,12 +227,20 @@ impl AppShell {
             }
             // Nothing in the window starts a session a server keeps yet, so the + starts
             // the ordinary one without asking which.
-            HostsTabEvent::NewSessionMenu { host, .. } => match host {
-                Some(host) => {
-                    self.connect_host(&host, None, cx);
-                }
-                None => self.open_local(None, cx),
-            },
+            HostsTabEvent::NewSessionMenu {
+                host,
+                position,
+                servers,
+            } => menu(
+                self,
+                SidebarMenu::NewOnHost {
+                    on: host.map_or(NewOn::Local, NewOn::Host),
+                    servers,
+                    position,
+                },
+                Vec::new(),
+                cx,
+            ),
             HostsTabEvent::HostMenu {
                 host,
                 position,

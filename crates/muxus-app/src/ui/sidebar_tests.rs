@@ -411,8 +411,8 @@ mod menus {
     use super::*;
     use crate::ui::sidebar_menus::{
         FolderLink, FolderMenuInput, HostMenuInput, KeptAsk, KeptFacts, LocalShellMenuInput,
-        MenuCommand, MenuEntry, MenuRow, PanelMenuInput, SidebarMenu, add_menu_rows,
-        folder_menu_rows, host_menu_rows, local_shell_menu_rows, panel_menu_rows,
+        MenuCommand, MenuEntry, MenuRow, NewOn, PanelMenuInput, SidebarMenu, add_menu_rows,
+        folder_menu_rows, host_menu_rows, local_shell_menu_rows, new_on_host_rows, panel_menu_rows,
         selected_hosts_menu_rows, session_menu_rows,
     };
 
@@ -744,6 +744,7 @@ mod menus {
             kept: KeptFacts {
                 record: Some(&record),
                 link: None,
+                connection_kept: false,
             },
             ..menu_of(&alpha)
         });
@@ -852,6 +853,7 @@ mod menus {
             kept: KeptFacts {
                 record: Some(&record),
                 link: Some(&live),
+                connection_kept: false,
             },
             ..menu_of(&alpha)
         };
@@ -928,6 +930,7 @@ mod menus {
             kept: KeptFacts {
                 record: Some(&watched),
                 link: Some(&live),
+                connection_kept: false,
             },
             ..input
         });
@@ -939,6 +942,145 @@ mod menus {
                 ask: KeptAsk::Monitor(false),
                 ..
             }
+        ));
+    }
+
+    /// What was last read of a host on which Rex was found.
+    fn rex_record(key: &str, running: bool) -> TmuxHostRecord {
+        let mut record: TmuxHostRecord =
+            serde_json::from_value(json!({ "key": key, "label": key, "sessions": [] }))
+                .expect("a record");
+        record.servers = Some(vec![SessionServer::Rex]);
+        record.running = running;
+        record
+    }
+
+    /// Rex is offered like tmux, and has a server to start and a connection to let go of.
+    #[test]
+    fn a_host_with_rex() {
+        let alpha = ssh("alpha");
+        let key = alpha.key();
+        let record = rex_record(&key, true);
+        let live = KeptLink::of(KeptLinkState::Live);
+        let input = HostMenuInput {
+            kept: KeptFacts {
+                record: Some(&record),
+                link: Some(&live),
+                connection_kept: false,
+            },
+            ..menu_of(&alpha)
+        };
+        let rows = host_menu_rows(&input);
+        assert_eq!(
+            labels(submenu(&rows, "Tools"))[2..6],
+            [
+                "Connect in Rex session",
+                "New Rex session…",
+                "Monitor Rex in the background",
+                "Hide its Rex sessions",
+            ]
+        );
+        let asked = |rows: &[MenuRow], label: &str| match action(row(rows, label)) {
+            SidebarAction::KeptSessions { key: of, ask } => {
+                assert_eq!(of, &key);
+                *ask
+            }
+            other => panic!("unexpected {other:?}"),
+        };
+        assert_eq!(
+            asked(&rows, "Connect in Rex session"),
+            KeptAsk::Connect(SessionServer::Rex)
+        );
+        assert_eq!(
+            asked(&rows, "New Rex session…"),
+            KeptAsk::NewSession(SessionServer::Rex)
+        );
+
+        // Its server does not run: it is started first, and takes no session until then.
+        let stopped = rex_record(&key, false);
+        let rows = host_menu_rows(&HostMenuInput {
+            kept: KeptFacts {
+                record: Some(&stopped),
+                link: Some(&live),
+                connection_kept: true,
+            },
+            new_terminals: NewTerminalKind::Rex,
+            ..menu_of(&alpha)
+        });
+        assert_eq!(
+            labels(submenu(&rows, "Tools"))[2..7],
+            [
+                "Connect in Rex session",
+                "Start the Rex server",
+                "Monitor Rex in the background",
+                "Disconnect from Rex",
+                "Hide its Rex sessions",
+            ]
+        );
+        assert_eq!(asked(&rows, "Start the Rex server"), KeptAsk::StartServer);
+        assert_eq!(asked(&rows, "Disconnect from Rex"), KeptAsk::Disconnect);
+        assert_eq!(
+            row(&rows, "Start the Rex server").icon,
+            Some("PlayCircleOutlined")
+        );
+        // New terminals are Rex sessions: the menu names the way around.
+        assert_eq!(
+            labels(&rows)[..3],
+            ["Connect", "Connect without Rex", "Open in new window"]
+        );
+
+        // A server that is known not to run is only known so while the host is read.
+        let offline = KeptLink::of(KeptLinkState::Offline);
+        let rows = host_menu_rows(&HostMenuInput {
+            kept: KeptFacts {
+                record: Some(&stopped),
+                link: Some(&offline),
+                connection_kept: false,
+            },
+            ..menu_of(&alpha)
+        });
+        assert!(!has_row(&rows, "Start the Rex server"));
+        assert!(has_row(&rows, "New Rex session…"));
+        assert!(!has_row(&rows, "Disconnect from Rex"));
+    }
+
+    /// The + of a row where new terminals are asked for: an ordinary one, or a session of
+    /// each server that can take one.
+    #[test]
+    fn the_plus_of_a_row_asks_which_kind_of_terminal() {
+        let alpha = ssh("alpha");
+        let key = alpha.key();
+        let rows = new_on_host_rows(
+            &NewOn::Host(alpha.clone()),
+            &[SessionServer::Rex, SessionServer::Tmux],
+        );
+        assert_eq!(
+            labels(&rows),
+            ["New session", "New Rex session…", "New tmux session…"]
+        );
+        assert!(entries(&rows).iter().all(|entry| entry.icon.is_none()));
+        assert!(matches!(
+            action(row(&rows, "New session")),
+            SidebarAction::PlainTerminal(NewOn::Host(host)) if host.key() == key
+        ));
+        assert!(matches!(
+            action(row(&rows, "New tmux session…")),
+            SidebarAction::KeptSessions { key: of, ask: KeptAsk::NewSession(SessionServer::Tmux) }
+                if *of == key
+        ));
+
+        // On this computer an ordinary one is a terminal, and its sessions are kept under
+        // this computer's key.
+        let rows = new_on_host_rows(&NewOn::Local, &[SessionServer::Tmux]);
+        assert_eq!(labels(&rows), ["New terminal", "New tmux session…"]);
+        assert!(matches!(
+            action(row(&rows, "New terminal")),
+            SidebarAction::PlainTerminal(NewOn::Local)
+        ));
+        assert!(matches!(
+            action(row(&rows, "New tmux session…")),
+            SidebarAction::KeptSessions { key: of, .. }
+                if of == muxus_app::features::environments::model::LOCAL_ENVIRONMENT_KEY
         ));
     }
 
@@ -993,6 +1135,7 @@ mod menus {
                 kept: KeptFacts {
                     record: Some(&record),
                     link: link.as_ref(),
+                    connection_kept: false,
                 },
                 ..menu_of(&alpha)
             });
@@ -1026,6 +1169,7 @@ mod menus {
                 kept: KeptFacts {
                     record: Some(record),
                     link: None,
+                    connection_kept: false,
                 },
                 ..menu_of(&alpha)
             });
@@ -1051,6 +1195,7 @@ mod menus {
             kept: KeptFacts {
                 record: Some(&hidden),
                 link: None,
+                connection_kept: false,
             },
             new_terminals: NewTerminalKind::Tmux,
             ..menu_of(&alpha)
@@ -1067,6 +1212,7 @@ mod menus {
             kept: KeptFacts {
                 record: Some(&old),
                 link: None,
+                connection_kept: false,
             },
             new_terminals: NewTerminalKind::Tmux,
             ..menu_of(&alpha)
@@ -1583,6 +1729,7 @@ mod menus {
             kept: KeptFacts {
                 record: Some(&record),
                 link: None,
+                connection_kept: false,
             },
             ..local_row()
         });
@@ -1608,6 +1755,7 @@ mod menus {
             kept: KeptFacts {
                 record: Some(&hidden),
                 link: None,
+                connection_kept: false,
             },
             ..local_row()
         });

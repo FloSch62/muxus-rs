@@ -76,7 +76,7 @@ use muxus_ui::widgets::{
 };
 
 use crate::ui::sidebar_keys::TypeAhead;
-use crate::ui::sidebar_menus::SidebarMenu;
+use crate::ui::sidebar_menus::{NewOn, SidebarMenu};
 use crate::ui::sidebar_rows::{
     ROW_GAP, SessionRowPlace, row_action, row_chevron, row_filling_detail, row_note,
 };
@@ -155,6 +155,9 @@ pub enum SidebarAction {
     /// "Connect without tmux": an ordinary session, where connecting starts one a server
     /// keeps (`connectManagedHost` with `plain`).
     ConnectPlain(ManagedHost),
+    /// The menu of a row's +: an ordinary terminal there, whatever new terminals are set to
+    /// be (`onPlain` of `NewOnHost`).
+    PlainTerminal(crate::ui::sidebar_menus::NewOn),
     /// A saved page, in a browser of this computer or in a tab ("Open in browser",
     /// "Open in tab").
     OpenPage {
@@ -280,6 +283,9 @@ pub struct SessionSidebar {
     live: BTreeMap<String, LiveCounts>,
     /// What each host runs, for the mark at the end of its row.
     pub(crate) environment_marks: crate::ui::environments::SidebarMarks,
+    /// The hosts a connection is kept open to for reading their sessions
+    /// (`rexConnectionKept`): their menus offer to let go of it.
+    pub(crate) kept_connections: HashSet<String>,
     pub(crate) scroll: ScrollHandle,
     /// Where the tree starts in the scrolled content, as last painted (the rows above
     /// it, the shells and an ssh_config alert, vary).
@@ -373,6 +379,7 @@ impl SessionSidebar {
             last_index: 0,
             live: BTreeMap::new(),
             environment_marks: Default::default(),
+            kept_connections: HashSet::new(),
             scroll: ScrollHandle::new(),
             tree_top: Rc::default(),
             // Enough rows for a tall window before the viewport has been measured.
@@ -549,6 +556,14 @@ impl SessionSidebar {
     ) {
         if self.environment_marks != marks {
             self.environment_marks = marks;
+            cx.notify();
+        }
+    }
+
+    /// The hosts a connection is kept open to for reading their sessions.
+    pub fn set_kept_connections(&mut self, keys: HashSet<String>, cx: &mut Context<Self>) {
+        if self.kept_connections != keys {
+            self.kept_connections = keys;
             cx.notify();
         }
     }
@@ -1624,15 +1639,13 @@ impl SessionSidebar {
             );
         }
         if kept.is_some() || open_tabs > 0 {
-            let entity = cx.entity().downgrade();
-            row = row.child(row_action(
+            row = row.child(self.new_on_row(
                 &group,
                 "local-terminal-new".into(),
-                "Add",
-                "New terminal",
-                move |_, _, cx| {
-                    let _ = entity.update(cx, |_, cx| cx.emit(SidebarEvent::OpenLocalTerminal));
-                },
+                NewOn::Local,
+                kept,
+                SidebarEvent::OpenLocalTerminal,
+                cx,
             ));
         }
         if open_tabs > 0 {
@@ -1823,21 +1836,19 @@ impl SessionSidebar {
                 )));
             }
             if let Some(target) = target.clone() {
-                let entity = cx.entity().downgrade();
-                row = row.child(row_action(
+                row = row.child(self.new_on_row(
                     &group,
                     ElementId::Name(format!("unsaved-new-{key}").into()),
-                    "Add",
-                    "New session",
-                    move |_, _, cx| {
-                        let target = target.clone();
-                        let _ = entity.update(cx, |_, cx| {
-                            cx.emit(SidebarEvent::Action(SidebarAction::OpenTypedHost {
-                                target,
-                                new_session: true,
-                            }));
-                        });
+                    NewOn::Typed {
+                        key: key.clone(),
+                        target: target.clone(),
                     },
+                    Some(kept),
+                    SidebarEvent::Action(SidebarAction::OpenTypedHost {
+                        target,
+                        new_session: true,
+                    }),
+                    cx,
                 ));
             }
             if open_tabs > 0 {
@@ -2113,24 +2124,18 @@ impl SessionSidebar {
                 }
                 if kept.is_some() || open_tabs > 0 {
                     // The + of a row that something runs on: one more session there.
-                    let host = host.clone();
-                    let entity = cx.entity().downgrade();
-                    el = el.child(row_action(
+                    el = el.child(self.new_on_row(
                         &group_name,
                         ElementId::Name(format!("host-new-{key}").into()),
-                        "Add",
-                        "New session",
-                        move |_, _, cx| {
-                            let host = host.clone();
-                            let _ = entity.update(cx, |_, cx| {
-                                cx.emit(SidebarEvent::OpenHost {
-                                    host,
-                                    new_session: true,
-                                    repeat: false,
-                                    anchor: None,
-                                });
-                            });
+                        NewOn::Host(host.clone()),
+                        kept,
+                        SidebarEvent::OpenHost {
+                            host: host.clone(),
+                            new_session: true,
+                            repeat: false,
+                            anchor: None,
                         },
+                        cx,
                     ));
                 }
                 if open_tabs > 0 {

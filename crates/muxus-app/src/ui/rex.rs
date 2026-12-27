@@ -20,6 +20,7 @@ use muxus_app::features::forwarding::start::DialPrompt;
 use muxus_app::features::host_editor::view::rex::{
     RexAdded, RexHostChoice, RexHosts as EditorRexHosts, rex_form_offered, set_rex_hosts,
 };
+use muxus_app::features::launcher::sessions::open_default_local_terminal;
 use muxus_app::features::rex::RexPrefs;
 use muxus_app::features::rex::actions::{Asked, RexAnswer, RexAsk, close_kept_tab};
 use muxus_app::features::rex::dialogs::{RexDialog, RexDialogEvent};
@@ -68,7 +69,7 @@ use muxus_ui::theme::Status;
 
 use crate::ui::prompts::{PromptReply, SessionPrompt};
 use crate::ui::shell::AppShell;
-use crate::ui::sidebar_menus::KeptAsk;
+use crate::ui::sidebar_menus::{KeptAsk, NewOn};
 
 /// The dialog a question of the hub is shown in.
 const QUESTION: &str = "rex-question";
@@ -511,6 +512,11 @@ impl AppShell {
                     .collect::<HashSet<String>>(),
             }
         };
+        // The menus of the hosts offer to let go of a connection that is kept.
+        let connected: HashSet<String> = kept.connections.keys().cloned().collect();
+        self.sidebar.update(cx, |sidebar, cx| {
+            sidebar.set_kept_connections(connected, cx)
+        });
         panel.update(cx, |panel, cx| panel.set_kept_logins(kept, cx));
     }
 
@@ -801,7 +807,19 @@ impl AppShell {
         replace: Option<&str>,
         cx: &mut Context<Self>,
     ) -> String {
-        let new = self.new_terminals(false, cx);
+        self.connect_to_target_as(target, title, replace, false, cx)
+    }
+
+    /// The same; `plain` for an ordinary session whatever new terminals are set to be.
+    pub(crate) fn connect_to_target_as(
+        &mut self,
+        target: &str,
+        title: &str,
+        replace: Option<&str>,
+        plain: bool,
+        cx: &mut Context<Self>,
+    ) -> String {
+        let new = self.new_terminals(plain, cx);
         connect_target_as(
             &mut self.tabs,
             &mut self.launch_guard,
@@ -832,6 +850,29 @@ impl AppShell {
             Instant::now(),
             &|profile, saved| new.profile(profile, saved),
         )
+    }
+
+    /// The menu of a row's + asked for an ordinary terminal there, whatever new terminals
+    /// are set to be (`onPlain` of `NewOnHost`).
+    pub(crate) fn open_plain_terminal(&mut self, on: &NewOn, cx: &mut Context<Self>) {
+        match on {
+            NewOn::Local => {
+                open_default_local_terminal(
+                    &mut self.tabs,
+                    &mut self.launch_guard,
+                    &self.prefs,
+                    None,
+                    Instant::now(),
+                );
+            }
+            NewOn::Host(host) => {
+                self.connect_host_plain(host, cx);
+            }
+            NewOn::Typed { target, .. } => {
+                self.connect_to_target_as(target, target, None, true, cx);
+            }
+        }
+        self.tabs_changed(cx);
     }
 
     /// A new terminal on this computer where it is a session of a server here, in the shell
@@ -1135,6 +1176,10 @@ impl AppShell {
                     hub.stop_keeping_rex(key, cx);
                 }
             }),
+            KeptAsk::StartServer => {
+                hub.update(cx, |hub, cx| hub.start_rex_server(&host, cx));
+            }
+            KeptAsk::Disconnect => hub.update(cx, |hub, cx| hub.disconnect_rex_host(&host, cx)),
         }
     }
 
