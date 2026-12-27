@@ -768,7 +768,7 @@ impl Render for AppShell {
             let bar = self.render_status_bar(window, cx);
             root = root.child(self.in_tab_order(WindowPart::StatusBar, bar, cx));
         }
-        if let Some((menu, left)) = self.follow_menu() {
+        if let Some((menu, left)) = self.follow_menu(muxus_ui::clock::now(cx)) {
             // Drawn anew for every frame until nothing of it is left.
             window.request_animation_frame();
             root = root.child(self.render_shell_menu(menu, Some(left), window, cx));

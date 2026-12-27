@@ -106,34 +106,36 @@ struct Glide {
     ease: fn(f32) -> f32,
 }
 
+// Every one of these is told the time (`muxus_ui::clock::now`): none reads a clock of its
+// own, so a test sets how far each has come.
 impl Glide {
-    fn at_rest(value: f32) -> Self {
-        Self::at_rest_on(value, rail_ease)
+    fn at_rest(value: f32, now: Instant) -> Self {
+        Self::at_rest_on(value, rail_ease, now)
     }
 
-    fn at_rest_on(value: f32, ease: fn(f32) -> f32) -> Self {
+    fn at_rest_on(value: f32, ease: fn(f32) -> f32, now: Instant) -> Self {
         Self {
             from: value,
             to: value,
-            since: Instant::now(),
+            since: now,
             ease,
         }
     }
 
-    /// Where the value is now, and whether it is still on its way.
-    fn now(&self, duration_ms: f32) -> (f32, bool) {
-        let elapsed = self.since.elapsed().as_secs_f32() * 1000.;
+    /// Where the value is at `now`, and whether it is still on its way.
+    fn at(&self, now: Instant, duration_ms: f32) -> (f32, bool) {
+        let elapsed = now.saturating_duration_since(self.since).as_secs_f32() * 1000.;
         transition(self.from, self.to, elapsed, duration_ms, self.ease)
     }
 
-    /// Head for `to` from wherever the value is now.
-    fn head_for(&mut self, to: f32, duration_ms: f32) {
+    /// Head for `to` from wherever the value is at `now`.
+    fn head_for(&mut self, to: f32, now: Instant, duration_ms: f32) {
         if self.to != to {
-            let (from, _) = self.now(duration_ms);
+            let (from, _) = self.at(now, duration_ms);
             *self = Self {
                 from,
                 to,
-                since: Instant::now(),
+                since: now,
                 ease: self.ease,
             };
         }
@@ -151,17 +153,17 @@ struct Tint {
 }
 
 impl Tint {
-    fn at_rest(color: Hsla) -> Self {
+    fn at_rest(color: Hsla, now: Instant) -> Self {
         Self {
             from: color,
             to: color,
-            along: Glide::at_rest(1.),
+            along: Glide::at_rest(1., now),
         }
     }
 
-    /// What shows now, and whether it is still on its way.
-    fn now(&self, duration_ms: f32) -> (Hsla, bool) {
-        let (along, moving) = self.along.now(duration_ms);
+    /// What shows at `now`, and whether it is still on its way.
+    fn at(&self, now: Instant, duration_ms: f32) -> (Hsla, bool) {
+        let (along, moving) = self.along.at(now, duration_ms);
         if moving {
             (lerp(self.from, self.to, along), true)
         } else {
@@ -169,11 +171,11 @@ impl Tint {
         }
     }
 
-    fn head_for(&mut self, to: Hsla, duration_ms: f32) {
+    fn head_for(&mut self, to: Hsla, now: Instant, duration_ms: f32) {
         if self.to != to {
-            let (from, _) = self.now(duration_ms);
-            let mut along = Glide::at_rest(0.);
-            along.head_for(1., duration_ms);
+            let (from, _) = self.at(now, duration_ms);
+            let mut along = Glide::at_rest(0., now);
+            along.head_for(1., now, duration_ms);
             *self = Self { from, to, along };
         }
     }
@@ -206,32 +208,33 @@ impl RailState {
 
     /// How far the panel that fills the window has grown out of the sidebar it was, and
     /// whether it still grows (`panel_fill_share`); grown where no panel fills it.
-    pub fn fill_share(&self, reduce_motion: bool) -> (f32, bool) {
+    pub fn fill_share(&self, now: Instant, reduce_motion: bool) -> (f32, bool) {
         self.full_since.map_or((1., false), |since| {
-            panel_fill_share(since.elapsed().as_secs_f32() * 1000., reduce_motion)
+            let elapsed = now.saturating_duration_since(since).as_secs_f32() * 1000.;
+            panel_fill_share(elapsed, reduce_motion)
         })
     }
 
     /// The radius of the card's corner beside the rail's first item, on its way to `to`
     /// (`transition: border-radius 200ms` of the card), and whether it is still on its way.
-    pub fn card_corner(&mut self, to: f32, duration_ms: f32) -> (f32, bool) {
-        let corner = self.corner.get_or_insert_with(|| Glide::at_rest(to));
-        corner.head_for(to, duration_ms);
-        corner.now(duration_ms)
+    pub fn card_corner(&mut self, to: f32, now: Instant, duration_ms: f32) -> (f32, bool) {
+        let corner = self.corner.get_or_insert_with(|| Glide::at_rest(to, now));
+        corner.head_for(to, now, duration_ms);
+        corner.at(now, duration_ms)
     }
 
-    /// What of the rail is on its way now, for a test: the ink of `id` with whether it
-    /// changes, how far the connector has faded in, and the card's corner.
+    /// What of the rail is on its way at `now`, for a test: the ink of `id` with whether
+    /// it changes, how far the connector has faded in, and the card's corner.
     #[cfg(test)]
-    pub(crate) fn in_motion(&self, id: RailItemId, reduce: bool) -> RailMotion {
+    pub(crate) fn in_motion(&self, id: RailItemId, now: Instant, reduce: bool) -> RailMotion {
         use muxus_app::state::sidebar_rail::CARD_CORNER_MS;
         let item = rail_motion_ms(RAIL_MOTION_MS as f32, reduce);
         RailMotion {
-            ink: self.tints.get(&id).map(|tints| tints[0].now(item)),
-            connector: self.connector_shown.map(|shown| shown.now(item)),
+            ink: self.tints.get(&id).map(|tints| tints[0].at(now, item)),
+            connector: self.connector_shown.map(|shown| shown.at(now, item)),
             corner: self
                 .corner
-                .map(|corner| corner.now(rail_motion_ms(CARD_CORNER_MS, reduce))),
+                .map(|corner| corner.at(now, rail_motion_ms(CARD_CORNER_MS, reduce))),
         }
     }
 }
@@ -460,7 +463,8 @@ impl AppShell {
         // A panel grows from the frame it fills the window in (`muxus-panel-fill`).
         match self.rail.full_view {
             Some(_) => {
-                self.rail.full_since.get_or_insert_with(Instant::now);
+                let now = muxus_ui::clock::now(cx);
+                self.rail.full_since.get_or_insert(now);
             }
             None => self.rail.full_since = None,
         }
@@ -499,7 +503,8 @@ impl AppShell {
             .sidebar_panel_open
             .then(|| self.sidebar_view());
         if self.rail.front.map(|(view, _)| view) != front {
-            self.rail.front = front.map(|view| (view, Instant::now()));
+            let now = muxus_ui::clock::now(cx);
+            self.rail.front = front.map(|view| (view, now));
         }
         // The keyboard returns to the active tab when the sidebar that had it goes away
         // (`AppShell.tsx`: nothing has the focus once the sidebar is unmounted).
@@ -748,14 +753,15 @@ impl AppShell {
             .flatten();
         // The connector fades in as the panel opens and out as it closes
         // (`opacity 160ms ease` of `Connector`).
+        let now = muxus_ui::clock::now(cx);
         let fade = rail_motion_ms(RAIL_MOTION_MS as f32, cx.reduce_motion());
         let there = if joined.is_some() { 1. } else { 0. };
         let shown = self
             .rail
             .connector_shown
-            .get_or_insert_with(|| Glide::at_rest_on(there, muxus_ui::color::ease));
-        shown.head_for(there, fade);
-        let (opacity, fading) = shown.now(fade);
+            .get_or_insert_with(|| Glide::at_rest_on(there, muxus_ui::color::ease, now));
+        shown.head_for(there, now, fade);
+        let (opacity, fading) = shown.at(now, fade);
         if fading {
             window.request_animation_frame();
         }
@@ -767,10 +773,10 @@ impl AppShell {
             let glide = self
                 .rail
                 .connector
-                .get_or_insert_with(|| Glide::at_rest(top));
+                .get_or_insert_with(|| Glide::at_rest(top, now));
             let lasts = rail_motion_ms(CONNECTOR_SLIDE_MS, cx.reduce_motion());
-            glide.head_for(top, lasts);
-            let (at, sliding) = glide.now(lasts);
+            glide.head_for(top, now, lasts);
+            let (at, sliding) = glide.at(now, lasts);
             if sliding {
                 window.request_animation_frame();
             }
@@ -823,6 +829,7 @@ impl AppShell {
     ) -> AnyElement {
         let p = theme.palette;
         let id = item.entry.id;
+        let now = muxus_ui::clock::now(cx);
         let on_right = self.sidebar_on_right();
         let pinned = self.rail_pinned();
         let focus = self.rail_focus(id, cx).tab_stop(item.tab_stop);
@@ -843,10 +850,10 @@ impl AppShell {
                 .rail
                 .reveals
                 .entry(id)
-                .or_insert_with(|| Glide::at_rest(0.));
+                .or_insert_with(|| Glide::at_rest(0., now));
             let lasts = rail_motion_ms(RAIL_MOTION_MS as f32, cx.reduce_motion());
-            glide.head_for(if revealed { 1. } else { 0. }, lasts);
-            let (reveal, moving) = glide.now(lasts);
+            glide.head_for(if revealed { 1. } else { 0. }, now, lasts);
+            let (reveal, moving) = glide.at(now, lasts);
             if moving {
                 window.request_animation_frame();
             }
@@ -882,10 +889,10 @@ impl AppShell {
             .rail
             .tints
             .entry(id)
-            .or_insert_with(|| [Tint::at_rest(ink), Tint::at_rest(wash)]);
-        tints[0].head_for(ink, lasts);
-        tints[1].head_for(wash, lasts);
-        let ((ink, inking), (wash, washing)) = (tints[0].now(lasts), tints[1].now(lasts));
+            .or_insert_with(|| [Tint::at_rest(ink, now), Tint::at_rest(wash, now)]);
+        tints[0].head_for(ink, now, lasts);
+        tints[1].head_for(wash, now, lasts);
+        let ((ink, inking), (wash, washing)) = (tints[0].at(now, lasts), tints[1].at(now, lasts));
         if inking || washing {
             window.request_animation_frame();
         }

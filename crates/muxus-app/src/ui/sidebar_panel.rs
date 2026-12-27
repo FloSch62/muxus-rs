@@ -132,7 +132,9 @@ impl AppShell {
                 // It grows out of the sidebar it was, rather than appearing: laid out as
                 // wide as it ends up, and cut to the frame's width at first
                 // (`muxus-panel-fill`, with `--panel-width` the frame's).
-                let (grown, growing) = self.rail.fill_share(cx.reduce_motion());
+                let (grown, growing) = self
+                    .rail
+                    .fill_share(muxus_ui::clock::now(cx), cx.reduce_motion());
                 if growing {
                     window.request_animation_frame();
                     let from = if on_right {
@@ -264,8 +266,9 @@ impl AppShell {
 
         // Coming to the front, a view settles in: it fades in over the last pixels of its
         // way from the left (`muxus-sidebar-view`).
+        let now = muxus_ui::clock::now(cx);
         if let Some(since) = self.rail.front_since() {
-            let elapsed = since.elapsed().as_secs_f32() * 1000.;
+            let elapsed = now.saturating_duration_since(since).as_secs_f32() * 1000.;
             let lasts = rail_motion_ms(VIEW_SETTLE_MS, cx.reduce_motion());
             let (at, settling) = transition(0., 1., elapsed, lasts, view_ease);
             if settling {
@@ -281,7 +284,7 @@ impl AppShell {
         let mut radii = [CARD_RADIUS; 4];
         let lasts = rail_motion_ms(CARD_CORNER_MS, cx.reduce_motion());
         let straight = if joined_at_top { 0. } else { CARD_RADIUS };
-        let (corner, turning) = self.rail.card_corner(straight, lasts);
+        let (corner, turning) = self.rail.card_corner(straight, now, lasts);
         if turning {
             window.request_animation_frame();
         }

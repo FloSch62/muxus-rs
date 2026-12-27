@@ -894,6 +894,20 @@ fn frame(window: &WindowHandle<AppShell>, cx: &mut TestAppContext) {
     cx.run_until_parked();
 }
 
+/// Whether two colors are the same but for what the arithmetic of a curve leaves over.
+fn same_color(one: gpui::Hsla, other: gpui::Hsla) -> bool {
+    let near = |a: f32, b: f32| (a - b).abs() < 1e-4;
+    near(one.h, other.h) && near(one.s, other.s) && near(one.l, other.l) && near(one.a, other.a)
+}
+
+/// Let `ms` pass and draw the frame that follows. The time is the application's
+/// (`muxus_ui::clock`), which every fade and motion of the window is measured against: in
+/// a test it stands still until it is moved, however long the test takes over a frame.
+fn pass(window: &WindowHandle<AppShell>, ms: u64, cx: &mut TestAppContext) {
+    cx.executor().advance_clock(Duration::from_millis(ms));
+    frame(window, cx);
+}
+
 /// Where something that names itself is painted.
 fn painted(
     window: &WindowHandle<AppShell>,
@@ -1016,41 +1030,49 @@ fn the_line_under_a_row_that_takes_a_drop_fades_in_and_out(cx: &mut TestAppConte
             .unwrap();
         frame(&window, cx);
     };
-    let longer_than_the_fade = Duration::from_millis(220);
-    assert!(painted(&window, "strip-open-in", cx).is_none());
+    let height = |selector: &'static str, cx: &mut TestAppContext| {
+        painted(&window, selector, cx).map(|line| line.size.height)
+    };
+    let between = |height: Option<Pixels>| height.is_some_and(|h| h > px(0.) && h < px(2.));
+    assert_eq!(height("strip-open-in", cx), None);
 
     // The row would open what is dragged: its line sets off from nothing (a row of the
-    // canvas has no line of its own), and is the accent's 2px once the fade is through.
+    // canvas has no line of its own), is part of the way half-way through, and is the
+    // accent's 2px once the 150 ms are through.
     open_in(Some(&pane), cx);
-    let line = painted(&window, "strip-open-in", cx).expect("the line");
-    assert_eq!(line.size.height, px(0.));
-    std::thread::sleep(longer_than_the_fade);
+    assert_eq!(height("strip-open-in", cx), Some(px(0.)));
+    // No time passes by itself: another frame shows the same.
     frame(&window, cx);
-    let line = painted(&window, "strip-open-in", cx).expect("the line");
-    assert_eq!(line.size.height, px(2.));
+    assert_eq!(height("strip-open-in", cx), Some(px(0.)));
+    pass(&window, 75, cx);
+    let half_way = height("strip-open-in", cx);
+    assert!(between(half_way), "{half_way:?}");
+    pass(&window, 75, cx);
+    assert_eq!(height("strip-open-in", cx), Some(px(2.)));
 
-    // It would no longer: the line leaves from where it is, and is gone when the fade is
+    // It would no longer: the line leaves from all it was, and is gone when the fade is
     // through.
-    // (A machine at work can take longer over a frame than the line takes to thin: then the
-    // row takes the drop once more.)
-    let mut left_whole = false;
-    for _ in 0..8 {
-        open_in(None, cx);
-        assert!(painted(&window, "strip-open-in", cx).is_none());
-        let leaving = painted(&window, "strip-open-in-leaving", cx);
-        left_whole = leaving.is_some_and(|line| line.size.height == px(2.));
-        if left_whole {
-            break;
-        }
-        open_in(Some(&pane), cx);
-        std::thread::sleep(longer_than_the_fade);
-        frame(&window, cx);
-    }
-    assert!(left_whole, "the line on its way out, from all it was");
-    std::thread::sleep(longer_than_the_fade);
-    frame(&window, cx);
-    assert!(painted(&window, "strip-open-in-leaving", cx).is_none());
-    assert!(painted(&window, "strip-open-in", cx).is_none());
+    open_in(None, cx);
+    assert_eq!(height("strip-open-in", cx), None);
+    assert_eq!(height("strip-open-in-leaving", cx), Some(px(2.)));
+    pass(&window, 75, cx);
+    let half_way = height("strip-open-in-leaving", cx);
+    assert!(between(half_way), "{half_way:?}");
+    pass(&window, 75, cx);
+    assert_eq!(height("strip-open-in-leaving", cx), None);
+    assert_eq!(height("strip-open-in", cx), None);
+
+    // A line that turns around on its way goes back from where it is, and has less way to
+    // go: early on its way in it is gone again after the time that left half of a whole
+    // line showing, above.
+    open_in(Some(&pane), cx);
+    pass(&window, 30, cx);
+    let turned_at = height("strip-open-in", cx).expect("the line, early on its way in");
+    assert!(turned_at < px(2.), "{turned_at:?}");
+    open_in(None, cx);
+    assert_eq!(height("strip-open-in-leaving", cx), Some(turned_at));
+    pass(&window, 75, cx);
+    assert_eq!(height("strip-open-in-leaving", cx), None);
 }
 
 /// `transition: border-color 120ms` of a sheet and `opacity 120ms, background-color 120ms`
@@ -1079,9 +1101,7 @@ fn the_edge_of_a_sheet_and_the_line_of_a_divider_take_120_ms_to_change(cx: &mut 
         })
         .unwrap();
     frames(&window, cx);
-    let longer_than_the_change = Duration::from_millis(180);
-    std::thread::sleep(longer_than_the_change);
-    frame(&window, cx);
+    pass(&window, 120, cx);
     let (focused, other, split) = window
         .update(cx, |shell, _, _| {
             let focused = shell.tabs.active_pane_id.clone();
@@ -1094,7 +1114,9 @@ fn the_edge_of_a_sheet_and_the_line_of_a_divider_take_120_ms_to_change(cx: &mut 
         .unwrap();
     let edge = |pane: &str, cx: &mut TestAppContext| {
         window
-            .update(cx, |shell, _, _| shell.canvas.edge_of(pane))
+            .update(cx, |shell, _, cx| {
+                shell.canvas.edge_of(pane, muxus_ui::clock::now(cx))
+            })
             .unwrap()
             .expect("the sheet's edge")
     };
@@ -1107,8 +1129,9 @@ fn the_edge_of_a_sheet_and_the_line_of_a_divider_take_120_ms_to_change(cx: &mut 
     assert_eq!(edge(&focused, cx), (accent, false));
     assert_eq!(edge(&other, cx), (plain, false));
 
-    // The focus goes to the other pane: one frame later both edges are on their way, and
-    // 120 ms later they have arrived.
+    // The focus goes to the other pane: both edges set off from what they showed, are
+    // between the two colors half-way through, still on their way a millisecond short of
+    // the 120, and there with it.
     window
         .update(cx, |shell, _, cx| {
             shell.tabs.focus_pane(&other);
@@ -1116,9 +1139,19 @@ fn the_edge_of_a_sheet_and_the_line_of_a_divider_take_120_ms_to_change(cx: &mut 
         })
         .unwrap();
     frame(&window, cx);
+    let (leaving, coming) = (edge(&focused, cx), edge(&other, cx));
+    assert!(leaving.1 && same_color(leaving.0, accent));
+    assert!(coming.1 && same_color(coming.0, plain));
+    // No time passes by itself: more frames change nothing.
+    frames(&window, cx);
+    assert_eq!(edge(&focused, cx), leaving);
+    pass(&window, 60, cx);
+    let (leaving, coming) = (edge(&focused, cx), edge(&other, cx));
+    assert!(leaving.1 && !same_color(leaving.0, accent) && !same_color(leaving.0, plain));
+    assert!(coming.1 && !same_color(coming.0, accent) && !same_color(coming.0, plain));
+    pass(&window, 59, cx);
     assert!(edge(&focused, cx).1 && edge(&other, cx).1);
-    std::thread::sleep(longer_than_the_change);
-    frame(&window, cx);
+    pass(&window, 1, cx);
     assert_eq!(edge(&focused, cx), (plain, false));
     assert_eq!(edge(&other, cx), (accent, false));
 
@@ -1126,7 +1159,9 @@ fn the_edge_of_a_sheet_and_the_line_of_a_divider_take_120_ms_to_change(cx: &mut 
     // long once the pointer is off it.
     let line = |cx: &mut TestAppContext| {
         window
-            .update(cx, |shell, _, _| shell.canvas.line_of(&split))
+            .update(cx, |shell, _, cx| {
+                shell.canvas.line_of(&split, muxus_ui::clock::now(cx))
+            })
             .unwrap()
             .expect("the divider's line")
     };
@@ -1146,15 +1181,21 @@ fn the_edge_of_a_sheet_and_the_line_of_a_divider_take_120_ms_to_change(cx: &mut 
     };
     point_at(handle.center(), cx);
     frame(&window, cx);
-    assert!(line(cx).1, "the line is on its way in");
-    std::thread::sleep(longer_than_the_change);
-    frame(&window, cx);
+    let setting_off = line(cx);
+    assert!(setting_off.1 && same_color(setting_off.0, alpha(primary, 0.)));
+    pass(&window, 60, cx);
+    let on_its_way_in = line(cx);
+    assert!(on_its_way_in.1 && on_its_way_in.0.a > 0.1 && on_its_way_in.0.a < 0.99);
+    pass(&window, 60, cx);
     assert_eq!(line(cx), (primary, false));
     point_at(handle.center() + point(px(200.), px(0.)), cx);
     frame(&window, cx);
-    assert!(line(cx).1, "the line is on its way out");
-    std::thread::sleep(longer_than_the_change);
-    frame(&window, cx);
+    let setting_off = line(cx);
+    assert!(setting_off.1 && same_color(setting_off.0, primary));
+    pass(&window, 60, cx);
+    let on_its_way_out = line(cx);
+    assert!(on_its_way_out.1 && on_its_way_out.0.a > 0.01 && on_its_way_out.0.a < 0.9);
+    pass(&window, 60, cx);
     assert_eq!(line(cx), (alpha(primary, 0.), false));
 }
 
@@ -1323,13 +1364,15 @@ fn the_colors_of_the_rail_its_connector_and_the_corner_of_the_card_take_their_ti
     let files = RailItemId::View(SidebarView::Files);
     let motion = |reduce: bool, cx: &mut TestAppContext| {
         window
-            .update(cx, |shell, _, _| shell.rail.in_motion(files, reduce))
+            .update(cx, |shell, _, cx| {
+                shell
+                    .rail
+                    .in_motion(files, muxus_ui::clock::now(cx), reduce)
+            })
             .unwrap()
     };
-    let rest = |cx: &mut TestAppContext| {
-        std::thread::sleep(Duration::from_millis(320));
-        frame(&window, cx);
-    };
+    // Longer than anything of the rail takes.
+    let rest = |cx: &mut TestAppContext| pass(&window, 320, cx);
     let (plain, lit) = window
         .update(cx, |_, _, cx| {
             let p = cx.theme().palette;
@@ -1345,43 +1388,39 @@ fn the_colors_of_the_rail_its_connector_and_the_corner_of_the_card_take_their_ti
     assert_eq!(before.corner, Some((0., false)));
     assert_eq!(before.ink, Some((plain, false)));
 
-    // The files come to the front: their item takes the accent and the corner rounds, both
-    // on their way one frame later and there after their time.
-    // A machine at work can take longer over a frame than the colors take over their way:
-    // then the hosts come back and the files are brought to the front once more.
-    let mut on_their_way = false;
-    for _ in 0..8 {
-        window
-            .update(cx, |shell, _, cx| {
-                shell.set_sidebar_view(SidebarView::Files, cx)
-            })
-            .unwrap();
-        frame(&window, cx);
-        let changing = motion(false, cx);
-        on_their_way = changing.ink.is_some_and(|(_, changing)| changing)
-            && changing.corner.is_some_and(|(_, turning)| turning);
-        if on_their_way {
-            break;
-        }
-        window
-            .update(cx, |shell, _, cx| {
-                shell.set_sidebar_view(SidebarView::Hosts, cx)
-            })
-            .unwrap();
-        rest(cx);
-    }
-    assert!(
-        on_their_way,
-        "the item's ink and the card's corner on their way"
-    );
-    rest(cx);
+    // The files come to the front: their item takes the accent and the corner rounds. Both
+    // set off from what they showed, the ink is still on its way a millisecond short of the
+    // rail's 160 and there with it, and the corner is there after its 200.
+    window
+        .update(cx, |shell, _, cx| {
+            shell.set_sidebar_view(SidebarView::Files, cx)
+        })
+        .unwrap();
+    frame(&window, cx);
+    let setting_off = motion(false, cx);
+    let (ink, inking) = setting_off.ink.expect("the item's ink");
+    assert!(inking && same_color(ink, plain));
+    let (radius, turning) = setting_off.corner.expect("the card's corner");
+    assert!(turning && radius.abs() < 1e-3, "{radius}");
+    // No time passes by itself: more frames change nothing.
+    frames(&window, cx);
+    assert_eq!(motion(false, cx).ink, setting_off.ink);
+    pass(&window, 80, cx);
+    let half_way = motion(false, cx);
+    let (ink, inking) = half_way.ink.expect("the item's ink");
+    assert!(inking && !same_color(ink, plain) && !same_color(ink, lit));
+    let (radius, turning) = half_way.corner.expect("the card's corner");
+    assert!(turning && radius > 0.5, "{radius}");
+    pass(&window, 79, cx);
+    assert!(motion(false, cx).ink.is_some_and(|(_, inking)| inking));
+    pass(&window, 1, cx);
     let after = motion(false, cx);
     assert_eq!(after.ink, Some((lit, false)));
-    assert!(
-        after
-            .corner
-            .is_some_and(|(radius, turning)| radius > 0. && !turning)
-    );
+    assert!(after.corner.is_some_and(|(_, turning)| turning));
+    pass(&window, 40, cx);
+    let after = motion(false, cx);
+    let (rounded, turning) = after.corner.expect("the card's corner");
+    assert!(rounded > radius && !turning);
 
     // The panel closes: the connector fades out and is gone after its time.
     window
@@ -1390,12 +1429,12 @@ fn the_colors_of_the_rail_its_connector_and_the_corner_of_the_card_take_their_ti
         })
         .unwrap();
     frame(&window, cx);
-    assert!(
-        motion(false, cx)
-            .connector
-            .is_some_and(|(_, fading)| fading)
-    );
-    rest(cx);
+    let (left, fading) = motion(false, cx).connector.expect("the connector");
+    assert!(fading && (left - 1.).abs() < 1e-3, "{left}");
+    pass(&window, 80, cx);
+    let (left, fading) = motion(false, cx).connector.expect("the connector");
+    assert!(fading && left > 0.01 && left < 0.99, "{left}");
+    pass(&window, 80, cx);
     assert_eq!(motion(false, cx).connector, Some((0., false)));
 
     // Where less motion is asked for, the panel opens with everything in its place.
@@ -1545,7 +1584,6 @@ fn the_menus_of_a_terminal_fade_out_and_the_menu_of_a_tab_is_gone_at_once(cx: &m
             .unwrap();
         (kept, painted(&window, "shell-menu-leaving", cx))
     };
-    let longer_than_the_fade = Duration::from_millis(180);
     let of_the_selection = ShellMenu::Terminal {
         tab_id: ids[0].clone(),
         position,
@@ -1570,13 +1608,20 @@ fn the_menus_of_a_terminal_fade_out_and_the_menu_of_a_tab_is_gone_at_once(cx: &m
     show(Some(of_the_selection.clone()), cx);
     assert_eq!(leaving(cx), (false, None));
     // It closes, as the row that was chosen closes it: its picture stays where the menu
-    // was, and is gone when the fade is through.
+    // was, is still there a millisecond short of the 120, and is gone with it.
     show(None, cx);
     let (kept, picture) = leaving(cx);
     assert!(kept);
-    assert_eq!(picture.expect("the picture of the menu").origin, position);
-    std::thread::sleep(longer_than_the_fade);
-    frame(&window, cx);
+    let picture = picture.expect("the picture of the menu");
+    assert_eq!(picture.origin, position);
+    // No time passes by itself: more frames show the same.
+    frames(&window, cx);
+    assert_eq!(leaving(cx), (true, Some(picture)));
+    pass(&window, 60, cx);
+    assert_eq!(leaving(cx), (true, Some(picture)));
+    pass(&window, 59, cx);
+    assert_eq!(leaving(cx), (true, Some(picture)));
+    pass(&window, 1, cx);
     assert_eq!(leaving(cx), (false, None));
 
     // The top bar's menu of the terminal in front, closed by a press beside it.
@@ -1587,10 +1632,12 @@ fn the_menus_of_a_terminal_fade_out_and_the_menu_of_a_tab_is_gone_at_once(cx: &m
     frame(&window, cx);
     assert!(leaving(cx).0 && leaving(cx).1.is_some());
     // Another menu opens while it fades: the two are there together for that long.
+    pass(&window, 40, cx);
     show(Some(ShellMenu::Workspaces { position }), cx);
     assert!(leaving(cx).0);
-    std::thread::sleep(longer_than_the_fade);
-    frame(&window, cx);
+    pass(&window, 79, cx);
+    assert!(leaving(cx).0);
+    pass(&window, 1, cx);
     assert_eq!(leaving(cx), (false, None));
     // And the menu that does not fade leaves nothing behind.
     show(None, cx);
@@ -1612,41 +1659,25 @@ fn the_menus_of_a_terminal_fade_out_and_the_menu_of_a_tab_is_gone_at_once(cx: &m
             .unwrap()
     };
     let behind = tab_bounds(&window, &ids[0], cx).center();
-    assert_eq!(in_front(cx), Some(ids[1].clone()));
-    let mut pressed_while_it_fades = false;
-    // (A machine at work can take longer over a frame than the fade takes: then once more.)
-    for _ in 0..8 {
-        show(Some(of_the_selection.clone()), cx);
-        show(None, cx);
+    let press_the_tab_behind = |cx: &mut TestAppContext| {
         VisualTestContext::from_window(window.into(), cx)
             .simulate_click(behind, Modifiers::default());
-        let still_fading = window
-            .update(cx, |shell, _, _| shell.menu_leaving.is_some())
-            .unwrap();
-        if still_fading {
-            pressed_while_it_fades = true;
-            break;
-        }
-        // The press landed after the fade: the tab came to the front. Put it back.
-        window
-            .update(cx, |shell, _, cx| {
-                shell.tabs.activate(&ids[1]);
-                cx.notify();
-            })
-            .unwrap();
         frame(&window, cx);
-    }
-    assert!(pressed_while_it_fades);
+    };
+    assert_eq!(in_front(cx), Some(ids[1].clone()));
+    show(Some(of_the_selection.clone()), cx);
+    show(None, cx);
+    pass(&window, 119, cx);
+    assert!(leaving(cx).0);
+    press_the_tab_behind(cx);
     assert_eq!(
         in_front(cx),
         Some(ids[1].clone()),
         "the press went no further"
     );
-    std::thread::sleep(longer_than_the_fade);
-    frame(&window, cx);
+    pass(&window, 1, cx);
     assert_eq!(leaving(cx), (false, None));
-    VisualTestContext::from_window(window.into(), cx).simulate_click(behind, Modifiers::default());
-    frame(&window, cx);
+    press_the_tab_behind(cx);
     assert_eq!(in_front(cx), Some(ids[0].clone()));
 }
 
@@ -1676,11 +1707,14 @@ fn a_panel_that_fills_the_window_grows_out_of_the_sidebar_it_was(cx: &mut TestAp
     };
     let growth = |cx: &mut TestAppContext| {
         window
-            .update(cx, |shell, _, cx| shell.rail.fill_share(cx.reduce_motion()))
+            .update(cx, |shell, _, cx| {
+                shell
+                    .rail
+                    .fill_share(muxus_ui::clock::now(cx), cx.reduce_motion())
+            })
             .unwrap()
     };
     let over_the_panes = |cx: &mut TestAppContext| painted(&window, "sidebar-panel-full", cx);
-    let longer_than_the_growing = Duration::from_millis(260);
     let (rail, beside) = window
         .update(cx, |shell, _, _| {
             let rail = rail_width(shell.rail_pinned());
@@ -1701,14 +1735,22 @@ fn a_panel_that_fills_the_window_grows_out_of_the_sidebar_it_was(cx: &mut TestAp
         whole.size.width > px(beside),
         "wider than the sidebar it was"
     );
-    // Half-way it lies no differently, and after 200 ms it has grown.
-    std::thread::sleep(Duration::from_millis(40));
-    frame(&window, cx);
+    // No time passes by itself: more frames show the same.
+    frames(&window, cx);
+    assert_eq!(growth(cx), (share, true));
+    // On its way it lies no differently, it still grows a millisecond short of the 200,
+    // and with it it has grown.
+    pass(&window, 40, cx);
     let (later, growing) = growth(cx);
     assert!(growing && later > share, "{share} then {later}");
     assert_eq!(over_the_panes(cx), Some(whole));
-    std::thread::sleep(longer_than_the_growing);
-    frame(&window, cx);
+    pass(&window, 159, cx);
+    let (latest, growing) = growth(cx);
+    assert!(
+        growing && latest > later && latest < 1.,
+        "{later} then {latest}"
+    );
+    pass(&window, 1, cx);
     assert_eq!(growth(cx), (1., false));
     assert_eq!(over_the_panes(cx), Some(whole));
 

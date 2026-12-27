@@ -99,15 +99,15 @@ pub struct CanvasState {
 /// the line of a divider.
 const EDGE_FADE: Duration = Duration::from_millis(120);
 
-/// The color `key` shows on its way to `target`: one that is new is there at once, one that
-/// changes takes [`EDGE_FADE`] to do so.
+/// The color `key` shows at `now` on its way to `target`: one that is new is there at
+/// once, one that changes takes [`EDGE_FADE`] to do so.
 fn on_its_way(
     colors: &mut HashMap<String, ColorMove>,
     key: &str,
     target: Hsla,
+    now: Instant,
     window: &mut Window,
 ) -> Hsla {
-    let now = Instant::now();
     let color = colors
         .entry(key.to_owned())
         .or_insert_with(|| ColorMove::at(target, now));
@@ -120,16 +120,15 @@ fn on_its_way(
 
 #[cfg(test)]
 impl CanvasState {
-    /// The color the edge of a sheet shows now, and whether it is on its way to another.
-    pub(crate) fn edge_of(&self, pane_id: &str) -> Option<(Hsla, bool)> {
-        let now = Instant::now();
+    /// The color the edge of a sheet shows at `now`, and whether it is on its way to
+    /// another.
+    pub(crate) fn edge_of(&self, pane_id: &str, now: Instant) -> Option<(Hsla, bool)> {
         let edge = self.edges.get(pane_id)?;
         Some((edge.shown(now, EDGE_FADE), edge.moving(now, EDGE_FADE)))
     }
 
     /// The same for the line of a divider, by its split.
-    pub(crate) fn line_of(&self, split_id: &str) -> Option<(Hsla, bool)> {
-        let now = Instant::now();
+    pub(crate) fn line_of(&self, split_id: &str, now: Instant) -> Option<(Hsla, bool)> {
         let line = self.lines.get(split_id)?;
         Some((line.shown(now, EDGE_FADE), line.moving(now, EDGE_FADE)))
     }
@@ -460,7 +459,8 @@ impl AppShell {
             p.sidebar_edge
         };
         // `transition: border-color 120ms`.
-        let edge = on_its_way(&mut self.canvas.edges, &pane_id, edge, window);
+        let now = muxus_ui::clock::now(cx);
+        let edge = on_its_way(&mut self.canvas.edges, &pane_id, edge, now, window);
 
         let header = match pane.header {
             PaneHeader::None => None,
@@ -650,6 +650,7 @@ impl AppShell {
             &mut self.canvas.lines,
             &divider.split_id,
             if reached { primary } else { rest },
+            muxus_ui::clock::now(cx),
             window,
         );
         let line = div()

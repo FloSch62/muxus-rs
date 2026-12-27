@@ -1027,7 +1027,7 @@ impl AppShell {
         }
         // The wash is there at once; the line comes and goes in 150 ms
         // (`transition: box-shadow` of the row), out of the row's own line where it has one.
-        let now = Instant::now();
+        let now = muxus_ui::clock::now(cx);
         let since = |from: Instant| now.duration_since(from).as_secs_f32() * 1000.;
         let lines = &mut self.tab_motion.open_in_lines;
         let before = lines.get(pane_id).copied();

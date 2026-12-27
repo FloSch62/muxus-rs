@@ -670,20 +670,22 @@ impl AppShell {
     /// the last frame showed and this one does not sets off on its way out where the
     /// client's does ([`nested_menu_fade_out`]), and is forgotten once nothing of it is
     /// left. However a menu closes, this sees it: most of them are closed by the row that
-    /// was chosen.
-    pub(crate) fn follow_menu(&mut self) -> Option<(ShellMenu, f32)> {
+    /// was chosen. `now` is the frame's time (`muxus_ui::clock::now`).
+    pub(crate) fn follow_menu(&mut self, now: std::time::Instant) -> Option<(ShellMenu, f32)> {
         use std::mem::discriminant;
         let closed = self.menu_shown.take().filter(|was| {
             let open = self.menu.as_ref();
             open.is_none_or(|now| discriminant(now) != discriminant(was))
         });
         if let Some(closed) = closed.filter(|menu| nested_menu_fade_out(menu).is_some()) {
-            self.menu_leaving = Some((closed, std::time::Instant::now()));
+            self.menu_leaving = Some((closed, now));
         }
         self.menu_shown = self.menu.clone();
         let (menu, since) = self.menu_leaving.clone()?;
-        let left = nested_menu_fade_out(&menu)
-            .and_then(|ms| menu::fade_left(since.elapsed(), std::time::Duration::from_millis(ms)));
+        let left = nested_menu_fade_out(&menu).and_then(|ms| {
+            let gone = now.saturating_duration_since(since);
+            menu::fade_left(gone, std::time::Duration::from_millis(ms))
+        });
         if left.is_none() {
             self.menu_leaving = None;
         }
