@@ -290,5 +290,7 @@ mod tests {
         // the platform's first choice, unlooked for.
         assert_eq!(installed("Fira Code"), None);
         assert_eq!(system_mono().as_ref(), SYSTEM_MONO_FAMILIES[0]);
+        // The desktop's own font is the bundled interface face until the machine was asked.
+        assert_eq!(system_ui().as_ref(), UI);
     }
 }

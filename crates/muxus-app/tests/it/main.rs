@@ -14,6 +14,7 @@ mod host_monitor;
 mod host_stats_pane;
 mod support;
 mod ui_command_buttons;
+mod ui_compare;
 mod ui_editor;
 mod ui_environments;
 mod ui_forwarding;

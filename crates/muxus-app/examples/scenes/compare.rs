@@ -8,7 +8,7 @@
 //!
 //! `MUXUS_SCENE`: `side` (default), `folds` (two changes far apart, what lies between
 //! them folded away), `long` (lines longer than the view, which go on in the next row),
-//! `mixed` (lines only one side has), `tall` (more lines than fit; `tall-scrolled` 200px
+//! `mixed` (lines only one side has), `tall` (more lines than fit; `tall-scrolled` 100px
 //! down), each also as one column (`inline`, `folds-inline`,
 //! ...), and `one` (only the first text yet). `MUXUS_THEME=dark` for the dark variant.
 
@@ -109,7 +109,7 @@ pub fn main() {
                     dialog.set_inline(inline, cx);
                 });
                 if which == "tall-scrolled" {
-                    // 200px down, once the editors are there.
+                    // 100px down, once the editors are there.
                     let dialog = dialog.downgrade();
                     cx.spawn(async move |cx| {
                         cx.background_executor()
@@ -122,7 +122,7 @@ pub fn main() {
                                 .and_then(|diff| diff.read(cx).editors());
                             if let Some((_, editor)) = editors {
                                 editor.update(cx, |state, cx| {
-                                    state.set_scroll_offset(point(px(0.), px(-200.)), cx);
+                                    state.set_scroll_offset(point(px(0.), px(-100.)), cx);
                                 });
                             }
                         });

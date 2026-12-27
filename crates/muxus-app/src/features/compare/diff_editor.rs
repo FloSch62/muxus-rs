@@ -25,7 +25,8 @@ use muxus_ui::gpui_kit::base::ScrollbarHandle as _;
 use muxus_ui::gpui_kit::base::input::{
     Copy as CopyText, DefinitionProvider, Editor, EditorLineNumberRenderer, EditorState, FoldRange,
     HighlightStyleResolver, InputEdit, InputEditorStyle, InputEvent, InputHighlighter,
-    InputHighlighterFactory, Position, Rope, RopeExt as _, Spacer, SpacerProvider, TabSize,
+    InputHighlighterFactory, Position, Rope, RopeExt as _, SelectAll, Spacer, SpacerProvider,
+    TabSize,
 };
 use muxus_ui::gpui_kit::{
     App, AppContext, Bounds, ClipboardItem, ContentMask, Context, Corners, CursorStyle,
@@ -323,6 +324,9 @@ struct PaneShared {
     drawn_at: Cell<Option<(Point<Pixels>, Option<(Size<Pixels>, Size<Pixels>)>)>>,
     /// The slider that is dragged.
     drag: RefCell<Option<Drag>>,
+    /// The editor was told to scroll where the other one is: the next place it is drawn
+    /// at is not passed back.
+    told: Cell<bool>,
     /// The room kept free at the right of the text, in CSS pixels: what makes long lines
     /// go on in the next row at the letter Monaco breaks them at.
     kept: Cell<Option<f32>>,
@@ -628,6 +632,9 @@ pub struct DiffEditor {
     expanded_inline: HashSet<usize>,
     bounds: AnchorBounds,
     panes: Option<[Pane; 2]>,
+    /// Everything of a side was selected with the key for it: the whole text then, with the
+    /// lines folded away before the first line shown and after the last.
+    all_selected: [bool; 2],
     /// How many letters fit in a row of the one column, where long lines go on in the
     /// next row: told by the editor once it is laid out.
     columns: Option<usize>,
@@ -636,11 +643,6 @@ pub struct DiffEditor {
     inline: bool,
     /// The keyboard goes to the changed text's editor once there is one.
     wants_focus: bool,
-    /// An editor that was told where to scroll to: until it is there, where it is is not
-    /// news for the other one.
-    told: [bool; 2],
-    /// Where each editor was last seen.
-    seen: [Point<Pixels>; 2],
     _computing: Option<Task<()>>,
 }
 
@@ -678,12 +680,11 @@ impl DiffEditor {
             expanded_inline: HashSet::new(),
             bounds: AnchorBounds::default(),
             panes: None,
+            all_selected: [false; 2],
             columns: None,
             filled: None,
             inline: mode == DiffMode::Inline,
             wants_focus: false,
-            told: [false; 2],
-            seen: [Point::default(); 2],
             _computing: None,
         }
     }
@@ -808,6 +809,20 @@ impl DiffEditor {
         cx.notify();
     }
 
+    /// Whether the sliders of one side's editor show now: under the pointer, while one is
+    /// dragged, and for a moment after the text moved.
+    pub fn sliders_shown(&self, side: usize) -> bool {
+        self.panes
+            .as_ref()
+            .and_then(|panes| panes.get(side))
+            .is_some_and(|pane| pane.shared.reveal.borrow().shown())
+    }
+
+    /// How large one side's text is with the room around it, and how much of it shows.
+    pub fn scroll_range(&self, side: usize) -> Option<(Size<Pixels>, Size<Pixels>)> {
+        self.panes.as_ref()?.get(side)?.shared.range.get()
+    }
+
     /// The editors once the comparison was drawn: the original's, which the inline view does
     /// not show, and the changed text's.
     pub fn editors(&self) -> Option<(Entity<EditorState>, Entity<EditorState>)> {
@@ -868,8 +883,19 @@ impl DiffEditor {
             }
             return Some(copied);
         }
+        if self.all_selected[side] && selection == (0..plan.text.len()) {
+            return Some(text.to_string());
+        }
         let range = plan.selection_in_text(&starts, text.len(), &selection);
         text.get(range).map(str::to_owned)
+    }
+
+    /// Select all selects the whole text (Monaco selects its model, of which the folded
+    /// stretches are a part); the editor then selects all it holds.
+    fn on_select_all(&mut self, _: &SelectAll, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(side) = self.focused(window, cx) {
+            self.all_selected[side] = true;
+        }
     }
 
     fn on_copy(&mut self, _: &CopyText, window: &mut Window, cx: &mut Context<Self>) {
@@ -948,6 +974,7 @@ impl DiffEditor {
             reveal: RefCell::default(),
             drawn_at: Cell::new(None),
             drag: RefCell::new(None),
+            told: Cell::new(false),
             kept: Cell::new(None),
         });
         let grammar = self.grammar.clone().unwrap_or_else(|| "text".into());
@@ -1004,27 +1031,33 @@ impl DiffEditor {
         }
     }
 
-    /// An editor moved its cursor or scrolled: the other one scrolls with it.
+    /// An editor moved its cursor or scrolled: what is drawn around its text follows.
     fn editor_moved(&mut self, side: usize, cx: &mut Context<Self>) {
         cx.notify();
+        if let Some(panes) = self.panes.as_ref().filter(|_| self.all_selected[side]) {
+            let state = panes[side].editor.read(cx);
+            if state.selected_range() != (0..state.text().len()) {
+                self.all_selected[side] = false;
+            }
+        }
+    }
+
+    /// One editor was drawn scrolled to another place: the other one goes there, as far as
+    /// it can (Monaco's diff editor sets the scroll position of the other editor).
+    fn scrolled_to(&mut self, side: usize, offset: Point<Pixels>, cx: &mut Context<Self>) {
         let Some(panes) = &self.panes else {
             return;
         };
-        if self.told[side] || self.inline {
+        if self.inline {
             return;
         }
-        let offset = panes[side].editor.read(cx).scroll_offset();
-        if offset == self.seen[side] {
+        let other = &panes[1 - side];
+        if other.editor.read(cx).scroll_offset() == offset {
             return;
         }
-        self.seen[side] = offset;
-        let other = 1 - side;
-        if panes[other].editor.read(cx).scroll_offset() == offset {
-            self.seen[other] = offset;
-            return;
-        }
-        self.told[other] = true;
-        panes[other]
+        // Where it arrives is not news to pass back.
+        other.shared.told.set(true);
+        other
             .editor
             .clone()
             .update(cx, |state, cx| state.set_scroll_offset(offset, cx));
@@ -1136,7 +1169,7 @@ impl DiffEditor {
             });
         }
         self.filled = Some(key);
-        self.told = [false; 2];
+        self.all_selected = [false; 2];
         if std::mem::take(&mut self.wants_focus) {
             self.focus(window, cx);
         }
@@ -2390,8 +2423,17 @@ fn paint_over(
             // The sliders show while the text moves, and when it grows or shrinks: at
             // first too, as Monaco's do when an editor is laid out.
             let drawn = (laid.scroll, frame.shared.range.get());
-            if frame.shared.drawn_at.replace(Some(drawn)) != Some(drawn) {
+            let before = frame.shared.drawn_at.replace(Some(drawn));
+            if before != Some(drawn) {
                 reveal.scrolled(now);
+            }
+            // The other editor scrolls with this one.
+            let told = frame.shared.told.replace(false);
+            if !told && before.is_some_and(|(was, _)| was != laid.scroll) {
+                let (view, side, offset) = (frame.view.clone(), frame.side, laid.scroll);
+                window.defer(cx, move |_, cx| {
+                    let _ = view.update(cx, |view, cx| view.scrolled_to(side, offset, cx));
+                });
             }
             reveal.step(now)
         };
@@ -2642,9 +2684,6 @@ impl Render for DiffEditor {
         self.fill(inline, window, cx);
         self.style(window, cx);
         self.look_up(window, cx);
-        if self.told.contains(&true) {
-            cx.on_next_frame(window, |this, _, cx| this.settle(cx));
-        }
         let Some(panes) = &self.panes else {
             return frame;
         };
@@ -2695,7 +2734,8 @@ impl Render for DiffEditor {
         };
         let frame = frame
             .on_key_down(cx.listener(Self::on_key_down))
-            .capture_action(cx.listener(Self::on_copy));
+            .capture_action(cx.listener(Self::on_copy))
+            .capture_action(cx.listener(Self::on_select_all));
         // One overview ruler stands beside both texts.
         let overview = |original: Option<Frame>| {
             (look.overview > 0.).then(|| {
@@ -2703,6 +2743,7 @@ impl Render for DiffEditor {
                     .flex_none()
                     .h_full()
                     .w(px(look.overview))
+                    .debug_selector(|| "diff-overview".into())
                     .child(overview_layer(original, layer_of(MODIFIED)))
             })
         };
@@ -2746,17 +2787,5 @@ impl Render for DiffEditor {
             .child(pane(ORIGINAL).child(shadow))
             .child(pane(MODIFIED))
             .children(overview(Some(layer_of(ORIGINAL))))
-    }
-}
-
-impl DiffEditor {
-    /// The editors that were told where to scroll to are there now.
-    fn settle(&mut self, cx: &mut Context<Self>) {
-        if let Some(panes) = &self.panes {
-            for side in 0..2 {
-                self.seen[side] = panes[side].editor.read(cx).scroll_offset();
-            }
-        }
-        self.told = [false; 2];
     }
 }

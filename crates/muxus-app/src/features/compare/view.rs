@@ -576,20 +576,24 @@ impl CompareDialog {
             .flex_wrap()
             .items_center()
             .gap(px(16.))
-            .child(view)
+            .child(div().debug_selector(|| "compare-view".into()).child(view))
             .child(
-                FormControlLabel::new(
-                    "compare-ignore-whitespace",
-                    FormControl::Switch(whitespace),
-                    "Ignore whitespace",
-                )
-                .small()
-                .flush()
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.options.ignore_whitespace = !whitespace;
-                    this.ensure_computed(cx);
-                    cx.notify();
-                })),
+                div()
+                    .debug_selector(|| "compare-ignore-whitespace".into())
+                    .child(
+                        FormControlLabel::new(
+                            "compare-ignore-whitespace",
+                            FormControl::Switch(whitespace),
+                            "Ignore whitespace",
+                        )
+                        .small()
+                        .flush()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.options.ignore_whitespace = !whitespace;
+                            this.ensure_computed(cx);
+                            cx.notify();
+                        })),
+                    ),
             )
             .child(
                 FormControlLabel::new(
