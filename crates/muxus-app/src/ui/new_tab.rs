@@ -86,6 +86,11 @@ struct PageState {
     input: Entity<InputState>,
     /// The entry Enter opens, counted through the cards and the rows (`cursor`).
     cursor: usize,
+    /// The entry the arrows chose, by its key; none while the first entry is the choice
+    /// because nothing else was chosen. What the page lists changes under the hands (a
+    /// reading that arrives late puts a card above): the choice stays on its entry then,
+    /// where a count alone would end up on another one, which Enter would open.
+    chosen: Option<String>,
     scroll: ScrollHandle,
     /// Where each entry stands in the page as it was last laid out: its top and its bottom.
     spans: Vec<(f32, f32)>,
@@ -324,7 +329,7 @@ impl AppShell {
             .workspaces
             .as_ref()
             .is_none_or(|workspaces| workspaces.read(cx).state().ready);
-        new_pane::page(&PageInput {
+        let page = new_pane::page(&PageInput {
             tabs: &self.tabs,
             place,
             query: &query,
@@ -336,7 +341,18 @@ impl AppShell {
             preferred: self.prefs.new_terminals,
             wsl: &wsl,
             workspace_ready,
-        })
+        });
+        // The choice stays on the entry the arrows chose, wherever that stands now. An
+        // entry that is no longer listed leaves the choice to what stands in its place.
+        if let Some(state) = self.new_tab.pages.get_mut(key)
+            && let Some(chosen) = state.chosen.as_deref()
+        {
+            match page.index_of(chosen) {
+                Some(index) => state.cursor = index,
+                None => state.chosen = Some(page.key_at(page.active(state.cursor)).to_owned()),
+            }
+        }
+        page
     }
 
     /// What a page keeps, made the first time the page is drawn: its search field takes the
@@ -354,6 +370,7 @@ impl AppShell {
                 && let Some(page) = this.new_tab.pages.get_mut(&typed_in)
             {
                 page.cursor = 0;
+                page.chosen = None;
                 page.scroll.set_offset(point(px(0.), px(0.)));
                 cx.notify();
             }
@@ -364,6 +381,7 @@ impl AppShell {
             PageState {
                 input,
                 cursor: 0,
+                chosen: None,
                 scroll: ScrollHandle::new(),
                 spans: Vec::new(),
                 _typed: typed,
@@ -954,6 +972,7 @@ impl AppShell {
                     return false;
                 };
                 state.cursor = page.step(state.cursor, pressed == "down");
+                state.chosen = Some(page.key_at(state.cursor).to_owned());
                 // Bring the entry into view, as near as it is (`block: 'nearest'`).
                 if let Some((top, bottom)) = state.spans.get(state.cursor).copied() {
                     let offset = state.scroll.offset();
@@ -990,6 +1009,7 @@ impl AppShell {
         };
         if !state.input.read(cx).value().is_empty() {
             state.cursor = 0;
+            state.chosen = None;
             let input = state.input.clone();
             input.update(cx, |input, cx| input.set_value("", window, cx));
             cx.notify();
@@ -1084,9 +1104,9 @@ impl AppShell {
             },
             None => Place::default(),
         };
+        let page = self.new_pane_page(key, &place, cx);
         let state = self.new_tab.pages.get(key)?;
         let (input, cursor) = (state.input.clone(), state.cursor);
-        let page = self.new_pane_page(key, &place, cx);
         Some(NewPaneShown {
             chosen: page.key_at(page.active(cursor)).to_owned(),
             typed: input.read(cx).value().to_string(),

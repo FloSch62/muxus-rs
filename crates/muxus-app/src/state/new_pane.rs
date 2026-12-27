@@ -226,6 +226,17 @@ impl Page {
         }
     }
 
+    /// Where the entry `key` stands among the entries, if it is listed.
+    pub fn index_of(&self, key: &str) -> Option<usize> {
+        if key == ADD_HOST_KEY {
+            return Some(self.len() - 1);
+        }
+        self.cards()
+            .map(|card| card.key.as_str())
+            .chain(self.rows().map(|row| row.key.as_str()))
+            .position(|entry| entry == key)
+    }
+
     pub fn key_at(&self, index: usize) -> &str {
         self.cards()
             .map(|card| card.key.as_str())

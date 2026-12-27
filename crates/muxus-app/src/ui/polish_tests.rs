@@ -2583,3 +2583,113 @@ fn a_menu_that_closes_gives_the_keyboard_back_to_what_had_it(cx: &mut TestAppCon
         assert_eq!(focused(cx), Some(thing.clone()), "after a press beside it");
     }
 }
+
+/// The page of a new tab counts its choice through what it lists (`cursor`), and what it
+/// lists changes under the hands: the reading of what keeps sessions on this computer puts
+/// a card above the tools when it arrives, a host is saved or taken away. The count then
+/// stood on another entry, and Enter opened that one (under load the arrows of the page's
+/// own test ended one entry short of "Stats" for that reason). The choice the arrows made
+/// stays on its entry now; typing still starts over at the first entry.
+#[gpui::test]
+fn the_choice_of_a_new_tabs_page_stays_on_its_entry_when_the_list_changes(cx: &mut TestAppContext) {
+    use muxus_app::model::demo::demo_catalog;
+    use muxus_app::state::new_pane::ADD_HOST_KEY;
+    use muxus_app::state::pane_actions;
+    use muxus_app::state::workspace_layout::PaneDirection;
+
+    let fx = Fixture::start(|_| {});
+    let window = main_window(&fx, cx);
+    cx.simulate_window_resize(window.into(), size(px(1200.), px(800.)));
+    wait_until(cx, Duration::from_secs(20), "the hosts", |cx| {
+        window
+            .update(cx, |shell, _, _| !shell.catalog.ssh.path.is_empty())
+            .unwrap()
+    });
+    window
+        .update(cx, |shell, _, cx| shell.set_catalog(demo_catalog(), cx))
+        .unwrap();
+    frames(&window, cx);
+    let tab = window
+        .update(cx, |shell, _, cx| {
+            pane_actions::choose_pane(&mut shell.tabs, None, PaneDirection::Right);
+            shell.tabs_changed(cx);
+            shell.tabs.active_id.clone().expect("the tab that asks")
+        })
+        .unwrap();
+    frames(&window, cx);
+    let shown = |cx: &mut TestAppContext| {
+        window
+            .update(cx, |shell, window, cx| {
+                shell.new_pane_shown(&tab, window, cx)
+            })
+            .unwrap()
+            .expect("the page")
+    };
+    let press = |keys: &str, cx: &mut TestAppContext| {
+        cx.simulate_keystrokes(window.into(), keys);
+        frames(&window, cx);
+    };
+    let hosts = |cx: &mut TestAppContext| {
+        let page = shown(cx).page;
+        let rows = page.hosts.iter();
+        rows.map(|row| row.key.clone()).collect::<Vec<_>>()
+    };
+
+    // The arrows choose the last host of the list: up from the first entry is "Add host…",
+    // and up again the host above it.
+    press("up up", cx);
+    let listed = hosts(cx);
+    assert!(listed.len() > 2, "{listed:?}");
+    let last = listed.last().expect("a host").clone();
+    assert_eq!(shown(cx).chosen, last);
+
+    // A host above it is taken away: the count through the list would stand on
+    // "Add host…" now. The choice is the host it was.
+    let gone = listed[0]
+        .strip_prefix("ssh:")
+        .expect("a saved host")
+        .to_owned();
+    window
+        .update(cx, |shell, _, cx| {
+            let mut catalog = demo_catalog();
+            catalog.ssh.hosts.retain(|host| host.alias != gone);
+            shell.set_catalog(catalog, cx);
+        })
+        .unwrap();
+    frames(&window, cx);
+    assert_eq!(hosts(cx).len(), listed.len() - 1);
+    assert_eq!(shown(cx).chosen, last, "the choice stays on its entry");
+    // And the arrows go on from there.
+    press("down", cx);
+    assert_eq!(shown(cx).chosen, ADD_HOST_KEY);
+    press("up", cx);
+    assert_eq!(shown(cx).chosen, last);
+
+    // It comes back: the choice is still that host, one further down.
+    window
+        .update(cx, |shell, _, cx| shell.set_catalog(demo_catalog(), cx))
+        .unwrap();
+    frames(&window, cx);
+    assert_eq!(shown(cx).chosen, last);
+
+    // The entry that is chosen is taken away itself: the choice is what stands in its
+    // place, as the count has it.
+    let chosen_host = last.strip_prefix("ssh:").expect("a saved host").to_owned();
+    window
+        .update(cx, |shell, _, cx| {
+            let mut catalog = demo_catalog();
+            catalog.ssh.hosts.retain(|host| host.alias != chosen_host);
+            shell.set_catalog(catalog, cx);
+        })
+        .unwrap();
+    frames(&window, cx);
+    assert_eq!(shown(cx).chosen, ADD_HOST_KEY);
+
+    // Nothing chosen with the arrows: the first entry is the choice, whatever comes to
+    // stand there, and typing starts over at it.
+    press("down down", cx);
+    cx.simulate_input(window.into(), "o");
+    frames(&window, cx);
+    let typed = shown(cx);
+    assert_eq!(typed.chosen, typed.page.key_at(0));
+}
