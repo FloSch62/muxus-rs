@@ -1,6 +1,7 @@
 //! What the sidebar's host and folder actions do in the window (`SessionSidebar.tsx`,
-//! `HostContextMenu.tsx`, `FolderContextMenu.tsx`): the host editors and dialogs of
-//! `features::host_editor`, deletes behind a confirmation, and order writes.
+//! `HostContextMenu.tsx`, `FolderContextMenu.tsx`, `useHostActions.ts`,
+//! `host-sftp-action.ts`): the host editors and dialogs of `features::host_editor`, deletes
+//! behind a confirmation, order writes, and what a menu's row opens or connects.
 
 use std::time::Instant;
 
@@ -18,19 +19,59 @@ use muxus_app::features::host_editor::view::{
     HostEditorEvent, HostEditorTarget, NewHost, open_host_editor,
 };
 use muxus_app::features::settings::{SettingsSection, SettingsTarget};
+use muxus_app::features::web_hosts::web_page;
 use muxus_app::hosts::ManagedHost;
-use muxus_app::hosts::managed::{alphabetize_managed_hosts, managed_host_ref};
+use muxus_app::hosts::host_sessions::tab_host_key;
+use muxus_app::hosts::managed::alphabetize_managed_hosts;
 use muxus_app::hosts::tree::{all_containers, is_descendant_path, is_same_path, sibling_host_keys};
 use muxus_app::sidebar::folder_mutations::{delete_folder_plan, move_hosts_plan};
-use muxus_app::state::session_actions::{connect_managed_host, connect_target, session_set_entry};
-use muxus_app::state::tabs::TabStatus;
-use muxus_core::api::HostOrderRequest;
-use muxus_ui::gpui_kit::{Context, Window};
+use muxus_app::state::session_actions::{
+    connect_managed_host, managed_host_window_launch, open_hosts_question, open_managed_hosts,
+    session_set_entry_as,
+};
+use muxus_app::state::tabs::{TabStatus, TerminalTab};
+use muxus_core::api::{AppWindowLaunch, HostOrderRequest};
+use muxus_ui::gpui_kit::{App, Context, Window};
 use muxus_ui::theme::Status;
 
 use crate::ui::confirm::{ConfirmAction, ConfirmRequest};
 use crate::ui::shell::AppShell;
 use crate::ui::sidebar::SidebarAction;
+
+/// The tab a host's file browser opens on, when one can be reused: a tab whose SSH
+/// transport is already ready first, then one still connecting, the tab in front before
+/// the others (`openManagedHostSftp`).
+fn reusable_sftp_tab(
+    tabs: &[TerminalTab],
+    active_id: Option<&str>,
+    host: &ManagedHost,
+) -> Option<String> {
+    let same_host = |tab: &TerminalTab| match (&tab.profile, host) {
+        (Some(muxus_app::model::SessionProfile::Ssh(profile)), ManagedHost::Ssh(entry)) => {
+            profile.profile_id.is_none() && profile.target == entry.alias
+        }
+        (Some(muxus_app::model::SessionProfile::Ssh(profile)), ManagedHost::Profile(entry)) => {
+            profile.profile_id.as_deref() == Some(entry.id.as_str())
+        }
+        _ => false,
+    };
+    let matching: Vec<&TerminalTab> = tabs
+        .iter()
+        .filter(|tab| {
+            same_host(tab)
+                && matches!(tab.status, TabStatus::Connecting | TabStatus::Connected)
+                && tab.sftp_available != Some(false)
+        })
+        .collect();
+    let in_front = |tab: &TerminalTab| Some(tab.id.as_str()) == active_id;
+    matching
+        .iter()
+        .find(|tab| in_front(tab) && tab.conn_id.is_some())
+        .or_else(|| matching.iter().find(|tab| tab.conn_id.is_some()))
+        .or_else(|| matching.iter().find(|tab| in_front(tab)))
+        .or_else(|| matching.first())
+        .map(|tab| tab.id.clone())
+}
 
 impl AppShell {
     /// Every host the sidebar lists, in both catalogs.
@@ -51,8 +92,10 @@ impl AppShell {
             .collect()
     }
 
-    fn hosts_by_keys(&self, keys: &[String]) -> Vec<ManagedHost> {
-        let all = self.all_managed_hosts();
+    /// The hosts of the lists with these keys, in their order: saved ones and WSL
+    /// distributions (`hostsByKeys`).
+    fn hosts_by_keys(&self, keys: &[String], cx: &App) -> Vec<ManagedHost> {
+        let all = self.listed_hosts(cx);
         keys.iter()
             .filter_map(|key| all.iter().find(|host| &host.key() == key).cloned())
             .collect()
@@ -70,6 +113,8 @@ impl AppShell {
             return;
         };
         let editor = open_host_editor(window, cx, backend, target);
+        // The browsers of this computer a web page can open in, for what the editor says.
+        self.tell_web_browsers(&editor, cx);
         self.mount_overlay(
             "host-editor",
             editor,
@@ -84,17 +129,9 @@ impl AppShell {
                 HostEditorEvent::Saved { connect } => {
                     this.load_catalog(cx);
                     this.close_overlay("host-editor", window, cx);
-                    let now = Instant::now();
                     match connect {
                         Some(ConnectTarget::Alias(alias)) => {
-                            connect_target(
-                                &mut this.tabs,
-                                &mut this.launch_guard,
-                                alias,
-                                alias,
-                                None,
-                                now,
-                            );
+                            this.connect_to_target(alias, alias, None, cx);
                         }
                         Some(ConnectTarget::SavedHost(profile)) => {
                             this.connect_host(&ManagedHost::profile((**profile).clone()), None, cx);
@@ -110,8 +147,15 @@ impl AppShell {
         );
     }
 
-    /// `editHosts`: one host opens its own editor; several open the bulk editor.
+    /// `editHosts`: one host opens its own editor; several open the bulk editor. A WSL
+    /// distribution has no record to edit.
     fn edit_hosts(&mut self, hosts: Vec<ManagedHost>, window: &mut Window, cx: &mut Context<Self>) {
+        let chosen = hosts.len();
+        let hosts: Vec<ManagedHost> = hosts.into_iter().filter(ManagedHost::is_saved).collect();
+        if hosts.is_empty() && chosen > 0 {
+            self.show_toast(Status::Info, services::WSL_NO_SETTINGS, cx);
+            return;
+        }
         match hosts.as_slice() {
             [] => {}
             [host] => self.open_host_editor(HostEditorTarget::Edit(host.clone()), window, cx),
@@ -151,7 +195,10 @@ impl AppShell {
             return;
         };
         let prefs = self.sidebar.read(cx).folders.clone();
+        let wsl_hosts = self.sidebar.read(cx).wsl_listing().hosts.clone();
         let dialog = open_folder_dialog(window, cx, backend, state, prefs);
+        // A folder holds the WSL distributions like the saved hosts.
+        dialog.update(cx, |dialog, cx| dialog.set_wsl_hosts(wsl_hosts, cx));
         self.mount_overlay(
             "folder-dialog",
             dialog,
@@ -159,7 +206,9 @@ impl AppShell {
             cx,
             |this, _, event: &FolderDialogEvent, window, cx| match event {
                 FolderDialogEvent::Close => this.close_overlay("folder-dialog", window, cx),
-                FolderDialogEvent::Submitted { prefs, toast } => {
+                FolderDialogEvent::Submitted { prefs, toast, wsl } => {
+                    // Where a distribution is filed is a preference of this computer.
+                    this.place_wsl_hosts(wsl, cx);
                     let changes = prefs.clone();
                     this.sidebar.update(cx, |sidebar, cx| {
                         for change in &changes {
@@ -207,10 +256,21 @@ impl AppShell {
                     layout,
                     label,
                 } => {
-                    // Web pages open in their own windows next to the tabs; only the rest
-                    // replaces the tabs, so a group of pages alone leaves them untouched.
-                    let rest = this.open_web_hosts_of(hosts, cx);
-                    let entries: Vec<_> = rest.iter().filter_map(session_set_entry).collect();
+                    // A page set to open in the browser opens there, next to the tabs; only
+                    // the rest replaces the tabs, so a group of such pages alone leaves them
+                    // untouched.
+                    let rest = this.open_browser_pages_of(hosts, cx);
+                    // Host by host as a click on it would open it: a session a server
+                    // keeps, where new terminals are those.
+                    let new = this.new_terminals(false, cx);
+                    let entries: Vec<_> = rest
+                        .iter()
+                        .filter_map(|host| {
+                            session_set_entry_as(host, &|profile, saved| {
+                                new.profile(profile, saved)
+                            })
+                        })
+                        .collect();
                     let started = if entries.is_empty() {
                         Vec::new()
                     } else {
@@ -237,20 +297,14 @@ impl AppShell {
         let Some(backend) = self.data.backend() else {
             return;
         };
-        let hosts = self.hosts_by_keys(&keys);
-        let request = HostOrderRequest {
-            hosts: hosts
-                .iter()
-                .map(|host| match managed_host_ref(host) {
-                    muxus_app::hosts::managed::ManagedHostRef::Ssh { alias } => {
-                        muxus_core::api::ManagedHostRef::Ssh { alias }
-                    }
-                    muxus_app::hosts::managed::ManagedHostRef::Profile { id } => {
-                        muxus_core::api::ManagedHostRef::Profile { id }
-                    }
-                })
-                .collect(),
-        };
+        let hosts = self.hosts_by_keys(&keys, cx);
+        // The distributions among them take their places with the preferences; the server
+        // numbers the saved ones, and is asked only when there are any.
+        let saved = self.order_wsl_hosts(&hosts, cx);
+        if saved.is_empty() {
+            return;
+        }
+        let request = HostOrderRequest { hosts: saved };
         self.sidebar_writing(true, cx);
         cx.spawn(async move |this, cx| {
             let result = backend.put_host_order(request).await;
@@ -305,6 +359,13 @@ impl AppShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // A WSL distribution is installed, not saved.
+        let chosen = hosts.len();
+        let hosts: Vec<ManagedHost> = hosts.into_iter().filter(ManagedHost::is_saved).collect();
+        if hosts.is_empty() && chosen > 0 {
+            self.show_toast(Status::Info, services::WSL_NOT_SAVED, cx);
+            return;
+        }
         let (title, description, confirm_label) = match hosts.as_slice() {
             [] => return,
             [host] => {
@@ -332,7 +393,7 @@ impl AppShell {
         let Some(backend) = self.data.backend() else {
             return;
         };
-        let hosts = self.hosts_by_keys(keys);
+        let hosts = self.hosts_by_keys(keys, cx);
         let several = hosts.len() > 1;
         cx.spawn(async move |this, cx| {
             let mut failed = Vec::new();
@@ -368,7 +429,7 @@ impl AppShell {
         let Some(backend) = self.data.backend() else {
             return;
         };
-        let moves = delete_folder_plan(&self.all_managed_hosts(), &path).len();
+        let moves = delete_folder_plan(&self.listed_hosts(cx), &path).len();
         let window_handle = window.window_handle();
         cx.spawn(async move |this, cx| {
             let has_credentials = backend.folder_settings().await.ok().map(|settings| {
@@ -409,7 +470,8 @@ impl AppShell {
         let Some(backend) = self.data.backend() else {
             return;
         };
-        let moves = delete_folder_plan(&self.all_managed_hosts(), path);
+        let moves = delete_folder_plan(&self.listed_hosts(cx), path);
+        let moves = self.file_wsl_hosts(moves, cx);
         self.sidebar.update(cx, |sidebar, cx| {
             sidebar.folders.remove_empty_folder(path);
             sidebar.folders.set_folder_style(key, None);
@@ -468,34 +530,8 @@ impl AppShell {
         if !muxus_app::hosts::managed::managed_host_supports_sftp(host) {
             return;
         }
-        let same_host = |tab: &muxus_app::state::tabs::TerminalTab| match (&tab.profile, host) {
-            (Some(muxus_app::model::SessionProfile::Ssh(profile)), ManagedHost::Ssh(entry)) => {
-                profile.profile_id.is_none() && profile.target == entry.alias
-            }
-            (Some(muxus_app::model::SessionProfile::Ssh(profile)), ManagedHost::Profile(entry)) => {
-                profile.profile_id.as_deref() == Some(entry.id.as_str())
-            }
-            _ => false,
-        };
-        let matching: Vec<_> = self
-            .tabs
-            .tabs
-            .iter()
-            .filter(|tab| {
-                same_host(tab)
-                    && matches!(tab.status, TabStatus::Connecting | TabStatus::Connected)
-                    && tab.sftp_available != Some(false)
-            })
-            .cloned()
-            .collect();
-        let active = self.tabs.active_id.clone();
-        let reusable = matching
-            .iter()
-            .find(|tab| Some(&tab.id) == active.as_ref() && tab.conn_id.is_some())
-            .or_else(|| matching.iter().find(|tab| tab.conn_id.is_some()))
-            .or_else(|| matching.iter().find(|tab| Some(&tab.id) == active.as_ref()))
-            .or_else(|| matching.first())
-            .map(|tab| tab.id.clone());
+        let reusable = reusable_sftp_tab(&self.tabs.tabs, self.tabs.active_id.as_deref(), host);
+        // The files are browsed over an ordinary session's connection.
         let id = reusable.unwrap_or_else(|| {
             connect_managed_host(
                 &mut self.tabs,
@@ -505,9 +541,109 @@ impl AppShell {
                 Instant::now(),
             )
         });
-        self.show_file_browser(&id, cx);
         self.tabs.activate(&id);
+        self.show_file_browser(&id, cx);
         self.tabs_changed(cx);
+    }
+
+    /// `openManagedHosts`: open several hosts, each in a tab of its own, with the first of
+    /// them in front. So many that have no tab yet are only opened after a question.
+    fn open_hosts(&mut self, hosts: Vec<ManagedHost>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(question) = open_hosts_question(&self.tabs, &hosts, &tab_host_key) else {
+            self.open_hosts_now(&hosts, window, cx);
+            return;
+        };
+        let keys = hosts.iter().map(ManagedHost::key).collect();
+        self.ask(&question, ConfirmAction::OpenHosts(keys), window, cx);
+    }
+
+    /// The yes to "Open n hosts?": the hosts are looked up again, so one deleted while the
+    /// question stood is left out.
+    pub(crate) fn open_hosts_confirmed(
+        &mut self,
+        keys: &[String],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let hosts = self.hosts_by_keys(keys, cx);
+        self.open_hosts_now(&hosts, window, cx);
+    }
+
+    /// `openManagedHosts`, once it was confirmed. A host with a tab keeps to it, and one
+    /// whose session ended connects there again.
+    fn open_hosts_now(
+        &mut self,
+        hosts: &[ManagedHost],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let new = self.new_terminals(false, cx);
+        let first = open_managed_hosts(
+            &mut self.tabs,
+            &mut self.launch_guard,
+            hosts,
+            &tab_host_key,
+            Instant::now(),
+            &|profile, saved| new.profile(profile, saved),
+        );
+        // A page that opens in the browser has no tab: it goes there now.
+        self.pages_without_tab_to_browser(hosts, cx);
+        if let Some(first) = first {
+            self.focus_terminal(&first, window, cx);
+        }
+        self.tabs_changed(cx);
+    }
+
+    /// A saved page from its host's menu: handed to a browser of this computer, with the
+    /// page's proxy when it goes through a gateway ("Open in Chrome", `openWebHostInBrowser`),
+    /// or given a tab whatever it says about browsers ("Open in tab",
+    /// `connectSavedHost` with `inTab`).
+    fn open_page(&mut self, host: &ManagedHost, in_browser: bool, cx: &mut Context<Self>) {
+        let ManagedHost::Profile(entry) = host else {
+            return;
+        };
+        if web_page(entry).is_none() {
+            return;
+        }
+        if in_browser {
+            self.open_web_host_in_browser(entry, cx);
+        } else {
+            self.connect_host_in_tab(host, None, cx);
+            self.tabs_changed(cx);
+        }
+    }
+
+    /// What a window of its own for a listed host starts with, by what was found on the
+    /// hosts this window read: the new window knows of no server yet.
+    pub(crate) fn host_window_launch(
+        &mut self,
+        host: &ManagedHost,
+        cx: &mut Context<Self>,
+    ) -> AppWindowLaunch {
+        let new = self.new_terminals(false, cx);
+        managed_host_window_launch(host, &|profile, saved| new.profile(profile, saved))
+    }
+
+    /// `openManagedHostInNewWindow`: a window of its own for a listed host.
+    fn open_host_in_new_window(&mut self, host: &ManagedHost, cx: &mut Context<Self>) {
+        let AppWindowLaunch::Session {
+            profile,
+            title,
+            auto_title,
+            color,
+        } = self.host_window_launch(host, cx)
+        else {
+            return;
+        };
+        crate::ui::open_main_window(
+            crate::ui::MainWindowLaunch::Session {
+                profile: Box::new(profile),
+                title,
+                auto_title,
+                color,
+            },
+            cx,
+        );
     }
 
     /// Carry out a sidebar menu action.
@@ -518,16 +654,50 @@ impl AppShell {
         cx: &mut Context<Self>,
     ) {
         match action.clone() {
-            // A web page opens in its own browser window instead.
+            // A web page gets a tab in the new window whatever it says about browsers, or a
+            // browser where this build shows no pages in tabs.
             SidebarAction::OpenInNewWindow(host) => {
-                if let Some(host) = self.open_web_hosts_of(&[host], cx).pop() {
-                    crate::ui::open_main_window(
-                        crate::ui::MainWindowLaunch::Host(Box::new(host)),
-                        cx,
-                    )
+                if self.open_page_in_new_window(&host, cx).is_none() {
+                    self.open_host_in_new_window(&host, cx);
                 }
             }
             SidebarAction::OpenSftp(host) => self.open_host_sftp(&host, cx),
+            SidebarAction::OpenHosts(hosts) => self.open_hosts(hosts, window, cx),
+            SidebarAction::ConnectPlain(host) => {
+                self.connect_host_plain(&host, cx);
+            }
+            SidebarAction::PlainTerminal(on) => self.open_plain_terminal(&on, cx),
+            SidebarAction::PlainShell(profile) => {
+                self.open_shell_profile(&profile, None, true, cx);
+            }
+            SidebarAction::SaveKeptHost { key } => self.save_kept_host(&key, window, cx),
+            SidebarAction::ShowKeptHost { key } => self.show_kept_host(&key, cx),
+            SidebarAction::PlaceSession {
+                host,
+                session,
+                target,
+                edge,
+            } => self.place_kept_session(&host, &session, &target, edge, cx),
+            SidebarAction::OpenPage { host, in_browser } => self.open_page(&host, in_browser, cx),
+            SidebarAction::KeptSessions { key, ask } => self.on_kept_ask(&key, ask, cx),
+            SidebarAction::KeptRow { node, ask } => self.on_kept_row_ask(&node, ask, cx),
+            // Start a distribution and keep it running, or stop it after asking
+            // (`ui::sidebar_shells`).
+            SidebarAction::Wsl { name, start } => self.wsl_action(&name, start, window, cx),
+            SidebarAction::ReadWsl => self.read_wsl_distributions(cx),
+            // The bar above the hosts and the rows beneath them (`ui::sidebar_feed`).
+            action @ (SidebarAction::SetHostView(_)
+            | SidebarAction::SetHostGrouping(_)
+            | SidebarAction::OpenHostsTab
+            | SidebarAction::OpenSession(_)
+            | SidebarAction::CloseSession(_)
+            | SidebarAction::CloseTabs(_)
+            | SidebarAction::MoveSession { .. }
+            | SidebarAction::FoldSessions { .. }
+            | SidebarAction::ImportHosts
+            | SidebarAction::OpenTypedHost { .. }) => {
+                self.on_hosts_panel_action(action, window, cx)
+            }
             SidebarAction::MoveHost { key, delta } => self.move_host_by_key(&key, delta, cx),
             SidebarAction::MoveHosts(hosts) => self.move_hosts(hosts, window, cx),
             SidebarAction::Organize(host) => {
@@ -624,9 +794,10 @@ impl AppShell {
         cx: &mut Context<Self>,
     ) {
         let moves = match &path {
-            Some(path) => move_hosts_plan(&self.hosts_by_keys(&host_keys), path),
+            Some(path) => move_hosts_plan(&self.hosts_by_keys(&host_keys, cx), path),
             None => Vec::new(),
         };
+        let moves = self.file_wsl_hosts(moves, cx);
         if moves.is_empty() {
             self.commit_order(order, cx);
             return;
@@ -662,18 +833,22 @@ impl AppShell {
         };
         let moves = if drop.from != drop.to {
             muxus_app::sidebar::folder_mutations::folder_rewrite_plan(
-                &self.all_managed_hosts(),
+                &self.listed_hosts(cx),
                 &drop.from,
                 &drop.to,
             )
         } else {
             Vec::new()
         };
+        // Whether the folder stays one is settled with every host in it; then the
+        // distributions among them are filed with the preferences.
+        let emptied = moves.is_empty();
+        let moves = self.file_wsl_hosts(moves, cx);
         let (from, to) = (drop.from.clone(), drop.to.clone());
         self.sidebar.update(cx, |sidebar, cx| {
             if from != to {
                 sidebar.folders.rename_folder_prefs(&from, &to);
-                if moves.is_empty() {
+                if emptied {
                     sidebar.folders.add_empty_folder(&to);
                 }
                 sidebar.folders.remove_empty_folder(&from);
@@ -716,6 +891,100 @@ impl AppShell {
             }),
             window,
             cx,
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use muxus_app::model::{ResolvedHostSettings, SshHostEntry, local_profile, ssh_profile};
+
+    use super::*;
+
+    // tests/unit/client/tabs.test.ts, "host SFTP action": the tab the file browser opens
+    // on. What the window does around it (the tab and the file browser in front, a hidden
+    // sidebar brought back) takes the assembled window.
+
+    fn router() -> ManagedHost {
+        ManagedHost::ssh(SshHostEntry {
+            alias: "router".into(),
+            aliases: vec!["router".into()],
+            file: "/home/test/.ssh/config".into(),
+            resolved: ResolvedHostSettings {
+                hostname: "router.example.test".into(),
+                port: 22,
+                ..Default::default()
+            },
+            metadata: None,
+            description: None,
+            options: Default::default(),
+        })
+    }
+
+    fn connected(id: &str, target: &str, conn_id: Option<&str>) -> TerminalTab {
+        let mut tab = TerminalTab::fresh(id, "pane", target, Some(ssh_profile(target)));
+        tab.status = TabStatus::Connected;
+        tab.conn_id = conn_id.map(Into::into);
+        tab.sftp_available = Some(true);
+        tab
+    }
+
+    #[test]
+    fn connects_when_no_tab_of_the_host_can_be_reused() {
+        assert_eq!(reusable_sftp_tab(&[], None, &router()), None);
+        // A shell of this computer and a session to another host are no tabs of it, and
+        // neither is one that ended or one that said it has no SFTP.
+        let local = TerminalTab::fresh("local", "pane", "Local", Some(local_profile()));
+        let other = connected("other", "switch", Some("connection-1"));
+        let mut ended = connected("ended", "router", Some("connection-2"));
+        ended.status = TabStatus::Closed;
+        let mut without = connected("without", "router", Some("connection-3"));
+        without.sftp_available = Some(false);
+        assert_eq!(
+            reusable_sftp_tab(&[local, other, ended, without], Some("local"), &router()),
+            None
+        );
+    }
+
+    #[test]
+    fn reuses_an_existing_suitable_connection() {
+        let existing = connected("existing", "router", Some("connection-1"));
+        let local = TerminalTab::fresh("local", "pane", "Local", Some(local_profile()));
+        assert_eq!(
+            reusable_sftp_tab(&[existing, local], Some("local"), &router()),
+            Some("existing".to_owned())
+        );
+    }
+
+    /// Not in the TypeScript tests: a transport that is ready comes before one still
+    /// connecting, and the tab in front before the others.
+    #[test]
+    fn prefers_a_ready_transport_then_the_tab_in_front() {
+        let connecting =
+            TerminalTab::fresh("connecting", "pane", "router", Some(ssh_profile("router")));
+        let ready = connected("ready", "router", Some("connection-1"));
+        let front = connected("front", "router", Some("connection-2"));
+        let tabs = [connecting, ready, front];
+        assert_eq!(
+            reusable_sftp_tab(&tabs, Some("front"), &router()),
+            Some("front".to_owned())
+        );
+        assert_eq!(
+            reusable_sftp_tab(&tabs, Some("connecting"), &router()),
+            Some("ready".to_owned())
+        );
+        // With no transport ready anywhere, the tab in front is the one to wait for.
+        let waiting = [
+            TerminalTab::fresh("first", "pane", "router", Some(ssh_profile("router"))),
+            TerminalTab::fresh("second", "pane", "router", Some(ssh_profile("router"))),
+        ];
+        assert_eq!(
+            reusable_sftp_tab(&waiting, Some("second"), &router()),
+            Some("second".to_owned())
+        );
+        assert_eq!(
+            reusable_sftp_tab(&waiting, None, &router()),
+            Some("first".to_owned())
         );
     }
 }

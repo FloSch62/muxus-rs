@@ -7,16 +7,16 @@ Folder: `crates/muxus-app/src/features/management/`. Ports
 `crates/muxus-session/src/management.rs`.
 
 ```bash
-CARGO_TARGET_DIR=target cargo test -p muxus-app --lib features::management   # 74 tests
-CARGO_TARGET_DIR=target cargo test -p muxus-session --lib management          # 3 tests
-MUXUS_DATA_DIR=<scratch> cargo run -p muxus-app --example management
-cargo run -p muxus-app --example management_device -- 57400                   # the fake device alone
+cargo test -p muxus-app --lib features::management   # 79 tests
+cargo test -p muxus-session --lib management          # 6 tests, and the store package's of the backup route
+MUXUS_DATA_DIR=<scratch> cargo run -p muxus-app --example scenes -- management
+cargo run -p muxus-app --example scenes -- management_device 57400                   # the fake device alone
 hack/shot.sh --env MUXUS_WINDOW=fullscreen --env MGMT_SCENE=get \
-  --env MUXUS_DATA_DIR=<scratch> out.png -- target/debug/examples/management
+  --env MUXUS_DATA_DIR=<scratch> out.png -- target/debug/examples/scenes management
 ```
 
 The `management` example starts a sandboxed `Backend`, serves the fake gNMI
-device (`examples/support/device.rs`: an SR Linux-flavoured tree with 15
+device (`examples/scenes/support/device.rs`: an SR Linux-flavoured tree with 15
 `srl_nokia` models, JSON_IETF/ASCII/PROTO, depth extension, wildcard keys,
 Set, Subscribe stream/once/poll with ticking counters, SR Linux-style
 "unknown element" errors; gNOI/gNSI answer `UNIMPLEMENTED`, as on a device
@@ -49,15 +49,21 @@ uses a real plain-text gNMI device instead.
 | Session lifecycle: connect, auth prompt, auto-reconnect with backoff, disconnect, end screens | `ManagementViewImpl.tsx` | done | `view.rs`; reconnect delays from `muxus_session::recovery` |
 | Header: protocol tile, title/address, area switch, gNMI/NETCONF chips, TLS tooltip, reconnect/disconnect | `Workbench.tsx` | done | `workbench.rs` |
 | Navigator: Explore (lazy tree, filter, scope), Saved, History, Device (gNMI info, models; NETCONF capabilities, notifications, get-schema) | `Navigator.tsx`, `DataTreeView.tsx` | done | `navigator.rs`, `tree_view.rs` (virtualized rows, keyboard) |
-| Request editor: gNMI Get/Set/Subscribe forms, path completion from the explorer, NETCONF forms, code editors, Ctrl/Cmd+Enter | `RequestEditor.tsx`, `GnmiForm.tsx`, `NetconfForm.tsx`, `PathField.tsx`, `CodeEditor.tsx` | done | `editor.rs`, `actions.rs` |
+| Request editor: gNMI Get/Set/Subscribe forms, path completion from the explorer, NETCONF forms, code editors, Ctrl/Cmd+Enter | `RequestEditor.tsx`, `GnmiForm.tsx`, `NetconfForm.tsx`, `PathField.tsx`, `CodeEditor.tsx` | done | `editor.rs`, `actions.rs`. `useRunShortcut`, `useDarkMode` and `useLatest`, which 0.18 dropped as unused, had no counterpart. |
+| Code editors and the review's diff in the window's theme (0.18) | `CodeEditor.tsx` (`theme={palette.appThemeId}`), `editor/monaco-setup.ts` | done | `fields.rs`: `muxus_ui::syntax::code_editor_style_for(theme.app, language)`, set again when the theme changes (it was keyed on light or dark). The frame is the theme's `code_surface`, the editor's own background in every theme; upstream's frame colour (`background.default` since 0.18) shows only until Monaco has loaded, and nothing loads late here. The diff's line numbers are the theme's; its tints stay Monaco's of the mode, which a theme of its own inherits. |
+| Select lists and menus at the sizes of 0.18 | theme (`MuiList`, `MuiMenuItem`), `node-actions.tsx` (no longer `dense`), `RequestEditor.tsx` | done | `overlays.rs`: the node menu and "Copy as" are menus (5px around, 32px rows, 13px type, a 28px icon column; the node's name and the two-line rows too, `two_line_menu_item`); the lists of the select fields keep their field's size (`menu::select_paper`, `MenuItem::option`, the two-line options as before). The lists of the tools' autocompletes are not modal and have the option size by themselves. Looked at in the example (node menu, the Encoding list). |
+| The chosen option of a select list is tinted | MUI `Select` (`Mui-selected`) | partial | Only the NETCONF operation list marks the current choice; the other lists (`render_select_menu`) show their options without it. Found while checking the lists for 0.18; not new in 0.18. |
 | Results: run header, Tree/Table/JSON, NETCONF reply/XML/schema, RPC errors, error hints and option chips, empty state with quick starts, compare | `ResultPane.tsx` | done | `results.rs` |
-| Live view: streaming table, freeze, sort, filter, CSV export, sparklines, poll | `LiveView.tsx` | done | `live.rs` |
+| Live view: streaming table, freeze, sort, filter, CSV export, sparklines, poll | `LiveView.tsx` | done | `live.rs`. The ring around the dot of a running stream pulses (3px at 20% out to 5px at 5% and back in 1.6 s), in 50 ms steps on the clock all lasting marks share (`inSteps(800)`, 0.18; `muxus_ui::lasting_animation`); until 0.18 the port drew the ring still. |
+| Path text: separators and key names recede, key values stand out in the secondary accent as text (`statusTextColor('secondary')`, 0.18: the darker variant in the Light theme) | `PathText.tsx` | done | `path_text.rs`: `Theme::tone_text_color(Tone::Secondary)`. |
+| Tooltips the pointer can enter (`disableInteractive={false}`, 0.18): a row's error in the tree, the login banner, an accounting record's authorization detail | `DataTreeView.tsx`, `Navigator.tsx`, `tools/AcctzTool.tsx` | missing | The three tooltips show the same text, but a `muxus-ui` tooltip goes when the pointer leaves its control, so a long error or banner cannot be selected or kept open by moving onto it. Needs a tooltip of that kind in `muxus-ui` (the forwarding panel and the status bar ask for the same). |
 | Review dialog (side-by-side diff), save/rename/delete requests, confirmations, commit-confirmed, candidate bar, gNMI commit bar | `ReviewDialog.tsx`, `CandidateBar.tsx` | done | `overlays.rs`, `bars.rs` |
 | Node menus and actions (get, watch, set value, remove, edit-config, copy as gnmic/JSON/path) | `node-actions.ts` | done | `logic/node_actions.rs` + `actions.rs` |
 | Tools: Ping, Traceroute, Files, Health, Processes, BGP, System, Reboot (typed confirmation) | `tools/PingTool.tsx`, `TracerouteTool.tsx`, `FilesTool.tsx`, `SystemTools.tsx` | done | `tools/{ping,files,system}.rs`; streams outlive tool switches as `activeStreams` does |
 | Tools: Authorization, Path authorization, Certificates, SSH credentials, Accounting; rotation bar (finalize / roll back) | `tools/AuthzTool.tsx`, `PathzTool.tsx`, `CertzTool.tsx`, `CredentialzTool.tsx`, `AcctzTool.tsx`, `rotation.tsx` | done | `tools/{authz,pathz,certz,credentialz,acctz,rotation}.rs`; certz checks the presented certificate over a TLS probe |
 | Pure helpers with tests | `components/management/*`, `management/tool-format.ts` | done | `logic/*` (values, path text, tree, path field, live, format, device, diff, editor, results, node actions, tools) and the tools' request/parse helpers |
-| Backend wiring | `management-socket.ts`, `routes/management-requests.ts` | done | `muxus-session/src/management.rs` |
+| Backend wiring | `management-socket.ts`, `routes/management-requests.ts` | done | `muxus-session/src/management.rs`; for 0.18 the names on a jump host's questions and the refused NETCONF subsystem (`management.md`). |
+| Changes of 0.18 with nothing to port | `ManagementView.tsx` (`lazyReady`), `ResultPane.tsx` (`initialExpansion` without its unused argument), `style={{ top }}` on the virtual lists | n/a | Nothing loads late here, the expansion rule is unchanged, and the lists are GPUI's `uniform_list`. |
 
 Tool state lives in the workbench store's `tools` map (as `useToolState`),
 except the accounting records and the Files listing, which are not JSON and
@@ -66,6 +72,12 @@ on mount and when the connection changes run the first time a tool renders
 for a session.
 
 ## Screenshots against Electron
+
+The table is from before 0.18: v0.18.0 has no reference pictures of the
+workbench, and its window puts the pane elsewhere (334, 97; 1079×750) than
+the example's frame does. The changes of 0.18 were looked at in the example
+(`MGMT_SCENE=get` with the node menu and the Encoding list open,
+`MGMT_SCENE=live`), not measured.
 
 Electron (`../muxus/electron`) and the example run in the same headless
 shell at 1420×880, scale 2; the fake device serves both. Share of differing

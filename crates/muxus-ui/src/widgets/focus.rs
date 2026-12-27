@@ -15,9 +15,14 @@
 //! pointer (they did before keyboard focus existed); form controls take it,
 //! as Chrome gives a clicked checkbox the focus.
 
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+
 use gpui_kit::{
-    App, Div, ElementId, FocusHandle, Hsla, InteractiveElement, IntoElement, KeyBinding,
-    MouseButton, NoAction, RenderOnce, Stateful, StatefulInteractiveElement, Styled, Window,
+    AnyElement, AnyWindowHandle, App, Bounds, Context, Div, Element, ElementId, FocusHandle,
+    Global, GlobalElementId, Hsla, InspectorElementId, InteractiveElement, IntoElement, KeyBinding,
+    LayoutId, MouseButton, NoAction, Pixels, RenderOnce, SharedString, Stateful,
+    StatefulInteractiveElement, Styled, Subscription, WeakFocusHandle, Window,
 };
 
 use crate::color::{alpha, over};
@@ -48,6 +53,121 @@ pub fn keyed_focus(id: &ElementId, window: &mut Window, cx: &mut App) -> FocusHa
         .clone()
 }
 
+/// The bodies of the windows ([`keys_fall_back_to`]).
+#[derive(Default)]
+struct Bodies(HashMap<AnyWindowHandle, WeakFocusHandle>);
+
+impl Global for Bodies {}
+
+/// `body` is the body of the window: it takes the keys when what had them is no longer
+/// drawn (its tab went behind another, its panel was put away), as the body of a page does,
+/// so that the window goes on hearing its shortcuts. Keep the subscription for as long as
+/// the window is there.
+///
+/// A menu or a dialog of the kit that closes still gives the keys back to what had them
+/// before it opened: the frame that no longer draws it is the one in which the body takes
+/// them, and the layer has its turn after that frame. Keys the body has are with nobody
+/// for it ([`return_keys`]).
+pub fn keys_fall_back_to<V: 'static>(
+    body: &FocusHandle,
+    window: &mut Window,
+    cx: &mut Context<V>,
+) -> Subscription {
+    let bodies = cx.default_global::<Bodies>();
+    bodies.0.retain(|_, body| body.upgrade().is_some());
+    bodies.0.insert(window.window_handle(), body.downgrade());
+    let body = body.clone();
+    cx.on_focus_lost(window, move |_, window, cx| window.focus(&body, cx))
+}
+
+/// The body of `window`, where it has one.
+fn body_of(window: &Window, cx: &App) -> Option<FocusHandle> {
+    cx.try_global::<Bodies>()?
+        .0
+        .get(&window.window_handle())?
+        .upgrade()
+}
+
+/// A layer that took the keys when it opened (a menu, a dialog) is gone: give them back to
+/// `previous`, which had them before, unless something else took them meanwhile or
+/// `previous` is no longer drawn either. They are with nobody while nothing has them, while
+/// a place of the layer itself still has them (`own`), and while the body of the window
+/// has them, which took them because the layer is no longer drawn.
+pub(crate) fn return_keys(
+    previous: &FocusHandle,
+    own: impl Fn(&FocusHandle) -> bool,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let stranded = match window.focused(cx) {
+        None => true,
+        Some(focused) => own(&focused) || body_of(window, cx).as_ref() == Some(&focused),
+    };
+    // What had the keys may be gone as well: they stay with the body then.
+    if stranded && is_drawn(previous, window, cx) {
+        window.focus(previous, cx);
+    }
+}
+
+/// The places of the keyboard on controls that are not drawn all the time, kept by whoever
+/// draws them.
+///
+/// A control keeps where the keyboard is on it only from one frame to the next: once it is
+/// not drawn for a frame (its tab went behind another) it comes back as a new place, and
+/// what had the keyboard on it cannot be given it back. A page keeps its elements while they
+/// are hidden (`lastFocused` of the client's `tab-focus.ts` gives the keyboard back to
+/// a button). With a place from here, handed to the control (`focus_handle` of an icon
+/// button, a checkbox, a sort label), the control is the same place whenever it is drawn.
+///
+/// The owner says when it starts a frame ([`KeptStops::start_frame`]) and asks for the
+/// place of each control it draws ([`KeptStops::stop`]); [`KeptStops::drawn`] then tells
+/// whether a place was drawn in the owner's last frame, as something that can be pressed.
+#[derive(Default)]
+pub struct KeptStops {
+    stops: RefCell<HashMap<SharedString, FocusHandle>>,
+    drawn: RefCell<HashSet<SharedString>>,
+}
+
+impl KeptStops {
+    /// The owner draws anew: nothing is drawn yet.
+    pub fn start_frame(&self) {
+        self.drawn.borrow_mut().clear();
+    }
+
+    /// The place of the control `id`, which is drawn in this frame; `enabled` says whether
+    /// it can be pressed (a disabled control is no place for the keyboard).
+    pub fn stop(&self, id: impl Into<SharedString>, enabled: bool, cx: &mut App) -> FocusHandle {
+        let id = id.into();
+        if enabled {
+            self.drawn.borrow_mut().insert(id.clone());
+        }
+        self.stops
+            .borrow_mut()
+            .entry(id)
+            .or_insert_with(|| cx.focus_handle().tab_stop(true))
+            .clone()
+    }
+
+    /// The control whose place has the keyboard.
+    pub fn focused(&self, window: &Window) -> Option<SharedString> {
+        self.stops
+            .borrow()
+            .iter()
+            .find(|(_, stop)| stop.is_focused(window))
+            .map(|(id, _)| id.clone())
+    }
+
+    /// Whether `focus` is the place of a control the owner's last frame drew and that can
+    /// be pressed.
+    pub fn drawn(&self, focus: &FocusHandle) -> bool {
+        let drawn = self.drawn.borrow();
+        self.stops
+            .borrow()
+            .iter()
+            .any(|(id, stop)| stop == focus && drawn.contains(id))
+    }
+}
+
 /// The control has the keyboard focus and got it from the keyboard (`:focus-visible`).
 pub fn focus_visible(focus: &FocusHandle, window: &Window) -> bool {
     focus.is_focused(window) && window.last_input_was_keyboard()
@@ -72,10 +192,93 @@ pub trait TabStop: StatefulInteractiveElement + Sized {
 
 impl<T: StatefulInteractiveElement> TabStop for T {}
 
+/// Whether a press of `button` on a button of a bar leaves the keyboard
+/// where it is (`keepFocusOnPress` of `components/keep-focus.ts`). What is
+/// typed next still goes to the terminal, and a menu or dialog the press
+/// opens gives the focus back to it. A button that can be dragged needs the
+/// press of the main button. The middle one is never held back: on Linux a
+/// middle click pastes the selected text into whatever has the keyboard,
+/// wherever the click is.
+pub fn keeps_focus_on_press(button: gpui_kit::MouseButton, draggable: bool) -> bool {
+    match button {
+        gpui_kit::MouseButton::Middle => false,
+        gpui_kit::MouseButton::Right => true,
+        _ => !draggable,
+    }
+}
+
+/// Focus keeping for a bar of buttons and for single controls.
+///
+/// GPUI gives a pressed element that can have the focus the keyboard, and
+/// failing that the nearest such element around it; these hold that back. On
+/// a bar they cover everything in it that takes no focus by itself (the
+/// kit's buttons already leave the focus where it is when pressed).
+pub trait KeepFocus: gpui_kit::InteractiveElement + Sized {
+    /// `onMouseDown={keepFocusOnPress}`: a press of the main or the secondary
+    /// button leaves the keyboard where it is.
+    fn keep_focus_on_press(self) -> Self {
+        self.on_mouse_down(gpui_kit::MouseButton::Left, |_, window, _| {
+            window.prevent_default()
+        })
+        .on_mouse_down(gpui_kit::MouseButton::Right, |_, window, _| {
+            window.prevent_default()
+        })
+    }
+
+    /// [`keep_focus_on_press`](Self::keep_focus_on_press) for something that
+    /// can be dragged: only the secondary button is held back.
+    fn keep_focus_on_secondary_press(self) -> Self {
+        self.on_mouse_down(gpui_kit::MouseButton::Right, |_, window, _| {
+            window.prevent_default()
+        })
+    }
+
+    /// `claimMiddleClick`, for both the press and the release of something a
+    /// middle click acts on: neither goes on to what is around it, so that on
+    /// Linux the release pastes no selected text into the terminal that has
+    /// the keyboard.
+    fn claim_middle_click(self) -> Self {
+        self.on_mouse_down(gpui_kit::MouseButton::Middle, |_, window, cx| {
+            window.prevent_default();
+            cx.stop_propagation();
+        })
+        .on_mouse_up(gpui_kit::MouseButton::Middle, |_, _, cx| {
+            cx.stop_propagation()
+        })
+    }
+}
+
+impl<E: gpui_kit::InteractiveElement + Sized> KeepFocus for E {}
+
 /// The key context of a focus trap (an open modal): Tab and Shift+Tab walk its controls.
 pub const TRAP_KEY_CONTEXT: &str = "MuxusFocusTrap";
 
-gpui_kit::actions!(muxus_focus, [FocusNext, FocusPrevious]);
+gpui_kit::actions!(muxus_focus, [FocusNext, FocusPrevious, Drawn]);
+
+/// Set once [`init`] listens for [`Drawn`].
+struct AsksWhatIsDrawn;
+
+impl Global for AsksWhatIsDrawn {}
+
+thread_local! {
+    /// [`Drawn`] arrived ([`is_drawn`]).
+    static DRAWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether `focus` is a place of the frame the window drew last. What is not drawn gets
+/// no key, and GPUI tells of keys lost only once, in the frame that first lacks what had
+/// them: keys given to a place that is not drawn stay lost.
+///
+/// GPUI does not say which places a frame holds, but an action sent to a place reaches the
+/// application's listeners only by way of that frame ([`FocusHandle::dispatch_action`]).
+pub fn is_drawn(focus: &FocusHandle, window: &mut Window, cx: &mut App) -> bool {
+    if !cx.has_global::<AsksWhatIsDrawn>() {
+        return true;
+    }
+    DRAWN.set(false);
+    focus.dispatch_action(&Drawn, window, cx);
+    DRAWN.replace(false)
+}
 
 /// How many tab stops a Tab press passes at most looking for the next one
 /// inside the trap (the window's others come first when it wraps around).
@@ -96,6 +299,14 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("tab", NoAction, Some(crate::TERMINAL_KEY_CONTEXT)),
         KeyBinding::new("shift-tab", NoAction, Some(crate::TERMINAL_KEY_CONTEXT)),
     ]);
+    // The answer to [`is_drawn`]. It is no deed of anyone: it counts as not handled.
+    if !cx.has_global::<AsksWhatIsDrawn>() {
+        cx.on_action(|_: &Drawn, cx| {
+            DRAWN.set(true);
+            cx.propagate();
+        });
+        cx.set_global(AsksWhatIsDrawn);
+    }
 }
 
 /// A window root whose tab stops Tab and Shift+Tab walk in paint order,
@@ -107,6 +318,78 @@ pub fn tab_order<E: InteractiveElement>(element: E) -> E {
         .key_context(WINDOW_KEY_CONTEXT)
         .on_action(|_: &FocusNext, window, cx| window.focus_next(cx))
         .on_action(|_: &FocusPrevious, window, cx| window.focus_prev(cx))
+}
+
+/// `child` with its tab stops at `place` among the parts of a window, wherever it is
+/// painted: Tab walks a page in the order of its document, and a part drawn over the others
+/// (so painted after them) may come before them there. The parts are walked by ascending
+/// `place`, each in its own paint order; give every part of the window a negative one, and
+/// what is painted without one (menus, dialogs, notices: the end of a page's body) comes
+/// after them all. What a part defers (a list that opens over the window) is painted
+/// outside it and is walked with those.
+///
+/// The box is the child's: it is laid out as if it stood there alone, and nothing of it
+/// takes the keyboard that did not before.
+pub fn tab_region(place: isize, child: impl IntoElement) -> TabRegion {
+    TabRegion {
+        place,
+        child: child.into_any_element(),
+    }
+}
+
+/// See [`tab_region`].
+pub struct TabRegion {
+    place: isize,
+    child: AnyElement,
+}
+
+impl Element for TabRegion {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        (self.child.request_layout(window, cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        self.child.prepaint(window, cx);
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut Self::RequestLayoutState,
+        _: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        // Tab stops are noted as they are painted.
+        window.with_tab_group(Some(self.place), |window| self.child.paint(window, cx));
+    }
 }
 
 /// MUI's `FocusTrap` around a modal's paper: when it opens, the focus moves
@@ -169,13 +452,10 @@ impl TrapState {
             };
             cx.defer(move |cx| {
                 let _ = handle.update(cx, |_, window, cx| {
-                    let stranded = match window.focused(cx) {
-                        None => true,
-                        Some(focused) => focused == container || Some(&focused) == inside.as_ref(),
+                    let own = |focused: &FocusHandle| {
+                        *focused == container || Some(focused) == inside.as_ref()
                     };
-                    if stranded {
-                        window.focus(&previous, cx);
-                    }
+                    return_keys(&previous, own, window, cx);
                 });
             });
         })
@@ -226,5 +506,23 @@ impl RenderOnce for FocusTrap {
             .track_focus(&container)
             .on_action(move |_: &FocusNext, window, cx| cycle(&next, true, window, cx))
             .on_action(move |_: &FocusPrevious, window, cx| cycle(&previous, false, window, cx))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui_kit::MouseButton;
+
+    #[test]
+    fn a_press_on_a_bars_button_leaves_the_keyboard_where_it_is() {
+        assert!(keeps_focus_on_press(MouseButton::Left, false));
+        assert!(keeps_focus_on_press(MouseButton::Right, false));
+        // A button that can be dragged needs the press of the main button.
+        assert!(!keeps_focus_on_press(MouseButton::Left, true));
+        assert!(keeps_focus_on_press(MouseButton::Right, true));
+        // The middle one is not held back.
+        assert!(!keeps_focus_on_press(MouseButton::Middle, false));
+        assert!(!keeps_focus_on_press(MouseButton::Middle, true));
     }
 }

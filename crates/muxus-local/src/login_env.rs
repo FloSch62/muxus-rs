@@ -106,9 +106,9 @@ fn passwd_shell() -> Option<String> {
     None
 }
 
-/// The environment an interactive login shell ends up with (`shellEnvSync`).
+/// The environment an interactive login shell ends up with (`readLoginEnvironment`).
 /// With an explicit `shell` its failure is returned; otherwise zsh and bash
-/// are tried in turn and the process environment is the last resort.
+/// are tried in turn, and the first failure is returned when none of them answers.
 pub fn shell_env(shell: Option<&str>) -> io::Result<HashMap<String, String>> {
     if cfg!(windows) {
         return Ok(std::env::vars().collect());
@@ -117,7 +117,7 @@ pub fn shell_env(shell: Option<&str>) -> io::Result<HashMap<String, String>> {
     match run_login_shell(shell.unwrap_or(&default_shell)) {
         Ok(env) => Ok(env),
         Err(err) if shell.is_some() => Err(err),
-        Err(_) => {
+        Err(failure) => {
             // Fallback POSIX shells for a default shell that failed (Nushell and the like).
             for fallback in ["/bin/zsh", "/bin/bash"]
                 .into_iter()
@@ -127,7 +127,7 @@ pub fn shell_env(shell: Option<&str>) -> io::Result<HashMap<String, String>> {
                     return Ok(env);
                 }
             }
-            Ok(std::env::vars().collect())
+            Err(failure)
         }
     }
 }
@@ -169,7 +169,11 @@ fn run_login_shell(shell: &str) -> io::Result<HashMap<String, String>> {
     if !status.success() {
         return Err(io::Error::other(format!("{shell} exited with {status}")));
     }
-    Ok(parse_shell_env(&String::from_utf8_lossy(&output)))
+    let printed = String::from_utf8_lossy(&output);
+    if printed.split(DELIMITER).nth(1).is_none() {
+        return Err(io::Error::other(format!("{shell} printed no environment")));
+    }
+    Ok(parse_shell_env(&printed))
 }
 
 static ANSI: LazyLock<Regex> = LazyLock::new(|| {

@@ -1,0 +1,544 @@
+light	primary.main	#3b66f5
+light	primary.light	rgb(98, 132, 247)
+light	primary.dark	#315be4
+light	primary.contrastText	#ffffff
+light	statusText.primary	#315be4
+light	secondary.main	#0d9488
+light	secondary.light	rgb(61, 169, 159)
+light	secondary.dark	#0b736b
+light	secondary.contrastText	#fff
+light	statusText.secondary	#0b736b
+light	success.main	#16a34a
+light	success.light	rgb(68, 181, 110)
+light	success.dark	#157f3d
+light	success.contrastText	#fff
+light	statusText.success	#157f3d
+light	warning.main	#b07a10
+light	warning.light	rgb(191, 148, 63)
+light	warning.dark	#8f6209
+light	warning.contrastText	#fff
+light	statusText.warning	#8f6209
+light	error.main	#dc2626
+light	error.light	rgb(227, 81, 81)
+light	error.dark	#b91c1c
+light	error.contrastText	#fff
+light	statusText.error	#b91c1c
+light	info.main	#2563eb
+light	info.light	rgb(80, 130, 239)
+light	info.dark	#1d4ed8
+light	info.contrastText	#fff
+light	statusText.info	#1d4ed8
+light	divider	rgba(0, 0, 0, 0.09)
+light	sidebar	#f1f1f3
+light	sidebarInk	#3f3f49
+light	sidebarSheet	#ffffff
+light	sidebarEdge	#dbdbe0
+light	background.default	#ffffff
+light	background.paper	#ffffff
+light	text.primary	#1c1c21
+light	text.secondary	#666670
+light	text.disabled	rgba(102, 102, 112, 0.68)
+light	action.active	rgba(0, 0, 0, 0.54)
+light	action.hover	rgba(0, 0, 0, 0.045)
+light	action.selected	rgba(0, 0, 0, 0.07)
+light	action.disabled	rgba(0, 0, 0, 0.26)
+light	action.disabledBackground	rgba(0, 0, 0, 0.12)
+light	action.focus	rgba(0, 0, 0, 0.12)
+light	action.hoverOpacity	0.04
+light	action.selectedOpacity	0.08
+light	action.disabledOpacity	0.38
+light	action.focusOpacity	0.12
+light	action.activatedOpacity	0.12
+light	titleBar.color	#f1f1f3
+light	titleBar.symbolColor	#1c1c21
+light	titleBar[1].color	#79797a
+light	titleBar[1].symbolColor	#0e0e11
+light	titleBar[1,0.5].color	#5a5a5b
+light	titleBar[1,0.5].symbolColor	#0b0b0c
+light	sheetTheme.sidebar	#ffffff
+light	scrollThumb	rgba(0, 0, 0, 0.18)
+light	scrollThumbHover	rgba(0, 0, 0, 0.34)
+light	selection	rgba(59, 102, 245, 0.3)
+light	tooltipBg	#2e2e34
+light	inputHoverBorder	rgba(59, 102, 245, 0.5)
+light	listItem.hover	rgba(0, 0, 0, 0.045)
+light	listItem.selected	rgba(0, 0, 0, 0.07)
+light	listItem.selectedHover	rgba(0, 0, 0, 0.1)
+light	progressTrack	rgba(102, 102, 112, 0.15)
+light	menuShadow	rgba(0, 0, 0, 0.12)
+cloud	primary.main	#2355c7
+cloud	primary.light	rgb(79, 119, 210)
+cloud	primary.dark	rgb(24, 59, 139)
+cloud	primary.contrastText	#ffffff
+cloud	statusText.primary	#2355c7
+cloud	secondary.main	#08756e
+cloud	secondary.light	rgb(57, 144, 139)
+cloud	secondary.dark	rgb(5, 81, 77)
+cloud	secondary.contrastText	#fff
+cloud	statusText.secondary	#08756e
+cloud	success.main	#0d7649
+cloud	success.light	rgb(61, 145, 109)
+cloud	success.dark	rgb(9, 82, 51)
+cloud	success.contrastText	#fff
+cloud	statusText.success	#0d7649
+cloud	warning.main	#895808
+cloud	warning.light	rgb(160, 121, 57)
+cloud	warning.dark	rgb(95, 61, 5)
+cloud	warning.contrastText	#fff
+cloud	statusText.warning	#895808
+cloud	error.main	#c43345
+cloud	error.light	rgb(207, 91, 106)
+cloud	error.dark	rgb(137, 35, 48)
+cloud	error.contrastText	#fff
+cloud	statusText.error	#c43345
+cloud	info.main	#2167b1
+cloud	info.light	rgb(77, 133, 192)
+cloud	info.dark	rgb(23, 72, 123)
+cloud	info.contrastText	#fff
+cloud	statusText.info	#2167b1
+cloud	divider	rgba(24, 35, 55, 0.13)
+cloud	sidebar	#edf1f7
+cloud	sidebarInk	#354258
+cloud	sidebarSheet	#ffffff
+cloud	sidebarEdge	#d3dae6
+cloud	background.default	#ffffff
+cloud	background.paper	#ffffff
+cloud	text.primary	#182337
+cloud	text.secondary	#56657b
+cloud	text.disabled	rgba(86, 101, 123, 0.75)
+cloud	action.active	#56657b
+cloud	action.hover	rgba(24, 35, 55, 0.05)
+cloud	action.selected	rgba(35, 85, 199, 0.1)
+cloud	action.disabled	rgba(0, 0, 0, 0.26)
+cloud	action.disabledBackground	rgba(0, 0, 0, 0.12)
+cloud	action.focus	rgba(0, 0, 0, 0.12)
+cloud	action.hoverOpacity	0.04
+cloud	action.selectedOpacity	0.08
+cloud	action.disabledOpacity	0.38
+cloud	action.focusOpacity	0.12
+cloud	action.activatedOpacity	0.12
+cloud	titleBar.color	#edf1f7
+cloud	titleBar.symbolColor	#182337
+cloud	titleBar[1].color	#77797c
+cloud	titleBar[1].symbolColor	#0c121c
+cloud	titleBar[1,0.5].color	#595a5d
+cloud	titleBar[1,0.5].symbolColor	#090d15
+cloud	sheetTheme.sidebar	#ffffff
+cloud	scrollThumb	rgba(86, 101, 123, 0.36)
+cloud	scrollThumbHover	rgba(86, 101, 123, 0.56)
+cloud	selection	rgba(35, 85, 199, 0.3)
+cloud	tooltipBg	#182337
+cloud	inputHoverBorder	rgba(35, 85, 199, 0.5)
+cloud	listItem.hover	rgba(24, 35, 55, 0.05)
+cloud	listItem.selected	rgba(35, 85, 199, 0.1)
+cloud	listItem.selectedHover	rgba(35, 85, 199, 0.15)
+cloud	progressTrack	rgba(86, 101, 123, 0.15)
+cloud	menuShadow	rgba(0, 0, 0, 0.12)
+linen	primary.main	#a34320
+linen	primary.light	rgb(181, 104, 76)
+linen	primary.dark	rgb(114, 46, 22)
+linen	primary.contrastText	#fffcf6
+linen	statusText.primary	#a34320
+linen	secondary.main	#356d65
+linen	secondary.light	rgb(93, 138, 131)
+linen	secondary.dark	rgb(37, 76, 70)
+linen	secondary.contrastText	#fff
+linen	statusText.secondary	#356d65
+linen	success.main	#426c37
+linen	success.light	rgb(103, 137, 95)
+linen	success.dark	rgb(46, 75, 38)
+linen	success.contrastText	#fff
+linen	statusText.success	#426c37
+linen	warning.main	#855504
+linen	warning.light	rgb(157, 119, 54)
+linen	warning.dark	rgb(93, 59, 2)
+linen	warning.contrastText	#fff
+linen	statusText.warning	#855504
+linen	error.main	#bb3444
+linen	error.light	rgb(200, 92, 105)
+linen	error.dark	rgb(130, 36, 47)
+linen	error.contrastText	#fff
+linen	statusText.error	#bb3444
+linen	info.main	#356789
+linen	info.light	rgb(93, 133, 160)
+linen	info.dark	rgb(37, 72, 95)
+linen	info.contrastText	#fff
+linen	statusText.info	#356789
+linen	divider	rgba(51, 44, 38, 0.13)
+linen	sidebar	#eee8dd
+linen	sidebarInk	#514638
+linen	sidebarSheet	#fcf9f2
+linen	sidebarEdge	#d9cfbf
+linen	background.default	#fcf9f2
+linen	background.paper	#fffcf6
+linen	text.primary	#332c26
+linen	text.secondary	#6c6053
+linen	text.disabled	rgba(108, 96, 83, 0.75)
+linen	action.active	#6c6053
+linen	action.hover	rgba(51, 44, 38, 0.05)
+linen	action.selected	rgba(163, 67, 32, 0.1)
+linen	action.disabled	rgba(0, 0, 0, 0.26)
+linen	action.disabledBackground	rgba(0, 0, 0, 0.12)
+linen	action.focus	rgba(0, 0, 0, 0.12)
+linen	action.hoverOpacity	0.04
+linen	action.selectedOpacity	0.08
+linen	action.disabledOpacity	0.38
+linen	action.focusOpacity	0.12
+linen	action.activatedOpacity	0.12
+linen	titleBar.color	#eee8dd
+linen	titleBar.symbolColor	#332c26
+linen	titleBar[1].color	#77746f
+linen	titleBar[1].symbolColor	#1a1613
+linen	titleBar[1,0.5].color	#595753
+linen	titleBar[1,0.5].symbolColor	#13110e
+linen	sheetTheme.sidebar	#fcf9f2
+linen	scrollThumb	rgba(108, 96, 83, 0.36)
+linen	scrollThumbHover	rgba(108, 96, 83, 0.56)
+linen	selection	rgba(163, 67, 32, 0.3)
+linen	tooltipBg	#332c26
+linen	inputHoverBorder	rgba(163, 67, 32, 0.5)
+linen	listItem.hover	rgba(51, 44, 38, 0.05)
+linen	listItem.selected	rgba(163, 67, 32, 0.1)
+linen	listItem.selectedHover	rgba(163, 67, 32, 0.15)
+linen	progressTrack	rgba(108, 96, 83, 0.15)
+linen	menuShadow	rgba(0, 0, 0, 0.12)
+latte	primary.main	#762fd3
+latte	primary.light	rgb(145, 88, 219)
+latte	primary.dark	rgb(82, 32, 147)
+latte	primary.contrastText	#fafbfe
+latte	statusText.primary	#762fd3
+latte	secondary.main	#0b6b70
+latte	secondary.light	rgb(59, 136, 140)
+latte	secondary.dark	rgb(7, 74, 78)
+latte	secondary.contrastText	#fff
+latte	statusText.secondary	#0b6b70
+latte	success.main	#2b731e
+latte	success.light	rgb(85, 143, 75)
+latte	success.dark	rgb(30, 80, 21)
+latte	success.contrastText	#fff
+latte	statusText.success	#2b731e
+latte	warning.main	#965800
+latte	warning.light	rgb(171, 121, 51)
+latte	warning.dark	rgb(105, 61, 0)
+latte	warning.contrastText	#fff
+latte	statusText.warning	#965800
+latte	error.main	#b80b31
+latte	error.light	rgb(198, 59, 90)
+latte	error.dark	rgb(128, 7, 34)
+latte	error.contrastText	#fff
+latte	statusText.error	#b80b31
+latte	info.main	#1856ce
+latte	info.light	rgb(70, 119, 215)
+latte	info.dark	rgb(16, 60, 144)
+latte	info.contrastText	#fff
+latte	statusText.info	#1856ce
+latte	divider	rgba(55, 58, 84, 0.13)
+latte	sidebar	#e6e9ef
+latte	sidebarInk	#4c4f69
+latte	sidebarSheet	#eff1f5
+latte	sidebarEdge	#ccd0da
+latte	background.default	#eff1f5
+latte	background.paper	#fafbfe
+latte	text.primary	#373a54
+latte	text.secondary	#5c5f77
+latte	text.disabled	rgba(92, 95, 119, 0.75)
+latte	action.active	#5c5f77
+latte	action.hover	rgba(55, 58, 84, 0.05)
+latte	action.selected	rgba(118, 47, 211, 0.1)
+latte	action.disabled	rgba(0, 0, 0, 0.26)
+latte	action.disabledBackground	rgba(0, 0, 0, 0.12)
+latte	action.focus	rgba(0, 0, 0, 0.12)
+latte	action.hoverOpacity	0.04
+latte	action.selectedOpacity	0.08
+latte	action.disabledOpacity	0.38
+latte	action.focusOpacity	0.12
+latte	action.activatedOpacity	0.12
+latte	titleBar.color	#e6e9ef
+latte	titleBar.symbolColor	#373a54
+latte	titleBar[1].color	#737578
+latte	titleBar[1].symbolColor	#1c1d2a
+latte	titleBar[1,0.5].color	#56575a
+latte	titleBar[1,0.5].symbolColor	#151620
+latte	sheetTheme.sidebar	#eff1f5
+latte	scrollThumb	rgba(92, 95, 119, 0.36)
+latte	scrollThumbHover	rgba(92, 95, 119, 0.56)
+latte	selection	rgba(118, 47, 211, 0.3)
+latte	tooltipBg	#373a54
+latte	inputHoverBorder	rgba(118, 47, 211, 0.5)
+latte	listItem.hover	rgba(55, 58, 84, 0.05)
+latte	listItem.selected	rgba(118, 47, 211, 0.1)
+latte	listItem.selectedHover	rgba(118, 47, 211, 0.15)
+latte	progressTrack	rgba(92, 95, 119, 0.15)
+latte	menuShadow	rgba(0, 0, 0, 0.12)
+dark	primary.main	#7b95fc
+dark	primary.light	rgb(149, 170, 252)
+dark	primary.dark	rgb(86, 104, 176)
+dark	primary.contrastText	#1d1d22
+dark	statusText.primary	#7b95fc
+dark	secondary.main	#2dd4bf
+dark	secondary.light	rgb(87, 220, 203)
+dark	secondary.dark	rgb(31, 148, 133)
+dark	secondary.contrastText	rgba(0, 0, 0, 0.87)
+dark	statusText.secondary	#2dd4bf
+dark	success.main	#4ade80
+dark	success.light	rgb(110, 228, 153)
+dark	success.dark	rgb(51, 155, 89)
+dark	success.contrastText	rgba(0, 0, 0, 0.87)
+dark	statusText.success	#4ade80
+dark	warning.main	#e7b341
+dark	warning.light	rgb(235, 194, 103)
+dark	warning.dark	rgb(161, 125, 45)
+dark	warning.contrastText	rgba(0, 0, 0, 0.87)
+dark	statusText.warning	#e7b341
+dark	error.main	#f87171
+dark	error.light	rgb(249, 141, 141)
+dark	error.dark	rgb(173, 79, 79)
+dark	error.contrastText	rgba(0, 0, 0, 0.87)
+dark	statusText.error	#f87171
+dark	info.main	#60a5fa
+dark	info.light	rgb(127, 183, 251)
+dark	info.dark	rgb(67, 115, 175)
+dark	info.contrastText	rgba(0, 0, 0, 0.87)
+dark	statusText.info	#60a5fa
+dark	divider	rgba(255, 255, 255, 0.1)
+dark	sidebar	#1d1d22
+dark	sidebarInk	#ececf0
+dark	sidebarSheet	#26262c
+dark	sidebarEdge	#393941
+dark	background.default	#26262c
+dark	background.paper	#2e2e35
+dark	text.primary	#ececf0
+dark	text.secondary	#b0b0bb
+dark	text.disabled	rgba(176, 176, 187, 0.62)
+dark	action.active	#fff
+dark	action.hover	rgba(255, 255, 255, 0.06)
+dark	action.selected	rgba(255, 255, 255, 0.1)
+dark	action.disabled	rgba(255, 255, 255, 0.3)
+dark	action.disabledBackground	rgba(255, 255, 255, 0.12)
+dark	action.focus	rgba(255, 255, 255, 0.12)
+dark	action.hoverOpacity	0.08
+dark	action.selectedOpacity	0.16
+dark	action.disabledOpacity	0.38
+dark	action.focusOpacity	0.12
+dark	action.activatedOpacity	0.24
+dark	titleBar.color	#1d1d22
+dark	titleBar.symbolColor	#ececf0
+dark	titleBar[1].color	#0f0f11
+dark	titleBar[1].symbolColor	#767678
+dark	titleBar[1,0.5].color	#0b0b0d
+dark	titleBar[1,0.5].symbolColor	#59595a
+dark	sheetTheme.sidebar	#26262c
+dark	scrollThumb	rgba(255, 255, 255, 0.18)
+dark	scrollThumbHover	rgba(255, 255, 255, 0.32)
+dark	selection	rgba(123, 149, 252, 0.3)
+dark	tooltipBg	#3d3d46
+dark	inputHoverBorder	rgba(123, 149, 252, 0.5)
+dark	listItem.hover	rgba(255, 255, 255, 0.06)
+dark	listItem.selected	rgba(255, 255, 255, 0.1)
+dark	listItem.selectedHover	rgba(255, 255, 255, 0.14)
+dark	progressTrack	rgba(176, 176, 187, 0.15)
+dark	menuShadow	rgba(0, 0, 0, 0.5)
+fjord	primary.main	#66dfce
+fjord	primary.light	rgb(132, 229, 215)
+fjord	primary.dark	rgb(71, 156, 144)
+fjord	primary.contrastText	#192433
+fjord	statusText.primary	#66dfce
+fjord	secondary.main	#a3baff
+fjord	secondary.light	rgb(181, 199, 255)
+fjord	secondary.dark	rgb(114, 130, 178)
+fjord	secondary.contrastText	rgba(0, 0, 0, 0.87)
+fjord	statusText.secondary	#a3baff
+fjord	success.main	#93dba2
+fjord	success.light	rgb(168, 226, 180)
+fjord	success.dark	rgb(102, 153, 113)
+fjord	success.contrastText	rgba(0, 0, 0, 0.87)
+fjord	statusText.success	#93dba2
+fjord	warning.main	#f3c779
+fjord	warning.light	rgb(245, 210, 147)
+fjord	warning.dark	rgb(170, 139, 84)
+fjord	warning.contrastText	rgba(0, 0, 0, 0.87)
+fjord	statusText.warning	#f3c779
+fjord	error.main	#ff9391
+fjord	error.light	rgb(255, 168, 167)
+fjord	error.dark	rgb(178, 102, 101)
+fjord	error.contrastText	rgba(0, 0, 0, 0.87)
+fjord	statusText.error	#ff9391
+fjord	info.main	#86c9ff
+fjord	info.light	rgb(158, 211, 255)
+fjord	info.dark	rgb(93, 140, 178)
+fjord	info.contrastText	rgba(0, 0, 0, 0.87)
+fjord	statusText.info	#86c9ff
+fjord	divider	rgba(229, 241, 248, 0.12)
+fjord	sidebar	#192433
+fjord	sidebarInk	#d5e5ee
+fjord	sidebarSheet	#243245
+fjord	sidebarEdge	#3d526a
+fjord	background.default	#243245
+fjord	background.paper	#2c3d52
+fjord	text.primary	#e5f1f8
+fjord	text.secondary	#aec4d5
+fjord	text.disabled	rgba(174, 196, 213, 0.72)
+fjord	action.active	#aec4d5
+fjord	action.hover	rgba(229, 241, 248, 0.065)
+fjord	action.selected	rgba(102, 223, 206, 0.15)
+fjord	action.disabled	rgba(255, 255, 255, 0.3)
+fjord	action.disabledBackground	rgba(255, 255, 255, 0.12)
+fjord	action.focus	rgba(255, 255, 255, 0.12)
+fjord	action.hoverOpacity	0.08
+fjord	action.selectedOpacity	0.16
+fjord	action.disabledOpacity	0.38
+fjord	action.focusOpacity	0.12
+fjord	action.activatedOpacity	0.24
+fjord	titleBar.color	#192433
+fjord	titleBar.symbolColor	#e5f1f8
+fjord	titleBar[1].color	#0d121a
+fjord	titleBar[1].symbolColor	#73797c
+fjord	titleBar[1,0.5].color	#090e13
+fjord	titleBar[1,0.5].symbolColor	#565a5d
+fjord	sheetTheme.sidebar	#243245
+fjord	scrollThumb	rgba(174, 196, 213, 0.36)
+fjord	scrollThumbHover	rgba(174, 196, 213, 0.56)
+fjord	selection	rgba(102, 223, 206, 0.3)
+fjord	tooltipBg	#3d526a
+fjord	inputHoverBorder	rgba(102, 223, 206, 0.5)
+fjord	listItem.hover	rgba(229, 241, 248, 0.065)
+fjord	listItem.selected	rgba(102, 223, 206, 0.15)
+fjord	listItem.selectedHover	rgba(102, 223, 206, 0.21)
+fjord	progressTrack	rgba(174, 196, 213, 0.15)
+fjord	menuShadow	rgba(0, 0, 0, 0.5)
+dracula	primary.main	#bd93f9
+dracula	primary.light	rgb(202, 168, 250)
+dracula	primary.dark	rgb(132, 102, 174)
+dracula	primary.contrastText	#21222c
+dracula	statusText.primary	#bd93f9
+dracula	secondary.main	#ff79c6
+dracula	secondary.light	rgb(255, 147, 209)
+dracula	secondary.dark	rgb(178, 84, 138)
+dracula	secondary.contrastText	rgba(0, 0, 0, 0.87)
+dracula	statusText.secondary	#ff79c6
+dracula	success.main	#50fa7b
+dracula	success.light	rgb(115, 251, 149)
+dracula	success.dark	rgb(56, 175, 86)
+dracula	success.contrastText	rgba(0, 0, 0, 0.87)
+dracula	statusText.success	#50fa7b
+dracula	warning.main	#f1fa8c
+dracula	warning.light	rgb(243, 251, 163)
+dracula	warning.dark	rgb(168, 175, 98)
+dracula	warning.contrastText	rgba(0, 0, 0, 0.87)
+dracula	statusText.warning	#f1fa8c
+dracula	error.main	#ff7474
+dracula	error.light	rgb(255, 143, 143)
+dracula	error.dark	rgb(178, 81, 81)
+dracula	error.contrastText	rgba(0, 0, 0, 0.87)
+dracula	statusText.error	#ff7474
+dracula	info.main	#8be9fd
+dracula	info.light	rgb(162, 237, 253)
+dracula	info.dark	rgb(97, 163, 177)
+dracula	info.contrastText	rgba(0, 0, 0, 0.87)
+dracula	statusText.info	#8be9fd
+dracula	divider	rgba(248, 248, 242, 0.12)
+dracula	sidebar	#21222c
+dracula	sidebarInk	#f8f8f2
+dracula	sidebarSheet	#282a36
+dracula	sidebarEdge	#44475a
+dracula	background.default	#282a36
+dracula	background.paper	#323443
+dracula	text.primary	#f8f8f2
+dracula	text.secondary	#a4aed5
+dracula	text.disabled	rgba(164, 174, 213, 0.72)
+dracula	action.active	#a4aed5
+dracula	action.hover	rgba(248, 248, 242, 0.065)
+dracula	action.selected	rgba(189, 147, 249, 0.15)
+dracula	action.disabled	rgba(255, 255, 255, 0.3)
+dracula	action.disabledBackground	rgba(255, 255, 255, 0.12)
+dracula	action.focus	rgba(255, 255, 255, 0.12)
+dracula	action.hoverOpacity	0.08
+dracula	action.selectedOpacity	0.16
+dracula	action.disabledOpacity	0.38
+dracula	action.focusOpacity	0.12
+dracula	action.activatedOpacity	0.24
+dracula	titleBar.color	#21222c
+dracula	titleBar.symbolColor	#f8f8f2
+dracula	titleBar[1].color	#111116
+dracula	titleBar[1].symbolColor	#7c7c79
+dracula	titleBar[1,0.5].color	#0c0d11
+dracula	titleBar[1,0.5].symbolColor	#5d5d5b
+dracula	sheetTheme.sidebar	#282a36
+dracula	scrollThumb	rgba(164, 174, 213, 0.36)
+dracula	scrollThumbHover	rgba(164, 174, 213, 0.56)
+dracula	selection	rgba(189, 147, 249, 0.3)
+dracula	tooltipBg	#44475a
+dracula	inputHoverBorder	rgba(189, 147, 249, 0.5)
+dracula	listItem.hover	rgba(248, 248, 242, 0.065)
+dracula	listItem.selected	rgba(189, 147, 249, 0.15)
+dracula	listItem.selectedHover	rgba(189, 147, 249, 0.21)
+dracula	progressTrack	rgba(164, 174, 213, 0.15)
+dracula	menuShadow	rgba(0, 0, 0, 0.5)
+nord	primary.main	#88c0d0
+nord	primary.light	rgb(159, 204, 217)
+nord	primary.dark	rgb(95, 134, 145)
+nord	primary.contrastText	#252a34
+nord	statusText.primary	#88c0d0
+nord	secondary.main	#d2accc
+nord	secondary.light	rgb(219, 188, 214)
+nord	secondary.dark	rgb(147, 120, 142)
+nord	secondary.contrastText	rgba(0, 0, 0, 0.87)
+nord	statusText.secondary	#d2accc
+nord	success.main	#a3be8c
+nord	success.light	rgb(181, 203, 163)
+nord	success.dark	rgb(114, 133, 98)
+nord	success.contrastText	rgba(0, 0, 0, 0.87)
+nord	statusText.success	#a3be8c
+nord	warning.main	#ebcb8b
+nord	warning.light	rgb(239, 213, 162)
+nord	warning.dark	rgb(164, 142, 97)
+nord	warning.contrastText	rgba(0, 0, 0, 0.87)
+nord	statusText.warning	#ebcb8b
+nord	error.main	#f69aa1
+nord	error.light	rgb(247, 174, 179)
+nord	error.dark	rgb(172, 107, 112)
+nord	error.contrastText	rgba(0, 0, 0, 0.87)
+nord	statusText.error	#f69aa1
+nord	info.main	#9fbede
+nord	info.light	rgb(178, 203, 228)
+nord	info.dark	rgb(111, 133, 155)
+nord	info.contrastText	rgba(0, 0, 0, 0.87)
+nord	statusText.info	#9fbede
+nord	divider	rgba(236, 239, 244, 0.12)
+nord	sidebar	#252a34
+nord	sidebarInk	#d8dee9
+nord	sidebarSheet	#2e3440
+nord	sidebarEdge	#4c566a
+nord	background.default	#2e3440
+nord	background.paper	#3b4252
+nord	text.primary	#eceff4
+nord	text.secondary	#b7c3d6
+nord	text.disabled	rgba(183, 195, 214, 0.72)
+nord	action.active	#b7c3d6
+nord	action.hover	rgba(236, 239, 244, 0.065)
+nord	action.selected	rgba(136, 192, 208, 0.15)
+nord	action.disabled	rgba(255, 255, 255, 0.3)
+nord	action.disabledBackground	rgba(255, 255, 255, 0.12)
+nord	action.focus	rgba(255, 255, 255, 0.12)
+nord	action.hoverOpacity	0.08
+nord	action.selectedOpacity	0.16
+nord	action.disabledOpacity	0.38
+nord	action.focusOpacity	0.12
+nord	action.activatedOpacity	0.24
+nord	titleBar.color	#252a34
+nord	titleBar.symbolColor	#eceff4
+nord	titleBar[1].color	#13151a
+nord	titleBar[1].symbolColor	#76787a
+nord	titleBar[1,0.5].color	#0e1014
+nord	titleBar[1,0.5].symbolColor	#595a5c
+nord	sheetTheme.sidebar	#2e3440
+nord	scrollThumb	rgba(183, 195, 214, 0.36)
+nord	scrollThumbHover	rgba(183, 195, 214, 0.56)
+nord	selection	rgba(136, 192, 208, 0.3)
+nord	tooltipBg	#4c566a
+nord	inputHoverBorder	rgba(136, 192, 208, 0.5)
+nord	listItem.hover	rgba(236, 239, 244, 0.065)
+nord	listItem.selected	rgba(136, 192, 208, 0.15)
+nord	listItem.selectedHover	rgba(136, 192, 208, 0.21)
+nord	progressTrack	rgba(183, 195, 214, 0.15)
+nord	menuShadow	rgba(0, 0, 0, 0.5)

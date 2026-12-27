@@ -107,6 +107,7 @@ pub fn manager_input(
         kind,
         name: (!name.is_empty()).then(|| name.to_owned()),
         config: config.clone(),
+        id: None,
     }
 }
 

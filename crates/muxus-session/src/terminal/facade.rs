@@ -13,12 +13,15 @@ use tokio::runtime::Handle;
 use super::{SessionEvent, SessionHandle, SessionInput};
 
 /// Control messages a newly attached window receives again (latest of each, in this order).
-pub const REPLAYED_CONTROL_OPS: [&str; 9] = [
+pub const REPLAYED_CONTROL_OPS: [&str; 10] = [
     "session",
     "status",
     "auth-prompt",
     "host-key",
     "ready",
+    // A window that returns asks for nothing, and tmux tells of a folder only when it changes.
+    // The message comes with tmux tabs; `server_op` names it then.
+    "terminal-cwd",
     "logging-state",
     "connection-health",
     "paste-progress",
@@ -44,6 +47,10 @@ pub(crate) fn server_op(message: &TerminalServerMessage) -> &'static str {
         TerminalServerMessage::Exit { .. } => "exit",
         TerminalServerMessage::PasteProgress { .. } => "paste-progress",
         TerminalServerMessage::LoginSequence { .. } => "login-sequence",
+        TerminalServerMessage::KeptSession { .. } => "kept-session",
+        TerminalServerMessage::TerminalSize { .. } => "terminal-size",
+        TerminalServerMessage::TerminalCwd { .. } => "terminal-cwd",
+        TerminalServerMessage::RexOpen { .. } => "rex-open",
     }
 }
 
@@ -62,6 +69,9 @@ struct Attachment {
     generation: u64,
     events: async_channel::Sender<SessionEvent>,
     unread: Arc<AtomicUsize>,
+    /// Set by the window's handle the moment it closes the session, before the session has
+    /// heard of it.
+    let_go: Arc<AtomicBool>,
 }
 
 #[derive(Default)]
@@ -129,10 +139,12 @@ impl Facade {
         state.generation += 1;
         let (tx, rx) = async_channel::unbounded();
         let unread = Arc::new(AtomicUsize::new(0));
+        let let_go = Arc::new(AtomicBool::new(false));
         state.current = Some(Attachment {
             generation: state.generation,
             events: tx,
             unread: unread.clone(),
+            let_go: let_go.clone(),
         });
         SessionHandle {
             terminal_id: self.terminal_id.clone(),
@@ -141,6 +153,8 @@ impl Facade {
             events: rx,
             unread,
             done: AtomicBool::new(false),
+            let_go,
+            ends_when_detached: self.reattach_grace.is_zero(),
         }
     }
 
@@ -162,6 +176,17 @@ impl Facade {
 
     pub fn is_closed(&self) -> bool {
         self.state().closed
+    }
+
+    /// The session has ended, or its window has closed it and the session has yet to hear of
+    /// it: the close travels through the session's input, behind whatever was sent before.
+    pub fn let_go(&self) -> bool {
+        let state = self.state();
+        state.closed
+            || state
+                .current
+                .as_ref()
+                .is_some_and(|current| current.let_go.load(Ordering::SeqCst))
     }
 
     /// Feed a frame to the session handler, as if the window had sent it.
@@ -376,7 +401,7 @@ impl Facade {
     }
 
     fn finish(&self, reason: Option<String>) {
-        let listeners = {
+        let (current, listeners) = {
             let mut state = self.state();
             if state.closed {
                 return;
@@ -388,15 +413,20 @@ impl Facade {
             }
             state.transfer_buffer.clear();
             state.buffered_bytes = 0;
-            if let Some(current) = state.current.take() {
-                let _ = current.events.try_send(SessionEvent::Closed { reason });
-            }
             state.listener = None;
-            std::mem::take(&mut state.close_listeners)
+            (
+                state.current.take(),
+                std::mem::take(&mut state.close_listeners),
+            )
         };
         self.input.close();
         if let Some(registry) = self.registry.upgrade() {
             registry.remove(&self.terminal_id);
+        }
+        // The window hears of the end once the session is off the list of live terminals: one
+        // that asks for them on `Closed` must not find this one still there.
+        if let Some(current) = current {
+            let _ = current.events.try_send(SessionEvent::Closed { reason });
         }
         for listener in listeners {
             listener();

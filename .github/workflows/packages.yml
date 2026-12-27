@@ -1,8 +1,9 @@
 name: Packages
 
-# Release packages for every desktop: the Debian package, the macOS disk image and a
-# Windows zip. Run it by hand (Actions → Packages → Run workflow) or by pushing a v* tag;
-# the packages are the run's artifacts.
+# Release packages for every desktop: the Debian package, the RPM and the AppImage with
+# their update feed and checksums, the macOS disk image and a Windows zip. Run it by hand
+# (Actions → Packages → Run workflow) or by pushing a v* tag; the packages are the run's
+# artifacts. Nothing is published.
 on:
   workflow_dispatch:
   push:
@@ -10,21 +11,23 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
-  # .cargo/config.toml keeps local builds to 3 jobs; a runner has the machine to itself.
-  CARGO_BUILD_JOBS: 4
 
 jobs:
-  deb:
-    name: Linux (.deb)
-    # The oldest supported runner, so the package runs on older glibc too.
+  linux:
+    name: Linux (.deb, .rpm, AppImage)
+    # The oldest supported runner, so the packages run on older glibc too.
+    # packaging/verify-glibc.sh holds the matching floor.
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
+      # g++: the terminal engine (rio-vt) builds a C++ library, simdutf, in a build script;
+      # the packages then depend on libstdc++, which dpkg-shlibdeps and rpmbuild name.
+      # rpm: rpmbuild. squashfs-tools: the AppImage.
       - name: Install build dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            pkg-config dpkg-dev desktop-file-utils \
+            pkg-config g++ dpkg-dev rpm squashfs-tools desktop-file-utils \
             libfontconfig-dev libfreetype-dev libwayland-dev \
             libxkbcommon-dev libxkbcommon-x11-dev libx11-xcb-dev libxcb1-dev \
             libwebkit2gtk-4.1-dev
@@ -32,15 +35,36 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       # Every platform's crates: the license list reads `cargo metadata --offline`.
       - run: cargo fetch --locked
-      # Saved web pages open in Muxus windows (WebKitGTK; the package depends on it).
+      # Saved web pages open in Muxus windows (WebKitGTK; the packages depend on it).
       - run: cargo build --release --locked -p muxus-app --features webview
-      - run: packaging/build-deb.sh
+      # A binary built against a newer glibc than the packages are meant for would keep
+      # Muxus from starting on older distributions.
+      - name: Verify the glibc baseline
+        run: packaging/verify-glibc.sh
+      - name: Build the packages
         env:
           MUXUS_PACKAGE_DIR: dist
+        run: |
+          packaging/build-deb.sh
+          packaging/build-rpm.sh
+          packaging/build-appimage.sh
+          packaging/release-feed.sh dist
+      # The packages are built on Ubuntu, where a dependency that another distribution does
+      # not have, or names differently, goes unnoticed: each is installed on clean systems
+      # and Muxus is started there.
+      - name: Install the Debian package on Debian and Ubuntu
+        run: packaging/verify-package.sh dist/*.deb
+      - name: Install the RPM on Fedora, Rocky Linux and openSUSE
+        run: packaging/verify-package.sh dist/*.rpm
       - uses: actions/upload-artifact@v4
         with:
-          name: muxus-linux-deb
-          path: dist/*.deb
+          name: muxus-linux-packages
+          path: |
+            dist/*.deb
+            dist/*.rpm
+            dist/*.AppImage
+            dist/latest-linux.yml
+            dist/SHA256SUMS-linux.txt
           if-no-files-found: error
 
   dmg:
@@ -71,6 +95,11 @@ jobs:
   windows:
     name: Windows (.zip)
     runs-on: windows-2022
+    # The zip is unpacked and run, and Windows does not come with the Visual C++ runtime:
+    # the program would ask for vcruntime140.dll and, for the C++ of the terminal engine
+    # (simdutf), msvcp140.dll. The runtime is linked in instead.
+    env:
+      RUSTFLAGS: -C target-feature=+crt-static
     steps:
       - uses: actions/checkout@v4
       # aws-lc-sys assembles its crypto code with NASM on Windows.
@@ -80,6 +109,10 @@ jobs:
       # Every platform's crates: the license list reads `cargo metadata --offline`.
       - run: cargo fetch --locked
       - run: cargo build --release --locked -p muxus-app
+      - name: Verify that the programs need no Visual C++ runtime beside them
+        run: |
+          python -I packaging/pe_imports.py target/release/muxus.exe --forbid vcruntime msvcp
+          python -I packaging/pe_imports.py target/release/muxus-hidden-cmd.exe --forbid vcruntime msvcp
       # The X server for X11 forwarding, which muxus.exe finds next to it. VcXsrv is GPLv3:
       # its corresponding source travels with the zip, as the bundled NOTICE.txt promises.
       - run: cargo xtask vcxsrv

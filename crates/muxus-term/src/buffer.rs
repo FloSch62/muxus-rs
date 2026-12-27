@@ -39,6 +39,17 @@ pub trait TextBuffer {
     fn is_wrapped(&self, line: usize) -> bool;
     /// The cells of one line, or `None` past the end.
     fn line_cells(&self, line: usize) -> Option<Vec<CellText>>;
+    /// The text of one line without the blank cells at its end (`translateToString(true)`).
+    /// A buffer that can read its text without building every cell does so here: a search
+    /// reads every line of the scrollback.
+    fn line_string(&self, line: usize) -> Option<String> {
+        self.line_cells(line)
+            .map(|cells| translate_to_string(&cells, true, 0, None))
+    }
+    /// Whether a cell is drawn underlined. A buffer of plain text has no styles.
+    fn is_underlined(&self, _line: usize, _col: usize) -> bool {
+        false
+    }
 }
 
 /// Index just past the last cell with content, counting a wide character's full width.

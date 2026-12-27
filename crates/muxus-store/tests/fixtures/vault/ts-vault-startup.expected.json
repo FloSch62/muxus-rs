@@ -1,7 +1,7 @@
 {
  "masterPassword": "master-pass-12",
  "policy": "startup",
- "vaultId": "UFDfa-q6tQ-gEqnWrOxjag",
+ "vaultId": "oPoppk0ZtvZ7NKP52u5XHw",
  "kdf": {
   "cost": 1024,
   "blockSize": 8,
@@ -12,7 +12,7 @@
  "sshPassword": "remote-pässword-🔑",
  "folderAccount": "WyJmb2xkZXIiLCJmb2xkZXItcm93LTEiXQ",
  "folderPassword": "folder-secret",
- "secretId": "Wp_gMl_C_vxtT9wyG1uEv",
+ "secretId": "Nf2mBL1eRyi4A8ufHMTgc",
  "secretName": "Core enable",
  "secretUsername": "admin",
  "secretValue": "enable-secret",
@@ -24,25 +24,25 @@
   "credentialCount": 2,
   "credentials": [
    {
-    "id": "Q3PLlgaTf1lVFWSmcE1wW",
+    "id": "QGDUYofgODLgHeMAieCvE",
     "label": "alice@router.example:22",
-    "createdAt": "2026-10-12 13:33:39",
-    "updatedAt": "2026-10-12 13:33:39"
+    "createdAt": "2026-12-26T19:14:17Z",
+    "updatedAt": "2026-12-26T19:14:17Z"
    },
    {
-    "id": "sc3r-QL6g8hKDTYfJykCk",
+    "id": "Rdz6OzCKOhLhOsyRxTgTp",
     "label": "Folder Prod",
-    "createdAt": "2026-10-12 13:33:39",
-    "updatedAt": "2026-10-12 13:33:39"
+    "createdAt": "2026-12-26T19:14:17Z",
+    "updatedAt": "2026-12-26T19:14:17Z"
    }
   ],
   "secrets": [
    {
-    "id": "Wp_gMl_C_vxtT9wyG1uEv",
+    "id": "Nf2mBL1eRyi4A8ufHMTgc",
     "name": "Core enable",
     "username": "admin",
-    "createdAt": "2026-10-12 13:33:39",
-    "updatedAt": "2026-10-12 13:33:39"
+    "createdAt": "2026-12-26T19:14:17Z",
+    "updatedAt": "2026-12-26T19:14:17Z"
    }
   ]
  }

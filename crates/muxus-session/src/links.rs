@@ -1033,13 +1033,19 @@ impl LinkHandlers {
 }
 
 impl Backend {
-    fn link_handlers_for_process(&self) -> Option<LinkHandlers> {
-        let environment = self.shared.local_environment();
+    /// The handlers of this process, with the environment that lasts: a window is there
+    /// before the login shell's PATH is known, and what the handlers look for or start may
+    /// be on it (`environmentReady` in `link-ipc.ts`). Whoever asks does not stand still
+    /// while that environment is read.
+    async fn link_handlers_for_process(
+        shared: Arc<crate::backend::Shared>,
+    ) -> Option<LinkHandlers> {
+        let environment = shared.local_environment_when_read().await;
         LinkHandlers::for_process(
             environment.platform,
             &environment.vars,
-            &self.shared.config.home,
-            &self.shared.config.paths.user_data,
+            &shared.config.home,
+            &shared.config.paths.user_data,
             !cfg!(debug_assertions),
         )
     }
@@ -1047,9 +1053,9 @@ impl Backend {
     /// Whether ssh:// and telnet:// links open in Muxus (`muxus:link-handlers:get`); `None`
     /// where the platform has no registration.
     pub async fn link_handlers(&self) -> ApiResult<Option<LinkHandlerState>> {
-        let handlers = self.link_handlers_for_process();
+        let shared = self.shared.clone();
         self.spawn(async move {
-            Ok(match handlers {
+            Ok(match Self::link_handlers_for_process(shared).await {
                 Some(handlers) => Some(handlers.state().await),
                 None => None,
             })
@@ -1062,9 +1068,9 @@ impl Backend {
         &self,
         scheme: ConnectionLinkScheme,
     ) -> ApiResult<Option<LinkHandlerRegistration>> {
-        let handlers = self.link_handlers_for_process();
+        let shared = self.shared.clone();
         self.spawn(async move {
-            let Some(handlers) = handlers else {
+            let Some(handlers) = Self::link_handlers_for_process(shared).await else {
                 return Ok(None);
             };
             let result = handlers.register(scheme).await;

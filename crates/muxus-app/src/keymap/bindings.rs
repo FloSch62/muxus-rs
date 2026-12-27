@@ -2,7 +2,9 @@
 
 use std::collections::{HashMap, HashSet};
 
-use super::chords::{ChordEvent, IS_MAC, chord_signature, event_signature, parse_chord_on};
+use super::chords::{
+    ChordEvent, IS_LINUX, IS_MAC, chord_signature, event_signature, parse_chord_on,
+};
 use super::commands::{KEY_COMMANDS, KeyCommand};
 
 /// Command id → chords, replacing that command's defaults. An empty list
@@ -41,30 +43,78 @@ fn same_chord(left: &str, right: &str) -> bool {
     }
 }
 
-/// Signature → commands, in catalog order. Several commands can share a
-/// signature after rebinding; the dispatcher tries each until one applies and
-/// the shortcut settings surface them as a conflict.
-#[derive(Clone, Debug, Default)]
-pub struct BindingIndex {
-    by_signature: HashMap<String, Vec<&'static KeyCommand>>,
+/// The platform a keymap is read on: `Mod`, and whether AltGr arrives as Ctrl+Alt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KeymapPlatform {
+    pub is_mac: bool,
+    pub is_linux: bool,
 }
 
-impl BindingIndex {
+impl KeymapPlatform {
+    pub const HERE: KeymapPlatform = KeymapPlatform {
+        is_mac: IS_MAC,
+        is_linux: IS_LINUX,
+    };
+
+    /// Windows can report AltGr as Ctrl+Alt. A symbol from a letter key, such as {
+    /// from AltGr+B on a Hungarian keyboard, is typing and no shortcut
+    /// (`typesWithAltGr`).
+    pub fn types_with_alt_gr(self, event: &ChordEvent) -> bool {
+        if self.is_mac || self.is_linux || !event.ctrl_key || !event.alt_key {
+            return false;
+        }
+        let letter_key = event
+            .code
+            .strip_prefix("Key")
+            .is_some_and(|rest| rest.len() == 1 && rest.as_bytes()[0].is_ascii_uppercase());
+        let mut typed = event.key.chars();
+        let symbol =
+            matches!((typed.next(), typed.next()), (Some(only), None) if !only.is_alphabetic());
+        letter_key && symbol
+    }
+}
+
+/// Signature → commands: those whose chords the user chose, then the extra ones
+/// (command buttons with a shortcut), then the defaults, so a new default never
+/// takes a chord away from what it was given to. Several commands can share a
+/// signature after rebinding; the dispatcher tries each until one applies and
+/// the shortcut settings surface them as a conflict.
+#[derive(Clone, Debug)]
+pub struct BindingIndex<'a> {
+    by_signature: HashMap<String, Vec<&'a KeyCommand>>,
+    platform: KeymapPlatform,
+}
+
+impl BindingIndex<'static> {
     pub fn new(overrides: &KeybindingOverrides) -> Self {
-        Self::for_catalog(&KEY_COMMANDS, overrides, IS_MAC)
+        Self::for_catalog(&KEY_COMMANDS, &[], overrides, KeymapPlatform::HERE)
+    }
+}
+
+impl<'a> BindingIndex<'a> {
+    /// The index of the app's commands and `extra`, the command buttons with a shortcut.
+    pub fn with_extra(overrides: &KeybindingOverrides, extra: &'a [KeyCommand]) -> Self {
+        Self::for_catalog(&KEY_COMMANDS, extra, overrides, KeymapPlatform::HERE)
     }
 
-    /// The index over another catalog, read as `is_mac` says (the keymap of another
+    /// The index over another catalog, read as `platform` says (the keymap of another
     /// platform, for tests).
     pub fn for_catalog(
-        commands: &'static [KeyCommand],
+        commands: &'a [KeyCommand],
+        extra: &'a [KeyCommand],
         overrides: &KeybindingOverrides,
-        is_mac: bool,
+        platform: KeymapPlatform,
     ) -> Self {
-        let mut by_signature: HashMap<String, Vec<&'static KeyCommand>> = HashMap::new();
-        for command in commands {
+        let chosen = |command: &&KeyCommand| overrides.contains_key(&command.id);
+        let by_choice = commands
+            .iter()
+            .filter(chosen)
+            .chain(extra)
+            .chain(commands.iter().filter(|command| !chosen(command)));
+        let mut by_signature: HashMap<String, Vec<&'a KeyCommand>> = HashMap::new();
+        for command in by_choice {
             for text in command_chords(command, overrides) {
-                let Some(chord) = parse_chord_on(text, is_mac) else {
+                let Some(chord) = parse_chord_on(text, platform.is_mac) else {
                     continue;
                 };
                 by_signature
@@ -73,11 +123,14 @@ impl BindingIndex {
                     .push(command);
             }
         }
-        BindingIndex { by_signature }
+        BindingIndex {
+            by_signature,
+            platform,
+        }
     }
 
     /// Commands bound to a chord signature, most relevant first.
-    pub fn get(&self, signature: &str) -> &[&'static KeyCommand] {
+    pub fn get(&self, signature: &str) -> &[&'a KeyCommand] {
         self.by_signature
             .get(signature)
             .map(Vec::as_slice)
@@ -86,33 +139,79 @@ impl BindingIndex {
 
     /// The hot keydown path: commands a key press would trigger. Keep one
     /// index per preference change rather than building it per key.
-    pub fn commands_for_event(&self, event: &ChordEvent) -> &[&'static KeyCommand] {
+    pub fn commands_for_event(&self, event: &ChordEvent) -> &[&'a KeyCommand] {
+        if self.platform.types_with_alt_gr(event) {
+            return &[];
+        }
         self.get(&event_signature(event))
     }
 
-    pub fn signatures(&self) -> impl Iterator<Item = (&String, &Vec<&'static KeyCommand>)> {
+    pub fn signatures(&self) -> impl Iterator<Item = (&String, &Vec<&'a KeyCommand>)> {
         self.by_signature.iter()
     }
 }
 
-pub fn build_binding_index(overrides: &KeybindingOverrides) -> BindingIndex {
+pub fn build_binding_index(overrides: &KeybindingOverrides) -> BindingIndex<'static> {
     BindingIndex::new(overrides)
 }
 
 /// Commands that a chord would trigger, most relevant first.
 pub fn commands_for_chord(text: &str, overrides: &KeybindingOverrides) -> Vec<&'static KeyCommand> {
+    commands_for_chord_with(text, overrides, &[])
+}
+
+/// `commandsForChord` with the command buttons that carry a shortcut.
+pub fn commands_for_chord_with<'a>(
+    text: &str,
+    overrides: &KeybindingOverrides,
+    extra: &'a [KeyCommand],
+) -> Vec<&'a KeyCommand> {
     let Some(chord) = parse_chord_on(text, IS_MAC) else {
         return Vec::new();
     };
-    BindingIndex::new(overrides)
+    BindingIndex::with_extra(overrides, extra)
         .get(&chord_signature(&chord))
         .to_vec()
 }
 
+/// The other commands that answer to one of a command's chords (`commandsSharingChords`).
+pub fn commands_sharing_chords<'a>(
+    command: &KeyCommand,
+    overrides: &KeybindingOverrides,
+    extra: &'a [KeyCommand],
+) -> Vec<&'a KeyCommand> {
+    let index = BindingIndex::with_extra(overrides, extra);
+    let chords = if command.category == super::commands::CommandCategory::Buttons {
+        command.default_chords.as_slice()
+    } else {
+        command_chords(command, overrides)
+    };
+    let mut sharing: Vec<&'a KeyCommand> = Vec::new();
+    for text in chords {
+        let Some(chord) = parse_chord_on(text, IS_MAC) else {
+            continue;
+        };
+        for other in index.get(&chord_signature(&chord)) {
+            if other.id != command.id && !sharing.iter().any(|seen| seen.id == other.id) {
+                sharing.push(other);
+            }
+        }
+    }
+    sharing
+}
+
 /// Command ids that share at least one chord with another command.
 pub fn conflicting_command_ids(overrides: &KeybindingOverrides) -> HashSet<String> {
+    conflicting_command_ids_with(overrides, &[])
+}
+
+/// `conflictingCommandIds` with the command buttons that carry a shortcut.
+pub fn conflicting_command_ids_with(
+    overrides: &KeybindingOverrides,
+    extra: &[KeyCommand],
+) -> HashSet<String> {
     let mut conflicts = HashSet::new();
-    for (_, commands) in BindingIndex::new(overrides).signatures() {
+    for (_, commands) in BindingIndex::with_extra(overrides, extra).signatures() {
         if commands.len() < 2 {
             continue;
         }
@@ -182,10 +281,12 @@ mod tests {
 
     #[test]
     fn leaves_the_shell_the_keys_it_owns() {
-        // Ctrl+2…Ctrl+8 are control characters (Ctrl+3 is Escape) and Ctrl+W
-        // deletes a word, so away from macOS neither can be a shortcut.
+        // Ctrl+2…Ctrl+8 are control characters (Ctrl+3 is Escape), Ctrl+W deletes
+        // a word and Ctrl+B is tmux's prefix, so away from macOS none can be a shortcut.
         assert!(for_chord("Ctrl+Digit3").is_empty());
         assert!(for_chord("Ctrl+KeyW").is_empty());
+        assert!(for_chord("Ctrl+KeyB").is_empty());
+        assert_eq!(for_chord("Ctrl+Alt+KeyB"), vec!["app.sidebar"]);
         assert_eq!(for_chord("Alt+Digit3"), vec!["tab.select.3"]);
         assert_eq!(for_chord("Ctrl+Shift+KeyW"), vec!["tab.close"]);
     }
@@ -278,6 +379,54 @@ mod tests {
     }
 
     #[test]
+    fn asks_what_the_person_gave_a_chord_to_before_what_has_it_by_default() {
+        let chord = key_command("app.sidebar").unwrap().default_chords[0].clone();
+        let mut button = key_command("pane.zoom").unwrap().clone();
+        button.id = "button.deploy".into();
+        button.default_chords = vec![chord.clone()];
+        let buttons = [button];
+        let first = |overrides: &KeybindingOverrides, extra: &[KeyCommand]| {
+            commands_for_chord_with(&chord, overrides, extra)[0]
+                .id
+                .clone()
+        };
+        assert_eq!(first(&none(), &[]), "app.sidebar");
+        assert_eq!(
+            first(
+                &overrides(&[("terminal.send-break", &[chord.as_str()])]),
+                &[]
+            ),
+            "terminal.send-break"
+        );
+        assert_eq!(first(&none(), &buttons), "button.deploy");
+        // Still a clash that the settings point out.
+        let mut conflicts: Vec<_> = conflicting_command_ids_with(&none(), &buttons)
+            .into_iter()
+            .collect();
+        conflicts.sort();
+        assert_eq!(conflicts, vec!["app.sidebar", "button.deploy"]);
+    }
+
+    // shortcut sheet
+
+    #[test]
+    fn names_every_other_command_a_shortcut_is_shared_with() {
+        let overrides = overrides(&[("pane.focus.previous", &["Mod+Shift+F", "Mod+Shift+T"])]);
+        let shared = |id: &str| -> Vec<String> {
+            commands_sharing_chords(key_command(id).unwrap(), &overrides, &[])
+                .iter()
+                .map(|command| command.title.clone())
+                .collect()
+        };
+        assert_eq!(
+            shared("pane.focus.previous"),
+            ["Find in terminal", "New tab"]
+        );
+        assert_eq!(shared("terminal.find"), ["Focus previous pane"]);
+        assert!(shared("pane.zoom").is_empty());
+    }
+
+    #[test]
     fn leaves_send_break_unbound_until_a_chord_is_recorded_for_it() {
         assert!(
             key_command("terminal.send-break")
@@ -285,9 +434,9 @@ mod tests {
                 .default_chords
                 .is_empty()
         );
-        let bound = overrides(&[("terminal.send-break", &["Ctrl+Alt+KeyB"])]);
+        let bound = overrides(&[("terminal.send-break", &["Ctrl+Alt+KeyK"])]);
         assert_eq!(
-            ids(&commands_for_chord("Ctrl+Alt+KeyB", &bound)),
+            ids(&commands_for_chord("Ctrl+Alt+KeyK", &bound)),
             vec!["terminal.send-break"]
         );
         assert!(!conflicting_command_ids(&bound).contains("terminal.send-break"));
@@ -332,9 +481,8 @@ mod tests {
 
     #[test]
     fn falls_back_to_the_physical_key_when_the_character_is_mangled() {
-        // AZERTY types "&" where QWERTY has 1; macOS turns Option+1 into "¡".
+        // AZERTY types "&" where QWERTY has 1.
         assert_eq!(event_ids(alt("&", "Digit1")), vec!["tab.select.1"]);
-        assert_eq!(event_ids(alt("¡", "Digit1")), vec!["tab.select.1"]);
         // Digits typed as digits resolve the same way.
         assert_eq!(event_ids(alt("1", "Digit1")), vec!["tab.select.1"]);
     }
@@ -391,28 +539,51 @@ mod tests {
 /// macOS-only chords are fixed when the catalog is built.
 #[cfg(test)]
 mod platform_tests {
-    use super::super::chords::key_event;
-    use super::super::commands::build_commands_for;
+    use super::super::chords::{key_event, parse_chord_on};
+    use super::super::commands::build_commands_on;
     use super::*;
 
+    const MAC: KeymapPlatform = KeymapPlatform {
+        is_mac: true,
+        is_linux: false,
+    };
+    const WINDOWS: KeymapPlatform = KeymapPlatform {
+        is_mac: false,
+        is_linux: false,
+    };
+    const LINUX: KeymapPlatform = KeymapPlatform {
+        is_mac: false,
+        is_linux: true,
+    };
+
     fn catalog(is_mac: bool) -> &'static [KeyCommand] {
-        Box::leak(build_commands_for(is_mac).into_boxed_slice())
+        Box::leak(build_commands_on(is_mac, false).into_boxed_slice())
     }
 
     struct Keymap {
+        platform: KeymapPlatform,
         commands: &'static [KeyCommand],
-        index: BindingIndex,
+        index: BindingIndex<'static>,
     }
 
-    fn keymap_on(is_mac: bool) -> Keymap {
-        let commands = catalog(is_mac);
+    fn keymap_on(platform: KeymapPlatform) -> Keymap {
+        let commands = catalog(platform.is_mac);
         Keymap {
+            platform,
             commands,
-            index: BindingIndex::for_catalog(commands, &KeybindingOverrides::new(), is_mac),
+            index: BindingIndex::for_catalog(commands, &[], &KeybindingOverrides::new(), platform),
         }
     }
 
     impl Keymap {
+        fn event_ids(&self, event: &ChordEvent) -> Vec<&str> {
+            self.index
+                .commands_for_event(event)
+                .iter()
+                .map(|command| command.id.as_str())
+                .collect()
+        }
+
         fn command_ids(
             &self,
             code: &str,
@@ -421,8 +592,13 @@ mod platform_tests {
             shift: bool,
             meta: bool,
         ) -> Vec<&str> {
+            self.event_ids(&key_event(code, code, ctrl, alt, shift, meta))
+        }
+
+        fn chord_ids(&self, text: &str) -> Vec<&str> {
+            let chord = parse_chord_on(text, self.platform.is_mac).unwrap();
             self.index
-                .commands_for_event(&key_event(code, code, ctrl, alt, shift, meta))
+                .get(&chord_signature(&chord))
                 .iter()
                 .map(|command| command.id.as_str())
                 .collect()
@@ -444,11 +620,44 @@ mod platform_tests {
         }
     }
 
+    // ---- the sidebar shortcut ----
+
+    fn sidebar_answers(platform: KeymapPlatform, event: &ChordEvent) -> bool {
+        keymap_on(platform)
+            .event_ids(event)
+            .contains(&"app.sidebar")
+    }
+
+    #[test]
+    fn the_sidebar_is_command_b_on_macos_and_ctrl_alt_b_elsewhere() {
+        let mac = keymap_on(MAC);
+        assert_eq!(mac.chord_ids("Meta+KeyB"), ["app.sidebar"]);
+        assert!(mac.chord_ids("Ctrl+Alt+KeyB").is_empty());
+        assert!(mac.conflicts().is_empty());
+
+        let pressed = key_event("b", "KeyB", true, true, false, false);
+        assert!(sidebar_answers(WINDOWS, &pressed));
+        assert!(sidebar_answers(LINUX, &pressed));
+        // A Greek keyboard has another letter there, and no Latin one at all.
+        let greek = key_event("β", "KeyB", true, true, false, false);
+        assert!(sidebar_answers(WINDOWS, &greek));
+    }
+
+    #[test]
+    fn the_sidebar_leaves_a_character_typed_with_altgr_b_alone() {
+        // Windows reports AltGr as Ctrl+Alt; it types { on a Hungarian keyboard.
+        let alt_gr = key_event("{", "KeyB", true, true, false, false);
+        assert!(!sidebar_answers(WINDOWS, &alt_gr));
+        // Linux reports it as a modifier of its own.
+        let own = key_event("{", "KeyB", false, false, false, false);
+        assert!(!sidebar_answers(LINUX, &own));
+    }
+
     // ---- line jumps ----
 
     #[test]
     fn line_jumps_take_exactly_command_left_and_right_on_macos() {
-        let mac = keymap_on(true);
+        let mac = keymap_on(MAC);
         assert_eq!(
             mac.command_ids("ArrowLeft", false, false, false, true),
             ["terminal.line-start"]
@@ -474,25 +683,27 @@ mod platform_tests {
 
     #[test]
     fn line_jumps_have_no_default_chord_on_windows_and_linux() {
-        let other = keymap_on(false);
-        assert!(
-            other
-                .command("terminal.line-start")
-                .default_chords
-                .is_empty()
-        );
-        assert!(other.command("terminal.line-end").default_chords.is_empty());
-        assert!(
-            other
-                .command_ids("ArrowLeft", true, false, false, false)
-                .is_empty()
-        );
+        for platform in [WINDOWS, LINUX] {
+            let other = keymap_on(platform);
+            assert!(
+                other
+                    .command("terminal.line-start")
+                    .default_chords
+                    .is_empty()
+            );
+            assert!(other.command("terminal.line-end").default_chords.is_empty());
+            assert!(
+                other
+                    .command_ids("ArrowLeft", true, false, false, false)
+                    .is_empty()
+            );
+        }
     }
 
     #[test]
     fn line_jumps_only_answer_chords_pressed_in_a_focused_terminal() {
-        for is_mac in [true, false] {
-            let keymap = keymap_on(is_mac);
+        for platform in [MAC, WINDOWS, LINUX] {
+            let keymap = keymap_on(platform);
             assert!(keymap.command("terminal.line-start").types_into_session);
             assert!(keymap.command("terminal.line-end").types_into_session);
             assert!(!keymap.command("terminal.copy").types_into_session);
@@ -503,7 +714,7 @@ mod platform_tests {
 
     #[test]
     fn pane_focus_leaves_option_arrow_to_word_jumps_on_macos() {
-        let mac = keymap_on(true);
+        let mac = keymap_on(MAC);
         // Two panes side by side must not turn the word jump into a focus change.
         assert!(
             mac.command_ids("ArrowLeft", false, true, false, false)
@@ -524,11 +735,80 @@ mod platform_tests {
 
     #[test]
     fn pane_focus_stays_on_alt_arrow_on_windows_and_linux() {
-        let other = keymap_on(false);
-        assert_eq!(
-            other.command_ids("ArrowLeft", false, true, false, false),
-            ["pane.focus.left"]
-        );
-        assert!(other.conflicts().is_empty());
+        for platform in [WINDOWS, LINUX] {
+            let other = keymap_on(platform);
+            assert_eq!(
+                other.command_ids("ArrowLeft", false, true, false, false),
+                ["pane.focus.left"]
+            );
+            assert!(other.conflicts().is_empty());
+        }
+    }
+
+    // ---- Option on macOS ----
+
+    #[test]
+    fn option_types_the_character_of_the_keyboard_layout_instead_of_selecting_a_tab() {
+        let mac = keymap_on(MAC);
+        let option = |key: &str, code: &str| key_event(key, code, false, true, false, false);
+        let option_shift = |key: &str, code: &str| key_event(key, code, false, true, true, false);
+        // British: # is Option+3, € is Option+2.
+        assert!(mac.event_ids(&option("#", "Digit3")).is_empty());
+        assert!(mac.event_ids(&option("€", "Digit2")).is_empty());
+        // German: | { } are Option+7, 8 and 9.
+        assert!(mac.event_ids(&option("|", "Digit7")).is_empty());
+        assert!(mac.event_ids(&option("{", "Digit8")).is_empty());
+        assert!(mac.event_ids(&option("}", "Digit9")).is_empty());
+        // French: { is Option+( on the 5 key.
+        assert!(mac.event_ids(&option("{", "Digit5")).is_empty());
+        // US: ± and — are Option+Shift on = and -.
+        assert!(mac.event_ids(&option_shift("±", "Equal")).is_empty());
+        assert!(mac.event_ids(&option_shift("—", "Minus")).is_empty());
+    }
+
+    #[test]
+    fn numbered_tabs_are_selected_with_command_on_macos() {
+        let mac = keymap_on(MAC);
+        let command = |digit: u32| {
+            let key = digit.to_string();
+            key_event(&key, &format!("Digit{digit}"), false, false, false, true)
+        };
+        assert_eq!(mac.event_ids(&command(3)), ["tab.select.3"]);
+        assert_eq!(mac.event_ids(&command(9)), ["tab.select.last"]);
+        assert_eq!(mac.command("tab.select.3").default_chords, ["Mod+Digit3"]);
+    }
+
+    #[test]
+    fn option_is_in_no_default_chord_that_would_shadow_a_typed_character() {
+        // Keys Option cannot turn into a character.
+        let characterless = |code: &str| {
+            code.starts_with("Arrow")
+                || code.starts_with("Page")
+                || matches!(
+                    code,
+                    "Home" | "End" | "Enter" | "Tab" | "Escape" | "Backspace" | "Delete" | "Insert"
+                )
+                || (code.starts_with('F')
+                    && code[1..].chars().next().is_some_and(|c| c.is_ascii_digit()))
+        };
+        let shadowing: Vec<&String> = catalog(true)
+            .iter()
+            .flat_map(|command| command.default_chords.iter())
+            .filter(|text| {
+                let chord = parse_chord_on(text, true).unwrap();
+                chord.alt && !chord.ctrl && !chord.meta && !characterless(&chord.code)
+            })
+            .collect();
+        assert!(shadowing.is_empty(), "{shadowing:?}");
+    }
+
+    #[test]
+    fn the_alt_row_and_the_alt_shift_splits_stay_on_windows_and_linux() {
+        for platform in [WINDOWS, LINUX] {
+            let keymap = keymap_on(platform);
+            assert_eq!(keymap.chord_ids("Alt+Digit3"), ["tab.select.3"]);
+            assert_eq!(keymap.chord_ids("Alt+Shift+Equal"), ["pane.split.right"]);
+            assert_eq!(keymap.chord_ids("Alt+Shift+Minus"), ["pane.split.down"]);
+        }
     }
 }

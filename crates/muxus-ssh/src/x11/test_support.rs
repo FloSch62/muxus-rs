@@ -137,6 +137,8 @@ pub struct FakeChildren {
 pub struct FakeChild {
     pub executable: PathBuf,
     pub args: Vec<String>,
+    /// The directory it was started in.
+    pub cwd: PathBuf,
     port: u16,
     killed: Arc<std::sync::atomic::AtomicBool>,
     exit: Arc<Mutex<Option<tokio::sync::oneshot::Sender<String>>>>,
@@ -189,12 +191,13 @@ impl FakeChildren {
             Box::pin(async move { state })
         };
         let children = self.clone();
-        let spawn = move |executable: &Path, args: &[String], _cwd: &Path| {
+        let spawn = move |executable: &Path, args: &[String], cwd: &Path| {
             let port = 6000 + args[0][1..].parse::<u16>().unwrap();
             let (exit_tx, exit_rx) = tokio::sync::oneshot::channel();
             let child = FakeChild {
                 executable: executable.to_path_buf(),
                 args: args.to_vec(),
+                cwd: cwd.to_path_buf(),
                 port,
                 killed: Arc::default(),
                 exit: Arc::new(Mutex::new(Some(exit_tx))),
@@ -225,6 +228,7 @@ impl FakeChildren {
             auth_directory: Some(auth_directory.to_path_buf()),
             claimed_displays: None,
             command_shell: None,
+            resolve_directory: None,
         }
     }
 

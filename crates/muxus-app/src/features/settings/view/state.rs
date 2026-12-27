@@ -109,8 +109,9 @@ pub struct SectionState {
     pub manager_busy: bool,
     /// The dialog that follows a shared sessions link, changes one or stops following one.
     pub shared_sessions: Option<super::shared_sessions::SharedSessionsModal>,
-    /// Installed WSL distributions (Windows), read when Local shells opens.
-    pub wsl: Option<super::window::Load<Vec<muxus_core::api::WslDistribution>>>,
+    /// Local shells follows the installed WSL distributions (Windows) since it first drew
+    /// them.
+    pub wsl_followed: bool,
     pub update: super::about::UpdateState,
     pub search: super::search::SearchState,
     pub data: super::data::DataState,

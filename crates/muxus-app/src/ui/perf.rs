@@ -2,7 +2,9 @@
 //!
 //! Once a second the log gets one line: frames painted, the largest and the
 //! 95th-percentile gap between frames, terminal output bytes handled, the
-//! longest single output batch on the UI thread, the longest the UI thread was
+//! longest single output batch on the UI thread with what the thread used in it
+//! (its CPU time, how often it gave its core up to wait and how often the system
+//! took the core away for another program), the longest the UI thread was
 //! busy in one go (a 4 ms heartbeat's lateness, measured for two seconds while
 //! tabs open), and the resident memory.
 //! Scenes add `mark` lines around what they measure. Nothing is recorded
@@ -19,6 +21,8 @@ struct Window {
     bytes: u64,
     batches: u32,
     max_batch: Duration,
+    /// What the thread used in that longest batch, where the system tells it.
+    max_batch_use: Option<ThreadUse>,
     /// The longest the UI thread kept a 4 ms heartbeat waiting: how long it was busy
     /// in one go. Frame gaps also count idle time, when nothing needed painting.
     max_block: Duration,
@@ -68,6 +72,59 @@ pub fn rss_kib() -> Option<u64> {
         .and_then(|value| value.parse().ok())
 }
 
+/// What a thread has used so far.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ThreadUse {
+    /// CPU time, its own and the kernel's on its behalf: a page fault counts, waiting does not.
+    pub cpu: Duration,
+    /// Times it gave its core up to wait for something (a lock, a read, a write).
+    pub waits: u64,
+    /// Times the system took its core away for another program.
+    pub preempted: u64,
+}
+
+impl ThreadUse {
+    /// What the thread used since `earlier`.
+    pub fn since(self, earlier: Self) -> Self {
+        Self {
+            cpu: self.cpu.saturating_sub(earlier.cpu),
+            waits: self.waits.saturating_sub(earlier.waits),
+            preempted: self.preempted.saturating_sub(earlier.preempted),
+        }
+    }
+}
+
+/// What the calling thread has used so far, where the system tells it (Linux, where
+/// `hack/perf.sh` runs the app).
+pub fn thread_use() -> Option<ThreadUse> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut time = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: `time` is a valid timespec for the call to fill.
+        if unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut time) } != 0 {
+            return None;
+        }
+        // SAFETY: a rusage is plain numbers, for which all zeroes is a value.
+        let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+        // SAFETY: `usage` is a valid rusage for the call to fill.
+        if unsafe { libc::getrusage(libc::RUSAGE_THREAD, &mut usage) } != 0 {
+            return None;
+        }
+        Some(ThreadUse {
+            cpu: Duration::new(time.tv_sec as u64, time.tv_nsec as u32),
+            waits: usage.ru_nvcsw as u64,
+            preempted: usage.ru_nivcsw as u64,
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
 impl PerfLog {
     fn write_line(&self, line: &str) {
         let elapsed = self.start.elapsed().as_secs_f64();
@@ -87,12 +144,16 @@ impl PerfLog {
         lock(&self.window).frames.push(now);
     }
 
-    /// One batch of terminal output went through the UI thread.
-    pub fn batch(&self, bytes: usize, took: Duration) {
+    /// One batch of terminal output went through the UI thread in `took`, in which the thread
+    /// used `used` ([`thread_use`] before and after).
+    pub fn batch(&self, bytes: usize, took: Duration, used: Option<ThreadUse>) {
         let mut window = lock(&self.window);
         window.bytes += bytes as u64;
         window.batches += 1;
-        window.max_batch = window.max_batch.max(took);
+        if took > window.max_batch {
+            window.max_batch = took;
+            window.max_batch_use = used;
+        }
     }
 
     /// The UI heartbeat woke `late` after it was due.
@@ -134,8 +195,22 @@ impl PerfLog {
         } else {
             gaps[((gaps.len() as f64 * 0.95).ceil() as usize).min(gaps.len()) - 1]
         };
+        // The longest batch can be none of the app's doing on a busy machine: beside it, the
+        // time the thread ran in it (as long as the batch when it kept its core) and how it
+        // lost the core.
+        let batch_cpu = window
+            .max_batch_use
+            .map(|used| {
+                format!(
+                    " max_batch_cpu_ms={:.1} max_batch_waits={} max_batch_preempted={}",
+                    used.cpu.as_secs_f64() * 1000.0,
+                    used.waits,
+                    used.preempted
+                )
+            })
+            .unwrap_or_default();
         self.write_line(&format!(
-            "tick frames={} max_gap_ms={max_gap:.1} p95_gap_ms={p95:.1} bytes={} batches={} max_batch_ms={:.1} max_block_ms={:.1} rss_kib={}",
+            "tick frames={} max_gap_ms={max_gap:.1} p95_gap_ms={p95:.1} bytes={} batches={} max_batch_ms={:.1}{batch_cpu} max_block_ms={:.1} rss_kib={}",
             window.frames.len(),
             window.bytes,
             window.batches,

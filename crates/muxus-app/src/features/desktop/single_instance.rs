@@ -478,10 +478,18 @@ mod tests {
             .join(format!("{}.sock", instance_name(data.path())));
         drop(primary);
         std::fs::write(&socket, b"stale").unwrap();
-        assert!(matches!(
-            acquire_in(runtime.path(), data.path(), &argv(&[])).unwrap(),
-            Acquired::Primary(_)
-        ));
+        // In this test binary a child process that another test is starting holds a copy of
+        // the lock from its fork to its exec, so the takeover may need a moment.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            match acquire_in(runtime.path(), data.path(), &argv(&[])).unwrap() {
+                Acquired::Primary(_) => break,
+                Acquired::Secondary { .. } if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Acquired::Secondary { .. } => panic!("the next launch takes over"),
+            }
+        }
     }
 
     #[cfg(unix)]

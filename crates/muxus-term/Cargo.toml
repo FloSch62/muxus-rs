@@ -11,13 +11,24 @@ rust-version.workspace = true
 async-channel = "2"
 base64 = "0.23"
 chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
-fancy-regex = "0.20"
+fancy-regex = "0.22"
+# Pictures in the terminal: what kitty's protocol sends packed is zlib, and the files it and
+# iTerm2's protocol send are PNG, JPEG, GIF and WebP, read as a browser reads them for the
+# image addon of xterm.js.
+flate2 = "1"
 futures-lite = "2"
+image = { version = "0.25", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
 memchr = "2"
 muxus-core.workspace = true
-par-term-emu-core-rust = { version = "=0.84.1", default-features = false }
 percent-encoding = "2"
 regex = "1"
+# The terminal engine: Rio's terminal core. Pinned exactly, as its API is Rio's own internals and
+# moves with every release. In the library only `src/engine.rs` and its modules name its types;
+# the throughput example feeds the engine alone as well, to tell its share of the time.
+rio-vt = { version = "=0.6.0", default-features = false, features = ["graphics"] }
+# The type the engine hands its images over in, which the hooks between its parser and its
+# terminal pass on (`src/engine/hooks.rs`). rio-vt's own dependency, at the version it asks for.
+rio-graphics = { version = "=0.6.0", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 unicode-width = "0.2"

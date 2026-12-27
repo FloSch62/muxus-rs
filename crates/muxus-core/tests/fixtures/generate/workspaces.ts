@@ -18,12 +18,22 @@ const workspaceTabSchema = z.discriminatedUnion('kind', [
   z.object({
     id: z.string().min(1),
     kind: z.literal('terminal'),
+    tool: z.enum(['files', 'ports', 'git', 'workloads', 'stats']).optional(),
     title: z.string().max(500),
+    autoTitle: z.string().max(500).optional(),
     profile: sessionProfileSchema,
     cwdHint: z.string().optional(),
     color: z.string().max(32).optional(),
     pinned: z.boolean().optional(),
     offerReconnect: z.boolean(),
+  }),
+  z.object({
+    id: z.string().min(1),
+    kind: z.enum(['monitor', 'hosts']),
+    title: z.string().max(500),
+    autoTitle: z.string().max(500).optional(),
+    color: z.string().max(32).optional(),
+    pinned: z.boolean().optional(),
   }),
   z.object({
     id: z.string().min(1),
@@ -77,7 +87,14 @@ const workspaceNodeSchema: z.ZodType<WorkspaceNodeInput> = z.lazy(() =>
 const workspaceLayoutSchema = z.object({
   version: z.literal(1),
   root: workspaceNodeSchema.nullable(),
+  groupFocus: z.array(z.object({ tabId: z.string().min(1), tabsOnly: z.boolean(), visible: z.boolean().optional(), order: z.number().int().nonnegative().optional() })).optional(),
   activePaneId: z.string().optional(),
+  tiling: z.enum(['columns', 'rows']).optional(),
+  tabViews: z.array(z.object({
+    tabIds: z.array(z.string().min(1)),
+    share: z.number().min(0.05).max(0.95),
+    front: z.string().min(1).optional(),
+  })).max(4).optional(),
 }).superRefine((layout, ctx) => {
   if (!layout.root) return;
   const nodeIds = new Set<string>();

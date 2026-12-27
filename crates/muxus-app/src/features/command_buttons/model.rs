@@ -48,9 +48,23 @@ pub struct CommandButtons {
     ssh_hosts: Vec<SshHostEntry>,
     saved_hosts: Vec<SavedHostProfile>,
     vault: Option<PasswordVaultStatus>,
+    /// The saved command the dialog opens at (`commandButtonToEdit`).
+    button_to_edit: Option<String>,
 }
 
 impl CommandButtons {
+    /// Have the dialog that opens next open at this saved command, its name ready to be typed
+    /// over (`setCommandButtonsOpen(true, id)`).
+    pub fn edit_button(&mut self, id: &str) {
+        self.button_to_edit = Some(id.to_owned());
+    }
+
+    /// The saved command the dialog opens at, asked for once by the dialog as it opens: a
+    /// dialog opened as a whole finds none.
+    pub fn take_button_to_edit(&mut self) -> Option<String> {
+        self.button_to_edit.take()
+    }
+
     /// Read the hosts (and the vault, when a saved command types a secret).
     pub fn new(backend: Backend, cx: &mut Context<Self>) -> Self {
         let model = Self {
@@ -61,6 +75,7 @@ impl CommandButtons {
             ssh_hosts: Vec::new(),
             saved_hosts: Vec::new(),
             vault: None,
+            button_to_edit: None,
         };
         model.refresh_hosts(cx);
         model.refresh_vault(cx);
@@ -207,6 +222,8 @@ impl CommandButtons {
                     .patch_saved_host_metadata(&entry.id, patch)
                     .await
                     .map(drop),
+                // Only a saved host opens a command group of its own.
+                ManagedHost::Wsl(_) => Ok(()),
             };
             let _ = this.update(cx, |this, cx| match result {
                 Ok(()) => this.refresh_hosts(cx),

@@ -42,6 +42,12 @@
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+# Without GNOME Shell (containers, WSL) the same shot is taken on an Xvfb display.
+if ! command -v gnome-shell >/dev/null 2>&1; then
+  exec "$here/xshot.sh" "$@"
+fi
+
 size=1420x880
 scale=2
 wait=6

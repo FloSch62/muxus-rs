@@ -32,9 +32,41 @@ pub(crate) struct Rule {
     pub target_port: u16,
 }
 
+/// What the engine says of a channel the server did not open, or of a request that found
+/// the connection gone (`engine/src/error.rs`).
+pub(crate) fn engine_error(err: &russh::Error) -> String {
+    use russh::ChannelOpenFailure as Failure;
+    match err {
+        russh::Error::ChannelOpenFailure(reason) => {
+            let text = match reason {
+                Failure::AdministrativelyProhibited => "administratively prohibited".to_string(),
+                Failure::ConnectFailed => "connect failed".to_string(),
+                Failure::UnknownChannelType => "unknown channel type".to_string(),
+                Failure::ResourceShortage => "resource shortage".to_string(),
+                other => format!("{other:?}"),
+            };
+            format!("Channel open failure: {text}")
+        }
+        russh::Error::SendError | russh::Error::Disconnect | russh::Error::HUP => {
+            NOT_CONNECTED.to_string()
+        }
+        russh::Error::KeepaliveTimeout => "Keepalive timeout".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// What a forward asked of a connection that is gone is told.
+const NOT_CONNECTED: &str = "Not connected";
+
 /// Listen on 127.0.0.1, with the port the listener got: the one asked for, or the one the
 /// system picked for port 0 (a web host's private proxy).
-async fn listen(port: u16) -> Result<(TcpListener, u16), Problem> {
+///
+/// `listenProblem`: a listener that could not be bound is the request's fault; a lost
+/// connection is not.
+async fn listen(conn: &ManagedConnection, port: u16) -> Result<(TcpListener, u16), Problem> {
+    if conn.is_closed() {
+        return Err(Problem::internal(NOT_CONNECTED));
+    }
     let listener = TcpListener::bind((LOOPBACK, port)).await.map_err(|err| {
         Problem::bad_request(format!("could not listen on {LOOPBACK}:{port}: {err}"))
     })?;
@@ -70,15 +102,15 @@ where
     .abort_handle()
 }
 
-/// -L: listen locally, open a direct-tcpip channel per client. Returns the listener and the
-/// port it is bound to.
+/// -L: listen locally; each client gets a direct-tcpip channel to the target. Returns the
+/// listener and the port it is bound to.
 pub(crate) async fn start_local(
     conn: Arc<ManagedConnection>,
     rule: Rule,
 ) -> Result<(AbortHandle, u16), Problem> {
-    let (listener, port) = listen(rule.bind_port).await?;
+    let (listener, port) = listen(&conn, rule.bind_port).await?;
     let target = rule.clone();
-    let handle = serve(listener, rule, move |mut socket| {
+    let handle = serve(listener, rule, move |socket| {
         let conn = conn.clone();
         let target = target.clone();
         async move {
@@ -96,11 +128,14 @@ pub(crate) async fn start_local(
                 .await
             {
                 Ok(channel) => {
-                    let mut stream = channel.into_stream();
-                    let _ = tokio::io::copy_bidirectional(&mut socket, &mut stream).await;
+                    super::tunnel::tunnel(channel, socket).await;
                 }
+                // A client whose channel the server refuses is dropped; say why.
                 Err(err) => {
-                    tracing::warn!(%err, forward = %target.id, "forwardOut failed");
+                    tracing::warn!(
+                        err = %engine_error(&err), forward = %target.id,
+                        "forwardOut failed"
+                    );
                 }
             }
         }
@@ -114,7 +149,7 @@ pub(crate) async fn start_dynamic(
     conn: Arc<ManagedConnection>,
     rule: Rule,
 ) -> Result<(AbortHandle, u16), Problem> {
-    let (listener, port) = listen(rule.bind_port).await?;
+    let (listener, port) = listen(&conn, rule.bind_port).await?;
     let handle = serve(listener, rule, move |mut socket| {
         let conn = conn.clone();
         async move {
@@ -138,8 +173,7 @@ pub(crate) async fn start_dynamic(
                         let _ = channel.close().await;
                         return;
                     }
-                    let mut stream = channel.into_stream();
-                    let _ = tokio::io::copy_bidirectional(&mut socket, &mut stream).await;
+                    super::tunnel::tunnel(channel, socket).await;
                 }
                 Err(err) => {
                     tracing::debug!(%err, %host, port, "SOCKS connect through the forward failed");
@@ -177,10 +211,9 @@ impl ServerChannelSink for RemoteDispatch {
         };
         tokio::spawn(async move {
             match TcpStream::connect((host.as_str(), port)).await {
-                Ok(mut socket) => {
+                Ok(socket) => {
                     let _ = socket.set_nodelay(true);
-                    let mut stream = channel.into_stream();
-                    let _ = tokio::io::copy_bidirectional(&mut socket, &mut stream).await;
+                    super::tunnel::tunnel(channel, socket).await;
                 }
                 Err(err) => {
                     tracing::debug!(
@@ -206,7 +239,14 @@ pub(crate) struct RemoteRoute {
     port: u32,
 }
 
-/// -R: ask the server to listen; route incoming channels to the local target.
+impl RemoteRoute {
+    /// The port the server listens on: the one it picked when asked for any.
+    pub(crate) fn port(&self) -> Option<u16> {
+        u16::try_from(self.port).ok()
+    }
+}
+
+/// -R: ask the server to listen; its connections are carried to the local target.
 pub(crate) async fn start_remote(
     dispatchers: &RemoteDispatchers,
     conn: Arc<ManagedConnection>,
@@ -217,14 +257,18 @@ pub(crate) async fn start_remote(
         .handle()
         .tcpip_forward(LOOPBACK, requested)
         .await
-        // ssh2's words for a refused `tcpip-forward`, which the client shows.
-        .map_err(|_| {
-            Problem::bad_request(format!(
-                "remote bind failed: Unable to bind to {LOOPBACK}:{requested}"
-            ))
+        .map_err(|err| {
+            // The engine's words for a server that says no, which the client shows.
+            let why = match err {
+                russh::Error::RequestDenied => {
+                    format!("the server refused to listen on {LOOPBACK}:{requested}")
+                }
+                other => engine_error(&other),
+            };
+            Problem::bad_request(format!("remote bind failed: {why}"))
         })?;
     // The server names the port it picked only when asked for any port.
-    let port = if requested == 0 { allocated } else { requested };
+    let port = if allocated != 0 { allocated } else { requested };
     let dispatch = {
         let mut all = lock(dispatchers);
         let dispatch = all

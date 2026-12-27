@@ -7,14 +7,14 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use russh::client::{Config, Handle, Msg, Session};
+use russh::client::{Config, Handle, Msg, RekeyServerKey, Session};
 use russh::keys::PublicKeyOrCertificate;
 use russh::{Channel, ChannelOpenFailure, Disconnect};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::watch;
 
 use super::auth::{AuthContext, AuthError, AuthLadder, AuthReport, commit_remembered_password};
-use super::chain::{ChainHop, expanded_proxy_command, pinned_host_key_preference};
+use super::chain::{ChainHop, DialPlanError, checked_proxy_command, pinned_host_key_preference};
 use super::deadline::PausableDeadline;
 use super::health::{
     KeepaliveOptions, ObservedStream, TransportActivity, TransportHealth, ssh_keepalive_options,
@@ -96,6 +96,8 @@ struct HostKeyVerifier {
     io: Arc<dyn ConnectIo>,
     store: KnownHostsStore,
     deadline: Arc<PausableDeadline>,
+    /// The user was asked about the key and did not accept it.
+    declined: std::sync::atomic::AtomicBool,
 }
 
 /// State shared between the SSH session task and the rest of Muxus.
@@ -176,10 +178,6 @@ impl russh::client::Handler for ClientHandler {
             // Certificates are never requested (no cert host key algorithms are offered).
             PublicKeyOrCertificate::Certificate(_) => return Ok(false),
         };
-        if let Some(accepted) = lock(&self.shared.accepted_key).clone() {
-            // A re-key must present the key the user already accepted.
-            return Ok(accepted == blob);
-        }
         let verifier = lock(&self.shared.verifier).clone();
         let Some(verifier) = verifier else {
             return Ok(false);
@@ -191,6 +189,19 @@ impl russh::client::Handler for ClientHandler {
         Ok(accepted)
     }
 
+    /// A re-key must present the key the user already accepted: nobody is asked again in the
+    /// middle of a session, so any other key ends it.
+    async fn check_server_key_rekey(
+        &mut self,
+        server_key: RekeyServerKey<'_>,
+    ) -> Result<bool, Self::Error> {
+        let PublicKeyOrCertificate::PublicKey { key, .. } = server_key.presented else {
+            return Ok(false);
+        };
+        let blob = crate::security_keys::public_key_blob(key);
+        Ok(lock(&self.shared.accepted_key).as_ref() == Some(&blob))
+    }
+
     async fn kex_done(
         &mut self,
         _shared_secret: Option<&[u8]>,
@@ -199,7 +210,9 @@ impl russh::client::Handler for ClientHandler {
     ) -> Result<(), Self::Error> {
         *lock(&self.shared.names) = Some((
             names.kex.as_ref().to_string(),
-            names.cipher.as_ref().to_string(),
+            // The cipher of the client to server direction, as the summary always meant: with
+            // the lists Muxus offers both directions negotiate the same one.
+            names.client_cipher.as_ref().to_string(),
             match names.client_compression {
                 russh::compression::Compression::None => "none".to_string(),
                 russh::compression::Compression::Zlib => "zlib".to_string(),
@@ -289,11 +302,10 @@ impl russh::client::Handler for ClientHandler {
         reply.accept().await;
         // Agent forwarding is a transparent stream to the local agent.
         tokio::spawn(async move {
-            let Ok(mut local) = connect_local_agent(&socket).await else {
+            let Ok(local) = connect_local_agent(&socket).await else {
                 return;
             };
-            let mut remote = channel.into_stream();
-            let _ = tokio::io::copy_bidirectional(&mut remote, &mut local).await;
+            crate::forwards::tunnel::tunnel(channel, local).await;
         });
         Ok(())
     }
@@ -324,9 +336,7 @@ async fn connect_local_agent(socket: &str) -> std::io::Result<BoxedStream> {
 
 #[cfg(windows)]
 async fn connect_local_agent(socket: &str) -> std::io::Result<BoxedStream> {
-    Ok(Box::new(
-        tokio::net::windows::named_pipe::ClientOptions::new().open(socket)?,
-    ))
+    Ok(Box::new(crate::agent_pipe::open(socket)?))
 }
 
 /// The default store, or a per-host one when the config redirects the files.
@@ -446,8 +456,8 @@ async fn verify_host_key(v: &HostKeyVerifier, key: &[u8]) -> bool {
             StrictHostKeyChecking::AcceptNew | StrictHostKeyChecking::No
         )
     {
-        if let Err(err) = v.store.record(host, port, key) {
-            tracing::warn!(%err, "could not record the host key");
+        if !recorded(&v.store, host, port, key) {
+            return false;
         }
         v.io.status(
             &format!(
@@ -472,15 +482,33 @@ async fn verify_host_key(v: &HostKeyVerifier, key: &[u8]) -> bool {
             },
             previous,
             hop: v.hop.hop_label.clone(),
+            destination: None,
         })
         .await
         .unwrap_or(false);
     v.deadline.resume();
     tracing::debug!(host, port, accepted, "host key decision from the user");
-    if accepted && let Err(err) = v.store.record(host, port, key) {
-        tracing::warn!(%err, "could not record the host key");
+    if !accepted {
+        v.declined.store(true, std::sync::atomic::Ordering::Relaxed);
+        return false;
     }
-    accepted
+    recorded(&v.store, host, port, key)
+}
+
+/// Records an accepted key. A file that cannot be written costs the memory of the key, not the
+/// connection; a host name that is no plain name or address is not accepted at all.
+fn recorded(store: &KnownHostsStore, host: &str, port: u16, key: &[u8]) -> bool {
+    match store.record(host, port, key) {
+        Ok(()) => true,
+        Err(err) if err.kind() == std::io::ErrorKind::InvalidInput => {
+            tracing::warn!(%err, host, "host key verification failed");
+            false
+        }
+        Err(err) => {
+            tracing::warn!(%err, "could not record the host key");
+            true
+        }
+    }
 }
 
 /// One authenticated SSH connection to one hop.
@@ -497,6 +525,10 @@ pub struct HopTransport {
     /// Completes when post-authentication work (saving a password) is done.
     pub(crate) post_auth: Mutex<Option<tokio::task::JoinHandle<()>>>,
     closed_rx: watch::Receiver<bool>,
+    /// The runtime the connection was dialed on. A lease is let go from wherever its holder
+    /// is, a window's thread or a destructor among them, where no runtime is entered: what
+    /// ending the connection starts runs here.
+    runtime: tokio::runtime::Handle,
 }
 
 impl std::fmt::Debug for HopTransport {
@@ -527,10 +559,15 @@ impl HopTransport {
         self.shared.set_close_reason(reason);
     }
 
-    /// Ends the session; idempotent.
+    /// The runtime this connection lives on, for work started from a thread that has none.
+    pub(crate) fn runtime(&self) -> &tokio::runtime::Handle {
+        &self.runtime
+    }
+
+    /// Ends the session; idempotent. May be called from any thread.
     pub fn close(self: &Arc<Self>) {
         let this = self.clone();
-        tokio::spawn(async move {
+        self.runtime.spawn(async move {
             let _ = this
                 .handle
                 .disconnect(Disconnect::ByApplication, "", "en")
@@ -565,6 +602,19 @@ impl HopTransport {
     ) -> Result<Channel<Msg>, russh::Error> {
         self.handle
             .channel_open_direct_tcpip(host, u32::from(port), "127.0.0.1", 0)
+            .await
+    }
+
+    /// A channel to a Unix socket on the server (`direct-streamlocal@openssh.com`), the
+    /// `ssh -L local:/remote/socket` equivalent. A server that does not allow it
+    /// (`AllowStreamLocalForwarding` in sshd_config) answers with
+    /// [`russh::Error::ChannelOpenFailure`].
+    pub async fn open_direct_streamlocal(
+        &self,
+        socket_path: &str,
+    ) -> Result<Channel<Msg>, russh::Error> {
+        self.handle
+            .channel_open_direct_streamlocal(socket_path)
             .await
     }
 
@@ -629,6 +679,18 @@ pub(crate) struct DialContext {
     pub agent_operation_timeout: Duration,
     pub agent_wait_status: Option<Duration>,
     pub security_key_tools: crate::security_key_agent::OpenSshTools,
+    /// A background attempt, repeated while a host is out of reach: its failures are no
+    /// warnings.
+    pub unattended: bool,
+}
+
+/// Logs why a dial failed: the raw error, before `friendly_connect_error` rewrites it.
+fn log_dial_failure(cx: &DialContext, hop: &ChainHop, err: &ConnectError) {
+    if cx.unattended {
+        tracing::debug!(err = %err, host = %hop.resolved.hostname, port = hop.port, user = %hop.user, "ssh dial failed");
+    } else {
+        tracing::warn!(err = %err, host = %hop.resolved.hostname, port = hop.port, user = %hop.user, "ssh dial failed");
+    }
 }
 
 /// Agent hooks that pause the dial deadline and narrate waits.
@@ -658,7 +720,12 @@ impl AgentHooks for DialAgentHooks {
             true,
         );
     }
-    fn on_security_key(&self, key: &russh::keys::PublicKey) {
+    fn on_security_key(&self, key: &russh::keys::PublicKey) -> Result<(), String> {
+        // Nobody is there to touch it, and a key that blinks for a connection nobody asked for
+        // would be a puzzle.
+        if self.io.unattended() {
+            return Err(SECURITY_KEY_UNATTENDED.into());
+        }
         let label = crate::security_keys::security_key_label(
             key.algorithm().as_str(),
             &crate::security_keys::public_key_blob(key),
@@ -671,6 +738,7 @@ impl AgentHooks for DialAgentHooks {
             ),
             true,
         );
+        Ok(())
     }
     fn on_signature(&self, algorithm: &str) {
         *lock(&self.signature) = Some(algorithm.to_string());
@@ -729,24 +797,25 @@ pub(crate) async fn dial_hop(
         hop.resolved.server_alive_interval,
         hop.resolved.server_alive_count_max,
     );
-    let config = Arc::new(Config {
-        preferred: algorithms.preferred(),
-        keepalive_interval: (!keepalive.interval.is_zero()).then_some(keepalive.interval),
-        keepalive_max: keepalive.count_max,
-        // Interactive input consists of tiny packets. Disable Nagle explicitly so a keystroke
-        // never waits for a previous packet's acknowledgement.
-        nodelay: true,
-        gex: russh::client::GexParams::new(2048, 4096, 8192).unwrap_or_default(),
-        ..Config::default()
-    });
+    let mut config = Config::default();
+    config.preferred = algorithms.preferred();
+    config.keepalive_interval = (!keepalive.interval.is_zero()).then_some(keepalive.interval);
+    config.keepalive_max = keepalive.count_max;
+    // Interactive input consists of tiny packets. Disable Nagle explicitly so a keystroke
+    // never waits for a previous packet's acknowledgement.
+    config.nodelay = true;
+    config.gex = russh::client::GexParams::new(2048, 4096, 8192).unwrap_or_default();
+    let config = Arc::new(config);
 
     let shared = HandlerShared::new();
-    *lock(&shared.verifier) = Some(Arc::new(HostKeyVerifier {
+    let verifier = Arc::new(HostKeyVerifier {
         hop: hop.clone(),
         io: cx.io.clone(),
         store: known_hosts,
         deadline: deadline.clone(),
-    }));
+        declined: std::sync::atomic::AtomicBool::new(false),
+    });
+    *lock(&shared.verifier) = Some(verifier.clone());
     *lock(&shared.banner_io) = Some(cx.io.clone());
     let closed_rx = shared.closed.subscribe();
     let activity = TransportActivity::new();
@@ -767,7 +836,9 @@ pub(crate) async fn dial_hop(
     let work = async {
         let stream: BoxedStream = match sock {
             Some(sock) => sock,
-            None => match expanded_proxy_command(hop) {
+            None => match checked_proxy_command(hop)
+                .map_err(|DialPlanError(message)| ConnectError::other(message))?
+            {
                 Some(command) => {
                     let stream = ProxyCommandStream::spawn(&command).map_err(|e| {
                         ConnectError::other(format!("ProxyCommand could not start: {e}"))
@@ -794,7 +865,7 @@ pub(crate) async fn dial_hop(
             },
         )
         .await
-        .map_err(|e| handshake_error(e, &shared))?;
+        .map_err(|e| handshake_error(e, &shared, hop))?;
         let mut ladder = AuthLadder::new(AuthContext {
             hop: hop.clone(),
             io: cx.io.clone(),
@@ -810,23 +881,32 @@ pub(crate) async fn dial_hop(
         Ok::<_, ConnectError>((handle, report))
     };
 
+    let mut timed_out = false;
     let outcome = tokio::select! {
         result = work => result,
-        _ = deadline.expired() => Err(ConnectError::new(ConnectErrorKind::Timeout, "Timed out while waiting for SSH readiness.")),
+        _ = deadline.expired() => {
+            timed_out = true;
+            Err(ConnectError::new(ConnectErrorKind::Timeout, "Timed out while waiting for SSH readiness."))
+        }
     };
     deadline.clear();
     let (handle, report) = match outcome {
         Ok(pair) => pair,
         Err(err) => {
-            // A ProxyCommand that died explains the failure better than the closed stream.
-            let err = match proxy_status.get() {
-                Some(status) => match status.failure(Duration::from_secs(1)).await {
-                    Some(message) => ConnectError::other(message),
+            let declined = verifier.declined.load(std::sync::atomic::Ordering::Relaxed);
+            let err = if declined && !timed_out {
+                ConnectError::new(ConnectErrorKind::HostKey, HOST_KEY_NOT_ACCEPTED)
+            } else {
+                // A ProxyCommand that died explains the failure better than the closed stream.
+                match proxy_status.get() {
+                    Some(status) => match status.failure(Duration::from_secs(1)).await {
+                        Some(message) => ConnectError::other(message),
+                        None => err,
+                    },
                     None => err,
-                },
-                None => err,
+                }
             };
-            tracing::warn!(err = %err, host = %hop.resolved.hostname, port = hop.port, user = %hop.user, "ssh dial failed");
+            log_dial_failure(cx, hop, &err);
             return Err(friendly_connect_error(err, hop, None));
         }
     };
@@ -845,7 +925,7 @@ pub(crate) async fn dial_hop(
                         ConnectErrorKind::Authentication,
                         "All configured authentication methods failed",
                     );
-                    tracing::warn!(err = %err, host = %hop.resolved.hostname, "ssh dial failed");
+                    log_dial_failure(cx, hop, &err);
                     return Err(friendly_connect_error(
                         err,
                         hop,
@@ -854,7 +934,7 @@ pub(crate) async fn dial_hop(
                 }
                 AuthError::Transport(message) => ConnectError::other(message),
             };
-            tracing::warn!(err = %err, host = %hop.resolved.hostname, "ssh dial failed");
+            log_dial_failure(cx, hop, &err);
             return Err(friendly_connect_error(err, hop, None));
         }
     };
@@ -902,20 +982,56 @@ pub(crate) async fn dial_hop(
         agent_socket,
         post_auth: Mutex::new(post_auth),
         closed_rx,
+        runtime: tokio::runtime::Handle::current(),
     }))
+}
+
+/// What a dial fails with when the user was shown a host key and did not accept it.
+pub const HOST_KEY_NOT_ACCEPTED: &str = "the host key was not accepted";
+
+/// What an attempt fails with once everyone who waited for it has given it up
+/// (`DIAL_CANCELLED`).
+pub const DIAL_CANCELLED: &str = "connection cancelled";
+
+/// Why a security key does not sign for a connection nobody asked for.
+pub const SECURITY_KEY_UNATTENDED: &str = "A security key is not used for a background connection.";
+
+/// The failure of an attempt that was given up.
+pub(crate) fn dial_cancelled() -> ConnectError {
+    ConnectError::new(ConnectErrorKind::Cancelled, DIAL_CANCELLED)
+}
+
+/// A network failure in the words the user reads (`friendlyConnectError`); `None` for
+/// anything else.
+fn network_error(kind: std::io::ErrorKind, where_: &str) -> Option<ConnectError> {
+    use std::io::ErrorKind as K;
+    Some(match kind {
+        K::ConnectionRefused => ConnectError::new(
+            ConnectErrorKind::Refused,
+            format!("connection refused by {where_} — is sshd running?"),
+        ),
+        K::TimedOut => ConnectError::new(
+            ConnectErrorKind::Timeout,
+            format!("connection to {where_} timed out"),
+        ),
+        K::HostUnreachable => ConnectError::other(format!("no route to {where_}")),
+        K::NetworkUnreachable => {
+            ConnectError::other(format!("the network is unreachable for {where_}"))
+        }
+        K::ConnectionReset | K::ConnectionAborted | K::BrokenPipe | K::UnexpectedEof => {
+            ConnectError::other(format!("connection reset by {where_}"))
+        }
+        _ => return None,
+    })
 }
 
 fn io_connect_error(err: &std::io::Error, hop: &ChainHop) -> ConnectError {
     let where_ = format!("{}:{}", hop.resolved.hostname, hop.port);
     match err.kind() {
-        std::io::ErrorKind::ConnectionRefused => ConnectError::new(
-            ConnectErrorKind::Refused,
-            format!("connection refused by {where_} — is sshd running?"),
-        ),
-        std::io::ErrorKind::TimedOut => ConnectError::new(
-            ConnectErrorKind::Timeout,
-            format!("connection to {where_} timed out"),
-        ),
+        std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::TimedOut => {
+            network_error(err.kind(), &where_)
+                .unwrap_or_else(|| ConnectError::other(err.to_string()))
+        }
         _ if err.to_string().contains("failed to lookup address")
             || err.to_string().contains("Name or service not known")
             || err.to_string().contains("nodename nor servname") =>
@@ -925,13 +1041,15 @@ fn io_connect_error(err: &std::io::Error, hop: &ChainHop) -> ConnectError {
                 format!("could not resolve host {}", hop.resolved.hostname),
             )
         }
-        _ => ConnectError::other(err.to_string()),
+        kind => {
+            network_error(kind, &where_).unwrap_or_else(|| ConnectError::other(err.to_string()))
+        }
     }
 }
 
 /// The handshake failed: the SSH engine's error in the TypeScript engine's wording, so
 /// `friendly_connect_error` adds the same hints.
-fn handshake_error(err: russh::Error, shared: &HandlerShared) -> ConnectError {
+fn handshake_error(err: russh::Error, shared: &HandlerShared, hop: &ChainHop) -> ConnectError {
     match err {
         russh::Error::NoCommonAlgo { kind, .. } => {
             let what = match kind {
@@ -946,15 +1064,23 @@ fn handshake_error(err: russh::Error, shared: &HandlerShared) -> ConnectError {
                 format!("Handshake failed: no matching {what}"),
             )
         }
-        russh::Error::UnknownKey => {
-            ConnectError::new(ConnectErrorKind::HostKey, "Host key verification failed.")
-        }
-        russh::Error::IO(io) => ConnectError::other(io.to_string()),
-        russh::Error::Disconnect => ConnectError::other(
-            lock(&shared.close_reason)
-                .clone()
-                .unwrap_or_else(|| "SSH connection closed before it became ready.".into()),
+        russh::Error::UnknownKey => ConnectError::new(
+            ConnectErrorKind::HostKey,
+            "Host denied (verification failed)",
         ),
+        russh::Error::IO(io) => network_error(
+            io.kind(),
+            &format!("{}:{}", hop.resolved.hostname, hop.port),
+        )
+        .unwrap_or_else(|| ConnectError::other(io.to_string())),
+        russh::Error::KeepaliveTimeout => ConnectError::other("Keepalive timeout"),
+        russh::Error::Disconnect | russh::Error::HUP | russh::Error::SendError => {
+            ConnectError::other(
+                lock(&shared.close_reason)
+                    .clone()
+                    .unwrap_or_else(|| "SSH connection closed before it became ready.".into()),
+            )
+        }
         other => ConnectError::other(other.to_string()),
     }
 }
@@ -986,6 +1112,18 @@ pub fn friendly_connect_error(
             format!("connection to {where_} timed out"),
         );
     }
+    if msg.contains("EHOSTUNREACH") {
+        return ConnectError::other(format!("no route to {where_}"));
+    }
+    if msg.contains("ENETUNREACH") {
+        return ConnectError::other(format!("the network is unreachable for {where_}"));
+    }
+    if msg.contains("ECONNRESET") || msg.contains("EPIPE") {
+        return ConnectError::other(format!("connection reset by {where_}"));
+    }
+    if msg == "Keepalive timeout" {
+        return ConnectError::other(format!("{where_} stopped answering keepalives"));
+    }
     if msg.contains("All configured authentication methods failed") {
         return ConnectError::new(
             ConnectErrorKind::Authentication,
@@ -999,11 +1137,14 @@ pub fn friendly_connect_error(
         .to_lowercase()
         .starts_with("handshake failed: no matching")
     {
+        let fix = if hop.saved_host {
+            "set KexAlgorithms/Ciphers/HostKeyAlgorithms for this host (Advanced → Algorithms in the host editor)"
+        } else {
+            "add KexAlgorithms/Ciphers/HostKeyAlgorithms lines to this host's ssh config (Advanced options in the host editor)"
+        };
         return ConnectError::new(
             ConnectErrorKind::Negotiation,
-            format!(
-                "{msg} — if {where_} only speaks legacy algorithms, add KexAlgorithms/Ciphers/HostKeyAlgorithms lines to this host's ssh config (Advanced options in the host editor)"
-            ),
+            format!("{msg} — if {where_} only speaks legacy algorithms, {fix}"),
         );
     }
     err

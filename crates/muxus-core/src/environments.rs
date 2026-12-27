@@ -152,6 +152,106 @@ fn is_vmid(vmid: u32) -> bool {
     (PROXMOX_MIN_VMID..=PROXMOX_MAX_VMID).contains(&vmid)
 }
 
+/// The ids a Rex server gives its sessions, windows and terminals, such as `session:01a2…`.
+pub const REX_ID_PATTERN: &str = "/^[a-z][a-z0-9_]{0,31}:[A-Za-z0-9._-]{1,96}$/";
+/// Names of Rex sessions, windows and terminals: one printable line.
+pub const REX_LABEL_PATTERN: &str = "/^[^\\u0000-\\u001f\\u007f]{1,120}$/";
+/// The ids Muxus gives a tmux server's sessions, windows and panes: the second
+/// the server started, then tmux's own id (`$3`, `@5`, `%7`). tmux counts from
+/// zero again whenever its server starts, so its own id alone would name
+/// something else after a restart of the host.
+pub const TMUX_ID_PATTERN: &str = "/^\\d{1,12}[$@%]\\d{1,9}$/";
+/// Names Muxus gives tmux sessions and windows: one printable line. tmux reads
+/// `#` as the start of a format, so a name it is asked to set has none.
+pub const TMUX_NAME_PATTERN: &str = "/^[^\\u0000-\\u001f\\u007f#]{1,120}$/";
+
+/// Whether `value` matches [`REX_ID_PATTERN`].
+pub fn is_rex_id(value: &str) -> bool {
+    let Some((kind, id)) = value.split_once(':') else {
+        return false;
+    };
+    let kind = kind.as_bytes();
+    let id = id.as_bytes();
+    (1..=32).contains(&kind.len())
+        && kind[0].is_ascii_lowercase()
+        && kind[1..]
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_')
+        && (1..=96).contains(&id.len())
+        && id
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// One printable line of 1 to 120 UTF-16 code units.
+fn is_printable_line(value: &str, also_refused: Option<char>) -> bool {
+    (1..=120).contains(&js::utf16_len(value))
+        && value
+            .chars()
+            .all(|c| printable_unit(c) && Some(c) != also_refused)
+}
+
+/// Whether `value` matches [`REX_LABEL_PATTERN`].
+pub fn is_rex_label(value: &str) -> bool {
+    is_printable_line(value, None)
+}
+
+/// Whether `value` matches [`TMUX_ID_PATTERN`].
+pub fn is_tmux_id(value: &str) -> bool {
+    let Some(at) = value.find(['$', '@', '%']) else {
+        return false;
+    };
+    let (started, id) = (&value[..at], &value[at + 1..]);
+    let digits = |text: &str, max: usize| {
+        (1..=max).contains(&text.len()) && text.bytes().all(|b| b.is_ascii_digit())
+    };
+    digits(started, 12) && digits(id, 9)
+}
+
+/// Whether `value` matches [`TMUX_NAME_PATTERN`].
+pub fn is_tmux_name(value: &str) -> bool {
+    is_printable_line(value, Some('#'))
+}
+
+/// The servers that keep terminals running on a host, whether or not anything shows them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SessionServer {
+    Rex,
+    Tmux,
+}
+
+pub const SESSION_SERVERS: [SessionServer; 2] = [SessionServer::Rex, SessionServer::Tmux];
+
+impl SessionServer {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SessionServer::Rex => "rex",
+            SessionServer::Tmux => "tmux",
+        }
+    }
+}
+
+/// A terminal a server on the host keeps running, which a tab attaches to in
+/// place of a shell started for it.
+#[skip_serializing_none]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KeptTerminal {
+    /// The session's id on the server. Absent: the session named `name`, or
+    /// without a name the server's first session; either is started when
+    /// there is none, and the server with it.
+    pub session: Option<String>,
+    /// The terminal to attach to. Absent: the one the session last had in focus.
+    pub block: Option<String>,
+    /// The session's name: what a target without an id looks for, and what its tab is called.
+    pub name: Option<String>,
+    /// A target without an id starts a session of its own instead of looking
+    /// for one: a new terminal that the server keeps. It is named `name`, or
+    /// as the server picks. The tab drops this once it has attached, so that
+    /// coming back returns to the session it made.
+    pub start_new: Option<bool>,
+}
 /// Something inside a host that a terminal session can enter or watch.
 #[skip_serializing_none]
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -190,8 +290,45 @@ pub enum EnvironmentTarget {
         domain: String,
         uri: Option<LibvirtUri>,
     },
+    /// A terminal a Rex server keeps running on the host.
+    Rex(KeptTerminal),
+    /// A pane a tmux server keeps running on the host.
+    Tmux(KeptTerminal),
 }
 
+impl EnvironmentTarget {
+    /// The server that keeps this target's terminal, for a Rex or tmux target.
+    pub fn session_server(&self) -> Option<SessionServer> {
+        match self {
+            EnvironmentTarget::Rex(_) => Some(SessionServer::Rex),
+            EnvironmentTarget::Tmux(_) => Some(SessionServer::Tmux),
+            _ => None,
+        }
+    }
+
+    /// The kept terminal of a Rex or tmux target.
+    pub fn kept_terminal(&self) -> Option<&KeptTerminal> {
+        match self {
+            EnvironmentTarget::Rex(kept) | EnvironmentTarget::Tmux(kept) => Some(kept),
+            _ => None,
+        }
+    }
+
+    /// The kept terminal of a Rex or tmux target, to change.
+    pub fn kept_terminal_mut(&mut self) -> Option<&mut KeptTerminal> {
+        match self {
+            EnvironmentTarget::Rex(kept) | EnvironmentTarget::Tmux(kept) => Some(kept),
+            _ => None,
+        }
+    }
+}
+
+/// Whether a target is a terminal a server keeps running, Rex's or tmux's
+/// (`isKeptTarget`). A tab attaches to it and closing the tab leaves it
+/// running, where every other target is a command that ends with its tab.
+pub fn is_kept_target(target: Option<&EnvironmentTarget>) -> bool {
+    target.is_some_and(|target| target.session_server().is_some())
+}
 /// How many log lines a log session starts with before following.
 pub const LOG_TAIL_LINES: u32 = 1000;
 
@@ -246,6 +383,19 @@ pub fn is_valid_environment_target(target: &EnvironmentTarget) -> bool {
         }
         // The URI is one of the two known ones by type.
         EnvironmentTarget::LibvirtConsole { domain, .. } => is_libvirt_domain(domain),
+        EnvironmentTarget::Rex(kept) | EnvironmentTarget::Tmux(kept) => {
+            let id: fn(&str) -> bool = if matches!(target, EnvironmentTarget::Rex(_)) {
+                is_rex_id
+            } else {
+                is_tmux_id
+            };
+            kept.session.as_deref().is_none_or(id)
+                && kept
+                    .block
+                    .as_deref()
+                    .is_none_or(|block| kept.session.is_some() && id(block))
+                && kept.name.as_deref().is_none_or(is_rex_label)
+        }
     }
 }
 
@@ -338,6 +488,11 @@ pub fn environment_argv(
             argv.extend(["console".into(), "--force".into(), domain.clone()]);
             argv
         }
+        // A Rex terminal is attached over the server's protocol and a tmux
+        // pane through a control client: neither is entered with a command.
+        EnvironmentTarget::Rex(_) | EnvironmentTarget::Tmux(_) => {
+            return Err(InvalidEnvironmentTarget);
+        }
     };
     Ok(argv)
 }
@@ -391,6 +546,8 @@ pub fn environment_title(target: &EnvironmentTarget) -> String {
         EnvironmentTarget::ProxmoxLxc { vmid } => format!("CT {vmid}"),
         EnvironmentTarget::ProxmoxSerial { vmid } => format!("VM {vmid} · serial"),
         EnvironmentTarget::LibvirtConsole { domain, .. } => format!("{domain} · console"),
+        EnvironmentTarget::Rex(kept) => kept.name.clone().unwrap_or_else(|| "Rex".to_owned()),
+        EnvironmentTarget::Tmux(kept) => kept.name.clone().unwrap_or_else(|| "tmux".to_owned()),
     }
 }
 
@@ -449,6 +606,38 @@ impl Validate for EnvironmentTarget {
             EnvironmentTarget::LibvirtConsole { domain, .. } => {
                 check("domain", domain, is_libvirt_domain, LIBVIRT_DOMAIN_PATTERN)
             }
+            EnvironmentTarget::Rex(_) | EnvironmentTarget::Tmux(_) => {
+                let rex = matches!(self, EnvironmentTarget::Rex(_));
+                let (EnvironmentTarget::Rex(kept) | EnvironmentTarget::Tmux(kept)) = self else {
+                    return Ok(());
+                };
+                let (id, id_pattern): (fn(&str) -> bool, &str) = if rex {
+                    (is_rex_id, REX_ID_PATTERN)
+                } else {
+                    (is_tmux_id, TMUX_ID_PATTERN)
+                };
+                if let Some(session) = &kept.session {
+                    check("session", session, id, id_pattern)?;
+                }
+                if let Some(block) = &kept.block {
+                    check("block", block, id, id_pattern)?;
+                }
+                // Both servers' session names are checked as a Rex label.
+                if let Some(name) = &kept.name {
+                    check("name", name, is_rex_label, REX_LABEL_PATTERN)?;
+                }
+                if kept.block.is_some() && kept.session.is_none() {
+                    return Err(ValidationError::new(
+                        path,
+                        if rex {
+                            "a terminal of a Rex session is named together with its session"
+                        } else {
+                            "a pane of a tmux session is named together with its session"
+                        },
+                    ));
+                }
+                Ok(())
+            }
         }
     }
 }
@@ -478,6 +667,12 @@ pub struct ContainerlabLabels {
     pub kind: String,
     pub topology_file: Option<String>,
     pub owner: Option<String>,
+    /// One of containerlab's own helper containers, such as the one that
+    /// holds a node's network namespace: part of the lab, not a node of its
+    /// topology.
+    pub internal: Option<bool>,
+    /// Full container name of the node whose network namespace this helper holds.
+    pub root_container: Option<String>,
 }
 
 #[skip_serializing_none]
@@ -528,6 +723,8 @@ pub struct ContainerlabLab {
     pub topology_file: Option<String>,
     pub owner: Option<String>,
     pub nodes: Vec<ContainerlabNode>,
+    /// How many helper containers of containerlab's own the lab has; they are not listed.
+    pub helpers: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -604,6 +801,10 @@ pub enum HostEnvironment {
     Kubernetes(KubernetesEnvironment),
     Proxmox(ProxmoxEnvironment),
     Libvirt(LibvirtEnvironment),
+    /// A Rex server and the sessions it keeps running.
+    Rex(crate::rex::RexEnvironment),
+    /// A host's tmux and the sessions its server keeps running.
+    Tmux(crate::tmux::TmuxEnvironment),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -614,6 +815,8 @@ pub enum EnvironmentProvider {
     Kubernetes,
     Proxmox,
     Libvirt,
+    Rex,
+    Tmux,
 }
 
 /// A tool that is installed but did not answer, such as docker without access to its socket.
@@ -804,11 +1007,15 @@ pub struct EnvironmentActionResponse {
 
 /// Body of POST /api/environments/ssh/:connId/port: a port on the far side
 /// of an SSH host to open as a local listener (`portSchema`).
+#[skip_serializing_none]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct EnvironmentPortRequest {
     /// As seen from the SSH host: 127.0.0.1 for a published port, or a guest's address.
     pub host: String,
     pub port: u16,
+    /// Listen on the same port number here when it is free, as `ssh -L 8080:…:8080` would.
+    pub same_port: Option<bool>,
 }
 
 /// `/^[A-Za-z0-9.:_-]+$/`: a name or an IPv4 or IPv6 address, nothing an
@@ -840,6 +1047,76 @@ impl Validate for EnvironmentPortRequest {
 pub struct EnvironmentPortResponse {
     pub forward_id: String,
     pub local_port: u16,
+}
+
+// ---------------------------------------------------------------------------
+// Listening ports
+// ---------------------------------------------------------------------------
+
+/// A TCP port a host listens on.
+#[skip_serializing_none]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListeningPort {
+    pub port: u16,
+    /// Addresses it is bound to, without brackets or zone names. `*`,
+    /// `0.0.0.0` and `::` mean every address of their family and come first.
+    pub addresses: Vec<String>,
+    /// The program behind it, when the host tells: other users' programs need root.
+    pub process: Option<String>,
+    pub pid: Option<u32>,
+}
+
+/// The tool a host's listening ports were read with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ListeningPortsTool {
+    Ss,
+    Netstat,
+    Lsof,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "lowercase")]
+pub enum ListeningPortsResponse {
+    Ok {
+        tool: ListeningPortsTool,
+        ports: Vec<ListeningPort>,
+    },
+    /// The host has none of the tools, or none of them answered.
+    Unavailable { message: String },
+}
+
+/// Whether only the host itself can reach the port: every address it is bound to is loopback.
+pub fn is_loopback_only_port(port: &ListeningPort) -> bool {
+    port.addresses
+        .iter()
+        .all(|address| address == "::1" || address.starts_with("127."))
+}
+
+/// The address to reach a listening port at from the host itself, which is
+/// where an SSH forward connects from: loopback when the port accepts it,
+/// else the one address it is bound to.
+pub fn listening_port_target(port: &ListeningPort) -> String {
+    let addresses = &port.addresses;
+    if addresses
+        .iter()
+        .any(|address| address == "*" || address == "0.0.0.0")
+    {
+        return "127.0.0.1".to_owned();
+    }
+    if let Some(loopback) = addresses.iter().find(|address| address.starts_with("127.")) {
+        return loopback.clone();
+    }
+    if addresses
+        .iter()
+        .any(|address| address == "::" || address == "::1")
+    {
+        return "::1".to_owned();
+    }
+    addresses
+        .first()
+        .cloned()
+        .unwrap_or_else(|| "127.0.0.1".to_owned())
 }
 
 #[cfg(test)]
@@ -875,6 +1152,18 @@ mod tests {
             parse_value::<EnvironmentPortRequest>(serde_json::json!({ "host": host, "port": port }))
         };
         assert!(port("127.0.0.1", 8080).is_ok());
+        // The same number here is asked for by name, and not said when it is not asked.
+        let same: EnvironmentPortRequest = parse_value(serde_json::json!({
+            "host": "127.0.0.1", "port": 8080, "samePort": true
+        }))
+        .unwrap();
+        assert_eq!(same.same_port, Some(true));
+        let plain = port("127.0.0.1", 8080).unwrap();
+        assert_eq!(plain.same_port, None);
+        assert_eq!(
+            serde_json::to_value(&plain).unwrap(),
+            serde_json::json!({ "host": "127.0.0.1", "port": 8080 })
+        );
         assert!(port("fd00::1", 22).is_ok());
         assert!(port("web_1.lab", 443).is_ok());
         assert!(port("", 80).is_err());
@@ -883,6 +1172,28 @@ mod tests {
         assert!(port(&"a".repeat(254), 80).is_err());
         assert!(port("host", 0).is_err());
         assert!(port("host", 65_536).is_err());
+        // The same number here is asked for by name, and left out otherwise.
+        let same: EnvironmentPortRequest =
+            parse_value(serde_json::json!({ "host": "127.0.0.1", "port": 8080, "samePort": true }))
+                .unwrap();
+        assert_eq!(same.same_port, Some(true));
+        assert_eq!(
+            serde_json::to_string(&port("127.0.0.1", 8080).unwrap()).unwrap(),
+            r#"{"host":"127.0.0.1","port":8080}"#
+        );
+    }
+
+    #[test]
+    fn a_tmux_server_is_one_of_the_things_a_host_runs() {
+        let listed = serde_json::json!({
+            "kind": "tmux",
+            "version": "3.4",
+            "sessions": [],
+            "unsupported": "too old",
+        });
+        let environment: HostEnvironment = serde_json::from_value(listed.clone()).unwrap();
+        assert!(matches!(environment, HostEnvironment::Tmux(_)));
+        assert_eq!(serde_json::to_value(&environment).unwrap(), listed);
     }
 
     #[test]
@@ -911,5 +1222,39 @@ mod tests {
             panic!("ok response");
         };
         assert_eq!(environments.len(), 2);
+    }
+
+    #[test]
+    fn a_rex_server_is_one_of_the_things_a_host_runs() {
+        let listed = serde_json::json!({
+            "kind": "rex",
+            "version": "1.0.2",
+            "running": true,
+            "sessions": [{
+                "id": "session:a",
+                "label": "work",
+                "activeWindow": "window:a",
+                "windows": [{
+                    "id": "window:a",
+                    "label": "Window a",
+                    "terminals": [{ "id": "block:a", "label": "shell", "status": { "state": "working", "progress": 60 } }],
+                    "layout": { "terminal": "block:a" },
+                }],
+            }],
+        });
+        let environment: HostEnvironment = serde_json::from_value(listed.clone()).unwrap();
+        let HostEnvironment::Rex(rex) = &environment else {
+            panic!("{environment:?}");
+        };
+        assert_eq!(rex.sessions[0].windows[0].terminals[0].id, "block:a");
+        assert_eq!(serde_json::to_value(&environment).unwrap(), listed);
+        // Installed, and no server running: no version, and nothing kept.
+        let stopped = serde_json::json!({ "kind": "rex", "running": false, "sessions": [] });
+        let environment: HostEnvironment = serde_json::from_value(stopped.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&environment).unwrap(), stopped);
+        let problem: EnvironmentProblem =
+            serde_json::from_value(serde_json::json!({ "provider": "rex", "message": "no" }))
+                .unwrap();
+        assert_eq!(problem.provider, EnvironmentProvider::Rex);
     }
 }

@@ -69,6 +69,7 @@ pub fn host_detail_lines(
 ) -> Vec<String> {
     let mut lines = Vec::new();
     let entry = match host {
+        ManagedHost::Wsl(_) => return lines,
         ManagedHost::Profile(entry) => entry,
         ManagedHost::Ssh(entry) => {
             if let Some(description) = entry.description.as_deref().filter(|d| !d.is_empty()) {
@@ -169,7 +170,16 @@ pub fn host_detail_lines(
         }
         SavedHostSessionProfile::Web(p) => {
             if let Some(gateway) = &p.ssh_gateway {
-                lines.push(format!("via SOCKS5 on {}", gateway.target));
+                lines.push(format!(
+                    "via SOCKS5 on {}",
+                    gateway_chain(gateway, p.ssh_gateway_fallbacks.as_deref())
+                ));
+                if p.direct_first == Some(true) {
+                    lines.push("Direct connection tried first".into());
+                }
+            }
+            if p.open_in_browser == Some(true) {
+                lines.push("Opens in the browser".into());
             }
         }
         SavedHostSessionProfile::Ssh(p) => {

@@ -7,18 +7,28 @@ TypeScript disagree, the TypeScript wins.
 
 ## Stack
 
-- **UI:** [GPUI](https://www.gpui.rs) through `gpui-component` (pinned: `gpui-kit = "=0.10.0"`,
-  the facade over `gpui-component` and `gpui-base` 0.10.0, which pins
-  `gpui = { package = "gpui-pre", version = "=0.3.12" }`; the code editors' `tree-sitter`
-  follows gpui-component's, 0.26). No webview in the app's windows. Saved web pages, and lab
-  topologies in the containerlab viewer, open in windows of their own: `muxus --web-window`
-  processes running wry (WebKitGTK 4.1 on Linux) behind the `webview` feature (`muxus-webview`).
+- **UI:** [GPUI](https://www.gpui.rs) through `gpui-component` (pinned: `gpui-kit = "=1.1.0"`,
+  the facade over `gpui-component` and `gpui-base` 1.1.0, which pin the standalone GPUI
+  release, `gpui = "=0.3.0"`, and take its derive macros from `gpui-pre-macros` 0.3.16; the
+  code editors' `tree-sitter` follows gpui-component's, 0.27). GPUI opens a window on a later
+  turn of the event loop: `open_window` hands back a task, and dropping the task cancels the
+  window, so a caller awaits it or detaches it
+  (`muxus_ui::widgets::window_frame::open_or_quit`). GPUI has no webview of its own. Saved web
+  pages, and lab topologies in the containerlab viewer, are drawn by `muxus --web-window`
+  processes running wry (WebKitGTK 4.1 on Linux) behind the `webview` feature
+  (`muxus-webview`): a topology in a window of its own, and a page inside its tab on X11 (a
+  child window of the app's window, placed after every frame) or in a window of its own that
+  follows the tab elsewhere (see `docs/parity/web-hosts.md`).
 - **Async backend:** tokio, owned by `muxus-session`. The UI never blocks on I/O. It talks to the
   backend through executor-agnostic channels (`async-channel`), so GPUI's executor and tokio never need
   to share a runtime.
-- **SSH:** `russh` (with its `dsa` and `des` features for legacy network gear).
-- **Terminal emulation:** `par-term-emu-core-rust` (kitty graphics, Sixel, iTerm2 images, kitty
-  keyboard). Rendering is ours, in `muxus-term-view`.
+- **SSH:** `russh` (with its `key-dsa` and `cipher-3des` features for legacy network gear).
+- **Terminal emulation:** `rio-vt`, the terminal core of the Rio terminal (kitty graphics, Sixel,
+  iTerm2 images, kitty keyboard), pinned to one release and used as published. Only `muxus-term`'s
+  `engine` module names its types; what xterm.js does differently is built on top there and in the
+  stream filter (`docs/parity/terminal.md`). It builds one C++ library (simdutf) in a build script,
+  so a build needs a C++ compiler and the Linux binary links `libstdc++`. Rendering is ours, in
+  `muxus-term-view`.
 - **Storage:** SQLite through `rusqlite` with the `bundled` feature.
 - **TLS:** rustls everywhere. Never depend on `openssl-sys`.
 
@@ -30,10 +40,10 @@ A crate may depend only on crates in lower layers. `cargo xtask layering` enforc
 |---|---|---|
 | L0 | `muxus-core` | `shared/src` |
 | L1 | `muxus-store` | `server/src/persistence`, `server/src/security` (secret storage), settings/prefs |
-| L2 | `muxus-ssh`, `muxus-local`, `muxus-telnet`, `muxus-serial`, `muxus-rdp`, `muxus-vnc`, `muxus-mgmt`, `muxus-import`, `muxus-passwords`, `muxus-term`, `muxus-os` | `server/src/{ssh,forwards,x11,local,telnet,serial,remote-desktop,management,password-managers}`, client import modules, `client/src/terminal`; `muxus-os`: the Windows/macOS calls Node and Electron made (`os.cpus()`, `app.setJumpList`) |
+| L2 | `muxus-ssh`, `muxus-local`, `muxus-telnet`, `muxus-serial`, `muxus-rex`, `muxus-tmux`, `muxus-rdp`, `muxus-vnc`, `muxus-mgmt`, `muxus-import`, `muxus-passwords`, `muxus-term`, `muxus-os` | `server/src/{ssh,forwards,x11,local,telnet,serial,rex,tmux,remote-desktop,management,password-managers}`, client import modules, `client/src/terminal`; `muxus-os`: the Windows/macOS calls Node and Electron made (`os.cpus()`, `app.setJumpList`) |
 | L3 | `muxus-session` | `server/src/{ws,routes,session-logging,login-sequence,diagnostics,stats}` |
 | L4 | `muxus-ui` | `client/src/theme.ts`, the shared MUI look |
-| L5 | `muxus-term-view`, `muxus-webview` | `client/src/components/TerminalViewImpl.tsx` and its addons; `electron/src/web-windows.ts` |
+| L5 | `muxus-term-view`, `muxus-webview` | `client/src/components/TerminalViewImpl.tsx` and its addons; `electron/src/web-pages.ts`, `electron/src/web-browser.ts` |
 | L6 | `muxus-app` | `client/src` components and state, `electron/src` |
 
 L2 crates depend on `muxus-core` only. Terminal transports speak the byte-stream contract in
@@ -94,23 +104,57 @@ active tab is not bolded.
 
 ```bash
 cargo run                       # the app (default member: muxus-app)
-cargo run -p muxus-app --features webview  # with web page windows (needs libwebkit2gtk-4.1-dev)
-cargo test -p muxus-ssh         # one crate
-cargo xtask ci                  # fmt, clippy, tests, layering, style
+cargo run -p muxus-app --features webview  # with web pages in tabs (needs libwebkit2gtk-4.1-dev)
+cargo test -p muxus-ssh --lib --tests          # one crate: its unit tests and tests/it
+cargo test -p muxus-store --test it vault::    # one module of a crate's integration tests
+cargo run -p muxus-app --example scenes -- settings   # a feature on demo data (screenshots)
+cargo xtask ci                  # fmt, clippy, tests, layering, style, targets
 ```
 
 The Linux packages build with `--features webview`, and Windows builds always have it (WebView2 comes
 with Windows); without it saved web pages open in the system
 browser, lab topologies are drawn natively, and nothing needs WebKitGTK.
 
+Besides a C compiler (SQLite, zstd, aws-lc and others build C), a build needs a C++ compiler
+(`g++` or `clang++`): the terminal engine builds simdutf.
+
+### Keeping builds small
+
+An unoptimized `muxus` is about 410 MB, and so is every other binary that links the app; the
+dependencies take 5 GB of a target directory before anything of ours is built. So:
+
+- A crate has one integration test binary, `tests/it/main.rs`, with the test files as its
+  modules, and one example binary with the features as its modules (`scenes` in `muxus-app`,
+  `ui_scenes` in `muxus-ui`; the first argument picks the feature). `cargo xtask targets`
+  fails when a crate grows a second one.
+- Ask for tests by kind, `--lib --tests`. A plain `cargo test` also links the examples.
+- Builds that run side by side go through `hack/cargo-gate.sh <cargo arguments>`: three at
+  once on the machine, each with a third of the cores. Every checkout keeps its one `target`
+  directory; do not give builds their own with `CARGO_TARGET_DIR`.
+- Cargo never removes what it built before, so the directory grows with every renamed target
+  and every dependency or toolchain update. `cargo clean --workspace` removes what was built
+  from this workspace's crates (their binaries and incremental data, the bulk of it) and
+  keeps the dependencies: the next build takes about a minute. The dependencies' own builds
+  lie under `target/debug/build/<package>/<hash>`, one folder per version, feature set and
+  profile, with nothing that says which are still in use: after a round of dependency
+  updates, `cargo clean` and one full build is the way to drop the old ones.
+- Dev builds carry no debug info (`[profile.dev]` in `Cargo.toml` says why and what was
+  measured). For a debugger: `CARGO_PROFILE_DEV_DEBUG=full cargo build`.
+
 ## Checking Windows and macOS code from Linux
 
 `hack/cross-check.sh` runs clippy for `x86_64-pc-windows-gnu` and `x86_64-apple-darwin` (rustup
-targets, no C toolchain) on every crate without a C build step, and on `hack/cross-check`, which
-compiles the platform modules of the other crates on their own. Crates that build C (SQLite, zstd,
-ring, aws-lc, libz, tree-sitter, GPUI's shaders) cannot be checked that way, so new Windows or macOS
-code goes into a checkable crate (`muxus-os` holds what has no better home) or into a module the
-harness includes. It proves the code compiles, not that it works: none of it runs here.
+targets, no C toolchain of their own) on the crates named in the script, which are all but the
+three that draw: `muxus-ui`, `muxus-term-view` and `muxus-app` build GPUI's shaders (Windows) and
+tree-sitter (macOS). It also runs it on `hack/cross-check`, which compiles platform modules on
+their own, those of `muxus-app` among them. So new Windows or macOS code goes into a crate of
+the list (`muxus-os` holds what has no better home) or into a module the harness includes. It
+proves the code compiles, not that it works: none of it runs here.
 
-`.cargo/config.toml` caps build jobs. Use `CARGO_TARGET_DIR` to give independent builds their own
-target directory.
+The C and C++ those crates build is compiled for both targets with zig, which brings the headers
+of both along (install it from ziglang.org or name the program in `ZIG`; the script stops with
+that advice when zig is missing): simdutf (C++, `zig c++`), which the terminal engine of
+`muxus-term` builds, and with `zig cc` the bundled SQLite and zstd of `muxus-store`, the aws-lc
+that `muxus-ssh`, `muxus-rdp` and `muxus-mgmt` encrypt with, and `muxus-rdp`'s libz. An older zig
+(0.15.2) cannot compile simdutf's AVX-512 code; the script tries, leaves that part of the library
+out there and says so (0.17.1 compiles all of it). The Rust code it checks is the same.

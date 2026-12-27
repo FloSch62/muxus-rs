@@ -241,6 +241,7 @@ fn strip<T>(summary: &BulkFieldSummary<T>) -> BulkFieldSummary<()> {
 bulk_fields! {
     group: String = Group, All;
     color: Option<String> = Color, All;
+    icon: Option<String> = Icon, All;
     user: String = User, Ssh;
     port: String = Port, Ssh;
     /// `None` inherits StrictHostKeyChecking.
@@ -281,6 +282,7 @@ pub fn is_ssh_host(host: &ManagedHost) -> bool {
     match host {
         ManagedHost::Ssh(_) => true,
         ManagedHost::Profile(entry) => matches!(entry.profile, SavedHostSessionProfile::Ssh(_)),
+        ManagedHost::Wsl(_) => false,
     }
 }
 
@@ -350,6 +352,7 @@ fn ssh_options(host: &ManagedHost) -> Option<SshOptions> {
             }),
             _ => None,
         },
+        ManagedHost::Wsl(_) => None,
     }
 }
 
@@ -365,6 +368,7 @@ pub fn bulk_values_for_host(
             metadata.and_then(|m| m.group.as_deref()),
         )),
         color: Some(metadata.and_then(|m| m.color.clone())),
+        icon: Some(metadata.and_then(|m| m.icon.clone())),
         ..BulkHostValues::default()
     };
     if is_terminal_host(host) {
@@ -553,6 +557,8 @@ pub fn bulk_edit_plan(
                         });
                     }
                 }
+                // A distribution has no record to edit.
+                ManagedHost::Wsl(_) => {}
             }
         }
 
@@ -667,6 +673,9 @@ fn metadata_patch(
     }
     if has(F::Color) {
         patch.color = set_or_clear(&changes.color);
+    }
+    if has(F::Icon) {
+        patch.icon = set_or_clear(&changes.icon);
     }
     if has(F::TerminalScheme) {
         patch.terminal_scheme = set_or_clear(&changes.terminal_scheme);
@@ -1544,6 +1553,66 @@ mod tests {
                 serde_json::json!({ "color": null, "terminalScheme": null }),
                 // A remote desktop has no terminal scheme to clear.
                 serde_json::json!({ "color": null }),
+            ]
+        );
+    }
+
+    #[test]
+    fn gives_every_kind_of_host_an_icon_and_takes_it_away_again() {
+        let icon = |icon: &str| OpenSshProfileMetadata {
+            icon: Some(icon.into()),
+            ..meta()
+        };
+        let hosts = vec![
+            open_ssh("a", Default::default(), icon("ubuntu")),
+            telnet("t", meta()),
+            rdp("desk", icon("windows")),
+        ];
+        assert_eq!(
+            summarize_bulk_values(&hosts, &no_policies()).icon,
+            BulkFieldSummary::Mixed { count: 3 }
+        );
+
+        let set = bulk_edit_plan(
+            &hosts,
+            &BulkHostChanges {
+                icon: Some(Some("ubuntu".into())),
+                ..Default::default()
+            },
+            &no_policies(),
+        );
+        // The host that already shows it is left alone.
+        assert_eq!(
+            set.metadata
+                .iter()
+                .map(|(host, patch)| (managed_host_key(host), serde_json::to_value(patch).unwrap()))
+                .collect::<Vec<_>>(),
+            vec![
+                (
+                    "profile:t".to_owned(),
+                    serde_json::json!({ "icon": "ubuntu" })
+                ),
+                (
+                    "profile:desk".to_owned(),
+                    serde_json::json!({ "icon": "ubuntu" })
+                ),
+            ]
+        );
+        assert_eq!(set.field_counts, BTreeMap::from([(BulkHostField::Icon, 2)]));
+
+        let cleared = bulk_edit_plan(
+            &hosts,
+            &BulkHostChanges {
+                icon: Some(None),
+                ..Default::default()
+            },
+            &no_policies(),
+        );
+        assert_eq!(
+            patch_json(&cleared),
+            vec![
+                serde_json::json!({ "icon": null }),
+                serde_json::json!({ "icon": null })
             ]
         );
     }

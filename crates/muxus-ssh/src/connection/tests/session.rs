@@ -261,10 +261,7 @@ async fn fails_promptly_when_the_host_key_interaction_rejects() {
         .await
         .unwrap_err();
     assert!(started.elapsed() < Duration::from_secs(5));
-    assert!(
-        err.to_string().contains("Host key verification failed"),
-        "{err}"
-    );
+    assert_eq!(err.to_string(), "the host key was not accepted");
     assert_eq!(io.prompt_count(), 0);
 }
 
@@ -292,7 +289,10 @@ async fn refuses_a_changed_host_key_under_strict_checking() {
         )
         .await
         .unwrap_err();
-    assert!(err.to_string().contains("Host key verification failed"));
+    assert!(
+        err.to_string()
+            .contains("Host denied (verification failed)")
+    );
     assert!(
         io.statuses()
             .iter()
@@ -538,7 +538,10 @@ async fn refuses_a_server_whose_key_does_not_match_the_link_before_any_known_hos
         )
         .await
         .unwrap_err();
-    assert!(err.to_string().contains("Host key verification failed"));
+    assert!(
+        err.to_string()
+            .contains("Host denied (verification failed)")
+    );
     assert!(io.host_keys.lock().unwrap().is_empty());
     assert!(
         io.statuses()

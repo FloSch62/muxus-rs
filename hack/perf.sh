@@ -11,7 +11,10 @@
 #   4. opens 9 more local shells and waits 6 s (memory with ten tabs),
 # then quits. MUXUS_PERF_LOG records one line per second (frames painted,
 # largest and 95th-percentile frame gap, output bytes handled, the longest
-# output batch on the UI thread, resident memory) plus marks around each step.
+# output batch on the UI thread with the CPU time of that batch and how often the
+# thread lost its core in it, resident memory) plus marks around each step. A
+# longest batch far above its CPU time that was preempted is the other programs
+# of a busy machine, not the app; one that waited gave the core up itself.
 # Next to it, a sampler reads the app process's CPU time (utime + stime from
 # /proc) five times a second, so the summary also says how busy the process
 # is in each step and once the output stops: right after `seq`, and with ten
@@ -166,12 +169,23 @@ def phase(name):
     seconds = end - start
     gaps = [float(f["max_gap_ms"]) for f in inside if int(f["frames"]) > 1]
     p95 = [float(f["p95_gap_ms"]) for f in inside if int(f["frames"]) > 1]
-    batch = max((float(f["max_batch_ms"]) for f in inside), default=0.0)
+    # The longest batch is looked for in every tick that touches the step, as the output is: a
+    # scrollback fills within the first tenth of a second of a flood, and the tick that holds
+    # that may lie mostly before the step.
+    batches = [f for _, f in flood] or touching
+    longest = max(batches, key=lambda f: float(f["max_batch_ms"]), default=None)
+    batch = float(longest["max_batch_ms"]) if longest else 0.0
+    # How much of the longest batch the thread was running, and how it lost its core in it:
+    # taken away for another program, or given up to wait for something.
+    ran = ""
+    if longest and "max_batch_cpu_ms" in longest:
+        ran = (f" ({float(longest['max_batch_cpu_ms']):5.1f} ms on the CPU, "
+               f"preempted {longest.get('max_batch_preempted', '?')}, waited {longest.get('max_batch_waits', '?')})")
     mb = sum(int(f["bytes"]) for f in touching) / 1e6
     rss = max((int(f["rss_kib"]) for f in inside), default=0) / 1024
     print(f"{name:5}  wall {seconds:6.2f} s  output {mb:6.1f} MB ({mb / seconds if seconds else 0:5.1f} MB/s)  "
           f"frames {rate:5.1f}/s  worst gap {max(gaps, default=0):6.1f} ms  "
-          f"worst p95 gap {max(p95, default=0):6.1f} ms  longest batch {batch:6.1f} ms  peak RSS {rss:6.1f} MiB")
+          f"worst p95 gap {max(p95, default=0):6.1f} ms  longest batch {batch:6.1f} ms{ran}  peak RSS {rss:6.1f} MiB")
 
 for name in ("idle", "seq", "cat"):
     if f"{name}-start" in marks and f"{name}-end" in marks:

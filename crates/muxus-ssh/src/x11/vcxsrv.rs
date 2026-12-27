@@ -154,6 +154,8 @@ mod bundled {
     /// Starts the X server: `(executable, args, working directory)`.
     pub type SpawnServer =
         Arc<dyn Fn(&Path, &[String], &Path) -> io::Result<XServerProcess> + Send + Sync>;
+    /// The directory to run the server from, where that is not the one it ships in.
+    pub type ResolveDirectory = Arc<dyn Fn() -> BoxFuture<Result<PathBuf, X11Error>> + Send + Sync>;
     /// Whether something already listens on a loopback TCP port.
     pub type PortInUse = Arc<dyn Fn(u16) -> BoxFuture<bool> + Send + Sync>;
     /// An authenticated connection setup against a loopback port.
@@ -165,7 +167,8 @@ mod bundled {
         pub spawn_server: Option<SpawnServer>,
         pub port_in_use: Option<PortInUse>,
         pub probe_server: Option<ProbeServer>,
-        /// Where the private Xauthority file goes; default the system temp directory.
+        /// Where the private Xauthority file and VcXsrv's log go; default the system temp
+        /// directory.
         pub auth_directory: Option<PathBuf>,
         /// Display numbers held by sibling servers in this process, shared between them.
         pub claimed_displays: Option<ClaimedDisplays>,
@@ -173,6 +176,110 @@ mod bundled {
         /// `system()`: a program that runs cmd.exe without a console window. Unset, every
         /// compile flashes a console window up, as the server itself has no console to share.
         pub command_shell: Option<PathBuf>,
+        /// Directory to run the server from when it cannot run where it ships (see
+        /// [`stage_bundled_server`]).
+        pub resolve_directory: Option<ResolveDirectory>,
+    }
+
+    /// Marks a finished copy and names the directory it was made from.
+    const STAGED_MARKER: &str = ".staged";
+
+    /// Make `target` a runnable copy of the server in `source` and return the directory to run
+    /// it from. A copy made earlier from the same `source` is reused.
+    ///
+    /// The Microsoft Store package needs this. At every start VcXsrv compiles its keymap by
+    /// running the xkbcomp.exe next to it through cmd.exe. Windows starts that cmd.exe outside
+    /// the package, and a file under WindowsApps can only be executed with the package
+    /// identity: xkbcomp is denied, and VcXsrv exits with "Failed to compile keymap". A copy
+    /// outside the package runs like any installed program.
+    ///
+    /// `target` keeps its path across app updates, so a Windows Firewall answer for vcxsrv.exe
+    /// stays valid. The package directory is named after its version, which is how an update
+    /// is told from the copy already there.
+    pub async fn stage_bundled_server(source: &Path, target: &Path) -> Result<PathBuf, X11Error> {
+        let (source, target) = (source.to_path_buf(), target.to_path_buf());
+        let shown = target.display().to_string();
+        let staged = tokio::task::spawn_blocking(move || stage(&source, &target))
+            .await
+            .unwrap_or_else(|err| Err(io::Error::other(err)));
+        staged.map_err(|err| {
+            tracing::warn!(target_directory = %shown, %err, "could not copy the bundled X server");
+            X11Error::CopyFailed(shown)
+        })
+    }
+
+    fn stage(source: &Path, target: &Path) -> io::Result<PathBuf> {
+        let marker = target.join(STAGED_MARKER);
+        // No marker: no copy yet, or one that was interrupted.
+        let staged = std::fs::read_to_string(&marker).is_ok_and(|from| Path::new(&from) == source)
+            && target.join(VCXSRV_EXECUTABLE).exists();
+        if !staged {
+            if target.starts_with(source) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "the copy would be inside the directory it is made from",
+                ));
+            }
+            match std::fs::remove_dir_all(target) {
+                Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err),
+                _ => {}
+            }
+            copy_directory(source, target)?;
+            std::fs::write(&marker, source.to_string_lossy().as_bytes())?;
+        }
+        // What a Store package creates under AppData is kept in a folder of the package, and
+        // only the package's own processes see it at `target`. The real path is the same for
+        // the helpers VcXsrv starts outside of it.
+        std::fs::canonicalize(target).map(|real| plain_path(&real))
+    }
+
+    fn copy_directory(source: &Path, target: &Path) -> io::Result<()> {
+        std::fs::create_dir_all(target)?;
+        for entry in std::fs::read_dir(source)? {
+            let entry = entry?;
+            let to = target.join(entry.file_name());
+            if entry.file_type()?.is_dir() {
+                copy_directory(&entry.path(), &to)?;
+            } else {
+                std::fs::copy(entry.path(), &to)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Windows names a real path `\\?\C:\…`, a form cmd.exe takes for no working directory:
+    /// the drive path it stands for.
+    pub(crate) fn plain_path(path: &Path) -> PathBuf {
+        let text = path.to_string_lossy();
+        match text.strip_prefix(r"\\?\") {
+            Some(rest) if rest.as_bytes().get(1) == Some(&b':') => PathBuf::from(rest),
+            _ => path.to_path_buf(),
+        }
+    }
+
+    /// Remove a file that a server may still hold open, which Windows refuses.
+    fn remove_quietly(file: &Path) {
+        // Left for the next server on this display to overwrite.
+        let _ = std::fs::remove_file(file);
+    }
+
+    /// How much of VcXsrv's log is kept when it stops by itself.
+    const LOG_TAIL_LINES: usize = 8;
+
+    /// The last lines of VcXsrv's log, which name the reason it stopped.
+    pub(crate) fn read_log_tail(file: &Path) -> Option<Vec<String>> {
+        let text = String::from_utf8_lossy(&std::fs::read(file).ok()?).into_owned();
+        let lines: Vec<&str> = text
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .collect();
+        (!lines.is_empty()).then(|| {
+            lines[lines.len().saturating_sub(LOG_TAIL_LINES)..]
+                .iter()
+                .map(|line| line.to_string())
+                .collect()
+        })
     }
 
     impl std::fmt::Debug for BundledXServerOptions {
@@ -183,6 +290,7 @@ mod bundled {
                 .field("probe_server", &self.probe_server.is_some())
                 .field("auth_directory", &self.auth_directory)
                 .field("command_shell", &self.command_shell)
+                .field("resolve_directory", &self.resolve_directory.is_some())
                 .finish_non_exhaustive()
         }
     }
@@ -209,6 +317,7 @@ mod bundled {
         running: Option<RunningXServer>,
         child: Option<ChildSlot>,
         auth_file: Option<PathBuf>,
+        log_file: Option<PathBuf>,
         /// Display number this server holds in the shared claim set.
         claimed: Option<u16>,
         closed: bool,
@@ -250,10 +359,6 @@ mod bundled {
                     state: Mutex::new(State::default()),
                 }),
             }
-        }
-
-        pub fn executable(&self) -> PathBuf {
-            self.inner.executable()
         }
 
         /// Start the server if it is not running; concurrent callers share one start. A running
@@ -321,14 +426,18 @@ mod bundled {
 
         /// Stop the server for good and remove its auth file.
         pub fn close(&self) {
-            let auth_file = {
+            let (auth_file, log_file) = {
                 let mut state = self.inner.lock();
                 state.closed = true;
                 stop(&self.inner.claimed_displays, &mut state);
-                state.auth_file.take()
+                (state.auth_file.take(), state.log_file.take())
             };
             if let Some(file) = auth_file {
                 let _ = std::fs::remove_file(file);
+            }
+            // Usually still open in the server just killed; its exit removes it then.
+            if let Some(file) = log_file {
+                remove_quietly(&file);
             }
         }
     }
@@ -355,11 +464,14 @@ mod bundled {
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
         }
 
-        fn executable(&self) -> PathBuf {
-            self.directory.join(VCXSRV_EXECUTABLE)
-        }
-
         async fn start(self: &Arc<Self>, clipboard: bool) -> Result<RunningXServer, X11Error> {
+            let directory = match &self.options.resolve_directory {
+                Some(resolve) => resolve().await?,
+                None => self.directory.clone(),
+            };
+            if self.lock().closed {
+                return Err(X11Error::ShuttingDown);
+            }
             let mut first = FIRST_DISPLAY;
             for _ in 0..MAX_START_ATTEMPTS {
                 let mut display = None;
@@ -379,7 +491,7 @@ mod bundled {
                 let Some(display) = display else {
                     return Err(X11Error::NoFreeDisplay);
                 };
-                match self.launch(display, clipboard).await {
+                match self.launch(&directory, display, clipboard).await {
                     Ok(Some(running)) => return Ok(running),
                     Ok(None) => {
                         // Another X server took the display between the scan and VcXsrv's bind.
@@ -409,9 +521,11 @@ mod bundled {
             }
         }
 
-        /// Start VcXsrv on `display_number`; `None` when a different server answers there.
+        /// Start VcXsrv from `directory` on `display_number`; `None` when a different server
+        /// answers there.
         async fn launch(
             self: &Arc<Self>,
+            directory: &Path,
             display_number: u16,
             clipboard: bool,
         ) -> Result<Option<RunningXServer>, X11Error> {
@@ -425,11 +539,15 @@ mod bundled {
                 "muxus-x11-{}-{display_number}.Xauthority",
                 std::process::id()
             ));
+            // One name per display: a log that outlives Muxus is overwritten by the next server
+            // on that display instead of piling up.
+            let log_file = auth_directory.join(format!("muxus-x11-{display_number}.log"));
             {
                 let mut state = self.lock();
                 if state.closed {
                     return Err(X11Error::ShuttingDown);
                 }
+                state.log_file = Some(log_file.clone());
                 if let Some(previous) = state.auth_file.take()
                     && previous != auth_file
                 {
@@ -458,22 +576,26 @@ mod bundled {
                 "-wgl".into(),
                 "-auth".into(),
                 auth_file.to_string_lossy().into_owned(),
+                // Without it the server resets once its last client leaves, and the first
+                // client is the readiness probe: it connects before the multiwindow window
+                // manager does (that one sleeps 5 s after a refused first try). The reset starts
+                // a second window manager, the first one wakes up to find it and VcXsrv exits,
+                // taking every window with it.
+                "-noreset".into(),
                 // A race for the display number must not pop up a modal error box.
                 "-silent-dup-error".into(),
                 "-notrayicon".into(),
-                // The multiwindow manager's first connection fails at startup and retries 5 s
-                // later. The readiness probe, or a quick client such as xclock, leaves the server
-                // without clients before then, and its reset starts a second window manager
-                // next to the waiting one: VcXsrv exits with error 1 ("another window manager
-                // is running") and drops every forwarded window.
-                "-noreset".into(),
+                // VcXsrv has no console; its log is the only place it says why it stopped.
+                "-logfile".into(),
+                log_file.to_string_lossy().into_owned(),
             ];
+            let executable = directory.join(VCXSRV_EXECUTABLE);
             let spawned = match &self.options.spawn_server {
-                Some(spawn) => spawn(&self.executable(), &args, &self.directory),
+                Some(spawn) => spawn(&executable, &args, directory),
                 None => spawn_vcxsrv(
-                    &self.executable(),
+                    &executable,
                     &args,
-                    &self.directory,
+                    directory,
                     self.options.command_shell.as_deref(),
                 ),
             };
@@ -498,6 +620,7 @@ mod bundled {
             self.watch_exit(
                 id,
                 display_number,
+                log_file,
                 exited,
                 ready.clone(),
                 exit_reason.clone(),
@@ -559,6 +682,7 @@ mod bundled {
             self: &Arc<Self>,
             id: u64,
             display_number: u16,
+            log_file: PathBuf,
             exited: oneshot::Receiver<String>,
             ready: Arc<AtomicBool>,
             exit_reason: Arc<Mutex<Option<String>>>,
@@ -566,6 +690,8 @@ mod bundled {
             let inner: Weak<Self> = Arc::downgrade(self);
             tokio::spawn(async move {
                 let reason = exited.await.unwrap_or_else(|_| "exited".to_string());
+                let server_log = read_log_tail(&log_file);
+                remove_quietly(&log_file);
                 exit_reason.lock().unwrap().get_or_insert(reason.clone());
                 let Some(inner) = inner.upgrade() else {
                     return;
@@ -584,6 +710,7 @@ mod bundled {
                     tracing::warn!(
                         display = u32::from(display_number),
                         reason,
+                        server_log = ?server_log.unwrap_or_default(),
                         "bundled X server stopped"
                     );
                 }
@@ -711,8 +838,9 @@ mod tests {
             ":12",
             "-multiwindow",
             "-noclipboard",
-            "-silent-dup-error",
             "-noreset",
+            "-silent-dup-error",
+            "-logfile",
         ] {
             assert!(spawn.args.iter().any(|a| a == arg), "missing {arg}");
         }
@@ -845,8 +973,7 @@ mod tests {
                 });
                 Ok(XServerProcess::new(|| {}, exit_rx))
             })),
-            claimed_displays: None,
-            command_shell: None,
+            ..BundledXServerOptions::default()
         };
         let server = BundledXServer::new(dir.path(), options);
         let err = server.ensure_running(false, true).await.unwrap_err();
@@ -855,6 +982,139 @@ mod tests {
             "the bundled X server failed to start (exited with code 1)"
         );
         server.close();
+    }
+
+    #[tokio::test]
+    async fn reads_what_vcxsrv_wrote_before_it_stopped_and_removes_its_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let logs: Arc<Mutex<Vec<Option<Vec<String>>>>> = Arc::default();
+        let seen = logs.clone();
+        let options = BundledXServerOptions {
+            auth_directory: Some(dir.path().to_path_buf()),
+            port_in_use: Some(Arc::new(|_| Box::pin(async { false }))),
+            probe_server: Some(Arc::new(|_, _| Box::pin(async { XServerProbe::Down }))),
+            spawn_server: Some(Arc::new(move |_, args, _| {
+                let index = args.iter().position(|arg| arg == "-logfile").unwrap();
+                let log = std::path::PathBuf::from(&args[index + 1]);
+                std::fs::write(&log, "Welcome\r\n\r\nXKB: Failed to compile keymap\r\n").unwrap();
+                // What the server's exit will find there.
+                seen.lock().unwrap().push(read_log_tail(&log));
+                let (exit_tx, exit_rx) = tokio::sync::oneshot::channel();
+                tokio::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                    let _ = exit_tx.send("exited with code 1".to_string());
+                });
+                Ok(XServerProcess::new(|| {}, exit_rx))
+            })),
+            ..BundledXServerOptions::default()
+        };
+        let server = BundledXServer::new(dir.path(), options);
+        let err = server.ensure_running(false, true).await.unwrap_err();
+        assert!(err.to_string().contains("failed to start"));
+        assert_eq!(
+            *logs.lock().unwrap(),
+            [Some(vec![
+                "Welcome".to_string(),
+                "XKB: Failed to compile keymap".to_string()
+            ])]
+        );
+        server.close();
+        assert!(!dir.path().join("muxus-x11-10.log").exists());
+    }
+
+    #[test]
+    fn keeps_the_last_lines_of_a_long_log_and_nothing_of_an_empty_or_missing_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("server.log");
+        assert_eq!(read_log_tail(&log), None);
+        std::fs::write(&log, "\r\n  \r\n").unwrap();
+        assert_eq!(read_log_tail(&log), None);
+        let lines: Vec<String> = (1..=12).map(|line| format!("  line {line}  ")).collect();
+        std::fs::write(&log, lines.join("\r\n")).unwrap();
+        let tail: Vec<String> = (5..=12).map(|line| format!("line {line}")).collect();
+        assert_eq!(read_log_tail(&log), Some(tail));
+    }
+
+    /// A shipped server: the executable and a file in a folder beside it.
+    fn shipped(root: &Path, version: &str) -> std::path::PathBuf {
+        let directory = root.join(format!("shipped-{version}"));
+        std::fs::create_dir_all(directory.join("xkbdata")).unwrap();
+        std::fs::write(directory.join(VCXSRV_EXECUTABLE), version).unwrap();
+        std::fs::write(directory.join("xkbdata").join("rules"), version).unwrap();
+        directory
+    }
+
+    fn text(path: std::path::PathBuf) -> String {
+        std::fs::read_to_string(path).unwrap()
+    }
+
+    #[tokio::test]
+    async fn copies_the_server_once_and_again_after_an_update() {
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("staged").join("Muxus").join("vcxsrv");
+        let first = shipped(root.path(), "one");
+        assert_eq!(
+            stage_bundled_server(&first, &target).await.unwrap(),
+            plain_path(&std::fs::canonicalize(&target).unwrap())
+        );
+        assert_eq!(text(target.join("xkbdata").join("rules")), "one");
+
+        // Reused as it is: nothing is copied over a file changed since.
+        std::fs::write(target.join("xkbdata").join("rules"), "kept").unwrap();
+        stage_bundled_server(&first, &target).await.unwrap();
+        assert_eq!(text(target.join("xkbdata").join("rules")), "kept");
+
+        // An update ships in another directory and replaces the whole copy.
+        std::fs::write(target.join("stale"), "").unwrap();
+        stage_bundled_server(&shipped(root.path(), "two"), &target)
+            .await
+            .unwrap();
+        assert_eq!(text(target.join(VCXSRV_EXECUTABLE)), "two");
+        assert_eq!(text(target.join("xkbdata").join("rules")), "two");
+        assert!(!target.join("stale").exists());
+    }
+
+    #[tokio::test]
+    async fn finishes_a_copy_that_was_interrupted() {
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("vcxsrv");
+        let source = shipped(root.path(), "one");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(target.join(VCXSRV_EXECUTABLE), "half").unwrap();
+        stage_bundled_server(&source, &target).await.unwrap();
+        assert_eq!(text(target.join(VCXSRV_EXECUTABLE)), "one");
+    }
+
+    #[tokio::test]
+    async fn says_where_the_copy_could_not_be_made() {
+        let root = tempfile::tempdir().unwrap();
+        let blocked = root.path().join("file");
+        std::fs::write(&blocked, "").unwrap();
+        let target = blocked.join("vcxsrv");
+        let err = stage_bundled_server(&shipped(root.path(), "one"), &target)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "could not copy the bundled X server to {}",
+                target.display()
+            )
+        );
+    }
+
+    #[test]
+    fn names_a_real_windows_path_by_its_drive() {
+        let plain = |path: &str| plain_path(Path::new(path)).to_string_lossy().into_owned();
+        assert_eq!(
+            plain(r"\\?\C:\Users\a\AppData\Local\Muxus\vcxsrv"),
+            r"C:\Users\a\AppData\Local\Muxus\vcxsrv"
+        );
+        assert_eq!(
+            plain(r"\\?\UNC\server\share\vcxsrv"),
+            r"\\?\UNC\server\share\vcxsrv"
+        );
+        assert_eq!(plain("/home/a/vcxsrv"), "/home/a/vcxsrv");
     }
 
     #[tokio::test]

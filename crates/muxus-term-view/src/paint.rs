@@ -126,6 +126,9 @@ impl FontSet {
     }
 }
 
+/// The rows of a frame, each shared with the frame before it when it did not change.
+pub(crate) type FrameRows = std::rc::Rc<Vec<std::rc::Rc<Vec<PaintCell>>>>;
+
 /// One cell ready to paint.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct PaintCell {
@@ -161,16 +164,20 @@ pub(crate) struct FrameCursor {
     pub italic: bool,
 }
 
+/// A run of cells in one row that show a picture (see `pictures`). All in logical pixels, from
+/// the corner of the viewport's first cell.
 #[derive(Clone)]
 pub(crate) struct FrameImage {
-    /// Row of the top edge relative to the viewport (negative when it starts above).
-    pub row: isize,
-    pub col: usize,
+    /// Where the top left corner of the whole picture lies.
+    pub origin: (f32, f32),
+    /// The part the run shows of it: its corner and its size.
+    pub corner: (f32, f32),
+    pub shown: (f32, f32),
     pub image: Arc<RenderImage>,
-    /// Size in logical pixels.
+    /// The size of the whole picture.
     pub width: f32,
     pub height: f32,
-    /// The sprite's border outside that size on each side (x, y), in logical pixels.
+    /// The sprite's border outside that size on each side (x, y).
     pub border: (f32, f32),
     pub layer: ImageLayer,
 }
@@ -244,7 +251,7 @@ pub(crate) struct FramePreedit {
 #[derive(Clone)]
 pub(crate) struct Frame {
     /// Shared with the view's cache: unchanged rows are not rebuilt.
-    pub rows: std::rc::Rc<Vec<Vec<PaintCell>>>,
+    pub rows: FrameRows,
     pub cell: CellSize,
     pub fonts: FontSet,
     pub cursor: Option<FrameCursor>,
@@ -258,8 +265,26 @@ pub(crate) struct Frame {
 
 /// Width reserved at the right for the scrollbar and the overview ruler (`scrollbar.width`).
 pub(crate) const SCROLLBAR_WIDTH_CSS: f32 = 14.0;
-/// Padding of the `.xterm` element inside the bordered box.
-pub(crate) const INNER_PADDING_CSS: f32 = 4.0;
+/// Padding of the `.xterm` element (`p: '8px 6px 6px 10px'`): the pane's sheet is the terminal's
+/// edge, so the text keeps its distance from it by itself.
+pub(crate) const PADDING_CSS: Padding = Padding {
+    top: 8.0,
+    right: 6.0,
+    bottom: 6.0,
+    left: 10.0,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Padding {
+    pub top: f32,
+    pub right: f32,
+    pub bottom: f32,
+    pub left: f32,
+}
+
+/// The transparent border around the slider, and the radius of its border box.
+const SLIDER_INSET_CSS: f32 = 4.0;
+const SLIDER_RADIUS_CSS: f32 = 7.0;
 
 /// The scrollbar's width in layout space.
 pub(crate) fn scrollbar_width() -> f32 {
@@ -267,23 +292,31 @@ pub(crate) fn scrollbar_width() -> f32 {
 }
 
 /// The padding inside the terminal's box, in layout space.
-pub(crate) fn inner_padding() -> f32 {
-    css(INNER_PADDING_CSS)
+pub(crate) fn padding() -> Padding {
+    Padding {
+        top: css(PADDING_CSS.top),
+        right: css(PADDING_CSS.right),
+        bottom: css(PADDING_CSS.bottom),
+        left: css(PADDING_CSS.left),
+    }
 }
 
 fn cell_x(origin: f32, col: usize, cell: CellSize) -> f32 {
     origin + col as f32 * cell.width
 }
 
-/// Paint the frame into `bounds` (the `.xterm` padding box).
+/// Paint the frame into `bounds` (the `.xterm` padding box). `whole` is everything the grid
+/// may cover: the same box, or more where the grid is larger than its pane and the pane
+/// scrolls.
 pub(crate) fn paint_frame(
     frame: &Frame,
     bounds: Bounds<Pixels>,
+    whole: Bounds<Pixels>,
     window: &mut Window,
     cx: &mut App,
 ) {
-    let origin_x = f32::from(bounds.origin.x) + inner_padding();
-    let origin_y = f32::from(bounds.origin.y) + inner_padding();
+    let origin_x = f32::from(bounds.origin.x) + padding().left;
+    let origin_y = f32::from(bounds.origin.y) + padding().top;
     let cell = frame.cell;
     let line_height = px(cell.height);
     // xterm's WebGL renderer rasterizes glyphs with grayscale antialiasing. ClearType's colored
@@ -294,7 +327,7 @@ pub(crate) fn paint_frame(
 
     let paint_images = |layer: ImageLayer, window: &mut Window| {
         for image in frame.images.iter().filter(|image| image.layer == layer) {
-            paint_image(image, origin_x, origin_y, cell, bounds, window);
+            paint_image(image, origin_x, origin_y, whole, window);
         }
     };
     let row_y = |row_index: usize| origin_y + row_index as f32 * cell.height;
@@ -304,13 +337,13 @@ pub(crate) fn paint_frame(
     // primitive outside a layer finds its place among everything it overlaps; a screen of
     // colored cells has thousands.
     paint_images(ImageLayer::UnderBackgrounds, window);
-    window.paint_layer(bounds, |window| {
+    window.paint_layer(|window| {
         for (row_index, row) in frame.rows.iter().enumerate() {
             paint_backgrounds(row, origin_x, row_y(row_index), cell, window);
         }
     });
     paint_images(ImageLayer::UnderText, window);
-    window.paint_layer(bounds, |window| {
+    window.paint_layer(|window| {
         for (row_index, row) in frame.rows.iter().enumerate() {
             let y = row_y(row_index);
             paint_text(
@@ -350,14 +383,21 @@ pub(crate) fn paint_frame(
     paint_ruler(frame, bounds, grid_height, window);
     if let Some(scrollbar) = &frame.scrollbar {
         let track_x =
-            f32::from(bounds.origin.x + bounds.size.width) - inner_padding() - scrollbar_width();
-        window.paint_quad(fill(
-            Bounds::new(
-                point(px(track_x), px(origin_y + scrollbar.top)),
-                size(px(scrollbar_width()), px(scrollbar.height)),
+            f32::from(bounds.origin.x + bounds.size.width) - padding().right - scrollbar_width();
+        // The slider fills the 14px the marks beside it need; it is drawn as the slim rounded
+        // thumb every other list of the app scrolls with (`border: 4px solid transparent`,
+        // `border-radius: 7px`, `background-clip: padding-box`).
+        let inset = css(SLIDER_INSET_CSS);
+        let thumb = Bounds::new(
+            point(px(track_x + inset), px(origin_y + scrollbar.top + inset)),
+            size(
+                px(scrollbar_width() - 2.0 * inset),
+                px((scrollbar.height - 2.0 * inset).max(0.0)),
             ),
-            scrollbar.color,
-        ));
+        );
+        window.paint_quad(
+            fill(thumb, scrollbar.color).corner_radii(px(css(SLIDER_RADIUS_CSS) - inset)),
+        );
     }
 }
 
@@ -640,9 +680,9 @@ fn paint_box_glyph(
                 builder
             }
             Shape::Fill { subpaths } => {
-                let mut builder = PathBuilder::fill().with_style(PathStyle::Fill(
-                    FillOptions::default().with_fill_rule(FillRule::NonZero),
-                ));
+                let mut builder = PathBuilder::fill().with_style(PathStyle::Fill(FillOptions {
+                    fill_rule: FillRule::NonZero,
+                }));
                 for segments in subpaths {
                     trace(&mut builder, segments);
                 }
@@ -711,13 +751,15 @@ fn paint_image(
     image: &FrameImage,
     origin_x: f32,
     origin_y: f32,
-    cell: CellSize,
     bounds: Bounds<Pixels>,
     window: &mut Window,
 ) {
-    let x = cell_x(origin_x, image.col, cell);
-    let y = origin_y + image.row as f32 * cell.height;
+    let (x, y) = (origin_x + image.origin.0, origin_y + image.origin.1);
     let image_bounds = Bounds::new(point(px(x), px(y)), size(px(image.width), px(image.height)));
+    let shown = Bounds::new(
+        point(px(origin_x + image.corner.0), px(origin_y + image.corner.1)),
+        size(px(image.shown.0), px(image.shown.1)),
+    );
     let (border_x, border_y) = image.border;
     let sprite_bounds = Bounds::new(
         point(px(x - border_x), px(y - border_y)),
@@ -727,7 +769,7 @@ fn paint_image(
         ),
     );
     let _ = window.paint_image(
-        bounds.intersect(&image_bounds),
+        bounds.intersect(&image_bounds).intersect(&shown),
         sprite_bounds,
         Default::default(),
         image.image.clone(),

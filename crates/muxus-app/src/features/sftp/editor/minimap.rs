@@ -22,6 +22,7 @@ use muxus_ui::gpui_kit::{
     Window, canvas, div, fill, point, size,
 };
 use muxus_ui::syntax::{MonacoColors, MonacoTokens};
+use muxus_ui::theme::AppTheme;
 
 use super::markers::{Marker, Severity};
 use crate::util::code_editor::SharedProbe;
@@ -516,9 +517,9 @@ pub fn minimap_decorations(
     markers: &[Marker],
     occurrences: &[Range<usize>],
     selection: Range<usize>,
-    dark: bool,
+    app: &'static AppTheme,
 ) -> Vec<MinimapDecoration> {
-    let colors = MonacoColors::new(dark);
+    let colors = MonacoColors::for_theme(app);
     let mut decorations: Vec<MinimapDecoration> = occurrences
         .iter()
         .map(|range| MinimapDecoration {
@@ -527,18 +528,20 @@ pub fn minimap_decorations(
             z_index: 0,
         })
         .collect();
-    decorations.extend(markers.iter().map(|marker| match marker.severity {
-        // `minimap.errorHighlight`, `minimap.warningHighlight`.
-        Severity::Error => MinimapDecoration {
+    // `minimap.errorHighlight`, `minimap.warningHighlight`, `minimap.infoHighlight`; a hint
+    // is not in the minimap.
+    decorations.extend(markers.iter().filter_map(|marker| {
+        let (color, z_index) = match marker.severity {
+            Severity::Error => (colors.overview_ruler_error, 30),
+            Severity::Warning => (colors.warning, 20),
+            Severity::Info => (super::palette::WidgetColors::for_theme(app).info, 10),
+            Severity::Hint => return None,
+        };
+        Some(MinimapDecoration {
             range: marker.range.clone(),
-            color: colors.overview_ruler_error,
-            z_index: 30,
-        },
-        Severity::Warning => MinimapDecoration {
-            range: marker.range.clone(),
-            color: colors.warning,
-            z_index: 20,
-        },
+            color,
+            z_index,
+        })
     }));
     if !selection.is_empty() {
         // `minimap.selectionHighlight` is the selection's color; drawn last.
@@ -576,7 +579,7 @@ struct SliderDrag {
 struct ImageKey {
     revision: u64,
     probe_version: u64,
-    dark: bool,
+    app: &'static AppTheme,
     width: u32,
     height: u32,
     line_height: u32,
@@ -644,7 +647,7 @@ pub fn minimap_layer(
     state: SharedMinimap,
     data: Rc<MinimapData>,
     frame: MinimapFrame,
-    dark: bool,
+    app: &'static AppTheme,
 ) -> impl IntoElement {
     let prepaint_editor = editor.clone();
     div().absolute().top_0().left_0().size_full().child(
@@ -665,7 +668,7 @@ pub fn minimap_layer(
             },
             move |_, (layout, area, hitbox), window, cx| {
                 paint_minimap(
-                    &editor, &state, &data, dark, layout, area, hitbox, window, cx,
+                    &editor, &state, &data, app, layout, area, hitbox, window, cx,
                 );
             },
         )
@@ -723,7 +726,7 @@ fn paint_minimap(
     editor: &Entity<EditorState>,
     state: &SharedMinimap,
     data: &Rc<MinimapData>,
-    dark: bool,
+    app: &'static AppTheme,
     (_, geometry, rows, slider, max_scroll): Layouts,
     area: Bounds<Pixels>,
     hitbox: Hitbox,
@@ -734,7 +737,7 @@ fn paint_minimap(
     if geometry.width <= GUTTER_WIDTH {
         return;
     }
-    let colors = MonacoColors::new(dark);
+    let colors = MonacoColors::for_theme(app);
     // The pointer: over the minimap it shows, over the slider the slider lightens, a press
     // drags the slider from its middle.
     {
@@ -835,7 +838,7 @@ fn paint_minimap(
     let key = ImageKey {
         revision: data.revision,
         probe_version: data.probe.borrow().version(),
-        dark,
+        app,
         width: geometry.canvas_inner_width,
         height: geometry.canvas_inner_height,
         line_height: geometry.line_height as u32,
@@ -852,14 +855,9 @@ fn paint_minimap(
     let image = match cached {
         Some(image) => image,
         None => {
-            let Some(image) = draw_lines(
-                editor.read(cx).text(),
-                data,
-                &rows,
-                &geometry,
-                &slider,
-                dark,
-            ) else {
+            let Some(image) =
+                draw_lines(editor.read(cx).text(), data, &rows, &geometry, &slider, app)
+            else {
                 return;
             };
             let mut minimap = state.borrow_mut();
@@ -886,7 +884,7 @@ fn paint_minimap(
         &data.markers,
         &data.occurrences,
         state_ref.selected_range(),
-        dark,
+        app,
     );
     let marks = decoration_marks(
         state_ref.text(),
@@ -948,13 +946,13 @@ fn draw_lines(
     rows: &[usize],
     geometry: &MinimapGeometry,
     slider: &SliderLayout,
-    dark: bool,
+    app: &'static AppTheme,
 ) -> Option<Arc<RenderImage>> {
     if geometry.canvas_inner_width == 0 || geometry.canvas_inner_height == 0 {
         return None;
     }
-    let colors = MonacoColors::new(dark);
-    let resolver = MonacoTokens::new(dark, data.grammar.clone());
+    let colors = MonacoColors::for_theme(app);
+    let resolver = MonacoTokens::for_theme(app, data.grammar.clone());
     let probe = data.probe.borrow();
     let contents: Vec<(usize, String)> = rows
         .iter()

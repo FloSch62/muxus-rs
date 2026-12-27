@@ -14,7 +14,7 @@ use muxus_ui::gpui_kit::base::input::{InputEvent, InputState};
 use muxus_ui::gpui_kit::{
     AnyElement, App, AppContext, ClickEvent, Context, Entity, EventEmitter, FocusHandle, Focusable,
     InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Pixels, Point, Render,
-    ScrollHandle, StatefulInteractiveElement, Styled, Subscription, Window, div, px,
+    ScrollHandle, StatefulInteractiveElement, Styled, Subscription, Task, Window, div, px,
 };
 use muxus_ui::icon::{MEDIUM, SMALL, icon};
 use muxus_ui::theme::{ActiveTheme, Status, Theme};
@@ -33,6 +33,7 @@ use super::model::{Workspaces, WorkspacesState};
 use crate::features::launcher::kit::{
     AskAnswer, AskDialog, AskRequest, overline, show_error_toast, show_toast, text, text_weight,
 };
+use crate::features::settings::SettingsPrefs;
 use crate::state::tabs::{TabStatus, TerminalTab, is_remote_session_tab};
 
 /// What the dialog reads about its window.
@@ -40,6 +41,11 @@ use crate::state::tabs::{TabStatus, TerminalTab, is_remote_session_tab};
 pub struct WorkspaceDialogContext {
     pub tabs: Vec<TerminalTab>,
 }
+
+/// The window's question about its files with unsaved changes, asked before a workspace takes
+/// the place of its tabs (`confirmDiscardRemoteEditors` over every tab): it resolves to
+/// whether none stands in the way.
+pub type UnsavedFilesQuestion = Rc<dyn Fn(&mut App) -> Task<bool>>;
 
 /// What the dialog asks the window to do.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -94,6 +100,7 @@ pub struct WorkspaceDialog {
     pending_open: Option<String>,
     selected_tabs: Vec<String>,
     ask: Option<(Entity<AskDialog>, Pending)>,
+    unsaved_files: Option<UnsavedFilesQuestion>,
     scroll: ScrollHandle,
     focus: FocusHandle,
     _subscriptions: Vec<Subscription>,
@@ -172,10 +179,17 @@ impl WorkspaceDialog {
             pending_open: None,
             selected_tabs: Vec::new(),
             ask: None,
+            unsaved_files: None,
             scroll: ScrollHandle::new(),
             focus,
             _subscriptions: subscriptions,
         }
+    }
+
+    /// What asks about the window's files with unsaved changes before a workspace is opened
+    /// or restored here. A dialog that is given none has no window with files to ask about.
+    pub fn ask_about_unsaved_files(&mut self, question: UnsavedFilesQuestion) {
+        self.unsaved_files = Some(question);
     }
 
     /// The window's tabs changed while the dialog is open.
@@ -258,11 +272,14 @@ impl WorkspaceDialog {
         self.name_input.update(cx, |state, cx| {
             state.set_value(value, window, cx);
             state.focus(window, cx);
+            // The name is there to be typed over.
+            state.select_all(window, cx);
         });
         cx.notify();
     }
 
-    fn begin_save_as(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// "Save a copy as…": the field for the copy's name.
+    pub fn begin_save_as(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let name = format!("{} copy", self.state(cx).active_name);
         self.begin_name_action(NameAction::SaveAs, name, window, cx);
     }
@@ -377,7 +394,43 @@ impl WorkspaceDialog {
         .detach();
     }
 
+    /// Without automatic reconnecting the dialog stays: it lists the sessions to reconnect
+    /// (`closeAfterOpening`).
+    fn close_after_opening(&mut self, cx: &mut Context<Self>) {
+        let reconnects = SettingsPrefs::global(cx)
+            .is_none_or(|prefs| prefs.read(cx).prefs().auto_reconnect_remote);
+        if reconnects {
+            self.close(cx);
+        }
+    }
+
+    /// `confirmDiscardRemoteEditors`: `then` goes on once no file with unsaved changes stands
+    /// in the way of the workspace that takes the place of the window's tabs.
+    fn after_unsaved_files(
+        &mut self,
+        cx: &mut Context<Self>,
+        then: impl FnOnce(&mut Self, &mut Context<Self>) + 'static,
+    ) {
+        let Some(question) = self.unsaved_files.clone() else {
+            then(self, cx);
+            return;
+        };
+        let given_up = question(cx);
+        cx.spawn(async move |this, cx| {
+            if given_up.await {
+                let _ = this.update(cx, |this, cx| then(this, cx));
+            }
+        })
+        .detach();
+    }
+
+    /// `openWorkspaceHere`.
     fn perform_open(&mut self, id: &str, cx: &mut Context<Self>) {
+        let id = id.to_owned();
+        self.after_unsaved_files(cx, move |this, cx| this.open_now(&id, cx));
+    }
+
+    fn open_now(&mut self, id: &str, cx: &mut Context<Self>) {
         let task = self
             .workspaces
             .update(cx, |workspaces, cx| workspaces.open(id, cx));
@@ -387,6 +440,7 @@ impl WorkspaceDialog {
                 Ok(workspace) => {
                     this.pending_open = None;
                     this.selected_tabs.clear();
+                    this.close_after_opening(cx);
                     show_toast(
                         Status::Success,
                         format!("Opened workspace “{}”.", workspace.name),
@@ -400,7 +454,8 @@ impl WorkspaceDialog {
         .detach();
     }
 
-    fn request_open(&mut self, id: &str, cx: &mut Context<Self>) {
+    /// `requestOpen`: a click on a workspace's row.
+    pub fn request_open(&mut self, id: &str, cx: &mut Context<Self>) {
         self.row_menu = None;
         let state = self.state(cx).clone();
         if state.active_id.as_deref() == Some(id) {
@@ -478,26 +533,29 @@ impl WorkspaceDialog {
     fn confirmed(&mut self, pending: Pending, cx: &mut Context<Self>) {
         match pending {
             Pending::Restore(workspace) => {
-                let task = self
-                    .workspaces
-                    .update(cx, |workspaces, cx| workspaces.open(&workspace.id, cx));
-                cx.spawn(async move |this, cx| {
-                    let result = task.await;
-                    let _ = this.update(cx, |this, cx| match result {
-                        Ok(restored) => {
-                            this.pending_open = None;
-                            this.selected_tabs.clear();
-                            show_toast(
-                                Status::Success,
-                                format!("Restored workspace “{}”.", restored.name),
-                                cx,
-                            );
-                            cx.notify();
-                        }
-                        Err(error) => show_error_toast(error, cx),
-                    });
-                })
-                .detach();
+                self.after_unsaved_files(cx, move |this, cx| {
+                    let task = this
+                        .workspaces
+                        .update(cx, |workspaces, cx| workspaces.open(&workspace.id, cx));
+                    cx.spawn(async move |this, cx| {
+                        let result = task.await;
+                        let _ = this.update(cx, |this, cx| match result {
+                            Ok(restored) => {
+                                this.pending_open = None;
+                                this.selected_tabs.clear();
+                                this.close_after_opening(cx);
+                                show_toast(
+                                    Status::Success,
+                                    format!("Restored workspace “{}”.", restored.name),
+                                    cx,
+                                );
+                                cx.notify();
+                            }
+                            Err(error) => show_error_toast(error, cx),
+                        });
+                    })
+                    .detach();
+                });
             }
             Pending::Delete(workspace) => {
                 let was_active = self.state(cx).active_id.as_deref() == Some(workspace.id.as_str());
@@ -797,7 +855,7 @@ impl WorkspaceDialog {
         {
             let w = weak.clone();
             buttons = buttons.child(
-                Button::new("ws-new", "New workspace")
+                Button::new("ws-new", "New workspace…")
                     .contained()
                     .start_icon("Add")
                     .disabled(!state.ready || busy)
@@ -823,7 +881,7 @@ impl WorkspaceDialog {
             let w = weak.clone();
             buttons = buttons.child(header_button(
                 "ws-save-as",
-                "Save as",
+                "Save a copy as…",
                 "SaveAsOutlined",
                 !state.ready || busy,
                 None,
@@ -874,7 +932,7 @@ impl WorkspaceDialog {
             let workspace = active.clone();
             buttons = buttons.child(header_button(
                 "ws-rename",
-                "Rename",
+                "Rename…",
                 "DriveFileRenameOutline",
                 active.is_none() || busy,
                 None,
@@ -898,7 +956,7 @@ impl WorkspaceDialog {
                     .flex()
                     .flex_col()
                     .flex_1()
-                    .min_w_0()
+                    .min_w(px(120.))
                     // A caption span: its line is the body1 strut's.
                     .child(inline_caption("Current workspace", p.text.secondary))
                     .child(text(state.active_name.clone(), t.subtitle1, p.text.primary)),
@@ -1120,7 +1178,7 @@ impl WorkspaceDialog {
         {
             let (w, target) = (weak.clone(), workspace.clone());
             items = items.child(
-                MenuItem::new("ws-menu-rename", "Rename")
+                MenuItem::new("ws-menu-rename", "Rename…")
                     .icon("DriveFileRenameOutline")
                     .disabled(busy)
                     .on_click(move |_, window, cx| {
@@ -1172,7 +1230,7 @@ impl WorkspaceDialog {
         {
             let (w, target) = (weak.clone(), workspace.clone());
             items = items.child(
-                MenuItem::new("ws-menu-delete", "Delete")
+                MenuItem::new("ws-menu-delete", "Delete…")
                     .icon("DeleteOutlined")
                     .destructive()
                     .disabled(busy)
@@ -1198,6 +1256,14 @@ impl WorkspaceDialog {
 
 impl Render for WorkspaceDialog {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // The name field went while it had the keyboard (saved, renamed or given up): the
+        // dialog has it again, where the client's dialog keeps it inside itself, so that
+        // Escape goes on closing the dialog.
+        if self.name_action.is_none()
+            && self.name_input.read(cx).focus_handle(cx).is_focused(window)
+        {
+            window.focus(&self.focus, cx);
+        }
         let theme = *cx.theme();
         let p = theme.palette;
         let t = theme.typography;
@@ -1571,12 +1637,13 @@ impl Render for WorkspaceDialog {
         if self.sort_open
             && let Some(bounds) = self.sort_anchor.get()
         {
-            let mut items = menu::paper(&theme).min_w(bounds.size.width);
+            let mut items = menu::select_paper(&theme).min_w(bounds.size.width);
             for (index, sort) in WorkspaceSort::ALL.iter().enumerate() {
                 let sort = *sort;
                 let w = weak.clone();
                 items = items.child(
                     MenuItem::new(("ws-sort-option", index), sort.label())
+                        .option()
                         .selected(sort == self.sort)
                         .on_click(move |_, _, cx| {
                             let _ = w.update(cx, |this, cx| {

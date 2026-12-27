@@ -6,8 +6,9 @@ use muxus_core::anti_idle::{
 };
 use muxus_core::api::{
     ConfigForward, ExternalPasswordRef, ForwardType, HostBlockOptions, HostKeywordHighlightConfig,
-    HostOptionExtra, HostUpsertRequest, OpenSshMetadataPatch, SavedHostProfile,
-    SavedHostProfileInput, SshHostEntry, saved_host_hop_id,
+    HostOptionExtra, HostUpsertRequest, OpenSshMetadataPatch, SAVED_HOST_ALGORITHMS,
+    SavedHostProfile, SavedHostProfileInput, SshHostEntry, is_algorithm_list,
+    saved_host_algorithm_options, saved_host_hop_id,
 };
 use muxus_core::input_modes::{
     TerminalInputModes, apply_terminal_input_modes_patch, host_terminal_input_modes,
@@ -25,6 +26,8 @@ use muxus_session::login_sequence::editor::{
 };
 use muxus_term::keywords::keyword_highlight_rules_problem;
 
+use super::advanced_options::option_value;
+use super::forwards::{ForwardRuleDraft, forward_typed};
 use super::js::{non_empty, port_ok, split_words, to_port};
 use super::native_draft::{
     default_highlights, group_patch, highlights_patch, optional_patch, parse_host_target,
@@ -120,6 +123,8 @@ pub struct HostDraft {
     pub display_name: String,
     pub group: String,
     pub color: Option<String>,
+    /// Icon shown instead of the connection kind's; an id of the host icon catalog.
+    pub icon: Option<String>,
     /// Empty follows the application theme's terminal scheme preference.
     pub terminal_scheme: Option<String>,
     pub terminal_font_color: Option<String>,
@@ -145,6 +150,8 @@ pub struct HostDraft {
     pub password_ref: Option<ExternalPasswordRef>,
     /// Look for containers, clusters and VMs on connect; `Default` follows Settings.
     pub discover_environments: EnvironmentDiscoveryDraft,
+    /// Source control for this host: like Settings, or always on or off.
+    pub source_control: EnvironmentDiscoveryDraft,
     /// Target config file; empty keeps the block's file (or the root for new hosts).
     pub file: String,
     pub hostname: String,
@@ -162,10 +169,20 @@ pub struct HostDraft {
     pub forward_x11: ForwardX11Mode,
     pub route_mode: RouteMode,
     pub proxy_jump: Vec<String>,
+    /// The block says `ProxyJump none`: a direct connection even where `Host *` names a jump host.
+    pub proxy_jump_none: bool,
     /// Jump routes tried in order when `proxy_jump` fails, each a whole chain.
     pub proxy_jump_fallbacks: Vec<Vec<String>>,
     pub proxy_command: String,
     pub forwards: Vec<ConfigForward>,
+    /// Typed but not added yet; kept here so saving can point at them.
+    pub pending_key: String,
+    pub pending_certificate: String,
+    /// Signing in with a password manager entry was chosen, but not yet which one.
+    pub pending_entry: bool,
+    pub pending_jump: String,
+    pub pending_fallback: String,
+    pub pending_forward: ForwardRuleDraft,
     pub remote_command_mode: RemoteCommandMode,
     pub remote_command: String,
     /// `None` inherits RequestTTY.
@@ -201,6 +218,7 @@ pub fn blank_draft(prefill_target: &str, group: &str, storage: Storage) -> HostD
         display_name: String::new(),
         group: group.to_owned(),
         color: None,
+        icon: None,
         terminal_scheme: None,
         terminal_font_color: None,
         terminal_background_color: None,
@@ -215,6 +233,7 @@ pub fn blank_draft(prefill_target: &str, group: &str, storage: Storage) -> HostD
         system_open_ssh: false,
         password_ref: None,
         discover_environments: EnvironmentDiscoveryDraft::Default,
+        source_control: EnvironmentDiscoveryDraft::Default,
         file: String::new(),
         hostname: match &parsed {
             Some(parsed) => parsed.host.clone(),
@@ -241,9 +260,16 @@ pub fn blank_draft(prefill_target: &str, group: &str, storage: Storage) -> HostD
         forward_x11: ForwardX11Mode::Inherit,
         route_mode: RouteMode::Direct,
         proxy_jump: Vec::new(),
+        proxy_jump_none: false,
         proxy_jump_fallbacks: Vec::new(),
         proxy_command: String::new(),
         forwards: Vec::new(),
+        pending_key: String::new(),
+        pending_certificate: String::new(),
+        pending_entry: false,
+        pending_jump: String::new(),
+        pending_fallback: String::new(),
+        pending_forward: ForwardRuleDraft::default(),
         remote_command_mode: RemoteCommandMode::Inherit,
         remote_command: String::new(),
         request_tty: None,
@@ -311,6 +337,7 @@ pub fn draft_from_entry(entry: &SshHostEntry, duplicate: bool) -> HostDraft {
         },
         group: metadata.and_then(|m| m.group.clone()).unwrap_or_default(),
         color: metadata.and_then(|m| m.color.clone()),
+        icon: metadata.and_then(|m| m.icon.clone()),
         terminal_scheme: metadata.and_then(|m| m.terminal_scheme.clone()),
         terminal_font_color: metadata.and_then(|m| m.terminal_font_color.clone()),
         terminal_background_color: metadata.and_then(|m| m.terminal_background_color.clone()),
@@ -331,6 +358,7 @@ pub fn draft_from_entry(entry: &SshHostEntry, duplicate: bool) -> HostDraft {
         discover_environments: environment_discovery_draft(
             metadata.and_then(|m| m.discover_environments),
         ),
+        source_control: environment_discovery_draft(metadata.and_then(|m| m.source_control)),
         file: entry.file.clone(),
         hostname: o.hostname.clone().unwrap_or_default(),
         user: o.user.clone().unwrap_or_default(),
@@ -345,11 +373,18 @@ pub fn draft_from_entry(entry: &SshHostEntry, duplicate: bool) -> HostDraft {
         forward_x11: forward_x11_draft(o.forward_x11),
         route_mode: route_mode_of(&o.proxy_command, &o.proxy_jump),
         proxy_jump: o.proxy_jump.clone().unwrap_or_default(),
+        proxy_jump_none: o.proxy_jump.as_ref().is_some_and(Vec::is_empty),
         proxy_jump_fallbacks: metadata
             .and_then(|m| m.proxy_jump_fallbacks.clone())
             .unwrap_or_default(),
         proxy_command: o.proxy_command.clone().unwrap_or_default(),
         forwards: o.forwards.clone().unwrap_or_default(),
+        pending_key: String::new(),
+        pending_certificate: String::new(),
+        pending_entry: false,
+        pending_jump: String::new(),
+        pending_fallback: String::new(),
+        pending_forward: ForwardRuleDraft::default(),
         remote_command_mode,
         remote_command,
         request_tty: o.request_tty,
@@ -392,6 +427,7 @@ pub fn draft_from_saved_ssh_profile(
         },
         group: metadata.group.clone().unwrap_or_default(),
         color: metadata.color.clone(),
+        icon: metadata.icon.clone(),
         terminal_scheme: metadata.terminal_scheme.clone(),
         terminal_font_color: metadata.terminal_font_color.clone(),
         terminal_background_color: metadata.terminal_background_color.clone(),
@@ -406,6 +442,7 @@ pub fn draft_from_saved_ssh_profile(
         system_open_ssh: metadata.system_open_ssh.unwrap_or(false),
         password_ref: metadata.password_ref.clone(),
         discover_environments: environment_discovery_draft(metadata.discover_environments),
+        source_control: environment_discovery_draft(metadata.source_control),
         file: String::new(),
         hostname: profile.target.clone(),
         user: profile.user.clone().unwrap_or_default(),
@@ -424,14 +461,27 @@ pub fn draft_from_saved_ssh_profile(
         forward_x11: forward_x11_draft(profile.forward_x11),
         route_mode: route_mode_of(&profile.proxy_command, &profile.proxy_jump),
         proxy_jump: profile.proxy_jump.clone().unwrap_or_default(),
+        proxy_jump_none: false,
         proxy_jump_fallbacks: profile.proxy_jump_fallbacks.clone().unwrap_or_default(),
         proxy_command: profile.proxy_command.clone().unwrap_or_default(),
         forwards: profile.forwards.clone().unwrap_or_default(),
+        pending_key: String::new(),
+        pending_certificate: String::new(),
+        pending_entry: false,
+        pending_jump: String::new(),
+        pending_fallback: String::new(),
+        pending_forward: ForwardRuleDraft::default(),
         remote_command_mode,
         remote_command,
         request_tty: profile.request_tty,
         strict_host_key_checking: profile.strict_host_key_checking,
-        extras: Vec::new(),
+        extras: saved_host_algorithm_options(profile)
+            .into_iter()
+            .map(|(keyword, value)| HostOptionExtra {
+                keyword: keyword.to_owned(),
+                value,
+            })
+            .collect(),
         keyword_highlights: metadata
             .keyword_highlights
             .clone()
@@ -480,8 +530,24 @@ pub fn draft_problem(draft: &HostDraft) -> Option<String> {
         if js_trim(&draft.hostname).is_empty() {
             return Some("Enter a hostname or IP address.".into());
         }
-        if !draft.extras.is_empty() {
+        // The only Advanced options a host in Muxus app data keeps.
+        if draft.extras.iter().any(|extra| {
+            let keyword = js_trim(&extra.keyword);
+            !SAVED_HOST_ALGORITHMS
+                .iter()
+                .any(|known| known.keyword.eq_ignore_ascii_case(keyword))
+        }) {
             return Some("Additional ssh_config options require OpenSSH config storage.".into());
+        }
+        for known in &SAVED_HOST_ALGORITHMS {
+            let value = option_value(&draft.extras, known.keyword);
+            let value = js_trim(&value);
+            if !value.is_empty() && !is_algorithm_list(value) {
+                return Some(format!(
+                    "{}: use comma-separated algorithm names, optionally starting with +, ^ or -, without spaces.",
+                    known.keyword
+                ));
+            }
         }
     }
     let aliases = draft_aliases(draft);
@@ -498,10 +564,19 @@ pub fn draft_problem(draft: &HostDraft) -> Option<String> {
     if !draft.port.is_empty() && !port_ok(&draft.port) {
         return Some("Port must be 1–65535.".into());
     }
-    if draft.auth_mode == AuthMode::Key
-        && !draft.identity_files.iter().any(|f| !js_trim(f).is_empty())
-    {
-        return Some("Pick at least one key file, or switch the auth mode.".into());
+    if draft.auth_mode == AuthMode::Key {
+        if !js_trim(&draft.pending_key).is_empty() {
+            return Some("Add or clear the key file you typed.".into());
+        }
+        if !js_trim(&draft.pending_certificate).is_empty() {
+            return Some("Add or clear the certificate you typed.".into());
+        }
+        if !draft.identity_files.iter().any(|f| !js_trim(f).is_empty()) {
+            return Some("Pick at least one key file, or another way to sign in.".into());
+        }
+    }
+    if sign_in_way(draft) == SignInWay::Entry && draft.password_ref.is_none() {
+        return Some("Choose the password manager entry, or another way to sign in.".into());
     }
     if draft.identity_agent_mode == IdentityAgentMode::Custom
         && js_trim(&draft.identity_agent).is_empty()
@@ -538,6 +613,18 @@ pub fn draft_problem(draft: &HostDraft) -> Option<String> {
             );
         }
     }
+    if draft.route_mode == RouteMode::Jump {
+        if !js_trim(&draft.pending_jump).is_empty() {
+            return Some("Add or clear the jump host you typed.".into());
+        }
+        if draft.proxy_jump.is_empty() {
+            return Some("Add a jump host, or choose Direct connection.".into());
+        }
+        // System OpenSSH hides the field, so its text cannot be cleared there.
+        if !js_trim(&draft.pending_fallback).is_empty() && !draft.system_open_ssh {
+            return Some("Add or clear the fallback route you typed.".into());
+        }
+    }
     if draft.remote_command_mode == RemoteCommandMode::Command
         && js_trim(&draft.remote_command).is_empty()
     {
@@ -556,6 +643,9 @@ pub fn draft_problem(draft: &HostDraft) -> Option<String> {
         {
             return Some("Local/remote forwards need a target host and port.".into());
         }
+    }
+    if forward_typed(&draft.pending_forward) {
+        return Some("Add or clear the port forward you typed.".into());
     }
     if let Some(extra) = draft.extras.iter().find(|e| !valid_keyword(&e.keyword)) {
         return Some(format!(
@@ -627,6 +717,10 @@ pub fn draft_to_saved_ssh_input(
             },
             request_tty: draft.request_tty,
             strict_host_key_checking: draft.strict_host_key_checking,
+            kex_algorithms: non_empty(&option_value(&draft.extras, "KexAlgorithms")),
+            host_key_algorithms: non_empty(&option_value(&draft.extras, "HostKeyAlgorithms")),
+            ciphers: non_empty(&option_value(&draft.extras, "Ciphers")),
+            macs: non_empty(&option_value(&draft.extras, "MACs")),
             ..SshProfile::default()
         }),
     }
@@ -655,8 +749,14 @@ pub fn draft_to_request(draft: &HostDraft, previous_alias: Option<&str>) -> Host
             identity_agent: identity_agent_option(draft),
             forward_agent: draft.forward_agent.then_some(true),
             forward_x11: forward_x11_option(draft.forward_x11),
-            proxy_jump: (draft.route_mode == RouteMode::Jump && !draft.proxy_jump.is_empty())
-                .then(|| draft.proxy_jump.clone()),
+            proxy_jump: if draft.route_mode == RouteMode::Jump && !draft.proxy_jump.is_empty() {
+                Some(draft.proxy_jump.clone())
+            } else if draft.route_mode == RouteMode::Direct && draft.proxy_jump_none {
+                // `ProxyJump none` stays in the block of a host that is opened and saved.
+                Some(Vec::new())
+            } else {
+                None
+            },
             proxy_command: if draft.route_mode == RouteMode::Command {
                 non_empty(&draft.proxy_command)
             } else {
@@ -683,6 +783,7 @@ pub fn draft_metadata_patch(draft: &HostDraft) -> OpenSshMetadataPatch {
         display_name: text_patch(&draft.display_name),
         group: group_patch(&draft.group),
         color: optional_patch(&draft.color),
+        icon: optional_patch(&draft.icon),
         terminal_scheme: optional_patch(&draft.terminal_scheme),
         terminal_font_color: optional_patch(&draft.terminal_font_color),
         terminal_background_color: optional_patch(&draft.terminal_background_color),
@@ -697,11 +798,11 @@ pub fn draft_metadata_patch(draft: &HostDraft) -> OpenSshMetadataPatch {
         discover_environments: optional_patch(&environment_discovery_from_draft(
             draft.discover_environments,
         )),
+        source_control: optional_patch(&environment_discovery_from_draft(draft.source_control)),
         keyword_highlights: highlights_patch(&draft.keyword_highlights),
         login_sequence: optional_patch(&login_sequence_from_draft(&draft.login_sequence)),
         // No entry unlinks the one that was there.
         password_ref: optional_patch(&draft.password_ref),
-        icon: Patch::Keep,
         // ssh_config cannot hold fallback routes, so Muxus keeps them for the
         // alias; a Muxus host has them in its profile instead.
         proxy_jump_fallbacks: match draft.storage {
@@ -770,6 +871,131 @@ fn remote_command_draft(value: Option<&str>) -> (RemoteCommandMode, String) {
 /// without such a change keeps its own value.
 pub fn auth_choice(draft: &mut HostDraft) {
     draft.identities_only = Some(true);
+}
+
+/// The same for a choice of the mode itself (`authChoice({ authMode })`): whoever picks a mode
+/// on the Authentication page no longer waits for a password manager entry.
+pub fn auth_mode_choice(draft: &mut HostDraft, mode: AuthMode) {
+    draft.auth_mode = mode;
+    auth_choice(draft);
+    draft.pending_entry = false;
+}
+
+/// Hosts as ProxyJump takes them (`typedHops`): one, or several with commas between them.
+pub fn typed_hops(text: &str) -> Vec<String> {
+    text.split(',')
+        .map(js_trim)
+        .filter(|hop| !hop.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The General page's "Sign in with" (`SignInWay`), a second view of the authentication fields.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SignInWay {
+    Default,
+    Key,
+    Password,
+    Entry,
+}
+
+/// `signInWay`.
+pub fn sign_in_way(draft: &HostDraft) -> SignInWay {
+    match draft.auth_mode {
+        AuthMode::Password if draft.password_ref.is_some() || draft.pending_entry => {
+            SignInWay::Entry
+        }
+        AuthMode::Password => SignInWay::Password,
+        AuthMode::Key => SignInWay::Key,
+        AuthMode::Default => SignInWay::Default,
+    }
+}
+
+/// `signInChoice`. "Password" is the one asked for when connecting, so choosing it lets go of
+/// an entry.
+pub fn sign_in_choice(draft: &mut HostDraft, way: SignInWay) {
+    match way {
+        SignInWay::Entry => {
+            auth_mode_choice(draft, AuthMode::Password);
+            draft.pending_entry = true;
+        }
+        SignInWay::Password => {
+            auth_mode_choice(draft, AuthMode::Password);
+            draft.password_ref = None;
+        }
+        SignInWay::Key => auth_mode_choice(draft, AuthMode::Key),
+        SignInWay::Default => auth_mode_choice(draft, AuthMode::Default),
+    }
+}
+
+/// `file.split(/[\\/]/).pop()` of each, joined with commas.
+fn file_names(files: &[String]) -> String {
+    files
+        .iter()
+        .map(|file| file.rsplit(['/', '\\']).next().unwrap_or(file))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// `signInHelp`: what the chosen way to sign in does, under its field.
+pub fn sign_in_help(way: SignInWay, draft: &HostDraft) -> String {
+    // The system's ssh program asks for the password itself.
+    let entry = if draft.system_open_ssh {
+        None
+    } else {
+        draft.password_ref.as_ref()
+    };
+    match way {
+        SignInWay::Key => {
+            let password = entry
+                .map(|entry| format!(", then the password of “{}”", entry.title))
+                .unwrap_or_default();
+            let (keys, certificates) = (&draft.identity_files, &draft.certificate_files);
+            if !certificates.is_empty() {
+                let mut offered = Vec::new();
+                if !keys.is_empty() {
+                    offered.push(file_names(keys));
+                }
+                offered.push(format!(
+                    "{} {}",
+                    if certificates.len() > 1 {
+                        "certificates"
+                    } else {
+                        "certificate"
+                    },
+                    file_names(certificates)
+                ));
+                return format!(
+                    "Offers {}{password} — details under Authentication",
+                    offered.join(" and ")
+                );
+            }
+            if keys.is_empty() {
+                return "Choose the key below".into();
+            }
+            let these = if keys.len() > 1 {
+                "these keys"
+            } else {
+                "this key"
+            };
+            if draft.identities_only == Some(true) {
+                format!("Offers exactly {these}{password}")
+            } else {
+                format!(
+                    "Offers {these} and those of the SSH agent, unless another setting turns that off{password}"
+                )
+            }
+        }
+        SignInWay::Password => "Asked when you connect; keys are not tried".into(),
+        SignInWay::Entry => "Read from the entry you choose, never stored".into(),
+        SignInWay::Default => match entry {
+            Some(entry) => format!(
+                "Takes the password from “{}” when no key is accepted",
+                entry.title
+            ),
+            None => "Asks for a password only when no key is accepted".into(),
+        },
+    }
 }
 
 /// Sub-label of the specific-key choice (`keyModeHelp`). Choosing it sets IdentitiesOnly yes,
@@ -1553,5 +1779,545 @@ mod tests {
                 .unwrap()
                 .contains("is not a valid alias")
         );
+    }
+
+    // The cases host-editor-draft.test.ts gained with 0.16 to 0.18.
+
+    fn extra(keyword: &str, value: &str) -> HostOptionExtra {
+        HostOptionExtra {
+            keyword: keyword.into(),
+            value: value.into(),
+        }
+    }
+
+    fn password_ref() -> ExternalPasswordRef {
+        ExternalPasswordRef {
+            source_id: "kp".into(),
+            entry_id: "e1".into(),
+            title: "web admin".into(),
+            username: None,
+        }
+    }
+
+    fn pick(mut draft: HostDraft, way: SignInWay) -> HostDraft {
+        sign_in_choice(&mut draft, way);
+        draft
+    }
+
+    #[test]
+    fn loads_and_saves_the_algorithm_lists_of_a_self_contained_muxus_host() {
+        let saved = saved(
+            SshProfile {
+                profile_id: Some("route-server".into()),
+                target: "route-server.example.test".into(),
+                use_config: Some(false),
+                kex_algorithms: Some("+diffie-hellman-group14-sha1".into()),
+                macs: Some("hmac-sha1".into()),
+                ..SshProfile::default()
+            },
+            OpenSshProfileMetadata {
+                profile_id: "route-server".into(),
+                ..Default::default()
+            },
+            "Route server",
+        );
+        let draft = draft_from_saved_ssh_profile(&saved, false).unwrap();
+        assert_eq!(
+            draft.extras,
+            vec![
+                extra("KexAlgorithms", "+diffie-hellman-group14-sha1"),
+                extra("MACs", "hmac-sha1"),
+            ]
+        );
+        assert_eq!(draft_problem(&draft), None);
+        let SavedHostSessionProfile::Ssh(profile) =
+            draft_to_saved_ssh_input(&draft, Some(&saved.id)).profile
+        else {
+            panic!("an SSH profile");
+        };
+        assert_eq!(
+            profile.kex_algorithms.as_deref(),
+            Some("+diffie-hellman-group14-sha1")
+        );
+        assert_eq!(profile.macs.as_deref(), Some("hmac-sha1"));
+        assert_eq!(profile.host_key_algorithms, None);
+        assert_eq!(profile.ciphers, None);
+
+        // Muxus app data has a place for the algorithm lists only.
+        let mut more = draft.clone();
+        more.extras.push(extra("Compression", "yes"));
+        assert_eq!(
+            draft_problem(&more).as_deref(),
+            Some("Additional ssh_config options require OpenSSH config storage.")
+        );
+        for value in [
+            "aes128-ctr, aes256-ctr",
+            "+",
+            "aes128-ctr,,aes256-ctr",
+            "!aes128-ctr",
+            "aes128-ctr;aes256-ctr",
+        ] {
+            let bad = HostDraft {
+                extras: vec![extra("Ciphers", value)],
+                ..draft.clone()
+            };
+            assert_eq!(
+                draft_problem(&bad).as_deref(),
+                Some(
+                    "Ciphers: use comma-separated algorithm names, optionally starting with +, ^ or -, without spaces."
+                ),
+                "{value}"
+            );
+        }
+    }
+
+    #[test]
+    fn keeps_the_algorithm_lines_of_a_new_host_whichever_storage_it_is_saved_in() {
+        let draft = HostDraft {
+            alias_text: "route-server".into(),
+            hostname: "route-server.example.test".into(),
+            extras: vec![extra("KexAlgorithms", "+diffie-hellman-group14-sha1")],
+            ..blank_draft("", "", Storage::Openssh)
+        };
+        assert_eq!(
+            draft_to_request(&draft, None).options.extras,
+            Some(draft.extras.clone())
+        );
+        let muxus = HostDraft {
+            storage: Storage::Muxus,
+            ..draft
+        };
+        assert_eq!(draft_problem(&muxus), None);
+        let SavedHostSessionProfile::Ssh(profile) = draft_to_saved_ssh_input(&muxus, None).profile
+        else {
+            panic!("an SSH profile");
+        };
+        assert_eq!(
+            profile.kex_algorithms.as_deref(),
+            Some("+diffie-hellman-group14-sha1")
+        );
+    }
+
+    fn entry_with(options: HostBlockOptions) -> SshHostEntry {
+        SshHostEntry { options, ..entry() }
+    }
+
+    #[test]
+    fn proxy_jump_none_stays_in_the_block_of_a_host_that_is_opened_and_saved() {
+        let draft = draft_from_entry(
+            &entry_with(HostBlockOptions {
+                hostname: Some("app.example.test".into()),
+                proxy_jump: Some(Vec::new()),
+                ..Default::default()
+            }),
+            false,
+        );
+        assert_eq!(draft.route_mode, RouteMode::Direct);
+        assert_eq!(
+            draft_to_request(&draft, None).options.proxy_jump,
+            Some(Vec::new())
+        );
+        let jump = HostDraft {
+            route_mode: RouteMode::Jump,
+            proxy_jump: vec!["bastion".into()],
+            ..draft.clone()
+        };
+        assert_eq!(
+            draft_to_request(&jump, None).options.proxy_jump,
+            Some(vec!["bastion".to_owned()])
+        );
+        let command = HostDraft {
+            route_mode: RouteMode::Command,
+            proxy_command: "nc %h %p".into(),
+            ..draft
+        };
+        let options = draft_to_request(&command, None).options;
+        assert_eq!(options.proxy_command.as_deref(), Some("nc %h %p"));
+        assert_eq!(options.proxy_jump, None);
+    }
+
+    #[test]
+    fn proxy_jump_none_is_not_written_for_a_host_without_it() {
+        let draft = draft_from_entry(
+            &entry_with(HostBlockOptions {
+                hostname: Some("app.example.test".into()),
+                ..Default::default()
+            }),
+            false,
+        );
+        assert_eq!(draft_to_request(&draft, None).options.proxy_jump, None);
+        assert_eq!(
+            draft_to_request(&blank_draft("app", "", Storage::Openssh), None)
+                .options
+                .proxy_jump,
+            None
+        );
+    }
+
+    fn direct() -> HostDraft {
+        blank_draft("app", "", Storage::Openssh)
+    }
+
+    fn jump() -> HostDraft {
+        HostDraft {
+            route_mode: RouteMode::Jump,
+            proxy_jump: vec!["bastion".into()],
+            ..direct()
+        }
+    }
+
+    #[test]
+    fn holds_saving_back_for_a_jump_host_a_fallback_route_and_a_port_forward() {
+        assert_eq!(draft_problem(&jump()), None);
+        assert_eq!(
+            draft_problem(&HostDraft {
+                pending_jump: "jump@10.0.0.1".into(),
+                ..jump()
+            })
+            .as_deref(),
+            Some("Add or clear the jump host you typed.")
+        );
+        assert_eq!(
+            draft_problem(&HostDraft {
+                pending_fallback: "jump@10.0.0.9".into(),
+                ..jump()
+            })
+            .as_deref(),
+            Some("Add or clear the fallback route you typed.")
+        );
+        let mut forward = direct();
+        forward.pending_forward.bind_port = "9999".into();
+        assert_eq!(
+            draft_problem(&forward).as_deref(),
+            Some("Add or clear the port forward you typed.")
+        );
+    }
+
+    #[test]
+    fn holds_saving_back_for_a_key_file_and_a_certificate() {
+        let key = HostDraft {
+            auth_mode: AuthMode::Key,
+            identity_files: vec!["~/.ssh/id_app".into()],
+            ..direct()
+        };
+        assert_eq!(draft_problem(&key), None);
+        let typed_key = "Add or clear the key file you typed.";
+        assert_eq!(
+            draft_problem(&HostDraft {
+                pending_key: "~/.ssh/id_new".into(),
+                ..key.clone()
+            })
+            .as_deref(),
+            Some(typed_key)
+        );
+        assert_eq!(
+            draft_problem(&HostDraft {
+                identity_files: Vec::new(),
+                pending_key: "~/.ssh/id_new".into(),
+                ..key.clone()
+            })
+            .as_deref(),
+            Some(typed_key)
+        );
+        assert_eq!(
+            draft_problem(&HostDraft {
+                pending_certificate: "~/.ssh/id_new-cert.pub".into(),
+                ..key
+            })
+            .as_deref(),
+            Some("Add or clear the certificate you typed.")
+        );
+        assert_eq!(
+            draft_problem(&HostDraft {
+                pending_key: "~/.ssh/id_new".into(),
+                ..direct()
+            }),
+            None
+        );
+    }
+
+    #[test]
+    fn reads_several_jump_hosts_between_commas() {
+        assert_eq!(
+            typed_hops(" web-01, ops@edge:2222 ,"),
+            vec!["web-01", "ops@edge:2222"]
+        );
+        assert!(typed_hops(" , ").is_empty());
+    }
+
+    #[test]
+    fn asks_for_a_jump_host_when_the_list_is_empty() {
+        assert_eq!(
+            draft_problem(&HostDraft {
+                proxy_jump: Vec::new(),
+                ..jump()
+            })
+            .as_deref(),
+            Some("Add a jump host, or choose Direct connection.")
+        );
+    }
+
+    #[test]
+    fn ignores_text_in_a_field_that_is_not_showing() {
+        assert_eq!(
+            draft_problem(&HostDraft {
+                pending_jump: "jump@10.0.0.1".into(),
+                pending_fallback: "b".into(),
+                ..direct()
+            }),
+            None
+        );
+        assert_eq!(
+            draft_problem(&HostDraft {
+                pending_fallback: "b".into(),
+                system_open_ssh: true,
+                ..jump()
+            }),
+            None
+        );
+    }
+
+    #[test]
+    fn holds_back_every_host_of_a_range() {
+        let range = crate::features::host_editor::logic::name_range::expand_draft_range(
+            &HostDraft {
+                alias_text: "app[1-2]".into(),
+                pending_jump: "edge".into(),
+                ..jump()
+            },
+            None,
+            &Default::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            range.drafts.iter().map(draft_problem).collect::<Vec<_>>(),
+            vec![Some("Add or clear the jump host you typed.".to_owned()); 2]
+        );
+    }
+
+    #[test]
+    fn reads_every_combination_of_signing_in_a_host_can_hold() {
+        let draft = blank_draft("web-01", "", Storage::Openssh);
+        assert_eq!(sign_in_way(&draft), SignInWay::Default);
+        let with = |mode: AuthMode| HostDraft {
+            auth_mode: mode,
+            ..draft.clone()
+        };
+        assert_eq!(sign_in_way(&with(AuthMode::Key)), SignInWay::Key);
+        assert_eq!(sign_in_way(&with(AuthMode::Password)), SignInWay::Password);
+        assert_eq!(
+            sign_in_way(&HostDraft {
+                password_ref: Some(password_ref()),
+                ..with(AuthMode::Password)
+            }),
+            SignInWay::Entry
+        );
+        assert_eq!(
+            sign_in_way(&HostDraft {
+                pending_entry: true,
+                ..with(AuthMode::Password)
+            }),
+            SignInWay::Entry
+        );
+        // Keys first and an entry as well: the entry only answers when no key is accepted.
+        let both = HostDraft {
+            password_ref: Some(password_ref()),
+            ..draft
+        };
+        assert_eq!(sign_in_way(&both), SignInWay::Default);
+        assert!(sign_in_help(SignInWay::Default, &both).contains("“web admin”"));
+        assert!(
+            !sign_in_help(
+                SignInWay::Default,
+                &HostDraft {
+                    system_open_ssh: true,
+                    ..both
+                }
+            )
+            .contains("web admin")
+        );
+    }
+
+    #[test]
+    fn a_sign_in_choice_writes_what_the_authentication_page_writes_for_it() {
+        let draft = blank_draft("web-01", "", Storage::Openssh);
+        let options = |draft: &HostDraft| draft_to_request(draft, None).options;
+        assert_eq!(
+            options(&pick(draft.clone(), SignInWay::Password)).password_only,
+            Some(true)
+        );
+        assert_eq!(
+            options(&pick(draft.clone(), SignInWay::Entry)).password_only,
+            Some(true)
+        );
+        let key = options(&pick(
+            HostDraft {
+                identity_files: vec!["~/.ssh/web".into()],
+                ..draft.clone()
+            },
+            SignInWay::Key,
+        ));
+        assert_eq!(key.identity_files, Some(vec!["~/.ssh/web".to_owned()]));
+        assert_eq!(key.identities_only, Some(true));
+        assert_eq!(
+            draft_to_request(
+                &pick(pick(draft.clone(), SignInWay::Password), SignInWay::Default),
+                None
+            ),
+            draft_to_request(&draft, None)
+        );
+    }
+
+    #[test]
+    fn lets_go_of_the_entry_only_for_a_password_asked_for_when_connecting() {
+        let linked = HostDraft {
+            auth_mode: AuthMode::Password,
+            password_ref: Some(password_ref()),
+            ..blank_draft("web-01", "", Storage::Openssh)
+        };
+        assert_eq!(pick(linked.clone(), SignInWay::Password).password_ref, None);
+        assert_eq!(
+            pick(linked.clone(), SignInWay::Default).password_ref,
+            Some(password_ref())
+        );
+        assert_eq!(
+            pick(linked, SignInWay::Key).password_ref,
+            Some(password_ref())
+        );
+    }
+
+    #[test]
+    fn stays_on_the_entry_until_there_is_one_and_does_not_save_without_it() {
+        let chosen = pick(
+            HostDraft {
+                hostname: "web-01.test".into(),
+                ..blank_draft("web-01", "", Storage::Openssh)
+            },
+            SignInWay::Entry,
+        );
+        assert_eq!(sign_in_way(&chosen), SignInWay::Entry);
+        assert!(
+            draft_problem(&chosen)
+                .unwrap()
+                .contains("password manager entry")
+        );
+        assert_eq!(
+            draft_problem(&HostDraft {
+                password_ref: Some(password_ref()),
+                pending_entry: false,
+                ..chosen.clone()
+            }),
+            None
+        );
+        assert_eq!(
+            draft_problem(&pick(chosen.clone(), SignInWay::Password)),
+            None
+        );
+        let mut on_the_page = chosen;
+        auth_mode_choice(&mut on_the_page, AuthMode::Password);
+        assert_eq!(sign_in_way(&on_the_page), SignInWay::Password);
+    }
+
+    #[test]
+    fn promises_exactly_the_chosen_keys_only_where_that_is_what_happens_and_names_them_beside_a_certificate()
+     {
+        let one = HostDraft {
+            auth_mode: AuthMode::Key,
+            identity_files: vec!["~/.ssh/web".into()],
+            ..blank_draft("web-01", "", Storage::Openssh)
+        };
+        let help = |draft: &HostDraft| sign_in_help(SignInWay::Key, draft);
+        assert_eq!(
+            help(&HostDraft {
+                identity_files: Vec::new(),
+                ..one.clone()
+            }),
+            "Choose the key below"
+        );
+        assert_eq!(help(&one), "Offers exactly this key");
+        assert_eq!(
+            help(&HostDraft {
+                identity_files: vec!["~/.ssh/web".into(), "~/.ssh/ops".into()],
+                ..one.clone()
+            }),
+            "Offers exactly these keys"
+        );
+        assert!(
+            help(&HostDraft {
+                identities_only: None,
+                ..one.clone()
+            })
+            .contains("SSH agent")
+        );
+        let both = help(&HostDraft {
+            identity_files: vec!["~/.ssh/web".into(), "C:\\keys\\ops".into()],
+            certificate_files: vec!["~/.ssh/web-cert.pub".into()],
+            ..one
+        });
+        assert!(
+            both.contains("web, ops and certificate web-cert.pub"),
+            "{both}"
+        );
+        assert!(both.contains("Authentication"));
+    }
+
+    #[test]
+    fn a_host_that_is_opened_and_saved_without_a_change_keeps_its_sign_in() {
+        let files =
+            |names: &[&str]| Some(names.iter().map(|n| (*n).to_owned()).collect::<Vec<_>>());
+        let ways = [
+            ("agent and default keys", HostBlockOptions::default()),
+            (
+                "one key without IdentitiesOnly",
+                HostBlockOptions {
+                    identity_files: files(&["~/.ssh/web"]),
+                    certificate_files: files(&[]),
+                    ..Default::default()
+                },
+            ),
+            (
+                "one key with it",
+                HostBlockOptions {
+                    identity_files: files(&["~/.ssh/web"]),
+                    certificate_files: files(&[]),
+                    identities_only: Some(true),
+                    ..Default::default()
+                },
+            ),
+            (
+                "several keys and a certificate",
+                HostBlockOptions {
+                    identity_files: files(&["~/.ssh/a", "~/.ssh/b"]),
+                    certificate_files: files(&["~/.ssh/a-cert.pub"]),
+                    identities_only: Some(false),
+                    ..Default::default()
+                },
+            ),
+            (
+                "password only",
+                HostBlockOptions {
+                    password_only: Some(true),
+                    ..Default::default()
+                },
+            ),
+        ];
+        for (name, options) in ways {
+            for linked in [None, Some(password_ref())] {
+                let draft = draft_from_entry(
+                    &SshHostEntry {
+                        options: options.clone(),
+                        metadata: Some(OpenSshProfileMetadata {
+                            profile_id: "p".into(),
+                            password_ref: linked.clone(),
+                            ..Default::default()
+                        }),
+                        ..entry()
+                    },
+                    false,
+                );
+                assert_eq!(draft_to_request(&draft, None).options, options, "{name}");
+                assert_eq!(draft.password_ref, linked, "{name}");
+            }
+        }
     }
 }

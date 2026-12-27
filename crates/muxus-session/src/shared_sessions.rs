@@ -20,7 +20,7 @@ use crate::error::{ApiError, ApiResult};
 
 const TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_REDIRECTS: usize = 5;
-const TOO_LARGE: &str = "The shared sessions file is larger than 10 MB.";
+const TOO_LARGE: &str = "The shared hosts file is larger than 10 MB.";
 
 /// Where a shared session list is read from: a web address, or a file on this computer or
 /// a share.
@@ -77,7 +77,7 @@ pub fn shared_sessions_location(value: &str, home: &Path) -> ApiResult<SharedSes
         }
         if url.scheme() != "https" && url.scheme() != "http" {
             return Err(ApiError::bad_request(
-                "Shared sessions are read from https:// or http:// links, or from a file.",
+                "Shared hosts are read from https:// or http:// links, or from a file.",
             ));
         }
         if !url.username().is_empty() || url.password().is_some() {
@@ -144,7 +144,7 @@ fn file_problem(error: &std::io::Error, file: &Path) -> ApiError {
         ),
         ErrorKind::PermissionDenied => format!("{name} cannot be read: access is denied."),
         ErrorKind::IsADirectory => {
-            format!("{name} is a folder. Enter the path of the session list in it.")
+            format!("{name} is a folder. Enter the path of the host list in it.")
         }
         _ => format!("{name} could not be read: {error}"),
     })
@@ -234,7 +234,7 @@ fn tls_config() -> Arc<rustls::ClientConfig> {
     CONFIG
         .get_or_init(|| {
             let config = rustls::ClientConfig::builder_with_provider(Arc::new(
-                rustls::crypto::ring::default_provider(),
+                rustls::crypto::aws_lc_rs::default_provider(),
             ))
             .with_safe_default_protocol_versions()
             .expect("the default protocol versions")
@@ -434,7 +434,7 @@ mod tests {
         );
         assert_eq!(
             refused("ftp://portal.example.net/list"),
-            "Shared sessions are read from https:// or http:// links, or from a file."
+            "Shared hosts are read from https:// or http:// links, or from a file."
         );
         assert_eq!(
             refused("https://me:secret@portal.example.net/list"),

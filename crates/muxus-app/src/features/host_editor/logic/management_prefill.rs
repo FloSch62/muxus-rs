@@ -25,6 +25,15 @@ pub fn management_host_prefill(
     };
     let prefill_name = Some(format!("{} ({protocol})", managed_host_display_name(host)));
     match host {
+        // Offered for SSH hosts only: a distribution has no address to take over.
+        ManagedHost::Wsl(entry) => NewHost {
+            prefill_target: None,
+            prefill_name,
+            prefill_gateway: None,
+            group: entry.metadata.group.clone(),
+            kind: Some(kind),
+            draft: None,
+        },
         ManagedHost::Ssh(entry) => {
             let resolved = &entry.resolved;
             let target = if gnmi {

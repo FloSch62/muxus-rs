@@ -15,16 +15,18 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use muxus_app::data_source::connect_size;
+use muxus_app::hosts::wsl::{follow_server_cwd, followed_cwd};
 use muxus_app::model::{HostMetadata, ProfileKind, SessionProfile};
 use muxus_app::session::diagnostics::{
     diagnose_connection, diagnosis_failed, diagnosis_started, settled_diagnosis,
 };
 use muxus_app::session::recovery::{
     AUTO_RECONNECT_STABLE_MS, AutoReconnectInput, CONNECTION_INTERRUPTION_GRACE_MS,
-    ChannelClose as CloseInfo, CloseOnExitInput, TerminalExit as ExitInfo, auto_reconnect_delay_ms,
-    auto_reconnect_notice, can_diagnose_connection, closes_tab_on_exit, connection_failure_reason,
-    is_diagnose_input, reattach_command_for, reconnect_prompt, should_delay_connection_lost,
-    should_wait_for_terminal_output, terminal_notice,
+    ChannelClose as CloseInfo, CloseOnExitInput, ENDED_SESSION_ROOM, RecoveryAction,
+    TerminalExit as ExitInfo, auto_reconnect_delay_ms, auto_reconnect_notice,
+    can_diagnose_connection, closes_tab_on_exit, connection_failure_reason, ended_session_line,
+    is_diagnose_input, reattach_command_for, reconnect_prompt, recovery_words, session_end_heading,
+    should_delay_connection_lost, should_wait_for_terminal_output, terminal_notice,
 };
 use muxus_app::session::{LinkEvent, LinkInput, LinkWriter};
 use muxus_app::state::paste_progress::PasteProgress;
@@ -32,14 +34,24 @@ use muxus_app::state::tabs::{DisconnectReason, TabPatch, TabStatus, TerminalTab}
 use muxus_core::input_modes::host_terminal_input_modes;
 use muxus_core::paste_pacing::{MAX_PACED_PASTE_LENGTH, PastePacing, paste_pacing_for};
 use muxus_core::protocol::{
-    ConnectionHealth, ExitReason, LoginSequenceState, TerminalClientMessage, TerminalServerMessage,
+    CarriedLogging, ConnectionHealth, ExitReason, LoginSequenceState, TerminalClientMessage,
+    TerminalServerMessage,
 };
 use muxus_core::stream::{
     TerminalSize, TransportChannels, TransportEnds, TransportEvent, TransportInput,
 };
 use muxus_store::prefs::state::{CursorStyle, RightClickAction, TerminalFileLinkActivation};
+use muxus_term_view::muxus_term::host_links::{
+    LinkEnvironment, WebLinkOpening, forward_failed_notice, link_connection_of,
+    link_through_forward, web_link_opening,
+};
 use muxus_term_view::muxus_term::keywords::resolve_keyword_highlights;
-use muxus_term_view::muxus_term::links::{LinkActivation, PathSource, resolve_terminal_file_path};
+use muxus_term_view::muxus_term::links::{
+    ActionWords, EditorPosition, LinkActivation, PathSource, WslHome, resolve_terminal_file_path,
+    wsl_terminal_file_path,
+};
+use muxus_term_view::muxus_term::mac_option_key::MacOptionAsMeta as TermOptionAsMeta;
+use muxus_term_view::muxus_term::middle_click::MiddleClickAction as TermMiddleClick;
 use muxus_term_view::muxus_term::palette::{
     terminal_color_for_host, terminal_scheme, terminal_scheme_id_for_host,
     theme_with_color_overrides,
@@ -47,18 +59,54 @@ use muxus_term_view::muxus_term::palette::{
 use muxus_term_view::muxus_term::paste::{flag_paste_characters, requires_paste_confirmation};
 use muxus_term_view::muxus_term::right_click::RightClickAction as TermRightClick;
 use muxus_term_view::muxus_term::scrollback::terminal_history_divider;
+use muxus_term_view::muxus_term::send_break::can_send_break;
 use muxus_term_view::muxus_term::terminal::CursorShape;
-use muxus_term_view::{TerminalSettings, TerminalView, TerminalViewEvent, new_terminal_view};
+use muxus_term_view::{
+    LineActions, TerminalSettings, TerminalView, TerminalViewEvent, new_terminal_view,
+};
 use muxus_ui::gpui_kit::{AppContext, ClipboardItem, Context, Entity, Subscription, Task, Window};
 use muxus_ui::theme::{ActiveTheme, Status};
 
+use crate::ui::rex::connects_unattended;
 use crate::ui::shell::{AppShell, ShellMenu};
+use muxus_app::features::rex::replies::{is_graphics_reply, mutes_replies};
 
 #[path = "terminal_typing.rs"]
 mod typing;
 
 /// Type-ahead held for a session that has not finished connecting.
 const PENDING_INPUT_LIMIT: usize = 64 * 1024;
+/// The key that stops an attempt to connect, as in ssh.
+const CTRL_C: &[u8] = b"\x03";
+/// What a program may have left on that would keep an ended session's keys and clicks from
+/// arriving plain: reports of every pointer movement, focus reports and the kitty keyboard
+/// protocol.
+const PLAIN_INPUT: &str = "\x1b[?1003l\x1b[?1004l\x1b[=0u";
+
+/// `writeReconnectLine`: the line that says what a key does while there is no session.
+fn reconnect_line(line: &str, cols: usize) -> String {
+    format!("{PLAIN_INPUT}{}", ended_session_line(line, "1;36", cols))
+}
+
+/// The words of an ended session's last line, which do with a plain click what its keys do
+/// (`attachRecoveryLinks`).
+fn recovery_line_actions() -> LineActions {
+    std::rc::Rc::new(|line| {
+        recovery_words(line)
+            .into_iter()
+            .map(|words| ActionWords {
+                action: match words.action {
+                    RecoveryAction::Reconnect => "reconnect",
+                    RecoveryAction::Diagnose => "diagnose",
+                }
+                .to_owned(),
+                hint: words.hint.to_owned(),
+                start: words.start,
+                end: words.end,
+            })
+            .collect()
+    })
+}
 /// A tab whose pane never lays out (a background tab) connects at the view's
 /// default size after this long; a visible one connects at its first fit.
 const FIRST_FIT_WAIT: Duration = Duration::from_millis(250);
@@ -99,6 +147,14 @@ struct LiveSession {
     ready_at: Option<Instant>,
     saw_auth_prompt: bool,
     received_output: bool,
+    /// The session was running in another window and this one attached to it
+    /// (`pendingTransferId`): it is ready without a word more from the far end, and what it
+    /// was told at its start is on screen already.
+    attached: bool,
+    /// What the far end called the tab is this session's own word (`programTitleCurrent`):
+    /// so from the start for a session that is attached to, and from its first output for
+    /// a new one.
+    program_title_current: bool,
     waiting_for_output: bool,
     transport_suspect: bool,
     transient_status: bool,
@@ -121,6 +177,8 @@ pub struct TabTerminal {
     profile: SessionProfile,
     /// Distinguishes this view and session from the ones a reconnect replaced.
     pub generation: u64,
+    /// The restore of a layout it was started under (`TabsState::restore_count`).
+    restore: u32,
     seen_reconnect_request: u32,
     seen_search_request: u32,
     awaiting_size: bool,
@@ -129,6 +187,15 @@ pub struct TabTerminal {
     session: Option<LiveSession>,
     /// The ended session offers the diagnose key.
     diagnosable: bool,
+    /// Ctrl+C ended the attempt to connect, or the wait before the next one.
+    cancelled: bool,
+    /// How the session records, as it last said, and from its start as the one before it
+    /// left it.
+    logging: Option<CarriedLogging>,
+    /// Left by the wait after a drop: reconnected by itself or by hand during the wait, the
+    /// session goes on recording as it was left, a pause above all. Any other connection
+    /// starts by the stored settings.
+    carried_logging: Option<CarriedLogging>,
     /// Connection checks running for the ended session.
     diagnosis: Option<Task<()>>,
     /// Automatic redials since the last stable connection.
@@ -139,6 +206,8 @@ pub struct TabTerminal {
     attach: Option<String>,
     /// Output arrived since the last stored snapshot (`snapshotDirty`).
     snapshot_dirty: bool,
+    /// Which output counts as such.
+    snapshot_changes: muxus_term::scrollback::SnapshotChanges,
     /// Counts output, so a save that raced newer output leaves the snapshot dirty.
     snapshot_revision: u64,
     snapshot_saving: bool,
@@ -173,6 +242,10 @@ struct TerminalTabInfo {
 
 impl TerminalTabInfo {
     fn of(tab: &TerminalTab) -> Option<Self> {
+        // A pane that shows a tool of its session, or waits to be filled, has no shell.
+        if tab.tool.is_some() {
+            return None;
+        }
         let profile = tab.profile.clone().filter(SessionProfile::is_terminal)?;
         Some(Self {
             id: tab.id.clone(),
@@ -199,6 +272,51 @@ fn right_click(action: RightClickAction) -> TermRightClick {
         RightClickAction::CopyPaste => TermRightClick::CopyPaste,
         RightClickAction::Paste => TermRightClick::Paste,
         RightClickAction::Menu => TermRightClick::Menu,
+    }
+}
+
+fn middle_click(action: muxus_store::prefs::state::MiddleClickAction) -> TermMiddleClick {
+    use muxus_store::prefs::state::MiddleClickAction;
+    match action {
+        MiddleClickAction::Paste => TermMiddleClick::Paste,
+        MiddleClickAction::None => TermMiddleClick::None,
+    }
+}
+
+fn mac_option_as_meta(choice: muxus_store::prefs::state::MacOptionAsMeta) -> TermOptionAsMeta {
+    use muxus_store::prefs::state::MacOptionAsMeta;
+    match choice {
+        MacOptionAsMeta::Off => TermOptionAsMeta::Off,
+        MacOptionAsMeta::Left => TermOptionAsMeta::Left,
+        MacOptionAsMeta::Right => TermOptionAsMeta::Right,
+        MacOptionAsMeta::Both => TermOptionAsMeta::Both,
+    }
+}
+
+/// What the checks of a line session read of a tab (`send-break.ts`): the kind of its profile,
+/// its status and whether it has an SSH connection.
+pub fn line_session_facts(tab: &TerminalTab) -> (Option<&'static str>, &'static str, bool) {
+    let status = match tab.status {
+        TabStatus::Connecting => "connecting",
+        TabStatus::Connected => "connected",
+        TabStatus::Interrupted => "interrupted",
+        TabStatus::Closed => "closed",
+        TabStatus::Idle => "idle",
+    };
+    (
+        tab.profile.as_ref().map(|profile| profile.kind().as_str()),
+        status,
+        tab.conn_id.is_some(),
+    )
+}
+
+/// Where on its host a tab's session runs: a container, a pod or a guest, or `None` for a shell
+/// on the host itself.
+pub fn tab_environment(tab: &TerminalTab) -> Option<&muxus_core::environments::EnvironmentTarget> {
+    match tab.profile.as_ref()? {
+        SessionProfile::Local(profile) => profile.environment.as_ref(),
+        SessionProfile::Ssh(profile) => profile.environment.as_ref(),
+        _ => None,
     }
 }
 
@@ -260,11 +378,12 @@ impl AppShell {
         let prefs = &self.prefs;
         let metadata = self.host_metadata_for(profile);
         let custom = custom_schemes(prefs);
-        let application_scheme = if dark {
-            prefs.dark_terminal_scheme.as_str()
+        // An empty scheme follows the window theme of that appearance.
+        let application_scheme = prefs.terminal_scheme_id_for_mode(if dark {
+            muxus_store::prefs::state::EffectiveThemeMode::Dark
         } else {
-            prefs.light_terminal_scheme.as_str()
-        };
+            muxus_store::prefs::state::EffectiveThemeMode::Light
+        });
         let scheme_id = terminal_scheme_id_for_host(
             application_scheme,
             metadata.as_ref().and_then(|m| m.terminal_scheme.as_deref()),
@@ -310,6 +429,8 @@ impl AppShell {
             app_dark: dark,
             copy_on_select: prefs.copy_on_select,
             right_click: right_click(prefs.right_click_action),
+            middle_click: middle_click(prefs.middle_click_action),
+            mac_option_as_meta: mac_option_as_meta(prefs.mac_option_as_meta),
             link_activation: link_activation(prefs.terminal_file_link_activation),
             file_links: match profile {
                 SessionProfile::Local(_) => true,
@@ -333,6 +454,7 @@ impl AppShell {
 
     /// Push the current preferences and theme to every terminal.
     pub fn refresh_terminal_settings(&mut self, cx: &mut Context<Self>) {
+        self.stop_disabled_auto_reconnects(cx);
         let dark = cx.theme().mode.is_dark();
         let updates: Vec<(Entity<TerminalView>, TerminalSettings)> = self
             .terminals
@@ -351,6 +473,28 @@ impl AppShell {
                 }
             });
         }
+        // The servers that answer for the colors hear of the new ones.
+        self.send_rex_colors(cx);
+    }
+
+    /// Automatic reconnecting was turned off while a tab waits for its next attempt: the wait
+    /// ends, and the tab says what a key does now.
+    fn stop_disabled_auto_reconnects(&mut self, cx: &mut Context<Self>) {
+        if self.prefs.auto_reconnect_remote {
+            return;
+        }
+        for terminal in self.terminals.values_mut() {
+            if terminal.auto_reconnect.take().is_none() {
+                continue;
+            }
+            terminal.auto_reconnect_attempts = terminal.auto_reconnect_attempts.saturating_sub(1);
+            let prompt = reconnect_prompt(terminal.diagnosable, None);
+            terminal.view.update(cx, |view, cx| {
+                let cols = view.emulator().cols();
+                let line = reconnect_line(&format!("Automatic reconnect disabled. {prompt}"), cols);
+                view.write_output(line.as_bytes(), cx);
+            });
+        }
     }
 
     /// The terminal of the window's active tab.
@@ -367,6 +511,11 @@ impl AppShell {
 
     /// Give a tab's terminal the keyboard.
     pub fn focus_terminal(&mut self, tab_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        // A tab that shows a web page has no terminal: its page takes the keyboard.
+        if self.focus_web_page(tab_id, window, cx) {
+            self.focused_tab = Some(tab_id.to_string());
+            return;
+        }
         if let Some(view) = self.terminal_of(tab_id) {
             let handle = view.read(cx).focus_handle().clone();
             window.focus(&handle, cx);
@@ -385,21 +534,37 @@ impl AppShell {
             .filter_map(TerminalTabInfo::of)
             .collect();
         let live: HashSet<&str> = infos.iter().map(|info| info.id.as_str()).collect();
+        // A restored tab may have the id of one that is open: its terminal starts over with
+        // it, from the output that was stored (`key={`${restoreCount}:${tab.id}`}` of
+        // `PaneCanvas.tsx`, which mounts the tab's pane anew).
+        let restore = self.tabs.restore_count;
         let gone: Vec<String> = self
             .terminals
-            .keys()
-            .filter(|id| !live.contains(id.as_str()))
-            .cloned()
+            .iter()
+            .filter(|(id, terminal)| !live.contains(id.as_str()) || terminal.restore != restore)
+            .map(|(id, _)| id.clone())
             .collect();
         for id in gone {
             if let Some(mut terminal) = self.terminals.remove(&id) {
                 terminal.shutdown(cx);
+                if terminal.restore != restore {
+                    self.snapshots_fetched.remove(&id);
+                    if self.focused_tab.as_deref() == Some(id.as_str()) {
+                        self.focused_tab = None;
+                    }
+                }
             }
         }
         for info in &infos {
             match self.terminals.get(&info.id) {
                 None => {
                     self.start_terminal(info, None, window, cx);
+                    // A tab in front that had no terminal until now (a pane that asked what
+                    // to show) hands its terminal the keyboard: `term.focus()` of a terminal
+                    // that mounts in the active tab.
+                    if self.focused_tab.as_deref() == Some(info.id.as_str()) {
+                        self.focused_tab = None;
+                    }
                     // A tab moved here from another window: its buffer, then its session.
                     if let Some((terminal_id, buffer)) = self.transfers.remove(&info.id)
                         && let Some(terminal) = self.terminals.get_mut(&info.id)
@@ -454,11 +619,26 @@ impl AppShell {
             match active.filter(|id| self.terminals.contains_key(id)) {
                 Some(id) => {
                     self.focused_tab = Some(id.clone());
-                    cx.defer_in(window, move |this, window, cx| {
-                        this.focus_terminal(&id, window, cx);
-                    });
+                    // A tab that came to the front by itself leaves the keyboard with
+                    // whoever types elsewhere (`leavesKeyboard`).
+                    if !self.leaves_keyboard(window, cx) {
+                        cx.defer_in(window, move |this, window, cx| {
+                            this.focus_terminal(&id, window, cx);
+                        });
+                    }
                 }
-                None => self.focused_tab = self.tabs.active_id.clone(),
+                None => {
+                    self.focused_tab = self.tabs.active_id.clone();
+                    // A tab without a terminal has the keyboard in the list of its files,
+                    // where it shows files (`focusTab`).
+                    if let Some(id) = self.focused_tab.clone()
+                        && !self.leaves_keyboard(window, cx)
+                    {
+                        cx.defer_in(window, move |this, window, cx| {
+                            this.focus_files_pane(&id, window, cx);
+                        });
+                    }
+                }
             }
         }
     }
@@ -476,7 +656,17 @@ impl AppShell {
         let settings = self.terminal_settings(&info.id, &info.profile, dark);
         let (channels, ends) = TransportChannels::pair(256);
         let view = new_terminal_view(channels, settings, window, cx);
-        view.update(cx, |view, _| view.set_app_pastes(true));
+        // Tab walks into a terminal as it does into xterm's text area, a tab stop of the
+        // client's page, and stays: there the key is the shell's. The mark is the handle's,
+        // kept wherever the view tracks it.
+        let _ = view.read(cx).focus_handle().clone().tab_stop(true);
+        // A terminal a server keeps leaves what programs ask of it unanswered: the server
+        // has answered already.
+        let muted = mutes_replies(Some(&info.profile));
+        view.update(cx, |view, _| {
+            view.set_app_pastes(true);
+            view.set_replies_muted(muted);
+        });
         let replayed = carry.is_some();
         if let Some((buffer, zoom_steps)) = carry {
             view.update(cx, |view, cx| {
@@ -533,18 +723,23 @@ impl AppShell {
             ends,
             profile: info.profile.clone(),
             generation,
+            restore: self.tabs.restore_count,
             seen_reconnect_request: info.reconnect_request,
             seen_search_request: info.search_request,
             awaiting_size: should_connect,
             replaying: replay.is_some(),
             session: None,
             diagnosable: false,
+            cancelled: false,
+            logging: None,
+            carried_logging: None,
             diagnosis: None,
             auto_reconnect_attempts: 0,
             auto_reconnect: None,
             interruption: None,
             attach: None,
             snapshot_dirty: false,
+            snapshot_changes: Default::default(),
             snapshot_revision: 0,
             snapshot_saving: false,
             snapshot_quiet: None,
@@ -561,6 +756,7 @@ impl AppShell {
                     system_open_ssh: Some(None),
                     sftp_open: Some(false),
                     terminal_cwd: Some(None),
+                    wsl: Some(None),
                     ..Default::default()
                 },
             );
@@ -601,7 +797,10 @@ impl AppShell {
             // A restored tab waits for a key press before it dials.
             let notice = |view: &mut TerminalView, cx: &mut Context<TerminalView>| {
                 view.write_output(b"\x1b[90m[restored session]\x1b[0m\r\n", cx);
-                view.write_output(b"\x1b[1;36mPress any key to reconnect\x1b[0m\r\n", cx);
+                let cols = view.emulator().cols();
+                let line = reconnect_line("Press any key to reconnect", cols);
+                view.write_output(line.as_bytes(), cx);
+                view.set_line_actions(Some(recovery_line_actions()), cx);
             };
             match replay {
                 Some(replay) => {
@@ -760,6 +959,9 @@ impl AppShell {
             return;
         }
         terminal.awaiting_size = false;
+        // What a server said of the size, and what it was asked, held for the connection
+        // before (`display.resetSize()`).
+        terminal.view.update(cx, |view, cx| view.reset_size(cx));
         let Some(profile) = terminal.profile.as_terminal() else {
             return;
         };
@@ -777,6 +979,9 @@ impl AppShell {
             && tab.reconnect_mode.is_none())
         .then(|| tab.terminal_cwd.clone())
         .flatten();
+        let muted = mutes_replies(tab.profile.as_ref());
+        let carried_logging = terminal.carried_logging.take();
+        terminal.logging = carried_logging.clone();
         // A tab moved from another window takes over the live session there.
         let attaching = terminal.attach.is_some();
         let connect = match terminal.attach.take() {
@@ -793,6 +998,9 @@ impl AppShell {
                     cwd,
                     cols: u32::from(size.cols),
                     rows: u32::from(size.rows),
+                    logging: carried_logging,
+                    // A connect the window makes by itself asks the person nothing.
+                    unattended: connects_unattended(&tab).then_some(true),
                 };
                 debug_assert_eq!(connect_size(&connect).cols, size.cols.max(1));
                 connect
@@ -856,22 +1064,19 @@ impl AppShell {
                 // the emulator a few microseconds per line, so pieces keep each
                 // turn on the UI thread short.
                 while !queue.is_empty() {
-                    let mut part = Vec::new();
-                    let mut part_bytes = 0;
-                    while let Some(event) = queue.front() {
-                        let len = match event {
-                            LinkEvent::Data(data) => data.len(),
-                            _ => 0,
-                        };
-                        if !part.is_empty() && part_bytes + len > OUTPUT_PIECE {
-                            break;
-                        }
-                        part_bytes += len;
-                        part.extend(queue.pop_front());
-                    }
+                    // While a row that scrolls away costs the terminal new memory, a piece
+                    // is cut by its line feeds too: thousands of short lines in one update
+                    // held the thread for milliseconds.
+                    let rows = this
+                        .read_with(cx, |this, cx| this.new_rows_per_write(&tab, cx))
+                        .ok()
+                        .flatten();
+                    let (part, part_bytes) = take_piece(&mut queue, rows);
                     let closed = part
                         .iter()
                         .any(|event| matches!(event, LinkEvent::Closed { .. }));
+                    let perf = crate::ui::perf::perf();
+                    let before = perf.and_then(|_| crate::ui::perf::thread_use());
                     let started = Instant::now();
                     let updated = this
                         .update(cx, |this, cx| {
@@ -879,8 +1084,12 @@ impl AppShell {
                         })
                         .is_ok();
                     last_update = Some(Instant::now());
-                    if let Some(perf) = crate::ui::perf::perf() {
-                        perf.batch(part_bytes, started.elapsed());
+                    if let Some(perf) = perf {
+                        let took = started.elapsed();
+                        let used = before
+                            .zip(crate::ui::perf::thread_use())
+                            .map(|(before, after)| after.since(before));
+                        perf.batch(part_bytes, took, used);
                     }
                     if !updated || closed {
                         ended = true;
@@ -908,6 +1117,12 @@ impl AppShell {
         let inputs = cx.background_spawn(async move {
             while let Ok(message) = input.recv().await {
                 let input = match message {
+                    // The answer to a picture a program sent: the server gave it already.
+                    TransportInput::Data(data)
+                        if muted && std::str::from_utf8(&data).is_ok_and(is_graphics_reply) =>
+                    {
+                        continue;
+                    }
                     TransportInput::Data(data) => {
                         let held = {
                             let mut gate = input_gate.lock().unwrap_or_else(|p| p.into_inner());
@@ -951,6 +1166,8 @@ impl AppShell {
             ready_at: None,
             saw_auth_prompt: false,
             received_output: false,
+            attached: attaching,
+            program_title_current: attaching,
             waiting_for_output: false,
             transport_suspect: false,
             transient_status: false,
@@ -993,6 +1210,13 @@ impl AppShell {
         if let Some(view) = self.terminal_of(tab_id) {
             view.update(cx, |view, cx| view.write_output(text.as_bytes(), cx));
         }
+    }
+
+    /// The most line feeds the next piece of a tab's output should carry, while its terminal
+    /// names a number (`Emulator::new_rows_per_write`).
+    fn new_rows_per_write(&self, tab_id: &str, cx: &muxus_ui::gpui_kit::App) -> Option<usize> {
+        let terminal = self.terminals.get(tab_id)?;
+        terminal.view.read(cx).emulator().new_rows_per_write()
     }
 
     /// The session pump's batch: output into the view, control messages into the tab.
@@ -1051,24 +1275,14 @@ impl AppShell {
         let Some(terminal) = self.terminals.get_mut(tab_id) else {
             return false;
         };
-        terminal.snapshot_dirty = true;
-        terminal.snapshot_revision += 1;
-        // The interval alone would lose a command run seconds before the window closes.
-        let quiet_tab = tab_id.to_string();
-        terminal.snapshot_quiet = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(std::time::Duration::from_millis(
-                    muxus_term::scrollback::TERMINAL_SNAPSHOT_QUIET_MS,
-                ))
-                .await;
-            let _ = this.update(cx, |this, cx| this.persist_snapshot(&quiet_tab, cx));
-        }));
         let view = terminal.view.clone();
         let mut changed = false;
         let mut clear_transient = false;
+        let mut new_session_speaks = false;
         if let Some(session) = terminal.session.as_mut() {
             clear_transient = std::mem::take(&mut session.transient_status);
             session.received_output = true;
+            new_session_speaks = !std::mem::replace(&mut session.program_title_current, true);
             if session.waiting_for_output {
                 session.waiting_for_output = false;
                 if !session.transport_suspect {
@@ -1085,14 +1299,42 @@ impl AppShell {
                 }
             }
         }
+        if new_session_speaks {
+            changed |= self.session_output_began(tab_id);
+        }
         changed |= self.tabs.notify_output(tab_id);
-        view.update(cx, |view, cx| {
+        let alternate = view.update(cx, |view, cx| {
             if clear_transient {
                 view.write_output(b"\r\x1b[2K", cx);
             }
             view.write_output(&data, cx);
+            view.emulator().is_alt_screen()
         });
+        self.note_snapshot_change(tab_id, alternate, cx);
         changed
+    }
+
+    /// Output was written to a tab's terminal: its next snapshot may differ, unless a
+    /// full-screen program drew it (`snapshotChanges.output`).
+    fn note_snapshot_change(&mut self, tab_id: &str, alternate: bool, cx: &mut Context<Self>) {
+        let Some(terminal) = self.terminals.get_mut(tab_id) else {
+            return;
+        };
+        if !terminal.snapshot_changes.output(alternate) {
+            return;
+        }
+        terminal.snapshot_dirty = true;
+        terminal.snapshot_revision += 1;
+        // The interval alone would lose a command run seconds before the window closes.
+        let quiet_tab = tab_id.to_string();
+        terminal.snapshot_quiet = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(
+                    muxus_term::scrollback::TERMINAL_SNAPSHOT_QUIET_MS,
+                ))
+                .await;
+            let _ = this.update(cx, |this, cx| this.persist_snapshot(&quiet_tab, cx));
+        }));
     }
 
     fn clear_transient_status(&mut self, tab_id: &str, cx: &mut Context<Self>) {
@@ -1107,7 +1349,7 @@ impl AppShell {
     }
 
     /// One control message. Returns whether the tabs changed.
-    fn on_session_message(
+    pub(super) fn on_session_message(
         &mut self,
         tab_id: &str,
         message: TerminalServerMessage,
@@ -1117,6 +1359,7 @@ impl AppShell {
             Some(terminal) => terminal.profile.kind(),
             None => return false,
         };
+        self.wsl_session_news(tab_id, &message, cx);
         match message {
             TerminalServerMessage::Session { terminal_id } => {
                 self.tabs.update(
@@ -1129,6 +1372,27 @@ impl AppShell {
                 true
             }
             TerminalServerMessage::TransferReady => false,
+            // The server said so itself: the tab and the lists follow now, not at the next
+            // look.
+            TerminalServerMessage::KeptSession { name } => {
+                self.rex_tab_news(tab_id, name.as_deref(), cx);
+                false
+            }
+            // A shell in a tmux pane seldom reports its folder; tmux knows it all the same.
+            TerminalServerMessage::TerminalCwd { cwd } => {
+                follow_server_cwd(&mut self.tabs, tab_id, &cwd)
+            }
+            // The size its server gives the terminal (`applyServerSize`).
+            TerminalServerMessage::TerminalSize { cols, rows } => {
+                if let Some(view) = self.terminal_of(tab_id) {
+                    view.update(cx, |view, cx| view.apply_server_size(cols, rows, cx));
+                }
+                false
+            }
+            TerminalServerMessage::RexOpen { id, url } => {
+                self.rex_open_asked(tab_id, &id, &url, cx);
+                false
+            }
             TerminalServerMessage::Status { message, transient } => {
                 let (ready, suspect) = self
                     .terminals
@@ -1232,6 +1496,7 @@ impl AppShell {
                 sftp_available,
                 system_open_ssh,
                 summary,
+                kept,
                 ..
             } => {
                 self.tabs.update(
@@ -1241,7 +1506,15 @@ impl AppShell {
                         ..Default::default()
                     },
                 );
-                self.on_session_ready(tab_id, kind, conn_id, sftp_available, summary, cx)
+                let changed =
+                    self.on_session_ready(tab_id, kind, conn_id, sftp_available, summary, cx);
+                match kept {
+                    Some(kept) => {
+                        self.rex_tab_ready(tab_id, &kept, cx);
+                        true
+                    }
+                    None => changed,
+                }
             }
             TerminalServerMessage::LoginSequence {
                 state,
@@ -1314,6 +1587,14 @@ impl AppShell {
                 warning,
                 file_path,
             } => {
+                if let Some(terminal) = self.terminals.get_mut(tab_id) {
+                    terminal.logging = Some(CarriedLogging {
+                        enabled,
+                        paused,
+                        capture_input,
+                        log_file_path: file_path.clone(),
+                    });
+                }
                 self.tabs.update(
                     tab_id,
                     TabPatch {
@@ -1345,6 +1626,7 @@ impl AppShell {
                 code,
                 message,
                 reason,
+                ..
             } => {
                 if let Some(session) = self
                     .terminals
@@ -1405,7 +1687,7 @@ impl AppShell {
     ) -> bool {
         self.clear_transient_status(tab_id, cx);
         let show_summary = self.prefs.ssh_session_summary;
-        let (pending, waiting, suspect) = {
+        let (pending, waiting, suspect, attached) = {
             let Some(session) = self
                 .terminals
                 .get_mut(tab_id)
@@ -1415,8 +1697,9 @@ impl AppShell {
             };
             session.ready = true;
             session.ready_at = Some(Instant::now());
+            // A session that came from another window has said what it had to say there.
             session.waiting_for_output =
-                should_wait_for_terminal_output(kind, session.received_output);
+                !session.attached && should_wait_for_terminal_output(kind, session.received_output);
             let pending = {
                 let mut gate = session.gate.lock().unwrap_or_else(|p| p.into_inner());
                 gate.ready = true;
@@ -1427,6 +1710,7 @@ impl AppShell {
                 pending,
                 session.waiting_for_output,
                 session.transport_suspect,
+                session.attached,
             )
         };
         if let Some(interruption) = self
@@ -1436,7 +1720,11 @@ impl AppShell {
         {
             drop(interruption);
         }
-        if show_summary && let Some(summary) = summary {
+        // A session that is attached to replays its `ready`; its summary is on screen.
+        if show_summary
+            && !attached
+            && let Some(summary) = summary
+        {
             self.write_to(
                 tab_id,
                 &muxus_term_view::muxus_term::ssh_summary::format_ssh_session_summary(&summary),
@@ -1527,6 +1815,8 @@ impl AppShell {
             signal: None,
         });
         let generation = terminal.generation;
+        // For the wait that follows; what is said at its end decides again.
+        terminal.carried_logging = terminal.logging.clone();
         if !should_delay_connection_lost(exit.as_ref(), ready) {
             self.show_final_state(
                 tab_id,
@@ -1616,28 +1906,30 @@ impl AppShell {
             saw_auth_prompt,
         });
         let completed = reason_kind == ExitReason::Completed;
-        let mut text = format!(
-            "\r\n\x1b[{}m[{}: {}]\x1b[0m\r\n",
-            if completed { "33" } else { "31" },
-            if completed {
-                "session ended"
-            } else {
-                "connection lost"
-            },
+        let cols = terminal.view.read(cx).emulator().cols();
+        let ending = format!(
+            "[{}: {}]",
+            session_end_heading(kind, reason_kind, ready_at.is_some()),
             terminal_notice(&failure)
+        );
+        // On rows of its own, below what a program that was cut off left on the screen.
+        let mut text = format!(
+            "{ENDED_SESSION_ROOM}{}",
+            ended_session_line(&ending, if completed { "33" } else { "31" }, cols)
         );
         let diagnosable = can_diagnose_connection(kind, reason_kind);
         terminal.diagnosable = diagnosable;
+        terminal.carried_logging = redial.and(terminal.logging.clone());
         match redial {
-            None => text.push_str(&format!(
-                "\x1b[1;36m{}\x1b[0m\r\n",
-                reconnect_prompt(diagnosable)
+            None => text.push_str(&reconnect_line(
+                reconnect_prompt(diagnosable, Some(kind)),
+                cols,
             )),
             Some(delay) => {
                 terminal.auto_reconnect_attempts += 1;
-                text.push_str(&format!(
-                    "\x1b[1;36m{}\x1b[0m\r\n",
-                    auto_reconnect_notice(delay, terminal.auto_reconnect_attempts, diagnosable)
+                text.push_str(&reconnect_line(
+                    &auto_reconnect_notice(delay, terminal.auto_reconnect_attempts, diagnosable),
+                    cols,
                 ));
                 let tab = tab_id.to_string();
                 let generation = terminal.generation;
@@ -1670,7 +1962,10 @@ impl AppShell {
             .session
             .as_ref()
             .and_then(|session| session.exit.clone());
-        view.update(cx, |view, cx| view.write_output(text.as_bytes(), cx));
+        view.update(cx, |view, cx| {
+            view.write_output(text.as_bytes(), cx);
+            view.set_line_actions(Some(recovery_line_actions()), cx);
+        });
         self.tabs.update(
             tab_id,
             TabPatch {
@@ -1697,6 +1992,8 @@ impl AppShell {
             cx.defer(move |cx| {
                 let _ = handle.update(cx, |_, window, cx| {
                     shell.update(cx, |shell, cx| {
+                        // Whoever types elsewhere goes on typing there (`unattended`).
+                        shell.tab_closes_by_itself(&tab, window, cx);
                         shell.request_close_tabs(vec![tab], window, cx)
                     });
                 });
@@ -1717,9 +2014,105 @@ impl AppShell {
         true
     }
 
+    /// `cancelConnecting`: Ctrl+C while the terminal connects, as in ssh. Pressed again it does
+    /// nothing: a key held a moment longer must not connect once more. False when the key is
+    /// the session's.
+    fn cancel_connecting(&mut self, tab_id: &str, cx: &mut Context<Self>) -> bool {
+        let Some(tab) = self.tabs.tab(tab_id).cloned() else {
+            return false;
+        };
+        let Some(terminal) = self.terminals.get_mut(tab_id) else {
+            return false;
+        };
+        let kind = terminal.profile.kind();
+        // A session that is on its way from another window is running: the key is for it.
+        if kind == ProfileKind::Local || tab.transfer_id.is_some() {
+            return false;
+        }
+        let mut transient = false;
+        let stopped_wait = terminal.auto_reconnect.take().is_some();
+        if !stopped_wait {
+            let dialling = terminal
+                .session
+                .as_ref()
+                .is_some_and(|session| !session.ready && !session.ended);
+            if !dialling || tab.status == TabStatus::Closed {
+                return terminal.cancelled;
+            }
+            if let Some(session) = terminal.session.take() {
+                transient = session.transient_status;
+                cx.background_spawn(session.writer.send(LinkInput::Close))
+                    .detach();
+            }
+            // The view takes keys as "after the end" from here on.
+            let _ = terminal.ends.events.try_send(TransportEvent::Exit {
+                code: None,
+                signal: None,
+            });
+            terminal.diagnosable = can_diagnose_connection(kind, ExitReason::Failed);
+        }
+        terminal.cancelled = true;
+        terminal.auto_reconnect_attempts = 0;
+        let diagnosable = terminal.diagnosable;
+        let view = terminal.view.clone();
+        if !stopped_wait {
+            self.close_prompts_of(tab_id, cx);
+            self.tabs.update(
+                tab_id,
+                TabPatch {
+                    status: Some(TabStatus::Closed),
+                    conn_id: Some(None),
+                    terminal_id: Some(None),
+                    log_file_path: Some(None),
+                    failure_reason: Some(Some("The connection attempt was cancelled.".into())),
+                    disconnect_reason: Some(Some(DisconnectReason::Failed)),
+                    login_sequence: Some(None),
+                    ..Default::default()
+                },
+            );
+            self.tabs_changed(cx);
+        }
+        view.update(cx, |view, cx| {
+            let cols = view.emulator().cols();
+            // What was being tried stays on screen above the note.
+            let text = format!(
+                "{}{}{}",
+                if transient { "\r\n" } else { "" },
+                ended_session_line("Cancelled.", "90", cols),
+                reconnect_line(reconnect_prompt(diagnosable, None), cols)
+            );
+            view.write_output(text.as_bytes(), cx);
+            view.set_line_actions(Some(recovery_line_actions()), cx);
+        });
+        true
+    }
+
+    /// A click on the words of an ended session's last line does what their keys do.
+    fn on_recovery_action(&mut self, tab_id: &str, action: &str, cx: &mut Context<Self>) {
+        if self
+            .tabs
+            .tab(tab_id)
+            .is_none_or(|tab| tab.status != TabStatus::Closed)
+        {
+            return;
+        }
+        if action == "diagnose" {
+            self.diagnose_connection(tab_id, cx);
+            return;
+        }
+        if let Some(terminal) = self.terminals.get_mut(tab_id) {
+            terminal.auto_reconnect = None;
+        }
+        self.reconnect_tab(tab_id, cx);
+    }
+
     /// Keys typed into an ended session: D diagnoses where offered, anything
     /// else reconnects.
     fn on_ended_session_input(&mut self, tab_id: &str, data: &[u8], cx: &mut Context<Self>) {
+        // Ctrl+C stops the wait before the next attempt; pressed again it does nothing.
+        if data == CTRL_C && self.cancel_connecting(tab_id, cx) {
+            return;
+        }
         let Some(terminal) = self.terminals.get_mut(tab_id) else {
             return;
         };
@@ -1778,10 +2171,12 @@ impl AppShell {
                     return;
                 };
                 terminal.diagnosis = None;
-                terminal
-                    .view
-                    .clone()
-                    .update(cx, |view, cx| view.write_output(text.as_bytes(), cx));
+                terminal.view.clone().update(cx, |view, cx| {
+                    view.write_output(text.as_bytes(), cx);
+                    let cols = view.emulator().cols();
+                    let prompt = reconnect_line(reconnect_prompt(true, None), cols);
+                    view.write_output(prompt.as_bytes(), cx);
+                });
             });
         }));
     }
@@ -1839,20 +2234,32 @@ impl AppShell {
             TerminalViewEvent::PasteRequested => {
                 self.paste_clipboard(tab_id, cx);
             }
-            TerminalViewEvent::OpenUrl(url) => cx.open_url(url),
-            TerminalViewEvent::OpenFile(candidate) => {
-                self.open_linked_file(tab_id, candidate, cx);
+            // The text Linux pastes on a middle click goes the same way.
+            TerminalViewEvent::PasteTextRequested(text) => {
+                let text = text.clone();
+                self.paste_text(tab_id, &text, cx);
+            }
+            TerminalViewEvent::OpenUrl(url) => {
+                let url = url.clone();
+                self.open_terminal_web_link(tab_id, &url, cx);
+            }
+            TerminalViewEvent::OpenFile { path, position } => {
+                let (path, position) = (path.clone(), *position);
+                self.open_linked_file(tab_id, &path, position, cx);
             }
             TerminalViewEvent::CwdChanged(cwd) => {
+                // In WSL a folder is kept by its Windows path, like every file of this
+                // computer.
+                let cwd = self.tabs.tab(tab_id).map(|tab| followed_cwd(tab, cwd));
                 let changed = self
                     .tabs
                     .tab(tab_id)
-                    .is_some_and(|tab| tab.terminal_cwd.as_deref() != Some(cwd));
+                    .is_some_and(|tab| tab.terminal_cwd != cwd);
                 if changed {
                     self.tabs.update(
                         tab_id,
                         TabPatch {
-                            terminal_cwd: Some(Some(cwd.clone())),
+                            terminal_cwd: Some(cwd),
                             ..Default::default()
                         },
                     );
@@ -1866,66 +2273,236 @@ impl AppShell {
             // sent with its own host's keys.
             TerminalViewEvent::Input(data) => {
                 let data = data.clone();
+                // Ctrl+C stops the attempt to connect instead of waiting for the session.
+                if data == CTRL_C && self.cancel_connecting(tab_id, cx) {
+                    return;
+                }
                 self.mirror_input(tab_id, &data, cx);
+            }
+            TerminalViewEvent::LineAction(action) => {
+                let action = action.clone();
+                self.on_recovery_action(tab_id, &action, cx);
             }
             TerminalViewEvent::Pasted(text) => {
                 let text = text.clone();
                 self.mirror_paste(tab_id, &text, cx);
             }
-            // The client keeps the tab title the host gave it and has no bell.
-            TerminalViewEvent::TitleChanged(_)
-            | TerminalViewEvent::Bell
+            // A session opened by its address is called what its far end says it is.
+            TerminalViewEvent::TitleChanged(title) => {
+                let title = title.clone();
+                self.on_program_title(tab_id, &title, cx);
+            }
+            // The client has no bell.
+            TerminalViewEvent::Bell
             | TerminalViewEvent::SearchOpened
             | TerminalViewEvent::Exited { .. }
             | TerminalViewEvent::Failed(_) => {}
         }
     }
 
-    /// `openLinkedTerminalFile`: resolve a clicked path and open it in the tab's editor.
-    fn open_linked_file(&mut self, tab_id: &str, candidate: &str, cx: &mut Context<Self>) {
+    /// `openTerminalWebLink`, once the click was the gesture for it. A link that leads to a port
+    /// of a far host, as `localhost` or `0.0.0.0` in a shell on it, has the port forwarded over
+    /// the terminal's SSH connection first and opens where the forward answers. A forward to
+    /// the same place is reused, and all of them are listed with the other forwards and stop
+    /// with the connection.
+    fn open_terminal_web_link(&mut self, tab_id: &str, url: &str, cx: &mut Context<Self>) {
+        let host_connection = || {
+            let tab = self.tabs.tab(tab_id)?;
+            // In a container, a pod or a guest, `localhost` is not the host.
+            let environment = match tab_environment(tab) {
+                None => LinkEnvironment::Host,
+                Some(_) => LinkEnvironment::Inside,
+            };
+            link_connection_of(
+                tab.profile.as_ref().map(SessionProfile::kind),
+                environment,
+                tab.conn_id.as_deref(),
+            )
+            .map(str::to_owned)
+        };
+        let (link, conn_id, target, port) = match web_link_opening(url, host_connection) {
+            None => return,
+            Some(WebLinkOpening::Direct(link)) => {
+                cx.open_url(link.as_str());
+                return;
+            }
+            Some(WebLinkOpening::Forward {
+                link,
+                conn_id,
+                target,
+                port,
+            }) => (link, conn_id, target, port),
+        };
+        let Some(backend) = self.data.backend() else {
+            cx.open_url(link.as_str());
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            // The same number here where that is free, so the address in the browser is the
+            // one the server printed.
+            let request = muxus_core::environments::EnvironmentPortRequest {
+                host: target.to_owned(),
+                port,
+                same_port: Some(true),
+            };
+            let forwarded = backend.environment_port(&conn_id, request).await;
+            let _ = this.update(cx, |this, cx| match forwarded {
+                Ok(forward) => {
+                    cx.open_url(link_through_forward(&link, forward.local_port).as_str());
+                }
+                Err(error) => {
+                    // As it was before: the link as it stands, which leads somewhere when the
+                    // person forwards the port by other means.
+                    let (message, details) = forward_failed_notice(port, &error.message);
+                    this.show_toast_with_details(
+                        Status::Warning,
+                        message,
+                        Some(details.into()),
+                        cx,
+                    );
+                    cx.open_url(link.as_str());
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// `openLinkedTerminalFile`: resolve a clicked path and open it in the tab's editor, at the
+    /// line and column its link names.
+    fn open_linked_file(
+        &mut self,
+        tab_id: &str,
+        candidate: &str,
+        position: Option<EditorPosition>,
+        cx: &mut Context<Self>,
+    ) {
         let Some(tab) = self.tabs.tab(tab_id).cloned() else {
             return;
         };
-        let path = match &tab.profile {
-            Some(SessionProfile::Local(_)) => {
-                let home = std::env::var("HOME").ok();
-                resolve_terminal_file_path(
-                    candidate,
-                    tab.terminal_cwd.as_deref(),
-                    home.as_deref(),
-                    PathSource::Local,
-                )
-            }
-            Some(SessionProfile::Ssh(_)) => {
-                if tab.sftp_available == Some(false) {
-                    self.show_toast(
-                        Status::Warning,
-                        "SFTP is disabled for this host, so remote files cannot be edited.",
-                        cx,
-                    );
-                    return;
-                }
-                resolve_terminal_file_path(
-                    candidate,
-                    tab.terminal_cwd.as_deref(),
-                    None,
-                    PathSource::Posix,
-                )
-            }
+        let local = match &tab.profile {
+            Some(SessionProfile::Local(_)) => true,
+            Some(SessionProfile::Ssh(_)) => false,
             _ => return,
         };
-        match path {
-            Some(path) => self.open_editor(tab_id, &path, cx),
-            None => self.show_toast(
+        if !local && tab.sftp_available == Some(false) {
+            self.show_toast(
                 Status::Warning,
-                if matches!(tab.profile, Some(SessionProfile::Local(_))) {
-                    "The local working directory is unavailable. Click an absolute path instead."
-                } else {
-                    "The remote working directory is unavailable. Click an absolute path instead."
-                },
+                "SFTP is disabled for this host, so remote files cannot be edited.",
                 cx,
-            ),
+            );
+            return;
         }
+        let conn_id = tab.conn_id.clone();
+        if !local && conn_id.is_none() {
+            self.show_toast(
+                Status::Warning,
+                "Reconnect the SSH session before opening a remote file.",
+                cx,
+            );
+            return;
+        }
+        let source = if local {
+            PathSource::Local
+        } else {
+            PathSource::Posix
+        };
+        let place = if local { "local" } else { "remote" };
+        let unavailable = format!(
+            "The {place} working directory is unavailable. Click an absolute path instead."
+        );
+        let cwd = tab.terminal_cwd.clone();
+        // A program in WSL prints the distribution's paths; the files are opened by the
+        // Windows ones.
+        let found = match tab.wsl.as_ref().filter(|_| local) {
+            Some(wsl) => wsl_terminal_file_path(
+                candidate,
+                cwd.as_deref(),
+                &WslHome {
+                    distribution: wsl.distribution.clone(),
+                    home: wsl.home.clone(),
+                },
+            ),
+            None => resolve_terminal_file_path(candidate, cwd.as_deref(), None, source),
+        };
+        if let Some(path) = found {
+            self.open_editor_at(tab_id, &path, position, cx);
+            return;
+        }
+        // A path below the home directory needs that directory, which the far host is asked for.
+        if !candidate.starts_with("~/") {
+            self.show_toast(Status::Warning, unavailable, cx);
+            return;
+        }
+        if local {
+            let home = std::env::var("HOME")
+                .or_else(|_| std::env::var("USERPROFILE"))
+                .ok();
+            match resolve_terminal_file_path(candidate, cwd.as_deref(), home.as_deref(), source) {
+                Some(path) => self.open_editor_at(tab_id, &path, position, cx),
+                None => self.show_toast(Status::Warning, unavailable, cx),
+            }
+            return;
+        }
+        let (Some(backend), Some(conn_id)) = (self.data.backend(), conn_id) else {
+            self.show_toast(Status::Warning, unavailable, cx);
+            return;
+        };
+        let (tab_id, candidate) = (tab_id.to_owned(), candidate.to_owned());
+        cx.spawn(async move |this, cx| {
+            let home = backend.sftp_home(&conn_id).await;
+            let _ = this.update(cx, |this, cx| {
+                let directory = match home {
+                    Ok(home) => home.path,
+                    Err(error) => {
+                        this.show_toast(
+                            Status::Warning,
+                            format!(
+                                "Could not resolve the {place} home directory. {}",
+                                error.message
+                            ),
+                            cx,
+                        );
+                        return;
+                    }
+                };
+                // The tab may have gone on to another session while the host answered.
+                let same_session = this.tabs.tab(&tab_id).is_some_and(|current| {
+                    current.profile.as_ref().map(SessionProfile::kind)
+                        == tab.profile.as_ref().map(SessionProfile::kind)
+                        && current.conn_id == tab.conn_id
+                        && current.terminal_id == tab.terminal_id
+                });
+                if !same_session {
+                    return;
+                }
+                match resolve_terminal_file_path(
+                    &candidate,
+                    cwd.as_deref(),
+                    Some(&directory),
+                    source,
+                ) {
+                    Some(path) => this.open_editor_at(&tab_id, &path, position, cx),
+                    None => this.show_toast(Status::Warning, unavailable, cx),
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// `openEditor(tabId, path, false, position)`: the file opens at the line and column the
+    /// link names.
+    fn open_editor_at(
+        &mut self,
+        tab_id: &str,
+        path: &str,
+        position: Option<EditorPosition>,
+        cx: &mut Context<Self>,
+    ) {
+        let position = position.map(|position| muxus_app::state::tab_state::EditorPosition {
+            line_number: u32::try_from(position.line_number).unwrap_or(u32::MAX),
+            column: u32::try_from(position.column).unwrap_or(u32::MAX),
+        });
+        self.open_editor_file(tab_id, path, false, position, cx);
     }
 
     /// An image on the clipboard pasted into a local terminal: saved as a
@@ -2112,19 +2689,14 @@ impl AppShell {
         cx.write_to_clipboard(ClipboardItem::new_string(text));
     }
 
-    /// `sendBreak`: serial, Telnet and SSH sessions that are attached.
+    /// `sendBreak`: serial and Telnet sessions that are attached. BREAK goes to this one session
+    /// only; multi-execution never mirrors it.
     pub fn send_break(&mut self, tab_id: &str, cx: &mut Context<Self>) -> bool {
         let Some(tab) = self.tabs.tab(tab_id) else {
             return false;
         };
-        let supports = matches!(
-            tab.profile.as_ref().map(SessionProfile::kind),
-            Some(ProfileKind::Serial | ProfileKind::Telnet | ProfileKind::Ssh)
-        );
-        let attached = tab.status == TabStatus::Connected
-            || (tab.status == TabStatus::Connecting && tab.conn_id.is_some());
-        // `ssh` only sends BREAK through an escape sequence, which its sessions here turn off.
-        if !supports || !attached || tab.system_open_ssh == Some(true) {
+        let (kind, status, connection) = line_session_facts(tab);
+        if !can_send_break(kind, status, connection) {
             return false;
         }
         self.send_to_session(
@@ -2162,6 +2734,66 @@ fn push_split(queue: &mut VecDeque<LinkEvent>, event: LinkEvent) {
     }
 }
 
+/// The next piece of the queue, for one update: events up to [`OUTPUT_PIECE`] bytes of output
+/// and, when `rows` names a number, up to that many line feeds (output past the last of them
+/// stays queued). Returns the piece and the bytes of output in it.
+fn take_piece(queue: &mut VecDeque<LinkEvent>, rows: Option<usize>) -> (Vec<LinkEvent>, usize) {
+    let mut piece = Vec::new();
+    let mut bytes = 0;
+    let mut rows = rows.map(|rows| rows.max(1));
+    while let Some(event) = queue.front_mut() {
+        let LinkEvent::Data(data) = event else {
+            piece.extend(queue.pop_front());
+            continue;
+        };
+        if !piece.is_empty() && bytes + data.len() > OUTPUT_PIECE {
+            break;
+        }
+        let cut = match rows.as_mut() {
+            Some(left) => match line_feed_cut(data, *left) {
+                Ok(cut) => Some(cut),
+                Err(seen) => {
+                    *left -= seen;
+                    None
+                }
+            },
+            None => None,
+        };
+        match cut {
+            Some(cut) if cut < data.len() => {
+                let rest = data.split_off(cut);
+                bytes += cut;
+                piece.push(LinkEvent::Data(std::mem::replace(data, rest)));
+                break;
+            }
+            Some(_) => {
+                bytes += data.len();
+                piece.extend(queue.pop_front());
+                break;
+            }
+            None => {
+                bytes += data.len();
+                piece.extend(queue.pop_front());
+            }
+        }
+    }
+    (piece, bytes)
+}
+
+/// Where `data` is past its `count`th line feed, or how many line feeds it has when fewer.
+fn line_feed_cut(data: &[u8], count: usize) -> Result<usize, usize> {
+    let mut seen = 0;
+    for (at, byte) in data.iter().enumerate() {
+        if *byte == b'\n' {
+            seen += 1;
+            if seen == count {
+                return Ok(at + 1);
+            }
+        }
+    }
+    Err(seen)
+}
+
 fn queued_bytes(queue: &VecDeque<LinkEvent>) -> usize {
     queue
         .iter()
@@ -2195,5 +2827,191 @@ impl AppShell {
         // Dropping the link detaches; `shutdown` would end the session.
         drop(terminal);
         Some((terminal_id, buffer))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use muxus_term_view::muxus_term::buffer::TextBuffer;
+    use muxus_term_view::muxus_term::links::action_links_at;
+    use muxus_term_view::muxus_term::terminal::{Emulator, EmulatorConfig};
+
+    use super::*;
+
+    const PROMPT: &str = "Press D to diagnose the connection, any other key to reconnect";
+
+    /// A terminal with a full screen on it, a scroll region and a color set, and the cursor
+    /// at `row`, `column`.
+    fn cut_off(cols: u16, row: usize, column: usize) -> Emulator {
+        let mut term = Emulator::new(
+            EmulatorConfig {
+                cols,
+                rows: 10,
+                scrollback: 100,
+            },
+            &terminal_scheme(None, &[]).theme,
+        );
+        let rows: String = (1..=10)
+            .map(|index| format!("\x1b[{index};1Hprogram row {index}"))
+            .collect();
+        term.write(format!("\x1b[?1049h{rows}\x1b[2;6r\x1b[44m\x1b[{row};{column}H").as_bytes());
+        term
+    }
+
+    fn ended(cols: usize) -> String {
+        format!(
+            "{ENDED_SESSION_ROOM}{}{}",
+            ended_session_line("[connection lost]", "31", cols),
+            ended_session_line(PROMPT, "1;36", cols)
+        )
+    }
+
+    fn screen(term: &Emulator) -> Vec<String> {
+        let top = term.length() - 10;
+        (0..10)
+            .map(|row| {
+                term.line_string(top + row)
+                    .unwrap_or_default()
+                    .trim_end()
+                    .to_owned()
+            })
+            .collect()
+    }
+
+    /// The words of the line above the cursor that a click acts on, asked for the screen row.
+    fn links(term: &Emulator, row: usize) -> Vec<String> {
+        let words = recovery_line_actions();
+        let top = term.length() - 10;
+        let prompt = term.cursor().line - 1;
+        action_links_at(term, prompt, top + row, |text| words(text))
+            .into_iter()
+            .map(|(link, _)| link.text)
+            .collect()
+    }
+
+    #[test]
+    fn what_is_said_over_a_cut_off_program_stands_on_rows_of_its_own() {
+        let mut term = cut_off(70, 4, 9);
+        term.write(ended(70).as_bytes());
+        assert_eq!(
+            screen(&term),
+            [
+                "program row 1",
+                "program row 2",
+                "program row 3",
+                "program row 4",
+                "[connection lost]",
+                PROMPT,
+                "",
+                "program row 5",
+                "program row 6",
+                "program row 7",
+            ]
+        );
+        assert_eq!(
+            links(&term, 5),
+            [
+                "Press D to diagnose the connection",
+                "any other key to reconnect"
+            ]
+        );
+        // The older rows stay text.
+        assert!(links(&term, 4).is_empty());
+    }
+
+    #[test]
+    fn it_has_as_many_rows_as_it_needs_in_a_narrow_pane() {
+        let mut term = cut_off(40, 4, 9);
+        term.write(ended(40).as_bytes());
+        assert_eq!(
+            screen(&term)[3..],
+            [
+                "program row 4",
+                "[connection lost]",
+                PROMPT[..40].trim_end(),
+                &PROMPT[40..],
+                "",
+                "program row 5",
+                "program row 6",
+            ]
+        );
+        assert_eq!(links(&term, 5).len(), 2);
+        assert_eq!(links(&term, 6).len(), 2);
+    }
+
+    #[test]
+    fn it_is_there_as_well_when_the_program_left_the_cursor_in_the_last_row() {
+        let mut term = cut_off(70, 10, 9);
+        term.write(ended(70).as_bytes());
+        assert_eq!(
+            screen(&term)[6..],
+            ["program row 10", "[connection lost]", PROMPT, ""]
+        );
+    }
+
+    /// What `take_piece` hands out of `events`, piece by piece: the output of each as text,
+    /// with a `!` where the channel ends.
+    fn pieces(events: Vec<LinkEvent>, rows: Option<usize>) -> Vec<String> {
+        let mut queue: VecDeque<LinkEvent> = events.into();
+        let mut out = Vec::new();
+        while !queue.is_empty() {
+            let (piece, bytes) = take_piece(&mut queue, rows);
+            let mut text = String::new();
+            let mut counted = 0;
+            for event in piece {
+                match event {
+                    LinkEvent::Data(data) => {
+                        counted += data.len();
+                        text.push_str(&String::from_utf8_lossy(&data));
+                    }
+                    LinkEvent::Closed { .. } => text.push('!'),
+                    LinkEvent::Message(_) => text.push('?'),
+                }
+            }
+            assert_eq!(bytes, counted);
+            out.push(text);
+        }
+        out
+    }
+
+    #[test]
+    fn a_piece_of_output_ends_after_the_line_feeds_the_terminal_names() {
+        let data = |text: &str| LinkEvent::Data(text.as_bytes().to_vec());
+        // No number: the events as they come, up to the size of a piece.
+        assert_eq!(
+            pieces(vec![data("1\n2\n3\n"), data("4\n")], None),
+            ["1\n2\n3\n4\n"]
+        );
+        // Two line feeds a piece: cut inside an event and counted across events, nothing lost.
+        assert_eq!(
+            pieces(vec![data("1\n2\n3\n"), data("4\n5"), data("\n6")], Some(2)),
+            ["1\n2\n", "3\n4\n", "5\n6"]
+        );
+        // An event that ends with the last line feed goes whole, and ends the piece.
+        assert_eq!(
+            pieces(vec![data("1\n2\n"), data("3\n")], Some(2)),
+            ["1\n2\n", "3\n"]
+        );
+        // The end of the channel stays behind the output before it.
+        assert_eq!(
+            pieces(
+                vec![data("1\n2\n3"), LinkEvent::Closed { reason: None }],
+                Some(1)
+            ),
+            ["1\n", "2\n", "3!"]
+        );
+        assert_eq!(pieces(vec![data("1\n2\n")], Some(0)), ["1\n", "2\n"]);
+        // The size of a piece holds either way.
+        let big = vec![b'x'; OUTPUT_PIECE - 1];
+        for rows in [None, Some(5)] {
+            let sizes: Vec<usize> = pieces(
+                vec![LinkEvent::Data(big.clone()), data("ab"), data("c")],
+                rows,
+            )
+            .iter()
+            .map(String::len)
+            .collect();
+            assert_eq!(sizes, [OUTPUT_PIECE - 1, 3]);
+        }
     }
 }

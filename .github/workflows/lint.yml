@@ -1,9 +1,10 @@
 name: Lint
 
 # `cargo xtask ci` in two sizes. On main: rustfmt, clippy with warnings as errors, and the
-# layering and style checks, with clippy on every desktop, since much of the code is behind
+# layering, style and targets checks, with clippy on every desktop, since much of the code is behind
 # `#[cfg(unix)]` / `#[cfg(windows)]` / `#[cfg(target_os = …)]`. On a pull request: Linux
-# only, plus the tests of the crates the pull request changes.
+# only, plus the tests of the crates the pull request changes, and the Windows and macOS code
+# compiled from Linux (hack/cross-check.sh), which covers all but the three crates that draw.
 on:
   push:
     branches: [main]
@@ -16,8 +17,6 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  # .cargo/config.toml keeps local builds to 3 jobs; a runner has the machine to itself.
-  CARGO_BUILD_JOBS: 4
 
 jobs:
   clippy:
@@ -36,12 +35,13 @@ jobs:
           # The pull request's tests come from what changed since the base branch.
           # (0 is falsy in expressions, so the full-history case has to come last.)
           fetch-depth: ${{ github.event_name != 'pull_request' && 1 || 0 }}
+      # g++: the terminal engine (rio-vt) builds a C++ library, simdutf, in a build script.
       - name: Install build dependencies
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            pkg-config \
+            pkg-config g++ \
             libfontconfig-dev libfreetype-dev libwayland-dev \
             libxkbcommon-dev libxkbcommon-x11-dev libx11-xcb-dev libxcb1-dev \
             libwebkit2gtk-4.1-dev
@@ -54,11 +54,12 @@ jobs:
         run: cargo fmt --all --check
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
-      - name: Layering and style
+      - name: Layering, style and targets
         if: runner.os == 'Linux'
         run: |
           cargo xtask layering
           cargo xtask style
+          cargo xtask targets
       - name: Tests of the changed crates
         if: github.event_name == 'pull_request'
         env:
@@ -73,5 +74,27 @@ jobs:
             echo "No crate changed."
             exit 0
           fi
-          echo "cargo test --locked ${packages[*]}"
-          cargo test --locked "${packages[@]}"
+          # By kind: a plain `cargo test` would also link the examples, which clippy has
+          # compiled already. Doc tests are a kind of their own.
+          echo "cargo test --locked ${packages[*]} --lib --tests"
+          cargo test --locked "${packages[@]}" --lib --tests
+          cargo test --locked "${packages[@]}" --doc
+
+  cross:
+    name: Windows and macOS code, from Linux
+    # On main the clippy jobs above run on Windows and macOS themselves.
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup show active-toolchain || rustup toolchain install
+      - run: rustup target add x86_64-pc-windows-gnu x86_64-apple-darwin
+      # The C and C++ compiler of both targets (hack/cross-check.sh says what it compiles).
+      # 0.15.2 is the release the script was run with; it leaves simdutf's AVX-512 part out.
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.15.2
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target-cross"
+      - run: hack/cross-check.sh

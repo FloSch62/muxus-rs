@@ -7,6 +7,7 @@
 use std::time::{Duration, Instant};
 
 use muxus_app::hosts::RowNode;
+use muxus_app::hosts::sidebar_sessions::HostSessionRow;
 use muxus_app::sidebar::row_clicks::HostActivation;
 use muxus_app::sidebar::tree_navigation::{
     TreeNavAction, TreeNavKey, tree_nav_action, type_ahead_index,
@@ -14,7 +15,7 @@ use muxus_app::sidebar::tree_navigation::{
 use muxus_app::sidebar::tree_selection::{TreeSelectionAnchor, range_selection, visible_host_keys};
 use muxus_ui::gpui_kit::{Context, KeyDownEvent, Window};
 
-use crate::ui::sidebar::{SessionSidebar, SidebarAction, SidebarEvent};
+use crate::ui::sidebar::{SessionSidebar, SidebarAction, SidebarEvent, sessions_list_position};
 
 /// Long enough to type a word, short enough that a pause starts a new search.
 const TYPE_AHEAD_RESET: Duration = Duration::from_millis(700);
@@ -156,13 +157,31 @@ impl SessionSidebar {
                                 extend_selection: modifiers.shift,
                             }
                         };
+                        // Several sessions are listed beside the row, as a click lists them.
+                        let on_right = self.on_right;
+                        self.click_position = self
+                            .focus_anchor
+                            .get()
+                            .map(|row| sessions_list_position(row, on_right));
                         self.activate_host(host.clone(), activation, cx);
+                    }
+                    // A row beneath a host shows what it stands for, attaching or
+                    // reconnecting where it takes that.
+                    RowNode::Session(node) => {
+                        cx.emit(SidebarEvent::Action(SidebarAction::OpenSession(
+                            node.clone(),
+                        )));
                     }
                     _ => {
                         let expanded = self.is_expanded(&row.key);
                         self.set_expanded(&row.key, !expanded, cx);
                     }
                 }
+            }
+            // Step out of the folder the list is narrowed to.
+            "backspace" if self.can_scope_up() && !command && !modifiers.alt => {
+                cx.stop_propagation();
+                self.scope_up(cx);
             }
             "escape" => {
                 cx.stop_propagation();
@@ -212,7 +231,19 @@ impl SessionSidebar {
     /// the folder next to it. Only against the full, unfiltered list; whether the
     /// row took the key.
     fn move_row(&mut self, index: usize, delta: isize, cx: &mut Context<Self>) -> bool {
-        if !self.reorder_enabled() {
+        // A session a server keeps moves among the sessions of its host, whatever the list
+        // of hosts is narrowed to (`SessionRow`'s own Alt+Arrow).
+        if let Some(RowNode::Session(node)) = self.rows.get(index).map(|row| &row.node) {
+            if !matches!(node.row, HostSessionRow::KeptSession { .. }) {
+                return false;
+            }
+            cx.emit(SidebarEvent::Action(SidebarAction::MoveSession {
+                node: node.clone(),
+                up: delta < 0,
+            }));
+            return true;
+        }
+        if !self.tree_reorder_enabled() {
             return false;
         }
         let Some(row) = self.rows.get(index) else {
@@ -229,7 +260,7 @@ impl SessionSidebar {
                 true
             }
             // ssh_config file groups have no order of their own.
-            RowNode::File { .. } => false,
+            RowNode::File { .. } | RowNode::Session(_) => false,
         }
     }
 }

@@ -1,6 +1,7 @@
 //! The SSH connection's prompts over the session's own messages (the `io` of `handleSession`).
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use muxus_core::protocol::{
     AuthPromptInfo, AuthPromptResponse, HostKeyChallenge, TerminalClientMessage,
@@ -54,5 +55,43 @@ impl ConnectIo for SessionConnectIo {
                 Err(_) => Err(Cancelled),
             }
         })
+    }
+
+    /// A closed tab's dial is not one to wait for: its question is about to fail, and the
+    /// next session to the same host would be told "authentication cancelled" in its place.
+    fn given_up(&self) -> bool {
+        self.facade.let_go()
+    }
+}
+
+/// The prompts of a quiet dial: a connection nobody asked for, made to keep something on screen
+/// current. Nothing is put to the person: whatever the login would ask ends it, and
+/// `unanswered` says afterwards that an answer was wanted.
+pub(crate) struct QuietConnectIo {
+    pub asked: Arc<SessionConnectIo>,
+    pub unanswered: Arc<AtomicBool>,
+}
+
+impl ConnectIo for QuietConnectIo {
+    fn status(&self, message: &str, transient: bool) {
+        self.asked.status(message, transient);
+    }
+
+    fn prompt(
+        &self,
+        _info: AuthPromptInfo,
+    ) -> BoxFuture<'_, Result<AuthPromptResponse, Cancelled>> {
+        self.unanswered.store(true, Ordering::SeqCst);
+        Box::pin(async { Err(Cancelled) })
+    }
+
+    /// No host key is trusted by itself.
+    fn host_key(&self, _challenge: HostKeyChallenge) -> BoxFuture<'_, Result<bool, Cancelled>> {
+        self.unanswered.store(true, Ordering::SeqCst);
+        Box::pin(async { Ok(false) })
+    }
+
+    fn given_up(&self) -> bool {
+        self.asked.given_up()
     }
 }

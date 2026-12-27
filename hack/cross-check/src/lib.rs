@@ -21,6 +21,10 @@ pub mod ids {
     }
 }
 
+/// `muxus_ssh::agent_pipe`: the named pipe of an ssh-agent on Windows, however it is written.
+#[path = "../../../crates/muxus-ssh/src/agent_pipe.rs"]
+pub mod agent_pipe;
+
 /// `muxus_store::history::disk`: free space of the history root (`GetDiskFreeSpaceExW`).
 #[path = "../../../crates/muxus-store/src/history/disk.rs"]
 pub mod disk;
@@ -34,14 +38,46 @@ pub mod events;
 #[path = "../../../crates/muxus-app/src/features/desktop/single_instance.rs"]
 pub mod single_instance;
 
+/// `muxus_app::features::sftp::sound::sink`: where decoded sound goes, for `device`.
+#[path = "../../../crates/muxus-app/src/features/sftp/sound/sink.rs"]
+pub mod sink;
+
+/// `muxus_app::features::sftp::sound::device`: the sound device of Windows and macOS (WASAPI
+/// and Core Audio, through cpal).
+#[cfg(any(windows, target_os = "macos"))]
+#[path = "../../../crates/muxus-app/src/features/sftp/sound/device.rs"]
+pub mod device;
+
+/// `muxus_app::features::sftp::video`: the containers and decoders of video, which must build
+/// without a C toolchain on all three systems.
+#[path = "../../../crates/muxus-app/src/features/sftp/video.rs"]
+pub mod video;
+
 /// `muxus_app::features::desktop::launch`, named in `events`' documentation.
 pub mod launch {
     pub fn plan_launch() {}
 }
 
-/// `muxus_session::stats`: the local host stats (the Windows reading, the macOS CPU time).
-#[path = "../../../crates/muxus-session/src/stats/mod.rs"]
-pub mod stats;
+/// `muxus_session::stats::local`: the local host stats (the Windows reading, the macOS CPU time).
+#[path = "../../../crates/muxus-session/src/stats/local.rs"]
+pub mod local;
+
+/// `muxus_session::stats`, for `local`: the script's time limit, its output and its parser.
+#[cfg(unix)]
+pub const SCRIPT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+#[cfg(unix)]
+pub async fn collect_output(
+    _reader: impl tokio::io::AsyncRead + Unpin,
+    _timeout: std::time::Duration,
+) -> String {
+    String::new()
+}
+
+#[cfg(unix)]
+pub fn parse_host_stats(_output: &str) -> Option<muxus_core::api::HostStatsSample> {
+    None
+}
 
 /// `muxus_session::diagnostics`: connection diagnostics (the Windows ping and agent pipe probes).
 #[path = "../../../crates/muxus-session/src/diagnostics/mod.rs"]

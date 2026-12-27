@@ -108,6 +108,10 @@ pub struct SessionHandle {
     /// Output bytes delivered to this handle but not yet taken by the UI.
     unread: Arc<AtomicUsize>,
     done: AtomicBool,
+    /// Shared with the session: it reads here that this window has closed it, at once.
+    let_go: Arc<AtomicBool>,
+    /// The session waits for no other window: letting go of it ends it too.
+    ends_when_detached: bool,
 }
 
 impl std::fmt::Debug for SessionHandle {
@@ -148,6 +152,7 @@ impl SessionHandle {
     /// End the session (the tab was closed).
     pub fn close(&self) {
         if !self.done.swap(true, Ordering::SeqCst) {
+            self.let_go.store(true, Ordering::SeqCst);
             self.push(SessionInput::Close);
         }
     }
@@ -155,6 +160,9 @@ impl SessionHandle {
     /// Let go of the session without ending it; it waits for a window to attach again.
     pub fn detach(&self) {
         if !self.done.swap(true, Ordering::SeqCst) {
+            if self.ends_when_detached {
+                self.let_go.store(true, Ordering::SeqCst);
+            }
             self.push(SessionInput::Detach);
         }
     }
@@ -193,6 +201,8 @@ impl SessionHandle {
             events: rx,
             unread: Arc::default(),
             done: AtomicBool::new(true),
+            let_go: Arc::new(AtomicBool::new(true)),
+            ends_when_detached: false,
         }
     }
 }
@@ -242,6 +252,7 @@ impl Backend {
                     code: Some(1),
                     message: Some("The terminal session is no longer available.".into()),
                     reason: ExitReason::Disconnected,
+                    unanswered: None,
                 }),
                 SessionEvent::Closed { reason: None },
             ]),

@@ -20,6 +20,11 @@ use regex::Regex;
 use crate::platform::{Platform, env_var, set_env_var};
 use crate::profile::LocalProfile;
 use crate::shell_integration::{integration_root, shell_integration};
+use crate::terminal_locale::{macos_locale_installed, system_locale, terminal_locale};
+use crate::windows_executable::find_windows_executable;
+use crate::wsl::distributions::{WslSession, wsl_terminal_environment};
+use crate::wsl::hosts::wsl_environment_argv;
+use muxus_core::wsl::wsl_launch;
 
 /// The terminal type local terminals (and SSH sessions) announce.
 pub const DEFAULT_TERM: &str = "xterm-256color";
@@ -40,6 +45,9 @@ pub struct LocalEnvironment {
     /// Shim directory from [`integration_root`]; `None` disables integration.
     pub integration_root: Option<PathBuf>,
     pub platform: Platform,
+    /// The locale of this computer, such as `de-DE`, for a terminal that would start without
+    /// one (macOS).
+    pub system_locale: Option<String>,
 }
 
 impl LocalEnvironment {
@@ -49,6 +57,7 @@ impl LocalEnvironment {
             vars: std::env::vars().collect(),
             integration_root: integration_root(),
             platform: Platform::current(),
+            system_locale: system_locale(),
         }
     }
 }
@@ -111,11 +120,17 @@ pub fn is_host_terminal_env(key: &str) -> bool {
     HOST_TERMINAL_ENV.is_match(key)
 }
 
-/// Shell integration arguments first, then the profile's own.
-pub fn local_pty_args(profile: &LocalProfile, integration_args: &[String]) -> Vec<String> {
+/// Shell integration arguments first, then the profile's own, then those the shell must read
+/// last.
+pub fn local_pty_args(
+    profile: &LocalProfile,
+    integration_args: &[String],
+    integration_last_args: &[String],
+) -> Vec<String> {
     integration_args
         .iter()
         .chain(profile.args.iter().flatten())
+        .chain(integration_last_args)
         .cloned()
         .collect()
 }
@@ -167,38 +182,156 @@ pub struct LocalPtyPlan {
     pub env: HashMap<String, String>,
 }
 
-/// The environment of a program running in a terminal Muxus owns (`ptyEnvironment`): this
-/// computer's, without the host terminal's own variables, advertising Muxus's terminal.
+/// What a terminal Muxus owns says of itself unless this computer's environment says otherwise
+/// (`TERMINAL_DEFAULTS`). Some programs look for "kitty" in the terminal name to enable inline
+/// images, and `PI_*` tell the same of pictures and OSC 8 links. `TERM` stays separate so hosts
+/// can go on using their xterm-256color entry.
+pub const TERMINAL_DEFAULTS: [(&str, &str); 4] = [
+    ("COLORTERM", "truecolor"),
+    ("TERM_PROGRAM", "muxus-kitty"),
+    ("PI_IMAGE_PROTOCOL", "kitty"),
+    ("PI_HYPERLINKS", "1"),
+];
+
+/// The environment of a program running in a terminal Muxus owns (`ptyEnvironment`): the
+/// terminal's defaults, then this computer's variables without the host terminal's own.
 pub fn pty_environment(environment: &LocalEnvironment) -> HashMap<String, String> {
-    let mut env: HashMap<String, String> = environment
-        .vars
+    let platform = environment.platform;
+    let mut env: HashMap<String, String> = TERMINAL_DEFAULTS
         .iter()
-        .filter(|(key, _)| !is_host_terminal_env(key))
-        .map(|(key, value)| (key.clone(), value.clone()))
+        .map(|(name, value)| (name.to_string(), value.to_string()))
         .collect();
-    for (name, value) in pty_environment_overrides() {
-        set_env_var(&mut env, name, value, environment.platform);
+    for (key, value) in &environment.vars {
+        if !is_host_terminal_env(key) {
+            set_env_var(&mut env, key.clone(), value.clone(), platform);
+        }
     }
+    set_env_var(&mut env, "TERM".into(), DEFAULT_TERM.into(), platform);
     env
 }
 
-fn pty_environment_overrides() -> [(String, String); 3] {
-    [
-        ("TERM".into(), DEFAULT_TERM.into()),
-        // Muxus renders 24-bit color; advertise it independently of terminfo.
-        ("COLORTERM".into(), "truecolor".into()),
-        ("TERM_PROGRAM".into(), "muxus".into()),
-    ]
+/// Where the macOS Rex app keeps its `rex`, below the home folder.
+pub const REX_APP_CLI_DIR: &str = "Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS";
+
+/// The macOS Rex app keeps its `rex` in its own support folder and puts it on no PATH. Its
+/// terminals can still run `rex`, so Muxus's local shells get that folder too, last, so a `rex`
+/// the user installed elsewhere is found first.
+pub fn with_rex_app_cli(
+    mut env: HashMap<String, String>,
+    platform: Platform,
+    home: &str,
+    exists: impl Fn(&str) -> bool,
+) -> HashMap<String, String> {
+    if platform != Platform::MacOs {
+        return env;
+    }
+    let dir = format!("{}/{REX_APP_CLI_DIR}", home.trim_end_matches('/'));
+    let path = env.get("PATH");
+    if path.is_some_and(|path| path.split(':').any(|folder| folder == dir))
+        || !exists(&format!("{dir}/rex"))
+    {
+        return env;
+    }
+    let path = match path {
+        Some(path) => format!("{path}:{dir}"),
+        None => dir,
+    };
+    env.insert("PATH".to_string(), path);
+    env
+}
+
+/// A terminal that has ended, as [`pty_start_failure`] reads it.
+#[derive(Debug, Clone, Copy)]
+pub struct EndedTerminal<'a> {
+    /// 0 for a terminal that never had a process.
+    pub pid: u32,
+    pub exit_code: i64,
+    pub shell: &'a str,
+    pub cwd: Option<&'a str>,
+}
+
+/// Windows' status for a working folder that is no folder.
+const ERROR_DIRECTORY: i64 = 267;
+
+/// Why a terminal that has ended never ran, or nothing for one that did run. A Windows matter:
+/// its status is then Windows' error code. Elsewhere a start that fails says why itself.
+pub fn pty_start_failure(terminal: &EndedTerminal<'_>, platform: Platform) -> Option<String> {
+    if platform != Platform::Windows || terminal.pid > 0 {
+        return None;
+    }
+    let cwd = terminal.cwd.map(str::trim).filter(|cwd| !cwd.is_empty());
+    if let (ERROR_DIRECTORY, Some(cwd)) = (terminal.exit_code, cwd) {
+        return Some(format!("The folder “{cwd}” does not exist."));
+    }
+    let code = if terminal.exit_code > 0 {
+        format!(" (Windows error {})", terminal.exit_code)
+    } else {
+        String::new()
+    };
+    Some(format!("“{}” could not be started{code}.", terminal.shell))
+}
+
+/// The file a pty starts, found here on Windows rather than left to the library's own lookup.
+fn pty_executable(program: &str, environment: &LocalEnvironment) -> io::Result<String> {
+    if environment.platform != Platform::Windows {
+        return Ok(program.to_string());
+    }
+    find_windows_executable(program, &environment.vars).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("“{program}” was not found on this computer."),
+        )
+    })
+}
+
+static OS_ERROR: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\(os error (\d+)\)").expect("valid regex"));
+
+/// What to tell of a shell that could not be started: on Windows the folder or the program it
+/// failed on, with Windows' error code, as the terminal's last line.
+fn start_failure(error: io::Error, plan: &LocalPtyPlan, cwd: Option<&str>) -> io::Error {
+    let text = error.to_string();
+    let code = OS_ERROR
+        .captures_iter(&text)
+        .last()
+        .and_then(|found| found[1].parse().ok())
+        .unwrap_or(-1);
+    let ended = EndedTerminal {
+        pid: 0,
+        exit_code: code,
+        shell: &plan.program,
+        cwd,
+    };
+    match pty_start_failure(&ended, Platform::current()) {
+        Some(message) => io::Error::new(error.kind(), message),
+        None => error,
+    }
 }
 
 /// Resolve the shell, arguments, working directory and environment of a local terminal.
-pub fn plan_local_pty(profile: &LocalProfile, environment: &LocalEnvironment) -> LocalPtyPlan {
+/// `wsl` is what [`WslDistributions::prepare`] said of the distribution the profile enters.
+///
+/// [`WslDistributions::prepare`]: crate::wsl::distributions::WslDistributions::prepare
+pub fn plan_local_pty(
+    profile: &LocalProfile,
+    environment: &LocalEnvironment,
+    wsl: Option<&WslSession>,
+) -> LocalPtyPlan {
+    let platform = environment.platform;
     // A container, pod or console session runs its tool directly, with no
     // shell integration: the shell it ends up in belongs to the container.
     let entered = profile
         .environment
         .as_ref()
-        .and_then(|target| muxus_core::environments::environment_argv(target).ok());
+        .and_then(|target| muxus_core::environments::environment_argv(target).ok())
+        .map(|argv| {
+            wsl_environment_argv(
+                profile.shell.as_deref(),
+                profile.args.as_deref().unwrap_or_default(),
+                argv,
+                platform,
+            )
+        });
     let program = match &entered {
         Some(argv) => argv[0].clone(),
         None => profile
@@ -215,21 +348,34 @@ pub fn plan_local_pty(profile: &LocalProfile, environment: &LocalEnvironment) ->
             &program,
             &environment.vars,
             environment.integration_root.as_deref(),
-            environment.platform,
+            platform,
+            profile.args.as_deref().unwrap_or_default(),
         ),
     };
     let args = match &entered {
         Some(argv) => argv[1..].to_vec(),
-        None => local_pty_args(profile, &integration.args),
+        None => local_pty_args(profile, &integration.args, &integration.last_args),
     };
     let mut env = pty_environment(environment);
-    // The terminal's own variables win over anything the integration set.
-    for (name, value) in integration
-        .env
-        .into_iter()
-        .chain(pty_environment_overrides())
+    if entered.is_none()
+        && let Some(home) = home_dir(&environment.vars)
     {
-        set_env_var(&mut env, name, value, environment.platform);
+        env = with_rex_app_cli(env, platform, &home.to_string_lossy(), |file| {
+            Path::new(file).exists()
+        });
+    }
+    let locale = terminal_locale(
+        &env,
+        environment.system_locale.as_deref(),
+        platform,
+        macos_locale_installed,
+    );
+    for (name, value) in locale.into_iter().chain(integration.env) {
+        set_env_var(&mut env, name, value, platform);
+    }
+    if wsl_launch(Some(&program), &args).is_some() {
+        let session = if entered.is_some() { None } else { wsl };
+        env = wsl_terminal_environment(env, session, platform);
     }
     let cwd = profile
         .cwd
@@ -279,13 +425,17 @@ pub fn spawn_local_pty(
     profile: &LocalProfile,
     size: TerminalSize,
     environment: &LocalEnvironment,
+    wsl: Option<&WslSession>,
 ) -> io::Result<LocalPty> {
-    let plan = plan_local_pty(profile, environment);
+    let mut plan = plan_local_pty(profile, environment, wsl);
+    plan.program = pty_executable(&plan.program, environment)?;
+    let cwd = profile.cwd.as_deref();
     spawn_pty(
-        plan,
+        plan.clone(),
         size,
         local_startup_input(profile.startup_command.as_deref()),
     )
+    .map_err(|error| start_failure(error, &plan, cwd))
 }
 
 /// Start any program on a new pseudo-terminal, as [`spawn_local_pty`] starts a shell: the
@@ -323,6 +473,8 @@ fn spawn_pty(
 
     let (channels, ends) = TransportChannels::pair(CHANNEL_CAPACITY);
     let ended = Arc::new(AtomicBool::new(false));
+    // A shell that has gone is not ended again: its process id may be another program's by then.
+    let exited = Arc::new(AtomicBool::new(false));
     // Terminal input is counted for the stream's feedback once written; the
     // startup command typed on the user's behalf is not terminal input.
     let (write_tx, write_rx) = async_channel::bounded::<(Vec<u8>, bool)>(CHANNEL_CAPACITY);
@@ -343,10 +495,12 @@ fn spawn_pty(
     {
         let events = ends.events.clone();
         let ended = ended.clone();
+        let exited = exited.clone();
         thread::Builder::new()
             .name("muxus-local-wait".into())
             .spawn(move || {
                 let status = child.wait();
+                exited.store(true, Ordering::SeqCst);
                 let _ = reader_done_rx.recv_timeout(EXIT_DRAIN_GRACE);
                 if ended.swap(true, Ordering::SeqCst) {
                     return;
@@ -386,7 +540,9 @@ fn spawn_pty(
                         Ok(TransportInput::Break { .. }) => {}
                         Ok(TransportInput::Close) | Err(_) => {
                             ended.store(true, Ordering::SeqCst);
-                            let _ = killer.kill();
+                            if !exited.load(Ordering::SeqCst) {
+                                let _ = killer.kill();
+                            }
                             events.close();
                             break;
                         }

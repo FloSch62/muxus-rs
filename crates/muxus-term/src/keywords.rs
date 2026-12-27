@@ -81,8 +81,9 @@ pub struct KeywordMatch<'r, R> {
 
 pub const MAX_KEYWORD_DECORATIONS: usize = 500;
 
+// Letters and digits of any language (`/[\p{L}\p{N}_]/u`): "ber" is no whole word in "über".
 fn is_word_character(c: Option<char>) -> bool {
-    c.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+    c.is_some_and(|c| c.is_alphanumeric() || c == '_')
 }
 
 fn is_whole_word(text: &str, start: usize, end: usize) -> bool {
@@ -177,6 +178,8 @@ fn compile(keyword: &str, case_sensitive: bool) -> Result<fancy_regex::Regex, St
     };
     fancy_regex::RegexBuilder::new(&source)
         .backtrack_limit(BACKTRACK_LIMIT)
+        // A backreference compares case the way JavaScript does, not by Unicode case folding.
+        .backref_fold(Some(muxus_core::js::regexp_canonicalize))
         .build()
         .map_err(|error| format!("Invalid regular expression: /{keyword}/: {error}"))
 }
@@ -270,6 +273,11 @@ pub fn subscribe_slow_keyword_patterns(
         .unwrap_or_else(|e| e.into_inner())
         .push((id, Box::new(listener)));
     SlowPatternSubscription(id)
+}
+
+/// Whether a pattern is one the matcher can run. One that is still being typed may not be.
+pub fn keyword_pattern_compiles(keyword: &str) -> bool {
+    compile(keyword, true).is_ok()
 }
 
 /// Why a regex rule cannot match, so editors can flag it; literals never fail.
@@ -437,6 +445,23 @@ pub fn match_keyword_lines<R: KeywordMatcher>(
         }
     }
     flat
+}
+
+/// How many leading lines of [`match_keyword_lines`] output hold every match they can show. A
+/// rule that reached the limit may have dropped matches from the line it reached it on and from
+/// every later line; the first line is complete either way, since no line shows more than
+/// `limit` matches.
+pub fn complete_keyword_lines(flat: &[usize], line_count: usize, limit: usize) -> usize {
+    let mut counts: HashMap<usize, usize> = HashMap::new();
+    let mut complete = line_count;
+    for quad in flat.as_chunks::<4>().0 {
+        let count = counts.entry(quad[1]).or_insert(0);
+        *count += 1;
+        if *count == limit {
+            complete = complete.min(quad[0].max(1));
+        }
+    }
+    complete
 }
 
 /// Turn [`match_keyword_lines`] output back into per-line matches in rule order, as
@@ -672,6 +697,43 @@ mod tests {
         assert_eq!(spans(text, &[up]).len(), 2);
     }
 
+    /// The cases fancy-regex 0.21 and 0.22 changed, with what V8 answers for each.
+    #[test]
+    fn repeated_groups_and_backreferences_match_as_in_javascript() {
+        let found = |text: &'static str, rule: &KeywordHighlightRule| -> Vec<&'static str> {
+            spans(text, std::slice::from_ref(rule))
+                .iter()
+                .map(|(s, e)| &text[*s..*e])
+                .collect()
+        };
+        let sensitive = |keyword: &str| KeywordHighlightRule {
+            case_sensitive: true,
+            ..regex("r", keyword)
+        };
+        // A star around a lazy group goes on as far as it can.
+        assert_eq!(found("aaa b", &sensitive("(a+?)*")), ["aaa"]);
+        assert_eq!(found("abc!", &sensitive(r"(\w+?)*!")), ["abc!"]);
+        // A repeated group holds its last round, for the backreference too.
+        assert_eq!(found("12,2", &sensitive(r"^(?:(\d+)+,)\1$")), ["12,2"]);
+        assert_eq!(found("12,12", &sensitive(r"^(?:(\d+)+,)\1$")), ["12,12"]);
+        assert_eq!(found("aaaa", &sensitive(r"(a+)+\1")), ["aaaa"]);
+        assert_eq!(found("bbc", &sensitive("(b?)+c")), ["bbc"]);
+        assert_eq!(found("xxy", &sensitive("(x?){1,}y")), ["xxy"]);
+
+        // Without "match case" a backreference accepts the other case of a letter...
+        let twice = regex("twice", r"(.)\1");
+        assert_eq!(found("kK", &twice), ["kK"]);
+        assert_eq!(found("éÉ", &twice), ["éÉ"]);
+        assert_eq!(found("σς", &twice), ["σς"]);
+        assert_eq!(found("µμ", &twice), ["µμ"]);
+        // ...but not what only Unicode case folding calls the same letter: a Kelvin sign
+        // after K, a long s after s, a capital sharp s after ß, a theta symbol after θ.
+        for text in ["K\u{212A}", "s\u{017F}", "ß\u{1E9E}", "θ\u{03F4}"] {
+            assert_eq!(found(text, &twice), [""; 0], "{text}");
+        }
+        assert_eq!(found("kK", &sensitive(r"(.)\1")), [""; 0]);
+    }
+
     #[test]
     fn treats_a_regex_keyword_literally_unless_the_rule_opts_in() {
         assert_eq!(
@@ -788,6 +850,32 @@ mod tests {
     fn caps_each_rule_so_a_busy_pattern_cannot_flood_the_result() {
         let flat = match_keyword_lines(&[rule("a", "a")], &["a a a", "a a"], |_| {}, 4);
         assert_eq!(flat.len() / 4, 4);
+    }
+
+    #[test]
+    fn reports_the_leading_lines_a_capped_rule_left_complete() {
+        let a = [rule("a", "a")];
+        let complete = |lines: &[&str]| {
+            complete_keyword_lines(&match_keyword_lines(&a, lines, |_| {}, 4), lines.len(), 4)
+        };
+        assert_eq!(complete(&["a a", "a a a", "a"]), 1);
+        assert_eq!(complete(&["a", "a", "a"]), 3);
+        // A line can never show more than the limit, so the first line is always complete.
+        assert_eq!(complete(&["a a a a a", "a"]), 1);
+    }
+
+    #[test]
+    fn takes_letters_of_any_language_as_part_of_a_word() {
+        let word = KeywordHighlightRule {
+            whole_word: true,
+            ..rule("ber", "ber")
+        };
+        let starts: Vec<usize> = spans("über ber berät", &[word])
+            .iter()
+            .map(|span| span.0)
+            .collect();
+        // Byte offsets: "ü" takes two.
+        assert_eq!(starts, [6]);
     }
 
     #[test]

@@ -15,11 +15,11 @@ use russh::client::Msg;
 use tokio::sync::watch;
 
 use super::chain::{
-    ChainHop, ChainSources, DialPlanError, build_chain, find_metadata_alias, merge_config_forwards,
-    mux_key,
+    ChainHop, ChainSources, DialPlanError, build_chain, checked_proxy_command, find_metadata_alias,
+    merge_config_forwards, mux_key,
 };
 use super::health::TransportHealth;
-use super::io::{ConnectIo, ExternalPasswordRef, LinkedPasswords, PasswordVault};
+use super::io::{ConnectIo, ExternalPasswordRef, LinkedPasswords, PasswordVault, jump_host_io};
 use super::jump_hops::{JUMP_HOP_IDLE, JumpHop, JumpHopOptions, JumpHopRegistry};
 use super::leases::{
     ConnectionLeaseOwner, ConnectionLeaseRegistry, LeaseableConnection, TransportLease,
@@ -27,19 +27,20 @@ use super::leases::{
 use super::profile::SshProfile;
 use super::session::{
     ChannelError, SessionChannel, SessionRequest, SessionSettings, environment_session,
-    open_session, probe_command, terminal_pty_options_for, wants_pty,
+    open_session, probe_command, terminal_environment, terminal_pty_options_for, wants_pty,
 };
 use super::transport::{
     AgentForwarding, BoxedStream, ConnectError, ConnectErrorKind, DialContext, HandshakeFacts,
-    HopTransport, ServerChannelSink, dial_hop,
+    HopTransport, ServerChannelSink, dial_cancelled, dial_hop,
 };
 use crate::config::{ConfigDocument, parse_host_spec};
 use crate::folder_auth::FolderAuthDefaults;
 use crate::known_hosts::KnownHostsStore;
 use crate::local_env::LocalEnv;
 use crate::remote_shell_integration::{
-    MAX_PROBE_OUTPUT, OpenShellError, PROBE_TIMEOUT, RemoteFileKind, RemoteShellHost,
-    RemoteShellSftp, RemoteShellTransportLost, ShellProbeMemo, open_remote_shell,
+    MAX_PROBE_OUTPUT, OpenShellError, ProbeAnswer, RemoteFileKind, RemoteShellHost,
+    RemoteShellSftp, RemoteShellTransportLost, ShellProbeMemo, login_messages::RecordsRead,
+    open_remote_shell,
 };
 use crate::responsive_agent::{DEFAULT_AGENT_OPERATION_TIMEOUT, DEFAULT_AGENT_WAIT_STATUS};
 use crate::types::ConfigForward;
@@ -63,6 +64,13 @@ pub struct ManagerOptions {
     pub password_ref_for_profile: Option<Lookup<Option<ExternalPasswordRef>>>,
     /// Current database-owned SSH profile, keyed by stable profile ID.
     pub saved_ssh_profile: Option<Lookup<Option<SshProfile>>>,
+    /// The shared list a saved host came from, by profile ID; `None` for the user's own hosts.
+    pub shared_source_for_profile: Option<Lookup<Option<String>>>,
+    /// What the sidebar calls a saved host (by profile id), for the questions of its jump
+    /// hosts.
+    pub saved_host_name: Option<Lookup<Option<String>>>,
+    /// The display name the user gave a host of the OpenSSH config (by alias).
+    pub open_ssh_host_name: Option<Lookup<Option<String>>>,
     /// Folder-inherited connection defaults per alias (Muxus sidebar folders).
     pub folder_auth: Option<Lookup<Option<FolderAuthDefaults>>>,
     /// Folder defaults for Muxus-owned profiles, keyed by stable profile ID.
@@ -104,6 +112,9 @@ impl ManagerOptions {
             password_ref_for_host: None,
             password_ref_for_profile: None,
             saved_ssh_profile: None,
+            shared_source_for_profile: None,
+            saved_host_name: None,
+            open_ssh_host_name: None,
             folder_auth: None,
             profile_folder_auth: None,
             disable_sftp_for_host: None,
@@ -161,6 +172,12 @@ pub struct ManagedConnection {
     jump_route: Option<Arc<JumpHop>>,
     /// What the shell probe learned about this transport.
     shell_probe: ShellProbeMemo,
+    /// A shell was opened and the probe before it got no answer.
+    probe_unanswered: AtomicBool,
+    /// What this run learned about the hosts it opened shells on.
+    probe_memory: Arc<ProbeMemory>,
+    /// An SFTP session has opened on this connection.
+    sftp_opened: AtomicBool,
     /// The transport's X11 forwarding state (fake cookie, refusal).
     x11: Option<crate::x11::X11Transport>,
     sftp: tokio::sync::Mutex<Option<Arc<SftpChannel>>>,
@@ -278,6 +295,18 @@ impl ManagedConnection {
         self.shell_probe.ran_command()
     }
 
+    /// Something other than the shell probe ran a command on this transport.
+    pub fn note_ran_command(&self) {
+        self.shell_probe.note_ran_command();
+    }
+
+    /// Whether the host is one that is not asked to run commands: a console appliance, or one
+    /// that left the shell probe without an answer and has run nothing since.
+    pub fn commands_declined(&self) -> bool {
+        self.console_compatibility
+            || (self.probe_unanswered.load(Ordering::SeqCst) && !self.shell_probe.ran_command())
+    }
+
     pub fn superseded(&self) -> bool {
         self.superseded.load(Ordering::SeqCst)
     }
@@ -311,6 +340,13 @@ impl ManagedConnection {
             .await
     }
 
+    /// A channel to the Unix socket `socket_path` on the server (`openUnix`): bytes written to
+    /// the channel reach whatever listens on the socket. A server that does not allow
+    /// connections to Unix sockets answers with [`russh::Error::ChannelOpenFailure`].
+    pub async fn open_unix(&self, socket_path: &str) -> Result<Channel<Msg>, russh::Error> {
+        self.transport.open_direct_streamlocal(socket_path).await
+    }
+
     /// The SSH handle, for global requests such as `tcpip-forward`.
     pub fn handle(&self) -> &russh::client::Handle<super::transport::ClientHandler> {
         &self.transport.handle
@@ -322,7 +358,18 @@ impl ManagedConnection {
         command: &str,
         timeout: Duration,
     ) -> Result<super::session::ExecOutput, ChannelError> {
-        super::session::exec_command(&self.transport.handle, command, None, timeout).await
+        // Like ssh(1), a command gets the agent a connection with ForwardAgent forwards.
+        let request = SessionRequest {
+            command: Some(command.to_string()),
+            agent_forward: self.forwards_agent(),
+            ..SessionRequest::default()
+        };
+        super::session::exec_request(&self.transport.handle, &request, timeout).await
+    }
+
+    /// The connection forwards the local agent: its commands and shells ask for it.
+    pub fn forwards_agent(&self) -> bool {
+        self.facts.handshake.agent_forwarding == AgentForwarding::On
     }
 
     /// One SFTP session per connection, shared by every file operation.
@@ -354,6 +401,7 @@ impl ManagedConnection {
             extensions: version.extensions,
         });
         *slot = Some(session.clone());
+        self.sftp_opened.store(true, Ordering::SeqCst);
         Ok(session)
     }
 
@@ -388,12 +436,14 @@ impl ManagedConnection {
     ) -> Result<SessionChannel, OpenShellError> {
         let pty = wants_pty(session.request_tty, session.remote_command.is_some())
             .then(|| terminal_pty_options_for(cols, rows, term, backspace_key));
+        // A serial console has no environment, and appliances behind console servers are the
+        // hosts least sure what to do with an env request.
         let env = if self.console_compatibility {
             None
         } else {
-            session.env.clone()
+            terminal_environment(session.env.as_ref(), pty.is_some())
         };
-        let agent_forward = self.facts.handshake.agent_forwarding == AgentForwarding::On;
+        let agent_forward = self.forwards_agent();
         // For the same reason console hosts only get x11-req when they ask for it.
         let x11_request = match &self.x11 {
             Some(x11) if !(self.console_compatibility && session.forward_x11 != Some(true)) => {
@@ -461,7 +511,34 @@ impl ManagedConnection {
                 conn: self,
                 request,
             };
-            return open_remote_shell(&host, cwd, Some(&self.shell_probe)).await;
+            let opening = open_remote_shell(&host, cwd, Some(&self.shell_probe));
+            // The shell needs SFTP as soon as the probe has answered. A host that took both on
+            // an earlier connection is asked for them at once; one that does not take them
+            // together is asked again after the probe.
+            let early_sftp = async {
+                if self
+                    .probe_memory
+                    .has(&self.probe_memory.integrated, &self.mux_key)
+                {
+                    let _ = self.sftp().await;
+                }
+                std::future::pending::<()>().await
+            };
+            let channel = tokio::select! {
+                biased;
+                opened = opening => opened,
+                () = early_sftp => unreachable!("waits forever"),
+            }?;
+            let probe = &self.shell_probe;
+            if !probe.ran_command() {
+                self.probe_unanswered.store(true, Ordering::SeqCst);
+            }
+            let memory = &self.probe_memory;
+            memory.set(&memory.answered, &self.mux_key, probe.known_to_answer());
+            let integrated =
+                matches!(probe.shell(), Some(Some(_))) && self.sftp_opened.load(Ordering::SeqCst);
+            memory.set(&memory.integrated, &self.mux_key, integrated);
+            return Ok(channel);
         }
         // Console compatibility drops SendEnv/SetEnv: an env request before pty-req is an order
         // some appliances answer with a protocol-error disconnect, and a serial console has no
@@ -497,7 +574,70 @@ struct ConnectionShellHost<'a> {
 
 struct ConnectionSftp(Arc<SftpChannel>);
 
+/// What earlier shells of this run learned about hosts, by dial plan; reset on app restart.
+#[derive(Default)]
+struct ProbeMemory {
+    /// Dial plans that opened a shell on a host that answered the shell probe. Such a host runs
+    /// commands and lived through the setup. When it is silent later, or its connection ends
+    /// while a shell is set up, the network is the cause, and no reason to give up on
+    /// integration.
+    answered: Mutex<HashSet<String>>,
+    /// Those of them where Muxus set up a shell it integrates, so SFTP opened as well.
+    integrated: Mutex<HashSet<String>>,
+}
+
+impl ProbeMemory {
+    fn has(&self, hosts: &Mutex<HashSet<String>>, key: &str) -> bool {
+        lock(hosts).contains(key)
+    }
+
+    fn set(&self, hosts: &Mutex<HashSet<String>>, key: &str, known: bool) {
+        if known {
+            lock(hosts).insert(key.to_string());
+        } else {
+            lock(hosts).remove(key);
+        }
+    }
+}
+
 impl RemoteShellSftp for ConnectionSftp {
+    async fn read_records(
+        &self,
+        path: &str,
+        first: (u64, u32),
+        second: (u64, u32),
+    ) -> Result<RecordsRead, String> {
+        use russh_sftp::protocol::{FileAttributes, OpenFlags};
+        let session = &self.0.session;
+        let handle = session
+            .open(path, OpenFlags::READ, FileAttributes::empty())
+            .await
+            .map_err(|e| e.to_string())?
+            .handle;
+        // A read past the end of the file is answered with an end-of-file status.
+        let read = |(offset, length): (u64, u32)| {
+            let handle = handle.clone();
+            async move {
+                match session.read(handle, offset, length).await {
+                    Ok(data) => Ok(Some(data.data)),
+                    Err(russh_sftp::client::error::Error::Status(status))
+                        if status.status_code == russh_sftp::protocol::StatusCode::Eof =>
+                    {
+                        Ok(None)
+                    }
+                    Err(e) => Err(e.to_string()),
+                }
+            }
+        };
+        let (attrs, one, two) =
+            tokio::join!(session.fstat(handle.clone()), read(first), read(second));
+        let _ = session.close(handle).await;
+        Ok(RecordsRead {
+            size: attrs.map_err(|e| e.to_string())?.attrs.size,
+            records: [one?, two?],
+        })
+    }
+
     async fn stat(&self, path: &str) -> Result<RemoteFileKind, String> {
         let meta = self
             .0
@@ -550,7 +690,7 @@ impl RemoteShellSftp for ConnectionSftp {
         let mut written = Ok(());
         for (index, chunk) in content.as_bytes().chunks(CHUNK).enumerate() {
             let offset = (index * CHUNK) as u64;
-            if let Err(e) = session.write(handle.as_str(), offset, chunk.to_vec()).await {
+            if let Err(e) = session.write(handle.clone(), offset, chunk.to_vec()).await {
                 written = Err(e.to_string());
                 break;
             }
@@ -564,15 +704,14 @@ impl RemoteShellHost for ConnectionShellHost<'_> {
     type Channel = SessionChannel;
     type Sftp = ConnectionSftp;
 
-    async fn probe(&self, command: &str) -> Result<String, String> {
-        probe_command(
-            &self.conn.transport.handle,
-            command,
-            PROBE_TIMEOUT,
-            MAX_PROBE_OUTPUT,
-        )
-        .await
-        .map_err(|e| e.to_string())
+    async fn probe(&self, command: &str, wait: Duration) -> Result<ProbeAnswer, String> {
+        probe_command(&self.conn.transport.handle, command, wait, MAX_PROBE_OUTPUT)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    fn env(&self) -> Option<&std::collections::BTreeMap<String, String>> {
+        self.request.env.as_ref()
     }
 
     async fn sftp(&self) -> Result<ConnectionSftp, String> {
@@ -675,6 +814,11 @@ pub struct ConnectOptions {
     /// without joining or retiring anyone else's.
     pub dedicated_transport: bool,
     pub force_plain_shell: bool,
+    /// A dial nobody waits for at a prompt: a request somebody does wait for never joins it, so
+    /// its giving up cannot fail their login.
+    pub unattended: bool,
+    /// What the person calls the target, when the profile does not say it.
+    pub destination: Option<String>,
 }
 
 type DialResult = Result<Arc<ManagedConnection>, ConnectError>;
@@ -683,6 +827,116 @@ struct PendingDial {
     id: u64,
     result: watch::Receiver<Option<DialResult>>,
     fresh_token: Option<String>,
+    unattended: bool,
+    waiters: Arc<DialWaiters>,
+}
+
+/// The attempts that wait for one dial, which is given up once each of them has been.
+struct DialWaiters {
+    state: Mutex<WaiterState>,
+    /// How many attempts wait.
+    count: watch::Sender<usize>,
+    /// True once the last of them has given up while the dial was still running.
+    given_up: watch::Sender<bool>,
+}
+
+#[derive(Default)]
+struct WaiterState {
+    /// The dial has ended: whoever leaves now gives nothing up.
+    settled: bool,
+    /// Those who wait, by the place each took.
+    waiting: Vec<(u64, Arc<dyn ConnectIo>)>,
+    next_place: u64,
+}
+
+impl DialWaiters {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(WaiterState::default()),
+            count: watch::Sender::new(0),
+            given_up: watch::Sender::new(false),
+        })
+    }
+
+    /// One more attempt waits for the dial. `None` when the dial has been given up, which
+    /// nobody joins.
+    ///
+    /// A dial is given up as well once everyone who waits for it has let go, although none of
+    /// their attempts has heard of it yet (`waiters.signal.aborted`, which is set the moment
+    /// a socket closes). Such a dial is about to end with the answer to a question nobody
+    /// looks at any more, "authentication cancelled": whoever comes now did not ask for that
+    /// and dials for itself.
+    fn join(self: &Arc<Self>, io: &Arc<dyn ConnectIo>) -> Option<DialWaiter> {
+        let mut state = lock(&self.state);
+        if *self.given_up.borrow() {
+            return None;
+        }
+        if !state.waiting.is_empty() && state.waiting.iter().all(|(_, io)| io.given_up()) {
+            return None;
+        }
+        let place = state.next_place;
+        state.next_place += 1;
+        state.waiting.push((place, io.clone()));
+        self.count.send_modify(|count| *count += 1);
+        Some(DialWaiter {
+            waiters: self.clone(),
+            place,
+        })
+    }
+
+    /// The dial has ended, so nobody who leaves from here on gives it up.
+    fn settle(&self) {
+        lock(&self.state).settled = true;
+    }
+
+    /// Resolves once nobody waits any more.
+    async fn left(&self) {
+        let mut count = self.count.subscribe();
+        let _ = count.wait_for(|count| *count == 0).await;
+    }
+}
+
+/// One attempt's place among the waiters of a dial; dropped when the attempt has its answer or
+/// has been given up.
+struct DialWaiter {
+    waiters: Arc<DialWaiters>,
+    place: u64,
+}
+
+impl Drop for DialWaiter {
+    fn drop(&mut self) {
+        let mut state = lock(&self.waiters.state);
+        state.waiting.retain(|(place, _)| *place != self.place);
+        self.waiters.count.send_modify(|count| *count -= 1);
+        if *self.waiters.count.borrow() == 0 && !state.settled {
+            self.waiters.given_up.send_replace(true);
+        }
+    }
+}
+
+/// The result of a dial others may wait for, or that the attempt was given up meanwhile.
+async fn dial_outcome(
+    result: &mut watch::Receiver<Option<DialResult>>,
+    io: &dyn ConnectIo,
+) -> Option<DialResult> {
+    tokio::select! {
+        biased;
+        result = result.wait_for(Option::is_some) => result.ok().and_then(|r| r.clone()),
+        () = io.cancelled() => Some(Err(dial_cancelled())),
+    }
+}
+
+/// `work`, unless the dial is given up first.
+async fn unless_given_up<T>(
+    given_up: &watch::Receiver<bool>,
+    work: impl Future<Output = T>,
+) -> Result<T, ConnectError> {
+    let mut given_up = given_up.clone();
+    tokio::select! {
+        biased;
+        _ = given_up.wait_for(|given_up| *given_up) => Err(dial_cancelled()),
+        output = work => Ok(output),
+    }
 }
 
 struct ManagerInner {
@@ -698,6 +952,7 @@ struct ManagerInner {
     /// Dial plans whose optional integration setup killed the remote transport; reset on app
     /// restart.
     automatic_plain_shell_keys: Mutex<HashSet<String>>,
+    probe_memory: Arc<ProbeMemory>,
     /// The fallback route that worked last for a host (index into its routes), so a retry does
     /// not wait on a dead primary.
     last_working_route: Mutex<HashMap<String, usize>>,
@@ -734,6 +989,7 @@ impl SshConnectionManager {
                 pending_dials: Mutex::new(HashMap::new()),
                 next_dial: Mutex::new(0),
                 automatic_plain_shell_keys: Mutex::new(HashSet::new()),
+                probe_memory: Arc::default(),
                 last_working_route: Mutex::new(HashMap::new()),
                 system_sessions: crate::system_openssh::SystemOpenSshSessions::default(),
             }),
@@ -774,6 +1030,8 @@ impl SshConnectionManager {
                 port: c.port,
                 user: c.user.clone(),
                 metadata_alias: c.metadata_alias.clone(),
+                profile_id: c.profile.profile_id.clone().filter(|id| !id.is_empty()),
+                use_config: (c.profile.use_config == Some(false)).then_some(false),
                 sftp_available: c.sftp_available,
             })
             .collect()
@@ -858,6 +1116,10 @@ impl SshConnectionManager {
         let profile_entry_fn = profile_entry
             .as_ref()
             .map(|f| f.as_ref() as &(dyn Fn(&str) -> Option<ExternalPasswordRef> + Send + Sync));
+        let shared_source = o.shared_source_for_profile.clone();
+        let shared_source_fn = shared_source
+            .as_ref()
+            .map(|f| f.as_ref() as &(dyn Fn(&str) -> Option<String> + Send + Sync));
         build_chain(
             doc,
             profile,
@@ -867,6 +1129,7 @@ impl SshConnectionManager {
                 saved_profile: saved_fn,
                 password_ref_for_host: host_entry_fn,
                 password_ref_for_profile: profile_entry_fn,
+                shared_source: shared_source_fn,
             },
         )
     }
@@ -1125,6 +1388,10 @@ impl SshConnectionManager {
         } else {
             None
         };
+        // A name no shell may see ends the attempt before anything is dialled or shared.
+        if let Some(first) = chain.first() {
+            checked_proxy_command(first)?;
+        }
         let regular_key = mux_key(&chain, false, false);
         let console_compatibility =
             Self::lookup_bool(&o.console_compatibility_for_host, metadata_alias.as_deref())
@@ -1138,9 +1405,19 @@ impl SshConnectionManager {
             || Self::lookup_bool(&o.disable_sftp_for_host, metadata_alias.as_deref())
             || Self::lookup_bool(&o.disable_sftp_for_profile, profile.profile_id.as_deref());
         let key = mux_key(&chain, disable_sftp, console_compatibility);
+        let named = |lookup: &Option<Lookup<Option<String>>>, key: Option<&str>| {
+            lookup.as_ref().zip(key).and_then(|(f, key)| f(key))
+        };
+        let destination = opts
+            .destination
+            .clone()
+            .or_else(|| named(&o.saved_host_name, profile.profile_id.as_deref()))
+            .or_else(|| named(&o.open_ssh_host_name, metadata_alias.as_deref()))
+            .unwrap_or_else(|| target.spec.host.clone());
         Ok(RoutePlan {
             chain,
             target,
+            destination,
             metadata_alias,
             console_compatibility,
             disable_sftp,
@@ -1157,9 +1434,18 @@ impl SshConnectionManager {
         opts: &ConnectOptions,
         plan: RoutePlan,
     ) -> Result<MuxedConnectionLease, ConnectFailure> {
+        let already_given_up = tokio::select! {
+            biased;
+            () = io.cancelled() => true,
+            () = std::future::ready(()) => false,
+        };
+        if already_given_up {
+            return Err(dial_cancelled().into());
+        }
         let RoutePlan {
             chain,
             target,
+            destination,
             metadata_alias,
             console_compatibility,
             disable_sftp,
@@ -1167,7 +1453,7 @@ impl SshConnectionManager {
         } = plan;
         let config_forwards = target.resolved.forwards.clone();
         let label = target.label();
-        tracing::info!(target = %profile.target, %label, hops = chain.len(), ?owner, "ssh connect requested");
+        tracing::debug!(target = %profile.target, %label, hops = chain.len(), ?owner, "ssh connect requested");
 
         let fresh_token = if opts.dedicated_transport {
             None
@@ -1192,32 +1478,32 @@ impl SshConnectionManager {
             // A failed dial fails every session waiting on it: auth prompts and errors surface
             // on the session that started the dial. A fresh request never waits on the dial it
             // is trying to escape: it joins an in-flight dial only when that dial belongs to its
-            // own force-reconnect group. Regular requests join the newest dial.
+            // own force-reconnect group. Regular requests join the newest dial. Nobody who may
+            // be asked something joins an unattended dial, which gives up at the first question:
+            // they dial for themselves and are asked. Nobody joins a dial that was given up.
             let pending = {
                 let dials = lock(&self.inner.pending_dials);
-                let list = dials.get(&key);
+                let list: &[PendingDial] = dials.get(&key).map(Vec::as_slice).unwrap_or_default();
+                let joinable = list
+                    .iter()
+                    .filter(|dial| opts.unattended || !dial.unattended)
+                    .filter(|dial| match &fresh_token {
+                        Some(token) => dial.fresh_token.as_deref() == Some(token.as_str()),
+                        None => true,
+                    });
+                let join =
+                    |dial: &PendingDial| Some((dial.result.clone(), dial.waiters.join(&io)?));
                 match &fresh_token {
-                    Some(token) => list
-                        .and_then(|l| {
-                            l.iter()
-                                .find(|d| d.fresh_token.as_deref() == Some(token.as_str()))
-                        })
-                        .map(|d| d.result.clone()),
-                    None => list.and_then(|l| l.last()).map(|d| d.result.clone()),
+                    Some(_) => { joinable }.find_map(join),
+                    None => joinable.rev().find_map(join),
                 }
             };
-            if let Some(mut pending) = pending {
+            if let Some((mut pending, _waiter)) = pending {
                 io.status(
                     &format!("Waiting for the SSH connection to {label} …"),
                     true,
                 );
-                let result = pending
-                    .wait_for(Option::is_some)
-                    .await
-                    .map(|r| r.clone())
-                    .ok()
-                    .flatten();
-                match result {
+                match dial_outcome(&mut pending, &*io).await {
                     Some(Ok(conn)) => {
                         if let Some(lease) = self.inner.connections.acquire(&conn.id, owner) {
                             let merged =
@@ -1237,7 +1523,11 @@ impl SshConnectionManager {
             }
         }
 
-        let (tx, rx) = watch::channel(None);
+        // The dial runs on its own, so it goes on for whoever else waits for it when the
+        // attempt that started it is given up, and ends once all of them have been.
+        let waiters = DialWaiters::new();
+        let waiter = waiters.join(&io).expect("a new dial has not been given up");
+        let (tx, mut rx) = watch::channel(None);
         let dial_id = {
             let mut next = lock(&self.inner.next_dial);
             *next += 1;
@@ -1249,48 +1539,81 @@ impl SshConnectionManager {
                 .or_default()
                 .push(PendingDial {
                     id: dial_id,
-                    result: rx,
+                    result: rx.clone(),
                     fresh_token: fresh_token.clone(),
+                    unattended: opts.unattended,
+                    waiters: waiters.clone(),
                 });
         }
-        let result = self
-            .dial_chain(
-                &chain,
-                profile,
-                io.clone(),
+        // The lease the dial registers the connection with: the one of the attempt that
+        // started it.
+        let first_lease: Arc<Mutex<Option<ConnectionLease>>> = Arc::new(Mutex::new(None));
+        tokio::spawn({
+            let manager = self.clone();
+            let dial = DialRequest {
+                chain,
+                profile: profile.clone(),
+                io: io.clone(),
                 owner,
-                &key,
+                key: key.clone(),
+                destination,
                 metadata_alias,
                 disable_sftp,
                 console_compatibility,
-                fresh_token.clone(),
-            )
-            .await;
-        if let (Ok(lease), Some(token)) = (&result, &fresh_token) {
-            // Tag before waiters observe the connection, and retire the replaced transports so
-            // no later session multiplexes onto them.
-            *lock(&lease.connection().replacement_token) = Some(token.clone());
-            self.retire_replaced_transports(&key, &lease.connection().id);
-        }
-        let _ = tx.send(Some(match &result {
-            Ok(lease) => Ok(lease.connection().clone()),
-            Err(err) => Err(err.clone()),
-        }));
-        {
-            let mut dials = lock(&self.inner.pending_dials);
-            if let Some(list) = dials.get_mut(&key) {
-                list.retain(|d| d.id != dial_id);
-                if list.is_empty() {
-                    dials.remove(&key);
+                fresh_token: fresh_token.clone(),
+                unattended: opts.unattended,
+                given_up: waiters.given_up.subscribe(),
+            };
+            let first_lease = first_lease.clone();
+            let waiters = waiters.clone();
+            async move {
+                let result = manager.dial_chain(&dial).await;
+                if let (Ok(lease), Some(token)) = (&result, &dial.fresh_token) {
+                    // Tag before waiters observe the connection, and retire the replaced
+                    // transports so no later session multiplexes onto them.
+                    *lock(&lease.connection().replacement_token) = Some(token.clone());
+                    manager.retire_replaced_transports(&dial.key, &lease.connection().id);
                 }
+                let result = result.map(|lease| {
+                    let conn = lease.connection().clone();
+                    *lock(&first_lease) = Some(lease);
+                    conn
+                });
+                // Off the list before the answer is out: who finds the dial there joined it
+                // while it ran, and nobody is handed the failure of a dial that is over.
+                {
+                    let mut dials = lock(&manager.inner.pending_dials);
+                    if let Some(list) = dials.get_mut(&dial.key) {
+                        list.retain(|d| d.id != dial_id);
+                        if list.is_empty() {
+                            dials.remove(&dial.key);
+                        }
+                    }
+                }
+                waiters.settle();
+                let _ = tx.send(Some(result));
+                // A connection whose first attempt was given up lives on with those who took a
+                // lease of their own, and closes when nobody did.
+                waiters.left().await;
+                drop(lock(&first_lease).take());
             }
+        });
+        let conn = match dial_outcome(&mut rx, &*io).await {
+            Some(result) => result?,
+            None => return Err(ConnectError::other("the connection attempt ended early").into()),
+        };
+        let lease = lock(&first_lease)
+            .take()
+            .or_else(|| self.inner.connections.acquire(&conn.id, owner));
+        drop(waiter);
+        match lease {
+            Some(lease) => Ok(MuxedConnectionLease {
+                lease,
+                reused: false,
+                target,
+            }),
+            None => Err(ConnectError::other("the SSH connection closed").into()),
         }
-        let lease = result?;
-        Ok(MuxedConnectionLease {
-            lease,
-            reused: false,
-            target,
-        })
     }
 
     /// Least-busy live, healthy transport with the same dial plan, if any. A superseded transport
@@ -1413,6 +1736,7 @@ impl SshConnectionManager {
             }
             Err(OpenShellError::TransportLost(lost)) => {
                 lease.release();
+                self.fail_if_network_lost(&lease, &lost)?;
                 self.retry_plain_shell(
                     profile,
                     io,
@@ -1462,6 +1786,7 @@ impl SshConnectionManager {
                         .await),
                     Err(OpenShellError::TransportLost(lost)) => {
                         dedicated.release();
+                        self.fail_if_network_lost(&dedicated, &lost)?;
                         self.retry_plain_shell(
                             profile,
                             io,
@@ -1482,6 +1807,33 @@ impl SshConnectionManager {
                 }
             }
         }
+    }
+
+    /// A connection that ends while a shell is set up means a server that rejects shell
+    /// integration only on a host not known to run commands. One that answered the probe before
+    /// was cut off by the network, so its session fails like any other lost connection, and the
+    /// next one is set up in full.
+    fn fail_if_network_lost(
+        &self,
+        failed: &MuxedConnectionLease,
+        error: &RemoteShellTransportLost,
+    ) -> Result<(), ConnectFailure> {
+        let conn = failed.connection();
+        let memory = &self.inner.probe_memory;
+        if !memory.has(&memory.answered, &conn.mux_key) {
+            return Ok(());
+        }
+        let reason = conn
+            .transport
+            .close_reason()
+            .or_else(|| error.transport_error.clone());
+        tracing::info!(host = %conn.host, err = ?error.transport_error, "ssh connection lost while a shell was starting on a host that runs commands");
+        Err(ConnectFailure::Shell(match reason {
+            Some(reason) => {
+                format!("The SSH connection was lost while the shell was starting: {reason}")
+            }
+            None => "The SSH connection was lost while the shell was starting.".to_string(),
+        }))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1600,10 +1952,11 @@ impl SshConnectionManager {
         }
     }
 
-    fn dial_context(&self, io: Arc<dyn ConnectIo>) -> DialContext {
+    fn dial_context(&self, io: Arc<dyn ConnectIo>, unattended: bool) -> DialContext {
         let o = &self.inner.options;
         DialContext {
             io,
+            unattended,
             vault: o.vault.clone(),
             password_managers: o.password_managers.clone(),
             known_hosts: o.known_hosts.clone(),
@@ -1615,70 +1968,38 @@ impl SshConnectionManager {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    async fn dial_chain(
-        &self,
-        chain: &[ChainHop],
-        profile: &SshProfile,
-        io: Arc<dyn ConnectIo>,
-        owner: ConnectionLeaseOwner,
-        key: &str,
-        metadata_alias: Option<String>,
-        disable_sftp: bool,
-        console_compatibility: bool,
-        fresh_token: Option<String>,
-    ) -> Result<ConnectionLease, ConnectError> {
-        match self
-            .dial_chain_once(
-                chain,
-                profile,
-                io.clone(),
-                owner,
-                key,
-                metadata_alias.clone(),
-                disable_sftp,
-                console_compatibility,
-                fresh_token.clone(),
-                true,
-            )
-            .await
-        {
+    async fn dial_chain(&self, dial: &DialRequest) -> Result<ConnectionLease, ConnectError> {
+        match self.dial_chain_once(dial, true).await {
             Err(DialChainError::StaleJumpHop { hop, cause }) => {
                 hop.mark_superseded();
                 tracing::info!(hop = %hop.label, err = %cause, "shared ssh jump host connection failed; dialing the jump host again");
-                self.dial_chain_once(
-                    chain,
-                    profile,
-                    io,
-                    owner,
-                    key,
-                    metadata_alias,
-                    disable_sftp,
-                    console_compatibility,
-                    fresh_token,
-                    false,
-                )
-                .await
-                .map_err(DialChainError::into_connect_error)
+                self.dial_chain_once(dial, false)
+                    .await
+                    .map_err(DialChainError::into_connect_error)
             }
             other => other.map_err(DialChainError::into_connect_error),
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn dial_chain_once(
         &self,
-        chain: &[ChainHop],
-        profile: &SshProfile,
-        io: Arc<dyn ConnectIo>,
-        owner: ConnectionLeaseOwner,
-        key: &str,
-        metadata_alias: Option<String>,
-        disable_sftp: bool,
-        console_compatibility: bool,
-        fresh_token: Option<String>,
+        dial: &DialRequest,
         reuse_jump_hops: bool,
     ) -> Result<ConnectionLease, DialChainError> {
+        let DialRequest {
+            chain,
+            profile,
+            io,
+            owner,
+            key,
+            destination,
+            metadata_alias,
+            disable_sftp,
+            console_compatibility,
+            fresh_token,
+            unattended,
+            given_up,
+        } = dial;
         // Ride the deepest jump hop this route is already logged in to, so a second connection
         // behind a jump host costs no second login there.
         let mut first = 0;
@@ -1699,7 +2020,6 @@ impl SshConnectionManager {
         if let Some(hop) = &reused {
             hop.retain();
         }
-        let cx = self.dial_context(io.clone());
         let mut dialed: Option<Arc<HopTransport>> = None;
         let mut post_auth: Vec<Arc<HopTransport>> = Vec::new();
         // Where a failure happened decides whether another jump route may help.
@@ -1707,6 +2027,9 @@ impl SshConnectionManager {
         let mut opening_channel = false;
         let result: Result<(), DialChainError> = async {
             for (i, hop) in chain.iter().enumerate().skip(first) {
+                if *given_up.borrow() {
+                    return Err(DialChainError::Connect(dial_cancelled()));
+                }
                 failing_hop = i;
                 let reusing = route.is_some()
                     && reused
@@ -1735,11 +2058,14 @@ impl SshConnectionManager {
                 let mut sock: Option<BoxedStream> = None;
                 if let Some(r) = &route {
                     opening_channel = true;
-                    match r
-                        .transport
-                        .open_direct_tcpip(&hop.resolved.hostname, hop.port)
-                        .await
-                    {
+                    let opened = unless_given_up(
+                        given_up,
+                        r.transport
+                            .open_direct_tcpip(&hop.resolved.hostname, hop.port),
+                    )
+                    .await
+                    .map_err(DialChainError::Connect)?;
+                    match opened {
                         Ok(channel) => {
                             opening_channel = false;
                             sock = Some(Box::new(channel.into_stream()));
@@ -1770,8 +2096,16 @@ impl SshConnectionManager {
                         }
                     }
                 }
-                let transport = dial_hop(hop, sock, &cx)
+                // The questions of a jump host say where the connection is going.
+                let hop_io = if i + 1 < chain.len() {
+                    jump_host_io(io.clone(), destination)
+                } else {
+                    io.clone()
+                };
+                let cx = self.dial_context(hop_io, *unattended);
+                let transport = unless_given_up(given_up, dial_hop(hop, sock, &cx))
                     .await
+                    .and_then(|dialed| dialed)
                     .map_err(DialChainError::Connect)?;
                 post_auth.push(transport.clone());
                 if i == chain.len() - 1 {
@@ -1863,7 +2197,7 @@ impl SshConnectionManager {
             port: target.port,
             user: target.user.clone(),
             mux_key: key.to_string(),
-            metadata_alias,
+            metadata_alias: metadata_alias.clone(),
             sftp_available: !disable_sftp,
             facts: TransportFacts {
                 handshake: transport.facts.clone(),
@@ -1873,7 +2207,7 @@ impl SshConnectionManager {
                     .collect(),
                 proxy_command: chain[0].resolved.proxy_command.is_some(),
             },
-            console_compatibility,
+            console_compatibility: *console_compatibility,
             config_forwards: Mutex::new(target.resolved.forwards.clone()),
             target,
             replacement_token: Mutex::new(None),
@@ -1882,11 +2216,18 @@ impl SshConnectionManager {
             closed: closed_rx,
             ending: AtomicBool::new(false),
             jump_route: route.clone(),
-            shell_probe: ShellProbeMemo::default(),
+            shell_probe: ShellProbeMemo::known_to_answer_from(
+                self.inner
+                    .probe_memory
+                    .has(&self.inner.probe_memory.answered, key),
+            ),
+            probe_unanswered: AtomicBool::new(false),
+            probe_memory: self.inner.probe_memory.clone(),
+            sftp_opened: AtomicBool::new(false),
             x11,
             sftp: tokio::sync::Mutex::new(None),
         });
-        let lease = self.inner.connections.register(conn.clone(), owner);
+        let lease = self.inner.connections.register(conn.clone(), *owner);
 
         // A dying hop takes the whole chain with it; surface that as a close.
         for hop in &jumps {
@@ -1982,11 +2323,30 @@ fn describe_open_error(err: &russh::Error) -> String {
 /// What a host set to "Use system OpenSSH" answers a request for a connection of Muxus's own.
 pub const SYSTEM_OPEN_SSH_NO_CONNECTION: &str = "This host uses system OpenSSH, so Muxus cannot open a connection of its own to it. Use a terminal to the host, or turn the option off in the host settings.";
 
+/// What one dial needs to know: the plan of its route, and who asked.
+struct DialRequest {
+    chain: Vec<ChainHop>,
+    profile: SshProfile,
+    io: Arc<dyn ConnectIo>,
+    owner: ConnectionLeaseOwner,
+    key: String,
+    destination: String,
+    metadata_alias: Option<String>,
+    disable_sftp: bool,
+    console_compatibility: bool,
+    fresh_token: Option<String>,
+    unattended: bool,
+    /// True once everyone who waited for the dial has given it up.
+    given_up: watch::Receiver<bool>,
+}
+
 /// The dial plan for one route: its hops, target and multiplexing key.
 #[derive(Clone)]
 struct RoutePlan {
     chain: Vec<ChainHop>,
     target: ChainHop,
+    /// What the questions of the jump hosts call the target.
+    destination: String,
     metadata_alias: Option<String>,
     console_compatibility: bool,
     disable_sftp: bool,
@@ -2032,7 +2392,7 @@ fn is_network_failure(err: &ConnectError) -> bool {
         "could not resolve",
         "timed out",
         "connection reset",
-        "no route to host",
+        "no route to",
         "network is unreachable",
         "broken pipe",
         "econnreset",

@@ -3,14 +3,16 @@
 and dark, captured one at a time in a headless GNOME Shell (hack/shot.sh), and compared
 with an earlier capture of the same set.
 
-    hack/regress.py capture <out-dir> [--bin DIR] [--app BINARY] [--only SUBSTRING]
+    hack/regress.py capture <out-dir> [--bin DIR] [--app BINARY] [--only SUBSTRING] [--name ID]
     hack/regress.py compare <before-dir> <after-dir> [--threshold 0.5]
 
-`--bin` is the folder holding the example binaries (default target/debug/examples), `--app`
-the main binary (default target/debug/muxus). `compare` prints the share of device pixels
-that differ by more than 24/255 for every scene present in both folders, and marks those
-above the threshold (percentage points). The scenes are the ones the parity files report
-(`docs/parity/*.md`); their own crops and references live with each area's notes.
+`--bin` is the folder holding the `scenes` example, which has every feature's scenes
+(`cargo build -p muxus-app --example scenes`; default target/debug/examples), `--app` the
+main binary (default target/debug/muxus), `--name` what hack/shot.sh names its desktop after
+(default regress; give captures that run side by side their own). `compare` prints the share
+of device pixels that differ by more than 24/255 for every scene present in both folders, and
+marks those above the threshold (percentage points). The scenes are the ones the parity files
+report (`docs/parity/*.md`); their own crops and references live with each area's notes.
 """
 
 import os
@@ -21,7 +23,7 @@ import tempfile
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 
-# (name, binary, environment, shot.sh options)
+# (name, feature of the scenes example or "@app", environment, shot.sh options)
 SCENES = []
 
 
@@ -29,9 +31,12 @@ def add(name, binary, env=(), opts=()):
     SCENES.append((name, binary, list(env), list(opts)))
 
 
-for section in ["appearance", "terminal", "local-shells", "logging", "highlighting", "behavior",
-                "x11", "keyboard", "passwords", "data", "debug", "about"]:
+for section in ["appearance", "tabs", "sidebar", "keyboard", "terminal", "input", "highlighting",
+                "local-shells", "ssh", "rex", "passwords", "logging", "data", "about"]:
     add(f"settings-{section}", "settings", [f"MUXUS_SETTINGS_SECTION={section}"], ["--size", "1000x720"])
+# X11 forwarding is a group of the SSH section: the picture starts at its heading.
+add("settings-x11", "settings", ["MUXUS_SETTINGS_SECTION=ssh", "MUXUS_SETTINGS_SCROLL=338"],
+    ["--size", "1000x720"])
 add("settings-shortcuts", "settings", ["MUXUS_SETTINGS_SECTION=keyboard", "MUXUS_SETTINGS_SHORTCUTS=1"],
     ["--size", "1000x720"])
 for scene in ["general", "route", "forwards", "advanced", "auth", "appearance", "login", "logging",
@@ -67,15 +72,15 @@ for scene in ["overview", "panes", "local", "localsplit", "emptytab"]:
     add(f"app-{scene}", "@app", [f"MUXUS_SCENE={scene}"], ["--wait", "11"])
 
 
-def capture(out, bin_dir, app, only):
+def capture(out, bin_dir, app, only, shot_name):
     os.makedirs(out, exist_ok=True)
     for name, binary, env, opts in SCENES:
         if only and only not in name:
             continue
-        program = app if binary == "@app" else os.path.join(bin_dir, binary)
+        program = [app] if binary == "@app" else [os.path.join(bin_dir, "scenes"), binary]
         for theme in ["light", "dark"]:
             path = os.path.join(out, f"{name}{'-dark' if theme == 'dark' else ''}.png")
-            args = [os.path.join(HERE, "shot.sh"), "--name", "regress", "--wait", "14",
+            args = [os.path.join(HERE, "shot.sh"), "--name", shot_name, "--wait", "14",
                     "--env", "MUXUS_WINDOW=fullscreen", "--env", f"MUXUS_THEME={theme}",
                     "--step", "key:42", "--step", "wait:1"]
             if theme == "dark":
@@ -85,7 +90,7 @@ def capture(out, bin_dir, app, only):
             for kv in env:
                 args += ["--env", kv]
             args += opts
-            args += [path, "--", program]
+            args += [path, "--"] + program
             result = subprocess.run(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                     timeout=300)
             subprocess.run(["rm", "-rf", data])
@@ -124,6 +129,7 @@ def main():
         bin_dir = os.path.join(ROOT, "target", "debug", "examples")
         app = os.path.join(ROOT, "target", "debug", "muxus")
         only = ""
+        shot_name = "regress"
         rest = sys.argv[3:]
         while rest:
             flag, value, rest = rest[0], rest[1], rest[2:]
@@ -133,7 +139,9 @@ def main():
                 app = value
             elif flag == "--only":
                 only = value
-        capture(os.path.abspath(out), os.path.abspath(bin_dir), os.path.abspath(app), only)
+            elif flag == "--name":
+                shot_name = value
+        capture(os.path.abspath(out), os.path.abspath(bin_dir), os.path.abspath(app), only, shot_name)
     elif command == "compare":
         threshold = 0.5
         if len(sys.argv) > 5 and sys.argv[4] == "--threshold":

@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::config::expand_tilde;
+use crate::keys::{KeyError, parse_private_key};
 use crate::known_hosts::fingerprint_sha256;
 use crate::local_env::LocalEnv;
 use crate::responsive_agent::{
@@ -165,11 +166,10 @@ pub async fn list_ssh_keys(dir: &Path, agent_sock: Option<&str>) -> SshKeysRespo
         // A security key file holds only a key handle; its header names the key.
         let header = read_openssh_key_file(&content);
         let security_key = header.filter(|h| is_security_key_type(&h.key_type));
-        let text = String::from_utf8_lossy(&content);
         let probe = if security_key.is_some() {
             None
         } else {
-            Some(russh::keys::decode_secret_key(&text, None))
+            Some(parse_private_key(&content, None))
         };
         let encrypted = match (&security_key, &probe) {
             (Some(sk), _) => sk.encrypted,
@@ -177,7 +177,7 @@ pub async fn list_ssh_keys(dir: &Path, agent_sock: Option<&str>) -> SshKeysRespo
             _ => false,
         };
         if let Some(Err(err)) = &probe
-            && !is_passphrase_error(err)
+            && *err != KeyError::Encrypted
         {
             continue; // not actually a usable key
         }
@@ -233,17 +233,6 @@ pub async fn list_ssh_keys(dir: &Path, agent_sock: Option<&str>) -> SshKeysRespo
         agent_available: agent.available,
         agent_keys: agent.keys,
         keys,
-    }
-}
-
-/// Whether a key parse failed only for want of a passphrase.
-pub fn is_passphrase_error(err: &russh::keys::Error) -> bool {
-    match err {
-        russh::keys::Error::KeyIsEncrypted => true,
-        other => {
-            let text = other.to_string().to_lowercase();
-            text.contains("passphrase") || text.contains("encrypted")
-        }
     }
 }
 
@@ -361,6 +350,11 @@ mod tests {
         .unwrap();
         std::fs::write(dir.path().join("config"), "Host *\n").unwrap();
         std::fs::write(dir.path().join("notes.txt"), "hello").unwrap();
+        // A file that looks like a key and is not text is passed over like any broken key.
+        let mut not_text = b"-----BEGIN OPENSSH PRIVATE KEY-----\nA".to_vec();
+        not_text.extend([0x80; 60]);
+        not_text.extend(b"\n-----END OPENSSH PRIVATE KEY-----\n");
+        std::fs::write(dir.path().join("id_broken"), not_text).unwrap();
 
         let response = list_ssh_keys(dir.path(), None).await;
         assert!(!response.agent_available);

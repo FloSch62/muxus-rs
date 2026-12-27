@@ -16,7 +16,7 @@
 mod crypto;
 mod decoders;
 pub mod errors;
-pub mod framebuffer;
+pub use muxus_core::framebuffer;
 pub mod input;
 mod keysym_tables;
 mod protocol;

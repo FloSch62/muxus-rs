@@ -22,6 +22,7 @@ use muxus_ui::gpui_kit::{App, AppContext, Entity, Global, Window};
 use muxus_ui::theme::Status;
 
 use super::main_log::{MainLogLevel, main_log};
+use super::unsaved_files::{may_leave_all, quit_without_asking};
 use crate::features::launcher::kit::show_toast;
 use crate::features::settings::hooks::{DesktopUpdateHooks, settings_hooks};
 use crate::features::settings::{PrefsChanged, SettingsPrefs, set_settings_hooks};
@@ -159,7 +160,8 @@ pub fn init_desktop_updates(
                     // About and the update notice read the state through the settings hooks.
                     cx.refresh_windows();
                 }
-                UpdateMessage::Quit => cx.quit(),
+                // The person was asked about the edited files before the install began.
+                UpdateMessage::Quit => quit_without_asking(cx),
             });
         }
     })
@@ -245,12 +247,12 @@ pub fn download_update(cx: &mut App) {
     }
 }
 
-/// `restartToUpdate`: confirm, then quit and install.
+/// `restartToUpdate`: confirm, ask about files with unsaved edits, then quit and install.
 pub fn restart_to_update(_window: &mut Window, cx: &mut App) {
     let answer = ask(
         ConfirmOptions {
             title: "Restart Muxus to update?".into(),
-            description: Some("All Muxus windows will close and every session disconnects: terminals, file transfers, tunnels and remote desktops. Save open remote files first.".into()),
+            description: Some("All Muxus windows will close and every session disconnects: terminals, file transfers, tunnels and remote desktops.".into()),
             confirm_label: "Restart to update".into(),
             ..ConfirmOptions::default()
         },
@@ -258,6 +260,10 @@ pub fn restart_to_update(_window: &mut Window, cx: &mut App) {
     );
     cx.spawn(async move |cx| {
         if !answer.await.confirmed {
+            return;
+        }
+        // Nothing went wrong when the person kept an edited file instead.
+        if !cx.update(may_leave_all).await {
             return;
         }
         cx.update(|cx| {
@@ -279,7 +285,7 @@ pub fn install_store_update(_window: &mut Window, cx: &mut App) {
     let answer = ask(
         ConfirmOptions {
             title: "Update Muxus through Microsoft Store?".into(),
-            description: Some("Windows may close all Muxus windows to install the update, and every session disconnects. Save open remote files first. Windows asks you to confirm the download.".into()),
+            description: Some("Windows may close all Muxus windows to install the update, and every session disconnects. Windows asks you to confirm the download.".into()),
             confirm_label: "Update now".into(),
             ..ConfirmOptions::default()
         },
@@ -287,6 +293,9 @@ pub fn install_store_update(_window: &mut Window, cx: &mut App) {
     );
     cx.spawn(async move |cx| {
         if !answer.await.confirmed {
+            return;
+        }
+        if !cx.update(may_leave_all).await {
             return;
         }
         cx.update(|cx| {

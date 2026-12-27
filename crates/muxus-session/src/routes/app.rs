@@ -9,8 +9,7 @@ use std::time::Duration;
 use http_body_util::{BodyExt, Empty, Limited};
 use hyper::body::Bytes;
 use muxus_core::api::{
-    AppInfo, AppLogsResponse, SerialPortsResponse, UpdateCheckResult, WslDistributionsResponse,
-    X11SettingsUpdate, X11Status,
+    AppInfo, AppLogsResponse, SerialPortsResponse, UpdateCheckResult, X11SettingsUpdate, X11Status,
 };
 use muxus_core::update_version::is_newer_version;
 use serde::{Deserialize, Serialize};
@@ -36,7 +35,9 @@ impl Backend {
     pub async fn app_info(&self) -> ApiResult<AppInfo> {
         let shared = self.shared.clone();
         self.blocking(move |_| {
-            let environment = shared.local_environment();
+            // Asked before anything in the window runs: answered without waiting for a login
+            // shell that is still being read.
+            let environment = shared.local_environment_at_once();
             let ssh_algorithms: BTreeMap<String, Vec<String>> =
                 muxus_ssh::algorithms::supported_algorithms()
                     .into_iter()
@@ -131,17 +132,6 @@ impl Backend {
     pub async fn clear_app_logs(&self) -> ApiResult<bool> {
         clear_app_log();
         Ok(true)
-    }
-
-    /// `GET /api/local-shells/wsl`: read on every request, so a distribution installed or
-    /// removed while Muxus runs shows up the next time the list is asked for.
-    pub async fn wsl_distributions(&self) -> ApiResult<WslDistributionsResponse> {
-        self.blocking(|_| {
-            Ok(WslDistributionsResponse {
-                distributions: muxus_local::wsl::list_wsl_distributions(),
-            })
-        })
-        .await
     }
 
     /// `GET /api/serial/ports`.
@@ -359,11 +349,13 @@ where
 fn tls_config() -> rustls::ClientConfig {
     let mut roots = rustls::RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-        .with_safe_default_protocol_versions()
-        .expect("the default protocol versions")
-        .with_root_certificates(roots)
-        .with_no_client_auth()
+    rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .expect("the default protocol versions")
+    .with_root_certificates(roots)
+    .with_no_client_auth()
 }
 
 #[cfg(test)]

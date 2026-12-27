@@ -1,17 +1,25 @@
 //! Port of tests/unit/server/tunnel-reconnect.test.ts: tunnel auto-reconnect over a real SSH
 //! transport.
 
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+
 use super::*;
 
 /// Servers, managers and a saved tunnel, with nothing dialed yet.
 struct Prepared {
     lab: Lab,
-    _echo: Echo,
+    echo: Echo,
     forwards: ForwardManager,
     tunnel: TunnelRecord,
 }
 
 async fn prepare(lab: Lab) -> Prepared {
+    prepare_as(lab, ForwardType::Local).await
+}
+
+/// [`prepare`] with a tunnel of another kind.
+async fn prepare_as(lab: Lab, kind: ForwardType) -> Prepared {
     let echo = echo_server().await;
     let tunnel = TunnelRecord {
         id: "tunnel-1".into(),
@@ -22,7 +30,7 @@ async fn prepare(lab: Lab) -> Prepared {
             port: Some(lab.relay.port()),
             ..TunnelSshOptions::default()
         }),
-        kind: ForwardType::Local,
+        kind,
         bind_port: free_port(),
         target_host: Some("127.0.0.1".into()),
         target_port: Some(echo.port),
@@ -41,7 +49,7 @@ async fn prepare(lab: Lab) -> Prepared {
     let forwards = ForwardManager::new(lab.manager.clone(), options);
     Prepared {
         lab,
-        _echo: echo,
+        echo,
         forwards,
         tunnel,
     }
@@ -158,4 +166,48 @@ async fn stops_and_asks_for_a_start_when_only_a_password_prompt_would_get_back_i
     // The listener is down while the tunnel waits for the user.
     let refused = echo_through(t.tunnel.bind_port, "x").await.unwrap_err();
     assert_eq!(refused.kind(), std::io::ErrorKind::ConnectionRefused);
+}
+
+/// A SOCKS5 client that has said hello and not yet where it wants to go.
+async fn greeted_socks_client(port: u16) -> TcpStream {
+    let mut socket = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    socket.write_all(&[5, 1, 0]).await.unwrap();
+    let mut choice = [0u8; 2];
+    socket.read_exact(&mut choice).await.unwrap();
+    assert_eq!(choice, [5, 0]);
+    socket
+}
+
+/// Asks a greeted client's proxy for 127.0.0.1 on `port`; the reply code.
+async fn socks_request(socket: &mut TcpStream, port: u16) -> u8 {
+    let mut request = vec![5, 1, 0, 1, 127, 0, 0, 1];
+    request.extend_from_slice(&port.to_be_bytes());
+    socket.write_all(&request).await.unwrap();
+    let mut reply = [0u8; 10];
+    socket.read_exact(&mut reply).await.unwrap();
+    reply[1]
+}
+
+#[tokio::test]
+async fn refuses_a_socks_request_left_over_from_a_dead_connection_and_serves_the_retry() {
+    let t = prepare_as(Lab::keyed().await, ForwardType::Dynamic).await;
+    let started = t.start().await;
+    let first_conn_id = started.conn_id.clone();
+    // Connected before the machine went to sleep; closing the listener leaves it open.
+    let mut idle = greeted_socks_client(t.tunnel.bind_port).await;
+
+    t.lab.relay.cut();
+    wait_for_status(&t.forwards, ForwardStatus::Reconnecting).await;
+    let list = wait_for_status(&t.forwards, ForwardStatus::Active).await;
+    assert_ne!(list[0].conn_id, first_conn_id);
+
+    // 5 is SOCKS5 "connection refused": the client hears it and can try again.
+    assert_eq!(socks_request(&mut idle, t.echo.port).await, 5);
+
+    let mut retry = greeted_socks_client(t.tunnel.bind_port).await;
+    assert_eq!(socks_request(&mut retry, t.echo.port).await, 0);
+    retry.write_all(b"after").await.unwrap();
+    let mut echoed = [0u8; 5];
+    retry.read_exact(&mut echoed).await.unwrap();
+    assert_eq!(&echoed, b"after");
 }

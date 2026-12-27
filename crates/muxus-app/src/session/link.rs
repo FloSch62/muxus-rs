@@ -111,6 +111,7 @@ impl SessionLink {
                 code: Some(1),
                 message: Some(message.into()),
                 reason: ExitReason::Failed,
+                unanswered: None,
             }));
         let _ = ends.events.try_send(LinkEvent::Closed { reason: None });
         link
@@ -173,6 +174,7 @@ impl TransportReader {
                     code,
                     message: None,
                     reason: ExitReason::Completed,
+                    unanswered: None,
                 }))
             }
             Some(TransportEvent::Error(message)) => {
@@ -181,6 +183,7 @@ impl TransportReader {
                     code: Some(1),
                     message: Some(message),
                     reason: ExitReason::Failed,
+                    unanswered: None,
                 }))
             }
             None => {
@@ -203,6 +206,8 @@ impl TransportReader {
                 sftp_available: None,
                 summary: None,
                 system_open_ssh: None,
+                kept: None,
+                wsl: None,
             })));
         }
         if self.closing {
@@ -308,6 +313,7 @@ mod tests {
                     code: Some(3),
                     message: None,
                     reason: ExitReason::Completed,
+                    unanswered: None
                 }))
             );
             assert_eq!(
@@ -331,6 +337,7 @@ mod tests {
                     code: Some(1),
                     message: Some("no pty".into()),
                     reason: ExitReason::Failed,
+                    unanswered: None
                 }))
             );
         });

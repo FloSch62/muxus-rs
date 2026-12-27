@@ -85,6 +85,8 @@ pub struct IconButton {
     wash: Option<(Hsla, Hsla)>,
     turned: bool,
     tab_stop: bool,
+    radius: Option<f32>,
+    focus: Option<gpui_kit::FocusHandle>,
 }
 
 impl IconButton {
@@ -107,7 +109,24 @@ impl IconButton {
             wash: None,
             turned: false,
             tab_stop: true,
+            radius: None,
+            focus: None,
         }
+    }
+
+    /// Where the keyboard is while it is on this button, kept by whoever draws it
+    /// ([`focus::KeptStops`]): the button is the same place for the keyboard after a while
+    /// in which it was not drawn.
+    pub fn focus_handle(mut self, focus: &gpui_kit::FocusHandle) -> Self {
+        self.focus = Some(focus.clone());
+        self
+    }
+
+    /// `sx={{ borderRadius }}` in px: a button in a toolbar is a rounded square, not the
+    /// circle an icon button is by default.
+    pub fn radius(mut self, radius: f32) -> Self {
+        self.radius = Some(radius);
+        self
     }
 
     /// `tabIndex={-1}`: out of the tab order (an Autocomplete's own buttons).
@@ -236,7 +255,7 @@ impl RenderOnce for IconButton {
             .items_center()
             .justify_center()
             .size(px(size))
-            .rounded(px(size / 2.))
+            .rounded(px(self.radius.unwrap_or(size / 2.)))
             .when_some(
                 self.selected.then_some(theme.palette.action.selected),
                 |b, bg| b.bg(bg),
@@ -260,6 +279,10 @@ impl RenderOnce for IconButton {
         let anchor = self.anchor.unwrap_or_default();
         button = button.child(bounds_probe(&anchor));
         if !self.disabled {
+            // A handle of the owner is not made a stop by the element: say it here.
+            if let Some(kept) = self.focus.filter(|_| self.tab_stop) {
+                button = button.track_focus(&kept.tab_stop(true));
+            }
             if self.tab_stop {
                 button = button.tab_stop_with_ripple(
                     focus::ripple(ink, self.wash.map(|(background, _)| background)),
@@ -328,9 +351,12 @@ pub struct Button {
     start_icon_gap: f32,
     dashed: bool,
     max_width: Option<f32>,
+    shrink: bool,
     font_size: Option<f32>,
     end_icon_turned: bool,
     mono: bool,
+    flat: bool,
+    min_height: Option<f32>,
 }
 
 impl Button {
@@ -357,10 +383,20 @@ impl Button {
             start_icon_gap: 8.,
             dashed: false,
             max_width: None,
+            shrink: false,
             font_size: None,
             end_icon_turned: false,
             mono: false,
+            flat: false,
+            min_height: None,
         }
+    }
+
+    /// `disableElevation`: a contained button without its shadow, at rest and
+    /// with the keyboard on it.
+    pub fn disable_elevation(mut self) -> Self {
+        self.flat = true;
+        self
     }
 
     /// `sx={{ fontSize }}` on the label (the line height stays 1.75 of it).
@@ -406,6 +442,12 @@ impl Button {
         self
     }
 
+    /// `sx={{ minHeight }}` in px: the button is at least that tall, its label in the middle.
+    pub fn min_height(mut self, height: f32) -> Self {
+        self.min_height = Some(height);
+        self
+    }
+
     /// `'& .MuiButton-startIcon': { mr, '& svg': { fontSize } }`.
     pub fn start_icon_style(mut self, size: f32, gap: f32) -> Self {
         self.start_icon_size = Some(size);
@@ -422,6 +464,15 @@ impl Button {
     /// `sx={{ maxWidth }}`: the label ellipsizes beyond it.
     pub fn max_width(mut self, width: f32) -> Self {
         self.max_width = Some(width);
+        self
+    }
+
+    /// Give up width when the row has no room for the whole button
+    /// (`flex-shrink: 1`, what a button in a flex row of the client does
+    /// unless told otherwise): with [`Button::max_width`], whose label ends
+    /// in the dots, for a button whose text is as long as the user made it.
+    pub fn shrink(mut self) -> Self {
+        self.shrink = true;
         self
     }
 
@@ -586,6 +637,9 @@ impl RenderOnce for Button {
         if self.full_width {
             button = button.w(relative(1.));
         }
+        if let Some(height) = self.min_height {
+            button = button.min_h(px(height));
+        }
         if let Some(bg) = bg {
             button = button.bg(bg);
         }
@@ -598,7 +652,10 @@ impl RenderOnce for Button {
         if let Some(width) = self.max_width {
             button = button.max_w(px(width)).min_w_0();
         }
-        if self.variant == ButtonVariant::Contained && !self.disabled {
+        if self.shrink {
+            button = button.flex_shrink(1.);
+        }
+        if self.variant == ButtonVariant::Contained && !self.disabled && !self.flat {
             button = button.shadow(elevation(2, theme));
         }
         if let Some(icon_name) = &self.start_icon {
@@ -654,7 +711,7 @@ impl RenderOnce for Button {
         }
         if !self.disabled {
             button = button.tab_stop_with_ripple(focus::ripple(fg, bg), false);
-            if self.variant == ButtonVariant::Contained {
+            if self.variant == ButtonVariant::Contained && !self.flat {
                 // `&.Mui-focusVisible { boxShadow: theme.shadows[6] }`.
                 let raised = elevation(6, theme);
                 button = button.focus_visible(move |s| s.shadow(raised));
@@ -692,6 +749,7 @@ pub fn elevation(level: u8, theme: &Theme) -> Vec<BoxShadow> {
         0 => return Vec::new(),
         1 => [(2., 1., -1., 0.2), (1., 1., 0., 0.14), (1., 3., 0., 0.12)],
         2 => [(3., 1., -2., 0.2), (2., 2., 0., 0.14), (1., 5., 0., 0.12)],
+        3 => [(3., 3., -2., 0.2), (3., 4., 0., 0.14), (1., 8., 0., 0.12)],
         4 => [(2., 4., -1., 0.2), (4., 5., 0., 0.14), (1., 10., 0., 0.12)],
         6 => [(3., 5., -1., 0.2), (6., 10., 0., 0.14), (1., 18., 0., 0.12)],
         8 => [(5., 5., -3., 0.2), (8., 10., 1., 0.14), (3., 14., 2., 0.12)],

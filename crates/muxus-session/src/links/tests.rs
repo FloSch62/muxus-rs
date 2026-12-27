@@ -741,6 +741,78 @@ fn the_backend_reads_and_registers_link_handlers_in_its_own_home() {
     run(backend.shutdown());
 }
 
+/// tests/unit/electron/link-ipc.test.ts, "a window that asks while the login shell is still
+/// being read … has links registered with the PATH that lasts": whoever asks is not held up,
+/// and the answer comes from the programs the login shell knows.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_window_that_asks_while_the_login_shell_is_read_hears_of_the_path_that_lasts() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::{Duration, Instant};
+
+    let scratch = scratch();
+    let bin = scratch.root.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let asked = scratch.root.join("asked");
+    // An xdg-mime only the login shell's PATH leads to; it writes down what it was asked.
+    std::fs::write(
+        bin.join("xdg-mime"),
+        format!("#!/bin/sh\necho \"$@\" >> '{}'\nexit 0\n", asked.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(bin.join("xdg-mime"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let home = scratch.root.join("home");
+    let data = scratch.root.join("muxus-data");
+    let mut options = crate::BackendOptions::sandbox(&data, &home);
+    let mut environment = options.local_environment.take().unwrap();
+    environment.vars.remove("APPIMAGE");
+    environment.vars.insert("PATH".into(), "/nowhere".into());
+    let (ready, wait) = std::sync::mpsc::channel::<()>();
+    let wait = Mutex::new(wait);
+    let lasting = format!("{}:/usr/bin:/bin", bin.display());
+    options.local_environment_source = Some(Arc::new(move || {
+        let _ = wait.lock().unwrap().recv();
+        let mut environment = environment.clone();
+        environment.vars.insert("PATH".into(), lasting.clone());
+        environment
+    }));
+    let backend = crate::Backend::start_blocking(options).unwrap();
+    // Should the question wait for the environment where it is asked, the test goes on
+    // after a while and says so, not never.
+    let give_up = ready.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(5));
+        let _ = give_up.send(());
+    });
+    let state = run(async {
+        let mut asking = std::pin::pin!(backend.link_handlers());
+        let started = Instant::now();
+        let early = futures_lite::future::poll_once(asking.as_mut()).await;
+        assert!(early.is_none(), "answered before the login shell was read");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "asking stood still while the login shell was read"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            futures_lite::future::poll_once(asking.as_mut())
+                .await
+                .is_none()
+        );
+        assert!(!asked.exists());
+        ready.send(()).unwrap();
+        asking.await
+    })
+    .unwrap()
+    .unwrap();
+    assert_eq!(state.unavailable, None);
+    assert!(!state.ssh.is_default && !state.telnet.is_default);
+    let asked = std::fs::read_to_string(&asked).unwrap();
+    assert!(asked.contains("x-scheme-handler/ssh"), "{asked}");
+    assert!(asked.contains("x-scheme-handler/telnet"), "{asked}");
+    run(backend.shutdown());
+}
+
 #[cfg(target_os = "linux")]
 fn run<T>(future: impl std::future::Future<Output = T>) -> T {
     tokio::runtime::Builder::new_current_thread()

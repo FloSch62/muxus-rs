@@ -67,6 +67,19 @@ const BATCH_TIMEOUT: Duration = Duration::from_secs(60);
 /// Pod lists and topology files can be large, but not this large.
 const MAX_OUTPUT: usize = 16 * 1024 * 1024;
 
+/// Where the Rex app for macOS keeps its `rex`, under the home folder: in its own support
+/// folder and on no PATH. The app itself looks there last, after the PATH and ~/.local/bin.
+pub const REX_APP_CLI_DIR: &str = "Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS";
+
+/// Where a host's tools are looked for beyond the PATH a command gets, as a line of sh.
+/// ~/.local/bin is where tools a user installed for themselves live, Rex among them, and
+/// /opt/homebrew/bin is Homebrew's on a Mac.
+pub fn host_tool_path() -> String {
+    format!(
+        r#"PATH="$PATH:/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin:/snap/bin:/opt/homebrew/bin:$HOME/.local/bin:$HOME/{REX_APP_CLI_DIR}""#
+    )
+}
+
 const SECTION: &str = "@@muxus-env:";
 const EXIT: &str = "@@muxus-env-exit:";
 const MISSING: &str = "@@muxus-env-missing";
@@ -78,8 +91,7 @@ pub fn probe_script(probes: &[Probe]) -> String {
     let mut lines: Vec<String> = vec![
         "LC_ALL=C".into(),
         "export LC_ALL".into(),
-        r#"PATH="$PATH:/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin:/snap/bin""#
-            .into(),
+        host_tool_path(),
         "export PATH".into(),
         r#"muxus_limit="""#.into(),
         format!(
@@ -255,20 +267,53 @@ fn local_command(program: &str, env: Option<&HashMap<String, String>>) -> tokio:
     command
 }
 
+/// Probes fed to an `sh` that a program of this computer starts: its own, or one inside
+/// something the program reaches into, as `wsl.exe` does (`shellProbeRunner`). `env` is the
+/// environment the program starts in; `None` keeps this process's.
+pub fn shell_probe_runner(
+    file: impl Into<String>,
+    args: Vec<String>,
+    env: Option<HashMap<String, String>>,
+) -> ProbeRunner {
+    let program = Arc::new((file.into(), args, env));
+    Arc::new(move |probes| {
+        let program = program.clone();
+        Box::pin(async move {
+            let (file, args, env) = program.as_ref();
+            Ok(run_shell(file, args, probes, env.as_ref()).await)
+        })
+    })
+}
+
 #[cfg(unix)]
 async fn run_local(probes: Vec<Probe>, env: Option<&HashMap<String, String>>) -> ProbeResults {
+    run_shell("sh", &["-s".to_string()], probes, env).await
+}
+
+async fn run_shell(
+    file: &str,
+    args: &[String],
+    probes: Vec<Probe>,
+    env: Option<&HashMap<String, String>>,
+) -> ProbeResults {
     use std::process::Stdio;
     use tokio::io::AsyncWriteExt;
     if probes.is_empty() {
         return ProbeResults::new();
     }
-    let child = local_command("sh", env)
-        .arg("-s")
+    let mut command = local_command(file, env);
+    command
+        .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .spawn();
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    let child = command.spawn();
     let Ok(mut child) = child else {
         return ProbeResults::new();
     };

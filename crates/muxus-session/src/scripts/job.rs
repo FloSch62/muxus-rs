@@ -320,6 +320,7 @@ impl Job {
         }
         let session = DialSession(self.backend.open_session(TerminalClientMessage::Dial {
             profile: target.profile.clone(),
+            quiet: None,
         }));
         let drive = async {
             let handle = &session.0;

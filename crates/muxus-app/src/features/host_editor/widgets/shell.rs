@@ -22,7 +22,31 @@ use muxus_ui::widgets::{Button, ButtonColor, ButtonVariant, Tab};
 
 pub type Action = Rc<dyn Fn(&mut Window, &mut App)>;
 /// Called with the connection type picked in the "Add host" tabs.
-pub type KindHandler = Rc<dyn Fn(SavedHostKind, &mut Window, &mut App)>;
+pub type KindHandler = Rc<dyn Fn(ConnectionKind, &mut Window, &mut App)>;
+
+/// What the editor adds (`ConnectionKind`): a kind of saved host, or the Rex and tmux
+/// sessions of a host, which are listed rather than saved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ConnectionKind {
+    Saved(SavedHostKind),
+    Rex,
+}
+
+impl ConnectionKind {
+    /// The kind's id in the client (`'ssh'`, `'rex'`, …).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ConnectionKind::Saved(kind) => kind.as_str(),
+            ConnectionKind::Rex => "rex",
+        }
+    }
+}
+
+impl From<SavedHostKind> for ConnectionKind {
+    fn from(kind: SavedHostKind) -> Self {
+        ConnectionKind::Saved(kind)
+    }
+}
 /// Called with the id of the section picked in the rail.
 pub type SectionHandler = Rc<dyn Fn(SharedString, &mut Window, &mut App)>;
 /// Called on Save (`false`) or Save & connect (`true`).
@@ -68,24 +92,67 @@ impl SectionTab {
 }
 
 /// The connection types the "Add host" tabs offer, in order.
-pub const CONNECTION_KINDS: [(SavedHostKind, &str, &str); 8] = [
-    (SavedHostKind::Ssh, "SSH", "DnsOutlined"),
-    (SavedHostKind::Telnet, "Telnet", "LanguageOutlined"),
-    (SavedHostKind::Serial, "Serial", "UsbOutlined"),
-    (SavedHostKind::Rdp, "RDP", "DesktopWindowsOutlined"),
-    (SavedHostKind::Vnc, "VNC", "ScreenShareOutlined"),
-    (SavedHostKind::Gnmi, "gNMI", "SensorsOutlined"),
-    (SavedHostKind::Netconf, "NETCONF", "AccountTreeOutlined"),
-    (SavedHostKind::Web, "Web", "PublicOutlined"),
+pub const CONNECTION_KINDS: [(ConnectionKind, &str, &str); 9] = [
+    (
+        ConnectionKind::Saved(SavedHostKind::Ssh),
+        "SSH",
+        "DnsOutlined",
+    ),
+    (
+        ConnectionKind::Saved(SavedHostKind::Telnet),
+        "Telnet",
+        "LanguageOutlined",
+    ),
+    (
+        ConnectionKind::Saved(SavedHostKind::Serial),
+        "Serial",
+        "UsbOutlined",
+    ),
+    (ConnectionKind::Rex, "Rex / tmux", "TerminalOutlined"),
+    (
+        ConnectionKind::Saved(SavedHostKind::Rdp),
+        "RDP",
+        "DesktopWindowsOutlined",
+    ),
+    (
+        ConnectionKind::Saved(SavedHostKind::Vnc),
+        "VNC",
+        "ScreenShareOutlined",
+    ),
+    (
+        ConnectionKind::Saved(SavedHostKind::Gnmi),
+        "gNMI",
+        "SensorsOutlined",
+    ),
+    (
+        ConnectionKind::Saved(SavedHostKind::Netconf),
+        "NETCONF",
+        "AccountTreeOutlined",
+    ),
+    (
+        ConnectionKind::Saved(SavedHostKind::Web),
+        "Web",
+        "PublicOutlined",
+    ),
 ];
+
+/// The icon of a saved host kind among the connection types.
+pub fn connection_kind_icon(kind: SavedHostKind) -> &'static str {
+    CONNECTION_KINDS
+        .iter()
+        .find(|(value, _, _)| *value == ConnectionKind::Saved(kind))
+        .map_or("DnsOutlined", |(_, _, icon)| icon)
+}
 
 /// Everything the shell shows besides the section content.
 pub struct ShellProps {
     pub title: SharedString,
     pub storage: SharedString,
     /// Set while creating a new host to offer the connection-type switch.
-    pub kind: Option<SavedHostKind>,
+    pub kind: Option<ConnectionKind>,
     pub on_kind: Option<KindHandler>,
+    /// Whether the switch offers "Rex / tmux": only where the form behind it is built.
+    pub rex_offered: bool,
     pub sections: Vec<SectionTab>,
     pub section: SharedString,
     pub on_section: SectionHandler,
@@ -151,7 +218,7 @@ pub fn editor_shell(
         .mt(-Theme::spacing(1.5))
         .pt(Theme::spacing(1.5));
     if let (Some(kind), Some(on_kind)) = (props.kind, props.on_kind.clone()) {
-        body = body.child(type_tabs(theme, kind, on_kind));
+        body = body.child(type_tabs(theme, kind, props.rex_offered, on_kind));
     }
     let rail = section_rail(
         theme,
@@ -181,6 +248,11 @@ pub fn editor_shell(
                     .pt(Theme::spacing(1.5))
                     .pr(Theme::spacing(0.5))
                     .pb(Theme::spacing(1.))
+                    // A switch or checkbox hangs 11px out to the left of its label's row, so
+                    // its mark lines up with the text around it. The scroll box clips there:
+                    // reach that far out, and pad the reach back.
+                    .ml(-Theme::spacing(1.5))
+                    .pl(Theme::spacing(1.5))
                     .child(content),
             ),
     );
@@ -219,7 +291,9 @@ pub fn editor_shell(
     actions = actions
         .child(div().flex_1())
         .child(
-            Button::new("editor-cancel", "Cancel").on_click(move |_, window, cx| close(window, cx)),
+            Button::new("editor-cancel", "Cancel")
+                .disabled(props.busy)
+                .on_click(move |_, window, cx| close(window, cx)),
         )
         .child(
             Button::new("editor-save", props.save_label.clone())
@@ -286,7 +360,12 @@ fn section_rail(
 }
 
 /// `ConnectionTypeTabs`: full-width tabs over a divider.
-fn type_tabs(theme: &Theme, kind: SavedHostKind, on_kind: KindHandler) -> impl IntoElement {
+fn type_tabs(
+    theme: &Theme,
+    kind: ConnectionKind,
+    rex_offered: bool,
+    on_kind: KindHandler,
+) -> impl IntoElement {
     let mut row = div()
         .flex()
         .flex_none()
@@ -294,6 +373,9 @@ fn type_tabs(theme: &Theme, kind: SavedHostKind, on_kind: KindHandler) -> impl I
         .border_b_1()
         .border_color(theme.palette.divider);
     for (value, label, icon_name) in CONNECTION_KINDS {
+        if value == ConnectionKind::Rex && !rex_offered {
+            continue;
+        }
         let handler = on_kind.clone();
         row = row.child(
             Tab::new(
@@ -301,7 +383,9 @@ fn type_tabs(theme: &Theme, kind: SavedHostKind, on_kind: KindHandler) -> impl I
                 label,
                 value == kind,
             )
-            .fill()
+            // Each type gets the room its own label needs and a share of what is left:
+            // equal widths would cut the longest label short.
+            .fill_auto()
             // `gap: 0.5` plus the icon wrapper's 8px margin.
             .icon(icon_name, 12.)
             .min_height(40.)

@@ -4,7 +4,9 @@ set -e
 if [ "$1" = remove ] || [ "$1" = purge ]; then
     if command -v update-alternatives >/dev/null 2>&1; then
         update-alternatives --remove muxus /opt/Muxus/muxus || true
-    else
+    fi
+    # The link postinst made itself, where update-alternatives was missing or failed.
+    if [ -L /usr/bin/muxus ] && [ "$(readlink /usr/bin/muxus)" = /opt/Muxus/muxus ]; then
         rm -f /usr/bin/muxus
     fi
     if command -v update-desktop-database >/dev/null 2>&1; then

@@ -9,6 +9,7 @@ use super::*;
 fn linux() -> SettingsSearchContext {
     SettingsSearchContext {
         desktop: true,
+        mac: false,
         platform: Some("linux".into()),
     }
 }
@@ -57,19 +58,31 @@ fn ignores_case_accents_spaces_and_punctuation_inside_a_word() {
         labels("OSC52"),
         ["Allow terminal clipboard writes (OSC 52)"]
     );
+    // "GPU renderer (WebGL)" is not a setting here: GPUI always paints on the GPU.
+    assert!(labels("webgl").is_empty());
     assert!(labels("Thème").contains(&"Theme"));
 }
 
 #[test]
-fn finds_every_setting_of_a_section_by_its_name() {
+fn finds_every_setting_of_a_section_or_a_group_by_its_name() {
     let x11 = search_settings("x11 forwarding", &windows());
-    assert!(
-        x11.iter()
-            .any(|entry| entry.section == SettingsSection::X11)
+    assert_eq!(
+        x11.iter().map(|entry| entry.label).collect::<Vec<_>>(),
+        [
+            "Enable X11 forwarding",
+            "Forward X11 by default",
+            "Share the clipboard with X11 apps",
+        ]
     );
     assert!(
         x11.iter()
-            .any(|entry| entry.label == "Enable X11 forwarding")
+            .all(|entry| entry.section == SettingsSection::Ssh)
+    );
+    assert!(labels("rex tmux").contains(&"New terminals"));
+    let zoom = search_entries("zoom pane", &linux(), all_settings_search_entries());
+    assert!(
+        zoom.iter()
+            .any(|entry| entry.section == SettingsSection::Keyboard)
     );
 }
 
@@ -85,7 +98,14 @@ fn leaves_out_settings_that_do_not_exist_here() {
         ..linux()
     };
     assert!(labels_in("ssh links", &browser).is_empty());
-    assert_eq!(labels("ssh links"), ["SSH links"]);
+    assert_eq!(labels("ssh links")[0], "SSH links");
+    // The Option key is a Mac keyboard's, whatever the backend runs on.
+    assert!(labels("option as meta").is_empty());
+    let mac = SettingsSearchContext {
+        mac: true,
+        ..linux()
+    };
+    assert_eq!(labels_in("option as meta", &mac), ["Option key"]);
 }
 
 #[test]
@@ -98,10 +118,52 @@ fn drops_the_count_from_a_group_title() {
 }
 
 #[test]
-fn lists_each_setting_once() {
-    let keys: Vec<String> = SETTINGS_SEARCH_INDEX.iter().map(|e| e.key()).collect();
+fn lists_each_setting_once_shortcuts_included() {
+    let keys: Vec<String> = all_settings_search_entries()
+        .iter()
+        .map(|e| e.key())
+        .collect();
     let unique: BTreeSet<&String> = keys.iter().collect();
     assert_eq!(unique.len(), keys.len());
+}
+
+#[test]
+fn lists_every_command_of_the_keymap_under_keyboard() {
+    let rows: Vec<&str> = shortcut_search_entries()
+        .iter()
+        .filter(|entry| entry.kind != EntryKind::Group)
+        .map(|entry| entry.label)
+        .collect();
+    let titles: Vec<&str> = key_commands()
+        .iter()
+        .map(|command| command.title.as_str())
+        .collect();
+    assert_eq!(rows, titles);
+    assert!(
+        shortcut_search_entries()
+            .iter()
+            .all(|entry| entry.section == SettingsSection::Keyboard)
+    );
+    let split = &shortcut_search_entries()[0];
+    assert_eq!(split.group, Some("Panes"));
+    assert_eq!(split.keywords[..5], SHORTCUT_WORDS);
+}
+
+/// The Theme row is found by the name of every window theme (`ALL_APP_THEMES`).
+#[test]
+fn finds_the_theme_row_by_a_theme_s_name() {
+    use muxus_store::prefs::appearance::{DarkTheme, LightTheme};
+    let theme = SETTINGS_SEARCH_INDEX
+        .iter()
+        .find(|entry| entry.label == "Theme")
+        .unwrap();
+    let names: Vec<&str> = LightTheme::ALL
+        .iter()
+        .map(|theme| theme.name())
+        .chain(DarkTheme::ALL.iter().map(|theme| theme.name()))
+        .collect();
+    assert_eq!(theme.keywords[theme.keywords.len() - names.len()..], names);
+    assert_eq!(labels("dracula"), ["Theme"]);
 }
 
 // ---------------------------------------------------------------------------
@@ -112,19 +174,24 @@ fn lists_each_setting_once() {
 const FILE_SECTIONS: &[(&str, SettingsSection)] = &[
     ("view/about.rs", SettingsSection::About),
     ("view/appearance.rs", SettingsSection::Appearance),
-    ("view/custom_schemes.rs", SettingsSection::Appearance),
-    ("view/terminal.rs", SettingsSection::Terminal),
-    ("view/local_shells.rs", SettingsSection::LocalShells),
-    ("view/logging.rs", SettingsSection::Logging),
-    ("view/highlighting.rs", SettingsSection::Highlighting),
-    ("view/behavior.rs", SettingsSection::Behavior),
-    ("../desktop/links_view.rs", SettingsSection::Behavior),
-    ("view/x11.rs", SettingsSection::X11),
     ("view/keyboard.rs", SettingsSection::Keyboard),
-    ("view/passwords.rs", SettingsSection::Passwords),
+    ("view/logging.rs", SettingsSection::Logging),
+    ("view/sidebar.rs", SettingsSection::Sidebar),
+    ("view/ssh.rs", SettingsSection::Ssh),
+    ("view/tabs.rs", SettingsSection::Tabs),
+    ("view/terminal.rs", SettingsSection::Terminal),
+    ("view/input.rs", SettingsSection::Input),
+    ("view/custom_schemes.rs", SettingsSection::Terminal),
     ("view/data.rs", SettingsSection::Data),
+    ("view/highlighting.rs", SettingsSection::Highlighting),
+    ("../desktop/links_view.rs", SettingsSection::Ssh),
+    ("view/local_shells.rs", SettingsSection::LocalShells),
+    ("view/passwords.rs", SettingsSection::Passwords),
+    ("view/rex.rs", SettingsSection::Rex),
     ("view/shared_sessions.rs", SettingsSection::Data),
-    ("view/debug.rs", SettingsSection::Debug),
+    ("view/shortcuts.rs", SettingsSection::Keyboard),
+    ("view/troubleshooting.rs", SettingsSection::About),
+    ("view/x11.rs", SettingsSection::Ssh),
 ];
 
 /// Fields of the profile or scheme picked in a list, found through their group.

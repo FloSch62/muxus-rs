@@ -76,23 +76,29 @@ pub struct HyperHttp {
 impl HyperHttp {
     /// `version` goes into the User-Agent (`Muxus/<version>`).
     pub fn new(version: &str) -> Self {
+        Self::with_user_agent(format!("Muxus/{version}"))
+    }
+
+    /// The same client under another User-Agent, for the backend's other downloads.
+    pub fn with_user_agent(user_agent: impl Into<String>) -> Self {
         let mut roots = rustls::RootCertStore::empty();
         roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
         let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
+            rustls::crypto::aws_lc_rs::default_provider(),
         ))
         .with_safe_default_protocol_versions()
         .expect("the default protocol versions")
         .with_root_certificates(roots)
         .with_no_client_auth();
         Self {
-            user_agent: format!("Muxus/{version}"),
+            user_agent: user_agent.into(),
             tls: Arc::new(tls),
         }
     }
 
-    /// Follow redirects to the final answer; its status, headers and body.
-    async fn open(
+    /// Follow redirects to the final answer; its status, headers and body. An answer of any
+    /// status is `Ok`: the caller reads the status.
+    pub async fn open(
         &self,
         url: &str,
         accept: &str,

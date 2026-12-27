@@ -5,7 +5,7 @@ use muxus_ui::gpui_kit::{
     AnyElement, FontWeight, HighlightStyle, IntoElement, ParentElement, SharedString, Styled,
     StyledText, div,
 };
-use muxus_ui::theme::Theme;
+use muxus_ui::theme::{Theme, Tone};
 
 use super::logic::path_text::{PathSegment, PathTone, text_segments};
 use super::widgets::MONO;
@@ -41,7 +41,7 @@ pub fn styled_segments(
                 ..Default::default()
             }),
             PathTone::KeyValue => Some(HighlightStyle {
-                color: Some(p.secondary.main),
+                color: Some(theme.tone_text_color(Tone::Secondary)),
                 font_weight: Some(FontWeight(550.)),
                 ..Default::default()
             }),

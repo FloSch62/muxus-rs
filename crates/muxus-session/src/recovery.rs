@@ -114,8 +114,31 @@ pub fn is_diagnose_key(data: &str) -> bool {
     data == "d" || data == "D"
 }
 
+/// What an ended session's notice calls the way it ended.
+pub fn session_end_heading(
+    profile_kind: ProfileKind,
+    reason: ExitReason,
+    was_ready: bool,
+) -> &'static str {
+    if reason == ExitReason::Completed {
+        return "session ended";
+    }
+    // A local shell connects to nothing.
+    if profile_kind == ProfileKind::Local && reason == ExitReason::Failed {
+        return "could not start";
+    }
+    if was_ready {
+        "connection lost"
+    } else {
+        "could not connect"
+    }
+}
+
 /// The line that tells an ended session's user what a key press does.
-pub fn reconnect_prompt(diagnose: bool) -> &'static str {
+pub fn reconnect_prompt(diagnose: bool, profile_kind: Option<ProfileKind>) -> &'static str {
+    if profile_kind == Some(ProfileKind::Local) {
+        return "Press any key to start it again";
+    }
     if diagnose {
         "Press D to diagnose the connection, any other key to reconnect"
     } else {
@@ -125,16 +148,91 @@ pub fn reconnect_prompt(diagnose: bool) -> &'static str {
 
 /// The countdown line shown while an automatic reconnect is pending.
 pub fn auto_reconnect_notice(delay_ms: u64, attempt: usize, diagnose: bool) -> String {
-    let keys = if diagnose {
-        "D diagnoses, any other key reconnects now"
-    } else {
-        "any key reconnects now"
-    };
+    let diagnoses = if diagnose { "D diagnoses, " } else { "" };
     format!(
-        "Reconnecting in {}s (attempt {attempt} of {}) — {keys}",
+        "Reconnecting in {}s (attempt {attempt} of {}) — {diagnoses}Ctrl+C stops, any other key reconnects now",
         (delay_ms as f64 / 1000.0).round(),
         AUTO_RECONNECT_DELAYS_MS.len()
     )
+}
+
+/// Makes room below the cursor for what is said about an ended session. A program that was cut
+/// off leaves its screen there, and maybe a region it scrolled: that screen moves down, behind
+/// a blank row.
+pub const ENDED_SESSION_ROOM: &str = "\x1b7\x1b[r\x1b8\r\n\x1b[0m\x1b[L";
+
+/// A line in that room, which moves the rest down by the rows it takes. `color` is the SGR
+/// parameter the line is written in.
+pub fn ended_session_line(text: &str, color: &str, cols: usize) -> String {
+    let rows = text.encode_utf16().count().div_ceil(cols.max(1));
+    format!("\x1b[0m\x1b[{rows}L\x1b[{color}m{text}\x1b[0m\r\n")
+}
+
+/// What a click on words of a reconnect line does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecoveryAction {
+    Reconnect,
+    Diagnose,
+}
+
+/// A phrase of a reconnect line that names a key: `line[start..end]`, in bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RecoveryWords {
+    pub action: RecoveryAction,
+    /// What a click on them does.
+    pub hint: &'static str,
+    pub start: usize,
+    pub end: usize,
+}
+
+const RECONNECT_ENDINGS: [&str; 3] = ["to reconnect", "reconnects now", "to start it again"];
+const DIAGNOSE_ENDINGS: [&str; 2] = ["to diagnose the connection", "diagnoses"];
+
+/// The phrases of a reconnect line, each with the key it names and what that key does.
+pub fn recovery_words(line: &str) -> Vec<RecoveryWords> {
+    let mut words = Vec::new();
+    // `(?:Press )?any (?:other )?key (?:to reconnect|reconnects now|to start it again)$`
+    let reconnect = RECONNECT_ENDINGS.iter().find_map(|ending| {
+        let rest = line.strip_suffix(ending)?.strip_suffix("key ")?;
+        let rest = rest.strip_suffix("other ").unwrap_or(rest);
+        let rest = rest.strip_suffix("any ")?;
+        let start = rest.strip_suffix("Press ").unwrap_or(rest).len();
+        Some((start, *ending))
+    });
+    let Some((start, ending)) = reconnect else {
+        return words;
+    };
+    // `(?:Press )?D (?:to diagnose the connection|diagnoses)`, the first in the line.
+    let diagnose = line.char_indices().find_map(|(at, _)| {
+        let rest = &line[at..];
+        let named = rest
+            .strip_prefix("Press ")
+            .unwrap_or(rest)
+            .strip_prefix("D ")?;
+        let ending = DIAGNOSE_ENDINGS
+            .iter()
+            .find(|ending| named.starts_with(**ending))?;
+        Some((at, line.len() - named.len() + ending.len()))
+    });
+    if let Some((start, end)) = diagnose {
+        words.push(RecoveryWords {
+            action: RecoveryAction::Diagnose,
+            hint: "Click to diagnose the connection",
+            start,
+            end,
+        });
+    }
+    words.push(RecoveryWords {
+        action: RecoveryAction::Reconnect,
+        hint: if ending == "to start it again" {
+            "Click to start it again"
+        } else {
+            "Click to reconnect"
+        },
+        start,
+        end: line.len(),
+    });
+    words
 }
 
 /// Turn the exit message and close information into one user-facing explanation.
@@ -463,19 +561,152 @@ mod tests {
         assert!(is_diagnose_key("D"));
         assert!(!is_diagnose_key("\u{4}"));
         assert!(!is_diagnose_key("dd"));
-        assert_eq!(reconnect_prompt(false), "Press any key to reconnect");
+        assert_eq!(reconnect_prompt(false, None), "Press any key to reconnect");
         assert_eq!(
-            reconnect_prompt(true),
+            reconnect_prompt(true, None),
             "Press D to diagnose the connection, any other key to reconnect"
         );
         assert_eq!(
             auto_reconnect_notice(2_000, 1, false),
-            "Reconnecting in 2s (attempt 1 of 3) — any key reconnects now"
+            "Reconnecting in 2s (attempt 1 of 3) — Ctrl+C stops, any other key reconnects now"
         );
         assert_eq!(
             auto_reconnect_notice(5_000, 2, true),
-            "Reconnecting in 5s (attempt 2 of 3) — D diagnoses, any other key reconnects now"
+            "Reconnecting in 5s (attempt 2 of 3) — D diagnoses, Ctrl+C stops, any other key reconnects now"
         );
+    }
+
+    #[test]
+    fn speaks_of_starting_a_local_shell_not_of_connecting_to_it() {
+        use ExitReason::{Completed, Disconnected, Failed};
+        assert_eq!(
+            session_end_heading(ProfileKind::Local, Failed, false),
+            "could not start"
+        );
+        assert_eq!(
+            session_end_heading(ProfileKind::Local, Disconnected, true),
+            "connection lost"
+        );
+        assert_eq!(
+            session_end_heading(ProfileKind::Local, Completed, true),
+            "session ended"
+        );
+        assert_eq!(
+            reconnect_prompt(false, Some(ProfileKind::Local)),
+            "Press any key to start it again"
+        );
+        assert_eq!(
+            reconnect_prompt(false, Some(ProfileKind::Serial)),
+            "Press any key to reconnect"
+        );
+    }
+
+    #[test]
+    fn calls_a_connection_lost_only_once_there_was_one() {
+        use ExitReason::{Disconnected, Failed};
+        assert_eq!(
+            session_end_heading(ProfileKind::Ssh, Failed, false),
+            "could not connect"
+        );
+        assert_eq!(
+            session_end_heading(ProfileKind::Telnet, Failed, true),
+            "connection lost"
+        );
+        assert_eq!(
+            session_end_heading(ProfileKind::Ssh, Disconnected, true),
+            "connection lost"
+        );
+    }
+
+    // ---- the clickable words of a reconnect line ----
+
+    fn words(line: &str) -> Vec<(RecoveryAction, &str, &str)> {
+        recovery_words(line)
+            .into_iter()
+            .map(|words| (words.action, &line[words.start..words.end], words.hint))
+            .collect()
+    }
+
+    #[test]
+    fn the_words_are_found_in_every_wording_of_the_line() {
+        use RecoveryAction::{Diagnose, Reconnect};
+        let diagnose = "Click to diagnose the connection";
+        assert_eq!(
+            words(reconnect_prompt(true, Some(ProfileKind::Ssh))),
+            [
+                (Diagnose, "Press D to diagnose the connection", diagnose),
+                (
+                    Reconnect,
+                    "any other key to reconnect",
+                    "Click to reconnect"
+                ),
+            ]
+        );
+        assert_eq!(
+            words(reconnect_prompt(false, None)),
+            [(
+                Reconnect,
+                "Press any key to reconnect",
+                "Click to reconnect"
+            )]
+        );
+        assert_eq!(
+            words(reconnect_prompt(false, Some(ProfileKind::Local))),
+            [(
+                Reconnect,
+                "Press any key to start it again",
+                "Click to start it again"
+            )]
+        );
+        assert_eq!(
+            words(&auto_reconnect_notice(2_000, 1, true)),
+            [
+                (Diagnose, "D diagnoses", diagnose),
+                (
+                    Reconnect,
+                    "any other key reconnects now",
+                    "Click to reconnect"
+                ),
+            ]
+        );
+        assert_eq!(
+            words(&auto_reconnect_notice(2_000, 1, false)),
+            [(
+                Reconnect,
+                "any other key reconnects now",
+                "Click to reconnect"
+            )]
+        );
+        let disabled = format!(
+            "Automatic reconnect disabled. {}",
+            reconnect_prompt(false, None)
+        );
+        assert_eq!(
+            words(&disabled),
+            [(
+                Reconnect,
+                "Press any key to reconnect",
+                "Click to reconnect"
+            )]
+        );
+    }
+
+    #[test]
+    fn the_words_are_not_found_in_other_output() {
+        assert!(words("[connection lost: The remote connection closed unexpectedly.]").is_empty());
+        assert!(words("Checking the connection …").is_empty());
+        assert!(words("the device will reconnect").is_empty());
+    }
+
+    #[test]
+    fn a_line_about_an_ended_session_moves_what_is_below_it_down_by_its_rows() {
+        assert_eq!(
+            ended_session_line("Cancelled.", "90", 80),
+            "\x1b[0m\x1b[1L\x1b[90mCancelled.\x1b[0m\r\n"
+        );
+        let long = "x".repeat(81);
+        assert!(ended_session_line(&long, "1;36", 80).starts_with("\x1b[0m\x1b[2L\x1b[1;36mx"));
+        assert_eq!(ENDED_SESSION_ROOM, "\x1b7\x1b[r\x1b8\r\n\x1b[0m\x1b[L");
     }
 
     // ---- closing the tab when the shell exits ----

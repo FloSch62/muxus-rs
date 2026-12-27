@@ -222,12 +222,28 @@ fn line_text(text: &Rope, starts: &[usize], line: usize) -> String {
     content
 }
 
-/// The General Text highlighter: tokens cached per line, retokenized for the lines an edit
-/// touched (General Text keeps no state from one line to the next).
+/// What a tokenizer carries from one line to the next (Monarch's state stack); 0 at the start.
+pub type LineState = u32;
+
+/// A Monarch grammar as a function: the tokens of one line read in a state, and the state
+/// the next line is read in.
+pub type LineTokenizer = fn(&str, LineState) -> (Vec<LineToken>, LineState);
+
+fn general_text_line(line: &str, _: LineState) -> (Vec<LineToken>, LineState) {
+    (tokenize_line(line), 0)
+}
+
+/// The highlighter of a Monarch grammar: tokens cached per line, retokenized for the lines an
+/// edit touched and for those after them whose state it changed (General Text keeps no state
+/// from one line to the next; the Nokia SR grammars carry open strings and quiet blocks).
 pub struct GeneralTextHighlighter {
+    language: &'static str,
+    tokenizer: LineTokenizer,
     text: Rope,
     starts: Vec<usize>,
     lines: Vec<Vec<LineToken>>,
+    /// The state after each line.
+    states: Vec<LineState>,
     /// Document brackets with their color.
     brackets: Vec<(usize, BracketColor)>,
 }
@@ -240,40 +256,79 @@ impl Default for GeneralTextHighlighter {
 
 impl GeneralTextHighlighter {
     pub fn new() -> Self {
+        Self::of(GENERAL_TEXT_LANGUAGE_ID, general_text_line)
+    }
+
+    /// The highlighter of another Monarch grammar, under its language's name.
+    pub fn of(language: &'static str, tokenizer: LineTokenizer) -> Self {
         Self {
+            language,
+            tokenizer,
             text: Rope::new(),
             starts: vec![0],
             lines: vec![Vec::new()],
+            states: vec![0],
             brackets: Vec::new(),
+        }
+    }
+
+    /// Read every line again, from the first.
+    fn tokenize_all(&mut self, text: &Rope, starts: &[usize]) {
+        let mut state = 0;
+        self.lines.clear();
+        self.states.clear();
+        for line in 0..starts.len() {
+            let (tokens, next) = (self.tokenizer)(&line_text(text, starts, line), state);
+            self.lines.push(tokens);
+            self.states.push(next);
+            state = next;
         }
     }
 
     /// Take the new text, retokenizing what `edit` changed (everything without one).
     pub fn sync(&mut self, edit: Option<&InputEdit>, text: &Rope) {
         let starts = line_starts(text);
+        let cached = self.lines.len() == self.starts.len() && self.states.len() == self.lines.len();
         match edit {
-            Some(edit) if self.lines.len() == self.starts.len() => {
+            Some(edit) if cached => {
                 let old_first = line_of(&self.starts, edit.start_byte);
-                let old_last = line_of(&self.starts, edit.old_end_byte);
+                let old_last = line_of(&self.starts, edit.old_end_byte)
+                    .min(self.lines.len().saturating_sub(1));
                 let new_first = line_of(&starts, edit.start_byte);
                 let new_last = line_of(&starts, edit.new_end_byte);
-                let fresh: Vec<Vec<LineToken>> = (new_first..=new_last)
-                    .map(|line| tokenize_line(&line_text(text, &starts, line)))
-                    .collect();
-                let old_last = old_last.min(self.lines.len().saturating_sub(1));
+                // The state the lines after the edit were read in.
+                let mut before = self.states[old_last];
+                let mut state = match old_first.min(new_first) {
+                    0 => 0,
+                    line => self.states[line - 1],
+                };
+                let mut fresh = Vec::new();
+                let mut fresh_states = Vec::new();
+                for line in new_first..=new_last {
+                    let (tokens, next) = (self.tokenizer)(&line_text(text, &starts, line), state);
+                    fresh.push(tokens);
+                    fresh_states.push(next);
+                    state = next;
+                }
                 self.lines.splice(old_first..=old_last, fresh);
+                self.states.splice(old_first..=old_last, fresh_states);
+                // A string or a block the edit opened or closed: the lines after it are read
+                // again, until one ends in the state it ended in before.
+                let mut line = new_last + 1;
+                while state != before && self.lines.len() == starts.len() && line < starts.len() {
+                    before = self.states[line];
+                    let (tokens, next) = (self.tokenizer)(&line_text(text, &starts, line), state);
+                    self.lines[line] = tokens;
+                    self.states[line] = next;
+                    state = next;
+                    line += 1;
+                }
             }
-            _ => {
-                self.lines = (0..starts.len())
-                    .map(|line| tokenize_line(&line_text(text, &starts, line)))
-                    .collect();
-            }
+            _ => self.tokenize_all(text, &starts),
         }
         if self.lines.len() != starts.len() {
             // The edit did not line up with the cache; start over.
-            self.lines = (0..starts.len())
-                .map(|line| tokenize_line(&line_text(text, &starts, line)))
-                .collect();
+            self.tokenize_all(text, &starts);
         }
         self.starts = starts;
         self.text = text.clone();
@@ -307,8 +362,10 @@ impl GeneralTextHighlighter {
     }
 }
 
-/// Monaco's indentation folding (no language folds General Text otherwise): a line folds the
-/// lines after it that are indented deeper, up to the last of them.
+/// Monaco's indentation folding (`computeRanges` of `indentRangeProvider.ts`, for a
+/// language that is not off-side; no language folds General Text otherwise): a line folds
+/// the lines after it up to the next that is indented no deeper, the blank ones before
+/// that one included. Each fold is its first line and the last line it hides.
 pub fn indentation_folds(lines: &[String], tab_size: usize) -> Vec<(usize, usize)> {
     let indent = |line: &str| -> Option<usize> {
         let mut width = 0;
@@ -321,22 +378,28 @@ pub fn indentation_folds(lines: &[String], tab_size: usize) -> Vec<(usize, usize
         }
         None
     };
-    let indents: Vec<Option<usize>> = lines.iter().map(|line| indent(line)).collect();
+    // From the last line up: the open blocks, each with its indentation and the line the
+    // block above it ends before. The first never closes (Monaco's indent of -1).
+    let mut open: Vec<(Option<usize>, usize)> = vec![(None, lines.len())];
     let mut folds = Vec::new();
-    for (start, level) in indents.iter().enumerate() {
-        let Some(level) = *level else { continue };
-        let mut end = None;
-        for (line, deeper) in indents.iter().enumerate().skip(start + 1) {
-            match deeper {
-                None => continue,
-                Some(deeper) if *deeper > level => end = Some(line),
-                Some(_) => break,
+    for (line, text) in lines.iter().enumerate().rev() {
+        let Some(level) = indent(text) else { continue };
+        let level = Some(level);
+        if open.last().is_some_and(|(indent, _)| *indent > level) {
+            while open.last().is_some_and(|(indent, _)| *indent > level) {
+                open.pop();
+            }
+            let end = open.last().map_or(lines.len(), |(_, above)| *above) - 1;
+            if end > line {
+                folds.push((line, end));
             }
         }
-        if let Some(end) = end {
-            folds.push((start, end));
+        match open.last_mut() {
+            Some((indent, above)) if *indent == level => *above = line,
+            _ => open.push((level, line)),
         }
     }
+    folds.reverse();
     folds
 }
 
@@ -351,6 +414,8 @@ pub fn remote_editor_highlighters(probe: SharedProbe) -> InputHighlighterFactory
                 Box::new(GeneralTextHighlighter::new()),
                 &probe,
             ))
+        } else if let Some(sr) = crate::features::sr_language::grammar::highlighter(language) {
+            Some(probe_highlighter(Box::new(sr), &probe))
         } else {
             grammars(language)
         }
@@ -359,7 +424,7 @@ pub fn remote_editor_highlighters(probe: SharedProbe) -> InputHighlighterFactory
 
 impl InputHighlighter for GeneralTextHighlighter {
     fn language(&self) -> SharedString {
-        GENERAL_TEXT_LANGUAGE_ID.into()
+        self.language.into()
     }
 
     fn update(
@@ -429,12 +494,18 @@ impl InputHighlighter for GeneralTextHighlighter {
     }
 
     fn fold_ranges(&self, _text: &Rope) -> Vec<FoldRange> {
+        // The Nokia SR grammars leave folding to srpls: Monaco asks their folding provider
+        // and nobody else, so a config its server does not know has no folds.
+        if self.language != GENERAL_TEXT_LANGUAGE_ID {
+            return Vec::new();
+        }
         let lines: Vec<String> = (0..self.starts.len())
             .map(|line| line_text(&self.text, &self.starts, line))
             .collect();
+        // The editor hides the lines between a range's two ends.
         indentation_folds(&lines, 2)
             .into_iter()
-            .map(|(start, end)| FoldRange::new(start, end))
+            .map(|(start, end)| FoldRange::new(start, end + 1))
             .collect()
     }
 }
@@ -615,12 +686,30 @@ mod tests {
         );
     }
 
+    /// What Monaco's `computeRanges` answers for the same lines (run under Node).
     #[test]
     fn folds_deeper_indented_lines() {
-        let lines: Vec<String> = ["a", "  b", "", "  c", "d", "  e"]
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
-        assert_eq!(indentation_folds(&lines, 2), vec![(0, 3), (4, 5)]);
+        let folds = |lines: &[&str]| {
+            let lines: Vec<String> = lines.iter().map(|s| s.to_string()).collect();
+            indentation_folds(&lines, 2)
+        };
+        assert_eq!(
+            folds(&["a", "  b", "", "  c", "d", "  e"]),
+            [(0, 3), (4, 5)]
+        );
+        // The blank lines before the next line at the block's own depth fold with it.
+        assert_eq!(
+            folds(&["a", "  b", "  c", "", "d", "  e", "", ""]),
+            [(0, 3), (4, 7)]
+        );
+        assert_eq!(
+            folds(&["a", "  b", "    c", "  d", "", "e"]),
+            [(0, 4), (1, 2)]
+        );
+        // A tab reaches the next tab stop.
+        assert_eq!(folds(&["a", "\tb", "  c", "d"]), [(0, 2)]);
+        assert_eq!(folds(&["  a", "b", "  c"]), [(1, 2)]);
+        assert_eq!(folds(&["a", "", "  b", "c"]), [(0, 2)]);
+        assert_eq!(folds(&["a", "b", ""]), Vec::<(usize, usize)>::new());
     }
 }

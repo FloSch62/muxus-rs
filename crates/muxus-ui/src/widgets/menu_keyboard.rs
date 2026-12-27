@@ -52,6 +52,8 @@ struct Entry {
     focus: FocusHandle,
     selected: bool,
     label: SharedString,
+    /// The row of choices it stands in side by side with others, if it does.
+    row: Option<ElementId>,
 }
 
 /// The items of one open menu, rebuilt every frame as they are laid out.
@@ -59,14 +61,40 @@ struct Entry {
 pub(crate) struct Registry {
     items: RefCell<Vec<Entry>>,
     handles: RefCell<HashMap<ElementId, FocusHandle>>,
+    /// The items of the submenus open off this menu, at any depth.
+    nested: RefCell<Vec<FocusHandle>>,
 }
 
 impl Registry {
-    fn handles(&self) -> Vec<FocusHandle> {
+    /// Whether `focus` is an item of this menu or of a submenu open off it.
+    pub(crate) fn holds(&self, focus: &FocusHandle) -> bool {
+        self.items
+            .borrow()
+            .iter()
+            .any(|entry| entry.focus == *focus)
+            || self.nested.borrow().contains(focus)
+    }
+
+    /// Every item the keyboard can be on: this menu's and its open submenus'.
+    fn every_handle(&self) -> Vec<FocusHandle> {
+        let mut handles = self.handles();
+        handles.extend(self.nested.borrow().iter().cloned());
+        handles
+    }
+
+    pub(crate) fn handles(&self) -> Vec<FocusHandle> {
         self.items
             .borrow()
             .iter()
             .map(|entry| entry.focus.clone())
+            .collect()
+    }
+
+    fn rows(&self) -> Vec<Option<ElementId>> {
+        self.items
+            .borrow()
+            .iter()
+            .map(|entry| entry.row.clone())
             .collect()
     }
 
@@ -79,7 +107,7 @@ impl Registry {
     }
 
     /// `autoFocusItem` on a `selectedMenu`: the selected item, else the first.
-    fn initial(&self) -> Option<FocusHandle> {
+    pub(crate) fn initial(&self) -> Option<FocusHandle> {
         let items = self.items.borrow();
         items
             .iter()
@@ -98,6 +126,42 @@ pub(crate) fn register_item(
     selected: bool,
     cx: &mut App,
 ) -> Option<FocusHandle> {
+    register(id, label, selected, None, cx)
+}
+
+/// The focus a [`super::MenuChoice`] takes as an item of the menu being laid out: one of
+/// the choices of `row` that stand side by side, or a stop of the list by itself.
+pub(crate) fn register_choice(
+    id: &ElementId,
+    label: &SharedString,
+    row: Option<&ElementId>,
+    cx: &mut App,
+) -> Option<FocusHandle> {
+    register(id, label, false, row.cloned(), cx)
+}
+
+fn register(
+    id: &ElementId,
+    label: &SharedString,
+    selected: bool,
+    row: Option<ElementId>,
+    cx: &mut App,
+) -> Option<FocusHandle> {
+    let registry = SCOPES.with(|scopes| scopes.borrow().last().cloned())?;
+    let focus = item_focus(id, cx)?;
+    registry.items.borrow_mut().push(Entry {
+        id: id.clone(),
+        focus: focus.clone(),
+        selected,
+        label: label.clone(),
+        row,
+    });
+    Some(focus)
+}
+
+/// The focus the item `id` of the menu being laid out has or will have,
+/// without making it one of the menu's items yet.
+pub(crate) fn item_focus(id: &ElementId, cx: &mut App) -> Option<FocusHandle> {
     let registry = SCOPES.with(|scopes| scopes.borrow().last().cloned())?;
     let focus = registry
         .handles
@@ -105,12 +169,6 @@ pub(crate) fn register_item(
         .entry(id.clone())
         .or_insert_with(|| cx.focus_handle())
         .clone();
-    registry.items.borrow_mut().push(Entry {
-        id: id.clone(),
-        focus: focus.clone(),
-        selected,
-        label: label.clone(),
-    });
     Some(focus)
 }
 
@@ -151,14 +209,6 @@ impl MenuScope {
     }
 }
 
-impl IntoElement for MenuScope {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
-
 impl Element for MenuScope {
     type RequestLayoutState = ();
     type PrepaintState = ();
@@ -179,9 +229,23 @@ impl Element for MenuScope {
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
         self.registry.items.borrow_mut().clear();
-        SCOPES.with(|scopes| scopes.borrow_mut().push(self.registry.clone()));
+        self.registry.nested.borrow_mut().clear();
+        let parent = SCOPES.with(|scopes| {
+            let mut scopes = scopes.borrow_mut();
+            let parent = scopes.last().cloned();
+            scopes.push(self.registry.clone());
+            parent
+        });
         let layout = self.child.request_layout(window, cx);
         SCOPES.with(|scopes| scopes.borrow_mut().pop());
+        // A submenu's items are the menu's too, where Tab and the focus going
+        // back are concerned.
+        if let Some(parent) = parent {
+            parent
+                .nested
+                .borrow_mut()
+                .extend(self.registry.every_handle());
+        }
         // Items that are gone take their focus with them.
         let live: HashSet<ElementId> = self
             .registry
@@ -314,6 +378,43 @@ pub fn step(key: &str, current: Option<usize>, count: usize) -> Option<usize> {
     }
 }
 
+/// [`step`] for a list in which some items stand side by side in a row (`rows` names the
+/// row of each item that is in one): the color flags in the menu of a tab. Up and Down
+/// take such a row as one stop: they enter it at its near end and leave it in one step.
+/// Left and Right walk the row and wrap in it; outside a row they are not the list's keys.
+pub fn step_in_rows<R: PartialEq>(
+    key: &str,
+    current: Option<usize>,
+    rows: &[Option<R>],
+) -> Option<usize> {
+    let count = rows.len();
+    let row = |index: usize| rows.get(index).and_then(Option::as_ref);
+    let Some((at, own)) = current.and_then(|at| Some((at, row(at)?))) else {
+        // Left and Right are not the keys of a plain row.
+        return step(key, current, count);
+    };
+    let beside = |index: usize| row(index) == Some(own);
+    match key {
+        "down" => (1..count)
+            .map(|step| (at + step) % count)
+            .find(|&index| !beside(index)),
+        "up" => (1..count)
+            .map(|step| (at + count - step) % count)
+            .find(|&index| !beside(index)),
+        "left" | "right" => {
+            let members: Vec<usize> = (0..count).filter(|&index| beside(index)).collect();
+            let place = members.iter().position(|&index| index == at)?;
+            let next = if key == "left" {
+                place + members.len() - 1
+            } else {
+                place + 1
+            };
+            Some(members[next % members.len()])
+        }
+        _ => step(key, current, count),
+    }
+}
+
 /// An open menu's focus bookkeeping between frames.
 pub(crate) struct MenuFocus {
     pub(crate) container: FocusHandle,
@@ -353,17 +454,13 @@ impl MenuFocus {
             let Some(previous) = previous else {
                 return;
             };
-            let items = this.registry.handles();
+            let items = this.registry.every_handle();
             let container = this.container.clone();
             cx.defer(move |cx| {
                 let _ = handle.update(cx, |_, window, cx| {
-                    let stranded = match window.focused(cx) {
-                        None => true,
-                        Some(focused) => focused == container || items.contains(&focused),
-                    };
-                    if stranded {
-                        window.focus(&previous, cx);
-                    }
+                    let own =
+                        |focused: &FocusHandle| *focused == container || items.contains(focused);
+                    crate::widgets::focus::return_keys(&previous, own, window, cx);
                 });
             });
         })
@@ -389,43 +486,67 @@ impl MenuFocus {
         };
         let items = self.registry.handles();
         let current = items.iter().position(|item| *item == focused);
+        let key = event.keystroke.key.as_str();
         // Only the items' own keys: a search field inside the menu keeps its own.
         if current.is_none() && focused != self.container {
+            // A submenu walks its own list and closes on Escape; Tab from
+            // there closes the whole menu, as it does from a row here.
+            if key == "tab" && self.registry.nested.borrow().contains(&focused) {
+                dismiss(window, cx);
+                return true;
+            }
             return false;
         }
-        let keystroke = &event.keystroke;
-        let key = keystroke.key.as_str();
-        let modifiers = keystroke.modifiers;
         if matches!(key, "escape" | "tab") {
             dismiss(window, cx);
             return true;
         }
-        if modifiers.control || modifiers.alt || modifiers.platform || modifiers.function {
-            return false;
-        }
-        if let Some(index) = step(key, current, items.len()) {
-            window.focus(&items[index], cx);
-            return true;
-        }
-        // The character typed (a named key like "left" is none).
-        let text = keystroke
-            .key_char
-            .clone()
-            .or_else(|| (key.chars().count() == 1).then(|| key.to_string()));
-        let typed = text
-            .as_deref()
-            .filter(|text| text.chars().count() == 1 && key != "space")
-            .and_then(|text| text.chars().next())
-            .filter(|ch| !ch.is_control());
-        if let Some(ch) = typed {
-            let labels = self.registry.labels();
-            if let Some(index) = self.type_ahead.key(ch, Instant::now(), &labels, current) {
-                window.focus(&items[index], cx);
-            }
-            return true;
-        }
-        false
+        list_key_down(&self.registry, &mut self.type_ahead, event, window, cx)
     }
+}
+
+/// The keys of one list of items (`MenuList`): the arrows, Home and End move
+/// the focus among `registry`'s items, and typing jumps to the next one that
+/// starts with what was typed. True when the list used the key.
+pub(crate) fn list_key_down(
+    registry: &Registry,
+    type_ahead: &mut TypeAhead,
+    event: &KeyDownEvent,
+    window: &mut Window,
+    cx: &mut App,
+) -> bool {
+    let items = registry.handles();
+    let current = window
+        .focused(cx)
+        .and_then(|focused| items.iter().position(|item| *item == focused));
+    let keystroke = &event.keystroke;
+    let key = keystroke.key.as_str();
+    let modifiers = keystroke.modifiers;
+    if modifiers.control || modifiers.alt || modifiers.platform || modifiers.function {
+        return false;
+    }
+    if let Some(index) = step_in_rows(key, current, &registry.rows()) {
+        window.focus(&items[index], cx);
+        return true;
+    }
+    // The character typed (a named key like "left" is none).
+    let text = keystroke
+        .key_char
+        .clone()
+        .or_else(|| (key.chars().count() == 1).then(|| key.to_string()));
+    let typed = text
+        .as_deref()
+        .filter(|text| text.chars().count() == 1 && key != "space")
+        .and_then(|text| text.chars().next())
+        .filter(|ch| !ch.is_control());
+    if let Some(ch) = typed {
+        let labels = registry.labels();
+        if let Some(index) = type_ahead.key(ch, Instant::now(), &labels, current) {
+            window.focus(&items[index], cx);
+        }
+        return true;
+    }
+    false
 }
 
 #[cfg(test)]
@@ -450,6 +571,47 @@ mod tests {
         assert_eq!(step("end", Some(1), 3), Some(2));
         assert_eq!(step("left", Some(1), 3), None);
         assert_eq!(step("down", None, 0), None);
+    }
+
+    /// The menu of a tab in the client: Down from "Pin tab" lands on the first flag and the
+    /// next Down on "Split right"; Up from "Split right" lands on the last choice of the row
+    /// and the next Up on "Pin tab"; Left and Right go round the row.
+    #[test]
+    fn a_row_of_choices_is_one_stop_for_up_and_down_and_walked_by_left_and_right() {
+        // Pin tab, three flags, Split right.
+        let rows = [None, Some("flags"), Some("flags"), Some("flags"), None];
+        assert_eq!(step_in_rows("down", Some(0), &rows), Some(1));
+        assert_eq!(step_in_rows("down", Some(1), &rows), Some(4));
+        assert_eq!(step_in_rows("down", Some(2), &rows), Some(4));
+        assert_eq!(step_in_rows("up", Some(4), &rows), Some(3));
+        assert_eq!(step_in_rows("up", Some(3), &rows), Some(0));
+        assert_eq!(step_in_rows("up", Some(2), &rows), Some(0));
+        assert_eq!(step_in_rows("right", Some(1), &rows), Some(2));
+        assert_eq!(step_in_rows("right", Some(3), &rows), Some(1));
+        assert_eq!(step_in_rows("left", Some(1), &rows), Some(3));
+        assert_eq!(step_in_rows("left", Some(2), &rows), Some(1));
+        assert_eq!(step_in_rows("home", Some(2), &rows), Some(0));
+        assert_eq!(step_in_rows("end", Some(2), &rows), Some(4));
+        // A plain item keeps Left and Right for whoever wants them (a submenu).
+        assert_eq!(step_in_rows("right", Some(0), &rows), None);
+        assert_eq!(step_in_rows("left", Some(4), &rows), None);
+        assert_eq!(step_in_rows("down", Some(4), &rows), Some(0));
+        assert_eq!(step_in_rows("up", Some(0), &rows), Some(4));
+        // A row at the end of its list: Down leaves it for the first item.
+        let ends = [None, Some("a"), Some("a")];
+        assert_eq!(step_in_rows("down", Some(1), &ends), Some(0));
+        assert_eq!(step_in_rows("up", Some(0), &ends), Some(2));
+        // A list that is one row has nowhere to go up or down.
+        let only = [Some("a"), Some("a")];
+        assert_eq!(step_in_rows("down", Some(0), &only), None);
+        assert_eq!(step_in_rows("right", Some(1), &only), Some(0));
+        // Two rows, one after the other, are two stops.
+        let two = [Some("a"), Some("a"), Some("b"), Some("b")];
+        assert_eq!(step_in_rows("down", Some(0), &two), Some(2));
+        assert_eq!(step_in_rows("up", Some(3), &two), Some(1));
+        // Nothing has the keyboard yet: as in a plain list.
+        assert_eq!(step_in_rows::<&str>("down", None, &rows), Some(0));
+        assert_eq!(step_in_rows::<&str>("down", None, &[]), None);
     }
 
     #[test]

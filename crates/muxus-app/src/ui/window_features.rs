@@ -16,11 +16,16 @@ use muxus_app::features::forwarding::model::ForwardsSummary;
 use muxus_app::features::forwarding::panel::{
     ForwardingPanel, ForwardingPanelEvent, forwarding_panel,
 };
+use muxus_app::features::forwarding::refresh::live_connections_key;
+use muxus_app::features::forwarding::start::DialPrompt;
 use muxus_app::features::history::view::{HistoryEvent, open_history};
 use muxus_app::features::notices::update_view::{
     UpdateNoticeEvent, UpdateNotification, update_notification,
 };
 use muxus_app::features::settings::{SettingsSection, SettingsTarget};
+use muxus_app::features::sftp::background_transfers::{
+    BackgroundTransferProgress, background_transfer_progress,
+};
 use muxus_app::features::sftp::dialogs::DialogHost;
 use muxus_app::features::vault::send::{
     SecretSender, SecretSenderEvent, install_secret_sender, secret_sender,
@@ -52,7 +57,7 @@ struct GlobalWorkspaceBus(WorkspaceBus);
 
 impl Global for GlobalWorkspaceBus {}
 
-fn workspace_bus(cx: &mut App) -> WorkspaceBus {
+pub(crate) fn workspace_bus(cx: &mut App) -> WorkspaceBus {
     if let Some(bus) = cx.try_global::<GlobalWorkspaceBus>() {
         return bus.0.clone();
     }
@@ -97,6 +102,10 @@ impl WorkspaceLayoutHost for ShellLayoutHost {
         let layout = layout_from_core(layout);
         let groups = groups.to_vec();
         let _ = self.shell.update(cx, |shell, cx| {
+            // What the terminals show is stored first: a restored tab that has the id of an
+            // open one starts its terminal over from that (`snapshots.dispose()` of a
+            // terminal that leaves).
+            shell.flush_snapshots(cx);
             shell
                 .tabs
                 .restore(&layout, RestoreWorkspaceOptions { connect_remote });
@@ -133,20 +142,28 @@ impl WorkspaceLayoutHost for ShellLayoutHost {
     }
 }
 
+/// The keys of the sign-in questions the sidebar's forwarding panel asks start with this.
+const SIDEBAR_TUNNEL_PROMPTS: &str = "tunnel-prompt:";
+
 /// The window's feature state.
 pub struct WindowFeatures {
     pub layout_mirror: Rc<RefCell<LayoutMirror>>,
     pub command_buttons: Option<Entity<CommandButtons>>,
     pub action_bar: Option<Entity<ActionBar>>,
     pub multi_exec_control: Option<Entity<MultiExecControl>>,
+    /// The sidebar's Port forwarding view, made when it first comes to the front.
     pub forwarding: Option<Entity<ForwardingPanel>>,
-    pub forwarding_open: bool,
     pub dialog_host: Option<Entity<DialogHost>>,
     pub update_notice: Option<Entity<UpdateNotification>>,
     pub secret_sender: Option<Entity<SecretSender>>,
     pub vault_unlock: Option<Entity<VaultStartupUnlock>>,
+    /// The progress of the transfers no file browser on screen shows, at the window's bottom
+    /// left (`<BackgroundTransferProgress />` of `App.tsx`).
+    pub background_transfers: Option<Entity<BackgroundTransferProgress>>,
     /// The vault's startup question is on screen: it has the keyboard.
     pub vault_blocking: bool,
+    /// Where the window stands with its unsaved files while it closes (`ui::closing`).
+    pub leaving: crate::ui::closing::Leaving,
     /// The window's script job (`ui::scripts`), made on first use.
     pub scripts: Option<(
         Entity<muxus_app::features::scripts::ScriptJobs>,
@@ -164,12 +181,13 @@ impl Default for WindowFeatures {
             action_bar: None,
             multi_exec_control: None,
             forwarding: None,
-            forwarding_open: false,
             dialog_host: None,
             update_notice: None,
             secret_sender: None,
             vault_unlock: None,
+            background_transfers: None,
             vault_blocking: false,
+            leaving: Default::default(),
             scripts: None,
             _subscriptions: Vec::new(),
             _tasks: Vec::new(),
@@ -207,6 +225,10 @@ impl AppShell {
             this.publish_layout(cx);
             cx.notify();
         }));
+        // `useTabsStore.subscribe` of the workspace runtime: whatever changed the tabs told the
+        // window to draw again, and the runtime hears of it then. A click on a tab or on the
+        // name of a group changes no more than which tab is in front, and that is saved too.
+        subscriptions.push(cx.observe_self(|this, cx| this.publish_layout(cx)));
         self.features.command_buttons = Some(model);
         self.features.action_bar = Some(bar);
         self.features.multi_exec_control = Some(control);
@@ -217,6 +239,7 @@ impl AppShell {
             muxus_app::features::sftp::local_open::install_dialog_host(host.clone(), cx);
         }
         self.features.dialog_host = Some(host);
+        self.features.background_transfers = Some(background_transfer_progress(cx));
 
         // Secrets typed into terminals, asking for the master password here.
         let shell = cx.entity().downgrade();
@@ -305,10 +328,14 @@ impl AppShell {
                 workspaces.update(cx, |workspaces, _| workspaces.window_focused());
             }
         }));
-        // Closing the window saves its layout and its terminals' output first.
+        // Closing the window asks about its unsaved files, then saves its layout and its
+        // terminals' output.
         let closing = cx.entity().downgrade();
-        muxus_ui::widgets::window_frame::on_close_request(window, cx, move |_, cx| {
+        muxus_ui::widgets::window_frame::on_close_request(window, cx, move |window, cx| {
             if let Some(shell) = closing.upgrade() {
+                if !shell.update(cx, |shell, cx| shell.close_when_settled(window, cx)) {
+                    return false;
+                }
                 shell.update(cx, |shell, cx| shell.flush_snapshots(cx));
                 let workspaces = shell.read(cx).workspaces.clone();
                 if let Some(workspaces) = workspaces {
@@ -357,11 +384,9 @@ impl AppShell {
         let multi_exec = self.multi_exec.read(cx).state().clone();
         let changed = {
             let mut mirror = self.features.layout_mirror.borrow_mut();
-            let changed = mirror.tabs.tabs != self.tabs.tabs
-                || mirror.tabs.root != self.tabs.root
-                || mirror.tabs.active_pane_id != self.tabs.active_pane_id
-                || mirror.tabs.active_id != self.tabs.active_id
-                || mirror.multi_exec != multi_exec;
+            // All of it: a layout also saves what only the groups, the tab views and the
+            // tiling say (the share of a tab view, a tab's place in its row).
+            let changed = mirror.tabs != self.tabs || mirror.multi_exec != multi_exec;
             if changed {
                 mirror.tabs = self.tabs.clone();
                 mirror.multi_exec = multi_exec;
@@ -460,6 +485,9 @@ impl AppShell {
             window,
             cx,
         );
+        // A workspace that takes the place of the tabs asks about their unsaved files first.
+        let question = self.unsaved_files_question(window, cx);
+        dialog.update(cx, |dialog, _| dialog.ask_about_unsaved_files(question));
         self.mount_overlay(
             "workspaces",
             dialog,
@@ -631,49 +659,83 @@ impl AppShell {
         view.read(cx).cursor_anchor()
     }
 
-    /// The forwarding panel beside the canvas.
+    /// The sidebar's Port forwarding view: bring it to the front, or put it away, which
+    /// brings the hosts back (`setForwardingOpen` of `state/ui.ts`).
     pub fn set_forwarding_open(&mut self, open: bool, cx: &mut Context<Self>) {
-        self.features.forwarding_open = open;
-        if open && self.features.forwarding.is_none() {
-            let Some(backend) = self.data.backend() else {
-                return;
-            };
-            let panel = forwarding_panel(backend, cx);
-            let subscription =
-                cx.subscribe(
-                    &panel,
-                    |this, _, event: &ForwardingPanelEvent, cx| match event {
-                        ForwardingPanelEvent::Close => this.set_forwarding_open(false, cx),
-                        ForwardingPanelEvent::Prompt { prompt, reply } => {
-                            use muxus_app::features::forwarding::start::DialPrompt;
-                            let prompt = match prompt.clone() {
-                                DialPrompt::Auth(info) => {
-                                    crate::ui::prompts::SessionPrompt::Auth(info)
-                                }
-                                DialPrompt::HostKey(challenge) => {
-                                    crate::ui::prompts::SessionPrompt::HostKey(challenge)
-                                }
-                            };
-                            this.prompt_seq += 1;
-                            let key = format!("tunnel-prompt:{}", this.prompt_seq);
-                            this.queue_prompt(
-                                key,
-                                prompt,
-                                Some(crate::ui::prompts::PromptReply::Tunnel(reply.clone())),
-                                cx,
-                            );
-                        }
-                    },
-                );
+        let shows = self.rail.sidebar.set_forwarding_open(open);
+        self.sidebar_asked(shows, cx);
+    }
+
+    /// The forwarding panel is made when its view first comes to the front; whether it is
+    /// in front is the sidebar's to say (`forwardingOpen`). It and the panels of the tool
+    /// panes hear when a connection of this window comes or goes.
+    pub fn sync_forwarding_panel(&mut self, cx: &mut Context<Self>) {
+        let open = self.rail.sidebar.forwarding_open;
+        // `useDialPrompts`: the questions the panel started leave the window with it.
+        if self.panels.forwarding_front && !open {
+            self.close_prompts_under(SIDEBAR_TUNNEL_PROMPTS, cx);
+        }
+        self.panels.forwarding_front = open;
+        if open
+            && self.features.forwarding.is_none()
+            && let Some(backend) = self.panels_backend()
+        {
+            let panel = forwarding_panel(backend, None, cx);
+            let subscription = cx.subscribe(&panel, |this, _, event, cx| {
+                this.on_forwarding_panel_event(SIDEBAR_TUNNEL_PROMPTS, event, cx)
+            });
             self.features._subscriptions.push(subscription);
             self.features.forwarding = Some(panel);
         }
-        cx.notify();
+        // `useForwardingRefresh`: a session's own forwards start while it connects and end
+        // with it, so the lists are read again the moment a connection comes or goes.
+        let connections =
+            live_connections_key(self.tabs.tabs.iter().map(|tab| tab.conn_id.as_deref()));
+        if self.panels.connections.as_ref() != Some(&connections) {
+            self.panels.connections = Some(connections);
+            for panel in self.forwarding_panels() {
+                panel.update(cx, |panel, cx| panel.connections_changed(cx));
+            }
+        }
+    }
+
+    /// Every forwarding panel of the window: the sidebar's and the tool panes'.
+    fn forwarding_panels(&self) -> Vec<Entity<ForwardingPanel>> {
+        self.features
+            .forwarding
+            .iter()
+            .cloned()
+            .chain(self.canvas.tools.forwarding_panels())
+            .collect()
+    }
+
+    /// A forwarding panel's dial asks a sign-in question: it is one of the window's
+    /// questions, under a key that starts with the panel's own `prefix`, so the panel's
+    /// questions can be taken back with it.
+    pub(crate) fn on_forwarding_panel_event(
+        &mut self,
+        prefix: &str,
+        event: &ForwardingPanelEvent,
+        cx: &mut Context<Self>,
+    ) {
+        let ForwardingPanelEvent::Prompt { prompt, reply } = event;
+        let prompt = match prompt.clone() {
+            DialPrompt::Auth(info) => crate::ui::prompts::SessionPrompt::Auth(info),
+            DialPrompt::HostKey(challenge) => crate::ui::prompts::SessionPrompt::HostKey(challenge),
+        };
+        self.prompt_seq += 1;
+        let key = format!("{prefix}{}", self.prompt_seq);
+        self.queue_prompt(
+            key,
+            prompt,
+            Some(crate::ui::prompts::PromptReply::Tunnel(reply.clone())),
+            cx,
+        );
     }
 
     /// Forwards changed elsewhere (a tunnel started from the launcher).
     pub fn refresh_forwards(&mut self, cx: &mut Context<Self>) {
-        if let Some(panel) = &self.features.forwarding {
+        for panel in self.forwarding_panels() {
             panel.update(cx, |panel, cx| panel.refresh(cx));
         }
     }
@@ -714,6 +776,7 @@ impl AppShell {
 
     /// Note whether the vault's startup question is open (it keeps the keyboard then).
     pub fn sync_feature_state(&mut self, cx: &App) {
+        self.sync_shell_pictures(cx);
         self.features.vault_blocking = self
             .features
             .vault_unlock
@@ -721,13 +784,17 @@ impl AppShell {
             .is_some_and(|unlock| !unlock.read(cx).ready());
     }
 
-    /// The window-wide layers: the question host, the secret sender's prompt, the vault's
-    /// startup unlock and the update notice.
+    /// The question host, which draws over the feature dialogs: one of them may be what asks
+    /// (the workspace dialog, about files with unsaved changes).
+    pub fn question_layer(&self) -> Option<AnyElement> {
+        let host = self.features.dialog_host.as_ref()?;
+        Some(host.clone().into_any_element())
+    }
+
+    /// The window-wide layers under the feature dialogs: the secret sender's prompt, the
+    /// vault's startup unlock, the update notice and the progress of background transfers.
     pub fn feature_layers(&self) -> Vec<AnyElement> {
         let mut layers = Vec::new();
-        if let Some(host) = &self.features.dialog_host {
-            layers.push(host.clone().into_any_element());
-        }
         if let Some(sender) = &self.features.secret_sender {
             layers.push(sender.clone().into_any_element());
         }
@@ -736,6 +803,9 @@ impl AppShell {
         }
         if let Some(notice) = &self.features.update_notice {
             layers.push(notice.clone().into_any_element());
+        }
+        if let Some(transfers) = &self.features.background_transfers {
+            layers.push(transfers.clone().into_any_element());
         }
         layers
     }

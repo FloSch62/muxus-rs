@@ -1,7 +1,13 @@
-[build]
-# Several builds run side by side on one machine; keep each one modest.
-jobs = 3
+# No `jobs` cap here: a build on its own uses every core. Builds that run side by side on one
+# machine (several checkouts, several agents) go through hack/cargo-gate.sh instead, which
+# lets three of them run at once, machine-wide, and gives each a third of the cores:
+#
+#   hack/cargo-gate.sh test -p muxus-ssh --lib --tests
+#
+# Every checkout keeps its one default target directory. A second one (CARGO_TARGET_DIR)
+# costs another 5 GB for the dependencies before anything of ours is built; see "Building on
+# Linux" in docs/architecture.md for keeping the one small.
 
 [alias]
-# Workspace checks and tasks: `cargo xtask ci|layering|style|vcxsrv` (see xtask/src/main.rs).
+# Workspace checks and tasks: `cargo xtask ci|layering|style|targets|vcxsrv` (see xtask/src/main.rs).
 xtask = "run --quiet --package xtask --"

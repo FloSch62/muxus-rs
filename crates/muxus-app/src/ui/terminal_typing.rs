@@ -7,14 +7,15 @@
 
 use std::path::PathBuf;
 
-use muxus_app::features::launcher::catalog::BreakState;
 use muxus_app::session::LinkInput;
 use muxus_app::session::recovery::terminal_notice;
 use muxus_app::state::paste_progress::PasteProgress;
 use muxus_app::state::tabs::TabPatch;
 use muxus_core::input_modes::{TerminalInputModes, host_terminal_input_modes};
 use muxus_core::protocol::{PasteProgressState, TerminalClientMessage};
-use muxus_term_view::muxus_term::send_text_file::{TextFileOutcome, text_file_outcome};
+use muxus_term_view::muxus_term::send_text_file::{
+    TextFileOutcome, can_send_text_file, text_file_outcome,
+};
 use muxus_term_view::muxus_term::typed_input::{TypedInput, typed_input};
 use muxus_ui::gpui_kit::{AppContext, Context, PathPromptOptions, Window};
 use muxus_ui::theme::Status;
@@ -184,9 +185,12 @@ impl AppShell {
         true
     }
 
-    /// `canSendTextFile`: the serial, Telnet and SSH sessions that take BREAK, once attached.
+    /// `canSendTextFile`: a serial, Telnet or SSH session, once attached.
     pub fn can_send_text_file(&self, tab_id: &str) -> bool {
-        BreakState::of(self.tabs.tab(tab_id)) == BreakState::Ready
+        self.tabs.tab(tab_id).is_some_and(|tab| {
+            let (kind, status, connection) = crate::ui::terminal::line_session_facts(tab);
+            can_send_text_file(kind, status, connection)
+        })
     }
 
     /// `requestSendTextFile`: ask for a local text file to type into the tab; false when the

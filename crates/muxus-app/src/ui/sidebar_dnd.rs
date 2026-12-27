@@ -11,12 +11,14 @@
 use std::collections::BTreeSet;
 use std::time::Duration;
 
+use muxus_app::features::hosts_tab::DraggedHosts;
 use muxus_app::hosts::RowNode;
 use muxus_app::hosts::organization::{DropEdge, host_order_after_drop};
 use muxus_app::hosts::tree::{
     ContainerRef, TREE_ROOT_KEY, folder_key, root_folder_keys, sibling_folder_keys,
     sibling_host_keys,
 };
+use muxus_app::sidebar::host_drag::HostDragState;
 use muxus_app::sidebar::row_style::{
     TREE_BASE_INSET, TREE_ROW_GAP, TREE_ROW_HEIGHT, TREE_ROW_PITCH, indent_px,
 };
@@ -24,6 +26,7 @@ use muxus_app::sidebar::tree_dnd::{
     DragSource, DropTarget, can_drop, container_for, drag_source_for_row, drop_target_for_row,
     dropped_folder_path, folder_order_after_drop, is_pure_reorder, same_target, target_path,
 };
+use muxus_store::prefs::state::SidebarHostView;
 use muxus_ui::gpui_kit::{
     AnyElement, App, AppContext, Context, DragMoveEvent, InteractiveElement, IntoElement,
     ParentElement, Render, Stateful, StatefulInteractiveElement, Styled, Task, Window, div, px,
@@ -179,17 +182,47 @@ impl SessionSidebar {
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> Stateful<muxus_ui::gpui_kit::Div> {
+        // The row of a session starts its own drag, whatever the order of the hosts
+        // (`with_session_drag`).
         if !self.reorder_enabled() {
             return element;
         }
         let row = &self.rows[index];
+        let primary = theme.palette.primary.main;
         // ssh_config file groups are defined by the config, not by drags.
         if matches!(row.node, RowNode::File { .. }) {
             return element;
         }
+        // The host a row is listed beneath, and whether the next row is listed there too.
+        let host_of =
+            |row: &muxus_app::hosts::VisibleNode| row.host.as_ref().map(|host| host.key.clone());
+        let next_host = self.rows.get(index + 1).and_then(host_of);
+        if matches!(row.node, RowNode::Session(_)) {
+            // After a host is after everything it lists: the line a dragged host would
+            // land on is drawn under the last row of the host, at the host's indent.
+            let host_key = host_of(row);
+            let last_of_host = host_key.is_some() && next_host != host_key;
+            let lands_after = host_key
+                .as_deref()
+                .is_some_and(|key| self.drag.edge_for(key) == Some(DropEdge::After));
+            if last_of_host && lands_after {
+                return element.child(
+                    div()
+                        .absolute()
+                        .left(px(indent_px(row.depth.saturating_sub(1))))
+                        .right(px(TREE_BASE_INSET))
+                        .bottom(px(-1.))
+                        .h(px(2.))
+                        .rounded(px(2.))
+                        .bg(primary),
+                );
+            }
+            return element;
+        }
         let key = row.key.clone();
+        // A host that lists something beneath it shows that line under its last row.
+        let unfolded = next_host.as_deref() == Some(key.as_str());
         let dragged = self.drag.dragged_keys().contains(&key.as_str());
-        let primary = theme.palette.primary.main;
         let sidebar = cx.entity().downgrade();
         let mut element = element.on_drag(
             DraggedTreeRow { key: key.clone() },
@@ -219,7 +252,11 @@ impl SessionSidebar {
                     .border_color(primary),
             );
         }
-        if let Some(edge) = self.drag.edge_for(&key) {
+        if let Some(edge) = self
+            .drag
+            .edge_for(&key)
+            .filter(|edge| !(unfolded && *edge == DropEdge::After))
+        {
             // Inset to this row's own indent, so the line reads as "at this level".
             let line = div()
                 .absolute()
@@ -273,11 +310,24 @@ impl SessionSidebar {
             }),
         )
         .on_drop(cx.listener(|this, _: &DraggedTreeRow, _, cx| this.finish_drop(cx)))
+        // Hosts picked up in the hosts tab are filed here like the panel's own.
+        .on_drag_move(
+            cx.listener(|this, event: &DragMoveEvent<DraggedHosts>, _, cx| {
+                let position = event.event.position;
+                let inside = event.bounds.contains(&position)
+                    && (this.scroll.bounds().size.height <= px(0.)
+                        || this.scroll.bounds().contains(&position));
+                let y = inside.then(|| muxus_ui::zoom::unzoom(position.y - event.bounds.origin.y));
+                this.drag_over(y, cx);
+            }),
+        )
+        .on_drop(cx.listener(|this, _: &DraggedHosts, _, cx| this.finish_drop(cx)))
     }
 
     /// "Drop here for no folder", under the rows while something is dragged.
     pub(crate) fn root_drop_row(&self, theme: &Theme) -> Option<AnyElement> {
-        if !self.drag.active() {
+        // Only the tree takes drops on empty space, filing hosts under no folder.
+        if !self.drag.active() || self.host_view != SidebarHostView::Tree {
             return None;
         }
         let p = theme.palette;
@@ -321,20 +371,34 @@ impl SessionSidebar {
         };
         let next = match row_at(y, self.rows.len()) {
             Some((index, ratio)) => drop_target_for_row(&self.rows[index], f64::from(ratio)),
-            None => DropTarget::Root,
+            None => Some(DropTarget::Root),
         };
-        if !can_drop(&source, &next, &self.tree) {
+        // Only the tree shows the hosts in their own order, so only there can a drop say
+        // where among them a host should go. Where the order on screen is not the hosts'
+        // own, a spot between two rows means nothing: only a folder is somewhere to drop,
+        // and the flat list has none.
+        let view = self.host_view;
+        let next = next.filter(|next| match view {
+            SidebarHostView::Tree => true,
+            SidebarHostView::Scope => matches!(next, DropTarget::IntoFolder { .. }),
+            SidebarHostView::List => false,
+        });
+        let Some(next) = next.filter(|next| can_drop(&source, next, &self.tree)) else {
             self.drag.expand_timer = None;
             if self.drag.target.take().is_some() {
                 cx.notify();
             }
             return;
-        }
+        };
         if !same_target(self.drag.target.as_ref(), &next) {
             self.drag.target = Some(next.clone());
             cx.notify();
         }
-        // Hovering a collapsed folder opens it so its children become targets.
+        // Hovering a collapsed folder opens it so its children become targets, in the
+        // tree only: the other views show a folder's contents another way.
+        if view != SidebarHostView::Tree {
+            return;
+        }
         let DropTarget::IntoFolder { folder_key } = next else {
             return;
         };
@@ -461,6 +525,18 @@ impl SessionSidebar {
                     order,
                 }))
             }
+        }
+    }
+
+    /// The drag ended on something outside the panel that opens what was dragged
+    /// (`useHostDragStore`): the drag is handed over, and nothing of it is left here.
+    pub(crate) fn take_drag(&mut self, cx: &mut Context<Self>) -> HostDragState {
+        let source = self.drag.source.take();
+        self.reset_drag();
+        cx.notify();
+        HostDragState {
+            source,
+            over_canvas: true,
         }
     }
 

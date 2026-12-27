@@ -11,11 +11,12 @@
 use std::rc::Rc;
 
 use muxus_import::review::{
-    ImportVendor, SkippedPage, session_details, session_kind_label, skipped_session_name,
+    ImportVendor, SkippedPage, command_bar_details, command_bar_notes, session_details,
+    session_kind_label, skipped_session_name,
 };
 use muxus_import::{
     ConflictStrategy, ExistingHosts, ImportError, ImportReview, ImportedSession,
-    ImportedSessionKind, ImportedSshStorage, RestoreResult,
+    ImportedSessionKind, ImportedSshStorage, RestorePlan,
 };
 use muxus_session::Backend;
 use muxus_ui::gpui_kit::base::input::{InputEvent, InputState};
@@ -24,7 +25,7 @@ use muxus_ui::gpui_kit::{
     Hsla, InteractiveElement, IntoElement, KeyDownEvent, ParentElement, PathPromptOptions, Render,
     SharedString, StatefulInteractiveElement, Styled, Subscription, Window, div, px, relative,
 };
-use muxus_ui::icon::{MEDIUM, icon};
+use muxus_ui::icon::{MEDIUM, SMALL, icon};
 use muxus_ui::label::{label, paragraph};
 use muxus_ui::text::measure_text;
 use muxus_ui::theme::{ActiveTheme, Status, Theme, fonts, weight};
@@ -38,12 +39,16 @@ use muxus_ui::widgets::layer::modal_layer;
 use muxus_ui::widgets::progress::CircularProgress;
 use muxus_ui::widgets::{Alert, Button, ButtonColor, Checkbox, Chip};
 
-use super::apply::{existing_hosts, import_reviewed};
+use super::apply::{ImportPrefs, existing_hosts, import_reviewed};
 use crate::features::launcher::kit::show_toast;
 
 /// `SourceCard`'s minimum height and a session list's maximum height (`sx`).
 const SOURCE_CARD_MIN_HEIGHT: f32 = 180.;
 const SESSION_LIST_MAX_HEIGHT: f32 = 330.;
+/// The list of button bars scrolls past this height (`maxHeight: 260`).
+const COMMAND_BAR_LIST_MAX_HEIGHT: f32 = 260.;
+/// A bar lists this many of its notes, then how many more there are.
+const COMMAND_BAR_NOTES_SHOWN: usize = 20;
 const SKIPPED_LIST_MAX_HEIGHT: f32 = 180.;
 /// The skipped list's name column (`minmax(180px, 0.7fr) 1fr`).
 const SKIPPED_NAME_MIN_WIDTH: f32 = 180.;
@@ -66,11 +71,12 @@ pub enum ImportBusy {
 }
 
 /// What the dialog tells its owner.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum SessionImportEvent {
     Close,
-    /// Sessions were written: refresh the host catalog, then close.
-    Imported(RestoreResult),
+    /// Sessions were written: store the plan's local shell profiles and button
+    /// groups in the preferences, refresh the host catalog, then close.
+    Imported(RestorePlan),
 }
 
 /// The vendor's icon in the title and on the local-discovery card.
@@ -87,6 +93,7 @@ pub fn kind_icon(session: &ImportedSession) -> &'static str {
         ImportedSessionKind::Serial => "UsbOutlined",
         ImportedSessionKind::Rdp => "DesktopWindowsOutlined",
         ImportedSessionKind::Vnc => "ScreenShareOutlined",
+        ImportedSessionKind::Local => "ComputerOutlined",
         _ => "DnsOutlined",
     }
 }
@@ -104,6 +111,9 @@ pub struct SessionImportDialog {
     backend: Backend,
     vendor: ImportVendor,
     review: Option<ImportReview>,
+    /// The preferences an import is matched against, as the window had them
+    /// when the dialog opened.
+    prefs: ImportPrefs,
     existing: ExistingHosts,
     busy: Option<ImportBusy>,
     error: Option<String>,
@@ -144,6 +154,7 @@ impl SessionImportDialog {
             backend,
             vendor,
             review: None,
+            prefs: ImportPrefs::default(),
             existing: ExistingHosts::default(),
             busy: None,
             error: None,
@@ -156,11 +167,19 @@ impl SessionImportDialog {
         dialog
     }
 
+    /// The window's saved local shell profiles and command buttons, which
+    /// imported local-shell sessions and button bars are matched against.
+    pub fn set_prefs(&mut self, prefs: ImportPrefs, cx: &mut Context<Self>) {
+        self.prefs = prefs;
+        self.load_existing(cx);
+    }
+
     /// Read the hosts Muxus has, for the "Already exists" marks.
     fn load_existing(&mut self, cx: &mut Context<Self>) {
         let backend = self.backend.clone();
+        let prefs = self.prefs.clone();
         cx.spawn(async move |this, cx| {
-            if let Ok(existing) = existing_hosts(&backend).await {
+            if let Ok(existing) = existing_hosts(&backend, &prefs).await {
                 let _ = this.update(cx, |this, cx| {
                     this.existing = existing;
                     cx.notify();
@@ -292,22 +311,30 @@ impl SessionImportDialog {
         let Some(review) = self.review.clone() else {
             return;
         };
-        if review.selected_count() == 0 || self.busy.is_some() {
+        if !review.can_import() || self.busy.is_some() {
             return;
         }
         self.busy = Some(ImportBusy::Import);
         self.error = None;
         cx.notify();
         let backend = self.backend.clone();
+        let prefs = self.prefs.clone();
         let vendor = self.vendor;
         cx.spawn(async move |this, cx| {
-            let result = import_reviewed(&backend, &review).await;
+            let result = import_reviewed(&backend, &review, &prefs).await;
             let _ = this.update(cx, |this, cx| {
                 this.busy = None;
                 match result {
-                    Ok(Some(result)) => {
-                        show_toast(Status::Success, vendor.import_complete_message(&result), cx);
-                        cx.emit(SessionImportEvent::Imported(result));
+                    Ok(Some(plan)) => {
+                        let dropped = plan
+                            .command_bars
+                            .as_ref()
+                            .and_then(|bars| bars.dropped_warning());
+                        if let Some(warning) = dropped {
+                            show_toast(Status::Warning, warning, cx);
+                        }
+                        show_toast(Status::Success, vendor.plan_complete_message(&plan), cx);
+                        cx.emit(SessionImportEvent::Imported(plan));
                     }
                     Ok(None) => {}
                     Err(error) => {
@@ -755,29 +782,74 @@ impl SessionImportDialog {
                     ),
             );
         }
+        if !review.sessions().is_empty() {
+            stack = stack.children(self.render_sessions(theme, review, cx));
+        }
+        if !review.command_bars().is_empty() {
+            stack = stack.child(self.render_command_bars(theme, review, cx));
+        }
+        if review.has_conflicts(&self.existing) {
+            let keep = review.conflicts == ConflictStrategy::Keep;
+            let keep_label = review.keep_label(&self.existing);
+            stack = stack.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .child(form_label(self.vendor.conflict_label(), cx))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .child(self.radio(
+                                "import-conflict-keep",
+                                keep,
+                                keep_label,
+                                cx,
+                                |review| review.conflicts = ConflictStrategy::Keep,
+                            ))
+                            .child(self.radio(
+                                "import-conflict-replace",
+                                !keep,
+                                "Replace existing",
+                                cx,
+                                |review| review.conflicts = ConflictStrategy::Replace,
+                            )),
+                    ),
+            );
+        }
+        stack.into_any_element()
+    }
+
+    /// The filter with its "select all" button, and the sessions under it.
+    fn render_sessions(
+        &self,
+        theme: &Theme,
+        review: &ImportReview,
+        cx: &mut Context<Self>,
+    ) -> [AnyElement; 2] {
+        let p = theme.palette;
+        let typography = theme.typography;
         let toggle_all = cx.entity().downgrade();
-        stack = stack.child(
-            div()
-                .flex()
-                .items_center()
-                .gap(Theme::spacing(1.5))
-                .child(
-                    div().flex_1().min_w_0().child(
-                        FormField::input("import-search", &self.search)
-                            .placeholder("Filter sessions")
-                            .start(icon("SearchOutlined", SEARCH_ICON, p.text.secondary)),
-                    ),
-                )
-                .child(
-                    Button::new("import-toggle-all", review.toggle_all_label()).on_click(
-                        move |_, _, cx| {
-                            let _ = toggle_all.update(cx, |this, cx| {
-                                this.update_review(cx, ImportReview::toggle_all)
-                            });
-                        },
-                    ),
+        let filter = div()
+            .flex()
+            .items_center()
+            .gap(Theme::spacing(1.5))
+            .child(
+                div().flex_1().min_w_0().child(
+                    FormField::input("import-search", &self.search)
+                        .placeholder("Filter sessions")
+                        .start(icon("SearchOutlined", SEARCH_ICON, p.text.secondary)),
                 ),
-        );
+            )
+            .child(
+                Button::new("import-toggle-all", review.toggle_all_label()).on_click(
+                    move |_, _, cx| {
+                        let _ = toggle_all.update(cx, |this, cx| {
+                            this.update_review(cx, ImportReview::toggle_all)
+                        });
+                    },
+                ),
+            );
         let filtered: Vec<ImportedSession> =
             review.filtered_sessions().into_iter().cloned().collect();
         let mut list = div()
@@ -804,40 +876,146 @@ impl SessionImportDialog {
                 ),
             );
         }
-        stack = stack.child(list);
-        if review.conflicting_count(&self.existing) > 0 {
-            let keep = review.conflicts == ConflictStrategy::Keep;
-            let keep_label = review.keep_label(&self.existing);
-            stack = stack.child(
-                div()
+        [filter.into_any_element(), list.into_any_element()]
+    }
+
+    /// The button bars of the file with their skipped buttons and conversion notes, one
+    /// checkbox per bar (`CommandBarList`).
+    fn render_command_bars(
+        &self,
+        theme: &Theme,
+        review: &ImportReview,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let p = theme.palette;
+        let typography = theme.typography;
+        let mut list = div()
+            .id("import-command-bars")
+            .flex()
+            .flex_col()
+            .max_h(px(COMMAND_BAR_LIST_MAX_HEIGHT))
+            .overflow_y_scroll()
+            .rounded(px(theme.radius))
+            .border_1()
+            .border_color(p.divider)
+            .bg(p.background_paper);
+        for (index, bar) in review.command_bars().iter().enumerate() {
+            let conflict = review.is_bar_conflict(bar, &self.existing);
+            let entity = cx.entity().downgrade();
+            let toggle_id = bar.id.clone();
+            let checkbox = Checkbox::new(
+                SharedString::from(format!("import-bar-check-{}", bar.id)),
+                review.is_bar_selected(&bar.id),
+            )
+            .on_click(move |_, _, cx| {
+                let id = toggle_id.clone();
+                let _ = entity.update(cx, |this, cx| {
+                    this.update_review(cx, |review| review.toggle_bar(&id))
+                });
+            });
+            let mut text = div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w_0()
+                .my(Theme::spacing(0.75))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(Theme::spacing(1.))
+                        .min_w_0()
+                        .child(icon("FlashOnOutlined", SMALL, p.action.active))
+                        .child(
+                            label(bar.name.clone())
+                                .variant(typography.body2)
+                                .weight(weight::STRONG)
+                                .color(p.text.primary),
+                        ),
+                )
+                .child(
+                    paragraph(command_bar_details(bar))
+                        .variant(typography.body2)
+                        .color(p.text.secondary),
+                );
+            let notes = command_bar_notes(bar);
+            if !notes.is_empty() {
+                let more = notes.len().saturating_sub(COMMAND_BAR_NOTES_SHOWN);
+                let mut items = div()
                     .flex()
                     .flex_col()
-                    .child(form_label(
-                        "When a Muxus host already matches an imported session",
-                        cx,
-                    ))
-                    .child(
+                    .mt(Theme::spacing(0.5))
+                    .pl(Theme::spacing(2.));
+                let shown = notes
+                    .into_iter()
+                    .take(COMMAND_BAR_NOTES_SHOWN)
+                    .chain((more > 0).then(|| format!("…and {more} more")));
+                for note in shown {
+                    items = items.child(
                         div()
                             .flex()
-                            .flex_wrap()
-                            .child(self.radio(
-                                "import-conflict-keep",
-                                keep,
-                                keep_label,
-                                cx,
-                                |review| review.conflicts = ConflictStrategy::Keep,
-                            ))
-                            .child(self.radio(
-                                "import-conflict-replace",
-                                !keep,
-                                "Replace existing",
-                                cx,
-                                |review| review.conflicts = ConflictStrategy::Replace,
-                            )),
-                    ),
-            );
+                            .items_start()
+                            .gap(Theme::spacing(0.75))
+                            .child(label("•").variant(typography.body2).color(p.text.secondary))
+                            .child(
+                                div().flex_1().min_w_0().child(
+                                    paragraph(note)
+                                        .variant(typography.body2)
+                                        .color(p.text.secondary),
+                                ),
+                            ),
+                    );
+                }
+                text = text.child(items);
+            }
+            let mut row = div()
+                .relative()
+                .flex()
+                .items_start()
+                .w(relative(1.))
+                .pl(Theme::spacing(2.))
+                .pr(if conflict {
+                    Theme::spacing(CONFLICT_ROW_PADDING)
+                } else {
+                    Theme::spacing(2.)
+                })
+                .py(Theme::spacing(1.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .min_w(px(CHECK_COLUMN))
+                        // `edge="start"`: the checkbox's padding hangs into the gutter.
+                        .child(div().ml(-Theme::spacing(1.5)).child(checkbox)),
+                )
+                .child(text);
+            if conflict {
+                row = row.child(
+                    div()
+                        .absolute()
+                        .right(Theme::spacing(2.))
+                        .top_0()
+                        .bottom_0()
+                        .flex()
+                        .items_center()
+                        .child(Chip::new("Already exists").palette(p.warning)),
+                );
+            }
+            if index > 0 {
+                list = list.child(muxus_ui::widgets::display::divider(theme));
+            }
+            list = list.child(row);
         }
-        stack.into_any_element()
+        div()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .mb(Theme::spacing(0.75))
+                    .child(form_label("Button bars → command button groups", cx)),
+            )
+            .child(list)
+            .into_any_element()
     }
 }
 
@@ -936,7 +1114,7 @@ impl Render for SessionImportDialog {
             let import = entity.clone();
             let mut button = Button::new("import-run", import_button_label(review, self.busy))
                 .contained()
-                .disabled(busy || review.selected_count() == 0)
+                .disabled(busy || !review.can_import())
                 .on_click(move |_, _, cx| {
                     let _ = import.update(cx, |this, cx| this.import(cx));
                 });

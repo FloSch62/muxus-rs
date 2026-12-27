@@ -8,10 +8,11 @@ use std::cell::RefCell;
 use std::path::PathBuf;
 
 use muxus_core::api::{
-    LayoutVersion1, SessionLogCreateInput, SessionLogDirection, WorkspaceLayoutV1,
-    WorkspaceMultiExecGroup, WorkspaceNode, WorkspacePane, WorkspaceSaveRequest,
+    LayoutVersion1, OpenSshMetadataPatch, SessionLogCreateInput, SessionLogDirection,
+    WorkspaceLayoutV1, WorkspaceMultiExecGroup, WorkspaceNode, WorkspacePane, WorkspaceSaveRequest,
     WorkspaceTabLayout, WorkspaceTerminalTab,
 };
+use muxus_core::js::Patch;
 use muxus_core::protocol::{ProfileKind, SessionProfile, SshProfile};
 use muxus_session::Backend;
 use muxus_store::history::{HistoryEvent, PartPolicy};
@@ -83,6 +84,7 @@ pub fn demo_env(name: &str, prefs: impl FnOnce(&mut PrefsState)) -> DemoEnv {
     let backend = sandbox.backend().expect("start the sandboxed backend");
     let prefs = futures_lite::future::block_on(async {
         seed(&backend).await.expect("seed the demo data");
+        seed_host_icons(&backend).await;
         let mut state = backend.prefs().await.expect("read prefs");
         screenshot_prefs(&mut state, dark);
         prefs(&mut state);
@@ -94,6 +96,46 @@ pub fn demo_env(name: &str, prefs: impl FnOnce(&mut PrefsState)) -> DemoEnv {
         backend,
         prefs,
         dark,
+    }
+}
+
+/// The icons the demo's hosts carry (`DEMO_ICONS` of `hack/demo-hosts.mjs`), which
+/// `demo-env.mjs` writes into their metadata.
+const DEMO_ICONS: [(&str, &str); 9] = [
+    ("web-01", "debian"),
+    ("web-02", "debian"),
+    ("cache-01", "ubuntu"),
+    ("bastion", "bastion"),
+    ("db-01", "database"),
+    ("db-primary", "database"),
+    ("build-01", "ubuntu"),
+    ("core-switch (console)", "switch"),
+    ("win-build", "windows"),
+];
+
+/// Give the hosts of the sandbox their icons, the hosts of the SSH configuration by
+/// their alias and the saved ones by their name. A host the sandbox does not have is left out.
+async fn seed_host_icons(backend: &Backend) {
+    let icon = |name: &str| OpenSshMetadataPatch {
+        icon: Patch::Set(name.to_owned()),
+        ..OpenSshMetadataPatch::default()
+    };
+    let saved = backend
+        .saved_hosts()
+        .await
+        .map(|saved| saved.profiles)
+        .unwrap_or_default();
+    for (host, name) in DEMO_ICONS {
+        match saved.iter().find(|profile| profile.name == host) {
+            Some(profile) => {
+                let _ = backend
+                    .patch_saved_host_metadata(&profile.id, icon(name))
+                    .await;
+            }
+            None => {
+                let _ = backend.patch_ssh_host_metadata(host, icon(name)).await;
+            }
+        }
     }
 }
 
@@ -232,6 +274,8 @@ pub fn demo_pane_layout(name: &str, hosts: &[&str]) -> WorkspaceLayoutV1 {
                 color: None,
                 pinned: None,
                 offer_reconnect: true,
+                auto_title: None,
+                tool: None,
             })
         })
         .collect();
@@ -244,6 +288,9 @@ pub fn demo_pane_layout(name: &str, hosts: &[&str]) -> WorkspaceLayoutV1 {
             active_tab_id: first,
         })),
         active_pane_id: Some(format!("{slug}-pane")),
+        group_focus: None,
+        tab_views: None,
+        tiling: None,
     }
 }
 
@@ -339,8 +386,7 @@ pub fn run_demo(env: &DemoEnv, build: impl Fn(&mut Window, &mut App) -> AnyView 
         .run(move |cx| {
             muxus_ui::init(if dark { Mode::Dark } else { Mode::Light }, cx);
             crate::features::settings::SettingsPrefs::init(backend.clone(), prefs.clone(), cx);
-            let build = &build;
-            let handle =
+            let opening =
                 muxus_ui::gpui_kit::open_window(WindowOptions::default(), cx, move |window, cx| {
                     if fullscreen {
                         window.toggle_fullscreen();
@@ -348,9 +394,12 @@ pub fn run_demo(env: &DemoEnv, build: impl Fn(&mut Window, &mut App) -> AnyView 
                     let content = build(window, cx);
                     cx.new(|_| DemoScene { content })
                 });
-            if handle.is_err() {
-                eprintln!("the window did not open");
-                cx.quit();
-            }
+            cx.spawn(async move |cx| {
+                if opening.await.is_err() {
+                    muxus_os::console_error!("the window did not open");
+                    cx.update(|cx| cx.quit());
+                }
+            })
+            .detach();
         });
 }

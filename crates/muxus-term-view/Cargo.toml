@@ -10,18 +10,19 @@ build = "build.rs"
 
 [dependencies]
 async-channel = "2"
-gpui-kit = { version = "=0.10.0", features = ["assets", "tree-sitter-languages"] }
+gpui-kit = { version = "=1.1.0", features = ["assets", "tree-sitter-languages"] }
 image = { version = "0.25", default-features = false }
 muxus-core.workspace = true
+# Which Option key is held on macOS, for the Option key setting.
+muxus-os.workspace = true
 muxus-term.workspace = true
 # The search box takes its chrome colors from the app theme.
 muxus-ui.workspace = true
-smallvec = "1"
 
 [dev-dependencies]
 portable-pty = "0.9"
 # Headless windows for the view's pointer tests.
-gpui = { package = "gpui-pre", version = "=0.3.12", features = ["test-support"] }
+gpui = { version = "=0.3.0", features = ["test-support"] }
 
 [lints]
 workspace = true

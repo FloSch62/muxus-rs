@@ -1,7 +1,8 @@
 //! Disk usage of the history root and free space on its file system.
 
+use std::collections::HashSet;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// What the quota checks measure (`diskStatus`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -14,10 +15,12 @@ pub(crate) struct DiskStatus {
     pub total_bytes: u64,
 }
 
-pub(crate) fn disk_status(root: &Path) -> io::Result<DiskStatus> {
+/// The status of the file system `root` is on, with the history's size as the caller measured
+/// it.
+pub(crate) fn disk_status(root: &Path, usage_bytes: u64) -> io::Result<DiskStatus> {
     let (free_bytes, total_bytes) = file_system_space(root)?;
     Ok(DiskStatus {
-        usage_bytes: directory_size(root)?,
+        usage_bytes,
         free_bytes,
         total_bytes,
     })
@@ -64,17 +67,22 @@ fn file_system_space(_root: &Path) -> io::Result<(u64, u64)> {
     Ok((u64::MAX, u64::MAX))
 }
 
-/// Bytes allocated by regular files under `directory` (`directorySize`).
+/// Bytes allocated by regular files under `directory` (`directorySize`), leaving out the
+/// entries of `directory` itself that `except` names.
 /// POSIX `st_blocks` measures allocated 512-byte units, sparse files
 /// included; other platforms fall back to the logical size. Symbolic links
 /// are neither followed nor counted.
-pub(crate) fn directory_size(directory: &Path) -> io::Result<u64> {
+pub(crate) fn directory_size(directory: &Path, except: &HashSet<PathBuf>) -> io::Result<u64> {
     let mut total = 0u64;
+    let nothing = HashSet::new();
     for entry in std::fs::read_dir(directory)? {
         let entry = entry?;
+        if !except.is_empty() && except.contains(&entry.path()) {
+            continue;
+        }
         let kind = entry.file_type()?;
         if kind.is_dir() {
-            total += directory_size(&entry.path())?;
+            total += directory_size(&entry.path(), &nothing)?;
         } else if kind.is_file() {
             // Not `entry.metadata()`: on Windows that is the directory listing's copy, which
             // leaves out what is written to a file that is still open (an active session).
@@ -83,6 +91,15 @@ pub(crate) fn directory_size(directory: &Path) -> io::Result<u64> {
         }
     }
     Ok(total)
+}
+
+/// The same for a directory that may be gone: someone may have cleaned up by hand, which must
+/// not end a recording.
+pub(crate) fn size_if_present(directory: &Path, except: &HashSet<PathBuf>) -> io::Result<u64> {
+    match directory_size(directory, except) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound && !directory.exists() => Ok(0),
+        result => result,
+    }
 }
 
 #[cfg(unix)]

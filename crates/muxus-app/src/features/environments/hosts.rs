@@ -171,9 +171,21 @@ pub fn jump_host_draft(
     draft
 }
 
-/// A local terminal profile that runs `target` on this computer (`localEnterProfile`).
-pub fn local_enter_profile(name: &str, target: &EnvironmentTarget) -> LocalShellProfileConfig {
-    let argv = environment_argv(target).unwrap_or_default();
+/// A local terminal profile that runs `target` on this computer, or from inside the WSL
+/// distribution `wsl`, with the distribution's own tool (`localEnterProfile`).
+pub fn local_enter_profile(
+    name: &str,
+    target: &EnvironmentTarget,
+    wsl: Option<&str>,
+) -> LocalShellProfileConfig {
+    let mut argv = environment_argv(target).unwrap_or_default();
+    if let Some(distribution) = wsl {
+        let mut through: Vec<String> = ["wsl.exe", "-d", distribution, "--cd", "~", "--exec"]
+            .map(String::from)
+            .to_vec();
+        through.append(&mut argv);
+        argv = through;
+    }
     let (shell, args) = match argv.split_first() {
         Some((shell, args)) => (shell.clone(), args.to_vec()),
         None => (String::new(), Vec::new()),

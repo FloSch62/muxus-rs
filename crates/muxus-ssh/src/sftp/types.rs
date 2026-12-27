@@ -28,6 +28,24 @@ impl SftpOkResponse {
     pub const OK: Self = Self { ok: true };
 }
 
+/// Where a copy takes its file from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SftpCopySource {
+    pub conn_id: String,
+    pub path: String,
+}
+
+/// Body of `POST /api/sftp/:connId/copy`: bring one file to `path` on that connection from
+/// another.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SftpCopyRequest {
+    pub from: SftpCopySource,
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overwrite: Option<bool>,
+}
+
 /// `POST /api/sftp/:connId/clipboard-image`: where the pasted image landed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SftpClipboardImageResponse {

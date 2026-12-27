@@ -19,14 +19,15 @@ use muxus_ui::gpui_kit::{
 };
 use muxus_ui::icon::icon;
 use muxus_ui::label::label;
+use muxus_ui::lasting_animation;
 use muxus_ui::theme::{ActiveTheme, Theme};
 use muxus_ui::widgets::IconButton;
 
 use super::fields::FieldKey;
 use super::logic::format::export_filename;
 use super::logic::live::{
-    FLASH_MS, ROW_HEIGHT, SPARK_HEIGHT, SPARK_WIDTH, Sort, SortKey, ago, common_prefix,
-    empty_message, live_csv, sorted_rows, sparkline, status_label,
+    FLASH_MS, PULSE_MS, ROW_HEIGHT, SPARK_HEIGHT, SPARK_WIDTH, Sort, SortKey, ago, common_prefix,
+    empty_message, live_csv, pulse_ring, sorted_rows, sparkline, status_label,
 };
 use super::logic::values::{value_text, value_tone};
 use super::path_text::path_text;
@@ -136,11 +137,15 @@ impl ManagementView {
         };
         let mut status_dot = div().size(px(8.)).flex_none().rounded_full().bg(dot);
         if streaming && !paused {
+            // `muxus-pulse 1.6s steps(16) infinite`: a stream runs for hours, so its ring
+            // moves in steps, on the clock every such mark shares.
+            let (spread, opacity) = pulse_ring(lasting_animation::progress(PULSE_MS));
+            lasting_animation::request_step(window, cx);
             status_dot = status_dot.shadow(vec![BoxShadow {
-                color: alpha(p.success.main, 0.2),
+                color: alpha(p.success.main, opacity),
                 offset: point(px(0.), px(0.)),
                 blur_radius: px(0.),
-                spread_radius: px(3.),
+                spread_radius: px(spread),
                 inset: false,
             }]);
         }

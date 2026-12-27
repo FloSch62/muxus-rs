@@ -101,7 +101,27 @@ const INTERNAL = [
   'RadioButtonUnchecked',
   'ReportProblemOutlined',
 ];
-const names = [...new Set([...usedIcons(path.join(muxus, 'client', 'src')), ...INTERNAL])].sort();
+/** Icons Chromium's own controls draw where the client leaves a file to it: the media
+ *  controls of an `<audio>` or a `<video>` (Material icons) and the arrows of the PDF
+ *  reader's scrollbars. */
+const PLAYER = [
+  'ArrowLeft',
+  'ArrowRight',
+  'FileDownload',
+  'Fullscreen',
+  'FullscreenExit',
+  'Pause',
+  'PictureInPictureAlt',
+  'Replay10',
+  'Forward10',
+  'Minimize',
+  'SlowMotionVideo',
+  'VolumeOff',
+  'VolumeUp',
+];
+const names = [
+  ...new Set([...usedIcons(path.join(muxus, 'client', 'src')), ...INTERNAL, ...PLAYER]),
+].sort();
 for (const name of names) {
   const icon = require(`./${name}.js`).default;
   const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="currentColor">${render(icon.node)}</svg>\n`;

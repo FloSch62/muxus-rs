@@ -1,30 +1,18 @@
-//! What a tab's context menu and the top bar's terminal menu do (`TabStrip.tsx`,
-//! `TopBar.tsx`, `session-actions.ts`): renaming, session logging, reconnects and the
-//! per-tab switches.
+//! What the menus of a tab and of the top bar share (`TabStrip.tsx`, `TopBar.tsx`,
+//! `session-actions.ts`): renaming a tab, the switches of session logging, a tab in a window
+//! of its own, and the list of a host's open sessions. The menu of a tab itself is
+//! `tab_menu.rs`.
 
 use muxus_app::features::notices::tab_strip::{RenameTabEvent, open_rename_tab_dialog};
-use muxus_app::hosts::managed::editable_managed_host_for_profile;
-use muxus_app::hosts::system_openssh::SystemOpenSshMenuItem;
 use muxus_app::model::{ProfileKind, SessionProfile};
 use muxus_app::session::LinkInput;
-use muxus_app::state::tabs::{
-    ReattachMode, TabPatch, TabStatus, TerminalTab, closable_tab_ids_to_right,
-    is_remote_session_tab,
-};
+use muxus_app::state::tabs::{TabStatus, TerminalTab};
 use muxus_core::protocol::TerminalClientMessage;
 use muxus_ui::color::try_hex;
-use muxus_ui::gpui_kit::{
-    Context, Div, ElementId, InteractiveElement, ParentElement, StatefulInteractiveElement, Styled,
-    Window, div, px,
-};
+use muxus_ui::gpui_kit::{Context, Div, ElementId, ParentElement, Styled, Window, div, px};
 use muxus_ui::icon::icon;
-use muxus_ui::text::TextStyleExt;
-use muxus_ui::theme::{ActiveTheme, Status, TAB_FLAG_COLORS};
+use muxus_ui::theme::{ActiveTheme, Status};
 use muxus_ui::widgets::menu::{self, MenuItem, menu_divider};
-use muxus_ui::widgets::{AnchorBounds, Tooltip};
-
-use muxus_app::features::host_editor::view::HostEditorTarget;
-use muxus_app::state::workspace_layout::PaneDirection;
 
 use crate::ui::shell::AppShell;
 
@@ -43,29 +31,30 @@ impl AppShell {
         let Some(tab) = self.tabs.tab(tab_id).cloned() else {
             return;
         };
-        let dialog = open_rename_tab_dialog(&tab.id, &tab.title, window, cx);
+        let dialog = open_rename_tab_dialog(&tab, window, cx);
         self.mount_overlay(
             "rename-tab",
             dialog,
             window,
             cx,
             |this, _, event: &RenameTabEvent, window, cx| {
-                if let RenameTabEvent::Rename { tab_id, title } = event {
-                    this.tabs.update(
-                        tab_id,
-                        TabPatch {
-                            title: Some(title.clone()),
-                            ..Default::default()
-                        },
-                    );
+                // `commitRename`: its name may have changed while the dialog was open.
+                if let RenameTabEvent::Rename { tab_id, title } = event
+                    && let Some(patch) = this
+                        .tabs
+                        .tab(tab_id)
+                        .and_then(|tab| muxus_app::state::tab_titles::rename_patch(tab, title))
+                {
+                    let named = patch.title.clone();
+                    this.tabs.update(tab_id, patch);
                     // The active history record follows the tab's name.
-                    this.send_to_session(
-                        tab_id,
-                        LinkInput::message(TerminalClientMessage::SetTitle {
-                            title: title.clone(),
-                        }),
-                        cx,
-                    );
+                    if let Some(title) = named {
+                        this.send_to_session(
+                            tab_id,
+                            LinkInput::message(TerminalClientMessage::SetTitle { title }),
+                            cx,
+                        );
+                    }
                     this.tabs_changed(cx);
                 }
                 this.close_overlay("rename-tab", window, cx);
@@ -180,7 +169,7 @@ impl AppShell {
             .icon(if enabled {
                 "StopCircleOutlined"
             } else {
-                "PlayCircleOutline"
+                "PlayCircleOutlineOutlined"
             })
             .on_click(cx.listener({
                 let id = id.clone();
@@ -244,9 +233,9 @@ impl AppShell {
                     },
                 )
                 .icon(if paused {
-                    "PlayCircleOutline"
+                    "PlayCircleOutlineOutlined"
                 } else {
-                    "PauseCircleOutline"
+                    "PauseCircleOutlineOutlined"
                 })
                 .on_click(cx.listener({
                     let id = id.clone();
@@ -281,566 +270,51 @@ impl AppShell {
         items
     }
 
-    /// `requestForceReconnect`: replace one remote session's connection, asking when live.
-    pub fn request_force_reconnect(
-        &mut self,
-        tab_id: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(tab) = self.tabs.tab(tab_id).cloned() else {
-            return;
-        };
-        if !is_remote_session_tab(&tab) {
-            return;
-        }
-        if tab.status == TabStatus::Connected || tab.status == TabStatus::Connecting {
-            self.open_confirm(
-                crate::ui::confirm::ConfirmRequest {
-                    title: "Force reconnect?".into(),
-                    description: Some(format!(
-                        "“{}” is live. This ends its session and starts a fresh connection in the same tab. Remote programs survive only when they run in tmux or screen.",
-                        tab.title
-                    )),
-                    confirm_label: "Force reconnect".into(),
-                    destructive: true,
-                    checkbox: None,
-                    action: crate::ui::confirm::ConfirmAction::ForceReconnect(tab.id),
-                },
-                window,
-                cx,
-            );
-        } else {
-            self.tabs.force_reconnect(&tab.id);
-            self.tabs_changed(cx);
-        }
-    }
-
-    /// The tab's context menu (`TabStrip.tsx`).
-    pub fn tab_menu(&mut self, tab_id: &str, _window: &mut Window, cx: &mut Context<Self>) -> Div {
-        let theme = *cx.theme();
-        let Some(tab) = self.tabs.tab(tab_id).cloned() else {
-            return menu::paper(&theme);
-        };
-        let pane_tabs: Vec<TerminalTab> = self
-            .tabs
-            .pane_tabs(&tab.pane_id)
-            .into_iter()
-            .cloned()
-            .collect();
-        let to_right = closable_tab_ids_to_right(pane_tabs.iter(), &tab.id);
-        let can_split = pane_tabs.len() > 1;
-        let has_others = self
-            .tabs
-            .tabs
-            .iter()
-            .any(|other| other.id != tab.id && !other.pinned);
-        let id = tab.id.clone();
-        let pinned = tab.pinned;
-        let editable = tab.profile.as_ref().and_then(|profile| {
-            editable_managed_host_for_profile(
-                profile,
-                &self.catalog.ssh.hosts,
-                &self.catalog.profiles,
-            )
-        });
-        let ssh = tab.profile.as_ref().map(SessionProfile::kind) == Some(ProfileKind::Ssh);
-        let supports_sftp = ssh
-            && matches!(tab.status, TabStatus::Connecting | TabStatus::Connected)
-            && tab.sftp_available != Some(false);
-        let force_reconnect =
-            is_remote_session_tab(&tab) && (tab.status != TabStatus::Closed || ssh);
-        let reconnectable = tab.profile.is_some() && tab.status == TabStatus::Closed;
-        let without_terminal = tab
-            .profile
-            .as_ref()
-            .is_some_and(|profile| !profile.is_terminal());
-
-        let item = |key: &'static str, text: &str, glyph: &'static str| {
-            MenuItem::new(key, text.to_string()).icon(glyph)
-        };
-        let mut paper = menu::paper(&theme)
-            .child(
-                item("tab-rename", "Rename tab", "DriveFileRenameOutline").on_click(cx.listener({
-                    let id = id.clone();
-                    move |this, _, window, cx| {
-                        this.menu = None;
-                        this.open_rename_tab(&id, window, cx);
-                    }
-                })),
-            )
-            .child(
-                item("tab-edit-host", "Edit host", "EditOutlined")
-                    .disabled(editable.is_none())
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.menu = None;
-                        if let Some(host) = editable.clone() {
-                            this.open_host_editor(HostEditorTarget::Edit(host), window, cx);
-                        }
-                    })),
-            )
-            .child(
-                item(
-                    "tab-pin",
-                    if pinned { "Unpin tab" } else { "Pin tab" },
-                    "PushPinOutlined",
-                )
-                .on_click(cx.listener({
-                    let id = id.clone();
-                    move |this, _, _, cx| {
-                        this.tabs.set_pinned(&id, !pinned);
-                        this.menu = None;
-                        this.tabs_changed(cx);
-                    }
-                })),
-            )
-            .child(
-                item("tab-duplicate", "Duplicate (new session)", "ContentCopy")
-                    .disabled(tab.profile.is_none())
-                    .on_click(cx.listener({
-                        let id = id.clone();
-                        move |this, _, _, cx| {
-                            this.tabs.duplicate_tab(&id);
-                            this.menu = None;
-                            this.tabs_changed(cx);
-                        }
-                    })),
-            )
-            .child(
-                item("tab-new-window", "Open in new window", "OpenInNewOutlined")
-                    .disabled(tab.profile.is_none())
-                    .on_click(cx.listener({
-                        let tab = tab.clone();
-                        move |this, _, _, cx| {
-                            this.menu = None;
-                            this.open_tab_in_new_window(&tab, false, cx);
-                        }
-                    })),
-            )
-            .child(
-                item(
-                    "tab-move-window",
-                    "Move to new window",
-                    "DriveFileMoveOutlined",
-                )
-                .on_click(cx.listener({
-                    let tab = tab.clone();
-                    move |this, _, _, cx| {
-                        this.menu = None;
-                        this.open_tab_in_new_window(&tab, true, cx);
-                    }
-                })),
-            );
-        if supports_sftp {
-            paper = paper.child(
-                item("tab-sftp", "Open SFTP file browser", "FolderOpenOutlined").on_click(
-                    cx.listener({
-                        let id = id.clone();
-                        move |this, _, _, cx| {
-                            this.menu = None;
-                            this.show_file_browser(&id, cx);
-                            this.tabs.activate(&id);
-                            this.tabs_changed(cx);
-                        }
-                    }),
-                ),
-            );
-        } else if tab.system_open_ssh == Some(true) {
-            paper = paper.child(
-                item("tab-sftp", "Open SFTP file browser", "FolderOpenOutlined")
-                    .detail("Not available for this system OpenSSH session")
-                    .disabled(true),
-            );
-        }
-        paper = paper
-            .child(menu_divider(&theme))
-            .child(
-                item(
-                    "tab-split-right",
-                    "Move tab to split right",
-                    "VerticalSplitOutlined",
-                )
-                .disabled(!can_split)
-                .on_click(cx.listener({
-                    let id = id.clone();
-                    move |this, _, _, cx| {
-                        this.tabs.move_tab_to_new_pane(&id, PaneDirection::Right);
-                        this.menu = None;
-                        this.tabs_changed(cx);
-                    }
-                })),
-            )
-            .child(
-                item(
-                    "tab-split-down",
-                    "Move tab to split down",
-                    "HorizontalSplitOutlined",
-                )
-                .disabled(!can_split)
-                .on_click(cx.listener({
-                    let id = id.clone();
-                    move |this, _, _, cx| {
-                        this.tabs.move_tab_to_new_pane(&id, PaneDirection::Down);
-                        this.menu = None;
-                        this.tabs_changed(cx);
-                    }
-                })),
-            );
-        if reconnectable || force_reconnect {
-            paper = paper.child(menu_divider(&theme));
-        }
-        if reconnectable {
-            let reconnect = |key: &'static str,
-                             text: &'static str,
-                             mode: Option<ReattachMode>,
-                             cx: &mut Context<Self>| {
-                let id = id.clone();
-                MenuItem::new(key, text)
-                    .icon("Refresh")
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.tabs.reconnect(&[id.as_str()], mode);
-                        this.menu = None;
-                        this.tabs_changed(cx);
-                    }))
-            };
-            paper = paper.child(reconnect("tab-reconnect", "Reconnect", None, cx));
-            if ssh {
-                paper = paper
-                    .child(reconnect(
-                        "tab-reconnect-tmux",
-                        "Reconnect + tmux",
-                        Some(ReattachMode::Tmux),
-                        cx,
-                    ))
-                    .child(reconnect(
-                        "tab-reconnect-screen",
-                        "Reconnect + screen",
-                        Some(ReattachMode::Screen),
-                        cx,
-                    ));
-            }
-        }
-        if force_reconnect {
-            paper = paper.child(
-                item(
-                    "tab-force-reconnect",
-                    "Force reconnect (new connection)",
-                    "Refresh",
-                )
-                .on_click(cx.listener({
-                    let id = id.clone();
-                    move |this, _, window, cx| {
-                        this.menu = None;
-                        this.request_force_reconnect(&id, window, cx);
-                    }
-                })),
-            );
-        }
-
-        // The flags, and "No flag".
-        let mut colors = div().flex().gap(px(4.));
-        for color in TAB_FLAG_COLORS {
-            let id = id.clone();
-            let swatch = try_hex(color).unwrap_or(theme.palette.primary.main);
-            let selected = tab.color.as_deref() == Some(color);
-            let mut dot = div()
-                .id(ElementId::Name(format!("flag-{color}").into()))
-                .size(px(18.))
-                .rounded(px(9.))
-                .bg(swatch)
-                .cursor_pointer()
-                .flex()
-                .items_center()
-                .justify_center()
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    let next = (!selected).then(|| color.to_string());
-                    this.tabs.update(
-                        &id,
-                        TabPatch {
-                            color: Some(next),
-                            ..Default::default()
-                        },
-                    );
-                    this.menu = None;
-                    this.tabs_changed(cx);
-                }));
-            if selected {
-                dot = dot.child(icon("Check", 13., theme.components.swatch_check));
-            }
-            colors = colors.child(dot);
-        }
-        let none_anchor = AnchorBounds::default();
-        let mut no_flag = div()
-            .id("flag-none")
-            .size(px(18.))
-            .rounded(px(9.))
-            .border_1()
-            .border_color(theme.palette.divider)
-            .cursor_pointer()
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(muxus_ui::widgets::bounds_probe(&none_anchor))
-            .tooltip(Tooltip::anchored(
-                "No flag",
-                none_anchor,
-                muxus_ui::widgets::Placement::Top,
-            ))
-            .on_click(cx.listener({
-                let id = id.clone();
-                move |this, _, _, cx| {
-                    this.tabs.update(
-                        &id,
-                        TabPatch {
-                            color: Some(None),
-                            ..Default::default()
-                        },
-                    );
-                    this.menu = None;
-                    this.tabs_changed(cx);
-                }
-            }));
-        if tab.color.is_none() {
-            no_flag = no_flag.child(icon("Check", 13., theme.palette.text.disabled));
-        }
-        paper = paper.child(menu_divider(&theme)).child(
-            div()
-                .px(px(16.))
-                .py(px(4.))
-                .child(
-                    div()
-                        .variant(theme.typography.caption)
-                        .text_color(theme.palette.text.secondary)
-                        .mb(px(4.))
-                        .child("Flag"),
-                )
-                .child(colors.child(no_flag)),
-        );
-
-        if !without_terminal {
-            let selected = self
-                .multi_exec
-                .read(cx)
-                .state()
-                .selected_ids
-                .iter()
-                .any(|selected| selected == &id);
-            paper = paper.child(menu_divider(&theme)).child(
-                item(
-                    "tab-multi-exec",
-                    if selected {
-                        "Remove from multi-execution"
-                    } else {
-                        "Add to multi-execution"
-                    },
-                    "PodcastsOutlined",
-                )
-                .disabled(tab.status != TabStatus::Connected)
-                .on_click(cx.listener({
-                    let id = id.clone();
-                    move |this, _, _, cx| {
-                        this.menu = None;
-                        this.multi_exec.update(cx, |multi, cx| {
-                            multi.update(cx, |state| state.toggle_target(&id))
-                        });
-                        cx.notify();
-                    }
-                })),
-            );
-        }
-        if tab.login_sequence.is_some() {
-            paper = paper.child(
-                item("tab-cancel-login", "Cancel login sequence", "Close").on_click(cx.listener({
-                    let id = id.clone();
-                    move |this, _, _, cx| {
-                        this.menu = None;
-                        this.send_to_session(
-                            &id,
-                            LinkInput::message(TerminalClientMessage::CancelLoginSequence),
-                            cx,
-                        );
-                        cx.notify();
-                    }
-                })),
-            );
-        }
-        if !without_terminal {
-            let connected = tab.status == TabStatus::Connected && tab.logging_enabled.is_some();
-            let enabled = tab.logging_enabled == Some(true);
-            paper = paper
-                .child(
-                    item(
-                        "tab-logging",
-                        if enabled {
-                            "Stop session logging"
-                        } else {
-                            "Start session logging"
-                        },
-                        if enabled {
-                            "StopCircleOutlined"
-                        } else {
-                            "PlayCircleOutline"
-                        },
-                    )
-                    .disabled(!connected)
-                    .on_click(cx.listener({
-                        let id = id.clone();
-                        move |this, _, _, cx| {
-                            this.menu = None;
-                            this.set_logging(&id, LoggingChange::Enabled(!enabled), cx);
-                            cx.notify();
-                        }
-                    })),
-                )
-                .child(
-                    item(
-                        "tab-log-file",
-                        if tab.log_file_path.is_some() {
-                            "Stop logging to file"
-                        } else {
-                            "Log session to file…"
-                        },
-                        if tab.log_file_path.is_some() {
-                            "StopCircleOutlined"
-                        } else {
-                            "EditNoteOutlined"
-                        },
-                    )
-                    .disabled(!connected)
-                    .on_click(cx.listener({
-                        let id = id.clone();
-                        let stop = tab.log_file_path.is_some();
-                        move |this, _, _, cx| {
-                            this.menu = None;
-                            if stop {
-                                this.set_logging(&id, LoggingChange::StopFile, cx);
-                            } else {
-                                this.request_log_session_to_file(&id, cx);
-                            }
-                            cx.notify();
-                        }
-                    })),
-                );
-        }
-        if let Some(kind) = tab.profile.as_ref().map(SessionProfile::kind)
-            && matches!(
-                kind,
-                ProfileKind::Serial | ProfileKind::Telnet | ProfileKind::Ssh
-            )
-        {
-            let attached = tab.status == TabStatus::Connected
-                || (tab.status == TabStatus::Connecting && tab.conn_id.is_some());
-            let system_open_ssh = tab.system_open_ssh == Some(true);
-            paper = paper.child(
-                item("tab-send-break", "Send BREAK", "PowerInputOutlined")
-                    .chord(muxus_app::keymap::hints::chord_label(
-                        "terminal.send-break",
-                        &Default::default(),
-                    ))
-                    .unavailable_with_system_open_ssh(system_open_ssh)
-                    .disabled(!attached || system_open_ssh)
-                    .on_click(cx.listener({
-                        let id = id.clone();
-                        move |this, _, _, cx| {
-                            this.menu = None;
-                            this.send_break(&id, cx);
-                            cx.notify();
-                        }
-                    })),
-            );
-            paper = paper.child(
-                item(
-                    "tab-send-text-file",
-                    "Send text file…",
-                    "UploadFileOutlined",
-                )
-                .chord(muxus_app::keymap::hints::chord_label(
-                    "terminal.send-text-file",
-                    &Default::default(),
-                ))
-                .disabled(!attached)
-                .on_click(cx.listener({
-                    let id = id.clone();
-                    move |this, _, window, cx| {
-                        this.menu = None;
-                        this.request_send_text_file(&id, window, cx);
-                        cx.notify();
-                    }
-                })),
-            );
-        }
-        let others: Vec<String> = self
-            .tabs
-            .tabs
-            .iter()
-            .filter(|other| other.id != id && !other.pinned)
-            .map(|other| other.id.clone())
-            .collect();
-        paper
-            .child(menu_divider(&theme))
-            .child(
-                item("tab-close", "Close tab", "Close")
-                    .chord(muxus_app::keymap::hints::chord_label(
-                        "tab.close",
-                        &Default::default(),
-                    ))
-                    .on_click(cx.listener({
-                        let id = id.clone();
-                        move |this, _, window, cx| {
-                            this.menu = None;
-                            this.request_close_tabs(vec![id.clone()], window, cx);
-                        }
-                    })),
-            )
-            .child(
-                item("tab-close-others", "Close other tabs", "Close")
-                    .disabled(!has_others)
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.menu = None;
-                        this.request_close_tabs(others.clone(), window, cx);
-                    })),
-            )
-            .child(
-                item("tab-close-right", "Close tabs to the right", "Close")
-                    .disabled(to_right.is_empty())
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.menu = None;
-                        this.request_close_tabs(to_right.clone(), window, cx);
-                    })),
-            )
-    }
-
-    /// `openTabInNewWindow` / `moveTabToNewWindow`: the session in a window of its own (a
-    /// new session there; a move closes this tab once the new one is open).
+    /// `moveTabToNewWindow` / `openTabInNewWindow`: the tab in a window of its own. A move
+    /// hands the tab itself over, whatever it shows (the hosts and the host monitor too), its
+    /// live session along with it, and it leaves this window; a copy starts the tab's
+    /// session once more there, and a tab without a session has none to start.
     pub fn open_tab_in_new_window(
         &mut self,
         tab: &TerminalTab,
         moving: bool,
         cx: &mut Context<Self>,
     ) {
-        let Some(profile) = tab.profile.clone() else {
+        if moving {
+            // The new window attaches to the session that runs; without one the tab arrives
+            // as it is.
+            let transfer = self.detach_terminal(&tab.id, cx);
+            crate::ui::open_main_window(
+                crate::ui::MainWindowLaunch::Tab {
+                    tab: Box::new(tab.clone()),
+                    transfer,
+                },
+                cx,
+            );
+            self.tabs.close(&tab.id);
+            self.tabs_changed(cx);
             return;
-        };
-        // A move takes the live session along (the new window attaches to it); without one
-        // (or for a copy) the new window starts its own.
-        let transfer = if moving {
-            self.detach_terminal(&tab.id, cx)
-        } else {
-            None
+        }
+        // What the tab is called goes along, with the name Muxus gave it under a name of
+        // the person's.
+        let Some(muxus_core::api::AppWindowLaunch::Session {
+            profile,
+            title,
+            auto_title,
+            color,
+        }) = muxus_app::state::session_actions::session_launch(tab)
+        else {
+            return;
         };
         crate::ui::open_main_window(
             crate::ui::MainWindowLaunch::Session {
                 profile: Box::new(profile),
-                title: tab.title.clone(),
-                color: tab.color.clone(),
-                transfer,
+                title,
+                auto_title,
+                color,
             },
             cx,
         );
-        if moving {
-            self.tabs.close(&tab.id);
-            self.tabs_changed(cx);
-        }
     }
 }
 

@@ -482,11 +482,12 @@ pub fn terminal_color_defaults(
     host_scheme: Option<&str>,
     dark: bool,
 ) -> (String, String) {
-    let application = if dark {
-        &prefs.dark_terminal_scheme
+    // An empty scheme follows the window theme of that appearance.
+    let application = prefs.terminal_scheme_id_for_mode(if dark {
+        muxus_store::prefs::state::EffectiveThemeMode::Dark
     } else {
-        &prefs.light_terminal_scheme
-    };
+        muxus_store::prefs::state::EffectiveThemeMode::Light
+    });
     let id = terminal_scheme_id_for_host(application, host_scheme, custom);
     let scheme = terminal_scheme(Some(id), custom);
     (

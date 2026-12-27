@@ -1,11 +1,17 @@
 //! Click rules for sidebar rows, kept free of UI so they can be tested.
 //! Port of `client/src/components/sidebar/row-clicks.ts`.
 
+use muxus_core::tmux::SessionServer;
+use muxus_store::prefs::state::NewTerminalKind;
+
 /// `sidebarOpenGesture`: whether a single click opens a host, or selects it and
 /// a double-click opens it.
 pub use muxus_store::prefs::state::SidebarOpenGesture;
 
 /// How a host row was activated.
+///
+/// The `plain` and `position` that upstream 0.18 added to it are read by opening a host
+/// alone, and are on `sidebar::open_host::OpenGesture`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct HostActivation {
     /// Middle-click, Shift+Enter or Shift + double-click: open another session, never list the open ones.
@@ -69,6 +75,41 @@ pub fn host_click_outcome(
         HostClickOutcome::Select
     } else {
         HostClickOutcome::Open
+    }
+}
+
+/// What the + of a row does: open a terminal of one kind, or ask which kind it should be.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlusOutcome {
+    Normal,
+    /// A session of the server new terminals are set to be kept by.
+    Server(SessionServer),
+    Ask,
+}
+
+/// The + opens the kind new terminals are set to be, and asks only where they are set to
+/// be asked for. A host with neither Rex nor tmux has one kind, so there is nothing to
+/// ask; neither is there while none of its servers can take a session: a Rex server that
+/// is not running is for the mark beside the host to start.
+///
+/// `found` are the servers found on the host, `startable` those that can take a session
+/// now.
+pub fn plus_outcome(
+    kind: NewTerminalKind,
+    found: &[SessionServer],
+    startable: &[SessionServer],
+) -> PlusOutcome {
+    let server = match kind {
+        NewTerminalKind::Normal => return PlusOutcome::Normal,
+        NewTerminalKind::Ask if startable.is_empty() => return PlusOutcome::Normal,
+        NewTerminalKind::Ask => return PlusOutcome::Ask,
+        NewTerminalKind::Rex => SessionServer::Rex,
+        NewTerminalKind::Tmux => SessionServer::Tmux,
+    };
+    if found.contains(&server) {
+        PlusOutcome::Server(server)
+    } else {
+        PlusOutcome::Normal
     }
 }
 
@@ -204,6 +245,81 @@ mod tests {
                 false
             ),
             Toggle
+        );
+    }
+
+    // the + of a row
+
+    const REX: SessionServer = SessionServer::Rex;
+    const TMUX: SessionServer = SessionServer::Tmux;
+
+    #[test]
+    fn the_plus_asks_only_where_new_terminals_are_set_to_be_asked_for_and_the_host_can_start_a_kept_session()
+     {
+        use NewTerminalKind as Kind;
+        assert_eq!(plus_outcome(Kind::Ask, &[REX], &[REX]), PlusOutcome::Ask);
+        assert_eq!(plus_outcome(Kind::Ask, &[TMUX], &[TMUX]), PlusOutcome::Ask);
+        assert_eq!(
+            plus_outcome(Kind::Normal, &[REX, TMUX], &[REX, TMUX]),
+            PlusOutcome::Normal
+        );
+        assert_eq!(
+            plus_outcome(Kind::Rex, &[REX], &[REX]),
+            PlusOutcome::Server(REX)
+        );
+        assert_eq!(
+            plus_outcome(Kind::Tmux, &[TMUX], &[TMUX]),
+            PlusOutcome::Server(TMUX)
+        );
+    }
+
+    #[test]
+    fn the_plus_has_nothing_to_ask_on_a_host_without_rex_or_tmux_whatever_new_terminals_are() {
+        for kind in [
+            NewTerminalKind::Ask,
+            NewTerminalKind::Rex,
+            NewTerminalKind::Tmux,
+            NewTerminalKind::Normal,
+        ] {
+            assert_eq!(
+                plus_outcome(kind, &[], &[]),
+                PlusOutcome::Normal,
+                "{kind:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_plus_does_not_ask_while_the_hosts_rex_server_cannot_take_a_session() {
+        assert_eq!(
+            plus_outcome(NewTerminalKind::Ask, &[REX], &[]),
+            PlusOutcome::Normal
+        );
+    }
+
+    #[test]
+    fn the_plus_starts_a_rex_session_where_those_are_what_new_terminals_are_also_on_a_server_the_tab_has_to_start()
+     {
+        assert_eq!(
+            plus_outcome(NewTerminalKind::Rex, &[REX], &[]),
+            PlusOutcome::Server(REX)
+        );
+    }
+
+    #[test]
+    fn the_plus_starts_the_kind_new_terminals_are_set_to_be_only_where_that_server_was_found() {
+        use NewTerminalKind as Kind;
+        assert_eq!(
+            plus_outcome(Kind::Tmux, &[REX], &[REX]),
+            PlusOutcome::Normal
+        );
+        assert_eq!(
+            plus_outcome(Kind::Rex, &[TMUX], &[TMUX]),
+            PlusOutcome::Normal
+        );
+        assert_eq!(
+            plus_outcome(Kind::Tmux, &[REX, TMUX], &[REX, TMUX]),
+            PlusOutcome::Server(TMUX)
         );
     }
 }

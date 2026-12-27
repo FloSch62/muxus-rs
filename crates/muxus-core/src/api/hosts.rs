@@ -116,6 +116,91 @@ pub struct ConfigForward {
     pub target_port: Option<u16>,
 }
 
+/// An algorithm list as ssh_config writes it: names or `*`/`?` patterns
+/// separated by commas, after an optional `+` (add to the defaults), `^` (put
+/// first) or `-` (remove from the defaults).
+pub const ALGORITHM_LIST_PATTERN: &str = "/^[+^-]?[\\w.@*?-]+(?:,[\\w.@*?-]+)*$/";
+
+/// Whether `value` matches [`ALGORITHM_LIST_PATTERN`].
+pub fn is_algorithm_list(value: &str) -> bool {
+    let names = value.strip_prefix(['+', '^', '-']).unwrap_or(value);
+    // The prefix is optional, so a list that is only names may itself start
+    // with `-`: the names' own characters include it.
+    let is_names = |names: &str| {
+        !names.is_empty()
+            && names.split(',').all(|name| {
+                !name.is_empty()
+                    && name.bytes().all(|b| {
+                        b.is_ascii_alphanumeric()
+                            || matches!(b, b'_' | b'.' | b'@' | b'*' | b'?' | b'-')
+                    })
+            })
+    };
+    is_names(names) || is_names(value)
+}
+
+/// `algorithmListSchema`: at most 4096 characters of [`ALGORITHM_LIST_PATTERN`].
+pub(crate) fn validate_algorithm_list(path: &str, value: &str) -> Result<(), ValidationError> {
+    validate::string(path, value, 0, 4096)?;
+    if is_algorithm_list(value) {
+        Ok(())
+    } else {
+        Err(ValidationError::new(path, "invalid algorithm list"))
+    }
+}
+
+/// One algorithm list a saved host keeps in its profile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SavedHostAlgorithm {
+    /// The ssh_config keyword the list stands for.
+    pub keyword: &'static str,
+    /// The profile field that holds it.
+    pub field: &'static str,
+}
+
+/// The algorithm lists a host saved in Muxus app data keeps in its profile, by
+/// ssh_config keyword, in the order the editor shows them.
+pub const SAVED_HOST_ALGORITHMS: [SavedHostAlgorithm; 4] = [
+    SavedHostAlgorithm {
+        keyword: "KexAlgorithms",
+        field: "kexAlgorithms",
+    },
+    SavedHostAlgorithm {
+        keyword: "HostKeyAlgorithms",
+        field: "hostKeyAlgorithms",
+    },
+    SavedHostAlgorithm {
+        keyword: "Ciphers",
+        field: "ciphers",
+    },
+    SavedHostAlgorithm {
+        keyword: "MACs",
+        field: "macs",
+    },
+];
+
+/// The algorithm lists a saved host sets, as the ssh_config options they
+/// stand for (`savedHostAlgorithmOptions`): `(keyword, value)` in editor order.
+pub fn saved_host_algorithm_options(
+    profile: &crate::protocol::SshProfile,
+) -> Vec<(&'static str, String)> {
+    [
+        &profile.kex_algorithms,
+        &profile.host_key_algorithms,
+        &profile.ciphers,
+        &profile.macs,
+    ]
+    .into_iter()
+    .zip(SAVED_HOST_ALGORITHMS)
+    .filter_map(|(value, algorithm)| {
+        value
+            .as_deref()
+            .filter(|value| !value.is_empty())
+            .map(|value| (algorithm.keyword, value.to_owned()))
+    })
+    .collect()
+}
+
 /// Prefix of a ProxyJump hop that names a saved Muxus SSH host instead of an
 /// ssh_config alias or `user@host:port`. The colon keeps it out of OpenSSH's
 /// hop grammar (a port is numeric; "muxus-host" is not an IPv6 address), so
@@ -550,6 +635,8 @@ pub struct OpenSshProfileMetadata {
     pub system_open_ssh: Option<bool>,
     /// Look for containers, clusters and VMs when a session connects; absent follows Settings.
     pub discover_environments: Option<bool>,
+    /// Show this host's repositories in source control; absent follows Settings.
+    pub source_control: Option<bool>,
     /// The host's own login sequence; absent inherits the folder's.
     pub login_sequence: Option<LoginSequence>,
     /// Password-manager entry this host logs in with; absent uses saved or folder passwords.
@@ -614,6 +701,9 @@ pub struct OpenSshMetadataPatch {
     /// `null` follows the global setting.
     #[serde(default, skip_serializing_if = "Patch::is_keep")]
     pub discover_environments: Patch<bool>,
+    /// `null` follows the global setting.
+    #[serde(default, skip_serializing_if = "Patch::is_keep")]
+    pub source_control: Patch<bool>,
     /// `null` goes back to the folder's sequence.
     #[serde(default, skip_serializing_if = "Patch::is_keep")]
     pub login_sequence: Patch<LoginSequence>,
@@ -649,6 +739,7 @@ impl OpenSshMetadataPatch {
             && self.console_compatibility.is_none()
             && self.system_open_ssh.is_none()
             && self.discover_environments.is_keep()
+            && self.source_control.is_keep()
             && self.login_sequence.is_keep()
             && self.password_ref.is_keep()
             && self.proxy_jump_fallbacks.is_keep()

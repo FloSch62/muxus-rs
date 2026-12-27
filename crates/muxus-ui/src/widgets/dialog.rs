@@ -3,16 +3,28 @@
 //!
 //! The owning view mounts [`modal`] while the dialog is open; the backdrop
 //! swallows pointer events and reports clicks outside the paper.
+//!
+//! A dialog fades in with its backdrop over 225 ms (`BackdropFade.tsx`, MUI's
+//! `Fade`), which also dims the window's own buttons, as they are drawn under
+//! the backdrop. It goes away at once.
+//!
+//! [`compact_dialog_paper`], [`compact_dialog_title`] and
+//! [`compact_dialog_actions`] are the short questions of `DialogHost.tsx`
+//! (closing a terminal, a `compact` confirmation): 360px wide, the title, a
+//! line of text and the buttons in one 20px padding.
 
 use std::rc::Rc;
+use std::time::Duration;
 
 use crate::zoom::px;
 use gpui_kit::{
-    AnyElement, App, Div, ElementId, FontWeight, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, RenderOnce, SharedString, Styled, Window, deferred, div, relative,
+    Animation, AnimationExt, AnyElement, App, Div, ElementId, FontWeight, InteractiveElement,
+    IntoElement, MouseButton, ParentElement, RenderOnce, SharedString, Stateful, Styled, Window,
+    deferred, div, relative,
 };
 
 use crate::color::rgba8;
+use crate::label::{label, paragraph};
 use crate::theme::{ActiveTheme, Theme, fonts};
 use crate::widgets::button::elevation;
 use crate::widgets::focus::FocusTrap;
@@ -110,6 +122,77 @@ impl Default for Dialog {
     }
 }
 
+/// How long a backdrop takes to appear (the theme's `enteringScreen`).
+pub const BACKDROP_FADE_MS: u64 = 225;
+/// The black of a backdrop at full strength (`modalBackdropAlpha`).
+pub const BACKDROP_ALPHA: f32 = 0.5;
+
+/// A point on `cubic-bezier(x1, y1, x2, y2)`: the curve's height where it is
+/// `x` of the way along.
+pub(crate) fn cubic_bezier(x1: f32, y1: f32, x2: f32, y2: f32, x: f32) -> f32 {
+    let at = |a: f32, b: f32, t: f32| {
+        3. * (1. - t) * (1. - t) * t * a + 3. * (1. - t) * t * t * b + t * t * t
+    };
+    let (mut low, mut high) = (0_f32, 1_f32);
+    for _ in 0..24 {
+        let middle = (low + high) / 2.;
+        if at(x1, x2, middle) < x {
+            low = middle;
+        } else {
+            high = middle;
+        }
+    }
+    at(y1, y2, (low + high) / 2.)
+}
+
+/// The theme's `easeInOut`, which a fade runs on: `cubic-bezier(0.4, 0, 0.2, 1)`.
+pub fn ease_in_out(x: f32) -> f32 {
+    cubic_bezier(0.4, 0., 0.2, 1., x.clamp(0., 1.))
+}
+
+/// MUI's `Fade` on a backdrop and what it holds as they appear.
+pub(crate) fn fade_in(backdrop: Stateful<Div>) -> impl IntoElement {
+    backdrop.with_animation(
+        "backdrop-fade",
+        Animation::new(Duration::from_millis(BACKDROP_FADE_MS)).with_easing(ease_in_out),
+        |backdrop, shown| backdrop.opacity(shown),
+    )
+}
+
+/// The paper of a short question: 360px wide, 12px from the window's edges,
+/// its title, text and buttons in one 20px padding (`closePaper`).
+pub fn compact_dialog_paper(theme: &Theme) -> Div {
+    dialog_paper(theme).w(px(360.)).m(px(12.)).p(px(20.))
+}
+
+/// The title of a short question: the h6 at 17px, without padding of its own.
+pub fn compact_dialog_title(theme: &Theme) -> Div {
+    let h6 = theme.typography.h6;
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .text_size(px(17.))
+        .font_weight(FontWeight(h6.weight))
+        .line_height(px(17. * h6.line_height / h6.size))
+        .text_color(theme.palette.text.primary)
+}
+
+/// The buttons of a short question: 20px under the text, 8px apart, at the
+/// right, each at least 32px tall (`closeActions`). Push one to the left with
+/// `mr_auto` (ending a terminal, the checkbox of a `compact` confirmation).
+pub fn compact_dialog_actions() -> Div {
+    div()
+        .flex()
+        .flex_none()
+        .flex_wrap()
+        .items_center()
+        .justify_end()
+        .gap(px(8.))
+        .mt(px(20.))
+        .min_h(px(32.))
+}
+
 /// The paper itself, for callers that lay out their own dialog body.
 pub fn dialog_paper(theme: &Theme) -> Div {
     div()
@@ -139,21 +222,36 @@ impl RenderOnce for Dialog {
         let has_title = self.title.is_some();
         if let Some(title) = self.title {
             let caption = theme.typography.caption;
-            let mut block = div()
+            // The h6 of a `DialogTitle` is set 0.2px tighter than the font gives it, which
+            // GPUI's own text cannot do. A title that fits on one line, as nearly all do, is
+            // a [`Label`] with that tracking; a longer one wraps the way GPUI sets it.
+            let room = self
+                .width
+                .px()
+                .min(crate::zoom::unzoom(window.viewport_size().width) - 64.)
+                - 50.;
+            let line = label(title.clone())
+                .variant(h6)
+                .color(theme.palette.text.primary)
+                .no_truncate();
+            let block = div()
                 .px(px(24.))
                 .py(px(16.))
                 .text_size(px(h6.size))
                 .font_weight(FontWeight(h6.weight))
-                .line_height(px(h6.line_height))
-                .child(title);
+                .line_height(px(h6.line_height));
+            let mut block = if line.exact_width(window) <= room {
+                block.child(line)
+            } else {
+                block.child(title)
+            };
             if let Some(subtitle) = self.subtitle {
+                // A block of its own under the title: its lines are the caption's, to the
+                // fraction of a pixel (GPUI's own text rounds a line's height).
                 block = block.child(
-                    div()
-                        .text_size(px(caption.size))
-                        .font_weight(FontWeight(caption.weight))
-                        .line_height(px(caption.line_height))
-                        .text_color(theme.palette.text.secondary)
-                        .child(subtitle),
+                    paragraph(subtitle)
+                        .variant(caption)
+                        .color(theme.palette.text.secondary),
                 );
             }
             paper = paper.child(block);
@@ -231,7 +329,7 @@ impl RenderOnce for Modal {
             .inset_0()
             .flex()
             .justify_center()
-            .bg(rgba8(0, 0, 0, 0.5))
+            .bg(rgba8(0, 0, 0, BACKDROP_ALPHA))
             // MUI's backdrop takes the pointer: nothing under it hovers or scrolls.
             .occlude()
             .on_mouse_down(MouseButton::Left, move |_, window, cx| {
@@ -244,6 +342,7 @@ impl RenderOnce for Modal {
             None => backdrop.items_center(),
         };
         let backdrop = backdrop
+            .child(crate::widgets::occlusion::occluder())
             .child(crate::widgets::hover::hover_refresh("modal-hover"))
             .child(FocusTrap::new(
                 self.key,
@@ -252,7 +351,7 @@ impl RenderOnce for Modal {
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(self.content),
             ));
-        deferred(backdrop).with_priority(3)
+        deferred(fade_in(backdrop)).with_priority(3)
     }
 }
 
@@ -306,5 +405,21 @@ pub fn dialog_content(theme: &Theme, under_title: bool, dividers: bool) -> Div {
         content
             .pt(px(if under_title { 0. } else { 20. }))
             .pb(px(20.))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_fade_starts_slowly_and_ends_slowly() {
+        assert!(ease_in_out(0.).abs() < 1e-4);
+        assert!((ease_in_out(1.) - 1.).abs() < 1e-4);
+        // cubic-bezier(0.4, 0, 0.2, 1) as a browser draws it.
+        assert!((ease_in_out(0.25) - 0.2366).abs() < 2e-3);
+        assert!((ease_in_out(0.5) - 0.7756).abs() < 2e-3);
+        assert!((ease_in_out(0.75) - 0.9594).abs() < 2e-3);
+        assert_eq!(BACKDROP_FADE_MS, 225);
     }
 }

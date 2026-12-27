@@ -125,7 +125,7 @@ pub fn parse_shared_sessions(
     }
     if is_markup(text) {
         return Err(ImportError::new(
-            "The link returned a web page instead of a session list. It may need a sign-in.",
+            "The link returned a web page instead of a host list. It may need a sign-in.",
         ));
     }
     let listed = if text.starts_with('{') {
@@ -134,11 +134,11 @@ pub fn parse_shared_sessions(
         mobaxterm_hosts(text)?
     };
     if listed.hosts.is_empty() {
-        return Err(ImportError::new("The shared sessions list has no hosts."));
+        return Err(ImportError::new("The shared list has no hosts."));
     }
     if listed.hosts.len() > MAX_SHARED_SESSION_HOSTS {
         return Err(ImportError::new(format!(
-            "The shared sessions list has more than {MAX_SHARED_SESSION_HOSTS} hosts."
+            "The shared list has more than {MAX_SHARED_SESSION_HOSTS} hosts."
         )));
     }
 
@@ -218,7 +218,7 @@ fn has_bookmarks_section(text: &str) -> bool {
 fn mobaxterm_hosts(text: &str) -> Result<Listed, ImportError> {
     if !has_bookmarks_section(text) {
         return Err(ImportError::new(
-            "The link returned neither a MobaXterm session file nor a Muxus session list.",
+            "The link returned neither a MobaXterm session file nor a Muxus host list.",
         ));
     }
     let parsed = parse_mobaxterm_sessions(text)?;
@@ -278,7 +278,7 @@ fn json_hosts(text: &str) -> Result<Listed, ImportError> {
         }
     }
     Err(ImportError::new(
-        "The link returned JSON that is neither a Muxus session list nor a Muxus backup.",
+        "The link returned JSON that is neither a Muxus host list nor a Muxus backup.",
     ))
 }
 
@@ -388,7 +388,7 @@ fn session_list_hosts(document: &Map<String, Value>) -> Result<Listed, ImportErr
         .is_some_and(|version| version > f64::from(SHARED_SESSIONS_VERSION))
     {
         return Err(ImportError::new(
-            "This session list was written by a newer Muxus. Update Muxus to follow it.",
+            "This host list was written by a newer Muxus. Update Muxus to follow it.",
         ));
     }
     let mut collector = Collector::default();

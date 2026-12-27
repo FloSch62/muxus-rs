@@ -19,6 +19,7 @@ use muxus_ui::icon::icon;
 use muxus_ui::theme::{ActiveTheme, Status, Theme};
 use muxus_ui::widgets::button::ButtonTint;
 use muxus_ui::widgets::display::vertical_divider;
+use muxus_ui::widgets::focus::KeepFocus;
 use muxus_ui::widgets::menu::{self, MenuItem, menu_divider};
 use muxus_ui::widgets::tooltip::{AnchorBounds, Placement, bounds_probe};
 use muxus_ui::widgets::{Button, IconButton};
@@ -41,7 +42,8 @@ pub struct ActionBar {
     model: Entity<CommandButtons>,
     group_menu: bool,
     group_anchor: AnchorBounds,
-    context_menu: Option<Point<Pixels>>,
+    /// Where the bar's menu is open, and the button it was opened on.
+    context_menu: Option<(Point<Pixels>, Option<CommandButton>)>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -111,6 +113,13 @@ impl ActionBar {
         cx.notify();
     }
 
+    /// Open the editor at a saved command (`setOpen(true, button.id)`).
+    fn edit(&mut self, button: &CommandButton, cx: &mut Context<Self>) {
+        self.model
+            .update(cx, |model, _| model.edit_button(&button.id));
+        self.manage(cx);
+    }
+
     fn manage(&mut self, cx: &mut Context<Self>) {
         self.group_menu = false;
         self.context_menu = None;
@@ -161,23 +170,19 @@ impl Render for ActionBar {
             .items_center()
             .gap(Theme::spacing(0.75))
             .px(Theme::spacing(1.))
+            // Part of the window's canvas: no line parts it from the sheets beside it.
             .bg(p.sidebar)
-            .border_color(p.divider)
+            // A press on the bar leaves the keyboard with the terminal (`keepFocusOnPress`).
+            .keep_focus_on_press()
             .on_mouse_down(MouseButton::Right, {
                 let weak = weak.clone();
                 move |event, _, cx| {
                     let _ = weak.update(cx, |this, cx| {
-                        this.context_menu = Some(event.position);
+                        this.context_menu = Some((event.position, None));
                         cx.notify();
                     });
                 }
             });
-        bar = if at_bottom {
-            bar.border_t_1()
-        } else {
-            bar.border_b_1()
-        };
-
         if active.grouped() {
             let shown = active
                 .shown_group()
@@ -292,11 +297,24 @@ impl Render for ActionBar {
                     .start_icon_style(16., Theme::spacing_css(0.5));
             }
             let run = weak.clone();
+            let pressed = button.clone();
             element = element.on_click(move |_, window, cx| {
-                let button = button.clone();
+                let button = pressed.clone();
                 let _ = run.update(cx, |this, cx| this.run(&button, window, cx));
             });
-            strip = strip.child(element);
+            // A right click on a button offers to edit it, above what the bar offers.
+            let menu = weak.clone();
+            strip = strip.child(div().flex_none().child(element).on_mouse_down(
+                MouseButton::Right,
+                move |event, _, cx| {
+                    cx.stop_propagation();
+                    let button = button.clone();
+                    let _ = menu.update(cx, |this, cx| {
+                        this.context_menu = Some((event.position, Some(button)));
+                        cx.notify();
+                    });
+                },
+            ));
         }
         bar = bar.child(strip);
         let manage = weak.clone();
@@ -434,9 +452,25 @@ impl Render for ActionBar {
         }
 
         // Right click on the bar.
-        if let Some(position) = self.context_menu {
+        if let Some((position, button)) = self.context_menu.clone() {
             let (move_bar, manage, close) = (weak.clone(), weak.clone(), weak.clone());
-            let items = menu::paper(&theme)
+            let mut items = menu::paper(&theme).max_w(px(320.));
+            if let Some(button) = button {
+                let edit = weak.clone();
+                items = items
+                    .child(
+                        MenuItem::new(
+                            "command-bar-edit",
+                            format!("Edit “{}”…", command_button_label(&button)),
+                        )
+                        .icon("EditOutlined")
+                        .on_click(move |_, _, cx| {
+                            let _ = edit.update(cx, |this, cx| this.edit(&button, cx));
+                        }),
+                    )
+                    .child(menu_divider(&theme));
+            }
+            let items = items
                 .child(
                     MenuItem::new(
                         "command-bar-move",

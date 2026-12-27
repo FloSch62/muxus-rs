@@ -12,7 +12,7 @@ use muxus_ssh::system_openssh::{SSH_OWN_FAILURE, SSH_OWN_FAILURE_MESSAGE, Sessio
 use super::{Finisher, LoggingControl, Session, clamp, lock};
 use crate::logging::SessionRecorder;
 use crate::login_sequence::LoginSequenceHost;
-use crate::terminal::link::TransportLink;
+use crate::terminal::link::{TransportLink, TransportOutput};
 
 /// `ssh` only sends BREAK through an escape sequence, which these sessions turn off.
 const NO_BREAK: &str = "BREAK is not available with system OpenSSH.";
@@ -27,7 +27,7 @@ impl Session {
         handle_logging: LoggingControl,
     ) -> Result<(), String> {
         let shared = self.shared.clone();
-        let environment = shared.local_environment();
+        let environment = shared.local_environment_when_read().await;
         let tools = SessionTools {
             env: pty_environment(&environment),
             ..shared.connections.system_sessions().defaults()
@@ -111,7 +111,8 @@ impl Session {
             let login = login.clone();
             let session = session.clone();
             async move {
-                while let Ok(event) = events.recv().await {
+                let mut events = TransportOutput::new(events);
+                while let Some(event) = events.next().await {
                     match event {
                         TransportEvent::Data(data) => {
                             recorder.output(&data);
@@ -123,6 +124,7 @@ impl Session {
                             }
                             facade.send_data(data);
                             facade.wait_for_room().await;
+                            recorder.history_caught_up().await;
                         }
                         TransportEvent::Exit { code, .. } => {
                             session.terminal_ended();
@@ -169,6 +171,8 @@ impl Session {
             sftp_available: Some(session.sftp_available),
             system_open_ssh: Some(true),
             summary: None,
+            kept: None,
+            wsl: None,
         });
         tokio::spawn(pump);
         tracing::info!(target = %profile.target, conn_id = %session.id, "system openssh session started");

@@ -54,7 +54,8 @@ pub const DOCKER_PS_FORMAT: &str = concat!(
     r#""project":{{json (.Label "com.docker.compose.project")}},"#,
     r#""clab":{{json (.Label "containerlab")}},"clabNode":{{json (.Label "clab-node-name")}},"#,
     r#""clabKind":{{json (.Label "clab-node-kind")}},"clabTopo":{{json (.Label "clab-topo-file")}},"#,
-    r#""clabOwner":{{json (.Label "clab-owner")}},"clabInternal":{{json (.Label "clab-internal-node")}}}"#,
+    r#""clabOwner":{{json (.Label "clab-owner")}},"clabInternal":{{json (.Label "clab-internal-node")}},"#,
+    r#""clabRoot":{{json (.Label "clab-root-node-longname")}}}"#,
 );
 
 static DOCKER_PORT: LazyLock<Regex> = LazyLock::new(|| {
@@ -127,20 +128,47 @@ struct ClabFields {
     topo: Option<String>,
     owner: Option<String>,
     internal: Option<String>,
+    root: Option<String>,
 }
 
 fn clab_labels(fields: ClabFields) -> Option<ContainerlabLabels> {
-    // Containerlab's own helpers (sshx, gotty …) are not nodes of the topology.
-    if fields.internal.as_deref() == Some("true") {
+    let lab = fields.lab?;
+    // Containerlab's own helpers (a node's namespace holder, sshx, gotty …)
+    // belong to the lab without being nodes of its topology.
+    let internal = fields.internal.as_deref() == Some("true");
+    if fields.node.is_none() && !internal {
         return None;
     }
     Some(ContainerlabLabels {
-        lab: fields.lab?,
-        node: fields.node?,
+        lab,
+        node: fields.node.unwrap_or_default(),
         kind: fields.kind.unwrap_or_default(),
         topology_file: fields.topo,
         owner: fields.owner,
+        internal: internal.then_some(true),
+        root_container: fields.root.filter(|_| internal),
     })
+}
+
+/// A lab's helper containers are hidden behind the lab they serve. One whose
+/// lab has no node here has nothing to hide behind, and stays an ordinary
+/// container so that it does not vanish from every list.
+fn without_stray_helpers(containers: &mut [ContainerInfo]) {
+    let labs: HashSet<String> = containers
+        .iter()
+        .filter_map(|container| container.containerlab.as_ref())
+        .filter(|labels| labels.internal != Some(true))
+        .map(|labels| labels.lab.clone())
+        .collect();
+    for container in containers {
+        if container
+            .containerlab
+            .as_ref()
+            .is_some_and(|labels| labels.internal == Some(true) && !labs.contains(&labels.lab))
+        {
+            container.containerlab = None;
+        }
+    }
 }
 
 fn by_name(a: &ContainerInfo, b: &ContainerInfo) -> std::cmp::Ordering {
@@ -173,6 +201,7 @@ pub fn parse_docker_ps(output: &str) -> Vec<ContainerInfo> {
             topo: text(row.get("clabTopo")),
             owner: text(row.get("clabOwner")),
             internal: text(row.get("clabInternal")),
+            root: text(row.get("clabRoot")),
         });
         containers.push(ContainerInfo {
             id: short_id(&id),
@@ -187,6 +216,7 @@ pub fn parse_docker_ps(output: &str) -> Vec<ContainerInfo> {
             containerlab,
         });
     }
+    without_stray_helpers(&mut containers);
     containers.sort_by(by_name);
     containers
 }
@@ -244,6 +274,7 @@ pub fn parse_podman_ps(output: &str) -> Vec<ContainerInfo> {
             topo: text(labels.get("clab-topo-file")),
             owner: text(labels.get("clab-owner")),
             internal: text(labels.get("clab-internal-node")),
+            root: text(labels.get("clab-root-node-longname")),
         });
         let project = text(labels.get("com.docker.compose.project"))
             .or_else(|| text(labels.get("io.podman.compose.project")));
@@ -260,6 +291,7 @@ pub fn parse_podman_ps(output: &str) -> Vec<ContainerInfo> {
             containerlab,
         });
     }
+    without_stray_helpers(&mut containers);
     containers.sort_by(by_name);
     containers
 }
@@ -274,8 +306,12 @@ pub struct NodeAddress {
     pub ipv6: Option<String>,
 }
 
-/// Management addresses by container name, from the container's own network.
-pub fn parse_inspect_addresses(output: &str) -> HashMap<String, NodeAddress> {
+/// Management addresses by node container name, even when a helper owns the network:
+/// `node_by_container` names the node each inspected container answers for.
+pub fn parse_inspect_addresses(
+    output: &str,
+    node_by_container: Option<&HashMap<String, String>>,
+) -> HashMap<String, NodeAddress> {
     let mut addresses = HashMap::new();
     for value in json_lines(output) {
         let Some(row) = record(&value) else {
@@ -297,8 +333,12 @@ pub fn parse_inspect_addresses(output: &str) -> HashMap<String, NodeAddress> {
         let Some(network) = network else {
             continue;
         };
+        let node = node_by_container
+            .and_then(|nodes| nodes.get(&name))
+            .cloned()
+            .unwrap_or(name);
         addresses.insert(
-            name,
+            node,
             NodeAddress {
                 ipv4: text(network.get("IPAddress")),
                 ipv6: text(network.get("GlobalIPv6Address")),
@@ -315,10 +355,15 @@ pub fn containerlab_labs(
     addresses: &HashMap<String, NodeAddress>,
 ) -> Vec<ContainerlabLab> {
     let mut labs: BTreeMap<String, ContainerlabLab> = BTreeMap::new();
+    let mut helpers: HashMap<&str, u32> = HashMap::new();
     for container in containers {
         let Some(labels) = &container.containerlab else {
             continue;
         };
+        if labels.internal == Some(true) {
+            *helpers.entry(labels.lab.as_str()).or_default() += 1;
+            continue;
+        }
         let lab = labs
             .entry(labels.lab.clone())
             .or_insert_with(|| ContainerlabLab {
@@ -327,6 +372,7 @@ pub fn containerlab_labs(
                 topology_file: labels.topology_file.clone(),
                 owner: labels.owner.clone(),
                 nodes: Vec::new(),
+                helpers: None,
             });
         let address = addresses.get(&container.name);
         lab.nodes.push(ContainerlabNode {
@@ -342,6 +388,7 @@ pub fn containerlab_labs(
     let mut labs: Vec<ContainerlabLab> = labs.into_values().collect();
     for lab in &mut labs {
         lab.nodes.sort_by(|a, b| locale_compare(&a.name, &b.name));
+        lab.helpers = helpers.get(lab.name.as_str()).copied();
     }
     labs.sort_by(|a, b| locale_compare(&a.name, &b.name));
     labs

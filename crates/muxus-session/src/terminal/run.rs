@@ -11,21 +11,23 @@ use muxus_core::api::{
     TerminalBackspaceKey, TerminalEnterKey,
 };
 use muxus_core::protocol::{
-    ConnectionHealth, DEFAULT_BREAK_DURATION_MS, ExitReason, LocalProfile, PasteProgressState,
-    SerialProfile, SshProfile, TelnetProfile, TerminalClientMessage, TerminalProfile,
-    TerminalServerMessage,
+    CarriedLogging, ConnectionHealth, DEFAULT_BREAK_DURATION_MS, ExitReason, LocalProfile,
+    PasteProgressState, SerialProfile, SshProfile, TelnetProfile, TerminalClientMessage,
+    TerminalProfile, TerminalServerMessage,
 };
 use muxus_core::stream::{TerminalSize, TransportChannels, TransportEvent};
 use muxus_ssh::connection::health::TransportHealth;
-use muxus_ssh::connection::{ConnectOptions, ConnectionLeaseOwner, MuxedConnectionLease};
+use muxus_ssh::connection::{
+    ConnectIo, ConnectOptions, ConnectionLeaseOwner, MuxedConnectionLease,
+};
 use muxus_ssh::forwards::{ForwardRequest, ForwardRequestExt};
 use muxus_store::db::HostRef;
 
 use super::anti_idle::{AntiIdleIo, AntiIdleTimer};
-use super::connect_io::SessionConnectIo;
+use super::connect_io::{QuietConnectIo, SessionConnectIo};
 use super::control::ControlChannel;
 use super::facade::{Facade, Frame};
-use super::link::{TransportLink, break_result};
+use super::link::{TransportLink, TransportOutput, break_result};
 use super::paste::{PastePacer, PasteProgress, PasteRequest};
 use super::{SessionHandle, TerminalEnterKeyReader, TerminalInputWriter};
 use crate::Backend;
@@ -39,12 +41,30 @@ use crate::login_sequence::{
     LoginSequenceHost, LoginSequenceSession, LoginSequenceSessionOptions, resolve_login_sequence,
 };
 
+mod rex;
 mod system_ssh;
+mod tmux;
+mod wsl;
 
 type Writer = Arc<dyn Fn(Vec<u8>) + Send + Sync>;
 type PasteWriter =
     Arc<dyn Fn(Vec<u8>) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send>> + Send + Sync>;
 type LoggingControl = Arc<dyn Fn(&TerminalClientMessage) -> bool + Send + Sync>;
+
+/// What a `connect` message asks for.
+struct ConnectRequest {
+    profile: TerminalProfile,
+    fresh_transport: Option<String>,
+    title: Option<String>,
+    cwd: Option<String>,
+    /// The logging of the session this one goes on from.
+    logging: Option<CarriedLogging>,
+    cols: u32,
+    rows: u32,
+}
+
+/// The answer to a BREAK asked of an SSH session.
+const NO_SSH_BREAK: &str = "BREAK is not available over SSH.";
 
 /// A short random id in the alphabet the TypeScript build's nanoid uses.
 pub(crate) fn short_id(length: usize) -> String {
@@ -72,6 +92,9 @@ struct Io {
     /// The host's anti-idle text, typed here rather than by the tab so multi-exec never
     /// mirrors it.
     anti_idle: Option<AntiIdleTimer>,
+    /// The connect came by itself, with a restored workspace or after a drop: a terminal a
+    /// server keeps is attached to as it is, and nothing is started for it.
+    unattended: bool,
 }
 
 struct Session {
@@ -88,9 +111,16 @@ struct Session {
 pub(crate) fn start(backend: &Backend, first: TerminalClientMessage) -> SessionHandle {
     let shared = backend.shared.clone();
     let terminal_id = format!("terminal-{}", short_id(16));
+    // Only terminal tabs come back after their window went away. A shell-less login belongs to
+    // its window, and a new window opens its own.
+    let reattach_grace = if matches!(first, TerminalClientMessage::Dial { .. }) {
+        std::time::Duration::ZERO
+    } else {
+        shared.config.reattach_grace
+    };
     let (facade, handle) = Facade::new(
         terminal_id.clone(),
-        shared.config.reattach_grace,
+        reattach_grace,
         shared.runtime.clone(),
         &shared.sessions,
     );
@@ -114,13 +144,27 @@ pub(crate) fn start(backend: &Backend, first: TerminalClientMessage) -> SessionH
     facade.send_message(TerminalServerMessage::Session {
         terminal_id: terminal_id.clone(),
     });
+    // Whoever asked for the connection gives it up by closing the terminal (`abandoned` in
+    // handleSession).
+    let abandoned = Arc::new(tokio::sync::Notify::new());
+    {
+        let abandoned = abandoned.clone();
+        facade.on_close(move || abandoned.notify_one());
+    }
     shared.runtime.spawn(async move {
-        if let Err(message) = session.handle(first).await {
+        let outcome = tokio::select! {
+            outcome = session.handle(first) => outcome,
+            // The attempt ends with the terminal: a host that hangs is hung up on at once, and
+            // whatever the attempt held so far is let go with it.
+            () = abandoned.notified() => return,
+        };
+        if let Err(message) = outcome {
             tracing::warn!(error = %message, "terminal session failed");
             session.facade.send_message(TerminalServerMessage::Exit {
                 code: Some(1),
                 message: Some(message),
                 reason: ExitReason::Failed,
+                unanswered: None,
             });
             session.facade.close();
         }
@@ -186,6 +230,7 @@ impl Finisher {
             code: *lock(&self.exit_code),
             message,
             reason,
+            unanswered: None,
         });
         self.facade.close();
     }
@@ -214,15 +259,23 @@ impl Session {
     fn on_frame(&self, frame: Frame) {
         match frame {
             Frame::Data(data) => {
-                let (writer, recorder) = {
+                let (writer, recorder, pacer) = {
                     let io = lock(&self.io);
-                    (io.writer.clone(), io.recorder.clone())
+                    (io.writer.clone(), io.recorder.clone(), io.pacer.clone())
                 };
-                if let Some(writer) = writer {
-                    if let Some(recorder) = recorder {
-                        recorder.input(&data);
+                let write = move |data: Vec<u8>| {
+                    if let Some(writer) = writer {
+                        if let Some(recorder) = recorder {
+                            recorder.input(&data);
+                        }
+                        writer(data);
                     }
-                    writer(data);
+                };
+                match pacer {
+                    // Inside an open bracketed paste the program would read keys and focus
+                    // reports as pasted text: they are kept for right behind it.
+                    Some(pacer) => pacer.write_or_hold(data, write),
+                    None => write(data),
                 }
                 self.anti_idle_input();
             }
@@ -375,18 +428,33 @@ impl Session {
     }
 
     async fn handle(self: &Arc<Self>, first: TerminalClientMessage) -> Result<(), String> {
+        if let TerminalClientMessage::Connect { unattended, .. } = &first {
+            lock(&self.io).unattended = *unattended == Some(true);
+        }
         match first {
-            TerminalClientMessage::Dial { profile } => self.dial(profile).await,
+            TerminalClientMessage::Dial { profile, quiet } => {
+                self.dial(profile, quiet == Some(true)).await
+            }
             TerminalClientMessage::Connect {
                 profile,
                 fresh_transport,
                 title,
                 cwd,
+                logging,
                 cols,
                 rows,
+                ..
             } => {
-                self.connect(profile, fresh_transport, title, cwd, cols, rows)
-                    .await
+                self.connect(ConnectRequest {
+                    profile,
+                    fresh_transport,
+                    title,
+                    cwd,
+                    logging,
+                    cols,
+                    rows,
+                })
+                .await
             }
             other => Err(format!(
                 "expected connect or dial, got {}",
@@ -401,18 +469,31 @@ impl Session {
     /// Shell-less transport (`ssh -N`): the session holds a dial lease so the window can start
     /// forwards on the connId; once those hold their own leases the window closes the session
     /// and the transport lives on with them.
-    async fn dial(self: &Arc<Self>, profile: SshProfile) -> Result<(), String> {
+    ///
+    /// A quiet dial is made for something on screen, not for a person waiting at a prompt:
+    /// whatever the login would ask ends it, and the window is told that an answer was wanted,
+    /// not that the host cannot be reached.
+    async fn dial(self: &Arc<Self>, profile: SshProfile, quiet: bool) -> Result<(), String> {
         let shared = &self.shared;
-        let io = Arc::new(SessionConnectIo {
+        let asked = Arc::new(SessionConnectIo {
             facade: self.facade.clone(),
             control: self.control.clone(),
             recorder: None,
         });
+        let unanswered = Arc::new(AtomicBool::new(false));
+        let io: Arc<dyn ConnectIo> = if quiet {
+            Arc::new(QuietConnectIo {
+                asked,
+                unanswered: unanswered.clone(),
+            })
+        } else {
+            asked
+        };
         let profile = shared
             .connections
             .resolve_profile(&profile)
             .map_err(|error| error.to_string())?;
-        let lease = shared
+        let dialed = shared
             .connections
             .connect(
                 &profile,
@@ -420,8 +501,30 @@ impl Session {
                 ConnectionLeaseOwner::Dial,
                 ConnectOptions::default(),
             )
-            .await
-            .map_err(|error| error.to_string())?;
+            .await;
+        let lease = match dialed {
+            Ok(lease) => lease,
+            // What a person asked for fails the way every session does. A quiet dial is tried
+            // again and again while a host is out of reach: it tells its window and stays out
+            // of the warnings.
+            Err(error) if quiet => {
+                let unanswered = unanswered.load(Ordering::SeqCst);
+                tracing::debug!(%error, target = %profile.target, unanswered, "quiet dial did not get through");
+                self.facade.send_message(TerminalServerMessage::Exit {
+                    code: Some(1),
+                    message: Some(if unanswered {
+                        "The login asks for something only you can give.".to_string()
+                    } else {
+                        error.to_string()
+                    }),
+                    reason: ExitReason::Failed,
+                    unanswered: unanswered.then_some(true),
+                });
+                self.facade.close();
+                return Ok(());
+            }
+            Err(error) => return Err(error.to_string()),
+        };
         if self.facade.is_closed() {
             return Ok(());
         }
@@ -450,6 +553,7 @@ impl Session {
                         reason.unwrap_or_else(|| "The SSH transport closed unexpectedly.".into()),
                     ),
                     reason: ExitReason::Disconnected,
+                    unanswered: None,
                 });
                 facade.close();
             })
@@ -478,6 +582,8 @@ impl Session {
             sftp_available: Some(conn.sftp_available),
             system_open_ssh: None,
             summary: None,
+            kept: None,
+            wsl: None,
         });
         Ok(())
     }
@@ -486,6 +592,7 @@ impl Session {
         &self,
         profile: &TerminalProfile,
         title: Option<String>,
+        carried: Option<CarriedLogging>,
     ) -> Result<SessionRecorder, String> {
         let identity = session_profile_identity(profile);
         let key = identity.profile_key.clone();
@@ -507,18 +614,20 @@ impl Session {
             identity,
             title,
             clock: Arc::new(SystemClock),
+            carried,
         }))
     }
 
-    async fn connect(
-        self: &Arc<Self>,
-        profile: TerminalProfile,
-        fresh_transport: Option<String>,
-        title: Option<String>,
-        cwd: Option<String>,
-        cols: u32,
-        rows: u32,
-    ) -> Result<(), String> {
+    async fn connect(self: &Arc<Self>, request: ConnectRequest) -> Result<(), String> {
+        let ConnectRequest {
+            profile,
+            fresh_transport,
+            title,
+            cwd,
+            logging,
+            cols,
+            rows,
+        } = request;
         let shared = &self.shared;
         // Input the backend types for the user, such as a vault secret, goes to the transport
         // directly and never through the recorder.
@@ -576,7 +685,7 @@ impl Session {
             self.enter_key_reader(),
         );
         self.facade.on_close(move || drop(registration));
-        let recorder = self.start_recorder(&profile, title).await?;
+        let recorder = self.start_recorder(&profile, title, logging).await?;
         lock(&self.io).recorder = Some(recorder.clone());
         {
             let facade = self.facade.clone();
@@ -706,9 +815,49 @@ impl Session {
                 .on_close(move || recorder.end(SessionEndStatus::Disconnected));
         }
 
+        // A terminal a Rex server keeps is attached to, on this computer or over SSH.
+        if let Some((kept, target)) = rex::rex_target(&profile) {
+            let unattended = lock(&self.io).unattended;
+            return self
+                .rex(
+                    kept,
+                    target,
+                    fresh_transport,
+                    unattended,
+                    cols,
+                    rows,
+                    recorder,
+                    handle_logging,
+                )
+                .await;
+        }
+        // A pane a host's tmux keeps is attached to, on this computer, in one of its WSL
+        // distributions or over SSH.
+        if let Some((host, target)) = tmux::tmux_target(&profile) {
+            let unattended = lock(&self.io).unattended;
+            return self
+                .tmux(
+                    host,
+                    target,
+                    fresh_transport,
+                    unattended,
+                    cols,
+                    rows,
+                    recorder,
+                    handle_logging,
+                )
+                .await;
+        }
         match profile {
             TerminalProfile::Local(local) => {
-                self.local(local, cols, rows, recorder, handle_logging)
+                // A login shell that is still being read: the terminal waits for it, nothing
+                // else does.
+                let environment = self.shared.local_environment_when_read().await;
+                if self.facade.is_closed() {
+                    return Ok(());
+                }
+                self.local(local, cols, rows, recorder, handle_logging, environment)
+                    .await
             }
             TerminalProfile::Serial(serial) => self.serial(serial, recorder, handle_logging).await,
             TerminalProfile::Telnet(telnet) => {
@@ -759,15 +908,42 @@ impl Session {
         Some(session)
     }
 
-    fn local(
+    async fn local(
         self: &Arc<Self>,
         profile: LocalProfile,
         cols: u32,
         rows: u32,
         recorder: SessionRecorder,
         handle_logging: LoggingControl,
+        environment: muxus_local::LocalEnvironment,
     ) -> Result<(), String> {
-        let environment = self.shared.local_environment();
+        // A shell in a distribution, or a container, pod or console entered from inside one.
+        let launch = match environment.platform {
+            muxus_core::platform::Platform::Windows => muxus_core::wsl::wsl_launch(
+                profile.shell.as_deref(),
+                profile.args.as_deref().unwrap_or_default(),
+            ),
+            _ => None,
+        };
+        let mut wsl = None;
+        if let Some(mut launch) = launch {
+            let shown = launch.distribution.clone().unwrap_or_else(|| "WSL".into());
+            launch.command |= profile.environment.is_some();
+            wsl = self
+                .start_wsl(
+                    &recorder,
+                    &shown,
+                    launch,
+                    environment.integration_root.as_deref(),
+                )
+                .await?;
+            if self.facade.is_closed() {
+                return Ok(());
+            }
+            if let Some(session) = &wsl {
+                self.use_wsl(&session.distribution);
+            }
+        }
         let pty = muxus_local::spawn_local_pty(
             &profile,
             TerminalSize {
@@ -777,6 +953,7 @@ impl Session {
                 pixel_height: 0,
             },
             &environment,
+            wsl.as_ref(),
         )
         .map_err(|error| error.to_string())?;
         let (link, events) = TransportLink::new(pty.channels);
@@ -797,19 +974,39 @@ impl Session {
             recorder.clone(),
             "local shell".to_string(),
         );
+        // A container's paths are its own, not those of the distribution it is entered from.
+        let ready_wsl = wsl
+            .as_ref()
+            .filter(|_| profile.environment.is_none())
+            .map(|session| wsl::wsl_info(session, &session.cwd));
         let pump = {
             let facade = self.facade.clone();
+            let shared = self.shared.clone();
+            let distribution = wsl.map(|session| session.distribution);
             async move {
-                while let Ok(event) = events.recv().await {
+                let mut events = TransportOutput::new(events);
+                while let Some(event) = events.next().await {
                     match event {
                         TransportEvent::Data(data) => {
                             recorder.output(&data);
                             facade.send_data(data);
                             facade.wait_for_room().await;
+                            recorder.history_caught_up().await;
                         }
                         TransportEvent::Exit { code, .. } => {
                             *lock(&finisher.exit_code) = code;
-                            finisher.finish(ExitReason::Completed, None);
+                            // Stopping a distribution ends its shells with a status that
+                            // does not say so.
+                            let stopped = match &distribution {
+                                Some(distribution)
+                                    if code != Some(0)
+                                        && !shared.wsl.is_running(distribution).await =>
+                                {
+                                    Some(format!("“{distribution}” was stopped."))
+                                }
+                                _ => None,
+                            };
+                            finisher.finish(ExitReason::Completed, stopped);
                             return;
                         }
                         TransportEvent::Error(message) => {
@@ -831,6 +1028,8 @@ impl Session {
             sftp_available: None,
             system_open_ssh: None,
             summary: None,
+            kept: None,
+            wsl: ready_wsl,
         });
         // Output flows once `ready` is out, as the socket's listeners fired only afterwards.
         tokio::spawn(pump);
@@ -987,7 +1186,8 @@ impl Session {
             let facade = self.facade.clone();
             let login = login.clone();
             async move {
-                while let Ok(event) = events.recv().await {
+                let mut events = TransportOutput::new(events);
+                while let Some(event) = events.next().await {
                     match event {
                         TransportEvent::Data(data) => {
                             recorder.output(&data);
@@ -999,6 +1199,7 @@ impl Session {
                             }
                             facade.send_data(data);
                             facade.wait_for_room().await;
+                            recorder.history_caught_up().await;
                         }
                         TransportEvent::Exit { .. } => {
                             finisher.finish(ExitReason::Completed, None);
@@ -1026,6 +1227,8 @@ impl Session {
             sftp_available: None,
             system_open_ssh: None,
             summary: None,
+            kept: None,
+            wsl: None,
         });
         tokio::spawn(pump);
     }
@@ -1093,10 +1296,10 @@ impl Session {
                 // this tab, so the channel must be closed explicitly.
                 link.close();
                 drop(lock(&lease).take());
-                if shared.connections.lease_count(
-                    &conn_id,
-                    Some(&[ConnectionLeaseOwner::Terminal, ConnectionLeaseOwner::Dial]),
-                ) == 0
+                if shared
+                    .connections
+                    .lease_count(&conn_id, Some(&[ConnectionLeaseOwner::Terminal]))
+                    == 0
                 {
                     shared.forwards.stop_session_for_connection(&conn_id);
                 }
@@ -1170,10 +1373,10 @@ impl Session {
             // The tab disappeared before setup reached `ready`; do not leave half-created
             // config forwards running with no visible owning session. release_session already
             // ran via the close handler.
-            if shared.connections.lease_count(
-                &conn.id,
-                Some(&[ConnectionLeaseOwner::Terminal, ConnectionLeaseOwner::Dial]),
-            ) == 0
+            if shared
+                .connections
+                .lease_count(&conn.id, Some(&[ConnectionLeaseOwner::Terminal]))
+                == 0
             {
                 for id in &config_forward_ids {
                     shared.forwards.stop(id);
@@ -1186,18 +1389,24 @@ impl Session {
         self.set_link_writers(&link, true);
         {
             let link = link.clone();
+            let facade = self.facade.clone();
             self.control.set_on_message(move |message| {
                 if handle_logging(&message) {
                     return;
                 }
                 match message {
                     TerminalClientMessage::Resize { cols, rows } => link.resize(cols, rows),
-                    TerminalClientMessage::SendBreak => link.send_break(DEFAULT_BREAK_DURATION_MS),
+                    // The window offers BREAK on serial and Telnet lines only.
+                    TerminalClientMessage::SendBreak => {
+                        facade.send_message(TerminalServerMessage::BreakResult {
+                            ok: false,
+                            message: Some(NO_SSH_BREAK.into()),
+                        })
+                    }
                     _ => {}
                 }
             });
         }
-        self.answer_breaks(&link);
         // A host's login sequence answers the host's own prompts; a container or
         // console session never shows them.
         let login_host = match &profile.profile_id {
@@ -1222,7 +1431,8 @@ impl Session {
             let login = login.clone();
             let finisher = finisher.clone();
             async move {
-                while let Ok(event) = events.recv().await {
+                let mut events = TransportOutput::new(events);
+                while let Some(event) = events.next().await {
                     match event {
                         TransportEvent::Data(data) => {
                             recorder.output(&data);
@@ -1234,6 +1444,7 @@ impl Session {
                             }
                             facade.send_data(data);
                             facade.wait_for_room().await;
+                            recorder.history_caught_up().await;
                         }
                         TransportEvent::Exit { code, signal } => {
                             if code.is_some() || signal.is_some() {
@@ -1292,6 +1503,8 @@ impl Session {
             sftp_available: Some(conn.sftp_available),
             system_open_ssh: None,
             summary: Some(summary),
+            kept: None,
+            wsl: None,
         });
         tokio::spawn(pump);
         Ok(())

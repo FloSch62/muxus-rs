@@ -145,6 +145,8 @@ struct Source {
     settings: HashMap<String, FolderSettingsRow>,
     groups: HashMap<String, String>,
     saved_groups: HashMap<String, String>,
+    /// Saved hosts that came from a shared sessions list.
+    listed: Vec<String>,
     lookups: Mutex<Vec<String>>,
 }
 
@@ -179,6 +181,7 @@ impl Source {
                 .map(|(a, g)| (a.to_string(), g.to_string()))
                 .collect(),
             saved_groups: HashMap::from([("saved-1".to_string(), "Prod/EU".to_string())]),
+            listed: Vec::new(),
             lookups: Mutex::new(Vec::new()),
         }
     }
@@ -205,6 +208,13 @@ impl FolderAuthSource for Source {
 
     fn group_for_saved_host(&self, id: &str) -> Option<String> {
         self.saved_groups.get(id).cloned()
+    }
+
+    fn shared_source_for_saved_host(&self, id: &str) -> Option<String> {
+        self.listed
+            .iter()
+            .any(|listed| listed == id)
+            .then(|| "source-1".to_string())
     }
 }
 
@@ -299,6 +309,37 @@ fn resolver_resolves_the_same_defaults_for_a_saved_profile_through_its_database_
         ]
     );
     assert!(resolver("missing").is_none());
+}
+
+#[test]
+fn a_host_of_a_shared_list_gets_the_folders_names_and_keys_not_its_passwords_or_agent_forwarding() {
+    let source = |listed: &[&str]| {
+        let mut source = Source::new(&[]);
+        source
+            .settings
+            .get_mut("prod/eu")
+            .unwrap()
+            .auth
+            .forward_agent = Some(true);
+        source
+            .saved_groups
+            .insert("listed-1".into(), "Prod/EU".into());
+        source.listed = listed.iter().map(|id| id.to_string()).collect();
+        Arc::new(source)
+    };
+    let own = saved_profile_folder_auth_resolver(source(&[]))("listed-1").unwrap();
+    assert!(by_key(&own).contains(&("forwardagent".into(), "yes".into())));
+    assert_eq!(own.passwords.len(), 2);
+
+    let listed = saved_profile_folder_auth_resolver(source(&["listed-1"]))("listed-1").unwrap();
+    assert_eq!(
+        by_key(&listed),
+        vec![
+            ("user".into(), "root".into()),
+            ("port".into(), "2222".into())
+        ]
+    );
+    assert!(listed.passwords.is_empty());
 }
 
 #[test]

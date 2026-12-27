@@ -3,10 +3,15 @@
 //! clockwise, over `value` percent of the circle. `size` is the circle's
 //! diameter in px (`size={15}`), `color` its ink (`color="inherit"` passes the
 //! text color), `thickness` the stroke in the 44-unit box (MUI's default 3.6).
+//!
+//! [`WorkingRing`] is `components/WorkingRing.tsx`: the ring of a program
+//! that works, which may turn for hours and so moves in steps
+//! ([`crate::lasting_animation`]).
 
 use std::f32::consts::TAU;
 use std::time::Duration;
 
+use crate::theme::ActiveTheme;
 use crate::zoom::px;
 use gpui_kit::{
     Animation, AnimationExt, App, ElementId, Hsla, IntoElement, ParentElement, PathBuilder, Pixels,
@@ -103,6 +108,113 @@ impl RenderOnce for CircularProgress {
                 },
             )
             .into_any_element()
+    }
+}
+
+/// How long one turn of a [`WorkingRing`] takes.
+pub const WORKING_RING_TURN_MS: u64 = 1400;
+/// The arc of a ring that does not shrink (`disableShrink`): 80 of the
+/// 44-unit circle's units, whatever its length is.
+const STEADY_DASH: f32 = 80.;
+
+/// The ring of a program that works, filled as far as it says it is
+/// (`progress`, 0–100). Without a progress it turns, and may do so for hours:
+/// its arc keeps one length and it moves once every 50 ms, at the same
+/// moments as every other such mark.
+#[derive(IntoElement)]
+pub struct WorkingRing {
+    size: f32,
+    color: Hsla,
+    thickness: f32,
+    progress: Option<f32>,
+    track: bool,
+}
+
+impl WorkingRing {
+    pub fn new(size: f32, color: Hsla) -> Self {
+        Self {
+            size,
+            color,
+            thickness: 3.6,
+            progress: None,
+            track: false,
+        }
+    }
+
+    /// The stroke width in the 44-unit box (`thickness={6}`).
+    pub fn thickness(mut self, thickness: f32) -> Self {
+        self.thickness = thickness;
+        self
+    }
+
+    /// `enableTrackSlot`: the whole circle beneath the arc, in the ring's color at MUI's
+    /// `action.activatedOpacity`, so that an arc says how much of the way is left.
+    pub fn track(mut self, track: bool) -> Self {
+        self.track = track;
+        self
+    }
+
+    /// How far the program says it is, in percent; `None` turns.
+    pub fn progress(mut self, progress: Option<f32>) -> Self {
+        self.progress = progress.map(|value| value.clamp(0., 100.));
+        self
+    }
+}
+
+/// Where the arc of a turning ring starts and how far it reaches, in
+/// radians, `turn` of the way through its turn.
+pub fn working_arc(turn: f32, thickness: f32) -> (f32, f32) {
+    let circumference = TAU * (44. - thickness) / 2.;
+    (turn * TAU, STEADY_DASH / circumference * TAU)
+}
+
+impl RenderOnce for WorkingRing {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let (size, color, thickness) = (self.size, self.color, self.thickness);
+        // MUI's `action.activatedOpacity`.
+        let track = self.track.then(|| {
+            let opacity = if cx.theme().mode.is_dark() {
+                0.24
+            } else {
+                0.12
+            };
+            crate::color::alpha(color, opacity)
+        });
+        let (start, sweep) = match self.progress {
+            // `determinate`: from the top, clockwise.
+            Some(value) => (-TAU / 4., value / 100. * TAU),
+            None => {
+                crate::lasting_animation::request_step(window, cx);
+                working_arc(
+                    crate::lasting_animation::progress(WORKING_RING_TURN_MS),
+                    thickness,
+                )
+            }
+        };
+        div().size(px(size)).flex_none().child(
+            canvas(
+                |_, _, _| (),
+                move |bounds, _, window, _| {
+                    let (radius, stroke) = ring(size, thickness);
+                    if let Some(track) = track {
+                        paint_ring_arc(bounds.origin, size, radius, stroke, 0., TAU, track, window);
+                    }
+                    if sweep > 0. {
+                        paint_ring_arc(
+                            bounds.origin,
+                            size,
+                            radius,
+                            stroke,
+                            start,
+                            sweep,
+                            color,
+                            window,
+                        );
+                    }
+                },
+            )
+            .size_full(),
+        )
     }
 }
 
@@ -205,4 +317,21 @@ pub fn linear_progress_indeterminate(theme: &crate::theme::Theme, height: f32) -
         .overflow_hidden()
         .bg(crate::color::alpha(primary, 0.25))
         .child(div().h_full().w(gpui_kit::relative(0.4)).bg(primary))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_working_ring_keeps_its_arc_and_turns_once_in_28_steps() {
+        let (start, sweep) = working_arc(0., 3.6);
+        assert_eq!(start, 0.);
+        // 80 of the 126.9 units around: a little under two thirds of the ring.
+        assert!((sweep / TAU - 80. / (TAU * 20.2)).abs() < 1e-6);
+        let (next, same) = working_arc(1. / 28., 3.6);
+        assert!((next - TAU / 28.).abs() < 1e-6);
+        assert_eq!(same, sweep);
+        assert_eq!(crate::lasting_animation::steps(WORKING_RING_TURN_MS), 28);
+    }
 }

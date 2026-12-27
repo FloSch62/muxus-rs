@@ -46,8 +46,11 @@ async-channel = "2"
 indexmap = "2"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 # Lookarounds of the compare dialog's timestamp pattern (already in the tree via muxus-term).
-fancy-regex = "0.20"
+fancy-regex = "0.22"
 futures-lite = "2"
+# How Chromium finds the locale a page formats in: ICU4X's fallback of locales (already in the
+# tree via icu_collator) and its replacing of outdated subtags.
+icu_locale = "2.4"
 regex = "1"
 # Anchored multi-pattern matching for the General Text tokenizer (already in the tree via regex).
 regex-automata = "0.4"
@@ -55,19 +58,53 @@ regex-automata = "0.4"
 anyhow = "1"
 lsp-types = "0.97"
 sha2 = "0.11"
-tree-sitter = "0.26.13"
+tree-sitter = "0.27.2"
 serde = "1"
 serde_json = "1"
 similar = "3"
+# The languages the user prefers on Windows and macOS (already in the tree via muxus-local).
+sys-locale = "0.3"
 base64 = "0.23"
 tokio = { version = "1", features = ["rt", "sync", "time"] }
 unicode-normalization = "0.1"
 url = "2"
+# A font file's family, for the page that shows a typeface: the text system loads the bytes
+# and is then asked for that family.
+ttf-parser = "0.25"
+# Files shown as themselves: a WOFF or WOFF2 font unpacked into the font it wraps, and the
+# pages of a PDF.
+wuff = "=0.2.10"
+hayro = "=0.10.0"
+# Sound files played in the preview: the containers and codecs of the kinds it counts as
+# sound (MP3, WAV, FLAC, Ogg Vorbis, AAC in MP4 and ADTS, WebM), and Opus, which symphonia
+# leaves to a decoder registered with it.
+symphonia = { version = "=0.6.1", default-features = false, features = ["mp3", "wav", "pcm", "ogg", "vorbis", "flac", "isomp4", "aac", "mkv", "id3v2", "id3v1", "ape"] }
+symphonia-opus = "=0.1.3"
+re_mp4 = "=0.6.0"
+matroska-demuxer = "=0.8.3"
+rust_h264 = "=0.6.1"
+vp8-decoder = "=0.1.3"
+rusty_vp9 = "=0.4.0"
+rusty_av1d = { version = "=1.3.0", default-features = false, features = ["bitdepth_8", "bitdepth_16"] }
+yuv = "=0.8.23"
 # Remote desktop tiles are GPUI images (`image::Frame`), as in muxus-term-view.
-image = { version = "0.25", default-features = false }
+image = { version = "0.25", default-features = false, features = ["bmp", "gif", "ico", "jpeg", "png", "webp"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# The id of the app's window on X11, which a page shown inside a tab is a child of (already
+# in the tree via gpui).
+raw-window-handle = "0.6"
+# Where the sound goes: the PulseAudio protocol spoken to the sound server (PulseAudio or
+# PipeWire's stand-in for it), with no library of the system.
+pulseaudio = "=0.3.2"
+
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+# Where the sound goes there: WASAPI and Core Audio. Not on Linux, where it needs the ALSA
+# library and its headers to build.
+cpal = "=0.18.2"
 
 [target.'cfg(windows)'.dependencies]
 # The single-instance named pipe (features/desktop).
@@ -78,20 +115,22 @@ muxus-webview = { workspace = true, features = ["webview"] }
 
 [dev-dependencies]
 tempfile = "3"
+# Packs a font into a WOFF for the preview's tests (in the tree already).
+flate2 = "1"
 # Headless windows for the UI regression tests (tests/ui_*.rs).
-gpui = { package = "gpui-pre", version = "=0.3.12", features = ["test-support"] }
+gpui = { version = "=0.3.0", features = ["test-support"] }
 muxus-ssh = { workspace = true, features = ["testing"] }
-russh = "0.65.1"
+russh = "0.67.1"
 bytes = "1"
 h2 = "0.4"
 http = "1"
 prost = "0.14"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
 # The remote_desktop example serves its desktop from IronRDP's own server (muxus-rdp's revision).
-ironrdp-server = { git = "https://github.com/Devolutions/IronRDP", rev = "13ccce6e1f9daeec5eda129780bfa294afe9a362", default-features = false }
+ironrdp-server = { git = "https://github.com/Devolutions/IronRDP", rev = "8108966bd4a02ff068b5cc57da930ff02bd083bb", default-features = false }
 async-trait = "0.1"
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12", "logging"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12", "logging"] }
 
 [build-dependencies]
 # The app icon in muxus.exe (Windows; already in the tree via gpui).

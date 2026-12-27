@@ -2,6 +2,7 @@
 //! once at startup), the registry of main windows, and the window's openers for the feature
 //! dialogs (`App.tsx`, `AppShell.tsx`).
 
+use muxus_app::features::import::apply::{ImportPrefs, store_imported_prefs};
 use muxus_app::features::import::dialog::{SessionImportEvent, open_session_import};
 use muxus_app::features::logs::view::{LogViewerEvent, open_log_viewer};
 use muxus_app::features::settings::hooks::{
@@ -11,10 +12,11 @@ use muxus_app::features::settings::view::shortcuts::{ShortcutsDialog, ShortcutsE
 use muxus_app::features::settings::{
     PrefsChanged, SettingsPrefs, SettingsTarget, open_settings_window,
 };
+use muxus_app::features::sr_language::downloads::SrLanguageDownloads;
 use muxus_import::review::ImportVendor;
 use muxus_session::Backend;
 use muxus_ui::gpui_kit::{
-    App, AppContext, Context, Entity, Global, SharedString, WeakEntity, Window,
+    App, AppContext, Context, Entity, Global, IntoElement, SharedString, WeakEntity, Window,
 };
 use muxus_ui::theme::Status;
 
@@ -93,7 +95,7 @@ pub fn toast_with_details(
         Some(shell) => shell.update(cx, |shell, cx| {
             shell.show_toast_with_details(status, message, details, cx)
         }),
-        None => eprintln!("{message}"),
+        None => muxus_os::console_error!("{message}"),
     }
 }
 
@@ -156,9 +158,12 @@ pub fn install(backend: &Backend, cx: &mut App) {
         }),
         cx,
     );
+    crate::ui::sftp::install_sign_in_dialog(cx);
     muxus_app::features::remote_desktop::init(cx);
     crate::ui::compare::install(backend, cx);
-    crate::ui::web_hosts::install(backend, cx);
+    // A `git-diff:` path opens as a comparison in the editor's tab strip.
+    muxus_app::features::source_control::init(backend.clone(), cx);
+    crate::ui::web_pages::install(backend, cx);
     // Lab topologies in the containerlab viewer, in the same window processes as web pages.
     muxus_app::features::environments::viewer::install(
         backend.paths().user_data.join("web-pages"),
@@ -176,6 +181,25 @@ pub fn install(backend: &Backend, cx: &mut App) {
         with_active_shell(cx, move |shell, window, cx| {
             shell.open_session_import(vendor, window, cx)
         });
+    }));
+    // A restore started from the settings window has no workspace of its own: it asks the
+    // windows which ones are open, and tells them when it wrote some.
+    hooks.open_workspace_ids = Some(std::rc::Rc::new(|cx| {
+        crate::ui::window_features::workspace_bus(cx).open_workspace_ids()
+    }));
+    hooks.workspaces_changed = Some(std::rc::Rc::new(|cx| {
+        crate::ui::window_features::workspace_bus(cx).announce_catalog_change();
+    }));
+    // Sidebar & files → Downloaded for checking: the view lives while the page shows it,
+    // so nothing reads the downloads once the settings are closed.
+    let downloads_backend = backend.clone();
+    hooks.sr_language_downloads = Some(std::rc::Rc::new(move |window, cx| {
+        let backend = downloads_backend.clone();
+        window
+            .use_keyed_state("settings-sr-language-downloads", cx, move |_, cx| {
+                SrLanguageDownloads::new(backend, cx)
+            })
+            .into_any_element()
     }));
     set_settings_hooks(hooks, cx);
     // "New secret…" in host editor fields opens the vault dialog over the active window.
@@ -318,6 +342,8 @@ impl AppShell {
             return;
         };
         let dialog = open_session_import(backend, vendor, window, cx);
+        let prefs = ImportPrefs::of(&self.prefs);
+        dialog.update(cx, |dialog, cx| dialog.set_prefs(prefs, cx));
         self.mount_overlay(
             "session-import",
             dialog,
@@ -325,7 +351,12 @@ impl AppShell {
             cx,
             |this, _, event: &SessionImportEvent, window, cx| match event {
                 SessionImportEvent::Close => this.close_overlay("session-import", window, cx),
-                SessionImportEvent::Imported(_) => {
+                SessionImportEvent::Imported(plan) => {
+                    // Local shell profiles and button groups are preferences.
+                    if store_imported_prefs(plan, &mut this.prefs) {
+                        this.sync_sidebar_shells(cx);
+                        this.prefs_changed(cx);
+                    }
                     this.load_catalog(cx);
                     this.close_overlay("session-import", window, cx);
                 }

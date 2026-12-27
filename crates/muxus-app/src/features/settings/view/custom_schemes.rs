@@ -269,12 +269,11 @@ impl SettingsWindow {
     fn open_new_scheme_menu(&mut self, cx: &mut Context<Self>) {
         let custom = custom_terminal_schemes(self.prefs(cx));
         let entries = scheme_menu_entries(&custom, "Copy of \u{b7} ", SchemeMode::Light);
-        self.open_menu(
+        self.open_button_menu(
             "new-custom-scheme",
             260.,
             Some(390.),
             entries,
-            None,
             Rc::new(|this, id, _, cx| this.add_scheme_copy(&id, cx)),
             cx,
         );

@@ -209,6 +209,8 @@ pub struct Row {
     description: Option<AnyElement>,
     controls: Vec<AnyElement>,
     stacked: bool,
+    dense: bool,
+    hover_group: Option<SharedString>,
     extra: Vec<AnyElement>,
     disabled: bool,
 }
@@ -226,6 +228,8 @@ impl Row {
             description: None,
             controls: Vec::new(),
             stacked: false,
+            dense: false,
+            hover_group: None,
             extra: Vec::new(),
             disabled,
         }
@@ -276,6 +280,18 @@ impl Row {
         self
     }
 
+    /// A row of a long list (the shortcuts): half the padding above and below.
+    pub fn dense(mut self) -> Self {
+        self.dense = true;
+        self
+    }
+
+    /// Names the row for what shows only while it is hovered (`group_hover`).
+    pub fn hover_group(mut self, name: impl Into<SharedString>) -> Self {
+        self.hover_group = Some(name.into());
+        self
+    }
+
     /// Extra content under the row (a hint, an alert, a sub-setting).
     pub fn child(mut self, element: impl IntoElement) -> Self {
         self.extra.push(element.into_any_element());
@@ -315,8 +331,9 @@ impl Row {
         }
         div()
             .relative()
+            .when_some(self.hover_group, |row, name| row.group(name))
             .px(px(16.))
-            .py(px(12.))
+            .py(px(if self.dense { 6. } else { 12. }))
             .child(line)
             .children(self.extra)
             .children(super::search::row_focus(&self.text))
@@ -499,7 +516,8 @@ pub fn toggle_group(
             .color(ink)
             .no_truncate();
         button = button.child(if style.mono {
-            text.family("DejaVu Sans Mono").weight(700.)
+            text.family(muxus_ui::theme::fonts::system_mono())
+                .weight(700.)
         } else {
             text
         });

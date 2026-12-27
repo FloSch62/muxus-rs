@@ -233,29 +233,90 @@ fn validate_backup_data(data: &Map<String, Value>) -> Result<(), TransferError> 
             })
         })
     });
+    let managers_valid = optional_entries(data.get("passwordManagers"), 100, |entry| {
+        non_empty_string(entry.get("id"))
+            && non_empty_string(entry.get("kind"))
+            && entry.get("name").is_some_and(Value::is_string)
+            && entry.get("config").is_some_and(Value::is_object)
+    });
+    let workspaces_valid = optional_entries(data.get("workspaces"), 1_000, |entry| {
+        non_empty_string(entry.get("id"))
+            && non_empty_string(entry.get("name"))
+            && entry.get("layout").is_some_and(Value::is_object)
+            && entry.get("multiExecGroups").is_some_and(Value::is_array)
+            && entry.get("isLocked").is_some_and(Value::is_boolean)
+            && entry.get("isStartup").is_some_and(Value::is_boolean)
+    });
+    let scripts_valid = optional_entries(data.get("scripts"), 5_000, |entry| {
+        non_empty_string(entry.get("id"))
+            && non_empty_string(entry.get("name"))
+            && entry.get("body").is_some_and(Value::is_string)
+    });
+    let requests_valid = optional_entries(data.get("managementRequests"), 20_000, |entry| {
+        non_empty_string(entry.get("id"))
+            && matches!(
+                entry.get("protocol").and_then(Value::as_str),
+                Some("gnmi" | "netconf")
+            )
+            && entry
+                .get("profileId")
+                .is_none_or(|id| non_empty_string(Some(id)))
+            && non_empty_string(entry.get("name"))
+            && entry.get("request").is_some_and(Value::is_object)
+    });
     if !tunnels_valid
         || !policies_valid
         || !history_valid
         || !log_files_valid
         || !folders_valid
         || !links_valid
+        || !managers_valid
+        || !workspaces_valid
+        || !scripts_valid
+        || !requests_valid
     {
         return Err(incomplete());
     }
-    let tunnel_ids: Vec<String> = tunnels
-        .iter()
-        .map(|tunnel| js_string(tunnel.get("id")))
-        .collect();
-    let policy_keys: Vec<String> = policies
-        .iter()
-        .map(|entry| js_string(entry.get("profileKey")))
-        .collect();
-    if has_duplicates(&tunnel_ids) || has_duplicates(&policy_keys) {
+    // Items are matched by ID when they are restored: two with one ID would overwrite
+    // each other.
+    let repeats = |section: &str, id: &str| {
+        data.get(section)
+            .and_then(Value::as_array)
+            .is_some_and(|entries| {
+                let ids: Vec<String> = entries
+                    .iter()
+                    .map(|entry| js_string(entry.get(id)))
+                    .collect();
+                has_duplicates(&ids)
+            })
+    };
+    if repeats("tunnels", "id")
+        || repeats("loggingPolicies", "profileKey")
+        || repeats("passwordManagers", "id")
+        || repeats("workspaces", "id")
+        || repeats("scripts", "id")
+        || repeats("managementRequests", "id")
+    {
         return Err(TransferError::new(
             "The backup contains duplicate saved items.",
         ));
     }
     Ok(())
+}
+
+/// `optionalEntries`: older backups omit sections added after their release.
+fn optional_entries(
+    value: Option<&Value>,
+    max: usize,
+    accepts: impl Fn(&Map<String, Value>) -> bool,
+) -> bool {
+    value.is_none_or(|value| {
+        bounded_array(Some(value), max).is_some_and(|entries| {
+            entries
+                .iter()
+                .all(|entry| entry.as_object().is_some_and(&accepts))
+        })
+    })
 }
 
 fn has_duplicates<T: AsRef<str>>(items: &[T]) -> bool {

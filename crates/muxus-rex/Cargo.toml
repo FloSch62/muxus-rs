@@ -1,0 +1,39 @@
+[package]
+name = "muxus-rex"
+description = "Rex sessions: the control and data protocol of a Rex server, its terminals as byte transports"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+muxus-core.workspace = true
+async-channel = "2"
+base64 = "0.23"
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+# The WebSocket both of a Rex server's connections are, over a stream that is already open
+# (a Unix socket, an SSH channel): no connector and no TLS of its own.
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
+
+# The directory of the fake server's socket (`muxus_rex::testing`, which is there on Unix only).
+[target.'cfg(unix)'.dependencies]
+tempfile = { version = "3", optional = true }
+
+[features]
+# An in-process Rex server on a Unix socket for other crates' tests (`muxus_rex::testing`).
+testing = ["dep:tempfile"]
+
+[target.'cfg(unix)'.dev-dependencies]
+tempfile = "3"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time", "test-util"] }
+
+[lints]
+workspace = true

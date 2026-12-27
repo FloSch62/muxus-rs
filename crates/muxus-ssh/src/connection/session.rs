@@ -56,6 +56,27 @@ pub fn environment_session(
     }
 }
 
+/// Advertise the same capabilities as a local terminal. SetEnv and SendEnv in SSH config take
+/// precedence. Shell integration covers hosts whose AcceptEnv drops the requests.
+pub fn terminal_environment(
+    env: Option<&BTreeMap<String, String>>,
+    tty: bool,
+) -> Option<BTreeMap<String, String>> {
+    if !tty {
+        return env.cloned();
+    }
+    let mut all: BTreeMap<String, String> = crate::remote_shell_integration::TERMINAL_DEFAULTS
+        .iter()
+        .map(|(name, value)| (name.to_string(), value.to_string()))
+        .collect();
+    all.extend(
+        env.into_iter()
+            .flatten()
+            .map(|(k, v)| (k.clone(), v.clone())),
+    );
+    Some(all)
+}
+
 /// RequestTTY the way ssh(1) treats it: auto ⇒ a tty only for plain shells.
 pub fn wants_pty(request_tty: Option<RequestTty>, has_command: bool) -> bool {
     match request_tty {
@@ -294,7 +315,7 @@ pub async fn probe_command(
     command: &str,
     timeout: Duration,
     max_output: usize,
-) -> Result<String, ChannelError> {
+) -> Result<crate::remote_shell_integration::ProbeAnswer, ChannelError> {
     let mut session = open_session(
         handle,
         &SessionRequest {
@@ -317,9 +338,12 @@ pub async fn probe_command(
             }
         }
     };
-    let _ = tokio::time::timeout(timeout, collect).await;
+    let timed_out = tokio::time::timeout(timeout, collect).await.is_err();
     let _ = session.channel.close().await;
-    Ok(String::from_utf8_lossy(&output).into_owned())
+    Ok(crate::remote_shell_integration::ProbeAnswer {
+        output: String::from_utf8_lossy(&output).into_owned(),
+        timed_out,
+    })
 }
 
 /// What a non-interactive command printed and how it ended.
@@ -346,7 +370,16 @@ pub async fn exec_command(
         env: env.cloned(),
         ..SessionRequest::default()
     };
-    let mut session = open_session(handle, &request).await?;
+    exec_request(handle, &request, timeout).await
+}
+
+/// Runs the command of `request` and collects its output, up to `timeout`.
+pub async fn exec_request(
+    handle: &russh::client::Handle<super::transport::ClientHandler>,
+    request: &SessionRequest,
+    timeout: Duration,
+) -> Result<ExecOutput, ChannelError> {
+    let mut session = open_session(handle, request).await?;
     let mut out = ExecOutput::default();
     let collect = async {
         while let Some(msg) = session.wait().await {

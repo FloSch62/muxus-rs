@@ -6,7 +6,8 @@
 use std::collections::HashMap;
 
 use muxus_core::environments::{
-    ContainerInfo, ContainerRuntime, EnvironmentProblem, HostEnvironment, KubernetesPod,
+    ContainerInfo, ContainerRuntime, EnvironmentProblem, EnvironmentProvider, HostEnvironment,
+    KubernetesPod,
 };
 
 use crate::hosts::managed::{ManagedHost, editable_managed_host_for_profile};
@@ -22,13 +23,19 @@ pub const LOCAL_ENVIRONMENT_KEY: &str = "local";
 pub struct EnvironmentHost {
     pub key: String,
     pub label: String,
-    /// How sessions on this host connect; `None` for this computer.
+    /// How sessions on this host connect; `None` for this computer and for a WSL distribution
+    /// on it.
     pub profile: Option<SshProfile>,
     pub color: Option<String>,
     /// The host's own choice to be read on connect; `None` follows Settings.
     pub discover: Option<bool>,
     /// It connects with the computer's `ssh` program, so no feature can dial it or jump through it.
     pub system_open_ssh: Option<bool>,
+    /// The icon chosen for the host, by its id; its kind's icon when none was.
+    pub icon: Option<String>,
+    /// A WSL distribution: what it runs is read through `wsl.exe`, and sessions into it
+    /// start there. It has no `profile`.
+    pub wsl: Option<String>,
 }
 
 impl EnvironmentHost {
@@ -43,6 +50,17 @@ impl EnvironmentHost {
 
     pub fn is_local(&self) -> bool {
         self.profile.is_none()
+    }
+
+    /// A WSL distribution as a place workloads run (`wslEnvironmentHost`). The hosts
+    /// feature lists the distributions; this is what it hands the hub for one that runs.
+    pub fn wsl(distribution: &str) -> Self {
+        Self {
+            key: format!("wsl:{}", distribution.to_lowercase()),
+            label: distribution.to_string(),
+            wsl: Some(distribution.to_string()),
+            ..Self::default()
+        }
     }
 
     pub fn uses_system_open_ssh(&self) -> bool {
@@ -179,6 +197,7 @@ impl EnvironmentsStore {
 /// (`environmentHostForManaged`).
 pub fn environment_host_for_managed(host: &ManagedHost) -> Option<EnvironmentHost> {
     match host {
+        ManagedHost::Wsl(entry) => Some(EnvironmentHost::wsl(&entry.name)),
         ManagedHost::Ssh(entry) => Some(EnvironmentHost {
             key: host.key(),
             label: host.display_name().to_string(),
@@ -189,6 +208,8 @@ pub fn environment_host_for_managed(host: &ManagedHost) -> Option<EnvironmentHos
                 .as_ref()
                 .and_then(|m| m.discover_environments),
             system_open_ssh: entry.metadata.as_ref().and_then(|m| m.system_open_ssh),
+            icon: entry.metadata.as_ref().and_then(|m| m.icon.clone()),
+            wsl: None,
         }),
         ManagedHost::Profile(entry) => {
             let SavedHostSessionProfile::Ssh(profile) = &entry.profile else {
@@ -204,6 +225,8 @@ pub fn environment_host_for_managed(host: &ManagedHost) -> Option<EnvironmentHos
                 color: entry.metadata.color.clone(),
                 discover: entry.metadata.discover_environments,
                 system_open_ssh: entry.metadata.system_open_ssh,
+                icon: entry.metadata.icon.clone(),
+                wsl: None,
             })
         }
     }
@@ -330,6 +353,8 @@ pub enum EnvironmentKind {
     Kubernetes,
     Proxmox,
     Libvirt,
+    Rex,
+    Tmux,
 }
 
 impl EnvironmentKind {
@@ -349,6 +374,8 @@ impl EnvironmentKind {
             EnvironmentKind::Kubernetes => "Kubernetes",
             EnvironmentKind::Proxmox => "Proxmox VE",
             EnvironmentKind::Libvirt => "libvirt",
+            EnvironmentKind::Rex => "Rex",
+            EnvironmentKind::Tmux => "tmux",
         }
     }
 
@@ -361,6 +388,21 @@ impl EnvironmentKind {
             EnvironmentKind::Kubernetes => "KUBERNETES",
             EnvironmentKind::Proxmox => "PROXMOX VE",
             EnvironmentKind::Libvirt => "LIBVIRT",
+            EnvironmentKind::Rex => "REX",
+            EnvironmentKind::Tmux => "TMUX",
+        }
+    }
+
+    /// The kind a tool that did not answer belongs to.
+    pub fn provider(provider: EnvironmentProvider) -> Self {
+        match provider {
+            EnvironmentProvider::Docker => EnvironmentKind::Docker,
+            EnvironmentProvider::Podman => EnvironmentKind::Podman,
+            EnvironmentProvider::Kubernetes => EnvironmentKind::Kubernetes,
+            EnvironmentProvider::Proxmox => EnvironmentKind::Proxmox,
+            EnvironmentProvider::Libvirt => EnvironmentKind::Libvirt,
+            EnvironmentProvider::Rex => EnvironmentKind::Rex,
+            EnvironmentProvider::Tmux => EnvironmentKind::Tmux,
         }
     }
 
@@ -372,6 +414,8 @@ impl EnvironmentKind {
             HostEnvironment::Kubernetes(_) => EnvironmentKind::Kubernetes,
             HostEnvironment::Proxmox(_) => EnvironmentKind::Proxmox,
             HostEnvironment::Libvirt(_) => EnvironmentKind::Libvirt,
+            HostEnvironment::Rex(_) => EnvironmentKind::Rex,
+            HostEnvironment::Tmux(_) => EnvironmentKind::Tmux,
         }
     }
 }
@@ -389,7 +433,8 @@ pub fn is_running(state: &str) -> bool {
     normalized == "running" || normalized == "up" || normalized.starts_with("up ")
 }
 
-/// Containers of a runtime that are not a lab's nodes; those are listed under their lab.
+/// Containers of a runtime that belong to no lab. A lab's nodes are listed
+/// under the lab, and containerlab's own helper containers are not listed.
 pub fn plain_containers(containers: &[ContainerInfo]) -> Vec<&ContainerInfo> {
     containers
         .iter()
@@ -468,9 +513,91 @@ pub fn environment_badges(environments: &[HostEnvironment]) -> Vec<EnvironmentCo
                     label: format!("libvirt: {}", plural(running, "running VM", "running VMs")),
                 });
             }
+            // A server without sessions, or one that is not running, is nothing to point at.
+            HostEnvironment::Rex(rex) => {
+                let terminals: Vec<_> = rex
+                    .sessions
+                    .iter()
+                    .flat_map(|session| &session.windows)
+                    .flat_map(|window| &window.terminals)
+                    .collect();
+                if terminals.is_empty() {
+                    continue;
+                }
+                let waiting = terminals
+                    .iter()
+                    .filter(|terminal| {
+                        terminal
+                            .status
+                            .as_ref()
+                            .is_some_and(|status| status.state == "blocked")
+                    })
+                    .count();
+                badges.push(EnvironmentCount {
+                    kind: EnvironmentKind::Rex,
+                    count: terminals.len(),
+                    label: format!(
+                        "Rex: {} in {}{}",
+                        plural(terminals.len(), "terminal", "terminals"),
+                        plural(rex.sessions.len(), "session", "sessions"),
+                        if waiting > 0 {
+                            format!(", {waiting} waiting for you")
+                        } else {
+                            String::new()
+                        }
+                    ),
+                });
+            }
+            // tmux's sessions are counted the way Rex's are.
+            HostEnvironment::Tmux(tmux) => {
+                let terminals: Vec<_> = tmux
+                    .sessions
+                    .iter()
+                    .flat_map(|session| session.terminals())
+                    .collect();
+                if terminals.is_empty() {
+                    continue;
+                }
+                let waiting = terminals
+                    .iter()
+                    .filter(|terminal| {
+                        terminal
+                            .status
+                            .as_ref()
+                            .is_some_and(|status| status.state == "blocked")
+                    })
+                    .count();
+                badges.push(EnvironmentCount {
+                    kind: EnvironmentKind::Tmux,
+                    count: terminals.len(),
+                    label: format!(
+                        "tmux: {} in {}{}",
+                        plural(terminals.len(), "terminal", "terminals"),
+                        plural(tmux.sessions.len(), "session", "sessions"),
+                        if waiting > 0 {
+                            format!(", {waiting} waiting for you")
+                        } else {
+                            String::new()
+                        }
+                    ),
+                });
+            }
         }
     }
     badges
+}
+
+/// What a host runs that is worth listing it for. tmux is installed nearly
+/// everywhere, and one that keeps no session is nothing a host runs
+/// (`listableEnvironments`).
+pub fn listable_environments(environments: &[HostEnvironment]) -> Vec<&HostEnvironment> {
+    environments
+        .iter()
+        .filter(|environment| match environment {
+            HostEnvironment::Tmux(tmux) => !tmux.sessions.is_empty(),
+            _ => true,
+        })
+        .collect()
 }
 
 /// The workload a pod belongs to: a ReplicaSet's pods belong to its Deployment (`podWorkload`).

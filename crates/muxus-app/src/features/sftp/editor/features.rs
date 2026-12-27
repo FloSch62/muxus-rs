@@ -15,13 +15,17 @@ use muxus_ui::gpui_kit::base::input::{
 };
 use muxus_ui::gpui_kit::{App, Entity, HighlightStyle, Task, UnderlineStyle, Window, px};
 use muxus_ui::syntax::MonacoColors;
+use muxus_ui::theme::{AppTheme, ThemeId};
 
 use super::json::json_problems;
 use super::links::{DetectedLink, detect_links, link_at};
-use super::markers::{Marker, MarkerNavigation, Severity, sort_markers};
+use super::markers::{
+    Marker, MarkerNavigation, Severity, decoration_range, problems, sort_markers,
+};
 use super::minimap::MinimapData;
 use super::occurrences::{MAX_SEARCHED_BYTES, Occurrences, occurrences, word_at};
 use super::overlays::{Lane, Mark, OverlayData, lines_of};
+use super::palette::WidgetColors;
 use super::syntax_problems::syntax_markers;
 use crate::util::code_editor::SharedProbe;
 
@@ -76,8 +80,13 @@ pub struct DocumentFeatures {
     occurrences: Occurrences,
     /// The selection the highlights were found for.
     selection: Option<Range<usize>>,
-    /// The problems, in the order F8 visits them.
+    /// The problems, in the order F8 visits them, hints last.
     markers: Vec<Marker>,
+    /// Where each of them is drawn and hovered: a hint under two columns, a position over
+    /// the word it is in.
+    marker_ranges: Vec<Range<usize>>,
+    /// The problems a language server found (srpls), kept until it says otherwise.
+    external: Vec<Marker>,
     /// F8's place among the markers, and its widget while open.
     navigation: MarkerNavigation,
     widget: Option<ProblemWidget>,
@@ -87,7 +96,8 @@ pub struct DocumentFeatures {
     /// Moves with every look at a changed text.
     revision: u64,
     line_starts: Vec<usize>,
-    dark: bool,
+    /// The window theme the highlights were last colored for.
+    theme: Option<ThemeId>,
 }
 
 fn line_starts(text: &str) -> Vec<usize> {
@@ -117,13 +127,15 @@ impl DocumentFeatures {
             occurrences: Occurrences::default(),
             selection: None,
             markers: Vec::new(),
+            marker_ranges: Vec::new(),
+            external: Vec::new(),
             navigation: MarkerNavigation::default(),
             widget: None,
             probe,
             analyzed_version: 0,
             revision: 0,
             line_starts: vec![0],
-            dark: false,
+            theme: None,
         }
     }
 
@@ -131,6 +143,27 @@ impl DocumentFeatures {
     /// grammar when the editor next renders, after the text was looked at).
     pub fn probe_moved(&self) -> bool {
         self.probe.borrow().version() != self.analyzed_version
+    }
+
+    /// The blocks a language server says fold in `editor`'s text, each as its first line
+    /// and the last line it hides; `None` when the highlighter's own folds count again.
+    pub fn set_server_folds(
+        &self,
+        folds: Option<Vec<(usize, usize)>>,
+        editor: &Entity<EditorState>,
+        cx: &mut App,
+    ) {
+        self.probe.borrow_mut().set_folds(folds);
+        let probe = self.probe.clone();
+        editor.update(cx, |state, cx| {
+            let folds = probe.borrow().fold_ranges(state.text());
+            state.apply_highlighter_fold_candidates(folds, cx);
+        });
+    }
+
+    /// The blocks that fold by a language server's word, where they are now.
+    pub fn server_folds(&self) -> Option<Vec<(usize, usize)>> {
+        self.probe.borrow().folds().map(<[_]>::to_vec)
     }
 
     /// The probe of the editor's highlighter and the parse the markers come from.
@@ -143,7 +176,7 @@ impl DocumentFeatures {
         &mut self,
         editor: &Entity<EditorState>,
         language: &str,
-        dark: bool,
+        app: &'static AppTheme,
         cx: &mut App,
     ) {
         let rope = editor.read(cx).text().clone();
@@ -194,18 +227,25 @@ impl DocumentFeatures {
             }
         };
         self.analyzed_version = self.probe.borrow().version();
+        markers.extend(
+            self.external
+                .iter()
+                .filter(|marker| marker.range.end <= text.len())
+                .cloned(),
+        );
         sort_markers(&mut markers);
         if markers != self.markers {
             self.navigation.reset();
             // The widget follows the problem at its place, or shows the old one as stale.
             if let Some(widget) = &mut self.widget {
-                match markers.iter().position(|marker| {
+                let visited = problems(&markers);
+                match visited.iter().position(|marker| {
                     marker.range.start <= widget.position && widget.position <= marker.range.end
                 }) {
                     Some(index) => {
-                        widget.marker = markers[index].clone();
+                        widget.marker = visited[index].clone();
                         widget.number = index + 1;
-                        widget.total = markers.len();
+                        widget.total = visited.len();
                         widget.stale = false;
                     }
                     None => widget.stale = true,
@@ -213,18 +253,37 @@ impl DocumentFeatures {
             }
         }
         self.markers = markers;
-        let diagnostics: Vec<Diagnostic> = self
+        self.marker_ranges = self
             .markers
             .iter()
             .map(|marker| {
+                let range = decoration_range(marker, &text);
+                // A position is drawn under the word it is in, unless it is behind the
+                // line's text.
+                let behind = text[range.start..]
+                    .split('\n')
+                    .next()
+                    .is_none_or(|rest| rest.trim().is_empty());
+                match word_at(&text, range.start) {
+                    Some(word) if range.is_empty() && !behind => word,
+                    _ => range,
+                }
+            })
+            .collect();
+        let diagnostics: Vec<Diagnostic> = self
+            .markers
+            .iter()
+            .zip(&self.marker_ranges)
+            .map(|(marker, range)| {
                 let mut diagnostic = Diagnostic::new(
-                    rope.offset_to_position(marker.range.start)
-                        ..rope.offset_to_position(marker.range.end),
+                    rope.offset_to_position(range.start)..rope.offset_to_position(range.end),
                     marker.message.clone(),
                 )
                 .with_severity(match marker.severity {
                     Severity::Error => DiagnosticSeverity::Error,
                     Severity::Warning => DiagnosticSeverity::Warning,
+                    Severity::Info => DiagnosticSeverity::Info,
+                    Severity::Hint => DiagnosticSeverity::Hint,
                 });
                 if let Some(source) = marker.source {
                     diagnostic = diagnostic.with_source(source);
@@ -244,19 +303,24 @@ impl DocumentFeatures {
             cx.notify();
         });
         self.selection = None;
-        self.cursor_moved(editor, dark, cx);
+        self.cursor_moved(editor, app, cx);
     }
 
     /// The cursor or selection moved: highlight what it is on. Whether anything changed.
-    pub fn cursor_moved(&mut self, editor: &Entity<EditorState>, dark: bool, cx: &mut App) -> bool {
+    pub fn cursor_moved(
+        &mut self,
+        editor: &Entity<EditorState>,
+        app: &'static AppTheme,
+        cx: &mut App,
+    ) -> bool {
         let state = editor.read(cx);
         let selection = state.selected_range();
         self.navigation.follow_cursor(&self.markers, state.cursor());
-        if self.selection.as_ref() == Some(&selection) && self.dark == dark {
+        if self.selection.as_ref() == Some(&selection) && self.theme == Some(app.id) {
             return false;
         }
         self.selection = Some(selection.clone());
-        self.dark = dark;
+        self.theme = Some(app.id);
         let found = if state.text().len() <= MAX_SEARCHED_BYTES {
             occurrences(&state.text().to_string(), selection)
         } else {
@@ -265,7 +329,7 @@ impl DocumentFeatures {
         if found == self.occurrences && self.occurrence_decorations.is_some() {
             return false;
         }
-        let colors = MonacoColors::new(dark);
+        let colors = MonacoColors::for_theme(app);
         let fill = |range: &Range<usize>, color| {
             RangeDecoration::new(range.clone())
                 .with_style(RangeDecorationStyle::Fill)
@@ -294,14 +358,55 @@ impl DocumentFeatures {
         true
     }
 
-    /// The problem count for the status bar: (errors, warnings).
+    /// The problems a language server found; they show with the next look at the text.
+    pub fn set_external(&mut self, markers: Vec<Marker>) {
+        self.external = markers;
+    }
+
+    /// The problem count for the status bar: (errors, warnings). Infos and hints are not
+    /// counted there.
     pub fn problem_counts(&self) -> (usize, usize) {
-        let errors = self
-            .markers
+        let count = |severity: Severity| {
+            self.markers
+                .iter()
+                .filter(|marker| marker.severity == severity)
+                .count()
+        };
+        (count(Severity::Error), count(Severity::Warning))
+    }
+
+    /// Each problem and hint with the bytes it is drawn under.
+    pub fn marks(&self) -> Vec<(Severity, Range<usize>)> {
+        self.markers
             .iter()
-            .filter(|marker| marker.severity == Severity::Error)
-            .count();
-        (errors, self.markers.len() - errors)
+            .zip(&self.marker_ranges)
+            .map(|(marker, range)| (marker.severity, range.clone()))
+            .collect()
+    }
+
+    /// Where the hints' three dots go: the start of each hint.
+    pub fn hint_starts(&self) -> Vec<usize> {
+        self.markers
+            .iter()
+            .filter(|marker| marker.severity == Severity::Hint)
+            .map(|marker| marker.range.start)
+            .collect()
+    }
+
+    /// The problems and hints the character at `offset` is part of, the worst first, each
+    /// with where it starts: what hovering there tells (`MarkerHoverParticipant`).
+    pub fn markers_at(&self, offset: usize) -> Vec<(&Marker, usize)> {
+        self.markers
+            .iter()
+            .zip(&self.marker_ranges)
+            .filter(|(_, range)| range.start <= offset && offset < range.end.max(range.start + 1))
+            .map(|(marker, range)| (marker, range.start))
+            .collect()
+    }
+
+    /// "View Problem" of a hover: the next step starts at the problem, not at the cursor.
+    pub fn reset_navigation(&mut self) {
+        self.navigation.reset();
     }
 
     /// The problems, in the order F8 visits them.
@@ -313,10 +418,12 @@ impl DocumentFeatures {
     /// the one shown, or from the cursor at `offset` in `text`; its widget opens on it.
     /// Returns the problem.
     pub fn step_marker(&mut self, forward: bool, offset: usize, text: &str) -> Option<&Marker> {
+        // Hints are not stepped to.
+        let visited = problems(&self.markers);
         let index = self
             .navigation
-            .step(&self.markers, forward, offset, |at| word_at(text, at))?;
-        let marker = self.markers.get(index)?.clone();
+            .step(visited, forward, offset, |at| word_at(text, at))?;
+        let marker = visited.get(index)?.clone();
         // The widget sits at the cursor when the cursor is in the problem, else at its start.
         let position = if marker.range.start <= offset && offset <= marker.range.end {
             offset
@@ -326,7 +433,7 @@ impl DocumentFeatures {
         self.widget = Some(ProblemWidget {
             marker,
             number: index + 1,
-            total: self.markers.len(),
+            total: visited.len(),
             position,
             stale: false,
         });
@@ -344,9 +451,14 @@ impl DocumentFeatures {
     }
 
     /// What the overview ruler and the line box draw for the editor's state now.
-    pub fn overlay_data(&self, editor: &Entity<EditorState>, dark: bool, cx: &App) -> OverlayData {
+    pub fn overlay_data(
+        &self,
+        editor: &Entity<EditorState>,
+        app: &'static AppTheme,
+        cx: &App,
+    ) -> OverlayData {
         let state = editor.read(cx);
-        let colors = MonacoColors::new(dark);
+        let colors = MonacoColors::for_theme(app);
         let mut marks: Vec<Mark> = self
             .occurrences
             .words
@@ -358,12 +470,16 @@ impl DocumentFeatures {
                 color: colors.overview_ruler_occurrence,
             })
             .collect();
-        marks.extend(self.markers.iter().map(|marker| Mark {
+        // `editorOverviewRuler.errorForeground`, `.warningForeground`, `.infoForeground`; a
+        // hint has no mark.
+        let widgets = WidgetColors::for_theme(app);
+        marks.extend(problems(&self.markers).iter().map(|marker| Mark {
             lane: Lane::Right,
             lines: lines_of(&self.line_starts, &marker.range),
             color: match marker.severity {
                 Severity::Error => colors.overview_ruler_error,
                 Severity::Warning => colors.warning,
+                Severity::Info | Severity::Hint => widgets.info,
             },
         }));
         OverlayData {
@@ -371,7 +487,7 @@ impl DocumentFeatures {
             cursor_line: state.cursor_position().line as usize,
             line_count: state.text().lines_len().max(1),
             selection_empty: state.selected_range().is_empty(),
-            previewed_line: None,
+            previewed_lines: None,
             probe: Some((self.probe.clone(), self.analyzed_version)),
             minimap_room: None,
         }

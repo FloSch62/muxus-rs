@@ -1,6 +1,6 @@
 //! What the file browser shares across views and windows: the backend, the
 //! app's notifications, listings by connection (React Query's `sftp-list`
-//! cache), uploads dropped onto terminals (`state/sftp-uploads.ts`) and the
+//! cache), the file transfers under way (`state/file-transfers.ts`) and the
 //! remote files opened with local programs (`state/local-copies.ts`).
 //!
 //! The app installs these once with [`init`]; every view reads them through
@@ -16,7 +16,7 @@ use muxus_ssh::sftp::CancelSignal;
 use muxus_ui::gpui_kit::{App, AppContext, Context, Entity, Global, SharedString};
 use muxus_ui::theme::Status;
 
-use super::transfer::{TransferPhase, TransferProgressState};
+use super::transfer::TransferProgressState;
 
 /// Shows a notification (`showToast`): severity, message and optional details.
 pub type Notify = Rc<dyn Fn(Status, SharedString, Option<SharedString>, &mut App)>;
@@ -27,7 +27,9 @@ pub struct SftpServices {
     pub backend: Backend,
     pub notify: Notify,
     pub listings: Entity<SftpListings>,
-    pub uploads: Entity<SftpUploads>,
+    /// The file transfers under way, which outlive the file browser they were started in.
+    /// Files dropped onto a terminal are among them.
+    pub transfers: Entity<super::file_transfers::FileTransfers>,
     pub local_copies: Entity<super::local_copies::LocalCopies>,
     /// What downloads that stopped early received, so that the next download of the file
     /// asks only for the rest.
@@ -36,16 +38,18 @@ pub struct SftpServices {
 
 impl Global for SftpServices {}
 
-/// Install the services for the whole app. Call once, after `muxus_ui::init`.
+/// Install the services for the whole app. Call once, after `muxus_ui::init`. The editors
+/// learn to show a file as itself with it.
 pub fn init(backend: Backend, notify: Notify, cx: &mut App) {
+    super::preview_tab::register_preview_tabs(cx);
     let listings = cx.new(|_| SftpListings::default());
-    let uploads = cx.new(|_| SftpUploads::default());
+    let transfers = cx.new(|_| super::file_transfers::FileTransfers::default());
     let local_copies = cx.new(|_| super::local_copies::LocalCopies::default());
     cx.set_global(SftpServices {
         backend,
         notify,
         listings,
-        uploads,
+        transfers,
         local_copies,
         downloads: Default::default(),
     });
@@ -178,85 +182,9 @@ pub struct TerminalUpload {
     pub cancel: CancelSignal,
 }
 
-/// `useSftpUploadsStore`: at most one upload per connection, and how many
-/// file browsers show each connection.
-#[derive(Default)]
-pub struct SftpUploads {
-    uploads: HashMap<String, TerminalUpload>,
-    browsers: HashMap<String, usize>,
-}
-
-impl SftpUploads {
-    pub fn get(&self, conn_id: &str) -> Option<&TerminalUpload> {
-        self.uploads.get(conn_id)
-    }
-
-    pub fn show(&mut self, upload: TerminalUpload) {
-        self.uploads.insert(upload.conn_id.clone(), upload);
-    }
-
-    /// Clears the connection's upload if it is still `id`.
-    pub fn clear(&mut self, conn_id: &str, id: u64) {
-        if self
-            .uploads
-            .get(conn_id)
-            .is_some_and(|upload| upload.id == id)
-        {
-            self.uploads.remove(conn_id);
-        }
-    }
-
-    /// The bar's Cancel: shows the upload as stopping and signals it.
-    pub fn cancel(&mut self, conn_id: &str) {
-        if let Some(upload) = self.uploads.get_mut(conn_id) {
-            upload.transfer.phase = TransferPhase::Cancelling;
-            upload.transfer.bytes_per_second = 0.;
-            upload.cancel.cancel();
-        }
-    }
-
-    /// A file browser for the connection came on screen.
-    pub fn attach_browser(&mut self, conn_id: &str) {
-        *self.browsers.entry(conn_id.to_string()).or_default() += 1;
-    }
-
-    /// It went away again.
-    pub fn detach_browser(&mut self, conn_id: &str) {
-        if let Some(count) = self.browsers.get_mut(conn_id) {
-            *count -= 1;
-            if *count == 0 {
-                self.browsers.remove(conn_id);
-            }
-        }
-    }
-
-    /// File browsers on screen for the connection; without one, the upload
-    /// shows in a corner of the window instead.
-    pub fn browsers(&self, conn_id: &str) -> usize {
-        self.browsers.get(conn_id).copied().unwrap_or(0)
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.uploads.is_empty()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn counts_the_file_browsers_showing_a_connection() {
-        let mut store = SftpUploads::default();
-        store.attach_browser("conn-1");
-        store.attach_browser("conn-1");
-        assert_eq!(store.browsers("conn-1"), 2);
-        store.detach_browser("conn-1");
-        assert_eq!(store.browsers("conn-1"), 1);
-        store.detach_browser("conn-1");
-        assert_eq!(store.browsers("conn-1"), 0);
-        assert!(store.browsers.is_empty());
-    }
 
     #[test]
     fn details_name_the_status_and_body() {

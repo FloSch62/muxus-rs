@@ -1890,13 +1890,15 @@ mod auth_tests {
     use md5::{Digest, Md5};
     use num_bigint::BigUint;
     use rsa::traits::PublicKeyParts;
-    use rsa::{BoxedUint, Pkcs1v15Encrypt, RsaPrivateKey, RsaPublicKey};
+    use rsa::{BoxedUint, Pkcs1v15Encrypt, PrivateKey as RsaPrivateKey, PublicKey as RsaPublicKey};
     use tokio::io::DuplexStream;
 
     #[derive(Default)]
     struct TestHandler {
         keys: Mutex<Vec<VncServerKey>>,
         trust: bool,
+        /// What each question for credentials asked for.
+        asked: Mutex<Vec<Vec<DesktopCredentialType>>>,
     }
 
     impl VncHandler for TestHandler {
@@ -1904,6 +1906,7 @@ mod auth_tests {
             &self,
             types: Vec<DesktopCredentialType>,
         ) -> BoxFuture<'static, Option<DesktopCredentials>> {
+            self.asked.lock().unwrap().push(types.clone());
             let username = types
                 .contains(&DesktopCredentialType::Username)
                 .then(|| "alice".to_owned());
@@ -2006,9 +2009,46 @@ mod auth_tests {
         };
         let handler = Arc::new(TestHandler::default());
         assert_eq!(
-            sign_in(server, client_end, handler).await.unwrap(),
+            sign_in(server, client_end, handler.clone()).await.unwrap(),
             ("alice".into(), "hunter2".into())
         );
+        // Apple's login (macOS Screen Sharing) asks for the user name and password once. noVNC
+        // looked for them before it read the server's key and again once the key had arrived,
+        // and each look was a prompt of its own: the second opened over the desktop.
+        assert_eq!(
+            *handler.asked.lock().unwrap(),
+            [[
+                DesktopCredentialType::Username,
+                DesktopCredentialType::Password
+            ]]
+        );
+    }
+
+    #[tokio::test]
+    async fn asks_once_for_the_apple_login_however_the_key_arrives() {
+        let (client_end, mut server_end) = tokio::io::duplex(1 << 16);
+        let server = async move {
+            greet(&mut server_end, 30).await;
+            let prime: Vec<u8> = (0..128).map(|i| (i * 37 + 11) as u8 | 1).collect();
+            let generator = [0u8, 2];
+            let private = BigUint::from_bytes_be(&[0x5a; 128]);
+            let modulus = BigUint::from_bytes_be(&prime);
+            let public = BigUint::from_bytes_be(&generator).modpow(&private, &modulus);
+            // The method is chosen first; the key follows in packets of its own.
+            let mut message = generator.to_vec();
+            message.extend(128u16.to_be_bytes());
+            for part in [message, prime, pad(&public.to_bytes_be(), 128)] {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                server_end.write_all(&part).await.unwrap();
+                server_end.flush().await.unwrap();
+            }
+            read(&mut server_end, 256).await;
+            tokio::spawn(finish(server_end));
+            (String::new(), String::new())
+        };
+        let handler = Arc::new(TestHandler::default());
+        sign_in(server, client_end, handler.clone()).await.unwrap();
+        assert_eq!(handler.asked.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]

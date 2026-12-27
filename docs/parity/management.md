@@ -5,10 +5,11 @@ backend (`server/src/management`, the management route) and all the non-UI
 logic of the workbench (`client/src/management`) live in one crate.
 
 Crate: `muxus-mgmt` (L2, depends on `muxus-core` only). Tests:
-`cargo test -p muxus-mgmt` (94 tests: 58 unit, 36 integration against
+`cargo test -p muxus-mgmt` (104 tests: 62 unit, 42 integration against
 in-process fake devices: a tonic gNMI server, a raw HTTP/2 gRPC target, a
 TLS target with a self-signed certificate, framing-level NETCONF servers and
-fake devices for the explorer).
+fake devices for the explorer; two of the 42 are the live checks, which are
+ignored unless a device is named).
 
 ## Status
 
@@ -17,8 +18,8 @@ fake devices for the explorer).
 | gNMI protobuf messages | `server/src/management/gnmi/protobuf.ts`, `gnmi/schema.ts` | done | prost types generated from the vendored `gnmi.proto`/`gnmi_ext.proto` with `protox` (no `protoc`). Map fields are compiled as ordered `…Entry` lists so path keys keep the device's order. |
 | gNMI values (TypedValue, paths, notifications, encodings, Set values) | `gnmi/values.ts` | done | 64-bit integers stay exact (numbers up to 2^53, strings beyond), decimals, leaf-lists, legacy `Update.value`, pre-0.4 string paths. |
 | gRPC over a Muxus-owned stream | `gnmi/grpc.ts` | done | hyper HTTP/2 client (32 MiB windows, 30 s keepalive, 20 s timeout) with tonic framing; credentials as metadata; `grpc-timeout`; response byte counting and the `maxBytes` limit with the TS message; non-200 answers mapped to gRPC codes. The frame-decoder unit tests are tonic's concern now. A compressed message is refused with tonic's wording. Ping round trip (`latencyMs`) is not measured; nothing read it. |
-| gNMI client (Capabilities, Get with depth, Set with commit-confirmed, Subscribe with poll/cancel) | `gnmi/client.ts` | done | Embedded pre-0.7 errors rejected; first Subscribe request validated before anything is sent. |
-| TLS with pinning, SNI rules, ALPN h2, mutual TLS, CA files | `tls.ts`, `remote-desktop/certificates.ts` | done | rustls (ring). Verification is recorded, not enforced, so the session decides (verify/pin, skip-verify, plaintext). Verification errors use Node's words (`DEPTH_ZERO_SELF_SIGNED_CERT`, `CERT_HAS_EXPIRED`, hostname mismatch); rarer OpenSSL codes fall back to rustls names. Dates in OpenSSL form. |
+| gNMI client (Capabilities, Get with depth, Set with commit-confirmed, Subscribe with poll/cancel) | `gnmi/client.ts` | done | Embedded pre-0.7 errors rejected; first Subscribe request validated before anything is sent. `validateGnmiPaths`, which nothing called, went in 0.18 and went here. |
+| TLS with pinning, SNI rules, ALPN h2, mutual TLS, CA files | `tls.ts`, `remote-desktop/certificates.ts` | done | rustls (aws-lc-rs). Verification is recorded, not enforced, so the session decides (verify/pin, skip-verify, plaintext). Verification errors use Node's words (`DEPTH_ZERO_SELF_SIGNED_CERT`, `CERT_HAS_EXPIRED`, hostname mismatch); rarer OpenSSL codes fall back to rustls names. Dates in OpenSSL form. |
 | NETCONF framing (EOM and chunked, size limit, whitespace tolerance) | `netconf/framing.ts` | done | Linear on large replies in tiny packets. |
 | NETCONF XML helpers (root element, hello, entities) | `netconf/xml.ts` | done | |
 | NETCONF client (hello, base 1.1 negotiation, message ids, out-of-order replies, notifications, timeout, cancel, close-session) | `netconf/client.ts` | done | Runs on any `NetconfChannel` (AsyncRead + AsyncWrite); the SSH side opens it. Bytes that followed the hello in the same packet are decoded right away (TS waited for the next packet). |
@@ -30,11 +31,13 @@ fake devices for the explorer).
 | Password account names and labels | `security/password-vault.ts` (`desktopPasswordAccount`, `desktopPasswordLabel`) | done | Same keyring account strings as the TS. |
 | Vault unlock/create prompts | `remote-desktop/desktop-passwords.ts` | done | `muxus_session::management` reads and remembers through the desktop logon's `muxus_rdp::passwords::DesktopPasswords` (one class in TypeScript too, tested in `muxus-rdp`) with the session's prompts: unlock with three attempts, create with confirmation, "Use another password"/"Not now"; the window draws them with the shared auth dialog. |
 | Dial errors | `util/dial.ts` | done | `connect_tcp` (15 s, nodelay, keepalive) and the one-sentence failure messages; `DialError::from_channel_open` for the SSH gateway side. |
-| Saved request library (validation, size limit, list/save/delete) | `routes/management-requests.ts` | done | Over a `ManagementRequestStore` trait; the database part is the store's. |
+| Management session: a jump host's questions name the device they lead to (0.18) | `management-socket.ts` (`jumpHostIo`, `savedName`) | done | `SessionIo` carries the destination for the SSH gateway of a gNMI device: what the sidebar calls the saved host (`ManagementEnv::saved_host_name`), else the device's address. It goes on the gateway's host-key question and on every prompt that names a host; the vault's questions name nobody. NETCONF's own SSH connection takes the saved host's name as `ConnectOptions::destination` in `muxus-session`, for its jump hosts. Tested in both crates (a saved NETCONF host behind a jump host against two SSH test servers). |
+| Management session: an SSH server that refuses the NETCONF subsystem (0.18) | `management-socket.ts` (`isSshError(err, 'SUBSYSTEM_REFUSED')`) | done | `SshLease::open_subsystem` answers with `SubsystemError::{Refused, Failed}`; a refusal is the sentence "The SSH server has no NETCONF subsystem. Check that NETCONF is enabled on the device and the port is right (usually 830)." `muxus-session` now waits for the server's answer to the request: it used to hand the channel over unanswered, and a device without NETCONF then kept the session waiting for a hello. Tested against the SSH test server, which refuses `netconf` as sshd does. |
+| Saved request library (validation, size limit, list/save/delete) | `routes/management-requests.ts` | done | Over a `ManagementRequestStore` trait; the database part is the store's. Every saved request at once for a backup (`GET /requests/all`, 0.18, with the two cases of `management-request-routes.test.ts`) is the store package's: `Backend::all_management_requests`. |
 | Request drafts, RPC bodies, Set/Subscribe messages, draft problems, summaries, operation menu | `client/src/management/requests.ts` | done | Drafts serialize to the library's JSON shape (numbers written like JavaScript). |
 | Data tree (JSON and XML merge, key guessing and learning, module prefixes only where they change) | `data-tree.ts` | done | Nodes are found by id; the tree is an owned value. |
 | Live telemetry table (flattening, counters vs gauges, rates, history, deletes, SI formatting) | `live-table.ts` | done | |
-| NETCONF XML in the UI (parse, pretty print, rpc-reply, unwrap pasted rpc, subtree/XPath filters, edit-config skeletons) | `xml.ts` | done | A small DOM over quick-xml that keeps names as written and resolves namespaces; `XMLSerializer` behaviour reproduced. Parser error texts differ from the browser's. |
+| NETCONF XML in the UI (parse, pretty print, rpc-reply, unwrap pasted rpc, subtree/XPath filters) | `xml.ts` | done | A small DOM over quick-xml that keeps names as written and resolves namespaces; `XMLSerializer` behaviour reproduced. Parser error texts differ from the browser's. |
 | Set review (gNMI merge semantics, canonical JSON) | `set-review.ts` | done | |
 | Copy as gnmic / ncclient / ssh | `copy-as.ts` | done | |
 | gNOI/gNSI tool formats (permissions, authorized keys, accounting records) | `tool-format.ts` | done | |
@@ -43,7 +46,7 @@ fake devices for the explorer).
 | Workbench controller (runs, commit-confirmed, explorer with depth retries 2→3→4→0 and limits, key discovery, NETCONF explorer, refresh after changes, locks, candidate check) | `controller.ts` | done | Generic over `WorkbenchTransport`, so tests drive it with fake devices. |
 | gNOI File tool paths (SR OS `cf3:\`, 777 permissions, breadcrumbs, stat entries) | `components/management/tools/FilesTool.tsx` (helpers) | done | `workbench::files`. |
 | Other pure helpers inside the React components | `components/management/*` (`PathField` suggestions, `DataTreeView.visibleRows`, `NetconfForm.helloModules`, `LiveView.commonPrefix`, `ResultPane` hints/quick starts, `ReviewDialog.lineDelta`, `tools/common` time formats and `gnoiPath`, `rotation.tsx`, `CertzTool` PEM handling, `PathzTool` drafts) | done | In `muxus-app` beside the components that use them (`features/management/logic/{path_field,tree,device,live,results,diff,format,tools}.rs`, `tools/{rotation,certz,pathz}.rs`), with tests; see `management-ui.md`. |
-| Live check against SR Linux 26.3.1 (containerlab, gNMI over TLS) | n/a | done | `tests/live_device.rs` (ignored unless `MUXUS_MGMT_LIVE_HOST`/`_PASSWORD` are set): TLS with a lab CA (`UNABLE_TO_GET_ISSUER_CERT_LOCALLY`), Capabilities (362 models), reflection (19 services), depth-2 Get, SAMPLE stream (first update right away here, then every second), gNOI Time, and a full session with login plus the explorer loading the top level and an interface entry. NETCONF was not checked live (needs the SSH crate). |
+| Live check against SR Linux 26.3.1 (containerlab, gNMI over TLS) | n/a | done | `tests/it/live_device.rs` (ignored unless `MUXUS_MGMT_LIVE_HOST`/`_PASSWORD` are set): TLS with a lab CA (`UNABLE_TO_GET_ISSUER_CERT_LOCALLY`), Capabilities (362 models), reflection (19 services), depth-2 Get, SAMPLE stream (first update right away here, then every second), gNOI Time, and a full session with login plus the explorer loading the top level and an interface entry. NETCONF was not checked live (needs the SSH crate). |
 
 ## Device quirks kept
 
@@ -67,10 +70,11 @@ fake devices for the explorer).
   (all methods have defaults): `saved_profile`, `record_connection`,
   `trusted_identity`/`trust_identity`, `passwords() -> PasswordVault`,
   `connect_tcp`, `connect_ssh_gateway(gateway, SessionIo) -> SshLease`,
-  `connect_netconf(profile, SessionIo) -> SshLease`. `SshLease`:
-  `open_direct_tcpip`, `open_subsystem("netconf")`, `address`, `closed`.
+  `connect_netconf(profile, SessionIo) -> SshLease`, `saved_host_name`.
+  `SshLease`: `open_direct_tcpip`, `open_subsystem("netconf")` (a
+  `SubsystemError` tells a refusal from a failure), `address`, `closed`.
   `SessionIo` routes SSH status lines, auth prompts and host-key questions
-  through the session.
+  through the session, and writes on them where a gateway's connection leads.
 - `workbench::connection::ManagementConnection::new(sender, profile)` plus
   `dispatch(receiver, events)` (or `receive`/`finish` by hand): the UI end,
   with `ConnectionEvent`s for login round-trips, `request`, `subscribe`,

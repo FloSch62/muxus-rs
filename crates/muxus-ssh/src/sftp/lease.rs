@@ -16,6 +16,8 @@ use crate::system_openssh::SystemOpenSshLease;
 pub(crate) enum SftpLease {
     Ssh(ConnectionLease),
     System(SystemOpenSshLease),
+    /// This computer's own files: nothing to hold, and nothing that closes.
+    Local,
 }
 
 impl SftpLease {
@@ -31,10 +33,12 @@ impl SftpLease {
         manager.acquire(conn_id, owner).map(Self::Ssh)
     }
 
-    pub(crate) fn source(&self) -> std::sync::Arc<dyn super::SftpSource> {
+    /// Where the SFTP session comes from; `None` for this computer's files, which need none.
+    pub(crate) fn source(&self) -> Option<std::sync::Arc<dyn super::SftpSource>> {
         match self {
-            Self::Ssh(lease) => lease.connection().clone(),
-            Self::System(lease) => lease.connection().clone(),
+            Self::Ssh(lease) => Some(lease.connection().clone()),
+            Self::System(lease) => Some(lease.connection().clone()),
+            Self::Local => None,
         }
     }
 
@@ -42,6 +46,7 @@ impl SftpLease {
         match self {
             Self::Ssh(lease) => &lease.connection().id,
             Self::System(lease) => &lease.connection().id,
+            Self::Local => super::local::LOCAL_FILES_CONNECTION,
         }
     }
 
@@ -51,6 +56,7 @@ impl SftpLease {
         match self {
             Self::Ssh(lease) => &lease.connection().mux_key,
             Self::System(lease) => &lease.connection().mux_key,
+            Self::Local => super::local::LOCAL_FILES_CONNECTION,
         }
     }
 
@@ -58,6 +64,7 @@ impl SftpLease {
         match self {
             Self::Ssh(lease) => lease.release(),
             Self::System(lease) => lease.release(),
+            Self::Local => {}
         }
     }
 
@@ -77,6 +84,7 @@ impl SftpLease {
                 let connection = lease.connection().clone();
                 Box::pin(async move { connection.closed().await })
             }
+            Self::Local => Box::pin(std::future::pending()),
         }
     }
 }
@@ -114,7 +122,7 @@ impl SftpWindowLease {
     pub fn owner(&self) -> ConnectionLeaseOwner {
         match &self.lease {
             SftpLease::Ssh(lease) => lease.owner(),
-            SftpLease::System(_) => self.owner,
+            SftpLease::System(_) | SftpLease::Local => self.owner,
         }
     }
 
@@ -127,6 +135,7 @@ impl SftpWindowLease {
                 lease.connection().closed().await;
                 None
             }
+            SftpLease::Local => std::future::pending().await,
         };
         self.lease.release();
         reason

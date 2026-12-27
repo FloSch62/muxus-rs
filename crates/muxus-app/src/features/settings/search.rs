@@ -12,6 +12,7 @@ use regex::Regex;
 use unicode_normalization::UnicodeNormalization;
 
 use super::section::SettingsSection;
+use crate::keymap::commands::key_commands;
 
 /// Whether a result is a row or the group itself.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -21,11 +22,12 @@ pub enum EntryKind {
     Group,
 }
 
-/// Settings that only exist in the desktop app or on Windows.
+/// Settings that only exist in the desktop app, on Windows, or on a Mac keyboard.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Only {
     Desktop,
     Windows,
+    Mac,
 }
 
 /// One searchable setting: a row in a Settings section, or a group whose
@@ -51,7 +53,7 @@ impl SettingsSearchEntry {
         self.row.unwrap_or(self.label)
     }
 
-    /// `entryKey`: unique within the index.
+    /// `entryKey`: unique among everything search looks through.
     pub fn key(&self) -> String {
         let kind = match self.kind {
             EntryKind::Row => "row",
@@ -71,23 +73,6 @@ const fn row(
         section,
         label,
         group: Some(group),
-        kind: EntryKind::Row,
-        row: None,
-        keywords,
-        only: None,
-    }
-}
-
-/// A row without a group heading above it.
-const fn bare_row(
-    section: SettingsSection,
-    label: &'static str,
-    keywords: &'static [&'static str],
-) -> SettingsSearchEntry {
-    SettingsSearchEntry {
-        section,
-        label,
-        group: None,
         kind: EntryKind::Row,
         row: None,
         keywords,
@@ -119,18 +104,35 @@ const fn only(entry: SettingsSearchEntry, only: Only) -> SettingsSearchEntry {
 }
 
 use SettingsSection::{
-    About, Appearance, Behavior, Data, Debug, Highlighting, Keyboard, LocalShells, Logging,
-    Passwords, Terminal, X11,
+    About, Appearance, Data, Highlighting, Input, Keyboard, LocalShells, Logging, Passwords, Rex,
+    Sidebar, Ssh, Tabs, Terminal,
 };
 
-/// `SETTINGS_SEARCH_INDEX`, in Settings order.
+/// `SETTINGS_SEARCH_INDEX`, in Settings order. The Theme row is also found by the names of
+/// the window themes (`ALL_APP_THEMES`).
+///
+/// One difference from the TypeScript index, because the page differs: Display has no
+/// "GPU renderer (WebGL)" row (its group is "Buffer").
 pub static SETTINGS_SEARCH_INDEX: &[SettingsSearchEntry] = &[
     // Appearance
     row(
         Appearance,
         "Window",
         "Theme",
-        &["dark mode", "light mode", "system", "appearance"],
+        &[
+            "dark mode",
+            "light mode",
+            "system",
+            "appearance",
+            "Light",
+            "Cloud",
+            "Linen",
+            "Latte",
+            "Dark",
+            "Fjord",
+            "Dracula",
+            "Nord",
+        ],
     ),
     row(
         Appearance,
@@ -141,14 +143,16 @@ pub static SETTINGS_SEARCH_INDEX: &[SettingsSearchEntry] = &[
     row(
         Appearance,
         "Layout",
-        "Hosts sidebar",
-        &["left", "right", "position", "dock"],
-    ),
-    row(
-        Appearance,
-        "Layout",
-        "File browser",
-        &["sftp", "position", "dock", "sidebar"],
+        "Sidebar",
+        &[
+            "left",
+            "right",
+            "position",
+            "dock",
+            "rail",
+            "hosts",
+            "file browser",
+        ],
     ),
     row(
         Appearance,
@@ -173,32 +177,244 @@ pub static SETTINGS_SEARCH_INDEX: &[SettingsSearchEntry] = &[
             ],
         )
     },
+    // Tabs & panes
     row(
-        Appearance,
+        Tabs,
+        "Tabs",
+        "Use one tab strip for all panes",
+        &[
+            "group tabs",
+            "host",
+            "target",
+            "session",
+            "groups",
+            "layout",
+            "rex",
+            "tmux",
+        ],
+    ),
+    row(
+        Tabs,
+        "Tabs",
+        "Confirm before closing a live terminal",
+        &[
+            "close tab",
+            "live session",
+            "warning",
+            "prompt",
+            "shell",
+            "ssh",
+        ],
+    ),
+    row(
+        Tabs,
+        "Tabs",
+        "Confirm before closing a desktop or device connection",
+        &[
+            "close tab",
+            "warning",
+            "prompt",
+            "disconnect",
+            "rdp",
+            "vnc",
+            "gnmi",
+            "netconf",
+            "serial",
+            "telnet",
+            "desktop",
+        ],
+    ),
+    row(
+        Tabs,
+        "Tabs",
+        "Close the tab when its shell exits",
+        &["exit", "logout", "ctrl+d", "close tab", "session ended"],
+    ),
+    row(
+        Tabs,
+        "Tabs",
+        "Show program status on tabs",
+        &["osc 7501", "agent", "working", "waiting", "done", "busy"],
+    ),
+    row(Tabs, "Tabs", "Show tab numbers", &["numbered tabs", "alt"]),
+    row(
+        Tabs,
+        "Split panes",
+        "New splits continue the current session",
+        &["split", "pane", "same host"],
+    ),
+    row(
+        Tabs,
+        "Split panes",
+        "Dim inactive panes",
+        &["fade", "focus", "unfocused"],
+    ),
+    row(
+        Tabs,
+        "Split panes",
+        "Dimming strength",
+        &["fade", "opacity"],
+    ),
+    row(
+        Tabs,
+        "Split panes",
+        "Outline the focused pane",
+        &["border", "highlight", "active pane"],
+    ),
+    // Sidebar & files
+    row(
+        Sidebar,
+        "Hosts",
+        "Open hosts with",
+        &["single click", "double-click", "sidebar", "sessions"],
+    ),
+    row(
+        Sidebar,
+        "Hosts",
+        "Find containers, clusters and VMs",
+        &[
+            "docker",
+            "podman",
+            "kubernetes",
+            "containerlab",
+            "proxmox",
+            "libvirt",
+            "virsh",
+            "discover",
+            "badges",
+        ],
+    ),
+    row(
+        Sidebar,
+        "Hosts",
+        "Refresh containers, clusters and VMs",
+        &[
+            "docker",
+            "kubernetes",
+            "containerlab",
+            "interval",
+            "poll",
+            "update",
+        ],
+    ),
+    row(
+        Sidebar,
+        "File browser",
+        "Open files and folders with",
+        &[
+            "single click",
+            "double-click",
+            "sftp",
+            "files",
+            "editor",
+            "preview",
+        ],
+    ),
+    row(
+        Sidebar,
+        "Nokia SR configs",
+        "Check SR OS and SR Linux configs",
+        &[
+            "nokia",
+            "sros",
+            "sr linux",
+            "srlinux",
+            "md-cli",
+            "yang",
+            "srpls",
+            "language server",
+            "lsp",
+            "completion",
+            "config",
+            "validate",
+        ],
+    ),
+    row(
+        Sidebar,
+        "Nokia SR configs",
+        "Downloaded for checking",
+        &[
+            "nokia",
+            "yang models",
+            "srpls",
+            "download",
+            "disk space",
+            "remove",
+        ],
+    ),
+    row(
+        Sidebar,
+        "Source control",
+        "Show source control",
+        &[
+            "git",
+            "repository",
+            "changes",
+            "diff",
+            "branch",
+            "scm",
+            "vcs",
+        ],
+    ),
+    row(
+        Sidebar,
+        "Source control",
+        "Read repositories on SSH hosts",
+        &["git", "remote", "ssh", "repository"],
+    ),
+    row(
+        Sidebar,
+        "Source control",
+        "Refresh source control",
+        &["git", "interval", "poll", "update", "status"],
+    ),
+    row(
+        Sidebar,
+        "Source control",
+        "Hosts without source control",
+        &["git", "turn off", "disable", "host"],
+    ),
+    // Keyboard
+    only(
+        row(
+            Keyboard,
+            "Terminal input",
+            "Option key",
+            &[
+                "meta",
+                "alt",
+                "option as meta",
+                "escape",
+                "readline",
+                "word",
+                "special characters",
+                "keyboard layout",
+            ],
+        ),
+        Only::Mac,
+    ),
+    // Display
+    row(
+        Terminal,
         "Terminal colors",
         "Light terminal theme",
         &["color scheme", "palette", "colours"],
     ),
     row(
-        Appearance,
+        Terminal,
         "Terminal colors",
         "Dark terminal theme",
         &["color scheme", "palette", "colours"],
     ),
     row(
-        Appearance,
+        Terminal,
         "Terminal colors",
         "Text color",
         &["foreground", "font color", "colour"],
     ),
-    row(
-        Appearance,
-        "Terminal colors",
-        "Background color",
-        &["colour"],
-    ),
+    row(Terminal, "Terminal colors", "Background color", &["colour"]),
     group(
-        Appearance,
+        Terminal,
         "Custom color schemes",
         &[
             "import",
@@ -210,42 +426,23 @@ pub static SETTINGS_SEARCH_INDEX: &[SettingsSearchEntry] = &[
         ],
     ),
     row(
-        Appearance,
+        Terminal,
         "Terminal font",
         "Font family",
         &["typeface", "monospace", "jetbrains mono"],
     ),
     row(
-        Appearance,
+        Terminal,
         "Terminal font",
         "Font size",
         &["text size", "zoom", "bigger", "smaller"],
     ),
     row(
-        Appearance,
+        Terminal,
         "Terminal font",
         "Line height",
         &["spacing", "line spacing"],
     ),
-    row(
-        Appearance,
-        "Split panes",
-        "Dim inactive panes",
-        &["fade", "focus", "unfocused"],
-    ),
-    row(
-        Appearance,
-        "Split panes",
-        "Dimming strength",
-        &["fade", "opacity"],
-    ),
-    row(
-        Appearance,
-        "Split panes",
-        "Outline the focused pane",
-        &["border", "highlight", "active pane"],
-    ),
-    // Terminal
     row(
         Terminal,
         "Cursor",
@@ -255,57 +452,75 @@ pub static SETTINGS_SEARCH_INDEX: &[SettingsSearchEntry] = &[
     row(Terminal, "Cursor", "Blinking cursor", &["blink", "caret"]),
     row(
         Terminal,
+        "Buffer",
+        "Scrollback lines",
+        &["history", "buffer", "lines kept"],
+    ),
+    // Input & clipboard
+    row(
+        Input,
         "Clipboard & mouse",
         "Right-click",
         &["paste", "context menu", "mouse"],
     ),
     row(
-        Terminal,
+        Input,
+        "Clipboard & mouse",
+        "Middle-click",
+        &["paste", "selection", "mouse wheel", "mouse"],
+    ),
+    row(
+        Input,
         "Clipboard & mouse",
         "Open terminal links",
         &["url", "hyperlink", "click", "file paths"],
     ),
     row(
-        Terminal,
+        Input,
         "Clipboard & mouse",
         "Copy on select",
         &["selection", "clipboard", "putty"],
     ),
     row(
-        Terminal,
+        Input,
         "Clipboard & mouse",
         "Allow terminal clipboard writes (OSC 52)",
         &["tmux", "zellij", "clipboard"],
     ),
     row(
-        Terminal,
+        Input,
         "Clipboard & mouse",
         "Confirm multiline pastes",
         &["paste warning", "paste preview"],
     ),
     row(
-        Terminal,
+        Input,
         "Clipboard & mouse",
         "Confirm pastes with look-alike characters",
         &["smart quotes", "no-break space", "unicode", "paste warning"],
     ),
     row(
-        Terminal,
+        Input,
         "Paste pacing",
         "Delay after each line",
         &["paste delay", "slow paste", "console", "network device"],
     ),
     row(
-        Terminal,
+        Input,
         "Paste pacing",
         "Delay after each character",
         &["paste delay", "slow paste", "typing speed"],
     ),
-    row(
-        Terminal,
-        "Buffer",
-        "Scrollback lines",
-        &["history", "buffer", "lines kept"],
+    // Highlighting
+    group(
+        Highlighting,
+        "Global rules",
+        &["keyword", "regex", "color", "highlight"],
+    ),
+    group(
+        Highlighting,
+        "Reusable profiles",
+        &["nokia", "sr os", "sr linux", "keyword", "highlight"],
     ),
     // Local shells
     row(
@@ -349,146 +564,55 @@ pub static SETTINGS_SEARCH_INDEX: &[SettingsSearchEntry] = &[
         ),
         Only::Windows,
     ),
-    // Session logging
-    group(
-        Logging,
-        "Default policy",
-        &[
-            "record",
-            "log sessions",
-            "session history",
-            "input",
-            "rotate",
-            "retain",
-        ],
-    ),
-    group(Logging, "Local terminals", &["local logging", "record"]),
-    group(
-        Logging,
-        "Log files",
-        &["log folder", "file name", "text log", "directory"],
-    ),
+    // SSH
     row(
-        Logging,
-        "Log files",
-        "Show timestamps (UTC)",
-        &["time", "log file"],
-    ),
-    group(
-        Logging,
-        "Storage & retention",
-        &[
-            "history location",
-            "quota",
-            "disk space",
-            "maximum age",
-            "cleanup",
-        ],
-    ),
-    row(
-        Logging,
-        "Storage & retention",
-        "Current usage",
-        &["disk space", "history size"],
-    ),
-    // Highlighting
-    group(
-        Highlighting,
-        "Global rules",
-        &["keyword", "regex", "color", "highlight"],
-    ),
-    group(
-        Highlighting,
-        "Reusable profiles",
-        &["nokia", "sr os", "sr linux", "keyword", "highlight"],
-    ),
-    // Behavior
-    row(
-        Behavior,
-        "Tabs",
-        "Confirm before closing a live session",
-        &["close tab", "warning", "prompt"],
-    ),
-    row(
-        Behavior,
-        "Tabs",
-        "Close the tab when its shell exits",
-        &["exit", "logout", "ctrl+d", "close tab", "session ended"],
-    ),
-    row(
-        Behavior,
-        "Tabs",
-        "Show program status on tabs",
-        &["osc 7501", "agent", "working", "waiting", "done", "busy"],
-    ),
-    row(
-        Behavior,
-        "Hosts sidebar",
-        "Open hosts with",
-        &["single click", "double-click", "sidebar"],
-    ),
-    row(
-        Behavior,
-        "Hosts sidebar",
-        "Find containers, clusters and VMs",
-        &[
-            "docker",
-            "podman",
-            "kubernetes",
-            "containerlab",
-            "proxmox",
-            "libvirt",
-            "virsh",
-            "discover",
-            "badges",
-        ],
-    ),
-    row(
-        Behavior,
-        "Hosts sidebar",
-        "Refresh containers, clusters and VMs",
-        &[
-            "docker",
-            "kubernetes",
-            "containerlab",
-            "interval",
-            "poll",
-            "update",
-        ],
-    ),
-    row(
-        Behavior,
+        Ssh,
         "New hosts",
         "Save new SSH hosts in",
         &["openssh", "ssh config", "storage"],
     ),
     row(
-        Behavior,
+        Ssh,
         "Connecting",
         "Show a summary when an SSH session connects",
         &["cipher", "encryption", "connection info"],
     ),
     row(
-        Behavior,
-        "Restore & reconnect",
+        Ssh,
+        "Connecting",
         "SSH keepalive interval",
         &["serveraliveinterval", "timeout", "idle", "firewall", "nat"],
     ),
     row(
-        Behavior,
-        "Restore & reconnect",
+        Ssh,
+        "Staying connected",
         "Automatically reconnect remote sessions",
         &["auto reconnect", "redial", "workspace restore"],
     ),
     row(
-        Behavior,
-        "Restore & reconnect",
-        "Restore terminal history",
-        &["scrollback", "restore", "output"],
+        Ssh,
+        "X11 forwarding",
+        "Enable X11 forwarding",
+        &["x server", "xquartz", "vcxsrv", "display"],
+    ),
+    row(
+        Ssh,
+        "X11 forwarding",
+        "Forward X11 by default",
+        &["forwardx11", "display"],
     ),
     only(
         row(
-            Behavior,
+            Ssh,
+            "X11 forwarding",
+            "Share the clipboard with X11 apps",
+            &["clipboard", "copy", "paste"],
+        ),
+        Only::Windows,
+    ),
+    only(
+        row(
+            Ssh,
             "Links",
             "SSH links",
             &["ssh://", "url handler", "default app", "protocol"],
@@ -497,57 +621,83 @@ pub static SETTINGS_SEARCH_INDEX: &[SettingsSearchEntry] = &[
     ),
     only(
         row(
-            Behavior,
+            Ssh,
             "Links",
             "Telnet links",
             &["telnet://", "url handler", "default app", "protocol"],
         ),
         Only::Desktop,
     ),
-    // X11 forwarding
-    bare_row(
-        X11,
-        "Enable X11 forwarding",
-        &["x server", "xquartz", "vcxsrv", "display"],
-    ),
+    // Rex & tmux
     row(
-        X11,
-        "Defaults",
-        "Forward X11 by default",
-        &["forwardx11", "display"],
-    ),
-    // Only the X server bundled with the Windows app shares the clipboard.
-    only(
-        row(
-            X11,
-            "Defaults",
-            "Share the clipboard with X11 apps",
-            &["clipboard", "copy", "paste"],
-        ),
-        Only::Windows,
-    ),
-    // Keyboard
-    row(
-        Keyboard,
-        "Panes & tabs",
-        "New splits continue the current session",
-        &["split", "pane", "same host"],
-    ),
-    row(
-        Keyboard,
-        "Panes & tabs",
-        "Show tab numbers",
-        &["numbered tabs", "alt"],
-    ),
-    group(
-        Keyboard,
-        "Layout keys",
+        Rex,
+        "Sessions",
+        "Monitor Rex and tmux on all listed hosts",
         &[
-            "keyboard shortcuts",
-            "keybindings",
-            "hotkeys",
-            "rebind",
-            "chords",
+            "rex",
+            "tmux",
+            "background",
+            "connect",
+            "sidebar",
+            "stay connected",
+            "multiplexer",
+        ],
+    ),
+    row(
+        Rex,
+        "Sessions",
+        "New terminals",
+        &[
+            "rex",
+            "tmux",
+            "default",
+            "normal",
+            "ask",
+            "plus",
+            "new session",
+            "new terminal",
+            "local terminal",
+            "persistent",
+            "multiplexer",
+        ],
+    ),
+    row(
+        Rex,
+        "Sessions",
+        "Close button on tabs and panes",
+        &[
+            "rex",
+            "tmux",
+            "detach",
+            "end terminal",
+            "close tab",
+            "close pane",
+            "ask every time",
+            "×",
+        ],
+    ),
+    row(
+        Rex,
+        "Sessions",
+        "Confirm before ending a Rex or tmux session or terminal",
+        &[
+            "rex",
+            "tmux",
+            "confirm",
+            "ask",
+            "end session",
+            "close terminal",
+            "don’t ask again",
+            "warning",
+        ],
+    ),
+    row(
+        Rex,
+        "Opening links",
+        "Links programs ask to open",
+        &[
+            "rex", "rex open", "browser", "url", "link", "sign in", "login", "oauth", "forward",
+            "port", "ask",
         ],
     ),
     // Passwords
@@ -594,17 +744,71 @@ pub static SETTINGS_SEARCH_INDEX: &[SettingsSearchEntry] = &[
             "external",
         ],
     ),
-    group(
-        Passwords,
-        "Secrets",
-        &["enable password", "sudo", "pin", "send secret"],
+    SettingsSearchEntry {
+        group: Some("Vault"),
+        ..group(
+            Passwords,
+            "Secrets",
+            &["enable password", "sudo", "pin", "send secret"],
+        )
+    },
+    SettingsSearchEntry {
+        group: Some("Vault"),
+        ..group(
+            Passwords,
+            "Saved SSH passwords",
+            &["credentials", "remembered passwords"],
+        )
+    },
+    // History & logging
+    row(
+        Logging,
+        "Terminal history",
+        "Restore terminal history",
+        &["scrollback", "restore", "output"],
     ),
     group(
-        Passwords,
-        "Saved SSH passwords",
-        &["credentials", "remembered passwords"],
+        Logging,
+        "Default policy",
+        &[
+            "record",
+            "log sessions",
+            "session history",
+            "input",
+            "rotate",
+            "retain",
+        ],
     ),
-    // Backup & data
+    group(Logging, "Local terminals", &["local logging", "record"]),
+    group(
+        Logging,
+        "Log files",
+        &["log folder", "file name", "text log", "directory"],
+    ),
+    row(
+        Logging,
+        "Log files",
+        "Show timestamps (UTC)",
+        &["time", "log file"],
+    ),
+    group(
+        Logging,
+        "Storage & retention",
+        &[
+            "history location",
+            "quota",
+            "disk space",
+            "maximum age",
+            "cleanup",
+        ],
+    ),
+    row(
+        Logging,
+        "Storage & retention",
+        "Current usage",
+        &["disk space", "history size"],
+    ),
+    // Backup & import
     row(
         Data,
         "Backup & restore",
@@ -627,22 +831,22 @@ pub static SETTINGS_SEARCH_INDEX: &[SettingsSearchEntry] = &[
         Data,
         "Import from other clients",
         "MobaXterm",
-        &["import sessions", "migrate"],
+        &["import hosts", "import sessions", "migrate"],
     ),
     row(
         Data,
         "Import from other clients",
         "SecureCRT",
-        &["import sessions", "migrate", "button bar"],
+        &["import hosts", "import sessions", "migrate", "button bar"],
     ),
     group(
         Data,
-        "Shared sessions",
+        "Shared hosts",
         &[
             "link",
             "url",
             "subscribe",
-            "shared hosts",
+            "shared sessions",
             "lab",
             "team",
             "mobaxterm",
@@ -650,17 +854,6 @@ pub static SETTINGS_SEARCH_INDEX: &[SettingsSearchEntry] = &[
             "auto update",
             "sync",
         ],
-    ),
-    // Debug
-    bare_row(
-        Debug,
-        "Capture verbose diagnostic logs",
-        &["debug mode", "logging", "troubleshoot"],
-    ),
-    bare_row(
-        Debug,
-        "Application log",
-        &["view logs", "export logs", "main.log", "bug report"],
     ),
     // About
     row(
@@ -682,6 +875,18 @@ pub static SETTINGS_SEARCH_INDEX: &[SettingsSearchEntry] = &[
     ),
     row(
         About,
+        "Troubleshooting",
+        "Capture verbose diagnostic logs",
+        &["debug mode", "logging", "troubleshoot"],
+    ),
+    row(
+        About,
+        "Troubleshooting",
+        "Application log",
+        &["view logs", "export logs", "main.log", "bug report"],
+    ),
+    row(
+        About,
         "Made by",
         "FloSch",
         &["author", "github", "source code"],
@@ -694,10 +899,70 @@ pub static SETTINGS_SEARCH_INDEX: &[SettingsSearchEntry] = &[
     ),
 ];
 
+/// The groups of Settings → Keyboard that list fixed gestures rather than commands.
+pub const SHORTCUT_GESTURES_TITLE: &str = "Mouse and other gestures";
+pub const SHORTCUT_EDITOR_TITLE: &str = "File editor";
+
+const SHORTCUT_WORDS: [&str; 5] = ["shortcut", "keybinding", "hotkey", "chord", "key"];
+
+/// `SHORTCUT_SEARCH_ENTRIES`: every command of the keymap as a row of Settings → Keyboard,
+/// so search finds "split right" or "zoom pane" and opens its chord. Kept apart from the
+/// written index: the rows come from the keymap, not from the settings views.
+pub fn shortcut_search_entries() -> &'static [SettingsSearchEntry] {
+    static ENTRIES: LazyLock<Vec<SettingsSearchEntry>> = LazyLock::new(|| {
+        // The keymap is built once and lives as long as the process: so do its words here.
+        fn keep(text: &str) -> &'static str {
+            Box::leak(text.to_owned().into_boxed_str())
+        }
+        let mut entries: Vec<SettingsSearchEntry> = key_commands()
+            .iter()
+            .map(|command| {
+                let keywords: Vec<&'static str> = SHORTCUT_WORDS
+                    .into_iter()
+                    .chain(command.keywords.iter().map(|keyword| keep(keyword)))
+                    .collect();
+                row(
+                    Keyboard,
+                    command.category.label(),
+                    keep(&command.title),
+                    Box::leak(keywords.into_boxed_slice()),
+                )
+            })
+            .collect();
+        entries.push(group(
+            Keyboard,
+            SHORTCUT_GESTURES_TITLE,
+            &["mouse", "click", "scroll", "drag"],
+        ));
+        entries.push(group(
+            Keyboard,
+            SHORTCUT_EDITOR_TITLE,
+            &["monaco", "save", "find", "replace", "go to line", "format"],
+        ));
+        entries
+    });
+    &ENTRIES
+}
+
+/// `ALL_SETTINGS_SEARCH_ENTRIES`: what Settings search looks through, the written index and
+/// then the keymap.
+pub fn all_settings_search_entries() -> &'static [SettingsSearchEntry] {
+    static ENTRIES: LazyLock<Vec<SettingsSearchEntry>> = LazyLock::new(|| {
+        SETTINGS_SEARCH_INDEX
+            .iter()
+            .chain(shortcut_search_entries())
+            .copied()
+            .collect()
+    });
+    &ENTRIES
+}
+
 /// Where search runs: settings that do not exist there are left out.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SettingsSearchContext {
     pub desktop: bool,
+    /// The keyboard is a Mac's, wherever the backend runs.
+    pub mac: bool,
     /// The backend's platform, e.g. "win32"; unknown until the app info arrives.
     pub platform: Option<String>,
 }
@@ -785,6 +1050,7 @@ pub fn search_entries<'a>(
         .filter(|entry| match entry.only {
             Some(Only::Desktop) => context.desktop,
             Some(Only::Windows) => context.platform.as_deref() == Some("win32"),
+            Some(Only::Mac) => context.mac,
             None => true,
         })
         .filter_map(|entry| rank(entry, &normalized, &words).map(|rank| (rank, entry)))
@@ -806,8 +1072,10 @@ pub fn settings_title_key(title: &str) -> &str {
 /// view (`SettingsFocusTarget`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SettingsFocusTarget {
-    pub label: &'static str,
+    pub label: String,
     pub kind: EntryKind,
+    /// The group of a row, which stands in for it where the row is not shown.
+    pub group: Option<&'static str>,
     /// Changes on every pick, so picking the same setting again outlines it again.
     pub nonce: u64,
 }

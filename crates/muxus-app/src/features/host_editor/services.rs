@@ -7,7 +7,6 @@ use std::collections::HashMap;
 use muxus_core::api::{
     FolderSettingsRecord, HostBulkUpdateRequest, OpenSshMetadataPatch, PasswordVaultStatus,
     SavedHostProfile, SessionLoggingPolicy, SessionLoggingPolicyInput, SshConfigResponse,
-    TunnelRecord,
 };
 use muxus_core::js::Patch;
 use muxus_session::Backend;
@@ -30,7 +29,6 @@ use super::logic::native_draft::{
     NativeHostDraft, NativeKind, native_draft_metadata_patch, native_draft_to_input,
 };
 use super::logic::session_logging::{HostSessionLoggingDraft, policy_to_save};
-use super::logic::tunnel::TunnelDraft;
 use crate::hosts::managed::{ManagedHost, managed_host_key};
 use crate::sidebar::folder_mutations::FolderMove;
 
@@ -64,11 +62,13 @@ impl EditorData {
             .as_ref()
             .map(|c| c.hosts.as_slice())
             .unwrap_or(&[]);
-        crate::hosts::tree::known_folder_paths(
-            hosts,
-            &self.saved_hosts,
+        // The folders only the preferences know of: those created and still empty, and
+        // those a WSL distribution is filed in (`usePreferenceFolders`).
+        let folders = crate::hosts::wsl::preference_folders(
             &self.prefs.sidebar_empty_folders,
-        )
+            &self.prefs.wsl_host_placement,
+        );
+        crate::hosts::tree::known_folder_paths(hosts, &self.saved_hosts, &folders)
     }
 }
 
@@ -293,6 +293,12 @@ pub async fn save_management_host(
         .map_err(|e| e.message)
 }
 
+/// Said of a distribution somebody asks to edit: it has no record (`editHosts`).
+pub const WSL_NO_SETTINGS: &str = "A WSL distribution has no settings of a saved host to edit.";
+/// Said of a distribution somebody asks to delete (`requestDeleteHosts`).
+pub const WSL_NOT_SAVED: &str =
+    "A WSL distribution is installed, not saved: there is nothing of it to delete here.";
+
 /// Delete a host from its source.
 pub async fn delete_host(backend: &Backend, host: &ManagedHost) -> Result<(), String> {
     match host {
@@ -305,6 +311,7 @@ pub async fn delete_host(backend: &Backend, host: &ManagedHost) -> Result<(), St
             .await
             .map(|_| ())
             .map_err(|e| e.message),
+        ManagedHost::Wsl(_) => Err(WSL_NOT_SAVED.into()),
     }
 }
 
@@ -323,6 +330,8 @@ pub fn delete_question(host: &ManagedHost) -> (String, String) {
             format!("Delete “{}”?", entry.name),
             "This removes the saved host from Muxus. It does not change the remote device or serial port.".into(),
         ),
+        // Never asked: a distribution is left out of what is deleted.
+        ManagedHost::Wsl(entry) => (format!("Delete “{}”?", entry.name), WSL_NOT_SAVED.into()),
     }
 }
 
@@ -458,6 +467,7 @@ pub async fn patch_metadata(
             .await
             .map(|_| ())
             .map_err(|e| e.message),
+        ManagedHost::Wsl(_) => Err(WSL_NO_SETTINGS.into()),
     }
 }
 
@@ -573,11 +583,13 @@ pub async fn logging_policies(
     policies
 }
 
-/// Apply folder moves: one metadata patch per host (`useApplyFolderMoves`).
+/// Apply folder moves: one metadata patch per host (`useApplyFolderMoves`). A WSL
+/// distribution among them has no record to patch: its folder is kept with the
+/// preferences, which is the caller's half ([`crate::hosts::wsl::wsl_folder_changes`]).
 pub async fn apply_folder_moves(backend: &Backend, moves: &[FolderMove]) -> (usize, usize) {
     let mut failed = 0;
     for chunk in moves.chunks(8) {
-        for item in chunk {
+        for item in chunk.iter().filter(|item| item.host.is_saved()) {
             let patch = OpenSshMetadataPatch {
                 group: match &item.group {
                     Some(group) => Patch::Set(group.clone()),
@@ -660,14 +672,6 @@ pub async fn apply_folder_submit(backend: &Backend, submit: &FolderSubmit) -> Re
     save_folder_settings(backend, write).await
 }
 
-/// Save a persistent tunnel.
-pub async fn save_tunnel(backend: &Backend, draft: &TunnelDraft) -> Result<TunnelRecord, String> {
-    backend
-        .save_tunnel(draft.to_input())
-        .await
-        .map_err(|e| e.message)
-}
-
 /// Whether a session logging draft already matches a loaded policy (used by
 /// the editors to know when the policy arrived).
 pub fn logging_loaded(draft: &HostSessionLoggingDraft) -> bool {
@@ -684,7 +688,6 @@ mod tests {
         FolderDialogState, FolderDraft, VaultState, plan_submit,
     };
     use crate::features::host_editor::logic::native_draft::blank_native_draft;
-    use crate::features::host_editor::logic::tunnel::TunnelEditorState;
     use crate::sidebar::folder_prefs::FolderPrefs;
     use futures_lite::future::block_on;
     use muxus_core::api::{ConfigForward, ForwardType};
@@ -941,26 +944,6 @@ mod tests {
             .find(|f| f.path == "Production/Frontend")
             .expect("folder settings");
         assert_eq!(record.auth.user.as_deref(), Some("deploy"));
-    }
-
-    #[test]
-    fn saves_a_tunnel() {
-        let (_dir, _sandbox, backend) = sandbox();
-        let mut draft = TunnelDraft::new(&TunnelEditorState {
-            tunnel: None,
-            prefill_target: Some("web-01".into()),
-        });
-        draft.name = "Web".into();
-        draft.bind_port = "18080".into();
-        draft.target_port = "80".into();
-        let record = block_on(save_tunnel(&backend, &draft)).expect("save");
-        assert_eq!(record.target, "web-01");
-        assert_eq!(record.bind_port, 18080);
-        let edited = TunnelDraft::new(&TunnelEditorState {
-            tunnel: Some(record.clone()),
-            prefill_target: None,
-        });
-        assert_eq!(edited.to_input().id, Some(record.id));
     }
 
     #[test]

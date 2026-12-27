@@ -9,13 +9,25 @@ rust-version.workspace = true
 
 [dependencies]
 muxus-core.workspace = true
+# The handle every GPUI window gives out; in the tree through gpui.
+raw-window-handle = "0.6"
+
+[target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]
+# Pure Rust, and in the tree through gpui's X11 backend: the window manager is asked to keep
+# a window on top over a connection of its own.
+x11rb = "0.13"
+
+[target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dev-dependencies]
+x11rb-protocol = "0.13"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
-# The versions the rest of the tree already builds on Windows (muxus-store, gpui).
-windows-sys = { version = "0.61", features = [
+# Both are in the Windows tree anyway: this windows-sys through rustix and polling, this
+# `windows` through gpui, wry and tao. `windows` stays on their release: a newer one would
+# compile that large crate a second time, for the jump list alone.
+windows-sys = { version = "0.101", features = [
     "Wdk_System_SystemInformation",
     "Wdk_System_SystemServices",
     "Win32_Foundation",
@@ -23,6 +35,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_Registry",
     "Win32_System_SystemInformation",
     "Win32_System_WindowsProgramming",
+    "Win32_UI_WindowsAndMessaging",
 ] }
 windows = { version = "0.62", features = [
     "Win32_Foundation",

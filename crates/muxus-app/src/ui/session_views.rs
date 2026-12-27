@@ -13,6 +13,8 @@ use muxus_app::features::remote_desktop::view::{
     open_remote_desktop_view,
 };
 use muxus_app::model::SessionProfile;
+use muxus_app::state::pane_canvas::{TabContent, tab_content};
+use muxus_app::state::tab_focus::Arrival;
 use muxus_app::state::tabs::{DisconnectReason, TabPatch, TabStatus};
 use muxus_core::protocol::{DesktopProfile, ExitReason, ManagementProfile};
 use muxus_ui::gpui_kit::{AnyView, Context, Entity, Subscription, Window};
@@ -29,6 +31,8 @@ pub enum SessionView {
 /// A tab's view and what the window remembers about it.
 pub struct TabView {
     pub view: SessionView,
+    /// The restore of a layout it was started under (`TabsState::restore_count`).
+    restore: u32,
     seen_reconnect_request: u32,
     title: String,
     active: bool,
@@ -69,6 +73,9 @@ impl AppShell {
     /// Start the views of new remote desktop and management tabs, drop the ones whose tab
     /// closed, and pass on reconnects, titles and which tab is in front.
     pub fn sync_session_views(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // A tab that came to the front because the one before it closed by itself leaves
+        // the keyboard with whoever types elsewhere (`comeToFront('unattended', …)`).
+        let unattended = self.take_tab_arrival(window, cx) == Some(Arrival::Unattended);
         let Some(backend) = self.data.backend() else {
             return;
         };
@@ -78,12 +85,10 @@ impl AppShell {
             .iter()
             .filter_map(|tab| {
                 let profile = tab.profile.clone()?;
+                // A pane that still asks what it should show of such a host starts nothing.
                 matches!(
-                    profile,
-                    SessionProfile::Rdp(_)
-                        | SessionProfile::Vnc(_)
-                        | SessionProfile::Gnmi(_)
-                        | SessionProfile::Netconf(_)
+                    tab_content(tab),
+                    TabContent::Desktop | TabContent::Management
                 )
                 .then(|| {
                     (
@@ -96,11 +101,14 @@ impl AppShell {
             })
             .collect();
         let live: HashSet<&str> = wanted.iter().map(|(id, ..)| id.as_str()).collect();
+        // A restored tab may have the id of one that is open: its view starts over with it
+        // (`key={`${restoreCount}:${tab.id}`}` of `PaneCanvas.tsx`).
+        let restore = self.tabs.restore_count;
         let gone: Vec<String> = self
             .session_views
-            .keys()
-            .filter(|id| !live.contains(id.as_str()))
-            .cloned()
+            .iter()
+            .filter(|(id, view)| !live.contains(id.as_str()) || view.restore != restore)
+            .map(|(id, _)| id.clone())
             .collect();
         for id in gone {
             if let Some(view) = self.session_views.remove(&id) {
@@ -147,7 +155,9 @@ impl AppShell {
                             if retitle {
                                 view.set_title(title.clone(), cx);
                             }
-                            if activate {
+                            if activate && is_active && unattended {
+                                view.set_active_unattended(window, cx);
+                            } else if activate {
                                 view.set_active(is_active, window, cx);
                             }
                             if reconnect {
@@ -212,6 +222,7 @@ impl AppShell {
                 id,
                 TabView {
                     view,
+                    restore,
                     seen_reconnect_request: reconnect_request,
                     title,
                     active: is_active,
