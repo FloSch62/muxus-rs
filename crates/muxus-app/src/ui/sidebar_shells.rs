@@ -463,14 +463,20 @@ impl AppShell {
     /// The installed WSL distributions reach this window from the list every window
     /// shares, which is read at once and again every while (only Windows has any).
     pub fn load_wsl_distributions(&mut self, cx: &mut Context<Self>) {
-        let Some(backend) = self.data.backend() else {
-            return;
-        };
-        let feed = WslFeed::of(&backend, cx);
-        cx.subscribe(&feed, |this, _, _: &WslChanged, cx| this.wsl_changed(cx))
-            .detach();
-        if muxus_core::platform::Platform::current() == muxus_core::platform::Platform::Windows {
-            feed.update(cx, |feed, cx| feed.watch(cx));
+        // A scene shows a computer with WSL wherever it runs (`ui::sidebar_scenes`).
+        let scene = std::env::var("MUXUS_SCENE_WSL").ok();
+        if let Some(backend) = self.data.backend() {
+            let feed = WslFeed::of(&backend, cx);
+            cx.subscribe(&feed, |this, _, _: &WslChanged, cx| this.wsl_changed(cx))
+                .detach();
+            let windows = muxus_core::platform::Platform::current()
+                == muxus_core::platform::Platform::Windows;
+            if windows && scene.is_none() {
+                feed.update(cx, |feed, cx| feed.watch(cx));
+            }
+        }
+        if let Some(how) = scene {
+            crate::ui::sidebar_scenes::seed_wsl(self, &how, cx);
         }
     }
 
@@ -529,7 +535,7 @@ impl AppShell {
     /// WSL distributions, as they start and stop (the WSL effect of
     /// `useEnvironmentDiscovery`): what one runs is read when it is first seen to run, and
     /// what was known of one that stopped, was removed or lost its row is dropped.
-    fn follow_wsl(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn follow_wsl(&mut self, cx: &mut Context<Self>) {
         let sidebar = self.sidebar.read(cx);
         // Nothing is known before the first answer.
         if !sidebar.wsl_read() {
