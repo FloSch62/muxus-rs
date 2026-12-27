@@ -1340,7 +1340,8 @@ impl TerminalView {
         self.emulator.resize(cols, rows);
         // Another width rewraps the scrollback, which leaves it unpacked.
         self.compact_after_rest(cx);
-        let size = self.sized(cols, rows);
+        // The size the grid has: it is never smaller than xterm's least.
+        let size = self.sized(self.emulator.cols() as u16, self.emulator.rows() as u16);
         if (size.cols, size.rows) != (self.size.cols, self.size.rows) {
             // The lines moved under the selection (the scrollback reflows with the width);
             // xterm clears it when the rows change.
@@ -4802,6 +4803,8 @@ mod tests {
         serve(&view, cx, 1, 0);
         assert_eq!(grid(&view, cx), (2, 1));
         assert_eq!(pinned(&view, cx), Some((1, 0, true)));
+        let size = view.read_with(cx, |view, _| view.size());
+        assert_eq!((size.cols, size.rows), (2, 1));
         serve(&view, cx, 70_000, 30);
         assert_eq!(pinned(&view, cx), Some((u16::MAX, 30, true)));
         assert_eq!(asked(&ends, cx), vec![]);
