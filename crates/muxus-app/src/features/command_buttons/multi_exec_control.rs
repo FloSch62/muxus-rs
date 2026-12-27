@@ -581,7 +581,7 @@ mod tests {
         tabs.show_beside(&db, PaneDirection::Right, Some(&web), None);
         let other = tabs.open(SessionProfile::Ssh(SshProfile::new("cache-01")), "cache-01");
         // The tab in focus stands alone: it is its own split.
-        assert_eq!(split_tab_ids(&tabs), [other.clone()]);
+        assert_eq!(split_tab_ids(&tabs), std::slice::from_ref(&other));
         tabs.activate(&db);
         let mut split = split_tab_ids(&tabs);
         split.sort();
