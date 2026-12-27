@@ -3,6 +3,9 @@
 //! per-tab switches.
 
 use muxus_app::features::notices::tab_strip::{RenameTabEvent, open_rename_tab_dialog};
+use muxus_app::features::rex::sessions::can_end_tab_terminal;
+use muxus_app::features::rex::tabs::{rex_session_tabs, tab_server};
+use muxus_app::features::tmux::names::server_name;
 use muxus_app::hosts::managed::editable_managed_host_for_profile;
 use muxus_app::hosts::system_openssh::SystemOpenSshMenuItem;
 use muxus_app::model::{ProfileKind, SessionProfile};
@@ -14,12 +17,13 @@ use muxus_app::state::tabs::{
 use muxus_core::protocol::TerminalClientMessage;
 use muxus_ui::color::try_hex;
 use muxus_ui::gpui_kit::{
-    Context, Div, ElementId, InteractiveElement, ParentElement, StatefulInteractiveElement, Styled,
-    Window, div, px,
+    Context, Div, ElementId, InteractiveElement, IntoElement, ParentElement,
+    StatefulInteractiveElement, Styled, Window, div, px,
 };
 use muxus_ui::icon::icon;
 use muxus_ui::text::TextStyleExt;
 use muxus_ui::theme::{ActiveTheme, Status, TAB_FLAG_COLORS};
+use muxus_ui::widgets::list::list_item_text;
 use muxus_ui::widgets::menu::{self, MenuItem, menu_divider};
 use muxus_ui::widgets::{AnchorBounds, Tooltip};
 
@@ -400,7 +404,7 @@ impl AppShell {
                     .on_click(cx.listener({
                         let id = id.clone();
                         move |this, _, _, cx| {
-                            this.tabs.duplicate_tab(&id);
+                            this.duplicate_tab_here(&id, cx);
                             this.menu = None;
                             this.tabs_changed(cx);
                         }
@@ -776,10 +780,55 @@ impl AppShell {
             .filter(|other| other.id != id && !other.pinned)
             .map(|other| other.id.clone())
             .collect();
-        paper
+        // A terminal a server keeps: the session goes on without its tabs, and only "End
+        // terminal…" ends something there.
+        let server = tab.tool.is_none().then(|| tab_server(&tab)).flatten();
+        let session_tabs = match server {
+            Some(_) => rex_session_tabs(&self.tabs.tabs, &tab).len(),
+            None => 0,
+        };
+        if let Some(server) = server
+            && session_tabs > 1
+        {
+            let p = &theme.palette;
+            paper = paper.child(menu_divider(&theme)).child(
+                MenuItem::new("tab-detach-session", "")
+                    .icon("LinkOffOutlined")
+                    .body(list_item_text(
+                        muxus_ui::label::label(format!(
+                            "Detach all {session_tabs} tabs in this session"
+                        ))
+                        .size(13.)
+                        .color(p.text.primary),
+                        Some(
+                            muxus_ui::label::label(format!(
+                                "The {} session keeps running",
+                                server_name(server)
+                            ))
+                            .size(12.)
+                            .color(p.text.secondary)
+                            .into_any_element(),
+                        ),
+                    ))
+                    .on_click(cx.listener({
+                        let id = id.clone();
+                        move |this, _, _, cx| {
+                            this.menu = None;
+                            this.detach_session_tabs(&id, cx);
+                            cx.notify();
+                        }
+                    })),
+            );
+        }
+        let ends_terminal = can_end_tab_terminal(&tab);
+        let (close_label, close_glyph) = match server {
+            Some(_) => ("Detach tab", "LinkOffOutlined"),
+            None => ("Close tab", "Close"),
+        };
+        let mut paper = paper
             .child(menu_divider(&theme))
             .child(
-                item("tab-close", "Close tab", "Close")
+                item("tab-close", close_label, close_glyph)
                     .chord(muxus_app::keymap::hints::chord_label(
                         "tab.close",
                         &Default::default(),
@@ -807,7 +856,22 @@ impl AppShell {
                         this.menu = None;
                         this.request_close_tabs(to_right.clone(), window, cx);
                     })),
-            )
+            );
+        if ends_terminal {
+            paper = paper.child(
+                item("tab-end-terminal", "End terminal…", "StopCircleOutlined")
+                    .destructive()
+                    .on_click(cx.listener({
+                        let id = id.clone();
+                        move |this, _, _, cx| {
+                            this.menu = None;
+                            this.end_tab_terminal(&id, cx);
+                            cx.notify();
+                        }
+                    })),
+            );
+        }
+        paper
     }
 
     /// `openTabInNewWindow` / `moveTabToNewWindow`: the session in a window of its own (a

@@ -23,6 +23,22 @@ use muxus_app::keymap::dispatch::{
 };
 use muxus_app::keymap::keystroke::chord_event;
 use muxus_app::keymap::run::{CommandContext, CommandOutcome, run_tabs_command};
+use muxus_app::state::workspace_layout::PaneDirection;
+
+/// Whether a command of the tabs opens the session of the tab in front once more, and the
+/// side a pane is split on where it splits one: what a terminal a server keeps asks its
+/// server for (`splitActivePane`, `splitTabView`, `duplicateTab`).
+fn rex_sibling_command(id: &str, inherits: bool) -> Option<Option<PaneDirection>> {
+    match id {
+        "tab.duplicate" => Some(None),
+        "tab-view.split" if inherits => Some(None),
+        "pane.split.left" if inherits => Some(Some(PaneDirection::Left)),
+        "pane.split.right" if inherits => Some(Some(PaneDirection::Right)),
+        "pane.split.up" if inherits => Some(Some(PaneDirection::Up)),
+        "pane.split.down" if inherits => Some(Some(PaneDirection::Down)),
+        _ => None,
+    }
+}
 use muxus_app::state::tabs::is_multi_exec_target;
 use muxus_store::prefs::command_buttons::CommandButton;
 use muxus_ui::TERMINAL_KEY_CONTEXT;
@@ -208,10 +224,20 @@ impl AppShell {
             }
             id => match self.run_ui_command(id, window, cx) {
                 Some(handled) => handled,
-                None => matches!(
-                    run_tabs_command(&mut self.tabs, id, context),
-                    CommandOutcome::Ran(true)
-                ),
+                None => {
+                    // A split or a duplicate of a terminal a server keeps asks that server
+                    // for the new one.
+                    let sibling = rex_sibling_command(id, context.split_inherits_session)
+                        .and_then(|direction| Some((self.tabs.active_tab().cloned()?, direction)));
+                    let ran = matches!(
+                        run_tabs_command(&mut self.tabs, id, context),
+                        CommandOutcome::Ran(true)
+                    );
+                    if ran && let Some((source, direction)) = sibling {
+                        self.open_rex_sibling(&source, direction, cx);
+                    }
+                    ran
+                }
             },
         };
         if handled {

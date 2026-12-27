@@ -18,7 +18,7 @@ use muxus_app::features::environments::model::{
 };
 use muxus_app::features::forwarding::start::DialPrompt;
 use muxus_app::features::rex::RexPrefs;
-use muxus_app::features::rex::actions::{Asked, RexAnswer, RexAsk};
+use muxus_app::features::rex::actions::{Asked, RexAnswer, RexAsk, close_kept_tab};
 use muxus_app::features::rex::dialogs::{RexDialog, RexDialogEvent};
 use muxus_app::features::rex::hosts::{
     KeptFound, PlaceEdge, RexHosts, RexLink, RexLinkReason, RexLinkState, rex_record_host,
@@ -28,7 +28,9 @@ use muxus_app::features::rex::hub::{
 };
 use muxus_app::features::rex::open::{LinkForward, RexOpenContext, RexOpenQuestion};
 use muxus_app::features::rex::section::RexRequest;
-use muxus_app::features::rex::sessions::{KeptAction, KeptReading, RexHostAdded};
+use muxus_app::features::rex::sessions::{
+    KeptAction, KeptReading, RexHostAdded, can_end_tab_terminal,
+};
 use muxus_app::features::rex::tabs::{
     NewTerminals, connect_in_rex, rex_tab_attached, shows_rex_terminal,
 };
@@ -38,19 +40,21 @@ use muxus_app::hosts::ManagedHost;
 use muxus_app::hosts::sidebar_sessions::{KeptLink, KeptLinkReason, KeptLinkState};
 use muxus_app::model::SessionProfile;
 use muxus_app::session::link::LinkInput;
+use muxus_app::state::pane_actions::member_name;
 use muxus_app::state::session_actions::{
-    connect_managed_host_as, connect_target_as, open_local_terminal,
+    connect_managed_host_as, connect_target_as, open_like, open_local_terminal,
 };
 use muxus_app::state::tab_state::Edge;
 use muxus_app::state::tab_titles::tab_title;
 use muxus_app::state::tabs::{TabStatus, TerminalTab};
+use muxus_app::state::workspace_layout::{PaneDirection, find_pane};
 use muxus_core::protocol::{
     KeptAttachment, TerminalClientMessage, TerminalColors, TerminalPaletteColor,
 };
 use muxus_core::rex::{KeptActionResponse, RexSession, RexTerminalInfo};
 use muxus_session::environments::EnvironmentSource;
 use muxus_session::{ApiResult, Backend};
-use muxus_store::prefs::state::NewTerminalKind;
+use muxus_store::prefs::state::{KeptTabCloseAction, NewTerminalKind};
 use muxus_term::palette::TerminalTheme;
 use muxus_term::terminal_colors::theme_colors;
 use muxus_ui::gpui_kit::{
@@ -868,6 +872,105 @@ impl AppShell {
                 slot.colors.insert(tab_id, colors);
             }
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // Kept tabs: closing, splitting, duplicating
+    // -----------------------------------------------------------------------
+
+    /// The × of a tab (`requestCloseTabTerminal`): on a terminal a server keeps it detaches
+    /// or ends the terminal, as the setting says. Only the × does: every other close
+    /// detaches.
+    pub(crate) fn request_close_tab_terminal(
+        &mut self,
+        tab_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let action = self.prefs.kept_tab_close_action;
+        if !self.close_kept_tab_as(tab_id, action, cx) {
+            self.request_close_tabs(vec![tab_id.to_owned()], window, cx);
+        }
+    }
+
+    /// "End terminal…" of a tab's menu.
+    pub(crate) fn end_tab_terminal(&mut self, tab_id: &str, cx: &mut Context<Self>) {
+        self.close_kept_tab_as(tab_id, KeptTabCloseAction::End, cx);
+    }
+
+    /// `closeKeptTab` for a tab whose terminal can be ended; false for any other tab.
+    fn close_kept_tab_as(
+        &mut self,
+        tab_id: &str,
+        action: KeptTabCloseAction,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(tab) = self
+            .tabs
+            .tab(tab_id)
+            .filter(|tab| can_end_tab_terminal(tab))
+        else {
+            return false;
+        };
+        let title = member_name(tab, Some(&self.tabs.tabs));
+        let prefs = RexPrefs::from(&self.prefs);
+        let asked = close_kept_tab(tab, &title, action, &prefs);
+        self.rex_asked(asked, cx);
+        true
+    }
+
+    /// "Detach all tabs in this session" of a tab's menu (`closeRexSessionTabs`).
+    pub(crate) fn detach_session_tabs(&mut self, tab_id: &str, cx: &mut Context<Self>) {
+        if let Some(hub) = self.rex_hub(cx) {
+            hub.update(cx, |hub, cx| hub.close_rex_session_tabs(tab_id, cx));
+        }
+    }
+
+    /// `duplicateTab`: the same profile in a fresh session. The same kept terminal twice
+    /// would only mirror itself, so its server is asked for a new one in its session.
+    pub(crate) fn duplicate_tab_here(&mut self, tab_id: &str, cx: &mut Context<Self>) -> bool {
+        let source = self.tabs.tab(tab_id).cloned();
+        let duplicated = self.tabs.duplicate_tab(tab_id);
+        if duplicated && let Some(source) = source {
+            self.open_rex_sibling(&source, None, cx);
+        }
+        duplicated
+    }
+
+    /// After a pane was split, or a tab duplicated, with a tab that shows a kept terminal:
+    /// its server is asked for a new terminal beside it, split the way the pane was, and
+    /// the new one opens in the pane that has the focus now (`rexSiblingProfile` in
+    /// `splitActivePane` and `duplicateTab`).
+    pub(crate) fn open_rex_sibling(
+        &mut self,
+        source: &TerminalTab,
+        direction: Option<PaneDirection>,
+        cx: &mut Context<Self>,
+    ) {
+        if source.tool.is_some() || !shows_rex_terminal(source) {
+            return;
+        }
+        let Some(hub) = self.rex_hub(cx) else {
+            return;
+        };
+        let pane = self.tabs.active_pane_id.clone();
+        let sibling = hub.update(cx, |hub, cx| hub.rex_sibling_profile(source, direction, cx));
+        let source = source.clone();
+        cx.spawn(async move |this, cx| {
+            let Some(Some(profile)) = sibling.wait().await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                // The pane it was asked for may have closed meanwhile.
+                if find_pane(&this.tabs.root, &pane).is_none() {
+                    return;
+                }
+                this.tabs.focus_pane(&pane);
+                open_like(&mut this.tabs, &source, profile);
+                this.tabs_changed(cx);
+            });
+        })
+        .detach();
     }
 
     // -----------------------------------------------------------------------

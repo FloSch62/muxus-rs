@@ -869,8 +869,13 @@ impl AppShell {
 
     fn split_pane(&mut self, pane_id: &str, direction: PaneDirection, cx: &mut Context<Self>) {
         self.tabs.focus_pane(pane_id);
-        self.tabs
-            .split_active_pane(direction, self.prefs.split_inherits_session);
+        let inherits = self.prefs.split_inherits_session;
+        let source = self.tabs.active_tab().cloned().filter(|_| inherits);
+        if self.tabs.split_active_pane(direction, inherits)
+            && let Some(source) = source
+        {
+            self.open_rex_sibling(&source, Some(direction), cx);
+        }
         self.tabs_changed(cx);
     }
 
@@ -1138,7 +1143,7 @@ impl AppShell {
         .padding(2.)
         .on_click(cx.listener(move |this, _, window, cx| {
             cx.stop_propagation();
-            this.request_close_tabs(vec![close_id.clone()], window, cx);
+            this.request_close_tab_terminal(&close_id, window, cx);
         }));
         el = if active {
             el.child(close)
