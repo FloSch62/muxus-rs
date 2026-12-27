@@ -1355,3 +1355,108 @@ fn the_colors_of_the_rail_its_connector_and_the_corner_of_the_card_take_their_ti
     assert_eq!(still.ink, Some((plain, false)));
     assert_eq!(still.corner, Some((0., false)));
 }
+
+/// `focusTab` of `tab-focus.ts` gives the keyboard back to what had it last in the tab
+/// (`lastFocused`), and to the list of files only where nothing had it or where that was a
+/// plain text field, in which no shortcut works. Here a files pane that came back to the
+/// front always put the keyboard in its list: someone filtering the files had to press the
+/// filter again. The filter gets the keyboard back now; the field of the path does not.
+#[gpui::test]
+fn a_files_pane_gives_the_keyboard_back_to_what_had_it_last(cx: &mut TestAppContext) {
+    use muxus_app::features::sftp::panel::KeyboardStop;
+    use muxus_app::state::pane_actions;
+    use muxus_app::state::workspace_layout::PaneTool;
+
+    let fx = Fixture::start(|_| {});
+    let (window, ids) = window_with(&fx, &["box"], cx);
+    // Where the keyboard is, is told of the window someone works in.
+    window
+        .update(cx, |_, window, _| window.activate_window())
+        .unwrap();
+    cx.run_until_parked();
+    let terminal = ids[0].clone();
+    let files = window
+        .update(cx, |shell, _, cx| {
+            let files = pane_actions::open_tool(
+                &mut shell.tabs,
+                &muxus_app::model::local_profile(),
+                PaneTool::Files,
+                "This computer",
+                None,
+                None,
+                None,
+            )
+            .expect("the files' tab");
+            shell.tabs_changed(cx);
+            files
+        })
+        .unwrap();
+    frames(&window, cx);
+    let panel = window
+        .update(cx, |shell, _, _| shell.files_pane(&files))
+        .unwrap()
+        .expect("the file browser of the tab");
+    let at = |stop: KeyboardStop, cx: &mut TestAppContext| {
+        window
+            .update(cx, |_, window, cx| {
+                panel.read(cx).keyboard_stop(stop, cx).is_focused(window)
+            })
+            .unwrap()
+    };
+    let press = |stop: KeyboardStop, cx: &mut TestAppContext| {
+        window
+            .update(cx, |_, window, cx| {
+                let stop = panel.read(cx).keyboard_stop(stop, cx);
+                window.focus(&stop, cx);
+            })
+            .unwrap();
+        frames(&window, cx);
+    };
+    let go_to = |id: &str, cx: &mut TestAppContext| {
+        window
+            .update(cx, |shell, _, cx| {
+                shell.tabs.activate(id);
+                shell.tabs_changed(cx);
+            })
+            .unwrap();
+        frames(&window, cx);
+    };
+    let in_terminal = |cx: &mut TestAppContext| {
+        window
+            .update(cx, |shell, window, cx| {
+                let view = shell.terminal_of(&terminal).expect("the terminal");
+                view.read(cx).focus_handle().is_focused(window)
+            })
+            .unwrap()
+    };
+    assert!(
+        at(KeyboardStop::Listing, cx),
+        "the tab came to the front when it opened"
+    );
+
+    // The filter is pressed, the terminal's tab comes to the front and the files' again:
+    // the keyboard is in the filter, as it was.
+    press(KeyboardStop::Filter, cx);
+    assert!(at(KeyboardStop::Filter, cx));
+    go_to(&terminal, cx);
+    assert!(in_terminal(cx));
+    go_to(&files, cx);
+    assert!(
+        at(KeyboardStop::Filter, cx),
+        "the filter has the keyboard again"
+    );
+    assert!(!in_terminal(cx));
+
+    // The field of the path is a plain text field: left there, the keyboard comes back to
+    // the list, where the shortcuts work.
+    press(KeyboardStop::Path, cx);
+    assert!(at(KeyboardStop::Path, cx));
+    go_to(&terminal, cx);
+    go_to(&files, cx);
+    assert!(at(KeyboardStop::Listing, cx), "not into a plain text field");
+
+    // And from the list it comes back to the list.
+    go_to(&terminal, cx);
+    go_to(&files, cx);
+    assert!(at(KeyboardStop::Listing, cx));
+}

@@ -35,7 +35,7 @@ use muxus_session::{Backend, SessionEvent, SessionHandle};
 use muxus_ssh::sftp::local::local_native_path;
 use muxus_ui::gpui_kit::{
     AnyElement, AppContext, Context, Div, Entity, Focusable, IntoElement, ParentElement, Styled,
-    Subscription, Task, Window, div,
+    Subscription, Task, WeakFocusHandle, Window, div,
 };
 use muxus_ui::theme::ActiveTheme;
 use muxus_ui::widgets::{Button, ButtonColor, pane_notice};
@@ -128,8 +128,10 @@ struct FilesPane {
     conn_id: String,
     panel: Entity<SftpPanel>,
     shown: bool,
-    /// What the browser asks for, and where it is.
-    _subscriptions: [Subscription; 2],
+    /// What had the keyboard last in the browser (`lastFocused` of `tab-focus.ts`).
+    last_focus: Option<WeakFocusHandle>,
+    /// What the browser asks for, where it is, and when the keyboard leaves it.
+    _subscriptions: [Subscription; 3],
 }
 
 /// A browser's place as a tab keeps it (`sftpPlace`).
@@ -412,13 +414,22 @@ impl AppShell {
                 let place = panel.read(cx).place_now();
                 this.keep_files_place(&id, place, cx)
             });
+            // `noteTabFocus`: what has the keyboard in the browser when it leaves it.
+            let id = tab_id.clone();
+            let whole = panel.focus_handle(cx);
+            let left = cx.on_focus_out(&whole, window, move |this, event, _, _| {
+                if let Some(pane) = this.canvas.tools.files.get_mut(&id) {
+                    pane.last_focus = Some(event.blurred);
+                }
+            });
             self.canvas.tools.files.insert(
                 tab_id,
                 FilesPane {
                     conn_id,
                     panel,
                     shown: pane.shown,
-                    _subscriptions: [asks, place],
+                    last_focus: None,
+                    _subscriptions: [asks, place, left],
                 },
             );
         }
@@ -450,10 +461,11 @@ impl AppShell {
         self.open_editor_file(tab_id, &path, preview, None, cx);
     }
 
-    /// `focusTab` for a tab that shows files in place of a terminal: the keyboard goes to the
-    /// list of the files, unless something in the pane has it already (a field that was
-    /// pressed keeps it). False where the tab has no files on screen: none yet, or an open
-    /// file over them.
+    /// `focusTab` for a tab that shows files in place of a terminal: the keyboard goes back to
+    /// what had it last in the pane, or to the list of the files
+    /// (`SftpPanel::focus_again`), unless something in the pane has it already (a field
+    /// that was pressed keeps it). False where the tab has no files on screen: none yet, or
+    /// an open file over them.
     pub(crate) fn focus_files_pane(
         &mut self,
         tab_id: &str,
@@ -467,8 +479,9 @@ impl AppShell {
             return false;
         };
         let panel = pane.panel.clone();
+        let last = pane.last_focus.as_ref().and_then(WeakFocusHandle::upgrade);
         if !panel.focus_handle(cx).contains_focused(window, cx) {
-            panel.update(cx, |panel, cx| panel.focus_listing(window, cx));
+            panel.update(cx, |panel, cx| panel.focus_again(last.as_ref(), window, cx));
         }
         true
     }
