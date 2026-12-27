@@ -187,8 +187,8 @@ impl AppShell {
     fn special_key_tab(tab: &TerminalTab) -> SpecialKeyTab {
         SpecialKeyTab {
             profile_kind: tab.profile.as_ref().map(SessionProfile::kind),
-            // Tabs of this window are sessions; none is a tool beside one.
-            tool: false,
+            // A pane that shows a tool of its session is not the session's terminal.
+            tool: tab.tool.is_some(),
             editor_active: tab.active_editor_path.is_some(),
             terminal_shown: tab.terminal_shown == Some(true),
         }

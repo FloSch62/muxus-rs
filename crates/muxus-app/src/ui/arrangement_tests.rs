@@ -4,8 +4,8 @@
 //! window beside the client's showed to be different: the temporary tab of a file, the
 //! shortcuts of a window in which what had the keyboard is no longer shown, the question
 //! about unsaved files before the workspace dialog opens a workspace, the terminals of a
-//! workspace that is opened over tabs of its own ids, and the keyboard of a terminal chosen
-//! on a New tab page.
+//! workspace that is opened over tabs of its own ids, the keyboard of a terminal chosen on a
+//! New tab page, and the special keys that the tab of a tool pane does not send.
 
 // The fixture of the window's tests (`ui/shell_tests.rs` brings it in the same way): a
 // second module of one file, which the tests of a file of their own cannot avoid.
@@ -30,7 +30,7 @@ use muxus_app::features::workspaces::model::SAVE_DELAY;
 use muxus_app::sidebar::folder_prefs::FolderPrefs;
 use muxus_app::state::pane_actions;
 use muxus_app::state::tab_state::Edge;
-use muxus_app::state::tabs::TabPatch;
+use muxus_app::state::tabs::{TabPatch, TabStatus};
 use muxus_app::state::workspace_layout::{PaneDirection, PaneTool};
 use muxus_core::api::WorkspaceLayoutV1;
 use support::{Fixture, allow_backend_threads, wait_until};
@@ -730,4 +730,54 @@ fn a_terminal_chosen_on_a_new_tab_page_has_the_keyboard(cx: &mut TestAppContext)
         })
         .unwrap();
     assert!(on_terminal, "the terminal that was chosen has the keyboard");
+}
+
+/// `supportsSpecialKeys`: a pane that shows a tool of its session (`tab.tool`) is not the
+/// session's terminal, so the menu of its tab has no "Send special key". The window took every
+/// tab for a terminal, and the tab of a file browser offered the keys of one.
+#[gpui::test]
+fn the_tab_of_a_tool_pane_sends_no_special_keys(cx: &mut TestAppContext) {
+    let fx = Fixture::start(|_| {});
+    let window = window(&fx, cx);
+    let [terminal] = idle_tabs(&window, cx);
+    let tool = window
+        .update(cx, |shell, _, cx| {
+            let connected = TabPatch {
+                status: Some(TabStatus::Connected),
+                ..TabPatch::default()
+            };
+            shell.tabs.update(&terminal, connected);
+            let id = pane_actions::open_tool(
+                &mut shell.tabs,
+                &muxus_app::model::local_profile(),
+                PaneTool::Files,
+                "This computer",
+                None,
+                None,
+                None,
+            )
+            .expect("the files pane");
+            shell.tabs_changed(cx);
+            id
+        })
+        .unwrap();
+    // A tool of this computer is connected as it is.
+    wait_until(cx, Duration::from_secs(20), "the files pane", |cx| {
+        frames(&window, cx);
+        window
+            .update(cx, |shell, _, _| {
+                shell.tabs.tab(&tool).unwrap().status == TabStatus::Connected
+            })
+            .unwrap()
+    });
+    let sends = |tab: &str, cx: &mut TestAppContext| {
+        window
+            .update(cx, |shell, _, _| shell.can_send_special_key(tab))
+            .unwrap()
+    };
+    assert!(sends(&terminal, cx), "a connected terminal takes them");
+    assert!(
+        !sends(&tool, cx),
+        "a tool pane has no terminal to take them"
+    );
 }
