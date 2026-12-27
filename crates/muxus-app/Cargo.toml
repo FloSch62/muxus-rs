@@ -70,6 +70,11 @@ ttf-parser = "0.25"
 # pages of a PDF.
 wuff = "=0.2.10"
 hayro = "=0.10.0"
+# Sound files played in the preview: the containers and codecs of the kinds it counts as
+# sound (MP3, WAV, FLAC, Ogg Vorbis, AAC in MP4 and ADTS, WebM), and Opus, which symphonia
+# leaves to a decoder registered with it.
+symphonia = { version = "=0.6.1", default-features = false, features = ["mp3", "wav", "pcm", "ogg", "vorbis", "flac", "isomp4", "aac", "mkv", "id3v2", "id3v1", "ape"] }
+symphonia-opus = "=0.1.3"
 # Remote desktop tiles are GPUI images (`image::Frame`), as in muxus-term-view.
 image = { version = "0.25", default-features = false, features = ["bmp", "gif", "ico", "jpeg", "png", "webp"] }
 
@@ -80,6 +85,14 @@ libc = "0.2"
 # The id of the app's window on X11, which a page shown inside a tab is a child of (already
 # in the tree via gpui).
 raw-window-handle = "0.6"
+# Where the sound goes: the PulseAudio protocol spoken to the sound server (PulseAudio or
+# PipeWire's stand-in for it), with no library of the system.
+pulseaudio = "=0.3.2"
+
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+# Where the sound goes there: WASAPI and Core Audio. Not on Linux, where it needs the ALSA
+# library and its headers to build.
+cpal = "=0.18.2"
 
 [target.'cfg(windows)'.dependencies]
 # The single-instance named pipe (features/desktop).

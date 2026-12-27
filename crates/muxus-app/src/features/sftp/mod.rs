@@ -32,6 +32,7 @@ pub mod preview_tab;
 pub mod selection;
 pub mod services;
 pub mod sort;
+pub mod sound;
 pub mod terminal_drop;
 pub mod terminal_upload;
 pub mod thumbnails;
